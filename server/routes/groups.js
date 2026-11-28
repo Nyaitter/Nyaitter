@@ -334,7 +334,7 @@ router.get({
       group: groupPayload(group, {
         owner: owner ? { id: owner.id, name: owner.name || '', nyaitter_id: owner.handle || null, icon_data: owner.icon_data || null, display_ranks: publicDisplayRanks(owner) } : null,
         membership: membershipPayload(membershipState.membership),
-        roles: membershipState.membership?.status === 'active' ? membershipState.roles.map(rolePayload) : undefined,
+        roles: membershipState.membership?.status === 'active' ? membershipState.roles.filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) : undefined,
       }),
       join_request: pendingJoinRequest,
     });
@@ -385,12 +385,11 @@ router.post({
     const newOwnerMembership = await db.getGroupMembership(group.id, newOwnerId);
     if (!newOwnerMembership || newOwnerMembership.status !== 'active') return res.status(409).json({ error: '新しいオーナーは参加中のメンバーである必要があります。' });
     const roles = await db.getGroupRoles(group.id);
-    const ownerRole = getDefaultSystemRole(roles, 'owner');
     const adminRole = getDefaultSystemRole(roles, 'admin');
-    if (!ownerRole || !adminRole) throw new Error('グループのシステムロールが見つかりません。');
+    if (!adminRole) throw new Error('グループのシステムロールが見つかりません。');
     const changed = await db.transferGroupOwnership(group.id, newOwnerId);
     if (!changed) return res.status(404).json({ error: 'グループが見つかりません。' });
-    await db.updateGroupMembership(group.id, newOwnerId, { roleId: ownerRole.id });
+    await db.updateGroupMembership(group.id, newOwnerId, { roleId: adminRole.id });
     await db.updateGroupMembership(group.id, req.user.id, { roleId: adminRole.id });
     invalidateUserBriefCache(req.user.id);
     invalidateUserBriefCache(newOwnerId);
@@ -576,7 +575,7 @@ router.get({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     await requireActiveMembership(getDb(req), group, req.user.id);
-    res.json({ roles: (await getDb(req).getGroupRoles(group.id)).map(rolePayload) });
+    res.json({ roles: (await getDb(req).getGroupRoles(group.id)).filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) });
   } catch (error) {
     errorResponse(res, error, 'role list error');
   }
@@ -590,6 +589,7 @@ router.post({
   const name = String(req.body?.name || '').trim();
   const permissions = normalizePermissionList(req.body?.permissions);
   if (!name || name.length > 50 || !permissions) return res.status(400).json({ error: 'ロール名または権限が正しくありません。' });
+  if (name.toLowerCase() === 'owner') return res.status(400).json({ error: 'そのロール名は使用できません。' });
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
@@ -623,6 +623,7 @@ router.patch({
     }
     const fields = {};
     if (req.body?.name !== undefined) fields.name = String(req.body.name).trim();
+    if (fields.name !== undefined && fields.name.toLowerCase() === 'owner') return res.status(400).json({ error: 'そのロール名は使用できません。' });
     if (req.body?.permissions !== undefined) fields.permissions = normalizePermissionList(req.body.permissions);
     if (req.body?.sort_order !== undefined) fields.sortOrder = Number(req.body.sort_order) || 0;
     if (!fields.name && fields.name !== undefined || fields.permissions === null) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
@@ -700,6 +701,7 @@ router.patch({
     const roleId = String(req.body?.role_id || '').trim();
     const role = (await db.getGroupRoles(group.id)).find((candidate) => String(candidate.id) === roleId);
     if (!role) return res.status(400).json({ error: 'ロールが正しくありません。' });
+    if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは割り当てできません。' });
     const updated = await db.updateGroupMembership(group.id, memberId, { roleId: role.id });
     if (!updated) return res.status(404).json({ error: 'メンバーが見つかりません。' });
     invalidateUserBriefCache(memberId);

@@ -2,7 +2,7 @@
 
 const { trustRank } = require('./reputationPolicy');
 const { reputation: policy } = require('../config');
-const trustOrder = ['Trusted', 'Reliable', 'Credible', 'Neutral'];
+const trustOrder = ['Trusted', 'Reliable', 'Credible', 'Neutral', 'Nuisance'];
 const attachedRanks = new WeakMap();
 
 function actualRanks(profile) {

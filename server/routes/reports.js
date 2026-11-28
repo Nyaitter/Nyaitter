@@ -246,4 +246,45 @@ router.post({
   }
 });
 
+router.post({
+  path: '/direct',
+  summary: 'ポストへの直接モデレート',
+  auth: 'required',
+}, requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const postId = Number(req.body?.postId);
+    if (!Number.isSafeInteger(postId) || postId < 1) {
+      return res.status(400).json({ error: 'ポストを指定してください' });
+    }
+    const service = getModerationService(req);
+    if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
+    const resolved = await service.moderatePostDirectly({
+      adminId: req.user.id,
+      postId,
+      actions: req.body?.actions || {},
+    });
+    res.json({ success: true, report: serializeReport(resolved) });
+  } catch (error) {
+    console.error('[reports] direct moderation error:', error);
+    res.status(500).json({ error: error.message || 'モデレートに失敗しました' });
+  }
+});
+
+router.post({
+  path: '/:id/undo',
+  summary: '対応済みリクエストの対応取り消し',
+  auth: 'required',
+}, requireAuth, async (req, res) => {
+  try {
+    const loaded = await loadReportForHandler(req, res);
+    if (!loaded) return;
+    const { service, report } = loaded;
+    const updated = await service.undoResolution({ reportId: report.id, adminId: req.user.id });
+    res.json({ success: true, report: { ...serializeReport(updated), target_state: typeof service.getTargetState === 'function' ? await service.getTargetState(updated) : null } });
+  } catch (error) {
+    console.error('[reports] undo error:', error);
+    res.status(500).json({ error: error.message || '対応の取り消しに失敗しました' });
+  }
+});
+
 module.exports = router;

@@ -14,14 +14,13 @@ const {
 	serializePostsBatch,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { getPublicUrl, getUserNyaitterId } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getUserNyaitterId, normalizeHandleId, validateHandleId } = require('../utils/nyaitterAddress');
 const {
 	createPostVisibilityContext,
 	filterViewablePosts,
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
-const { ScratchIconService } = require('../services/ScratchIconService');
 const { listOwnedImposters } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const {
@@ -165,13 +164,6 @@ function validateProfileText(value, label, range) {
 	return null;
 }
 
-function getScratchIconService(req) {
-	if (!req.app.locals.scratchIconService) {
-		req.app.locals.scratchIconService = new ScratchIconService();
-	}
-	return req.app.locals.scratchIconService;
-}
-
 // アイコン画像を実際に配信しているScratch CDNのみを許可し、任意サイトへの
 const ALLOWED_ICON_REDIRECT_HOSTS = new Set([
 	'uploads.scratch.mit.edu',
@@ -192,30 +184,6 @@ function isAllowedIconRedirectUrl(value) {
 	} catch (_) {
 		return false;
 	}
-}
-
-async function sendScratchFallbackIcon(req, res, scid) {
-	let entry;
-	try {
-		entry = await getScratchIconService(req).getSourceIcon(
-			scid,
-			getScratchUserIconUrl,
-		);
-	} catch (error) {
-		console.warn(`[users/icon] Scratch icon fetch error for ${scid}:`, error.message);
-		return false;
-	}
-	if (!entry) return false;
-
-	res.setHeader('Cache-Control', 'public, max-age=21600, stale-while-revalidate=86400');
-	res.setHeader('Content-Type', entry.contentType);
-	res.setHeader('ETag', entry.etag);
-	if (req.headers['if-none-match'] === entry.etag) {
-		res.status(304).end();
-	} else {
-		res.send(entry.buffer);
-	}
-	return true;
 }
 
 // Icons are displayed at <= ~170 CSS px everywhere in the UI, but users can
@@ -357,37 +325,6 @@ function sendPrivateProfileSection(res, section) {
 	});
 }
 
-async function getScratchUserIconUrl(scid) {
-	if (!scid) return 'https://uploads.scratch.mit.edu/get_image/user/0_60x60.png';
-	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), 5000);
-	try {
-		const res = await fetch(
-			`https://api.scratch.mit.edu/users/${encodeURIComponent(scid)}`,
-			{
-				headers: { Accept: 'application/json' },
-				signal: controller.signal,
-			},
-		);
-		if (res.ok) {
-			const data = await res.json();
-			if (data && data.profile && data.profile.images) {
-				const imgUrl =
-					data.profile.images['90x90'] ||
-					data.profile.images['60x60'] ||
-					data.profile.images['50x50'] ||
-					data.profile.images['32x32'];
-				if (imgUrl) return imgUrl;
-			}
-		}
-	} catch (err) {
-		console.warn(`[users/icon] Scratch API fetch error for ${scid}:`, err.message);
-	} finally {
-		clearTimeout(timeout);
-	}
-	return `https://uploads.scratch.mit.edu/get_image/user/${encodeURIComponent(scid)}_60x60.png`;
-}
-
 async function handleUserIcon(req, res) {
 	const db = getDbAdapter(req);
 	const userId = parseInt(req.params.userId, 10);
@@ -428,12 +365,6 @@ async function handleUserIcon(req, res) {
 			if (isAllowedIconRedirectUrl(iconData)) {
 				return res.redirect(302, iconData);
 			}
-			return res.redirect(302, '/emoji/neko.svg');
-		}
-
-		if (user && user.scid != null && String(user.scid).trim() !== '') {
-			if (await sendScratchFallbackIcon(req, res, String(user.scid).trim())) return;
-			res.setHeader('Cache-Control', 'public, max-age=60');
 			return res.redirect(302, '/emoji/neko.svg');
 		}
 	} catch (err) {
@@ -554,10 +485,18 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const rawParam = String(req.params.userId || '').trim();
+	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
 
-	if (!Number.isInteger(userId) || userId < 0) {
-		return res.status(400).json({ error: 'Invalid user id' });
+	if (userId === null) {
+		if (!rawParam) {
+			return res.status(400).json({ error: 'Invalid user id' });
+		}
+		const byHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
+		if (!byHandle) {
+			return res.status(404).json({ error: 'User not found' });
+		}
+		userId = byHandle.id;
 	}
 
 	try {
@@ -1232,7 +1171,7 @@ router.put({
 }, requireAuth, profileUpdateLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
-	const { name, me, bio, header_image, icon_data, settings, block } =
+	const { name, me, bio, header_image, icon_data, handle_id, settings, block } =
 		req.body;
 	if (containsProtectedStatus(req.body)) return res.status(400).json({error:'利用状態はプロフィール設定から変更できません'});
 	const validationError =
@@ -1240,6 +1179,19 @@ router.put({
 		validateProfileText(me, 'me', config.limits.profileBioLength) ||
 		validateProfileText(bio, 'bio', config.limits.profileBioLength);
 	if (validationError) return res.status(400).json({ error: validationError });
+
+	let nextHandleId;
+	if (handle_id !== undefined) {
+		nextHandleId = normalizeHandleId(handle_id);
+		const handleError = validateHandleId(handle_id);
+		if (handleError) return res.status(400).json({ error: handleError });
+		if (nextHandleId !== null) {
+			const existing = await db.getUserByHandleId(nextHandleId);
+			if (existing && Number(existing.id) !== Number(userId)) {
+				return res.status(400).json({ error: 'このHandleIDは既に使われています' });
+			}
+		}
+	}
 
 	try {
 		let nextSettings = settings;
@@ -1260,6 +1212,7 @@ router.put({
 			bio,
 			header_image,
 			icon_data,
+			handle_id: nextHandleId,
 			settings: nextSettings,
 			block,
 		});

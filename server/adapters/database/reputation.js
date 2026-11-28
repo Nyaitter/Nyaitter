@@ -21,8 +21,8 @@ function sortOrdered(events) {
 function profileFromRows(rows) {
   const result = {};
   for (const r of rows || []) result[r.dimension] = { score: Number(r.score), successes: Number(r.successes), positiveDays: Number(r.positive_days || 0) };
-  // 信頼スコアの下限は-50。保存上の合計がそれ未満でも、扱う値は-50で止める。
-  if (result.trust) result.trust.score = Math.max(-50, result.trust.score);
+  // 信頼スコアの下限は-100。保存上の合計がそれ未満でも、扱う値は-100で止める。
+  if (result.trust) result.trust.score = Math.max(-100, result.trust.score);
   return result;
 }
 
@@ -110,7 +110,7 @@ function installMemory(Adapter) {
     return [{...winner,key:'outcome',metadata:JSON.parse(winner.metadata)}];
   };
   require('./reportReputation').installMemory(Adapter);
-  const floorTrustScore = profile => { if (profile?.trust) profile.trust.score = Math.max(-50, profile.trust.score); return profile; };
+  const floorTrustScore = profile => { if (profile?.trust) profile.trust.score = Math.max(-100, profile.trust.score); return profile; };
   Adapter.prototype.getReputationDisplayContext = async function(ids) {
     const profiles = {};
     for (const id of ids) profiles[id] = floorTrustScore(structuredClone(this.reputationProfiles?.get(Number(id)) || {}));
@@ -247,7 +247,7 @@ function installMemory(Adapter) {
     }
     const trust={score:0,successes:0,positiveDays:0};
     for (const row of days.values()) {const score=scoreOf(row);trust.score+=score;trust.successes+=successesOf(row);if (score>0) trust.positiveDays++;}
-    trust.score=Math.max(-50,trust.score);
+    trust.score=Math.max(-100,trust.score);
     return {trust};
   };
   Adapter.prototype.replaceReputationEvents = async function(scope, input, evaluation = null) {

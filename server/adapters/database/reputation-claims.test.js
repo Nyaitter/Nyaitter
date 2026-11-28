@@ -365,12 +365,13 @@ test('TrustScore: 公開ノートは減点し、モデレーション済みの�
   assert.equal(await authorTrust(adapter2, author2.id), -1, 'モデレーションの記録だけが残り、投稿の加点は付かない');
 });
 
-test('TrustScore: スコアの下限は-50で、下限の反応者は証拠に数えない', async () => {
+test('TrustScore: スコアの下限は-100で、下限の反応者は証拠に数えない', async () => {
   const adapter = new InMemoryAdapter();
   const author = await trustUser(adapter);
   const post = await adapter.createPost({ userId: author.id, content: 'hello' });
-  const floored = await trustUser(adapter, { trust: -80 });
-  assert.equal(await authorTrust(adapter, floored.id), -50, 'スコアは-50で止まる');
+  const floored = await trustUser(adapter, { trust: -100 });
+  await adapter.replaceReputationEvents(`seed-extra:${floored.id}`, [reputation.event('seed', floored.id, 'trust', -20)]);
+  assert.equal(await authorTrust(adapter, floored.id), -100, 'スコアは-100で止まる');
   await adapter.toggleLike(floored.id, post.id);
   await reputation.syncPostTrust(adapter, post.id);
   assert.equal(await authorTrust(adapter, author.id), 0, '下限の反応者の反応は証拠に数えない');

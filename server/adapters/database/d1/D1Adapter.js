@@ -886,6 +886,10 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizeUser(await this._read(`/users/scid/${encodeURIComponent(String(scid))}`));
 	}
 
+	async getUserByHandleId(handleId) {
+		return normalizeUser(await this._read(`/users/handle/${encodeURIComponent(String(handleId))}`));
+	}
+
 	async getUserById(id, { fresh = false } = {}) {
 		const userId = requireId(id, 'id');
 		if (fresh) return normalizeUser(await this._request(`/users/${userId}`, { retry: true }));
@@ -2461,6 +2465,13 @@ class D1Adapter extends DatabaseAdapter {
 		return mapModerationReport(await this._write(
 			`/moderation-reports/${requireId(reportId, 'reportId', 1)}/resolve`,
 			{ adminId: requireId(adminId, 'adminId'), resolution },
+		));
+	}
+
+	async updateModerationReportResolution(reportId, resolution) {
+		return mapModerationReport(await this._write(
+			`/moderation-reports/${requireId(reportId, 'reportId', 1)}/resolution`,
+			{ resolution },
 		));
 	}
 

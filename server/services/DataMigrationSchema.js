@@ -20,7 +20,7 @@
 const TABLE_SPECS = Object.freeze([
   {
     table: 'users',
-    columns: ['id', 'scid', 'name', 'handle', 'nyaitter_address', 'auth_provider', 'provider_domain', 'external_id',
+    columns: ['id', 'scid', 'name', 'handle', 'handle_id', 'nyaitter_address', 'auth_provider', 'provider_domain', 'external_id',
       'external_profile', 'uuid', 'settings', 'bio', 'header_image', 'icon_data', 'verify', 'freeze', 'admin',
       'admin_request_excluded', 'shadow', 'block', 'account_operation', 'created_at',
       'age_estimate', 'age_source', 'age_estimated_at', 'age_samples'],

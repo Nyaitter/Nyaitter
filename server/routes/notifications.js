@@ -54,6 +54,12 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 			// 投稿時の自動通知と同じ数値列全体を比較する（部分一致させない）。
 			const hasAtMention = [...String(post.content || '').matchAll(/@(\d+)/g)]
 				.some((match) => Number(match[1]) === Number(recipientId));
+			const recipientForHandle = !hasAtMention && typeof db.getUserById === 'function'
+				? await db.getUserById(recipientId)
+				: null;
+			const hasHandleMention = Boolean(recipientForHandle?.handle_id) && [...String(post.content || '').matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)]
+				.some((match) => match[1].toLowerCase() === String(recipientForHandle.handle_id).toLowerCase());
+			if (hasHandleMention) return null;
 			const hasHashtagMention = !hasAtMention && extractNumericHashtagUserIds(post.content).includes(Number(recipientId))
 				&& await db.getUserById(recipientId);
 			if (!hasAtMention && !hasHashtagMention) {

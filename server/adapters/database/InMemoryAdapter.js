@@ -85,6 +85,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.retiredUserIds = new Set();
 		this.postAgeEstimates = new Map(); // postId -> { post_id, user_id, band, created_at }
 		this.scidToId = new Map(); // scid -> id
+		this.handleToId = new Map(); // lower(handle_id) -> id
 					this.sessions = new Map(); // token -> { userId, expiresAt, ... }
 			this.trustedLoginIps = new Map(); // `${userId}:${ipHash}` -> trust record
 			this.loginApprovals = new Map(); // approvalId -> pending login approval
@@ -350,6 +351,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 			this.users.set(user.id, user);
 			if (user.scid) this.scidToId.set(user.scid, user.id);
+			if (user.handle_id) this.handleToId.set(String(user.handle_id).toLowerCase(), user.id);
 			if (user.auth_provider && user.external_id != null) {
 				this.externalAuthToId.set(`${String(user.auth_provider).toLowerCase()}:${String(user.external_id)}`, user.id);
 			}
@@ -1079,6 +1081,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 			: null;
 	}
 
+	async getUserByHandleId(handleId) {
+		if (!handleId) return null;
+		const id = this.handleToId.get(String(handleId).toLowerCase());
+		return id !== undefined
+			? this._normalizeUserBlockList(this.users.get(id))
+			: null;
+	}
+
 	async getUserById(id) {
 		return this._normalizeUserBlockList(this.users.get(id));
 	}
@@ -1301,6 +1311,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			shadow: false,
 			lock: false,
 			account_operation: null,
+			handle_id: null,
 			age_estimate: null,
 			age_source: null,
 			age_estimated_at: null,
@@ -1342,6 +1353,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		this.users.set(id, user);
 		if (user.scid) this.scidToId.set(user.scid, id);
+		if (user.handle_id) this.handleToId.set(String(user.handle_id).toLowerCase(), id);
 		if (user.auth_provider && user.external_id != null) {
 			const key = `${String(user.auth_provider).toLowerCase()}:${String(user.external_id)}`;
 			this.externalAuthToId.set(key, id);
@@ -1389,10 +1401,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 					: user.id,
 			).toLowerCase();
 			const scid = String(user.scid || '').toLowerCase();
+			const handleId = String(user.handle_id || '').toLowerCase();
 			const name = String(user.name || '').toLowerCase();
 			const profile = String(user.me || '').toLowerCase();
 			if (
 				nyaitterId.includes(q.replace(/^#/, '#')) ||
+				handleId === q.replace(/^@/, '') ||
 				isFuzzyMatch(scid, q, 0.8) ||
 				isFuzzyMatch(name, q, 0.8) ||
 				isFuzzyMatch(profile, q, 0.8)
@@ -4179,6 +4193,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return this._copyModerationReport(report);
 		}
 
+		async updateModerationReportResolution(reportId, resolution) {
+			const report = this.moderationReports.get(Number(reportId));
+			if (!report || report.status !== 'resolved') return null;
+			report.resolution = JSON.parse(JSON.stringify(resolution || {}));
+			return this._copyModerationReport(report);
+		}
+
 		async upsertPushSubscription(userId, subscription) {
 		const normalizedUserId = Number(userId);
 		if (!this.users.has(normalizedUserId)) return null;
@@ -4261,6 +4282,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			'bio',
 			'header_image',
 			'icon_data',
+			'handle_id',
 			'settings',
 			'block',
 			'verify',
@@ -4269,6 +4291,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			'lock',
 			'admin',
 		];
+		const previousHandleId = user.handle_id || null;
 		for (const key of allowed) {
 			if (profileData[key] !== undefined) {
 				user[key] =
@@ -4276,6 +4299,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 						? normalizeBlockList(profileData[key], userId)
 						: profileData[key];
 			}
+		}
+		if (profileData.handle_id !== undefined) {
+			if (previousHandleId && this.handleToId.get(String(previousHandleId).toLowerCase()) === userId) {
+				this.handleToId.delete(String(previousHandleId).toLowerCase());
+			}
+			if (user.handle_id) this.handleToId.set(String(user.handle_id).toLowerCase(), userId);
 		}
 
 		return this._normalizeUserBlockList(user);
@@ -5167,6 +5196,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		});
 		this.logs = this.logs.filter((entry) => Number(entry.nyaitter_id) !== normalizedUserId);
 		if (user.scid) this.scidToId.delete(user.scid);
+		if (user.handle_id) this.handleToId.delete(String(user.handle_id).toLowerCase());
 		if (user.nyaitter_address) this.nyaitterAddressToId.delete(user.nyaitter_address);
 		this.users.delete(normalizedUserId);
 		this.retiredUserIds.add(normalizedUserId);
