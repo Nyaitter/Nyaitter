@@ -33,6 +33,7 @@ const {
   formatNyaitterId,
   getPublicUrl,
   getUserNyaitterId,
+  resolveUserIdValue,
 } = require('../utils/nyaitterAddress');
 const {
   getRequestLoginMetadata,
@@ -1272,7 +1273,7 @@ router.delete({
 	summary: '端末の記憶アカウント一覧から特定アカウントを削除',
 	auth: 'none',
 }, async (req, res) => {
-  const userId = Number(req.params.userId);
+  const userId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);
   if (!Number.isInteger(userId) || userId < 0) {
     return res.status(400).json({ error: 'Invalid user id' });
   }

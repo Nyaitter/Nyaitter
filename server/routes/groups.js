@@ -7,7 +7,7 @@ const express = require('express');
 const config = require('../config');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { serializePostsByIds, serializeUserBrief, invalidateUserBriefCache, clearUserBriefCache } = require('../utils/serialize');
-const { getPublicUrl } = require('../utils/nyaitterAddress');
+const { getPublicUrl , resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 const { resolvePostingUser } = require('../services/auth/PostAsUserService');
 const {
@@ -374,7 +374,7 @@ router.post({
   summary: 'グループオーナー権限の譲渡',
   auth: 'required',
 }, requireAuth, async (req, res) => {
-  const newOwnerId = normalizeUserId(req.body?.user_id);
+  const newOwnerId = normalizeUserId(await resolveUserIdValue(getDb(req), req.body?.user_id));
   if (newOwnerId == null) return res.status(400).json({ error: '新しいオーナーのユーザーIDが正しくありません。' });
   try {
     const group = await getGroupOr404(req, res);
@@ -484,7 +484,7 @@ router.post({
   summary: 'グループへの招待状作成',
   auth: 'required',
 }, requireAuth, async (req, res) => {
-  const inviteeId = normalizeUserId(req.body?.user_id);
+  const inviteeId = normalizeUserId(await resolveUserIdValue(getDb(req), req.body?.user_id));
   if (inviteeId == null) return res.status(400).json({ error: '招待するユーザーIDが正しくありません。' });
   try {
     const group = await getGroupOr404(req, res);
@@ -687,7 +687,7 @@ router.patch({
   summary: 'グループメンバーのロール更新',
   auth: 'required',
 }, requireAuth, async (req, res) => {
-  const memberId = normalizeUserId(req.params.userId);
+  const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {
     const group = await getGroupOr404(req, res);
@@ -716,7 +716,7 @@ router.post({
   summary: 'グループメンバーの追放・禁止',
   auth: 'required',
 }, requireAuth, async (req, res) => {
-  const memberId = normalizeUserId(req.params.userId);
+  const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {
     const group = await getGroupOr404(req, res);
@@ -750,7 +750,7 @@ router.post({
   summary: 'グループメンバーの追放・禁止解除',
   auth: 'required',
 }, requireAuth, async (req, res) => {
-  const memberId = normalizeUserId(req.params.userId);
+  const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {
     const group = await getGroupOr404(req, res);

@@ -2,6 +2,7 @@ const api = require('../utils/ApiRegistry');
 const { requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const config = require('../config');
+const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 
 const router = api.createRouter({
   tag: 'reports',
@@ -119,7 +120,9 @@ router.post({
     return res.status(400).json({ error: 'target_kind must be post or user' });
   }
 
-  const parsedTargetId = parseInt(target_id, 10);
+  const parsedTargetId = target_kind === 'user'
+    ? await resolveUserIdValue(req.app.locals.dbAdapter, target_id)
+    : parseInt(target_id, 10);
   if (!Number.isInteger(parsedTargetId) || parsedTargetId <= 0) {
     return res.status(400).json({ error: 'Invalid target_id' });
   }

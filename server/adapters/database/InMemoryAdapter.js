@@ -1407,7 +1407,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (
 				nyaitterId.includes(q.replace(/^#/, '#')) ||
 				handleId === q.replace(/^@/, '') ||
-				isFuzzyMatch(scid, q, 0.8) ||
 				isFuzzyMatch(name, q, 0.8) ||
 				isFuzzyMatch(profile, q, 0.8)
 			) {
@@ -4403,7 +4402,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			rows.push({
 				user_id: uid,
 				name: user.name,
-				scid: user.scid,
+				handle_id: user.handle_id || null,
 				icon_data: user.icon_data,
 				[metricField]: value,
 			});

@@ -154,6 +154,17 @@ function validateHandleId(value) {
 	return null;
 }
 
+async function resolveUserIdValue(db, value) {
+  const raw = String(value ?? '').trim().replace(/^@/, '');
+  if (/^\d+$/.test(raw)) {
+    const id = Number(raw);
+    return Number.isSafeInteger(id) ? id : NaN;
+  }
+  if (!raw || typeof db?.getUserByHandleId !== 'function') return NaN;
+  const user = await db.getUserByHandleId(raw).catch(() => null);
+  return user ? Number(user.id) : NaN;
+}
+
 module.exports = {
   formatNyaitterId,
   getPublicUrl,
@@ -166,4 +177,5 @@ module.exports = {
   isSafeHost,
   normalizeHandleId,
   validateHandleId,
+  resolveUserIdValue,
 };

@@ -283,9 +283,9 @@ class CallService {
         const records = [...room.values()].map(entry => ({ id: entry.guest ? null : entry.user_id, entry }));
         await attachDisplayRanks(this.getDb(), [...records, ...users]);
         return records.filter(record => room.get(record.entry.user_id) === record.entry).map(record => {
-            const { user_id, name, handle, nyaitterId, guest, role, muted, camera, screenStreamId, screenTrackId, screenLabel, chatDisabled, forceMuted, forceCameraOff, forcePinned } = record.entry;
+            const { user_id, name, handle, nyaitterId, handleId, guest, role, muted, camera, screenStreamId, screenTrackId, screenLabel, chatDisabled, forceMuted, forceCameraOff, forcePinned } = record.entry;
             return {
-                user_id, name, handle, nyaitter_id: nyaitterId || null, guest: Boolean(guest), role,
+                user_id, name, handle, nyaitter_id: nyaitterId || null, handle_id: handleId || null, guest: Boolean(guest), role,
                 display_ranks: publicDisplayRanks(record),
                 muted: Boolean(muted || forceMuted), camera: Boolean(camera && !forceCameraOff),
                 chat_disabled: Boolean(chatDisabled), force_muted: Boolean(forceMuted),
@@ -486,6 +486,7 @@ class CallService {
                 existing.name = user?.name || existing.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`);
                 existing.handle = user?.scid || user?.username || existing.handle || (info.guest ? 'ゲスト' : `ユーザー ${userId}`);
                 existing.nyaitterId = user?.nyaitter_id || user?.nyaitterId || existing.nyaitterId || user?.id || null;
+                existing.handleId = user?.handle_id || existing.handleId || null;
                 if (kind === 'stage') await this.syncStagePresence(id, await db.getSpaceById(id));
                 if (socket.readyState !== 1) return;
                 const roster = await this.roster(currentRoom);
@@ -524,7 +525,7 @@ class CallService {
             if (!this.rooms.has(key)) this.rooms.set(key, new Map());
             const room = this.rooms.get(key);
             room.set(userId, { socket, user_id: userId, name: user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), guest: info.guest, guestStageId,
-                handle: user?.scid || user?.username || user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), nyaitterId: user?.nyaitter_id || user?.nyaitterId || user?.id || null, role: info.role,
+                handle: user?.scid || user?.username || user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), nyaitterId: user?.nyaitter_id || user?.nyaitterId || user?.id || null, handleId: user?.handle_id || null, role: info.role,
                 muted: info.role === 'audience' || message.muted !== false,
                 camera: info.role !== 'audience' && Boolean(message.camera), transcriptionEnabled: false, chatDisabled: false, forceMuted: false, forceCameraOff: false });
             if (kind === 'stage') {
@@ -642,7 +643,7 @@ class CallService {
             const sender = { id: entry.guest ? null : userId };
             await attachDisplayRanks(db, [sender]);
             if (room.get(userId) !== entry || socket.readyState !== 1) return;
-            const event = { type: message.type, id: messageId, user_id: userId, name: entry.name, handle: entry.handle, nyaitter_id: entry.nyaitterId, guest: Boolean(entry.guest), display_ranks: publicDisplayRanks(sender), text, at: new Date().toISOString() };
+            const event = { type: message.type, id: messageId, user_id: userId, name: entry.name, handle: entry.handle, nyaitter_id: entry.nyaitterId, handle_id: entry.handleId || null, guest: Boolean(entry.guest), display_ranks: publicDisplayRanks(sender), text, at: new Date().toISOString() };
             if (message.type === 'call:transcript') {
                 for (const recipient of room.values()) if (recipient.transcriptionEnabled) this.send(recipient.socket, { ...event, room: key });
             } else {

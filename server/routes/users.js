@@ -14,7 +14,8 @@ const {
 	serializePostsBatch,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { getPublicUrl, getUserNyaitterId, normalizeHandleId, validateHandleId } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
+const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
 	createPostVisibilityContext,
 	filterViewablePosts,
@@ -57,7 +58,7 @@ router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},r
 
 router.post({path:'/:userId/trust-moderation',summary:'管理者による利用制限の指定・取消',auth:'admin'},requireAuth,async(req,res)=>{
 	if (!req.user.admin) return res.status(403).json({error:'管理者権限が必要です'});
-	const id=Number(req.params.userId); const reason=String(req.body?.reason || '').trim();
+	const id=await resolveUserIdValue(getDbAdapter(req), req.params.userId); const reason=String(req.body?.reason || '').trim();
 	if (!Number.isSafeInteger(id) || id<=0 || typeof req.body?.banned!=='boolean' || reason.length<10) return res.status(400).json({error:'対象と判断理由を指定してください'});
 	try {
 		if (id===Number(req.user.id)) return res.status(403).json({error:'自分自身の利用制限は変更できません'});
@@ -73,7 +74,7 @@ router.post({path:'/:userId/trust-moderation',summary:'管理者による利用�
 
 router.post({path:'/:userId/note-outcome-retract',summary:'管理者による削除済みノート実績の取消',auth:'admin'},requireAuth,async(req,res)=>{
 	if (!req.user.admin) return res.status(403).json({error:'管理者権限が必要です'});
-	const userId=Number(req.params.userId);const noteId=Number(req.body?.noteId);const reason=String(req.body?.reason || '').trim();
+	const userId=await resolveUserIdValue(getDbAdapter(req), req.params.userId);const noteId=Number(req.body?.noteId);const reason=String(req.body?.reason || '').trim();
 	if (![userId,noteId].every(id=>Number.isSafeInteger(id)&&id>0) || reason.length<10) return res.status(400).json({error:'対象と取消理由を指定してください'});
 	try {
 		const db=getDbAdapter(req);if (await db.getNote(noteId)) return res.status(409).json({error:'残っているノートは再判定または管理者削除を利用してください'});
@@ -327,7 +328,7 @@ function sendPrivateProfileSection(res, section) {
 
 async function handleUserIcon(req, res) {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	if (!Number.isInteger(userId) || userId <= 0) {
 		return res.redirect(302, '/emoji/neko.svg');
 	}
@@ -505,6 +506,32 @@ router.get({
 			return res.status(404).json({ error: 'User not found' });
 		}
 
+		const apiPrefix = config.server.apiEndpoint || '/server';
+		const isApiRequest =
+			(apiPrefix !== '/' && req.originalUrl.startsWith(apiPrefix)) ||
+			req.originalUrl.startsWith('/api/') ||
+			req.originalUrl.startsWith('/server/') ||
+			Boolean(req.headers.authorization) ||
+			Boolean(req.headers['x-api-key']) ||
+			(req.headers.accept && req.headers.accept.includes('application/json'));
+
+		if (!isApiRequest) {
+			if (isCrawler(req.headers['user-agent'] || '')) {
+				if (!user.freeze && !user.shadow) {
+					const html = generateUserHtml({
+						user,
+						publicUrl: getPublicUrl(req),
+						frontendUrl: getFrontendUrl(req),
+						shareUrl: `${getShareUrl(req).replace(/\/+$/, '')}/users/${encodeURIComponent(user.handle_id || user.id)}`,
+					});
+					res.setHeader('Content-Type', 'text/html; charset=utf-8');
+					return res.send(html);
+				}
+			} else if (req.accepts(['html', 'json']) === 'html') {
+				return res.redirect(302, `${getFrontendUrl(req)}/#profile/${user.id}`);
+			}
+		}
+
 		const viewerId = req.user ? req.user.id : null;
 		let groups = [];
 		let targetGroups = null;
@@ -606,7 +633,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 
 	if (!Number.isInteger(userId) || userId < 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
@@ -657,7 +684,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 15, 50);
 	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
@@ -701,7 +728,7 @@ router.get({
 	auth: 'required',
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
 	const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
 
@@ -740,7 +767,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 
 	if (!Number.isInteger(userId) || userId < 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
@@ -764,7 +791,7 @@ router.get({
 	auth: 'required',
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 
 	if (!req.user.admin) {
 		return res.status(403).json({ error: 'Admin access required' });
@@ -792,7 +819,7 @@ router.put({
 	auth: 'required',
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 
 	if (!req.user.admin) {
 		return res.status(403).json({ error: 'Admin access required' });
@@ -830,7 +857,7 @@ router.post({
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const followerId = req.user.id;
-	const followingId = parseInt(req.params.userId, 10);
+	const followingId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);
 
 	if (!Number.isInteger(followingId) || followingId <= 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
@@ -894,7 +921,7 @@ router.post({
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
-	const targetUserId = parseInt(req.params.userId, 10);
+	const targetUserId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);
 
 	if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
@@ -927,7 +954,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	const section = req.params.section;
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
@@ -965,7 +992,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
 	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
@@ -1001,7 +1028,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
 	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
@@ -1037,7 +1064,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const offset = parseInt(req.query.offset, 10) || 0;
 	const mode = req.query.mode || 'all';
@@ -1093,7 +1120,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 
 	if (!Number.isInteger(userId) || userId < 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
@@ -1243,7 +1270,7 @@ router.put({
 	auth: 'required',
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const userId = parseInt(req.params.userId, 10);
+	const userId = await resolveUserIdValue(db, req.params.userId);
 
 	if (!req.user.admin) {
 		return res.status(403).json({ error: 'Admin access required' });

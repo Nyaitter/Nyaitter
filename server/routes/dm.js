@@ -4,6 +4,7 @@ const { requireAuth } = require('../middleware/auth');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
+const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const config = require('../config');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
@@ -759,7 +760,7 @@ router.post({
 			return res.status(400).json({ error: 'member is required' });
 		}
 
-		const memberIds = Array.from(new Set(member)).map(Number);
+		const memberIds = await Promise.all(Array.from(new Set(member)).map((value) => resolveUserIdValue(db, value)));
 		if (memberIds.some((id) => !Number.isInteger(id) || id < 0)) {
 			return res.status(400).json({ error: 'Invalid member ids' });
 		}
