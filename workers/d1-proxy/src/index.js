@@ -1868,7 +1868,7 @@ export default {
 
 				const placeholders = ids.map(() => '?').join(', ');
 				const columns = body.projection === 'post_author'
-					? 'id, auth_provider, external_id, name, scid, icon_data, bio, header_image, verify, admin, settings, block, shadow'
+					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, block, shadow'
 					: '*';
 				const { results } = await db.prepare(
 					`SELECT ${columns} FROM users WHERE id IN (${placeholders})`

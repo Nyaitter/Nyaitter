@@ -896,7 +896,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (ids.length === 0) return [];
 
 		const { rows } = await this.pool.query(
-			`SELECT id, auth_provider, external_id, name, scid, icon_data, bio, header_image,
+			`SELECT id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image,
 					verify, admin, settings, block, shadow
 			 FROM users
 			 WHERE id = ANY($1::int[])`,
