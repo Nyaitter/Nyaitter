@@ -63,6 +63,7 @@ function normalizeUserRow(row) {
 		id,
 		account_operation: row.account_operation || null,
 		scid: row.scid || null,
+		handle_id: row.handle_id || null,
 		name: row.name || '',
 		handle: row.handle || formatNyaitterId(id),
 		nyaitter_address: row.nyaitter_address || null,
@@ -774,6 +775,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		return user;
 	}
 
+	async getUserByHandleId(handleId) {
+		if (!handleId) return null;
+		const { rows } = await this.pool.query(
+			'SELECT * FROM users WHERE LOWER(handle_id) = LOWER($1) LIMIT 1',
+			[String(handleId)],
+		);
+		const user = normalizeUserRow(rows[0]);
+		if (user) this._setCachedUser(user);
+		return user;
+	}
+
 	_setCachedUser(user) {
 		const cache = this._getUserCache();
 		if (!cache || !user) return;
@@ -1196,7 +1208,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const digits = q.replace(/^#/, '').replace(/\D/g, '');
 		const pattern = `%${q}%`;
 
-		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR scid ILIKE $1 OR handle ILIKE $1 OR bio ILIKE $1`;
+		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR scid ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
 		const values = [pattern];
 
 		if (digits) {
@@ -1378,6 +1390,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (profileData.icon_data !== undefined) {
 			fields.push(`icon_data = $${idx++}`);
 			values.push(profileData.icon_data);
+		}
+		if (profileData.handle_id !== undefined) {
+			fields.push(`handle_id = $${idx++}`);
+			values.push(profileData.handle_id);
 		}
 		if (profileData.settings !== undefined) {
 			fields.push(`settings = $${idx++}::jsonb`);
@@ -6685,6 +6701,17 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE id = $1 AND assigned_admin_id = $2 AND status = 'assigned'
 			 RETURNING *`,
 			[Number(reportId), Number(adminId), JSON.stringify(resolution || {}), now],
+		);
+		return normalizeModerationReportRow(rows[0]);
+	}
+
+	async updateModerationReportResolution(reportId, resolution) {
+		const { rows } = await this.pool.query(
+			`UPDATE moderation_reports
+			 SET resolution = $2::jsonb
+			 WHERE id = $1 AND status = 'resolved'
+			 RETURNING *`,
+			[Number(reportId), JSON.stringify(resolution || {})],
 		);
 		return normalizeModerationReportRow(rows[0]);
 	}

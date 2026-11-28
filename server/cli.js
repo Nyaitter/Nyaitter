@@ -32,7 +32,7 @@ nscli — Nyaitter ローカル管理CLI
   nscli  verify revoke <#ユーザーID>
   nscli  verify list
   nscli  trust show <#ユーザーID>
-  nscli  trust rank <#ユーザーID> <ランク名>
+  nscli  trust rank <#ユーザーID> <ランク名> [high|medium|low]
   nscli  server start
   nscli  server stop
   nscli  server restart
@@ -205,11 +205,11 @@ async function showTrustRank(userIdArgument) {
     console.log(`#${response.user.id} のTrustRankは ${response.user.rank} です（スコア ${formatTrustScore(response.user.score)}）`);
 }
 
-async function setTrustRank(userIdArgument, rankArgument) {
+async function setTrustRank(userIdArgument, rankArgument, positionArgument) {
     const userId = parseUserId(userIdArgument);
     if (userId == null) throw new Error('ユーザーIDは #3480 または 3480 形式の非負整数で指定してください');
     if (!rankArgument) throw new Error('ランク名を指定してください');
-    const response = await requestOperatorCommand({ action: 'set-trust-rank', userId, rank: rankArgument });
+    const response = await requestOperatorCommand({ action: 'set-trust-rank', userId, rank: rankArgument, ...(positionArgument ? { position: positionArgument } : {}) });
     if (!response?.ok) throw new Error(response?.error || 'TrustRankの変更に失敗しました');
     const user = response.user;
     if (!user.changed) {
@@ -322,7 +322,7 @@ async function main(argv) {
             return;
         }
         if (command === 'rank') {
-            await setTrustRank(argument, argv[3]);
+            await setTrustRank(argument, argv[3], argv[4]);
             return;
         }
     }

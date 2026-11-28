@@ -189,6 +189,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
         name: userData.name,
         scid: userData.scid || null,
         handle: userData.handle || null,
+        handle_id: userData.handle_id || null,
         providerDomain: serverDomain,
       },
       profile: {
@@ -198,6 +199,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
         header_image: userData.header_image || null,
         scid: userData.scid || null,
         handle: userData.handle || null,
+        handle_id: userData.handle_id || null,
       },
     };
   }

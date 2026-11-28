@@ -137,6 +137,23 @@ function getUserNyaitterId(user) {
 	);
 }
 
+// HandleIDは英数字と一部の記号で作る変更可能なID。空白と、URLやメンションの
+// 区切りになる文字は使えない。数字だけのIDはNyaitterIDと区別できないため使えない。
+const HANDLE_ID_FORBIDDEN = /[\s@#\/\\?&%+="'<>\x60^{}|']/;
+function normalizeHandleId(value) {
+	if (value === null || value === undefined) return null;
+	const handle = String(value).trim();
+	return handle === '' ? null : handle;
+}
+function validateHandleId(value) {
+	const handle = normalizeHandleId(value);
+	if (handle === null) return null;
+	if (handle.length > 32) return 'HandleIDは32文字以内で入力してください';
+	if (!/^[\x21-\x7E]+$/.test(handle) || HANDLE_ID_FORBIDDEN.test(handle)) return 'HandleIDに使えない文字が含まれています';
+	if (/^\d+$/.test(handle)) return '数字だけのHandleIDは使えません';
+	return null;
+}
+
 module.exports = {
   formatNyaitterId,
   getPublicUrl,
@@ -147,4 +164,6 @@ module.exports = {
   getUserNyaitterId,
   normalizePublicUrl,
   isSafeHost,
+  normalizeHandleId,
+  validateHandleId,
 };

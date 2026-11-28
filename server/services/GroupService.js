@@ -9,10 +9,9 @@ const GROUP_INVITE_STATUSES = new Set(['pending', 'accepted', 'declined', 'cance
 const GROUP_JOIN_REQUEST_STATUSES = new Set(['pending', 'approved', 'declined', 'cancelled']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-const OWNER_PERMISSIONS = Object.freeze([...GROUP_PERMISSIONS]);
 const ADMIN_PERMISSIONS = Object.freeze([...GROUP_PERMISSIONS]);
 const MEMBER_PERMISSIONS = Object.freeze(['post']);
-const DEFAULT_SYSTEM_ROLE_SORT_ORDERS = Object.freeze({ owner: 0, admin: 1, member: 2 });
+const DEFAULT_SYSTEM_ROLE_SORT_ORDERS = Object.freeze({ admin: 1, member: 2 });
 
 function normalizeGroupId(value) {
   const id = String(value || '').trim();
@@ -55,6 +54,7 @@ function normalizePostId(value) {
 function hasPermission(group, membership, role, permission) {
   if (!group || !membership || membership.status !== 'active') return false;
   if (Number(group.ownerId ?? group.owner_id) === Number(membership.userId ?? membership.user_id)) return true;
+  if (isDefaultOwnerRole(role)) return false;
   const permissions = Array.isArray(role?.permissions) ? role.permissions : [];
   return permissions.includes('admin') || permissions.includes(permission);
 }
@@ -120,7 +120,6 @@ async function createGroupWithDefaultRoles(db, {
 }) {
   const groupId = crypto.randomUUID();
   const roles = {
-    owner: crypto.randomUUID(),
     admin: crypto.randomUUID(),
     member: crypto.randomUUID(),
   };
@@ -134,14 +133,6 @@ async function createGroupWithDefaultRoles(db, {
     visibility,
   });
   try {
-    await db.createGroupRole({
-      id: roles.owner,
-      groupId,
-      name: 'owner',
-      permissions: OWNER_PERMISSIONS,
-      isSystem: true,
-      sortOrder: 0,
-    });
     await db.createGroupRole({
       id: roles.admin,
       groupId,
@@ -161,7 +152,7 @@ async function createGroupWithDefaultRoles(db, {
     await db.createGroupMembership({
       groupId,
       userId: ownerId,
-      roleId: roles.owner,
+      roleId: roles.admin,
       status: 'active',
       joinedAt: new Date().toISOString(),
     });
@@ -183,8 +174,7 @@ function getDefaultSystemRole(roles, roleType) {
 
 function isDefaultOwnerRole(role) {
   if (!Boolean(role?.isSystem ?? role?.is_system)) return false;
-  return Number(role.sortOrder ?? role.sort_order) === DEFAULT_SYSTEM_ROLE_SORT_ORDERS.owner
-    || role.name === 'owner';
+  return role.name === 'owner';
 }
 
 function getDefaultMemberRole(roles) {
@@ -196,8 +186,9 @@ function isOwner(group, userId) {
 }
 
 function isAdmin(group, membership, role) {
-  return isOwner(group, membership?.userId ?? membership?.user_id)
-    || (membership?.status === 'active' && Array.isArray(role?.permissions) && role.permissions.includes('admin'));
+  if (isOwner(group, membership?.userId ?? membership?.user_id)) return true;
+  if (isDefaultOwnerRole(role)) return false;
+  return membership?.status === 'active' && Array.isArray(role?.permissions) && role.permissions.includes('admin');
 }
 
 module.exports = {
@@ -206,7 +197,6 @@ module.exports = {
   GROUP_MEMBERSHIP_STATUSES,
   GROUP_INVITE_STATUSES,
   GROUP_JOIN_REQUEST_STATUSES,
-  OWNER_PERMISSIONS,
   ADMIN_PERMISSIONS,
   MEMBER_PERMISSIONS,
   DEFAULT_SYSTEM_ROLE_SORT_ORDERS,

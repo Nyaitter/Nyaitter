@@ -85,6 +85,10 @@ class DatabaseAdapter {
 		throw new Error('getUserByScid() must be implemented');
 	}
 
+	async getUserByHandleId(handleId) {
+		throw new Error('getUserByHandleId() must be implemented');
+	}
+
 	
 	async getUserById(id) {
 		throw new Error('getUserById() must be implemented');
@@ -694,6 +698,8 @@ class DatabaseAdapter {
 	async getUnassignedModerationReports(limit = 100) { throw new Error('getUnassignedModerationReports() must be implemented'); }
 	async claimModerationReport(reportId, adminId, claimedAtIso) { throw new Error('claimModerationReport() must be implemented'); }
 	async resolveModerationReport(reportId, adminId, resolution) { throw new Error('resolveModerationReport() must be implemented'); }
+
+	async updateModerationReportResolution(reportId, resolution) { throw new Error('updateModerationReportResolution() must be implemented'); }
 
 	
 	async upsertPushSubscription(userId, subscription) {

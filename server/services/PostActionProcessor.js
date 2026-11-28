@@ -508,6 +508,15 @@ async function processCreatePostAction(context, payload) {
     if (!Number.isInteger(mentionedUserId) || mentionedUserId <= 0) continue;
     mentionUserIds.add(mentionedUserId);
   }
+  if (typeof context.db.getUserByHandleId === 'function') {
+    for (const match of content.matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)) {
+      if (/^\d+$/.test(match[1])) continue;
+      const handleUser = await context.db.getUserByHandleId(match[1]);
+      if (handleUser && Number.isInteger(Number(handleUser.id)) && Number(handleUser.id) > 0) {
+        mentionUserIds.add(Number(handleUser.id));
+      }
+    }
+  }
   const numericHashtagIds = extractNumericHashtagUserIds(content);
   if (numericHashtagIds.length > 0) {
     const existingIds = await fetchExistingUserIds(context.db, numericHashtagIds);

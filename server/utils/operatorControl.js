@@ -189,7 +189,7 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
       }
       const { setTrustRank } = require('../services/ReputationService');
       try {
-        const result = await modLog.operation(dbAdapter, 'operator', null, 'set_trust_rank', 'user', userId, () => setTrustRank(dbAdapter, userId, command.rank), 'failure');
+        const result = await modLog.operation(dbAdapter, 'operator', null, 'set_trust_rank', 'user', userId, () => setTrustRank(dbAdapter, userId, command.rank, command.position), 'failure');
         return {
           ok: true,
           user: {

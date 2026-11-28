@@ -46,6 +46,7 @@ async function enforceAccess(req,res,principal) {
 const trustDescriptions = {
   Trusted:'継続して信頼できる活動が確認されています。',Reliable:'安定した良い活動が確認されています。',
   Credible:'信頼できる活動が増えています。',Neutral:'標準の状態です。新しい利用者もここから始まります。',
+  Nuisance:'迷惑行為が繰り返し確認されています。',
   Banned:'閲覧のみ利用できます。',
 };
 const featureLabels={write:'投稿・反応',posts:'投稿',polls:'アンケート',notes:'ノート作成・評価',uploads:'アップロード',dm:'メッセージ送信',call:'通話',spaces:'スペース',groups:'グループ'};
@@ -62,7 +63,7 @@ const rateLimitLabels={general:'全体の操作',auth:'ログイン・認証',po
 
 async function getStatus(db,userId) {
   const profile=await db.getReputationProfile(userId);
-  const trustRanks=['Trusted','Reliable','Credible','Neutral','Banned'].map(rank=>{
+  const trustRanks=['Trusted','Reliable','Credible','Neutral','Nuisance','Banned'].map(rank=>{
     const rules=policy.trust[rank];
     const { hasFeatureAccess } = require('../utils/featureAccess');
     const features=Object.entries(featureLabels).map(([feature,label])=>({label,allowed:hasFeatureAccess(policy,rank,feature==='write'?['write']:['write',feature])}));
@@ -183,7 +184,7 @@ async function retractReportTrust(db,{reportId,userId,targetKind,targetId,report
   if (result.postId) await syncPostTrust(db,result.postId);
 }
 
-const TRUST_RANK_ORDER=['Trusted','Reliable','Credible','Neutral'];
+const TRUST_RANK_ORDER=['Trusted','Reliable','Credible','Neutral','Nuisance'];
 const OPERATOR_TRUST_RANK_SCOPE_PREFIX='operator-trust-rank:';
 
 // ランク帯はポリシーの閾値から導く。最上位は自帯の幅だけ上へ広げる。最下位の下限はスコアの下限と一致する。
@@ -192,7 +193,7 @@ function trustRankBand(rank) {
   if (index===-1) return null;
   const lo=policy.trust[rank].minScore;
   if (index===0) return {lo,hi:lo+(lo-policy.trust[TRUST_RANK_ORDER[1]].minScore)};
-  const hi=policy.trust[TRUST_RANK_ORDER[index-1]].minScore;
+  const hi=policy.trust[rank].maxScore ?? policy.trust[TRUST_RANK_ORDER[index-1]].minScore;
   return {lo,hi};
 }
 
@@ -209,18 +210,28 @@ async function getTrustRank(db,userId) {
   return {rank:trustRank(profile,policy),score:Number(profile?.trust?.score || 0)};
 }
 
-async function setTrustRank(db,userId,targetRank) {
+const TRUST_RANK_POSITIONS={low:0.25,medium:0.5,high:0.75};
+
+function resolveTrustRankPosition(value) {
+  if (value===undefined || value===null || value==='') return null;
+  const position=TRUST_RANK_POSITIONS[String(value).trim().toLowerCase()];
+  if (position===undefined) throw new Error('位置は high / medium / low のいずれかで指定してください');
+  return position;
+}
+
+async function setTrustRank(db,userId,targetRank,positionValue) {
   const uid=Number(userId);
   const target=resolveTrustRankName(targetRank);
+  const specifiedPosition=resolveTrustRankPosition(positionValue);
   return serialized(db,`trust-rank:${uid}`,async()=>{
     const profile=await db.getReputationProfile(uid);
     if (Number(profile?.ban?.score || 0)>0) throw new Error('Banned のユーザーにはTrustRankを変更できません');
     const previousRank=trustRank(profile,policy);
     const previousScore=Number(profile?.trust?.score || 0);
-    if (previousRank===target) return {rank:previousRank,score:previousScore,previousRank,previousScore,changed:false};
+    if (previousRank===target && specifiedPosition===null) return {rank:previousRank,score:previousScore,previousRank,previousScore,changed:false};
     const from=trustRankBand(previousRank);
     const to=trustRankBand(target);
-    const position=Math.min(1,Math.max(0,(previousScore-from.lo)/(from.hi-from.lo)));
+    const position=specifiedPosition ?? Math.min(1,Math.max(0,(previousScore-from.lo)/(from.hi-from.lo)));
     let targetScore=Math.round((to.lo+position*(to.hi-to.lo))*100)/100;
     if (target!==TRUST_RANK_ORDER[0] && targetScore>=to.hi) targetScore=to.hi-0.01;
     if (targetScore<to.lo) targetScore=to.lo;

@@ -688,6 +688,7 @@ function normalizeUserRow(row) {
 		id: row.id,
 		account_operation: row.account_operation || null,
 		scid: row.scid || null,
+		handle_id: row.handle_id || null,
 		name: row.name || '',
 		handle: row.handle || formatNyaitterId(row.id),
 		nyaitter_address: row.nyaitter_address || null,
@@ -1676,6 +1677,12 @@ export default {
 				return json(normalizeUserRow(row));
 			}
 
+			if (method === 'GET' && pathname.startsWith('/users/handle/')) {
+				const handleId = decodeURIComponent(pathname.slice('/users/handle/'.length));
+				const row = await db.prepare('SELECT * FROM users WHERE LOWER(handle_id) = LOWER(?) LIMIT 1').bind(handleId).first();
+				return json(normalizeUserRow(row));
+			}
+
 			if (method === 'GET' && pathname.startsWith('/users/address/')) {
 				const address = decodeURIComponent(pathname.slice('/users/address/'.length));
 				const row = await db.prepare('SELECT * FROM users WHERE nyaitter_address = ? LIMIT 1').bind(address).first();
@@ -1810,28 +1817,30 @@ export default {
 				let query;
 				let bindings;
 				if (decodedCursor) {
-					query = `SELECT id, name, scid, handle, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
 						 WHERE id > ? AND (
 						    LOWER(COALESCE(scid, '')) LIKE ?
 						    OR LOWER(COALESCE(name, '')) LIKE ?
 						    OR LOWER(COALESCE(handle, '')) LIKE ?
+						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
 						    OR LOWER(COALESCE(bio, '')) LIKE ?
 						    OR CAST(id AS TEXT) LIKE ?
 						 )
 						 ORDER BY id ASC LIMIT ?`;
-					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
+					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
 				} else {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-					query = `SELECT id, name, scid, handle, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
 						 WHERE LOWER(COALESCE(scid, '')) LIKE ?
 						    OR LOWER(COALESCE(name, '')) LIKE ?
 						    OR LOWER(COALESCE(handle, '')) LIKE ?
+						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
 						    OR LOWER(COALESCE(bio, '')) LIKE ?
 						    OR CAST(id AS TEXT) LIKE ?
 						 ORDER BY id ASC LIMIT ? OFFSET ?`;
-					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
+					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
 				}
 
 				const { results } = await db.prepare(query).bind(...bindings).all();
@@ -2107,6 +2116,7 @@ export default {
 				else if (body.me !== undefined) { sets.push('bio = ?'); values.push(body.me); }
 				if (body.header_image !== undefined) { sets.push('header_image = ?'); values.push(body.header_image); }
 				if (body.icon_data !== undefined) { sets.push('icon_data = ?'); values.push(body.icon_data); }
+				if (body.handle_id !== undefined) { sets.push('handle_id = ?'); values.push(body.handle_id); }
 				if (body.settings !== undefined) { sets.push('settings = ?'); values.push(JSON.stringify(body.settings || {})); }
 				if (body.block !== undefined) { sets.push('block = ?'); values.push(JSON.stringify(normalizeBlockList(body.block, userId))); }
 				if (body.verify !== undefined) { sets.push('verify = ?'); values.push(body.verify ? 1 : 0); }
@@ -2402,6 +2412,19 @@ export default {
 						 SET status = 'resolved', resolution = ?, resolved_at = ?, claimed_at = NULL
 						 WHERE id = ? AND assigned_admin_id = ? AND status = 'assigned'`
 					).bind(JSON.stringify(body.resolution || {}), now, reportId, Number(body.adminId)).run();
+					if (result.meta.changes === 0) return json(null);
+					const row = await db.prepare('SELECT * FROM moderation_reports WHERE id = ?').bind(reportId).first();
+					return json(normalizeModerationReportRow(row));
+				}
+
+				if (method === 'POST' && pathname.match(/^\/moderation-reports\/(\d+)\/resolution$/)) {
+					const reportId = Number(pathname.split('/')[2]);
+					const body = await request.json();
+					const result = await db.prepare(
+						`UPDATE moderation_reports
+						 SET resolution = ?
+						 WHERE id = ? AND status = 'resolved'`
+					).bind(JSON.stringify(body.resolution || {}), reportId).run();
 					if (result.meta.changes === 0) return json(null);
 					const row = await db.prepare('SELECT * FROM moderation_reports WHERE id = ?').bind(reportId).first();
 					return json(normalizeModerationReportRow(row));

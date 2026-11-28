@@ -17,6 +17,7 @@ const defaults = {
     Reliable: { minScore: 250, rateMultiplier: 1.3, queuePriority: 2, disabledFeatures: [], publicRatioReduction: 0.04, dailyNotes: null, ratingWeight: 1.2, publicBonus: 0.5, noteVisibility: 0.5 },
     Credible: { minScore: 100, rateMultiplier: 1.1, queuePriority: 1, disabledFeatures: [], publicRatioReduction: 0.02, dailyNotes: null, ratingWeight: 1.1, publicBonus: 0.25, noteVisibility: 0.25 },
     Neutral: { minScore: 0, rateMultiplier: 1, queuePriority: 0, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
+    Nuisance: { minScore: -100, maxScore: -30, rateMultiplier: 1, queuePriority: -1, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
     Banned: { minScore: -1000001, rateMultiplier: 0.25, queuePriority: -3, disabledFeatures: ['write', 'notes', 'uploads'], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
   },
   positivePost: { award: 10, halfSaturation: 3, minAgeDays: 30, minTrust: 0 },
@@ -79,6 +80,7 @@ function buildPolicy(input = {}) {
   }
   const ordered=['Trusted','Reliable','Credible','Neutral'];
   if (policy.trust.Neutral.minScore!==0 || ordered.some((rank,i)=>i && policy.trust[ordered[i-1]].minScore<=policy.trust[rank].minScore)) throw new Error('Trust thresholds must decrease through Neutral=0');
+  if (!Number.isFinite(policy.trust.Nuisance.maxScore) || policy.trust.Nuisance.maxScore>=0 || policy.trust.Nuisance.maxScore<=policy.trust.Nuisance.minScore) throw new Error('Invalid nuisance threshold');
   if (!Number.isFinite(policy.positivePost.award) || policy.positivePost.award<0 || policy.positivePost.award>10
     || !Number.isFinite(policy.positivePost.halfSaturation) || policy.positivePost.halfSaturation<=0 || policy.positivePost.halfSaturation>1000
     || !Number.isFinite(policy.positivePost.minAgeDays) || policy.positivePost.minAgeDays<0
@@ -90,7 +92,11 @@ function buildPolicy(input = {}) {
 
 function trustRank(profile, policy) {
   if (Number(profile?.ban?.score || 0) > 0) return 'Banned';
-  return ['Trusted', 'Reliable', 'Credible', 'Neutral'].find(rank => Number(profile?.trust?.score || 0) >= policy.trust[rank].minScore) || 'Neutral';
+  const score = Number(profile?.trust?.score || 0);
+  const rank = ['Trusted', 'Reliable', 'Credible', 'Neutral'].find(r => score >= policy.trust[r].minScore);
+  if (rank) return rank;
+  if (policy.trust.Nuisance && score <= policy.trust.Nuisance.maxScore) return 'Nuisance';
+  return 'Neutral';
 }
 
 module.exports = { buildPolicy, trustRank };
