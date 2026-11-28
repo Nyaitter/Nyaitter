@@ -116,6 +116,7 @@ function serializeLoginUser(user, req) {
     name: user.name,
     icon_data: user.icon_data || null,
     scid: user.scid || null,
+    handle_id: user.handle_id || null,
     handle: getUserNyaitterId(user),
     auth_provider: user.auth_provider,
     provider_domain: user.provider_domain || null,
