@@ -91,10 +91,15 @@ function resolveAuthorAvatar(author, publicUrl) {
 
 function formatUserDisplayId(author) {
 	if (!author) return '';
-	if (author.nyaitter_id) return author.nyaitter_id;
-	if (author.id != null) return `#${author.id}`;
-	if (author.scid) return `@${author.scid}`;
-	return '';
+	let base = '';
+	if (author.nyaitter_id) {
+		const raw = String(author.nyaitter_id);
+		base = raw.startsWith('#') ? raw : `#${raw}`;
+	} else if (author.id != null) {
+		base = `#${author.id}`;
+	}
+	if (author.handle_id && base) return `@${author.handle_id}${base}`;
+	return base;
 }
 
 function isVideoAttachment(att) {
@@ -759,6 +764,34 @@ function generateStageHtml({ stage, host, publicUrl, frontendUrl = null, shareUr
 	});
 }
 
+function generateUserOgpTags({ user, publicUrl, shareUrl }) {
+	const name = user?.name || 'ユーザー';
+	const title = `${name} - Nyaitter`;
+	const description = truncateDescription(user?.me || user?.bio, 'Nyaitterのユーザー');
+	const url = shareUrl || `${publicUrl}/users/${encodeURIComponent(user?.handle_id || user?.id || '')}`;
+	return generateEntityOgpTags({
+		title,
+		description,
+		imageUrl: resolveAuthorAvatar(user, publicUrl),
+		shareUrl: url,
+		publicUrl,
+	});
+}
+
+function generateUserHtml({ user, publicUrl, frontendUrl = null, shareUrl = null }) {
+	const name = user?.name || 'ユーザー';
+	const url = (shareUrl || `${publicUrl}/users/${encodeURIComponent(user?.handle_id || user?.id || '')}`).replace(/\/+$/, '');
+	const targetUrl = `${String(frontendUrl || publicUrl).replace(/\/+$/, '')}/#profile/${encodeURIComponent(user?.id ?? '')}`;
+	return generateEntityHtml({
+		ogpTags: generateUserOgpTags({ user, publicUrl, shareUrl: url }),
+		heading: name,
+		meta: formatUserDisplayId(user),
+		description: truncateDescription(user?.me || user?.bio, 'Nyaitterのユーザー', 1000),
+		imageUrl: resolveAuthorAvatar(user, publicUrl),
+		targetUrl,
+	});
+}
+
 function generateEntityOembed({ title, meta, description, imageUrl, targetUrl, publicUrl }) {
 	const html = `<blockquote class="nyaitter-embed" style="max-width:540px;margin:12px auto;padding:16px;background:#ffffff;border:1px solid #e1e8ed;border-radius:12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#222;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
     ${imageUrl ? `<img src="${escapeHtml(imageUrl)}" alt="" style="width:100%;max-height:220px;object-fit:cover;border-radius:8px;margin-bottom:12px;" />` : ''}
@@ -819,6 +852,8 @@ module.exports = {
 	generateStageOgpTags,
 	generateStageHtml,
 	generateStageOembedJson,
+	generateUserOgpTags,
+	generateUserHtml,
 	renderDecoratedContentHtml,
 	resolveAuthorAvatar,
 	resolveMediaUrl,

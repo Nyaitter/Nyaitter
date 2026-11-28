@@ -1208,7 +1208,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const digits = q.replace(/^#/, '').replace(/\D/g, '');
 		const pattern = `%${q}%`;
 
-		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR scid ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
+		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
 		const values = [pattern];
 
 		if (digits) {
@@ -6963,7 +6963,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				ORDER BY follower_count DESC, following_id ASC
 				LIMIT $1
 			)
-			SELECT u.id AS user_id, u.name, u.scid, u.icon_data, tu.follower_count
+			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.follower_count
 			FROM top_users tu
 			JOIN users u ON u.id = tu.user_id
 			ORDER BY tu.follower_count DESC, tu.user_id ASC`;
@@ -6976,7 +6976,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				ORDER BY post_count DESC, user_id ASC
 				LIMIT $1
 			)
-			SELECT u.id AS user_id, u.name, u.scid, u.icon_data, tu.post_count
+			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.post_count
 			FROM top_users tu
 			JOIN users u ON u.id = tu.user_id
 			ORDER BY tu.post_count DESC, tu.user_id ASC`;
@@ -6989,7 +6989,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				ORDER BY like_count DESC, p.user_id ASC
 				LIMIT $1
 			)
-			SELECT u.id AS user_id, u.name, u.scid, u.icon_data, tu.like_count
+			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.like_count
 			FROM top_users tu
 			JOIN users u ON u.id = tu.user_id
 			ORDER BY tu.like_count DESC, tu.user_id ASC`;
@@ -7002,7 +7002,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				ORDER BY star_count DESC, p.user_id ASC
 				LIMIT $1
 			)
-			SELECT u.id AS user_id, u.name, u.scid, u.icon_data, tu.star_count
+			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.star_count
 			FROM top_users tu
 			JOIN users u ON u.id = tu.user_id
 			ORDER BY tu.star_count DESC, tu.user_id ASC`;

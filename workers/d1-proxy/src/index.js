@@ -1820,27 +1820,25 @@ export default {
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
 						 WHERE id > ? AND (
-						    LOWER(COALESCE(scid, '')) LIKE ?
-						    OR LOWER(COALESCE(name, '')) LIKE ?
+						    LOWER(COALESCE(name, '')) LIKE ?
 						    OR LOWER(COALESCE(handle, '')) LIKE ?
 						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
 						    OR LOWER(COALESCE(bio, '')) LIKE ?
 						    OR CAST(id AS TEXT) LIKE ?
 						 )
 						 ORDER BY id ASC LIMIT ?`;
-					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
+					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
 				} else {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
-						 WHERE LOWER(COALESCE(scid, '')) LIKE ?
-						    OR LOWER(COALESCE(name, '')) LIKE ?
+						 WHERE LOWER(COALESCE(name, '')) LIKE ?
 						    OR LOWER(COALESCE(handle, '')) LIKE ?
 						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
 						    OR LOWER(COALESCE(bio, '')) LIKE ?
 						    OR CAST(id AS TEXT) LIKE ?
 						 ORDER BY id ASC LIMIT ? OFFSET ?`;
-					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
+					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
 				}
 
 				const { results } = await db.prepare(query).bind(...bindings).all();
@@ -5169,24 +5167,24 @@ export default {
 
 				let sql = '';
 				if (type === 'followers') {
-					sql = `SELECT u.id AS user_id, u.name, u.scid, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
 						   COUNT(f.follower_id) AS follower_count
 						   FROM users u LEFT JOIN follows f ON f.following_id = u.id
 						   GROUP BY u.id ORDER BY follower_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'posts') {
-					sql = `SELECT u.id AS user_id, u.name, u.scid, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
 						   COUNT(p.id) AS post_count
 						   FROM users u LEFT JOIN posts p ON p.user_id = u.id
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
-					sql = `SELECT u.id AS user_id, u.name, u.scid, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
 						   COUNT(l.user_id) AS like_count
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
 						   LEFT JOIN likes l ON l.post_id = p.id
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
-					sql = `SELECT u.id AS user_id, u.name, u.scid, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
 						   COUNT(s.user_id) AS star_count
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
