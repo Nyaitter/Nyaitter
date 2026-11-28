@@ -2,7 +2,6 @@ const express = require('express');
 const { optionalAuth, requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
 const crypto = require('crypto');
 const config = require('../config');
-const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const {
 	serializeUser,
 	serializeUserBrief,
@@ -156,13 +155,40 @@ function getStorageAdapter(req) {
 }
 
 
-function validateProfileText(value, label, range) {
-	if (value === undefined) return null;
-	if (typeof value !== 'string') return `${label} must be a string`;
-	if (!isWithinRange(value.length, range)) {
-		return `${label} must be ${describeIntegerRange(range)} characters`;
+function describeUnusableProfileChar(ch) {
+	const code = ch.codePointAt(0);
+	if (code < 0x20 || code === 0x7f) {
+		return `U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
 	}
-	return null;
+	return ch;
+}
+
+function collectProfileTextErrors(value, label, range, { allowLineBreaks = false } = {}) {
+	if (value === undefined) return [];
+	if (typeof value !== 'string') return [`${label}の形式が正しくありません`];
+	const errors = [];
+	if (range?.max != null && value.length > range.max) {
+		errors.push(`${label}が長すぎます(${range.max}<${value.length})`);
+	}
+	if (range?.min != null && value.length < range.min) {
+		errors.push(`${label}が短すぎます(${range.min}文字以上)`);
+	}
+	const chars = [...value];
+	const badIndex = chars.findIndex((ch) => {
+		const code = ch.codePointAt(0);
+		if (code === 0x7f) return true;
+		if (code < 0x20) return !(allowLineBreaks && (ch === '\n' || ch === '\t'));
+		return false;
+	});
+	if (badIndex !== -1) {
+		const shown = describeUnusableProfileChar(chars[badIndex]);
+		const before = chars.slice(Math.max(0, badIndex - 6), badIndex).join('');
+		const after = chars.slice(badIndex + 1, badIndex + 7).join('');
+		const head = badIndex - 6 > 0 ? '…' : '';
+		const tail = badIndex + 7 < chars.length ? '…' : '';
+		errors.push(`${label}に使えない文字があります: ${shown} ${head}${before}>>${shown}<<${after}${tail}`);
+	}
+	return errors;
 }
 
 // アイコン画像を実際に配信しているScratch CDNのみを許可し、任意サイトへの
@@ -1201,38 +1227,41 @@ router.put({
 	const { name, me, bio, header_image, icon_data, handle_id, settings, block } =
 		req.body;
 	if (containsProtectedStatus(req.body)) return res.status(400).json({error:'利用状態はプロフィール設定から変更できません'});
-	const validationError =
-		validateProfileText(name, 'name', config.limits.userNameLength) ||
-		validateProfileText(me, 'me', config.limits.profileBioLength) ||
-		validateProfileText(bio, 'bio', config.limits.profileBioLength);
-	if (validationError) return res.status(400).json({ error: validationError });
+	const errors = [...new Set([
+		...collectProfileTextErrors(name, '名前', config.limits.userNameLength),
+		...collectProfileTextErrors(me, '自己紹介', config.limits.profileBioLength, { allowLineBreaks: true }),
+		...collectProfileTextErrors(bio, '自己紹介', config.limits.profileBioLength, { allowLineBreaks: true }),
+	])];
 
 	let nextHandleId;
 	if (handle_id !== undefined) {
 		nextHandleId = normalizeHandleId(handle_id);
 		const handleError = validateHandleId(handle_id);
-		if (handleError) return res.status(400).json({ error: handleError });
-		if (nextHandleId !== null) {
+		if (handleError) {
+			errors.push(handleError);
+		} else if (nextHandleId !== null) {
 			const existing = await db.getUserByHandleId(nextHandleId);
 			if (existing && Number(existing.id) !== Number(userId)) {
-				return res.status(400).json({ error: 'このHandleIDは既に使われています' });
+				errors.push('このHandleIDは既に使われています');
 			}
 		}
 	}
 
-	try {
-		let nextSettings = settings;
-		if (settings !== undefined) {
-			const [current, profile] = await Promise.all([db.getUserById(userId), db.getReputationProfile(userId)]);
-			const displayError = validateDisplaySettings(settings, actualRanks(profile));
-			if (displayError) return res.status(400).json({ error: displayError });
-			if (settings.display_group_badges !== undefined) {
-				const badgeError = validateDisplayGroupBadges(settings.display_group_badges);
-				if (badgeError) return res.status(400).json({ error: badgeError });
-			}
-			nextSettings = { ...current?.settings, ...settings };
-			if (settings.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settings.display_ranks };
+	let nextSettings = settings;
+	if (settings !== undefined) {
+		const [current, profile] = await Promise.all([db.getUserById(userId), db.getReputationProfile(userId)]);
+		const displayError = validateDisplaySettings(settings, actualRanks(profile));
+		if (displayError) errors.push(displayError);
+		if (settings.display_group_badges !== undefined) {
+			const badgeError = validateDisplayGroupBadges(settings.display_group_badges);
+			if (badgeError) errors.push(badgeError);
 		}
+		nextSettings = { ...current?.settings, ...settings };
+		if (settings.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settings.display_ranks };
+	}
+	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
+
+	try {
 		const updated = await db.updateUserProfile(userId, {
 			name,
 			me,
