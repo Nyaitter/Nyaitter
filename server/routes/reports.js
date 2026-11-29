@@ -251,25 +251,34 @@ router.post({
 
 router.post({
   path: '/direct',
-  summary: 'ポストへの直接モデレート',
+  summary: '直接モデレート',
   auth: 'required',
-}, requireAuth, requireAdmin, async (req, res) => {
+}, requireAuth, async (req, res) => {
   try {
-    const postId = Number(req.body?.postId);
-    if (!Number.isSafeInteger(postId) || postId < 1) {
-      return res.status(400).json({ error: 'ポストを指定してください' });
-    }
     const service = getModerationService(req);
     if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
-    const resolved = await service.moderatePostDirectly({
-      adminId: req.user.id,
-      postId,
-      actions: req.body?.actions || {},
-    });
+    const postId = Number(req.body?.postId);
+    const targetUserId = Number(req.body?.targetUserId);
+    let resolved;
+    if (Number.isSafeInteger(postId) && postId >= 1) {
+      resolved = await service.moderatePostDirectly({
+        adminId: req.user.id,
+        postId,
+        actions: req.body?.actions || {},
+      });
+    } else if (Number.isSafeInteger(targetUserId) && targetUserId >= 1) {
+      resolved = await service.moderateUserDirectly({
+        adminId: req.user.id,
+        userId: targetUserId,
+        actions: req.body?.actions || {},
+      });
+    } else {
+      return res.status(400).json({ error: '対象を指定してください' });
+    }
     res.json({ success: true, report: serializeReport(resolved) });
   } catch (error) {
     console.error('[reports] direct moderation error:', error);
-    res.status(500).json({ error: error.message || 'モデレートに失敗しました' });
+    res.status(error.statusCode || 500).json({ error: error.message || 'モデレートに失敗しました' });
   }
 });
 
