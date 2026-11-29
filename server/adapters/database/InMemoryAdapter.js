@@ -3231,6 +3231,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return {
 			id: dm.id,
 			title: dm.title || '',
+			icon_data: dm.icon_data || null,
 			member: dm.member.slice(),
 			accepted: Array.isArray(dm.accepted) ? dm.accepted.slice() : dm.member.slice(),
 			host_id: dm.host_id,
@@ -3282,6 +3283,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			member: dmData.member.slice(),
 			accepted: Array.isArray(dmData.accepted) ? dmData.accepted.slice() : dmData.member.slice(),
 			title: dmData.title || '',
+			icon_data: null,
 			time: new Date().toISOString(),
 			post: [],
 			unread: dmData.unread && typeof dmData.unread === 'object' ? { ...dmData.unread } : {},
@@ -3300,6 +3302,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			|| JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expectedState.accepted))) return null;
 
 		if (updates.title !== undefined) dm.title = updates.title;
+		if (updates.icon_data !== undefined) dm.icon_data = updates.icon_data == null ? null : String(updates.icon_data);
 		if (updates.member !== undefined) {
 			this._removeGroupDmMemberIndexes(dm);
 			const memberSet = new Set(updates.member.map(Number).filter(Number.isInteger));
@@ -3315,7 +3318,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (updates.post !== undefined) dm.post = updates.post.slice();
 		if (updates.time !== undefined) dm.time = updates.time;
 
-		if (['title', 'member', 'accepted', 'host_id', 'post', 'time'].some((key) => updates[key] !== undefined)) dm.state_version = (dm.state_version ?? 0) + 1;
+		if (['title', 'member', 'accepted', 'host_id', 'post', 'time', 'icon_data'].some((key) => updates[key] !== undefined)) dm.state_version = (dm.state_version ?? 0) + 1;
 		return this._serializeGroupDm(dm, dm.host_id);
 	}
 

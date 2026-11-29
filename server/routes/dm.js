@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const { requireAuth } = require('../middleware/auth');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
+const { buildMemberRanker } = require('../services/UserRecommendationService');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const config = require('../config');
@@ -167,6 +168,7 @@ async function buildDmPayload(db, dms, userId, { includePosts = true } = {}) {
 	const usersById = usersFetchSucceeded
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
+	const rankMembers = await buildMemberRanker(db, userId, memberIds).catch(() => null);
 	const records = await Promise.all(
 		(dms || []).map(async (dm) => {
 			let source = dm;
@@ -184,7 +186,13 @@ async function buildDmPayload(db, dms, userId, { includePosts = true } = {}) {
 					}
 				}
 			}
-			return serializeGroupDm(db, source, userId, { includePosts, usersById });
+			return serializeGroupDm(db, source, userId, {
+				includePosts,
+				usersById,
+				iconMemberIds: rankMembers
+					? rankMembers((source.member || []).filter((id) => Number(id) !== Number(userId)), 3)
+					: undefined,
+			});
 		}),
 	);
 	return {
@@ -547,7 +555,7 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
 	const authorIds = rawMessages.map((message) => Number(message?.userid)).filter(Number.isInteger);
@@ -595,6 +603,8 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 	return {
 		id: dm.id,
 		title: dm.title || '',
+		icon_data: dm.icon_data || null,
+		...(iconMemberIds === undefined ? {} : { icon_member_ids: iconMemberIds }),
 		member: dm.member.slice(),
 		is_accepted: !isPending,
 		is_pending: isPending,
@@ -911,6 +921,7 @@ router.put({
 		const previousMemberIds = [...dm.member];
 		const previousHostId = dm.host_id;
 		const previousTitle = dm.title || '';
+		const previousIconData = dm.icon_data || null;
 		const isHost = dm.host_id === userId;
 
 			if (body.post !== undefined) {
@@ -954,13 +965,20 @@ router.put({
 			}
 		}
 
-		if (body.title !== undefined || body.member !== undefined || body.host_id !== undefined) {
+		if (body.title !== undefined || body.member !== undefined || body.host_id !== undefined || body.icon_data !== undefined) {
 			if (!isHost) {
 				return res.status(403).json({ error: 'Host only' });
 			}
 			if (body.title !== undefined) {
 				updates.title =
 					typeof body.title === 'string' ? body.title.trim() : '';
+			}
+			if (body.icon_data !== undefined) {
+				if (body.icon_data !== null && typeof body.icon_data !== 'string') {
+					return res.status(400).json({ error: 'Invalid icon' });
+				}
+				const iconData = typeof body.icon_data === 'string' ? body.icon_data.trim() : '';
+				updates.icon_data = iconData === '' ? null : iconData;
 			}
 			if (body.member !== undefined) {
 				const memberIds = Array.from(new Set(body.member)).map(Number);
@@ -1035,6 +1053,9 @@ router.put({
 			}
 			if (updates.title !== undefined && updates.title !== previousTitle) {
 				updated = await appendSystemEvent(req, dmId, userId, `@${userId}がグループ名を「${updates.title}」に変更しました`);
+			}
+			if (updates.icon_data !== undefined && updates.icon_data !== previousIconData) {
+				updated = await appendSystemEvent(req, dmId, userId, `@${userId}がアイコンを${updates.icon_data ? '変更' : '削除'}しました`);
 			}
 			if (updates.member) {
 				const removedMemberIds = previousMemberIds.filter((id) => !updates.member.map(Number).includes(Number(id)));
