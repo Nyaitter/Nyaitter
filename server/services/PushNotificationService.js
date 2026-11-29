@@ -61,14 +61,6 @@ class PushNotificationService {
   async sendNotificationToUser(userId, notification, { publicUrl = null } = {}) {
     if (!this.enabled) return { attempted: 0, delivered: 0, removed: 0 };
 
-    let subscriptions;
-    try {
-      subscriptions = await this.dbAdapter.getPushSubscriptions(userId);
-    } catch (error) {
-      console.warn('[push] Failed to load subscriptions:', error.message);
-      return { attempted: 0, delivered: 0, removed: 0 };
-    }
-
     const actionText = getNotificationActionText(notification);
     const bodyText = getNotificationBodyText(notification);
     const payload = JSON.stringify({
@@ -86,6 +78,41 @@ class PushNotificationService {
           : null,
       } : null,
     });
+    const topic = notification?.id ? `nyaitter-${notification.id}`.slice(0, 32) : 'nyaitter-notification';
+    return this._deliverPayload(userId, payload, topic);
+  }
+
+  async sendDmMessageToUser(userId, { dmId, sender = null, message = null } = {}) {
+    if (!this.enabled) return { attempted: 0, delivered: 0, removed: 0 };
+
+    const senderId = Number(sender?.id ?? message?.userid);
+    const title = String(sender?.name || 'Nyaitter').slice(0, 100);
+    const plainText = !message?.e2e && typeof message?.content === 'string'
+      ? message.content.replace(/\s+/g, ' ').trim()
+      : '';
+    const body = (plainText || '新しいメッセージが届きました').slice(0, 200);
+    const payload = JSON.stringify({
+      title,
+      body,
+      tag: `dm-${dmId}`,
+      url: `#dm/${encodeURIComponent(String(dmId))}`,
+      user_id: userId,
+      notification_id: null,
+      icon: Number.isInteger(senderId) && senderId > 0 ? getPushIconUrl({ from: { id: senderId } }) : null,
+      target_post: null,
+    });
+    const topic = `nyaitter-dm-${dmId}`.slice(0, 32);
+    return this._deliverPayload(userId, payload, topic);
+  }
+
+  async _deliverPayload(userId, payload, topic) {
+    let subscriptions;
+    try {
+      subscriptions = await this.dbAdapter.getPushSubscriptions(userId);
+    } catch (error) {
+      console.warn('[push] Failed to load subscriptions:', error.message);
+      return { attempted: 0, delivered: 0, removed: 0 };
+    }
 
     const result = { attempted: subscriptions.length, delivered: 0, removed: 0, skipped: 0 };
     const sessionChecks = new Map();
@@ -124,7 +151,7 @@ class PushNotificationService {
           TTL: 300,
           urgency: 'normal',
           timeout: 10000,
-          topic: notification?.id ? `nyaitter-${notification.id}`.slice(0, 32) : 'nyaitter-notification',
+          topic,
         });
         result.delivered += 1;
       } catch (error) {

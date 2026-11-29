@@ -1,0 +1,121 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+
+const sent = [];
+const webpushPath = require.resolve('web-push');
+require.cache[webpushPath] = {
+  exports: {
+    setVapidDetails() {},
+    async sendNotification(subscription, payload, options) {
+      sent.push({ subscription, payload: JSON.parse(payload), options });
+    },
+  },
+};
+
+const PushNotificationService = require('./PushNotificationService');
+
+function makeService({ activeSession = false } = {}) {
+  const dbAdapter = {
+    async getPushSubscriptions(userId) {
+      return [{
+        endpoint: 'https://push.example.com/sub-1',
+        keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
+        sessionToken: `session-${userId}`,
+      }];
+    },
+    async getSessionByToken(token) {
+      const userId = Number(String(token).replace('session-', ''));
+      return Number.isInteger(userId) ? { userId } : null;
+    },
+    async deletePushSubscription() {},
+  };
+  return new PushNotificationService({
+    dbAdapter,
+    pushConfig: {
+      vapidSubject: 'mailto:test@example.com',
+      vapidPublicKey: 'public-key',
+      vapidPrivateKey: 'private-key',
+    },
+    realtime: { hasActiveSession: () => activeSession },
+  });
+}
+
+test('DM push delivers the message preview to an offline user', async () => {
+  sent.length = 0;
+  const service = makeService();
+  const result = await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: 'こんにちは\n  元気？' },
+  });
+  assert.equal(result.delivered, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.title, '送信者');
+  assert.equal(sent[0].payload.body, 'こんにちは 元気？');
+  assert.equal(sent[0].payload.tag, 'dm-42');
+  assert.equal(sent[0].payload.url, '#dm/42');
+  assert.equal(sent[0].payload.user_id, 10);
+  assert.equal(sent[0].options.topic, 'nyaitter-dm-42');
+});
+
+test('DM push never includes encrypted or empty content', async () => {
+  sent.length = 0;
+  const service = makeService();
+  await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '', e2e: { ct: { 10: 'cipher' } } },
+  });
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+
+  sent.length = 0;
+  await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '', attachments: [{ id: 'a1' }] },
+  });
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+});
+
+test('push is skipped for the session that is connected', async () => {
+  sent.length = 0;
+  const service = makeService({ activeSession: true });
+  const result = await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: 'hi' },
+  });
+  assert.equal(result.delivered, 0);
+  assert.equal(result.skipped, 1);
+  assert.equal(sent.length, 0);
+});
+
+test('notification push still builds its payload after the shared fan-out refactor', async () => {
+  sent.length = 0;
+  const service = makeService();
+  const result = await service.sendNotificationToUser(10, {
+    id: 7,
+    type: 'like',
+    from: { id: 20, name: '送信者' },
+    target: { kind: 'post', id: 5 },
+  });
+  assert.equal(result.delivered, 1);
+  assert.equal(sent[0].payload.tag, 'notification-7');
+  assert.equal(sent[0].options.topic, 'nyaitter-7');
+  assert.match(sent[0].payload.title, /送信者/);
+});
+
+test('disabled push service sends nothing', async () => {
+  sent.length = 0;
+  const service = new PushNotificationService({ dbAdapter: {}, pushConfig: {} });
+  assert.equal(service.enabled, false);
+  const result = await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: 'hi' },
+  });
+  assert.equal(result.attempted, 0);
+  assert.equal(sent.length, 0);
+});
