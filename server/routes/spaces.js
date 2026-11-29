@@ -162,7 +162,7 @@ router.post({
   const visibility = normalizeSpaceVisibility(req.body?.visibility);
   const limitPerUser = config.limits?.spaceMaxCreatedPerUser ?? 20;
 
-  if (!name || name.length > 50) {
+  if (!name || name.length > config.limits.spaceNameLength) {
     return res.status(400).json({ error: 'スペース名の長さが正しくありません。' });
   }
   if (!visibility) {
@@ -248,7 +248,7 @@ router.patch({
     const fields = {};
     if (req.body?.name !== undefined) {
       const name = String(req.body.name).trim();
-      if (!name || name.length > 50) return res.status(400).json({ error: 'スペース名の長さが正しくありません。' });
+      if (!name || name.length > config.limits.spaceNameLength) return res.status(400).json({ error: 'スペース名の長さが正しくありません。' });
       fields.name = name;
     }
     if (req.body?.description !== undefined) fields.description = String(req.body.description || '');
@@ -425,7 +425,7 @@ router.post({
 
     const name = normalizeChannelName(req.body?.name);
     const kind = normalizeChannelKind(req.body?.kind);
-    if (!name || name.length > 50) return res.status(400).json({ error: 'チャンネル名の長さが正しくありません。' });
+    if (!name || name.length > config.limits.spaceChannelNameLength) return res.status(400).json({ error: 'チャンネル名の長さが正しくありません。' });
     if (!kind) return res.status(400).json({ error: 'チャンネルの種類が正しくありません。' });
 
     const channel = await getDb(req).createSpaceChannel({ id: newSpaceId(), spaceId: space.id, name, kind, sortOrder: 0 });
@@ -453,7 +453,7 @@ router.patch({
     const fields = {};
     if (req.body?.name !== undefined) {
       const name = normalizeChannelName(req.body.name);
-      if (!name || name.length > 50) return res.status(400).json({ error: 'チャンネル名の長さが正しくありません。' });
+      if (!name || name.length > config.limits.spaceChannelNameLength) return res.status(400).json({ error: 'チャンネル名の長さが正しくありません。' });
       fields.name = name;
     }
     if (req.body?.kind !== undefined) {
@@ -540,7 +540,7 @@ router.post({
     await requireSpaceMembership(db, space, req.user.id);
 
     const content = normalizeMessageContent(req.body?.content);
-    if (!content || content.length > 2000) {
+    if (!content || content.length > config.limits.spaceMessageLength) {
       return res.status(400).json({ error: 'メッセージの長さが正しくありません。' });
     }
 

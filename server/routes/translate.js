@@ -10,9 +10,11 @@ const router = api.createRouter({
   description: 'テキスト翻訳 API',
 });
 
+const config = require('../config');
+
 const translateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 
-const MAX_BATCH = 50;
+const MAX_BATCH = config.limits.translateMaxBatch;
 
 function toResponse(result) {
   return {

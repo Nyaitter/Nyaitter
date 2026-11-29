@@ -1,8 +1,9 @@
 'use strict';
 
 const crypto = require('crypto');
+const config = require('../config');
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_TTL_MS = config.limits.guestCallSessionTtlMs;
 const sessions = new Map();
 
 function prune(now = Date.now()) {

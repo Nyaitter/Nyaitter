@@ -35,7 +35,6 @@ function looksTruncated(response, sourceText, translatedText) {
   if (!translated) return true;
   return !SENTENCE_END_CHARS.includes(translated[translated.length - 1]);
 }
-const MAX_TEXT_LENGTH = 5000;
 const FUZZY_MAX_LENGTH = 3000;
 const RESULT_CACHE_LIMIT = 1000;
 
@@ -53,6 +52,11 @@ class TranslationService {
   get maxConcurrent() {
     const value = Number(this.config.maxConcurrent);
     return Number.isInteger(value) && value > 0 ? value : 5;
+  }
+
+  get maxTextLength() {
+    const value = Number(this.config.maxTextLength);
+    return Number.isInteger(value) && value > 0 ? value : 5000;
   }
 
   get similarityThreshold() {
@@ -81,7 +85,7 @@ class TranslationService {
     const source = String(text || '');
     const target = normalizeLanguageCode(targetLanguage) || String(targetLanguage || '').trim();
     if (!source.trim()) throw new Error('翻訳するテキストがありません');
-    if (source.length > MAX_TEXT_LENGTH) throw new Error('翻訳するテキストが長すぎます');
+    if (source.length > this.maxTextLength) throw new Error('翻訳するテキストが長すぎます');
     if (!target) throw new Error('翻訳先の言語が指定されていません');
 
     const hash = textHash(source);

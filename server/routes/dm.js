@@ -207,7 +207,7 @@ function validatedDmAttachments(message) {
 	if (!Array.isArray(message.attachments)) {
 		throw new Error('attachments must be an array');
 	}
-	if (message.attachments.length > 50) {
+	if (message.attachments.length > config.limits.dmAttachmentsPerMessage) {
 		throw new Error('Too many attachments');
 	}
 	for (const attachment of message.attachments) {
@@ -226,7 +226,7 @@ function normalizeClientMessage(message, userId) {
 		throw new Error('System messages cannot be sent by users');
 	}
 	const attachments = validatedDmAttachments(message);
-	if (message.reply_to !== undefined && (typeof message.reply_to !== 'string' || !message.reply_to.trim() || message.reply_to.length > 256 || message.reply_to !== message.reply_to.trim())) {
+	if (message.reply_to !== undefined && (typeof message.reply_to !== 'string' || !message.reply_to.trim() || message.reply_to.length > config.limits.dmReplyToLength || message.reply_to !== message.reply_to.trim())) {
 		throw new Error('Invalid reply_to');
 	}
 
@@ -755,7 +755,7 @@ router.post({
 	const db = getDbAdapter(req);
 	const { public_key } = req.body || {};
 
-	if (typeof public_key !== 'string' || public_key.length < 10 || public_key.length > 2048) {
+	if (typeof public_key !== 'string' || public_key.length < config.limits.dmE2ePublicKeyLength.min || public_key.length > config.limits.dmE2ePublicKeyLength.max) {
 		return res.status(400).json({ error: 'public_key is required' });
 	}
 

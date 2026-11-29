@@ -1,8 +1,9 @@
 const crypto = require('crypto');
 const SessionManager = require('./SessionManager');
+const config = require('../../config');
 
 const REMEMBERED_ACCOUNTS_COOKIE = 'nyaitter_accounts';
-const MAX_REMEMBERED_ACCOUNTS = 8;
+const MAX_REMEMBERED_ACCOUNTS = config.auth.maxRememberedAccounts;
 // 本番では環境変数を指定すると再起動後も記憶済みアカウントを維持できる。
 // 未指定時はプロセスごとの乱数を使い、推測可能な既定鍵を使わない。
 const rememberedAccountsSecret = process.env.MULTI_ACCOUNT_COOKIE_SECRET

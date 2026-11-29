@@ -118,6 +118,21 @@ async function listOwnedImposters(db, parentId) {
   );
 }
 
+async function resolveStoragePoolUserIds(db, userId) {
+  const normalizedUserId = normalizeUserId(userId);
+  if (!normalizedUserId) return [];
+  const user = await db.getUserById(normalizedUserId).catch(() => null);
+  const metadata = getImposterMetadata(user);
+  const parentId = metadata?.parent_id || normalizedUserId;
+  const imposters = await listOwnedImposters(db, parentId);
+  const pool = [parentId];
+  for (const imposter of imposters) {
+    const imposterId = normalizeUserId(imposter?.id);
+    if (imposterId && !pool.includes(imposterId)) pool.push(imposterId);
+  }
+  return pool;
+}
+
 async function listAccessibleImposters(db, operatorId) {
   const normalizedOperatorId = normalizeUserId(operatorId);
   if (!normalizedOperatorId) return [];
@@ -182,6 +197,7 @@ module.exports = {
   canManageImposter,
   toImposterSettings,
   listOwnedImposters,
+  resolveStoragePoolUserIds,
   listAccessibleImposters,
   listAccessibleImpostersForOperators,
 };

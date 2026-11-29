@@ -10,10 +10,6 @@ const { createNotificationIfAllowed } = require('../NotificationDeliveryService'
 
 const RECOVERY_NOTIFICATION_MESSAGE = '不明な場所からアカウントアクセスの復旧依頼が届いています。心当たりがあれば承認し、心当たりがなければブロックしてください。';
 const RECOVERY_BLOCK_REASON = 'account_recovery_blocked';
-// 承認が「いつでも消費できる」状態に残ると、侵害者が数週間後にトークンで入れてしまう。
-const APPROVAL_VALIDITY_HOURS = 24;
-// 待機中の依頼は 24h 間隔で再通知されるが、上限を置かないと通知が無限に増え続ける。
-const MAX_RECOVERY_NOTIFICATIONS = 3;
 
 function toTime(value) {
   if (!value) return null;
@@ -38,11 +34,15 @@ class AccountRecoveryService {
     const minWaitHours = Math.max(1, Number(cfg.minWaitHours) || 24);
     const maxWaitHours = Math.max(minWaitHours, Number(cfg.maxWaitHours) || 168);
     const notificationIntervalHours = Math.max(1, Number(cfg.notificationIntervalHours) || 24);
+    const maxNotifications = Math.max(1, Number(cfg.maxNotifications) || 3);
+    const approvalValidityHours = Math.max(1, Number(cfg.approvalValidityHours) || 24);
     return {
       enabled: cfg.enabled !== false,
       minWaitHours,
       maxWaitHours,
       notificationIntervalHours,
+      maxNotifications,
+      approvalValidityHours,
     };
   }
 
@@ -278,7 +278,7 @@ class AccountRecoveryService {
   _isApprovalStale(request) {
     const decidedAt = toTime(request?.decidedAt) ?? toTime(request?.waitUntil);
     if (decidedAt == null) return false;
-    return Date.now() - decidedAt > APPROVAL_VALIDITY_HOURS * 3600 * 1000;
+    return Date.now() - decidedAt > this.recoveryConfig.approvalValidityHours * 3600 * 1000;
   }
 
   async _approve(request, decidedBy) {
@@ -402,7 +402,7 @@ class AccountRecoveryService {
     let sent = 0;
     for (const request of pending) {
       // アドレス側が応答しない（端末が手元にない等）と、上限がないと通知と行が無限に増える。
-      if (Number(request.notifiedCount || 0) >= MAX_RECOVERY_NOTIFICATIONS) continue;
+      if (Number(request.notifiedCount || 0) >= this.recoveryConfig.maxNotifications) continue;
       try {
         await this.publishNotification(request);
         await this.db.markAccountRecoveryNotified(request.id, now);

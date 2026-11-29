@@ -12,6 +12,7 @@ const {
 	resolvePostingUser,
 	assertPostingUserWritable,
 } = require('../services/auth/PostAsUserService');
+const { resolveStoragePoolUserIds } = require('../services/ImposterService');
 
 const router = api.createRouter({
 	tag: 'uploads',
@@ -243,10 +244,13 @@ router.get({
 	const folder = `attachments/${req.user.id}`;
 	const limitBytes = Math.max(1, Number(config.storage?.userQuotaMB || 1024)) * 1024 * 1024;
 	try {
-		const [usedBytes, files] = await Promise.all([
-			storage.getUsage(folder),
+		const poolIds = await resolveStoragePoolUserIds(req.app.locals.dbAdapter, req.user.id);
+		const poolFolders = poolIds.length > 0 ? poolIds.map((id) => `attachments/${id}`) : [folder];
+		const [poolUsage, files] = await Promise.all([
+			Promise.all(poolFolders.map((poolFolder) => storage.getUsage(poolFolder))),
 			storage.listFiles(folder, { limit: config.limits.storageListPageSize }),
 		]);
+		const usedBytes = poolUsage.reduce((sum, value) => sum + Math.max(0, Number(value) || 0), 0);
 		res.json({
 			limit_mb: Number(config.storage?.userQuotaMB || 1024),
 			limit_bytes: limitBytes,
