@@ -386,6 +386,7 @@ function normalizeGroupDmRow(row, viewerId = null) {
 		host_id: Number(row.host_id ?? row.hostId),
 		state_version: String(row.state_version),
 		title: row.title || '',
+		icon_data: row.icon_data || null,
 		member: memberList,
 		accepted,
 		unread: typeof unread === 'object' && unread !== null ? unread : {},
@@ -5770,6 +5771,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (updates.title !== undefined) {
 			sets.push(`title = $${i++}`);
 			values.push(String(updates.title));
+		}
+		if (updates.icon_data !== undefined) {
+			sets.push(`icon_data = $${i++}`);
+			values.push(updates.icon_data == null ? null : String(updates.icon_data));
 		}
 		if (updates.member !== undefined) {
 			const memberSet = Array.from(new Set(updates.member.map(Number).filter(Number.isInteger)));

@@ -147,6 +147,79 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	return ranked.slice(0, normalizedLimit).map((item) => item.user);
 }
 
+async function buildMemberRanker(db, viewerId, memberIds) {
+	const parsedViewerId = Number(viewerId);
+	const ids = [...new Set((Array.isArray(memberIds) ? memberIds : [])
+		.map(Number)
+		.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== parsedViewerId))];
+	if (ids.length === 0) return () => [];
+	if (!Number.isSafeInteger(parsedViewerId) || parsedViewerId <= 0) {
+		return (targets, limit = 3) => [...new Set((Array.isArray(targets) ? targets : [])
+			.map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== parsedViewerId))]
+			.slice(0, Math.max(1, Math.min(Number(limit) || 3, 10)));
+	}
+
+	const profile = await db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile());
+	const following = normalizeIds(profile.follows);
+	const dislikedAuthors = normalizeIds(profile.dislikedAuthors);
+	const viewerBlocks = normalizeIds(profile.blockedAuthors);
+	const recentPosts = await db.getRecentPosts(100).catch(() => []);
+	const postsByAuthor = new Map();
+	for (const post of recentPosts || []) {
+		const authorId = Number(post?.userId ?? post?.user_id);
+		if (!ids.includes(authorId)) continue;
+		if (!postsByAuthor.has(authorId)) postsByAuthor.set(authorId, []);
+		postsByAuthor.get(authorId).push(post);
+	}
+	const snapshot = await db.getFollowRelationshipSnapshot(parsedViewerId, ids)
+		.catch(() => ({ followingIds: [], followerIds: [] }));
+	const mutualFollowers = normalizeIds(snapshot?.followerIds);
+	const keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
+	const scoringOptions = {
+		viewerId: parsedViewerId,
+		keywordProfile,
+		directFollows: following,
+		extendedFollows: normalizeIds(profile.extendedFollows),
+		reactedPostIds: normalizeIds(profile.reacted),
+		dislikedPostIds: normalizeIds(profile.dislikedPostIds),
+		dislikedAuthors,
+		dislikedAuthorCounts: profile.dislikedAuthorCounts || {},
+		negativeTagCounts: profile.negativeTagCounts || {},
+		blockedAuthors: viewerBlocks,
+		limit: RECOMMENDED_POSTS_PER_USER,
+	};
+	const scored = new Map(ids.map((id) => {
+		const posts = (postsByAuthor.get(id) || []).slice(0, MAX_CANDIDATE_POSTS);
+		const postScore = scoreRecommendedPosts(posts, scoringOptions)
+			.reduce((total, item) => total + item.score, 0);
+		const mutualBonus = mutualFollowers.has(id) ? MUTUAL_FOLLOW_BONUS : 0;
+		const latestPostAt = Math.max(0, ...posts.map((post) => new Date(post.createdAt || post.created_at || 0).getTime() || 0));
+		return [id, { score: postScore + mutualBonus, latestPostAt }];
+	}));
+	return (targets, limit = 3) => {
+		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 3, 10));
+		const candidates = [...new Set((Array.isArray(targets) ? targets : [])
+			.map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== parsedViewerId && scored.has(id)))];
+		candidates.sort((a, b) => {
+			const left = scored.get(a);
+			const right = scored.get(b);
+			return right.score - left.score
+				|| right.latestPostAt - left.latestPostAt
+				|| Number(b) - Number(a);
+		});
+		return candidates.slice(0, normalizedLimit);
+	};
+}
+
+async function rankMembersForViewer(db, viewerId, memberIds, limit = 3) {
+	const rank = await buildMemberRanker(db, viewerId, memberIds);
+	return rank(memberIds, limit);
+}
+
 module.exports = {
 	getRecommendedUsers,
+	rankMembersForViewer,
+	buildMemberRanker,
 };

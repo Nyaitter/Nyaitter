@@ -935,6 +935,7 @@ function normalizeGroupDmRow(row, viewerId = null) {
 		state_version: String(row.state_version),
 		host_id: row.host_id,
 		title: row.title || '',
+		icon_data: row.icon_data || null,
 		member: Array.isArray(member) ? member.map(Number) : [],
 		unread,
 		post: Array.isArray(post) ? post : [],
@@ -4726,6 +4727,7 @@ export default {
 				const values = [];
 
 				if (updates.title !== undefined) { sets.push('title = ?'); values.push(updates.title); }
+				if (updates.icon_data !== undefined) { sets.push('icon_data = ?'); values.push(updates.icon_data == null ? null : String(updates.icon_data)); }
 				if (updates.host_id !== undefined || updates.hostId !== undefined) { sets.push('host_id = ?'); values.push(Number(updates.host_id ?? updates.hostId)); }
 				if (updates.member !== undefined) { sets.push('member = ?'); values.push(JSON.stringify(updates.member.map(Number))); }
 				if (updates.post !== undefined) { sets.push('post = ?'); values.push(JSON.stringify(updates.post)); }

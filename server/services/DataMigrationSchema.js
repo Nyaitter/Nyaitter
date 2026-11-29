@@ -195,7 +195,7 @@ const TABLE_SPECS = Object.freeze([
     table: 'group_dms',
     columns: ['id', 'host_id', 'title', 'member', 'post', 'unread', 'time', 'created_at',
       // migration 032 の集約キャッシュ。投入後に再計算する。
-      'message_count', 'latest_message', 'state_version'],
+      'message_count', 'latest_message', 'state_version', 'icon_data'],
     json: ['post', 'unread'],
     arrays: ['member'],
     integers: ['host_id', 'state_version'],
