@@ -775,11 +775,32 @@ class ModerationReportService {
 
   async moderatePostDirectly({ adminId, postId, actions = {} }) {
     const targetPostId = toSafeInteger(postId, 'postId', { minimum: 1 });
+    return this._moderateDirectly({ adminId, targetKind: 'post', targetId: targetPostId, actions });
+  }
+
+  async moderateUserDirectly({ adminId, userId, actions = {} }) {
+    const targetUserId = toSafeInteger(userId, 'userId', { minimum: 1 });
+    return this._moderateDirectly({ adminId, targetKind: 'user', targetId: targetUserId, actions });
+  }
+
+  async _moderateDirectly({ adminId, targetKind, targetId, actions = {} }) {
     const snapshot = await this._captureTargetSnapshot({
       reporterUserId: adminId,
-      targetKind: 'post',
-      targetId: targetPostId,
+      targetKind,
+      targetId,
     });
+    const groupId = targetKind === 'post' ? (snapshot.post?.groupId ?? null) : null;
+    if (groupId) {
+      const moderatorIds = await this._groupModeratorIds(groupId);
+      if (!Array.isArray(moderatorIds) || !moderatorIds.map(Number).includes(Number(adminId))) {
+        throw Object.assign(new Error('このポストをモデレートする権限がありません'), { statusCode: 403 });
+      }
+    } else {
+      const actor = await this.db.getUserById(Number(adminId)).catch(() => null);
+      if (!actor || (actor.role !== 'admin' && !actor.admin)) {
+        throw Object.assign(new Error('管理者権限が必要です'), { statusCode: 403 });
+      }
+    }
     const createdAt = this.now().toISOString();
     snapshot.direct = true;
     snapshot.reports = [{
@@ -789,8 +810,8 @@ class ModerationReportService {
     }];
     const report = await this.db.createModerationReport({
       reporterUserId: Number(adminId),
-      targetKind: 'post',
-      targetId: targetPostId,
+      targetKind,
+      targetId,
       description: '',
       targetSnapshot: snapshot,
       createdAt,
@@ -799,6 +820,7 @@ class ModerationReportService {
     const assigned = await this.db.assignModerationReport(report.id, {
       adminId: Number(adminId),
       assignedAt: createdAt,
+      ...(groupId ? { groupModerator: true } : {}),
     });
     if (!assigned) throw new Error('モデレートを開始できませんでした');
     return this.resolveReport({ reportId: report.id, adminId, actions });
