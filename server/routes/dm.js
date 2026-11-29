@@ -64,6 +64,18 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 			console.warn('[dm] message realtime delivery failed:', error.message);
 		}
 	}
+
+	const pushService = req.app.locals.pushNotificationService;
+	if (pushService?.enabled && message?.type !== 'system') {
+		for (const userId of new Set((userIds || []).map(Number))) {
+			if (!Number.isInteger(userId) || userId < 0) continue;
+			if (userId === senderId) continue;
+			if (blockedUserIds.has(userId)) continue;
+			if (realtime.hasActiveConnection?.(userId)) continue;
+			void pushService.sendDmMessageToUser(userId, { dmId, sender, message })
+				.catch((error) => console.warn('[dm] message push delivery failed:', error.message));
+		}
+	}
 }
 
 async function publishDmUnreadCounts(req, userIds, dmId = null) {
