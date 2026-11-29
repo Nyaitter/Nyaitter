@@ -66,7 +66,7 @@ const PostActionQueue = require('./services/PostActionQueue');
 const ReadOnlyRequestQueue = require('./services/ReadOnlyRequestQueue');
 const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
-const { getPublicUrl, getFrontendUrl, getShareUrl } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -735,7 +735,7 @@ if (hasStaticPage) {
             targetPostId = Number(req.query.post);
         }
 
-        if (targetPostId && Number.isInteger(targetPostId) && targetPostId > 0) {
+        if (targetPostId && Number.isInteger(targetPostId) && targetPostId > 0 && isShareRequest(req)) {
             return (async () => {
                 try {
                     const db = app.locals.dbAdapter;
@@ -769,7 +769,7 @@ if (hasStaticPage) {
 
         // ── Dynamic OGP Rendering for Group & Stage URLs ──
         const embedMatch = cleanPath.match(/^\/(groups?|stages?|spaces?)\/([^/]+)\/?$/i);
-        if (embedMatch) {
+        if (embedMatch && isShareRequest(req)) {
             const kind = /^group/i.test(embedMatch[1]) ? 'group' : 'stage';
             const embedId = embedMatch[2];
             return (async () => {

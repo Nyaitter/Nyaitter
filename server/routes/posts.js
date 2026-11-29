@@ -19,7 +19,7 @@ const {
 	isOwnedAttachmentKey,
 	normalizeContentType,
 } = require('../adapters/storage/safeStoragePath');
-const { getPublicUrl, getFrontendUrl } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const {
 	canViewPost,
 	createPostVisibilityContext,
@@ -1149,7 +1149,7 @@ router.get({
 			Boolean(req.headers['x-api-key']) ||
 			(req.headers.accept && req.headers.accept.includes('application/json'));
 
-		if (!isApiRequest) {
+		if (!isApiRequest && isShareRequest(req)) {
 			if (isCrawler(userAgent)) {
 				// Serve OGP HTML for crawlers / embed bots
 				// クローラー向けでも公開範囲は通常表示と同じにし、見られない投稿は秘匿する。

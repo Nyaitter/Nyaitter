@@ -128,6 +128,22 @@ function getShareUrl(req = null) {
 // 後方互換: 旧名 getPostShareUrl は共有URLの取得にそのまま使える。
 const getPostShareUrl = getShareUrl;
 
+// 共有URL経由のリクエストかどうか。共有ポートが設定されていればポートで判定し、
+// なければ共有URLのホストとリクエストのホストが一致するかで判定する。
+function isShareRequest(req) {
+  const sharePort = Number(config.sharePort) || null;
+  if (sharePort) {
+    return Number(req?.socket?.localPort) === sharePort;
+  }
+  try {
+    const shareHost = new URL(getShareUrl(req)).host;
+    const requestHost = String(req?.headers?.host || '');
+    return Boolean(shareHost) && shareHost === requestHost;
+  } catch (_) {
+    return false;
+  }
+}
+
 function getUserNyaitterId(user) {
 	if (!user) return null;
 	return formatNyaitterId(
@@ -172,6 +188,7 @@ module.exports = {
   getFrontendUrl,
   getShareUrl,
   getPostShareUrl,
+  isShareRequest,
   getUserNyaitterId,
   normalizePublicUrl,
   isSafeHost,

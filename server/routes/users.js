@@ -13,7 +13,7 @@ const {
 	serializePostsBatch,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { getPublicUrl, getFrontendUrl, getShareUrl, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
 	createPostVisibilityContext,
@@ -541,7 +541,7 @@ router.get({
 			Boolean(req.headers['x-api-key']) ||
 			(req.headers.accept && req.headers.accept.includes('application/json'));
 
-		if (!isApiRequest) {
+		if (!isApiRequest && isShareRequest(req)) {
 			if (isCrawler(req.headers['user-agent'] || '')) {
 				if (!user.freeze && !user.shadow) {
 					const html = generateUserHtml({
