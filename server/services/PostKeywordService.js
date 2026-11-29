@@ -4,9 +4,10 @@ const path = require('path');
 const kuromoji = require('kuromoji');
 
 const { extractViewContent } = require('../utils/viewContent');
+const config = require('../config');
 
-const MAX_POST_TAGS = 10;
-const MAX_CANDIDATE_LENGTH = 48;
+const MAX_POST_TAGS = config.limits.postMaxTags;
+const MAX_CANDIDATE_LENGTH = config.limits.postTagMaxLength;
 
 const STOP_WORDS = new Set([
   'これ', 'それ', 'あれ', 'ここ', 'そこ', 'どこ', 'こと', 'もの', 'ため', 'よう',

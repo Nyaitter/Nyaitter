@@ -218,7 +218,7 @@ function isAllowedIconRedirectUrl(value) {
 // for high-DPR profile headers) generated on demand and cached in memory;
 // the stored original is never modified. Animated GIFs and SVGs pass
 // through untouched so animation/vectors keep working exactly as before.
-const ICON_MAX_DIMENSION = 512;
+const ICON_MAX_DIMENSION = config.limits.iconMaxDimension;
 const ICON_CACHE_LIMIT = 24 * 1024 * 1024;
 const STORED_ICON_CACHE_TTL_MS = 60 * 60 * 1000;
 const iconVariantCache = new Map();

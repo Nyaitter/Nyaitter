@@ -30,6 +30,28 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     this.imageOptions = imageOptions;
     this.userQuotaBytes = Math.max(1, Math.floor(Number(userQuotaMB) || 1024)) * 1024 * 1024;
     this.uploadLocks = new Map();
+    this.usagePoolFoldersResolver = null;
+  }
+
+  setUsagePoolFoldersResolver(resolver) {
+    this.usagePoolFoldersResolver = typeof resolver === 'function' ? resolver : null;
+  }
+
+  async _resolvePoolFolders(userFolder) {
+    if (!this.usagePoolFoldersResolver) return [userFolder];
+    try {
+      const resolved = await this.usagePoolFoldersResolver(userFolder);
+      if (Array.isArray(resolved) && resolved.length > 0) return [...new Set(resolved)];
+    } catch (_) {}
+    return [userFolder];
+  }
+
+  async _sumUsageBytes(folders) {
+    let total = 0;
+    for (const folder of folders) {
+      total += Math.max(0, Number(await this.storageAdapter.getUsage(folder)) || 0);
+    }
+    return total;
   }
 
   async _withFolderUploadLock(folder, operation) {
@@ -55,8 +77,9 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
       return this.storageAdapter.upload(normalizedParams);
     }
 
-    return this._withFolderUploadLock(userFolder, async () => {
-      const usedBytes = await this.storageAdapter.getUsage(userFolder);
+    const poolFolders = await this._resolvePoolFolders(userFolder);
+    return this._withFolderUploadLock(poolFolders[0], async () => {
+      const usedBytes = await this._sumUsageBytes(poolFolders);
       if (usedBytes + fileSize > this.userQuotaBytes) {
         throw new StorageQuotaExceededError(this.userQuotaBytes, usedBytes, fileSize);
       }
@@ -76,8 +99,9 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
       return this.storageAdapter.uploadToId(normalizedParams);
     }
 
-    return this._withFolderUploadLock(userFolder, async () => {
-      const usedBytes = await this.storageAdapter.getUsage(userFolder);
+    const poolFolders = await this._resolvePoolFolders(userFolder);
+    return this._withFolderUploadLock(poolFolders[0], async () => {
+      const usedBytes = await this._sumUsageBytes(poolFolders);
       let replacedBytes = 0;
       try {
         replacedBytes = Number((await this.storageAdapter.read(normalizedParams.id || normalizedParams.key)).buffer?.length) || 0;

@@ -358,7 +358,7 @@ router.patch({
     if (req.body?.icon_data !== undefined) fields.iconData = req.body.icon_data;
     if (req.body?.header_image !== undefined) fields.headerImage = req.body.header_image;
     if (req.body?.visibility !== undefined) fields.visibility = normalizeVisibility(req.body.visibility);
-    if ((fields.name !== undefined && (!fields.name || fields.name.length > 100)) || (fields.description !== undefined && fields.description.length > 2000) || fields.visibility === null) {
+    if ((fields.name !== undefined && (!fields.name || fields.name.length > config.limits.groupNameLength)) || (fields.description !== undefined && fields.description.length > config.limits.groupDescriptionLength) || fields.visibility === null) {
       return res.status(400).json({ error: '更新内容が正しくありません。' });
     }
     const updated = await getDb(req).updateGroup(group.id, fields);
@@ -588,7 +588,7 @@ router.post({
 }, requireAuth, async (req, res) => {
   const name = String(req.body?.name || '').trim();
   const permissions = normalizePermissionList(req.body?.permissions);
-  if (!name || name.length > 50 || !permissions) return res.status(400).json({ error: 'ロール名または権限が正しくありません。' });
+  if (!name || name.length > config.limits.groupRoleNameLength || !permissions) return res.status(400).json({ error: 'ロール名または権限が正しくありません。' });
   if (name.toLowerCase() === 'owner') return res.status(400).json({ error: 'そのロール名は使用できません。' });
   try {
     const group = await getGroupOr404(req, res);

@@ -18,7 +18,7 @@ const wrap = fn => async (req, res) => {
     }
 };
 const ids = value => {
-    if (!Array.isArray(value) || value.length > 1000 || value.some(id => !Number.isSafeInteger(id) || id < 0)) fail(400, '招待ユーザーIDが正しくありません。');
+    if (!Array.isArray(value) || value.length > config.limits.callInviteMaxUsers || value.some(id => !Number.isSafeInteger(id) || id < 0)) fail(400, '招待ユーザーIDが正しくありません。');
     return [...new Set(value)];
 };
 const ice = () => Array.isArray(config.spaces?.iceServers) ? config.spaces.iceServers : [];
@@ -66,7 +66,7 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
     const inviteIds = ids(v.invite_ids || []);
     const speakers = ids(v.speaker_ids || []);
     const description = String(v.description || '').trim();
-    if (description.length > 2000) fail(400, '説明は2000文字以内にしてください。');
+    if (description.length > config.limits.callDescriptionLength) fail(400, `説明は${config.limits.callDescriptionLength}文字以内にしてください。`);
     const visibility = String(v.visibility || 'public').trim().toLowerCase();
     let groupId = null;
     if (visibility === 'group') {

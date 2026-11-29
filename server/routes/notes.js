@@ -6,6 +6,7 @@ const notesService = require('../services/CommunityNoteService');
 const { policy } = require('../services/ReputationService');
 const { trustRank } = require('../utils/reputationPolicy');
 const { canViewPost } = require('../utils/postVisibility');
+const config = require('../config');
 
 const router = api.createRouter({
   tag: 'notes',
@@ -23,9 +24,9 @@ function safeParsePositiveInt(value) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-const MAX_SOURCES = 10;
-const MAX_SOURCE_URL_LENGTH = 2048;
-const MAX_SOURCE_TITLE_LENGTH = 300;
+const MAX_SOURCES = config.limits.noteMaxSources;
+const MAX_SOURCE_URL_LENGTH = config.limits.noteSourceUrlLength;
+const MAX_SOURCE_TITLE_LENGTH = config.limits.noteSourceTitleLength;
 
 function normalizeSources(input) {
   if (!Array.isArray(input)) return [];
@@ -56,7 +57,7 @@ function normalizeReasonCodes(input, allowed) {
     const code = reasonCode(item);
     if (!code || !allowed.has(code) || codes.includes(code)) continue;
     codes.push(code);
-    if (codes.length >= 3) break;
+    if (codes.length >= config.limits.noteMaxReasonCodes) break;
   }
   return codes;
 }
@@ -194,7 +195,7 @@ router.get({
 // ノート一括取得（タイムライン表示時の投稿ごとの取得を1リクエストにまとめる）
 // 意味は投稿ごとの一覧取得と同一で、閲覧できない・存在しない投稿は
 // missing_post_ids に分けて返す。
-const MAX_BULK_POST_IDS = 50;
+const MAX_BULK_POST_IDS = config.limits.noteMaxBulkPostIds;
 
 router.post({
   path: '/notes/bulk',

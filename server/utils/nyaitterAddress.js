@@ -164,7 +164,7 @@ function normalizeHandleId(value) {
 function validateHandleId(value) {
 	const handle = normalizeHandleId(value);
 	if (handle === null) return null;
-	if (handle.length > 32) return 'HandleIDは32文字以内で入力してください';
+	if (handle.length > config.limits.handleIdLength) return `HandleIDは${config.limits.handleIdLength}文字以内で入力してください`;
 	if (!/^[\x21-\x7E]+$/.test(handle) || HANDLE_ID_FORBIDDEN.test(handle)) return 'HandleIDに使えない文字が含まれています';
 	if (/^\d+$/.test(handle)) return '数字だけのHandleIDは使えません';
 	return null;

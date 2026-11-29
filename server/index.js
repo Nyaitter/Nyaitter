@@ -901,6 +901,15 @@ if (API_ENDPOINT !== '/') {
 // ── Services & Server Bootstrap ────────────────────────────────────────────────
 const dbAdapter = createDatabaseAdapter();
 const storageAdapter = createStorageAdapter();
+if (typeof storageAdapter.setUsagePoolFoldersResolver === 'function') {
+    const { resolveStoragePoolUserIds } = require('./services/ImposterService');
+    storageAdapter.setUsagePoolFoldersResolver(async (folder) => {
+        const match = /^attachments\/(\d+)$/.exec(String(folder || ''));
+        if (!match) return [folder];
+        const poolIds = await resolveStoragePoolUserIds(dbAdapter, Number(match[1]));
+        return poolIds.length > 0 ? poolIds.map((id) => `attachments/${id}`) : [folder];
+    });
+}
 let operatorControl = null;
 let moderationScheduler = null;
 let pollExpirationScheduler = null;
