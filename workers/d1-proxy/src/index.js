@@ -5289,15 +5289,6 @@ export default {
 				return json(formatD1PollRow(created, [], userId));
 			}
 
-			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/poll$/)) {
-				const postId = Number(pathname.split('/')[2]);
-				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
-				const poll = await db.prepare('SELECT * FROM polls WHERE post_id = ?').bind(postId).first();
-				if (!poll) return json(null);
-				const { results: voteRows } = await db.prepare('SELECT * FROM poll_votes WHERE poll_id = ?').bind(poll.id).all();
-				return json(formatD1PollRow(poll, voteRows || [], currentUserId));
-			}
-
 			if (method === 'GET' && pathname.match(/^\/polls\/(\d+)$/)) {
 				const pollId = Number(pathname.split('/')[2]);
 				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
@@ -5307,19 +5298,19 @@ export default {
 				return json(formatD1PollRow(poll, voteRows || [], currentUserId));
 			}
 
-			if (method === 'GET' && pathname === '/polls/by-posts') {
-				const rawPostIds = url.searchParams.get('postIds') || '';
+			if (method === 'GET' && pathname === '/polls/by-ids') {
+				const rawPollIds = url.searchParams.get('pollIds') || '';
 				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
-				const postIds = rawPostIds.split(',').map(Number).filter(Number.isSafeInteger);
-				if (postIds.length === 0) return json([]);
+				const pollIds = rawPollIds.split(',').map(Number).filter(Number.isSafeInteger);
+				if (pollIds.length === 0) return json([]);
 
-				const placeholders = postIds.map(() => '?').join(', ');
-				const { results: polls } = await db.prepare(`SELECT * FROM polls WHERE post_id IN (${placeholders})`).bind(...postIds).all();
+				const placeholders = pollIds.map(() => '?').join(', ');
+				const { results: polls } = await db.prepare(`SELECT * FROM polls WHERE id IN (${placeholders})`).bind(...pollIds).all();
 				if (!polls || polls.length === 0) return json([]);
 
-				const pollIds = polls.map((p) => p.id);
-				const pollPlaceholders = pollIds.map(() => '?').join(', ');
-				const { results: allVotes } = await db.prepare(`SELECT * FROM poll_votes WHERE poll_id IN (${pollPlaceholders})`).bind(...pollIds).all();
+				const foundPollIds = polls.map((p) => p.id);
+				const pollPlaceholders = foundPollIds.map(() => '?').join(', ');
+				const { results: allVotes } = await db.prepare(`SELECT * FROM poll_votes WHERE poll_id IN (${pollPlaceholders})`).bind(...foundPollIds).all();
 
 				const votesByPoll = new Map();
 				for (const v of allVotes || []) {

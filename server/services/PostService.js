@@ -1,5 +1,6 @@
 const { extractViewContent } = require('../utils/viewContent');
 const { updateUserReaction } = require('../utils/UserReactionCache');
+const { generateAttachmentId, isValidAttachmentId } = require('../utils/attachments');
 
 class PostService {
   constructor({ dbAdapter, storageAdapter }) {
@@ -8,24 +9,38 @@ class PostService {
   }
 
   /**
-   * attachments は次の2形式を受け付ける。
-   * - raw files: { buffer, fileName, contentType }
-   * - アップロード済み: { id, url, type, name }
+   * attachments はポストに添付するすべての追加コンテンツで、ファイルに限定されない。
+   * 受け付ける形式:
+   * - raw files: { buffer, fileName, contentType, id? }
+   * - アップロード済みファイル: { id, key, type, name }
+   * - 投票: { id, type: 'poll' }。集計データへの参照 poll_id は作成後に付く。
    */
   async createPost({ userId, content, viewContent = null, tags = [], tagsGeneratedAt = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
     const attachmentData = [];
     const uploadedKeys = [];
+    const usedAttachmentIds = new Set();
+    const takeAttachmentId = (att) => {
+      const id = isValidAttachmentId(att.id) && !usedAttachmentIds.has(att.id)
+        ? att.id
+        : generateAttachmentId(usedAttachmentIds);
+      usedAttachmentIds.add(id);
+      return id;
+    };
     const normalizedViewContent = viewContent != null ? String(viewContent) : extractViewContent(content);
     const normalizedReplyControl = String(replyControl || reply_control || 'everyone');
 
     try {
       for (const att of attachments) {
-        // 先に /uploads で所有者検証済みの添付は、IDだけで投稿へ関連付ける。
-        // クライアントはURLを保持しないため、ここでURLを必須にすると二重アップロード扱いになって失敗する。
-        if (att.id) {
+        if (att.type === 'poll') {
+          attachmentData.push({ id: takeAttachmentId(att), type: 'poll' });
+          continue;
+        }
+
+        // 先に /uploads で所有者検証済みのファイルは、key の参照だけで投稿へ関連付ける。
+        if (att.key) {
           attachmentData.push({
-            id: att.id,
-            ...(att.url ? { url: att.url } : {}),
+            id: takeAttachmentId(att),
+            key: att.key,
             type: att.type || (att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file')),
             name: att.name || att.fileName || '添付ファイル',
             ...(att.mask ? { mask: true } : {}),
@@ -45,8 +60,8 @@ class PostService {
         });
         uploadedKeys.push(uploaded.id);
         attachmentData.push({
-          id: uploaded.id,
-          url: uploaded.url,
+          id: takeAttachmentId(att),
+          key: uploaded.id,
           type: att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'),
           name: att.fileName,
           ...(att.mask ? { mask: true } : {}),

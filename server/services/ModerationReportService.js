@@ -88,7 +88,7 @@ function attachmentKeys(attachments) {
     : attachments;
   if (!Array.isArray(parsed)) return [];
   return [...new Set(parsed
-    .map((attachment) => attachment && (attachment.id || attachment.key || null))
+    .map((attachment) => attachment && (attachment.key || null))
     .filter((key) => typeof key === 'string' && key.length > 0))];
 }
 

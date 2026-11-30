@@ -137,7 +137,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.groupDmUnreadTotalByMember = new Map(); // userId -> unread total
 		this.dmE2EKeys = new Map(); // userId -> { public_key, created_at, updated_at }
 		this.polls = new Map(); // pollId -> poll
-		this.pollByPostId = new Map(); // postId -> pollId
 		this.pollVotes = new Map(); // voteId -> vote
 		this.pollVoteIdsByPoll = new Map(); // pollId -> Set(voteId)
 		this.nextPollId = 1;
@@ -676,10 +675,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 			// 内部索引は文字列キーと数値キーの両方で引かれるため、両方に同じ実体を入れる。
 			this.polls.set(pollId, poll);
 			if (/^-?\d+$/.test(pollId)) this.polls.set(Number(pollId), poll);
-			if (poll.post_id != null) {
-				this.pollByPostId.set(poll.post_id, pollId);
-				this.pollByPostId.set(Number(poll.post_id), pollId);
-			}
 			this.pollVoteIdsByPoll.set(pollId, new Set());
 			if (/^-?\d+$/.test(pollId)) this.pollVoteIdsByPoll.set(Number(pollId), new Set());
 			const numericId = Number(pollId);
@@ -5356,18 +5351,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		this.polls.set(pollId, poll);
 		this.polls.set(String(pollId), poll);
-		this.pollByPostId.set(pId, pollId);
 		this.pollVoteIdsByPoll.set(pollId, new Set());
 		this.pollVoteIdsByPoll.set(String(pollId), new Set());
 
 		return this._formatPoll(poll, [], uId);
-	}
-
-	async getPollByPostId(postId, currentUserId = null) {
-		const pId = postId != null ? String(postId).trim() : '';
-		const pollId = this.pollByPostId.get(pId) ?? this.pollByPostId.get(Number(pId));
-		if (!pollId) return null;
-		return this.getPollById(pollId, currentUserId);
 	}
 
 	async getPollById(pollId, currentUserId = null) {
@@ -5381,15 +5368,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._formatPoll(poll, voteRows, currentUserId);
 	}
 
-	async getPollsByPostIds(postIds, currentUserId = null) {
+	async getPollsByIds(pollIds, currentUserId = null) {
 		const map = new Map();
-		for (const id of postIds || []) {
-			const pId = String(id).trim();
-			const pollId = this.pollByPostId.get(pId) ?? this.pollByPostId.get(Number(pId));
-			if (pollId) {
-				const formatted = await this.getPollById(pollId, currentUserId);
-				if (formatted) map.set(Number(pId) || pId, formatted);
-			}
+		for (const id of pollIds || []) {
+			const formatted = await this.getPollById(id, currentUserId);
+			if (formatted) map.set(String(id).trim(), formatted);
 		}
 		return map;
 	}

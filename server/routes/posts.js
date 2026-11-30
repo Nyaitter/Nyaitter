@@ -16,9 +16,8 @@ const {
 	serializePostsByIds,
 } = require('../utils/serialize');
 const {
-	isOwnedAttachmentKey,
-	normalizeContentType,
-} = require('../adapters/storage/safeStoragePath');
+	validateAttachmentReferences,
+} = require('../utils/attachments');
 const { getPublicUrl, getFrontendUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const {
 	canViewPost,
@@ -262,59 +261,6 @@ function collectPostContext(posts) {
 		authors,
 		mentionedIds: [...mentionedIds].filter((id) => Number.isInteger(id) && id > 0),
 	};
-}
-
-function decodeBase64File(value) {
-	if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0) {
-		throw new Error('Invalid base64 file data');
-	}
-	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
-		throw new Error('Invalid base64 file data');
-	}
-	return Buffer.from(value, 'base64');
-}
-
-function validateAttachmentReferences(attachments, userId) {
-	if (!Array.isArray(attachments)) {
-		throw new Error('attachments must be an array');
-	}
-
-	for (const attachment of attachments) {
-		if (!attachment || typeof attachment !== 'object') {
-			throw new Error('Invalid attachment');
-		}
-		if (attachment.type === 'poll') {
-			const options = Array.isArray(attachment.options) ? attachment.options : [];
-			if (options.length < 2) {
-				throw new Error('投票には最低2つの選択肢が必要です');
-			}
-			continue;
-		}
-		if (attachment.data !== undefined) {
-			// MIMEタイプはクライアント申告値を保存するだけで、形式による拒否は行わない。
-			normalizeContentType(attachment.contentType);
-			decodeBase64File(attachment.data);
-			continue;
-		}
-		if (typeof attachment.id !== 'string' || !isOwnedAttachmentKey(attachment.id, userId)) {
-			throw new Error('Attachment does not belong to the current user');
-		}
-		if (attachment.url !== undefined && !isValidAttachmentUrl(attachment.url)) {
-			throw new Error('Invalid attachment URL');
-		}
-	}
-}
-
-// javascript: やクレデンシャル付きURL・オープンリダイレクト系の値を拒否する。
-function isValidAttachmentUrl(value) {
-	if (typeof value !== 'string' || value.length === 0) return true;
-	if (value.startsWith('/')) return true;
-	try {
-		const url = new URL(value);
-		return url.protocol === 'https:' && !url.username && !url.password;
-	} catch (_) {
-		return false;
-	}
 }
 
 function createPostActionContext(req) {
