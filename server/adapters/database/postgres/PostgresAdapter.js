@@ -7280,24 +7280,6 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._formatPoll(rows[0], [], uId);
 	}
 
-	async getPollByPostId(postId, currentUserId = null) {
-		const pId = postId != null ? String(postId).trim() : '';
-		if (!/^[A-Za-z0-9_-]+$/.test(pId)) return null;
-
-		const { rows: pollRows } = await this.pool.query(
-			'SELECT * FROM polls WHERE post_id::text = $1',
-			[pId],
-		);
-		if (!pollRows[0]) return null;
-
-		const { rows: voteRows } = await this.pool.query(
-			'SELECT * FROM poll_votes WHERE poll_id::text = $1',
-			[String(pollRows[0].id)],
-		);
-
-		return this._formatPoll(pollRows[0], voteRows, currentUserId);
-	}
-
 	async getPollById(pollId, currentUserId = null) {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		if (!/^[A-Za-z0-9_-]+$/.test(pId)) return null;
@@ -7316,20 +7298,20 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._formatPoll(pollRows[0], voteRows, currentUserId);
 	}
 
-	async getPollsByPostIds(postIds, currentUserId = null) {
-		const ids = [...new Set((postIds || []).map((id) => String(id).trim()).filter((id) => /^[A-Za-z0-9_-]+$/.test(id)))];
+	async getPollsByIds(pollIds, currentUserId = null) {
+		const ids = [...new Set((pollIds || []).map((id) => String(id).trim()).filter((id) => /^[A-Za-z0-9_-]+$/.test(id)))];
 		if (ids.length === 0) return new Map();
 
 		const { rows: pollRows } = await this.pool.query(
-			'SELECT * FROM polls WHERE post_id::text = ANY($1::text[])',
+			'SELECT * FROM polls WHERE id::text = ANY($1::text[])',
 			[ids],
 		);
 		if (pollRows.length === 0) return new Map();
 
-		const pollIds = pollRows.map((r) => String(r.id));
+		const foundIds = pollRows.map((r) => String(r.id));
 		const { rows: voteRows } = await this.pool.query(
 			'SELECT * FROM poll_votes WHERE poll_id::text = ANY($1::text[])',
-			[pollIds],
+			[foundIds],
 		);
 
 		const votesByPollId = new Map();
@@ -7342,7 +7324,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const map = new Map();
 		for (const pollRow of pollRows) {
 			const formatted = this._formatPoll(pollRow, votesByPollId.get(String(pollRow.id)) || [], currentUserId);
-			if (formatted) map.set(Number(pollRow.post_id) || pollRow.post_id, formatted);
+			if (formatted) map.set(String(pollRow.id), formatted);
 		}
 		return map;
 	}

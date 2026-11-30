@@ -105,7 +105,7 @@ function formatUserDisplayId(author) {
 function isVideoAttachment(att) {
 	if (!att) return false;
 	const type = String(att.type || att.contentType || '').toLowerCase();
-	const name = String(att.name || att.filename || att.url || '').toLowerCase();
+	const name = String(att.name || '').toLowerCase();
 	return (
 		type.startsWith('video/') ||
 		type === 'video' ||
@@ -116,7 +116,7 @@ function isVideoAttachment(att) {
 function isAudioAttachment(att) {
 	if (!att) return false;
 	const type = String(att.type || att.contentType || '').toLowerCase();
-	const name = String(att.name || att.filename || att.url || '').toLowerCase();
+	const name = String(att.name || '').toLowerCase();
 	return (
 		type.startsWith('audio/') ||
 		type === 'audio' ||
@@ -127,7 +127,7 @@ function isAudioAttachment(att) {
 function isImageAttachment(att) {
 	if (!att) return false;
 	const type = String(att.type || att.contentType || '').toLowerCase();
-	const name = String(att.name || att.filename || att.url || '').toLowerCase();
+	const name = String(att.name || '').toLowerCase();
 	return (
 		type.startsWith('image/') ||
 		type === 'image' ||
@@ -147,7 +147,7 @@ function extractMediaAttachments(attachments, publicUrl) {
 		if (typeof att === 'string') {
 			rawUrl = att;
 		} else {
-			rawUrl = att.url || (att.id || att.file_id || att.fileId ? `/user_files/${encodeURIComponent(att.id || att.file_id || att.fileId)}` : null);
+			rawUrl = att.key ? `/user_files/${encodeURIComponent(att.key)}` : null;
 		}
 		const fullUrl = resolveMediaUrl(rawUrl, publicUrl);
 		if (!fullUrl) continue;
@@ -156,19 +156,19 @@ function extractMediaAttachments(attachments, publicUrl) {
 			videos.push({
 				url: fullUrl,
 				contentType: (att && typeof att === 'object' && att.contentType) || (fullUrl.endsWith('.webm') ? 'video/webm' : 'video/mp4'),
-				name: (att && typeof att === 'object' && (att.name || att.filename)) || 'video',
+				name: (att && typeof att === 'object' && (att.name)) || 'video',
 			});
 		} else if (isAudioAttachment(att)) {
 			audios.push({
 				url: fullUrl,
 				contentType: (att && typeof att === 'object' && att.contentType) || 'audio/mpeg',
-				name: (att && typeof att === 'object' && (att.name || att.filename)) || 'audio',
+				name: (att && typeof att === 'object' && (att.name)) || 'audio',
 			});
 		} else if (isImageAttachment(att) || (att && !att.type)) {
 			images.push({
 				url: fullUrl,
 				contentType: (att && typeof att === 'object' && att.contentType) || 'image/jpeg',
-				name: (att && typeof att === 'object' && (att.name || att.filename)) || 'image',
+				name: (att && typeof att === 'object' && (att.name)) || 'image',
 			});
 		}
 	}

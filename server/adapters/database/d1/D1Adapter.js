@@ -2536,27 +2536,21 @@ class D1Adapter extends DatabaseAdapter {
 		return this._write('/polls', payload);
 	}
 
-	async getPollByPostId(postId, currentUserId = null) {
-		return this._read(this._query(`/posts/${requireId(postId, 'postId')}/poll`, {
-			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
-		}), { cacheSeconds: 0 });
-	}
-
 	async getPollById(pollId, currentUserId = null) {
 		return this._read(this._query(`/polls/${requireId(pollId, 'pollId')}`, {
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
 		}), { cacheSeconds: 0 });
 	}
 
-	async getPollsByPostIds(postIds, currentUserId = null) {
-		const res = await this._read(this._query('/polls/by-posts', {
-			postIds: (postIds || []).map(Number).join(','),
+	async getPollsByIds(pollIds, currentUserId = null) {
+		const res = await this._read(this._query('/polls/by-ids', {
+			pollIds: (pollIds || []).map((id) => String(id).trim()).filter(Boolean).join(','),
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
 		}), { cacheSeconds: 0 });
 		const map = new Map();
 		if (Array.isArray(res)) {
 			for (const p of res) {
-				if (p && p.post_id) map.set(Number(p.post_id), p);
+				if (p && p.id != null) map.set(String(p.id), p);
 			}
 		}
 		return map;

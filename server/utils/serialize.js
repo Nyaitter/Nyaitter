@@ -850,10 +850,14 @@ async function serializePostsBatch(
 
 	const allPostIds = allPosts.map((p) => Number(p.id)).filter((id) => Number.isInteger(id) && id > 0);
 
-	const [additionalUsers, metrics, pollsByPostId, followSnapshot, rawNotesByPostId] = await Promise.all([
+	const pollIds = [...new Set(allPosts.flatMap((p) => (Array.isArray(p.attachments) ? p.attachments : [])
+		.filter((a) => a && a.type === 'poll' && a.poll_id !== undefined)
+		.map((a) => String(a.poll_id))))];
+
+	const [additionalUsers, metrics, pollsById, followSnapshot, rawNotesByPostId] = await Promise.all([
 		fetchUsersByIds(db, missingAuthorIds),
 		fetchPostMetrics(db, allPosts, currentUserId, knownViewer),
-		typeof db.getPollsByPostIds === 'function' ? db.getPollsByPostIds(allPostIds, currentUserId) : new Map(),
+		typeof db.getPollsByIds === 'function' ? db.getPollsByIds(pollIds, currentUserId) : new Map(),
 		(followingCheckAuthorIds.length > 0 && typeof db.getFollowRelationshipSnapshot === 'function')
 			? db.getFollowRelationshipSnapshot(normalizedViewerId, followingCheckAuthorIds)
 			: null,
@@ -1097,8 +1101,16 @@ async function serializePostsBatch(
 		}
 
 		const brief = getBriefUser(author);
+		// 投票アタッチメントには、集計済みの投票データをその場で結び付ける。
+		const serializedAttachments = (Array.isArray(base.attachments) ? base.attachments : []).map((attachment) => {
+			if (attachment && attachment.type === 'poll' && attachment.poll_id !== undefined) {
+				return { ...attachment, poll: pollsById.get(String(attachment.poll_id)) || null };
+			}
+			return attachment;
+		});
 		const serialized = {
 			...base,
+			attachments: serializedAttachments,
 			// 年齢による mask は通常のクッションと区別がつかないよう mask へ畳む。
 			mask: !!base.mask || ageFields.age_penalty === 'mask',
 			mask_reason: (!!base.mask || ageFields.age_penalty === 'mask') ? (base.mask_reason || null) : null,
@@ -1128,7 +1140,6 @@ async function serializePostsBatch(
 			// 毎回投稿から読み直す。
 			recommendation_penalty: Math.max(0, Math.min(1, Number(post.recommendation_penalty ?? post.recommendationPenalty) || 0)),
 			age_rating: ageFields.age_rating,
-			poll: pollsByPostId.get(postId) || null,
 			community_notes: noteSummariesByPostId.get(postId)?.notes || [],
 			community_notes_eligible: noteSummariesByPostId.get(postId)?.eligible || false,
 		};
