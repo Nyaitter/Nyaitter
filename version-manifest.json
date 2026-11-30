@@ -251,7 +251,7 @@
     "server/utils/serialize.js": "6694725ad4969549169b4f364eb425d80d2333d58fb625070907b9a2ee416f56",
     "server/utils/settingFormats.js": "956cb6912f89f23cb86c2cef3bcd9224b05475cec95beb5e435501e73578a695",
     "server/utils/textLanguage.js": "6b5c0af16639119ea552491a93d163561db4e65d2b5b4087225d746b3675e9b5",
-    "server/utils/viewContent.js": "886992e4a7124fe2051fc12a63dd5be4cc9958bb9b188db802e6015ae049393e",
+    "server/utils/viewContent.js": "463b9bbe10ce429ce96f920968531d7c068679c3fa164b8eceeff3d0835d4931",
     "workers/d1-proxy/README.md": "fe5de1e1c86dabb9e2bdb3c49e13b18f9e1e03e81b26dd6eaa94eb9978b20a17",
     "workers/d1-proxy/migrations/0001_initial_schema.sql": "c29702dfd38a9c6d4a1b97b705541b94d6368b708332ffe968eb63a43806d28f",
     "workers/d1-proxy/migrations/0002_add_post_keywords.sql": "db6f0a9c0c397cbceb85fd2ddfdeb7eee0e5ba2836cae9cb417e4a53212443a8",
