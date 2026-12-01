@@ -68,6 +68,32 @@ function headers(provider) {
 //      | { role: 'assistant', text?, toolCalls?: [{ id?, name, args }] }
 //      | { role: 'tool', results: [{ id?, name, result }], text?, images? }
 // tools: [{ name, description, parameters }]（parameters は JSON Schema）
+// 一部のルーターはツール呼び出しを構造化フィールドではなく本文の JSON として
+// 返す。その形もツール呼び出しとして読み取る。
+function toolCallsFromContent(content) {
+  if (typeof content !== 'string') return [];
+  let text = content.trim();
+  const fence = /^```[^\n]*\n([\s\S]*?)\n?```$/.exec(text);
+  if (fence) text = fence[1].trim();
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return []; }
+  const entries = Array.isArray(parsed) ? parsed : [parsed];
+  const calls = [];
+  for (const entry of entries) {
+    const fn = entry && typeof entry === 'object'
+      ? (entry.function && typeof entry.function === 'object' ? entry.function : entry)
+      : null;
+    if (!fn || typeof fn.name !== 'string' || !fn.name) return [];
+    let args = fn.arguments !== undefined ? fn.arguments : fn.parameters;
+    if (typeof args === 'string') {
+      try { args = JSON.parse(args); } catch { return []; }
+    }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return [];
+    calls.push({ id: typeof entry.id === 'string' ? entry.id : null, name: fn.name, args });
+  }
+  return calls;
+}
+
 function parseToolCalls(response) {
   const calls = [];
   const message = response?.choices?.[0]?.message;
@@ -100,6 +126,7 @@ function parseToolCalls(response) {
       }
     }
   }
+  if (!calls.length) calls.push(...toolCallsFromContent(message?.content));
   return calls;
 }
 
@@ -419,6 +446,9 @@ class AiService {
             parameters: tool.parameters || { type: 'object', properties: {} },
           })),
         }];
+        if (typeof request.toolChoice === 'string' && request.toolChoice) {
+          payload.toolConfig = { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [request.toolChoice] } };
+        }
       }
       return requestJson(`${baseUrl(provider)}/models/${encodeURIComponent(String(model).replace(/^models\//, ''))}:generateContent`, {
         method: 'POST', headers: headers(provider),
@@ -444,6 +474,9 @@ class AiService {
           parameters: tool.parameters || { type: 'object', properties: {} },
         },
       }));
+      if (typeof request.toolChoice === 'string' && request.toolChoice) {
+        body.tool_choice = { type: 'function', function: { name: request.toolChoice } };
+      }
     }
     const reasoningEffort = modelOmitsReasoningEffort(model) ? null : resolveReasoningEffort(request.reasoningEffort);
     if (reasoningEffort) body.reasoning_effort = reasoningEffort;

@@ -1,10 +1,10 @@
 'use strict';
 
-const { getAiService } = require('./ai/AiService');
+const { getAiService, parseToolCalls } = require('./ai/AiService');
 const { extractAiText, textHash } = require('../utils/textLanguage');
 
-const REQUEST_TIMEOUT_MS = 30_000;
-const ROUTING_TIMEOUT_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 90_000;
+const ROUTING_TIMEOUT_MS = 180_000;
 const RESULT_CACHE_LIMIT = 200;
 const MAX_DIRECTION_LENGTH = 500;
 const MAX_NAME_LENGTH = 64;
@@ -18,6 +18,11 @@ function stripOuterFence(text) {
   const trimmed = String(text || '').trim();
   const match = /^```[^\n]*\n([\s\S]*?)\n?```$/.exec(trimmed);
   return match ? match[1].trim() : trimmed;
+}
+
+function responseTruncated(response) {
+  return response?.choices?.[0]?.finish_reason === 'length'
+    || response?.candidates?.[0]?.finishReason === 'MAX_TOKENS';
 }
 
 class DecorationsService {
@@ -132,7 +137,7 @@ class DecorationsService {
     });
   }
 
-  _system(job) {
+  _system(job, toolMode) {
     const list = job.decorations.map((entry) => `- ${entry.name}: ${entry.format}`).join('\n');
     return [
       'Decorate the user\'s text with the decorations listed below, following the direction.',
@@ -140,7 +145,9 @@ class DecorationsService {
       'Preserve the meaning of the text exactly. Never change facts, numbers, proper nouns, or claims.',
       'You may adjust line breaks and word order when it makes the text easier to read.',
       'Write the whole text; do not leave out or summarize any part of it.',
-      'Output only the decorated text. Do not add explanations, comments, quotation marks, or code fences around it.',
+      toolMode
+        ? 'Report the result by calling the submit_decoration tool with decorated_text set to the decorated text.'
+        : 'Output only the decorated text. Do not add explanations, comments, quotation marks, or code fences around it.',
       '',
       `Direction: ${job.direction}`,
       '',
@@ -149,23 +156,58 @@ class DecorationsService {
     ].join('\n');
   }
 
-  async _run(job) {
+  // 結果はツール呼び出しで受け取る。本文フィールドにはモデルの思考がそのまま
+  // 入って返ることがあるため、ツール形式では本文を結果として採用しない。
+  async _generateDecoration(job) {
+    const request = {
+      provider: this.config.provider || 'auto',
+      model: this.config.model || undefined,
+      reasoningEffort: this.config.reasoningEffort || undefined,
+      text: job.text,
+      maxOutputTokens: 8192,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+      routingTimeoutMs: ROUTING_TIMEOUT_MS,
+    };
     let response;
+    let toolMode = true;
     try {
       response = await this.ai.generate({
-        provider: this.config.provider || 'auto',
-        model: this.config.model || undefined,
-        reasoningEffort: this.config.reasoningEffort || undefined,
-        system: this._system(job),
-        text: job.text,
-        maxOutputTokens: 2048,
-        timeoutMs: REQUEST_TIMEOUT_MS,
-        routingTimeoutMs: ROUTING_TIMEOUT_MS,
+        ...request,
+        system: this._system(job, true),
+        tools: [{
+          name: 'submit_decoration',
+          description: 'Report the decorated text.',
+          parameters: {
+            type: 'object',
+            properties: {
+              decorated_text: { type: 'string', description: 'The decorated text' },
+            },
+            required: ['decorated_text'],
+          },
+        }],
+        toolChoice: 'submit_decoration',
       });
+    } catch (error) {
+      if (!error || error.code !== 'AI_CAPABILITY') throw error;
+      toolMode = false;
+      response = await this.ai.generate({ ...request, system: this._system(job, false) });
+    }
+    if (toolMode) {
+      if (responseTruncated(response)) return '';
+      const call = parseToolCalls(response).find((entry) => entry.name === 'submit_decoration');
+      return call ? stripOuterFence(call.args.decorated_text) : '';
+    }
+    return stripOuterFence(extractAiText(response));
+  }
+
+  async _run(job) {
+    let decorated;
+    try {
+      decorated = await this._generateDecoration(job);
+      if (!decorated) decorated = await this._generateDecoration(job);
     } catch (error) {
       throw serviceError(502, '装飾に失敗しました');
     }
-    const decorated = stripOuterFence(extractAiText(response));
     if (!decorated) throw serviceError(502, '装飾に失敗しました');
     return { text: decorated };
   }
