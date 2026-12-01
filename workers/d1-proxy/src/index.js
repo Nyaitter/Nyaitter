@@ -1021,11 +1021,17 @@ export default {
 						targetLanguage: String(body.targetLanguage || ''),
 						translatedText: String(body.translatedText || ''),
 					};
-					const id = String(body.id || crypto.randomUUID());
 					const terms = Array.isArray(body.terms) ? body.terms.map((term) => String(term)) : [];
+					const existing = await db.prepare('SELECT id FROM translations WHERE source_hash = ? AND target_language = ? LIMIT 1')
+						.bind(String(body.sourceHash || ''), row.targetLanguage).first();
+					const id = existing ? String(existing.id) : String(body.id || crypto.randomUUID());
+					const write = existing
+						? db.prepare('UPDATE translations SET source_text = ?, source_normalized = ?, norm_length = ?, bigram_count = ?, source_language = ?, translated_text = ? WHERE id = ?')
+							.bind(row.sourceText, row.sourceNormalized, row.sourceNormalized.length, Number(body.bigramCount) || 0, row.sourceLanguage, row.translatedText, id)
+						: db.prepare('INSERT INTO translations (id, source_hash, source_text, source_normalized, norm_length, bigram_count, source_language, target_language, translated_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+							.bind(id, String(body.sourceHash || ''), row.sourceText, row.sourceNormalized, row.sourceNormalized.length, Number(body.bigramCount) || 0, row.sourceLanguage, row.targetLanguage, row.translatedText, Number(body.createdAt) || Date.now());
 					const statements = [
-						db.prepare('INSERT INTO translations (id, source_hash, source_text, source_normalized, norm_length, bigram_count, source_language, target_language, translated_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
-							.bind(id, String(body.sourceHash || ''), row.sourceText, row.sourceNormalized, row.sourceNormalized.length, Number(body.bigramCount) || 0, row.sourceLanguage, row.targetLanguage, row.translatedText, Number(body.createdAt) || Date.now()),
+						write,
 						...terms.map((term) => db.prepare('INSERT INTO translation_terms (translation_id, term) VALUES (?, ?) ON CONFLICT DO NOTHING').bind(id, term)),
 					];
 					await db.batch(statements);
@@ -3239,7 +3245,7 @@ export default {
 				const postId = Number(pathname.split('/')[2]);
 				const body = await request.json();
 				const now = new Date(body.now || Date.now()).toISOString();
-				const published = await db.prepare('UPDATE posts SET scheduled_at = NULL, created_at = ? WHERE id = ? AND scheduled_at IS NOT NULL AND scheduled_at <= ? RETURNING *').bind(now, postId, now).first();
+				const published = await db.prepare('UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = ? AND scheduled_at IS NOT NULL AND scheduled_at <= ? RETURNING *').bind(postId, now).first();
 				if (published?.reply_to) await db.prepare('UPDATE posts SET reply_count = reply_count + 1 WHERE id = ?').bind(published.reply_to).run();
 				if (published?.repost_to) await db.prepare('UPDATE posts SET repost_count = repost_count + 1 WHERE id = ?').bind(published.repost_to).run();
 				if (published) await adjustUserKeywordAffinitiesForTags(db, Number(published.user_id), normalizePostTags(published.tags), 1);

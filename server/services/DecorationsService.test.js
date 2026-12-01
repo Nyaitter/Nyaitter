@@ -88,6 +88,26 @@ test('待ちが長すぎる場合は打ち切る', async () => {
   await first;
 });
 
+test('同じ入力はキャッシュから返し、生成は1回だけ', async () => {
+  const { ai, state } = makeAi();
+  const service = makeService(ai);
+  const input = { text: '大事な文', direction: '読みやすく', decorations: LIST };
+  const first = await service.decorate(input);
+  const second = await service.decorate(input);
+  assert.equal(first.text, '**大事な文**');
+  assert.equal(second.text, first.text);
+  assert.equal(state.calls, 1);
+});
+
+test('処理中の同じ入力は1回の生成を共有する', async () => {
+  const { ai, state } = makeAi({ delayMs: 60 });
+  const service = makeService(ai);
+  const input = { text: '大事な文', direction: '読みやすく', decorations: LIST };
+  const [a, b] = await Promise.all([service.decorate(input), service.decorate(input)]);
+  assert.equal(a.text, b.text);
+  assert.equal(state.calls, 1);
+});
+
 test('プロバイダの失敗は 502 で返す', async () => {
   const { ai } = makeAi({ fail: true });
   const service = makeService(ai);

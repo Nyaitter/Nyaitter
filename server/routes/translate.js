@@ -38,10 +38,10 @@ router.post({
   try {
     if (Array.isArray(body.texts)) {
       if (body.texts.length > MAX_BATCH) return res.status(400).json({ error: '一度に翻訳できる数を超えています' });
-      const translations = [];
-      for (const text of body.texts) {
-        translations.push(toResponse(await service.translate({ text, targetLanguage, sourceLanguage })));
-      }
+      // サービス側で同時実行数と重複が制御されるため、バッチは並列に流す。
+      const translations = await Promise.all(body.texts.map(async (text) => (
+        toResponse(await service.translate({ text, targetLanguage, sourceLanguage }))
+      )));
       return res.json({ translations });
     }
     const result = await service.translate({ text: body.text, targetLanguage, sourceLanguage });

@@ -558,15 +558,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			translatedText: String(record.translatedText),
 			createdAt: Date.now(),
 		};
-		const inserted = await this.pool.query(
-			'INSERT INTO translations (id, source_hash, source_text, source_normalized, norm_length, bigram_count, source_language, target_language, translated_text, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING RETURNING id',
+		const upserted = await this.pool.query(
+			`INSERT INTO translations (id, source_hash, source_text, source_normalized, norm_length, bigram_count, source_language, target_language, translated_text, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			 ON CONFLICT (source_hash, target_language) DO UPDATE SET source_text = EXCLUDED.source_text, source_normalized = EXCLUDED.source_normalized, norm_length = EXCLUDED.norm_length, bigram_count = EXCLUDED.bigram_count, source_language = EXCLUDED.source_language, translated_text = EXCLUDED.translated_text
+			 RETURNING id`,
 			[row.id, row.sourceHash, row.sourceText, row.sourceNormalized, row.normLength, row.bigramCount, row.sourceLanguage, row.targetLanguage, row.translatedText, row.createdAt],
 		);
 		const terms = Array.isArray(record.terms) ? record.terms : [];
-		if (inserted.rowCount && terms.length) {
+		const translationId = upserted.rows[0]?.id || row.id;
+		if (terms.length) {
 			await this.pool.query(
 				'INSERT INTO translation_terms (translation_id, term) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING',
-				[row.id, terms],
+				[translationId, terms],
 			);
 		}
 		return row;
@@ -3690,7 +3693,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
 		return this._withTransaction(async client => {
-			const { rows } = await client.query('UPDATE posts SET scheduled_at = NULL, created_at = $2 WHERE id = $1 AND scheduled_at IS NOT NULL AND scheduled_at <= $2 RETURNING *', [Number(postId), now]);
+			const { rows } = await client.query('UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = $1 AND scheduled_at IS NOT NULL AND scheduled_at <= $2 RETURNING *', [Number(postId), now]);
 			const post = normalizePostRow(rows[0]);
 			if (!post) return null;
 			if (post.replyTo) await client.query('UPDATE posts SET reply_count = reply_count + 1 WHERE id = $1', [post.replyTo]);

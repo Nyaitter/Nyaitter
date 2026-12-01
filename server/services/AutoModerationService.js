@@ -236,11 +236,14 @@ class AutoModerationService {
         );
         this.pendingJobsByPostId.set(job.postId, job);
         this.queue.push(job);
-        if (this.queue.length - this.queueHead <= 1 && this.activeCount <= 1) {
-          const waitMs = Number(error?.statusCode) === 429
-            ? RATE_LIMIT_BACKOFF_MS
-            : ERROR_BACKOFF_MS;
+        if (Number(error?.statusCode) === 429) {
+          const retryAfterMs = Number(error?.retryAfterMs);
+          const waitMs = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+            ? Math.min(retryAfterMs, RATE_LIMIT_BACKOFF_MS)
+            : RATE_LIMIT_BACKOFF_MS;
           await delay(waitMs);
+        } else if (this.queue.length - this.queueHead <= 1 && this.activeCount <= 1) {
+          await delay(ERROR_BACKOFF_MS);
         }
       }
       if (this.queueHead > 64 && this.queueHead * 2 >= this.queue.length) {
