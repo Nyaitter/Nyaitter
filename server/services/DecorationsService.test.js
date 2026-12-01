@@ -170,3 +170,65 @@ test('プロバイダの失敗は 502 で返す', async () => {
     (e) => e.status === 502,
   );
 });
+
+function toolResponseRaw(decorated) {
+  return {
+    choices: [{
+      finish_reason: 'stop',
+      message: {
+        content: MONOLOGUE,
+        tool_calls: [{
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'submit_decoration', arguments: JSON.stringify({ decorated_text: decorated }) },
+        }],
+      },
+    }],
+  };
+}
+
+function makeScriptedAi(outputs) {
+  const state = { calls: 0, requests: [] };
+  const ai = {
+    generate: async (request) => {
+      state.calls += 1;
+      state.requests.push(request);
+      return toolResponseRaw(outputs[Math.min(state.calls - 1, outputs.length - 1)]);
+    },
+  };
+  return { ai, state };
+}
+
+const BROKEN = '[sparkle]大事[/sparkle]な[grad=red orange yellow]文[/grad]と[bg=lightblue]色[/bg]、[animate=pulse]要点[/animate]';
+const FIXED = '[color=red]大事[/color]な[grad=red orange]文[/grad]と[bg=white]色[/bg]、[weight=1.5]要点[/weight]';
+
+test('無効な ND は問題点を伝えて再提出させ、直った本文を返す', async () => {
+  const { ai, state } = makeScriptedAi([BROKEN, FIXED]);
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文と色、要点', direction: '目を引く', decorations: LIST });
+  assert.equal(result.text, FIXED);
+  assert.equal(state.calls, 2);
+  const revision = state.requests[1];
+  assert.equal(revision.text, BROKEN);
+  assert.ok(revision.system.includes('[sparkle]'));
+  assert.ok(revision.system.includes('[grad=red orange yellow]'));
+  assert.ok(revision.system.includes('[bg=lightblue]'));
+  assert.ok(revision.system.includes('[animate=pulse]'));
+});
+
+test('再提出でも直らなければ、最後の本文をそのまま返す', async () => {
+  const { ai, state } = makeScriptedAi([BROKEN]);
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文と色、要点', direction: '目を引く', decorations: LIST });
+  assert.equal(result.text, BROKEN);
+  assert.equal(state.calls, 3);
+});
+
+test('定義済みオブジェクトへの animate は問題にしない', async () => {
+  const animated = '[object=hero]**文**[/object][animate=hero]光る[/animate]';
+  const { ai, state } = makeScriptedAi([animated]);
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '文', direction: '目を引く', decorations: LIST });
+  assert.equal(result.text, animated);
+  assert.equal(state.calls, 1);
+});
