@@ -1,1 +1,12 @@
-{"name": "nyaitter-server", "include": ["**"]}
+{
+  "composition": [
+    {
+      "name": "nyaitter/nyarkdown",
+      "version": "d7f2859ef9f6f80c0996c9e936c2ac888f93b82b68a2714b9fb57724a17c4355"
+    }
+  ],
+  "include": [
+    "**"
+  ],
+  "name": "nyaitter-server"
+}

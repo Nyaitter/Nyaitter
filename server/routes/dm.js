@@ -9,6 +9,7 @@ const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const config = require('../config');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
+const { countEffectiveCharacters } = require('../utils/nyarkdown');
 
 const router = api.createRouter({
 	tag: 'dm',
@@ -292,7 +293,7 @@ function normalizeClientMessage(message, userId) {
 		};
 	}
 
-	if (content && !isWithinRange(content.length, config.limits.dmContentLength)) {
+	if (content && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		throw new Error(lengthError('DM content', config.limits.dmContentLength));
 	}
 	if (!content && (!attachments || attachments.length === 0)) {
@@ -437,7 +438,7 @@ function validateMessageHistoryUpdate(existingMessages, requestedMessages, userI
 		}
 		validatedDmAttachments(message);
 		const content = String(message.content || '').trim();
-		if (content && !message.e2e && !isWithinRange(content.length, config.limits.dmContentLength)) {
+		if (content && !message.e2e && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 			throw new Error(lengthError('DM content', config.limits.dmContentLength));
 		}
 	}
@@ -1151,7 +1152,7 @@ router.patch({
 	const { dmId, messageId } = req.params;
 	const userId = Number(req.user.id);
 	const content = req.body?.content;
-	if (typeof content !== 'string' || !content.trim() || !isWithinRange(content.trim().length, config.limits.dmContentLength)) {
+	if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		return res.status(400).json({ error: lengthError('DM content', config.limits.dmContentLength) });
 	}
 	try {
