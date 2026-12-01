@@ -5,10 +5,8 @@ const assert = require('node:assert/strict');
 const { countEffectiveCharacters } = require('./nyarkdown');
 const { isWithinRange } = require('./settingFormats');
 
-const RANGE = { min: null, max: 10 };
-
-test('装飾コードは文字数に数えない', () => {
-	assert.equal(countEffectiveCharacters('[color=red]あいうえお[/color]'), 5);
+test('装飾コードは 1/3 だけ数える', () => {
+	assert.equal(countEffectiveCharacters('[color=red]あいうえお[/color]'), 12);
 	assert.equal(countEffectiveCharacters('**あ** *い* ~~う~~'), 5);
 });
 
@@ -32,12 +30,14 @@ test('コードの中身は数える', () => {
 });
 
 test('装飾で生の長さが上限を超えても有効文字数が範囲内なら通る', () => {
-	const content = '[color=red]あいうえおかきくけこ[/color]';
-	assert.ok(content.length > RANGE.max);
-	assert.equal(isWithinRange(countEffectiveCharacters(content), RANGE), true);
+	const range = { min: null, max: 12 };
+	const content = '[color=red]あいうえお[/color]';
+	assert.ok(content.length > range.max);
+	assert.equal(isWithinRange(countEffectiveCharacters(content), range), true);
 });
 
 test('有効文字数が上限を超えたら通らない', () => {
-	const content = '[color=red]あいうえおかきくけこさ[/color]';
-	assert.equal(isWithinRange(countEffectiveCharacters(content), RANGE), false);
+	const range = { min: null, max: 12 };
+	const content = '[color=red]あいうえおか[/color]';
+	assert.equal(isWithinRange(countEffectiveCharacters(content), range), false);
 });

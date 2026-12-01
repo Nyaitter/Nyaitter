@@ -3314,6 +3314,7 @@ function countEffectiveCharacters(input) {
     );
     return restoreText(substituted).length;
   };
+  let decorationCodeLength = 0;
   const countTextRun = (run) => {
     let count = 0;
     let previousIndex = 0;
@@ -3332,7 +3333,8 @@ function countEffectiveCharacters(input) {
         valid = Boolean(name && parsedValue !== null && directiveCount < 24);
         if (valid) directiveCount += 1;
       }
-      if (!valid) count += countPlainRun(match[0]);
+      if (valid) decorationCodeLength += match[0].length;
+      else count += countPlainRun(match[0]);
       previousIndex = pattern.lastIndex;
     }
     return count + countPlainRun(run.slice(previousIndex));
@@ -3709,7 +3711,7 @@ ${lines[i]}`;
     const definition = footnoteDefs.get(footnoteOrder[i]);
     if (definition !== void 0) total += countInline(definition);
   }
-  return total;
+  return total + Math.ceil(decorationCodeLength / 3);
 }
 
 // src/animation.js
