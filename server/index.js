@@ -58,6 +58,7 @@ const { configureNotificationDelivery } = require('./services/NotificationDelive
 const { startModerationAssignmentScheduler } = require('./services/ModerationAssignmentScheduler');
 const { AutoModerationService } = require('./services/AutoModerationService');
 const { TranslationService } = require('./services/TranslationService');
+const { DecorationsService } = require('./services/DecorationsService');
 const { startPollExpirationScheduler } = require('./services/PollExpirationScheduler');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
@@ -536,6 +537,7 @@ const restRoutes = [
     ['uploads', require('./routes/uploads')],
     ['url-cards', require('./routes/urlCards')],
     ['translate', require('./routes/translate')],
+    ['decorations', require('./routes/decorations')],
     ['ranking', require('./routes/ranking')],
     ['ui', require('./routes/ui')],
     ['dm', require('./routes/dm')],
@@ -947,6 +949,13 @@ const translationService = new TranslationService({
     dbAdapter,
     translationConfig: config.translation,
 });
+const decorationsService = new DecorationsService({
+    decorationsConfig: {
+        ...config.decorations,
+        maxTextLength: config.limits.decorationsTextLength?.max,
+        maxListLength: config.limits.decorationsListLength,
+    },
+});
 const postActionQueue = new PostActionQueue();
 const postKeywordBackfillQueue = new PostActionQueue({ maxPendingJobs: 2000 });
 const readOnlyRequestQueue = new ReadOnlyRequestQueue({ concurrency: 5, maxPending: 100, maxWaitMs: 15000 });
@@ -963,6 +972,7 @@ app.locals.pushNotificationService = pushNotificationService;
 app.locals.moderationReportService = moderationReportService;
 app.locals.autoModerationService = autoModerationService;
 app.locals.translationService = translationService;
+app.locals.decorationsService = decorationsService;
 app.locals.postActionQueue = postActionQueue;
 app.locals.readOnlyRequestQueue = readOnlyRequestQueue;
 app.locals.postKeywordBackfillQueue = postKeywordBackfillQueue;

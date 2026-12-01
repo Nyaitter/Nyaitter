@@ -724,6 +724,27 @@ const config = {
       50,
       1,
     ),
+    decorationsTextLength: maximumRangeSetting(
+      'decorations text length',
+      ['NYAITTER_LIMIT_DECORATIONS_TEXT_LENGTH'],
+      ['limits.decorationsTextLength'],
+      [],
+      '..1000',
+    ),
+    decorationsListLength: exactIntegerSetting(
+      'decorations list length',
+      ['NYAITTER_LIMIT_DECORATIONS_LIST_LENGTH'],
+      ['limits.decorationsListLength'],
+      100,
+      1,
+    ),
+    decorationsRatePerMinute: exactIntegerSetting(
+      'decorations rate per minute',
+      ['NYAITTER_LIMIT_DECORATIONS_RATE_PER_MINUTE'],
+      ['limits.decorationsRatePerMinute'],
+      10,
+      1,
+    ),
     postMaxTags: exactIntegerSetting(
       'post max tags',
       ['NYAITTER_LIMIT_POST_MAX_TAGS'],
@@ -1117,6 +1138,29 @@ const config = {
         1,
       ),
       similarityThreshold: Number.isFinite(similarityRaw) && similarityRaw >= 0 && similarityRaw <= 1 ? similarityRaw : 0.9,
+    };
+  })(),
+
+  decorations: (() => {
+    const provider = String(readSetting(['DECORATIONS_AI_PROVIDER'], ['decorations.aiProvider', 'decorations.provider'], 'auto')).trim().toLowerCase();
+    const model = readSetting(['DECORATIONS_AI_MODEL'], ['decorations.aiModel', 'decorations.model'], '');
+    const reasoningEffort = String(readSetting(['DECORATIONS_REASONING_EFFORT'], ['decorations.reasoningEffort'], ''));
+    return {
+      provider, model, reasoningEffort,
+      maxConcurrent: exactIntegerSetting(
+        'Decorations max concurrent',
+        ['NYAITTER_LIMIT_DECORATIONS_CONCURRENCY'],
+        ['decorations.maxConcurrent'],
+        2,
+        1,
+      ),
+      queueTimeoutMs: exactIntegerSetting(
+        'Decorations queue timeout ms',
+        ['NYAITTER_LIMIT_DECORATIONS_QUEUE_TIMEOUT_MS'],
+        ['decorations.queueTimeoutMs'],
+        30000,
+        1,
+      ),
     };
   })(),
 
