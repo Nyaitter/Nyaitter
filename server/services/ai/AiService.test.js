@@ -174,6 +174,21 @@ test('parseToolCalls reads OpenAI and Gemini tool calls', () => {
   assert.deepEqual(parseToolCalls(null), []);
 });
 
+test('parseToolCalls reads tool calls serialized as JSON in the content', () => {
+  assert.deepEqual(parseToolCalls({
+    choices: [{ message: { content: '[{"name":"submit_decoration","parameters":{"decorated_text":"**文**"}}]' } }],
+  }), [{ id: null, name: 'submit_decoration', args: { decorated_text: '**文**' } }]);
+  assert.deepEqual(parseToolCalls({
+    choices: [{ message: { content: '{"name":"get_post","arguments":"{\\"post_id\\":3}"}' } }],
+  }), [{ id: null, name: 'get_post', args: { post_id: 3 } }]);
+  assert.deepEqual(parseToolCalls({
+    choices: [{ message: { content: '```json\n[{"type":"function","function":{"name":"get_post","arguments":{"post_id":5}}}]\n```' } }],
+  }), [{ id: null, name: 'get_post', args: { post_id: 5 } }]);
+  // ツール呼び出しの形をしていない JSON や、思考文はツール呼び出しにしない。
+  assert.deepEqual(parseToolCalls({ choices: [{ message: { content: '{"name":"ただの文"}' } }] }), []);
+  assert.deepEqual(parseToolCalls({ choices: [{ message: { content: 'We need to plan the decorations first.' } }] }), []);
+});
+
 test('generate sends tools and tool turns for OpenAI chat completions', async () => {
   const toolReply = {
     status: 200,
@@ -205,6 +220,21 @@ test('generate sends tools and tool turns for OpenAI chat completions', async ()
     assert.equal(toolMessage.tool_call_id, 'call_1');
     assert.deepEqual(JSON.parse(toolMessage.content), { post: { id: 7 } });
   }, () => toolReply);
+});
+
+test('generate forces the chosen tool when toolChoice is set', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    await service.generate({
+      provider: 'fake',
+      model: 'gpt-5',
+      text: 'hi',
+      tools: [{ name: 'submit_decoration', description: 'Report the decorated text.', parameters: { type: 'object', properties: { decorated_text: { type: 'string' } } } }],
+      toolChoice: 'submit_decoration',
+    });
+    const chat = requests.find((r) => r.url.endsWith('/chat/completions'));
+    assert.ok(chat, 'chat completion request captured');
+    assert.deepEqual(chat.body.tool_choice, { type: 'function', function: { name: 'submit_decoration' } });
+  });
 });
 
 test('generate does not retry unrelated API errors', async () => {

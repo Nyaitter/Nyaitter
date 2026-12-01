@@ -4,7 +4,26 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DecorationsService } = require('./DecorationsService');
 
-function makeAi({ delayMs = 0, fail = false, fenced = false } = {}) {
+const MONOLOGUE = 'We need to apply decorations to the user\'s text. The text is short, so we should plan which decorations to use for each part before writing the result.';
+
+function toolResponse(text, { fenced = false } = {}) {
+  const decorated = fenced ? `\`\`\`\n**${text}**\n\`\`\`` : `**${text}**`;
+  return {
+    choices: [{
+      finish_reason: 'stop',
+      message: {
+        content: MONOLOGUE,
+        tool_calls: [{
+          id: 'call_1',
+          type: 'function',
+          function: { name: 'submit_decoration', arguments: JSON.stringify({ decorated_text: decorated }) },
+        }],
+      },
+    }],
+  };
+}
+
+function makeAi({ delayMs = 0, fail = false, fenced = false, capability = false, contentOnly = false } = {}) {
   const state = { calls: 0, active: 0, maxActive: 0, requests: [] };
   const ai = {
     generate: async (request) => {
@@ -15,6 +34,11 @@ function makeAi({ delayMs = 0, fail = false, fenced = false } = {}) {
       try {
         if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
         if (fail) throw new Error('provider unavailable');
+        if (request.tools) {
+          if (capability) throw Object.assign(new Error('Tool calls are not supported by this AI provider'), { code: 'AI_CAPABILITY' });
+          if (contentOnly) return { choices: [{ finish_reason: 'stop', message: { content: MONOLOGUE } }] };
+          return toolResponse(request.text, { fenced });
+        }
         const decorated = `**${request.text}**`;
         return fenced ? `\`\`\`\n${decorated}\n\`\`\`` : decorated;
       } finally {
@@ -40,11 +64,41 @@ test('装飾して返し、指示には渡された装飾だけが載る', async
   const result = await service.decorate({ text: '大事な文', direction: '読みやすく', decorations: LIST });
   assert.equal(result.text, '**大事な文**');
   assert.equal(state.calls, 1);
-  const system = state.requests[0].system;
+  const request = state.requests[0];
+  const system = request.system;
   assert.ok(system.includes('Direction: 読みやすく'));
   assert.ok(system.includes('- 太字: **文**'));
   assert.ok(system.includes('- 色: [color=色]文[/color]'));
-  assert.equal(state.requests[0].text, '大事な文');
+  assert.equal(request.text, '大事な文');
+  assert.equal(request.tools[0].name, 'submit_decoration');
+  assert.equal(request.toolChoice, 'submit_decoration');
+});
+
+test('本文に思考が入って返っても、結果はツール呼び出しの装飾文だけになる', async () => {
+  const { ai } = makeAi();
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文', direction: '目を引く', decorations: LIST });
+  assert.equal(result.text, '**大事な文**');
+  assert.ok(!result.text.includes('We need'));
+});
+
+test('ツール呼び出しが返らない場合は本文を結果として採用しない', async () => {
+  const { ai, state } = makeAi({ contentOnly: true });
+  const service = makeService(ai);
+  await assert.rejects(
+    service.decorate({ text: '文', direction: '読みやすく', decorations: LIST }),
+    (e) => e.status === 502,
+  );
+  assert.equal(state.calls, 2);
+});
+
+test('ツール非対応のプロバイダではテキスト形式で受け取る', async () => {
+  const { ai, state } = makeAi({ capability: true });
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文', direction: '読みやすく', decorations: LIST });
+  assert.equal(result.text, '**大事な文**');
+  assert.equal(state.calls, 2);
+  assert.ok(!state.requests[1].tools);
 });
 
 test('コードフェンスで包まれた応答はフェンスを取り除く', async () => {
