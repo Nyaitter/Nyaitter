@@ -200,7 +200,9 @@ var BRACKET_TAG_NAMES = [
   "align",
   "vertical",
   "frame",
-  "indent"
+  "indent",
+  "highlight",
+  "underline"
 ];
 function resolveBracketTagName(abbreviation) {
   const prefix = String(abbreviation || "").toLowerCase();
@@ -304,9 +306,11 @@ var DECORATION_NAMES = [
   "align",
   "vertical",
   "frame",
-  "indent"
+  "indent",
+  "highlight",
+  "underline"
 ];
-var VALUELESS_DECORATION_NAMES = ["hide", "dot", "wave", "double", "vertical"];
+var VALUELESS_DECORATION_NAMES = ["hide", "dot", "wave", "double", "vertical", "underline"];
 var ORIGIN_VALUES = /* @__PURE__ */ new Set([
   "center",
   "left",
@@ -354,6 +358,7 @@ function parseDecorationValue(name, rawValue) {
   switch (name) {
     case "color":
     case "bg":
+    case "highlight":
     case "shadow":
     case "glow":
     case "frame":
@@ -431,7 +436,7 @@ function isEscapedDecorationStart(value, index) {
   }
   return slashCount % 2 === 1;
 }
-var DECORATION_DIRECTIVE_PATTERN = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=([^\]\r\n]{1,32}))?)\]/gi;
+var DECORATION_DIRECTIVE_PATTERN = /\[(?:\/([a-z]{0,9})|([a-z]{1,9})(?:=([^\]\r\n]{1,32}))?)\]/gi;
 var WIDE_CHARACTER_PATTERN = /[\u1100-\u115F\u2329\u232A\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4C6\uA960-\uA97C\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE52\uFE54-\uFE66\uFE68-\uFE6B\uFF00-\uFF60\uFFE0-\uFFE6\u{16FE0}-\u{16FE4}\u{17000}-\u{1884F}\u{18B00}-\u{18CD5}\u{1B000}-\u{1B152}\u{1B164}-\u{1B167}\u{1B170}-\u{1B2FB}\u{1F004}\u{1F0CF}\u{1F18E}\u{1F191}-\u{1F19A}\u{1F200}-\u{1F202}\u{1F210}-\u{1F23B}\u{1F240}-\u{1F248}\u{1F250}-\u{1F251}\u{1F260}-\u{1F265}\u{1F300}-\u{1F320}\u{1F32D}-\u{1F335}\u{1F337}-\u{1F37C}\u{1F37E}-\u{1F393}\u{1F3A0}-\u{1F3CA}\u{1F3CF}-\u{1F3D3}\u{1F3E0}-\u{1F3F0}\u{1F3F4}\u{1F3F8}-\u{1F43E}\u{1F440}\u{1F442}-\u{1F4FC}\u{1F4FF}-\u{1F53D}\u{1F54B}-\u{1F54E}\u{1F550}-\u{1F567}\u{1F57A}\u{1F595}-\u{1F596}\u{1F5A4}\u{1F5FB}-\u{1F64F}\u{1F680}-\u{1F6C5}\u{1F6CC}\u{1F6D0}-\u{1F6D2}\u{1F6D5}-\u{1F6D7}\u{1F6DC}-\u{1F6DF}\u{1F6EB}-\u{1F6EC}\u{1F6F4}-\u{1F6FC}\u{1F7E0}-\u{1F7EB}\u{1F7F0}\u{1F900}-\u{1FAFF}\u{20000}-\u{2A6DF}\u{2A700}-\u{2B73F}\u{2B740}-\u{2B81F}\u{2B820}-\u{2CEAF}\u{2CEB0}-\u{2EBE0}\u{2EBF0}\u{2F73F}\u{2F800}-\u{2FA1F}\u{30000}-\u{3134F}\u{31350}-\u{323AF}]/u;
 function containsWideCharacter(text) {
   return WIDE_CHARACTER_PATTERN.test(text);
@@ -1736,7 +1741,7 @@ function validateNyarkDownSource(source) {
   const report = (index, kind, detail = {}) => {
     diagnostics.push({ index, kind, ...detail });
   };
-  const directivePattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=([^\]\r\n]{1,32}))?)\]/gi;
+  const directivePattern = /\[(?:\/([a-z]{0,9})|([a-z]{1,9})(?:=([^\]\r\n]{1,32}))?)\]/gi;
   let directiveCount = 0;
   let previousEnd = 0;
   let match;
@@ -2602,6 +2607,7 @@ function createNyarkDownRenderer(config = {}) {
       blur: 0,
       spacing: 0,
       bg: null,
+      highlight: null,
       origin: null,
       z: null,
       flip: "none",
@@ -2619,6 +2625,7 @@ function createNyarkDownRenderer(config = {}) {
       grad: null,
       wave: false,
       double: false,
+      underline: false,
       glow: null,
       skew: 0,
       align: null,
@@ -2703,6 +2710,7 @@ function createNyarkDownRenderer(config = {}) {
       if (d.spacing) styles.push(`letter-spacing:${d.spacing}em`);
       if (d.opacity !== 1) styles.push(`opacity:${d.opacity}`);
       if (d.bg) styles.push(`background-color:${d.bg}`);
+      if (d.highlight) styles.push(`background-color:${d.highlight}`);
       if (d.grad) {
         styles.push(`background-image:linear-gradient(90deg,${d.grad.from},${d.grad.to})`);
         styles.push("-webkit-background-clip:text");
@@ -2718,6 +2726,7 @@ function createNyarkDownRenderer(config = {}) {
       if (d.dot) styles.push("text-emphasis:filled dot");
       if (d.wave) styles.push("text-decoration-line:underline", "text-decoration-style:wavy");
       else if (d.double) styles.push("text-decoration-line:underline", "text-decoration-style:double");
+      else if (d.underline) styles.push("text-decoration-line:underline");
       if (d.frame) {
         styles.push(`border:2px solid ${d.frame}`);
         styles.push("border-radius:6px");
@@ -3720,6 +3729,7 @@ var ANIMATION_DEFAULTS = {
   blur: 0,
   spacing: 0,
   bg: null,
+  highlight: null,
   origin: null,
   z: null,
   flip: "none",
@@ -3737,6 +3747,7 @@ var ANIMATION_DEFAULTS = {
   grad: null,
   wave: false,
   double: false,
+  underline: false,
   glow: null,
   skew: 0,
   align: null,
@@ -3760,7 +3771,7 @@ var NUMERIC_PROPS = [
   "indent",
   "reveal"
 ];
-var COLOR_PROPS = ["color", "bg", "shadow", "glow", "frame"];
+var COLOR_PROPS = ["color", "bg", "highlight", "shadow", "glow", "frame"];
 var NAMED_RGB = {
   black: [0, 0, 0],
   white: [255, 255, 255],
@@ -3825,6 +3836,7 @@ function buildAnimationStyleText(state) {
   if (state.spacing) styles.push(`letter-spacing:${state.spacing}em`);
   if (state.opacity !== 1) styles.push(`opacity:${state.opacity}`);
   if (state.bg) styles.push(`background-color:${state.bg}`);
+  if (state.highlight) styles.push(`background-color:${state.highlight}`);
   if (state.grad) {
     styles.push(`background-image:linear-gradient(90deg,${state.grad.from},${state.grad.to})`);
     styles.push("-webkit-background-clip:text");
@@ -3840,6 +3852,7 @@ function buildAnimationStyleText(state) {
   if (state.dot) styles.push("text-emphasis:filled dot");
   if (state.wave) styles.push("text-decoration-line:underline", "text-decoration-style:wavy");
   else if (state.double) styles.push("text-decoration-line:underline", "text-decoration-style:double");
+  else if (state.underline) styles.push("text-decoration-line:underline");
   if (state.frame) {
     styles.push(`border:2px solid ${state.frame}`);
     styles.push("border-radius:6px");
