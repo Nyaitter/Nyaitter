@@ -9,6 +9,7 @@ const { extractViewContent } = require('../utils/viewContent');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const config = require('../config');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
+const { countEffectiveCharacters } = require('../utils/nyarkdown');
 const {
 	serializePost,
 	serializeReply,
@@ -311,7 +312,7 @@ router.post({
 	if (!hasContent && !hasAttachments && !isSimpleRepost) {
 		return res.status(400).json({ error: 'content, attachments, or repost_to is required' });
 	}
-	if (hasContent && !isWithinRange(content.trim().length, config.limits.postContentLength)) {
+	if (hasContent && !isWithinRange(countEffectiveCharacters(content), config.limits.postContentLength)) {
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	if (!Array.isArray(attachments)) {
@@ -1607,7 +1608,7 @@ router.put({
 	if (typeof content !== 'string' || content.trim().length === 0) {
 		return res.status(400).json({ error: 'content is required' });
 	}
-	if (!isWithinRange(content.trim().length, config.limits.postContentLength)) {
+	if (!isWithinRange(countEffectiveCharacters(content), config.limits.postContentLength)) {
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	if (attachments !== undefined) {
