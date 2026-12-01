@@ -2,6 +2,13 @@
 
 const { getAiService, parseToolCalls } = require('./ai/AiService');
 const { extractAiText, textHash } = require('../utils/textLanguage');
+const {
+  validateNyarkDown,
+  resolveBracketTagName,
+  resolveStandaloneTagName,
+  BRACKET_TAG_NAMES,
+  STANDALONE_TAG_NAMES,
+} = require('../utils/nyarkdown');
 
 const REQUEST_TIMEOUT_MS = 90_000;
 const ROUTING_TIMEOUT_MS = 180_000;
@@ -9,6 +16,9 @@ const RESULT_CACHE_LIMIT = 200;
 const MAX_DIRECTION_LENGTH = 500;
 const MAX_NAME_LENGTH = 64;
 const MAX_FORMAT_LENGTH = 300;
+const MAX_RESUBMISSIONS = 2;
+const MAX_PROBLEM_LINES = 10;
+const OBJ_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 function serviceError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -23,6 +33,149 @@ function stripOuterFence(text) {
 function responseTruncated(response) {
   return response?.choices?.[0]?.finish_reason === 'length'
     || response?.candidates?.[0]?.finishReason === 'MAX_TOKENS';
+}
+
+// コードの中身は装飾として解釈されないので、検証の対象から外す。
+function stripCodeSpans(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?(?:```|$)/g, (span) => span.replace(/[^\n]/g, ' '))
+    .replace(/`[^`\r\n]{1,500}`/g, (span) => ' '.repeat(span.length));
+}
+
+function isEscapedAt(text, index) {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+
+function countFormalNameMatches(name) {
+  const lower = name.toLowerCase();
+  let count = 0;
+  for (const formal of BRACKET_TAG_NAMES) if (formal.startsWith(lower)) count += 1;
+  for (const formal of STANDALONE_TAG_NAMES) if (formal.startsWith(lower)) count += 1;
+  return count;
+}
+
+function hasObjectClose(text, from) {
+  const pattern = /\[\/([a-z]*)\]/gi;
+  pattern.lastIndex = from;
+  let candidate;
+  while ((candidate = pattern.exec(text)) !== null) {
+    if (!candidate[1] || resolveBracketTagName(candidate[1]) === 'object') return true;
+  }
+  return false;
+}
+
+// 装飾文に含まれる無効な ND を、モデルへの指摘文の形で返す。
+// 名前の解決はライブラリに従い、名前の長さには上限を置かない。
+function findDecorationProblems(source) {
+  const text = stripCodeSpans(source);
+  const problems = [];
+  const seen = new Set();
+  const add = (key, line) => {
+    if (seen.has(key) || problems.length >= MAX_PROBLEM_LINES) return;
+    seen.add(key);
+    problems.push(line);
+  };
+  const addNameProblem = (name, code) => {
+    if (countFormalNameMatches(name) > 1) {
+      add(`name-ambiguous:${name.toLowerCase()}`, `- ${code}: "${name}" matches more than one decoration. Write the full decoration name.`);
+    } else {
+      add(`name-unknown:${name.toLowerCase()}`, `- ${code}: "${name}" is not a decoration that exists. Use only the decorations listed.`);
+    }
+  };
+
+  const definedObjects = new Set();
+  const references = [];
+  const codePattern = /\[(?:\/([a-z]+)|([a-z]+)(?:=([^\]\r\n]*))?(\s*\/)?)\]/gi;
+  let match;
+  while ((match = codePattern.exec(text)) !== null) {
+    if (isEscapedAt(text, match.index)) continue;
+    // [[キー]] の内側はコードとして扱わない。
+    if (text[match.index - 1] === '[' && text[match.index + match[0].length] === ']') continue;
+    if (match[1] !== undefined) {
+      if (!match[1]) continue;
+      if (!resolveBracketTagName(match[1])) addNameProblem(match[1], match[0]);
+      continue;
+    }
+    const name = match[2];
+    let value = match[3];
+    let selfClosing = Boolean(match[4]);
+    if (typeof value === 'string') {
+      const trimmed = value.replace(/\s+$/, '');
+      if (trimmed.endsWith('/')) {
+        selfClosing = true;
+        value = trimmed.slice(0, -1).replace(/\s+$/, '');
+      }
+    }
+    const resolved = resolveBracketTagName(name) || resolveStandaloneTagName(name);
+    if (!resolved) {
+      // リンクのラベルはコードではない。
+      if (text[match.index + match[0].length] === '(') continue;
+      addNameProblem(name, match[0]);
+      continue;
+    }
+    if (resolved === 'object') {
+      const id = String(value || '').trim();
+      if (selfClosing) {
+        references.push({ code: match[0], id });
+      } else if (OBJ_ID_PATTERN.test(id) && hasObjectClose(text, match.index + match[0].length)) {
+        definedObjects.add(id);
+      }
+      continue;
+    }
+    if (resolved === 'animate') {
+      const id = String(value || '').trim().split(/\s+/)[0] || '';
+      references.push({ code: match[0], id });
+    }
+  }
+  for (const reference of references) {
+    if (!OBJ_ID_PATTERN.test(reference.id)) {
+      add(`ref-form:${reference.code}`, `- ${reference.code}: this does not name an object. [animate] and [object /] must name an object defined with [object=...] in the same text.`);
+    } else if (!definedObjects.has(reference.id)) {
+      add(`ref-undefined:${reference.id}`, `- ${reference.code}: "${reference.id}" is not defined in this text. Define it with [object=${reference.id}] in the same text, or remove this code.`);
+    }
+  }
+
+  for (const diagnostic of validateNyarkDown(text)) {
+    switch (diagnostic.kind) {
+      case 'invalid-decoration-value': {
+        const code = diagnostic.value !== undefined ? `[${diagnostic.name}=${diagnostic.value}]` : `[${diagnostic.name}]`;
+        add(`value:${diagnostic.name}:${diagnostic.value ?? ''}`, `- ${code}: this form is not valid for "${diagnostic.name}". Follow the format shown in the list.`);
+        break;
+      }
+      case 'unclosed-tip':
+        add('unclosed:tip', '- A [tip] code is not closed. Close it with [/tip].');
+        break;
+      case 'unclosed-object':
+        add('unclosed:object', '- An [object] code is not closed. Close it with [/object].');
+        break;
+      case 'unclosed-animate':
+        add('unclosed:animate', '- An [animate] code is not closed. Close it with [/animate].');
+        break;
+      case 'unclosed-math':
+        add('unclosed:math', '- A [math] code is not closed. Close it with [/math].');
+        break;
+      case 'unclosed-draw':
+        add('unclosed:draw', '- A [draw] code is not closed. Close it with [/draw].');
+        break;
+      case 'invalid-obj-id':
+        add(`obj-id:${diagnostic.id}`, `- [object=${diagnostic.id}]: object ids use 1 to 32 letters, digits, "-" or "_".`);
+        break;
+      case 'attach-id-too-long':
+        add('attach-id-too-long', '- An [attach=...] id is longer than 32 characters.');
+        break;
+      case 'nested-tip':
+        add('nested-tip', '- A [tip] inside another [tip] is not allowed.');
+        break;
+      case 'tip-multiline':
+        add('tip-multiline', '- A [tip] text must not contain a line break.');
+        break;
+      default:
+        break;
+    }
+  }
+  return problems;
 }
 
 class DecorationsService {
@@ -137,9 +290,9 @@ class DecorationsService {
     });
   }
 
-  _system(job, toolMode) {
+  _system(job, toolMode, revision) {
     const list = job.decorations.map((entry) => `- ${entry.name}: ${entry.format}`).join('\n');
-    return [
+    const lines = [
       'Decorate the user\'s text with the decorations listed below, following the direction.',
       'Use only the decorations in the list. Never invent a decoration that is not listed.',
       'Preserve the meaning of the text exactly. Never change facts, numbers, proper nouns, or claims.',
@@ -153,17 +306,28 @@ class DecorationsService {
       '',
       'Decorations you may use:',
       list,
-    ].join('\n');
+    ];
+    if (revision) {
+      lines.push(
+        '',
+        'The text given this time is your previous decorated result, and it contains invalid NyarkDown.',
+        'Fix every problem listed below and submit the full corrected text. Keep everything else exactly as it is.',
+        '',
+        'Problems:',
+        ...revision.problems,
+      );
+    }
+    return lines.join('\n');
   }
 
   // 結果はツール呼び出しで受け取る。本文フィールドにはモデルの思考がそのまま
   // 入って返ることがあるため、ツール形式では本文を結果として採用しない。
-  async _generateDecoration(job) {
+  async _generateDecoration(job, revision) {
     const request = {
       provider: this.config.provider || 'auto',
       model: this.config.model || undefined,
       reasoningEffort: this.config.reasoningEffort || undefined,
-      text: job.text,
+      text: revision ? revision.previous : job.text,
       maxOutputTokens: 8192,
       timeoutMs: REQUEST_TIMEOUT_MS,
       routingTimeoutMs: ROUTING_TIMEOUT_MS,
@@ -173,7 +337,7 @@ class DecorationsService {
     try {
       response = await this.ai.generate({
         ...request,
-        system: this._system(job, true),
+        system: this._system(job, true, revision),
         tools: [{
           name: 'submit_decoration',
           description: 'Report the decorated text.',
@@ -190,7 +354,7 @@ class DecorationsService {
     } catch (error) {
       if (!error || error.code !== 'AI_CAPABILITY') throw error;
       toolMode = false;
-      response = await this.ai.generate({ ...request, system: this._system(job, false) });
+      response = await this.ai.generate({ ...request, system: this._system(job, false, revision) });
     }
     if (toolMode) {
       if (responseTruncated(response)) return '';
@@ -209,8 +373,22 @@ class DecorationsService {
       throw serviceError(502, '装飾に失敗しました');
     }
     if (!decorated) throw serviceError(502, '装飾に失敗しました');
+    // 無効な ND があれば、問題点を伝えて直した本文を再提出させる。
+    // 直らなければ、最後の本文をそのまま返す。
+    for (let attempt = 0; attempt < MAX_RESUBMISSIONS; attempt += 1) {
+      const problems = findDecorationProblems(decorated);
+      if (!problems.length) break;
+      let revised = '';
+      try {
+        revised = await this._generateDecoration(job, { previous: decorated, problems });
+      } catch (_) {
+        break;
+      }
+      if (!revised) break;
+      decorated = revised;
+    }
     return { text: decorated };
   }
 }
 
-module.exports = { DecorationsService };
+module.exports = { DecorationsService, findDecorationProblems };
