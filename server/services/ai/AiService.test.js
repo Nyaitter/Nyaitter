@@ -13,6 +13,8 @@ const {
   modelOmitsReasoningEffort,
   isReasoningEffortError,
   parseToolCalls,
+  parseRetryAfterMs,
+  rateLimitDelayMs,
 } = require('./AiService');
 
 test('resolveReasoningEffort accepts only exact API values', () => {
@@ -69,6 +71,7 @@ async function withFakeOpenAi(run, onChat) {
         const reply = onChat ? onChat(requests[requests.length - 1].body) : null;
         if (reply) {
           res.statusCode = reply.status;
+          for (const [name, value] of Object.entries(reply.headers || {})) res.setHeader(name, value);
           res.end(JSON.stringify(reply.payload));
         } else {
           res.end(JSON.stringify({ choices: [{ message: { content: '<safe>' } }] }));
@@ -214,4 +217,63 @@ test('generate does not retry unrelated API errors', async () => {
     const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
     assert.equal(chats.length, 1);
   }, () => otherError);
+});
+
+test('generate pins an explicit model and does not walk other models', async () => {
+  const serverError = {
+    status: 500,
+    payload: { error: { code: 'internal', message: 'boom' } },
+  };
+  await withFakeOpenAi(async (service, requests) => {
+    await assert.rejects(service.generate({ provider: 'fake', model: 'o3', text: 'hi' }));
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 1);
+    assert.equal(chats[0].body.model, 'o3');
+  }, () => serverError);
+});
+
+test('generate retries the same model after a 429 instead of walking models', async () => {
+  const rateLimited = {
+    status: 429,
+    headers: { 'retry-after': '0' },
+    payload: { error: { code: 'rate_limit', message: 'slow down' } },
+  };
+  let calls = 0;
+  await withFakeOpenAi(async (service, requests) => {
+    const result = await service.generate({ provider: 'fake', model: 'gpt-5', text: 'hi' });
+    assert.ok(result.choices);
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 2);
+    assert.ok(chats.every((chat) => chat.body.model === 'gpt-5'));
+  }, () => (++calls === 1 ? rateLimited : null));
+});
+
+test('generate gives up on a 429 when the backoff would pass the routing deadline', async () => {
+  const rateLimited = {
+    status: 429,
+    payload: { error: { code: 'rate_limit', message: 'slow down' } },
+  };
+  await withFakeOpenAi(async (service, requests) => {
+    await assert.rejects(
+      service.generate({ provider: 'fake', model: 'gpt-5', text: 'hi', routingTimeoutMs: 50 }),
+      (error) => error.statusCode === 429,
+    );
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 1);
+  }, () => rateLimited);
+});
+
+test('parseRetryAfterMs and rateLimitDelayMs follow Retry-After, else backoff', () => {
+  assert.equal(parseRetryAfterMs('2'), 2000);
+  assert.equal(parseRetryAfterMs('0'), 0);
+  assert.equal(parseRetryAfterMs(''), null);
+  assert.equal(parseRetryAfterMs('not-a-date'), null);
+  const future = parseRetryAfterMs(new Date(Date.now() + 5000).toUTCString());
+  assert.ok(future > 3000 && future <= 5000);
+  assert.equal(rateLimitDelayMs({ retryAfterMs: 5000 }, 1), 5000);
+  assert.equal(rateLimitDelayMs({ retryAfterMs: 120000 }, 1), 30000);
+  assert.equal(rateLimitDelayMs({}, 1), 1000);
+  assert.equal(rateLimitDelayMs({}, 2), 2000);
+  assert.equal(rateLimitDelayMs({}, 3), 4000);
+  assert.equal(rateLimitDelayMs({}, 10), 30000);
 });

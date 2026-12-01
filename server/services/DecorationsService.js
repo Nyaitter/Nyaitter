@@ -1,10 +1,11 @@
 'use strict';
 
 const { getAiService } = require('./ai/AiService');
-const { extractAiText } = require('../utils/textLanguage');
+const { extractAiText, textHash } = require('../utils/textLanguage');
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const ROUTING_TIMEOUT_MS = 60_000;
+const RESULT_CACHE_LIMIT = 200;
 const MAX_DIRECTION_LENGTH = 500;
 const MAX_NAME_LENGTH = 64;
 const MAX_FORMAT_LENGTH = 300;
@@ -25,6 +26,8 @@ class DecorationsService {
     this.config = decorationsConfig || {};
     this.queue = [];
     this.activeCount = 0;
+    this.resultCache = new Map();
+    this.pending = new Map();
   }
 
   get maxConcurrent() {
@@ -67,9 +70,39 @@ class DecorationsService {
     return { text: source, direction: dir, decorations: list };
   }
 
+  _cacheGet(key) {
+    const value = this.resultCache.get(key);
+    if (value) {
+      this.resultCache.delete(key);
+      this.resultCache.set(key, value);
+    }
+    return value || null;
+  }
+
+  _cacheSet(key, value) {
+    this.resultCache.delete(key);
+    this.resultCache.set(key, value);
+    while (this.resultCache.size > RESULT_CACHE_LIMIT) {
+      this.resultCache.delete(this.resultCache.keys().next().value);
+    }
+  }
+
   async decorate(input = {}) {
     const job = this._validate(input);
-    return this._enqueue(job);
+    const key = textHash(JSON.stringify([job.text, job.direction, job.decorations]));
+    const remembered = this._cacheGet(key);
+    if (remembered) return { text: remembered };
+    // 同じ入力の装飾が処理中なら、生成を増やさずその完了を待つ。
+    if (this.pending.has(key)) return this.pending.get(key);
+    const promise = this._enqueue(job).then((result) => {
+      this._cacheSet(key, result.text);
+      return result;
+    });
+    this.pending.set(key, promise);
+    promise.catch(() => {}).finally(() => {
+      if (this.pending.get(key) === promise) this.pending.delete(key);
+    });
+    return promise;
   }
 
   _enqueue(job) {

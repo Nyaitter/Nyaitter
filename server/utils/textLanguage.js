@@ -62,6 +62,21 @@ function normalizeLanguageCode(value) {
   return region ? `${base}-${region}` : base;
 }
 
+const LANGUAGE_DISPLAY_NAMES = {
+  ja: 'Japanese', en: 'English', ko: 'Korean', zh: 'Chinese',
+  'zh-Hans': 'Simplified Chinese', 'zh-Hant': 'Traditional Chinese',
+  es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese',
+  it: 'Italian', ru: 'Russian', ar: 'Arabic', hi: 'Hindi',
+  th: 'Thai', vi: 'Vietnamese', id: 'Indonesian', nl: 'Dutch',
+  pl: 'Polish', sv: 'Swedish', tr: 'Turkish', uk: 'Ukrainian',
+};
+
+function languageDisplayName(value) {
+  const code = normalizeLanguageCode(value);
+  if (!code) return String(value || '').trim();
+  return LANGUAGE_DISPLAY_NAMES[code] || LANGUAGE_DISPLAY_NAMES[code.split('-')[0]] || code;
+}
+
 function parseLanguageCode(text) {
   const cleaned = String(text || '').trim().toLowerCase();
   if (!cleaned || cleaned.length > 40 || cleaned === 'und') return null;
@@ -86,4 +101,5 @@ module.exports = {
   normalizeLanguageCode,
   parseLanguageCode,
   sameLanguage,
+  languageDisplayName,
 };

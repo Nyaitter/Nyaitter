@@ -1069,7 +1069,7 @@ const config = {
 
   autoMod: (() => {
     const provider = String(readSetting(['AUTOMOD_AI_PROVIDER', 'AUTOMOD_PROVIDER'], ['autoMod.aiProvider', 'autoMod.provider', 'automod.provider'], 'auto')).trim().toLowerCase();
-    const model = readSetting(['AUTOMOD_AI_MODEL', 'AUTOMOD_MODEL'], ['autoMod.aiModel', 'autoMod.model', 'automod.model', 'geminiModeration.model'], '');
+    const model = readSetting(['AUTOMOD_AI_MODEL', 'AUTOMOD_MODEL'], ['autoMod.aiModel', 'autoMod.model', 'automod.model', 'geminiModeration.model'], 'logfare/auto');
     const prompt = readSetting(['AUTOMOD_PROMPT', 'AUTOMOD_MOD_PROMPT', 'GEMINI_MOD_PROMPT'], ['autoMod.prompt', 'automod.prompt', 'geminiModeration.prompt'], '');
     const reasoningEffort = String(readSetting(['AUTOMOD_REASONING_EFFORT'], ['autoMod.reasoningEffort', 'automod.reasoningEffort'], ''));
     const modeRaw = String(readSetting(['AUTOMOD_MODE'], ['autoMod.mode', 'automod.mode'], 'v2')).trim().toLowerCase();
@@ -1118,7 +1118,7 @@ const config = {
 
   translation: (() => {
     const provider = String(readSetting(['TRANSLATION_AI_PROVIDER', 'TRANSLATION_PROVIDER'], ['translation.aiProvider', 'translation.provider'], 'auto')).trim().toLowerCase();
-    const model = readSetting(['TRANSLATION_AI_MODEL', 'TRANSLATION_MODEL'], ['translation.aiModel', 'translation.model'], '');
+    const model = readSetting(['TRANSLATION_AI_MODEL', 'TRANSLATION_MODEL'], ['translation.aiModel', 'translation.model'], 'logfare/auto');
     const reasoningEffort = String(readSetting(['TRANSLATION_REASONING_EFFORT'], ['translation.reasoningEffort'], ''));
     const similarityRaw = Number(readSetting(['TRANSLATION_SIMILARITY_THRESHOLD'], ['translation.similarityThreshold'], 0.9));
     return {
@@ -1143,7 +1143,7 @@ const config = {
 
   decorations: (() => {
     const provider = String(readSetting(['DECORATIONS_AI_PROVIDER'], ['decorations.aiProvider', 'decorations.provider'], 'auto')).trim().toLowerCase();
-    const model = readSetting(['DECORATIONS_AI_MODEL'], ['decorations.aiModel', 'decorations.model'], '');
+    const model = readSetting(['DECORATIONS_AI_MODEL'], ['decorations.aiModel', 'decorations.model'], 'logfare/auto');
     const reasoningEffort = String(readSetting(['DECORATIONS_REASONING_EFFORT'], ['decorations.reasoningEffort'], ''));
     return {
       provider, model, reasoningEffort,

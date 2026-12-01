@@ -69,13 +69,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 			translatedText: String(record.translatedText),
 		};
 		const key = `${record.sourceHash}|${row.targetLanguage}`;
-		if (!(this.translations || new Map()).has(key)) {
-			(this.translations ||= new Map()).set(key, row);
-			(this.translationTerms ||= new Map());
-			for (const term of Array.isArray(record.terms) ? record.terms : []) {
-				if (!this.translationTerms.has(term)) this.translationTerms.set(term, new Set());
-				this.translationTerms.get(term).add(key);
-			}
+		(this.translations ||= new Map());
+		(this.translationTerms ||= new Map());
+		if (this.translations.has(key)) {
+			for (const keys of this.translationTerms.values()) keys.delete(key);
+		}
+		this.translations.set(key, row);
+		for (const term of Array.isArray(record.terms) ? record.terms : []) {
+			if (!this.translationTerms.has(term)) this.translationTerms.set(term, new Set());
+			this.translationTerms.get(term).add(key);
 		}
 		return { ...row };
 	}
@@ -2722,9 +2724,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const post = this.posts.get(Number(postId));
 		if (!post?.scheduledAt || post.scheduledAt > now) return null;
 		this._removePostIndexes(post);
+		post.createdAt = post.scheduledAt;
 		post.scheduledAt = null;
-		post.createdAt = now;
 		this._addPostIndexes(post);
+		// postIdsNewest は createdAt の新しい順。打刻が予約時刻になるため、先頭でなく時刻どおりの位置へ入れ直す。
+		const ids = this.postIdsNewest;
+		const at = ids.indexOf(Number(post.id));
+		if (at >= 0) ids.splice(at, 1);
+		const time = new Date(post.createdAt).getTime();
+		let to = ids.length;
+		for (let i = 0; i < ids.length; i++) {
+			const other = this.posts.get(ids[i]);
+			const otherTime = other ? new Date(other.createdAt || 0).getTime() : 0;
+			if (otherTime < time || (otherTime === time && ids[i] < Number(post.id))) { to = i; break; }
+		}
+		ids.splice(to, 0, Number(post.id));
 		this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
 		await this.enqueuePostEvent('post.created', { postId: Number(post.id), userId: Number(post.userId) }, { postId: Number(post.id) });
 		return post;

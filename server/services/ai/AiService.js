@@ -8,12 +8,22 @@ function baseUrl(provider) {
     .replace(/\/(?:chat\/completions|responses)$/, '');
 }
 
+function parseRetryAfterMs(value) {
+  if (!value) return null;
+  const text = String(value).trim();
+  if (/^\d+$/.test(text)) return Number(text) * 1000;
+  const date = Date.parse(text);
+  if (Number.isNaN(date)) return null;
+  return Math.max(0, date - Date.now());
+}
+
 async function requestJson(url, options, timeoutMs = 15000) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { ...options, signal: controller.signal, redirect: 'error' });
     if (!response.ok) {
+      const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
       let code = '';
       let param = '';
       let detailMessage = '';
@@ -31,6 +41,7 @@ async function requestJson(url, options, timeoutMs = 15000) {
       error.code = String(code);
       error.param = String(param);
       error.detailMessage = String(detailMessage);
+      if (retryAfterMs !== null) error.retryAfterMs = retryAfterMs;
       throw error;
     }
     return await response.json();
@@ -227,6 +238,22 @@ function isReasoningEffortError(error) {
   return /reasoning/.test(error.code || '') || /reasoning/.test(error.detailMessage || '');
 }
 
+// A 429 is a per-account limit: trying another model on the same
+// provider cannot help and only adds load, so the same model is
+// retried after a wait (Retry-After when given, else backoff).
+const RATE_LIMIT_MAX_RETRIES = 3;
+const RATE_LIMIT_MAX_DELAY_MS = 30000;
+
+function rateLimitDelayMs(error, retryCount) {
+  const retryAfterMs = Number(error?.retryAfterMs);
+  if (Number.isFinite(retryAfterMs) && retryAfterMs >= 0) return Math.min(retryAfterMs, RATE_LIMIT_MAX_DELAY_MS);
+  return Math.min(1000 * 2 ** (retryCount - 1), RATE_LIMIT_MAX_DELAY_MS);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 class AiService {
   constructor({ providers = [], modelDbPath = path.resolve(__dirname, '../../data/models.json'), workDir = path.resolve(__dirname, '../../data/ai/requests') } = {}) {
     this.providers = providers;
@@ -328,29 +355,43 @@ class AiService {
       const entry = database.providers.find(value => value.id === provider.id);
       const explicitModel = request.model && request.model !== 'auto' ? request.model : '';
       const nativeDefault = !provider.defmodel && !['openai', 'gemini'].includes(provider.type);
-      const models = [...new Set([explicitModel, provider.defmodel, ...(entry?.models || [])].filter(Boolean))];
+      // An explicitly requested model is pinned: no other model is tried.
+      const models = explicitModel
+        ? [explicitModel]
+        : [...new Set([provider.defmodel, ...(entry?.models || [])].filter(Boolean))];
       if (!explicitModel && nativeDefault) models.unshift(null);
       if (!models.length) { lastError = new Error(`No model is available for AI provider ${provider.id}; set defmodel or a feature model`); continue; }
       for (const model of models) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) throw lastError || Object.assign(new Error('AI routing timed out'), { code: 'AI_TIMEOUT' });
-        const attempt = { ...request, workDir: this.workDir, timeoutMs: Math.min(request.timeoutMs || 45000, remaining) };
-        try {
-          if (request.tools && !['openai', 'gemini'].includes(provider.type)) {
-            throw Object.assign(new Error('Tool calls are not supported by this AI provider'), { code: 'AI_CAPABILITY' });
-          }
-          if (!['openai', 'gemini'].includes(provider.type)) return await cliGenerate(provider, model, attempt);
-          return await this._generateApi(provider, model, attempt);
-        } catch (error) {
-          lastError = error;
-          if ([401, 403].includes(error.statusCode) || ['ENOENT', 'AI_AUTH', 'AI_CLI_FAILED', 'AI_CLI_UNAVAILABLE', 'AI_CLI_PERMISSIONS', 'AI_CAPABILITY'].includes(error.code)) break;
-          const retryable = [404, 408, 429, 500, 502, 503, 504].includes(error.statusCode)
-            || /model.*(?:not_found|not_available|unsupported)|unsupported.model|AI_(?:TIMEOUT|NETWORK|MODEL_UNAVAILABLE|MODEL_CAPABILITY)/i.test(error.code || '');
-          if (!retryable) {
-            if (selection !== 'auto') throw error;
+        let moveToNextProvider = false;
+        for (let rateLimitRetries = 0; ; rateLimitRetries++) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw lastError || Object.assign(new Error('AI routing timed out'), { code: 'AI_TIMEOUT' });
+          const attempt = { ...request, workDir: this.workDir, timeoutMs: Math.min(request.timeoutMs || 45000, remaining) };
+          try {
+            if (request.tools && !['openai', 'gemini'].includes(provider.type)) {
+              throw Object.assign(new Error('Tool calls are not supported by this AI provider'), { code: 'AI_CAPABILITY' });
+            }
+            if (!['openai', 'gemini'].includes(provider.type)) return await cliGenerate(provider, model, attempt);
+            return await this._generateApi(provider, model, attempt);
+          } catch (error) {
+            lastError = error;
+            if ([401, 403].includes(error.statusCode) || ['ENOENT', 'AI_AUTH', 'AI_CLI_FAILED', 'AI_CLI_UNAVAILABLE', 'AI_CLI_PERMISSIONS', 'AI_CAPABILITY'].includes(error.code)) { moveToNextProvider = true; break; }
+            if (error.statusCode === 429) {
+              const waitMs = rateLimitDelayMs(error, rateLimitRetries + 1);
+              if (rateLimitRetries + 1 > RATE_LIMIT_MAX_RETRIES || Date.now() + waitMs >= deadline) { moveToNextProvider = true; break; }
+              await sleep(waitMs);
+              continue;
+            }
+            const retryable = [404, 408, 500, 502, 503, 504].includes(error.statusCode)
+              || /model.*(?:not_found|not_available|unsupported)|unsupported.model|AI_(?:TIMEOUT|NETWORK|MODEL_UNAVAILABLE|MODEL_CAPABILITY)/i.test(error.code || '');
+            if (!retryable) {
+              if (selection !== 'auto') throw error;
+              moveToNextProvider = true;
+            }
             break;
           }
         }
+        if (moveToNextProvider) break;
       }
     }
     throw lastError || new Error('No AI model is available');
@@ -428,4 +469,4 @@ function getAiService() {
   return sharedService;
 }
 
-module.exports = { AiService, getAiService, parseToolCalls, REASONING_EFFORT_VALUES, resolveReasoningEffort, isValidReasoningEffort, modelOmitsReasoningEffort, isReasoningEffortError };
+module.exports = { AiService, getAiService, parseToolCalls, REASONING_EFFORT_VALUES, resolveReasoningEffort, isValidReasoningEffort, modelOmitsReasoningEffort, isReasoningEffortError, parseRetryAfterMs, rateLimitDelayMs };
