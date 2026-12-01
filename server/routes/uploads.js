@@ -4,6 +4,7 @@ const sharp = require('sharp');
 const { requireAuth } = require('../middleware/auth');
 const config = require('../config');
 const {
+	getOriginalFileNameFromStorageKey,
 	isOwnedAttachmentKey,
 	normalizeContentType,
 	normalizeStorageKey,
@@ -163,6 +164,49 @@ router.get({
 		}
 		console.warn('[uploads] preview error:', err.message);
 		res.status(404).json({ error: 'Preview not found' });
+	}
+});
+
+router.get({
+	path: '/download',
+	summary: '添付ファイルのダウンロード',
+	auth: 'none',
+}, async (req, res) => {
+	const storage = getStorageAdapter(req);
+	if (!storage || typeof storage.read !== 'function') {
+		return res.status(501).json({ error: 'Storage adapter not available' });
+	}
+
+	let fileId;
+	try {
+		fileId = normalizeStorageKey(req.query.file_id);
+	} catch (_) {
+		return res.status(400).json({ error: 'Invalid file_id' });
+	}
+	if (!fileId.startsWith('attachments/')) {
+		return res.status(404).json({ error: 'File not found' });
+	}
+
+	try {
+		const file = await storage.read(fileId);
+		if (!file?.buffer) {
+			return res.status(404).json({ error: 'File not found' });
+		}
+		const fileName = getOriginalFileNameFromStorageKey(fileId);
+		const asciiFileName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '_');
+		res.set({
+			'Content-Type': normalizeContentType(file.contentType),
+			'Content-Disposition': `attachment; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+			'Content-Length': file.buffer.length,
+			'X-Content-Type-Options': 'nosniff',
+		});
+		return res.send(file.buffer);
+	} catch (err) {
+		if (err?.code === 'ENOENT' || err?.name === 'NoSuchKey') {
+			return res.status(404).json({ error: 'File not found' });
+		}
+		console.warn('[uploads] download error:', err.message);
+		return res.status(404).json({ error: 'File not found' });
 	}
 });
 

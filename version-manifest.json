@@ -143,7 +143,7 @@
     "server/routes/status.js": "0a636b62f700eb5acdc65c29e0b57bbc253766b8cfc06979f18414d041519654",
     "server/routes/translate.js": "f06bf3abcd65c7f093f6e09041fe8de1757a3e24260321380a4235ec6ae42ec7",
     "server/routes/ui.js": "69d46a853fdeaf39ee7d82cd2261324a946d3f2b2c357793ff4f325c030726f6",
-    "server/routes/uploads.js": "d3e29786f496b5e76d05e4893ea935018871bdfe51cc8a3047ea2ebe65d9c96e",
+    "server/routes/uploads.js": "a71e93347b159db5dae3cf6921de703f81a87d2e01e1e6fcdc5fc9ca1bdcb327",
     "server/routes/urlCards.js": "b043b81662da133c471243d265d0e9de644691ffc22eced5a933dd0d3d1d868a",
     "server/routes/users.js": "dff5f563511c0867c351cf038e15d33c7072a948dc9b339786d644e74df01d03",
     "server/routes/verificationApplications.js": "59b08f5a878e9fd6e6d7c0ab79c5427510654e0ae18bb6316c8fc148d768d389",
