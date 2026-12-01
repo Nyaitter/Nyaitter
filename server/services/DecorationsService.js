@@ -56,6 +56,26 @@ function countFormalNameMatches(name) {
   return count;
 }
 
+// 装飾の数を数える。コードの中身は数えない。
+function countDecorations(source) {
+  const text = stripCodeSpans(source);
+  let count = 0;
+  const codePattern = /\[(?:\/([a-z]+)|([a-z]+)(?:=[^\]\r\n]*)?(\s*\/)?)\]/gi;
+  let match;
+  while ((match = codePattern.exec(text)) !== null) {
+    if (isEscapedAt(text, match.index)) continue;
+    if (text[match.index - 1] === '[' && text[match.index + match[0].length] === ']') continue;
+    const name = match[1] !== undefined ? match[1] : match[2];
+    if (!name) continue;
+    if (resolveBracketTagName(name) || resolveStandaloneTagName(name)) count += 1;
+  }
+  const markers = text.match(/\*\*|__|~~|==|\+\+|\|\|/g);
+  if (markers) count += markers.length;
+  return count;
+}
+
+const NO_DECORATION_PROBLEM = '- The submitted text has no decoration added. Decorate the text with the decorations listed, following the direction, and submit the full decorated text.';
+
 function hasObjectClose(text, from) {
   const pattern = /\[\/([a-z]*)\]/gi;
   pattern.lastIndex = from;
@@ -253,7 +273,8 @@ class DecorationsService {
     // 同じ入力の装飾が処理中なら、生成を増やさずその完了を待つ。
     if (this.pending.has(key)) return this.pending.get(key);
     const promise = this._enqueue(job).then((result) => {
-      this._cacheSet(key, result.text);
+      // 本文が変わらなかった結果は覚えない。次回は作り直す。
+      if (result.text !== job.text) this._cacheSet(key, result.text);
       return result;
     });
     this.pending.set(key, promise);
@@ -310,7 +331,7 @@ class DecorationsService {
     if (revision) {
       lines.push(
         '',
-        'The text given this time is your previous decorated result, and it contains invalid NyarkDown.',
+        'The text given this time is your previous decorated result, and it has the problems listed below.',
         'Fix every problem listed below and submit the full corrected text. Keep everything else exactly as it is.',
         '',
         'Problems:',
@@ -373,10 +394,13 @@ class DecorationsService {
       throw serviceError(502, '装飾に失敗しました');
     }
     if (!decorated) throw serviceError(502, '装飾に失敗しました');
-    // 無効な ND があれば、問題点を伝えて直した本文を再提出させる。
+    // 無効な ND や、装飾が増えていない本文は、問題点を伝えて再提出させる。
     // 直らなければ、最後の本文をそのまま返す。
     for (let attempt = 0; attempt < MAX_RESUBMISSIONS; attempt += 1) {
       const problems = findDecorationProblems(decorated);
+      if (!problems.length && countDecorations(decorated) <= countDecorations(job.text)) {
+        problems.push(NO_DECORATION_PROBLEM);
+      }
       if (!problems.length) break;
       let revised = '';
       try {

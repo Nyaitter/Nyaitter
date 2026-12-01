@@ -224,6 +224,34 @@ test('再提出でも直らなければ、最後の本文をそのまま返す',
   assert.equal(state.calls, 3);
 });
 
+test('装飾が付いていない提出は、付いていないことを伝えて再提出させる', async () => {
+  const { ai, state } = makeScriptedAi(['大事な文', '**大事な文**']);
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文', direction: '読みやすく', decorations: LIST });
+  assert.equal(result.text, '**大事な文**');
+  assert.equal(state.calls, 2);
+  const revision = state.requests[1];
+  assert.equal(revision.text, '大事な文');
+  assert.ok(revision.system.includes('no decoration added'));
+});
+
+test('再提出しても装飾が付かなければ、最後の本文をそのまま返す', async () => {
+  const { ai, state } = makeScriptedAi(['大事な文']);
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文', direction: '読みやすく', decorations: LIST });
+  assert.equal(result.text, '大事な文');
+  assert.equal(state.calls, 3);
+});
+
+test('本文が変わらなかった結果はキャッシュせず、次回は作り直す', async () => {
+  const { ai, state } = makeScriptedAi(['大事な文']);
+  const service = makeService(ai);
+  const input = { text: '大事な文', direction: '読みやすく', decorations: LIST };
+  await service.decorate(input);
+  await service.decorate(input);
+  assert.equal(state.calls, 6);
+});
+
 test('定義済みオブジェクトへの animate は問題にしない', async () => {
   const animated = '[object=hero]**文**[/object][animate=hero]光る[/animate]';
   const { ai, state } = makeScriptedAi([animated]);
