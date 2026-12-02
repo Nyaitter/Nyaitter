@@ -37,7 +37,10 @@ function validateDisplaySettings(settings, actual) {
 function ownDisplaySettings(settings = {}, actual = null) {
   const overrides = settings.display_ranks;
   const options = actual ? displayOptions(actual) : { trust: trustOrder };
-  return { show_ranks: settings.show_ranks === true, display_ranks: Object.fromEntries(Object.entries(options).map(([key, ranks]) => [key, ranks.includes(overrides?.[key]) ? overrides[key] : null])) };
+  return {
+    ...(Object.hasOwn(settings, 'show_ranks') ? { show_ranks: settings.show_ranks === true } : {}),
+    display_ranks: Object.fromEntries(Object.entries(options).map(([key, ranks]) => [key, ranks.includes(overrides?.[key]) ? overrides[key] : null])),
+  };
 }
 
 async function attachDisplayRanks(db, users) {

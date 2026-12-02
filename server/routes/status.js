@@ -77,6 +77,9 @@ function getPublicClientLimits() {
 			profile_bio_length: serializeIntegerRange(
 				config.limits.profileBioLength,
 			),
+			presence_text_length: serializeIntegerRange(
+				config.limits.presenceTextLength,
+			),
 			scratch_username_length: serializeIntegerRange(
 				config.limits.scratchUsernameLength,
 			),
