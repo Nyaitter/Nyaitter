@@ -3644,7 +3644,7 @@ export default {
 				const offset = (beforeId == null && !decodedCursor) ? Number(body.offset || 0) : 0;
 
 				let results = [];
-				if (tab === 'following') {
+				if (tab === 'following' || tab === 'friends') {
 					let queryRes;
 					if (followIds.length > 0) {
 						const placeholders = followIds.map(() => '?').join(', ');
@@ -3662,19 +3662,23 @@ export default {
 							).bind(...followIds, limit + 1, offset).all();
 						}
 					} else if (viewerId != null && viewerId > 0) {
-						const where = `user_id IN (SELECT following_id FROM follows WHERE follower_id = ?) AND group_id IS NULL AND reply_to IS NULL`;
+						const authorCondition = tab === 'friends'
+							? `user_id IN (SELECT following_id FROM follows WHERE follower_id = ?) AND user_id IN (SELECT follower_id FROM follows WHERE following_id = ?)`
+							: `user_id IN (SELECT following_id FROM follows WHERE follower_id = ?)`;
+						const authorBinds = tab === 'friends' ? [viewerId, viewerId] : [viewerId];
+						const where = `${authorCondition} AND group_id IS NULL AND reply_to IS NULL`;
 						if (decodedCursor) {
 							queryRes = await db.prepare(
 								`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE ${where} AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`
-							).bind(viewerId, decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, limit + 1).all();
+							).bind(...authorBinds, decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, limit + 1).all();
 						} else if (beforeId != null) {
 							queryRes = await db.prepare(
 								`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE ${where} AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?`
-							).bind(viewerId, beforeId, limit + 1).all();
+							).bind(...authorBinds, beforeId, limit + 1).all();
 						} else {
 							queryRes = await db.prepare(
 								`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
-							).bind(viewerId, limit + 1, offset).all();
+							).bind(...authorBinds, limit + 1, offset).all();
 						}
 					} else {
 						return json({ ids: [], has_more: false });
