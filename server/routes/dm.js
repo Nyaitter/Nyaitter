@@ -619,6 +619,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 			created_at: latestMessage.created_at,
 			type: latestMessage.type,
 			userid: latestMessage.userid || null,
+			e2e: Boolean(latestMessage.e2e),
 			content: latestMessage.e2e
 				? '🔒 暗号化されたメッセージ'
 				: String(latestMessage.content || '').slice(0, 200),
