@@ -123,7 +123,7 @@
     "server/routes/auth.js": "f1074e013d74e5d6cd8a51cb876c5cb08dcccb921b2d666313c8f5f5b82820b5",
     "server/routes/calls.js": "b2c7788b1d026a7e855fff6406b3f0af75f27537cda5945a07cb2855e02abbcf",
     "server/routes/decorations.js": "3ff5364b44c7ebdcdc29eec2e51faa4877cd49f001e26bf486ecfb15ad28079c",
-    "server/routes/dm.js": "9a9eef0bbe282a3d45ab8f63f3cccd48ebc520d5b5e360370b4cb5ff6de9422e",
+    "server/routes/dm.js": "82e1c3ae35624ea18ab65dc5ff660008e704163d305493cc8ba53dd0624129e2",
     "server/routes/docs.js": "cc0bc3616de26705229860642bb758b5dd6467ee4691df217ea5198b5cdc025c",
     "server/routes/extensions.js": "0e08bbdef921006d8ebb8a7033854e88d956052191ae0e7f9e834309705aca59",
     "server/routes/groups.js": "0484be260ae68490fbec97a39945574c35b0f4071f069bc9a3193a9bcddf248b",
