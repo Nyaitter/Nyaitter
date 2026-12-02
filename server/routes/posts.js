@@ -25,6 +25,7 @@ const {
 	createPostVisibilityContext,
 	filterViewablePosts,
 	filterDiscoverablePosts,
+	getFollowRelationshipSnapshot,
 	normalizeNgWords,
 } = require('../utils/postVisibility');
 const {
@@ -1494,6 +1495,16 @@ router.get({
 			return res.status(403).json({ error: 'いいね一覧の閲覧権限がありません' });
 		}
 		const likes = await db.getLikesOfPost(postId, limit);
+		if (currentUserId && likes.length > 0) {
+			const { followerIds } = await getFollowRelationshipSnapshot(
+				db,
+				currentUserId,
+				likes.map((like) => like.id ?? like.user_id),
+			);
+			for (const like of likes) {
+				like.follows_viewer = followerIds.has(Number(like.id ?? like.user_id));
+			}
+		}
 		res.json({ likes });
 	} catch (err) {
 		console.error('[posts] likes list error:', err);
