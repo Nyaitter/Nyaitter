@@ -18,6 +18,7 @@ const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
 	createPostVisibilityContext,
 	filterViewablePosts,
+	getFollowRelationshipSnapshot,
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
@@ -317,13 +318,20 @@ async function sendStoredIcon(req, res, fileId) {
 	}
 }
 
-function serializeUserCard(user, publicUrl, { includeSearchExclusion = false } = {}) {
+function serializeUserCard(user, publicUrl, { includeSearchExclusion = false, followsViewer = null } = {}) {
 	return {
 		...serializeUserBrief(user, publicUrl, { includeSearchExclusion }),
 		me: user.me || user.bio || '',
 		header_image: user.header_image || null,
 		created_at: user.created_at || user.createdAt || null,
+		...(followsViewer !== null ? { follows_viewer: followsViewer } : {}),
 	};
+}
+
+async function viewerFollowerIdSet(db, viewerId, users) {
+	if (viewerId == null || !Array.isArray(users) || users.length === 0) return null;
+	const { followerIds } = await getFollowRelationshipSnapshot(db, viewerId, users.map((u) => u.id));
+	return followerIds;
 }
 
 function isProfileSectionVisible(user, viewerId, section, viewerUser = null) {
@@ -447,9 +455,11 @@ router.get({
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
 		await attachGroupBadgesToUsers(db, slice);
+		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
 		res.json({
 			users: slice.map((user) => serializeUserCard(user, getPublicUrl(req), {
 				includeSearchExclusion: Boolean(req.user?.admin),
+				followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
 			})),
 			offset,
 			has_more: hasMore,
@@ -643,8 +653,10 @@ router.get({
 	try {
 		const users = await db.getUsersByIds(ids);
 		await attachGroupBadgesToUsers(db, users);
+		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, users);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
 			includeSearchExclusion: Boolean(req.user?.admin),
+			followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
 		})) });
 
 	} catch (err) {
@@ -1037,8 +1049,11 @@ router.get({
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
 		await attachGroupBadgesToUsers(db, slice);
+		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
 		res.json({
-			followers: slice.map((u) => serializeUserCard(u)),
+			followers: slice.map((u) => serializeUserCard(u, null, {
+				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
+			})),
 			has_more: hasMore,
 			next_cursor: nextCursor,
 		});
@@ -1073,8 +1088,11 @@ router.get({
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
 		await attachGroupBadgesToUsers(db, slice);
+		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
 		res.json({
-			following: slice.map((u) => serializeUserCard(u)),
+			following: slice.map((u) => serializeUserCard(u, null, {
+				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
+			})),
 			has_more: hasMore,
 			next_cursor: nextCursor,
 		});
