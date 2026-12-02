@@ -16,6 +16,7 @@ const { publicSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges } = require('./groupBadgeDisplay');
 const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
+const { isAnyGroupAdmin } = require('../services/GroupService');
 
 function getAgeDisplayConfig() {
 	try {
@@ -255,6 +256,15 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		})
 		: [];
 
+	let groupModerator = false;
+	if (isSelf) {
+		try {
+			groupModerator = await isAnyGroupAdmin(db, id);
+		} catch (_) {
+			groupModerator = false;
+		}
+	}
+
 	let groupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
 		: (Array.isArray(accountState?.group_badges) ? accountState.group_badges : null);
@@ -310,6 +320,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		notification_unread_count: isSelf ? unreadCount : 0,
 		dm_unread_count: isSelf ? dmUnreadCount : 0,
 		admin: !!user.admin,
+		group_moderator: groupModerator,
 		verify: !!user.verify,
 		is_imposter: !!user.settings?.imposter?.parent_id,
 		freeze: user.freeze || null,
