@@ -4899,6 +4899,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async getTrendingHashtags(limit = 10, options = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
 		const hashtagUsers = new Map(); // tag -> Set<userId>
+		const hashtagForms = new Map(); // tag -> Map<元の表記, 投稿数>
 		const tagUsers = new Map();     // tag -> Set<userId>
 		const wordUsers = new Map();    // word -> Set<userId>
 		const threeDaysAgo = Date.now() - 3 * 24 * 60 * 60 * 1000;
@@ -4915,16 +4916,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const userId = post.userId || post.user_id || 'anonymous';
 			const content = post.viewContent || post.view_content || extractViewContent(post.content || '');
 			const hashtagMatches = content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || [];
-			const postHashtags = new Set(
-				hashtagMatches
-					.map((m) => m.replace(/^[#＃]/, '').toLowerCase())
-					.filter((tag) => tag.length > 2)
-			);
+			const postHashtagForms = new Map();
+			for (const match of hashtagMatches) {
+				const rawTag = match.replace(/^[#＃]/, '');
+				if (rawTag.length <= 2) continue;
+				const lowerTag = rawTag.toLowerCase();
+				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
+			}
+			const postHashtags = new Set(postHashtagForms.keys());
 
 			for (const tag of postHashtags) {
 				const fullTag = `#${tag}`;
 				if (!hashtagUsers.has(fullTag)) hashtagUsers.set(fullTag, new Set());
 				hashtagUsers.get(fullTag).add(userId);
+				if (!hashtagForms.has(fullTag)) hashtagForms.set(fullTag, new Map());
+				const forms = hashtagForms.get(fullTag);
+				const form = `#${postHashtagForms.get(tag)}`;
+				forms.set(form, (forms.get(form) || 0) + 1);
 			}
 
 			const rawTags = Array.isArray(post.tags) ? post.tags : [];
@@ -5007,7 +5015,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return false;
 		};
 
-		const mapToMergedSortedList = (userMap, threshold = 0.75) => {
+		const mapToMergedSortedList = (userMap, threshold = 0.75, displayNames = null) => {
 			const sorted = Array.from(userMap.entries())
 				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
 
@@ -5034,12 +5042,22 @@ class InMemoryAdapter extends DatabaseAdapter {
 				.sort((a, b) => b.users.size - a.users.size || a.representative.localeCompare(b.representative, 'ja'))
 				.slice(0, normalizedLimit)
 				.map((c) => ({
-					tag_name: c.representative,
+					tag_name: displayNames?.get(c.representative) || c.representative,
 					occurrence_count: c.users.size,
 				}));
 		};
 
-		const hashtagsList = mapToMergedSortedList(hashtagUsers);
+		const hashtagDisplayNames = new Map();
+		for (const [fullTag, forms] of hashtagForms) {
+			let bestForm = null;
+			let bestCount = -1;
+			for (const [form, count] of forms) {
+				if (count > bestCount) { bestForm = form; bestCount = count; }
+			}
+			if (bestForm) hashtagDisplayNames.set(fullTag, bestForm);
+		}
+
+		const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, hashtagDisplayNames);
 		const wordsList = mapToMergedSortedList(wordUsers);
 		const tagsList = mapToMergedSortedList(tagUsers);
 
@@ -5062,7 +5080,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
 			for (const u of set) mergedUsers.get(k).add(u);
 		}
-		const trendsList = mapToMergedSortedList(mergedUsers);
+		const trendsList = mapToMergedSortedList(mergedUsers, 0.75, hashtagDisplayNames);
 
 		if (options?.summary || options?.detailed) {
 			return {
