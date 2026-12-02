@@ -4658,11 +4658,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 				: null;
 			const targetCreatedAt = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 			const targetId = decodedCursor ? Number(decodedCursor.id) : null;
-			const followSet = tab === 'following'
+			const followSet = tab === 'following' || tab === 'friends'
 				? (viewerId != null && this.followingIdsByUser
 					? new Set([...(this.followingIdsByUser.get(Number(viewerId)) || new Set())])
 					: new Set((followIds || []).map(Number)))
 				: null;
+			if (tab === 'friends' && followSet && viewerId != null && this.followerIdsByUser) {
+				const followerSet = this.followerIdsByUser.get(Number(viewerId)) || new Set();
+				for (const id of followSet) {
+					if (!followerSet.has(id)) followSet.delete(id);
+				}
+			}
 			const activeGroupIds = viewerId == null
 				? new Set()
 				: new Set([...(this.groupIdsByUser.get(Number(viewerId)) || new Set())].filter((groupId) =>
@@ -4672,7 +4678,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const post = this.posts.get(id);
 				if (!post || post.replyTo != null) continue;
 				const groupId = post.groupId ?? post.group_id ?? null;
-				if (groupId && (tab === 'following' || tab === 'announce' || !activeGroupIds.has(String(groupId)))) continue;
+				if (groupId && (tab === 'following' || tab === 'friends' || tab === 'announce' || !activeGroupIds.has(String(groupId)))) continue;
 				if (decodedCursor && targetCreatedAt != null && targetId != null) {
 					const postTime = new Date(post.createdAt || 0).getTime();
 					if (postTime > targetCreatedAt) continue;
@@ -4680,7 +4686,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				} else if (normalizedBeforeId != null && Number(id) >= normalizedBeforeId) {
 					continue;
 				}
-				const matches = tab === 'following'
+				const matches = tab === 'following' || tab === 'friends'
 					? followSet.has(Number(post.userId))
 					: tab === 'announce'
 						? post.announcement === true

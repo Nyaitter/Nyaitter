@@ -3964,26 +3964,30 @@ class PostgresAdapter extends DatabaseAdapter {
 		let query;
 		let values;
 
-		if (tab === 'following') {
+		if (tab === 'following' || tab === 'friends') {
 			if (validViewerId != null) {
+				const authorCondition = tab === 'friends'
+					? `p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
+						  AND p.user_id IN (SELECT follower_id FROM follows WHERE following_id = $1)`
+					: `p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)`;
 				if (decodedCursor) {
 					query = wrapCte(`SELECT p.* FROM posts p
 						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
+						  AND ${authorCondition}
 						  AND (p.created_at, p.id) < ($2, $3)
 						ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
 					values = [validViewerId, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
 				} else if (normalizedBeforeId != null) {
 					query = wrapCte(`SELECT p.* FROM posts p
 						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
+						  AND ${authorCondition}
 						  AND p.id < $2
 						ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
 					values = [validViewerId, normalizedBeforeId, normalizedLimit + 1];
 				} else {
 					query = wrapCte(`SELECT p.* FROM posts p
 						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
+						  AND ${authorCondition}
 						ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
 					values = [validViewerId, normalizedLimit + 1, normalizedOffset];
 				}

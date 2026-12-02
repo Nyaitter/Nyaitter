@@ -425,7 +425,7 @@ class TimelineCacheManager {
 				}
 
 				// Public post
-				if (tab === 'all' || tab === 'foryou') {
+				if (tab === 'all' || tab === 'foryou' || tab === 'friends') {
 					// Discoverable timelines are filtered per viewer (search
 					// exclusion, NG words) when they are computed. A newly
 					// appended post has not passed that filter, so drop the
