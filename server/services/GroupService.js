@@ -101,6 +101,20 @@ async function listActiveGroupMemberIds(db, groupId) {
   return [...new Set(ids)];
 }
 
+async function isAnyGroupAdmin(db, userId) {
+  if (!db || userId == null || typeof db.getUserGroups !== 'function') return false;
+  const pageSize = 200;
+  for (let offset = 0; ; offset += pageSize) {
+    const groups = await db.getUserGroups(userId, { status: 'active', limit: pageSize, offset });
+    if (!Array.isArray(groups) || groups.length === 0) return false;
+    for (const group of groups) {
+      const { membership, role } = await resolveGroupMembership(db, group, userId);
+      if (isAdmin(group, membership, role)) return true;
+    }
+    if (groups.length < pageSize) return false;
+  }
+}
+
 async function countCreatedGroups(db, userId) {
   if (typeof db.getGroupsByOwner === 'function') {
     const groups = await db.getGroupsByOwner(userId, { limit: 100000 });
@@ -214,6 +228,7 @@ module.exports = {
   requireGroupPermission,
   requireActiveMembership,
   listActiveGroupMemberIds,
+  isAnyGroupAdmin,
   countCreatedGroups,
   createGroupWithDefaultRoles,
   getDefaultSystemRole,
