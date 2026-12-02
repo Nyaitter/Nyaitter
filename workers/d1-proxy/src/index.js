@@ -4355,7 +4355,7 @@ export default {
 					`SELECT p.id AS post_id,
 						p.created_at,
 						CAST(attachment.key AS INTEGER) AS position,
-						json_extract(attachment.value, '$.id') AS file_id,
+						COALESCE(json_extract(attachment.value, '$.key'), json_extract(attachment.value, '$.id')) AS file_id,
 						COALESCE(json_extract(attachment.value, '$.type'), 'file') AS file_type
 					 FROM posts p
 					 CROSS JOIN json_each(p.attachments) AS attachment

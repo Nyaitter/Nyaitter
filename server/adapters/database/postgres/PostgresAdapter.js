@@ -4962,7 +4962,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		let query = `SELECT p.id AS post_id,
 				p.created_at,
 				attachment.position,
-				attachment.file->>'id' AS file_id,
+				COALESCE(NULLIF(attachment.file->>'key', ''), attachment.file->>'id') AS file_id,
 				COALESCE(attachment.file->>'type', 'file') AS file_type
 		 FROM posts p
 		 CROSS JOIN LATERAL jsonb_array_elements(p.attachments) WITH ORDINALITY AS attachment(file, position)
