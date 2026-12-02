@@ -28,6 +28,7 @@ const {
 	createNotificationIfAllowed,
 } = require('../services/NotificationDeliveryService');
 const { getRecommendedUsers } = require('../services/UserRecommendationService');
+const { getPresenceForUsers, normalizePresenceStatus } = require('../services/PresenceService');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -665,6 +666,26 @@ router.get({
 	}
 });
 
+router.post({
+	path: '/presence',
+	summary: '複数ユーザーのアクティブステータス取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	try {
+		const db = getDbAdapter(req);
+		const presence = await getPresenceForUsers(
+			db,
+			req.app?.locals?.realtime || null,
+			req.user ? req.user.id : null,
+			Array.isArray(req.body?.user_ids) ? req.body.user_ids : [],
+		);
+		res.json({ presence });
+	} catch (err) {
+		console.error('[users] presence error:', err);
+		res.status(500).json({ error: 'アクティブステータスの取得に失敗しました' });
+	}
+});
+
 router.get({
 	path: '/:userId/counts',
 	summary: 'ユーザーのカウント情報取得',
@@ -1270,6 +1291,12 @@ router.put({
 		const [current, profile] = await Promise.all([db.getUserById(userId), db.getReputationProfile(userId)]);
 		const displayError = validateDisplaySettings(settings, actualRanks(profile));
 		if (displayError) errors.push(displayError);
+		if (settings.presence_text !== undefined) {
+			errors.push(...collectProfileTextErrors(settings.presence_text, 'ステータステキスト', config.limits.presenceTextLength));
+		}
+		if (settings.presence_status !== undefined && normalizePresenceStatus(settings.presence_status) !== settings.presence_status) {
+			errors.push('アクティブステータスの設定が不正です');
+		}
 		if (settings.display_group_badges !== undefined) {
 			const badgeError = validateDisplayGroupBadges(settings.display_group_badges);
 			if (badgeError) errors.push(badgeError);

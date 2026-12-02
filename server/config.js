@@ -473,6 +473,12 @@ const config = {
       ['limits.profileBioLength'],
       '..500',
     ),
+    presenceTextLength: rangeSetting(
+      'presence text length',
+      ['NYAITTER_LIMIT_PRESENCE_TEXT_LENGTH'],
+      ['limits.presenceTextLength'],
+      '..100',
+    ),
     scratchUsernameLength: rangeSetting(
       'Scratch username length',
       ['NYAITTER_LIMIT_SCRATCH_USERNAME_LENGTH'],
@@ -1384,6 +1390,10 @@ const config = {
 
   health: {
     detailed: get('health.detailed', false),
+  },
+
+  presence: {
+    afkThresholdMs: Math.min(3600000, Math.max(1000, Math.floor(Number(process.env.NYAITTER_PRESENCE_AFK_MS || get('presence.afkThresholdMs', 300000)) || 300000))),
   },
 
   rules: {

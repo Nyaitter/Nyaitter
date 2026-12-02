@@ -26,6 +26,8 @@ class ConnectionManager {
     this.maxSocketBufferSize = 1024 * 1024; // 1MB 送信バッファ上限
     this._heartbeatTimer = null;
 
+    this.lastActivityByUser = new Map(); // userId -> 最終活動時刻（プレゼンス判定用）
+
     // スペースの購読状態（テキストチャット配信）とボイス在室状態（通話シグナリング）。
     // どちらもプロセスメモリ上の状態で、再起動で消える。
     this.spaceSubscriptionsByUser = new Map(); // userId -> Set<spaceId>
@@ -68,6 +70,39 @@ class ConnectionManager {
     if (typeof sessionTokenHash === 'string' && sessionTokenHash) {
       this.sessionHashBySocket.set(socket, sessionTokenHash);
     }
+    this.lastActivityByUser.set(normalizedUserId, Date.now());
+  }
+
+  recordActivity(userId) {
+    const normalizedUserId = Number(userId);
+    if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) return;
+    if (!this.connectionsByUser.has(normalizedUserId)) return;
+    this.lastActivityByUser.set(normalizedUserId, Date.now());
+  }
+
+  // 接続中かつ活動が新しければ 'online'、接続中だが活動が古ければ 'afk'、未接続は 'offline'。
+  getPresenceStates(userIds, afkThresholdMs) {
+    const now = Date.now();
+    const states = new Map();
+    for (const userId of userIds || []) {
+      const normalizedUserId = Number(userId);
+      if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) continue;
+      const sockets = this.connectionsByUser.get(normalizedUserId);
+      let connected = false;
+      if (sockets) {
+        for (const socket of Array.from(sockets)) {
+          if (socket && socket.readyState === 1) { connected = true; break; }
+          this.unregister(normalizedUserId, socket);
+        }
+      }
+      if (!connected) {
+        states.set(normalizedUserId, 'offline');
+        continue;
+      }
+      const lastActivity = this.lastActivityByUser.get(normalizedUserId) || 0;
+      states.set(normalizedUserId, now - lastActivity < afkThresholdMs ? 'online' : 'afk');
+    }
+    return states;
   }
 
   unregister(userId, socket) {

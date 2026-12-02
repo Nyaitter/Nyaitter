@@ -456,6 +456,11 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
             return;
         }
 
+        if (message?.type === 'presence_activity') {
+            if (!principal.guest) realtimeConnections.recordActivity(userId);
+            return;
+        }
+
         if (pendingRealtimeMessages >= MAX_PENDING_REALTIME_MESSAGES) {
             webSocket.close(1008, 'Too many pending realtime messages');
             return;
@@ -464,6 +469,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
         realtimeQueue = realtimeQueue.then(async () => {
             try {
                 if (webSocket.readyState !== 1) return;
+                if (!principal.guest) realtimeConnections.recordActivity(userId);
                 const { enforceRealtimeAccess } = require('./utils/featureAccess');
                 if (!await enforceRealtimeAccess(app.locals.dbAdapter, principal, message, config.reputation)) {
                     calls.disconnect(webSocket);

@@ -7,6 +7,7 @@ const {
 	canViewPost,
 	canViewPostWithContext,
 	extendPostVisibilityContext,
+	getFollowRelationshipSnapshot,
 	isPrivatePost,
 } = require('./postVisibility');
 const { extractViewContent } = require('./viewContent');
@@ -379,6 +380,11 @@ async function serializePublicProfile(
 	const [viewer, stats] = await Promise.all([viewerPromise, statsPromise]);
 	const viewerBlocksProfile = Boolean(viewer?.block?.map(Number).includes(Number(user.id)));
 	const profileBlocksViewer = Boolean(viewerId != null && user.block?.map(Number).includes(Number(viewerId)));
+	let followsViewer = null;
+	if (viewerId != null && !isSelf) {
+		const { followerIds } = await getFollowRelationshipSnapshot(db, viewerId, [user.id]);
+		followsViewer = followerIds.has(Number(user.id));
+	}
 	const followingCount = stats?.followingCount || 0;
 	const followerCount = stats?.followerCount || 0;
 	const postCount = stats?.postCount || 0;
@@ -447,6 +453,7 @@ async function serializePublicProfile(
 		group_badges: groupBadges || [],
 		...(viewer?.admin ? { shadow: !!user.shadow } : {}),
 		visibility,
+		...(followsViewer !== null ? { follows_viewer: followsViewer } : {}),
 		...(viewerId != null ? { relationship: { viewer_blocks_profile: viewerBlocksProfile, profile_blocks_viewer: profileBlocksViewer } } : {}),
 		following_count: Number(followingCount || 0),
 		follower_count: Number(followerCount || 0),
