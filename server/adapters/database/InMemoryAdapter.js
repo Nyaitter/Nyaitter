@@ -4509,7 +4509,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				items.push({
 					post_id: post.id,
-					file_id: att.id,
+					file_id: att.key || att.id,
 					file_type: attType,
 					type: attType,
 					created_at: post.createdAt || post.created_at,
