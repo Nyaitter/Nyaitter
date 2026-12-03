@@ -3656,6 +3656,50 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return users;
 	}
 
+	async getFriends(userId, limit = config.limits.followingPageSize, offset = 0, { cursor = null, withNextCursor = false } = {}) {
+		const targetUserId = Number(userId);
+		const followingIds = this.followingIdsByUser.get(targetUserId) || new Set();
+		const followerIds = this.followerIdsByUser.get(targetUserId) || new Set();
+		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
+		const targetCreatedAt = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
+		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
+
+		const records = [];
+		for (const friendId of followingIds) {
+			if (!followerIds.has(friendId)) continue;
+			const forwardAt = this.follows.get(`${targetUserId}:${friendId}`) || new Date(0).toISOString();
+			const backAt = this.follows.get(`${friendId}:${targetUserId}`) || new Date(0).toISOString();
+			records.push({ id: friendId, createdAt: forwardAt > backAt ? forwardAt : backAt });
+		}
+		records.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt) || b.id - a.id);
+
+		const matched = [];
+		for (const rec of records) {
+			if (decodedCursor && targetCreatedAt != null && targetId != null) {
+				const recTime = new Date(rec.createdAt).getTime();
+				if (recTime > targetCreatedAt) continue;
+				if (recTime === targetCreatedAt && rec.id >= targetId) continue;
+			}
+			matched.push(rec);
+		}
+
+		const safeOffset = decodedCursor ? 0 : Math.max(0, Number(offset) || 0);
+		const safeLimit = Math.max(1, Number(limit) || config.limits.followingPageSize);
+		const window = matched.slice(safeOffset, safeOffset + safeLimit + 1);
+		const pageRecords = window.slice(0, safeLimit);
+		const users = pageRecords.map((r) => this.users.get(r.id)).filter(Boolean);
+		const hasMore = window.length > safeLimit;
+		const lastRecord = pageRecords.length > 0 ? pageRecords[pageRecords.length - 1] : null;
+		const nextCursor = hasMore && lastRecord
+			? encodePostCursor({ id: lastRecord.id, created_at: lastRecord.createdAt })
+			: null;
+
+		if (withNextCursor) {
+			return { users, has_more: hasMore, next_cursor: nextCursor };
+		}
+		return users;
+	}
+
 	async deletePost(postId, userId) {
 		const post = this.posts.get(postId);
 		if (!post || post.userId !== userId) {
