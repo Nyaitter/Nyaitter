@@ -909,7 +909,9 @@ class AutoModerationService {
     const parts = [];
     for (const attachment of normalizeAttachments(attachments)) {
       if (parts.length >= maxImages) break;
-      const fileId = typeof attachment?.id === 'string' ? attachment.id : attachment?.key;
+      const fileId = typeof attachment?.key === 'string' && attachment.key
+        ? attachment.key
+        : attachment?.id;
       if (typeof fileId !== 'string' || !fileId) continue;
       try {
         const file = await this.storage.read(fileId);
