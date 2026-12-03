@@ -35,6 +35,54 @@ function decodeBase64File(value) {
   return Buffer.from(value, 'base64');
 }
 
+function isOwnedStorageKeyId(id, userId) {
+  if (typeof id !== 'string') return false;
+  try {
+    return isOwnedAttachmentKey(id, userId);
+  } catch (_) {
+    return false;
+  }
+}
+
+// 旧クライアントは保存先キーを id として送り、key を送らない。
+// その形は自分のキーである場合に限り、短い id と key に分け直す。
+// それ以外は validateAttachmentReferences が従来どおり拒否する。
+function normalizeLegacyAttachmentReferences(attachments, userId) {
+  const renamed = new Map();
+  if (!Array.isArray(attachments)) return renamed;
+  const usedIds = new Set();
+  for (const attachment of attachments) {
+    if (attachment && typeof attachment === 'object'
+      && typeof attachment.id === 'string' && isValidAttachmentId(attachment.id)) {
+      usedIds.add(attachment.id);
+    }
+  }
+  for (const attachment of attachments) {
+    if (!attachment || typeof attachment !== 'object') continue;
+    if (attachment.type === 'poll') continue;
+    if (attachment.data !== undefined) continue;
+    if (typeof attachment.key === 'string' && attachment.key) continue;
+    if (typeof attachment.id !== 'string' || isValidAttachmentId(attachment.id)) continue;
+    if (!isOwnedStorageKeyId(attachment.id, userId)) continue;
+    const newId = generateAttachmentId(usedIds);
+    renamed.set(attachment.id, newId);
+    attachment.key = attachment.id;
+    attachment.id = newId;
+  }
+  return renamed;
+}
+
+function rewriteLegacyAttachReferences(content, renamed) {
+  if (typeof content !== 'string' || !renamed || renamed.size === 0) return content;
+  let rewritten = content;
+  for (const [oldId, newId] of renamed) {
+    rewritten = rewritten.split(`[attach=${oldId} /]`).join(`[attach=${newId} /]`);
+    rewritten = rewritten.split(`[attach=${oldId}/]`).join(`[attach=${newId}/]`);
+    rewritten = rewritten.split(`[attach=${oldId}]`).join(`[attach=${newId}]`);
+  }
+  return rewritten;
+}
+
 function validateAttachmentReferences(attachments, userId) {
   if (!Array.isArray(attachments)) {
     throw new Error('attachments must be an array');
@@ -84,5 +132,7 @@ module.exports = {
   isValidAttachmentId,
   generateAttachmentId,
   decodeBase64File,
+  normalizeLegacyAttachmentReferences,
+  rewriteLegacyAttachReferences,
   validateAttachmentReferences,
 };
