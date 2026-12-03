@@ -6272,6 +6272,47 @@ class PostgresAdapter extends DatabaseAdapter {
 		return users;
 	}
 
+	async getFriends(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
+		const fetchLimit = safeLimit + 1;
+		let query;
+		let params;
+
+		if (decodedCursor) {
+			query = `SELECT u.*, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
+			 JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+			 JOIN users u ON u.id = f1.following_id
+			 WHERE f1.follower_id = $1 AND (GREATEST(f1.created_at, f2.created_at) < $2 OR (GREATEST(f1.created_at, f2.created_at) = $2 AND f1.following_id < $3))
+			 ORDER BY follow_created_at DESC, f1.following_id DESC
+			 LIMIT $4`;
+			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
+		} else {
+			const safeOffset = Math.max(Number(offset) || 0, 0);
+			query = `SELECT u.*, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
+			 JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+			 JOIN users u ON u.id = f1.following_id
+			 WHERE f1.follower_id = $1
+			 ORDER BY follow_created_at DESC, f1.following_id DESC
+			 LIMIT $2 OFFSET $3`;
+			params = [Number(userId), fetchLimit, safeOffset];
+		}
+
+		const { rows } = await this.pool.query(query, params);
+		const hasMore = rows.length > safeLimit;
+		const slice = rows.slice(0, safeLimit);
+		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+		const nextCursor = hasMore && lastRow
+			? encodePostCursor({ id: lastRow.id, created_at: lastRow.follow_created_at })
+			: null;
+		const users = slice.map(normalizeUserRow);
+
+		if (withNextCursor) {
+			return { users, has_more: hasMore, next_cursor: nextCursor };
+		}
+		return users;
+	}
+
 	async getFollowIds(userId) {
 		const { rows } = await this.pool.query(
 			`SELECT following_id FROM follows

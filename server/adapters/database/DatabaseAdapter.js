@@ -609,6 +609,10 @@ class DatabaseAdapter {
 		throw new Error('getFollowers() must be implemented');
 	}
 
+	async getFriends(userId, limit = 100, offset = 0, options = {}) {
+		throw new Error('getFriends() must be implemented');
+	}
+
 	
 	async deletePost(postId, userId) {
 		throw new Error('deletePost() must be implemented');

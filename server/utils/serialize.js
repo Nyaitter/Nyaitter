@@ -355,6 +355,7 @@ async function serializePublicProfile(
 		stars: state(Boolean(settings.show_star)),
 		following: state(Boolean(settings.show_follow)),
 		followers: state(settings.show_follower !== false),
+		friends: state(Boolean(settings.show_follow) && settings.show_follower !== false),
 		posts: isSelf || !settings.lock ? 'public' : 'followers_only',
 	};
 	const viewerPromise = viewerUser
