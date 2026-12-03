@@ -14,6 +14,8 @@ const {
 const {
   decodeBase64File,
   generateAttachmentId,
+  normalizeLegacyAttachmentReferences,
+  rewriteLegacyAttachReferences,
   validateAttachmentReferences,
 } = require('../utils/attachments');
 const {
@@ -203,7 +205,7 @@ async function processCreatePostAction(context, payload) {
     error.statusCode = 400;
     throw error;
   }
-  const content = typeof payload.content === 'string' ? payload.content.trim() : '';
+  let content = typeof payload.content === 'string' ? payload.content.trim() : '';
   const replyTo = normalizeTargetPostId(payload.replyTo);
   const repostTo = normalizeTargetPostId(payload.repostTo);
   const isAnnouncement = payload.announcement === true;
@@ -246,6 +248,8 @@ async function processCreatePostAction(context, payload) {
     groupAnnouncement = false;
   }
 
+  const renamedAttachmentIds = normalizeLegacyAttachmentReferences(attachments, userId);
+  content = rewriteLegacyAttachReferences(content, renamedAttachmentIds);
   validateAttachmentReferences(attachments, userId);
   if (pollAttachments.some((attachment) => attachment.poll_id !== undefined)) {
     throw new Error('Invalid attachment');
@@ -801,7 +805,13 @@ async function processEditPostAction(context, payload) {
     error.statusCode = 403;
     throw error;
   }
-  if (payload.attachments !== undefined) validateAttachmentReferences(payload.attachments, Number(user.id));
+  if (payload.attachments !== undefined) {
+    const renamedAttachmentIds = normalizeLegacyAttachmentReferences(payload.attachments, Number(user.id));
+    if (typeof payload.content === 'string') {
+      payload.content = rewriteLegacyAttachReferences(payload.content, renamedAttachmentIds);
+    }
+    validateAttachmentReferences(payload.attachments, Number(user.id));
+  }
   if (hasAttachments) return runEditPostAction(context, payload);
 
   const dedupeKey = buildEditDedupeKey(payload);

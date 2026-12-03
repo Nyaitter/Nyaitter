@@ -1634,7 +1634,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		for (const row of rows) {
 			const attachments = Array.isArray(row.attachments) ? row.attachments : parseJsonSafe(row.attachments, []);
 			for (const attachment of attachments) {
-				const key = attachment?.id || attachment?.key;
+				const key = attachment?.key || attachment?.id;
 				if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
 			}
 		}

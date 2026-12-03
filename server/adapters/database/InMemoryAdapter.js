@@ -5135,7 +5135,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		for (const post of this.posts.values()) {
 			if (Number(post.userId) !== Number(userId)) continue;
 			for (const attachment of Array.isArray(post.attachments) ? post.attachments : []) {
-				const key = attachment?.id || attachment?.key;
+				const key = attachment?.key || attachment?.id;
 				if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
 			}
 		}

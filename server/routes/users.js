@@ -676,7 +676,6 @@ router.post({
 		const presence = await getPresenceForUsers(
 			db,
 			req.app?.locals?.realtime || null,
-			req.user ? req.user.id : null,
 			Array.isArray(req.body?.user_ids) ? req.body.user_ids : [],
 		);
 		res.json({ presence });

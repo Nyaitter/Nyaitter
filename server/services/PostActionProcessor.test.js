@@ -64,3 +64,43 @@ test('純粋なリポストでは元投稿の作者へ repost 通知が1件作�
   assert.equal(notifications[0].type, 'repost');
   assert.equal(Number(notifications[0].fromUserId), Number(actor.id));
 });
+
+test('旧形式の添付（保存先キーを id として送る）は短い id と key に分け直して投稿できる', async () => {
+  const { db, actor } = await setup();
+  const key = `attachments/${actor.id}/d570eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTMucG5n.webp`;
+  const post = await processCreatePostAction(makeContext(db, actor.id), {
+    content: '画像つき投稿',
+    attachments: [{ type: 'image', id: key, name: 'IMG_0353.png' }],
+  });
+  assert.ok(post.id, '投稿が作られること');
+  const stored = await db.getPostById(post.id);
+  assert.equal(stored.attachments.length, 1);
+  assert.equal(stored.attachments[0].key, key);
+  assert.match(stored.attachments[0].id, /^[A-Za-z0-9_-]{1,32}$/);
+  assert.notEqual(stored.attachments[0].id, key);
+});
+
+test('旧形式の添付を本文に挿入している場合は参照先も新しい id に書き換わる', async () => {
+  const { db, actor } = await setup();
+  const key = `attachments/${actor.id}/d570eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTMucG5n.webp`;
+  const post = await processCreatePostAction(makeContext(db, actor.id), {
+    content: `見て [attach=${key}]`,
+    attachments: [{ type: 'image', id: key, name: 'IMG_0353.png' }],
+  });
+  const stored = await db.getPostById(post.id);
+  const newId = stored.attachments[0].id;
+  assert.ok(stored.content.includes(`[attach=${newId}]`), '本文の参照が新しい id になっていること');
+  assert.ok(!stored.content.includes(key), '本文に古いキーの参照が残っていないこと');
+});
+
+test('他人の保存先キーを id として送る投稿は従来どおり拒否される', async () => {
+  const { db, author, actor } = await setup();
+  const foreignKey = `attachments/${author.id}/d570eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTMucG5n.webp`;
+  await assert.rejects(
+    () => processCreatePostAction(makeContext(db, actor.id), {
+      content: '他人のキー',
+      attachments: [{ type: 'image', id: foreignKey, name: 'x.png' }],
+    }),
+    /Invalid attachment id/,
+  );
+});
