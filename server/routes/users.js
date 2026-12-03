@@ -992,6 +992,7 @@ router.post({
 		const result = await db.toggleBlock(userId, targetUserId);
 		invalidateUserBriefCache(userId);
 		invalidateUserBriefCache(targetUserId);
+		timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
 		res.json({
 			success: true,
 			blocked: result.blocked,
@@ -1347,6 +1348,12 @@ router.put({
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
+	let previousBlock = null;
+	if (block !== undefined) {
+		const current = await db.getUserById(userId);
+		previousBlock = normalizeBlockList(current?.block, userId);
+	}
+
 	try {
 		const updated = await db.updateUserProfile(userId, {
 			name,
@@ -1363,6 +1370,16 @@ router.put({
 		}
 		invalidateUserBriefCache(userId);
 		updateUserBriefCache(updated, getPublicUrl(req));
+		if (previousBlock) {
+			const nextBlock = normalizeBlockList(updated.block, userId);
+			const changedTargetIds = [
+				...previousBlock.filter((id) => !nextBlock.includes(id)),
+				...nextBlock.filter((id) => !previousBlock.includes(id)),
+			];
+			for (const targetId of changedTargetIds) {
+				timelineCacheManager.invalidateRelationshipEntries(userId, targetId);
+			}
+		}
 		timelineCacheManager.updatePostAuthor(userId, {
 			name: updated.name,
 			me: updated.me || updated.bio || '',

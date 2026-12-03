@@ -304,6 +304,43 @@ class TimelineCacheManager {
 		}
 	}
 
+	/**
+	 * Drops cached entries whose content depends on the relationship
+	 * between two users (e.g. a block toggle). Cached payloads have
+	 * per-viewer visibility filtering baked in, so entries where either
+	 * user is the viewer and the other is the profile owner or an author
+	 * of a contained post must be rebuilt after a relationship change.
+	 * Entries that cannot be attributed to an author are dropped too.
+	 */
+	invalidateRelationshipEntries(userIdA, userIdB) {
+		const a = Number(userIdA);
+		const b = Number(userIdB);
+		if (!Number.isInteger(a) || a <= 0 || !Number.isInteger(b) || b <= 0 || a === b) return;
+		const authorOf = (post) => Number(post?.userId ?? post?.user_id ?? post?.userid ?? post?.author?.id ?? post?.user?.id);
+		for (const [key, entry] of this.cache.entries()) {
+			const meta = entry.meta;
+			if (!meta) {
+				this._deleteTracked(key);
+				continue;
+			}
+			const viewerId = meta.viewerId;
+			if (viewerId !== a && viewerId !== b) continue;
+			const otherId = viewerId === a ? b : a;
+			let affected = meta.profileUserId === otherId;
+			if (!affected) {
+				const posts = entry.payload
+					? (entry.payload.posts || [])
+					: entry.postsById
+						? [...entry.postsById.values()]
+						: null;
+				affected = !posts || posts.length === 0
+					? true
+					: posts.some((post) => authorOf(post) === otherId);
+			}
+			if (affected) this._deleteTracked(key);
+		}
+	}
+
 	updatePostAuthor(userId, authorPatch = {}) {
 		const targetUserId = Number(userId);
 		if (!Number.isInteger(targetUserId) || targetUserId <= 0 || !authorPatch) return;
