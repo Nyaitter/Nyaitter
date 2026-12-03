@@ -932,6 +932,7 @@ router.post({
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
 				const result = await db.toggleFollow(followerId, followingId);
+				timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
 				if (result.following) {
 					await createNotificationIfAllowed(db, {
 						userId: followingId,
@@ -947,6 +948,7 @@ router.post({
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, following: !currentlyFollowing, updated_follows: [...updatedFollows] });
 		}
 		const result = await db.toggleFollow(followerId, followingId);
+		timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
 
 			if (result.following) {
 				await createNotificationIfAllowed(db, {
