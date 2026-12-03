@@ -8,8 +8,7 @@ function normalizePresenceStatus(value) {
 
 // 設定ステータスが「オンライン」のときだけ実プレゼンスで表示が切り替わる。
 // それ以外は固定表示だが、切断中はオフライン表示に切り替わる。
-// 対応不可ではステータステキストを返さず、非公開はオフラインとして返す。
-// 本人にも他人と同じ表示を返す。
+// 非公開はオフラインとして返す。本人にも他人と同じ表示を返す。
 async function getPresenceForUsers(db, realtime, userIds) {
 	const ids = [...new Set((userIds || [])
 		.map(Number)
@@ -34,8 +33,6 @@ async function getPresenceForUsers(db, realtime, userIds) {
 		else displayState = status;
 		if (status === 'private') {
 			result[id] = { state: 'offline' };
-		} else if (status === 'dnd') {
-			result[id] = { state: displayState };
 		} else {
 			result[id] = { state: displayState, text };
 		}
