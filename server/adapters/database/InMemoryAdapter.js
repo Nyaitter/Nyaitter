@@ -52,6 +52,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.hubEmojiSets[index] = structuredClone(record);
 		return structuredClone(record);
 	}
+	async deleteHubEmojiSet(id) {
+		const index = (this.hubEmojiSets || []).findIndex((entry) => entry.id === id);
+		if (index < 0) return false;
+		this.hubEmojiSets.splice(index, 1);
+		return true;
+	}
 	async getHubThemes() {
 		return (this.hubThemes || []).map((record) => structuredClone(record));
 	}

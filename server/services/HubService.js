@@ -85,6 +85,10 @@ async function updateEmojiSet(db, record) {
 	return record;
 }
 
+async function deleteEmojiSet(db, setId) {
+	await db.deleteHubEmojiSet(setId);
+}
+
 async function findEmoji(db, setId, emojiId) {
 	const set = await db.getHubEmojiSet(setId);
 	if (!set) return null;
@@ -125,6 +129,7 @@ module.exports = {
 	getEmojiSet,
 	createEmojiSet,
 	updateEmojiSet,
+	deleteEmojiSet,
 	findEmoji,
 	listThemes,
 	getTheme,

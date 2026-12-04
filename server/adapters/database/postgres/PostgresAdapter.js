@@ -542,6 +542,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return result.rowCount ? record : null;
 	}
+	async deleteHubEmojiSet(id) {
+		const result = await this.pool.query(
+			'DELETE FROM hub_emoji_sets WHERE id = $1',
+			[String(id)],
+		);
+		return result.rowCount > 0;
+	}
 	async getHubThemes() {
 		const { rows } = await this.pool.query('SELECT data FROM hub_themes ORDER BY created_at ASC');
 		return rows.map((row) => row.data);

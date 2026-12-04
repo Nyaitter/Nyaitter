@@ -13,6 +13,7 @@ class DatabaseAdapter {
 	async getHubEmojiSet() { throw new Error('getHubEmojiSet not implemented'); }
 	async createHubEmojiSet() { throw new Error('createHubEmojiSet not implemented'); }
 	async updateHubEmojiSet() { throw new Error('updateHubEmojiSet not implemented'); }
+	async deleteHubEmojiSet() { throw new Error('deleteHubEmojiSet not implemented'); }
 	async getHubThemes() { throw new Error('getHubThemes not implemented'); }
 	async getHubTheme() { throw new Error('getHubTheme not implemented'); }
 	async createHubTheme() { throw new Error('createHubTheme not implemented'); }

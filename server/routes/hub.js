@@ -158,6 +158,21 @@ router.put({
 	res.json({ set: hub.publicEmojiSet(record, req.user.id) });
 });
 
+router.delete({
+	path: '/emoji-sets/:setId',
+	summary: 'CustomEmojiセットの削除',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getEmojiSet(db, req.params.setId);
+	if (!existing) return res.status(404).json({ error: 'セットが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のセットだけを削除できます' });
+	}
+	await hub.deleteEmojiSet(db, req.params.setId);
+	res.json({ ok: true });
+});
+
 router.post({
 	path: '/emoji-sets/:setId/like',
 	summary: 'CustomEmojiセットのいいね切り替え',
