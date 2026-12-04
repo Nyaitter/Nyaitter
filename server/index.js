@@ -545,6 +545,7 @@ const restRoutes = [
     ['translate', require('./routes/translate')],
     ['decorations', require('./routes/decorations')],
     ['ranking', require('./routes/ranking')],
+    ['hub', require('./routes/hub')],
     ['ui', require('./routes/ui')],
     ['dm', require('./routes/dm')],
     ['users', require('./routes/users')],

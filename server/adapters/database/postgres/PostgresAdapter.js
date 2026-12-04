@@ -520,6 +520,50 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(q.sql, q.args);
 		return m.page(rows.map(m.mapRow), q.limit);
 	}
+	async getHubEmojiSets() {
+		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets ORDER BY created_at ASC');
+		return rows.map((row) => row.data);
+	}
+	async getHubEmojiSet(id) {
+		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets WHERE id = $1', [String(id)]);
+		return rows[0]?.data || null;
+	}
+	async createHubEmojiSet(record) {
+		await this.pool.query(
+			'INSERT INTO hub_emoji_sets (id, owner_id, created_at, data) VALUES ($1, $2, $3, $4)',
+			[record.id, record.ownerId, record.createdAt, JSON.stringify(record)],
+		);
+		return record;
+	}
+	async updateHubEmojiSet(record) {
+		const result = await this.pool.query(
+			'UPDATE hub_emoji_sets SET data = $2 WHERE id = $1',
+			[record.id, JSON.stringify(record)],
+		);
+		return result.rowCount ? record : null;
+	}
+	async getHubThemes() {
+		const { rows } = await this.pool.query('SELECT data FROM hub_themes ORDER BY created_at ASC');
+		return rows.map((row) => row.data);
+	}
+	async getHubTheme(id) {
+		const { rows } = await this.pool.query('SELECT data FROM hub_themes WHERE id = $1', [String(id)]);
+		return rows[0]?.data || null;
+	}
+	async createHubTheme(record) {
+		await this.pool.query(
+			'INSERT INTO hub_themes (id, owner_id, created_at, data) VALUES ($1, $2, $3, $4)',
+			[record.id, record.ownerId, record.createdAt, JSON.stringify(record)],
+		);
+		return record;
+	}
+	async updateHubTheme(record) {
+		const result = await this.pool.query(
+			'UPDATE hub_themes SET data = $2 WHERE id = $1',
+			[record.id, JSON.stringify(record)],
+		);
+		return result.rowCount ? record : null;
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const { rows } = await this.pool.query(
 			'SELECT source_text AS "sourceText", source_normalized AS "sourceNormalized", source_language AS "sourceLanguage", target_language AS "targetLanguage", translated_text AS "translatedText" FROM translations WHERE source_hash = $1 AND target_language = $2 LIMIT 1',

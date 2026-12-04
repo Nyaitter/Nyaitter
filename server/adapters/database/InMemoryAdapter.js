@@ -33,6 +33,44 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.slice(0, f.limit + 1).map(row => ({ ...row }));
 		return m.page(rows, f.limit);
 	}
+	async getHubEmojiSets() {
+		return (this.hubEmojiSets || []).map((record) => structuredClone(record));
+	}
+	async getHubEmojiSet(id) {
+		const record = (this.hubEmojiSets || []).find((entry) => entry.id === id);
+		return record ? structuredClone(record) : null;
+	}
+	async createHubEmojiSet(record) {
+		(this.hubEmojiSets ||= []);
+		if (this.hubEmojiSets.some((entry) => entry.id === record.id)) throw new Error('Hub emoji set ID conflict');
+		this.hubEmojiSets.push(structuredClone(record));
+		return structuredClone(record);
+	}
+	async updateHubEmojiSet(record) {
+		const index = (this.hubEmojiSets || []).findIndex((entry) => entry.id === record.id);
+		if (index < 0) return null;
+		this.hubEmojiSets[index] = structuredClone(record);
+		return structuredClone(record);
+	}
+	async getHubThemes() {
+		return (this.hubThemes || []).map((record) => structuredClone(record));
+	}
+	async getHubTheme(id) {
+		const record = (this.hubThemes || []).find((entry) => entry.id === id);
+		return record ? structuredClone(record) : null;
+	}
+	async createHubTheme(record) {
+		(this.hubThemes ||= []);
+		if (this.hubThemes.some((entry) => entry.id === record.id)) throw new Error('Hub theme ID conflict');
+		this.hubThemes.push(structuredClone(record));
+		return structuredClone(record);
+	}
+	async updateHubTheme(record) {
+		const index = (this.hubThemes || []).findIndex((entry) => entry.id === record.id);
+		if (index < 0) return null;
+		this.hubThemes[index] = structuredClone(record);
+		return structuredClone(record);
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const row = (this.translations || new Map()).get(`${sourceHash}|${targetLanguage}`);
 		return row ? { ...row } : null;
