@@ -41,6 +41,46 @@ async function ownerName(req) {
 	return user?.name || '';
 }
 
+function parseSetFields(req, body, existing) {
+	const name = cleanText(body.name, 50);
+	if (!name) return { status: 400, error: '名前を入力してください' };
+	if (!Array.isArray(body.emojis) || body.emojis.length === 0 || body.emojis.length > 100) {
+		return { status: 400, error: '絵文字を1つ以上選んでください' };
+	}
+	const existingById = existing
+		? new Map((existing.emojis || []).map((emoji) => [emoji.id, emoji]))
+		: null;
+	const seen = new Set();
+	const emojis = [];
+	for (const entry of body.emojis) {
+		const emojiId = cleanText(entry?.id, 40);
+		if (!EMOJI_ID_PATTERN.test(emojiId)) {
+			return { status: 400, error: '絵文字IDは半角英数字とハイフン、アンダースコアで40文字以内にしてください' };
+		}
+		if (seen.has(emojiId)) {
+			return { status: 400, error: '絵文字IDが重複しています' };
+		}
+		seen.add(emojiId);
+		const emojiName = cleanText(entry?.name, 50) || emojiId;
+		const key = typeof entry?.key === 'string' ? entry.key : '';
+		if (!key && existingById) {
+			const kept = existingById.get(emojiId);
+			if (!kept) return { status: 400, error: '新しい絵文字には画像が必要です' };
+			emojis.push({ id: emojiId, name: emojiName, key: kept.key, format: kept.format });
+			continue;
+		}
+		if (!isOwnedAttachmentKey(key, req.user.id)) {
+			return { status: 403, error: '自分のファイルだけを登録できます' };
+		}
+		const format = String(entry?.format || '').toLowerCase();
+		if (!hub.EMOJI_FORMAT_CONTENT_TYPES[format]) {
+			return { status: 400, error: '対応していない画像形式です' };
+		}
+		emojis.push({ id: emojiId, name: emojiName, key, format });
+	}
+	return { name, emojis };
+}
+
 router.get({
 	path: '/emoji-sets',
 	summary: 'CustomEmojiセット一覧の取得',
@@ -78,44 +118,44 @@ router.post({
 	if (await hub.getEmojiSet(db, id)) {
 		return res.status(409).json({ error: 'このセットIDは既に使われています' });
 	}
-	const name = cleanText(body.name, 50);
-	if (!name) return res.status(400).json({ error: '名前を入力してください' });
-	if (!Array.isArray(body.emojis) || body.emojis.length === 0 || body.emojis.length > 100) {
-		return res.status(400).json({ error: '絵文字を1つ以上選んでください' });
-	}
-	const seen = new Set();
-	const emojis = [];
-	for (const entry of body.emojis) {
-		const emojiId = cleanText(entry?.id, 40);
-		if (!EMOJI_ID_PATTERN.test(emojiId)) {
-			return res.status(400).json({ error: '絵文字IDは半角英数字とハイフン、アンダースコアで40文字以内にしてください' });
-		}
-		if (seen.has(emojiId)) {
-			return res.status(400).json({ error: '絵文字IDが重複しています' });
-		}
-		seen.add(emojiId);
-		const key = typeof entry?.key === 'string' ? entry.key : '';
-		if (!isOwnedAttachmentKey(key, req.user.id)) {
-			return res.status(403).json({ error: '自分のファイルだけを登録できます' });
-		}
-		const format = String(entry?.format || '').toLowerCase();
-		if (!hub.EMOJI_FORMAT_CONTENT_TYPES[format]) {
-			return res.status(400).json({ error: '対応していない画像形式です' });
-		}
-		emojis.push({ id: emojiId, name: cleanText(entry?.name, 50) || emojiId, key, format });
-	}
+	const parsed = parseSetFields(req, body, null);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
 	const record = await hub.createEmojiSet(db, {
 		id,
-		name,
+		name: parsed.name,
 		summary: cleanText(body.summary, 200),
 		ownerId: req.user.id,
 		ownerName: await ownerName(req),
 		creditSuffix: cleanText(body.creditSuffix, 100),
 		createdAt: Date.now(),
 		likedBy: [],
-		emojis,
+		emojis: parsed.emojis,
 	});
 	res.status(201).json({ set: hub.publicEmojiSet(record, req.user.id) });
+});
+
+router.put({
+	path: '/emoji-sets/:setId',
+	summary: 'CustomEmojiセットの更新',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getEmojiSet(db, req.params.setId);
+	if (!existing) return res.status(404).json({ error: 'セットが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のセットだけを編集できます' });
+	}
+	const body = req.body || {};
+	const parsed = parseSetFields(req, body, existing);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+	const record = await hub.updateEmojiSet(db, {
+		...existing,
+		name: parsed.name,
+		summary: cleanText(body.summary, 200),
+		creditSuffix: cleanText(body.creditSuffix, 100),
+		emojis: parsed.emojis,
+	});
+	res.json({ set: hub.publicEmojiSet(record, req.user.id) });
 });
 
 router.post({
