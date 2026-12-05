@@ -1898,7 +1898,6 @@ function resolveConfigText(value, fallback) {
 }
 var INLINE_CONTENT_LIMITS = {
   "**": 500,
-  __: 500,
   "*": 500,
   "~~": 500,
   "==": 500,
@@ -1959,7 +1958,6 @@ function renderInlineMarkdown(source, { renderText, renderLinkLabel, sanitizeUrl
   const renderPaired = (marker, inner) => {
     switch (marker) {
       case "**":
-      case "__":
         return `${renderSyntax(marker)}<strong>${inner}</strong>${renderSyntax(marker)}`;
       case "*":
         return `${renderSyntax(marker)}<em>${inner}</em>${renderSyntax(marker)}`;
@@ -2127,7 +2125,7 @@ function renderInlineMarkdown(source, { renderText, renderLinkLabel, sanitizeUrl
         index += 1;
         continue;
       }
-      const marker = ["**", "__", "~~", "==", "++", "||", "*", "^", "~"].find(
+      const marker = ["**", "~~", "==", "++", "||", "*", "^", "~"].find(
         (candidate) => source.startsWith(candidate, index)
       );
       if (!marker) {
@@ -2230,7 +2228,7 @@ function renderLimitedMarkdown(input, {
   let prefix = "\uE000";
   while (original.includes(prefix)) prefix += "\uE000";
   const escaped = [];
-  const source = original.replace(/^```[^`\r\n]*\r?\n[\s\S]*?^```\s*$|`[^`\r\n]{1,500}`|\\(\*\*|__|~~|\|\||==|\+\+)|\\([\\`*_[\]{}()#+\-.!~^=|>\/])/gm, (match, pair, character) => {
+  const source = original.replace(/^```[^`\r\n]*\r?\n[\s\S]*?^```\s*$|`[^`\r\n]{1,500}`|\\(\*\*|~~|\|\||==|\+\+)|\\([\\`*_[\]{}()#+\-.!~^=|>\/])/gm, (match, pair, character) => {
     if (pair === void 0 && character === void 0) return match;
     const token = `${prefix}${escaped.length}\uE001`;
     escaped.push(pair ?? character);
@@ -3226,7 +3224,6 @@ function createNyarkDownRenderer(config = {}) {
 // src/counter.js
 var INLINE_CONTENT_LIMITS2 = {
   "**": 500,
-  __: 500,
   "*": 500,
   "~~": 500,
   "==": 500,
@@ -3253,7 +3250,7 @@ function countEffectiveCharacters(input) {
   while (normalized.includes(prefix)) prefix += "\uE000";
   const escaped = [];
   const source = normalized.replace(
-    /^```[^`\r\n]*\r?\n[\s\S]*?^```\s*$|`[^`\r\n]{1,500}`|\\(\*\*|__|~~|\|\||==|\+\+)|\\([\\`*_[\]{}()#+\-.!~^=|>\/])/gm,
+    /^```[^`\r\n]*\r?\n[\s\S]*?^```\s*$|`[^`\r\n]{1,500}`|\\(\*\*|~~|\|\||==|\+\+)|\\([\\`*_[\]{}()#+\-.!~^=|>\/])/gm,
     (match, pair, character) => {
       if (pair === void 0 && character === void 0) return match;
       const token = `${prefix}${escaped.length}\uE001`;
@@ -3525,7 +3522,7 @@ function countEffectiveCharacters(input) {
           index += 1;
           continue;
         }
-        const marker = ["**", "__", "~~", "==", "++", "||", "*", "^", "~"].find(
+        const marker = ["**", "~~", "==", "++", "||", "*", "^", "~"].find(
           (candidate) => inlineSource.startsWith(candidate, index)
         );
         if (!marker) {
@@ -3688,7 +3685,6 @@ ${lines[i]}`;
 // src/expand.js
 var INLINE_CONTENT_LIMITS3 = {
   "**": 500,
-  __: 500,
   "*": 500,
   "~~": 500,
   "==": 500,
@@ -3717,7 +3713,7 @@ function preprocessEscapes(text) {
   while (text.includes(prefix)) prefix += "\uE000";
   const escaped = [];
   const processed = text.replace(
-    /^```[^`\r\n]*\r?\n[\s\S]*?^```\s*$|`[^`\r\n]{1,500}`|\\(\*\*|__|~~|\|\||==|\+\+)|\\([\\`*_[\]{}()#+\-.!~^=|>\/])/gm,
+    /^```[^`\r\n]*\r?\n[\s\S]*?^```\s*$|`[^`\r\n]{1,500}`|\\(\*\*|~~|\|\||==|\+\+)|\\([\\`*_[\]{}()#+\-.!~^=|>\/])/gm,
     (match, pair, character) => {
       if (pair === void 0 && character === void 0) return match;
       const token = `${prefix}${escaped.length}\uE001`;
@@ -3929,7 +3925,7 @@ function walkInline(source, restore, footnoteLabels) {
         index += 1;
         continue;
       }
-      const marker = ["**", "__", "~~", "==", "++", "||", "*", "^", "~"].find(
+      const marker = ["**", "~~", "==", "++", "||", "*", "^", "~"].find(
         (candidate) => source.startsWith(candidate, index)
       );
       if (!marker) {
