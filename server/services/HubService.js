@@ -26,13 +26,6 @@ function sortItems(items, sort) {
 	return list;
 }
 
-function matchesQuery(item, query) {
-	if (!query) return true;
-	const needle = String(query).toLowerCase();
-	return [item.name, item.summary, item.ownerName]
-		.some((value) => String(value || '').toLowerCase().includes(needle));
-}
-
 function publicEmojiSet(set, viewerId) {
 	return {
 		id: set.id,
@@ -66,10 +59,8 @@ function publicTheme(theme, viewerId) {
 }
 
 async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById } = {}) {
-	const sets = await db.getHubEmojiSets();
-	return sortItems(sets.filter((set) => matchesQuery(set, query)
-		&& (ownerId == null || set.ownerId === ownerId)
-		&& (likedById == null || (set.likedBy || []).includes(likedById))), sort)
+	const sets = await db.getHubEmojiSets({ ownerId, likedById, query });
+	return sortItems(sets, sort)
 		.map((set) => publicEmojiSet(set, viewerId));
 }
 
@@ -119,10 +110,8 @@ async function toggleLike(getOne, update, id, userId) {
 }
 
 async function listThemes(db, { sort, query, viewerId, ownerId, likedById } = {}) {
-	const themes = await db.getHubThemes();
-	return sortItems(themes.filter((theme) => matchesQuery(theme, query)
-		&& (ownerId == null || theme.ownerId === ownerId)
-		&& (likedById == null || (theme.likedBy || []).includes(likedById))), sort)
+	const themes = await db.getHubThemes({ ownerId, likedById, query });
+	return sortItems(themes, sort)
 		.map((theme) => publicTheme(theme, viewerId));
 }
 

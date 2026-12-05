@@ -14,6 +14,14 @@ const { extractViewContent } = require('../../utils/viewContent');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
 
+function filterHubRecords(records, { ownerId = null, likedById = null, query = null } = {}) {
+	const needle = query ? String(query).toLowerCase() : null;
+	return records.filter((record) => (ownerId == null || record.ownerId === ownerId)
+		&& (likedById == null || (record.likedBy || []).includes(likedById))
+		&& (!needle || [record.name, record.summary, record.ownerName]
+			.some((value) => String(value || '').toLowerCase().includes(needle))));
+}
+
 class InMemoryAdapter extends DatabaseAdapter {
 	async createModLog(input) {
 		const m = require('./modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
@@ -34,8 +42,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.slice(0, f.limit + 1).map(row => ({ ...row }));
 		return m.page(rows, f.limit);
 	}
-	async getHubEmojiSets() {
-		return (this.hubEmojiSets || []).map((record) => structuredClone(record));
+	async getHubEmojiSets(filters = {}) {
+		return filterHubRecords(this.hubEmojiSets || [], filters)
+			.map((record) => structuredClone(record));
 	}
 	async getHubEmojiSet(id) {
 		const record = (this.hubEmojiSets || []).find((entry) => entry.id === id);
@@ -59,8 +68,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.hubEmojiSets.splice(index, 1);
 		return true;
 	}
-	async getHubThemes() {
-		return (this.hubThemes || []).map((record) => structuredClone(record));
+	async getHubThemes(filters = {}) {
+		return filterHubRecords(this.hubThemes || [], filters)
+			.map((record) => structuredClone(record));
 	}
 	async getHubTheme(id) {
 		const record = (this.hubThemes || []).find((entry) => entry.id === id);

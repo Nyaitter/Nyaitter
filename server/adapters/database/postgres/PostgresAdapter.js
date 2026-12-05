@@ -508,6 +508,24 @@ function mapBlockedLoginIp(row) {
 	};
 }
 
+function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) {
+	const clauses = [];
+	const values = [];
+	if (ownerId != null) {
+		values.push(ownerId);
+		clauses.push(`owner_id = $${values.length}`);
+	}
+	if (likedById != null) {
+		values.push(JSON.stringify([likedById]));
+		clauses.push(`data->'likedBy' @> $${values.length}::jsonb`);
+	}
+	if (query) {
+		values.push(`%${String(query).replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`);
+		clauses.push(`(data->>'name' ILIKE $${values.length} OR data->>'summary' ILIKE $${values.length} OR data->>'ownerName' ILIKE $${values.length})`);
+	}
+	return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', values };
+}
+
 class PostgresAdapter extends DatabaseAdapter {
 	async createModLog(input) {
 		const m = require('../modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
@@ -523,8 +541,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(q.sql, q.args);
 		return m.page(rows.map(m.mapRow), q.limit);
 	}
-	async getHubEmojiSets() {
-		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets ORDER BY created_at ASC');
+	async getHubEmojiSets(filters = {}) {
+		const { where, values } = hubListFilter(filters);
+		const { rows } = await this.pool.query(`SELECT data FROM hub_emoji_sets${where} ORDER BY created_at ASC`, values);
 		return rows.map((row) => row.data);
 	}
 	async getHubEmojiSet(id) {
@@ -552,8 +571,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return result.rowCount > 0;
 	}
-	async getHubThemes() {
-		const { rows } = await this.pool.query('SELECT data FROM hub_themes ORDER BY created_at ASC');
+	async getHubThemes(filters = {}) {
+		const { where, values } = hubListFilter(filters);
+		const { rows } = await this.pool.query(`SELECT data FROM hub_themes${where} ORDER BY created_at ASC`, values);
 		return rows.map((row) => row.data);
 	}
 	async getHubTheme(id) {
