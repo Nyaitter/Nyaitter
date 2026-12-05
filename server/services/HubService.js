@@ -65,10 +65,11 @@ function publicTheme(theme, viewerId) {
 	};
 }
 
-async function listEmojiSets(db, { sort, query, viewerId, ownerId } = {}) {
+async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById } = {}) {
 	const sets = await db.getHubEmojiSets();
 	return sortItems(sets.filter((set) => matchesQuery(set, query)
-		&& (ownerId == null || set.ownerId === ownerId)), sort)
+		&& (ownerId == null || set.ownerId === ownerId)
+		&& (likedById == null || (set.likedBy || []).includes(likedById))), sort)
 		.map((set) => publicEmojiSet(set, viewerId));
 }
 
@@ -117,10 +118,11 @@ async function toggleLike(getOne, update, id, userId) {
 	return item;
 }
 
-async function listThemes(db, { sort, query, viewerId, ownerId } = {}) {
+async function listThemes(db, { sort, query, viewerId, ownerId, likedById } = {}) {
 	const themes = await db.getHubThemes();
 	return sortItems(themes.filter((theme) => matchesQuery(theme, query)
-		&& (ownerId == null || theme.ownerId === ownerId)), sort)
+		&& (ownerId == null || theme.ownerId === ownerId)
+		&& (likedById == null || (theme.likedBy || []).includes(likedById))), sort)
 		.map((theme) => publicTheme(theme, viewerId));
 }
 
