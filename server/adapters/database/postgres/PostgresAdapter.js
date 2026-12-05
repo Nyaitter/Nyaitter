@@ -4045,53 +4045,58 @@ class PostgresAdapter extends DatabaseAdapter {
 		let values;
 
 		if (tab === 'following' || tab === 'friends') {
+			let authorSource;
+			let authorValues;
 			if (validViewerId != null) {
-				const authorCondition = tab === 'friends'
-					? `p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
-						  AND p.user_id IN (SELECT follower_id FROM follows WHERE following_id = $1)`
-					: `p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)`;
-				if (decodedCursor) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND ${authorCondition}
-						  AND (p.created_at, p.id) < ($2, $3)
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
-					values = [validViewerId, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-				} else if (normalizedBeforeId != null) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND ${authorCondition}
-						  AND p.id < $2
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-					values = [validViewerId, normalizedBeforeId, normalizedLimit + 1];
-				} else {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND ${authorCondition}
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
-					values = [validViewerId, normalizedLimit + 1, normalizedOffset];
-				}
+				authorSource = tab === 'friends'
+					? `(SELECT f1.following_id AS author_id FROM follows f1
+						JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = $1
+						WHERE f1.follower_id = $1)`
+					: `(SELECT following_id AS author_id FROM follows WHERE follower_id = $1)`;
+				authorValues = [validViewerId];
 			} else {
 				const ids = [...new Set((followIds || []).map(Number).filter(Number.isSafeInteger))];
 				if (ids.length === 0) return { ids: [], posts: [], has_more: false, next_cursor: null };
-				if (decodedCursor) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.user_id = ANY($1::int[]) AND p.group_id IS NULL AND p.reply_to IS NULL
-						  AND (p.created_at, p.id) < ($2, $3)
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
-					values = [ids, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-				} else if (normalizedBeforeId != null) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.user_id = ANY($1::int[]) AND p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $2
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-					values = [ids, normalizedBeforeId, normalizedLimit + 1];
-				} else {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.user_id = ANY($1::int[]) AND p.group_id IS NULL AND p.reply_to IS NULL
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
-					values = [ids, normalizedLimit + 1, normalizedOffset];
-				}
+				authorSource = `(SELECT unnest($1::int[]) AS author_id)`;
+				authorValues = [ids];
 			}
+
+			// 著者ごとに新しい順で id だけを集めてから全体を並べ替え、本文は
+			// 最終的な取得分だけを引く。著者単位の上限は全体の取得範囲以上に
+			// 取るため、結果は全投稿を走査する形と一致する。
+			const pageLimit = Math.trunc(normalizedLimit) + 1;
+			let pagingCondition = '';
+			let rangeLimit = pageLimit;
+			let offsetClause = '';
+			if (decodedCursor) {
+				pagingCondition = 'AND (created_at, id) < ($2, $3)';
+				values = [...authorValues, decodedCursor.createdAt, decodedCursor.id];
+			} else if (normalizedBeforeId != null) {
+				pagingCondition = 'AND id < $2';
+				values = [...authorValues, normalizedBeforeId];
+			} else {
+				rangeLimit = Math.trunc(normalizedOffset) + pageLimit;
+				offsetClause = ' OFFSET $2';
+				values = [...authorValues, normalizedOffset];
+			}
+			query = `
+				WITH top_ids AS (
+					SELECT p.id, p.created_at
+					FROM ${authorSource} a
+					JOIN LATERAL (
+						SELECT id, created_at FROM posts
+						WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+						  ${pagingCondition}
+						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
+					) p ON TRUE
+					ORDER BY p.created_at DESC, p.id DESC LIMIT ${rangeLimit}${offsetClause}
+				)
+				SELECT ${outerSelect}
+				FROM top_ids t
+				JOIN posts p ON p.id = t.id
+				LEFT JOIN users u ON u.id = p.user_id
+				ORDER BY p.created_at DESC, p.id DESC
+			`;
 		} else if (tab === 'announce') {
 			if (decodedCursor) {
 				query = wrapCte(`SELECT p.* FROM posts p
@@ -4927,49 +4932,94 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 判定は「類似度が閾値を超えるか」だけを使う。各成分の上限が閾値以下の
 		// ときは厳密な計算を省いても判定は変わらない。
+		// bigram と判定結果は文字列・ペア単位で再利用する（同じ文字列が
+		// 複数の代表・一覧に繰り返し現れるため）。
+		const bigramCache = new Map();
+		const getBigrams = (s) => {
+			let bigrams = bigramCache.get(s);
+			if (!bigrams) {
+				bigrams = new Map();
+				for (let i = 0; i < s.length - 1; i++) {
+					const bg = s.slice(i, i + 2);
+					bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+				}
+				bigramCache.set(s, bigrams);
+			}
+			return bigrams;
+		};
+		const similarityCache = new Map();
+		const normalizedTagCache = new Map();
+		const normalizeTagString = (value) => {
+			let normalized = normalizedTagCache.get(value);
+			if (normalized === undefined) {
+				normalized = String(value || '').trim().toLowerCase().replace(/^[#＃]/, '');
+				normalizedTagCache.set(value, normalized);
+			}
+			return normalized;
+		};
 		const isTagSimilarityAboveThreshold = (str1, str2, threshold) => {
-			const s1 = String(str1 || '').trim().toLowerCase().replace(/^[#＃]/, '');
-			const s2 = String(str2 || '').trim().toLowerCase().replace(/^[#＃]/, '');
+			const s1 = normalizeTagString(str1);
+			const s2 = normalizeTagString(str2);
 			if (s1 === s2) return 1.0 > threshold;
 			if (!s1 || !s2) return false;
 
+			const cacheKey = s1 < s2 ? `${threshold}:${s1}\0${s2}` : `${threshold}:${s2}\0${s1}`;
+			const cached = similarityCache.get(cacheKey);
+			if (cached !== undefined) return cached;
+			const result = computeTagSimilarityAboveThreshold(s1, s2, threshold);
+			similarityCache.set(cacheKey, result);
+			return result;
+		};
+		const computeTagSimilarityAboveThreshold = (s1, s2, threshold) => {
 			const len1 = s1.length;
 			const len2 = s2.length;
 			const maxLen = Math.max(len1, len2);
 			const minLen = Math.min(len1, len2);
 
+			// 長さ比と bigram 類似度の上限がどちらも閾値以下なら、包含・
+			// bigram・編集距離の全成分が閾値を超えないため不一致で確定する。
+			if (minLen / maxLen <= threshold
+				&& (minLen < 2 || (2 * (minLen - 1)) / ((len1 - 1) + (len2 - 1)) <= threshold)) {
+				return false;
+			}
+
 			if ((s1.includes(s2) || s2.includes(s1)) && minLen / maxLen > threshold) return true;
 
-			if (len1 >= 2 && len2 >= 2
-				&& (2 * (minLen - 1)) / ((len1 - 1) + (len2 - 1)) > threshold) {
-				const bg1 = new Map();
-				for (let i = 0; i < len1 - 1; i++) {
-					const bg = s1.slice(i, i + 2);
-					bg1.set(bg, (bg1.get(bg) || 0) + 1);
-				}
-				const bg2 = new Map();
-				for (let i = 0; i < len2 - 1; i++) {
-					const bg = s2.slice(i, i + 2);
-					bg2.set(bg, (bg2.get(bg) || 0) + 1);
-				}
+			// 編集距離が閾値を超えるために許される上限。
+			const maxDist = Math.ceil((1 - threshold) * maxLen) - 1;
+
+			if (len1 >= 2 && len2 >= 2) {
+				const bg1 = getBigrams(s1);
+				const bg2 = getBigrams(s2);
 				let intersection = 0;
 				for (const [bg, count1] of bg1.entries()) {
 					if (bg2.has(bg)) intersection += Math.min(count1, bg2.get(bg));
 				}
 				if ((2 * intersection) / ((len1 - 1) + (len2 - 1)) > threshold) return true;
+				// 編集距離が maxDist 以下なら、短い方の bigram は少なくとも
+				// (minLen - 1) - 2 * maxDist 個が相手にも現れる。それ未満なら
+				// 編集距離でも閾値を超えないため、距離計算を省ける。
+				if (intersection < (minLen - 1) - 2 * maxDist) return false;
 			}
 
 			if (1 - Math.abs(len1 - len2) / maxLen > threshold) {
-				const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
-				for (let i = 0; i <= len1; i++) d[i][0] = i;
-				for (let j = 0; j <= len2; j++) d[0][j] = j;
-				for (let i = 1; i <= len1; i++) {
-					for (let j = 1; j <= len2; j++) {
-						const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-						d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+				// 行の最小値が上限を超えた時点で、最終的な距離も超えるため打ち切る。
+				if (maxDist >= 0) {
+					const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
+					for (let i = 0; i <= len1; i++) d[i][0] = i;
+					for (let j = 0; j <= len2; j++) d[0][j] = j;
+					let withinBound = true;
+					for (let i = 1; i <= len1; i++) {
+						let rowMin = Infinity;
+						for (let j = 1; j <= len2; j++) {
+							const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
+							d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+							if (d[i][j] < rowMin) rowMin = d[i][j];
+						}
+						if (rowMin > maxDist) { withinBound = false; break; }
 					}
+					if (withinBound && 1 - d[len1][len2] / maxLen > threshold) return true;
 				}
-				if (1 - d[len1][len2] / maxLen > threshold) return true;
 			}
 
 			return false;
@@ -7281,32 +7331,32 @@ class PostgresAdapter extends DatabaseAdapter {
 			       (SELECT rank_offset + 1 FROM higher) AS rank`;
 		} else if (type === 'likes') {
 			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt
-				FROM likes l JOIN posts p ON p.id = l.post_id
-				WHERE p.user_id = $1
+				SELECT COALESCE(SUM(like_count), 0)::int AS cnt
+				FROM posts
+				WHERE user_id = $1
 			), higher AS (
 				SELECT COUNT(*)::int AS rank_offset
 				FROM (
-					SELECT p.user_id, COUNT(*)::int AS c
-					FROM likes l JOIN posts p ON p.id = l.post_id
-					GROUP BY p.user_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
+					SELECT user_id, SUM(like_count) AS c
+					FROM posts
+					GROUP BY user_id
+					HAVING SUM(like_count) > (SELECT cnt FROM my_count)
 				) h
 			)
 			SELECT (SELECT cnt FROM my_count) AS like_count,
 			       (SELECT rank_offset + 1 FROM higher) AS rank`;
 		} else if (type === 'stars') {
 			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt
-				FROM stars s JOIN posts p ON p.id = s.post_id
-				WHERE p.user_id = $1
+				SELECT COALESCE(SUM(star_count), 0)::int AS cnt
+				FROM posts
+				WHERE user_id = $1
 			), higher AS (
 				SELECT COUNT(*)::int AS rank_offset
 				FROM (
-					SELECT p.user_id, COUNT(*)::int AS c
-					FROM stars s JOIN posts p ON p.id = s.post_id
-					GROUP BY p.user_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
+					SELECT user_id, SUM(star_count) AS c
+					FROM posts
+					GROUP BY user_id
+					HAVING SUM(star_count) > (SELECT cnt FROM my_count)
 				) h
 			)
 			SELECT (SELECT cnt FROM my_count) AS star_count,
@@ -7354,11 +7404,19 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getUserPostSubscribers(authorUserId) {
+		const authorKey = String(authorUserId);
 		const { rows } = await this.pool.query(
 			`SELECT id, settings->'user_notifications'->>$1 AS mode
 			 FROM users
-			 WHERE settings->'user_notifications'->>$1 IN ('important', 'media', 'all')`,
-			[String(authorUserId)],
+			 WHERE (settings->'user_notifications') @> $2::jsonb
+			    OR (settings->'user_notifications') @> $3::jsonb
+			    OR (settings->'user_notifications') @> $4::jsonb`,
+			[
+				authorKey,
+				JSON.stringify({ [authorKey]: 'important' }),
+				JSON.stringify({ [authorKey]: 'media' }),
+				JSON.stringify({ [authorKey]: 'all' }),
+			],
 		);
 		return rows.map((r) => ({
 			userId: Number(r.id),
