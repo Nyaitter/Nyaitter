@@ -65,10 +65,20 @@ function publicTheme(theme, viewerId) {
 	};
 }
 
-async function listEmojiSets(db, { sort, query, viewerId } = {}) {
+async function listEmojiSets(db, { sort, query, viewerId, ownerId } = {}) {
 	const sets = await db.getHubEmojiSets();
-	return sortItems(sets.filter((set) => matchesQuery(set, query)), sort)
+	return sortItems(sets.filter((set) => matchesQuery(set, query)
+		&& (ownerId == null || set.ownerId === ownerId)), sort)
 		.map((set) => publicEmojiSet(set, viewerId));
+}
+
+async function getEmojiSetsByIds(db, ids, viewerId) {
+	const sets = [];
+	for (const id of ids) {
+		const set = await db.getHubEmojiSet(id);
+		if (set) sets.push(publicEmojiSet(set, viewerId));
+	}
+	return sets;
 }
 
 async function getEmojiSet(db, setId) {
@@ -107,9 +117,10 @@ async function toggleLike(getOne, update, id, userId) {
 	return item;
 }
 
-async function listThemes(db, { sort, query, viewerId } = {}) {
+async function listThemes(db, { sort, query, viewerId, ownerId } = {}) {
 	const themes = await db.getHubThemes();
-	return sortItems(themes.filter((theme) => matchesQuery(theme, query)), sort)
+	return sortItems(themes.filter((theme) => matchesQuery(theme, query)
+		&& (ownerId == null || theme.ownerId === ownerId)), sort)
 		.map((theme) => publicTheme(theme, viewerId));
 }
 
@@ -126,6 +137,7 @@ module.exports = {
 	SET_ID_PATTERN,
 	EMOJI_FORMAT_CONTENT_TYPES,
 	listEmojiSets,
+	getEmojiSetsByIds,
 	getEmojiSet,
 	createEmojiSet,
 	updateEmojiSet,

@@ -95,6 +95,31 @@ router.get({
 });
 
 router.get({
+	path: '/me/emoji-sets',
+	summary: '自分のCustomEmojiセット一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const sets = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user.id,
+		ownerId: req.user.id,
+	});
+	res.json({ sets });
+});
+
+router.post({
+	path: '/emoji-sets/lookup',
+	summary: 'CustomEmojiセットのID指定取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+	const ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && hub.SET_ID_PATTERN.test(id)))].slice(0, 200);
+	const sets = await hub.getEmojiSetsByIds(req.app.locals.dbAdapter, ids, req.user?.id);
+	res.json({ sets });
+});
+
+router.get({
 	path: '/emoji-sets/:setId',
 	summary: 'CustomEmojiセットの取得',
 	auth: 'optional',
@@ -217,6 +242,20 @@ router.get({
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user?.id,
+	});
+	res.json({ themes });
+});
+
+router.get({
+	path: '/me/themes',
+	summary: '自分のテーマ一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const themes = await hub.listThemes(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user.id,
+		ownerId: req.user.id,
 	});
 	res.json({ themes });
 });
