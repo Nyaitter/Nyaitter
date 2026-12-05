@@ -2,6 +2,7 @@
 
 const {
   countEffectiveCharacters,
+  expandAbbreviatedTags,
   validateNyarkDown,
   resolveBracketTagName,
   resolveStandaloneTagName,
@@ -11,6 +12,7 @@ const {
 
 module.exports = {
   countEffectiveCharacters,
+  expandAbbreviatedTags,
   validateNyarkDown,
   resolveBracketTagName,
   resolveStandaloneTagName,

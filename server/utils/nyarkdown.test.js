@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { countEffectiveCharacters } = require('./nyarkdown');
+const { countEffectiveCharacters, expandAbbreviatedTags } = require('./nyarkdown');
 const { isWithinRange } = require('./settingFormats');
 
 test('装飾コードは 1/3 だけ数える', () => {
@@ -34,6 +34,14 @@ test('装飾で生の長さが上限を超えても有効文字数が範囲内�
 	const content = '[color=red]あいうえお[/color]';
 	assert.ok(content.length > range.max);
 	assert.equal(isWithinRange(countEffectiveCharacters(content), range), true);
+});
+
+test('省略形は正式名の長さで数え、書き直しても文字数は変わらない', () => {
+	assert.equal(countEffectiveCharacters('[col=red]あ[/col]'), countEffectiveCharacters('[color=red]あ[/color]'));
+	assert.equal(expandAbbreviatedTags('[col=red]あ[/col]'), '[color=red]あ[/color]');
+	assert.equal(expandAbbreviatedTags('[r=2]あ[/r]'), '[r=2]あ[/r]');
+	const source = '[col=red][mat]x+1[/mat][/col]';
+	assert.equal(countEffectiveCharacters(expandAbbreviatedTags(source)), countEffectiveCharacters(source));
 });
 
 test('有効文字数が上限を超えたら通らない', () => {
