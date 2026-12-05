@@ -106,7 +106,7 @@ router.get({
 });
 
 router.get({
-	path: '/me/emoji-sets',
+	path: '/me/emoji',
 	summary: '自分のCustomEmojiセット一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
@@ -120,7 +120,7 @@ router.get({
 });
 
 router.get({
-	path: '/me/liked-emoji-sets',
+	path: '/me/emoji/liked',
 	summary: 'いいねしたCustomEmojiセット一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
@@ -272,7 +272,7 @@ router.get({
 });
 
 router.get({
-	path: '/me/themes',
+	path: '/me/theme',
 	summary: '自分のテーマ一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
@@ -286,7 +286,7 @@ router.get({
 });
 
 router.get({
-	path: '/me/liked-themes',
+	path: '/me/theme/liked',
 	summary: 'いいねしたテーマ一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
