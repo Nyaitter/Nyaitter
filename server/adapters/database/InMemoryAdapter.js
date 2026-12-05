@@ -4132,8 +4132,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return notification;
 		}
 
-		async getNotifications(userId, limit = 50, offset = 0) {
-			const notifications = this.notifications.get(Number(userId)) || [];
+		async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
+			let notifications = this.notifications.get(Number(userId)) || [];
+			const types = Array.isArray(filters?.types) && filters.types.length ? new Set(filters.types) : null;
+			const fromUserIds = Array.isArray(filters?.fromUserIds) && filters.fromUserIds.length
+				? new Set(filters.fromUserIds.map(Number))
+				: null;
+			if (types || fromUserIds) {
+				notifications = notifications.filter((notification) =>
+					(!types || types.has(notification.type)) &&
+					(!fromUserIds || fromUserIds.has(Number(notification.fromUserId ?? notification.from_user_id))));
+			}
 			// 追加順が古い→新しいなので、配列の複製・全件ソートを避けて後方から切り出す。
 			const start = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0) - Math.max(0, Number(limit) || 0));
 			const end = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0));

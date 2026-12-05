@@ -20,6 +20,10 @@ function parsePostSearchQuery(query) {
         const raw = match[3] ?? `${match[1] || ''}${match[2].replace(/\\(["\\])/g, '$1')}`;
         const operator = (match[2] != null && !match[1]) ? null : /^(-?)(from|at|since|until|has|is):([\s\S]*)$/i.exec(raw);
         if (!operator) {
+            if (match[2] == null && raw === 'OR') {
+                tokens.push({ type: 'or' });
+                continue;
+            }
             tokens.push({ type: 'text', value: raw, quoted: match[2] != null });
             continue;
         }
@@ -32,10 +36,26 @@ function parsePostSearchQuery(query) {
         if (type === 'is' && !['reply', 'repost', 'quote'].includes(value.toLowerCase())) invalid('is: は reply、repost、quote を指定してください');
         tokens.push({ type, value, negative: Boolean(negative) });
     }
-    // 演算子のない検索は既存のあいまい検索を維持する。
-    const advanced = tokens.some(token => token.type !== 'text' || token.quoted);
+    // OR は最も弱い結合で、両側のまとまり同士をつなぐ。端や連続で現れた OR は落とす。
+    const groups = [[]];
+    for (const token of tokens) {
+        if (token.type === 'or') { groups.push([]); continue; }
+        groups[groups.length - 1].push(token);
+    }
+    const effectiveGroups = groups.filter((group) => group.length > 0);
+    const effectiveTokens = effectiveGroups.flat();
+    const normalizedTokens = [];
+    effectiveGroups.forEach((group, index) => {
+        if (index > 0) normalizedTokens.push({ type: 'or' });
+        normalizedTokens.push(...group);
+    });
+    // 1語だけの検索は既存のあいまい検索を維持する。それ以外はトークン単位の AND／OR で判定する。
+    const advanced = effectiveGroups.length > 1
+        || effectiveTokens.length > 1
+        || effectiveTokens.some((token) => token.type !== 'text' || token.quoted)
+        || (effectiveTokens.length > 0 && tokens.some((token) => token.type === 'or'));
     if ((input.match(/(?<!\\)"/g) || []).length % 2) invalid('引用符を閉じてください');
-    return { advanced, tokens };
+    return { advanced, tokens: normalizedTokens };
 }
 
 async function resolvePostSearchQuery(db, query) {
@@ -63,7 +83,7 @@ function matchesPostSearch(post, search) {
     if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch { tags = []; } }
     tags = Array.isArray(tags) ? tags.map(tag => String(tag).toLowerCase()) : [];
     const time = new Date(post.createdAt ?? post.created_at).getTime();
-    return search.tokens.every(token => {
+    const matchesToken = (token) => {
         let result = true;
         const value = token.value.toLowerCase();
         switch (token.type) {
@@ -86,16 +106,24 @@ function matchesPostSearch(post, search) {
             }
         }
         return token.negative ? !result : result;
-    });
+    };
+    const groups = [[]];
+    for (const token of search.tokens) {
+        if (token.type === 'or') { groups.push([]); continue; }
+        groups[groups.length - 1].push(token);
+    }
+    const effectiveGroups = groups.filter((group) => group.length > 0);
+    return effectiveGroups.length === 0 || effectiveGroups.some((group) => group.every(matchesToken));
 }
 
 function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias = '' } = {}) {
     const bind = value => { values.push(value); return dialect === 'postgres' ? `$${values.length}` : '?'; };
-    const clauses = [];
+    const groups = [[]];
     const text = column => `LOWER(COALESCE(CAST(${column} AS TEXT), ''))`;
     const date = dialect === 'postgres' ? 'created_at' : 'julianday(created_at)';
     const dateValue = time => dialect === 'postgres' ? bind(new Date(time).toISOString()) : `julianday(${bind(new Date(time).toISOString())})`;
     for (const token of search.tokens) {
+        if (token.type === 'or') { groups.push([]); continue; }
         const value = token.value.toLowerCase();
         let clause;
         switch (token.type) {
@@ -120,8 +148,12 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
                 ? "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) <> '')"
                 : "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) = '')"; break;
         }
-        if (clause) clauses.push(token.negative ? `NOT (${clause})` : clause);
+        if (clause) groups[groups.length - 1].push(token.negative ? `NOT (${clause})` : clause);
     }
+    const effectiveGroups = groups.filter((group) => group.length > 0);
+    const clauses = effectiveGroups.length > 1
+        ? [`(${effectiveGroups.map((group) => `(${group.join(' AND ')})`).join(' OR ')})`]
+        : (effectiveGroups[0] || []);
     return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content|tags|attachments|reply_to|repost_to)\b/g, column => `${alias}.${column}`)) : clauses, values };
 }
 

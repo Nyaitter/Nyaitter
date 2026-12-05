@@ -6644,9 +6644,26 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getNotifications(userId, limit = 50, offset = 0) {
+	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
+		const values = [Number(userId)];
+		let where = 'n.user_id = $1';
+		const types = Array.isArray(filters?.types)
+			? [...new Set(filters.types.filter((type) => typeof type === 'string' && type))]
+			: [];
+		if (types.length) {
+			values.push(types);
+			where += ` AND n.type = ANY($${values.length})`;
+		}
+		const fromUserIds = Array.isArray(filters?.fromUserIds)
+			? [...new Set(filters.fromUserIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))]
+			: [];
+		if (fromUserIds.length) {
+			values.push(fromUserIds);
+			where += ` AND n.from_user_id = ANY($${values.length})`;
+		}
+		values.push(safeLimit, safeOffset);
 		const { rows } = await this.pool.query(
 			`SELECT n.*,
 			        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
@@ -6654,10 +6671,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			 FROM notifications n
 			 LEFT JOIN users u ON u.id = n.from_user_id
 			 LEFT JOIN posts p ON p.id = n.post_id
-			 WHERE n.user_id = $1
+			 WHERE ${where}
 			 ORDER BY n.created_at DESC, n.id DESC
-			 LIMIT $2 OFFSET $3`,
-			[Number(userId), safeLimit, safeOffset],
+			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
 		);
 		return rows.map((r) => {
 			const fromUser = r.from_user_id != null ? {

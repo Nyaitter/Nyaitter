@@ -5185,10 +5185,23 @@ export default {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 200);
 				const offset = Number(url.searchParams.get('offset') || 0);
+				const types = String(url.searchParams.get('types') || '').split(',').map((type) => type.trim()).filter(Boolean);
+				const fromUserIds = String(url.searchParams.get('from_user_ids') || '').split(',').map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+				const conditions = ['user_id = ?'];
+				const binds = [userId];
+				if (types.length) {
+					conditions.push(`type IN (${types.map(() => '?').join(', ')})`);
+					binds.push(...types);
+				}
+				if (fromUserIds.length) {
+					conditions.push(`from_user_id IN (${fromUserIds.map(() => '?').join(', ')})`);
+					binds.push(...fromUserIds);
+				}
+				binds.push(limit, offset);
 
 				const { results } = await db.prepare(
-					'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?'
-				).bind(userId, limit, offset).all();
+					`SELECT * FROM notifications WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+				).bind(...binds).all();
 
 				return json((results || []).map((r) => ({
 					...r,

@@ -170,8 +170,25 @@ router.get({
 	const rawSince = req.query.since ? new Date(req.query.since) : null;
 	const since = rawSince && !Number.isNaN(rawSince.getTime()) ? rawSince : null;
 
+	const filters = {};
+	if (req.query.types != null && String(req.query.types).trim() !== '') {
+		const types = [...new Set(String(req.query.types).split(',').map((type) => type.trim()).filter(Boolean))];
+		const invalidType = types.find((type) => !NOTIFICATION_TYPES.has(type));
+		if (!types.length || invalidType) {
+			return res.status(400).json({ error: `Invalid notification type: ${invalidType ?? ''}` });
+		}
+		filters.types = types;
+	}
+	if (req.query.from_user_ids != null && String(req.query.from_user_ids).trim() !== '') {
+		const fromUserIds = [...new Set(String(req.query.from_user_ids).split(',').map((id) => Number(id.trim())))];
+		if (!fromUserIds.length || fromUserIds.some((id) => !Number.isInteger(id) || id <= 0)) {
+			return res.status(400).json({ error: 'Invalid from_user_ids' });
+		}
+		filters.fromUserIds = fromUserIds;
+	}
+
 	try {
-		let notifications = await db.getNotifications(userId, limit, offset);
+		let notifications = await db.getNotifications(userId, limit, offset, filters);
 
 		if (since) {
 			notifications = notifications.filter(n => new Date(n.created_at || n.createdAt) > since);

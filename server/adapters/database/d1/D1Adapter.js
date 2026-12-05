@@ -2362,9 +2362,17 @@ class D1Adapter extends DatabaseAdapter {
 		return this._write('/notifications', notificationData);
 	}
 
-	async getNotifications(userId, limit = 50, offset = 0) {
+	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
+		const types = Array.isArray(filters?.types)
+			? [...new Set(filters.types.filter((type) => typeof type === 'string' && type))]
+			: [];
+		const fromUserIds = Array.isArray(filters?.fromUserIds)
+			? [...new Set(filters.fromUserIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))]
+			: [];
 		const list = await this._read(this._query(`/users/${requireId(userId, 'userId')}/notifications`, {
 			limit: this._limit(limit, 50, 200), offset: this._offset(offset),
+			types: types.length ? types.join(',') : undefined,
+			from_user_ids: fromUserIds.length ? fromUserIds.join(',') : undefined,
 		}), { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
 	}

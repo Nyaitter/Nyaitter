@@ -659,7 +659,7 @@ class DatabaseAdapter {
 	}
 
 	
-	async getNotifications(userId, limit = 50, offset = 0) {
+	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 		throw new Error('getNotifications() must be implemented');
 	}
 
