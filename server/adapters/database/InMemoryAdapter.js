@@ -77,6 +77,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.hubThemes[index] = structuredClone(record);
 		return structuredClone(record);
 	}
+	async deleteHubTheme(id) {
+		const index = (this.hubThemes || []).findIndex((entry) => entry.id === id);
+		if (index < 0) return false;
+		this.hubThemes.splice(index, 1);
+		return true;
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const row = (this.translations || new Map()).get(`${sourceHash}|${targetLanguage}`);
 		return row ? { ...row } : null;

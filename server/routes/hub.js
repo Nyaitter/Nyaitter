@@ -81,6 +81,17 @@ function parseSetFields(req, body, existing) {
 	return { name, emojis };
 }
 
+function parseThemeFields(body) {
+	const name = cleanText(body.name, 50);
+	if (!name) return { status: 400, error: '名前を入力してください' };
+	const colors = {};
+	for (const key of THEME_COLOR_KEYS) {
+		const value = typeof body.colors?.[key] === 'string' ? body.colors[key] : '';
+		colors[key] = HEX_COLOR_PATTERN.test(value) ? value.toLowerCase() : THEME_COLOR_DEFAULTS[key];
+	}
+	return { name, colors };
+}
+
 router.get({
 	path: '/emoji-sets',
 	summary: 'CustomEmojiセット一覧の取得',
@@ -266,25 +277,59 @@ router.post({
 	auth: 'required',
 }, requireAuth, async (req, res) => {
 	const body = req.body || {};
-	const name = cleanText(body.name, 50);
-	if (!name) return res.status(400).json({ error: '名前を入力してください' });
-	const colors = {};
-	for (const key of THEME_COLOR_KEYS) {
-		const value = typeof body.colors?.[key] === 'string' ? body.colors[key] : '';
-		colors[key] = HEX_COLOR_PATTERN.test(value) ? value.toLowerCase() : THEME_COLOR_DEFAULTS[key];
-	}
+	const parsed = parseThemeFields(body);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
 	const record = await hub.createTheme(req.app.locals.dbAdapter, {
 		id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-		name,
+		name: parsed.name,
 		summary: cleanText(body.summary, 200),
 		ownerId: req.user.id,
 		ownerName: await ownerName(req),
 		creditSuffix: cleanText(body.creditSuffix, 100),
 		createdAt: Date.now(),
 		likedBy: [],
-		colors,
+		colors: parsed.colors,
 	});
 	res.status(201).json({ theme: hub.publicTheme(record, req.user.id) });
+});
+
+router.put({
+	path: '/themes/:themeId',
+	summary: 'テーマの更新',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getTheme(db, req.params.themeId);
+	if (!existing) return res.status(404).json({ error: 'テーマが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のテーマだけを編集できます' });
+	}
+	const body = req.body || {};
+	const parsed = parseThemeFields(body);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+	const record = await hub.updateTheme(db, {
+		...existing,
+		name: parsed.name,
+		summary: cleanText(body.summary, 200),
+		creditSuffix: cleanText(body.creditSuffix, 100),
+		colors: parsed.colors,
+	});
+	res.json({ theme: hub.publicTheme(record, req.user.id) });
+});
+
+router.delete({
+	path: '/themes/:themeId',
+	summary: 'テーマの削除',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getTheme(db, req.params.themeId);
+	if (!existing) return res.status(404).json({ error: 'テーマが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のテーマだけを削除できます' });
+	}
+	await hub.deleteTheme(db, req.params.themeId);
+	res.json({ ok: true });
 });
 
 router.post({

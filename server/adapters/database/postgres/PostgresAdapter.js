@@ -571,6 +571,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return result.rowCount ? record : null;
 	}
+	async deleteHubTheme(id) {
+		const result = await this.pool.query(
+			'DELETE FROM hub_themes WHERE id = $1',
+			[String(id)],
+		);
+		return result.rowCount > 0;
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const { rows } = await this.pool.query(
 			'SELECT source_text AS "sourceText", source_normalized AS "sourceNormalized", source_language AS "sourceLanguage", target_language AS "targetLanguage", translated_text AS "translatedText" FROM translations WHERE source_hash = $1 AND target_language = $2 LIMIT 1',

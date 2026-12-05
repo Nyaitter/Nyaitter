@@ -18,6 +18,7 @@ class DatabaseAdapter {
 	async getHubTheme() { throw new Error('getHubTheme not implemented'); }
 	async createHubTheme() { throw new Error('createHubTheme not implemented'); }
 	async updateHubTheme() { throw new Error('updateHubTheme not implemented'); }
+	async deleteHubTheme() { throw new Error('deleteHubTheme not implemented'); }
 	async getReputationProfile(userId, {excludeScope=null}={}) { throw new Error('getReputationProfile() must be implemented'); }
 	async getTrustBasisProfile(userId, {excludeScope=null}={}) { throw new Error('getTrustBasisProfile() must be implemented'); }
 	async getNoteSelectionKeys(userIds) { throw new Error('getNoteSelectionKeys() must be implemented'); }

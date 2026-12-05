@@ -133,6 +133,15 @@ async function createTheme(db, record) {
 	return record;
 }
 
+async function updateTheme(db, record) {
+	await db.updateHubTheme(record);
+	return record;
+}
+
+async function deleteTheme(db, themeId) {
+	await db.deleteHubTheme(themeId);
+}
+
 module.exports = {
 	SET_ID_PATTERN,
 	EMOJI_FORMAT_CONTENT_TYPES,
@@ -146,6 +155,8 @@ module.exports = {
 	listThemes,
 	getTheme,
 	createTheme,
+	updateTheme,
+	deleteTheme,
 	toggleEmojiSetLike: (db, setId, userId) => toggleLike(
 		(id) => db.getHubEmojiSet(id),
 		(record) => db.updateHubEmojiSet(record),
