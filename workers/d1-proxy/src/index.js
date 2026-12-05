@@ -154,6 +154,44 @@ function normalizePostTags(value) {
 		.slice(0, 10);
 }
 
+// ジャンル分類の形だけを整える。ID の正しさは分類側（Node サーバー）が担保する。
+function normalizePostGenres(value) {
+	const raw = parseJsonSafe(value, Array.isArray(value) ? value : []);
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set();
+	const genres = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== 'object') continue;
+		const id = String(entry.id || '').trim();
+		if (!id || id.length > 32 || seen.has(id)) continue;
+		seen.add(id);
+		const score = Number(entry.score);
+		const minis = [];
+		const seenMinis = new Set();
+		for (const rawMini of Array.isArray(entry.minis) ? entry.minis : []) {
+			if (!rawMini || typeof rawMini !== 'object') continue;
+			const miniId = String(rawMini.id || '').trim();
+			if (!miniId || miniId.length > 32 || seenMinis.has(miniId)) continue;
+			seenMinis.add(miniId);
+			const miniScore = Number(rawMini.score);
+			minis.push({ id: miniId, score: Number.isFinite(miniScore) && miniScore > 0 ? Math.round(miniScore * 100) / 100 : 0 });
+		}
+		minis.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+		genres.push({ id, score: Number.isFinite(score) && score > 0 ? Math.round(score * 100) / 100 : 0, minis: minis.slice(0, 3) });
+	}
+	genres.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+	return genres.slice(0, 3);
+}
+
+function genreAffinityKeys(genres) {
+	const keys = [];
+	for (const genre of normalizePostGenres(genres)) {
+		keys.push(genre.id);
+		for (const mini of genre.minis) keys.push(`${genre.id}/${mini.id}`);
+	}
+	return [...new Set(keys)];
+}
+
 function normalizePostEventRow(row) {
 	if (!row) return null;
 	let payload = {};
@@ -374,7 +412,7 @@ const MIGRATION_DERIVED_COLUMNS = Object.fromEntries(
 	TABLE_SPECS.filter((spec) => spec.derived?.length).map((spec) => [spec.table, spec.derived]),
 );
 const MIGRATION_JSON_COLUMNS = new Set([
-	'external_profile', 'settings', 'block', 'attachments', 'tags', 'stage_settings', 'participants', 'member', 'post',
+	'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'participants', 'member', 'post',
 	'unread', 'target', 'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'options', 'scopes',
 	'provider_profile', 'latest_message', 'response_message',
 ]);
@@ -824,6 +862,7 @@ function normalizePostRow(row) {
 		user_id: row.user_id,
 		content: row.content || '',
 		tags: normalizePostTags(row.tags),
+		genres: normalizePostGenres(row.genres),
 		tagsGeneratedAt: row.tags_generated_at || null,
 		tags_generated_at: row.tags_generated_at || null,
 		attachments: parseJsonSafe(row.attachments, []),
@@ -923,6 +962,28 @@ async function adjustUserKeywordAffinitiesForTags(db, userId, tags, delta) {
 async function adjustUserKeywordAffinities(db, userId, postId, delta) {
 	const post = await db.prepare('SELECT tags FROM posts WHERE id = ?').bind(Number(postId)).first();
 	await adjustUserKeywordAffinitiesForTags(db, userId, post?.tags, delta);
+}
+
+async function adjustUserGenreAffinitiesForGenres(db, userId, genres, delta) {
+	const normalizedDelta = Number(delta);
+	const keys = genreAffinityKeys(genres);
+	if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || keys.length === 0) return;
+	const now = new Date().toISOString();
+	const statements = keys.map((genre) => db.prepare(
+		`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(user_id, genre) DO UPDATE SET
+		 score = MAX(0, user_genre_affinities.score + excluded.score),
+		 updated_at = excluded.updated_at`,
+	).bind(Number(userId), genre, normalizedDelta, now));
+	if (statements.length > 0) await db.batch(statements);
+	await db.prepare('DELETE FROM user_genre_affinities WHERE user_id = ? AND score <= 0')
+		.bind(Number(userId)).run();
+}
+
+async function adjustUserGenreAffinities(db, userId, postId, delta) {
+	const post = await db.prepare('SELECT genres FROM posts WHERE id = ?').bind(Number(postId)).first();
+	await adjustUserGenreAffinitiesForGenres(db, userId, post?.genres, delta);
 }
 
 function normalizeGroupDmRow(row, viewerId = null) {
@@ -3249,6 +3310,7 @@ export default {
 				if (published?.reply_to) await db.prepare('UPDATE posts SET reply_count = reply_count + 1 WHERE id = ?').bind(published.reply_to).run();
 				if (published?.repost_to) await db.prepare('UPDATE posts SET repost_count = repost_count + 1 WHERE id = ?').bind(published.repost_to).run();
 				if (published) await adjustUserKeywordAffinitiesForTags(db, Number(published.user_id), normalizePostTags(published.tags), 1);
+				if (published) await adjustUserGenreAffinitiesForGenres(db, Number(published.user_id), normalizePostGenres(published.genres), 1);
 				return json(published ? normalizePostRow(published) : null);
 			}
 			if (method === 'POST' && pathname === '/posts') {
@@ -3265,6 +3327,8 @@ export default {
 				const repostTo = (postData.repostTo ?? postData.repost_to ?? postData.repost_id) ? Number(postData.repostTo ?? postData.repost_to ?? postData.repost_id) : null;
 				const normalizedTags = normalizePostTags(postData.tags);
 				const tags = JSON.stringify(normalizedTags);
+				const normalizedGenres = normalizePostGenres(postData.genres);
+				const genres = JSON.stringify(normalizedGenres);
 				const tagsGeneratedAt = postData.tagsGeneratedAt || null;
 				const groupId = postData.groupId ?? postData.group_id ?? null;
 				const groupAnnouncement = postData.groupAnnouncement ?? postData.group_announcement ? 1 : 0;
@@ -3276,19 +3340,20 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language)
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres)
 						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language).run();
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres).run();
 					createdId = res.meta.last_row_id;
 				}
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(createdId).first();
 				if (!scheduledAt) await adjustUserKeywordAffinitiesForTags(db, userId, normalizedTags, 1);
+				if (!scheduledAt) await adjustUserGenreAffinitiesForGenres(db, userId, normalizedGenres, 1);
 				return json(normalizePostRow(created));
 			}
 
@@ -3464,14 +3529,15 @@ export default {
 			if (method === 'POST' && pathname.match(/^\/posts\/(\d+)$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const fields = await request.json();
-				const existing = fields.tags !== undefined
-					? await db.prepare('SELECT user_id, tags FROM posts WHERE id = ?').bind(postId).first()
+				const existing = fields.tags !== undefined || fields.genres !== undefined
+					? await db.prepare('SELECT user_id, tags, genres FROM posts WHERE id = ?').bind(postId).first()
 					: null;
 				const sets = [];
 				const values = [];
 
 				if (fields.content !== undefined) { sets.push('content = ?'); values.push(fields.content); }
 				if (fields.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(normalizePostTags(fields.tags))); }
+				if (fields.genres !== undefined) { sets.push('genres = ?'); values.push(JSON.stringify(normalizePostGenres(fields.genres))); }
 				if (fields.tagsGeneratedAt !== undefined) { sets.push('tags_generated_at = ?'); values.push(fields.tagsGeneratedAt || null); }
 				if (fields.attachments !== undefined) { sets.push('attachments = ?'); values.push(fields.attachments ? JSON.stringify(fields.attachments) : null); }
 				if (fields.mask !== undefined) { sets.push('mask = ?'); values.push(fields.mask ? 1 : 0); }
@@ -3485,9 +3551,13 @@ export default {
 					await db.prepare(`UPDATE posts SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run();
 				}
 				const row = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(postId).first();
-				if (row && existing) {
+				if (row && existing && fields.tags !== undefined) {
 					await adjustUserKeywordAffinitiesForTags(db, existing.user_id, existing.tags, -1);
 					await adjustUserKeywordAffinitiesForTags(db, existing.user_id, row.tags, 1);
+				}
+				if (row && existing && fields.genres !== undefined) {
+					await adjustUserGenreAffinitiesForGenres(db, existing.user_id, existing.genres, -1);
+					await adjustUserGenreAffinitiesForGenres(db, existing.user_id, row.genres, 1);
 				}
 				return json(normalizePostRow(row));
 			}
@@ -3595,6 +3665,14 @@ export default {
 				const body = await request.json();
 				const delta = Number(body.delta);
 				await adjustUserKeywordAffinitiesForTags(db, userId, body.tags, Number.isFinite(delta) ? delta : 1);
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/genre-affinity$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const body = await request.json();
+				const delta = Number(body.delta);
+				await adjustUserGenreAffinitiesForGenres(db, userId, body.genres, Number.isFinite(delta) ? delta : 1);
 				return json({ success: true });
 			}
 
@@ -3758,7 +3836,7 @@ export default {
 					const bindings = [...viewerBindings, ...(decodedCursor
 						? [decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, candidateLimit]
 						: (beforeId != null ? [beforeId, candidateLimit] : [candidateLimit, offset]))];
-					const query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+					const query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 							COALESCE(p.like_count, 0) AS like_count,
 							COALESCE(p.star_count, 0) AS star_count,
 							COALESCE(p.repost_count, 0) AS repost_count
@@ -3774,6 +3852,7 @@ export default {
 						user_id: Number(row.user_id),
 						created_at: row.created_at,
 						tags: normalizePostTags(row.tags),
+						genres: normalizePostGenres(row.genres),
 						like_count: Number(row.like_count) || 0,
 						star_count: Number(row.star_count) || 0,
 						repost_count: Number(row.repost_count) || 0,
@@ -3791,8 +3870,9 @@ export default {
 
 				if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/recommendation-profile$/)) {
 					const profileUserId = Number(pathname.split('/')[2]);
-					const [affinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
+					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
 						db.prepare('SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all(),
+						db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all().catch(() => ({ results: [] })),
 						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC LIMIT 500').bind(profileUserId).all(),
 						db.prepare(`SELECT post_id FROM (
 								(SELECT post_id, created_at FROM likes WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
@@ -3812,6 +3892,11 @@ export default {
 					]);
 					const affinities = (affinityRows.results || []).map((row) => ({
 						keyword: row.keyword,
+						score: Number(row.score) || 0,
+						updated_at: row.updated_at,
+					}));
+					const genreAffinities = (genreAffinityRows.results || []).map((row) => ({
+						genre: row.genre,
 						score: Number(row.score) || 0,
 						updated_at: row.updated_at,
 					}));
@@ -3838,6 +3923,7 @@ export default {
 					if (Array.isArray(parsedBlock)) blockedAuthors = parsedBlock.map(Number).filter(Number.isSafeInteger);
 					return json({
 						affinities,
+						genreAffinities,
 						follows,
 						extendedFollows,
 						reacted,
@@ -4422,10 +4508,12 @@ export default {
 				if (existing) {
 					await db.prepare('DELETE FROM likes WHERE user_id = ? AND post_id = ?').bind(userId, postId).run();
 					await adjustUserKeywordAffinities(db, userId, postId, -1);
+					await adjustUserGenreAffinities(db, userId, postId, -1);
 				} else {
 					const now = new Date().toISOString();
 					await db.prepare('INSERT INTO likes (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
 					await adjustUserKeywordAffinities(db, userId, postId, 1);
+					await adjustUserGenreAffinities(db, userId, postId, 1);
 				}
 				const countRow = await db.prepare('SELECT COUNT(*) as count FROM likes WHERE post_id = ?').bind(postId).first();
 				return json({ liked: !existing, count: Number(countRow?.count || 0) });
@@ -4459,10 +4547,12 @@ export default {
 				if (existing) {
 					await db.prepare('DELETE FROM stars WHERE user_id = ? AND post_id = ?').bind(userId, postId).run();
 					await adjustUserKeywordAffinities(db, userId, postId, -3);
+					await adjustUserGenreAffinities(db, userId, postId, -3);
 				} else {
 					const now = new Date().toISOString();
 					await db.prepare('INSERT INTO stars (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
 					await adjustUserKeywordAffinities(db, userId, postId, 3);
+					await adjustUserGenreAffinities(db, userId, postId, 3);
 				}
 				const countRow = await db.prepare('SELECT COUNT(*) as count FROM stars WHERE post_id = ?').bind(postId).first();
 				return json({ starred: !existing, count: Number(countRow?.count || 0) });
@@ -4512,6 +4602,7 @@ export default {
 				const body = await request.json();
 				const userId = Number(body.userId);
 				await adjustUserKeywordAffinities(db, userId, postId, -15);
+				await adjustUserGenreAffinities(db, userId, postId, -15);
 				await db.prepare(
 					`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
 					 VALUES (?, ?, 'not_interested', ?)

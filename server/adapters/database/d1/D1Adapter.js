@@ -4,6 +4,7 @@ const { normalizeBlockList } = require('../../../utils/blockList');
 const { extractViewContent } = require('../../../utils/viewContent');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
+const { normalizePostGenres } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const appConfig = require('../../../config');
 
@@ -123,6 +124,14 @@ function normalizePost(post) {
 		}
 	}
 	if (!Array.isArray(post.tags)) post.tags = [];
+	if (post.genres && typeof post.genres === 'string') {
+		try {
+			post.genres = JSON.parse(post.genres);
+		} catch (_) {
+			// 壊れた JSON は続く正規化で空として扱う。
+		}
+	}
+	post.genres = normalizePostGenres(post.genres);
 	if (post.attachments && typeof post.attachments === 'string') {
 		try {
 			post.attachments = JSON.parse(post.attachments);
@@ -1872,6 +1881,7 @@ class D1Adapter extends DatabaseAdapter {
 
 		const candidates = Array.isArray(candidatePage?.posts) ? candidatePage.posts : [];
 		let keywordProfile = new Map();
+		let genreProfile = new Map();
 		let directFollows = new Set();
 		let extendedFollows = new Set();
 		let reactedPostIds = new Set();
@@ -1889,6 +1899,10 @@ class D1Adapter extends DatabaseAdapter {
 			).catch(() => null);
 			if (profile) {
 				keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
+				genreProfile = buildAffinityProfile(
+					(profile.genreAffinities || []).map((row) => ({ keyword: row.genre, score: row.score, updated_at: row.updated_at })),
+					{ limit: 40 },
+				);
 				directFollows = new Set((profile.follows || []).map(Number).filter(Number.isSafeInteger));
 				extendedFollows = new Set((profile.extendedFollows || []).map(Number).filter(Number.isSafeInteger));
 				reactedPostIds = new Set((profile.reacted || []).map(Number).filter(Number.isSafeInteger));
@@ -1937,6 +1951,7 @@ class D1Adapter extends DatabaseAdapter {
 		const scored = scoreRecommendedPosts(candidates, {
 			viewerId: viewerId == null ? null : Number(viewerId),
 			keywordProfile,
+			genreProfile,
 			directFollows,
 			extendedFollows,
 			reactedPostIds,
@@ -1994,6 +2009,7 @@ class D1Adapter extends DatabaseAdapter {
 		).catch(() => null);
 		return {
 			affinities: Array.isArray(profile?.affinities) ? profile.affinities : [],
+			genreAffinities: Array.isArray(profile?.genreAffinities) ? profile.genreAffinities : [],
 			follows: Array.isArray(profile?.follows) ? profile.follows.map(Number).filter(Number.isInteger) : [],
 			extendedFollows: Array.isArray(profile?.extendedFollows) ? profile.extendedFollows.map(Number).filter(Number.isInteger) : [],
 			reacted: Array.isArray(profile?.reacted) ? profile.reacted.map(Number).filter(Number.isInteger) : [],
@@ -2639,8 +2655,15 @@ class D1Adapter extends DatabaseAdapter {
 		const post = await this.getPostById(postId);
 		if (!post) return;
 		const tags = Array.isArray(post.tags) ? post.tags : [];
-		if (tags.length === 0) return;
-		await this._write(`/users/${Number(post.userId)}/keyword-affinity`, { tags, delta: 1 });
+		const genres = normalizePostGenres(post.genres);
+		if (tags.length === 0 && genres.length === 0) return;
+		if (tags.length > 0) {
+			await this._write(`/users/${Number(post.userId)}/keyword-affinity`, { tags, delta: 1 });
+		}
+		if (genres.length > 0) {
+			await this._write(`/users/${Number(post.userId)}/genre-affinity`, { genres, delta: 1 })
+				.catch(() => {});
+		}
 	}
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null } = {}) {

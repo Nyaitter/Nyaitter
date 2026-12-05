@@ -18,7 +18,7 @@ const path = require('path');
 
 // JSON(B) 列は PostgreSQL へは文字列で渡してキャストする。
 const JSON_COLUMNS = new Set([
-  'external_profile', 'settings', 'block', 'attachments', 'tags', 'stage_settings', 'post', 'unread', 'target',
+  'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'post', 'unread', 'target',
   'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'provider_profile', 'options', 'scopes',
   'latest_message', 'response_message',
 ]);

@@ -18,6 +18,7 @@ const {
 } = require('../../../services/DataMigrationSql');
 const { normalizeSnapshot } = require('../../../services/DataMigrationService');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
+const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent } = require('../../../utils/viewContent');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
@@ -113,6 +114,7 @@ function normalizePostRow(row) {
 		? rawAttachments
 		: (rawAttachments ? [rawAttachments] : []);
 	const tags = normalizePostTags(row.tags);
+	const genres = normalizePostGenres(row.genres);
 	const groupId = row.group_id ?? row.groupId ?? null;
 	const groupAnnouncement = Boolean(row.group_announcement ?? row.groupAnnouncement);
 	const viewContent = row.view_content ?? row.viewContent ?? extractViewContent(row.content || '');
@@ -148,6 +150,7 @@ function normalizePostRow(row) {
 		viewContent,
 		view_content: viewContent,
 		tags,
+		genres,
 		tagsGeneratedAt,
 		tags_generated_at: tagsGeneratedAt,
 		attachments,
@@ -1350,15 +1353,19 @@ class PostgresAdapter extends DatabaseAdapter {
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return {
-				affinities: [], follows: [], extendedFollows: [], reacted: [],
+				affinities: [], genreAffinities: [], follows: [], extendedFollows: [], reacted: [],
 				dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 			};
 		}
-		const [affinityResult, followResult, extendedResult, reactionResult, feedback, user] = await Promise.all([
+		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user] = await Promise.all([
 			this.pool.query(
 				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
 			),
+			this.pool.query(
+				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			).catch(() => ({ rows: [] })),
 			this.pool.query(
 				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC LIMIT 500',
 				[id],
@@ -1394,6 +1401,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		return {
 			affinities: (affinityResult.rows || []).map((row) => ({
 				keyword: row.keyword,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})),
+			genreAffinities: (genreAffinityResult.rows || []).map((row) => ({
+				genre: row.genre,
 				score: Number(row.score) || 0,
 				updated_at: row.updated_at,
 			})),
@@ -3226,14 +3238,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			postData.scheduledAt ?? null,
 			(postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
 			postData.language ? String(postData.language) : null,
+			JSON.stringify(normalizePostGenres(postData.genres)),
 		];
 
 		const insertQuery = hasExplicitId
-			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language)
-			   VALUES ($19, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18)
+			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres)
+			   VALUES ($20, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
 			   RETURNING *`
-			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language)
-			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18)
+			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres)
+			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
 			   RETURNING *`;
 
 		if (hasExplicitId) {
@@ -3314,6 +3327,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!post) return;
 		// 単発の UPDATE なので専用クライアントを確保せずプールに任せる。
 		await this._adjustUserKeywordAffinitiesForTags(this.pool, post.userId, post.tags, 1);
+		await this._adjustUserGenreAffinitiesForGenres(this.pool, post.userId, post.genres, 1);
 	}
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null, client = null } = {}) {
@@ -3783,6 +3797,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(JSON.stringify(normalizePostTags(fields.tags)));
 			sets.push(`tags = $${values.length}::jsonb`);
 		}
+		if (fields.genres !== undefined) {
+			values.push(JSON.stringify(normalizePostGenres(fields.genres)));
+			sets.push(`genres = $${values.length}::jsonb`);
+		}
 		if (fields.tagsGeneratedAt !== undefined) {
 			values.push(fields.tagsGeneratedAt ? toIsoString(fields.tagsGeneratedAt) : null);
 			sets.push(`tags_generated_at = $${values.length}`);
@@ -3821,7 +3839,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		return this._withTransaction(async (client) => {
 			const existingResult = await client.query(
-				'SELECT user_id, tags FROM posts WHERE id = $1 FOR UPDATE',
+				'SELECT user_id, tags, genres FROM posts WHERE id = $1 FOR UPDATE',
 				[Number(postId)],
 			);
 			const existing = existingResult.rows[0];
@@ -3835,6 +3853,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (updated && fields.tags !== undefined) {
 				await this._adjustUserKeywordAffinitiesForTags(client, existing.user_id, existing.tags, -1);
 				await this._adjustUserKeywordAffinitiesForTags(client, existing.user_id, updated.tags, 1);
+			}
+			if (updated && fields.genres !== undefined) {
+				await this._adjustUserGenreAffinitiesForGenres(client, existing.user_id, existing.genres, -1);
+				await this._adjustUserGenreAffinitiesForGenres(client, existing.user_id, updated.genres, 1);
 			}
 			if (updated) {
 				this._getPostCache()?.set(updated.id, updated);
@@ -4167,6 +4189,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidateLimit = Math.min(800, Math.max(240, normalizedLimit * 8)) + 1;
 
 		if (!this._affinityCache) this._affinityCache = new Map();
+		if (!this._genreAffinityCache) this._genreAffinityCache = new Map();
 		if (!this._followCache) this._followCache = new Map();
 		if (!this._reactionCache) this._reactionCache = new Map();
 		if (!this._feedbackCache) this._feedbackCache = new Map();
@@ -4176,6 +4199,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const now = Date.now();
 
 		let keywordProfile = new Map();
+		let genreProfile = new Map();
 		let directFollows = new Set();
 		let extendedFollows = new Set();
 		let reactedPostIds = new Set();
@@ -4187,6 +4211,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (validViewerId != null) {
 			const cachedAffinity = this._affinityCache.get(validViewerId);
+			const cachedGenreAffinity = this._genreAffinityCache.get(validViewerId);
 			const cachedFollows = this._followCache.get(validViewerId);
 			const cachedReactions = this._reactionCache.get(validViewerId);
 			const cachedFeedback = this._feedbackCache.get(validViewerId);
@@ -4194,6 +4219,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const cachedBlock = this._blockCache.get(validViewerId);
 
 			if (cachedAffinity && cachedAffinity.expiresAt > now) keywordProfile = cachedAffinity.profile;
+			if (cachedGenreAffinity && cachedGenreAffinity.expiresAt > now) genreProfile = cachedGenreAffinity.profile;
 			if (cachedFollows && cachedFollows.expiresAt > now) directFollows = cachedFollows.follows;
 			if (cachedReactions && cachedReactions.expiresAt > now) reactedPostIds = cachedReactions.posts;
 			if (cachedFeedback && cachedFeedback.expiresAt > now) {
@@ -4206,15 +4232,17 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (cachedBlock && cachedBlock.expiresAt > now) blockedAuthors = cachedBlock.blocks;
 
 			const needsAffinity = !cachedAffinity || cachedAffinity.expiresAt <= now;
+			const needsGenreAffinity = !cachedGenreAffinity || cachedGenreAffinity.expiresAt <= now;
 			const needsFollows = !cachedFollows || cachedFollows.expiresAt <= now;
 			const needsReactions = !cachedReactions || cachedReactions.expiresAt <= now;
 			const needsFeedback = !cachedFeedback || cachedFeedback.expiresAt <= now;
 			const needsExtended = !cachedExtended || cachedExtended.expiresAt <= now;
 			const needsBlock = !cachedBlock || cachedBlock.expiresAt <= now;
 
-			if (needsAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock) {
+			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock) {
 				const [
 					affinityRows,
+					genreAffinityRows,
 					followRows,
 					reactionRows,
 					feedbackRows,
@@ -4226,6 +4254,12 @@ class PostgresAdapter extends DatabaseAdapter {
 							'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 							[validViewerId],
 						)
+						: Promise.resolve({ rows: [] }),
+					needsGenreAffinity
+						? this.pool.query(
+							'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+							[validViewerId],
+						).catch(() => ({ rows: [] }))
 						: Promise.resolve({ rows: [] }),
 					needsFollows
 						? this.pool.query(
@@ -4269,6 +4303,14 @@ class PostgresAdapter extends DatabaseAdapter {
 					keywordProfile = buildAffinityProfile(affinityRows.rows, { now, limit: 25 });
 					if (this._affinityCache.size >= 2000) this._affinityCache.clear();
 					this._affinityCache.set(validViewerId, { profile: keywordProfile, expiresAt: Date.now() + 60000 });
+				}
+				if (needsGenreAffinity) {
+					genreProfile = buildAffinityProfile(
+						(genreAffinityRows.rows || []).map((row) => ({ keyword: row.genre, score: row.score, updated_at: row.updated_at })),
+						{ now, limit: 40 },
+					);
+					if (this._genreAffinityCache.size >= 2000) this._genreAffinityCache.clear();
+					this._genreAffinityCache.set(validViewerId, { profile: genreProfile, expiresAt: Date.now() + 60000 });
 				}
 				if (needsFollows) {
 					directFollows = new Set((followRows.rows || []).map((r) => Number(r.following_id)));
@@ -4325,7 +4367,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (validViewerId != null) {
 			if (decodedCursor) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
 				          COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4340,7 +4382,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				   LIMIT $4`;
 				params = [validViewerId, decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 			} else if (normalizedBeforeId != null) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
 				          COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4354,7 +4396,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				   LIMIT $3`;
 				params = [validViewerId, normalizedBeforeId, candidateLimit];
 			} else {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
 				          COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4369,7 +4411,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				params = [validViewerId, candidateLimit, normalizedOffset];
 			}
 		} else if (decodedCursor) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
 			          COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4380,7 +4422,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   LIMIT $3`;
 			params = [decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 		} else if (normalizedBeforeId != null) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
 			          COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4390,7 +4432,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   LIMIT $2`;
 			params = [normalizedBeforeId, candidateLimit];
 		} else {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
 			          COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4426,7 +4468,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
 				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags,
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
 					        COALESCE(p.repost_count, 0)::int AS repost_count
@@ -4501,6 +4543,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const scored = scoreRecommendedPosts(candidateRows, {
 			viewerId: validViewerId,
 			keywordProfile,
+			genreProfile,
 			directFollows,
 			extendedFollows,
 			reactedPostIds,
@@ -5135,14 +5178,51 @@ class PostgresAdapter extends DatabaseAdapter {
 		await this._adjustUserKeywordAffinitiesForTags(client, userId, rows[0]?.tags, delta);
 	}
 
+	async _adjustUserGenreAffinitiesForGenres(client, userId, genres, delta) {
+		const normalizedDelta = Number(delta);
+		const keys = genreAffinityKeys(genres);
+		if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || keys.length === 0) return;
+		if (normalizedDelta > 0) {
+			await client.query(
+				`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
+				 SELECT $1, genre, $3::numeric, NOW() FROM unnest($2::text[]) AS genre
+				 ON CONFLICT (user_id, genre) DO UPDATE
+				 SET score = user_genre_affinities.score + EXCLUDED.score,
+					 updated_at = NOW()`,
+				[Number(userId), keys, normalizedDelta],
+			);
+		} else {
+			await client.query(
+				`UPDATE user_genre_affinities
+				 SET score = GREATEST(0, score + $3::numeric),
+					 updated_at = NOW()
+				 WHERE user_id = $1 AND genre = ANY($2::text[])`,
+				[Number(userId), keys, normalizedDelta],
+			);
+			await client.query(
+				'DELETE FROM user_genre_affinities WHERE user_id = $1 AND score <= 0',
+				[Number(userId)],
+			);
+		}
+	}
+
+	async _adjustUserGenreAffinities(client, userId, postId, delta) {
+		const { rows } = await client.query(
+			'SELECT genres FROM posts WHERE id = $1 LIMIT 1',
+			[Number(postId)],
+		);
+		await this._adjustUserGenreAffinitiesForGenres(client, userId, rows[0]?.genres, delta);
+	}
+
 	async dislikePost(userId, postId) {
 		const uId = Number(userId);
 		const pId = Number(postId);
 		this._affinityCache?.delete(uId);
+		this._genreAffinityCache?.delete(uId);
 		this._feedbackCache?.delete(uId);
 		return this._withTransaction(async (client) => {
 			const { rows } = await client.query(
-				'SELECT tags, content, view_content FROM posts WHERE id = $1 LIMIT 1',
+				'SELECT tags, genres, content, view_content FROM posts WHERE id = $1 LIMIT 1',
 				[pId],
 			);
 			const post = rows[0];
@@ -5155,6 +5235,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (tags.length > 0) {
 				await this._adjustUserKeywordAffinitiesForTags(client, uId, tags, -15);
 			}
+			await this._adjustUserGenreAffinitiesForGenres(client, uId, post.genres, -15);
 			// 「関連性が低いと評価」を推薦の負のシグナルとして永続化する。
 			await client.query(
 				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
@@ -5215,7 +5296,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const pId = Number(postId);
 		const now = new Date().toISOString();
 
-		const { liked, unliked, count, tags } = await this._withTransaction(async (client) => {
+		const { liked, unliked, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
 				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING 1',
 				[uId, pId],
@@ -5233,7 +5314,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				`UPDATE posts
 				 SET like_count = GREATEST(0, like_count + $1)
 				 WHERE id = $2
-				 RETURNING like_count, tags`,
+				 RETURNING like_count, tags, genres`,
 				[delta, pId],
 			);
 			return {
@@ -5241,6 +5322,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				unliked: removed.rowCount > 0,
 				count: Math.max(0, Number(updated.rows[0]?.like_count) || 0),
 				tags: updated.rows[0]?.tags,
+				genres: updated.rows[0]?.genres,
 			};
 		});
 
@@ -5248,6 +5330,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const delta = liked ? 1 : -1;
 			this._adjustUserKeywordAffinitiesForTags(this.pool, uId, tags, delta)
 				.then(() => this._affinityCache?.delete(uId))
+				.catch(() => {});
+		}
+		if (liked || unliked) {
+			const delta = liked ? 1 : -1;
+			this._adjustUserGenreAffinitiesForGenres(this.pool, uId, genres, delta)
+				.then(() => this._genreAffinityCache?.delete(uId))
 				.catch(() => {});
 		}
 		this._reactionCache?.delete(uId);
@@ -5295,7 +5383,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const pId = Number(postId);
 		const now = new Date().toISOString();
 
-		const { starred, unstarred, count, tags } = await this._withTransaction(async (client) => {
+		const { starred, unstarred, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
 				'DELETE FROM stars WHERE user_id = $1 AND post_id = $2 RETURNING 1',
 				[uId, pId],
@@ -5313,7 +5401,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				`UPDATE posts
 				 SET star_count = GREATEST(0, star_count + $1)
 				 WHERE id = $2
-				 RETURNING star_count, tags`,
+				 RETURNING star_count, tags, genres`,
 				[delta, pId],
 			);
 			return {
@@ -5321,6 +5409,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				unstarred: removed.rowCount > 0,
 				count: Math.max(0, Number(updated.rows[0]?.star_count) || 0),
 				tags: updated.rows[0]?.tags,
+				genres: updated.rows[0]?.genres,
 			};
 		});
 
@@ -5328,6 +5417,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const delta = starred ? 3 : -3;
 			this._adjustUserKeywordAffinitiesForTags(this.pool, uId, tags, delta)
 				.then(() => this._affinityCache?.delete(uId))
+				.catch(() => {});
+		}
+		if (starred || unstarred) {
+			const delta = starred ? 3 : -3;
+			this._adjustUserGenreAffinitiesForGenres(this.pool, uId, genres, delta)
+				.then(() => this._genreAffinityCache?.delete(uId))
 				.catch(() => {});
 		}
 		this._reactionCache?.delete(uId);

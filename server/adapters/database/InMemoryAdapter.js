@@ -8,6 +8,7 @@ const {
 const { normalizeTarget } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
+const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent } = require('../../utils/viewContent');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
@@ -177,6 +178,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likedPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.starredPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.userKeywordAffinityByUser = new Map(); // userId -> Map(keyword -> { score, updatedAt })
+		this.userGenreAffinityByUser = new Map(); // userId -> Map(genreKey -> { score, updatedAt })
 		this.postFeedbackByUser = new Map(); // userId -> Map(postId -> kind)
 
 
@@ -320,6 +322,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 					[...affinities.entries()].map(([keyword, entry]) => ({
 						user_id,
 						keyword,
+						score: entry?.score ?? 0,
+						updated_at: new Date(entry?.updatedAt ?? Date.now()).toISOString(),
+					}))
+				)),
+				user_genre_affinities: [...this.userGenreAffinityByUser.entries()].flatMap(([user_id, affinities]) => (
+					[...affinities.entries()].map(([genre, entry]) => ({
+						user_id,
+						genre,
 						score: entry?.score ?? 0,
 						updated_at: new Date(entry?.updatedAt ?? Date.now()).toISOString(),
 					}))
@@ -617,6 +627,18 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (!this.userKeywordAffinityByUser.has(userId)) this.userKeywordAffinityByUser.set(userId, new Map());
 				const updatedAt = new Date(row.updated_at ?? Date.now()).getTime();
 				this.userKeywordAffinityByUser.get(userId).set(keyword, {
+					score,
+					updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+				});
+			}
+			for (const row of data.tables.user_genre_affinities || []) {
+				const userId = Number(row.user_id);
+				const genre = String(row.genre || '').trim();
+				const score = Math.max(0, Number(row.score) || 0);
+				if (!genre || score <= 0) continue;
+				if (!this.userGenreAffinityByUser.has(userId)) this.userGenreAffinityByUser.set(userId, new Map());
+				const updatedAt = new Date(row.updated_at ?? Date.now()).getTime();
+				this.userGenreAffinityByUser.get(userId).set(genre, {
 					score,
 					updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
 				});
@@ -983,10 +1005,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._adjustUserKeywordAffinitiesForTags(userId, post?.tags, delta);
 			}
 
+			_adjustUserGenreAffinitiesForGenres(userId, genres, delta) {
+				const keys = genreAffinityKeys(genres);
+				if (!Number.isFinite(Number(delta)) || keys.length === 0) return;
+				const normalizedUserId = Number(userId);
+				if (!this.userGenreAffinityByUser.has(normalizedUserId)) {
+					this.userGenreAffinityByUser.set(normalizedUserId, new Map());
+				}
+				const affinities = this.userGenreAffinityByUser.get(normalizedUserId);
+				for (const key of keys) {
+					const current = affinities.get(key);
+					const nextScore = Math.max(0, (current?.score || 0) + Number(delta));
+					if (nextScore === 0) affinities.delete(key);
+					else affinities.set(key, { score: nextScore, updatedAt: Date.now() });
+				}
+				if (affinities.size === 0) this.userGenreAffinityByUser.delete(normalizedUserId);
+			}
+
+			_adjustUserGenreAffinities(userId, postId, delta) {
+				const post = this.posts.get(Number(postId));
+				this._adjustUserGenreAffinitiesForGenres(userId, post?.genres, delta);
+			}
+
 			async dislikePost(userId, postId) {
 				const post = this.posts.get(Number(postId));
 				if (!post) return false;
 				this._adjustUserKeywordAffinities(Number(userId), Number(postId), -15);
+				this._adjustUserGenreAffinities(Number(userId), Number(postId), -15);
 				await this.recordPostFeedback(userId, postId, 'not_interested');
 				return true;
 			}
@@ -1035,13 +1080,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const id = Number(userId);
 				if (!Number.isInteger(id)) {
 					return {
-						affinities: [], follows: [], extendedFollows: [], reacted: [],
+						affinities: [], genreAffinities: [], follows: [], extendedFollows: [], reacted: [],
 						dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 					};
 				}
 				const affinityMap = this.userKeywordAffinityByUser.get(id) || new Map();
 				const affinities = [...affinityMap.entries()].map(([keyword, value]) => ({
 					keyword,
+					score: Number(value?.score) || 0,
+					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
+				}));
+				const genreAffinityMap = this.userGenreAffinityByUser.get(id) || new Map();
+				const genreAffinities = [...genreAffinityMap.entries()].map(([genre, value]) => ({
+					genre,
 					score: Number(value?.score) || 0,
 					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
 				}));
@@ -1066,6 +1117,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const user = this.users.get(id);
 				return {
 					affinities,
+					genreAffinities,
 					follows,
 					extendedFollows: [...extendedFollows],
 					reacted: [...reacted],
@@ -2707,6 +2759,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				viewContent,
 				view_content: viewContent,
 				tags: Array.isArray(postData.tags) ? [...new Set(postData.tags.map((tag) => String(tag || '').trim().toLowerCase()).filter(Boolean))].slice(0, 10) : [],
+				genres: normalizePostGenres(postData.genres),
 				tagsGeneratedAt: postData.tagsGeneratedAt || null,
 				attachments: postData.attachments || null,
 			mask: !!postData.mask,
@@ -2742,6 +2795,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this._addPostIndexes(post);
 		if (!post.scheduledAt) {
 			this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
+			this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 			await this.enqueuePostEvent('post.created', { postId: id, userId: Number(post.userId) }, { postId: id });
 		}
 		return post;
@@ -2790,6 +2844,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		ids.splice(to, 0, Number(post.id));
 		this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
+		this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 		await this.enqueuePostEvent('post.created', { postId: Number(post.id), userId: Number(post.userId) }, { postId: Number(post.id) });
 		return post;
 	}
@@ -2949,6 +3004,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const post = this.posts.get(postId);
 		if (!post) return null;
 		const previousTags = Array.isArray(post.tags) ? [...post.tags] : [];
+		const previousGenres = normalizePostGenres(post.genres);
 			if (fields.content !== undefined) {
 				post.content = fields.content;
 				post.viewContent = extractViewContent(fields.content);
@@ -2959,6 +3015,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				post.view_content = post.viewContent;
 			}
 			if (fields.tags !== undefined) post.tags = Array.isArray(fields.tags) ? [...new Set(fields.tags.map((tag) => String(tag || '').trim().toLowerCase()).filter(Boolean))].slice(0, 10) : [];
+			if (fields.genres !== undefined) post.genres = normalizePostGenres(fields.genres);
 			if (fields.tagsGeneratedAt !== undefined) post.tagsGeneratedAt = fields.tagsGeneratedAt || null;
 			if (fields.attachments !== undefined) post.attachments = fields.attachments;
 					if (fields.mask !== undefined) post.mask = !!fields.mask;
@@ -2980,6 +3037,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (fields.tags !== undefined) {
 				this._adjustUserKeywordAffinitiesForTags(post.userId, previousTags, -1);
 				this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
+			}
+			if (fields.genres !== undefined) {
+				this._adjustUserGenreAffinitiesForGenres(post.userId, previousGenres, -1);
+				this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 			}
 			return post;
 
@@ -3094,12 +3155,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._updateUserReactionIndex(this.likedPostIdsByUser, userId, postId, false);
 				this.likeCountByPost.set(postId, Math.max(0, currentCount - 1));
 				this._adjustUserKeywordAffinities(userId, postId, -1);
+				this._adjustUserGenreAffinities(userId, postId, -1);
 							} else {
 					this.likes.set(key, new Date().toISOString());
 					this._updateUserReactionIndex(this.likedPostIdsByUser, userId, postId, true);
 
 					this.likeCountByPost.set(postId, currentCount + 1);
 					this._adjustUserKeywordAffinities(userId, postId, 1);
+					this._adjustUserGenreAffinities(userId, postId, 1);
 				}
 
 		const count = this.likeCountByPost.get(postId) || 0;
@@ -3133,12 +3196,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, false);
 				this.starCountByPost.set(postId, Math.max(0, currentCount - 1));
 				this._adjustUserKeywordAffinities(userId, postId, -3);
+				this._adjustUserGenreAffinities(userId, postId, -3);
 							} else {
 					this.stars.set(key, new Date().toISOString());
 					this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, true);
 
 					this.starCountByPost.set(postId, currentCount + 1);
 					this._adjustUserKeywordAffinities(userId, postId, 3);
+					this._adjustUserGenreAffinities(userId, postId, 3);
 				}
 
 		const count = this.starCountByPost.get(postId) || 0;
@@ -4859,6 +4924,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 					})),
 					{ limit: 25 },
 				);
+			const rawGenreAffinities = normalizedViewerId == null
+				? null
+				: this.userGenreAffinityByUser.get(normalizedViewerId);
+			const genreAffinities = !rawGenreAffinities || rawGenreAffinities.size === 0
+				? new Map()
+				: buildAffinityProfile(
+					[...rawGenreAffinities.entries()].map(([genre, entry]) => ({
+						keyword: genre,
+						score: entry.score,
+						updated_at: new Date(entry.updatedAt).toISOString(),
+					})),
+					{ limit: 40 },
+				);
 
 			const reactedPostIds = normalizedViewerId == null
 				? new Set()
@@ -4929,6 +5007,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const scored = scoreRecommendedPosts(candidates, {
 				viewerId: normalizedViewerId,
 				keywordProfile: keywordAffinities,
+				genreProfile: genreAffinities,
 				directFollows: directFollowIds,
 				extendedFollows: extendedFollowIds,
 				reactedPostIds,
@@ -5314,6 +5393,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.starredPostIdsByUser.delete(normalizedUserId);
 		this.postFeedbackByUser.delete(normalizedUserId);
 		this.userKeywordAffinityByUser.delete(normalizedUserId);
+		this.userGenreAffinityByUser.delete(normalizedUserId);
 		for (const key of [...this.likes.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.likes.delete(key);
 		for (const key of [...this.stars.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.stars.delete(key);
 		for (const key of [...this.reposts.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.reposts.delete(key);

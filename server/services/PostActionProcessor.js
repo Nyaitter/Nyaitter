@@ -3,6 +3,7 @@
 const PostService = require('./PostService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 const { extractPostKeywords } = require('./PostKeywordService');
+const { classifyPostGenres } = require('./PostGenreService');
 const { extractViewContent } = require('../utils/viewContent');
 const {
   invalidateImmutablePostCache,
@@ -56,6 +57,16 @@ async function extractPostKeywordsSafely(viewContent) {
     return await extractPostKeywords(viewContent);
   } catch (error) {
     console.warn('[post-actions] keyword extraction failed; saving without tags:', error.message);
+    return [];
+  }
+}
+
+// ジャンル分類も投稿保存を妨げない。失敗時はジャンル無しで保存を継続する。
+function classifyPostGenresSafely(tags) {
+  try {
+    return classifyPostGenres(tags);
+  } catch (error) {
+    console.warn('[post-actions] genre classification failed; saving without genres:', error.message);
     return [];
   }
 }
@@ -409,6 +420,7 @@ async function processCreatePostAction(context, payload) {
 
   const viewContent = isSimpleRepost ? '' : extractViewContent(content);
   const tags = isSimpleRepost ? [] : await extractPostKeywordsSafely(viewContent);
+  const genres = isSimpleRepost ? [] : classifyPostGenresSafely(tags);
   const postService = new PostService({
     dbAdapter: context.db,
     storageAdapter: context.storage,
@@ -419,6 +431,7 @@ async function processCreatePostAction(context, payload) {
     viewContent,
     view_content: viewContent,
     tags,
+    genres,
     tagsGeneratedAt: new Date().toISOString(),
     attachments: processedAttachments,
     mask: Boolean(payload.mask),
@@ -698,11 +711,13 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     }
   }
 
+  const editedTags = await extractPostKeywordsSafely(viewContent);
   const updatePayload = {
     content: normalizedContent,
     viewContent,
     view_content: viewContent,
-    tags: await extractPostKeywordsSafely(viewContent),
+    tags: editedTags,
+    genres: classifyPostGenresSafely(editedTags),
     tagsGeneratedAt: new Date().toISOString(),
     attachments: finalAttachments,
     mask: !!mask,

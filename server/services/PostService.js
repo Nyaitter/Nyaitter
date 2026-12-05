@@ -15,7 +15,7 @@ class PostService {
    * - アップロード済みファイル: { id, key, type, name }
    * - 投票: { id, type: 'poll' }。集計データへの参照 poll_id は作成後に付く。
    */
-  async createPost({ userId, content, viewContent = null, tags = [], tagsGeneratedAt = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
+  async createPost({ userId, content, viewContent = null, tags = [], genres = [], tagsGeneratedAt = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
     const attachmentData = [];
     const uploadedKeys = [];
     const usedAttachmentIds = new Set();
@@ -74,6 +74,7 @@ class PostService {
         viewContent: normalizedViewContent,
         view_content: normalizedViewContent,
         tags,
+        genres,
         tagsGeneratedAt,
         attachments: attachmentData.length > 0 ? attachmentData : null,
         mask,
