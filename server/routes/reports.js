@@ -116,15 +116,23 @@ router.post({
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
 
   const { target_kind, target_id, description, post_as_user_id } = req.body || {};
-  if (!['post', 'user'].includes(target_kind)) {
-    return res.status(400).json({ error: 'target_kind must be post or user' });
+  if (!['post', 'user', 'hub_emoji_set', 'hub_theme'].includes(target_kind)) {
+    return res.status(400).json({ error: 'target_kind must be post, user, hub_emoji_set or hub_theme' });
   }
 
-  const parsedTargetId = target_kind === 'user'
-    ? await resolveUserIdValue(req.app.locals.dbAdapter, target_id)
-    : parseInt(target_id, 10);
-  if (!Number.isInteger(parsedTargetId) || parsedTargetId <= 0) {
-    return res.status(400).json({ error: 'Invalid target_id' });
+  let parsedTargetId;
+  if (target_kind === 'hub_emoji_set' || target_kind === 'hub_theme') {
+    parsedTargetId = String(target_id ?? '').trim();
+    if (!parsedTargetId || parsedTargetId.length > 40) {
+      return res.status(400).json({ error: 'Invalid target_id' });
+    }
+  } else {
+    parsedTargetId = target_kind === 'user'
+      ? await resolveUserIdValue(req.app.locals.dbAdapter, target_id)
+      : parseInt(target_id, 10);
+    if (!Number.isInteger(parsedTargetId) || parsedTargetId <= 0) {
+      return res.status(400).json({ error: 'Invalid target_id' });
+    }
   }
 
   try {

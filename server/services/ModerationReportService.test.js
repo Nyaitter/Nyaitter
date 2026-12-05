@@ -255,3 +255,119 @@ test('完了したリクエストは削除されず、完了済みとして確�
   assert.equal(after.resolution.actionTaken, true);
   assert.equal(Boolean((await db.getPostById(post.id)).mask), true);
 });
+
+test('Hubの絵文字セットを文字列IDのまま報告できる', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  await db.createHubEmojiSet({
+    id: 'AbCdEfGh12345678',
+    name: 'テストセット',
+    summary: '概要です',
+    ownerId: author.id,
+    ownerName: author.name,
+    creditSuffix: '',
+    createdAt: 1700000000000,
+    likedBy: [],
+    emojis: [{ id: 'smile', name: 'スマイル', format: 'svg' }],
+  });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'hub_emoji_set',
+    targetId: 'AbCdEfGh12345678',
+    description: '問題のある絵文字セットです',
+  });
+  assert.equal(report.status, 'assigned');
+  assert.equal(Number(report.assignedAdminId), Number(siteAdmin.id));
+  assert.equal(report.targetId, 'AbCdEfGh12345678');
+  assert.equal(report.targetSnapshot.hubEmojiSet.name, 'テストセット');
+  assert.equal(report.targetSnapshot.hubEmojiSet.summary, '概要です');
+  assert.equal(report.targetSnapshot.hubEmojiSet.emojis[0].id, 'smile');
+  assert.equal(Number(report.targetSnapshot.subjectUser.id), Number(author.id));
+});
+
+test('Hubのテーマを報告できる', async () => {
+  const { db, service, author, reporter } = await setup();
+  await db.createHubTheme({
+    id: 'ThemeId123456789',
+    name: 'テストテーマ',
+    summary: 'テーマの概要です',
+    ownerId: author.id,
+    ownerName: author.name,
+    creditSuffix: '',
+    createdAt: 1700000000000,
+    likedBy: [],
+    colors: { primary_color: '#00aaff' },
+  });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'hub_theme',
+    targetId: 'ThemeId123456789',
+    description: '問題のあるテーマです',
+  });
+  assert.equal(report.targetSnapshot.hubTheme.name, 'テストテーマ');
+  assert.equal(report.targetSnapshot.hubTheme.colors.primary_color, '#00aaff');
+  assert.equal(Number(report.targetSnapshot.subjectUser.id), Number(author.id));
+});
+
+test('自分のHubコンテンツと存在しないHubコンテンツは報告できない', async () => {
+  const { db, service, author, reporter } = await setup();
+  await db.createHubEmojiSet({
+    id: 'OwnSet1234567890',
+    name: '自分のセット',
+    summary: '',
+    ownerId: author.id,
+    ownerName: author.name,
+    creditSuffix: '',
+    createdAt: 1700000000000,
+    likedBy: [],
+    emojis: [],
+  });
+  await assert.rejects(
+    service.createReport({
+      reporterUserId: author.id,
+      targetKind: 'hub_emoji_set',
+      targetId: 'OwnSet1234567890',
+      description: '自分のセットです',
+    }),
+    /自分の絵文字セットは報告できません/,
+  );
+  await assert.rejects(
+    service.createReport({
+      reporterUserId: reporter.id,
+      targetKind: 'hub_theme',
+      targetId: 'NoSuchTheme12345',
+      description: '存在しません',
+    }),
+    /報告対象のテーマが見つかりません/,
+  );
+});
+
+test('Hubの報告は同じ対象への対応中の報告にまとめられる', async () => {
+  const { db, service, author, reporter } = await setup();
+  const other = await db.createUser({ name: 'other-reporter' });
+  await db.createHubTheme({
+    id: 'SharedTheme12345',
+    name: '共有テーマ',
+    summary: '',
+    ownerId: author.id,
+    ownerName: author.name,
+    creditSuffix: '',
+    createdAt: 1700000000000,
+    likedBy: [],
+    colors: {},
+  });
+  const first = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'hub_theme',
+    targetId: 'SharedTheme12345',
+    description: '1件目の報告です',
+  });
+  const second = await service.createReport({
+    reporterUserId: other.id,
+    targetKind: 'hub_theme',
+    targetId: 'SharedTheme12345',
+    description: '2件目の報告です',
+  });
+  assert.equal(second.id, first.id);
+  const merged = await service.getReportById(first.id);
+  assert.equal(merged.reports.length, 2);
+});

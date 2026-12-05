@@ -4,7 +4,8 @@ const config = require('../config');
 const modLog = require('./ModLogService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 
-const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message']);
+const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
+const STRING_TARGET_KINDS = new Set(['dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
 const REPORT_DESCRIPTION_MAX_LENGTH = config.moderation?.descriptionMaxLength || 2000;
 const REPORT_REASSIGN_AFTER_MS = config.moderation?.reassignAfterMs || (24 * 60 * 60 * 1000);
 // 破壊的処理前の lease(claimed_at) が「作業中」と見なされる猶予。この間だけ再割り当てスイープが行を飛ばす。
@@ -106,10 +107,10 @@ class ModerationReportService {
     const reporterId = toSafeInteger(reporterUserId ?? altReporterId, 'reporterUserId');
     const kind = String(targetKind || '');
     if (!REPORT_TARGET_KINDS.has(kind)) throw new Error('targetKind is invalid');
-    const id = ['dm', 'dm_message'].includes(kind)
+    const id = STRING_TARGET_KINDS.has(kind)
       ? String(targetId ?? '').trim()
       : toSafeInteger(targetId, 'targetId', { minimum: kind === 'user' ? 0 : 1 });
-    if (['dm', 'dm_message'].includes(kind) && (!id || id.length > 256)) {
+    if (STRING_TARGET_KINDS.has(kind) && (!id || id.length > 256)) {
       throw new Error('targetId is invalid');
     }
 
@@ -332,6 +333,50 @@ class ModerationReportService {
           lock: Boolean(post.lock),
           groupId: post.groupId ?? post.group_id ?? null,
           createdAt: post.createdAt ?? post.created_at ?? null,
+        },
+      };
+    }
+
+    if (targetKind === 'hub_emoji_set') {
+      const set = typeof this.db.getHubEmojiSet === 'function'
+        ? await this.db.getHubEmojiSet(targetId)
+        : null;
+      if (!set) throw new Error('報告対象の絵文字セットが見つかりません');
+      if (Number(set.ownerId) === Number(reporterUserId)) throw new Error('自分の絵文字セットは報告できません');
+      const owner = await this.db.getUserById(Number(set.ownerId));
+      return {
+        subjectUser: snapshotUser(owner),
+        hubEmojiSet: {
+          id: String(set.id),
+          name: set.name || '',
+          summary: set.summary || '',
+          creditSuffix: set.creditSuffix || '',
+          createdAt: set.createdAt ?? null,
+          emojis: (set.emojis || []).map((emoji) => ({
+            id: emoji.id,
+            name: emoji.name || emoji.id,
+            format: emoji.format || '',
+          })),
+        },
+      };
+    }
+
+    if (targetKind === 'hub_theme') {
+      const theme = typeof this.db.getHubTheme === 'function'
+        ? await this.db.getHubTheme(targetId)
+        : null;
+      if (!theme) throw new Error('報告対象のテーマが見つかりません');
+      if (Number(theme.ownerId) === Number(reporterUserId)) throw new Error('自分のテーマは報告できません');
+      const owner = await this.db.getUserById(Number(theme.ownerId));
+      return {
+        subjectUser: snapshotUser(owner),
+        hubTheme: {
+          id: String(theme.id),
+          name: theme.name || '',
+          summary: theme.summary || '',
+          creditSuffix: theme.creditSuffix || '',
+          createdAt: theme.createdAt ?? null,
+          colors: cloneJson(theme.colors, {}),
         },
       };
     }
