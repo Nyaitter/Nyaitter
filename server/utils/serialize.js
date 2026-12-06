@@ -17,7 +17,7 @@ const { publicSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges } = require('./groupBadgeDisplay');
 const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
-const { isAnyGroupAdmin } = require('../services/GroupService');
+const { isAdmin, isAnyGroupAdmin, resolveGroupMembership } = require('../services/GroupService');
 const {
 	averageEngagementCount,
 	recordPostImpressionsInBackground,
@@ -1042,6 +1042,21 @@ async function serializePostsBatch(
 			}
 		}
 	}
+	// 閲覧者が各グループのモデレーターかどうかを、投稿の属するグループごとに判定する。
+	// 画面の文脈に依らず、同じ投稿には同じ判定を付けるためのもの。
+	const groupModeratorById = new Map();
+	if (normalizedViewerId != null && groupIds.length > 0) {
+		await Promise.all(groupIds.map(async (groupId) => {
+			try {
+				const group = groupsById.get(String(groupId));
+				if (!group) return;
+				const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
+				groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
+			} catch (_) {
+				// 判定に失敗したらモデレート不可として扱う。
+			}
+		}));
+	}
 	if (postKeywordBackfillService) {
 		for (const post of allPosts) {
 			if (!visibleByPostId.get(Number(post.id))) continue;
@@ -1195,7 +1210,13 @@ async function serializePostsBatch(
 			group_announcement: Boolean(post.groupAnnouncement ?? post.group_announcement),
 			group: (() => {
 				const group = groupsById.get(String(post.groupId ?? post.group_id));
-				return group ? { id: group.id, name: group.name, icon_data: group.iconData ?? group.icon_data ?? null } : null;
+				if (!group) return null;
+				return {
+					id: group.id,
+					name: group.name,
+					icon_data: group.iconData ?? group.icon_data ?? null,
+					can_moderate: groupModeratorById.get(String(group.id)) === true,
+				};
 			})(),
 			user: brief,
 			author: brief,
