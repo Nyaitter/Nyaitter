@@ -171,6 +171,16 @@ async function syncParentPostMetrics(context, post) {
   }
 }
 
+function publishNewPostReply(context, post) {
+  const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
+  if (!replyTo || !context.realtime?.publishPostReply) return;
+  try {
+    context.realtime.publishPostReply(replyTo, post);
+  } catch (error) {
+    console.warn('[post-actions] reply realtime delivery failed:', error.message);
+  }
+}
+
 async function publishNewTimelinePost(context, post) {
   if (!post || post.replyTo != null || post.reply_to != null) return;
   if (!context.realtime) return;
@@ -655,6 +665,7 @@ async function processCreatePostAction(context, payload) {
   timelineCacheManager.onPostCreated(post);
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
+  publishNewPostReply(context, post);
   void Promise.allSettled(notificationTasks).catch((err) => {
     console.warn('[post-actions] background notification delivery error:', err.message);
   });
@@ -891,6 +902,7 @@ async function processEditPostAction(context, payload) {
 
 module.exports = {
   publishNewTimelinePost,
+  publishNewPostReply,
   notifyPostAction,
   processCreatePostAction,
   processDeletePostAction,

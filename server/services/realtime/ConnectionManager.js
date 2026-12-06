@@ -618,6 +618,21 @@ class ConnectionManager {
     });
   }
 
+  /** 返信の発生を、親ポストを表示している接続にだけ知らせる。 */
+  publishPostReply(parentPostId, replyPost) {
+    const normalizedParentId = Number(parentPostId);
+    const replyId = Number(replyPost?.id);
+    const authorId = Number(replyPost?.userId ?? replyPost?.user_id ?? replyPost?.userid);
+    if (!Number.isInteger(normalizedParentId) || normalizedParentId < 1) return 0;
+    if (!Number.isInteger(replyId) || replyId < 1) return 0;
+    return this._sendToPostSubscribers(normalizedParentId, {
+      type: 'post_reply',
+      post_id: normalizedParentId,
+      reply_id: replyId,
+      ...(Number.isInteger(authorId) && authorId > 0 ? { author_id: authorId } : {}),
+    });
+  }
+
   _socketsSubscribedToStream(stream) {
     const sockets = this.socketsByTimelineStream.get(stream);
     return sockets ? [...sockets] : [];
