@@ -476,6 +476,100 @@ test('ヒンディー語への翻訳はデーヴァナーガリー文字で判�
   assert.equal(result.translatedText, 'यह एक सही हिंदी अनुवाद है');
 });
 
+test('NyarkDown のコードと絵文字コードは翻訳されず、表示テキストだけが翻訳される', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  const text = 'Hello [color=red]world[/color] _neko_ _myset:myemoji_';
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.ok(!state.requests[0].text.includes('[color=red]'));
+  assert.ok(!state.requests[0].text.includes('_neko_'));
+  assert.ok(!state.requests[0].text.includes('_myset:myemoji_'));
+  assert.ok(state.requests[0].text.includes('{ND'));
+  assert.equal(result.translatedText, '«やく Hello [color=red]world[/color] _neko_ _myset:myemoji_»');
+});
+
+test('[math] と [draw] の中身は翻訳に送られない', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  const text = 'Formula [math](a+b)/(x-1)[/math] and [draw]rect 0 0 10 10[/draw] end';
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.ok(!state.requests[0].text.includes('(a+b)'));
+  assert.ok(!state.requests[0].text.includes('rect'));
+  assert.ok(result.translatedText.includes('[math](a+b)/(x-1)[/math]'));
+  assert.ok(result.translatedText.includes('[draw]rect 0 0 10 10[/draw]'));
+});
+
+test('[attach] と [animate] は丸ごと翻訳に送られない', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  const text = 'Look [attach=abc123] and [animate=neko duration=500][x=2][/animate] here';
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.ok(!state.requests[0].text.includes('abc123'));
+  assert.ok(!state.requests[0].text.includes('duration'));
+  assert.ok(result.translatedText.includes('[attach=abc123]'));
+  assert.ok(result.translatedText.includes('[animate=neko duration=500][x=2][/animate]'));
+});
+
+test('リンクはラベルだけが翻訳され、URL は保持される', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  const text = 'See [the docs](https://example.com/path) please';
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.ok(state.requests[0].text.includes('the docs'));
+  assert.ok(!state.requests[0].text.includes('example.com'));
+  assert.ok(result.translatedText.includes('[the docs](https://example.com/path)'));
+});
+
+test('ルビと tip は本文ごと翻訳に送られない', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  const text = '前 [ruby=よみがな]漢字[/ruby] と [tip=説明の文]本文[/tip] 後';
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.ok(!state.requests[0].text.includes('よみがな'));
+  assert.ok(!state.requests[0].text.includes('説明の文'));
+  assert.ok(!state.requests[0].text.includes('漢字'));
+  assert.ok(!state.requests[0].text.includes('本文'));
+  assert.ok(result.translatedText.includes('[ruby=よみがな]漢字[/ruby]'));
+  assert.ok(result.translatedText.includes('[tip=説明の文]本文[/tip]'));
+});
+
+test('コードブロックとインラインコードの中身は翻訳に送られない', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  const text = 'Run `npm install` now\n```\nconst x = 1;\n```\nDone';
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.ok(!state.requests[0].text.includes('npm install'));
+  assert.ok(!state.requests[0].text.includes('const x'));
+  assert.ok(result.translatedText.includes('`npm install`'));
+  assert.ok(result.translatedText.includes('const x = 1;'));
+});
+
+test('プレースホルダが欠けた翻訳は保存せずに失敗する', async () => {
+  let calls = 0;
+  const ai = {
+    generate: async () => {
+      calls += 1;
+      return 'en\n«やく こんにちは、世界»';
+    },
+  };
+  const { db, service } = makeService(ai);
+  const text = 'Hello [color=red]world[/color]';
+  await assert.rejects(
+    service.translate({ text, targetLanguage: 'ja' }),
+    /復元できませんでした/,
+  );
+  assert.equal(calls, 2);
+  const saved = await db.findTranslationByHash(textHash(text), 'ja');
+  assert.equal(saved, null);
+});
+
+test('コードを含まないテキストはプレースホルダなしで翻訳される', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  await service.translate({ text: 'Just a plain sentence', targetLanguage: 'ja' });
+  assert.equal(state.requests[0].text, 'Just a plain sentence');
+});
+
 test('日本語から英語への翻訳はそのまま通る', async () => {
   const ai = {
     generate: async () => 'ja\nA perfectly normal English translation.',
