@@ -1483,7 +1483,7 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 
-		const isAuthor = Boolean(currentUserId && (Number(post.userId) === currentUserId || req.user?.admin));
+		const isAuthor = Boolean(currentUserId && Number(post.userId) === currentUserId);
 
 		// リポスト数・引用ポスト数
 		const reposts = await db.getRepostsOfPost(postId, 100);
@@ -1600,7 +1600,7 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const isAuthor = Boolean(currentUserId && (Number(post.userId) === currentUserId || req.user?.admin));
+		const isAuthor = Boolean(currentUserId && Number(post.userId) === currentUserId);
 		if (!isAuthor) {
 			return res.status(403).json({ error: 'いいね一覧の閲覧権限がありません' });
 		}
