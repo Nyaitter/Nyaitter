@@ -59,7 +59,7 @@ const noteBenefits=rules=>rules.disabledFeatures.includes('notes')?[]:[
   ...(rules.publicBonus>0?['作成したノートが公開されると、信頼スコアが上がります']:[]),
 ];
 const noteRestrictions=['自分のノートは評価できません','同じ投稿にノートを作成できるのは一度だけです',`1つの投稿に作成できるノートは全員で${policy.notes.maxNotesPerPost}件までです`,'公開前のノートの閲覧範囲は、見る人の信頼ランクで広がります','公開後も、投稿の公開範囲やブロックによる閲覧制限は変わりません','反応していない投稿の公開前のノートは通知されません'];
-const rateLimitLabels={general:'全体の操作',auth:'ログイン・認証',postWrite:'投稿',profileUpdate:'プロフィールの変更',dmSend:'メッセージ送信',upload:'アップロード',notification:'通知の確認',reportCreate:'通報',reportAction:'通報への対応',verificationApplication:'認証の申請'};
+const rateLimitLabels={general:'全体の操作',auth:'ログイン・認証',authAttempt:'ログイン試行',postWrite:'投稿',profileUpdate:'プロフィールの変更',dmSend:'メッセージ送信',upload:'アップロード',notification:'通知の確認',reportCreate:'通報',reportAction:'通報への対応',verificationApplication:'認証の申請'};
 
 async function getStatus(db,userId) {
   const profile=await db.getReputationProfile(userId);
@@ -69,7 +69,7 @@ async function getStatus(db,userId) {
     const features=Object.entries(featureLabels).map(([feature,label])=>({label,allowed:hasFeatureAccess(policy,rank,feature==='write'?['write']:['write',feature])}));
     const limits=config.rateLimit.enabled?Object.entries(rateLimitLabels).filter(([name])=>Number.isFinite(config.rateLimit[name]?.max)).map(([name,label])=>{
       const limit=config.rateLimit[name];
-      const max=name==='auth'?limit.max:rules.rateLimits?.[name] ?? Math.max(1,Math.floor(limit.max*rules.rateMultiplier));
+      const max=(name==='auth'||name==='authAttempt')?limit.max:rules.rateLimits?.[name] ?? Math.max(1,Math.floor(limit.max*rules.rateMultiplier));
       const seconds=Math.round(limit.windowMs/1000);
       return `${label}: ${seconds%60===0?`${seconds/60}分`:`${seconds}秒`}あたり${max}回まで`;
     }):[];

@@ -320,6 +320,7 @@ function inspect() {
     const rateLimitSettings = [
         ['一般APIのレート制限時間', 'NYAITTER_RATE_LIMIT_GENERAL_WINDOW', 'rateLimit.general.window', '1min', null, 'rateLimit.windowMs'],
         ['認証APIのレート制限時間', 'NYAITTER_RATE_LIMIT_AUTH_WINDOW', 'rateLimit.auth.window', '1min', 'RATE_LIMIT_AUTH_WINDOW_MS', 'rateLimit.auth.windowMs'],
+        ['認証試行のレート制限時間', 'NYAITTER_RATE_LIMIT_AUTH_ATTEMPT_WINDOW', 'rateLimit.authAttempt.window', '1min'],
         ['投稿操作のレート制限時間', 'NYAITTER_RATE_LIMIT_POST_WRITE_WINDOW', 'rateLimit.postWrite.window', '1min'],
         ['プロフィール更新のレート制限時間', 'NYAITTER_RATE_LIMIT_PROFILE_UPDATE_WINDOW', 'rateLimit.profileUpdate.window', '1min'],
         ['DM送信のレート制限時間', 'NYAITTER_RATE_LIMIT_DM_SEND_WINDOW', 'rateLimit.dmSend.window', '1min'],

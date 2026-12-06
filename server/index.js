@@ -49,7 +49,7 @@ const {
     httpCompression,
     compressedStatic,
 } = require('./middleware/system');
-const { createRateLimiter, generalLimiter, authLimiter } = require('./middleware/rateLimit');
+const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter } = require('./middleware/rateLimit');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
@@ -247,6 +247,11 @@ app.use(API_ENDPOINT, (req, res, next) => {
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, rejectExcessiveOffset);
+const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|turnstile\/verify|dev-login)$/;
+app.use(apiPath('/auth'), (req, res, next) => {
+    if (req.method === 'POST' && authAttemptPath.test(req.path)) return authAttemptLimiter(req, res, next);
+    return next();
+});
 app.use(apiPath('/auth'), authLimiter);
 app.use(API_ENDPOINT, requestLogger);
 
