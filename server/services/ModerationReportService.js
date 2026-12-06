@@ -510,8 +510,11 @@ class ModerationReportService {
   }
 
   async _notifyReporter(report, actionTaken) {
-    await modLog.operation(this.db, 'system', null, 'reporter_notice', 'user', report.reporterUserId, () => createNotificationIfAllowed(this.db, {
-      userId: report.reporterUserId,
+    const reporterId = Number(report.reporterUserId);
+    // システムからの報告には通知先のユーザーがいないため、報告者への通知は行わない。
+    if (!Number.isSafeInteger(reporterId) || reporterId <= 0) return;
+    await modLog.operation(this.db, 'system', null, 'reporter_notice', 'user', reporterId, () => createNotificationIfAllowed(this.db, {
+      userId: reporterId,
       type: actionTaken ? 'moderation_action_taken' : 'moderation_no_action',
       target: { kind: 'route', value: '#notifications' },
     }));
