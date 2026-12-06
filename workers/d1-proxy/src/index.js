@@ -4423,8 +4423,34 @@ export default {
 				const parentPostId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
 				const popular = url.searchParams.get('order') === 'popular';
-				const decodedCursor = popular ? null : decodePostCursor(url.searchParams.get('cursor'));
+				const related = url.searchParams.get('order') === 'related';
+				const decodedCursor = (popular || related) ? null : decodePostCursor(url.searchParams.get('cursor'));
 				const offset = !decodedCursor ? Number(url.searchParams.get('offset') || 0) : 0;
+
+				if (related) {
+					// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
+					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(parentPostId).first();
+					const targetTagsJson = JSON.stringify(targetRow ? normalizePostTags(targetRow.tags) : []);
+					const targetGenreIdsJson = JSON.stringify(targetRow ? normalizePostGenres(targetRow.genres).map((genre) => genre.id) : []);
+					const { results } = await db.prepare(
+						`SELECT p.id, p.created_at,
+							(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
+							(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres
+						FROM posts p
+						WHERE p.reply_to = ?
+						ORDER BY ((shared_tags * 2 + shared_genres) * 2
+							+ (SELECT COUNT(*) FROM post_impressions WHERE post_id = p.id) / 3.0) DESC,
+							p.created_at DESC, p.id DESC
+						LIMIT ? OFFSET ?`
+					).bind(targetTagsJson, targetGenreIdsJson, parentPostId, limit + 1, offset).all();
+					const rows = results || [];
+					const selectedRows = rows.slice(0, limit);
+					return json({
+						ids: selectedRows.map((r) => r.id),
+						has_more: rows.length > limit,
+						next_cursor: null,
+					});
+				}
 
 				if (popular) {
 					// 平均関与ユーザー数は post_impressions の行数 / 3 と単調なので、行数の降順で並べる。

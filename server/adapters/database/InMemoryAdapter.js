@@ -5066,6 +5066,37 @@ class InMemoryAdapter extends DatabaseAdapter {
 				};
 			}
 
+			if (options?.order === 'related') {
+				// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
+				const target = this.posts.get(Number(parentPostId));
+				const tagSetOf = (post) => new Set((Array.isArray(post?.tags) ? post.tags : [])
+					.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
+					.filter((tag) => tag.length > 0 && tag.length <= 48));
+				const genreIdSetOf = (post) => new Set(normalizePostGenres(post?.genres).map((genre) => genre.id));
+				const targetTags = tagSetOf(target);
+				const targetGenreIds = genreIdSetOf(target);
+				const relatedScore = (post) => {
+					let sharedTags = 0;
+					for (const tag of tagSetOf(post)) if (targetTags.has(tag)) sharedTags += 1;
+					let sharedGenres = 0;
+					for (const genreId of genreIdSetOf(post)) if (targetGenreIds.has(genreId)) sharedGenres += 1;
+					const counts = this.impressionCountsByPost.get(Number(post.id)) || { view: 0, reaction: 0, detail: 0 };
+					return (sharedTags * 2 + sharedGenres) * 2 + (counts.view + counts.reaction + counts.detail) / 3;
+				};
+				candidatePosts = [...candidatePosts].sort((a, b) =>
+					relatedScore(b) - relatedScore(a)
+					|| new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime()
+					|| Number(b.id) - Number(a.id));
+				const normalizedOffset = Math.max(0, Number(offset) || 0);
+				const window = candidatePosts.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				const selectedPosts = window.slice(0, normalizedLimit);
+				return {
+					ids: selectedPosts.map((p) => Number(p.id)),
+					has_more: window.length > normalizedLimit,
+					next_cursor: null,
+				};
+			}
+
 			if (decodedCursor && Number.isFinite(cursorTime)) {
 				candidatePosts = candidatePosts.filter((post) => {
 					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();

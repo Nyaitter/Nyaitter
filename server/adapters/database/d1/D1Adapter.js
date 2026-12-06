@@ -2233,7 +2233,7 @@ class D1Adapter extends DatabaseAdapter {
 			limit: this._limit(limit, 50),
 			offset: decodedCursor ? 0 : this._offset(offset),
 			cursor: decodedCursor ? encodePostCursor(decodedCursor) : (cursor || null),
-			order: options?.order === 'popular' ? 'popular' : null,
+			order: ['popular', 'related'].includes(options?.order) ? options.order : null,
 		}), { cacheSeconds: 0 });
 	}
 

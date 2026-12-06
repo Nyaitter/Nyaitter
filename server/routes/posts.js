@@ -1171,7 +1171,7 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
-		const order = req.query.order === 'popular' ? 'popular' : 'latest';
+		const order = ['popular', 'related'].includes(req.query.order) ? req.query.order : 'latest';
 		const rawCursor = order === 'latest' && typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 		const offset = !rawCursor ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
 		const page = await db.getReplyPostIds(postId, limit, offset, { cursor: rawCursor, order });

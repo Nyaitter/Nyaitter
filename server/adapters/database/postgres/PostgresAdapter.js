@@ -5026,6 +5026,36 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getReplyPostIds(parentPostId, limit = 50, offset = 0, options = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		if (options?.order === 'related') {
+			// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
+			const normalizedOffset = Math.max(0, Number(offset) || 0);
+			const { rows: targetRows } = await this.pool.query(
+				'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
+				[Number(parentPostId)],
+			);
+			const targetTags = targetRows.length > 0 ? normalizePostTags(targetRows[0].tags) : [];
+			const targetGenreIds = targetRows.length > 0 ? normalizePostGenres(targetRows[0].genres).map((genre) => genre.id) : [];
+			const { rows } = await this.pool.query(
+				`SELECT scored.id, scored.created_at
+				FROM (
+					SELECT p.id, p.created_at,
+						(((SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) * 2
+							+ (SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
+							+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) AS related_score
+					FROM posts p
+					WHERE p.reply_to = $1
+				) scored
+				ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+				LIMIT $4 OFFSET $5`,
+				[Number(parentPostId), targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset],
+			);
+			const selectedRows = rows.slice(0, normalizedLimit);
+			return {
+				ids: selectedRows.map((row) => Number(row.id)),
+				has_more: rows.length > normalizedLimit,
+				next_cursor: null,
+			};
+		}
 		if (options?.order === 'popular') {
 			// 好評順は平均関与ユーザー数（3経路の平均）の降順。オフセットでページングする。
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
