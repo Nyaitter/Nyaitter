@@ -4882,23 +4882,25 @@ class PostgresAdapter extends DatabaseAdapter {
 				UNION
 				SELECT id FROM ancestor_ids
 			)
-			SELECT p.id,
-				(SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) AS shared_tags,
-				(SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[])) AS shared_genres
-			FROM posts p
-			WHERE p.reply_to IS NULL
-			  AND p.id NOT IN (SELECT id FROM excluded_ids)
-			  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
-			  AND (
-				EXISTS (SELECT 1 FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[]))
-				OR (
-					COALESCE(array_length($2::text[], 1), 0) = 0
-					AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))
-				)
-			  )
-			ORDER BY ((shared_tags * 2 + shared_genres) * 2
-				+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) DESC,
-				p.created_at DESC, p.id DESC
+			SELECT scored.id
+			FROM (
+				SELECT p.id, p.created_at,
+					(((SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) * 2
+						+ (SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
+						+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) AS related_score
+				FROM posts p
+				WHERE p.reply_to IS NULL
+				  AND p.id NOT IN (SELECT id FROM excluded_ids)
+				  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+				  AND (
+					EXISTS (SELECT 1 FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[]))
+					OR (
+						COALESCE(array_length($2::text[], 1), 0) = 0
+						AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))
+					)
+				  )
+			) scored
+			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
 			LIMIT $4 OFFSET $5`,
 			[normalizedPostId, targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset],
 		);
