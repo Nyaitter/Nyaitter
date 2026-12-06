@@ -10,7 +10,7 @@ const {
 } = require('../../../utils/nyaitterAddress');
 const appConfig = require('../../../config');
 const MemoryBoundedCache = require('../../../utils/MemoryBoundedCache');
-const { normalizeTarget } = require('../../../utils/notification');
+const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../../utils/notification');
 const { normalizeBlockList } = require('../../../utils/blockList');
 const {
 	exportPostgresSnapshot,
@@ -7017,35 +7017,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 		const now = notificationData.createdAt ? toIsoString(notificationData.createdAt) : new Date().toISOString();
 		const hasExplicitId = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0;
+		const userId = Number(notificationData.userId);
+		const type = String(notificationData.type);
+		const fromUserId = notificationData.fromUserId != null ? Number(notificationData.fromUserId) : null;
+		const postId = target?.kind === 'post' ? Number(target.id) : (notificationData.postId != null ? Number(notificationData.postId) : null);
 
-		const values = [
-			Number(notificationData.userId),
-			String(notificationData.type),
-			notificationData.fromUserId != null ? Number(notificationData.fromUserId) : null,
-			target?.kind === 'post' ? Number(target.id) : (notificationData.postId != null ? Number(notificationData.postId) : null),
-			target ? JSON.stringify(target) : null,
-			typeof notificationData.message === 'string' ? notificationData.message : null,
-			now,
-		];
-
-		const insertQuery = hasExplicitId
-			? `INSERT INTO notifications
-				 (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-				 VALUES ($8, $1, $2, $3, $4, $5::jsonb, $6, false, false, $7)
-			   RETURNING *`
-			: `INSERT INTO notifications
-				 (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-				 VALUES ($1, $2, $3, $4, $5::jsonb, $6, false, false, $7)
-			   RETURNING *`;
-
-		if (hasExplicitId) {
-			values.push(Number(notificationData.id));
-		}
-
-		const { rows } = await this.pool.query(insertQuery, values);
-		const row = rows[0];
-		if (!row) return null;
-		return {
+		const mapRow = (row) => ({
 			id: Number(row.id),
 			userId: Number(row.user_id),
 			user_id: Number(row.user_id),
@@ -7055,12 +7032,89 @@ class PostgresAdapter extends DatabaseAdapter {
 			postId: row.post_id != null ? Number(row.post_id) : null,
 			post_id: row.post_id != null ? Number(row.post_id) : null,
 			target: parseJsonSafe(row.target, null),
+			actors: normalizeNotificationActors(row.actors),
+			actorCount: row.actor_count != null ? Number(row.actor_count) : null,
+			actor_count: row.actor_count != null ? Number(row.actor_count) : null,
 			message: row.message || null,
 			read: Boolean(row.read),
 			clicked: Boolean(row.clicked),
 			createdAt: toIsoString(row.created_at),
 			created_at: toIsoString(row.created_at),
-		};
+		});
+
+		// いいね通知は同じポストへの既存の行に集約する。
+		if (!hasExplicitId && type === 'like' && postId != null && fromUserId != null) {
+			const { rows: existingRows } = await this.pool.query(
+				`SELECT * FROM notifications
+				 WHERE user_id = $1 AND type = 'like' AND post_id = $2
+				 ORDER BY created_at DESC, id DESC
+				 LIMIT 1`,
+				[userId, postId],
+			);
+			const existing = existingRows[0];
+			if (existing) {
+				const previousActors = normalizeNotificationActors(existing.actors);
+				const previousCount = existing.actor_count != null
+					? Number(existing.actor_count)
+					: (previousActors.length || (existing.from_user_id != null ? 1 : 0));
+				const merged = mergeNotificationActors(
+					previousActors.length ? previousActors : (existing.from_user_id != null ? [Number(existing.from_user_id)] : []),
+					previousCount,
+					fromUserId,
+				);
+				const { rows } = await this.pool.query(
+					`UPDATE notifications
+					 SET from_user_id = $2, actors = $3::jsonb, actor_count = $4,
+					     read = false, clicked = false, created_at = $5
+					 WHERE id = $1
+					 RETURNING *`,
+					[Number(existing.id), fromUserId, JSON.stringify(merged.actors), merged.actorCount, now],
+				);
+				return rows[0] ? mapRow(rows[0]) : null;
+			}
+		}
+
+		let actors = null;
+		let actorCount = null;
+		if (notificationData.actors != null || notificationData.actorCount != null || notificationData.actor_count != null) {
+			actors = normalizeNotificationActors(notificationData.actors);
+			actorCount = Number(notificationData.actorCount ?? notificationData.actor_count);
+			if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+		} else if (type === 'like' && fromUserId != null) {
+			actors = [fromUserId];
+			actorCount = 1;
+		}
+
+		const values = [
+			userId,
+			type,
+			fromUserId,
+			postId,
+			target ? JSON.stringify(target) : null,
+			typeof notificationData.message === 'string' ? notificationData.message : null,
+			now,
+			actors ? JSON.stringify(actors) : null,
+			actorCount,
+		];
+
+		const insertQuery = hasExplicitId
+			? `INSERT INTO notifications
+				 (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+				 VALUES ($10, $1, $2, $3, $4, $5::jsonb, $6, false, false, $7, $8::jsonb, $9)
+			   RETURNING *`
+			: `INSERT INTO notifications
+				 (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+				 VALUES ($1, $2, $3, $4, $5::jsonb, $6, false, false, $7, $8::jsonb, $9)
+			   RETURNING *`;
+
+		if (hasExplicitId) {
+			values.push(Number(notificationData.id));
+		}
+
+		const { rows } = await this.pool.query(insertQuery, values);
+		const row = rows[0];
+		if (!row) return null;
+		return mapRow(row);
 	}
 
 	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
@@ -7080,7 +7134,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			: [];
 		if (fromUserIds.length) {
 			values.push(fromUserIds);
-			where += ` AND n.from_user_id = ANY($${values.length})`;
+			const idsParam = values.length;
+			values.push(fromUserIds.map(String));
+			where += ` AND (n.from_user_id = ANY($${idsParam})
+				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(n.actors) AS a(v) WHERE a.v = ANY($${values.length})))`;
 		}
 		values.push(safeLimit, safeOffset);
 		const { rows } = await this.pool.query(
@@ -7124,6 +7181,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				post_id: r.post_id != null ? Number(r.post_id) : null,
 				targetPost,
 				target: parseJsonSafe(r.target, null),
+				actors: normalizeNotificationActors(r.actors),
+				actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+				actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 				message: r.message || null,
 				read: Boolean(r.read),
 				clicked: Boolean(r.clicked),
@@ -7166,6 +7226,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			postId: r.post_id != null ? Number(r.post_id) : null,
 			post_id: r.post_id != null ? Number(r.post_id) : null,
 			target: parseJsonSafe(r.target, null),
+			actors: normalizeNotificationActors(r.actors),
+			actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+			actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 			message: r.message || null,
 			read: Boolean(r.read),
 			clicked: Boolean(r.clicked),
@@ -7670,6 +7733,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				postId: r.post_id != null ? Number(r.post_id) : null,
 				post_id: r.post_id != null ? Number(r.post_id) : null,
 				target: parseJsonSafe(r.target, null),
+				actors: normalizeNotificationActors(r.actors),
+				actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+				actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 				message: r.message || null,
 				read: Boolean(r.read),
 				clicked: Boolean(r.clicked),

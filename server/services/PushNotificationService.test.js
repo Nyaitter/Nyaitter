@@ -107,6 +107,25 @@ test('notification push still builds its payload after the shared fan-out refact
   assert.match(sent[0].payload.title, /送信者/);
 });
 
+test('aggregated like push names the two latest actors and the remaining count', async () => {
+  sent.length = 0;
+  const service = makeService();
+  const result = await service.sendNotificationToUser(10, {
+    id: 8,
+    type: 'like',
+    from: { id: 22, name: '三人目' },
+    actors: [
+      { id: 22, name: '三人目' },
+      { id: 21, name: '二人目' },
+      { id: 20, name: '一人目' },
+    ],
+    actor_count: 3,
+    target: { kind: 'post', id: 5 },
+  });
+  assert.equal(result.delivered, 1);
+  assert.equal(sent[0].payload.title, '@三人目 さん、@二人目 さん、他1人があなたのポストにいいねしました。');
+});
+
 test('disabled push service sends nothing', async () => {
   sent.length = 0;
   const service = new PushNotificationService({ dbAdapter: {}, pushConfig: {} });

@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const {
 	formatNyaitterId,
 } = require('../../utils/nyaitterAddress');
-const { normalizeTarget } = require('../../utils/notification');
+const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
@@ -4406,22 +4406,77 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 		async createNotification(notificationData) {
-			const id = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0
-				? Number(notificationData.id)
-				: this.nextNotificationId++;
+			const hasExplicitId = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0;
 			const userId = Number(notificationData.userId);
 			const now = notificationData.createdAt ? new Date(notificationData.createdAt) : new Date();
+			const fromUserId = notificationData.fromUserId ?? notificationData.from_user_id ?? null;
+			const target = normalizeTarget(notificationData.target, {
+				postId: notificationData.postId,
+				open: notificationData.open,
+			});
+
+			// いいね通知は同じポストへの既存の行に集約する。
+			if (!hasExplicitId && notificationData.type === 'like' && target?.kind === 'post' && fromUserId != null) {
+				const list = this.notifications.get(userId) || [];
+				const existing = list.find((entry) =>
+					entry.type === 'like' && entry.target?.kind === 'post' && Number(entry.target.id) === Number(target.id));
+				if (existing) {
+					const previousActors = normalizeNotificationActors(existing.actors);
+					const previousCount = existing.actorCount != null
+						? Number(existing.actorCount)
+						: (previousActors.length || (existing.fromUserId != null ? 1 : 0));
+					const merged = mergeNotificationActors(
+						previousActors.length ? previousActors : (existing.fromUserId != null ? [Number(existing.fromUserId)] : []),
+						previousCount,
+						Number(fromUserId),
+					);
+					const wasRead = Boolean(existing.read);
+					existing.fromUserId = Number(fromUserId);
+					existing.from_user_id = Number(fromUserId);
+					existing.actors = merged.actors;
+					existing.actorCount = merged.actorCount;
+					existing.actor_count = merged.actorCount;
+					existing.read = false;
+					existing.clicked = false;
+					existing.createdAt = now;
+					existing.created_at = now.toISOString();
+					const index = list.indexOf(existing);
+					if (index >= 0) {
+						list.splice(index, 1);
+						list.push(existing);
+					}
+					if (wasRead) {
+						this.unreadNotificationCounts.set(
+							userId,
+							(this.unreadNotificationCounts.get(userId) || 0) + 1,
+						);
+					}
+					return existing;
+				}
+			}
+
+			const id = hasExplicitId ? Number(notificationData.id) : this.nextNotificationId++;
+			let actors = null;
+			let actorCount = null;
+			if (notificationData.actors != null || notificationData.actorCount != null || notificationData.actor_count != null) {
+				actors = normalizeNotificationActors(notificationData.actors);
+				actorCount = Number(notificationData.actorCount ?? notificationData.actor_count);
+				if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+			} else if (notificationData.type === 'like' && fromUserId != null) {
+				actors = [Number(fromUserId)];
+				actorCount = 1;
+			}
 			const notification = {
 				id,
 				userId,
 				user_id: userId,
 				type: notificationData.type,
-				fromUserId: notificationData.fromUserId ?? notificationData.from_user_id ?? null,
-				from_user_id: notificationData.fromUserId ?? notificationData.from_user_id ?? null,
-				target: normalizeTarget(notificationData.target, {
-					postId: notificationData.postId,
-					open: notificationData.open,
-				}),
+				fromUserId: fromUserId != null ? Number(fromUserId) : null,
+				from_user_id: fromUserId != null ? Number(fromUserId) : null,
+				target,
+				actors,
+				actorCount,
+				actor_count: actorCount,
 				read: false,
 				clicked: false,
 				message: typeof notificationData.message === 'string' ? notificationData.message : null,
@@ -4448,7 +4503,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (types || fromUserIds) {
 				notifications = notifications.filter((notification) =>
 					(!types || types.has(notification.type)) &&
-					(!fromUserIds || fromUserIds.has(Number(notification.fromUserId ?? notification.from_user_id))));
+					(!fromUserIds || fromUserIds.has(Number(notification.fromUserId ?? notification.from_user_id))
+						|| normalizeNotificationActors(notification.actors).some((actorId) => fromUserIds.has(actorId))));
 			}
 			// 追加順が古い→新しいなので、配列の複製・全件ソートを避けて後方から切り出す。
 			const start = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0) - Math.max(0, Number(limit) || 0));

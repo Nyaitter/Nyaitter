@@ -73,6 +73,49 @@ function getNotificationActorLabel(notification) {
   return Number.isInteger(Number(actorId)) ? `@#${String(actorId).padStart(4, '0')}` : '誰か';
 }
 
+const MAX_NOTIFICATION_ACTORS = 100;
+
+function normalizeNotificationActors(value) {
+  let list = value;
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list);
+    } catch (_) {
+      list = null;
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const actors = [];
+  for (const entry of list) {
+    const id = Number(entry);
+    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+    seen.add(id);
+    actors.push(id);
+    if (actors.length >= MAX_NOTIFICATION_ACTORS) break;
+  }
+  return actors;
+}
+
+// いいねした人を集約行の先頭へ移し、新しい人なら総数を増やす。
+function mergeNotificationActors(existingActors, existingCount, fromUserId) {
+  const actors = normalizeNotificationActors(existingActors);
+  const actorId = Number(fromUserId);
+  let count = Number.isInteger(Number(existingCount)) && Number(existingCount) >= actors.length
+    ? Number(existingCount)
+    : actors.length;
+  if (Number.isInteger(actorId) && actorId > 0) {
+    const index = actors.indexOf(actorId);
+    if (index === -1) {
+      count += 1;
+    } else {
+      actors.splice(index, 1);
+    }
+    actors.unshift(actorId);
+  }
+  return { actors: actors.slice(0, MAX_NOTIFICATION_ACTORS), actorCount: count };
+}
+
 function getNotificationActionText(notification) {
   if (typeof notification?.message === 'string' && notification.message.trim()) {
     return notification.message.trim().split('\n')[0];
@@ -83,7 +126,18 @@ function getNotificationActionText(notification) {
     case 'reply': return `${actor} さんがあなたのポストに返信しました。`;
     case 'repost': return `${actor} さんがあなたのポストをリポストしました。`;
     case 'mention': return `${actor} さんがあなたをメンションしました。`;
-    case 'like': return `${actor} さんがあなたのポストにいいねしました。`;
+    case 'like': {
+      const actors = Array.isArray(notification?.actors) ? notification.actors : [];
+      const count = Number(notification?.actor_count ?? notification?.actorCount) || actors.length;
+      if (count >= 2 && actors.length >= 2) {
+        const first = getNotificationActorLabel({ from: actors[0] });
+        const second = getNotificationActorLabel({ from: actors[1] });
+        return count === 2
+          ? `${first} さん、${second} さんがあなたのポストにいいねしました。`
+          : `${first} さん、${second} さん、他${count - 2}人があなたのポストにいいねしました。`;
+      }
+      return `${actor} さんがあなたのポストにいいねしました。`;
+    }
     case 'star': return `${actor} さんがあなたのポストをお気に入りに追加しました。`;
     case 'follow': return `${actor} さんがあなたをフォローしました。`;
     case 'dm_invite': return `${actor} さんがあなたをDMに招待しました。`;
@@ -134,10 +188,21 @@ function normalizeNotificationRecord(notification) {
   if (!notification || typeof notification !== 'object') return null;
   const type = NOTIFICATION_TYPES.has(notification.type) ? notification.type : 'admin_notice';
   const fromUserId = notification.fromUserId ?? notification.from_user_id ?? null;
+  const normalizedFromUserId = Number.isInteger(Number(fromUserId)) ? Number(fromUserId) : null;
+  let actors = normalizeNotificationActors(notification.actors);
+  let actorCount = Number(notification.actorCount ?? notification.actor_count);
+  if (type === 'like') {
+    if (actors.length === 0 && normalizedFromUserId != null) actors = [normalizedFromUserId];
+    if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+  } else {
+    actorCount = actors.length;
+  }
   return {
     id: Number(notification.id),
     type,
-    fromUserId: Number.isInteger(Number(fromUserId)) ? Number(fromUserId) : null,
+    fromUserId: normalizedFromUserId,
+    actors,
+    actorCount,
     target: normalizeTarget(notification.target, {
       postId: notification.postId ?? notification.post_id,
       open: notification.open,
@@ -152,10 +217,13 @@ function normalizeNotificationRecord(notification) {
 module.exports = {
   NOTIFICATION_TYPES,
   TARGET_KINDS,
+  MAX_NOTIFICATION_ACTORS,
   normalizeTarget,
   getNotificationTargetHash,
   getNotificationText,
   getNotificationActionText,
   getNotificationBodyText,
+  normalizeNotificationActors,
+  mergeNotificationActors,
   normalizeNotificationRecord,
 };

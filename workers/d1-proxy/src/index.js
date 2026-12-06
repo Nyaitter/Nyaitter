@@ -145,6 +145,41 @@ function parseJsonSafe(value, fallback = null) {
 	}
 }
 
+const MAX_NOTIFICATION_ACTORS = 100;
+
+function normalizeNotificationActors(value) {
+	const list = parseJsonSafe(value, Array.isArray(value) ? value : []);
+	if (!Array.isArray(list)) return [];
+	const seen = new Set();
+	const actors = [];
+	for (const entry of list) {
+		const id = Number(entry);
+		if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+		seen.add(id);
+		actors.push(id);
+		if (actors.length >= MAX_NOTIFICATION_ACTORS) break;
+	}
+	return actors;
+}
+
+function mergeNotificationActors(existingActors, existingCount, fromUserId) {
+	const actors = normalizeNotificationActors(existingActors);
+	const actorId = Number(fromUserId);
+	let count = Number.isInteger(Number(existingCount)) && Number(existingCount) >= actors.length
+		? Number(existingCount)
+		: actors.length;
+	if (Number.isInteger(actorId) && actorId > 0) {
+		const index = actors.indexOf(actorId);
+		if (index === -1) {
+			count += 1;
+		} else {
+			actors.splice(index, 1);
+		}
+		actors.unshift(actorId);
+	}
+	return { actors: actors.slice(0, MAX_NOTIFICATION_ACTORS), actorCount: count };
+}
+
 function normalizePostTags(value) {
 	const rawTags = parseJsonSafe(value, Array.isArray(value) ? value : []);
 	if (!Array.isArray(rawTags)) return [];
@@ -3357,6 +3392,9 @@ export default {
 					postId: r.post_id != null ? Number(r.post_id) : null,
 					post_id: r.post_id != null ? Number(r.post_id) : null,
 					target: parseJson(r.target, null),
+					actors: normalizeNotificationActors(r.actors),
+					actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+					actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 					message: r.message || null,
 					read: Boolean(r.read),
 					clicked: Boolean(r.clicked),
@@ -5514,23 +5552,7 @@ export default {
 				const now = body.createdAt ? new Date(body.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = body.id != null && Number.isSafeInteger(Number(body.id)) && Number(body.id) > 0;
 
-				let createdId;
-				if (hasExplicitId) {
-					createdId = Number(body.id);
-					await db.prepare(
-						`INSERT INTO notifications (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`
-					).bind(createdId, userId, type, fromUserId, postId, target, message, now).run();
-				} else {
-					const res = await db.prepare(
-						`INSERT INTO notifications (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-						 VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`
-					).bind(userId, type, fromUserId, postId, target, message, now).run();
-					createdId = res.meta.last_row_id;
-				}
-
-				const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(createdId).first();
-				return json(row ? {
+				const mapNotificationRow = (row) => (row ? {
 					id: Number(row.id),
 					userId: Number(row.user_id),
 					user_id: Number(row.user_id),
@@ -5540,12 +5562,72 @@ export default {
 					postId: row.post_id != null ? Number(row.post_id) : null,
 					post_id: row.post_id != null ? Number(row.post_id) : null,
 					target: parseJsonSafe(row.target, null),
+					actors: normalizeNotificationActors(row.actors),
+					actorCount: row.actor_count != null ? Number(row.actor_count) : null,
+					actor_count: row.actor_count != null ? Number(row.actor_count) : null,
 					message: row.message || null,
 					read: Boolean(row.read),
 					clicked: Boolean(row.clicked),
 					createdAt: row.created_at,
 					created_at: row.created_at,
 				} : null);
+
+				// いいね通知は同じポストへの既存の行に集約する。
+				if (!hasExplicitId && type === 'like' && postId != null && fromUserId != null) {
+					const existing = await db.prepare(
+						`SELECT * FROM notifications
+						 WHERE user_id = ? AND type = 'like' AND post_id = ?
+						 ORDER BY created_at DESC, id DESC
+						 LIMIT 1`
+					).bind(userId, postId).first();
+					if (existing) {
+						const previousActors = normalizeNotificationActors(existing.actors);
+						const previousCount = existing.actor_count != null
+							? Number(existing.actor_count)
+							: (previousActors.length || (existing.from_user_id != null ? 1 : 0));
+						const merged = mergeNotificationActors(
+							previousActors.length ? previousActors : (existing.from_user_id != null ? [Number(existing.from_user_id)] : []),
+							previousCount,
+							fromUserId,
+						);
+						await db.prepare(
+							`UPDATE notifications
+							 SET from_user_id = ?, actors = ?, actor_count = ?, read = 0, clicked = 0, created_at = ?
+							 WHERE id = ?`
+						).bind(fromUserId, JSON.stringify(merged.actors), merged.actorCount, now, Number(existing.id)).run();
+						const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(Number(existing.id)).first();
+						return json(mapNotificationRow(row));
+					}
+				}
+
+				let actors = null;
+				let actorCount = null;
+				if (body.actors != null || body.actorCount != null || body.actor_count != null) {
+					actors = normalizeNotificationActors(body.actors);
+					actorCount = Number(body.actorCount ?? body.actor_count);
+					if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+				} else if (type === 'like' && fromUserId != null) {
+					actors = [fromUserId];
+					actorCount = 1;
+				}
+
+				let createdId;
+				if (hasExplicitId) {
+					createdId = Number(body.id);
+					await db.prepare(
+						`INSERT INTO notifications (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+					).bind(createdId, userId, type, fromUserId, postId, target, message, now, actors ? JSON.stringify(actors) : null, actorCount).run();
+				} else {
+					const res = await db.prepare(
+						`INSERT INTO notifications (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+						 VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+					).bind(userId, type, fromUserId, postId, target, message, now, actors ? JSON.stringify(actors) : null, actorCount).run();
+					createdId = res.meta.last_row_id;
+				}
+
+				const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(createdId).first();
+				return json(mapNotificationRow(row));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/notifications$/)) {
@@ -5561,8 +5643,9 @@ export default {
 					binds.push(...types);
 				}
 				if (fromUserIds.length) {
-					conditions.push(`from_user_id IN (${fromUserIds.map(() => '?').join(', ')})`);
-					binds.push(...fromUserIds);
+					conditions.push(`(from_user_id IN (${fromUserIds.map(() => '?').join(', ')})
+						OR EXISTS (SELECT 1 FROM json_each(actors) WHERE value IN (${fromUserIds.map(() => '?').join(', ')})))`);
+					binds.push(...fromUserIds, ...fromUserIds);
 				}
 				binds.push(limit, offset);
 
@@ -5573,6 +5656,9 @@ export default {
 				return json((results || []).map((r) => ({
 					...r,
 					target: parseJsonSafe(r.target, null),
+					actors: normalizeNotificationActors(r.actors),
+					actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+					actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 					read: Boolean(r.read),
 					clicked: Boolean(r.clicked),
 				})));
@@ -5593,7 +5679,15 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/notifications\/(\d+)$/)) {
 				const id = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(id).first();
-				return json(row ? { ...row, target: parseJsonSafe(row.target, null), read: Boolean(row.read), clicked: Boolean(row.clicked) } : null);
+				return json(row ? {
+					...row,
+					target: parseJsonSafe(row.target, null),
+					actors: normalizeNotificationActors(row.actors),
+					actorCount: row.actor_count != null ? Number(row.actor_count) : null,
+					actor_count: row.actor_count != null ? Number(row.actor_count) : null,
+					read: Boolean(row.read),
+					clicked: Boolean(row.clicked),
+				} : null);
 			}
 
 			if (method === 'POST' && pathname.match(/^\/notifications\/(\d+)\/delete$/)) {

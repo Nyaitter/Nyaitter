@@ -162,25 +162,34 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		}
 	}
 
+	const optionFromUsers = Array.isArray(options.fromUsers) ? options.fromUsers : null;
+	const coveredUserIds = new Set(preloadedUsersById.keys());
+	if (optionFromUsers) {
+		for (const user of optionFromUsers) {
+			if (user?.id != null) coveredUserIds.add(Number(user.id));
+		}
+	}
 	const missingFromUserIds = [...new Set(normalizedNotifications
-		.map((notification) => Number(notification.fromUserId))
-		.filter((id) => Number.isInteger(id) && !preloadedUsersById.has(id)))];
+		.flatMap((notification) => [
+			Number(notification.fromUserId),
+			...(Array.isArray(notification.actors) ? notification.actors.map(Number) : []),
+		])
+		.filter((id) => Number.isInteger(id) && !coveredUserIds.has(id)))];
 	const missingTargetPostIds = [...new Set(normalizedNotifications
 		.map((notification) => (
 			notification.target?.kind === 'post' ? Number(notification.target.id) : null
 		))
 		.filter((postId) => Number.isInteger(postId) && postId > 0 && !preloadedPostsById.has(postId)))];
 
-	const [fromUsers, targetPosts] = await Promise.all([
-		Array.isArray(options.fromUsers)
-			? options.fromUsers
-			: (missingFromUserIds.length > 0 ? fetchNotificationUsersByIds(db, missingFromUserIds) : []),
+	const [fetchedFromUsers, targetPosts] = await Promise.all([
+		missingFromUserIds.length > 0 ? fetchNotificationUsersByIds(db, missingFromUserIds) : [],
 		Array.isArray(options.targetPosts)
 			? options.targetPosts
 			: (missingTargetPostIds.length > 0 ? db.getPostsByIds(missingTargetPostIds) : []),
 	]);
 	const fromUsersById = new Map(preloadedUsersById);
-	for (const user of fromUsers) fromUsersById.set(Number(user.id), user);
+	for (const user of optionFromUsers || []) fromUsersById.set(Number(user.id), user);
+	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
 	await attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
 	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
@@ -194,6 +203,15 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				: null,
 			publicUrl,
 		),
+		...(notification.type === 'like'
+			? {
+				actors: (Array.isArray(notification.actors) ? notification.actors : [])
+					.slice(0, 10)
+					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl))
+					.filter(Boolean),
+				actor_count: notification.actorCount,
+			}
+			: {}),
 		target: notification.target,
 		target_post: notification.target?.kind === 'post'
 			? (() => {

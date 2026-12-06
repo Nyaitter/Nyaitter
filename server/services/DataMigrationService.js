@@ -464,6 +464,8 @@ function normalizeRow(table, input) {
       read: normalizeBoolean(value.read),
       clicked: normalizeBoolean(value.clicked),
       created_at: normalizeDate(value.created_at ?? value.createdAt),
+      actors: parseJson(value.actors, null),
+      actor_count: normalizeInteger(value.actor_count ?? value.actorCount),
     };
   }
 
