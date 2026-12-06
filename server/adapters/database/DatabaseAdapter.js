@@ -312,6 +312,21 @@ class DatabaseAdapter {
 	async getSpaceMessageById(messageId) { throw new Error('getSpaceMessageById() must be implemented'); }
 	async deleteSpaceMessage(messageId) { throw new Error('deleteSpaceMessage() must be implemented'); }
 
+	// ==================== NyaitterConnect（インスタンス管理と接続仲介） ====================
+	async createConnectInstance(instanceData) { throw new Error('createConnectInstance() must be implemented'); }
+	async getConnectInstanceById(instanceId) { throw new Error('getConnectInstanceById() must be implemented'); }
+	async updateConnectInstance(instanceId, fields) { throw new Error('updateConnectInstance() must be implemented'); }
+	async deleteConnectInstance(instanceId) { throw new Error('deleteConnectInstance() must be implemented'); }
+	async listConnectInstances(params = {}) { throw new Error('listConnectInstances() must be implemented'); }
+	async listUserConnectInstances(userId, params = {}) { throw new Error('listUserConnectInstances() must be implemented'); }
+	async countConnectInstancesByHost(hostId) { throw new Error('countConnectInstancesByHost() must be implemented'); }
+	async createConnectParticipant(participantData) { throw new Error('createConnectParticipant() must be implemented'); }
+	async getConnectParticipant(instanceId, userId) { throw new Error('getConnectParticipant() must be implemented'); }
+	async listConnectParticipants(instanceId, params = {}) { throw new Error('listConnectParticipants() must be implemented'); }
+	async deleteConnectParticipant(instanceId, userId) { throw new Error('deleteConnectParticipant() must be implemented'); }
+	async updateConnectInstanceParticipantCount(instanceId) { throw new Error('updateConnectInstanceParticipantCount() must be implemented'); }
+	async deleteEmptyConnectInstancesBefore(cutoff) { throw new Error('deleteEmptyConnectInstancesBefore() must be implemented'); }
+
 	async createPost(postData) {
 		throw new Error('createPost() must be implemented');
 	}

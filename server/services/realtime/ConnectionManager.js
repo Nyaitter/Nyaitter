@@ -32,6 +32,9 @@ class ConnectionManager {
     // どちらもプロセスメモリ上の状態で、再起動で消える。
     this.spaceSubscriptionsByUser = new Map(); // userId -> Set<spaceId>
     this.spaceVoiceRosters = new Map(); // `${spaceId}:${channelId}` -> Map<userId, {socket, muted, deafened, joinedAt}>
+
+    // NyaitterConnect の接続中ロスター。参加の記録は DB が持ち、ここは接続中かどうかだけを持つ。
+    this.connectRosters = new Map(); // instanceId -> Map<userId, {socket, joinedAt}>
   }
 
   register(userId, socket, sessionTokenHash = null) {
@@ -122,6 +125,14 @@ class ConnectionManager {
       if (entry && entry.socket === socket) {
         roster.delete(normalizedUserId);
         this._publishSpaceVoiceRoster(entry.spaceId, entry.channelId, roster);
+      }
+    }
+    for (const [instanceId, roster] of this.connectRosters.entries()) {
+      const entry = roster.get(normalizedUserId);
+      if (entry && entry.socket === socket) {
+        roster.delete(normalizedUserId);
+        if (roster.size === 0) this.connectRosters.delete(instanceId);
+        else this._publishConnectRoster(instanceId, roster, { left_user_id: normalizedUserId });
       }
     }
     this.spaceSubscriptionsByUser.delete(normalizedUserId);
@@ -318,6 +329,81 @@ class ConnectionManager {
       from_user_id: normalizedFrom,
       data,
     });
+  }
+
+  // ==================== NyaitterConnect ====================
+  /** インスタンスの接続中ロスターのスナップショット。 */
+  getConnectRoster(instanceId) {
+    const roster = this.connectRosters.get(String(instanceId));
+    if (!roster) return [];
+    return [...roster.entries()].map(([userId, entry]) => ({
+      user_id: userId,
+      joined_at: entry.joinedAt,
+    }));
+  }
+
+  /** インスタンスへ接続し、ロスターを全員へ配信する。 */
+  joinConnect(userId, instanceId, socket) {
+    const normalizedUserId = Number(userId);
+    const key = String(instanceId);
+    if (!this.connectRosters.has(key)) this.connectRosters.set(key, new Map());
+    const roster = this.connectRosters.get(key);
+    roster.set(normalizedUserId, { socket, joinedAt: new Date().toISOString() });
+    const snapshot = this.getConnectRoster(key);
+    this._publishConnectRoster(key, roster, { joined_user_id: normalizedUserId });
+    return snapshot;
+  }
+
+  leaveConnect(userId, instanceId) {
+    const normalizedUserId = Number(userId);
+    const key = String(instanceId);
+    const roster = this.connectRosters.get(key);
+    if (!roster || !roster.has(normalizedUserId)) return this.getConnectRoster(key);
+    roster.delete(normalizedUserId);
+    if (roster.size === 0) {
+      this.connectRosters.delete(key);
+      return [];
+    }
+    this._publishConnectRoster(key, roster, { left_user_id: normalizedUserId });
+    return this.getConnectRoster(key);
+  }
+
+  /** インスタンス終了時にロスターを解散し、接続中の全員へ知らせる。 */
+  closeConnectRoster(instanceId) {
+    const key = String(instanceId);
+    const roster = this.connectRosters.get(key);
+    if (!roster) return;
+    this.connectRosters.delete(key);
+    for (const userId of roster.keys()) {
+      this.sendToUser(userId, { type: 'connect_instance_ended', instance_id: key });
+    }
+  }
+
+  /** P2Pシグナリング（offer/answer/ICE）を同じインスタンス内の特定ユーザーへ中継する。内容は保持しない。 */
+  relayConnectSignal(fromUserId, instanceId, toUserId, data) {
+    const normalizedFrom = Number(fromUserId);
+    const normalizedTo = Number(toUserId);
+    const roster = this.connectRosters.get(String(instanceId));
+    if (!roster) return false;
+    if (!roster.has(normalizedFrom) || !roster.has(normalizedTo)) return false;
+    return this.sendToUser(normalizedTo, {
+      type: 'connect_signal',
+      instance_id: String(instanceId),
+      from_user_id: normalizedFrom,
+      data,
+    });
+  }
+
+  _publishConnectRoster(instanceId, roster, extra = {}) {
+    const event = {
+      type: 'connect_roster',
+      instance_id: String(instanceId),
+      roster: [...roster.entries()].map(([userId, entry]) => ({ user_id: userId, joined_at: entry.joinedAt })),
+      ...extra,
+    };
+    for (const userId of roster.keys()) {
+      this.sendToUser(userId, event);
+    }
   }
 
   _publishSpaceVoiceRoster(spaceId, channelId, roster) {

@@ -250,6 +250,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.spaceMembers = new Map(); // `${spaceId}:${userId}` -> member
 		this.spaceMessages = new Map(); // messageId -> message
 		this.nextSpaceMessageId = 1;
+
+		this.connectInstances = new Map(); // instanceId -> instance
+		this.connectParticipants = new Map(); // `${instanceId}:${userId}` -> participant
 	}
 
 	async exportDataSnapshot() {
@@ -2748,6 +2751,202 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!this.spaceMessages.has(id)) return false;
 		this.spaceMessages.delete(id);
 		return true;
+	}
+
+	// ==================== NyaitterConnect ====================
+	_connectParticipantKey(instanceId, userId) {
+		return `${instanceId}:${userId}`;
+	}
+
+	_connectParticipantCount(instanceId) {
+		let count = 0;
+		for (const participant of this.connectParticipants.values()) {
+			if (participant.instanceId === String(instanceId) && participant.role !== 'invited') count += 1;
+		}
+		return count;
+	}
+
+	_cloneConnectInstance(instance) {
+		if (!instance) return null;
+		const participantCount = this._connectParticipantCount(instance.id);
+		return {
+			id: instance.id, hostId: instance.hostId, host_id: instance.hostId,
+			name: instance.name, ref: instance.ref,
+			type: instance.type,
+			groupId: instance.groupId ?? null, group_id: instance.groupId ?? null,
+			tags: Array.isArray(instance.tags) ? [...instance.tags] : [],
+			memory: instance.memory ?? null,
+			maxParticipants: instance.maxParticipants, max_participants: instance.maxParticipants,
+			participantCount, participant_count: participantCount,
+			createdAt: instance.createdAt, created_at: instance.createdAt,
+			updatedAt: instance.updatedAt, updated_at: instance.updatedAt,
+		};
+	}
+
+	_cloneConnectParticipant(participant) {
+		if (!participant) return null;
+		return {
+			instanceId: participant.instanceId, instance_id: participant.instanceId,
+			userId: participant.userId, user_id: participant.userId,
+			role: participant.role, joinedAt: participant.joinedAt, joined_at: participant.joinedAt,
+		};
+	}
+
+	async createConnectInstance(instanceData) {
+		const id = String(instanceData.id || crypto.randomUUID());
+		const now = instanceData.createdAt ? new Date(instanceData.createdAt).toISOString() : new Date().toISOString();
+		const instance = {
+			id,
+			hostId: Number(instanceData.hostId ?? instanceData.host_id),
+			name: String(instanceData.name || '').trim(),
+			ref: instanceData.ref ?? null,
+			type: String(instanceData.type || 'public'),
+			groupId: instanceData.groupId ?? instanceData.group_id ?? null,
+			tags: Array.isArray(instanceData.tags) ? [...instanceData.tags] : [],
+			memory: instanceData.memory ?? null,
+			maxParticipants: instanceData.maxParticipants ?? instanceData.max_participants ?? null,
+			emptySince: null,
+			createdAt: now,
+			updatedAt: now,
+		};
+		this.connectInstances.set(id, instance);
+		return this._cloneConnectInstance(instance);
+	}
+
+	async getConnectInstanceById(instanceId) {
+		return this._cloneConnectInstance(this.connectInstances.get(String(instanceId)) || null);
+	}
+
+	async updateConnectInstance(instanceId, fields) {
+		const instance = this.connectInstances.get(String(instanceId));
+		if (!instance) return null;
+		if (fields.name !== undefined) instance.name = String(fields.name).trim();
+		if (fields.ref !== undefined) instance.ref = fields.ref ?? null;
+		if (fields.type !== undefined) instance.type = String(fields.type);
+		if (fields.groupId !== undefined || fields.group_id !== undefined) instance.groupId = fields.groupId ?? fields.group_id ?? null;
+		if (fields.tags !== undefined) instance.tags = Array.isArray(fields.tags) ? [...fields.tags] : [];
+		if (fields.memory !== undefined) instance.memory = fields.memory ?? null;
+		if (fields.maxParticipants !== undefined || fields.max_participants !== undefined) {
+			instance.maxParticipants = fields.maxParticipants ?? fields.max_participants ?? null;
+		}
+		instance.updatedAt = new Date().toISOString();
+		return this._cloneConnectInstance(instance);
+	}
+
+	async deleteConnectInstance(instanceId) {
+		const id = String(instanceId);
+		if (!this.connectInstances.has(id)) return false;
+		this.connectInstances.delete(id);
+		for (const key of [...this.connectParticipants.keys()]) {
+			if (key.startsWith(`${id}:`)) this.connectParticipants.delete(key);
+		}
+		return true;
+	}
+
+	_isConnectJoinable(instance, viewerId) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer < 0) return false;
+		if (instance.hostId === viewer) return true;
+		if (this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer))) return true;
+		const hostId = instance.hostId;
+		if (instance.type === 'public') return true;
+		if (instance.type === 'follower') return this.follows.has(`${viewer}:${hostId}`);
+		if (instance.type === 'friend') {
+			return this.follows.has(`${viewer}:${hostId}`) && this.follows.has(`${hostId}:${viewer}`);
+		}
+		if (instance.type === 'group') {
+			const membership = instance.groupId
+				? this.groupMemberships.get(this._groupMemberKey(instance.groupId, viewer))
+				: null;
+			return membership?.status === 'active';
+		}
+		return false;
+	}
+
+	async listConnectInstances({ query = '', ref = null, tag = null, limit = 20, offset = 0, viewerId = null } = {}) {
+		const q = String(query || '').trim().toLowerCase();
+		const matched = [...this.connectInstances.values()]
+			.filter((instance) => ref == null || instance.ref === ref)
+			.filter((instance) => tag == null || (Array.isArray(instance.tags) && instance.tags.includes(tag)))
+			.filter((instance) => !q || instance.name.toLowerCase().includes(q))
+			.filter((instance) => this._isConnectJoinable(instance, viewerId))
+			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 20, 100)));
+		return window.map((instance) => this._cloneConnectInstance(instance));
+	}
+
+	async listUserConnectInstances(userId, { limit = 50, offset = 0 } = {}) {
+		const targetId = Number(userId);
+		const matched = [...this.connectParticipants.values()]
+			.filter((participant) => participant.userId === targetId)
+			.map((participant) => this.connectInstances.get(participant.instanceId))
+			.filter(Boolean)
+			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 50, 100)));
+		return window.map((instance) => ({
+			...this._cloneConnectInstance(instance),
+			participant: this._cloneConnectParticipant(this.connectParticipants.get(this._connectParticipantKey(instance.id, targetId))),
+		}));
+	}
+
+	async countConnectInstancesByHost(hostId) {
+		const targetId = Number(hostId);
+		return [...this.connectInstances.values()].filter((instance) => instance.hostId === targetId).length;
+	}
+
+	async createConnectParticipant(participantData) {
+		const key = this._connectParticipantKey(String(participantData.instanceId ?? participantData.instance_id), Number(participantData.userId ?? participantData.user_id));
+		const participant = {
+			instanceId: String(participantData.instanceId ?? participantData.instance_id),
+			userId: Number(participantData.userId ?? participantData.user_id),
+			role: String(participantData.role || 'member'),
+			joinedAt: participantData.joinedAt ? new Date(participantData.joinedAt).toISOString() : new Date().toISOString(),
+		};
+		this.connectParticipants.set(key, participant);
+		return this._cloneConnectParticipant(participant);
+	}
+
+	async getConnectParticipant(instanceId, userId) {
+		return this._cloneConnectParticipant(this.connectParticipants.get(this._connectParticipantKey(String(instanceId), Number(userId))) || null);
+	}
+
+	async listConnectParticipants(instanceId, { limit = 100, offset = 0 } = {}) {
+		const targetInstanceId = String(instanceId);
+		const matched = [...this.connectParticipants.values()]
+			.filter((participant) => participant.instanceId === targetInstanceId)
+			.sort((a, b) => new Date(a.joinedAt) - new Date(b.joinedAt));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 100, 200)));
+		return window.map((participant) => this._cloneConnectParticipant(participant));
+	}
+
+	async deleteConnectParticipant(instanceId, userId) {
+		const key = this._connectParticipantKey(String(instanceId), Number(userId));
+		if (!this.connectParticipants.has(key)) return false;
+		this.connectParticipants.delete(key);
+		return true;
+	}
+
+	async updateConnectInstanceParticipantCount(instanceId) {
+		const instance = this.connectInstances.get(String(instanceId));
+		if (!instance) return null;
+		const count = this._connectParticipantCount(String(instanceId));
+		instance.emptySince = count === 0 ? (instance.emptySince || new Date().toISOString()) : null;
+		instance.updatedAt = new Date().toISOString();
+		return count;
+	}
+
+	async deleteEmptyConnectInstancesBefore(cutoff) {
+		const cutoffTime = new Date(cutoff).getTime();
+		if (!Number.isFinite(cutoffTime)) return 0;
+		let deleted = 0;
+		for (const instance of [...this.connectInstances.values()]) {
+			if (!instance.emptySince) continue;
+			if (new Date(instance.emptySince).getTime() > cutoffTime) continue;
+			if (this._connectParticipantCount(instance.id) > 0) continue;
+			await this.deleteConnectInstance(instance.id);
+			deleted += 1;
+		}
+		return deleted;
 	}
 
 	async createPost(postData) {

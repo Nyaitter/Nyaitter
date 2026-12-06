@@ -208,6 +208,35 @@ function normalizeSpaceMember(member) {
 		role: member.role || 'member', joinedAt, joined_at: joinedAt };
 }
 
+function normalizeConnectInstance(instance) {
+	if (!instance) return null;
+	const hostId = Number(instance.hostId ?? instance.host_id);
+	const createdAt = instance.createdAt ?? instance.created_at ?? null;
+	const updatedAt = instance.updatedAt ?? instance.updated_at ?? null;
+	const participantCount = Number(instance.participantCount ?? instance.participant_count) || 0;
+	const maxParticipants = instance.maxParticipants ?? instance.max_participants ?? null;
+	return {
+		...instance, id: String(instance.id), hostId, host_id: hostId,
+		ref: instance.ref ?? null, type: instance.type || 'public',
+		groupId: instance.groupId ?? instance.group_id ?? null, group_id: instance.groupId ?? instance.group_id ?? null,
+		tags: Array.isArray(instance.tags) ? instance.tags.map(String) : [],
+		memory: instance.memory ?? null,
+		participantCount, participant_count: participantCount,
+		maxParticipants: maxParticipants == null ? null : Number(maxParticipants),
+		max_participants: maxParticipants == null ? null : Number(maxParticipants),
+		createdAt, created_at: createdAt, updatedAt, updated_at: updatedAt,
+	};
+}
+
+function normalizeConnectParticipant(participant) {
+	if (!participant) return null;
+	const instanceId = String(participant.instanceId ?? participant.instance_id);
+	const userId = Number(participant.userId ?? participant.user_id);
+	const joinedAt = participant.joinedAt ?? participant.joined_at ?? null;
+	return { ...participant, instanceId, instance_id: instanceId, userId, user_id: userId,
+		role: participant.role || 'member', joinedAt, joined_at: joinedAt };
+}
+
 function normalizeSpaceMessage(message) {
 	if (!message) return null;
 	const spaceId = String(message.spaceId ?? message.space_id);
@@ -1693,6 +1722,80 @@ class D1Adapter extends DatabaseAdapter {
 	async deleteSpaceMessage(messageId) {
 		const result = await this._write(`/spaces/messages/${encodeURIComponent(String(messageId))}`, undefined, 'DELETE');
 		return typeof result === 'boolean' ? result : !!result?.deleted;
+	}
+
+	// ==================== NyaitterConnect ====================
+	async createConnectInstance(instanceData) {
+		return normalizeConnectInstance(await this._write('/connect/instances', instanceData));
+	}
+
+	async getConnectInstanceById(instanceId) {
+		return normalizeConnectInstance(await this._read(`/connect/instances/${encodeURIComponent(String(instanceId))}`, { cacheSeconds: 0 }));
+	}
+
+	async updateConnectInstance(instanceId, fields) {
+		return normalizeConnectInstance(await this._write(`/connect/instances/${encodeURIComponent(String(instanceId))}`, fields, 'PATCH'));
+	}
+
+	async deleteConnectInstance(instanceId) {
+		const result = await this._write(`/connect/instances/${encodeURIComponent(String(instanceId))}`, undefined, 'DELETE');
+		return typeof result === 'boolean' ? result : !!result?.deleted;
+	}
+
+	async listConnectInstances({ query = '', ref = null, tag = null, limit = 20, offset = 0, viewerId = null } = {}) {
+		const instances = await this._read(this._query('/connect/instances', {
+			query,
+			ref: ref ?? undefined,
+			tag: tag ?? undefined,
+			viewerId: Number(viewerId),
+			limit: this._limit(limit, 20, 100),
+			offset: Math.max(0, Number(offset) || 0),
+		}), { cacheSeconds: 0 });
+		return Array.isArray(instances) ? instances.map(normalizeConnectInstance) : [];
+	}
+
+	async deleteEmptyConnectInstancesBefore(cutoff) {
+		const result = await this._write('/connect/instances/empty-expired', { cutoff: new Date(cutoff).toISOString() });
+		return Number(result?.deleted) || 0;
+	}
+
+	async listUserConnectInstances(userId, { limit = 50, offset = 0 } = {}) {
+		const instances = await this._read(this._query(`/users/${requireId(userId, 'userId')}/connect/instances`, {
+			limit: this._limit(limit, 50, 100), offset: Math.max(0, Number(offset) || 0),
+		}), { cacheSeconds: 0 });
+		return Array.isArray(instances)
+			? instances.map((instance) => ({ ...normalizeConnectInstance(instance), participant: normalizeConnectParticipant(instance.participant) }))
+			: [];
+	}
+
+	async countConnectInstancesByHost(hostId) {
+		const result = await this._read(this._query('/connect/instances/count', { hostId: requireId(hostId, 'hostId') }), { cacheSeconds: 0 });
+		return Number(result?.count) || 0;
+	}
+
+	async createConnectParticipant(participantData) {
+		return normalizeConnectParticipant(await this._write(`/connect/instances/${encodeURIComponent(String(participantData.instanceId ?? participantData.instance_id))}/participants`, participantData));
+	}
+
+	async getConnectParticipant(instanceId, userId) {
+		return normalizeConnectParticipant(await this._read(`/connect/instances/${encodeURIComponent(String(instanceId))}/participants/${requireId(userId, 'userId')}`, { cacheSeconds: 0 }));
+	}
+
+	async listConnectParticipants(instanceId, { limit = 100, offset = 0 } = {}) {
+		const participants = await this._read(this._query(`/connect/instances/${encodeURIComponent(String(instanceId))}/participants`, {
+			limit: this._limit(limit, 100, 200), offset: Math.max(0, Number(offset) || 0),
+		}), { cacheSeconds: 0 });
+		return Array.isArray(participants) ? participants.map(normalizeConnectParticipant) : [];
+	}
+
+	async deleteConnectParticipant(instanceId, userId) {
+		const result = await this._write(`/connect/instances/${encodeURIComponent(String(instanceId))}/participants/${requireId(userId, 'userId')}`, undefined, 'DELETE');
+		return typeof result === 'boolean' ? result : !!result?.removed;
+	}
+
+	async updateConnectInstanceParticipantCount(instanceId) {
+		const result = await this._write(`/connect/instances/${encodeURIComponent(String(instanceId))}/participant-count`, {});
+		return Number(result?.participantCount ?? result?.participant_count) || 0;
 	}
 
 	async createPost(postData) {

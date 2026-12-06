@@ -1,0 +1,157 @@
+'use strict';
+
+const crypto = require('crypto');
+const { normalizeSpaceId, normalizeUserId, normalizeLimit, normalizeOffset, isActiveGroupMember } = require('./SpaceService');
+
+// 参加条件の種類。参加できないインスタンスは、一覧にも詳細にも出ない。
+const CONNECT_TYPES = new Set(['public', 'follower', 'friend', 'invite', 'group']);
+const CONNECT_PARTICIPANT_ROLES = new Set(['host', 'member', 'invited']);
+
+function newConnectInstanceId() {
+  return crypto.randomUUID();
+}
+
+function normalizeConnectType(value, fallback = 'public') {
+  const type = String(value || '').trim().toLowerCase();
+  if (!type) return fallback;
+  return CONNECT_TYPES.has(type) ? type : null;
+}
+
+// 外部アプリがインスタンスをひも付ける参照文字列。サーバーは解釈せず、そのまま保持する。
+function normalizeConnectRef(value) {
+  if (value == null) return null;
+  const ref = String(value).trim();
+  return ref ? ref.slice(0, 200) : null;
+}
+
+function normalizeConnectMaxParticipants(value, serverCap) {
+  if (value == null) return null;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 2) return undefined;
+  return Math.min(parsed, serverCap);
+}
+
+// タグは検索に使う公開メタデータ。重複と空は落とし、長さと個数は上限で弾く（不正なら undefined）。
+function normalizeConnectTags(value, { maxTags = 10, tagLength = 30 } = {}) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) return undefined;
+  const tags = [];
+  const seen = new Set();
+  for (const raw of value) {
+    const tag = String(raw ?? '').trim();
+    if (!tag) continue;
+    if (tag.length > tagLength) return undefined;
+    if (seen.has(tag)) continue;
+    seen.add(tag);
+    tags.push(tag);
+  }
+  if (tags.length > maxTags) return undefined;
+  return tags;
+}
+
+// Memory はインスタンスに紐づく一時保存の文字列。上限を超えたら undefined。
+function normalizeConnectMemory(value, { memoryLength = 2000 } = {}) {
+  if (value == null) return null;
+  const memory = String(value);
+  return memory.length <= memoryLength ? memory : undefined;
+}
+
+function isConnectHost(instance, userId) {
+  const hostId = Number(instance?.hostId ?? instance?.host_id);
+  const targetId = normalizeUserId(userId);
+  return targetId !== null && hostId === targetId;
+}
+
+async function requireConnectInstance(db, instanceId) {
+  const instance = await db.getConnectInstanceById(instanceId);
+  if (!instance) {
+    const error = new Error('インスタンスが見つかりません。');
+    error.statusCode = 404;
+    throw error;
+  }
+  return instance;
+}
+
+async function requireConnectHost(db, instance, userId) {
+  if (!isConnectHost(instance, userId)) {
+    const error = new Error('インスタンスのホストではありません。');
+    error.statusCode = 403;
+    throw error;
+  }
+  return instance;
+}
+
+function joinDeniedError(message) {
+  const error = new Error(message);
+  error.statusCode = 403;
+  return error;
+}
+
+/**
+ * 種類ごとの参加条件を判定し、参加できない理由を返す。参加できれば null。
+ * 既に参加している人と招待済みの人は、種類によらず通す。
+ */
+async function connectJoinDenial(db, instance, userId) {
+  if (isConnectHost(instance, userId)) return null;
+  const existing = await db.getConnectParticipant(instance.id, userId);
+  if (existing) return null;
+
+  const type = String(instance.type || 'public');
+  const hostId = Number(instance.hostId ?? instance.host_id);
+  if (type === 'public') return null;
+  if (type === 'follower' || type === 'friend') {
+    const snapshot = typeof db.getFollowRelationshipSnapshot === 'function'
+      ? await db.getFollowRelationshipSnapshot(userId, [hostId])
+      : { followingIds: [], followerIds: [] };
+    const following = (snapshot?.followingIds || []).map(Number).includes(hostId);
+    if (!following) {
+      return type === 'friend'
+        ? 'このインスタンスはフレンドのみ参加できます。'
+        : 'このインスタンスはホストのフォロワーのみ参加できます。';
+    }
+    if (type === 'friend') {
+      const followedBy = (snapshot?.followerIds || []).map(Number).includes(hostId);
+      if (!followedBy) return 'このインスタンスはフレンドのみ参加できます。';
+    }
+    return null;
+  }
+  if (type === 'invite') {
+    return 'このインスタンスは招待された人のみ参加できます。';
+  }
+  if (type === 'group') {
+    if (!await isActiveGroupMember(db, instance.groupId ?? instance.group_id, userId)) {
+      return 'このインスタンスは対象グループのメンバーのみ参加できます。';
+    }
+    return null;
+  }
+  return 'このインスタンスには参加できません。';
+}
+
+async function assertCanJoinConnectInstance(db, instance, userId) {
+  const denial = await connectJoinDenial(db, instance, userId);
+  if (denial) throw joinDeniedError(denial);
+}
+
+async function canJoinConnectInstance(db, instance, userId) {
+  return (await connectJoinDenial(db, instance, userId)) === null;
+}
+
+module.exports = {
+  CONNECT_TYPES,
+  CONNECT_PARTICIPANT_ROLES,
+  newConnectInstanceId,
+  normalizeConnectInstanceId: normalizeSpaceId,
+  normalizeConnectType,
+  normalizeConnectRef,
+  normalizeConnectMaxParticipants,
+  normalizeConnectTags,
+  normalizeConnectMemory,
+  normalizeUserId,
+  normalizeLimit,
+  normalizeOffset,
+  isConnectHost,
+  requireConnectInstance,
+  requireConnectHost,
+  assertCanJoinConnectInstance,
+  canJoinConnectInstance,
+};

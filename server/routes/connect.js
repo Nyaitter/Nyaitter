@@ -1,0 +1,545 @@
+'use strict';
+
+const { requireAuth } = require('../middleware/auth');
+const config = require('../config');
+const {
+  newConnectInstanceId,
+  normalizeConnectInstanceId,
+  normalizeConnectType,
+  normalizeConnectRef,
+  normalizeConnectMaxParticipants,
+  normalizeConnectTags,
+  normalizeConnectMemory,
+  normalizeUserId,
+  normalizeLimit,
+  normalizeOffset,
+  isConnectHost,
+  requireConnectInstance,
+  requireConnectHost,
+  assertCanJoinConnectInstance,
+  canJoinConnectInstance,
+} = require('../services/ConnectService');
+const { isActiveGroupMember } = require('../services/SpaceService');
+
+const api = require('../utils/ApiRegistry');
+
+const router = api.createRouter({
+  tag: 'connect',
+  basePath: '/connect',
+  description: 'NyaitterConnect（インスタンス管理と P2P 接続仲介）API',
+});
+
+function getDb(req) {
+  return req.app.locals.dbAdapter;
+}
+
+// NyaitterAuth のアプリトークンは、connect:use スコープを持つものだけが使える。
+function requireConnectScope(req, res, next) {
+  if (req.user?.tokenType === 'app') {
+    const scopes = Array.isArray(req.user.scopes) ? req.user.scopes : [];
+    if (!scopes.includes('connect:use') && !scopes.includes('*')) {
+      return res.status(403).json({ error: 'このアプリには NyaitterConnect の利用が許可されていません。' });
+    }
+  }
+  return next();
+}
+
+const auth = [requireAuth, requireConnectScope];
+
+function errorResponse(res, error, contextMessage = 'server error') {
+  if (error?.statusCode && error.statusCode < 500) {
+    return res.status(error.statusCode).json({ error: error.message });
+  }
+  console.error(`[connect] ${contextMessage}:`, error);
+  return res.status(500).json({ error: error.message || '内部エラーが発生しました。' });
+}
+
+function httpError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function instancePayload(instance, { participant = null } = {}) {
+  return {
+    id: String(instance.id),
+    host_id: Number(instance.hostId ?? instance.host_id),
+    name: instance.name || '',
+    ref: instance.ref ?? null,
+    type: instance.type || 'public',
+    group_id: instance.groupId ?? instance.group_id ?? null,
+    tags: Array.isArray(instance.tags) ? instance.tags : [],
+    max_participants: instance.maxParticipants ?? instance.max_participants ?? null,
+    participant_count: Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0),
+    created_at: instance.createdAt ?? instance.created_at ?? null,
+    updated_at: instance.updatedAt ?? instance.updated_at ?? null,
+    ...(participant ? { participant: participantPayload(participant) } : {}),
+  };
+}
+
+function participantPayload(participant) {
+  if (!participant) return null;
+  return {
+    instance_id: String(participant.instanceId ?? participant.instance_id),
+    user_id: Number(participant.userId ?? participant.user_id),
+    role: participant.role || 'member',
+    joined_at: participant.joinedAt ?? participant.joined_at ?? null,
+  };
+}
+
+async function getInstanceOrError(req) {
+  const instanceId = normalizeConnectInstanceId(req.params.instanceId);
+  if (!instanceId) throw httpError(400, 'インスタンスIDが正しくありません。');
+  return requireConnectInstance(getDb(req), instanceId);
+}
+
+// group 種類のときだけ、対象グループの実在と本人のメンバー資格を確認する。
+async function resolveGroupId(req, type, groupIdRaw) {
+  if (type !== 'group') return null;
+  const groupId = String(groupIdRaw ?? '').trim();
+  const db = getDb(req);
+  const group = groupId ? await db.getGroupById(groupId) : null;
+  if (!group) throw httpError(400, '対象のグループが見つかりません。');
+  const resolvedId = group.id ?? group.groupId ?? groupId;
+  if (!await isActiveGroupMember(db, resolvedId, req.user.id)) {
+    throw httpError(403, 'このグループのメンバーのみ作成できます。');
+  }
+  return resolvedId;
+}
+
+function notifyParticipants(req, instanceId, event, exceptUserId = null) {
+  const realtime = req.app.locals.realtime;
+  if (!realtime?.sendToUser) return;
+  getDb(req).listConnectParticipants(instanceId, { limit: 200, offset: 0 })
+    .then((participants) => {
+      for (const participant of participants || []) {
+        const userId = Number(participant.userId ?? participant.user_id);
+        if (!Number.isInteger(userId) || userId === Number(exceptUserId)) continue;
+        realtime.sendToUser(userId, event);
+      }
+    })
+    .catch(() => {});
+}
+
+// P2P接続はサーバーのWebSocket経由で仲介する。RESTではICEサーバーの設定のみ渡す。
+router.get({
+  path: '/ice-servers',
+  summary: 'P2P接続用 ICE サーバー設定の取得',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  const iceServers = Array.isArray(config.spaces?.iceServers) ? config.spaces.iceServers : [];
+  res.json({
+    ice_servers: iceServers,
+    ice_transport_policy: config.spaces?.iceTransportPolicy || 'all',
+    bundle_policy: config.spaces?.bundlePolicy || 'max-bundle',
+    rtcp_mux_policy: config.spaces?.rtcpMuxPolicy || 'require',
+  });
+});
+
+router.get({
+  path: '/instances',
+  summary: 'インスタンス一覧の取得',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  const limit = normalizeLimit(req.query.limit, 20);
+  const offset = normalizeOffset(req.query.offset);
+  const query = typeof req.query.query === 'string' ? req.query.query.trim() : '';
+  const ref = typeof req.query.ref === 'string' && req.query.ref.trim() ? req.query.ref.trim() : null;
+  const tag = typeof req.query.tag === 'string' && req.query.tag.trim() ? req.query.tag.trim() : null;
+  // 一覧は、自分が参加できるインスタンスだけを返す。
+  try {
+    const instances = await getDb(req).listConnectInstances({
+      query, ref, tag, limit, offset, viewerId: req.user.id,
+    });
+    res.json({ instances: instances.map((instance) => instancePayload(instance)), limit, offset });
+  } catch (error) {
+    errorResponse(res, error, 'list error');
+  }
+});
+
+router.post({
+  path: '/instances',
+  summary: 'インスタンスの作成',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  const type = normalizeConnectType(req.body?.type);
+  const limitPerHost = config.limits?.connectMaxInstancesPerHost ?? 20;
+  const serverCap = config.limits?.connectMaxParticipants ?? 100;
+  const maxParticipants = normalizeConnectMaxParticipants(req.body?.max_participants ?? req.body?.maxParticipants, serverCap);
+
+  if (!name || name.length > (config.limits?.connectInstanceNameLength ?? 50)) {
+    return res.status(400).json({ error: 'インスタンス名の長さが正しくありません。' });
+  }
+  if (!type) {
+    return res.status(400).json({ error: 'インスタンスの種類が正しくありません。' });
+  }
+  if (maxParticipants === undefined) {
+    return res.status(400).json({ error: '参加人数の上限が正しくありません。' });
+  }
+  const tags = normalizeConnectTags(req.body?.tags, {
+    maxTags: config.limits?.connectMaxTags ?? 10,
+    tagLength: config.limits?.connectTagLength ?? 30,
+  });
+  if (tags === undefined) {
+    return res.status(400).json({ error: 'タグが正しくありません。' });
+  }
+  const memory = normalizeConnectMemory(req.body?.memory, {
+    memoryLength: config.limits?.connectMemoryLength ?? 2000,
+  });
+  if (memory === undefined) {
+    return res.status(400).json({ error: 'Memoryが長すぎます。' });
+  }
+
+  try {
+    const db = getDb(req);
+    const groupId = await resolveGroupId(req, type, req.body?.group_id ?? req.body?.groupId);
+    const created = await db.countConnectInstancesByHost(req.user.id);
+    if (limitPerHost > 0 && created >= limitPerHost) {
+      return res.status(409).json({ error: `インスタンスは最大${limitPerHost}件まで作成できます。` });
+    }
+    const instanceId = newConnectInstanceId();
+    const instance = await db.createConnectInstance({
+      id: instanceId,
+      hostId: req.user.id,
+      name,
+      ref: normalizeConnectRef(req.body?.ref),
+      type,
+      groupId,
+      tags,
+      memory,
+      maxParticipants,
+    });
+    const participant = await db.createConnectParticipant({ instanceId, userId: req.user.id, role: 'host' });
+    await db.updateConnectInstanceParticipantCount(instanceId);
+    const fresh = await db.getConnectInstanceById(instanceId);
+    res.status(201).json({ instance: instancePayload(fresh || instance, { participant }) });
+  } catch (error) {
+    errorResponse(res, error, 'create error');
+  }
+});
+
+router.get({
+  path: '/instances/mine',
+  summary: '参加中インスタンス一覧の取得',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  const limit = normalizeLimit(req.query.limit, 50);
+  const offset = normalizeOffset(req.query.offset);
+  try {
+    const instances = await getDb(req).listUserConnectInstances(req.user.id, { limit, offset });
+    res.json({
+      instances: instances.map((instance) => instancePayload(instance, { participant: instance.participant || null })),
+      limit,
+      offset,
+    });
+  } catch (error) {
+    errorResponse(res, error, 'mine error');
+  }
+});
+
+router.get({
+  path: '/instances/:instanceId',
+  summary: 'インスタンス詳細の取得',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    // 参加できないインスタンスは、存在しないものとして扱う。
+    if (!await canJoinConnectInstance(db, instance, req.user.id)) {
+      throw httpError(404, 'インスタンスが見つかりません。');
+    }
+    const participant = await db.getConnectParticipant(instance.id, req.user.id);
+    const participants = await db.listConnectParticipants(instance.id, { limit: 200, offset: 0 });
+    const users = await db.getUsersByIds(participants.map((p) => p.userId ?? p.user_id));
+    const usersById = new Map((users || []).map((user) => [Number(user.id), user]));
+    const connectedIds = new Set((req.app.locals.realtime?.getConnectRoster?.(instance.id) || []).map((entry) => Number(entry.user_id)));
+    res.json({
+      instance: instancePayload(instance, { participant }),
+      participants: participants.map((p) => ({
+        participant: participantPayload(p),
+        user: usersById.get(Number(p.userId ?? p.user_id)) || null,
+        connected: connectedIds.has(Number(p.userId ?? p.user_id)),
+      })),
+    });
+  } catch (error) {
+    errorResponse(res, error, 'detail error');
+  }
+});
+
+router.patch({
+  path: '/instances/:instanceId',
+  summary: 'インスタンス情報の更新',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    await requireConnectHost(db, instance, req.user.id);
+
+    const fields = {};
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name).trim();
+      if (!name || name.length > (config.limits?.connectInstanceNameLength ?? 50)) {
+        return res.status(400).json({ error: 'インスタンス名の長さが正しくありません。' });
+      }
+      fields.name = name;
+    }
+    if (req.body?.ref !== undefined) fields.ref = normalizeConnectRef(req.body.ref);
+    let nextType = instance.type || 'public';
+    if (req.body?.type !== undefined) {
+      const type = normalizeConnectType(req.body.type);
+      if (!type) return res.status(400).json({ error: 'インスタンスの種類が正しくありません。' });
+      fields.type = type;
+      nextType = type;
+    }
+    if (req.body?.max_participants !== undefined || req.body?.maxParticipants !== undefined) {
+      const serverCap = config.limits?.connectMaxParticipants ?? 100;
+      const maxParticipants = normalizeConnectMaxParticipants(req.body?.max_participants ?? req.body?.maxParticipants, serverCap);
+      if (maxParticipants === undefined) return res.status(400).json({ error: '参加人数の上限が正しくありません。' });
+      fields.maxParticipants = maxParticipants;
+    }
+    if (nextType === 'group' || req.body?.group_id !== undefined || req.body?.groupId !== undefined) {
+      const groupIdRaw = req.body?.group_id ?? req.body?.groupId ?? instance.groupId ?? instance.group_id;
+      fields.groupId = await resolveGroupId(req, nextType, groupIdRaw);
+    }
+    if (req.body?.tags !== undefined) {
+      const tags = normalizeConnectTags(req.body.tags, {
+        maxTags: config.limits?.connectMaxTags ?? 10,
+        tagLength: config.limits?.connectTagLength ?? 30,
+      });
+      if (tags === undefined) return res.status(400).json({ error: 'タグが正しくありません。' });
+      fields.tags = tags;
+    }
+    if (Object.keys(fields).length === 0) return res.status(400).json({ error: '更新する項目がありません。' });
+
+    const updated = await db.updateConnectInstance(instance.id, fields);
+    res.json({ instance: instancePayload(updated) });
+  } catch (error) {
+    errorResponse(res, error, 'update error');
+  }
+});
+
+// Memory の読み書きは、ホストと参加済みのメンバーだけが行える。
+async function requireMemoryParticipant(req, instance) {
+  const participant = await getDb(req).getConnectParticipant(instance.id, req.user.id);
+  if (!participant || participant.role === 'invited') {
+    throw httpError(403, 'このインスタンスに参加している必要があります。');
+  }
+  return participant;
+}
+
+router.get({
+  path: '/instances/:instanceId/memory',
+  summary: 'インスタンスの Memory の取得',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const instance = await getInstanceOrError(req);
+    await requireMemoryParticipant(req, instance);
+    res.json({ memory: instance.memory ?? null });
+  } catch (error) {
+    errorResponse(res, error, 'memory get error');
+  }
+});
+
+router.put({
+  path: '/instances/:instanceId/memory',
+  summary: 'インスタンスの Memory の保存',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    await requireMemoryParticipant(req, instance);
+    const memory = normalizeConnectMemory(req.body?.memory, {
+      memoryLength: config.limits?.connectMemoryLength ?? 2000,
+    });
+    if (memory === undefined) {
+      return res.status(400).json({ error: 'Memoryが長すぎます。' });
+    }
+    await db.updateConnectInstance(instance.id, { memory });
+    notifyParticipants(req, instance.id, {
+      type: 'connect_memory_updated',
+      instance_id: instance.id,
+      memory,
+    }, req.user.id);
+    res.json({ memory });
+  } catch (error) {
+    errorResponse(res, error, 'memory put error');
+  }
+});
+
+router.delete({
+  path: '/instances/:instanceId',
+  summary: 'インスタンスの終了',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    await requireConnectHost(db, instance, req.user.id);
+    const realtime = req.app.locals.realtime;
+    if (realtime?.closeConnectRoster) realtime.closeConnectRoster(instance.id);
+    await db.deleteConnectInstance(instance.id);
+    res.json({ deleted: true });
+  } catch (error) {
+    errorResponse(res, error, 'delete error');
+  }
+});
+
+router.post({
+  path: '/instances/:instanceId/join',
+  summary: 'インスタンスへの参加',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    const existing = await db.getConnectParticipant(instance.id, req.user.id);
+    if (existing && existing.role !== 'invited') {
+      return res.json({ participant: participantPayload(existing), already: true });
+    }
+    await assertCanJoinConnectInstance(db, instance, req.user.id);
+    const serverCap = config.limits?.connectMaxParticipants ?? 100;
+    const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
+    const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
+    if (currentCount >= cap) {
+      return res.status(409).json({ error: 'このインスタンスは満員です。' });
+    }
+    const participant = await db.createConnectParticipant({
+      instanceId: instance.id,
+      userId: req.user.id,
+      role: isConnectHost(instance, req.user.id) ? 'host' : 'member',
+    });
+    await db.updateConnectInstanceParticipantCount(instance.id);
+    notifyParticipants(req, instance.id, {
+      type: 'connect_participant_joined',
+      instance_id: instance.id,
+      user_id: req.user.id,
+    }, req.user.id);
+    res.json({ participant: participantPayload(participant), already: false });
+  } catch (error) {
+    errorResponse(res, error, 'join error');
+  }
+});
+
+router.post({
+  path: '/instances/:instanceId/leave',
+  summary: 'インスタンスからの退出',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    const realtime = req.app.locals.realtime;
+    if (realtime?.leaveConnect) realtime.leaveConnect(req.user.id, instance.id);
+    const removed = await db.deleteConnectParticipant(instance.id, req.user.id);
+    if (removed) {
+      await db.updateConnectInstanceParticipantCount(instance.id);
+      notifyParticipants(req, instance.id, {
+        type: 'connect_participant_left',
+        instance_id: instance.id,
+        user_id: req.user.id,
+      }, req.user.id);
+    }
+    res.json({ removed });
+  } catch (error) {
+    errorResponse(res, error, 'leave error');
+  }
+});
+
+router.post({
+  path: '/instances/:instanceId/invites',
+  summary: 'インスタンスへの招待',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    await requireConnectHost(db, instance, req.user.id);
+    if ((instance.type || 'public') !== 'invite') {
+      return res.status(400).json({ error: '招待は招待制のインスタンスでのみ使えます。' });
+    }
+    const rawIds = Array.isArray(req.body?.user_ids) ? req.body.user_ids : (req.body?.user_id != null ? [req.body.user_id] : []);
+    const userIds = [...new Set(rawIds.map(Number).filter((id) => Number.isInteger(id) && id >= 0))];
+    if (userIds.length === 0) return res.status(400).json({ error: '招待するユーザーが正しくありません。' });
+    if (userIds.length > (config.limits?.callInviteMaxUsers ?? 50)) {
+      return res.status(400).json({ error: '招待するユーザーが多すぎます。' });
+    }
+    const invited = [];
+    for (const userId of userIds) {
+      if (userId === Number(req.user.id)) continue;
+      const user = await db.getUserById(userId);
+      if (!user) return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
+      const existing = await db.getConnectParticipant(instance.id, userId);
+      if (existing) continue;
+      await db.createConnectParticipant({ instanceId: instance.id, userId, role: 'invited' });
+      invited.push(userId);
+      const realtime = req.app.locals.realtime;
+      if (realtime?.sendToUser) {
+        realtime.sendToUser(userId, { type: 'connect_invited', instance_id: instance.id, from_user_id: req.user.id });
+      }
+    }
+    res.status(201).json({ invited });
+  } catch (error) {
+    errorResponse(res, error, 'invite error');
+  }
+});
+
+router.delete({
+  path: '/instances/:instanceId/invites/:userId',
+  summary: 'インスタンスへの招待の取り消し',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    await requireConnectHost(db, instance, req.user.id);
+    const targetUserId = normalizeUserId(req.params.userId);
+    if (targetUserId === null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
+    const existing = await db.getConnectParticipant(instance.id, targetUserId);
+    if (!existing || existing.role !== 'invited') return res.json({ removed: false });
+    const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
+    res.json({ removed });
+  } catch (error) {
+    errorResponse(res, error, 'invite delete error');
+  }
+});
+
+router.delete({
+  path: '/instances/:instanceId/participants/:userId',
+  summary: '参加者の退出（ホストによる操作）',
+  auth: 'required',
+}, ...auth, async (req, res) => {
+  try {
+    const db = getDb(req);
+    const instance = await getInstanceOrError(req);
+    await requireConnectHost(db, instance, req.user.id);
+    const targetUserId = normalizeUserId(req.params.userId);
+    if (targetUserId === null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
+    if (targetUserId === Number(req.user.id)) {
+      return res.status(400).json({ error: 'ホスト自身はこの操作では退出させられません。' });
+    }
+    const realtime = req.app.locals.realtime;
+    if (realtime?.leaveConnect) realtime.leaveConnect(targetUserId, instance.id);
+    const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
+    if (removed) {
+      await db.updateConnectInstanceParticipantCount(instance.id);
+      if (realtime?.sendToUser) {
+        realtime.sendToUser(targetUserId, { type: 'connect_participant_removed', instance_id: instance.id });
+      }
+      notifyParticipants(req, instance.id, {
+        type: 'connect_participant_left',
+        instance_id: instance.id,
+        user_id: targetUserId,
+      }, req.user.id);
+    }
+    res.json({ removed });
+  } catch (error) {
+    errorResponse(res, error, 'kick error');
+  }
+});
+
+module.exports = router;

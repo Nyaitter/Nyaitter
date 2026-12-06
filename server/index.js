@@ -38,6 +38,7 @@ const DatabaseAdapter = require('./adapters/database/DatabaseAdapter');
 const {
     csrfProtection,
     flexibleCors,
+    connectCors,
     securityHeaders,
     getAuthenticatedPrincipal,
 } = require('./middleware/auth');
@@ -60,6 +61,7 @@ const { AutoModerationService } = require('./services/AutoModerationService');
 const { TranslationService } = require('./services/TranslationService');
 const { DecorationsService } = require('./services/DecorationsService');
 const { startPollExpirationScheduler } = require('./services/PollExpirationScheduler');
+const { startConnectInstanceSweeper } = require('./services/ConnectInstanceSweeper');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
 const { startAccountRecoveryScheduler } = require('./services/AccountRecoveryScheduler');
@@ -220,6 +222,7 @@ applyTrustProxy(app);
 app.use(httpCompression);
 // CORS はボディパーサーより前に置く。JSON 不正や容量超過でパーサーが
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
+app.use(connectCors);
 app.use(flexibleCors);
 app.use(API_ENDPOINT, express.json({ limit: config.server.jsonBodyLimit }));
 app.use(
@@ -412,6 +415,52 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     }
 }
 
+// NyaitterConnect の接続仲介を WebSocket 上で処理する。
+// 参加の記録は DB から毎回確認する（メモリ上のロスターだけを信用しない）。
+async function handleRealtimeConnectMessage(webSocket, principal, message) {
+    if (!message || typeof message.type !== 'string' || !message.type.startsWith('connect:')) return;
+    const db = app.locals.dbAdapter;
+    if (!db) return;
+    const userId = principal.id;
+
+    const sendConnectError = (errorMessage) => {
+        if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'connect:error', message: errorMessage }));
+    };
+    if (principal.tokenType === 'app') {
+        const scopes = Array.isArray(principal.scopes) ? principal.scopes : [];
+        if (!scopes.includes('connect:use') && !scopes.includes('*')) {
+            return sendConnectError('このアプリには NyaitterConnect の利用が許可されていません。');
+        }
+    }
+    const { normalizeConnectInstanceId } = require('./services/ConnectService');
+    const instanceId = normalizeConnectInstanceId(message.instanceId);
+    if (!instanceId) return sendConnectError('インスタンスIDが正しくありません。');
+    const instance = await db.getConnectInstanceById(instanceId).catch(() => null);
+    if (!instance) return sendConnectError('インスタンスが見つかりません。');
+    const participant = await db.getConnectParticipant(instanceId, userId).catch(() => null);
+    if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
+
+    if (message.type === 'connect:join') {
+        const roster = realtimeConnections.joinConnect(userId, instanceId, webSocket);
+        webSocket.send(JSON.stringify({ type: 'connect_roster', instance_id: instanceId, roster }));
+        return;
+    }
+
+    if (message.type === 'connect:leave') {
+        const roster = realtimeConnections.leaveConnect(userId, instanceId);
+        webSocket.send(JSON.stringify({ type: 'connect_roster', instance_id: instanceId, roster }));
+        return;
+    }
+
+    if (message.type === 'connect:signal') {
+        const toUserId = Number(message.toUserId);
+        if (!Number.isInteger(toUserId) || !message.data) return;
+        const delivered = realtimeConnections.relayConnectSignal(userId, instanceId, toUserId, message.data);
+        if (!delivered) sendConnectError('接続先の参加者が見つかりません。');
+        return;
+    }
+}
+
 realtimeServer.on('connection', (webSocket, _request, principal) => {
     const userId = principal.id;
     if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash);
@@ -479,6 +528,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                 await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
                 if (!principal.guest && webSocket.readyState === 1) {
                     await handleRealtimeSpaceMessage(webSocket, userId, message);
+                    await handleRealtimeConnectMessage(webSocket, principal, message);
                 }
             } catch (_) {
                 // 1通の処理例外で接続を切らず、後続メッセージの処理を続ける。
@@ -553,6 +603,7 @@ const restRoutes = [
     ['groups', require('./routes/groups')],
     ['spaces', require('./routes/spaces')],
     ['calls', require('./routes/calls')],
+    ['connect', require('./routes/connect')],
     ['notifications', require('./routes/notifications')],
     ['reports', require('./routes/reports')],
     ['appeals', require('./routes/appeals')],
@@ -922,6 +973,7 @@ if (typeof storageAdapter.setUsagePoolFoldersResolver === 'function') {
 let operatorControl = null;
 let moderationScheduler = null;
 let pollExpirationScheduler = null;
+let connectInstanceSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
 let postEventOutbox = null;
@@ -998,6 +1050,10 @@ async function startServer() {
 
     moderationScheduler = startModerationAssignmentScheduler(moderationReportService);
     pollExpirationScheduler = startPollExpirationScheduler(dbAdapter);
+    connectInstanceSweeper = startConnectInstanceSweeper(dbAdapter, {
+        ttlMs: config.limits?.connectEmptyInstanceTtlMs ?? 60 * 60 * 1000,
+        intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
+    });
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     operatorControl = await startOperatorControlServer({

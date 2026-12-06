@@ -46,6 +46,12 @@ const STANDARD_SCOPES = {
     description: '通知一覧を確認します。',
     defaultRequired: false,
   },
+  'connect:use': {
+    id: 'connect:use',
+    name: 'NyaitterConnect の利用',
+    description: '外部アプリからインスタンスの作成・参加と、参加者同士の接続の仲介を利用します。',
+    defaultRequired: false,
+  },
   'storage:access': {
     id: 'storage:access',
     name: 'ストレージへのアクセス',

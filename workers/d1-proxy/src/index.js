@@ -844,6 +844,31 @@ function normalizeSpaceMemberRow(row) {
 	};
 }
 
+function normalizeConnectInstanceRow(row) {
+	if (!row) return null;
+	return {
+		id: String(row.id), hostId: Number(row.host_id), host_id: Number(row.host_id),
+		name: row.name || '', ref: row.ref ?? null,
+		type: row.type || 'public',
+		groupId: row.group_id ?? null, group_id: row.group_id ?? null,
+		tags: (() => { try { const parsed = JSON.parse(row.tags || '[]'); return Array.isArray(parsed) ? parsed.map(String) : []; } catch { return []; } })(),
+		memory: row.memory ?? null,
+		maxParticipants: row.max_participants ?? null, max_participants: row.max_participants ?? null,
+		participantCount: Number(row.participant_count) || 0, participant_count: Number(row.participant_count) || 0,
+		createdAt: row.created_at ?? null, created_at: row.created_at ?? null,
+		updatedAt: row.updated_at ?? null, updated_at: row.updated_at ?? null,
+	};
+}
+
+function normalizeConnectParticipantRow(row) {
+	if (!row) return null;
+	return {
+		instanceId: String(row.instance_id), instance_id: String(row.instance_id),
+		userId: Number(row.user_id), user_id: Number(row.user_id),
+		role: row.role || 'member', joinedAt: row.joined_at ?? null, joined_at: row.joined_at ?? null,
+	};
+}
+
 function normalizeSpaceMessageRow(row) {
 	if (!row) return null;
 	return {
@@ -2866,6 +2891,184 @@ export default {
 					WHERE g.deleted_at IS NULL
 					ORDER BY g.created_at DESC LIMIT ? OFFSET ?`).bind(userId1, userId2, limit, offset).all();
 				return json((results || []).map(normalizeGroupRow));
+			}
+
+			// ==================== NyaitterConnect ====================
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/connect\/instances$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 100));
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const { results } = await db.prepare(
+					`SELECT i.*, cp.role AS participant_role, cp.joined_at AS participant_joined_at,
+						 (SELECT COUNT(*) FROM connect_participants count_cp WHERE count_cp.instance_id = i.id AND count_cp.role <> 'invited') AS participant_count
+					 FROM connect_participants cp JOIN connect_instances i ON i.id = cp.instance_id
+					 WHERE cp.user_id = ?
+					 ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`
+				).bind(userId, limit, offset).all();
+				return json((results || []).map((row) => ({
+					...normalizeConnectInstanceRow(row),
+					participant: normalizeConnectParticipantRow({ instance_id: row.id, user_id: userId, role: row.participant_role, joined_at: row.participant_joined_at }),
+				})));
+			}
+
+			if (method === 'GET' && pathname === '/connect/instances/count') {
+				const hostId = Number(url.searchParams.get('hostId') || 0);
+				const row = await db.prepare('SELECT COUNT(*) AS count FROM connect_instances WHERE host_id = ?').bind(hostId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
+			if (method === 'GET' && pathname === '/connect/instances') {
+				const query = String(url.searchParams.get('query') || '').trim().toLowerCase();
+				const ref = url.searchParams.get('ref');
+				const tag = url.searchParams.get('tag');
+				const viewerId = Number(url.searchParams.get('viewerId') || 0);
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 20), 100));
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const clauses = [];
+				const parameters = [];
+				if (ref != null) { clauses.push('i.ref = ?'); parameters.push(ref); }
+				if (tag != null) { clauses.push('EXISTS (SELECT 1 FROM json_each(i.tags) WHERE value = ?)'); parameters.push(tag); }
+				if (query) { clauses.push('LOWER(i.name) LIKE ?'); parameters.push(`%${query}%`); }
+				clauses.push(`(
+					i.host_id = ?
+					OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ?)
+					OR i.type = 'public'
+					OR (i.type = 'follower' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = i.host_id))
+					OR (i.type = 'friend' AND EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = ? AND f1.following_id = i.host_id)
+					    AND EXISTS (SELECT 1 FROM follows f2 WHERE f2.follower_id = i.host_id AND f2.following_id = ?))
+					OR (i.type = 'group' AND i.group_id IS NOT NULL AND EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = i.group_id AND gm.user_id = ? AND gm.status = 'active'))
+				)`);
+				parameters.push(viewerId, viewerId, viewerId, viewerId, viewerId, viewerId);
+				const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+				parameters.push(limit, offset);
+				const { results } = await db.prepare(
+					`SELECT i.*, (SELECT COUNT(*) FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+					 FROM connect_instances i ${where}
+					 ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`
+				).bind(...parameters).all();
+				return json((results || []).map(normalizeConnectInstanceRow));
+			}
+
+			if (method === 'POST' && pathname === '/connect/instances/empty-expired') {
+				const body = await request.json();
+				const cutoff = String(body.cutoff || '');
+				if (!cutoff) return badRequest('Invalid cutoff');
+				const info = await db.prepare(
+					`DELETE FROM connect_instances
+					 WHERE empty_since IS NOT NULL AND empty_since <= ?
+					 AND NOT EXISTS (SELECT 1 FROM connect_participants WHERE instance_id = connect_instances.id AND role <> 'invited')`
+				).bind(cutoff).run();
+				return json({ deleted: Number(info?.meta?.changes || 0) });
+			}
+
+			if (method === 'POST' && pathname === '/connect/instances') {
+				const body = await request.json();
+				const id = String(body.id || '').trim();
+				const hostId = Number(body.hostId ?? body.host_id);
+				const name = String(body.name || '').trim();
+				const type = String(body.type || 'public');
+				if (!id || !Number.isInteger(hostId) || hostId < 0 || !name || name.length > 50 || !['public', 'follower', 'friend', 'invite', 'group'].includes(type)) return badRequest('Invalid instance');
+				const now = body.createdAt || new Date().toISOString();
+				await db.prepare(
+					'INSERT INTO connect_instances (id, host_id, name, ref, type, group_id, tags, memory, max_participants, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+				).bind(id, hostId, name, body.ref ?? null, type, body.groupId ?? body.group_id ?? null, JSON.stringify(Array.isArray(body.tags) ? body.tags.map(String) : []), body.memory ?? null, body.maxParticipants ?? body.max_participants ?? null, now, now).run();
+				const row = await db.prepare('SELECT i.*, 0 AS participant_count FROM connect_instances i WHERE i.id = ?').bind(id).first();
+				return json(normalizeConnectInstanceRow(row));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/connect\/instances\/([^/]+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const row = await db.prepare(
+					`SELECT i.*, (SELECT COUNT(*) FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+					 FROM connect_instances i WHERE i.id = ? LIMIT 1`
+				).bind(instanceId).first();
+				return json(normalizeConnectInstanceRow(row));
+			}
+
+			if (method === 'PATCH' && pathname.match(/^\/connect\/instances\/([^/]+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const body = await request.json();
+				const sets = [];
+				const values = [];
+				if (body.name !== undefined) { sets.push('name = ?'); values.push(String(body.name).trim()); }
+				if (body.ref !== undefined) { sets.push('ref = ?'); values.push(body.ref ?? null); }
+				if (body.type !== undefined) {
+					const type = String(body.type);
+					if (!['public', 'follower', 'friend', 'invite', 'group'].includes(type)) return badRequest('Invalid type');
+					sets.push('type = ?'); values.push(type);
+				}
+				if (body.groupId !== undefined || body.group_id !== undefined) { sets.push('group_id = ?'); values.push(body.groupId ?? body.group_id ?? null); }
+				if (body.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(Array.isArray(body.tags) ? body.tags.map(String) : [])); }
+				if (body.memory !== undefined) { sets.push('memory = ?'); values.push(body.memory ?? null); }
+				if (body.maxParticipants !== undefined || body.max_participants !== undefined) { sets.push('max_participants = ?'); values.push(body.maxParticipants ?? body.max_participants ?? null); }
+				if (sets.length === 0) return badRequest('No instance fields');
+				sets.push('updated_at = ?');
+				values.push(new Date().toISOString(), instanceId);
+				await db.prepare(`UPDATE connect_instances SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run();
+				const row = await db.prepare(
+					`SELECT i.*, (SELECT COUNT(*) FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+					 FROM connect_instances i WHERE i.id = ? LIMIT 1`
+				).bind(instanceId).first();
+				return json(normalizeConnectInstanceRow(row));
+			}
+
+			if (method === 'DELETE' && pathname.match(/^\/connect\/instances\/([^/]+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const info = await db.prepare('DELETE FROM connect_instances WHERE id = ?').bind(instanceId).run();
+				return json({ deleted: Number(info?.meta?.changes || 0) > 0 });
+			}
+
+			if (method === 'GET' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200));
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const { results } = await db.prepare('SELECT * FROM connect_participants WHERE instance_id = ? ORDER BY joined_at ASC LIMIT ? OFFSET ?')
+					.bind(instanceId, limit, offset).all();
+				return json((results || []).map(normalizeConnectParticipantRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants\/(\d+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const userId = Number(pathname.split('/')[5]);
+				const row = await db.prepare('SELECT * FROM connect_participants WHERE instance_id = ? AND user_id = ? LIMIT 1').bind(instanceId, userId).first();
+				return json(normalizeConnectParticipantRow(row));
+			}
+
+			if (method === 'POST' && pathname.match(/^\/connect\/instances\/([^/]+)\/participant-count$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const countRow = await db.prepare("SELECT COUNT(*) AS count FROM connect_participants WHERE instance_id = ? AND role <> 'invited'").bind(instanceId).first();
+				const count = Number(countRow?.count || 0);
+				if (count === 0) {
+					await db.prepare('UPDATE connect_instances SET updated_at = ?, empty_since = COALESCE(empty_since, ?) WHERE id = ?')
+						.bind(new Date().toISOString(), new Date().toISOString(), instanceId).run();
+				} else {
+					await db.prepare('UPDATE connect_instances SET updated_at = ?, empty_since = NULL WHERE id = ?')
+						.bind(new Date().toISOString(), instanceId).run();
+				}
+				return json({ participantCount: count, participant_count: count });
+			}
+
+			if (method === 'POST' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const body = await request.json();
+				const userId = Number(body.userId ?? body.user_id);
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('Invalid participant');
+				const role = String(body.role || 'member');
+				if (!['host', 'member', 'invited'].includes(role)) return badRequest('Invalid role');
+				const now = body.joinedAt || new Date().toISOString();
+				await db.prepare(
+					`INSERT INTO connect_participants (instance_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)
+					 ON CONFLICT (instance_id, user_id) DO UPDATE SET role = EXCLUDED.role`
+				).bind(instanceId, userId, role, now).run();
+				const row = await db.prepare('SELECT * FROM connect_participants WHERE instance_id = ? AND user_id = ? LIMIT 1').bind(instanceId, userId).first();
+				return json(normalizeConnectParticipantRow(row));
+			}
+
+			if (method === 'DELETE' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants\/(\d+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const userId = Number(pathname.split('/')[5]);
+				const info = await db.prepare('DELETE FROM connect_participants WHERE instance_id = ? AND user_id = ?').bind(instanceId, userId).run();
+				return json({ removed: Number(info?.meta?.changes || 0) > 0 });
 			}
 
 			// ==================== Spaces ====================

@@ -337,6 +337,36 @@ function flexibleCors(req, res, next) {
   return next();
 }
 
+// NyaitterConnect は外部アプリがブラウザから直接使う前提のため、
+// そのエンドポイントに限って CORS を既定で許可する。
+function connectCors(req, res, next) {
+  const base = String(config.server?.apiEndpoint || '').replace(/\/+$/, '');
+  const requestPath = String(req.path || '').replace(/\/+$/, '');
+  const isConnectPath = requestPath === `${base}/connect`
+    || requestPath.startsWith(`${base}/connect/`)
+    || requestPath === `${base}/api/connect`
+    || requestPath.startsWith(`${base}/api/connect/`);
+  if (!isConnectPath) return next();
+
+  const origin = req.headers.origin;
+  res.header('Access-Control-Allow-Origin', origin || '*');
+  res.header('Vary', 'Origin');
+  res.header(
+    'Access-Control-Allow-Headers',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key',
+  );
+  res.header(
+    'Access-Control-Allow-Methods',
+    'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  );
+  res.header('Access-Control-Max-Age', String(config.cors?.preflightMaxAge || 600));
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  return next();
+}
+
 function securityHeaders(req, res, next) {
   const sec = config.security || {};
 
@@ -366,6 +396,7 @@ module.exports = {
   optionalAuth,
   csrfProtection,
   flexibleCors,
+  connectCors,
   securityHeaders,
   getAuthenticatedPrincipal,
   extractToken,

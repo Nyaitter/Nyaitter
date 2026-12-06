@@ -11,6 +11,7 @@ const TAG_LABELS = {
   groups: 'グループ',
   spaces: 'スペース',
   calls: 'ステージ・通話',
+  connect: 'NyaitterConnect',
   uploads: 'ファイルアップロード',
   notifications: '通知',
   ranking: 'ランキング',
