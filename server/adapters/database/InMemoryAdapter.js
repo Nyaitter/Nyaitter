@@ -5047,6 +5047,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const replyIds = this.replyIdsByParent.get(Number(parentPostId)) || [];
 			let candidatePosts = replyIds.map((id) => this.posts.get(Number(id))).filter(Boolean);
 
+			if (options?.order === 'popular') {
+				const impressionAvg = (post) => {
+					const counts = this.impressionCountsByPost.get(Number(post.id)) || { view: 0, reaction: 0, detail: 0 };
+					return (counts.view + counts.reaction + counts.detail) / 3;
+				};
+				candidatePosts = [...candidatePosts].sort((a, b) =>
+					impressionAvg(b) - impressionAvg(a)
+					|| new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime()
+					|| Number(b.id) - Number(a.id));
+				const normalizedOffset = Math.max(0, Number(offset) || 0);
+				const window = candidatePosts.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				const selectedPosts = window.slice(0, normalizedLimit);
+				return {
+					ids: selectedPosts.map((p) => Number(p.id)),
+					has_more: window.length > normalizedLimit,
+					next_cursor: null,
+				};
+			}
+
 			if (decodedCursor && Number.isFinite(cursorTime)) {
 				candidatePosts = candidatePosts.filter((post) => {
 					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
@@ -5095,7 +5114,81 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 		
-			async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+			async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+			const normalizedPostId = Number(postId);
+			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
+			const normalizedOffset = Math.max(0, Number(offset) || 0);
+			const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
+			if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+			const target = this.posts.get(normalizedPostId);
+			if (!target) return emptyPage;
+			const tagSetOf = (post) => new Set((Array.isArray(post?.tags) ? post.tags : [])
+				.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
+				.filter((tag) => tag.length > 0 && tag.length <= 48));
+			const genreIdSetOf = (post) => new Set(normalizePostGenres(post?.genres).map((genre) => genre.id));
+			const targetTags = tagSetOf(target);
+			const targetGenreIds = genreIdSetOf(target);
+			if (targetTags.size === 0 && targetGenreIds.size === 0) return emptyPage;
+
+			// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+			const excluded = new Set([normalizedPostId]);
+			let ancestorId = target.replyTo ?? target.reply_to ?? null;
+			while (ancestorId != null && !excluded.has(Number(ancestorId))) {
+				const ancestorPost = this.posts.get(Number(ancestorId));
+				if (!ancestorPost) break;
+				excluded.add(Number(ancestorId));
+				ancestorId = ancestorPost.replyTo ?? ancestorPost.reply_to ?? null;
+			}
+			const childrenByParent = new Map();
+			for (const post of this.posts.values()) {
+				const parentId = post.replyTo ?? post.reply_to ?? null;
+				if (parentId == null) continue;
+				if (!childrenByParent.has(Number(parentId))) childrenByParent.set(Number(parentId), []);
+				childrenByParent.get(Number(parentId)).push(Number(post.id));
+			}
+			const queue = [normalizedPostId];
+			while (queue.length > 0) {
+				const current = queue.shift();
+				for (const childId of childrenByParent.get(current) || []) {
+					if (excluded.has(childId)) continue;
+					excluded.add(childId);
+					queue.push(childId);
+				}
+			}
+
+			const scored = [];
+			for (const post of this.posts.values()) {
+				const id = Number(post.id);
+				if (excluded.has(id)) continue;
+				if ((post.replyTo ?? post.reply_to ?? null) != null) continue;
+				const repostTo = post.repostTo ?? post.repost_to ?? null;
+				if (repostTo != null && excluded.has(Number(repostTo))) continue;
+				let sharedTags = 0;
+				for (const tag of tagSetOf(post)) if (targetTags.has(tag)) sharedTags += 1;
+				let sharedGenres = 0;
+				for (const genreId of genreIdSetOf(post)) if (targetGenreIds.has(genreId)) sharedGenres += 1;
+				if (sharedTags === 0 && !(targetTags.size === 0 && sharedGenres > 0)) continue;
+				const counts = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+				const engagement = (counts.view + counts.reaction + counts.detail) / 3;
+				scored.push({
+					id,
+					// 関係性と平均関与ユーザー数のバランスで並べる。
+					score: (sharedTags * 2 + sharedGenres) * 2 + engagement,
+					createdAt: new Date(post.createdAt || post.created_at || 0).getTime(),
+				});
+			}
+			scored.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || b.id - a.id);
+			const page = scored.slice(normalizedOffset, normalizedOffset + normalizedLimit);
+			return {
+				ids: page.map((entry) => entry.id),
+				has_more: scored.length > normalizedOffset + normalizedLimit,
+				next_cursor: null,
+				next_offset: normalizedOffset + page.length,
+				use_offset_pagination: true,
+			};
+		}
+
+		async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const decodedCursor = cursorCreatedAt && cursorId

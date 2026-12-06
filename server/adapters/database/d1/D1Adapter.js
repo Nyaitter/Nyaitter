@@ -2161,6 +2161,27 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
+	async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+		const normalizedPostId = Number(postId);
+		const normalizedLimit = this._limit(limit, 30);
+		const normalizedOffset = this._offset(offset);
+		const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
+		if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+		const page = await this._read(this._query(`/posts/${normalizedPostId}/related`, {
+			limit: normalizedLimit,
+			offset: normalizedOffset,
+		}), { cacheSeconds: 0 });
+		if (!page) return emptyPage;
+		const ids = (Array.isArray(page.ids) ? page.ids : []).map(Number).filter(Number.isSafeInteger);
+		return {
+			ids,
+			has_more: page.has_more === true,
+			next_cursor: null,
+			next_offset: Number.isInteger(Number(page.next_offset)) ? Number(page.next_offset) : normalizedOffset + ids.length,
+			use_offset_pagination: true,
+		};
+	}
+
 	async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 		const decodedCursor = cursorCreatedAt && cursorId
@@ -2212,6 +2233,7 @@ class D1Adapter extends DatabaseAdapter {
 			limit: this._limit(limit, 50),
 			offset: decodedCursor ? 0 : this._offset(offset),
 			cursor: decodedCursor ? encodePostCursor(decodedCursor) : (cursor || null),
+			order: options?.order === 'popular' ? 'popular' : null,
 		}), { cacheSeconds: 0 });
 	}
 

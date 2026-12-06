@@ -4132,6 +4132,66 @@ export default {
 					});
 				}
 
+				if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/related$/)) {
+					const relatedPostId = Number(pathname.split('/')[2]);
+					const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 30), 1), 100);
+					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
+					const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: offset, use_offset_pagination: true };
+					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(relatedPostId).first();
+					if (!targetRow) return json(emptyPage);
+					const targetTags = normalizePostTags(targetRow.tags);
+					const targetGenreIds = normalizePostGenres(targetRow.genres).map((genre) => genre.id);
+					if (targetTags.length === 0 && targetGenreIds.length === 0) return json(emptyPage);
+					const targetTagsJson = JSON.stringify(targetTags);
+					const targetGenreIdsJson = JSON.stringify(targetGenreIds);
+					// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+					const { results } = await db.prepare(
+						`WITH RECURSIVE thread_ids(id) AS (
+							SELECT id FROM posts WHERE id = ?
+							UNION
+							SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
+						),
+						ancestor_ids(id) AS (
+							SELECT reply_to FROM posts WHERE id = ? AND reply_to IS NOT NULL
+							UNION
+							SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+						),
+						excluded_ids(id) AS (
+							SELECT id FROM thread_ids
+							UNION
+							SELECT id FROM ancestor_ids
+						)
+						SELECT p.id,
+							(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
+							(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres
+						FROM posts p
+						WHERE p.reply_to IS NULL
+						  AND p.id NOT IN (SELECT id FROM excluded_ids)
+						  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+						  AND (
+							EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
+							OR (
+								json_array_length(?) = 0
+								AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
+							)
+						  )
+						ORDER BY ((shared_tags * 2 + shared_genres) * 2
+							+ (SELECT COUNT(*) FROM post_impressions WHERE post_id = p.id) / 3.0) DESC,
+							p.created_at DESC, p.id DESC
+						LIMIT ? OFFSET ?`
+					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, limit + 1, offset).all();
+					const rows = results || [];
+					const pageRows = rows.slice(0, limit);
+					const ids = pageRows.map((row) => Number(row.id));
+					return json({
+						ids,
+						has_more: rows.length > limit,
+						next_cursor: null,
+						next_offset: offset + ids.length,
+						use_offset_pagination: true,
+					});
+				}
+
 				if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/recommendation-profile$/)) {
 					const profileUserId = Number(pathname.split('/')[2]);
 					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
@@ -4362,8 +4422,25 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reply-ids$/)) {
 				const parentPostId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
-				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
+				const popular = url.searchParams.get('order') === 'popular';
+				const decodedCursor = popular ? null : decodePostCursor(url.searchParams.get('cursor'));
 				const offset = !decodedCursor ? Number(url.searchParams.get('offset') || 0) : 0;
+
+				if (popular) {
+					// 平均関与ユーザー数は post_impressions の行数 / 3 と単調なので、行数の降順で並べる。
+					const { results } = await db.prepare(
+						`SELECT id, created_at FROM posts WHERE reply_to = ?
+						 ORDER BY (SELECT COUNT(*) FROM post_impressions WHERE post_id = posts.id) DESC, created_at DESC, id DESC
+						 LIMIT ? OFFSET ?`
+					).bind(parentPostId, limit + 1, offset).all();
+					const rows = results || [];
+					const selectedRows = rows.slice(0, limit);
+					return json({
+						ids: selectedRows.map((r) => r.id),
+						has_more: rows.length > limit,
+						next_cursor: null,
+					});
+				}
 
 				const { results } = decodedCursor
 					? await db.prepare(

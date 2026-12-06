@@ -433,6 +433,10 @@ class DatabaseAdapter {
 		throw new Error('getRecommendedPostIds() must be implemented');
 	}
 
+	async getRelatedPostIds(params = {}) {
+		throw new Error('getRelatedPostIds() must be implemented');
+	}
+
 	async recordPostFeedback(userId, postId, kind = 'not_interested') {
 		throw new Error('recordPostFeedback() must be implemented');
 	}

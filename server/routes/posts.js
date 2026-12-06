@@ -1171,9 +1171,10 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
-		const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+		const order = req.query.order === 'popular' ? 'popular' : 'latest';
+		const rawCursor = order === 'latest' && typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 		const offset = !rawCursor ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
-		const page = await db.getReplyPostIds(postId, limit, offset, { cursor: rawCursor });
+		const page = await db.getReplyPostIds(postId, limit, offset, { cursor: rawCursor, order });
 		const replyPostsById = new Map(
 			(await db.getPostsByIds(page.ids)).filter(Boolean).map((post) => [Number(post.id), post]),
 		);
@@ -1200,6 +1201,71 @@ router.get({
 	} catch (err) {
 		console.error('[posts] replies error:', err);
 		res.status(500).json({ error: 'リプライの取得に失敗しました' });
+	}
+});
+
+router.get({
+	path: '/:id/related',
+	summary: '関連ポストの取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const postId = safeParsePostId(req.params.id);
+	const currentUserId = req.user ? req.user.id : null;
+	const knownViewer = req.user?.visibilityUser || null;
+
+	if (!postId) {
+		return res.status(400).json({ error: 'Invalid post id' });
+	}
+
+	try {
+		const root = await db.getPostById(postId);
+		if (!root) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		const serializedRoot = await serializePost(
+			db,
+			root,
+			currentUserId,
+			0,
+			getPublicUrl(req),
+			knownViewer,
+		);
+		if (!serializedRoot) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
+		const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+		const page = await getDiscoverablePostPage({
+			db,
+			viewerId: currentUserId,
+			knownViewer,
+			limit,
+			offset,
+			ngWords: getViewerNgWords(req),
+			fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset }) => db.getRelatedPostIds({
+				postId,
+				limit: candidateLimit,
+				offset: candidateOffset,
+			}),
+		});
+		const posts = await serializePostsBatch(
+			db,
+			page.posts,
+			currentUserId,
+			getPublicUrl(req),
+			knownViewer,
+			page.visibilityContext,
+		);
+		res.json({
+			posts,
+			has_more: page.has_more,
+			offset,
+			limit,
+		});
+	} catch (err) {
+		console.error('[posts] related error:', err);
+		res.status(500).json({ error: '関連ポストの取得に失敗しました' });
 	}
 });
 

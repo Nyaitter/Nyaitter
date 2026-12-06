@@ -4849,6 +4849,69 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+		const normalizedPostId = Number(postId);
+		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
+		const normalizedOffset = Math.max(0, Number(offset) || 0);
+		const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
+		if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+
+		const { rows: targetRows } = await this.pool.query(
+			'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
+			[normalizedPostId],
+		);
+		if (targetRows.length === 0) return emptyPage;
+		const targetTags = normalizePostTags(targetRows[0].tags);
+		const targetGenreIds = normalizePostGenres(targetRows[0].genres).map((genre) => genre.id);
+		if (targetTags.length === 0 && targetGenreIds.length === 0) return emptyPage;
+
+		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+		const { rows } = await this.pool.query(
+			`WITH RECURSIVE thread_ids AS (
+				SELECT id FROM posts WHERE id = $1
+				UNION
+				SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
+			),
+			ancestor_ids AS (
+				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
+				UNION
+				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+			),
+			excluded_ids AS (
+				SELECT id FROM thread_ids
+				UNION
+				SELECT id FROM ancestor_ids
+			)
+			SELECT p.id,
+				(SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) AS shared_tags,
+				(SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[])) AS shared_genres
+			FROM posts p
+			WHERE p.reply_to IS NULL
+			  AND p.id NOT IN (SELECT id FROM excluded_ids)
+			  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+			  AND (
+				EXISTS (SELECT 1 FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[]))
+				OR (
+					COALESCE(array_length($2::text[], 1), 0) = 0
+					AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))
+				)
+			  )
+			ORDER BY ((shared_tags * 2 + shared_genres) * 2
+				+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) DESC,
+				p.created_at DESC, p.id DESC
+			LIMIT $4 OFFSET $5`,
+			[normalizedPostId, targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset],
+		);
+		const pageRows = rows.slice(0, normalizedLimit);
+		return {
+			ids: pageRows.map((row) => Number(row.id)),
+			has_more: rows.length > normalizedLimit,
+			next_cursor: null,
+			next_offset: normalizedOffset + pageRows.length,
+			use_offset_pagination: true,
+		};
+	}
+
 	async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
@@ -4961,6 +5024,22 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getReplyPostIds(parentPostId, limit = 50, offset = 0, options = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		if (options?.order === 'popular') {
+			// 好評順は平均関与ユーザー数（3経路の平均）の降順。オフセットでページングする。
+			const normalizedOffset = Math.max(0, Number(offset) || 0);
+			const { rows } = await this.pool.query(
+				`SELECT id, created_at FROM posts WHERE reply_to = $1
+				 ORDER BY (COALESCE(impression_view_count, 0) + COALESCE(impression_reaction_count, 0) + COALESCE(impression_detail_count, 0)) DESC,
+				 created_at DESC, id DESC LIMIT $2 OFFSET $3`,
+				[Number(parentPostId), normalizedLimit + 1, normalizedOffset],
+			);
+			const selectedRows = rows.slice(0, normalizedLimit);
+			return {
+				ids: selectedRows.map((row) => Number(row.id)),
+				has_more: rows.length > normalizedLimit,
+				next_cursor: null,
+			};
+		}
 		const cursor = options?.cursor || null;
 		const cursorCreatedAt = options?.cursorCreatedAt || null;
 		const cursorId = options?.cursorId || null;
