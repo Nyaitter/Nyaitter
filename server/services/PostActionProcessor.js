@@ -187,6 +187,9 @@ async function publishNewTimelinePost(context, post) {
       if (context.realtime.publishPostToAllStream) {
         await context.realtime.publishPostToAllStream(post.userId, context.db, post);
       }
+      if (context.realtime.publishPostToForyouStream) {
+        await context.realtime.publishPostToForyouStream(post.userId, context.db, post);
+      }
     }
   } catch (error) {
     console.warn('[post-actions] timeline realtime delivery failed:', error.message);

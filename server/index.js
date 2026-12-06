@@ -481,7 +481,7 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
             realtimeConnections.unsubscribeTimeline(webSocket, stream || null);
             return;
         }
-        if (stream === 'following' || stream === 'all') {
+        if (stream === 'following' || stream === 'all' || stream === 'foryou') {
             realtimeConnections.subscribeTimeline(userId, webSocket, stream);
             return;
         }

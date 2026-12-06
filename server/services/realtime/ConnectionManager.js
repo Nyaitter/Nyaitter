@@ -1,6 +1,10 @@
 const {
   getVisibleDmUnreadCount,
 } = require('../DmVisibilityService');
+const { buildAffinityProfile } = require('../../utils/recommendation');
+const { genreAffinityKeys } = require('../PostGenreService');
+
+const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
 
 function getBlockedUserIds(user) {
   return new Set(
@@ -42,6 +46,9 @@ class ConnectionManager {
     this.socketsByTimelineStream = new Map(); // stream -> Set<socket>
     this.postSubscriptionsBySocket = new WeakMap(); // socket -> Set<postId>
     this.socketsByPostId = new Map(); // postId -> Set<socket>
+
+    // おすすめ合図の宛先絞り込みに使う、ユーザーの関心キーの短期キャッシュ。
+    this.foryouRelevanceCache = new Map(); // userId -> { keys, blockedAuthorIds, expiresAt }
   }
 
   register(userId, socket, sessionTokenHash = null) {
@@ -785,6 +792,110 @@ class ConnectionManager {
       }
     }
 
+    return deliveredCount;
+  }
+
+  async _foryouRelevanceEntry(userId, dbAdapter) {
+    const now = Date.now();
+    const cached = this.foryouRelevanceCache.get(userId);
+    if (cached && cached.expiresAt > now) return cached;
+    const entry = {
+      keys: new Set(),
+      blockedAuthorIds: new Set(),
+      expiresAt: now + FORYOU_RELEVANCE_TTL_MS,
+    };
+    try {
+      const profile = await dbAdapter.getUserRecommendationProfile(userId);
+      for (const followedId of profile?.follows || []) {
+        const normalized = Number(followedId);
+        if (Number.isInteger(normalized) && normalized > 0) entry.keys.add(`author:${normalized}`);
+      }
+      for (const keyword of buildAffinityProfile(profile?.affinities, { limit: 25 }).keys()) {
+        entry.keys.add(`tag:${keyword}`);
+      }
+      const genreRows = [...(profile?.genreAffinities || [])]
+        .filter((row) => row && Number(row.score) > 0)
+        .sort((a, b) => Number(b.score) - Number(a.score))
+        .slice(0, 25);
+      for (const row of genreRows) {
+        const genre = String(row.genre || '').trim();
+        if (genre) entry.keys.add(`genre:${genre}`);
+      }
+      for (const blockedId of profile?.blockedAuthors || []) {
+        const normalized = Number(blockedId);
+        if (Number.isInteger(normalized)) entry.blockedAuthorIds.add(normalized);
+      }
+    } catch (error) {
+      console.warn('[realtime] Failed to load foryou relevance profile:', error.message);
+    }
+    if (this.foryouRelevanceCache.size > 5000) this.foryouRelevanceCache.clear();
+    this.foryouRelevanceCache.set(userId, entry);
+    return entry;
+  }
+
+  /**
+   * おすすめを開いている接続のうち、新しいポストと関連のあるユーザーの
+   * 接続へだけ、新着の合図を送る。本文も対象ポストも含めない。
+   * 関連の判定はメモリ上のキー照合だけで、再計算は行わない。
+   */
+  async publishPostToForyouStream(authorUserId, dbAdapter, post) {
+    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
+      return 0;
+    }
+    const authorId = Number(authorUserId);
+    if (!Number.isInteger(authorId) || authorId < 0) return 0;
+    if (!dbAdapter || typeof dbAdapter.getUserRecommendationProfile !== 'function') return 0;
+    const streamSockets = this._socketsSubscribedToStream('foryou');
+    if (streamSockets.length === 0) return 0;
+    const candidateIds = [...new Set(
+      streamSockets
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
+    )];
+    if (candidateIds.length === 0) return 0;
+
+    const postKeys = new Set([`author:${authorId}`]);
+    for (const tag of Array.isArray(post?.tags) ? post.tags : []) {
+      const normalized = String(tag || '').trim().toLowerCase();
+      if (normalized) postKeys.add(`tag:${normalized}`);
+    }
+    for (const key of genreAffinityKeys(post?.genres)) {
+      postKeys.add(`genre:${key}`);
+    }
+
+    const relevantIds = new Set();
+    await Promise.all(candidateIds.map(async (userId) => {
+      const entry = await this._foryouRelevanceEntry(userId, dbAdapter);
+      if (entry.blockedAuthorIds.has(authorId)) return;
+      for (const key of postKeys) {
+        if (entry.keys.has(key)) {
+          relevantIds.add(userId);
+          return;
+        }
+      }
+    }));
+    if (relevantIds.size === 0) return 0;
+
+    let serializedEvent;
+    try {
+      serializedEvent = JSON.stringify({
+        type: 'timeline_new',
+        stream: 'foryou',
+        author_id: authorId,
+      });
+    } catch (error) {
+      console.warn('[realtime] Timeline event serialization failed:', error.message);
+      return 0;
+    }
+
+    let deliveredCount = 0;
+    for (const socket of streamSockets) {
+      const userId = this.userIdBySocket.get(socket);
+      if (!relevantIds.has(userId)) continue;
+      if (this._sendSerializedToSocket(userId, socket, serializedEvent)) {
+        deliveredCount += 1;
+      }
+    }
     return deliveredCount;
   }
 
