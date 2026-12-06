@@ -5708,6 +5708,16 @@ export default {
 						return json({ success: true });
 					}
 
+					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/read-by-post$/)) {
+						const userId = Number(pathname.split('/')[2]);
+						const body = await request.json();
+						const postId = Number(body.postId);
+						if (Number.isSafeInteger(postId) && postId > 0) {
+							await db.prepare('UPDATE notifications SET read = 1, clicked = 1 WHERE user_id = ? AND (read = 0 OR clicked = 0) AND (post_id = ? OR post_id IN (SELECT id FROM posts WHERE reply_to = ? OR repost_to = ?))').bind(userId, postId, postId, postId).run();
+						}
+						return json({ success: true });
+					}
+
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/notifications\/unread-count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND read = 0').bind(userId).first();

@@ -4567,6 +4567,39 @@ class InMemoryAdapter extends DatabaseAdapter {
 			this.unreadNotificationCounts.set(normalizedUserId, 0);
 		}
 
+		async markNotificationsAsReadByPostId(userId, postId) {
+			const normalizedUserId = Number(userId);
+			const normalizedPostId = Number(postId);
+			const notifications = this.notifications.get(normalizedUserId) || [];
+			const isRelated = (notification) => {
+				const targetPostId = notification.target?.kind === 'post'
+					? Number(notification.target.id)
+					: Number(notification.postId ?? notification.post_id);
+				if (targetPostId === normalizedPostId) return true;
+				if (!Number.isInteger(targetPostId)) return false;
+				const targetPost = this.posts.get(targetPostId);
+				if (!targetPost) return false;
+				const parentId = Number(
+					targetPost.replyTo ?? targetPost.reply_to ?? targetPost.repostTo ?? targetPost.repost_to,
+				);
+				return parentId === normalizedPostId;
+			};
+			let unreadCleared = 0;
+			for (const notification of notifications) {
+				if (!isRelated(notification)) continue;
+				if (!notification.read) unreadCleared += 1;
+				notification.read = true;
+				notification.clicked = true;
+			}
+			if (unreadCleared > 0) {
+				this.unreadNotificationCounts.set(
+					normalizedUserId,
+					Math.max(0, (this.unreadNotificationCounts.get(normalizedUserId) || 0) - unreadCleared),
+				);
+			}
+			return unreadCleared;
+		}
+
 		async getUnreadNotificationCount(userId) {
 			return this.unreadNotificationCounts.get(Number(userId)) || 0;
 		}

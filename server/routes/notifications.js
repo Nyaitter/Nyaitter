@@ -324,6 +324,32 @@ router.delete({
 });
 
 router.put({
+	path: '/read-by-post',
+	summary: 'ポストに紐づく通知の既読化',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const userId = req.user.id;
+	const postId = parseInt(req.body?.post_id, 10);
+
+	if (!Number.isInteger(postId) || postId <= 0) {
+		return res.status(400).json({ error: 'Invalid post_id' });
+	}
+
+	try {
+		if (typeof db.markNotificationsAsReadByPostId === 'function') {
+			await db.markNotificationsAsReadByPostId(userId, postId);
+		}
+		const unreadCount = await db.getUnreadNotificationCount(userId);
+		await publishNotificationUnreadCount(req, userId);
+		res.json({ success: true, notification_unread_count: unreadCount });
+	} catch (err) {
+		console.error('[notifications] mark read by post error:', err);
+		res.status(500).json({ error: '既読処理に失敗しました' });
+	}
+});
+
+router.put({
 	path: '/read-all',
 	summary: 'すべての通知の一括既読化',
 	auth: 'required',

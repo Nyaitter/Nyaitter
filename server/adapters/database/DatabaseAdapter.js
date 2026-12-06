@@ -724,6 +724,10 @@ class DatabaseAdapter {
 		throw new Error('markAllNotificationsAsClicked() must be implemented');
 	}
 
+	async markNotificationsAsReadByPostId(userId, postId) {
+		throw new Error('markNotificationsAsReadByPostId() must be implemented');
+	}
+
 	
 	async getUnreadNotificationCount(userId) {
 		throw new Error('getUnreadNotificationCount() must be implemented');

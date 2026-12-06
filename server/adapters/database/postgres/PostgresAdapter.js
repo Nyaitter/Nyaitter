@@ -7253,6 +7253,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { success: true };
 	}
 
+	async markNotificationsAsReadByPostId(userId, postId) {
+		const { rowCount } = await this.pool.query(
+			`UPDATE notifications SET read = true, clicked = true
+			 WHERE user_id = $1 AND (read = false OR clicked = false)
+			   AND (post_id = $2 OR post_id IN (SELECT id FROM posts WHERE reply_to = $2 OR repost_to = $2))`,
+			[Number(userId), Number(postId)],
+		);
+		return rowCount;
+	}
+
 	async deleteNotification(notificationId) {
 		const { rowCount } = await this.pool.query(
 			'DELETE FROM notifications WHERE id = $1',

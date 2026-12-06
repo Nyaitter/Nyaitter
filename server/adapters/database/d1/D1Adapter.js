@@ -2564,6 +2564,12 @@ class D1Adapter extends DatabaseAdapter {
 		return this._write(`/users/${requireId(userId, 'userId')}/notifications/click-all`);
 	}
 
+	async markNotificationsAsReadByPostId(userId, postId) {
+		return this._write(`/users/${requireId(userId, 'userId')}/notifications/read-by-post`, {
+			postId: requireId(postId, 'postId', 1),
+		});
+	}
+
 	async getUnreadNotificationCount(userId) {
 		const res = await this._read(`/users/${requireId(userId, 'userId')}/notifications/unread-count`, { cacheSeconds: 0 });
 		return Number(res?.count ?? res ?? 0);
