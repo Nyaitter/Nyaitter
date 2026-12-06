@@ -181,6 +181,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost = new Map();
 		this.starCountByPost = new Map();
 		this.repostCountByPost = new Map();
+		this.impressions = new Set(); // `${userId}:${postId}:${kind}`
+		this.impressionCountsByPost = new Map(); // postId -> { view, reaction, detail }
 		this.likes = new Map(); // `${userId}:${postId}` -> true
 		this.likedUserIdsByPost = new Map();
 		this.starredUserIdsByPost = new Map();
@@ -2998,10 +3000,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 			repostCount: 0,
 			reply_count: 0,
 			replyCount: 0,
+			impression_view_count: 0,
+			impressionViewCount: 0,
+			impression_reaction_count: 0,
+			impressionReactionCount: 0,
+			impression_detail_count: 0,
+			impressionDetailCount: 0,
+			impression_raw_count: 0,
+			impressionRawCount: 0,
 			createdAt: now,
 		};
 		this.posts.set(id, post);
 		this._addPostIndexes(post);
+		if (normalizedRepostTo && !post.scheduledAt) {
+			this._registerRepost(post.userId, normalizedRepostTo, post.createdAt);
+		}
 		if (!post.scheduledAt) {
 			this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
 			this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
@@ -3052,6 +3065,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (otherTime < time || (otherTime === time && ids[i] < Number(post.id))) { to = i; break; }
 		}
 		ids.splice(to, 0, Number(post.id));
+		if (post.repostTo != null) {
+			this._registerRepost(post.userId, Number(post.repostTo), post.createdAt);
+		}
 		this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
 		this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 		await this.enqueuePostEvent('post.created', { postId: Number(post.id), userId: Number(post.userId) }, { postId: Number(post.id) });
@@ -3134,7 +3150,37 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return Array.from(result.values());
 		}
 
-		async auditAndHealPostCounters(postId) {
+		_registerRepost(userId, originalId, createdAt) {
+		const key = `${userId}:${originalId}`;
+		if (this.reposts.has(key)) return;
+		this.reposts.set(key, createdAt ? new Date(createdAt).toISOString() : new Date().toISOString());
+		this._updateRepostIndexes(userId, originalId, true);
+		this.repostCountByPost.set(originalId, (this.repostCountByPost.get(originalId) || 0) + 1);
+		this._syncPostRowCounters(originalId);
+	}
+
+	_syncPostRowCounters(postId) {
+		const id = Number(postId);
+		const post = this.posts.get(id);
+		if (!post) return;
+		post.like_count = this.likeCountByPost.get(id) || 0;
+		post.likeCount = post.like_count;
+		post.star_count = this.starCountByPost.get(id) || 0;
+		post.starCount = post.star_count;
+		post.repost_count = this.repostCountByPost.get(id) || 0;
+		post.repostCount = post.repost_count;
+		post.reply_count = this.replyCountByParent.get(id) || 0;
+		post.replyCount = post.reply_count;
+		const impressions = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+		post.impression_view_count = impressions.view;
+		post.impressionViewCount = impressions.view;
+		post.impression_reaction_count = impressions.reaction;
+		post.impressionReactionCount = impressions.reaction;
+		post.impression_detail_count = impressions.detail;
+		post.impressionDetailCount = impressions.detail;
+	}
+
+	async auditAndHealPostCounters(postId) {
 			const id = Number(postId);
 			const post = this.posts.get(id);
 			if (!post) return null;
@@ -3155,16 +3201,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (const candidate of this.posts.values()) {
 				if (Number(candidate.replyTo) === id) replies += 1;
 			}
+			const impressions = { view: 0, reaction: 0, detail: 0 };
+			for (const key of this.impressions) {
+				const parts = key.split(':');
+				if (Number(parts[1]) === id && impressions[parts[2]] !== undefined) {
+					impressions[parts[2]] += 1;
+				}
+			}
 
 			this.likeCountByPost.set(id, likes);
 			this.starCountByPost.set(id, stars);
 			this.repostCountByPost.set(id, reposts);
 			this.replyCountByParent.set(id, replies);
+			this.impressionCountsByPost.set(id, impressions);
 
 			post.likeCount = likes;
 			post.starCount = stars;
 			post.repostCount = reposts;
 			post.replyCount = replies;
+			this._syncPostRowCounters(id);
 			return post;
 		}
 
@@ -3187,15 +3242,60 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		async getPostMetricsBatch(postIds, currentUserId = null) {
 			const ids = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
-			return ids.map((id) => ({
-				post_id: id,
-				like_count: this.likeCountByPost.get(id) || 0,
-				star_count: this.starCountByPost.get(id) || 0,
-				reply_count: this.replyCountByParent.get(id) || 0,
-				repost_count: this.repostCountByPost.get(id) || 0,
-				liked_by_me: currentUserId != null && this.likes.has(`${Number(currentUserId)}:${id}`),
-				starred_by_me: currentUserId != null && this.stars.has(`${Number(currentUserId)}:${id}`),
-			}));
+			return ids.map((id) => {
+				const impressions = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+				return {
+					post_id: id,
+					like_count: this.likeCountByPost.get(id) || 0,
+					star_count: this.starCountByPost.get(id) || 0,
+					reply_count: this.replyCountByParent.get(id) || 0,
+					repost_count: this.repostCountByPost.get(id) || 0,
+					impression_view_count: impressions.view,
+					impression_reaction_count: impressions.reaction,
+					impression_detail_count: impressions.detail,
+					liked_by_me: currentUserId != null && this.likes.has(`${Number(currentUserId)}:${id}`),
+					starred_by_me: currentUserId != null && this.stars.has(`${Number(currentUserId)}:${id}`),
+				};
+			});
+		}
+
+		async recordImpressions(userId, postIds, kind) {
+			const viewerId = Number(userId);
+			if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return [];
+			if (!['view', 'reaction', 'detail'].includes(kind)) return [];
+			const recorded = [];
+			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
+				if (postId <= 0 || !this.posts.has(postId)) continue;
+				const key = `${viewerId}:${postId}:${kind}`;
+				if (this.impressions.has(key)) continue;
+				this.impressions.add(key);
+				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
+				counts[kind] += 1;
+				this.impressionCountsByPost.set(postId, counts);
+				this._syncPostRowCounters(postId);
+				recorded.push(postId);
+			}
+			return recorded;
+		}
+
+		async addRawImpressions(postIds) {
+			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
+				const post = this.posts.get(postId);
+				if (!post) continue;
+				post.impression_raw_count = (Number(post.impression_raw_count) || 0) + 1;
+				post.impressionRawCount = post.impression_raw_count;
+			}
+		}
+
+		async getImpressionCounts(postId) {
+			const counts = this.impressionCountsByPost.get(Number(postId)) || { view: 0, reaction: 0, detail: 0 };
+			const post = this.posts.get(Number(postId));
+			return {
+				view: counts.view,
+				reaction: counts.reaction,
+				detail: counts.detail,
+				raw: Number(post?.impression_raw_count ?? post?.impressionRawCount) || 0,
+			};
 		}
 
 		async getViewerPostReactions(postIds, currentUserId) {
@@ -3311,6 +3411,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			liked_by_me: likedByMe,
 			star_count: starCount,
 			starred_by_me: starredByMe,
+			impression_view_count: (this.impressionCountsByPost.get(postId) || { view: 0 }).view,
+			impression_reaction_count: (this.impressionCountsByPost.get(postId) || { reaction: 0 }).reaction,
+			impression_detail_count: (this.impressionCountsByPost.get(postId) || { detail: 0 }).detail,
 			parent_post: parentPost,
 		};
 	}
@@ -3375,6 +3478,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 
 		const count = this.likeCountByPost.get(postId) || 0;
+		this._syncPostRowCounters(postId);
 
 		return {
 			liked: !currentlyLiked,
@@ -3416,6 +3520,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 
 		const count = this.starCountByPost.get(postId) || 0;
+		this._syncPostRowCounters(postId);
 
 		return {
 			starred: !currentlyStarred,
@@ -4039,6 +4144,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const originalId = Number(post.repostTo);
 				this._updateRepostIndexes(post.userId, originalId, false);
 				this.repostCountByPost.set(originalId, Math.max(0, (this.repostCountByPost.get(originalId) || 1) - 1));
+				this._syncPostRowCounters(originalId);
 			}
 		}
 
@@ -4086,6 +4192,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const originalId = Number(post.repostTo);
 				this._updateRepostIndexes(post.userId, originalId, false);
 				this.repostCountByPost.set(originalId, Math.max(0, (this.repostCountByPost.get(originalId) || 1) - 1));
+				this._syncPostRowCounters(originalId);
 			}
 		}
 
@@ -4168,6 +4275,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			this.reposts.set(key, new Date().toISOString());
 			this._updateRepostIndexes(userId, postId, true);
 			this.repostCountByPost.set(postId, (this.repostCountByPost.get(postId) || 0) + 1);
+			this._syncPostRowCounters(postId);
 
 		const repostId = this.nextPostId++;
 		const repost = {

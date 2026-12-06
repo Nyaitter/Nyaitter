@@ -27,6 +27,9 @@ const {
   createNotificationIfAllowed,
 } = require('./NotificationDeliveryService');
 const {
+  recordPostImpressionsInBackground,
+} = require('./ImpressionService');
+const {
   resolvePostingUser,
   assertPostingUserAccess,
   assertAuthenticatedUserAccess,
@@ -147,6 +150,23 @@ async function fetchExistingUserIds(db, ids) {
     }
   }
   return found;
+}
+
+async function syncParentPostMetrics(context, post) {
+  const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
+  const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
+  try {
+    if (replyTo && typeof context.db.getReplyCount === 'function') {
+      const replyCount = await context.db.getReplyCount(replyTo);
+      timelineCacheManager.updatePostMetrics(replyTo, { reply_count: replyCount, replyCount });
+    }
+    if (repostTo && typeof context.db.getRepostCount === 'function') {
+      const repostCount = await context.db.getRepostCount(repostTo);
+      timelineCacheManager.updatePostMetrics(repostTo, { repost_count: repostCount, repostCount });
+    }
+  } catch (error) {
+    console.warn('[post-actions] parent metrics sync failed:', error.message);
+  }
 }
 
 async function publishNewTimelinePost(context, post) {
@@ -494,6 +514,9 @@ async function processCreatePostAction(context, payload) {
   const replyTarget = replyTo ? relatedPosts.get(replyTo) : null;
   const repostTarget = repostTo ? relatedPosts.get(repostTo) : null;
 
+  // 返信・リポスト・引用は、対象ポストへの反応として数える。
+  recordPostImpressionsInBackground(context.db, userId, 'reaction', [replyTarget, repostTarget].filter(Boolean));
+
   // @メンションと、実在ユーザーに一致する純粋数値ハッシュタグを同一の宛先集合として扱う。
   const mentionUserIds = new Set();
   for (const match of content.matchAll(/@(\d+)/g)) {
@@ -613,6 +636,7 @@ async function processCreatePostAction(context, payload) {
   }
 
   timelineCacheManager.onPostCreated(post);
+  await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
   void Promise.allSettled(notificationTasks).catch((err) => {
     console.warn('[post-actions] background notification delivery error:', err.message);
@@ -656,6 +680,7 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
 
   timelineCacheManager.onPostDeleted(postId);
   invalidateImmutablePostCache(postId);
+  await syncParentPostMetrics(context, postToDelete);
   await deleteStoredAttachments(
     context.storage,
     postToDelete.attachments,

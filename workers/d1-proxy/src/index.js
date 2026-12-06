@@ -3677,18 +3677,41 @@ export default {
 							SELECT posts.reply_to AS post_id, COUNT(*) AS count
 							FROM posts JOIN requested ON requested.id = posts.reply_to
 							GROUP BY posts.reply_to
+						), impression_view_counts AS (
+							SELECT post_impressions.post_id, COUNT(*) AS count
+							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
+							WHERE post_impressions.kind = 'view'
+							GROUP BY post_impressions.post_id
+						), impression_reaction_counts AS (
+							SELECT post_impressions.post_id, COUNT(*) AS count
+							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
+							WHERE post_impressions.kind = 'reaction'
+							GROUP BY post_impressions.post_id
+						), impression_detail_counts AS (
+							SELECT post_impressions.post_id, COUNT(*) AS count
+							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
+							WHERE post_impressions.kind = 'detail'
+							GROUP BY post_impressions.post_id
 						)
 						SELECT requested.id AS post_id,
 							COALESCE(like_counts.count, 0) AS like_count,
 							COALESCE(star_counts.count, 0) AS star_count,
 							COALESCE(repost_counts.count, 0) AS repost_count,
 							COALESCE(reply_counts.count, 0) AS reply_count,
+							COALESCE(impression_view_counts.count, 0) AS impression_view_count,
+							COALESCE(impression_reaction_counts.count, 0) AS impression_reaction_count,
+							COALESCE(impression_detail_counts.count, 0) AS impression_detail_count,
+							COALESCE(post_rows.impression_raw_count, 0) AS impression_raw_count,
 							${viewerColumns}
 						FROM requested
+						LEFT JOIN posts post_rows ON post_rows.id = requested.id
 						LEFT JOIN like_counts ON like_counts.post_id = requested.id
 						LEFT JOIN star_counts ON star_counts.post_id = requested.id
 						LEFT JOIN repost_counts ON repost_counts.post_id = requested.id
-						LEFT JOIN reply_counts ON reply_counts.post_id = requested.id`
+						LEFT JOIN reply_counts ON reply_counts.post_id = requested.id
+						LEFT JOIN impression_view_counts ON impression_view_counts.post_id = requested.id
+						LEFT JOIN impression_reaction_counts ON impression_reaction_counts.post_id = requested.id
+						LEFT JOIN impression_detail_counts ON impression_detail_counts.post_id = requested.id`
 				).bind(...bindings).all();
 
 				const metricsById = new Map((results || []).map((row) => [Number(row.post_id), {
@@ -3697,6 +3720,10 @@ export default {
 					star_count: Number(row.star_count) || 0,
 					repost_count: Number(row.repost_count) || 0,
 					reply_count: Number(row.reply_count) || 0,
+					impression_view_count: Number(row.impression_view_count) || 0,
+					impression_reaction_count: Number(row.impression_reaction_count) || 0,
+					impression_detail_count: Number(row.impression_detail_count) || 0,
+					impression_raw_count: Number(row.impression_raw_count) || 0,
 					liked_by_me: Boolean(row.liked_by_me),
 					starred_by_me: Boolean(row.starred_by_me),
 				}]));
@@ -3706,10 +3733,44 @@ export default {
 					star_count: 0,
 					repost_count: 0,
 					reply_count: 0,
+					impression_view_count: 0,
+					impression_reaction_count: 0,
+					impression_detail_count: 0,
+					impression_raw_count: 0,
 					liked_by_me: false,
 					starred_by_me: false,
 				});
 				return json(metrics);
+			}
+
+			if (method === 'POST' && pathname === '/posts/impressions/raw') {
+				const body = await request.json();
+				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (ids.length === 0) return json({ recorded: [] });
+				const placeholders = ids.map(() => '?').join(', ');
+				await db.prepare(
+					`UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id IN (${placeholders})`,
+				).bind(...ids).run();
+				return json({ recorded: ids });
+			}
+
+			if (method === 'POST' && pathname === '/posts/impressions/record') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const kind = String(body.kind || '');
+				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (!Number.isSafeInteger(userId) || userId <= 0 || ids.length === 0
+					|| !['view', 'reaction', 'detail'].includes(kind)) {
+					return json({ recorded: [] });
+				}
+				const statements = ids.map((postId) => db.prepare(
+					'INSERT OR IGNORE INTO post_impressions (post_id, user_id, kind) VALUES (?, ?, ?)',
+				).bind(postId, userId, kind));
+				const results = await db.batch(statements);
+				const recorded = ids.filter((_, index) => (results[index]?.meta?.changes || 0) > 0);
+				return json({ recorded });
 			}
 
 			if (method === 'POST' && pathname === '/posts/reactions/batch') {

@@ -1,5 +1,6 @@
 const { extractViewContent } = require('../utils/viewContent');
 const { updateUserReaction } = require('../utils/UserReactionCache');
+const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { generateAttachmentId, isValidAttachmentId } = require('../utils/attachments');
 
 class PostService {
@@ -125,6 +126,10 @@ class PostService {
 
     const result = await this.db.toggleLike(userId, postId);
     updateUserReaction(this.db,userId,postId,'like',result.liked);
+    timelineCacheManager.updatePostMetrics(postId, {
+      like_count: result.count,
+      likeCount: result.count,
+    });
     await require('./ReputationService').syncPostTrust(this.db,postId);
     return result;
   }
@@ -142,6 +147,10 @@ class PostService {
     }
     const result = await this.db.toggleStar(userId, postId);
     updateUserReaction(this.db,userId,postId,'star',result.starred);
+    timelineCacheManager.updatePostMetrics(postId, {
+      star_count: result.count,
+      starCount: result.count,
+    });
     await require('./ReputationService').syncPostTrust(this.db,postId);
     return result;
   }

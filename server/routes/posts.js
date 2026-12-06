@@ -41,6 +41,10 @@ const {
 } = require('../services/PostActionProcessor');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { distributeTimeline } = require('../services/CommunityNoteService');
+const {
+	averageEngagementCount,
+	recordPostImpressionsInBackground,
+} = require('../services/ImpressionService');
 const path = require('path');
 const fs = require('fs');
 const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../services/OgpService');
@@ -957,13 +961,21 @@ router.post({
 			);
 		const metrics = db.getPostMetricsBatch
 			? await db.getPostMetricsBatch(viewableIds, currentUserId)
-			: await Promise.all(viewableIds.map(async (postId) => ({
-				post_id: postId,
-				like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
-				star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
-				reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
-				repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
-			})));
+			: await Promise.all(viewableIds.map(async (postId) => {
+				const impressions = typeof db.getImpressionCounts === 'function'
+					? await db.getImpressionCounts(postId)
+					: { view: 0, reaction: 0, detail: 0 };
+				return {
+					post_id: postId,
+					like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
+					star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
+					reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
+					repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
+					impression_view_count: impressions.view,
+					impression_reaction_count: impressions.reaction,
+					impression_detail_count: impressions.detail,
+				};
+			}));
 		res.json({ metrics });
 	} catch (err) {
 		console.error('[posts] metrics error:', err);
@@ -1045,6 +1057,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
+			null,
+			{ impressionDetailPostId: postId },
 		);
 		const serializedAncestors = serializedPosts.slice(0, ancestorPosts.length);
 		const mainPost = serializedPosts[ancestorPosts.length] || null;
@@ -1124,6 +1138,7 @@ router.get({
 			0,
 			getPublicUrl(req),
 			knownViewer,
+			{ impressionDetailPostId: postId },
 		);
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -1215,6 +1230,9 @@ router.post({
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleLike(userId, postId);
+				if (result.liked) {
+					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+				}
 				if (result.liked && post.userId !== userId) {
 					await createNotificationIfAllowed(db, {
 						userId: post.userId,
@@ -1232,6 +1250,9 @@ router.post({
 			like_count: result.count,
 			likeCount: result.count,
 		});
+		if (result.liked) {
+			recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+		}
 
 		if (result.liked) {
 			if (post.userId !== userId) {
@@ -1288,7 +1309,11 @@ router.post({
 			const currentlyStarred = await db.hasUserStarredPost(userId, postId);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
-				return postService.toggleStar(userId, postId);
+				const result = await postService.toggleStar(userId, postId);
+				if (result.starred) {
+					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+				}
+				return result;
 			}, req.trustPolicy);
 			const count = typeof db.getStarCount === 'function' ? await db.getStarCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
@@ -1298,6 +1323,9 @@ router.post({
 			star_count: result.count,
 			starCount: result.count,
 		});
+		if (result.starred) {
+			recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+		}
 
 		res.json({
 			success: true,
@@ -1402,6 +1430,10 @@ router.get({
 			likesCount = Array.isArray(likes) ? likes.length : 0;
 		}
 
+		const impressionCounts = typeof db.getImpressionCounts === 'function'
+			? await db.getImpressionCounts(postId)
+			: { view: 0, reaction: 0, detail: 0, raw: 0 };
+
 		res.json({
 			success: true,
 			is_author: isAuthor,
@@ -1409,6 +1441,17 @@ router.get({
 				reposts: Array.isArray(reposts) ? reposts.length : 0,
 				quotes: Array.isArray(quotePosts) ? quotePosts.length : 0,
 				likes: likesCount,
+			},
+			impressions: {
+				average: averageEngagementCount(
+					impressionCounts.view,
+					impressionCounts.reaction,
+					impressionCounts.detail,
+				),
+				view: impressionCounts.view,
+				reaction: impressionCounts.reaction,
+				detail: impressionCounts.detail,
+				raw: impressionCounts.raw || 0,
 			},
 		});
 	} catch (err) {
@@ -1532,6 +1575,7 @@ router.post({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const repost = await db.repostPost(userId, postId);
+		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost);
 		const newRepostCount = (Number(original.repost_count ?? original.repostCount) || 0) + 1;
 		timelineCacheManager.updatePostMetrics(postId, {

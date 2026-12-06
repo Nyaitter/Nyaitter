@@ -181,6 +181,14 @@ function normalizePostRow(row) {
 		repostCount: Math.max(0, Number(row.repost_count ?? row.repostCount) || 0),
 		reply_count: Math.max(0, Number(row.reply_count ?? row.replyCount) || 0),
 		replyCount: Math.max(0, Number(row.reply_count ?? row.replyCount) || 0),
+		impression_view_count: Math.max(0, Number(row.impression_view_count ?? row.impressionViewCount) || 0),
+		impressionViewCount: Math.max(0, Number(row.impression_view_count ?? row.impressionViewCount) || 0),
+		impression_reaction_count: Math.max(0, Number(row.impression_reaction_count ?? row.impressionReactionCount) || 0),
+		impressionReactionCount: Math.max(0, Number(row.impression_reaction_count ?? row.impressionReactionCount) || 0),
+		impression_detail_count: Math.max(0, Number(row.impression_detail_count ?? row.impressionDetailCount) || 0),
+		impressionDetailCount: Math.max(0, Number(row.impression_detail_count ?? row.impressionDetailCount) || 0),
+		impression_raw_count: Math.max(0, Number(row.impression_raw_count ?? row.impressionRawCount) || 0),
+		impressionRawCount: Math.max(0, Number(row.impression_raw_count ?? row.impressionRawCount) || 0),
 		recommendation_penalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		recommendationPenalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		...(row.liked_by_me !== undefined ? { liked_by_me: Boolean(row.liked_by_me) } : {}),
@@ -3863,7 +3871,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				 SET like_count = (SELECT COUNT(*)::int FROM likes WHERE post_id = $1),
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
-				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1)
+				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1),
+				     impression_view_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'view'),
+				     impression_reaction_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'reaction'),
+				     impression_detail_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'detail')
 				 WHERE id = $1
 				 RETURNING *`,
 				[id],
@@ -3967,6 +3978,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				COALESCE(p.star_count, 0)::int AS star_count,
 				COALESCE(p.repost_count, 0)::int AS repost_count,
 				COALESCE(p.reply_count, 0)::int AS reply_count,
+				COALESCE(p.impression_view_count, 0)::int AS impression_view_count,
+				COALESCE(p.impression_reaction_count, 0)::int AS impression_reaction_count,
+				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
 				${viewerReactionColumns}
 			   FROM posts p
 			   WHERE p.id = ANY($1::int[])`;
@@ -3982,6 +3996,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				star_count: Math.max(0, Number(row?.star_count) || 0),
 				repost_count: Math.max(0, Number(row?.repost_count) || 0),
 				reply_count: Math.max(0, Number(row?.reply_count) || 0),
+				impression_view_count: Math.max(0, Number(row?.impression_view_count) || 0),
+				impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
+				impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
 				likedBy: [],
 				starredBy: [],
 				reactionStateReady: false,
@@ -5666,6 +5683,61 @@ class PostgresAdapter extends DatabaseAdapter {
 			[Number(postId)],
 		);
 		return Number(rows[0]?.like_count || 0);
+	}
+
+	async recordImpressions(userId, postIds, kind) {
+		const columnByKind = {
+			view: 'impression_view_count',
+			reaction: 'impression_reaction_count',
+			detail: 'impression_detail_count',
+		};
+		const column = columnByKind[kind];
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!column || !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
+		const { rows } = await this.pool.query(
+			`WITH inserted AS (
+				INSERT INTO post_impressions (post_id, user_id, kind)
+				SELECT p.id, $1, $3 FROM posts p WHERE p.id = ANY($2::int[])
+				ON CONFLICT DO NOTHING
+				RETURNING post_id
+			)
+			UPDATE posts p SET ${column} = ${column} + 1
+			FROM inserted i
+			WHERE p.id = i.post_id
+			RETURNING p.id`,
+			[viewerId, ids, kind],
+		);
+		const recorded = rows.map((row) => Number(row.id));
+		for (const id of recorded) {
+			this._getPostMetricsCache()?.delete(id);
+			this._getPostCache()?.delete(id);
+		}
+		return recorded;
+	}
+
+	async addRawImpressions(postIds) {
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return;
+		await this.pool.query(
+			'UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id = ANY($1::int[])',
+			[ids],
+		);
+	}
+
+	async getImpressionCounts(postId) {
+		const { rows } = await this.pool.query(
+			'SELECT impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count FROM posts WHERE id = $1',
+			[Number(postId)],
+		);
+		return {
+			view: Math.max(0, Number(rows[0]?.impression_view_count) || 0),
+			reaction: Math.max(0, Number(rows[0]?.impression_reaction_count) || 0),
+			detail: Math.max(0, Number(rows[0]?.impression_detail_count) || 0),
+			raw: Math.max(0, Number(rows[0]?.impression_raw_count) || 0),
+		};
 	}
 
 	async hasUserLikedPost(userId, postId) {

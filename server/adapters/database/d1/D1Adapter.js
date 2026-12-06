@@ -116,6 +116,14 @@ function normalizePost(post) {
 	post.reply_control = post.replyControl;
 	post.recommendation_penalty = Number((post.recommendation_penalty ?? post.recommendationPenalty) ?? 0) || 0;
 	post.recommendationPenalty = post.recommendation_penalty;
+	post.impression_view_count = Math.max(0, Number(post.impression_view_count ?? post.impressionViewCount) || 0);
+	post.impressionViewCount = post.impression_view_count;
+	post.impression_reaction_count = Math.max(0, Number(post.impression_reaction_count ?? post.impressionReactionCount) || 0);
+	post.impressionReactionCount = post.impression_reaction_count;
+	post.impression_detail_count = Math.max(0, Number(post.impression_detail_count ?? post.impressionDetailCount) || 0);
+	post.impressionDetailCount = post.impression_detail_count;
+	post.impression_raw_count = Math.max(0, Number(post.impression_raw_count ?? post.impressionRawCount) || 0);
+	post.impressionRawCount = post.impression_raw_count;
 	if (post.tags && typeof post.tags === 'string') {
 		try {
 			post.tags = JSON.parse(post.tags);
@@ -1873,6 +1881,35 @@ class D1Adapter extends DatabaseAdapter {
 				currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
 			},
 		});
+	}
+
+	async recordImpressions(userId, postIds, kind) {
+		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+		if (ids.length === 0) return [];
+		if (!['view', 'reaction', 'detail'].includes(kind)) return [];
+		const result = await this._write('/posts/impressions/record', {
+			userId: requireId(userId, 'userId'),
+			postIds: ids,
+			kind,
+		});
+		return Array.isArray(result?.recorded) ? result.recorded.map(Number) : [];
+	}
+
+	async addRawImpressions(postIds) {
+		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+		if (ids.length === 0) return;
+		await this._write('/posts/impressions/raw', { postIds: ids });
+	}
+
+	async getImpressionCounts(postId) {
+		const id = requireId(postId, 'postId', 1);
+		const [metric] = await this.getPostMetricsBatch([id]);
+		return {
+			view: Math.max(0, Number(metric?.impression_view_count) || 0),
+			reaction: Math.max(0, Number(metric?.impression_reaction_count) || 0),
+			detail: Math.max(0, Number(metric?.impression_detail_count) || 0),
+			raw: Math.max(0, Number(metric?.impression_raw_count) || 0),
+		};
 	}
 
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {

@@ -371,6 +371,19 @@ class DatabaseAdapter {
 			throw new Error('getPostMetricsBatch() must be implemented');
 		}
 
+	// インプレッション記録は任意実装。未対応のアダプタでは何も数えない。
+	async recordImpressions(userId, postIds, kind) {
+		return [];
+	}
+
+	async addRawImpressions(postIds) {
+		return;
+	}
+
+	async getImpressionCounts(postId) {
+		return { view: 0, reaction: 0, detail: 0, raw: 0 };
+	}
+
 		
 	async auditAndHealPostCounters(postId) {
 		return null;
