@@ -159,10 +159,12 @@ async function syncParentPostMetrics(context, post) {
     if (replyTo && typeof context.db.getReplyCount === 'function') {
       const replyCount = await context.db.getReplyCount(replyTo);
       timelineCacheManager.updatePostMetrics(replyTo, { reply_count: replyCount, replyCount });
+      context.realtime?.publishPostMetrics?.(replyTo, { reply_count: replyCount });
     }
     if (repostTo && typeof context.db.getRepostCount === 'function') {
       const repostCount = await context.db.getRepostCount(repostTo);
       timelineCacheManager.updatePostMetrics(repostTo, { repost_count: repostCount, repostCount });
+      context.realtime?.publishPostMetrics?.(repostTo, { repost_count: repostCount });
     }
   } catch (error) {
     console.warn('[post-actions] parent metrics sync failed:', error.message);
@@ -170,10 +172,22 @@ async function syncParentPostMetrics(context, post) {
 }
 
 async function publishNewTimelinePost(context, post) {
-  if (!post || post.groupId || post.group_id || post.replyTo != null || post.reply_to != null) return;
-  if (!context.realtime?.publishPostToFollowers) return;
+  if (!post || post.replyTo != null || post.reply_to != null) return;
+  if (!context.realtime) return;
+  const groupId = post.groupId ?? post.group_id;
   try {
-    await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+    if (groupId) {
+      if (context.realtime.publishPostToGroupStream) {
+        context.realtime.publishPostToGroupStream(groupId, post.userId, post);
+      }
+    } else {
+      if (context.realtime.publishPostToFollowers) {
+        await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+      }
+      if (context.realtime.publishPostToAllStream) {
+        await context.realtime.publishPostToAllStream(post.userId, context.db, post);
+      }
+    }
   } catch (error) {
     console.warn('[post-actions] timeline realtime delivery failed:', error.message);
   }
@@ -810,6 +824,11 @@ async function runEditPostAction(context, { postId, userId, content, attachments
 
   const moderatedPost = updated || post;
   timelineCacheManager.updatePost(moderatedPost);
+  try {
+    context.realtime?.publishPostUpdated?.(postId);
+  } catch (error) {
+    console.warn('[post-actions] post update realtime delivery failed:', error.message);
+  }
   enqueueGeminiModeration(context, moderatedPost);
   return moderatedPost;
 }

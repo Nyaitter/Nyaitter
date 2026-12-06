@@ -269,6 +269,14 @@ function collectPostContext(posts) {
 	};
 }
 
+function publishPostMetricsEvent(req, postId, metrics) {
+	try {
+		req.app.locals.realtime?.publishPostMetrics?.(postId, metrics);
+	} catch (error) {
+		console.warn('[posts] metrics realtime delivery failed:', error.message);
+	}
+}
+
 function createPostActionContext(req) {
 	return {
 		db: getDbAdapter(req),
@@ -1296,6 +1304,7 @@ router.post({
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleLike(userId, postId);
+				publishPostMetricsEvent(req, postId, { like_count: result.count });
 				if (result.liked) {
 					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
 				}
@@ -1312,6 +1321,7 @@ router.post({
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, liked: !currentlyLiked, count: Math.max(0, count + (currentlyLiked ? -1 : 1)), updated_likes: null });
 		}
 		const result = await postService.toggleLike(userId, postId);
+		publishPostMetricsEvent(req, postId, { like_count: result.count });
 		timelineCacheManager.updatePostMetrics(postId, {
 			like_count: result.count,
 			likeCount: result.count,
@@ -1376,6 +1386,7 @@ router.post({
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleStar(userId, postId);
+				publishPostMetricsEvent(req, postId, { star_count: result.count });
 				if (result.starred) {
 					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
 				}
@@ -1385,6 +1396,7 @@ router.post({
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
 		}
 		const result = await postService.toggleStar(userId, postId);
+		publishPostMetricsEvent(req, postId, { star_count: result.count });
 		timelineCacheManager.updatePostMetrics(postId, {
 			star_count: result.count,
 			starCount: result.count,
@@ -1648,6 +1660,7 @@ router.post({
 			repost_count: newRepostCount,
 			repostCount: newRepostCount,
 		});
+		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount });
 		res.status(201).json({
 			success: true,
 			post: await serializePost(db, repost, userId, 0, getPublicUrl(req)),

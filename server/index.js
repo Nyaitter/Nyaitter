@@ -466,6 +466,43 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     }
 }
 
+// リアルタイム反映の購読登録。接続が切れると購読も消える。
+async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
+    if (!message || typeof message.type !== 'string') return;
+
+    if (message.type === 'posts:subscribe') {
+        realtimeConnections.setPostSubscriptions(userId, webSocket, message.post_ids);
+        return;
+    }
+
+    if (message.type === 'timeline:subscribe' || message.type === 'timeline:unsubscribe') {
+        const stream = typeof message.stream === 'string' ? message.stream : '';
+        if (message.type === 'timeline:unsubscribe') {
+            realtimeConnections.unsubscribeTimeline(webSocket, stream || null);
+            return;
+        }
+        if (stream === 'following' || stream === 'all') {
+            realtimeConnections.subscribeTimeline(userId, webSocket, stream);
+            return;
+        }
+        const groupMatch = /^group:(\S+)$/.exec(stream);
+        if (groupMatch) {
+            const db = app.locals.dbAdapter;
+            if (!db) return;
+            const group = await db.getGroupById(groupMatch[1]).catch(() => null);
+            if (!group) return;
+            const { requireActiveMembership } = require('./services/GroupService');
+            try {
+                await requireActiveMembership(db, group, userId);
+            } catch (_) {
+                return;
+            }
+            realtimeConnections.subscribeTimeline(userId, webSocket, stream);
+        }
+        return;
+    }
+}
+
 realtimeServer.on('connection', (webSocket, _request, principal) => {
     const userId = principal.id;
     if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash);
@@ -532,6 +569,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                 }
                 await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
                 if (!principal.guest && webSocket.readyState === 1) {
+                    await handleRealtimeSubscriptionMessage(webSocket, userId, message);
                     await handleRealtimeSpaceMessage(webSocket, userId, message);
                     await handleRealtimeConnectMessage(webSocket, principal, message);
                 }
@@ -542,8 +580,8 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
             }
         });
     });
-    webSocket.on('close', () => { calls.disconnect(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
-    webSocket.on('error', () => { calls.disconnect(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
+    webSocket.on('close', () => { calls.disconnect(webSocket); realtimeConnections.clearSocketSubscriptions(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
+    webSocket.on('error', () => { calls.disconnect(webSocket); realtimeConnections.clearSocketSubscriptions(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
 
     if (!principal.guest) Promise.all([
         realtimeConnections.publishNotificationUnreadCount(userId, app.locals.dbAdapter),
