@@ -151,6 +151,10 @@ class AutoModerationService {
     return this.config.toolCall !== false;
   }
 
+  get actionsEnabled() {
+    return this.config.actions !== false;
+  }
+
   // 0 は無制限。
   get toolMaxTurns() {
     const value = Number(this.config.toolMaxTurns);
@@ -303,13 +307,14 @@ class AutoModerationService {
       }
     }
     const level = classification.level;
+    const actionsEnabled = this.actionsEnabled;
 
     let acted = false;
     if (level > privateLevel && privateLevel < 4 && !classification.reason) {
       // 理由が無いペナルティは適用しない。
       await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'failure');
     }
-    if (level > privateLevel && privateLevel < 4 && classification.reason) {
+    if (actionsEnabled && level > privateLevel && privateLevel < 4 && classification.reason) {
       const name = levelName(level);
       const fields = {};
       if (level >= MODERATION_LEVELS.low) fields.mask = true;
@@ -330,7 +335,7 @@ class AutoModerationService {
       }
     }
 
-    if (!acted && level >= MODERATION_LEVELS.low && classification.reason && post.mask) {
+    if (actionsEnabled && !acted && level >= MODERATION_LEVELS.low && classification.reason && post.mask) {
       // 既にワンクッションが付いていても、モデレーションの理由で上書きする。
       const currentReason = typeof post.mask_reason === 'string'
         ? post.mask_reason
@@ -348,11 +353,19 @@ class AutoModerationService {
     }
 
     if (isV2) {
-      acted = (await this._applyAgeRating(post, classification)) || acted;
+      if (actionsEnabled) {
+        acted = (await this._applyAgeRating(post, classification)) || acted;
+      }
       await this._applyAuthorAge(post, classification);
     }
 
-    if (classification.report) {
+    // 処分が無効なときは、処分相当の判定を運営への報告に替える。
+    const currentAgeRating = Number(post.age_rating ?? post.ageRating ?? 0) || 0;
+    const reportable = classification.report
+      || (!actionsEnabled && classification.reason
+        && (level >= MODERATION_LEVELS.low
+          || (isV2 && classification.ageRating != null && classification.ageRating > currentAgeRating)));
+    if (reportable) {
       if (classification.reason) {
         acted = (await this._reportToAdmin(post, classification)) || acted;
       } else if (level <= privateLevel) {

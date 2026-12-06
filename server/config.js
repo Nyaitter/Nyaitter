@@ -1141,11 +1141,14 @@ const config = {
     if (!['on', 'off'].includes(authorAgeRaw)) console.warn(`[config] AUTOMOD_AUTHOR_AGE must be on or off; using on.`);
     const toolCallRaw = String(readSetting(['AUTOMOD_TOOL_CALL'], ['autoMod.toolCall', 'automod.toolCall'], 'on')).trim().toLowerCase();
     if (!['on', 'off'].includes(toolCallRaw)) console.warn(`[config] AUTOMOD_TOOL_CALL must be on or off; using on.`);
+    const actionsRaw = String(readSetting(['AUTOMOD_ACTIONS'], ['autoMod.actions', 'automod.actions'], 'on')).trim().toLowerCase();
+    if (!['on', 'off'].includes(actionsRaw)) console.warn(`[config] AUTOMOD_ACTIONS must be on or off; using on.`);
     const providers = aiProviderSettings();
     return {
       provider, model, prompt, reasoningEffort, mode,
       authorAge: authorAgeRaw !== 'off',
       toolCall: toolCallRaw !== 'off',
+      actions: actionsRaw !== 'off',
       toolMaxTurns: exactIntegerSetting(
         'AutoMod tool max turns',
         ['AUTOMOD_TOOL_MAX_TURNS'],

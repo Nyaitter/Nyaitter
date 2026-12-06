@@ -545,6 +545,11 @@ function inspect() {
         addIssue('error', 'AUTOMOD_AUTHOR_AGE_INVALID', '投稿者年齢の同時評価の設定値が不正です。', 'AUTOMOD_AUTHOR_AGE / autoMod.authorAge には on / off のいずれかを設定するか、未設定にしてください（未設定時は on）。');
     }
 
+    const autoModActions = firstSetting(['AUTOMOD_ACTIONS'], config, ['autoMod.actions', 'automod.actions']);
+    if (autoModActions !== undefined && autoModActions !== '' && !['on', 'off'].includes(String(autoModActions).trim().toLowerCase())) {
+        addIssue('error', 'AUTOMOD_ACTIONS_INVALID', '自動モデレーションの処分の設定値が不正です。', 'AUTOMOD_ACTIONS / autoMod.actions には on / off のいずれかを設定するか、未設定にしてください（未設定時は on）。');
+    }
+
     const ageVerifyMargin = firstSetting(['AGE_VERIFY_MARGIN'], config, ['ageVerify.margin']);
     if (ageVerifyMargin !== undefined && ageVerifyMargin !== '' && !(Number.isInteger(Number(ageVerifyMargin)) && Number(ageVerifyMargin) >= 0)) {
         addIssue('error', 'AGE_VERIFY_MARGIN_INVALID', '年齢確認の安全マージンの値が不正です。', 'AGE_VERIFY_MARGIN / ageVerify.margin には0以上の整数を設定するか、未設定にしてください（未設定時は5）。');
