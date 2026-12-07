@@ -667,8 +667,55 @@ const restRoutes = [
     ['docs', require('./routes/docs')],
 ];
 
+// NyaitterAuth のアプリトークンは、ユーザーが承認したスコープの範囲でのみ
+// 各リソースへアクセスできる。セッションと Bot トークンには適用しない。
+const APP_RESOURCE_SCOPES = {
+    posts: { read: ['posts:read', 'read:posts'], write: ['posts:write', 'write:posts'] },
+    polls: { read: ['posts:read', 'read:posts'], write: ['posts:write', 'write:posts'] },
+    dm: { read: ['dm:read', 'read:dm'], write: ['dm:write', 'write:dm'] },
+    notifications: { read: ['notifications:read', 'read:notifications'], write: ['notifications:read', 'read:notifications'] },
+    uploads: { read: ['storage:access'], write: ['storage:access'] },
+};
+
+function createAppScopeGuard(resourcePath) {
+    const policy = APP_RESOURCE_SCOPES[resourcePath];
+    return async (req, res, next) => {
+        try {
+            const principal = await getAuthenticatedPrincipal(req);
+            if (!principal || principal.tokenType !== 'app') return next();
+            const scopes = Array.isArray(principal.scopes) ? principal.scopes : [];
+            if (scopes.includes('*')) return next();
+            // 添付の公開取得はトークンの有無によらず従来どおり公開する。
+            if (resourcePath === 'uploads' && req.method === 'GET'
+                && (req.path === '/preview' || req.path === '/download')) {
+                return next();
+            }
+            const isRead = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
+            const required = isRead ? policy.read : policy.write;
+            if (required.some((scope) => scopes.includes(scope))) return next();
+            return res.status(403).json({
+                error: 'Insufficient scope',
+                message: 'このアプリには必要な権限が許可されていません。',
+            });
+        } catch (error) {
+            console.error('[auth] app scope guard error:', error);
+            return res.status(500).json({ error: 'Authentication error' });
+        }
+    };
+}
+
+const appScopeGuards = {};
+for (const resourcePath of Object.keys(APP_RESOURCE_SCOPES)) {
+    appScopeGuards[resourcePath] = createAppScopeGuard(resourcePath);
+}
+
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';
+    const scopeGuard = appScopeGuards[resourcePath];
+    if (scopeGuard) {
+        app.use(apiPath(resourceSuffix), scopeGuard);
+        app.use(apiPath(`/api${resourceSuffix}`), scopeGuard);
+    }
     app.use(apiPath(resourceSuffix), router);
     app.use(apiPath(`/api${resourceSuffix}`), router);
 }
