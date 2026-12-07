@@ -316,6 +316,8 @@ router.post({
 		reply_control,
 		replyControl,
 		post_as_user_id,
+		client_nonce,
+		clientNonce,
 	} = req.body || {};
 	const normalizedReplyTo = reply_to ?? replyTo ?? reply_id ?? null;
 	const normalizedRepostTo = repost_to ?? repostTo ?? repost_id ?? null;
@@ -356,6 +358,7 @@ router.post({
 			repostTo: normalizedRepostTo,
 			replyControl: normalizedReplyControl,
 			postAsUserId: post_as_user_id,
+			clientNonce: clientNonce ?? client_nonce,
 		}), req.trustPolicy);
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
