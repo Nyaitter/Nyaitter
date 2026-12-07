@@ -7481,12 +7481,13 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT n.*,
 			        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
 			        p.id AS target_post_id, p.content AS target_post_content, p.view_content AS target_post_view_content, p.created_at AS target_post_created_at
-			 FROM notifications n
-			 LEFT JOIN users u ON u.id = n.from_user_id
-			 LEFT JOIN posts p ON p.id = n.post_id
+			 FROM (SELECT * FROM notifications n
 			 WHERE ${where}
 			 ORDER BY n.created_at DESC, n.id DESC
-			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			 LIMIT $${values.length - 1} OFFSET $${values.length}) n
+			 LEFT JOIN users u ON u.id = n.from_user_id
+			 LEFT JOIN posts p ON p.id = n.post_id
+			 ORDER BY n.created_at DESC, n.id DESC`,
 			values,
 		);
 		return rows.map((r) => {
