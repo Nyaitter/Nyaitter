@@ -2256,6 +2256,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map(({ group, membership }) => ({ ...this._cloneGroup(group), membership: this._cloneGroupMembership(membership) }));
 	}
 
+	async countUserGroups(userId, { status = 'active' } = {}) {
+		const ids = this.groupIdsByUser.get(Number(userId)) || new Set();
+		let count = 0;
+		for (const id of ids) {
+			const group = this.groups.get(id);
+			const membership = this.groupMemberships.get(this._groupMemberKey(id, userId));
+			if (group && !group.deletedAt && membership?.status === status) count += 1;
+		}
+		return count;
+	}
+
 	async getMutualUserGroups(userId1, userId2, { limit = 100, offset = 0 } = {}) {
 		const u1 = Number(userId1);
 		const u2 = Number(userId2);
@@ -2273,6 +2284,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.filter((group) => group && !group.deletedAt && !group.deleted_at)
 			.slice(start, end)
 			.map((group) => this._cloneGroup(group));
+	}
+
+	async countMutualUserGroups(userId1, userId2) {
+		const u1 = Number(userId1);
+		const u2 = Number(userId2);
+		if (!Number.isSafeInteger(u1) || !Number.isSafeInteger(u2) || u1 <= 0 || u2 <= 0) return 0;
+		if (u1 === u2) return this.countUserGroups(u1, { status: 'active' });
+
+		const u1Groups = this.groupIdsByUser.get(u1) || new Set();
+		const u2Groups = this.groupIdsByUser.get(u2) || new Set();
+		let count = 0;
+		for (const id of u1Groups) {
+			if (!u2Groups.has(id)) continue;
+			const group = this.groups.get(id);
+			if (group && !group.deletedAt && !group.deleted_at) count += 1;
+		}
+		return count;
 	}
 
 	async getUsersGroupBadgesBatch(userIds) {

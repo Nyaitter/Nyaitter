@@ -1444,6 +1444,13 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(groups) ? groups.map((group) => ({ ...normalizeGroup(group), membership: normalizeGroupMembership(group.membership) })) : [];
 	}
 
+	async countUserGroups(userId, { status = 'active' } = {}) {
+		const result = await this._read(this._query(`/users/${requireId(userId, 'userId')}/groups/count`, {
+			status,
+		}), { cacheSeconds: 0 });
+		return Number(result?.count) || 0;
+	}
+
 	async getMutualUserGroups(userId1, userId2, { limit = 100, offset = 0 } = {}) {
 		const u1 = requireId(userId1, 'userId1');
 		const u2 = requireId(userId2, 'userId2');
@@ -1454,6 +1461,16 @@ class D1Adapter extends DatabaseAdapter {
 			offset: Math.max(0, Number(offset) || 0),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(groups) ? groups.map(normalizeGroup) : [];
+	}
+
+	async countMutualUserGroups(userId1, userId2) {
+		const u1 = requireId(userId1, 'userId1');
+		const u2 = requireId(userId2, 'userId2');
+		if (u1 === u2) return this.countUserGroups(u1, { status: 'active' });
+		const result = await this._read(this._query(`/users/${u1}/mutual-groups/count`, {
+			targetUserId: u2,
+		}), { cacheSeconds: 0 });
+		return Number(result?.count) || 0;
 	}
 
 	async getUserBootstrapData(userId, notificationLimit = 200) {

@@ -3016,6 +3016,14 @@ export default {
 				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), membership: normalizeGroupMembershipRow({ group_id: row.id, user_id: userId, role_id: row.membership_role_id, status: row.membership_status, joined_at: row.membership_joined_at }) })));
 			}
 
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const status = String(url.searchParams.get('status') || 'active');
+				const row = await db.prepare(`SELECT COUNT(*) AS count
+					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = ? AND g.deleted_at IS NULL`).bind(userId, status).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups$/)) {
 				const userId1 = Number(pathname.split('/')[2]);
 				const userId2 = Number(url.searchParams.get('targetUserId') || 0);
@@ -3030,6 +3038,18 @@ export default {
 					WHERE g.deleted_at IS NULL
 					ORDER BY g.created_at DESC LIMIT ? OFFSET ?`).bind(userId1, userId2, limit, offset).all();
 				return json((results || []).map(normalizeGroupRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups\/count$/)) {
+				const userId1 = Number(pathname.split('/')[2]);
+				const userId2 = Number(url.searchParams.get('targetUserId') || 0);
+				if (!userId1 || !userId2) return json({ count: 0 });
+				const row = await db.prepare(`SELECT COUNT(*) AS count
+					FROM groups g
+					JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = ? AND gm1.status = 'active'
+					JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = ? AND gm2.status = 'active'
+					WHERE g.deleted_at IS NULL`).bind(userId1, userId2).first();
+				return json({ count: Number(row?.count || 0) });
 			}
 
 			// ==================== NyaitterConnect ====================

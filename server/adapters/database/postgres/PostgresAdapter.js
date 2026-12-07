@@ -2673,6 +2673,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
+	async countUserGroups(userId, { status = 'active' } = {}) {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count
+			FROM group_memberships gm
+			JOIN groups g ON g.id = gm.group_id
+			WHERE gm.user_id = $1 AND gm.status = $2 AND g.deleted_at IS NULL`,
+			[Number(userId), String(status)],
+		);
+		return Number(rows[0]?.count || 0);
+	}
+
 	async getMutualUserGroups(userId1, userId2, { limit = 100, offset = 0 } = {}) {
 		const u1 = Number(userId1);
 		const u2 = Number(userId2);
@@ -2695,6 +2706,23 @@ class PostgresAdapter extends DatabaseAdapter {
 			[u1, u2, safeLimit, safeOffset],
 		);
 		return rows.map(normalizeGroupRow);
+	}
+
+	async countMutualUserGroups(userId1, userId2) {
+		const u1 = Number(userId1);
+		const u2 = Number(userId2);
+		if (!Number.isSafeInteger(u1) || !Number.isSafeInteger(u2) || u1 <= 0 || u2 <= 0) return 0;
+		if (u1 === u2) return this.countUserGroups(u1, { status: 'active' });
+
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count
+			FROM groups g
+			JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = $1 AND gm1.status = 'active'
+			JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = $2 AND gm2.status = 'active'
+			WHERE g.deleted_at IS NULL`,
+			[u1, u2],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	_getGroupBadgesCache() {
