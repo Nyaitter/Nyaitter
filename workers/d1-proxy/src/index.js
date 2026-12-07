@@ -1958,7 +1958,7 @@ export default {
 				const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 				const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
-				const queryPattern = `%${q.toLowerCase()}%`;
+				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 				const digits = q.replace(/^#/, '').replace(/\D/g, '');
 				const fetchLimit = limit + 1;
 
@@ -1968,11 +1968,11 @@ export default {
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
 						 WHERE id > ? AND (
-						    LOWER(COALESCE(name, '')) LIKE ?
-						    OR LOWER(COALESCE(handle, '')) LIKE ?
-						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
-						    OR LOWER(COALESCE(bio, '')) LIKE ?
-						    OR CAST(id AS TEXT) LIKE ?
+						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
+						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
 						 )
 						 ORDER BY id ASC LIMIT ?`;
 					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
@@ -1980,11 +1980,11 @@ export default {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
-						 WHERE LOWER(COALESCE(name, '')) LIKE ?
-						    OR LOWER(COALESCE(handle, '')) LIKE ?
-						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
-						    OR LOWER(COALESCE(bio, '')) LIKE ?
-						    OR CAST(id AS TEXT) LIKE ?
+						 WHERE LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
+						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
 						 ORDER BY id ASC LIMIT ? OFFSET ?`;
 					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
 				}

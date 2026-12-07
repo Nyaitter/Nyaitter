@@ -46,6 +46,84 @@ const STANDARD_SCOPES = {
     description: '通知一覧を確認します。',
     defaultRequired: false,
   },
+  'users:read': {
+    id: 'users:read',
+    name: 'ユーザーの閲覧',
+    description: 'ユーザーの検索やフォロー関係を閲覧します。',
+    defaultRequired: false,
+  },
+  'users:write': {
+    id: 'users:write',
+    name: 'フォロー・ブロックの変更',
+    description: 'あなたのアカウントからユーザーのフォローやブロックを変更します。',
+    defaultRequired: false,
+  },
+  'groups:read': {
+    id: 'groups:read',
+    name: 'グループの閲覧',
+    description: 'グループとそのメンバーを閲覧します。',
+    defaultRequired: false,
+  },
+  'groups:write': {
+    id: 'groups:write',
+    name: 'グループの変更',
+    description: 'あなたのアカウントからグループの作成・編集・参加・脱退を行います。',
+    defaultRequired: false,
+  },
+  'hub:read': {
+    id: 'hub:read',
+    name: 'NyaitterHub の閲覧',
+    description: 'NyaitterHub のカスタム絵文字やテーマを閲覧します。',
+    defaultRequired: false,
+  },
+  'hub:write': {
+    id: 'hub:write',
+    name: 'NyaitterHub への公開・変更',
+    description: 'あなたのアカウントからカスタム絵文字やテーマの公開・編集・いいねを行います。',
+    defaultRequired: false,
+  },
+  'notes:read': {
+    id: 'notes:read',
+    name: 'コミュニティノートの閲覧',
+    description: 'コミュニティノートを閲覧します。',
+    defaultRequired: false,
+  },
+  'notes:write': {
+    id: 'notes:write',
+    name: 'コミュニティノートの作成・評価',
+    description: 'あなたのアカウントからコミュニティノートの作成と評価を行います。',
+    defaultRequired: false,
+  },
+  'spaces:read': {
+    id: 'spaces:read',
+    name: 'スペース・ステージの閲覧',
+    description: 'スペース、チャンネル、ステージを閲覧します。',
+    defaultRequired: false,
+  },
+  'spaces:write': {
+    id: 'spaces:write',
+    name: 'スペース・ステージの変更',
+    description: 'あなたのアカウントからスペースやステージの作成・編集・参加を行います。',
+    defaultRequired: false,
+  },
+  'spaces:use': {
+    id: 'spaces:use',
+    name: 'スペース・通話の利用',
+    description: 'あなたのアカウントからスペースの通話やステージに参加します。',
+    defaultRequired: false,
+  },
+  'verification:read': {
+    id: 'verification:read',
+    name: '認証申請の閲覧',
+    description: 'あなたの認証申請の状態を閲覧します。',
+    defaultRequired: false,
+  },
+  'verification:write': {
+    id: 'verification:write',
+    name: '認証申請の送信',
+    description: 'あなたのアカウントから認証申請を送信します。',
+    defaultRequired: false,
+  },
   'connect:use': {
     id: 'connect:use',
     name: 'NyaitterConnect の利用',
@@ -74,6 +152,18 @@ STANDARD_SCOPES['write:posts'] = { ...STANDARD_SCOPES['posts:write'], id: 'write
 STANDARD_SCOPES['read:dm'] = { ...STANDARD_SCOPES['dm:read'], id: 'read:dm' };
 STANDARD_SCOPES['write:dm'] = { ...STANDARD_SCOPES['dm:write'], id: 'write:dm' };
 STANDARD_SCOPES['read:notifications'] = { ...STANDARD_SCOPES['notifications:read'], id: 'read:notifications' };
+STANDARD_SCOPES['read:users'] = { ...STANDARD_SCOPES['users:read'], id: 'read:users' };
+STANDARD_SCOPES['write:users'] = { ...STANDARD_SCOPES['users:write'], id: 'write:users' };
+STANDARD_SCOPES['read:groups'] = { ...STANDARD_SCOPES['groups:read'], id: 'read:groups' };
+STANDARD_SCOPES['write:groups'] = { ...STANDARD_SCOPES['groups:write'], id: 'write:groups' };
+STANDARD_SCOPES['read:hub'] = { ...STANDARD_SCOPES['hub:read'], id: 'read:hub' };
+STANDARD_SCOPES['write:hub'] = { ...STANDARD_SCOPES['hub:write'], id: 'write:hub' };
+STANDARD_SCOPES['read:notes'] = { ...STANDARD_SCOPES['notes:read'], id: 'read:notes' };
+STANDARD_SCOPES['write:notes'] = { ...STANDARD_SCOPES['notes:write'], id: 'write:notes' };
+STANDARD_SCOPES['read:spaces'] = { ...STANDARD_SCOPES['spaces:read'], id: 'read:spaces' };
+STANDARD_SCOPES['write:spaces'] = { ...STANDARD_SCOPES['spaces:write'], id: 'write:spaces' };
+STANDARD_SCOPES['read:verification'] = { ...STANDARD_SCOPES['verification:read'], id: 'read:verification' };
+STANDARD_SCOPES['write:verification'] = { ...STANDARD_SCOPES['verification:write'], id: 'write:verification' };
 
 class NyaitterAuthManager {
   constructor({ dbAdapter = null } = {}) {

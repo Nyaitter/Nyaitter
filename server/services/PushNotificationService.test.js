@@ -16,7 +16,7 @@ require.cache[webpushPath] = {
 
 const PushNotificationService = require('./PushNotificationService');
 
-function makeService({ activeSession = false } = {}) {
+function makeService({ activeSession = false, resolveEndpointAgent = async () => ({}) } = {}) {
   const dbAdapter = {
     async getPushSubscriptions(userId) {
       return [{
@@ -39,6 +39,7 @@ function makeService({ activeSession = false } = {}) {
       vapidPrivateKey: 'private-key',
     },
     realtime: { hasActiveSession: () => activeSession },
+    resolveEndpointAgent,
   });
 }
 
@@ -124,6 +125,19 @@ test('aggregated like push names the two latest actors and the remaining count',
   });
   assert.equal(result.delivered, 1);
   assert.equal(sent[0].payload.title, '@三人目 さん、@二人目 さん、他1人があなたのポストにいいねしました。');
+});
+
+test('push is skipped when the endpoint does not resolve to a public address', async () => {
+  sent.length = 0;
+  const service = makeService({ resolveEndpointAgent: async () => null });
+  const result = await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: 'hi' },
+  });
+  assert.equal(result.delivered, 0);
+  assert.equal(result.skipped, 1);
+  assert.equal(sent.length, 0);
 });
 
 test('disabled push service sends nothing', async () => {

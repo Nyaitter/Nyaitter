@@ -847,6 +847,11 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   const moderatedPost = updated || post;
   timelineCacheManager.updatePost(moderatedPost);
   try {
+    await context.realtime?.revalidatePostSubscriptions?.(postId, context.db);
+  } catch (error) {
+    console.warn('[post-actions] post subscription revalidation failed:', error.message);
+  }
+  try {
     context.realtime?.publishPostUpdated?.(postId);
   } catch (error) {
     console.warn('[post-actions] post update realtime delivery failed:', error.message);

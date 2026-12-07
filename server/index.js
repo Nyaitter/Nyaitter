@@ -53,6 +53,7 @@ const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter } = r
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
+const { filterViewablePosts } = require('./utils/postVisibility');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
 const PushNotificationService = require('./services/PushNotificationService');
 const { ModerationReportService } = require('./services/ModerationReportService');
@@ -477,7 +478,19 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
     if (!message || typeof message.type !== 'string') return;
 
     if (message.type === 'posts:subscribe') {
-        realtimeConnections.setPostSubscriptions(userId, webSocket, message.post_ids);
+        // 購読は接続者が表示できるポストだけに限る。
+        const db = app.locals.dbAdapter;
+        const requestedIds = (Array.isArray(message.post_ids) ? message.post_ids : [])
+            .map(Number)
+            .filter((postId) => Number.isInteger(postId) && postId > 0)
+            .slice(0, 500);
+        if (!db || typeof db.getPostsByIds !== 'function' || requestedIds.length === 0) {
+            realtimeConnections.setPostSubscriptions(userId, webSocket, []);
+            return;
+        }
+        const posts = await db.getPostsByIds(requestedIds).catch(() => []);
+        const viewable = await filterViewablePosts(db, posts, userId).catch(() => []);
+        realtimeConnections.setPostSubscriptions(userId, webSocket, viewable.map((post) => post.id));
         return;
     }
 
@@ -573,10 +586,30 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                     webSocket.send(JSON.stringify({ type: message.type?.startsWith('call:') ? 'call:error' : 'space:error', request_id: message.request_id, message: '現在のアカウント状態ではこの機能を利用できません' }));
                     return;
                 }
-                await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
+                // アプリトークンのスペース・通話メッセージは spaces:use の承認が要る。
+                const isVoiceMessage = typeof message.type === 'string'
+                    && (message.type.startsWith('call:') || message.type.startsWith('space:'));
+                let voiceAllowed = true;
+                if (isVoiceMessage && principal.tokenType === 'app') {
+                    const scopes = Array.isArray(principal.scopes) ? principal.scopes : [];
+                    voiceAllowed = scopes.includes('*')
+                        || scopes.includes('spaces:use')
+                        || scopes.includes('spaces:write')
+                        || scopes.includes('write:spaces');
+                    if (!voiceAllowed) {
+                        webSocket.send(JSON.stringify({
+                            type: message.type.startsWith('call:') ? 'call:error' : 'space:error',
+                            request_id: message.request_id,
+                            message: 'このアプリにはスペース・通話の利用が許可されていません。',
+                        }));
+                    }
+                }
+                if (voiceAllowed) {
+                    await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
+                }
                 if (!principal.guest && webSocket.readyState === 1) {
                     await handleRealtimeSubscriptionMessage(webSocket, userId, message);
-                    await handleRealtimeSpaceMessage(webSocket, userId, message);
+                    if (voiceAllowed) await handleRealtimeSpaceMessage(webSocket, userId, message);
                     await handleRealtimeConnectMessage(webSocket, principal, message);
                 }
             } catch (_) {
@@ -676,6 +709,25 @@ const APP_RESOURCE_SCOPES = {
     dm: { read: ['dm:read', 'read:dm'], write: ['dm:write', 'write:dm'] },
     notifications: { read: ['notifications:read', 'read:notifications'], write: ['notifications:read', 'read:notifications'] },
     uploads: { read: ['storage:access'], write: ['storage:access'] },
+    users: {
+        read: ['profile:read', 'read:profile', 'users:read', 'read:users'],
+        write: ['users:write', 'write:users'],
+    },
+    groups: { read: ['groups:read', 'read:groups'], write: ['groups:write', 'write:groups'] },
+    hub: { read: ['hub:read', 'read:hub'], write: ['hub:write', 'write:hub'] },
+    notes: { read: ['notes:read', 'read:notes'], write: ['notes:write', 'write:notes'] },
+    spaces: {
+        read: ['spaces:read', 'read:spaces', 'spaces:use'],
+        write: ['spaces:write', 'write:spaces', 'spaces:use'],
+    },
+    calls: {
+        read: ['spaces:read', 'read:spaces', 'spaces:use'],
+        write: ['spaces:write', 'write:spaces', 'spaces:use'],
+    },
+    'verification-applications': {
+        read: ['verification:read', 'read:verification'],
+        write: ['verification:write', 'write:verification'],
+    },
 };
 
 function createAppScopeGuard(resourcePath) {
@@ -709,6 +761,10 @@ const appScopeGuards = {};
 for (const resourcePath of Object.keys(APP_RESOURCE_SCOPES)) {
     appScopeGuards[resourcePath] = createAppScopeGuard(resourcePath);
 }
+
+// コミュニティノートのルーターはルート直下に載るため、/notes 配下だけを先に絞る。
+app.use(apiPath('/notes'), appScopeGuards.notes);
+app.use(apiPath('/api/notes'), appScopeGuards.notes);
 
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';

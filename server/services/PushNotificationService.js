@@ -1,6 +1,6 @@
 const webpush = require('web-push');
 const config = require('../config');
-const { isAllowedPushEndpoint } = require('../utils/pushEndpoint');
+const { isAllowedPushEndpoint, resolvePushEndpointAgent } = require('../utils/pushEndpoint');
 const { getApiPublicUrl } = require('../utils/nyaitterAddress');
 const { getNotificationText, getNotificationActionText, getNotificationBodyText, getNotificationTargetHash } = require('../utils/notification');
 
@@ -25,10 +25,11 @@ function getPushIconUrl(notification, publicUrl = null) {
 }
 
 class PushNotificationService {
-  constructor({ dbAdapter, pushConfig = {}, realtime = null }) {
+  constructor({ dbAdapter, pushConfig = {}, realtime = null, resolveEndpointAgent = null }) {
     this.dbAdapter = dbAdapter;
     this.config = pushConfig;
     this.realtime = realtime;
+    this.resolveEndpointAgent = resolveEndpointAgent || resolvePushEndpointAgent;
     this.enabled = Boolean(
       pushConfig.vapidSubject
       && pushConfig.vapidPublicKey
@@ -146,12 +147,20 @@ class PushNotificationService {
         return;
       }
 
+      // 送信先ホストの解決先が公開アドレスでない購読には送らない。
+      const agent = await this.resolveEndpointAgent(subscription.endpoint).catch(() => null);
+      if (!agent) {
+        result.skipped += 1;
+        return;
+      }
+
       try {
         await webpush.sendNotification(subscription, payload, {
           TTL: 300,
           urgency: 'normal',
           timeout: 10000,
           topic,
+          agent,
         });
         result.delivered += 1;
       } catch (error) {

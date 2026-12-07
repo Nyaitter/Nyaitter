@@ -148,6 +148,16 @@ async function deleteOwnedImposterAccounts(req, db, storage, parentId) {
 	}
 }
 
+// フォロー・ブロック・公開範囲の変更で、見られなくなったポストの購読を外す。
+function revalidateAuthorPostSubscriptions(req, authorIds) {
+	const realtime = req.app?.locals?.realtime;
+	if (!realtime || typeof realtime.revalidateAuthorPostSubscriptions !== 'function') return;
+	const db = getDbAdapter(req);
+	for (const authorId of new Set(authorIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))) {
+		Promise.resolve(realtime.revalidateAuthorPostSubscriptions(authorId, db)).catch(() => {});
+	}
+}
+
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
 }
@@ -989,6 +999,7 @@ router.post({
 				await assertAuthenticatedUserAccess(req, db, ['write']);
 				const result = await db.toggleFollow(followerId, followingId);
 				timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
+				revalidateAuthorPostSubscriptions(req, [followerId, followingId]);
 				if (result.following) {
 					await createNotificationIfAllowed(db, {
 						userId: followingId,
@@ -1005,6 +1016,7 @@ router.post({
 		}
 		const result = await db.toggleFollow(followerId, followingId);
 		timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
+		revalidateAuthorPostSubscriptions(req, [followerId, followingId]);
 
 			if (result.following) {
 				await createNotificationIfAllowed(db, {
@@ -1051,6 +1063,7 @@ router.post({
 		invalidateUserBriefCache(userId);
 		invalidateUserBriefCache(targetUserId);
 		timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
+		revalidateAuthorPostSubscriptions(req, [userId, targetUserId]);
 		res.json({
 			success: true,
 			blocked: result.blocked,
@@ -1387,8 +1400,10 @@ router.put({
 	}
 
 	let nextSettings = settings;
+	let previousLock = false;
 	if (settings !== undefined) {
 		const [current, profile] = await Promise.all([db.getUserById(userId), db.getReputationProfile(userId)]);
+		previousLock = Boolean(current?.settings?.lock);
 		const displayError = validateDisplaySettings(settings, actualRanks(profile));
 		if (displayError) errors.push(displayError);
 		if (settings.presence_text !== undefined) {
@@ -1437,6 +1452,12 @@ router.put({
 			for (const targetId of changedTargetIds) {
 				timelineCacheManager.invalidateRelationshipEntries(userId, targetId);
 			}
+			if (changedTargetIds.length > 0) {
+				revalidateAuthorPostSubscriptions(req, [userId, ...changedTargetIds]);
+			}
+		}
+		if (settings !== undefined && Boolean(updated.settings?.lock) && !previousLock) {
+			revalidateAuthorPostSubscriptions(req, [userId]);
 		}
 		timelineCacheManager.updatePostAuthor(userId, {
 			name: updated.name,

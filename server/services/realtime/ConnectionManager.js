@@ -2,6 +2,7 @@ const {
   getVisibleDmUnreadCount,
 } = require('../DmVisibilityService');
 const { buildAffinityProfile } = require('../../utils/recommendation');
+const { canViewPost } = require('../../utils/postVisibility');
 const { genreAffinityKeys } = require('../PostGenreService');
 
 const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
@@ -557,6 +558,55 @@ class ConnectionManager {
     }
     if (next.size === 0) this.postSubscriptionsBySocket.delete(socket);
     else this.postSubscriptionsBySocket.set(socket, next);
+  }
+
+  _removePostSubscription(socket, postId) {
+    const sockets = this.socketsByPostId.get(postId);
+    if (sockets) {
+      sockets.delete(socket);
+      if (sockets.size === 0) this.socketsByPostId.delete(postId);
+    }
+    const postIds = this.postSubscriptionsBySocket.get(socket);
+    if (postIds) {
+      postIds.delete(postId);
+      if (postIds.size === 0) this.postSubscriptionsBySocket.delete(socket);
+    }
+  }
+
+  /** ポストの公開範囲が変わったときに、そのポストの購読を見直す。 */
+  async revalidatePostSubscriptions(postId, dbAdapter) {
+    const normalizedPostId = Number(postId);
+    if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || !dbAdapter) return 0;
+    const sockets = this.socketsByPostId.get(normalizedPostId);
+    if (!sockets || sockets.size === 0) return 0;
+    const posts = await dbAdapter.getPostsByIds([normalizedPostId]).catch(() => []);
+    const post = Array.isArray(posts) ? posts[0] : null;
+    let removed = 0;
+    for (const socket of Array.from(sockets)) {
+      const userId = this.userIdBySocket.get(socket);
+      if (userId === undefined) continue;
+      const viewable = post ? await canViewPost(dbAdapter, post, userId).catch(() => false) : false;
+      if (viewable) continue;
+      this._removePostSubscription(socket, normalizedPostId);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  /** 投稿者の公開範囲が変わったときに、その投稿者のポストの購読を見直す。 */
+  async revalidateAuthorPostSubscriptions(authorId, dbAdapter) {
+    const normalizedAuthorId = Number(authorId);
+    if (!Number.isInteger(normalizedAuthorId) || normalizedAuthorId < 1 || !dbAdapter) return 0;
+    const subscribedPostIds = Array.from(this.socketsByPostId.keys());
+    if (subscribedPostIds.length === 0) return 0;
+    const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
+    let removed = 0;
+    for (const post of Array.isArray(posts) ? posts : []) {
+      const postAuthorId = Number(post?.userId ?? post?.user_id ?? post?.userid);
+      if (postAuthorId !== normalizedAuthorId) continue;
+      removed += await this.revalidatePostSubscriptions(post.id, dbAdapter);
+    }
+    return removed;
   }
 
   clearSocketSubscriptions(socket) {

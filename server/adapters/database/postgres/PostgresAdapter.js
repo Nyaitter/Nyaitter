@@ -1347,7 +1347,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
 		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
 		const digits = q.replace(/^#/, '').replace(/\D/g, '');
-		const pattern = `%${q}%`;
+		const pattern = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 
 		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
 		const values = [pattern];
