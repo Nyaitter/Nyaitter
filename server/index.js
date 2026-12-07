@@ -72,6 +72,7 @@ const PostActionQueue = require('./services/PostActionQueue');
 const ReadOnlyRequestQueue = require('./services/ReadOnlyRequestQueue');
 const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
+const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
@@ -127,6 +128,10 @@ const uploadsDir = path.isAbsolute(configuredUploadDir)
     : path.resolve(process.cwd(), configuredUploadDir);
 const userFilesEndpoint = config.userFiles?.endpoint;
 const userFilesPort = config.userFiles?.port;
+// 専用ポートの配信は、公開先がフルURLのときはそのパス部分で受ける。
+const userFilesMountPath = userFilesEndpoint && /^https?:\/\//i.test(userFilesEndpoint)
+    ? new URL(userFilesEndpoint).pathname || '/'
+    : userFilesEndpoint;
 const userFilesStaticOptions = {
     maxAge: '365d',
     etag: true,
@@ -1080,8 +1085,8 @@ if (hasStaticPage) {
 if (userFilesEndpoint && userFilesPort) {
     const userFilesApp = express();
     userFilesApp.disable('x-powered-by');
-    userFilesApp.use(userFilesEndpoint, resizedIconUpload);
-    userFilesApp.use(userFilesEndpoint, express.static(uploadsDir, userFilesStaticOptions));
+    userFilesApp.use(userFilesMountPath, resizedIconUpload);
+    userFilesApp.use(userFilesMountPath, express.static(uploadsDir, userFilesStaticOptions));
     userFilesServer = http.createServer(userFilesApp);
 }
 
@@ -1130,6 +1135,7 @@ let connectInstanceSweeper = null;
 let retentionSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
+let postExtractionSweep = null;
 let postEventOutbox = null;
 
 const pushNotificationService = new PushNotificationService({
@@ -1209,6 +1215,7 @@ async function startServer() {
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
     retentionSweeper = startRetentionSweeper(dbAdapter);
+    postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter);
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     operatorControl = await startOperatorControlServer({
