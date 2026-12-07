@@ -1010,10 +1010,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
-		if (missingIds.length > 0) {
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
 				'SELECT * FROM users WHERE id = ANY($1::int[])',
-				[missingIds],
+				[missingIds.slice(offset, offset + 500)],
 			);
 			for (const row of rows) {
 				const user = normalizeUserRow(row);
@@ -1032,14 +1032,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (ids.length === 0) return [];
 
-		const { rows } = await this.pool.query(
-			`SELECT id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image,
-					verify, admin, settings, block, shadow
-			 FROM users
-			 WHERE id = ANY($1::int[])`,
-			[ids],
-		);
-		return rows.map(normalizeUserRow).filter(Boolean);
+		const users = [];
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const { rows } = await this.pool.query(
+				`SELECT id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image,
+						verify, admin, settings, block, shadow
+				 FROM users
+				 WHERE id = ANY($1::int[])`,
+				[ids.slice(offset, offset + 500)],
+			);
+			users.push(...rows.map(normalizeUserRow).filter(Boolean));
+		}
+		return users;
 	}
 
 	_invalidateUserCache(userId) {
@@ -1388,9 +1392,60 @@ class PostgresAdapter extends DatabaseAdapter {
 		return slice;
 	}
 
-	async getAllUsers() {
-		const { rows } = await this.pool.query('SELECT * FROM users ORDER BY id ASC');
+	async getUsersByFlag(flag) {
+		if (!['admin', 'verify'].includes(flag)) return [];
+		const { rows } = await this.pool.query(
+			`SELECT * FROM users WHERE ${flag} = TRUE ORDER BY id ASC`,
+		);
 		return rows.map(normalizeUserRow);
+	}
+
+	async getImpostersByParentId(parentId) {
+		const id = Number(parentId);
+		if (!Number.isSafeInteger(id) || id <= 0) return [];
+		const { rows } = await this.pool.query(
+			`SELECT * FROM users
+			 WHERE (auth_provider = 'imposter'
+			    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter'))
+			   AND jsonb_typeof(settings -> 'imposter') = 'object'
+			   AND settings -> 'imposter' ->> 'parent_id' = $1
+			 ORDER BY id ASC`,
+			[String(id)],
+		);
+		return rows.map(normalizeUserRow);
+	}
+
+	async getImpostersRelatedToUserIds(userIds) {
+		const ids = [...new Set((userIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return [];
+		const users = [];
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const chunk = ids.slice(offset, offset + 500);
+			const { rows } = await this.pool.query(
+				`SELECT * FROM users
+				 WHERE (auth_provider = 'imposter'
+				    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter'))
+				   AND (
+				     id = ANY($1::int[])
+				     OR (jsonb_typeof(settings -> 'imposter') = 'object' AND (
+				       settings -> 'imposter' ->> 'parent_id' = ANY($2::text[])
+				       OR EXISTS (
+				         SELECT 1
+				         FROM jsonb_array_elements(
+				           CASE WHEN jsonb_typeof(settings -> 'imposter' -> 'members') = 'array'
+				                THEN settings -> 'imposter' -> 'members' ELSE '[]'::jsonb END
+				         ) AS member
+				         WHERE member ->> 'user_id' = ANY($2::text[])
+				       )
+				     ))
+				   )
+				 ORDER BY id ASC`,
+				[chunk, chunk.map(String)],
+			);
+			users.push(...rows.map(normalizeUserRow).filter(Boolean));
+		}
+		return users;
 	}
 
 	async getImposterUsers() {
@@ -1930,7 +1985,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getUserSessions(userId) {
 		const now = new Date().toISOString();
 		const { rows } = await this.pool.query(
-			`SELECT * FROM sessions WHERE user_id = $1 AND expires_at > $2 ORDER BY created_at DESC`,
+			`SELECT * FROM sessions WHERE user_id = $1 AND expires_at > $2 ORDER BY created_at DESC LIMIT 200`,
 			[Number(userId), now],
 		);
 		return rows.map(mapSession);
@@ -2254,7 +2309,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async listBlockedLoginIps(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT * FROM blocked_login_ips WHERE user_id = $1 ORDER BY created_at DESC',
+			'SELECT * FROM blocked_login_ips WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
 			[Number(userId)],
 		);
 		return rows.map(mapBlockedLoginIp);
@@ -2309,7 +2364,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getUserBotTokens(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT token_id, name, created_at, last_used_at FROM bot_tokens WHERE user_id = $1 ORDER BY created_at DESC',
+			'SELECT token_id, name, created_at, last_used_at FROM bot_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
 			[Number(userId)],
 		);
 		return rows.map((r) => ({
@@ -2378,7 +2433,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getUserAuthorizedApps(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT * FROM authorized_apps WHERE user_id = $1 ORDER BY created_at DESC',
+			'SELECT * FROM authorized_apps WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
 			[Number(userId)],
 		);
 		return rows.map((r) => this._mapAuthorizedApp(r));
@@ -2732,6 +2787,38 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(groupId)],
 		);
 		return rows.map(normalizeGroupRoleRow);
+	}
+
+	async getGroupRoleById(groupId, roleId) {
+		if (roleId == null) return null;
+		const { rows } = await this.pool.query(
+			'SELECT * FROM group_roles WHERE group_id = $1 AND id = $2 LIMIT 1',
+			[String(groupId), String(roleId)],
+		);
+		return normalizeGroupRoleRow(rows[0] || null);
+	}
+
+	// GroupService.hasPermission と同じ判定: アクティブなメンバーのうち、オーナー、
+	// または 'admin' か対象権限を持つロール（既定オーナーロールを除く）のメンバー。
+	async getGroupMemberIdsWithPermission(groupId, permission) {
+		const { rows } = await this.pool.query(
+			`SELECT gm.user_id
+			 FROM group_memberships gm
+			 JOIN groups g ON g.id = gm.group_id
+			 LEFT JOIN group_roles r ON r.id = gm.role_id AND r.group_id = gm.group_id
+			 WHERE gm.group_id = $1 AND gm.status = 'active' AND g.deleted_at IS NULL
+			   AND (
+			     g.owner_id = gm.user_id
+			     OR (
+			       NOT (COALESCE(r.is_system, FALSE) AND r.name = 'owner')
+			       AND r.permissions IS NOT NULL
+			       AND (r.permissions ? 'admin' OR r.permissions ? $2)
+			     )
+			   )
+			 ORDER BY gm.joined_at ASC NULLS LAST, gm.user_id ASC`,
+			[String(groupId), String(permission)],
+		);
+		return rows.map((row) => Number(row.user_id)).filter(Number.isInteger);
 	}
 
 	async updateGroupRole(roleId, fields) {
@@ -3135,6 +3222,30 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async countSpacesByOwner(ownerId) {
 		const { rows } = await this.pool.query('SELECT COUNT(*)::int AS count FROM spaces WHERE owner_id = $1', [Number(ownerId)]);
+		return Number(rows[0]?.count || 0);
+	}
+
+	async countGroupsByOwner(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT COUNT(*)::int AS count FROM groups WHERE owner_id = $1 AND deleted_at IS NULL',
+			[Number(userId)],
+		);
+		return Number(rows[0]?.count || 0);
+	}
+
+	// stage_settings は JSON.stringify された文字列で保存されるため、終了済み判定は文字列パターンで行う。
+	async countNonEndedStagesByOwner(ownerId) {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count
+			 FROM space_members sm
+			 JOIN spaces s ON s.id = sm.space_id
+			 WHERE sm.user_id = $1 AND sm.role = 'owner'
+			   AND NOT (
+			     s.stage_settings ~ '"version"\\s*:\\s*1'
+			     AND s.stage_settings ~ '"status"\\s*:\\s*"ended"'
+			   )`,
+			[Number(ownerId)],
+		);
 		return Number(rows[0]?.count || 0);
 	}
 
@@ -3741,13 +3852,13 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
-		if (missingIds.length > 0) {
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
 				`SELECT p.*, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
 				 FROM posts p
 				 LEFT JOIN users u ON u.id = p.user_id
 				 WHERE p.id = ANY($1::int[])`,
-				[missingIds],
+				[missingIds.slice(offset, offset + 500)],
 			);
 			for (const row of rows) {
 				const post = normalizePostRow(row);
@@ -6196,16 +6307,25 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map(normalizePostRow);
 	}
 
-	async getRepostsOfPost(postId, limit = 50) {
+	async hasRepostedPost(userId, postId) {
+		const { rows } = await this.pool.query(
+			'SELECT 1 AS hit FROM reposts WHERE user_id = $1 AND post_id = $2 LIMIT 1',
+			[Number(userId), Number(postId)],
+		);
+		return rows.length > 0;
+	}
+
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
 			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, r.created_at as reposted_at
 			 FROM reposts r
 			 JOIN users u ON u.id = r.user_id
 			 WHERE r.post_id = $1
 			 ORDER BY r.created_at DESC
-			 LIMIT $2`,
-			[Number(postId), safeLimit],
+			 LIMIT $2 OFFSET $3`,
+			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
 			user_id: Number(r.user_id),
@@ -6220,16 +6340,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getLikesOfPost(postId, limit = 50) {
+	async getLikesOfPost(postId, limit = 50, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
 			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, l.created_at as liked_at
 			 FROM likes l
 			 JOIN users u ON u.id = l.user_id
 			 WHERE l.post_id = $1
 			 ORDER BY l.created_at DESC
-			 LIMIT $2`,
-			[Number(postId), safeLimit],
+			 LIMIT $2 OFFSET $3`,
+			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
 			user_id: Number(r.user_id),
@@ -6268,14 +6389,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getQuotesOfPost(postId, limit = 50) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
 			`SELECT * FROM posts
 			 WHERE repost_to = $1 AND content IS NOT NULL AND content != ''
 			 ORDER BY created_at DESC
-			 LIMIT $2`,
-			[Number(postId), safeLimit],
+			 LIMIT $2 OFFSET $3`,
+			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map(normalizePostRow);
 	}
@@ -6496,8 +6618,8 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getGroupDmVisibilityDataForUser(userId) {
 		return this._cachedGroupDmRead(`visibility:${Number(userId)}`, async () => {
 			const { rows } = await this.pool.query(
-				`SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[]`,
-				[Number(userId)],
+				`SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
+				[Number(userId), String(userId)],
 			);
 			return rows.map((row) => ({
 				id: String(row.id),
@@ -6707,15 +6829,10 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getGroupDmUnreadCounts(userId) {
 		return this._cachedGroupDmRead(`unread-counts:${Number(userId)}`, async () => {
 			const { rows } = await this.pool.query(
-				'SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[]',
-				[Number(userId)],
+				`SELECT id, COALESCE((unread ->> $2)::int, 0) AS unread_count FROM group_dms WHERE member @> ARRAY[$1]::int[]`,
+				[Number(userId), String(userId)],
 			);
-			const counts = [];
-			for (const r of rows) {
-				const unread = typeof r.unread === 'object' && r.unread !== null ? r.unread : parseJsonSafe(r.unread, {});
-				counts.push({ dm_id: r.id, unread_count: Number(unread[String(userId)] || 0) });
-			}
-			return counts;
+			return rows.map((r) => ({ dm_id: r.id, unread_count: Number(r.unread_count || 0) }));
 		});
 	}
 
@@ -7479,15 +7596,41 @@ class PostgresAdapter extends DatabaseAdapter {
 		const status = options.status || 'assigned';
 		const limit = Math.max(1, Math.min(Number(options.limit) || 50, 100));
 		const offset = Math.max(0, Number(options.offset) || 0);
+		const targetKind = options.targetKind ? String(options.targetKind) : null;
+		const groupId = options.groupId != null ? String(options.groupId) : null;
 		const { rows } = await this.pool.query(
 			`SELECT * FROM moderation_reports
 			 WHERE assigned_admin_id = $1
 			   AND ($2::text IS NULL OR status = $2)
+			   AND ($5::text IS NULL OR target_kind = $5)
+			   AND ($6::text IS NULL OR COALESCE(target_snapshot->'post'->>'groupId', '') = $6)
 			 ORDER BY COALESCE(assigned_at, created_at) DESC, id DESC
 			 LIMIT $3 OFFSET $4`,
-			[Number(adminId), status || null, limit, offset],
+			[Number(adminId), status || null, limit, offset, targetKind, groupId],
 		);
 		return rows.map(normalizeModerationReportRow);
+	}
+
+	async getModerationReportSummaryForAdmin(adminId, options = {}) {
+		const status = options.status || 'assigned';
+		const { rows } = await this.pool.query(
+			`SELECT target_kind, COALESCE(target_snapshot->'post'->>'groupId', '') AS group_id, COUNT(*)::int AS total
+			 FROM moderation_reports
+			 WHERE assigned_admin_id = $1 AND ($2::text IS NULL OR status = $2)
+			 GROUP BY target_kind, group_id`,
+			[Number(adminId), status || null],
+		);
+		const byTargetKind = {};
+		const byGroup = {};
+		let total = 0;
+		for (const row of rows) {
+			const n = Number(row.total || 0);
+			total += n;
+			byTargetKind[row.target_kind || ''] = (byTargetKind[row.target_kind || ''] || 0) + n;
+			const key = row.group_id || '';
+			byGroup[key] = (byGroup[key] || 0) + n;
+		}
+		return { total, by_target_kind: byTargetKind, by_group: byGroup };
 	}
 
 	async getModerationAdminWorkloads(excludedAdminIds = []) {
@@ -7566,23 +7709,33 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 	}
 
-	async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null) {
+	async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null, limit = 100) {
 		const cutoffIso = toIsoString(cutoff);
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 100));
 		// lease は SQL 側で除外する。JS フィルタだと read→assign の窓で再割り当てが走り二重対応が残る。
 		const claimClause = claimStaleBeforeIso == null || claimStaleBeforeIso === ''
 			? ''
 			: 'AND (claimed_at IS NULL OR claimed_at <= $2::timestamptz)';
 		const values = claimClause
-			? [cutoffIso, toIsoString(claimStaleBeforeIso)]
-			: [cutoffIso];
+			? [cutoffIso, toIsoString(claimStaleBeforeIso), safeLimit]
+			: [cutoffIso, safeLimit];
 		const { rows } = await this.pool.query(
 			`SELECT * FROM moderation_reports
 			 WHERE status = 'assigned' AND assigned_at IS NOT NULL AND assigned_at <= $1::timestamptz
 			 ${claimClause}
-			 ORDER BY assigned_at ASC`,
+			 ORDER BY assigned_at ASC LIMIT $${values.length}`,
 			values,
 		);
 		return rows.map(normalizeModerationReportRow);
+	}
+
+	async countModerationReportsForAdmin(adminId, status = 'assigned') {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count FROM moderation_reports
+			 WHERE assigned_admin_id = $1 AND ($2::text IS NULL OR status = $2)`,
+			[Number(adminId), status || null],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	async getUnassignedModerationReports(limit = 100) {
@@ -7675,7 +7828,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(
 			`SELECT endpoint, expiration_time, p256dh, auth, session_token
 			 FROM push_subscriptions
-			 WHERE user_id = $1`,
+			 WHERE user_id = $1
+			 ORDER BY created_at DESC
+			 LIMIT 200`,
 			[Number(userId)],
 		);
 		return rows.map((row) => ({
@@ -8462,11 +8617,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._formatNote(rows[0], summary, tags, currentUserId);
 	}
 
-	async listNotesByPost(postId, currentUserId = null) {
+	async listNotesByPost(postId, currentUserId = null, { limit = 100, offset = 0 } = {}) {
 		const pId = Number(postId);
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows: noteRows } = await this.pool.query(
-			'SELECT * FROM community_notes WHERE post_id = $1 ORDER BY created_at DESC',
-			[pId],
+			'SELECT * FROM community_notes WHERE post_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+			[pId, safeLimit, safeOffset],
 		);
 		if (noteRows.length === 0) return [];
 		const noteIds = noteRows.map((r) => Number(r.id));
@@ -8710,6 +8867,51 @@ class PostgresAdapter extends DatabaseAdapter {
 				notified: Boolean(r.notified),
 				createdAt: toIsoString(r.created_at),
 			}));
+	}
+
+	async listNoteDistributionsByUserForNotes(userId, noteIds) {
+		const ids = [...new Set((noteIds || []).map(Number).filter(Number.isSafeInteger))];
+		if (ids.length === 0) return [];
+		const { rows } = await this.pool.query('SELECT note_id, user_id FROM note_distribution WHERE user_id=$1 AND note_id = ANY($2::int[])', [Number(userId), ids]);
+		return rows.map((r) => ({ noteId: Number(r.note_id), userId: Number(r.user_id) }));
+	}
+
+	async getNoteDistributionSummaryByNote(noteId) {
+		const { rows } = await this.pool.query('SELECT user_id FROM note_distribution WHERE note_id=$1', [Number(noteId)]);
+		const userIds = rows.map((r) => Number(r.user_id)).filter(Number.isSafeInteger);
+		return { count: userIds.length, userIds };
+	}
+
+	async hasUserEngagedWithPost(postId, userId) {
+		const { rows } = await this.pool.query(
+			`SELECT 1 AS hit FROM (
+				SELECT user_id FROM likes WHERE post_id = $1 AND user_id = $2
+				UNION SELECT user_id FROM stars WHERE post_id = $1 AND user_id = $2
+				UNION SELECT user_id FROM reposts WHERE post_id = $1 AND user_id = $2
+				UNION SELECT user_id FROM posts WHERE reply_to = $1 AND user_id = $2
+			) engaged LIMIT 1`,
+			[Number(postId), Number(userId)],
+		);
+		return rows.length > 0;
+	}
+
+	async getCommonFollowIds(userId, otherUserId) {
+		const data = await this.getCommonFollowData(userId, otherUserId);
+		return data.commonIds;
+	}
+
+	async getCommonFollowData(userId, otherUserId) {
+		const { rows } = await this.pool.query(
+			`SELECT f1.following_id FROM follows f1 JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = $2 WHERE f1.follower_id = $1`,
+			[Number(userId), Number(otherUserId)],
+		);
+		const commonIds = rows.map((r) => Number(r.following_id)).filter(Number.isSafeInteger);
+		const { rows: counts } = await this.pool.query(
+			'SELECT follower_id, COUNT(*)::int AS total FROM follows WHERE follower_id = ANY($1::int[]) GROUP BY follower_id',
+			[[Number(userId), Number(otherUserId)]],
+		);
+		const totals = new Map(counts.map((r) => [Number(r.follower_id), Number(r.total)]));
+		return { commonIds, userCount: totals.get(Number(userId)) || 0, authorCount: totals.get(Number(otherUserId)) || 0 };
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {

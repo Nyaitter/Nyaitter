@@ -40,11 +40,12 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 			return { error: '対象の投稿が見つからないか、自分の投稿ではありません。' };
 		}
 		if (type === 'repost') {
-			const reposts = db.getReposts ? await db.getReposts(senderId) : [];
-			const reposted = reposts.some((row) => {
-				const ref = Number(row.repostOf ?? row.repost_to ?? row.repostTo ?? row.post_id ?? row.postId);
-				return ref === Number(target.id);
-			});
+			const reposted = typeof db.hasRepostedPost === 'function'
+				? await db.hasRepostedPost(senderId, target.id)
+				: (db.getReposts ? await db.getReposts(senderId) : []).some((row) => {
+					const ref = Number(row.repostOf ?? row.repost_to ?? row.repostTo ?? row.post_id ?? row.postId);
+					return ref === Number(target.id);
+				});
 			if (!reposted) {
 				return { error: 'この投稿をリポストした実績がありません。' };
 			}

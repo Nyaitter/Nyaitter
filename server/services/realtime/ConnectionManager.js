@@ -667,19 +667,6 @@ class ConnectionManager {
         recipientIds = Array.isArray(snapshot?.followerIds)
           ? snapshot.followerIds.map(Number).filter(Number.isInteger)
           : [];
-      } else if (typeof dbAdapter.getFollowIds === 'function') {
-        // 一括取得が無い場合はフォロー一覧から該当者を求める。
-        const following = await Promise.all(
-          connectedUserIds.map(async (recipientId) => ({
-            recipientId,
-            followingIds: await dbAdapter.getFollowIds(recipientId),
-          })),
-        );
-        recipientIds = following
-          .filter(({ followingIds }) =>
-            (followingIds || []).some((id) => Number(id) === authorId),
-          )
-          .map(({ recipientId }) => recipientId);
       }
     } catch (error) {
       console.warn('[realtime] Failed to determine post recipients:', error.message);

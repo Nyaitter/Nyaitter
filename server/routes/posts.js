@@ -1565,6 +1565,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
 	if (!postId) {
 		return res.status(400).json({ error: 'Invalid post id' });
@@ -1576,7 +1577,7 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const quotePosts = await db.getQuotesOfPost(postId, limit);
+		const quotePosts = await db.getQuotesOfPost(postId, limit, offset);
 		const serializedQuotes = await serializePostsBatch(db, quotePosts, currentUserId, getPublicUrl(req));
 		res.json({ quotes: serializedQuotes });
 	} catch (err) {
@@ -1593,6 +1594,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
 	if (!postId) {
 		return res.status(400).json({ error: 'Invalid post id' });
@@ -1604,7 +1606,7 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const reposts = await db.getRepostsOfPost(postId, limit);
+		const reposts = await db.getRepostsOfPost(postId, limit, offset);
 		res.json({ reposts });
 	} catch (err) {
 		console.error('[posts] reposts list error:', err);
@@ -1620,6 +1622,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
 	if (!postId) {
 		return res.status(400).json({ error: 'Invalid post id' });
@@ -1635,7 +1638,7 @@ router.get({
 		if (!isAuthor) {
 			return res.status(403).json({ error: 'いいね一覧の閲覧権限がありません' });
 		}
-		const likes = await db.getLikesOfPost(postId, limit);
+		const likes = await db.getLikesOfPost(postId, limit, offset);
 		if (currentUserId && likes.length > 0) {
 			const { followerIds } = await getFollowRelationshipSnapshot(
 				db,

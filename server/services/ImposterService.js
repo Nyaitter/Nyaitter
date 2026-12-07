@@ -105,17 +105,26 @@ async function listImposters(db) {
   if (typeof db.getImposterUsers === 'function') {
     return db.getImposterUsers();
   }
-  const users = await db.getAllUsers();
-  return (users || []).filter(isImposter);
+  return [];
 }
 
 async function listOwnedImposters(db, parentId) {
   const normalizedParentId = normalizeUserId(parentId);
   if (!normalizedParentId) return [];
+  if (typeof db.getImpostersByParentId === 'function') {
+    return db.getImpostersByParentId(normalizedParentId);
+  }
   const imposters = await listImposters(db);
   return imposters.filter(
     (imposter) => getImposterMetadata(imposter)?.parent_id === normalizedParentId,
   );
+}
+
+async function listRelatedImposters(db, userIds) {
+  if (typeof db.getImpostersRelatedToUserIds === 'function') {
+    return db.getImpostersRelatedToUserIds(userIds);
+  }
+  return listImposters(db);
 }
 
 async function resolveStoragePoolUserIds(db, userId) {
@@ -141,7 +150,7 @@ async function listAccessibleImposters(db, operatorId) {
   const operatorMetadata = getImposterMetadata(operatorUser);
   const effectiveParentId = operatorMetadata?.parent_id || normalizedOperatorId;
 
-  const imposters = await listImposters(db);
+  const imposters = await listRelatedImposters(db, [effectiveParentId, normalizedOperatorId]);
   const accessible = [];
   for (const imposter of imposters) {
     const metadata = getImposterMetadata(imposter);
@@ -157,7 +166,15 @@ async function listAccessibleImpostersForOperators(db, operatorIds) {
   const normalizedOperatorIds = [...new Set((operatorIds || []).map(normalizeUserId).filter(Boolean))];
   if (normalizedOperatorIds.length === 0) return new Map();
 
-  const imposters = await listImposters(db);
+  const operators = await db.getUsersByIds(normalizedOperatorIds);
+  const operatorMap = new Map(operators.map((user) => [Number(user.id), user]));
+
+  const relatedIds = new Set(normalizedOperatorIds);
+  for (const operatorId of normalizedOperatorIds) {
+    const operatorMetadata = getImposterMetadata(operatorMap.get(operatorId));
+    relatedIds.add(operatorMetadata?.parent_id || operatorId);
+  }
+  const imposters = await listRelatedImposters(db, [...relatedIds]);
   const result = new Map();
   if (!imposters || imposters.length === 0) {
     for (const operatorId of normalizedOperatorIds) {
@@ -165,9 +182,6 @@ async function listAccessibleImpostersForOperators(db, operatorIds) {
     }
     return result;
   }
-
-  const operators = await db.getUsersByIds(normalizedOperatorIds);
-  const operatorMap = new Map(operators.map((user) => [Number(user.id), user]));
 
   for (const operatorId of normalizedOperatorIds) {
     const operatorUser = operatorMap.get(operatorId) || await db.getUserById(operatorId);

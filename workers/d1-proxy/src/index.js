@@ -1347,7 +1347,7 @@ export default {
 				const userId = Number(pathname.split('/')[2]);
 				const now = new Date().toISOString();
 				const { results } = await db.prepare(
-					`SELECT * FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`
+					`SELECT * FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 200`
 				).bind(userId, now).all();
 				return json(results || []);
 			}
@@ -1677,7 +1677,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/blocked-login-ips$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT * FROM blocked_login_ips WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const { results } = await db.prepare('SELECT * FROM blocked_login_ips WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((row) => ({
 					userId: Number(row.user_id),
 					ipHash: row.ip_hash,
@@ -1720,7 +1720,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/bot-tokens$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT * FROM bot_tokens WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const { results } = await db.prepare('SELECT * FROM bot_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((r) => ({ tokenId: r.token_id, name: r.name, createdAt: r.created_at, lastUsedAt: r.last_used_at })));
 			}
 
@@ -1762,7 +1762,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/authorized-apps$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT * FROM authorized_apps WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const { results } = await db.prepare('SELECT * FROM authorized_apps WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((row) => ({ ...row, scopes: parseJsonSafe(row.scopes, []) })));
 			}
 
@@ -2025,9 +2025,60 @@ export default {
 				return json((results || []).map(normalizeUserRow));
 			}
 
-			if (method === 'GET' && pathname === '/users') {
-				const { results } = await db.prepare('SELECT * FROM users ORDER BY id ASC').all();
+			if (method === 'GET' && pathname === '/users/by-flag') {
+				const field = url.searchParams.get('field');
+				if (!['admin', 'verify'].includes(field)) return badRequest('Invalid field');
+				const { results } = await db.prepare(`SELECT * FROM users WHERE ${field} = 1 ORDER BY id ASC`).all();
 				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'GET' && pathname === '/users/recommended') {
+				const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 3) || 3, 1), 100);
+				const excludedRaw = url.searchParams.get('excludedUserId');
+				const excludedId = excludedRaw != null && Number.isSafeInteger(Number(excludedRaw)) ? Number(excludedRaw) : null;
+				const stmt = excludedId != null
+					? db.prepare('SELECT * FROM users WHERE id <> ? ORDER BY created_at DESC, id ASC LIMIT ?').bind(excludedId, limit)
+					: db.prepare('SELECT * FROM users ORDER BY created_at DESC, id ASC LIMIT ?').bind(limit);
+				const { results } = await stmt.all();
+				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/imposters\/by-parent\/(\d+)$/)) {
+				const parentId = Number(pathname.split('/')[4]);
+				const { results } = await db.prepare(`SELECT * FROM users
+					WHERE (auth_provider = 'imposter'
+					   OR (settings IS NOT NULL AND json_valid(settings) = 1 AND json_extract(settings, '$.imposter') IS NOT NULL))
+					  AND CAST(json_extract(settings, '$.imposter.parent_id') AS INTEGER) = ?
+					ORDER BY id ASC`).bind(parentId).all();
+				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'POST' && pathname === '/users/imposters/related') {
+				const body = await request.json();
+				const ids = (Array.isArray(body.ids) ? body.ids : []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+				if (ids.length === 0) return json([]);
+				const users = [];
+				for (let offset = 0; offset < ids.length; offset += 500) {
+					const chunk = ids.slice(offset, offset + 500);
+					const placeholders = chunk.map(() => '?').join(', ');
+					const { results } = await db.prepare(`SELECT * FROM users
+						WHERE (auth_provider = 'imposter'
+						   OR (settings IS NOT NULL AND json_valid(settings) = 1 AND json_extract(settings, '$.imposter') IS NOT NULL))
+						  AND (
+						    id IN (${placeholders})
+						    OR CAST(json_extract(settings, '$.imposter.parent_id') AS INTEGER) IN (${placeholders})
+						    OR EXISTS (
+						      SELECT 1 FROM json_each(
+						        CASE WHEN json_type(settings, '$.imposter.members') = 'array'
+						             THEN json_extract(settings, '$.imposter.members') ELSE '[]' END
+						      ) AS member
+						      WHERE CAST(json_extract(member.value, '$.user_id') AS INTEGER) IN (${placeholders})
+						    )
+						  )
+						ORDER BY id ASC`).bind(...chunk, ...chunk, ...chunk).all();
+					users.push(...(results || []));
+				}
+				return json(users.map(normalizeUserRow));
 			}
 
 			if (method === 'GET' && pathname === '/users/imposters') {
@@ -2462,12 +2513,13 @@ export default {
 						? null
 						: String(body.claimStaleBefore);
 					const claimClause = claimStaleBefore ? 'AND (claimed_at IS NULL OR claimed_at <= ?)' : '';
-					const bindings = claimStaleBefore ? [cutoff, claimStaleBefore] : [cutoff];
+					const limit = Math.max(1, Math.min(Number(body.limit) || 100, 100));
+					const bindings = claimStaleBefore ? [cutoff, claimStaleBefore, limit] : [cutoff, limit];
 					const { results } = await db.prepare(
 						`SELECT * FROM moderation_reports
 						 WHERE status = 'assigned' AND assigned_at IS NOT NULL AND assigned_at <= ?
 						 ${claimClause}
-						 ORDER BY assigned_at ASC`
+						 ORDER BY assigned_at ASC LIMIT ?`
 					).bind(...bindings).all();
 					return json((results || []).map(normalizeModerationReportRow));
 				}
@@ -2482,16 +2534,43 @@ export default {
 					return json((results || []).map(normalizeModerationReportRow));
 				}
 
+				if (method === 'GET' && pathname.match(/^\/moderation-reports\/admin\/(\d+)\/summary$/)) {
+					const adminId = Number(pathname.split('/')[3]);
+					const status = url.searchParams.get('status') || 'assigned';
+					const { results } = await db.prepare(
+						`SELECT target_kind, COALESCE(json_extract(target_snapshot, '$.post.groupId'), '') AS group_id, COUNT(*) AS total
+						 FROM moderation_reports WHERE assigned_admin_id = ? AND (? = '' OR status = ?) GROUP BY target_kind, group_id`
+					).bind(adminId, status, status).all();
+					const by_target_kind = {}; const by_group = {}; let total = 0;
+					for (const row of results || []) { const n = Number(row.total || 0); total += n; by_target_kind[row.target_kind || ''] = (by_target_kind[row.target_kind || ''] || 0) + n; const g = String(row.group_id ?? ''); by_group[g] = (by_group[g] || 0) + n; }
+					return json({ total, by_target_kind, by_group });
+				}
+
+				if (method === 'GET' && pathname.match(/^\/moderation-reports\/admin\/(\d+)\/count$/)) {
+					const adminId = Number(pathname.split('/')[3]);
+					const status = url.searchParams.get('status') || 'assigned';
+					const row = await db.prepare(
+						`SELECT COUNT(*) AS count FROM moderation_reports
+						 WHERE assigned_admin_id = ? AND (? = '' OR status = ?)`
+					).bind(adminId, status, status).first();
+					return json({ count: Number(row?.count || 0) });
+				}
+
 				if (method === 'GET' && pathname.match(/^\/moderation-reports\/admin\/(\d+)$/)) {
 					const adminId = Number(pathname.split('/')[3]);
 					const status = url.searchParams.get('status') || 'assigned';
 					const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 100));
 					const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+					const targetKind = url.searchParams.get('targetKind') || '';
+					const hasGroupId = url.searchParams.has('groupId');
+					const groupId = url.searchParams.get('groupId') || '';
 					const { results } = await db.prepare(
 						`SELECT * FROM moderation_reports
 						 WHERE assigned_admin_id = ? AND (? = '' OR status = ?)
+						 AND (? = '' OR target_kind = ?)
+						 AND (? = 0 OR COALESCE(CAST(json_extract(target_snapshot, '$.post.groupId') AS TEXT), '') = ?)
 						 ORDER BY COALESCE(assigned_at, created_at) DESC, id DESC LIMIT ? OFFSET ?`
-					).bind(adminId, status, status, limit, offset).all();
+					).bind(adminId, status, status, targetKind, targetKind, hasGroupId ? 1 : 0, groupId, limit, offset).all();
 					return json((results || []).map(normalizeModerationReportRow));
 				}
 
@@ -2866,6 +2945,12 @@ export default {
 				return json(normalizeGroupRow(row));
 			}
 
+			if (method === 'GET' && pathname === '/groups/created-count') {
+				const ownerId = Number(url.searchParams.get('ownerId') || 0);
+				const row = await db.prepare('SELECT COUNT(*) AS count FROM groups WHERE owner_id = ? AND deleted_at IS NULL').bind(ownerId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
 			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+$/)) {
 				const groupId = decodeURIComponent(pathname.split('/')[2]);
 				const row = await db.prepare(`SELECT g.*, (SELECT COUNT(*) FROM group_memberships gm WHERE gm.group_id = g.id AND gm.status = 'active') AS member_count FROM groups g WHERE g.id = ? AND g.deleted_at IS NULL`).bind(groupId).first();
@@ -3146,6 +3231,21 @@ export default {
 			if (method === 'GET' && pathname === '/spaces/count') {
 				const ownerId = Number(url.searchParams.get('ownerId') || 0);
 				const row = await db.prepare('SELECT COUNT(*) AS count FROM spaces WHERE owner_id = ?').bind(ownerId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
+			if (method === 'GET' && pathname === '/spaces/count-non-ended') {
+				const ownerId = Number(url.searchParams.get('ownerId') || 0);
+				const row = await db.prepare(
+					`SELECT COUNT(*) AS count
+					 FROM space_members sm JOIN spaces s ON s.id = sm.space_id
+					 WHERE sm.user_id = ? AND sm.role = 'owner'
+					   AND NOT (
+					     s.stage_settings IS NOT NULL AND json_valid(s.stage_settings)
+					     AND json_extract(s.stage_settings, '$.version') = 1
+					     AND json_extract(s.stage_settings, '$.status') = 'ended'
+					   )`
+				).bind(ownerId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 
@@ -3440,6 +3540,35 @@ export default {
 				const groupId = decodeURIComponent(pathname.split('/')[2]);
 				const { results } = await db.prepare('SELECT * FROM group_roles WHERE group_id = ? ORDER BY sort_order ASC, name ASC, id ASC').bind(groupId).all();
 				return json((results || []).map(normalizeGroupRoleRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+\/roles\/[^/]+$/)) {
+				const groupId = decodeURIComponent(pathname.split('/')[2]);
+				const roleId = decodeURIComponent(pathname.split('/')[4]);
+				const row = await db.prepare('SELECT * FROM group_roles WHERE group_id = ? AND id = ?').bind(groupId, roleId).first();
+				return row ? json(normalizeGroupRoleRow(row)) : notFound('Group role not found');
+			}
+
+			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+\/member-ids-with-permission$/)) {
+				const groupId = decodeURIComponent(pathname.split('/')[2]);
+				const permission = String(url.searchParams.get('permission') || '');
+				const { results } = await db.prepare(
+					`SELECT gm.user_id
+					 FROM group_memberships gm
+					 JOIN groups g ON g.id = gm.group_id
+					 LEFT JOIN group_roles r ON r.id = gm.role_id AND r.group_id = gm.group_id
+					 WHERE gm.group_id = ? AND gm.status = 'active' AND g.deleted_at IS NULL
+					   AND (
+					     g.owner_id = gm.user_id
+					     OR (
+					       NOT (COALESCE(r.is_system, 0) = 1 AND r.name = 'owner')
+					       AND r.permissions IS NOT NULL AND json_valid(r.permissions)
+					       AND EXISTS (SELECT 1 FROM json_each(r.permissions) WHERE value IN ('admin', ?))
+					     )
+					   )
+					 ORDER BY gm.joined_at ASC, gm.user_id ASC`
+				).bind(groupId, permission).all();
+				return json((results || []).map((row) => Number(row.user_id)));
 			}
 
 			if (method === 'POST' && pathname.match(/^\/groups\/[^/]+\/roles$/)) {
@@ -5159,10 +5288,11 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT u.id AS user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, r.created_at AS reposted_at FROM reposts r
-					 JOIN users u ON u.id = r.user_id WHERE r.post_id = ? ORDER BY r.created_at DESC LIMIT ?`
-				).bind(postId, limit).all();
+					 JOIN users u ON u.id = r.user_id WHERE r.post_id = ? ORDER BY r.created_at DESC LIMIT ? OFFSET ?`
+				).bind(postId, limit, offset).all();
 				return json((results || []).map((row) => ({
 					user_id: Number(row.user_id),
 					id: Number(row.user_id),
@@ -5174,6 +5304,13 @@ export default {
 					bio: row.bio,
 					reposted_at: row.reposted_at ?? null,
 				})));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts\/check$/)) {
+				const postId = Number(pathname.split('/')[2]);
+				const userId = Number(url.searchParams.get('userId'));
+				const row = await db.prepare('SELECT 1 AS hit FROM reposts WHERE post_id = ? AND user_id = ? LIMIT 1').bind(postId, userId).first();
+				return json({ exists: Boolean(row) });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts\/count$/)) {
@@ -5289,16 +5426,20 @@ export default {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
 					`SELECT id, member, unread FROM group_dms
-					 WHERE host_id = ? OR EXISTS (
+					 WHERE (host_id = ? OR EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
-					 )`,
-				).bind(userId, userId).all();
-				return json((results || []).map((row) => ({
+					 )) AND CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) > 0`,
+				).bind(userId, userId, String(userId)).all();
+				return json((results || []).map((row) => {
+					const unread = parseJsonSafe(row.unread, {});
+					const member = parseJsonSafe(row.member, []);
+					return {
 					id: row.id,
-					member: parseJsonSafe(row.member, []),
-					unread: parseJsonSafe(row.unread, {}),
-				})));
+					member,
+					accepted: Array.isArray(unread._accepted) ? unread._accepted.map(Number) : member.map(Number),
+					unread,
+				};}));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/group-dms\/([^/]+)$/)) {
@@ -5511,21 +5652,13 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/unread-counts$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
-					`SELECT id, member, unread FROM group_dms
-					 WHERE host_id = ? OR EXISTS (
+					`SELECT id, CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) AS unread_count FROM group_dms
+					 WHERE EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
 					 )`,
-				).bind(userId, userId).all();
-				const counts = [];
-				for (const r of results || []) {
-					const members = parseJsonSafe(r.member, []);
-					if (Array.isArray(members) && members.map(Number).includes(userId)) {
-						const unread = parseJsonSafe(r.unread, {});
-						counts.push({ dm_id: r.id, unread_count: Number(unread[String(userId)] || 0) });
-					}
-				}
-				return json(counts);
+				).bind(String(userId), userId).all();
+				return json((results || []).map((r) => ({ dm_id: r.id, unread_count: Number(r.unread_count || 0) })));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/unread-total$/)) {
@@ -5841,7 +5974,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/push-subscriptions$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT endpoint, expiration_time, p256dh, auth, session_token FROM push_subscriptions WHERE user_id = ?').bind(userId).all();
+				const { results } = await db.prepare('SELECT endpoint, expiration_time, p256dh, auth, session_token FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((r) => ({
 					endpoint: r.endpoint,
 					expirationTime: r.expiration_time ? Number(r.expiration_time) : null,
@@ -6095,25 +6228,27 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/quotes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT p.*
 					 FROM posts p
 					 WHERE p.repost_to = ? AND p.content != ''
-					 ORDER BY p.created_at DESC LIMIT ?`
-				).bind(postId, limit).all();
+					 ORDER BY p.created_at DESC LIMIT ? OFFSET ?`
+				).bind(postId, limit, offset).all();
 				return json((results || []).map(normalizePostRow));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/likes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT u.id AS user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, l.created_at AS liked_at
 					 FROM likes l
 					 JOIN users u ON u.id = l.user_id
 					 WHERE l.post_id = ?
-					 ORDER BY l.created_at DESC LIMIT ?`
-				).bind(postId, limit).all();
+					 ORDER BY l.created_at DESC LIMIT ? OFFSET ?`
+				).bind(postId, limit, offset).all();
 				return json((results || []).map((row) => ({
 					user_id: Number(row.user_id),
 					id: Number(row.user_id),
@@ -6425,7 +6560,9 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/notes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
-				const { results: notes } = await db.prepare('SELECT * FROM community_notes WHERE post_id = ? ORDER BY created_at DESC').bind(postId).all();
+				const noteLimit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100), 1), 1000);
+				const noteOffset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const { results: notes } = await db.prepare('SELECT * FROM community_notes WHERE post_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(postId, noteLimit, noteOffset).all();
 				const out = [];
 				for (const n of notes || []) {
 					out.push(await formatCommunityNoteRow(n, currentUserId));
@@ -6585,6 +6722,11 @@ export default {
 				const binds = [];
 				if (noteId != null) { sql += ' AND note_id = ?'; binds.push(noteId); }
 				if (userId != null) { sql += ' AND user_id = ?'; binds.push(userId); }
+				const noteIdsParam = url.searchParams.get('noteIds');
+				if (noteIdsParam) {
+					const noteIds = noteIdsParam.split(',').map(Number).filter(Number.isSafeInteger);
+					if (noteIds.length) { sql += ` AND note_id IN (${noteIds.map(() => '?').join(',')})`; binds.push(...noteIds); }
+				}
 				const { results } = await db.prepare(sql).bind(...binds).all();
 				const out = (results || []).map((r) => ({ noteId: Number(r.note_id), userId: Number(r.user_id), tier: Number(r.tier), notified: Boolean(r.notified), createdAt: r.created_at ?? null }));
 				return json(out);
@@ -6608,6 +6750,16 @@ export default {
 					await db.prepare('DELETE FROM note_distribution WHERE note_id = ? AND user_id = ?').bind(noteId, userId).run();
 				}
 				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/users/common-follows') {
+				const body = await request.json();
+				const u1 = Number(body.userId);
+				const u2 = Number(body.authorId ?? body.otherUserId);
+				const { results } = await db.prepare('SELECT f1.following_id FROM follows f1 JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = ? WHERE f1.follower_id = ?').bind(u2, u1).all();
+				const c1 = await db.prepare('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?').bind(u1).first();
+				const c2 = await db.prepare('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?').bind(u2).first();
+				return json({ commonIds: (results || []).map((r) => Number(r.following_id)).filter(Number.isSafeInteger), userCount: Number(c1?.c || 0), authorCount: Number(c2?.c || 0) });
 			}
 
 			if (method === 'GET' && pathname === '/shared-group-membership') {

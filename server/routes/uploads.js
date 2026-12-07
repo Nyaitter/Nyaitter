@@ -287,12 +287,15 @@ router.get({
 
 	const folder = `attachments/${req.user.id}`;
 	const limitBytes = Math.max(1, Number(config.storage?.userQuotaMB || 1024)) * 1024 * 1024;
+	const pageSize = Math.max(1, Number(config.limits.storageListPageSize) || 500);
+	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || pageSize, 1), 1000);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 	try {
 		const poolIds = await resolveStoragePoolUserIds(req.app.locals.dbAdapter, req.user.id);
 		const poolFolders = poolIds.length > 0 ? poolIds.map((id) => `attachments/${id}`) : [folder];
 		const [poolUsage, files] = await Promise.all([
 			Promise.all(poolFolders.map((poolFolder) => storage.getUsage(poolFolder))),
-			storage.listFiles(folder, { limit: config.limits.storageListPageSize }),
+			storage.listFiles(folder, { limit, offset }),
 		]);
 		const usedBytes = poolUsage.reduce((sum, value) => sum + Math.max(0, Number(value) || 0), 0);
 		res.json({

@@ -160,9 +160,10 @@ class LocalStorageAdapter extends StorageAdapter {
     return total;
   }
 
-  async listFiles(folder, { limit = 500 } = {}) {
+  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
     const { normalizedFolder, resolvedPath } = this._resolveFolder(folder);
     const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const files = [];
     await this._walkFiles(resolvedPath, async (filePath, fileName) => {
       const stat = await fs.stat(filePath);
@@ -176,7 +177,7 @@ class LocalStorageAdapter extends StorageAdapter {
     });
     return files
       .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
-      .slice(0, maxItems);
+      .slice(safeOffset, safeOffset + maxItems);
   }
 }
 

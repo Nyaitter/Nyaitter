@@ -585,7 +585,7 @@ router.get({
 					visibility: group.visibility || 'open',
 					member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
 				}));
-			} else if (typeof db.getMutualUserGroups === 'function') {
+			} else {
 				const mutualGroups = await db.getMutualUserGroups(userId, viewerId, { limit: 200, offset: 0 });
 				groups = mutualGroups.map((group) => ({
 					id: String(group.id),
@@ -596,24 +596,6 @@ router.get({
 					visibility: group.visibility || 'open',
 					member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
 				}));
-			} else {
-				const [viewerGroups, fetchedTargetGroups] = await Promise.all([
-					db.getUserGroups(viewerId, { status: 'active', limit: 200, offset: 0 }),
-					getAllActiveUserGroups(db, userId),
-				]);
-				targetGroups = fetchedTargetGroups;
-				const targetGroupIds = new Set(targetGroups.map((group) => String(group.id)));
-				groups = viewerGroups
-					.filter((group) => targetGroupIds.has(String(group.id)))
-					.map((group) => ({
-						id: String(group.id),
-						name: group.name || '',
-						description: group.description || '',
-						icon_data: group.iconData ?? group.icon_data ?? null,
-						header_image: group.headerImage ?? group.header_image ?? null,
-						visibility: group.visibility || 'open',
-						member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
-					}));
 			}
 		}
 
@@ -928,7 +910,9 @@ router.post({
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.getFollowIds === 'function') {
 			const follows = await db.getFollowIds(followerId);
-			const currentlyFollowing = follows.some((id) => Number(id) === followingId);
+			const currentlyFollowing = typeof db.isFollowing === 'function'
+				? await db.isFollowing(followerId, followingId)
+				: follows.some((id) => Number(id) === followingId);
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
 				const result = await db.toggleFollow(followerId, followingId);

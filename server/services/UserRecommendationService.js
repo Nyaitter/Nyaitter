@@ -31,17 +31,10 @@ function normalizeIds(values) {
 }
 
 async function getFallbackUsers(db, limit) {
-	if (typeof db.getRecommendedUsers === 'function') {
-		const users = await db.getRecommendedUsers(limit, null);
-		return (Array.isArray(users) ? users : [])
-			.filter((user) => user && !user.shadow && user.auth_provider !== 'imposter')
-			.slice(0, limit);
-	}
-	const users = typeof db.getAllUsers === 'function' ? await db.getAllUsers() : [];
+	if (typeof db.getRecommendedUsers !== 'function') return [];
+	const users = await db.getRecommendedUsers(limit, null);
 	return (Array.isArray(users) ? users : [])
 		.filter((user) => user && !user.shadow && user.auth_provider !== 'imposter')
-		.slice()
-		.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
 		.slice(0, limit);
 }
 

@@ -1569,10 +1569,43 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
-	async getAllUsers() {
-		return Array.from(this.users.values()).map((user) =>
-			this._normalizeUserBlockList(user),
-		);
+	async getUsersByFlag(flag) {
+		if (!['admin', 'verify'].includes(flag)) return [];
+		return Array.from(this.users.values())
+			.filter((user) => user && user[flag] === true)
+			.sort((a, b) => Number(a.id) - Number(b.id))
+			.map((user) => this._normalizeUserBlockList(user));
+	}
+
+	async getImpostersByParentId(parentId) {
+		const id = Number(parentId);
+		if (!Number.isSafeInteger(id) || id <= 0) return [];
+		return (await this.getImposterUsers())
+			.filter((user) => Number(user.settings?.imposter?.parent_id) === id);
+	}
+
+	async getImpostersRelatedToUserIds(userIds) {
+		const ids = new Set((userIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0));
+		if (ids.size === 0) return [];
+		return (await this.getImposterUsers()).filter((user) => {
+			const imposter = user.settings?.imposter || {};
+			if (ids.has(Number(user.id))) return true;
+			if (ids.has(Number(imposter.parent_id))) return true;
+			return (Array.isArray(imposter.members) ? imposter.members : [])
+				.some((member) => ids.has(Number(member?.user_id)));
+		});
+	}
+
+	async getRecommendedUsers(limit = 3, excludedUserId = null) {
+		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
+		const excludedId = excludedUserId != null ? Number(excludedUserId) : null;
+		return Array.from(this.users.values())
+			.filter((user) => user && (excludedId == null || Number(user.id) !== excludedId))
+			.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0)
+				|| Number(a.id) - Number(b.id))
+			.slice(0, normalizedLimit)
+			.map((user) => this._normalizeUserBlockList(user));
 	}
 
 	async getImposterUsers() {
@@ -1653,7 +1686,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			if (Number(session.userId) === Number(userId)) result.push({ ...session, token });
 		}
-		return result.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+		return result.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 200);
 	}
 
 	async invalidateAllSessions(userId) {
@@ -1931,7 +1964,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(record.userId) === normalizedUserId) records.push({ ...record });
 		}
 		records.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-		return records;
+		return records.slice(0, 200);
 	}
 
 	async unblockLoginIp(userId, ipHash) {
@@ -1968,7 +2001,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				});
 			}
 		}
-		return result;
+		return result.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 200);
 	}
 
 	async revokeBotToken(userId, tokenId) {
@@ -2047,7 +2080,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		results.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-		return results;
+		return results.slice(0, 200);
 	}
 
 	async getAuthorizedAppById(id, userId = null) {
@@ -2311,6 +2344,45 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((id) => this.groupRoles.get(id)).filter(Boolean)
 			.sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
 			.map((role) => this._cloneGroupRole(role));
+	}
+
+	async getGroupRoleById(groupId, roleId) {
+		if (roleId == null) return null;
+		const role = this.groupRoles.get(String(roleId));
+		if (!role || role.groupId !== String(groupId)) return null;
+		return this._cloneGroupRole(role);
+	}
+
+	// GroupService.hasPermission と同じ判定をメンバーシップ走査で行う。
+	async getGroupMemberIdsWithPermission(groupId, permission) {
+		const group = this.groups.get(String(groupId));
+		if (!group || group.deletedAt) return [];
+		const userIds = this.groupMemberIdsByGroup.get(String(groupId)) || new Set();
+		const result = [];
+		const memberships = [...userIds]
+			.map((id) => this.groupMemberships.get(this._groupMemberKey(groupId, id)))
+			.filter((membership) => membership && membership.status === 'active')
+			.sort((a, b) => String(a.joinedAt || '').localeCompare(String(b.joinedAt || '')) || a.userId - b.userId);
+		for (const membership of memberships) {
+			if (Number(group.ownerId ?? group.owner_id) === Number(membership.userId)) {
+				result.push(Number(membership.userId));
+				continue;
+			}
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			if (!role || role.groupId !== String(groupId)) continue;
+			if (role.isSystem && role.name === 'owner') continue;
+			const permissions = Array.isArray(role.permissions) ? role.permissions : [];
+			if (permissions.includes('admin') || permissions.includes(String(permission))) {
+				result.push(Number(membership.userId));
+			}
+		}
+		return result;
+	}
+
+	async countGroupsByOwner(userId) {
+		return [...this.groups.values()]
+			.filter((group) => !group.deletedAt && Number(group.ownerId ?? group.owner_id) === Number(userId))
+			.length;
 	}
 
 	async updateGroupRole(roleId, fields) {
@@ -2633,6 +2705,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async countSpacesByOwner(ownerId) {
 		const targetId = Number(ownerId);
 		return [...this.spaces.values()].filter((space) => space.ownerId === targetId).length;
+	}
+
+	async countNonEndedStagesByOwner(ownerId) {
+		const targetId = Number(ownerId);
+		let count = 0;
+		for (const member of this.spaceMembers.values()) {
+			if (member.userId !== targetId || member.role !== 'owner') continue;
+			const space = this.spaces.get(member.spaceId);
+			if (!space) continue;
+			const raw = space.stage_settings ?? space.stageSettings;
+			let settings = null;
+			if (raw) {
+				try { settings = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { settings = null; }
+				if (settings?.version !== 1) settings = null;
+			}
+			if (settings?.status === 'ended') continue;
+			count += 1;
+		}
+		return count;
 	}
 
 	async createSpaceChannel(channelData) {
@@ -3696,7 +3787,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async getGroupDmVisibilityDataForUser(userId) {
 		const dmIds = this.groupDmIdsByMember.get(Number(userId)) || new Set();
-		return [...dmIds].map((dmId) => {
+		return [...dmIds].filter((dmId) => Number(this.groupDms.get(dmId)?.unread?.[userId] ?? this.groupDms.get(dmId)?.unread?.[String(userId)] ?? 0) > 0).map((dmId) => {
 			const dm = this.groupDms.get(dmId);
 			return dm ? {
 				id: dm.id,
@@ -4313,13 +4404,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getRepostsOfPost(postId, limit = 50) {
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		const result = [];
 		const pIdNum = Number(postId);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		let skipped = 0;
 		const userIds = this.repostsByPost?.get(pIdNum) || [];
 		for (const uId of userIds) {
 			const user = this.users.get(Number(uId));
 			if (user) {
+				if (skipped < safeOffset) { skipped++; continue; }
 				result.push({
 					user_id: Number(user.id),
 					id: Number(user.id),
@@ -4336,14 +4430,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getLikesOfPost(postId, limit = 50) {
+	async getLikesOfPost(postId, limit = 50, offset = 0) {
 		const result = [];
 		const pIdNum = Number(postId);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		let skippedLikes = 0;
 		for (const [key] of this.likes.entries()) {
 			const [uId, pId] = key.split(':').map(Number);
 			if (pId === pIdNum) {
 				const user = this.users.get(uId);
 				if (user) {
+					if (skippedLikes < safeOffset) { skippedLikes++; continue; }
 					result.push({
 						user_id: Number(user.id),
 						id: Number(user.id),
@@ -4386,7 +4483,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getQuotesOfPost(postId, limit = 50) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0) {
 		const pIdNum = Number(postId);
 		const result = [];
 		for (const post of this.posts.values()) {
@@ -4395,7 +4492,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		result.sort((a, b) => new Date(b.createdAt || b.time || 0) - new Date(a.createdAt || a.time || 0));
-		return result.slice(0, limit);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		return result.slice(safeOffset, safeOffset + Math.min(Math.max(Number(limit) || 50, 1), 100));
+	}
+
+	async hasRepostedPost(userId, postId) {
+		return (this.repostsByPost?.get(Number(postId)) || []).map(Number).includes(Number(userId));
 	}
 
 	getRepostCountForPost(postId) {
@@ -4681,12 +4783,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const status = options.status || 'assigned';
 			const limit = Math.max(1, Math.min(Number(options.limit) || 50, 100));
 			const offset = Math.max(0, Number(options.offset) || 0);
+			const targetKind = options.targetKind ? String(options.targetKind) : null;
+			const groupId = options.groupId != null ? String(options.groupId) : null;
 			return [...this.moderationReports.values()]
 				.filter((report) => Number(report.assignedAdminId) === Number(adminId))
 				.filter((report) => !status || report.status === status)
+				.filter((report) => !targetKind || String(report.targetKind || '') === targetKind)
+				.filter((report) => groupId === null || String(report.targetSnapshot?.post?.groupId ?? '') === groupId)
 				.sort((left, right) => new Date(right.assignedAt || right.createdAt) - new Date(left.assignedAt || left.createdAt))
 				.slice(offset, offset + limit)
 				.map((report) => this._copyModerationReport(report));
+		}
+
+		async getModerationReportSummaryForAdmin(adminId, options = {}) {
+			const status = options.status || 'assigned';
+			const byTargetKind = {};
+			const byGroup = {};
+			let total = 0;
+			for (const report of this.moderationReports.values()) {
+				if (Number(report.assignedAdminId) !== Number(adminId)) continue;
+				if (status && report.status !== status) continue;
+				total++;
+				const kind = String(report.targetKind || '');
+				byTargetKind[kind] = (byTargetKind[kind] || 0) + 1;
+				const group = String(report.targetSnapshot?.post?.groupId ?? '');
+				byGroup[group] = (byGroup[group] || 0) + 1;
+			}
+			return { total, by_target_kind: byTargetKind, by_group: byGroup };
 		}
 
 		async getModerationAdminWorkloads(excludedAdminIds = []) {
@@ -4735,13 +4858,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return this._copyModerationReport(report);
 		}
 
-		async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null) {
+		async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null, limit = 100) {
 			const deadline = new Date(cutoff);
 			const claimDeadline = claimStaleBeforeIso == null || claimStaleBeforeIso === '' ? null : new Date(claimStaleBeforeIso);
+			const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 100));
 			return [...this.moderationReports.values()]
 				.filter((report) => report.status === 'assigned' && report.assignedAt && new Date(report.assignedAt) <= deadline)
 				.filter((report) => !claimDeadline || !report.claimedAt || new Date(report.claimedAt) <= claimDeadline)
+				.sort((a, b) => new Date(a.assignedAt) - new Date(b.assignedAt))
+				.slice(0, safeLimit)
 				.map((report) => this._copyModerationReport(report));
+		}
+
+		async countModerationReportsForAdmin(adminId, status = 'assigned') {
+			return [...this.moderationReports.values()]
+				.filter((report) => Number(report.assignedAdminId) === Number(adminId))
+				.filter((report) => !status || report.status === status)
+				.length;
 		}
 
 		async getUnassignedModerationReports(limit = 100) {
@@ -4813,7 +4946,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async getPushSubscriptions(userId) {
 		const subscriptions = this.pushSubscriptions.get(Number(userId));
 		if (!subscriptions) return [];
-		return [...subscriptions.values()].map((subscription) => ({
+		return [...subscriptions.values()]
+			.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+			.slice(0, 200)
+			.map((subscription) => ({
 			endpoint: subscription.endpoint,
 			expirationTime: subscription.expiration_time,
 			keys: { p256dh: subscription.p256dh, auth: subscription.auth },
@@ -6443,11 +6579,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._formatNote(note, summary, currentUserId);
 	}
 
-	async listNotesByPost(postId, currentUserId = null) {
+	async listNotesByPost(postId, currentUserId = null, { limit = 100, offset = 0 } = {}) {
 		const pId = Number(postId);
 		const notes = [...(this.noteIdsByPost.get(pId) || [])].map(id=>this.communityNotes.get(id)).filter(Boolean);
 		notes.sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt));
-		return notes.map(n => {
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		return notes.slice(safeOffset, safeOffset + safeLimit).map(n => {
 			const summary = this._getNoteRatingSummary(n.id, currentUserId);
 			return this._formatNote(n, summary, currentUserId);
 		});
@@ -6640,6 +6778,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(row.userId) === uId) out.push({ ...row, createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt });
 		}
 		return out;
+	}
+
+	async listNoteDistributionsByUserForNotes(userId, noteIds) {
+		const ids = new Set((noteIds || []).map(Number));
+		return (await this.listNoteDistributionsByUser(userId)).filter((row) => ids.has(Number(row.noteId)));
+	}
+
+	async getNoteDistributionSummaryByNote(noteId) {
+		const userIds = [...(this.noteDistributionUsersByNote.get(Number(noteId)) || [])].map(Number).filter(Number.isSafeInteger);
+		return { count: userIds.length, userIds };
+	}
+
+	async hasUserEngagedWithPost(postId, userId) {
+		return (await this.listEngagedUsersByPost(postId)).map(Number).includes(Number(userId));
+	}
+
+	async getCommonFollowIds(userId, otherUserId) {
+		return (await this.getCommonFollowData(userId, otherUserId)).commonIds;
+	}
+
+	async getCommonFollowData(userId, otherUserId) {
+		const a = new Set([...(this.followingIdsByUser.get(Number(userId)) || [])].map(Number));
+		const b = new Set([...(this.followingIdsByUser.get(Number(otherUserId)) || [])].map(Number));
+		return { commonIds: [...a].filter((id) => b.has(id)), userCount: a.size, authorCount: b.size };
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {

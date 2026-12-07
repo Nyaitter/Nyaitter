@@ -38,6 +38,7 @@ const {
   normalizeGroupId,
   requireGroupPermission,
   listActiveGroupMemberIds,
+  forEachActiveGroupMemberPage,
   hasPermission,
 } = require('./GroupService');
 const {
@@ -222,18 +223,25 @@ function normalizeTargetPostId(value) {
 }
 
 async function notifyGroupAnnouncement(context, group, post, knownMemberIds = null) {
-  const memberIds = knownMemberIds || await listActiveGroupMemberIds(context.db, group.id);
-  await Promise.all(memberIds
-    .filter((memberId) => Number(memberId) !== Number(post.userId))
-    .map(async (memberId) => {
-      await createNotificationIfAllowed(context.db, {
-        userId: memberId,
-        type: 'group_announcement',
-        fromUserId: post.userId,
-        target: { kind: 'post', id: Number(post.id) },
-        message: `「${group.name}」のグループアナウンスが投稿されました。`,
-      });
-    }));
+  const notifyPage = async (memberIds) => {
+    await Promise.all(memberIds
+      .filter((memberId) => Number(memberId) !== Number(post.userId))
+      .map(async (memberId) => {
+        await createNotificationIfAllowed(context.db, {
+          userId: memberId,
+          type: 'group_announcement',
+          fromUserId: post.userId,
+          target: { kind: 'post', id: Number(post.id) },
+          message: `「${group.name}」のグループアナウンスが投稿されました。`,
+        });
+      }));
+  };
+  if (knownMemberIds) {
+    await notifyPage(knownMemberIds);
+    return;
+  }
+  // 宛先チェックと共有しない場合は、全IDを貯めずページ単位で通知する。
+  await forEachActiveGroupMemberPage(context.db, group.id, notifyPage);
 }
 
 async function processCreatePostAction(context, payload) {
@@ -569,9 +577,9 @@ async function processCreatePostAction(context, payload) {
   const needsGroupRecipientCheck = Boolean(group && (
     replyTarget || repostTarget || mentionUserIds.size > 0
   ));
-  // グループメンバー一覧は、宛先チェックとグループアナウンス通知の双方で
-  // 必要になる場合があるため、1回だけ取得して共有する。
-  const groupMemberIds = (group && (needsGroupRecipientCheck || groupAnnouncement))
+  // グループメンバー一覧は、宛先チェックで必要になる場合だけ取得して共有する。
+  // アナウンス通知だけの場合は notifyGroupAnnouncement がページ単位で処理する。
+  const groupMemberIds = (group && needsGroupRecipientCheck)
     ? await listActiveGroupMemberIds(context.db, group.id)
     : null;
   const activeGroupMemberIds = needsGroupRecipientCheck ? new Set(groupMemberIds) : null;

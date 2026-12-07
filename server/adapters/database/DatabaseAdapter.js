@@ -185,8 +185,20 @@ class DatabaseAdapter {
 	}
 
 	
-	async getAllUsers() {
-		throw new Error('getAllUsers() must be implemented');
+	async getUsersByFlag(flag) {
+		throw new Error('getUsersByFlag() must be implemented');
+	}
+
+	async getImpostersByParentId(parentId) {
+		throw new Error('getImpostersByParentId() must be implemented');
+	}
+
+	async getImpostersRelatedToUserIds(userIds) {
+		throw new Error('getImpostersRelatedToUserIds() must be implemented');
+	}
+
+	async getRecommendedUsers(limit, excludedUserId) {
+		return [];
 	}
 
 	async getImposterUsers() {
@@ -266,11 +278,14 @@ class DatabaseAdapter {
 	async transferGroupOwnership(groupId, newOwnerId) { throw new Error('transferGroupOwnership() must be implemented'); }
 	async getGroupsByVisibility(params = {}) { throw new Error('getGroupsByVisibility() must be implemented'); }
 	async getUserGroups(userId, params = {}) { throw new Error('getUserGroups() must be implemented'); }
+	async countGroupsByOwner(userId) { throw new Error('countGroupsByOwner() must be implemented'); }
 	async getMutualUserGroups(userId1, userId2, params = {}) { throw new Error('getMutualUserGroups() must be implemented'); }
 	async getUsersGroupBadgesBatch(userIds) { throw new Error('getUsersGroupBadgesBatch() must be implemented'); }
 	async getUserBootstrapData(userId, notificationLimit = 200) { throw new Error('getUserBootstrapData() must be implemented'); }
 	async createGroupRole(roleData) { throw new Error('createGroupRole() must be implemented'); }
 	async getGroupRoles(groupId) { throw new Error('getGroupRoles() must be implemented'); }
+	async getGroupRoleById(groupId, roleId) { throw new Error('getGroupRoleById() must be implemented'); }
+	async getGroupMemberIdsWithPermission(groupId, permission) { throw new Error('getGroupMemberIdsWithPermission() must be implemented'); }
 	async updateGroupRole(roleId, fields) { throw new Error('updateGroupRole() must be implemented'); }
 	async deleteGroupRole(roleId) { throw new Error('deleteGroupRole() must be implemented'); }
 	async getGroupMembership(groupId, userId) { throw new Error('getGroupMembership() must be implemented'); }
@@ -297,6 +312,7 @@ class DatabaseAdapter {
 	async listSpaces(params = {}) { throw new Error('listSpaces() must be implemented'); }
 	async listUserSpaces(userId, params = {}) { throw new Error('listUserSpaces() must be implemented'); }
 	async countSpacesByOwner(ownerId) { throw new Error('countSpacesByOwner() must be implemented'); }
+	async countNonEndedStagesByOwner(ownerId) { throw new Error('countNonEndedStagesByOwner() must be implemented'); }
 	async createSpaceChannel(channelData) { throw new Error('createSpaceChannel() must be implemented'); }
 	async getSpaceChannel(channelId) { throw new Error('getSpaceChannel() must be implemented'); }
 	async listSpaceChannels(spaceId) { throw new Error('listSpaceChannels() must be implemented'); }
@@ -681,7 +697,7 @@ class DatabaseAdapter {
 	}
 
 	
-	async getRepostsOfPost(postId, limit = 50) {
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		throw new Error('getRepostsOfPost() must be implemented');
 	}
 
@@ -744,7 +760,8 @@ class DatabaseAdapter {
 	async getModerationAdminWorkloads(excludedAdminIds = []) { throw new Error('getModerationAdminWorkloads() must be implemented'); }
 	async setAdminRequestExcluded(userId, excluded) { throw new Error('setAdminRequestExcluded() must be implemented'); }
 	async assignModerationReport(reportId, assignment) { throw new Error('assignModerationReport() must be implemented'); }
-	async getOverdueModerationReports(cutoff, claimStaleBeforeIso) { throw new Error('getOverdueModerationReports() must be implemented'); }
+	async getOverdueModerationReports(cutoff, claimStaleBeforeIso, limit = 100) { throw new Error('getOverdueModerationReports() must be implemented'); }
+	async countModerationReportsForAdmin(adminId, status = 'assigned') { throw new Error('countModerationReportsForAdmin() must be implemented'); }
 	async getUnassignedModerationReports(limit = 100) { throw new Error('getUnassignedModerationReports() must be implemented'); }
 	async claimModerationReport(reportId, adminId, claimedAtIso) { throw new Error('claimModerationReport() must be implemented'); }
 	async resolveModerationReport(reportId, adminId, resolution) { throw new Error('resolveModerationReport() must be implemented'); }
@@ -903,6 +920,13 @@ class DatabaseAdapter {
 	async getNoteDistributionStates(noteId, userIds) { throw new Error('getNoteDistributionStates() must be implemented'); }
 	async listNoteDistributionsByNote(noteId) { throw new Error('listNoteDistributionsByNote() must be implemented'); }
 	async listNoteDistributionsByUser(userId) { throw new Error('listNoteDistributionsByUser() must be implemented'); }
+	async listNoteDistributionsByUserForNotes(userId, noteIds) { throw new Error('listNoteDistributionsByUserForNotes() must be implemented'); }
+	async getNoteDistributionSummaryByNote(noteId) { throw new Error('getNoteDistributionSummaryByNote() must be implemented'); }
+	async hasUserEngagedWithPost(postId, userId) { throw new Error('hasUserEngagedWithPost() must be implemented'); }
+	async hasRepostedPost(userId, postId) { throw new Error('hasRepostedPost() must be implemented'); }
+	async getCommonFollowIds(userId, otherUserId) { throw new Error('getCommonFollowIds() must be implemented'); }
+	async getCommonFollowData(userId, otherUserId) { throw new Error('getCommonFollowData() must be implemented'); }
+	async getModerationReportSummaryForAdmin(adminId, options) { throw new Error('getModerationReportSummaryForAdmin() must be implemented'); }
 	async updateNoteDistribution(noteId, userId, fields = {}) { throw new Error('updateNoteDistribution() must be implemented'); }
 	async upsertNoteDistribution(data = {}) { throw new Error('upsertNoteDistribution() must be implemented'); }
 	async upsertNoteDistributions(rows = []) { throw new Error('upsertNoteDistributions() must be implemented'); }

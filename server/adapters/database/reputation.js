@@ -399,7 +399,8 @@ function installPostgres(Adapter) {
     return Promise.all(rows.map(row=>this._formatNote(row,{helpfulCount:0,totalRatingCount:0,myRating:null},[])));
   };
   Adapter.prototype.listPositivePostUsers = async function(postId,limit=200) {
-    return (await this.pool.query('SELECT user_id FROM likes WHERE post_id=$1 UNION SELECT user_id FROM stars WHERE post_id=$1 ORDER BY user_id LIMIT $2',[Number(postId),limit])).rows.map(r=>Number(r.user_id));
+    const safeLimit = Math.min(Math.max(Number(limit) || 200, 1), 1000);
+    return (await this.pool.query('SELECT user_id FROM likes WHERE post_id=$1 UNION SELECT user_id FROM stars WHERE post_id=$1 ORDER BY user_id LIMIT $2',[Number(postId),safeLimit])).rows.map(r=>Number(r.user_id));
   };
 }
 

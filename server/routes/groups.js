@@ -19,7 +19,6 @@ const {
   normalizeLimit,
   normalizeOffset,
   normalizePostId,
-  hasPermission,
   isOwner,
   isAdmin,
   resolveGroupMembership,
@@ -107,21 +106,7 @@ async function getGroupOr404(req, res) {
 }
 
 async function listGroupInvitePermissionUserIds(db, group) {
-  const roles = await db.getGroupRoles(group.id);
-  const rolesById = new Map(roles.map((role) => [String(role.id), role]));
-  const userIds = [];
-  const pageSize = 200;
-  for (let offset = 0; ; offset += pageSize) {
-    const memberships = await db.getGroupMemberships(group.id, { status: 'active', limit: pageSize, offset });
-    for (const membership of memberships) {
-      const userId = Number(membership.userId ?? membership.user_id);
-      const roleId = membership.roleId ?? membership.role_id ?? null;
-      const role = rolesById.get(String(roleId)) || null;
-      if (Number.isInteger(userId) && hasPermission(group, membership, role, 'invite')) userIds.push(userId);
-    }
-    if (memberships.length < pageSize) break;
-  }
-  return [...new Set(userIds)];
+  return db.getGroupMemberIdsWithPermission(group.id, 'invite');
 }
 
 async function cancelPendingGroupJoinRequests(db, groupId, userId) {
@@ -245,7 +230,12 @@ router.get({
 }, requireAuth, async (req, res) => {
   const db = getDb(req);
   try {
-    const rawInvites = await db.getGroupInvites({ inviteeId: req.user.id, status: 'pending' });
+    const rawInvites = await db.getGroupInvites({
+      inviteeId: req.user.id,
+      status: 'pending',
+      limit: normalizeLimit(req.query.limit, 100, 100),
+      offset: normalizeOffset(req.query.offset),
+    });
     const invites = await Promise.all(
       rawInvites.map(async (inv) => {
         const group = await db.getGroupById(inv.groupId ?? inv.group_id);
@@ -320,7 +310,8 @@ router.get({
     const db = getDb(req);
     const owner = await db.getUserById(group.ownerId ?? group.owner_id);
     await attachDisplayRanks(db, [owner]);
-    let membershipState = { membership: null, roles: [] };
+    let membershipState = { membership: null };
+    let groupRoles = [];
     let pendingJoinRequest = null;
     if (req.user) {
       const postingUser = await resolvePostingUser(req, db, req.query.post_as_user_id);
@@ -329,12 +320,15 @@ router.get({
         db.getGroupJoinRequests({ groupId: group.id, userId: postingUser.id, status: 'pending', limit: 1 })
           .then((requests) => requests[0] || null),
       ]);
+      if (membershipState.membership?.status === 'active') {
+        groupRoles = await db.getGroupRoles(group.id);
+      }
     }
     res.json({
       group: groupPayload(group, {
         owner: owner ? { id: owner.id, name: owner.name || '', nyaitter_id: owner.handle || null, icon_data: owner.icon_data || null, display_ranks: publicDisplayRanks(owner) } : null,
         membership: membershipPayload(membershipState.membership),
-        roles: membershipState.membership?.status === 'active' ? membershipState.roles.filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) : undefined,
+        roles: membershipState.membership?.status === 'active' ? groupRoles.filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) : undefined,
       }),
       join_request: pendingJoinRequest,
     });
@@ -525,7 +519,12 @@ router.get({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     await requireGroupPermission(getDb(req), group, req.user.id, 'invite');
-    const requests = await getDb(req).getGroupJoinRequests({ groupId: group.id, status: String(req.query.status || 'pending'), limit: 100 });
+    const requests = await getDb(req).getGroupJoinRequests({
+      groupId: group.id,
+      status: String(req.query.status || 'pending'),
+      limit: normalizeLimit(req.query.limit, 100, 100),
+      offset: normalizeOffset(req.query.offset),
+    });
     res.json({ join_requests: requests });
   } catch (error) {
     errorResponse(res, error, 'join request list error');

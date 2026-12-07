@@ -82,7 +82,10 @@ async function getStatus(db,userId) {
 
 async function independenceContext(db,ids) {
   const wanted=new Set(ids.map(Number));
-  const [snapshot,imposters]=await Promise.all([db.getReputationContext([...wanted]),db.getImposterUsers()]);
+  const imposterUsers = typeof db.getImpostersRelatedToUserIds === 'function'
+    ? db.getImpostersRelatedToUserIds([...wanted])
+    : db.getImposterUsers();
+  const [snapshot,imposters]=await Promise.all([db.getReputationContext([...wanted]),imposterUsers]);
   const edges=new Set(snapshot.edges.flatMap(([a,b])=>[`${a}:${b}`,`${b}:${a}`]));
   for (const user of imposters) {
     const metadata=getImposterMetadata(user);if (!metadata) continue;

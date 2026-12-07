@@ -1125,8 +1125,18 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
 	}
 
-	async getAllUsers() {
-		const users = await this._read('/users', { cacheSeconds: 0 });
+	async getUsersByFlag(flag) {
+		if (!['admin', 'verify'].includes(flag)) return [];
+		const users = await this._read(`/users/by-flag?field=${encodeURIComponent(flag)}`, { cacheSeconds: 0 });
+		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
+	}
+
+	async getRecommendedUsers(limit = 3, excludedUserId = null) {
+		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
+		const exclusion = excludedUserId != null && Number.isSafeInteger(Number(excludedUserId))
+			? `&excludedUserId=${encodeURIComponent(String(Number(excludedUserId)))}`
+			: '';
+		const users = await this._read(`/users/recommended?limit=${normalizedLimit}${exclusion}`, { cacheSeconds: 0 });
 		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
 	}
 
@@ -1137,6 +1147,27 @@ class D1Adapter extends DatabaseAdapter {
 	async getImposterUsers() {
 		const users = await this._read('/users/imposters', { cacheSeconds: 0 });
 		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
+	}
+
+	async getImpostersByParentId(parentId) {
+		const id = Number(parentId);
+		if (!Number.isSafeInteger(id) || id <= 0) return [];
+		const users = await this._read(`/users/imposters/by-parent/${id}`, { cacheSeconds: 0 });
+		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
+	}
+
+	async getImpostersRelatedToUserIds(userIds) {
+		const ids = this._normalizeIds(userIds);
+		if (ids.length === 0) return [];
+		const users = [];
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const chunk = await this._read('/users/imposters/related', {
+				body: { ids: ids.slice(offset, offset + 500) },
+				cacheSeconds: 0,
+			});
+			if (Array.isArray(chunk)) users.push(...chunk.map(normalizeUser).filter(Boolean));
+		}
+		return users;
 	}
 
 	async getUsersAndSessionsByTokens(tokens) {
@@ -1511,6 +1542,30 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(roles) ? roles.map(normalizeGroupRole) : [];
 	}
 
+	async getGroupRoleById(groupId, roleId) {
+		if (roleId == null) return null;
+		const role = await this._read(
+			`/groups/${this._groupPath(groupId)}/roles/${this._groupPath(roleId)}`,
+			{ cacheSeconds: 0 },
+		).catch(() => null);
+		return normalizeGroupRole(role);
+	}
+
+	async getGroupMemberIdsWithPermission(groupId, permission) {
+		const ids = await this._read(this._query(
+			`/groups/${this._groupPath(groupId)}/member-ids-with-permission`,
+			{ permission: String(permission) },
+		), { cacheSeconds: 0 });
+		return Array.isArray(ids) ? ids.map(Number).filter(Number.isInteger) : [];
+	}
+
+	async countGroupsByOwner(userId) {
+		const result = await this._read(this._query('/groups/created-count', {
+			ownerId: requireId(userId, 'userId'),
+		}), { cacheSeconds: 0 });
+		return Number(result?.count) || 0;
+	}
+
 	async updateGroupRole(roleId, fields) {
 		return normalizeGroupRole(await this._write(`/group-roles/${this._groupPath(roleId)}`, fields, 'PATCH'));
 	}
@@ -1662,6 +1717,11 @@ class D1Adapter extends DatabaseAdapter {
 
 	async countSpacesByOwner(ownerId) {
 		const result = await this._read(this._query('/spaces/count', { ownerId: requireId(ownerId, 'ownerId') }), { cacheSeconds: 0 });
+		return Number(result?.count) || 0;
+	}
+
+	async countNonEndedStagesByOwner(ownerId) {
+		const result = await this._read(this._query('/spaces/count-non-ended', { ownerId: requireId(ownerId, 'ownerId') }), { cacheSeconds: 0 });
 		return Number(result?.count) || 0;
 	}
 
@@ -2612,15 +2672,34 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async listModerationReportsForAdmin(adminId, options = {}) {
-		const reports = await this._read(this._query(
+		let path = this._query(
 			`/moderation-reports/admin/${requireId(adminId, 'adminId')}`,
 			{
 				status: options.status || 'assigned',
 				limit: this._limit(options.limit, 50, 100),
 				offset: this._offset(options.offset),
+				...(options.targetKind ? { targetKind: String(options.targetKind) } : {}),
+				...(options.groupId != null && options.groupId !== '' ? { groupId: String(options.groupId) } : {}),
 			},
-		), { cacheSeconds: 0 });
+		);
+		// _query は空文字を落とすため、グループ外の明示指定はここで付け直す
+		if (options.groupId != null && String(options.groupId) === '') {
+			path += `${path.includes('?') ? '&' : '?'}groupId=`;
+		}
+		const reports = await this._read(path, { cacheSeconds: 0 });
 		return Array.isArray(reports) ? reports.map(mapModerationReport).filter(Boolean) : [];
+	}
+
+	async getModerationReportSummaryForAdmin(adminId, options = {}) {
+		const res = await this._read(this._query(
+			`/moderation-reports/admin/${requireId(adminId, 'adminId')}/summary`,
+			{ status: options.status || 'assigned' },
+		), { cacheSeconds: 0 });
+		return {
+			total: Number(res?.total || 0),
+			by_target_kind: res?.by_target_kind || res?.byTargetKind || {},
+			by_group: res?.by_group || res?.byGroup || {},
+		};
 	}
 
 	async getModerationAdminWorkloads(excludedAdminIds = []) {
@@ -2644,15 +2723,24 @@ class D1Adapter extends DatabaseAdapter {
 		));
 	}
 
-	async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null) {
+	async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null, limit = 100) {
 		const reports = await this._read('/moderation-reports/overdue', {
 			body: {
 				cutoff,
 				...(claimStaleBeforeIso == null || claimStaleBeforeIso === '' ? {} : { claimStaleBefore: claimStaleBeforeIso }),
+				limit: this._limit(limit, 100, 100),
 			},
 			cacheSeconds: 0,
 		});
 		return Array.isArray(reports) ? reports.map(mapModerationReport).filter(Boolean) : [];
+	}
+
+	async countModerationReportsForAdmin(adminId, status = 'assigned') {
+		const result = await this._read(this._query(
+			`/moderation-reports/admin/${requireId(adminId, 'adminId')}/count`,
+			{ status: status || undefined },
+		), { cacheSeconds: 0 });
+		return Number(result?.count) || 0;
 	}
 
 	async getUnassignedModerationReports(limit = 100) {
@@ -2795,16 +2883,18 @@ class D1Adapter extends DatabaseAdapter {
 
 	// ==================== Post Activities ====================
 
-	async getRepostsOfPost(postId, limit = 50) {
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		const list = await this._read(this._query(`/posts/${requireId(postId, 'postId')}/reposts`, {
 			limit: this._limit(limit, 50, 100),
+			offset: this._offset(offset),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
 	}
 
-	async getLikesOfPost(postId, limit = 50) {
+	async getLikesOfPost(postId, limit = 50, offset = 0) {
 		const list = await this._read(this._query(`/posts/${requireId(postId, 'postId')}/likes`, {
 			limit: this._limit(limit, 50, 100),
+			offset: this._offset(offset),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
 	}
@@ -2816,9 +2906,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list : [];
 	}
 
-	async getQuotesOfPost(postId, limit = 50) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0) {
 		const list = await this._read(this._query(`/posts/${requireId(postId, 'postId')}/quotes`, {
 			limit: this._limit(limit, 50, 100),
+			offset: this._offset(offset),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(list) ? list.map(normalizePost) : [];
 	}
@@ -2908,9 +2999,18 @@ class D1Adapter extends DatabaseAdapter {
 		return this._read(this._query(`/community-notes/${requireId(noteId, 'noteId')}`, query), { cacheSeconds: 0 });
 	}
 
-	async listNotesByPost(postId, currentUserId = null) {
+	async hasRepostedPost(userId, postId) {
+		const res = await this._read(this._query(`/posts/${requireId(postId, 'postId')}/reposts/check`, {
+			userId: requireId(userId, 'userId'),
+		}), { cacheSeconds: 0 });
+		return Boolean(res?.exists ?? res?.hit ?? res === true);
+	}
+
+	async listNotesByPost(postId, currentUserId = null, { limit = 100, offset = 0 } = {}) {
 		const res = await this._read(this._query(`/posts/${requireId(postId, 'postId')}/notes`, {
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
+			limit: this._limit(limit, 100, 1000),
+			offset: this._offset(offset),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(res) ? res : [];
 	}
@@ -3038,6 +3138,38 @@ class D1Adapter extends DatabaseAdapter {
 	async listNoteDistributionsByUser(userId) {
 		const res = await this._read(this._query('/community-note-distributions', { userId: requireId(userId, 'userId') }), { cacheSeconds: 0 });
 		return Array.isArray(res) ? res : (Array.isArray(res?.distributions) ? res.distributions : []);
+	}
+
+	async listNoteDistributionsByUserForNotes(userId, noteIds) {
+		const ids = [...new Set((noteIds || []).map(Number).filter(Number.isSafeInteger))];
+		if (ids.length === 0) return [];
+		const res = await this._read(this._query('/community-note-distributions', { userId: requireId(userId, 'userId'), noteIds: ids.join(',') }), { cacheSeconds: 0 });
+		const rows = Array.isArray(res) ? res : (Array.isArray(res?.distributions) ? res.distributions : []);
+		return rows.filter((row) => ids.includes(Number(row.noteId ?? row.note_id)));
+	}
+
+	async getNoteDistributionSummaryByNote(noteId) {
+		const rows = await this.listNoteDistributionsByNote(noteId);
+		const userIds = rows.map((row) => Number(row.userId ?? row.user_id)).filter(Number.isSafeInteger);
+		return { count: userIds.length, userIds };
+	}
+
+	async hasUserEngagedWithPost(postId, userId) {
+		const page = await this.listEngagedUsersByPostPage(postId, { afterUserId: Number(userId) - 1, limit: 1 });
+		return Array.isArray(page) && Number(page[0]) === Number(userId);
+	}
+
+	async getCommonFollowIds(userId, otherUserId) {
+		return (await this.getCommonFollowData(userId, otherUserId)).commonIds;
+	}
+
+	async getCommonFollowData(userId, otherUserId) {
+		const res = await this._write('/users/common-follows', { userId: requireId(userId, 'userId'), authorId: requireId(otherUserId, 'otherUserId') });
+		return {
+			commonIds: (res?.commonIds || []).map(Number).filter(Number.isSafeInteger),
+			userCount: Number(res?.userCount || 0),
+			authorCount: Number(res?.authorCount || 0),
+		};
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {

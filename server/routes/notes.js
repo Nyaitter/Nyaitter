@@ -178,7 +178,9 @@ router.get({
   try {
     const post = await db.getPostById(postId);
     if (!post || !await canViewPost(db,post,req.user.id)) return res.status(404).json({error:'投稿が見つかりません'});
-    const notes = await db.listNotesByPost(postId, req.user.id);
+    const noteLimit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 1000);
+    const noteOffset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const notes = await db.listNotesByPost(postId, req.user.id, { limit: noteLimit, offset: noteOffset });
 
     const filtered = [];
     for (const note of notes) {

@@ -151,7 +151,7 @@ function dmState(dm) {
 	};
 }
 
-async function buildDmPayload(db, dms, userId, { includePosts = true } = {}) {
+async function buildDmPayload(db, dms, userId, { includePosts = true, messageLimit = null, messageBefore = null } = {}) {
 	const memberIds = [...new Set((dms || []).flatMap((dm) => dm.member || []))];
 	let users = [];
 	let usersFetchSucceeded = true;
@@ -189,6 +189,8 @@ async function buildDmPayload(db, dms, userId, { includePosts = true } = {}) {
 			}
 			return serializeGroupDm(db, source, userId, {
 				includePosts,
+				messageLimit,
+				messageBefore,
 				usersById,
 				iconMemberIds: rankMembers
 					? rankMembers((source.member || []).filter((id) => Number(id) !== Number(userId)), 3)
@@ -556,7 +558,7 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
 	const authorIds = rawMessages.map((message) => Number(message?.userid)).filter(Number.isInteger);
@@ -583,6 +585,18 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 			return serialized;
 		});
 	const latestMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+	let windowedMessages = messages;
+	let hasMoreMessages = false;
+	if (includePosts && messageLimit != null) {
+		let eligible = messages;
+		if (messageBefore != null && messageBefore !== '') {
+			const beforeIndex = eligible.findIndex((m) => String(m.id) === String(messageBefore));
+			if (beforeIndex >= 0) eligible = eligible.slice(0, beforeIndex);
+		}
+		const safeLimit = Math.min(Math.max(Number(messageLimit) || 30, 1), 100);
+		hasMoreMessages = eligible.length > safeLimit;
+		windowedMessages = eligible.slice(-safeLimit);
+	}
 	const unreadCount = Number(
 		dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0,
 	);
@@ -612,7 +626,8 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		host_id: dm.host_id,
 		...(dm.state_version == null ? {} : { state_version: String(dm.state_version) }),
 		created_at: dm.created_at || dm.createdAt || dm.time || null,
-		post: includePosts ? messages : [],
+		post: includePosts ? windowedMessages : [],
+		...(includePosts && messageLimit != null ? { has_more_messages: hasMoreMessages } : {}),
 		message_count: messageCount,
 		latest_message: includePosts ? null : (latestMessage ? {
 			id: latestMessage.id,
@@ -675,14 +690,31 @@ router.get({
 	const userId = req.user.id;
 
 	try {
-		const dms = await db.getGroupDmsForUser(userId);
-		const payload = await buildDmPayload(db, dms, userId, { includePosts: false });
+		if (typeof db.getGroupDmUnreadCounts !== 'function') throw new Error('getGroupDmUnreadCounts unavailable');
+		const counts = await db.getGroupDmUnreadCounts(userId);
+		const visibility = typeof db.getGroupDmVisibilityDataForUser === 'function'
+			? await db.getGroupDmVisibilityDataForUser(userId)
+			: [];
+		const visibilityById = new Map((visibility || []).map((dm) => [String(dm.id), dm]));
 		const unreadByDm = {};
-		for (const d of payload.dm) {
-			unreadByDm[d.id] = d.unread_count || 0;
+		let unreadTotal = 0;
+		for (const row of counts || []) {
+			const dmId = row.dm_id ?? row.dmId ?? row.id;
+			let count = Number(row.unread_count ?? row.unreadCount ?? 0) || 0;
+			if (count > 0) {
+				const vis = visibilityById.get(String(dmId));
+				const accepted = vis ? (Array.isArray(vis.accepted) ? vis.accepted.map(Number) : (vis.member || []).map(Number)) : null;
+				if (!vis || (accepted && !accepted.includes(Number(userId)))) {
+					count = 0;
+				} else if (await getBlockedDmMemberIds(db, userId, vis.member || []).then((s) => s.size > 0).catch(() => false)) {
+					count = 0;
+				}
+			}
+			unreadByDm[dmId] = count;
+			unreadTotal += count;
 		}
 		res.json({
-			unread_total: payload.unread_total,
+			unread_total: unreadTotal,
 			unread_by_dm: unreadByDm,
 		});
 	} catch (err) {
@@ -881,9 +913,9 @@ router.get({
 						await publishDmReadEvent(req, otherMembers, dmId, userId);
 					}
 					const refreshed = await db.getGroupDm(dmId);
-				return res.json(await buildDmPayload(db, [refreshed || dm], userId));
+				return res.json(await buildDmPayload(db, [refreshed || dm], userId, { messageLimit: Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100), messageBefore: req.query.before ?? null }));
 				}
-		res.json(await buildDmPayload(db, [dm], userId));
+		res.json(await buildDmPayload(db, [dm], userId, { messageLimit: Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100), messageBefore: req.query.before ?? null }));
 	} catch (err) {
 		console.error('[dm] get error:', err);
 		res.status(500).json({ error: 'DM 取得に失敗しました' });

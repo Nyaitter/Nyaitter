@@ -24,10 +24,41 @@ function sample(note,userId,selectionKey=String(userId)) {
   return bytes.readUInt32BE(0)/0x100000000;
 }
 
-async function relevance(db,userId,authorId) {
-  const [a,b,shared]=await Promise.all([db.getUserFollows(userId),db.getUserFollows(authorId),db.getSharedGroupMembership(userId,authorId)]);
+async function commonFollowScore(db,userId,authorId) {
+  if (typeof db.getCommonFollowData==='function') {
+    const data=await db.getCommonFollowData(userId,authorId);
+    const common=(data.commonIds||[]).map(Number).filter(Number.isSafeInteger).length;
+    const union=Number(data.userCount||0)+Number(data.authorCount||0)-common;
+    return union>0?common/union:0;
+  }
+  if (typeof db.getCommonFollowIds==='function') {
+    const [common,a,b]=await Promise.all([db.getCommonFollowIds(userId,authorId),db.getUserFollows(userId),db.getUserFollows(authorId)]);
+    const union=new Set([...a.map(Number),...b.map(Number)]).size;
+    return union?common.map(Number).filter(Number.isSafeInteger).length/union:0;
+  }
+  const [a,b]=await Promise.all([db.getUserFollows(userId),db.getUserFollows(authorId)]);
   const first=new Set(a.map(Number)); const second=new Set(b.map(Number)); const union=new Set([...first,...second]);
-  return (union.size?[...first].filter(id=>second.has(id)).length/union.size:0)+(shared.total>0?sharedGroupRelevance:0);
+  return union.size?[...first].filter(id=>second.has(id)).length/union.size:0;
+}
+
+async function isUserEngagedWithPost(db,postId,userId) {
+  if (typeof db.hasUserEngagedWithPost==='function') return db.hasUserEngagedWithPost(postId,userId);
+  if (typeof db.listEngagedUsersByPostPage==='function') {
+    let afterUserId=0;
+    while (true) {
+      const page=await db.listEngagedUsersByPostPage(postId,{afterUserId,limit:500});
+      if (!Array.isArray(page)||page.length===0) return false;
+      if (page.map(Number).includes(Number(userId))) return true;
+      afterUserId=Number(page[page.length-1]);
+      if (page.length<500) return false;
+    }
+  }
+  return (await db.listEngagedUsersByPost(postId)).map(Number).includes(Number(userId));
+}
+
+async function relevance(db,userId,authorId) {
+  const [score,shared]=await Promise.all([commonFollowScore(db,userId,authorId),db.getSharedGroupMembership(userId,authorId)]);
+  return score+(shared.total>0?sharedGroupRelevance:0);
 }
 
 async function writeDistributions(db,rows) {
@@ -53,7 +84,7 @@ async function canRead(db,note,userId,post=null) {
   if (note.status==='rejected') return rated;
   if (!['limited','review'].includes(note.status)) return false;
   if (rated) return true;
-  const engaged=(await db.listEngagedUsersByPost(note.postId)).map(Number).includes(uid);
+  const engaged=await isUserEngagedWithPost(db,note.postId,uid);
   if (await computeNoteRelevance(db,note,uid,engaged)) return true;
   // 通知の最低一人選択も、保存済みシードではなく現在の閲覧条件から再計算する。
   if (!engaged) return false;
@@ -78,11 +109,8 @@ async function computeNoteRelevance(db,note,userId,engaged=false,review=null,sel
   const limit=review?policy.notes.reviewRelevanceLimit:policy.notes.relevanceLimit;
   const maxRelevance=1+sharedGroupRelevance;
   const authorId=Number(note.userId);
-  const followsUser=await cachedValue(cache?.follows,Number(userId),()=>db.getUserFollows(userId));
-  const followsAuthor=await cachedValue(cache?.follows,authorId,()=>db.getUserFollows(authorId));
   const shared=await cachedValue(cache?.shared,`${Number(userId)}:${authorId}`,()=>db.getSharedGroupMembership(userId,authorId));
-  const first=new Set(followsUser.map(Number)),second=new Set(followsAuthor.map(Number)),union=new Set([...first,...second]);
-  const score=(union.size?[...first].filter(id=>second.has(id)).length/union.size:0)+(shared.total>0?sharedGroupRelevance:0);
+  const score=await cachedValue(cache?.follows,`common:${Number(userId)}:${authorId}`,()=>commonFollowScore(db,userId,authorId))+(shared.total>0?sharedGroupRelevance:0);
   return score<=limit+(maxRelevance-limit)*coverage;
 }
 
@@ -111,7 +139,7 @@ async function selectEngagedCandidates(db,note,post) {
       afterUserId=Number(page[page.length-1]);
       if (page.length<500) break;
     }
-  } else {
+  } else if (typeof db.listEngagedUsersByPost==='function') {
     const all=(await db.listEngagedUsersByPost(note.postId)).map(Number).filter(id=>id!==postAuthor&&id!==Number(note.userId));
     ids=noteEvaluation.sampleNoteCandidates({candidateIds:all,excludedIds:excluded,limit:policy.notes.maxCandidates,selectionKey,noteKey:`note:${Number(note.id)}:engaged-distribution`});
   }
@@ -302,10 +330,13 @@ async function distributeTimeline(db,postIds,userId) {
   const key=(await db.getNoteSelectionKeys([userId]))[userId];
   const posts=new Map((await db.getPostsByIds(postIds)).map(p=>[Number(p.id),p]));
   const engaged=new Map();
-  const bulkExisting=typeof db.listNoteDistributionsByUser==='function';
+  const noteIdsForExisting=notes.map(n=>Number(n.id)).filter(Number.isSafeInteger);
+  const bulkExisting=typeof db.listNoteDistributionsByUserForNotes==='function';
   const existing=new Set(bulkExisting
-    ? (await db.listNoteDistributionsByUser(userId)).map(row=>Number(row.noteId??row.note_id))
-    : []);
+    ? (await db.listNoteDistributionsByUserForNotes(userId,noteIdsForExisting)).map(row=>Number(row.noteId??row.note_id))
+    : (typeof db.listNoteDistributionsByUser==='function'
+      ? (await db.listNoteDistributionsByUser(userId)).map(row=>Number(row.noteId??row.note_id))
+      : []));
   const relevanceCache={profiles:new Map(),follows:new Map(),shared:new Map()};
   const additions=[];
   const distribute=async()=>{
@@ -317,8 +348,8 @@ async function distributeTimeline(db,postIds,userId) {
     const post=posts.get(Number(note.postId));
     if (!post || !await canViewPost(db,post,userId) || await hasBlockRelationship(db,userId,note.userId)) continue;
     if (existing.has(Number(note.id)) || (!bulkExisting && await db.getNoteDistribution(note.id,userId))) continue;
-    if (!engaged.has(note.postId)) engaged.set(note.postId,new Set((await db.listEngagedUsersByPost(note.postId)).map(Number)));
-    const isEngaged=engaged.get(note.postId).has(Number(userId));
+    if (!engaged.has(note.postId)) engaged.set(note.postId,await isUserEngagedWithPost(db,note.postId,userId));
+    const isEngaged=engaged.get(note.postId);
     if (Number(post.userId ?? post.user_id)===Number(userId)) continue;
     if (await computeNoteRelevance(db,note,userId,isEngaged,note.status==='review',key,relevanceCache)) {
       additions.push({noteId:Number(note.id),userId:Number(userId),tier:isEngaged?1:0,notified:false});existing.add(Number(note.id));
@@ -337,8 +368,11 @@ async function evaluate(noteId,db,audit=null) {
       const {data,summary,snapshot,empty=false}=await summarizeNoteEvidence(db,note,post);
       const count=summary.count,helpful=summary.helpfulCount,ratio=summary.ratio,weighted=summary.weightedRatio;
       const votes=snapshot.votes.filter(vote=>summary.selectedUserIds.includes(vote.userId));
-      const dist=await db.listNoteDistributionsByNote(noteId);
-      const quorum=Math.max(policy.notes.minReviewVotes,Math.ceil(dist.length*policy.notes.quorumRate));
+      const distSummary=typeof db.getNoteDistributionSummaryByNote==='function'
+        ? await db.getNoteDistributionSummaryByNote(noteId)
+        : { count:(await db.listNoteDistributionsByNote(noteId)).length, userIds:[] };
+      const distCount=Number(distSummary.count ?? (distSummary.userIds||[]).length ?? 0);
+      const quorum=Math.max(policy.notes.minReviewVotes,Math.ceil(distCount*policy.notes.quorumRate));
       const profile=await db.getReputationProfile(note.userId,{excludeScope:`note:${note.id}`});
       const basis=await db.getTrustBasisProfile(note.userId,{excludeScope:`note:${note.id}`});
       const basisRank=trustRank({...profile,trust:basis.trust},policy);
@@ -384,7 +418,7 @@ async function evaluate(noteId,db,audit=null) {
       // 評価の確定後は配布・通知の失敗を評価自体の失敗にしない。
       if (status==='public') {
         const ids=[...new Set(snapshot.votes.map(r=>Number(r.userId)))];
-        const existing=new Set(dist.map(row=>Number(row.userId??row.user_id)));
+        const existing=new Set((distSummary.userIds||[]).map(Number));
         const rows=ids.filter(uid=>!existing.has(uid)).map(uid=>({noteId:Number(noteId),userId:uid,tier:0,notified:false}));
         try { await writeDistributions(db,rows); } catch (error) { console.error('[notes] public distribution failed:',error.message); }
       }

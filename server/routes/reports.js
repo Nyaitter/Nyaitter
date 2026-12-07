@@ -161,7 +161,9 @@ router.get({
     const status = req.query.status || 'assigned';
     const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
     const offset = parseInt(req.query.offset, 10) || 0;
-    const reports = await service.listReports({ status, limit, offset, adminId: req.user.id });
+    const targetKind = req.query.target_kind || req.query.targetKind || null;
+    const groupId = req.query.group_id ?? req.query.groupId ?? null;
+    const reports = await service.listReports({ status, limit, offset, adminId: req.user.id, targetKind, groupId });
     res.json({ reports: reports.map(serializeReport) });
   } catch (error) {
     console.error('[reports] list error:', error);
@@ -180,11 +182,51 @@ router.get({
     const status = req.query.status || 'assigned';
     const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
     const offset = parseInt(req.query.offset, 10) || 0;
-    const reports = await service.listReports({ status, limit, offset, adminId: req.user.id });
+    const targetKind = req.query.target_kind || req.query.targetKind || null;
+    const groupId = req.query.group_id ?? req.query.groupId ?? null;
+    const reports = await service.listReports({ status, limit, offset, adminId: req.user.id, targetKind, groupId });
     res.json({ reports: reports.map(serializeReport) });
   } catch (error) {
     console.error('[reports] list assigned error:', error);
     res.status(500).json({ error: '割り当てられた通報一覧の取得に失敗しました' });
+  }
+});
+
+router.get({
+  path: '/assigned/summary',
+  summary: '自分に割り当てられた通報の種別・グループ別件数集計',
+  auth: 'required',
+}, requireAuth, async (req, res) => {
+  const service = getModerationService(req);
+  if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
+  try {
+    const status = req.query.status || 'assigned';
+    const summary = typeof service.getAssignedReportSummary === 'function'
+      ? await service.getAssignedReportSummary({ adminId: req.user.id, status })
+      : { total: 0, by_target_kind: {}, by_group: {} };
+    res.json({ summary });
+  } catch (error) {
+    console.error('[reports] assigned summary error:', error);
+    res.status(500).json({ error: '割り当てられた通報の集計取得に失敗しました' });
+  }
+});
+
+router.get({
+  path: '/summary',
+  summary: '通報の種別・グループ別件数集計',
+  auth: 'admin',
+}, requireAuth, requireAdmin, async (req, res) => {
+  const service = getModerationService(req);
+  if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
+  try {
+    const status = req.query.status || 'assigned';
+    const summary = typeof service.getAssignedReportSummary === 'function'
+      ? await service.getAssignedReportSummary({ adminId: req.user.id, status })
+      : { total: 0, by_target_kind: {}, by_group: {} };
+    res.json({ summary });
+  } catch (error) {
+    console.error('[reports] summary error:', error);
+    res.status(500).json({ error: '通報の集計取得に失敗しました' });
   }
 });
 
