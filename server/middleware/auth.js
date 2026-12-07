@@ -322,7 +322,7 @@ function flexibleCors(req, res, next) {
 
   res.header(
     'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id, X-Nyaitter-JS-Version, X-Nyaitter-Extension-Key',
   );
   res.header(
     'Access-Control-Allow-Methods',
@@ -353,7 +353,7 @@ function connectCors(req, res, next) {
   res.header('Vary', 'Origin');
   res.header(
     'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id, X-Nyaitter-JS-Version, X-Nyaitter-Extension-Key',
   );
   res.header(
     'Access-Control-Allow-Methods',
