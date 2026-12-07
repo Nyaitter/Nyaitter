@@ -444,16 +444,16 @@ function inspect() {
     const storageAdapter = String(
         setting('STORAGE_ADAPTER', config, 'storage.adapter', 'local'),
     ).toLowerCase();
-    if (!['local', 'filesystem', 'r2', 'cloudflare-r2'].includes(storageAdapter)) {
+    if (!['local', 'filesystem', 'r2', 'cloudflare-r2', 'composite'].includes(storageAdapter)) {
         addIssue(
             'error',
             'STORAGE_ADAPTER_UNSUPPORTED',
             `未対応のSTORAGE_ADAPTERです: ${storageAdapter || '(空)'}`,
-            'STORAGE_ADAPTER を local または r2 に設定してください。',
+            'STORAGE_ADAPTER を local、r2、composite のいずれかに設定してください。',
         );
     }
 
-    if (storageAdapter === 'r2' || storageAdapter === 'cloudflare-r2') {
+    if (storageAdapter === 'r2' || storageAdapter === 'cloudflare-r2' || storageAdapter === 'composite') {
         const requiredR2Settings = [
             ['R2_ACCOUNT_ID', 'storage.r2.accountId'],
             ['R2_BUCKET', 'storage.r2.bucket'],

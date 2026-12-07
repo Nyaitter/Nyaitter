@@ -126,10 +126,11 @@ const uploadsDir = path.isAbsolute(configuredUploadDir)
 const userFilesEndpoint = config.userFiles?.endpoint;
 const userFilesPort = config.userFiles?.port;
 const userFilesStaticOptions = {
-    maxAge: '7d',
+    maxAge: '365d',
     etag: true,
     lastModified: true,
     setHeaders: (res) => {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
     },

@@ -10,6 +10,7 @@
     "check:config": "node server/check-config.js",
     "model:update": "node server/model-update.js",
     "sync:client": "node server/sync-client.js",
+    "sync:uploads-backup": "node server/sync-uploads-to-r2.js",
     "migrate": "node server/migrations/migrate.js",
     "migrate:data": "node server/migrations/migrate-data.js",
     "swagger": "node server/swagger.js",

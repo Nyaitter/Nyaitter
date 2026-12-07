@@ -62,6 +62,20 @@ function createStorageAdapter() {
 		return normalizeImages(new R2StorageAdapter(config.storage));
 	}
 
+	if (type === 'composite') {
+		console.log('[adapters] Using CompositeStorageAdapter (Local primary, R2 fallback)');
+		const CompositeStorageAdapter = require('./storage/composite/CompositeStorageAdapter');
+		const R2StorageAdapter = require('./storage/r2/R2StorageAdapter');
+		return normalizeImages(new CompositeStorageAdapter({
+			primary: new LocalStorageAdapter({
+				...config.storage.local,
+				publicEndpoint: config.userFiles.endpoint,
+				publicPort: config.userFiles.port,
+			}),
+			fallback: new R2StorageAdapter(config.storage),
+		}));
+	}
+
 	console.warn(
 		`[adapters] STORAGE_ADAPTER="${type}" は未対応です。ダミーアダプターを使用します。`,
 	);
