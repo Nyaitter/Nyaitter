@@ -143,18 +143,24 @@ async function positivePostEvidence(db,authorId,ids) {
 
 async function syncPostTrust(db,postId) {
   return serialized(db,`post:${postId}`,async()=>{
-    const post=await db.getPostById(postId);
+    const [post,notes]=await Promise.all([db.getPostById(postId),db.listNotesByPost(postId)]);
     if (!post) {await db.replaceReputationEvents(`post-trust:${postId}`,[]);return;}
     const authorId=Number(post.userId ?? post.user_id);
     const day=new Date(post.createdAt || post.created_at || Date.now()).toISOString().slice(0,10);
-    const notes=await db.listNotesByPost(postId);
     const moderated=(await db.getReputationEvidence(authorId,`moderation-post:${postId}:`)).some(e=>e.amount<0);
     let amount=0;
     if (notes.some(n=>n.status==='public')) amount=moderated?0:policy.penalties.publicNote;
     else if (!moderated && !post.lock && !post.groupId && !post.group_id && !(post.scheduledAt ?? post.scheduled_at)) {
       const ids=await db.listPositivePostUsers(postId,policy.notes.maxRatings);
       const visible=[];
-      for (const uid of ids) if (uid!==authorId && await canViewPost(db,post,uid)) visible.push(uid);
+      const targets=ids.filter((uid)=>uid!==authorId);
+      const viewable=new Array(targets.length).fill(false);
+      for (let i=0;i<targets.length;i+=8) {
+        const chunk=targets.slice(i,i+8);
+        const results=await Promise.all(chunk.map((uid)=>canViewPost(db,post,uid)));
+        for (let j=0;j<chunk.length;j++) viewable[i+j]=results[j];
+      }
+      for (let i=0;i<targets.length;i++) if (viewable[i]) visible.push(targets[i]);
       if (visible.length) {
         const evidence=await positivePostEvidence(db,authorId,visible);
         const {award,halfSaturation}=policy.positivePost;

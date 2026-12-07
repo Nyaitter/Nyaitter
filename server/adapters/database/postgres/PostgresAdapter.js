@@ -4866,6 +4866,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (targetTags.length === 0 && targetGenreIds.length === 0) return emptyPage;
 
 		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+		// 適格な候補は GIN インデックスで先に絞り、スコア計算は候補だけに行う。
+		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
 		const { rows } = await this.pool.query(
 			`WITH RECURSIVE thread_ids AS (
 				SELECT id FROM posts WHERE id = $1
@@ -4881,28 +4883,33 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT id FROM thread_ids
 				UNION
 				SELECT id FROM ancestor_ids
-			)
-			SELECT scored.id
-			FROM (
-				SELECT p.id, p.created_at,
-					(((SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) * 2
-						+ (SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
-						+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) AS related_score
+			),
+			candidates AS (
+				SELECT p.id, p.created_at, p.tags, p.genres,
+					p.impression_view_count, p.impression_reaction_count, p.impression_detail_count
 				FROM posts p
 				WHERE p.reply_to IS NULL
 				  AND p.id NOT IN (SELECT id FROM excluded_ids)
 				  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
 				  AND (
-					EXISTS (SELECT 1 FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[]))
+					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
 					OR (
 						COALESCE(array_length($2::text[], 1), 0) = 0
-						AND EXISTS (SELECT 1 FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))
+						AND p.genres @> ANY($6::jsonb[])
 					)
 				  )
+			)
+			SELECT scored.id
+			FROM (
+				SELECT c.id, c.created_at,
+					(((SELECT COUNT(*) FROM jsonb_array_elements_text(c.tags) AS t WHERE t = ANY($2::text[])) * 2
+						+ (SELECT COUNT(*) FROM jsonb_array_elements(c.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
+						+ (COALESCE(c.impression_view_count, 0) + COALESCE(c.impression_reaction_count, 0) + COALESCE(c.impression_detail_count, 0)) / 3.0) AS related_score
+				FROM candidates c
 			) scored
 			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
 			LIMIT $4 OFFSET $5`,
-			[normalizedPostId, targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset],
+			[normalizedPostId, targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset, genreProbes],
 		);
 		const pageRows = rows.slice(0, normalizedLimit);
 		return {
@@ -7829,79 +7836,49 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
+	// 順位の分布は種別ごとに全ユーザー共通なので、60秒キャッシュして共有する。
+	async _getRankingDistribution(type) {
+		if (!this._rankingDistributionCache) this._rankingDistributionCache = new Map();
+		const cached = this._rankingDistributionCache.get(type);
+		if (cached && cached.expiresAt > Date.now()) return cached.counts;
+		const distributionSql = {
+			followers: 'SELECT COUNT(*)::int AS c FROM follows GROUP BY following_id',
+			posts: 'SELECT COUNT(*)::int AS c FROM posts WHERE group_id IS NULL GROUP BY user_id',
+			likes: 'SELECT COALESCE(SUM(like_count), 0)::int AS c FROM posts GROUP BY user_id',
+			stars: 'SELECT COALESCE(SUM(star_count), 0)::int AS c FROM posts GROUP BY user_id',
+		}[type];
+		const { rows } = await this.pool.query(distributionSql);
+		const counts = rows.map((row) => Number(row.c) || 0).sort((a, b) => b - a);
+		this._rankingDistributionCache.set(type, { counts, expiresAt: Date.now() + 60000 });
+		return counts;
+	}
+
 	async getUserRanking(type, userId) {
 		const targetId = Number(userId);
-		let query;
-		if (type === 'followers') {
-			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt FROM follows WHERE following_id = $1
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT following_id, COUNT(*)::int AS c
-					FROM follows
-					GROUP BY following_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS follower_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else if (type === 'posts') {
-			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt FROM posts WHERE user_id = $1 AND group_id IS NULL
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT user_id, COUNT(*)::int AS c
-					FROM posts
-					WHERE group_id IS NULL
-					GROUP BY user_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS post_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else if (type === 'likes') {
-			query = `WITH my_count AS (
-				SELECT COALESCE(SUM(like_count), 0)::int AS cnt
-				FROM posts
-				WHERE user_id = $1
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT user_id, SUM(like_count) AS c
-					FROM posts
-					GROUP BY user_id
-					HAVING SUM(like_count) > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS like_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else if (type === 'stars') {
-			query = `WITH my_count AS (
-				SELECT COALESCE(SUM(star_count), 0)::int AS cnt
-				FROM posts
-				WHERE user_id = $1
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT user_id, SUM(star_count) AS c
-					FROM posts
-					GROUP BY user_id
-					HAVING SUM(star_count) > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS star_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else {
-			throw new Error('Invalid ranking type');
+		const myCountSql = {
+			followers: 'SELECT COUNT(*)::int AS cnt FROM follows WHERE following_id = $1',
+			posts: 'SELECT COUNT(*)::int AS cnt FROM posts WHERE user_id = $1 AND group_id IS NULL',
+			likes: 'SELECT COALESCE(SUM(like_count), 0)::int AS cnt FROM posts WHERE user_id = $1',
+			stars: 'SELECT COALESCE(SUM(star_count), 0)::int AS cnt FROM posts WHERE user_id = $1',
+		}[type];
+		if (!myCountSql) throw new Error('Invalid ranking type');
+		const [{ rows }, counts] = await Promise.all([
+			this.pool.query(myCountSql, [targetId]),
+			this._getRankingDistribution(type),
+		]);
+		const myCount = Number(rows[0]?.cnt || 0);
+		let lo = 0;
+		let hi = counts.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (counts[mid] > myCount) lo = mid + 1;
+			else hi = mid;
 		}
-		const { rows } = await this.pool.query(query, [targetId]);
 		const metricField = type === 'followers' ? 'follower_count' : (type === 'posts' ? 'post_count' : (type === 'likes' ? 'like_count' : 'star_count'));
-		return rows[0] ? {
-			rank: Number(rows[0].rank || 1),
-			[metricField]: Number(rows[0][metricField] || 0),
-		} : { rank: null, [metricField]: 0 };
+		return {
+			rank: lo + 1,
+			[metricField]: myCount,
+		};
 	}
 
 	// ==================== Logs ====================
