@@ -45,6 +45,7 @@ const { distributeTimelineInBackground } = require('../services/CommunityNoteSer
 const {
 	averageEngagementCount,
 	recordPostImpressionsInBackground,
+	recordRawImpressionsInBackground,
 } = require('../services/ImpressionService');
 const path = require('path');
 const fs = require('fs');
@@ -1085,7 +1086,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			null,
-			{ impressionDetailPostId: postId },
+			{ impressionSkipPostId: postId },
 		);
 		const serializedAncestors = serializedPosts.slice(0, ancestorPosts.length);
 		const mainPost = serializedPosts[ancestorPosts.length] || null;
@@ -1107,6 +1108,32 @@ router.get({
 	} catch (err) {
 		console.error('[posts] thread error:', err);
 		res.status(500).json({ error: '投稿スレッドの取得に失敗しました' });
+	}
+});
+
+router.post({
+	path: '/:id/detail-view',
+	summary: '投稿の詳細閲覧の記録',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const postId = safeParsePostId(req.params.id);
+	if (!postId) return res.status(400).json({ error: 'Invalid post id' });
+
+	try {
+		const currentUserId = req.user ? req.user.id : null;
+		const post = await db.getPostById(postId);
+		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		recordRawImpressionsInBackground(db, [post]);
+		if (currentUserId) {
+			recordPostImpressionsInBackground(db, currentUserId, 'detail', [post]);
+		}
+		return res.status(204).end();
+	} catch (err) {
+		console.error('[posts] detail-view error:', err);
+		return res.status(500).json({ error: '詳細閲覧の記録に失敗しました' });
 	}
 });
 

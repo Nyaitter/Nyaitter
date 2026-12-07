@@ -1283,10 +1283,11 @@ async function serializePostsBatch(
 // detail 経路に分け、埋め込みの元投稿も表示に含める。
 // 生の表示回数はログイン状態や投稿者を問わず、返した投稿すべてに加算する。
 function recordSerializedImpressions(db, serializedPosts, currentUserId, options) {
+	const skipPostId = Number(options?.impressionSkipPostId) || null;
 	const allTargets = [];
 	for (const post of serializedPosts) {
 		if (!post || post.unknown) continue;
-		allTargets.push(post);
+		if (Number(post.id) !== skipPostId) allTargets.push(post);
 		if (post.reposted_post && !post.reposted_post.unknown) {
 			allTargets.push(post.reposted_post);
 		}
@@ -1302,7 +1303,7 @@ function recordSerializedImpressions(db, serializedPosts, currentUserId, options
 	for (const post of serializedPosts) {
 		if (!post || post.unknown) continue;
 		const targets = Number(post.id) === detailPostId ? detailTargets : viewTargets;
-		targets.push(post);
+		if (Number(post.id) !== skipPostId) targets.push(post);
 		if (post.reposted_post && !post.reposted_post.unknown) {
 			targets.push(post.reposted_post);
 		}
