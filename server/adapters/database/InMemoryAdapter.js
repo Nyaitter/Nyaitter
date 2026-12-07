@@ -3922,6 +3922,75 @@ class InMemoryAdapter extends DatabaseAdapter {
 				|| null;
 		}
 
+	async getGroupDmWindowMeta(dmId) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm) return null;
+		const total = Array.isArray(dm.post) ? dm.post.length : 0;
+		return {
+			id: dm.id,
+			host_id: dm.host_id,
+			state_version: dm.state_version,
+			title: dm.title || '',
+			icon_data: dm.icon_data || null,
+			member: (dm.member || []).slice(),
+			accepted: Array.isArray(dm.accepted) ? dm.accepted.slice() : (dm.member || []).slice(),
+			unread: dm.unread ? { ...dm.unread } : {},
+			post: [],
+			message_count: total,
+			total_count: total,
+			time: dm.time,
+			created_at: dm.created_at,
+		};
+	}
+
+	async getGroupDmMessageSlice(dmId, start, end) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return [];
+		const s = Math.max(0, Math.floor(Number(start)) || 0);
+		const e = Math.floor(Number(end));
+		if (!Number.isFinite(e) || e < s) return [];
+		return dm.post.slice(s, e + 1);
+	}
+
+	async getGroupDmAuthorIds(dmId, start = null, end = null) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return [];
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return [];
+			return dm.post.slice(s, e + 1).map((message) => message?.userid);
+		}
+		return dm.post.map((message) => message?.userid);
+	}
+
+	async getGroupDmExistingMessageIds(dmId, messageIds) {
+		const dm = await this.getGroupDm(dmId);
+		const existing = new Set();
+		if (!dm || !Array.isArray(dm.post)) return existing;
+		const present = new Set(dm.post.map((message) => String(message?.id)));
+		for (const messageId of messageIds || []) {
+			if (present.has(String(messageId))) existing.add(String(messageId));
+		}
+		return existing;
+	}
+
+	async getGroupDmMessageIndex(dmId, messageId) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return -1;
+		return dm.post.findIndex((message) => String(message?.id) === String(messageId));
+	}
+
+	async getBlockerUserIds(userId) {
+		const uid = Number(userId);
+		if (!Number.isInteger(uid) || uid < 0) return [];
+		const blockers = [];
+		for (const user of this.users.values()) {
+			if (normalizeBlockList(user?.block, user?.id).includes(uid)) blockers.push(Number(user.id));
+		}
+		return blockers;
+	}
+
 	async createGroupDm(dmData) {
 		const id = this.nextDmId++;
 		const dm = {

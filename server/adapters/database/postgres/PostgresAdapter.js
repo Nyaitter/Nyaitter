@@ -6776,6 +6776,107 @@ class PostgresAdapter extends DatabaseAdapter {
 		return normalizeGroupDmRow(rows[0] || null);
 	}
 
+	// 会話の窓取得用メタ情報。post 全件は読まず、件数だけを返す。
+	async getGroupDmWindowMeta(dmId) {
+		if (!dmId) return null;
+		let row;
+		try {
+			({ rows: [row] } = await this.pool.query(
+				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version,
+				        message_count, jsonb_array_length(post) AS total_count
+				   FROM group_dms WHERE id = $1 LIMIT 1`,
+				[String(dmId)],
+			));
+		} catch (error) {
+			if (!isMissingGroupDmSummaryColumn(error)) throw error;
+			({ rows: [row] } = await this.pool.query(
+				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version,
+				        jsonb_array_length(post) AS total_count
+				   FROM group_dms WHERE id = $1 LIMIT 1`,
+				[String(dmId)],
+			));
+			if (row) row.message_count = row.total_count;
+		}
+		if (!row) return null;
+		const dm = normalizeGroupDmRow({ ...row, post: undefined, latest_message: null });
+		dm.total_count = Number(row.total_count) || 0;
+		return dm;
+	}
+
+	// post 配列の [start, end]（両端含む）の範囲だけを返す。
+	async getGroupDmMessageSlice(dmId, start, end) {
+		const s = Math.max(0, Math.floor(Number(start)) || 0);
+		const e = Math.floor(Number(end));
+		if (!Number.isFinite(e) || e < s) return [];
+		const { rows } = await this.pool.query(
+			`SELECT jsonb_path_query_array(post, '$[${s} to ${e}]') AS slice FROM group_dms WHERE id = $1`,
+			[String(dmId)],
+		);
+		return Array.isArray(rows[0]?.slice) ? rows[0].slice : [];
+	}
+
+	// 全メッセージの userid 値（重複あり、順序保持）を返す。著者集合の判定用。
+	// start/end 指定時はその範囲（両端含む）の分だけを返す。
+	async getGroupDmAuthorIds(dmId, start = null, end = null) {
+		let path = '$[*].userid';
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return [];
+			path = `$[${s} to ${e}].userid`;
+		}
+		const { rows } = await this.pool.query(
+			`SELECT jsonb_path_query_array(post, '${path}') AS ids FROM group_dms WHERE id = $1`,
+			[String(dmId)],
+		);
+		return Array.isArray(rows[0]?.ids) ? rows[0].ids : [];
+	}
+
+	// 指定 ID のうち会話内に実在するものの集合を返す。
+	async getGroupDmExistingMessageIds(dmId, messageIds) {
+		const ids = [...new Set((messageIds || []).map(String))];
+		const existing = new Set();
+		if (ids.length === 0) return existing;
+		if (ids.length > 32) {
+			const { rows } = await this.pool.query(
+				`SELECT DISTINCT e->>'id' AS id FROM group_dms, jsonb_array_elements(post) e
+				  WHERE group_dms.id = $1 AND (e->>'id') = ANY($2::text[])`,
+				[String(dmId), ids],
+			);
+			for (const row of rows) existing.add(row.id);
+			return existing;
+		}
+		await Promise.all(ids.map(async (messageId) => {
+			const { rows } = await this.pool.query(
+				`SELECT jsonb_path_exists(post, '$[*] ? (@.id == $x)', $2::jsonb) AS ex FROM group_dms WHERE id = $1`,
+				[String(dmId), JSON.stringify({ x: messageId })],
+			);
+			if (rows[0]?.ex) existing.add(messageId);
+		}));
+		return existing;
+	}
+
+	// メッセージ ID の配列内位置（0始まり）。無ければ -1。
+	async getGroupDmMessageIndex(dmId, messageId) {
+		const { rows } = await this.pool.query(
+			`SELECT (ord - 1)::int AS idx FROM group_dms, jsonb_array_elements(post) WITH ORDINALITY AS t(e, ord)
+			  WHERE group_dms.id = $1 AND (e->>'id') = $2 LIMIT 1`,
+			[String(dmId), String(messageId)],
+		);
+		return rows[0] ? Number(rows[0].idx) : -1;
+	}
+
+	// 対象ユーザーをブロックしているユーザーの ID 一覧。
+	async getBlockerUserIds(userId) {
+		const uid = Number(userId);
+		if (!Number.isInteger(uid) || uid < 0) return [];
+		const { rows } = await this.pool.query(
+			'SELECT id FROM users WHERE "block" @> $1::jsonb OR "block" @> $2::jsonb',
+			[JSON.stringify([uid]), JSON.stringify([String(uid)])],
+		);
+		return rows.map((row) => Number(row.id));
+	}
+
 	async createGroupDm(dmData) {
 		const hostId = Number(dmData.hostId);
 		const member = Array.from(new Set((dmData.member || [hostId]).map(Number).filter(Number.isInteger)));
