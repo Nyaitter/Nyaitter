@@ -78,7 +78,7 @@ async function resolvePostSearchQuery(db, query) {
 
 function matchesPostSearch(post, search) {
     const content = String(post.content || '').toLowerCase();
-    const view = String(post.viewContent ?? post.view_content ?? post.content ?? '').toLowerCase();
+    const view = String(post.viewContent ?? post.view_content ?? '').toLowerCase();
     let tags = post.tags;
     if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch { tags = []; } }
     tags = Array.isArray(tags) ? tags.map(tag => String(tag).toLowerCase()) : [];
@@ -87,7 +87,7 @@ function matchesPostSearch(post, search) {
         let result = true;
         const value = token.value.toLowerCase();
         switch (token.type) {
-            case 'text': return [content, view, ...tags].some(text => text.includes(value));
+            case 'text': return [view, ...tags].some(text => text.includes(value));
             case 'from': result = Number(post.userId ?? post.user_id) === token.userId; break;
             case 'at': result = time >= parseDate(value, 'at') && time < parseDate(value, 'at') + 86400000; break;
             case 'since': result = time >= parseDate(value, 'since'); break;
@@ -129,7 +129,7 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
         switch (token.type) {
             case 'text': {
                 const needle = `%${value.replace(/[\\%_]/g, '\\$&')}%`;
-                const fields = ['content', 'view_content'].map(column => `${text(column)} LIKE ${bind(needle)} ESCAPE '\\'`);
+                const fields = ['view_content'].map(column => `${text(column)} LIKE ${bind(needle)} ESCAPE '\\'`);
                 const tagSource = dialect === 'postgres'
                     ? "jsonb_array_elements_text(CASE WHEN jsonb_typeof(tags::jsonb) = 'array' THEN tags::jsonb ELSE '[]'::jsonb END)"
                     : "json_each(CASE WHEN json_type(tags) = 'array' THEN tags ELSE '[]' END)";

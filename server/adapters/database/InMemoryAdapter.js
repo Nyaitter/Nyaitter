@@ -11,6 +11,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/rec
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent } = require('../../utils/viewContent');
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
 
@@ -2490,7 +2491,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const activeGroupIds = new Set((this.groupIdsByUser.get(Number(userId)) || new Set()).values());
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
-			(searchFilters ? matchesPostSearch(post, searchFilters) : (String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q) || String(post.content || '').toLowerCase().includes(q))));
+			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		return this._groupPostResult(posts, limit, offset, beforeId, null, { cursor, cursorCreatedAt, cursorId });
 	}
 
@@ -5572,6 +5573,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
+		// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+		async _getTagRelations() {
+			if (!this._tagRelationsCache) this._tagRelationsCache = new TagRelationsCache();
+			return this._tagRelationsCache.get(async () => {
+				const tagArrays = [];
+				for (const id of this.postIdsNewest) {
+					if (tagArrays.length >= RELATIONS_CORPUS_LIMIT) break;
+					const post = this.posts.get(id);
+					if (!post || post.groupId || post.group_id) continue;
+					if (Array.isArray(post.tags) && post.tags.length > 0) tagArrays.push(post.tags);
+				}
+				return tagArrays;
+			});
+		}
+
 		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
 			if (!options.searchFilters && (!query || query.trim().length === 0)) return { ids: [], has_more: false, next_cursor: null };
 			const q = query.toLowerCase().trim();
@@ -5584,32 +5600,77 @@ class InMemoryAdapter extends DatabaseAdapter {
 				? Number(beforeId)
 				: null;
 			const normalizedOffset = normalizedBeforeId == null && !decodedCursor ? Math.max(0, Number(offset) || 0) : 0;
-			const matched = [];
+
+			if (options.searchFilters) {
+				const matched = [];
+				for (const id of this.postIdsNewest) {
+					const post = this.posts.get(id);
+					if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) continue;
+					if (decodedCursor) {
+						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
+						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
+					}
+					if (!matchesPostSearch(post, options.searchFilters)) continue;
+					matched.push(id);
+					if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
+				}
+				const window = matched.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				const ids = window.slice(0, normalizedLimit);
+				return {
+					ids,
+					has_more: window.length > normalizedLimit,
+					next_cursor: window.length > normalizedLimit && ids.length > 0
+						? (encodePostCursor(this.posts.get(ids[ids.length - 1])) || ids[ids.length - 1])
+						: null,
+				};
+			}
+
+			// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
+			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
+				? decodePostCursor(options.cursor.trim())
+				: null;
+			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
+			const relations = await this._getTagRelations();
+			const relatedWords = findRelatedWords(relations, q);
+			const tiered = relatedWords.length > 0 || cursorTier != null;
+			const effectiveCursorTier = cursorTier != null ? cursorTier : 0;
+			const tier0 = [];
+			const tier1 = [];
 			for (const id of this.postIdsNewest) {
 				const post = this.posts.get(id);
 				if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) continue;
-				if (decodedCursor) {
-					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
-					if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
-				}
 				const targetText = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
-				const contentText = String(post.content || '').toLowerCase();
 				const tags = Array.isArray(post.tags) ? post.tags : [];
-				const isMatched = options.searchFilters ? matchesPostSearch(post, options.searchFilters) :
-					isFuzzyMatch(targetText, q, 0.8) ||
-					isFuzzyMatch(contentText, q, 0.8) ||
-					tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8));
-				if (!isMatched) continue;
-				matched.push(id);
-				if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
+				let tier = -1;
+				if (isFuzzyMatch(targetText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))) {
+					tier = 0;
+				} else if (relatedWords.length > 0
+					&& relatedWords.some((word) => targetText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
+					tier = 1;
+				}
+				if (tier < 0) continue;
+				if (decodedCursor) {
+					if (tier < effectiveCursorTier) continue;
+					if (tier === effectiveCursorTier) {
+						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
+						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
+					}
+				}
+				(tier === 0 ? tier0 : tier1).push(id);
+				if (!tiered && tier0.length >= normalizedOffset + normalizedLimit + 1) break;
 			}
+			const matched = [...tier0, ...tier1];
 			const window = matched.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
 			const ids = window.slice(0, normalizedLimit);
+			const lastId = ids.length > 0 ? ids[ids.length - 1] : null;
+			const tiers = {};
+			if (tiered) for (const id of ids) tiers[id] = tier0.includes(id) ? 0 : 1;
 			return {
 				ids,
+				...(tiered ? { tiers } : {}),
 				has_more: window.length > normalizedLimit,
-				next_cursor: window.length > normalizedLimit && ids.length > 0
-					? (encodePostCursor(this.posts.get(ids[ids.length - 1])) || ids[ids.length - 1])
+				next_cursor: window.length > normalizedLimit && lastId != null
+					? (encodePostCursor(this.posts.get(lastId), tiered ? (tier0.includes(lastId) ? 0 : 1) : null) || lastId)
 					: null,
 			};
 		}
@@ -5638,6 +5699,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (const match of hashtagMatches) {
 				const rawTag = match.replace(/^[#＃]/, '');
 				if (rawTag.length <= 2) continue;
+				// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
+				if (/^\d+$/.test(rawTag)) continue;
 				const lowerTag = rawTag.toLowerCase();
 				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
 			}

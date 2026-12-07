@@ -21,6 +21,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent } = require('../../../utils/viewContent');
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 
@@ -2994,7 +2995,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!normalizedQuery && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const values = searchFilters ? [Number(userId)] : [Number(userId), `%${normalizedQuery}%`];
-		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ['(LOWER(COALESCE(p.view_content, p.content)) LIKE $2 OR LOWER(p.content) LIKE $2)'])];
+		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ["LOWER(COALESCE(p.view_content, '')) LIKE $2"])];
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
 			: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
@@ -4968,6 +4969,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+	async _getTagRelations() {
+		if (!this._tagRelationsCache) this._tagRelationsCache = new TagRelationsCache();
+		return this._tagRelationsCache.get(async () => {
+			const { rows } = await this.pool.query(
+				`SELECT tags FROM posts WHERE group_id IS NULL AND tags IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT ${RELATIONS_CORPUS_LIMIT}`,
+			);
+			return rows.map((row) => (Array.isArray(row.tags) ? row.tags : parseJsonSafe(row.tags, [])));
+		});
+	}
+
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
 		const q = String(query || '').trim();
 		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
@@ -4980,11 +4992,19 @@ class PostgresAdapter extends DatabaseAdapter {
 			? Number(beforeId)
 			: null;
 
-		const pattern = `%${q}%`;
-		const values = options.searchFilters ? [] : [pattern];
-		const clauses = ['group_id IS NULL', ...(options.searchFilters
-			? buildPostSearchSql(options.searchFilters, { values }).clauses
-			: ['(view_content ILIKE $1 OR content ILIKE $1 OR tags::text ILIKE $1)'])];
+		if (!options.searchFilters) {
+			// カーソル文字列側にだけ残る段（関連語の段）を取り戻す。
+			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
+				? decodePostCursor(options.cursor.trim())
+				: null;
+			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
+			return this._searchSimplePostIds(q, {
+				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier,
+			});
+		}
+
+		const values = [];
+		const clauses = ['group_id IS NULL', ...buildPostSearchSql(options.searchFilters, { values }).clauses];
 
 		if (decodedCursor) {
 			values.push(decodedCursor.createdAt, decodedCursor.id);
@@ -5016,6 +5036,90 @@ class PostgresAdapter extends DatabaseAdapter {
 			has_more: hasMore,
 			next_cursor: hasMore && lastRow
 				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
+				: null,
+		};
+	}
+
+	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
+	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
+	async _searchSimplePostIds(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
+		const relations = await this._getTagRelations();
+		const relatedWords = findRelatedWords(relations, q);
+		const tiered = relatedWords.length > 0 || cursorTier != null;
+
+		if (!tiered) {
+			const values = [`%${q}%`];
+			const clauses = ['group_id IS NULL', '(view_content ILIKE $1 OR tags::text ILIKE $1)'];
+			if (decodedCursor) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				clauses.push(`id < $${values.length}`);
+			}
+			values.push(normalizedLimit + 1);
+			const limitIdx = values.length;
+			let offsetSql = '';
+			if (normalizedBeforeId == null && !decodedCursor && normalizedOffset > 0) {
+				values.push(normalizedOffset);
+				offsetSql = ` OFFSET $${values.length}`;
+			}
+			const { rows } = await this.pool.query(
+				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				values,
+			);
+			const hasMore = rows.length > normalizedLimit;
+			const slice = rows.slice(0, normalizedLimit);
+			const ids = slice.map((r) => Number(r.id));
+			const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+			return {
+				ids,
+				has_more: hasMore,
+				next_cursor: hasMore && lastRow
+					? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
+					: null,
+			};
+		}
+
+		const values = [`%${q}%`, ...relatedWords.map((word) => `%${word}%`)];
+		const matchFor = (i) => `(view_content ILIKE $${i} OR tags::text ILIKE $${i})`;
+		const tier0 = matchFor(1);
+		const anyMatch = relatedWords.length > 0
+			? `(${[tier0, ...relatedWords.map((_, i) => matchFor(i + 2))].join(' OR ')})`
+			: tier0;
+		const tierExpr = `CASE WHEN ${tier0} THEN 0 ELSE 1 END`;
+		const where = ['group_id IS NULL', anyMatch];
+		if (decodedCursor) {
+			const tier = cursorTier != null ? cursorTier : 0;
+			values.push(tier, decodedCursor.createdAt, decodedCursor.id);
+			where.push(`(${tierExpr} > $${values.length - 2} OR (${tierExpr} = $${values.length - 2} AND (created_at, id) < ($${values.length - 1}, $${values.length})))`);
+		} else if (normalizedBeforeId != null) {
+			values.push(normalizedBeforeId);
+			where.push(`id < $${values.length}`);
+		}
+		values.push(normalizedLimit + 1);
+		const limitIdx = values.length;
+		let offsetSql = '';
+		if (normalizedBeforeId == null && !decodedCursor && normalizedOffset > 0) {
+			values.push(normalizedOffset);
+			offsetSql = ` OFFSET $${values.length}`;
+		}
+		const { rows } = await this.pool.query(
+			`SELECT id, created_at, ${tierExpr} AS tier FROM posts WHERE ${where.join(' AND ')} ORDER BY tier ASC, created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+			values,
+		);
+		const hasMore = rows.length > normalizedLimit;
+		const slice = rows.slice(0, normalizedLimit);
+		const ids = slice.map((r) => Number(r.id));
+		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+		const tiers = {};
+		for (const row of slice) tiers[Number(row.id)] = Number(row.tier);
+		return {
+			ids,
+			tiers,
+			has_more: hasMore,
+			next_cursor: hasMore && lastRow
+				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at, position: Number(lastRow.tier) }) || ids[ids.length - 1])
 				: null,
 		};
 	}
@@ -5274,6 +5378,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			for (const match of hashtagMatches) {
 				const rawTag = match.replace(/^[#＃]/, '');
 				if (rawTag.length <= 2) continue;
+				// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
+				if (/^\d+$/.test(rawTag)) continue;
 				const lowerTag = rawTag.toLowerCase();
 				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
 			}

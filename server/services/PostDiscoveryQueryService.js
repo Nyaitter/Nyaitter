@@ -53,6 +53,7 @@ async function getDiscoverablePostPage({
 	let candidateCursor = decodedCursor;
 	let visibleOffset = 0;
 	const collectedPosts = [];
+	const postTiers = {};
 	let hasMore = false;
 	let requiresOffsetPagination = false;
 	let visibilityContext = null;
@@ -69,6 +70,11 @@ async function getDiscoverablePostPage({
 			cursorId: candidateCursor?.id || null,
 		});
 		const candidateIds = normalizePostIds(candidatePage?.ids);
+		if (candidatePage?.tiers && typeof candidatePage.tiers === 'object') {
+			for (const [id, tier] of Object.entries(candidatePage.tiers)) {
+				if (Number.isInteger(Number(tier))) postTiers[Number(id)] = Number(tier);
+			}
+		}
 		requiresOffsetPagination ||= candidatePage?.use_offset_pagination === true;
 		const reportedNextOffset = Number(candidatePage?.next_offset);
 		const nextCandidateOffset =
@@ -189,12 +195,14 @@ async function getDiscoverablePostPage({
 	const posts = collectedPosts.slice(0, normalizedLimit);
 	const ids = posts.map((post) => Number(post.id));
 	const lastPost = posts.length > 0 ? posts[posts.length - 1] : null;
+	const lastTier = lastPost ? postTiers[Number(lastPost.id)] : null;
 	const nextCursor = !requiresOffsetPagination && order === 'latest' && (hasMore || collectedPosts.length > normalizedLimit) && lastPost
-		? (encodePostCursor(lastPost) || ids[ids.length - 1])
+		? (encodePostCursor(lastPost, Number.isInteger(lastTier) ? lastTier : null) || ids[ids.length - 1])
 		: null;
 	return {
 		ids,
 		posts,
+		post_tiers: postTiers,
 		visibilityContext,
 		has_more: hasMore || (collectedPosts.length > normalizedLimit),
 		use_offset_pagination: requiresOffsetPagination,

@@ -546,8 +546,14 @@ router.get({
 			}
 			const { page, groupPage, posts, groupPosts } = searchResult;
 			const { has_more, next_cursor } = page;
+				// 関連語の一致は段が後ろなので、段を優先してから作成日時で並べる。
+				const postTiers = page.post_tiers || {};
 				const mergedPosts = [...posts, ...groupPosts]
-					.sort((left, right) => new Date(right.created_at || 0).getTime() - new Date(left.created_at || 0).getTime())
+					.sort((left, right) => {
+						const tierDiff = (postTiers[Number(left.id)] || 0) - (postTiers[Number(right.id)] || 0);
+						if (tierDiff !== 0) return tierDiff;
+						return new Date(right.created_at || 0).getTime() - new Date(left.created_at || 0).getTime();
+					})
 					.slice(0, limit);
 				res.json({ posts: mergedPosts, has_next: has_more || Boolean(groupPage.has_more), next_cursor: next_cursor || groupPage.next_cursor || null });
 		} catch (err) {

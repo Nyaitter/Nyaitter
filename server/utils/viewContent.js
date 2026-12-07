@@ -2,75 +2,365 @@
 
 /**
  * ViewContent:
- * 元のテキストから装飾記号等を除外した表示上のプレーンテキストを抽出する。
- * 検索、トレンド抽出、おすすめ、タグ抽出に利用される。
+ * 元のテキストから「表示される本文だけ」を抽出する。
+ * 検索、トレンド抽出、おすすめ、タグ抽出の照合対象はすべてこれに統一する。
  *
- * @param {string} content 元のポスト本文
- * @returns {string} 装飾記号を除外したテキスト
+ * 対象にしないもの: 装飾タグとその値、[math]／[draw]／[animate] の中身、
+ * コードフェンスとインラインコードの中身、ルビの読み、tip の説明文、
+ * スポイラーの中身、リンクの URL、脚注のラベル、絵文字コード。
+ * ルビと tip は本文側だけを残す。脚注は参照された定義の本文だけを残す。
  */
-function extractViewContent(content) {
+
+// タグ名の表と解決規則は NyarkDown ライブラリ（src/tags.js）と同じ。
+// このファイルは D1 ワーカーからも読み込まれるため、依存を持たない形に保つ。
+const BRACKET_TAG_NAMES = [
+  'color', 'size', 'rotate', 'x', 'y', 'ruby', 'tip',
+  'object', 'animate', 'math', 'draw',
+  'opacity', 'scale', 'blur', 'spacing', 'bg', 'origin', 'z', 'flip', 'shape',
+  'shadow', 'blink', 'reveal', 'hide',
+  'weight', 'width', 'outline',
+  'leading', 'font', 'dot', 'grad', 'wave', 'double', 'glow', 'skew', 'align',
+  'vertical', 'frame', 'indent', 'highlight', 'underline',
+];
+const STANDALONE_TAG_NAMES = ['attach'];
+
+function resolveBracketTagName(abbreviation) {
+  const prefix = String(abbreviation || '').toLowerCase();
+  if (!prefix) return null;
+  const matches = BRACKET_TAG_NAMES.filter((name) => name.startsWith(prefix));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function resolveStandaloneTagName(abbreviation) {
+  const prefix = String(abbreviation || '').toLowerCase();
+  if (!prefix) return null;
+  const matches = STANDALONE_TAG_NAMES.filter((name) => name.startsWith(prefix));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function isCloseTagFor(closeName, tagName) {
+  if (!closeName) return true;
+  return resolveBracketTagName(closeName) === tagName;
+}
+
+const FOOTNOTE_PATTERN = /^\[\^([A-Za-z0-9_-]{1,32})\]/;
+const FOOTNOTE_DEF_PATTERN = /^\[\^([A-Za-z0-9_-]{1,32})\]:[ \t]*(.*)$/;
+const ALERT_PATTERN = /^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i;
+const LINK_PATTERN = /^\[([^\]\r\n]{1,200})\]\((https?:\/\/[^\s<>"']{1,2048})\)/;
+const ATTACH_PATTERN = /^\[([a-z]{1,6})=([^\]\s]{1,32}?)(?:\s*\/)?\]/i;
+const OBJECT_PLACEMENT_PATTERN = /^\[([a-z]{1,8})=([^\]\s]{1,40}?)\s*\/\]/i;
+const RUBY_PATTERN = /^\[([a-z]{1,6})=([^\]\r\n]{1,100})\]([^\[\r\n]{1,200})\[\/([a-z]{0,6})\]/i;
+const TAG_OPEN_PATTERN = /^\[([a-z]{1,8})(?:=([^\]\r\n]{1,200}))?\]/i;
+const TAG_CLOSE_PATTERN = /^\[\/([a-z]{0,8})\]/i;
+const EMOJI_PATTERN = /^_([A-Za-z0-9_-]{1,80}(?::[A-Za-z0-9_-]{1,80})?)_/;
+const ESCAPABLE_CHARS = new Set(['\\', '`', '*', '_', '[', ']', '{', '}', '(', ')', '#', '+', '-', '.', '!', '~', '^', '=', '|', '>', '/']);
+const SPOILER_MAX_LENGTH = 1000;
+
+function isEscapedStart(source, index) {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && source[i] === '\\'; i -= 1) count += 1;
+  return count % 2 === 1;
+}
+
+// 戻り値は { innerEnd, end }。対象にならなければ null。
+function findTipEnd(source, innerStart) {
+  const pattern = /\[\/([a-z]{0,6})\]/gi;
+  pattern.lastIndex = innerStart;
+  let candidate;
+  while ((candidate = pattern.exec(source)) !== null) {
+    if (candidate.index - innerStart > 1000) return null;
+    if (!isCloseTagFor(candidate[1], 'tip')) continue;
+    const inner = source.slice(innerStart, candidate.index);
+    if (inner.length < 1 || inner.includes('\n')) return null;
+    for (const open of inner.matchAll(/\[([a-z]{1,6})=[^\]\r\n]{1,100}\]/gi)) {
+      if (resolveBracketTagName(open[1]) === 'tip') return null;
+    }
+    return { innerEnd: candidate.index, end: candidate.index + candidate[0].length };
+  }
+  return null;
+}
+
+function findCloseTagEnd(source, from, tagName, limit) {
+  const pattern = /\[\/([a-z]{0,8})\]/gi;
+  pattern.lastIndex = from;
+  let candidate;
+  while ((candidate = pattern.exec(source)) !== null) {
+    if (candidate.index - from > limit) return -1;
+    if (!candidate[1] || resolveBracketTagName(candidate[1]) === tagName) {
+      return candidate.index + candidate[0].length;
+    }
+  }
+  return -1;
+}
+
+function findAnimateEnd(source, from) {
+  const pattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/gi;
+  pattern.lastIndex = from;
+  let depth = 1;
+  let candidate;
+  while ((candidate = pattern.exec(source)) !== null) {
+    if (candidate[0].startsWith('[/')) {
+      if (resolveBracketTagName(candidate[1]) === 'animate') {
+        depth -= 1;
+        if (depth === 0) return candidate.index + candidate[0].length;
+      }
+      continue;
+    }
+    if (candidate[2] && resolveBracketTagName(candidate[2]) === 'animate') depth += 1;
+  }
+  return -1;
+}
+
+function findFenceEnd(source, start) {
+  const openLineEnd = source.indexOf('\n', start);
+  const openLine = source.slice(start, openLineEnd === -1 ? source.length : openLineEnd);
+  if (!/^```[^`\r\n]*$/.test(openLine)) return -1;
+  let pos = openLineEnd === -1 ? source.length : openLineEnd + 1;
+  while (pos < source.length) {
+    const lineEnd = source.indexOf('\n', pos);
+    const line = source.slice(pos, lineEnd === -1 ? source.length : lineEnd);
+    if (/^```\s*$/.test(line)) return lineEnd === -1 ? source.length : lineEnd;
+    if (lineEnd === -1) return -1;
+    pos = lineEnd + 1;
+  }
+  return -1;
+}
+
+// 脚注の定義行を取り除き、定義の本文をラベルごとに返す。
+function takeFootnoteDefinitions(source) {
+  const definitions = new Map();
+  const lines = source.split('\n');
+  let inFence = false;
+  const kept = lines.map((line) => {
+    if (/^```/.test(line)) {
+      inFence = !inFence;
+      return line;
+    }
+    if (inFence) return line;
+    const match = FOOTNOTE_DEF_PATTERN.exec(line);
+    if (match) {
+      if (!definitions.has(match[1])) definitions.set(match[1], match[2]);
+      return '';
+    }
+    return line;
+  });
+  return { text: kept.join('\n'), definitions };
+}
+
+// 表示される本文だけを残す走査。本体は extractDisplayText。
+function scanDisplayText(source, footnoteRefs) {
+  const length = source.length;
+  let output = '';
+  let index = 0;
+
+  while (index < length) {
+    const char = source[index];
+
+    if (char === '`' && (index === 0 || source[index - 1] === '\n') && source.startsWith('```', index)) {
+      const end = findFenceEnd(source, index);
+      if (end !== -1) {
+        index = end;
+        continue;
+      }
+    }
+
+    if (char === '\\') {
+      if (ESCAPABLE_CHARS.has(source[index + 1])) {
+        output += source[index + 1];
+        index += 2;
+      } else {
+        output += char;
+        index += 1;
+      }
+      continue;
+    }
+
+    if (char === '`') {
+      const close = source.indexOf('`', index + 1);
+      if (close !== -1) {
+        const content = source.slice(index + 1, close);
+        if (content.length >= 1 && content.length <= 500 && !content.includes('\n')) {
+          index = close + 1;
+          continue;
+        }
+      }
+      output += char;
+      index += 1;
+      continue;
+    }
+
+    if (char === '|' && source[index + 1] === '|') {
+      const lineEnd = source.indexOf('\n', index);
+      const close = source.indexOf('||', index + 2);
+      if (close !== -1 && close - index - 2 >= 1 && close - index - 2 <= SPOILER_MAX_LENGTH
+        && (lineEnd === -1 || close < lineEnd)) {
+        index = close + 2;
+        continue;
+      }
+      output += char;
+      index += 1;
+      continue;
+    }
+
+    if (char === '[' && source[index + 1] === '[') {
+      const close = source.indexOf(']]', index + 2);
+      if (close !== -1) {
+        const content = source.slice(index + 2, close);
+        if (content.length >= 1 && content.length <= 100 && !content.includes(']') && !content.includes('\n')) {
+          output += content;
+          index = close + 2;
+          continue;
+        }
+      }
+      output += char;
+      index += 1;
+      continue;
+    }
+
+    if (char === '[' && !isEscapedStart(source, index)) {
+      const rest = source.slice(index);
+      let match = FOOTNOTE_PATTERN.exec(rest);
+      if (match) {
+        footnoteRefs.push(match[1]);
+        index += match[0].length;
+        continue;
+      }
+      match = ALERT_PATTERN.exec(rest);
+      if (match) {
+        index += match[0].length;
+        continue;
+      }
+      match = LINK_PATTERN.exec(rest);
+      if (match) {
+        output += match[1];
+        index += match[0].length;
+        continue;
+      }
+      match = ATTACH_PATTERN.exec(rest);
+      if (match && resolveStandaloneTagName(match[1]) === 'attach') {
+        index += match[0].length;
+        continue;
+      }
+      match = OBJECT_PLACEMENT_PATTERN.exec(rest);
+      if (match && resolveBracketTagName(match[1]) === 'object') {
+        index += match[0].length;
+        continue;
+      }
+      match = RUBY_PATTERN.exec(rest);
+      if (match && resolveBracketTagName(match[1]) === 'ruby' && isCloseTagFor(match[4], 'ruby')) {
+        output += scanDisplayText(match[3], footnoteRefs);
+        index += match[0].length;
+        continue;
+      }
+      match = TAG_OPEN_PATTERN.exec(rest);
+      if (match) {
+        const resolved = resolveBracketTagName(match[1]);
+        if (resolved === 'math' && match[2] === undefined) {
+          const end = findCloseTagEnd(source, index + match[0].length, 'math', 1000);
+          if (end !== -1) {
+            index = end;
+            continue;
+          }
+        }
+        if (resolved === 'draw' && match[2] === undefined) {
+          const end = findCloseTagEnd(source, index + match[0].length, 'draw', 8000);
+          if (end !== -1) {
+            index = end;
+            continue;
+          }
+        }
+        if (resolved === 'animate' && match[2] !== undefined) {
+          const end = findAnimateEnd(source, index + match[0].length);
+          if (end !== -1) {
+            index = end;
+            continue;
+          }
+        }
+        if (resolved === 'tip' && match[2] !== undefined) {
+          const tip = findTipEnd(source, index + match[0].length);
+          if (tip) {
+            output += scanDisplayText(source.slice(index + match[0].length, tip.innerEnd), footnoteRefs);
+            index = tip.end;
+            continue;
+          }
+        }
+        if (resolved) {
+          index += match[0].length;
+          continue;
+        }
+      }
+      match = TAG_CLOSE_PATTERN.exec(rest);
+      if (match && (!match[1] || resolveBracketTagName(match[1]))) {
+        index += match[0].length;
+        continue;
+      }
+      output += char;
+      index += 1;
+      continue;
+    }
+
+    if (char === '_') {
+      const prev = index === 0 ? '' : source[index - 1];
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        const match = EMOJI_PATTERN.exec(source.slice(index));
+        if (match) {
+          index += match[0].length;
+          continue;
+        }
+      }
+      output += char;
+      index += 1;
+      continue;
+    }
+
+    output += char;
+    index += 1;
+  }
+  return output;
+}
+
+function extractDisplayText(content) {
   if (content == null) return '';
-  let text = String(content);
+  const { text, definitions } = takeFootnoteDefinitions(String(content));
+  const footnoteRefs = [];
+  let output = scanDisplayText(text, footnoteRefs);
 
-  // 1. コードブロックのフェンス (```...```) を除去し、中のコード自体は残す
-  text = text.replace(/```[^\r\n]*\r?\n([\s\S]*?)```/g, '$1');
-  text = text.replace(/```/g, '');
+  // 参照された脚注の本文だけが文末に表示される。
+  const seen = new Set();
+  for (const label of footnoteRefs) {
+    if (seen.has(label) || !definitions.has(label)) continue;
+    seen.add(label);
+    const body = scanDisplayText(definitions.get(label), []);
+    if (body) output += `\n${body}`;
+  }
 
-  // 2. 水平線 (---, ***, ___)
-  text = text.replace(/^(?:-{3,}|\*{3,}|_{3,})\s*$/gm, '');
+  return cleanupPlainText(output);
+}
 
-  // 3. 見出し記号 (# 〜 ######)
-  text = text.replace(/^(?:#{1,6})\s+/gm, '');
+// 走査で残ったプレーンテキストの体裁を整える（見出し・引用・表の記号と、対の装飾記号）。
+function cleanupPlainText(text) {
+  let output = text;
+  output = output.replace(/^(?:-{3,}|\*{3,}|_{3,})\s*$/gm, '');
+  output = output.replace(/^(?:#{1,6})\s+/gm, '');
+  output = output.replace(/^>\s*/gm, '');
+  output = output.replace(/^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$/gm, '');
+  output = output.replace(/\*\*\*([^*\r\n]+)\*\*\*/g, '$1');
+  output = output.replace(/\*\*([^*\r\n]+)\*\*/g, '$1');
+  output = output.replace(/\*([^*\r\n]+)\*/g, '$1');
+  output = output.replace(/~~([^~\r\n]+)~~/g, '$1');
+  output = output.replace(/==([^=\r\n]+)==/g, '$1');
+  output = output.replace(/\+\+([^+\r\n]+)\+\+/g, '$1');
+  output = output.replace(/\^([^\^\r\n]+)\^/g, '$1');
+  output = output.replace(/~([^~\r\n]+)~/g, '$1');
+  output = output.replace(/(?<=\n|^)\|\s*/gm, '').replace(/\s*\|(?=\n|$)/gm, '');
+  return output.trim();
+}
 
-  // 4. 引用記号 (>)
-  text = text.replace(/^>\s*/gm, '');
-
-  // 5. テーブルの区切り行 (| --- | --- |)
-  text = text.replace(/^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$/gm, '');
-
-  // 6. Markdown リンク [ラベル](URL) -> ラベル (NyarkDownタグ除去より先に行う)
-  text = text.replace(/\[([^\]\r\n]+)\]\((?:https?:\/\/[^\s<>"']+|[^\s\)]+)\)/g, '$1');
-
-  // 7. NyarkDown 装飾タグ ([c=...], [s=...], [r=...], [x=...], [y=...], [/], [/c], [b] など)
-  // エスケープされていない [...] ディレクティブを除去
-  text = text.replace(/\[(?:\/[a-zA-Z]{0,10}|[a-zA-Z]{1,10}(?:=[^\]\r\n]{0,128})?(?:\s*\/)?)\]/gi, '');
-  // エスケープされた \[ や \] や \/ や \\ を解除
-  text = text.replace(/\\([\[\]\/\\])/g, '$1');
-
-  // 8. インライン装飾記号 (太字、斜体、取り消し線、下線、マーク、ネタバレ、上付き/下付き、キー、インラインコード、カスタム絵文字)
-  // ***太字斜体***
-  text = text.replace(/\*\*\*([^*\r\n]+)\*\*\*/g, '$1');
-  // **太字**
-  text = text.replace(/\*\*([^*\r\n]+)\*\*/g, '$1');
-  // __太字__
-  text = text.replace(/__([^_\r\n]+)__/g, '$1');
-  // *斜体*
-  text = text.replace(/\*([^*\r\n]+)\*/g, '$1');
-  // _カスタム絵文字または斜体_
-  text = text.replace(/_([^_\r\n]+)_/g, '$1');
-  // ~~取り消し線~~
-  text = text.replace(/~~([^~\r\n]+)~~/g, '$1');
-  // ==ハイライト==
-  text = text.replace(/==([^=\r\n]+)==/g, '$1');
-  // ++下線++
-  text = text.replace(/\+\+([^+・\r\n]+)\+\+/g, '$1');
-  // ||ネタバレ||
-  text = text.replace(/\|\|([^|\r\n]+)\|\|/g, '$1');
-  // ^上付き^
-  text = text.replace(/\^([^\^\r\n]+)\^/g, '$1');
-  // ~下付き~
-  text = text.replace(/~([^~\r\n]+)~/g, '$1');
-  // [[キー]]
-  text = text.replace(/\[\[([^\]\r\n]+)\]\]/g, '$1');
-  // `インラインコード`
-  text = text.replace(/`([^`\r\n]+)`/g, '$1');
-
-  // 9. 行頭・行末のテーブル境界パイプを除去
-  text = text.replace(/(?<=\n|^)\|\s*/gm, '').replace(/\s*\|(?=\n|$)/gm, '');
-
-  return text.trim();
+function extractViewContent(content) {
+  return extractDisplayText(content);
 }
 
 module.exports = {
   extractViewContent,
+  extractDisplayText,
 };

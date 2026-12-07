@@ -1,4 +1,8 @@
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
+import viewContentUtil from '../../../server/utils/viewContent.js';
+import relatedWordsUtil from '../../../server/utils/relatedWords.js';
+const { extractViewContent } = viewContentUtil;
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
@@ -63,7 +67,7 @@ async function secureTokenEqual(provided, expected) {
 	return diff === 0;
 }
 
-function encodePostCursor(post) {
+function encodePostCursor(post, extra = null) {
 	if (!post) return null;
 	const id = Number(post.id ?? post.i);
 	if (!Number.isInteger(id) || id <= 0) return null;
@@ -71,7 +75,8 @@ function encodePostCursor(post) {
 	const parsedDate = rawDate ? new Date(rawDate) : null;
 	if (!parsedDate || Number.isNaN(parsedDate.getTime())) return null;
 
-	const payload = JSON.stringify([parsedDate.toISOString(), id]);
+	const pos = post.position != null ? Number(post.position) : (extra != null ? Number(extra) : null);
+	const payload = JSON.stringify(Number.isInteger(pos) ? [parsedDate.toISOString(), id, pos] : [parsedDate.toISOString(), id]);
 	if (typeof Buffer !== 'undefined') {
 		return Buffer.from(payload, 'utf8').toString('base64url');
 	}
@@ -90,12 +95,14 @@ function decodePostCursor(cursor) {
 		}
 		let createdAt = null;
 		let id = null;
+		let position = null;
 
 		if (raw.startsWith('[') && raw.endsWith(']')) {
 			const parsed = JSON.parse(raw);
 			if (Array.isArray(parsed) && parsed.length >= 2) {
 				createdAt = parsed[0];
 				id = Number(parsed[1]);
+				if (parsed.length >= 3 && Number.isInteger(Number(parsed[2]))) position = Number(parsed[2]);
 			}
 		} else if (raw.startsWith('{') && raw.endsWith('}')) {
 			const parsed = JSON.parse(raw);
@@ -114,6 +121,7 @@ function decodePostCursor(cursor) {
 		return {
 			createdAt: parsedDate.toISOString(),
 			id,
+			position,
 		};
 	} catch {
 		return null;
@@ -317,6 +325,17 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 	}
 
 	return false;
+}
+
+// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+const tagRelationsCache = new TagRelationsCache();
+async function getWorkerTagRelations(db) {
+	return tagRelationsCache.get(async () => {
+		const { results } = await db.prepare(
+			`SELECT tags FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ${RELATIONS_CORPUS_LIMIT}`
+		).all();
+		return (results || []).map((row) => normalizePostTags(row.tags));
+	});
 }
 
 function createAttachmentReplacementMap(replacements) {
@@ -3531,7 +3550,30 @@ export default {
 			if (method === 'GET' && pathname === '/group-posts/search') {
 				const searchFilters = url.searchParams.get('searchFilters'); const userId = Number(url.searchParams.get('userId')); const query = String(url.searchParams.get('query') || '').trim().toLowerCase(); if (!Number.isInteger(userId) || (!query && !searchFilters)) return json({ ids: [], has_more: false, next_cursor: null }); const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 30), 100)); const offset = Math.max(0, Number(url.searchParams.get('offset') || 0)); const beforeId = Number(url.searchParams.get('beforeId')) || null;
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
-				const values = searchFilters ? [userId] : [userId, `%${query}%`]; const clauses = ["gm.user_id = ?", "gm.status = 'active'", ...(searchFilters ? buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses : ['LOWER(p.content) LIKE ?'])];
+				if (!searchFilters) {
+					// 単純検索は表示本文だけを対象にするため、候補を取り出してから絞る。
+					const simpleOffset = (decodedCursor || beforeId) ? 0 : offset;
+					const fetchLimit = Math.max(200, (simpleOffset + limit) * 3);
+					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, fetchLimit).all();
+					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
+					const matchedRows = [];
+					for (const row of results || []) {
+						if (beforeId && Number(row.id) >= beforeId) continue;
+						if (decodedCursor) {
+							const rowTime = new Date(row.created_at || 0).getTime();
+							if (rowTime > cursorTime || (rowTime === cursorTime && Number(row.id) >= decodedCursor.id)) continue;
+						}
+						if (!extractViewContent(row.content || '').toLowerCase().includes(query)) continue;
+						matchedRows.push(row);
+					}
+					const windowRows = matchedRows.slice(simpleOffset, simpleOffset + limit + 1);
+					const selectedRows = windowRows.slice(0, limit);
+					const ids = selectedRows.map((row) => Number(row.id));
+					const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
+					const nextCursor = windowRows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null;
+					return json({ ids, has_more: windowRows.length > limit, next_cursor: nextCursor });
+				}
+				const values = [userId]; const clauses = ["gm.user_id = ?", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
 				if (decodedCursor) { clauses.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))'); values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id); } else if (beforeId) { clauses.push('p.id < ?'); values.push(beforeId); }
 				values.push(limit + 1); let offsetSql = ''; if (!beforeId && !decodedCursor) { values.push(offset); offsetSql = ' OFFSET ?'; }
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
@@ -4382,29 +4424,67 @@ export default {
                 }
 				if (!q.trim()) return json({ ids: [], has_more: false, next_cursor: null });
 
-				const fetchLimit = Math.max(200, (offset + limit) * 3);
-				const { results } = decodedCursor
-					? await db.prepare(
-						'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?'
-					).bind(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, fetchLimit).all()
-					: (beforeId != null
-						? await db.prepare(
-							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?'
-						).bind(beforeId, fetchLimit).all()
-						: await db.prepare(
-							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
-						).bind(fetchLimit).all());
-
-				const rows = results || [];
+				// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
+				const relations = await getWorkerTagRelations(db);
+				const relatedWords = findRelatedWords(relations, q);
+				const cursorTier = decodedCursor && Number.isInteger(decodedCursor.position) ? decodedCursor.position : null;
+				const tiered = relatedWords.length > 0 || cursorTier != null;
 				const matched = [];
-				for (const row of rows) {
-					const content = String(row.content || '').toLowerCase();
-					const tags = normalizePostTags(row.tags);
-					if (
-						isFuzzyMatch(content, q, 0.8) ||
-						tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
-					) {
-						matched.push(row);
+				const matchedTiers = [];
+				if (tiered) {
+					const fetchLimit = Math.max(600, (offset + limit) * 5);
+					const { results } = await db.prepare(
+						'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
+					).bind(fetchLimit).all();
+					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
+					const effectiveCursorTier = cursorTier != null ? cursorTier : 0;
+					const tier0 = [];
+					const tier1 = [];
+					for (const row of results || []) {
+						if (beforeId != null && Number(row.id) >= beforeId) continue;
+						const viewText = extractViewContent(row.content || '').toLowerCase();
+						const tags = normalizePostTags(row.tags);
+						let tier = -1;
+						if (isFuzzyMatch(viewText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))) {
+							tier = 0;
+						} else if (relatedWords.some((word) => viewText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
+							tier = 1;
+						}
+						if (tier < 0) continue;
+						if (decodedCursor) {
+							if (tier < effectiveCursorTier) continue;
+							if (tier === effectiveCursorTier) {
+								const rowTime = new Date(row.created_at || 0).getTime();
+								if (rowTime > cursorTime || (rowTime === cursorTime && Number(row.id) >= decodedCursor.id)) continue;
+							}
+						}
+						(tier === 0 ? tier0 : tier1).push(row);
+					}
+					for (const row of tier0) { matched.push(row); matchedTiers.push(0); }
+					for (const row of tier1) { matched.push(row); matchedTiers.push(1); }
+				} else {
+					const fetchLimit = Math.max(200, (offset + limit) * 3);
+					const { results } = decodedCursor
+						? await db.prepare(
+							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?'
+						).bind(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, fetchLimit).all()
+						: (beforeId != null
+							? await db.prepare(
+								'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?'
+							).bind(beforeId, fetchLimit).all()
+							: await db.prepare(
+								'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
+							).bind(fetchLimit).all());
+					for (const row of results || []) {
+						const viewText = extractViewContent(row.content || '').toLowerCase();
+						const tags = normalizePostTags(row.tags);
+						if (
+							isFuzzyMatch(viewText, q, 0.8) ||
+							tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
+						) {
+							matched.push(row);
+							matchedTiers.push(0);
+						}
 					}
 				}
 
@@ -4419,11 +4499,15 @@ export default {
 					posts = ids.map((id) => postMap.get(Number(id))).filter(Boolean).map(normalizePostRow);
 				}
 				const lastMatched = matchedSlice.length > 0 ? matchedSlice[matchedSlice.length - 1] : null;
+				const lastTier = matchedSlice.length > 0 ? matchedTiers[offset + matchedSlice.length - 1] : null;
 				const nextCursor = matched.length > offset + limit && lastMatched
-					? (encodePostCursor(lastMatched) || ids[ids.length - 1])
+					? (encodePostCursor(lastMatched, tiered ? lastTier : null) || ids[ids.length - 1])
 					: null;
+				const tiers = {};
+				if (tiered) matchedSlice.forEach((row, i) => { tiers[Number(row.id)] = matchedTiers[offset + i]; });
 				return json({
 					ids,
+					...(tiered ? { tiers } : {}),
 					...(posts ? { posts } : {}),
 					has_more: matched.length > offset + limit,
 					next_cursor: nextCursor,
@@ -4435,26 +4519,31 @@ export default {
 				const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
 				if (!q.trim()) return json([]);
 
+				// 照合対象は表示本文とタグだけ。関連語の一致は後ろに置く。
+				const relations = await getWorkerTagRelations(db);
+				const relatedWords = findRelatedWords(relations, q);
 				const fetchLimit = Math.max(200, limit * 3);
 				const { results } = await db.prepare(
 					'SELECT * FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
 				).bind(fetchLimit).all();
 
-				const rows = results || [];
-				const matched = [];
-				for (const row of rows) {
-					const content = String(row.content || '').toLowerCase();
+				const tier0 = [];
+				const tier1 = [];
+				for (const row of results || []) {
+					const viewText = extractViewContent(row.content || '').toLowerCase();
 					const tags = normalizePostTags(row.tags);
 					if (
-						isFuzzyMatch(content, q, 0.8) ||
+						isFuzzyMatch(viewText, q, 0.8) ||
 						tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
 					) {
-						matched.push(normalizePostRow(row));
-						if (matched.length >= limit) break;
+						tier0.push(normalizePostRow(row));
+					} else if (relatedWords.length > 0
+						&& relatedWords.some((word) => viewText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
+						tier1.push(normalizePostRow(row));
 					}
 				}
 
-				return json(matched);
+				return json([...tier0, ...tier1].slice(0, limit));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reply-ids$/)) {
@@ -4639,12 +4728,14 @@ export default {
 
 				for (const row of results || []) {
 					const userId = row.user_id || 'anonymous';
-					const content = row.content || '';
+					const content = extractViewContent(row.content || '');
 					const hashtagMatches = content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || [];
 					const postHashtagForms = new Map();
 					for (const match of hashtagMatches) {
 						const rawTag = match.replace(/^[#＃]/, '');
 						if (rawTag.length <= 2) continue;
+						// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
+						if (/^\d+$/.test(rawTag)) continue;
 						const lowerTag = rawTag.toLowerCase();
 						if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
 					}
