@@ -323,6 +323,13 @@ async function distributeEngaged(db,note) {
   }
 }
 
+// 配布はタイムライン応答の内容に影響しない副作用だけを持つため、応答を待たせず裏で進める。
+function distributeTimelineInBackground(db,postIds,userId) {
+  void distributeTimeline(db,postIds,userId).catch((error) => {
+    console.warn('[community-notes] timeline distribution failed:', error.message);
+  });
+}
+
 async function distributeTimeline(db,postIds,userId) {
   if (!userId || !postIds.length) return;
   const notes=await db.listNotesForPosts(postIds.slice(0,100));
@@ -485,4 +492,4 @@ function publicNote(note) {
   return value;
 }
 
-module.exports={sample,relevance,canRead,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,evaluate,deleteNote,publicNote};
+module.exports={sample,relevance,canRead,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,evaluate,deleteNote,publicNote};

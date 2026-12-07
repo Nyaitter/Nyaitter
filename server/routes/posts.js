@@ -41,7 +41,7 @@ const {
 	processEditPostAction,
 } = require('../services/PostActionProcessor');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { distributeTimeline } = require('../services/CommunityNoteService');
+const { distributeTimelineInBackground } = require('../services/CommunityNoteService');
 const {
 	averageEngagementCount,
 	recordPostImpressionsInBackground,
@@ -411,7 +411,7 @@ router.get({
 		if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
 		}
-		await distributeTimeline(db,enriched.map(p=>Number(p.id)),currentUserId);
+		distributeTimelineInBackground(db,enriched.map(p=>Number(p.id)),currentUserId);
 		res.json({
 			posts: enriched,
 			has_more: !!has_more,
@@ -600,7 +600,7 @@ router.get({
 				knownViewer,
 				visibilityContext,
 			);
-			await distributeTimeline(db,posts.map(p=>Number(p.id)),currentUserId);
+			distributeTimelineInBackground(db,posts.map(p=>Number(p.id)),currentUserId);
 			res.json({ posts, has_next: has_more, next_cursor });
 	} catch (err) {
 		console.error('[posts] recommended error:', err);
@@ -653,7 +653,7 @@ router.get({
 	};
 	const cachedPayload = timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
-		if (['timeline','recommended'].includes(mode)) await distributeTimeline(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
+		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
 		return res.json(await applyUserReactionsToPayload(db,cachedPayload,currentUserId));
 	}
 	const cachedResult = timelineCacheManager.getIds(cacheKey);
@@ -815,7 +815,7 @@ router.get({
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
-		if (['timeline','recommended'].includes(mode)) await distributeTimeline(db,posts.map(p=>Number(p.id)),currentUserId);
+		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,posts.map(p=>Number(p.id)),currentUserId);
 		const contextUsers = isLightPayload() ? [] : Array.from(postContext.authors.values());
 
 		const payload = {
