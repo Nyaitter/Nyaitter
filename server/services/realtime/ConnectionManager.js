@@ -593,6 +593,31 @@ class ConnectionManager {
     return removed;
   }
 
+  /** そのグループのポストで、現在購読されているものの ID を返す。 */
+  async getSubscribedGroupPostIds(groupId, dbAdapter) {
+    const normalizedGroupId = String(groupId ?? '').trim();
+    if (!normalizedGroupId || !dbAdapter) return [];
+    const subscribedPostIds = Array.from(this.socketsByPostId.keys());
+    if (subscribedPostIds.length === 0) return [];
+    const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
+    return (Array.isArray(posts) ? posts : [])
+      .filter((post) => String(post?.groupId ?? post?.group_id ?? '') === normalizedGroupId)
+      .map((post) => Number(post.id))
+      .filter((postId) => Number.isInteger(postId) && postId > 0);
+  }
+
+  /** グループの参加状態が変わったときに、そのグループのポストの購読を見直す。 */
+  async revalidateGroupPostSubscriptions(groupId, dbAdapter, knownPostIds = null) {
+    const targetPostIds = Array.isArray(knownPostIds)
+      ? knownPostIds
+      : await this.getSubscribedGroupPostIds(groupId, dbAdapter);
+    let removed = 0;
+    for (const postId of targetPostIds) {
+      removed += await this.revalidatePostSubscriptions(postId, dbAdapter);
+    }
+    return removed;
+  }
+
   /** 投稿者の公開範囲が変わったときに、その投稿者のポストの購読を見直す。 */
   async revalidateAuthorPostSubscriptions(authorId, dbAdapter) {
     const normalizedAuthorId = Number(authorId);

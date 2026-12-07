@@ -114,6 +114,13 @@ async function cancelPendingGroupJoinRequests(db, groupId, userId) {
   await Promise.all(requests.map((request) => db.updateGroupJoinRequest(request.id, { status: 'cancelled' })));
 }
 
+// 参加状態の変更で、見られなくなったグループポストの購読を外す。
+function revalidateGroupPostSubscriptions(req, groupId, knownPostIds = null) {
+  const realtime = req.app?.locals?.realtime;
+  if (!realtime || typeof realtime.revalidateGroupPostSubscriptions !== 'function') return;
+  Promise.resolve(realtime.revalidateGroupPostSubscriptions(groupId, getDb(req), knownPostIds)).catch(() => {});
+}
+
 async function getDefaultMemberRoleOrThrow(db, groupId) {
   const roles = await db.getGroupRoles(groupId);
   const memberRole = getDefaultMemberRole(roles);
@@ -402,7 +409,12 @@ router.delete({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     if (!isOwner(group, req.user.id)) return res.status(403).json({ error: 'グループを削除できるのはオーナーのみです。' });
+    const realtime = req.app?.locals?.realtime;
+    const subscribedGroupPostIds = realtime && typeof realtime.getSubscribedGroupPostIds === 'function'
+      ? await realtime.getSubscribedGroupPostIds(group.id, getDb(req)).catch(() => [])
+      : [];
     const deleted = await getDb(req).deleteGroup(group.id);
+    if (deleted) revalidateGroupPostSubscriptions(req, group.id, subscribedGroupPostIds);
     clearUserBriefCache();
     res.json({ success: Boolean(deleted) });
   } catch (error) {
@@ -447,6 +459,7 @@ router.post({
     const memberRole = await getDefaultMemberRoleOrThrow(db, group.id);
     const membership = await db.createGroupMembership({ groupId: group.id, userId: req.user.id, roleId: memberRole.id, status: 'active', joinedAt: new Date().toISOString() });
     await cancelPendingGroupJoinRequests(db, group.id, req.user.id);
+    revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(req.user.id);
     res.status(201).json({ membership: membershipPayload(membership), joined: true });
   } catch (error) {
@@ -466,6 +479,7 @@ router.post({
     const membership = await getDb(req).getGroupMembership(group.id, req.user.id);
     if (!membership || membership.status !== 'active') return res.status(404).json({ error: '参加状態が見つかりません。' });
     const updated = await getDb(req).updateGroupMembership(group.id, req.user.id, { status: 'pending', roleId: null, joinedAt: null });
+    revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(req.user.id);
     res.json({ success: true, membership: membershipPayload(updated) });
   } catch (error) {
@@ -555,6 +569,7 @@ router.post({
         await assertMembershipCapacity(req, group, applicantId);
         const memberRole = await getDefaultMemberRoleOrThrow(db, group.id);
         await db.createGroupMembership({ groupId: group.id, userId: applicantId, roleId: memberRole.id, status: 'active', joinedAt: new Date().toISOString() });
+        revalidateGroupPostSubscriptions(req, group.id);
       }
       invalidateUserBriefCache(applicantId);
     }
@@ -737,6 +752,7 @@ router.post({
       ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
       : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
     await cancelPendingGroupJoinRequests(db, group.id, memberId);
+    revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
   } catch (error) {
@@ -759,6 +775,7 @@ router.post({
     const membership = await db.getGroupMembership(group.id, memberId);
     if (!membership || membership.status !== 'banned') return res.status(404).json({ error: '禁止状態のメンバーが見つかりません。' });
     const updated = await db.updateGroupMembership(group.id, memberId, { status: 'pending', roleId: null, joinedAt: null });
+    revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
   } catch (error) {
