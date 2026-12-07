@@ -52,6 +52,7 @@ const {
 const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter } = require('./middleware/rateLimit');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
+const { sdkVersionContext } = require('./utils/sdkVersion');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
 const PushNotificationService = require('./services/PushNotificationService');
 const { ModerationReportService } = require('./services/ModerationReportService');
@@ -234,6 +235,7 @@ app.use(
     }),
 );
 app.use(API_ENDPOINT, requestId);
+app.use(API_ENDPOINT, sdkVersionContext);
 app.use(securityHeaders);
 app.use(API_ENDPOINT, csrfProtection);
 const healthPaths = new Set([apiPath('/health'), apiPath('/ready')]);

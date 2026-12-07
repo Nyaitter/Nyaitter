@@ -10,8 +10,9 @@ const {
 	getFollowRelationshipSnapshot,
 	isPrivatePost,
 } = require('./postVisibility');
-const { extractViewContent } = require('./viewContent');
 const { getUserReactions, invalidateUserReactions } = require('./UserReactionCache');
+const { extractViewContent } = require('./viewContent');
+const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { publicSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
@@ -1265,6 +1266,10 @@ async function serializePostsBatch(
 			community_notes: noteSummariesByPostId.get(postId)?.notes || [],
 			community_notes_eligible: noteSummariesByPostId.get(postId)?.eligible || false,
 		};
+		if (isLightPayload()) {
+			delete serialized.user;
+			delete serialized.view_content;
+		}
 		visitingPostIds.delete(postId);
 		return serialized;
 	}

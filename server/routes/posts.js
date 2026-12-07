@@ -1,5 +1,6 @@
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
 const { postGroupBadges } = require('../utils/groupBadgeDisplay');
+const { isLightPayload } = require('../utils/sdkVersion');
 const express = require('express');
 const PostService = require('../services/PostService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
@@ -639,7 +640,7 @@ router.get({
 	const pinIdParam = req.query.pin_id || req.query.pinId || '';
 	const idsParam = req.query.ids || '';
 	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
-	const cacheKey = `${mode}:${tab}:${order}:${req.query.q || ''}:${userIdParam}:${subTypeParam}:${pinIdParam}:${idsParam}:${currentUserId || 0}:${ngWordsKey}:${limit}:${offset}:${beforeId || 0}:${rawSinceId || 0}:${rawCursor || ''}`;
+	const cacheKey = `${mode}:${tab}:${order}:${req.query.q || ''}:${userIdParam}:${subTypeParam}:${pinIdParam}:${idsParam}:${currentUserId || 0}:${ngWordsKey}:${limit}:${offset}:${beforeId || 0}:${rawSinceId || 0}:${rawCursor || ''}:${isLightPayload() ? 'light' : 'full'}`;
 	// 無効化の判定材料はキーから復元せず添えて渡す。q にコロンが含まれるとキーのフィールド境界がずれるため。
 	const cacheMeta = {
 		mode,
@@ -815,14 +816,14 @@ router.get({
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
 		if (['timeline','recommended'].includes(mode)) await distributeTimeline(db,posts.map(p=>Number(p.id)),currentUserId);
-		const contextUsers = Array.from(postContext.authors.values());
-		
+		const contextUsers = isLightPayload() ? [] : Array.from(postContext.authors.values());
+
 		const payload = {
 			posts,
 			has_more: !!result.has_more,
 			next_cursor: nextCursor,
 			context: {
-				users: (contextUsers || []).map((user) => ({
+				users: contextUsers.map((user) => ({
 					id: user.id,
 					name: user.name || '',
 					scid: user.scid || null,
@@ -1049,19 +1050,31 @@ router.get({
 			}
 
 		// 先祖の解決
-		const ancestorPosts = [];
-		let currentParentId = root.replyTo ?? root.reply_id ?? root.reply_to;
-		const visitedParentIds = new Set([postId]);
-		while (currentParentId != null) {
-			const numParentId = Number(currentParentId);
-			if (!Number.isInteger(numParentId) || numParentId <= 0 || visitedParentIds.has(numParentId)) {
-				break;
+		let ancestorPosts;
+		if (typeof db.getPostAncestors === 'function') {
+			const walked = await db.getPostAncestors(postId, 50);
+			const seenParentIds = new Set([postId]);
+			ancestorPosts = walked.filter((post) => {
+				const id = Number(post?.id);
+				if (!Number.isInteger(id) || id <= 0 || seenParentIds.has(id)) return false;
+				seenParentIds.add(id);
+				return true;
+			}).reverse(); // ルート親から直前親への昇順
+		} else {
+			ancestorPosts = [];
+			let currentParentId = root.replyTo ?? root.reply_id ?? root.reply_to;
+			const visitedParentIds = new Set([postId]);
+			while (currentParentId != null) {
+				const numParentId = Number(currentParentId);
+				if (!Number.isInteger(numParentId) || numParentId <= 0 || visitedParentIds.has(numParentId)) {
+					break;
+				}
+				visitedParentIds.add(numParentId);
+				const parentPost = await db.getPostById(numParentId);
+				if (!parentPost) break;
+				ancestorPosts.unshift(parentPost); // ルート親から直前親への昇順
+				currentParentId = parentPost.replyTo ?? parentPost.reply_id ?? parentPost.reply_to;
 			}
-			visitedParentIds.add(numParentId);
-			const parentPost = await db.getPostById(numParentId);
-			if (!parentPost) break;
-			ancestorPosts.unshift(parentPost); // ルート親から直前親への昇順
-			currentParentId = parentPost.replyTo ?? parentPost.reply_id ?? parentPost.reply_to;
 		}
 
 		const postsToSerialize = [...ancestorPosts, root, ...orderedReplyPosts];
