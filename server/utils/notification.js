@@ -11,6 +11,7 @@ const NOTIFICATION_TYPES = new Set([
   'dm_host_transfer',
   'dm_call',
   'group_call',
+  'stage_invite',
   'group_invite',
   'group_join_request',
   'group_announcement',
@@ -32,10 +33,16 @@ const NOTIFICATION_TYPES = new Set([
   'note_rate',
 ]);
 
-const TARGET_KINDS = new Set(['post', 'dm', 'user', 'route']);
+const TARGET_KINDS = new Set(['post', 'dm', 'user', 'route', 'stage']);
+const STAGE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function normalizeTarget(target, { postId = null, open = '' } = {}) {
   if (target && typeof target === 'object' && TARGET_KINDS.has(target.kind)) {
+    if (target.kind === 'stage') {
+      return typeof target.id === 'string' && STAGE_ID_PATTERN.test(target.id)
+        ? { kind: 'stage', id: target.id }
+        : null;
+    }
     if (target.kind === 'route') {
       return typeof target.value === 'string' && target.value.startsWith('#')
         ? { kind: 'route', value: target.value }
@@ -60,6 +67,7 @@ function getNotificationTargetHash(target, fallbackFromId = null) {
   if (target.kind === 'post') return `#post/${target.id}`;
   if (target.kind === 'dm') return `#dm/${target.id}`;
   if (target.kind === 'user') return `#profile/${target.id}`;
+  if (target.kind === 'stage') return `#stage/${target.id}`;
   if (target.kind === 'route' && typeof target.value === 'string' && target.value.startsWith('#')) {
     return target.value;
   }
@@ -145,6 +153,7 @@ function getNotificationActionText(notification) {
     case 'dm_host_transfer': return `${actor} さんからDMの管理者権限を受け取りました。`;
     case 'dm_call': return `${actor} さんからコールされました。`;
     case 'group_call': return `${actor} さんがグループコールを開始しました。`;
+    case 'stage_invite': return `${actor} さんがあなたをステージに招待しました。`;
     case 'group_invite': return `${actor} さんからグループ招待が届いています。`;
     case 'group_join_request': return `${actor} さんからグループへの参加申請が届いています。`;
     case 'group_announcement': return `${actor} さんがグループアナウンスを投稿しました。`;

@@ -365,10 +365,13 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     const spaceId = String(message.spaceId || '').trim();
     if (!spaceId) return;
 
+    const sendSpaceError = (errorMessage) => {
+        if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'space:error', message: errorMessage }));
+    };
     const membership = await db.getSpaceMember(spaceId, userId).catch(() => null);
     const space = await db.getSpaceById(spaceId).catch(() => null);
-    if (!space) return;
-    if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return;
+    if (!space) return sendSpaceError('スペースが見つかりません。');
+    if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return sendSpaceError('このスペースに参加している必要があります。');
 
     if (message.type === 'space:subscribe') {
         realtimeConnections.subscribeToSpace(userId, spaceId);
@@ -384,7 +387,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
         const channelId = String(message.channelId || '').trim();
         if (!channelId) return;
         const channel = await db.getSpaceChannel(channelId).catch(() => null);
-        if (!channel || String(channel.spaceId ?? channel.space_id) !== spaceId || (channel.kind || 'text') !== 'voice') return;
+        if (!channel || String(channel.spaceId ?? channel.space_id) !== spaceId || (channel.kind || 'text') !== 'voice') return sendSpaceError('ボイスチャンネルが見つかりません。');
         const roster = realtimeConnections.joinSpaceVoice(userId, spaceId, channelId, webSocket, {
             muted: Boolean(message.muted),
             deafened: Boolean(message.deafened),

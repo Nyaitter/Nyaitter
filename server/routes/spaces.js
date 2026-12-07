@@ -349,7 +349,7 @@ router.post({
     if (!space) return;
     const db = getDb(req);
     if (isSpaceOwner(space, req.user.id)) {
-      return res.status(409).json({ error: 'オーナーは退出できません。先にスペースを削除するか、オーナーを譲ってください。' });
+      return res.status(409).json({ error: 'オーナーは退出できません。先にスペースを削除してください。' });
     }
     const removed = await db.deleteSpaceMember(space.id, req.user.id);
     if (removed) await db.updateSpaceMemberCount(space.id);
@@ -428,7 +428,9 @@ router.post({
     if (!name || name.length > config.limits.spaceChannelNameLength) return res.status(400).json({ error: 'チャンネル名の長さが正しくありません。' });
     if (!kind) return res.status(400).json({ error: 'チャンネルの種類が正しくありません。' });
 
-    const channel = await getDb(req).createSpaceChannel({ id: newSpaceId(), spaceId: space.id, name, kind, sortOrder: 0 });
+    const existingChannels = await getDb(req).listSpaceChannels(space.id);
+    const sortOrder = existingChannels.reduce((max, channel) => Math.max(max, Number(channel.sortOrder ?? channel.sort_order) || 0), -1) + 1;
+    const channel = await getDb(req).createSpaceChannel({ id: newSpaceId(), spaceId: space.id, name, kind, sortOrder });
     res.status(201).json({ channel: channelPayload(channel) });
   } catch (error) {
     errorResponse(res, error, 'channel create error');
