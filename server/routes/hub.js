@@ -272,6 +272,16 @@ router.get({
 });
 
 router.get({
+	path: '/themes/:themeId',
+	summary: 'テーマの取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const theme = await hub.getTheme(req.app.locals.dbAdapter, req.params.themeId);
+	if (!theme) return res.status(404).json({ error: 'テーマが見つかりません' });
+	res.json({ theme: hub.publicTheme(theme, req.user?.id) });
+});
+
+router.get({
 	path: '/me/theme',
 	summary: '自分のテーマ一覧の取得',
 	auth: 'required',
