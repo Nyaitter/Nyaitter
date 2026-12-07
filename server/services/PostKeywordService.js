@@ -25,6 +25,9 @@ const STOP_WORDS = new Set([
   '今朝', '今夜', '今晩', '昨夜', '現在', '平日', '週末', '最近', '最初', '最後', '当日', '翌日', '前日',
   'のち', '時', '次', '他', 'うち', '感じ', '確認', '予定', '最高', 'あと', 'まま', 'そう',
   '今期', '楽しみ', '早め', '人', 'ひどい',
+  '話題', '原因', '焦点', '成果', '印象', '案内', '頻度', '合間', '本番', '周辺',
+  '追加', '見頃', '駅前', '食感', '感動', '後悔', '久しぶり', '大満足',
+  '達成', '納得', '解決', '調整',
   'the', 'and', 'for', 'with', 'this', 'that', 'from', 'have', 'will', 'just', 'about',
   'are', 'was', 'were', 'been', 'being', 'has', 'had', 'did', 'does', 'can', 'could',
   'would', 'should', 'shall', 'may', 'might', 'must', 'not', 'very', 'much', 'really',
@@ -208,12 +211,12 @@ function analyzeTokens(tokens, sanitized) {
     if (!keyword) return;
     wordScores.set(keyword, (wordScores.get(keyword) || 0) + weight + Math.min(2, keyword.length / 10));
   };
-  const addPhrase = (keyword, weight, noPhrase) => {
+  const addPhrase = (keyword, weight, noPhrase, parts = null) => {
     if (!keyword) return;
     const current = phraseScores.get(keyword);
     const score = weight + Math.min(2, keyword.length / 10);
     if (current) current.score += score;
-    else phraseScores.set(keyword, { score, noPhrase });
+    else phraseScores.set(keyword, { score, noPhrase, parts });
   };
 
   for (const hashtag of sanitized.matchAll(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu)) {
@@ -259,7 +262,7 @@ function analyzeTokens(tokens, sanitized) {
     if (!leftKeyword || !rightKeyword || GENERIC_PHRASE_HEADS.has(rightKeyword)) continue;
     const phrase = left.surface_form + 'の' + right.surface_form;
     if (phrase.length > 14) continue;
-    addPhrase(normalizeKeyword(phrase), 4, true);
+    addPhrase(normalizeKeyword(phrase), 4, true, [leftKeyword, rightKeyword]);
   }
 
   // 単独語: 複合語の部品としてしか現れない語は断片なので落とす
@@ -267,9 +270,10 @@ function analyzeTokens(tokens, sanitized) {
   tokens.forEach((token, index) => {
     const keyword = tokenWordKey(token);
     if (!keyword) return;
-    const entry = occurrences.get(keyword) || { total: 0, consumed: 0 };
+    const entry = occurrences.get(keyword) || { total: 0, consumed: 0, nounOrigin: false };
     entry.total += 1;
     if (consumed.has(index)) entry.consumed += 1;
+    if (token.pos === '名詞') entry.nounOrigin = true;
     occurrences.set(keyword, entry);
     const weight = token.pos === '名詞'
       ? (token.pos_detail_1 === '固有名詞' ? 7 : 4)
@@ -282,7 +286,15 @@ function analyzeTokens(tokens, sanitized) {
     }
   }
 
-  return { wordScores, phraseScores };
+  // 動詞・形容詞からしか得られていない単独語
+  const verbOnlyWords = new Set();
+  for (const [keyword, entry] of occurrences) {
+    if (!entry.nounOrigin && !hashtagKeys.has(keyword) && wordScores.has(keyword)) {
+      verbOnlyWords.add(keyword);
+    }
+  }
+
+  return { wordScores, phraseScores, verbOnlyWords };
 }
 
 function sortByScore(entries) {
@@ -348,32 +360,51 @@ async function extractPostTagsAndWords(content) {
     return { words, tags, combined };
   }
 
-  const { wordScores, phraseScores } = analyzeTokens(analyzed.tokens, analyzed.sanitized);
+  const { wordScores, phraseScores, verbOnlyWords } = analyzeTokens(analyzed.tokens, analyzed.sanitized);
   const tags = pickPhrases(phraseScores, 5, 2).map((entry) => entry.keyword);
   const words = pickWords(wordScores, 5).map((entry) => entry.keyword);
 
   // combined は全候補をスコア順に統合し、「の」フレーズの数だけ上限を設ける
   const pool = new Map();
-  const offer = (keyword, score, noPhrase) => {
+  const offer = (keyword, score, noPhrase, parts = null) => {
     const current = pool.get(keyword);
     if (!current) {
-      pool.set(keyword, { keyword, score, noPhrase });
+      pool.set(keyword, { keyword, score, noPhrase, parts });
       return;
     }
     current.score = Math.max(current.score, score);
     current.noPhrase = current.noPhrase && noPhrase;
+    if (!current.parts && parts) current.parts = parts;
   };
-  for (const [keyword, entry] of phraseScores) offer(keyword, entry.score, entry.noPhrase);
+  for (const [keyword, entry] of phraseScores) offer(keyword, entry.score, entry.noPhrase, entry.parts);
   for (const [keyword, score] of wordScores) offer(keyword, score, false);
-  const combined = [];
-  let noPhraseCount = 0;
-  for (const entry of sortByScore([...pool.values()])) {
-    if (combined.length >= 10) break;
-    if (entry.noPhrase) {
-      if (noPhraseCount >= 3) continue;
-      noPhraseCount += 1;
+  // 話題の候補が十分にある投稿では、動詞・形容詞だけの単独語はノイズになりやすい
+  const topicCount = [...pool.keys()].filter((keyword) => !verbOnlyWords.has(keyword)).length;
+  if (topicCount >= 4) {
+    for (const keyword of verbOnlyWords) pool.delete(keyword);
+  }
+  const sortedPool = sortByScore([...pool.values()]);
+  const pickCombined = (coveredParts) => {
+    const picked = [];
+    let noPhraseCount = 0;
+    for (const entry of sortedPool) {
+      if (picked.length >= 10) break;
+      if (entry.noPhrase) {
+        if (noPhraseCount >= 3) continue;
+        // 構成要素が両方とも選ばれるフレーズは意味が重なるので落とす
+        if (coveredParts && entry.parts && entry.parts.every((part) => coveredParts.has(part))) continue;
+        noPhraseCount += 1;
+      }
+      picked.push(entry.keyword);
     }
-    combined.push(entry.keyword);
+    return picked;
+  };
+  // backfill で入った要素が別のフレーズを冗長にすることもあるため、安定するまで繰り返す
+  let combined = pickCombined(null);
+  for (let i = 0; i < 3; i++) {
+    const next = pickCombined(new Set(combined));
+    if (next.join('\n') === combined.join('\n')) break;
+    combined = next;
   }
   return { words, tags, combined };
 }
