@@ -574,7 +574,7 @@ function hubListOrder(sort, values) {
 	if (sort === 'popular') return ` ORDER BY ${likes} DESC, created_at DESC, id DESC`;
 	values.push(Date.now());
 	const nowIndex = values.length;
-	return ` ORDER BY (${likes} + CASE WHEN created_at >= $${nowIndex} - 604800000 THEN 3 WHEN created_at >= $${nowIndex} - 2592000000 THEN 1 ELSE 0 END) DESC, created_at DESC, id DESC`;
+	return ` ORDER BY (${likes} + CASE WHEN created_at >= $${nowIndex}::bigint - 604800000 THEN 3 WHEN created_at >= $${nowIndex}::bigint - 2592000000 THEN 1 ELSE 0 END) DESC, created_at DESC, id DESC`;
 }
 
 function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) {
