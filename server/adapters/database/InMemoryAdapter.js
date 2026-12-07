@@ -5916,7 +5916,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 					}
 				}
 				(tier === 0 ? tier0 : tier1).push(id);
-				if (!tiered && tier0.length >= normalizedOffset + normalizedLimit + 1) break;
+				// 前の段だけで表示範囲が埋まる場合は、後ろの段を集める必要がない。
+				if (tier0.length >= normalizedOffset + normalizedLimit + 1) break;
+				if (effectiveCursorTier >= 1 && tier1.length >= normalizedOffset + normalizedLimit + 1) break;
 			}
 			const matched = [...tier0, ...tier1];
 			const window = matched.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);

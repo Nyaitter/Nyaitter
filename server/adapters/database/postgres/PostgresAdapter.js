@@ -5291,35 +5291,63 @@ class PostgresAdapter extends DatabaseAdapter {
 			};
 		}
 
-		const values = [`%${q}%`, ...relatedWords.map((word) => `%${word}%`)];
+		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
+		// 前の段だけで必要件数が埋まれば後の段は引かずに済み、結果は変わらない。
+		const baseValues = [`%${q}%`, ...relatedWords.map((word) => `%${word}%`)];
 		const matchFor = (i) => `(view_content ILIKE $${i} OR tags::text ILIKE $${i})`;
-		const tier0 = matchFor(1);
-		const anyMatch = relatedWords.length > 0
-			? `(${[tier0, ...relatedWords.map((_, i) => matchFor(i + 2))].join(' OR ')})`
-			: tier0;
-		const tierExpr = `CASE WHEN ${tier0} THEN 0 ELSE 1 END`;
-		const where = ['group_id IS NULL', anyMatch];
+		const tier0Match = matchFor(1);
+		const tier1Match = relatedWords.length > 0
+			? `((${relatedWords.map((_, i) => matchFor(i + 2)).join(' OR ')}) AND NOT ${tier0Match})`
+			: 'FALSE';
+		const want = normalizedLimit + 1;
+		const fetchTier = async (tier, need, applyCursorDate) => {
+			if (need <= 0) return [];
+			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
+			const where = ['group_id IS NULL', tier === 0 ? tier0Match : tier1Match];
+			if (decodedCursor && applyCursorDate) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				where.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (!decodedCursor && normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				where.push(`id < $${values.length}`);
+			}
+			values.push(need);
+			const { rows } = await this.pool.query(
+				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				values,
+			);
+			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
+		};
+
+		let combined;
 		if (decodedCursor) {
-			const tier = cursorTier != null ? cursorTier : 0;
-			values.push(tier, decodedCursor.createdAt, decodedCursor.id);
-			where.push(`(${tierExpr} > $${values.length - 2} OR (${tierExpr} = $${values.length - 2} AND (created_at, id) < ($${values.length - 1}, $${values.length})))`);
+			const cursorT = cursorTier != null ? cursorTier : 0;
+			combined = [];
+			if (cursorT <= 0) {
+				combined = await fetchTier(0, want, cursorT === 0);
+				if (combined.length < want) {
+					combined = combined.concat(await fetchTier(1, want - combined.length, false));
+				}
+			} else if (cursorT === 1) {
+				combined = await fetchTier(1, want, true);
+			} else {
+				combined = [];
+			}
 		} else if (normalizedBeforeId != null) {
-			values.push(normalizedBeforeId);
-			where.push(`id < $${values.length}`);
+			combined = await fetchTier(0, want, false);
+			if (combined.length < want) {
+				combined = combined.concat(await fetchTier(1, want - combined.length, false));
+			}
+		} else {
+			const need = normalizedOffset + want;
+			combined = await fetchTier(0, need, false);
+			if (combined.length < need) {
+				combined = combined.concat(await fetchTier(1, need - combined.length, false));
+			}
+			combined = combined.slice(normalizedOffset, normalizedOffset + want);
 		}
-		values.push(normalizedLimit + 1);
-		const limitIdx = values.length;
-		let offsetSql = '';
-		if (normalizedBeforeId == null && !decodedCursor && normalizedOffset > 0) {
-			values.push(normalizedOffset);
-			offsetSql = ` OFFSET $${values.length}`;
-		}
-		const { rows } = await this.pool.query(
-			`SELECT id, created_at, ${tierExpr} AS tier FROM posts WHERE ${where.join(' AND ')} ORDER BY tier ASC, created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
-			values,
-		);
-		const hasMore = rows.length > normalizedLimit;
-		const slice = rows.slice(0, normalizedLimit);
+		const hasMore = combined.length > normalizedLimit;
+		const slice = combined.slice(0, normalizedLimit);
 		const ids = slice.map((r) => Number(r.id));
 		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
 		const tiers = {};
