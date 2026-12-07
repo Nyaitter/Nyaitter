@@ -1,7 +1,7 @@
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
-const { extractViewContent } = viewContentUtil;
+const { extractViewContent, EXTRACTION_VERSION } = viewContentUtil;
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
@@ -944,6 +944,8 @@ function normalizePostRow(row) {
 		genres: normalizePostGenres(row.genres),
 		tagsGeneratedAt: row.tags_generated_at || null,
 		tags_generated_at: row.tags_generated_at || null,
+		extractionVersion: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0),
+		extraction_version: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0),
 		attachments: parseJsonSafe(row.attachments, []),
 		mask: Boolean(row.mask),
 		maskReason: row.mask_reason ?? row.maskReason ?? null,
@@ -3757,6 +3759,12 @@ export default {
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
 			}
 
+			if (method === 'GET' && pathname === '/posts/extraction/stale') {
+				const version = Math.max(0, Math.trunc(Number(url.searchParams.get('version'))) || 0);
+				const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+				const { results } = await db.prepare('SELECT id FROM posts WHERE extraction_version < ? ORDER BY id ASC LIMIT ?').bind(version, limit).all();
+				return json((results || []).map((row) => Number(row.id)));
+			}
 			if (method === 'GET' && pathname === '/posts/scheduled/due') {
 				const now = new Date(url.searchParams.get('now') || Date.now()).toISOString();
 				const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 100));
@@ -3791,6 +3799,9 @@ export default {
 				const normalizedGenres = normalizePostGenres(postData.genres);
 				const genres = JSON.stringify(normalizedGenres);
 				const tagsGeneratedAt = postData.tagsGeneratedAt || null;
+				const extractionVersion = Math.max(0, Math.trunc(Number(
+					postData.extractionVersion ?? postData.extraction_version ?? (tagsGeneratedAt ? EXTRACTION_VERSION : 0),
+				)) || 0);
 				const groupId = postData.groupId ?? postData.group_id ?? null;
 				const groupAnnouncement = postData.groupAnnouncement ?? postData.group_announcement ? 1 : 0;
 				const scheduledAt = postData.scheduledAt ?? null;
@@ -3801,14 +3812,14 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres, extraction_version)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres, extractionVersion).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres).run();
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres, extraction_version)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres, extractionVersion).run();
 					createdId = res.meta.last_row_id;
 				}
 
@@ -4061,6 +4072,7 @@ export default {
 				if (fields.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(normalizePostTags(fields.tags))); }
 				if (fields.genres !== undefined) { sets.push('genres = ?'); values.push(JSON.stringify(normalizePostGenres(fields.genres))); }
 				if (fields.tagsGeneratedAt !== undefined) { sets.push('tags_generated_at = ?'); values.push(fields.tagsGeneratedAt || null); }
+				if (fields.extractionVersion !== undefined || fields.extraction_version !== undefined) { sets.push('extraction_version = ?'); values.push(Math.max(0, Math.trunc(Number(fields.extractionVersion ?? fields.extraction_version)) || 0)); }
 				if (fields.attachments !== undefined) { sets.push('attachments = ?'); values.push(fields.attachments ? JSON.stringify(fields.attachments) : null); }
 				if (fields.mask !== undefined) { sets.push('mask = ?'); values.push(fields.mask ? 1 : 0); }
 				if (fields.mask_reason !== undefined || fields.maskReason !== undefined) { const reason = fields.maskReason ?? fields.mask_reason; sets.push('mask_reason = ?'); values.push(reason ? String(reason) : null); }

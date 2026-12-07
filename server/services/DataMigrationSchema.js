@@ -117,18 +117,18 @@ const TABLE_SPECS = Object.freeze([
   {
     table: 'posts',
     columns: ['id', 'user_id', 'content', 'attachments', 'mask', 'mask_reason', 'language', 'lock', 'age_rating', 'announcement', 'reply_to', 'repost_to',
-      'tags', 'genres', 'tags_generated_at', 'group_id', 'group_announcement', 'view_content', 'reply_control', 'scheduled_at',
+      'tags', 'genres', 'tags_generated_at', 'extraction_version', 'group_id', 'group_announcement', 'view_content', 'reply_control', 'scheduled_at',
       'recommendation_penalty', 'created_at',
       // 派生カウンタ。投入後に移行先で再計算する。
       'like_count', 'star_count', 'repost_count', 'reply_count'],
     json: ['attachments', 'tags', 'genres'],
     booleans: ['mask', 'lock', 'announcement', 'group_announcement'],
-    integers: ['id', 'user_id', 'reply_to', 'repost_to', 'age_rating'],
+    integers: ['id', 'user_id', 'reply_to', 'repost_to', 'age_rating', 'extraction_version'],
     numbers: ['recommendation_penalty'],
     dates: ['tags_generated_at', 'scheduled_at', 'created_at'],
     // コピーせず移行先で再計算する列。
     derived: ['like_count', 'star_count', 'repost_count', 'reply_count'],
-    optionalColumns: ['view_content', 'reply_control', 'scheduled_at', 'recommendation_penalty', 'mask_reason', 'language', 'genres'],
+    optionalColumns: ['view_content', 'reply_control', 'scheduled_at', 'recommendation_penalty', 'mask_reason', 'language', 'genres', 'extraction_version'],
     // D1 にはまだ列が無い。あるDBではコピーし、無いDBでは読み飛ばして報告する。
     postgresOnlyColumns: ['view_content', 'reply_control'],
     selfReference: { column: 'reply_to', target: 'posts' },

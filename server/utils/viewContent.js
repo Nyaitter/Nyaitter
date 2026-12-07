@@ -360,7 +360,12 @@ function extractViewContent(content) {
   return extractDisplayText(content);
 }
 
+// 検索・抽出の定義の版。表示テキスト・主要語・ジャンルの付け方を変えたら上げる。
+// ポストには生成時の版が記録され、版が古いポストだけが付け直しの対象になる。
+const EXTRACTION_VERSION = 1;
+
 module.exports = {
   extractViewContent,
   extractDisplayText,
+  EXTRACTION_VERSION,
 };

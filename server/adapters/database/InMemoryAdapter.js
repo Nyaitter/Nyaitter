@@ -10,7 +10,7 @@ const { normalizeBlockList } = require('../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
-const { extractViewContent } = require('../../utils/viewContent');
+const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
@@ -547,7 +547,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const post = {
 				id: Number(row.id), userId: Number(row.user_id), content: row.content,
 				tags: Array.isArray(row.tags) ? row.tags : [],
-				tagsGeneratedAt: row.tags_generated_at ?? row.tagsGeneratedAt ?? null, attachments: row.attachments,
+				tagsGeneratedAt: row.tags_generated_at ?? row.tagsGeneratedAt ?? null,
+				extractionVersion: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0),
+				extraction_version: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0), attachments: row.attachments,
 				mask: Boolean(row.mask), maskReason: row.mask_reason ?? row.maskReason ?? null, mask_reason: row.mask_reason ?? row.maskReason ?? null, language: row.language ?? null, lock: Boolean(row.lock), announcement: Boolean(row.announcement),
 				ageRating: Number(row.age_rating ?? row.ageRating ?? 0) || 0,
 				age_rating: Number(row.age_rating ?? row.ageRating ?? 0) || 0,
@@ -3129,6 +3131,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const repostTo = postData.repostTo ?? postData.repost_to ?? postData.repost_id ?? null;
 		const normalizedReplyTo = replyTo != null && Number.isInteger(Number(replyTo)) && Number(replyTo) > 0 ? Number(replyTo) : null;
 		const normalizedRepostTo = repostTo != null && Number.isInteger(Number(repostTo)) && Number(repostTo) > 0 ? Number(repostTo) : null;
+		const extractionVersion = Math.max(0, Math.trunc(Number(
+			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
+		)) || 0);
 		const post = {
 			id,
 			userId: postData.userId,
@@ -3138,6 +3143,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 				tags: Array.isArray(postData.tags) ? [...new Set(postData.tags.map((tag) => String(tag || '').trim().toLowerCase()).filter(Boolean))].slice(0, 10) : [],
 				genres: normalizePostGenres(postData.genres),
 				tagsGeneratedAt: postData.tagsGeneratedAt || null,
+				extractionVersion,
+				extraction_version: extractionVersion,
 				attachments: postData.attachments || null,
 			mask: !!postData.mask,
 			maskReason: (postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
@@ -3210,6 +3217,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
 		return [...this.posts.values()].filter(post => post.scheduledAt && post.scheduledAt <= now)
 			.sort((a,b) => a.scheduledAt.localeCompare(b.scheduledAt)).slice(0, limit);
+	}
+
+	async getStaleExtractionPostIds(currentVersion, limit = 100) {
+		const version = Math.max(0, Math.trunc(Number(currentVersion)) || 0);
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		return [...this.posts.values()]
+			.filter((post) => (Math.max(0, Math.trunc(Number(post.extractionVersion ?? post.extraction_version)) || 0)) < version)
+			.map((post) => Number(post.id))
+			.sort((a, b) => a - b)
+			.slice(0, safeLimit);
 	}
 
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
@@ -3492,6 +3509,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (fields.tags !== undefined) post.tags = Array.isArray(fields.tags) ? [...new Set(fields.tags.map((tag) => String(tag || '').trim().toLowerCase()).filter(Boolean))].slice(0, 10) : [];
 			if (fields.genres !== undefined) post.genres = normalizePostGenres(fields.genres);
 			if (fields.tagsGeneratedAt !== undefined) post.tagsGeneratedAt = fields.tagsGeneratedAt || null;
+			if (fields.extractionVersion !== undefined || fields.extraction_version !== undefined) {
+				post.extractionVersion = Math.max(0, Math.trunc(Number(fields.extractionVersion ?? fields.extraction_version)) || 0);
+				post.extraction_version = post.extractionVersion;
+			}
 			if (fields.attachments !== undefined) post.attachments = fields.attachments;
 					if (fields.mask !== undefined) post.mask = !!fields.mask;
 					if (fields.mask_reason !== undefined || fields.maskReason !== undefined) {

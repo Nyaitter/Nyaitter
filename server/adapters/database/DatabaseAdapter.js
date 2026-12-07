@@ -884,6 +884,10 @@ class DatabaseAdapter {
 		return [];
 	}
 
+	async getStaleExtractionPostIds() {
+		return [];
+	}
+
 	async markPollClosedNotified(pollId) {
 		throw new Error('markPollClosedNotified() must be implemented');
 	}

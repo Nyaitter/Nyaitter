@@ -20,7 +20,7 @@ const { normalizeSnapshot } = require('../../../services/DataMigrationService');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
-const { extractViewContent } = require('../../../utils/viewContent');
+const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
@@ -116,6 +116,7 @@ function normalizePostRow(row) {
 		: (rawAttachments ? [rawAttachments] : []);
 	const tags = normalizePostTags(row.tags);
 	const genres = normalizePostGenres(row.genres);
+	const extractionVersion = Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0);
 	const groupId = row.group_id ?? row.groupId ?? null;
 	const groupAnnouncement = Boolean(row.group_announcement ?? row.groupAnnouncement);
 	const viewContent = row.view_content ?? row.viewContent ?? extractViewContent(row.content || '');
@@ -154,6 +155,8 @@ function normalizePostRow(row) {
 		genres,
 		tagsGeneratedAt,
 		tags_generated_at: tagsGeneratedAt,
+		extractionVersion,
+		extraction_version: extractionVersion,
 		attachments,
 		mask: Boolean(row.mask),
 		maskReason: row.mask_reason ?? row.maskReason ?? null,
@@ -3648,6 +3651,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			: (postData.view_content != null ? String(postData.view_content) : extractViewContent(postData.content || ''));
 		const replyControl = String(postData.replyControl ?? postData.reply_control ?? 'everyone');
 		const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
+		// 主要語を生成済みの投稿は現行の定義の版、それ以外は未生成として記録する。
+		const extractionVersion = Math.max(0, Math.trunc(Number(
+			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
+		)) || 0);
 
 		const values = [
 			Number(postData.userId),
@@ -3669,14 +3676,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			(postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
 			postData.language ? String(postData.language) : null,
 			JSON.stringify(normalizePostGenres(postData.genres)),
+			extractionVersion,
 		];
 
 		const insertQuery = hasExplicitId
-			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres)
-			   VALUES ($20, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
+			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version)
+			   VALUES ($21, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)
 			   RETURNING *`
-			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres)
-			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
+			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version)
+			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)
 			   RETURNING *`;
 
 		if (hasExplicitId) {
@@ -4202,6 +4210,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows;
 	}
 
+	async getStaleExtractionPostIds(currentVersion, limit = 100) {
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		const { rows } = await this.pool.query(
+			'SELECT id FROM posts WHERE extraction_version < $1 ORDER BY id ASC LIMIT $2',
+			[Math.max(0, Math.trunc(Number(currentVersion)) || 0), safeLimit],
+		);
+		return rows.map((row) => Number(row.id));
+	}
+
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
 		return this._withTransaction(async client => {
 			const { rows } = await client.query('UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = $1 AND scheduled_at IS NOT NULL AND scheduled_at <= $2 RETURNING *', [Number(postId), now]);
@@ -4243,6 +4260,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (fields.tagsGeneratedAt !== undefined) {
 			values.push(fields.tagsGeneratedAt ? toIsoString(fields.tagsGeneratedAt) : null);
 			sets.push(`tags_generated_at = $${values.length}`);
+		}
+		if (fields.extractionVersion !== undefined || fields.extraction_version !== undefined) {
+			values.push(Math.max(0, Math.trunc(Number(fields.extractionVersion ?? fields.extraction_version)) || 0));
+			sets.push(`extraction_version = $${values.length}`);
 		}
 		if (fields.attachments !== undefined) {
 			values.push(fields.attachments ? JSON.stringify(fields.attachments) : null);
@@ -5478,7 +5499,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
 		const { rows } = await this.pool.query(
 			`WITH recent_posts AS (
-				SELECT id, user_id, content, attachments, mask, mask_reason, lock, announcement, group_id, group_announcement, reply_to, repost_to, tags, tags_generated_at, created_at
+				SELECT id, user_id, content, attachments, mask, mask_reason, lock, announcement, group_id, group_announcement, reply_to, repost_to, tags, tags_generated_at, extraction_version, created_at
 				FROM posts
 				WHERE group_id IS NULL
 				  AND reply_to IS NULL

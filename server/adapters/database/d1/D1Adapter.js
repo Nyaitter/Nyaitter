@@ -99,6 +99,8 @@ function normalizePost(post) {
 	post.view_content = post.viewContent;
 	post.tagsGeneratedAt = post.tagsGeneratedAt ?? post.tags_generated_at ?? null;
 	post.tags_generated_at = post.tagsGeneratedAt;
+	post.extractionVersion = Math.max(0, Math.trunc(Number(post.extractionVersion ?? post.extraction_version)) || 0);
+	post.extraction_version = post.extractionVersion;
 	post.mask = !!post.mask;
 	post.maskReason = post.maskReason ?? post.mask_reason ?? null;
 	post.mask_reason = post.maskReason;
@@ -2007,6 +2009,11 @@ class D1Adapter extends DatabaseAdapter {
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
 		const posts = await this._read(this._query('/posts/scheduled/due', { now, limit }), { cacheSeconds: 0 });
 		return (posts || []).map(normalizePost);
+	}
+
+	async getStaleExtractionPostIds(currentVersion, limit = 100) {
+		const ids = await this._read(this._query('/posts/extraction/stale', { version: currentVersion, limit }), { cacheSeconds: 0 });
+		return Array.isArray(ids) ? ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0) : [];
 	}
 
 	async publishScheduledPost(postId, now = new Date().toISOString()) {

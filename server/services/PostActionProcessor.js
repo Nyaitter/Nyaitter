@@ -4,7 +4,7 @@ const PostService = require('./PostService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 const { extractPostKeywords } = require('./PostKeywordService');
 const { classifyPostGenres } = require('./PostGenreService');
-const { extractViewContent } = require('../utils/viewContent');
+const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 const {
   invalidateImmutablePostCache,
 } = require('../utils/serialize');
@@ -488,6 +488,7 @@ async function processCreatePostAction(context, payload) {
     tags,
     genres,
     tagsGeneratedAt: new Date().toISOString(),
+    extractionVersion: EXTRACTION_VERSION,
     attachments: processedAttachments,
     mask: Boolean(payload.mask),
     maskReason: Boolean(payload.mask) ? normalizeMaskReason(payload.mask_reason ?? payload.maskReason) : null,
@@ -729,7 +730,7 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   if (!post) throw new Error('Post not found');
   if (post.userId !== userId) throw new Error('You can only edit your own posts');
 
-  const { extractViewContent } = require('../utils/viewContent');
+  const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 
   const normalizedContent = content.trim();
   const viewContent = extractViewContent(normalizedContent);
@@ -780,6 +781,7 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     tags: editedTags,
     genres: classifyPostGenresSafely(editedTags),
     tagsGeneratedAt: new Date().toISOString(),
+    extractionVersion: EXTRACTION_VERSION,
     attachments: finalAttachments,
     mask: !!mask,
     mask_reason: mask ? normalizeMaskReason(mask_reason ?? maskReason) : null,
