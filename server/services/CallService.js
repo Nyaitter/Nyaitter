@@ -83,6 +83,8 @@ class CallService {
         this.setTimer = setTimer;
         this.clearTimer = clearTimer;
         this.disposed = false;
+        // DM 通話ごとの「通知した相手」と「参加した相手」。通話終了時の不在着信の判定に使う。
+        this.dmCallSessions = new Map();
         if (recover) this.scheduleStageRecovery(0);
         // 直近のチャットメッセージID -> 送信者。削除権限の検証にだけ使う。
         this.chatMessages = new Map();
@@ -317,10 +319,36 @@ class CallService {
             for (const [id, entry] of room) if (entry.socket === socket) {
                 room.delete(id); removed = true; hostRemoved ||= entry.role === 'host';
             }
-            if (!room.size) this.rooms.delete(key);
+            if (!room.size) { this.rooms.delete(key); this.finalizeDmCall(key); }
             else if (removed) void this.publishRoster(key).catch(error => console.error('[calls] roster update failed:', error));
             if (hostRemoved) this.stageConnectionRemoved(key);
         }
+    }
+
+    // DM 通話が終わったとき、通知したのに最後まで参加しなかったメンバーがいれば
+    // 不在着信として会話に残す。
+    finalizeDmCall(key) {
+        const session = this.dmCallSessions.get(key);
+        if (!session) return;
+        this.dmCallSessions.delete(key);
+        const missed = [...session.notified].filter(uid => !session.joined.has(uid));
+        if (!missed.length) return;
+        void (async () => {
+            try {
+                const db = this.getDb();
+                const msg = { id: crypto.randomUUID(), type: 'system', userid: session.callerId,
+                    content: '不在着信がありました。', created_at: new Date().toISOString() };
+                await db.appendToGroupDm(session.dmId, msg, session.callerId);
+                const dm = await db.getGroupDm(session.dmId);
+                const members = (dm?.member?.length ? dm.member : [...session.notified, session.callerId]).map(Number);
+                for (const uid of members) {
+                    this.realtime.publishDmMessage(uid, session.dmId, msg, session.sender);
+                    await this.realtime.publishDmUnreadCount(uid, db);
+                }
+            } catch (error) {
+                console.warn('[calls] missed call record failed:', error.message);
+            }
+        })();
     }
 
     disconnectRoom(key, socket) {
@@ -335,7 +363,7 @@ class CallService {
                 hostRemoved ||= entry.role === 'host';
             }
         }
-        if (!room.size) this.rooms.delete(key);
+        if (!room.size) { this.rooms.delete(key); this.finalizeDmCall(key); }
         else if (removed) void this.publishRoster(key).catch(error => console.error('[calls] roster update failed:', error));
         if (hostRemoved) this.stageConnectionRemoved(key);
         return removed;
@@ -409,7 +437,7 @@ class CallService {
                 room.delete(uid);
             }
         }
-        if (!room.size) this.rooms.delete(key);
+        if (!room.size) { this.rooms.delete(key); this.finalizeDmCall(key); }
         else await this.publishRoster(key);
     }
 
@@ -491,6 +519,7 @@ class CallService {
                 if (socket.readyState !== 1) return;
                 const roster = await this.roster(currentRoom);
                 if (this.rooms.get(key) !== currentRoom || currentRoom.get(userId) !== existing) return;
+                this.dmCallSessions.get(key)?.joined.add(Number(userId));
                 this.send(socket, { type: 'call:joined', room: key, role: existing.role, owner_id: info.owner_id, roster, request_id: message.request_id });
                 await this.publishRoster(key);
                 return;
@@ -518,6 +547,11 @@ class CallService {
                         console.warn('[calls] call notification delivery failed:', error.message);
                     }
                 }
+                this.dmCallSessions.set(key, {
+                    dmId: id, callerId: userId, sender,
+                    notified: new Set(accepted.map(Number).filter(uid => uid !== Number(userId))),
+                    joined: new Set([Number(userId)]),
+                });
             }
             const confirmed = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId });
             info.role = confirmed.role;
@@ -535,6 +569,7 @@ class CallService {
             if (socket.readyState !== 1) return;
             const roster = await this.roster(room);
             if (this.rooms.get(key) !== room || room.get(userId)?.socket !== socket) return;
+            this.dmCallSessions.get(key)?.joined.add(Number(userId));
             this.send(socket, { type: 'call:joined', room: key, role: info.role, owner_id: info.owner_id, roster, request_id: message.request_id });
             await this.publishRoster(key);
             return;
