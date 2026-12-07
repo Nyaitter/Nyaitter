@@ -48,11 +48,14 @@ function ageProximityScore(viewerAgeEstimate, authorAgeEstimate) {
 }
 
 // Negative signals.
-// 「興味なし」1回の著者は弱く沈め、2回以上で初めて候補から外す（誤タップ対策）。
-const DISLIKED_AUTHOR_SOFT_PENALTY = 18;
-const DISLIKED_AUTHOR_HARD_COUNT = 2;
+// 「関連性が低いと評価」は候補から外さず、スコアを下げて解決する。
+// 評価した投稿自体は乗算で強く沈め、著者ペナルティは評価の回数で強まる。
+const DISLIKED_POST_SCORE_FACTOR = 0.2;
+const DISLIKED_AUTHOR_PENALTY_BASE = 30;
+const DISLIKED_AUTHOR_PENALTY_STEP = 25;
+const DISLIKED_AUTHOR_PENALTY_MAX = 105;
 // 「興味なし」にした投稿のタグは、その話題への負の興味として最大でこの値まで引く。
-// 1回では発動せず（誤タップ対策）、5回で上限に達する。
+// タグごとに評価回数の3分の1ずつ効き、繰り返すほど上限に近づく。
 const NEGATIVE_TAG_MAX_PENALTY = 14;
 // 反応済みの投稿は加算ペナルティではなく乗算で強く沈める（高い素点でも再浮上しにくくする）。
 const REACTED_SCORE_FACTOR = 0.3;
@@ -279,14 +282,11 @@ function scoreRecommendedPosts(candidatePosts, {
 		const postId = Number(post.id);
 		const authorId = Number(post.userId ?? post.user_id);
 		if (validViewerId != null && authorId === validViewerId) continue;
-		if (dislikedPostIds?.has(postId)) continue;
 		if (blockedAuthors?.has(authorId)) continue;
-		// Postgres は候補 SQL で「興味なし」著者を除外するため、採点側も同じく除外しないと
-		// D1・インメモリだけが表示されて3アダプタの挙動がずれる。ただし除外は
-		// 「興味なし」が2回以上付いた著者だけにし、1回はペナルティに留める。
+		// dislikedAuthors は、呼び出し側が著者単位の除外を明示した場合だけ渡される。
+		// 投稿のおすすめでは渡されず、評価は回数ベースのペナルティで扱う。
 		if (dislikedAuthors?.has(authorId)) continue;
 		const dislikeCount = dislikedCounts.get(authorId) || 0;
-		if (dislikeCount >= DISLIKED_AUTHOR_HARD_COUNT) continue;
 
 		const rawCreatedAtMs = new Date(post.createdAt || post.created_at || now).getTime();
 		const createdAtMs = Number.isFinite(rawCreatedAtMs) ? rawCreatedAtMs : now;
@@ -312,7 +312,12 @@ function scoreRecommendedPosts(candidatePosts, {
 			if (directFollows?.has(authorId)) { followScore = FOLLOW_DIRECT; followed = true; directFollowed = true; }
 			else if (extendedFollows?.has(authorId)) { followScore = FOLLOW_EXTENDED; followed = true; }
 
-			if (dislikeCount === 1) penalty += DISLIKED_AUTHOR_SOFT_PENALTY;
+			if (dislikeCount > 0) {
+				penalty += Math.min(
+					DISLIKED_AUTHOR_PENALTY_MAX,
+					DISLIKED_AUTHOR_PENALTY_BASE + (dislikeCount - 1) * DISLIKED_AUTHOR_PENALTY_STEP,
+				);
+			}
 
 			const tags = prepared[i];
 			if (tags.length > 0) {
@@ -331,7 +336,7 @@ function scoreRecommendedPosts(candidatePosts, {
 					let negativity = 0;
 					for (const tag of tags) {
 						const count = negativeTags.get(tag) || 0;
-						if (count >= DISLIKED_AUTHOR_HARD_COUNT) negativity += Math.min(1, (count - 1) / 4);
+						if (count > 0) negativity += Math.min(1, count / 3);
 					}
 					if (negativity > 0) penalty += NEGATIVE_TAG_MAX_PENALTY * Math.min(1, negativity);
 				}
@@ -358,6 +363,7 @@ function scoreRecommendedPosts(candidatePosts, {
 
 		let totalScoreRaw = Math.max(0, recencyScore + engagementScore + followScore + affinityScore + genreBonus + ageProximity - penalty);
 		if (validViewerId != null && reactedPostIds?.has(postId)) totalScoreRaw *= REACTED_SCORE_FACTOR;
+		if (validViewerId != null && dislikedPostIds?.has(postId)) totalScoreRaw *= DISLIKED_POST_SCORE_FACTOR;
 		const recommendationPenalty = Math.max(0, Math.min(1, Number(post?.recommendation_penalty ?? post?.recommendationPenalty) || 0));
 		const authorTrust = authorTrustById.get(authorId);
 		const trustDemotion = authorTrust != null && authorTrust < 0
@@ -435,7 +441,7 @@ module.exports = {
 	buildAffinityProfile,
 	ageProximityScore,
 	AGE_PROXIMITY_MAX,
-	DISLIKED_AUTHOR_SOFT_PENALTY,
+	DISLIKED_POST_SCORE_FACTOR,
 	NEGATIVE_TAG_MAX_PENALTY,
 	REACTED_SCORE_FACTOR,
 	GENRE_BONUS_MAX,

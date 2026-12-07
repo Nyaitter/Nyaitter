@@ -4767,13 +4767,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
-		// ブロック・「興味なし」著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
+		// ブロック著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
+		// 「関連性が低いと評価」の著者は除外せず、採点側のペナルティで扱う。
 		// NOT IN はリテラル連結なので、フォロー補完チャネルと同じ300件上限でSQL自体を有界化する。
-		// 削れても採点側でブロック・嫌い著者は完全に除外されるため、これは候補確保の最適化に過ぎない。
-		const hardDislikedAuthors = [...dislikedAuthorCounts.entries()]
-			.filter(([, count]) => count >= 2)
-			.map(([id]) => id);
-		const excludedAuthorIds = [...new Set([...blockedAuthors, ...hardDislikedAuthors])]
+		const excludedAuthorIds = [...blockedAuthors]
 			.filter((id) => Number.isSafeInteger(id) && id > 0)
 			.slice(0, 300);
 		const exclusionSql = excludedAuthorIds.length > 0

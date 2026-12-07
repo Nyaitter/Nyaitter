@@ -305,6 +305,21 @@ class TimelineCacheManager {
 	}
 
 	/**
+	 * Drops cached entries computed for the given viewer, so a change in the
+	 * viewer's own recommendation signals (e.g. a low-relevance rating) is
+	 * reflected on the next read instead of at TTL expiry.
+	 */
+	invalidateViewerEntries(viewerId) {
+		const targetViewerId = Number(viewerId);
+		if (!Number.isInteger(targetViewerId) || targetViewerId <= 0) return;
+		for (const [key, entry] of this.cache.entries()) {
+			if (entry.meta && entry.meta.viewerId === targetViewerId) {
+				this._deleteTracked(key);
+			}
+		}
+	}
+
+	/**
 	 * Drops cached entries whose content depends on the relationship
 	 * between two users (e.g. a block toggle). Cached payloads have
 	 * per-viewer visibility filtering baked in, so entries where either

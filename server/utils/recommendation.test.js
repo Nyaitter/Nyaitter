@@ -49,24 +49,42 @@ test('scoreRecommendedPosts: 投稿に埋め込まれた年齢だけではボー
   assert.equal(scored[0].score, scored[1].score);
 });
 
-test('dislikedAuthorCounts: 1回はペナルティ留まり、2回で除外される', () => {
+test('dislikedAuthorCounts: 除外はされず、回数でペナルティが強まる', () => {
   const now = new Date('2026-01-01T01:00:00Z').getTime();
-  const posts = [post(1, 2), post(2, 3), post(3, 4)];
+  const posts = [post(1, 2, { likeCount: 100 }), post(2, 3, { likeCount: 100 }), post(3, 4, { likeCount: 100 })];
   const base = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10 });
-  const soft = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, dislikedAuthorCounts: new Map([[2, 1]]) });
-  assert.equal(soft.length, 3, '1回では除外されない');
-  assert.ok(soft.find((s) => s.authorId === 2).score < base.find((s) => s.authorId === 2).score, '1回でスコアが下がる');
-  const hard = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, dislikedAuthorCounts: new Map([[2, 2], [3, 5]]) });
-  assert.deepEqual(hard.map((s) => s.authorId), [4], '2回以上は著者ごと除外');
+  const scoreOf = (scored, authorId) => scored.find((s) => s.authorId === authorId).score;
+  const once = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, dislikedAuthorCounts: new Map([[2, 1]]) });
+  assert.equal(once.length, 3, '1回では除外されない');
+  assert.ok(scoreOf(once, 2) < scoreOf(base, 2), '1回でスコアが下がる');
+  const twice = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, dislikedAuthorCounts: new Map([[2, 2]]) });
+  assert.equal(twice.length, 3, '2回でも除外されない');
+  assert.ok(scoreOf(twice, 2) < scoreOf(once, 2), '2回でさらに下がる');
+  const many = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, dislikedAuthorCounts: new Map([[2, 5], [3, 5]]) });
+  assert.equal(many.length, 3, '繰り返しても除外されない');
+  assert.ok(scoreOf(many, 2) < scoreOf(twice, 2), '繰り返すほど下がる');
 });
 
-test('negativeTagCounts: 2回以上のタグだけがペナルティになり、1回では効かない', () => {
+test('dislikedPostIds: 投稿は残り、乗算で強く沈む', () => {
+  const now = new Date('2026-01-01T01:00:00Z').getTime();
+  const { DISLIKED_POST_SCORE_FACTOR } = require('./recommendation');
+  const posts = [post(1, 2), post(2, 3)];
+  const plain = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10 });
+  const disliked = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, dislikedPostIds: new Set([1]) });
+  assert.equal(disliked.length, 2, '評価した投稿も一覧に残る');
+  const ratio = disliked.find((s) => s.id === 1).score / plain.find((s) => s.id === 1).score;
+  assert.ok(Math.abs(ratio - DISLIKED_POST_SCORE_FACTOR) < 1e-9, `ratio=${ratio}`);
+  assert.equal(disliked[disliked.length - 1].id, 1, '評価した投稿が末尾に沈む');
+});
+
+test('negativeTagCounts: 1回から効き、回数で強まる', () => {
   const now = new Date('2026-01-01T01:00:00Z').getTime();
   const posts = [post(1, 2, { tags: ['炎上'] }), post(2, 3, { tags: ['日常'] })];
+  const plain = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10 });
   const one = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, negativeTagCounts: new Map([['炎上', 1]]) });
-  assert.equal(one.find((s) => s.id === 1).score, one.find((s) => s.id === 2).score, '1回では同点');
+  assert.ok(one.find((s) => s.id === 1).score < plain.find((s) => s.id === 1).score, '1回で下がる');
   const many = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10, negativeTagCounts: new Map([['炎上', 5]]) });
-  assert.ok(many.find((s) => s.id === 1).score < many.find((s) => s.id === 2).score, '繰り返されると沈む');
+  assert.ok(many.find((s) => s.id === 1).score < one.find((s) => s.id === 1).score, '繰り返されるとさらに沈む');
 });
 
 test('reactedPostIds: 一律減点ではなく乗算で強く沈む', () => {

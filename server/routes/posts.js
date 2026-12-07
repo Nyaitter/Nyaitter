@@ -1762,11 +1762,14 @@ router.post({
 			if (queue) {
 				const actionId = queue.enqueue('dislike', async () => {
 					await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
-					return db.dislikePost(userId, postId);
+					const result = await db.dislikePost(userId, postId);
+					timelineCacheManager.invalidateViewerEntries(userId);
+					return result;
 				}, req.trustPolicy);
 				return res.status(202).json({ success: true, queued: true, action_id: actionId });
 			}
 			await db.dislikePost(userId, postId);
+			timelineCacheManager.invalidateViewerEntries(userId);
 		}
 		res.json({ success: true, message: '関連性が低いと評価しました' });
 	} catch (err) {
