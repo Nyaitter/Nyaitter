@@ -898,6 +898,13 @@ function normalizeSpaceMemberRow(row) {
 	};
 }
 
+function normalizeSpaceInviteRow(row) {
+	if (!row) return null;
+	return { id: String(row.id), spaceId: String(row.space_id), space_id: String(row.space_id), inviterId: Number(row.inviter_id), inviter_id: Number(row.inviter_id),
+		inviteeId: Number(row.invitee_id), invitee_id: Number(row.invitee_id), status: row.status || 'pending',
+		createdAt: row.created_at ?? null, created_at: row.created_at ?? null, respondedAt: row.responded_at ?? null, responded_at: row.responded_at ?? null };
+}
+
 function normalizeConnectInstanceRow(row) {
 	if (!row) return null;
 	return {
@@ -3481,6 +3488,29 @@ export default {
 				const userId = Number(pathname.split('/')[4]);
 				const info = await db.prepare('DELETE FROM space_members WHERE space_id = ? AND user_id = ?').bind(spaceId, userId).run();
 				return json({ removed: Number(info?.meta?.changes || 0) > 0 });
+			}
+
+			if (method === 'POST' && pathname.match(/^\/spaces\/([^/]+)\/invites$/)) {
+				const spaceId = decodeURIComponent(pathname.split('/')[2]); const body = await request.json(); const id = String(body.id || '').trim(); const inviterId = Number(body.inviterId ?? body.inviter_id); const inviteeId = Number(body.inviteeId ?? body.invitee_id);
+				if (!id || !Number.isInteger(inviterId) || !Number.isInteger(inviteeId)) return badRequest('Invalid invite'); const now = body.createdAt || new Date().toISOString();
+				await db.prepare('INSERT INTO space_invites (id, space_id, inviter_id, invitee_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?)').bind(id, spaceId, inviterId, inviteeId, String(body.status || 'pending'), now).run(); return json(normalizeSpaceInviteRow(await db.prepare('SELECT * FROM space_invites WHERE id = ?').bind(id).first()));
+			}
+
+			if (method === 'GET' && pathname === '/space-invites') {
+				const spaceId = url.searchParams.get('spaceId'); const inviteeId = url.searchParams.get('inviteeId'); const status = url.searchParams.get('status'); const clauses = []; const values = [];
+				if (spaceId) { clauses.push('space_id = ?'); values.push(spaceId); } if (inviteeId != null) { clauses.push('invitee_id = ?'); values.push(Number(inviteeId)); } if (status) { clauses.push('status = ?'); values.push(status); }
+				if (!clauses.length) return json([]); values.push(Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200)), Math.max(0, Number(url.searchParams.get('offset') || 0)));
+				const { results } = await db.prepare(`SELECT * FROM space_invites WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT ? OFFSET ?`).bind(...values).all(); return json((results || []).map(normalizeSpaceInviteRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/space-invites\/[^/]+$/)) {
+				const row = await db.prepare('SELECT * FROM space_invites WHERE id = ?').bind(decodeURIComponent(pathname.split('/')[2])).first(); return row ? json(normalizeSpaceInviteRow(row)) : notFound('Space invite not found');
+			}
+
+			if (method === 'PATCH' && pathname.match(/^\/space-invites\/[^/]+$/)) {
+				const inviteId = decodeURIComponent(pathname.split('/')[2]); const body = await request.json(); const sets = []; const values = [];
+				if (body.status !== undefined) { sets.push('status = ?'); values.push(String(body.status)); } if (body.respondedAt !== undefined || body.responded_at !== undefined) { sets.push('responded_at = ?'); values.push(body.respondedAt ?? body.responded_at ?? null); } else if (body.status && body.status !== 'pending') sets.push(`responded_at = '${new Date().toISOString()}'`);
+				if (!sets.length) return badRequest('No editable fields'); values.push(inviteId); await db.prepare(`UPDATE space_invites SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run(); const row = await db.prepare('SELECT * FROM space_invites WHERE id = ?').bind(inviteId).first(); return row ? json(normalizeSpaceInviteRow(row)) : notFound('Space invite not found');
 			}
 
 			if (method === 'GET' && pathname.match(/^\/spaces\/channels\/([^/]+)\/messages$/)) {

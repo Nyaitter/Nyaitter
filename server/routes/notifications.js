@@ -21,7 +21,7 @@ const router = api.createRouter({
 const notificationLimiter = createRateLimiter(config.rateLimit.notification);
 
 // サーバー側イベントで自動生成される通知タイプ。クライアントからは作成できない。
-const SERVER_GENERATED_TYPES = new Set(['post', 'like', 'star', 'follow', 'repost', 'reply', 'login_approval', 'group_invite', 'group_join_request', 'group_announcement', 'dm_call', 'group_call', 'stage_invite']);
+const SERVER_GENERATED_TYPES = new Set(['post', 'like', 'star', 'follow', 'repost', 'reply', 'login_approval', 'group_invite', 'group_join_request', 'group_announcement', 'dm_call', 'group_call', 'stage_invite', 'space_invite']);
 
 async function validateClientNotification(db, senderId, recipientId, type, target) {
 	if (SERVER_GENERATED_TYPES.has(type)) {

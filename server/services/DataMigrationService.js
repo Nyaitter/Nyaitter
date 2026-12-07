@@ -561,6 +561,18 @@ function normalizeRow(table, input) {
     };
   }
 
+  if (table === 'space_invites') {
+    return {
+      id: value.id == null ? null : String(value.id),
+      space_id: value.space_id ?? value.spaceId ?? null,
+      inviter_id: normalizeInteger(value.inviter_id ?? value.inviterId),
+      invitee_id: normalizeInteger(value.invitee_id ?? value.inviteeId),
+      status: ['pending', 'accepted', 'declined', 'cancelled'].includes(String(value.status)) ? String(value.status) : 'pending',
+      created_at: normalizeDate(value.created_at ?? value.createdAt),
+      responded_at: normalizeDate(value.responded_at ?? value.respondedAt),
+    };
+  }
+
   if (table === 'mod_logs') {
     return {
       id: value.id,

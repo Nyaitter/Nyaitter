@@ -280,6 +280,20 @@ function normalizeSpaceMemberRow(row) {
 	return { spaceId, space_id: spaceId, userId, user_id: userId, role: row.role || 'member', joinedAt, joined_at: joinedAt };
 }
 
+function normalizeSpaceInviteRow(row) {
+	if (!row) return null;
+	const spaceId = String(row.space_id ?? row.spaceId);
+	const inviterId = Number(row.inviter_id ?? row.inviterId);
+	const inviteeId = Number(row.invitee_id ?? row.inviteeId);
+	const createdAt = toIsoString(row.created_at ?? row.createdAt);
+	const respondedAt = toIsoString(row.responded_at ?? row.respondedAt);
+	return {
+		id: String(row.id), spaceId, space_id: spaceId, inviterId, inviter_id: inviterId,
+		inviteeId, invitee_id: inviteeId, status: row.status || 'pending',
+		createdAt, created_at: createdAt, respondedAt, responded_at: respondedAt,
+	};
+}
+
 function normalizeConnectInstanceRow(row) {
 	if (!row) return null;
 	const id = String(row.id);
@@ -3408,6 +3422,53 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(spaceId)],
 		);
 		return Number(rows[0]?.member_count || 0);
+	}
+
+	async createSpaceInvite(inviteData) {
+		const now = inviteData.createdAt ? toIsoString(inviteData.createdAt) : new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`INSERT INTO space_invites (id, space_id, inviter_id, invitee_id, status, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+			[String(inviteData.id), String(inviteData.spaceId ?? inviteData.space_id), Number(inviteData.inviterId ?? inviteData.inviter_id),
+				Number(inviteData.inviteeId ?? inviteData.invitee_id), String(inviteData.status || 'pending'), now],
+		);
+		return normalizeSpaceInviteRow(rows[0] || null);
+	}
+
+	async getSpaceInvite(inviteId) {
+		const { rows } = await this.pool.query('SELECT * FROM space_invites WHERE id = $1 LIMIT 1', [String(inviteId)]);
+		return normalizeSpaceInviteRow(rows[0] || null);
+	}
+
+	async getSpaceInvites({ spaceId = null, inviteeId = null, status = null, limit = 100, offset = 0 } = {}) {
+		const values = [];
+		const clauses = [];
+		if (spaceId != null) { values.push(String(spaceId)); clauses.push(`space_id = $${values.length}`); }
+		if (inviteeId != null) { values.push(Number(inviteeId)); clauses.push(`invitee_id = $${values.length}`); }
+		if (status != null) { values.push(String(status)); clauses.push(`status = $${values.length}`); }
+		if (clauses.length === 0) return [];
+		values.push(Math.max(1, Math.min(Number(limit) || 100, 200)), Math.max(0, Number(offset) || 0));
+		const { rows } = await this.pool.query(
+			`SELECT * FROM space_invites WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC
+			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return rows.map(normalizeSpaceInviteRow);
+	}
+
+	async updateSpaceInvite(inviteId, fields) {
+		const sets = [];
+		const values = [];
+		if (fields.status !== undefined) { values.push(String(fields.status)); sets.push(`status = $${values.length}`); }
+		if (fields.respondedAt !== undefined || fields.responded_at !== undefined) {
+			values.push(toIsoString(fields.respondedAt ?? fields.responded_at)); sets.push(`responded_at = $${values.length}`);
+		} else if (fields.status && fields.status !== 'pending') { sets.push('responded_at = NOW()'); }
+		if (sets.length === 0) return this.getSpaceInvite(inviteId);
+		values.push(String(inviteId));
+		const { rows } = await this.pool.query(
+			`UPDATE space_invites SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values,
+		);
+		return normalizeSpaceInviteRow(rows[0] || null);
 	}
 
 	async createConnectInstance(instanceData) {
