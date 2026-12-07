@@ -36,6 +36,13 @@ function cleanText(value, maxLength) {
 	return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
 
+function parsePage(req) {
+	return {
+		limit: Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 200),
+		offset: Math.max(parseInt(req.query.offset, 10) || 0, 0),
+	};
+}
+
 async function ownerName(req) {
 	const user = await req.app.locals.dbAdapter.getUserById(req.user.id);
 	return user?.name || '';
@@ -97,12 +104,13 @@ router.get({
 	summary: 'CustomEmojiセット一覧の取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
-	const sets = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+	const { items, hasMore } = await hub.listEmojiSets(req.app.locals.dbAdapter, {
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user?.id,
+		...parsePage(req),
 	});
-	res.json({ sets });
+	res.json({ sets: items, has_more: hasMore });
 });
 
 router.get({
@@ -110,13 +118,14 @@ router.get({
 	summary: '自分のCustomEmojiセット一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
-	const sets = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+	const { items, hasMore } = await hub.listEmojiSets(req.app.locals.dbAdapter, {
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user.id,
 		ownerId: req.user.id,
+		...parsePage(req),
 	});
-	res.json({ sets });
+	res.json({ sets: items, has_more: hasMore });
 });
 
 router.get({
@@ -124,13 +133,14 @@ router.get({
 	summary: 'いいねしたCustomEmojiセット一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
-	const sets = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+	const { items, hasMore } = await hub.listEmojiSets(req.app.locals.dbAdapter, {
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user.id,
 		likedById: req.user.id,
+		...parsePage(req),
 	});
-	res.json({ sets });
+	res.json({ sets: items, has_more: hasMore });
 });
 
 router.post({
@@ -263,12 +273,13 @@ router.get({
 	summary: 'テーマ一覧の取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
-	const themes = await hub.listThemes(req.app.locals.dbAdapter, {
+	const { items, hasMore } = await hub.listThemes(req.app.locals.dbAdapter, {
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user?.id,
+		...parsePage(req),
 	});
-	res.json({ themes });
+	res.json({ themes: items, has_more: hasMore });
 });
 
 router.get({
@@ -286,13 +297,14 @@ router.get({
 	summary: '自分のテーマ一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
-	const themes = await hub.listThemes(req.app.locals.dbAdapter, {
+	const { items, hasMore } = await hub.listThemes(req.app.locals.dbAdapter, {
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user.id,
 		ownerId: req.user.id,
+		...parsePage(req),
 	});
-	res.json({ themes });
+	res.json({ themes: items, has_more: hasMore });
 });
 
 router.get({
@@ -300,13 +312,14 @@ router.get({
 	summary: 'いいねしたテーマ一覧の取得',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
-	const themes = await hub.listThemes(req.app.locals.dbAdapter, {
+	const { items, hasMore } = await hub.listThemes(req.app.locals.dbAdapter, {
 		sort: req.query.sort,
 		query: cleanText(req.query.q, 100),
 		viewerId: req.user.id,
 		likedById: req.user.id,
+		...parsePage(req),
 	});
-	res.json({ themes });
+	res.json({ themes: items, has_more: hasMore });
 });
 
 router.post({

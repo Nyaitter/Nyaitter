@@ -562,6 +562,21 @@ function mapBlockedLoginIp(row) {
 	};
 }
 
+function hubListPage(filters = {}) {
+	const limit = Math.max(1, Math.min(Number(filters.limit) || 100, 200));
+	const offset = Math.max(0, Number(filters.offset) || 0);
+	return { limit, offset };
+}
+
+function hubListOrder(sort, values) {
+	if (sort === 'latest') return ' ORDER BY created_at DESC, id DESC';
+	const likes = `COALESCE(jsonb_array_length(data->'likedBy'), 0)`;
+	if (sort === 'popular') return ` ORDER BY ${likes} DESC, created_at DESC, id DESC`;
+	values.push(Date.now());
+	const nowIndex = values.length;
+	return ` ORDER BY (${likes} + CASE WHEN created_at >= $${nowIndex} - 604800000 THEN 3 WHEN created_at >= $${nowIndex} - 2592000000 THEN 1 ELSE 0 END) DESC, created_at DESC, id DESC`;
+}
+
 function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) {
 	const clauses = [];
 	const values = [];
@@ -597,8 +612,14 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 	async getHubEmojiSets(filters = {}) {
 		const { where, values } = hubListFilter(filters);
-		const { rows } = await this.pool.query(`SELECT data FROM hub_emoji_sets${where} ORDER BY created_at ASC`, values);
-		return rows.map((row) => row.data);
+		const { limit, offset } = hubListPage(filters);
+		const order = hubListOrder(filters.sort, values);
+		values.push(limit + 1, offset);
+		const { rows } = await this.pool.query(
+			`SELECT data FROM hub_emoji_sets${where}${order} LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return { items: rows.slice(0, limit).map((row) => row.data), hasMore: rows.length > limit };
 	}
 	async getHubEmojiSet(id) {
 		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets WHERE id = $1', [String(id)]);
@@ -627,8 +648,14 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 	async getHubThemes(filters = {}) {
 		const { where, values } = hubListFilter(filters);
-		const { rows } = await this.pool.query(`SELECT data FROM hub_themes${where} ORDER BY created_at ASC`, values);
-		return rows.map((row) => row.data);
+		const { limit, offset } = hubListPage(filters);
+		const order = hubListOrder(filters.sort, values);
+		values.push(limit + 1, offset);
+		const { rows } = await this.pool.query(
+			`SELECT data FROM hub_themes${where}${order} LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return { items: rows.slice(0, limit).map((row) => row.data), hasMore: rows.length > limit };
 	}
 	async getHubTheme(id) {
 		const { rows } = await this.pool.query('SELECT data FROM hub_themes WHERE id = $1', [String(id)]);

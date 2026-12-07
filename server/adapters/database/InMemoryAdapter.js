@@ -23,6 +23,29 @@ function filterHubRecords(records, { ownerId = null, likedById = null, query = n
 			.some((value) => String(value || '').toLowerCase().includes(needle))));
 }
 
+function hubRecommendedScore(record, now) {
+	const ageMs = now - Number(record.createdAt || 0);
+	const recencyBonus = ageMs < 7 * 24 * 60 * 60 * 1000 ? 3 : ageMs < 30 * 24 * 60 * 60 * 1000 ? 1 : 0;
+	return (Array.isArray(record.likedBy) ? record.likedBy.length : 0) + recencyBonus;
+}
+
+function pageHubRecords(records, filters = {}) {
+	const limit = Math.max(1, Math.min(Number(filters.limit) || 100, 200));
+	const offset = Math.max(0, Number(filters.offset) || 0);
+	const now = Date.now();
+	const byIdDesc = (a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+	const sorted = [...records].sort((a, b) => {
+		if (filters.sort === 'popular') {
+			return (b.likedBy?.length || 0) - (a.likedBy?.length || 0) || b.createdAt - a.createdAt || byIdDesc(a, b);
+		}
+		if (filters.sort === 'latest') {
+			return b.createdAt - a.createdAt || byIdDesc(a, b);
+		}
+		return hubRecommendedScore(b, now) - hubRecommendedScore(a, now) || b.createdAt - a.createdAt || byIdDesc(a, b);
+	});
+	return { items: sorted.slice(offset, offset + limit), hasMore: sorted.length > offset + limit };
+}
+
 class InMemoryAdapter extends DatabaseAdapter {
 	async createModLog(input) {
 		const m = require('./modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
@@ -44,8 +67,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return m.page(rows, f.limit);
 	}
 	async getHubEmojiSets(filters = {}) {
-		return filterHubRecords(this.hubEmojiSets || [], filters)
-			.map((record) => structuredClone(record));
+		const { items, hasMore } = pageHubRecords(filterHubRecords(this.hubEmojiSets || [], filters), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
 	}
 	async getHubEmojiSet(id) {
 		const record = (this.hubEmojiSets || []).find((entry) => entry.id === id);
@@ -70,8 +93,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return true;
 	}
 	async getHubThemes(filters = {}) {
-		return filterHubRecords(this.hubThemes || [], filters)
-			.map((record) => structuredClone(record));
+		const { items, hasMore } = pageHubRecords(filterHubRecords(this.hubThemes || [], filters), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
 	}
 	async getHubTheme(id) {
 		const record = (this.hubThemes || []).find((entry) => entry.id === id);

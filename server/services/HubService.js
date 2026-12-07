@@ -8,24 +8,6 @@ const EMOJI_FORMAT_CONTENT_TYPES = {
 	jpeg: 'image/jpeg',
 };
 
-function recommendedScore(item) {
-	const ageMs = Date.now() - Number(item.createdAt || 0);
-	const recencyBonus = ageMs < 7 * 24 * 60 * 60 * 1000 ? 3 : ageMs < 30 * 24 * 60 * 60 * 1000 ? 1 : 0;
-	return (Array.isArray(item.likedBy) ? item.likedBy.length : 0) + recencyBonus;
-}
-
-function sortItems(items, sort) {
-	const list = [...items];
-	if (sort === 'popular') {
-		list.sort((a, b) => (b.likedBy?.length || 0) - (a.likedBy?.length || 0) || b.createdAt - a.createdAt);
-	} else if (sort === 'latest') {
-		list.sort((a, b) => b.createdAt - a.createdAt);
-	} else {
-		list.sort((a, b) => recommendedScore(b) - recommendedScore(a) || b.createdAt - a.createdAt);
-	}
-	return list;
-}
-
 function publicEmojiSet(set, viewerId) {
 	return {
 		id: set.id,
@@ -58,10 +40,9 @@ function publicTheme(theme, viewerId) {
 	};
 }
 
-async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById } = {}) {
-	const sets = await db.getHubEmojiSets({ ownerId, likedById, query });
-	return sortItems(sets, sort)
-		.map((set) => publicEmojiSet(set, viewerId));
+async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById, limit, offset } = {}) {
+	const { items, hasMore } = await db.getHubEmojiSets({ ownerId, likedById, query, sort, limit, offset });
+	return { items: items.map((set) => publicEmojiSet(set, viewerId)), hasMore };
 }
 
 async function getEmojiSetsByIds(db, ids, viewerId) {
@@ -105,10 +86,9 @@ async function toggleLike(getOne, update, id, userId) {
 	return item;
 }
 
-async function listThemes(db, { sort, query, viewerId, ownerId, likedById } = {}) {
-	const themes = await db.getHubThemes({ ownerId, likedById, query });
-	return sortItems(themes, sort)
-		.map((theme) => publicTheme(theme, viewerId));
+async function listThemes(db, { sort, query, viewerId, ownerId, likedById, limit, offset } = {}) {
+	const { items, hasMore } = await db.getHubThemes({ ownerId, likedById, query, sort, limit, offset });
+	return { items: items.map((theme) => publicTheme(theme, viewerId)), hasMore };
 }
 
 async function getTheme(db, themeId) {
