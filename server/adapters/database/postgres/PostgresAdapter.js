@@ -5793,11 +5793,14 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getMediaCount(userId) {
 		const { rows } = await this.pool.query(
-			`SELECT COUNT(*)::int AS count FROM posts
-			 WHERE user_id = $1
-			   AND attachments IS NOT NULL
-			   AND jsonb_typeof(attachments) = 'array'
-			   AND jsonb_array_length(attachments) > 0`,
+			`SELECT COUNT(*)::int AS count FROM posts p
+			 WHERE p.user_id = $1
+			   AND p.attachments IS NOT NULL
+			   AND jsonb_typeof(p.attachments) = 'array'
+			   AND EXISTS (
+					SELECT 1 FROM jsonb_array_elements(p.attachments) AS attachment(file)
+					WHERE COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')
+			   )`,
 			[Number(userId)],
 		);
 		return Number(rows[0]?.count || 0);
@@ -5827,6 +5830,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (type && (type === 'image' || type === 'video')) {
 			query += ` AND COALESCE(attachment.file->>'type', 'file') = $${params.length + 1}`;
 			params.push(type);
+		} else {
+			query += ` AND COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')`;
 		}
 		if (decodedCursor) {
 			if (decodedCursor.position != null) {
@@ -7096,11 +7101,14 @@ class PostgresAdapter extends DatabaseAdapter {
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
 				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL) AS post_count,
-				(SELECT COUNT(*)::int FROM posts
-					WHERE user_id = $1 AND group_id IS NULL
-						AND attachments IS NOT NULL
-						AND jsonb_typeof(attachments) = 'array'
-						AND jsonb_array_length(attachments) > 0) AS media_count,
+				(SELECT COUNT(*)::int FROM posts p
+					WHERE p.user_id = $1 AND p.group_id IS NULL
+						AND p.attachments IS NOT NULL
+						AND jsonb_typeof(p.attachments) = 'array'
+						AND EXISTS (
+							SELECT 1 FROM jsonb_array_elements(p.attachments) AS attachment(file)
+							WHERE COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')
+						)) AS media_count,
 				(SELECT post_id FROM pinned_posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1) AS pinned_post_id,
 				COALESCE((
 					SELECT jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data))

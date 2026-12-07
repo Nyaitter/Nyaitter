@@ -2861,7 +2861,10 @@ export default {
 						(SELECT COUNT(*) FROM posts WHERE user_id = ?) AS post_count,
 						(SELECT COUNT(*) FROM posts
 						 WHERE user_id = ?
-						   AND json_array_length(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) > 0) AS media_count,
+						   AND EXISTS (
+								SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
+								WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
+						   )) AS media_count,
 						(SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1) AS pinned_post_id`,
 				).bind(userId, userId, userId, userId, userId).first();
 				return json({
@@ -5106,7 +5109,10 @@ export default {
 					 WHERE user_id = ?
 					   AND json_valid(attachments)
 					   AND json_type(attachments) = 'array'
-					   AND json_array_length(attachments) > 0`
+					   AND EXISTS (
+							SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
+							WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
+					   )`
 				).bind(userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
@@ -5127,6 +5133,8 @@ export default {
 				if (type && (type === 'image' || type === 'video')) {
 					clauses.push("COALESCE(json_extract(attachment.value, '$.type'), 'file') = ?");
 					values.push(type);
+				} else {
+					clauses.push("COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')");
 				}
 				if (decodedCursor) {
 					if (decodedCursor.position != null) {

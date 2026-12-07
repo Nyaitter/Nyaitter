@@ -5278,7 +5278,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		let count = 0;
 		for (const postId of postIds) {
 			const post = this.posts.get(postId);
-			if (Array.isArray(post?.attachments) && post.attachments.length > 0) count++;
+			if (!Array.isArray(post?.attachments)) continue;
+			const hasMedia = post.attachments.some((att) => {
+				const attType = att?.type || 'file';
+				return attType === 'image' || attType === 'video';
+			});
+			if (hasMedia) count++;
 		}
 		return count;
 	}
@@ -5305,7 +5310,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (let position = 0; position < post.attachments.length; position++) {
 				const att = post.attachments[position];
 				const attType = att.type || 'file';
-				if (type && attType !== type) continue;
+				if (type ? attType !== type : (attType !== 'image' && attType !== 'video')) continue;
 				if (decodedCursor && Number.isFinite(cursorTime)) {
 					const pos1Based = position + 1;
 					const cursorPosition = decodedCursor.position != null ? Number(decodedCursor.position) : 0;
