@@ -64,6 +64,7 @@ const { TranslationService } = require('./services/TranslationService');
 const { DecorationsService } = require('./services/DecorationsService');
 const { startPollExpirationScheduler } = require('./services/PollExpirationScheduler');
 const { startConnectInstanceSweeper } = require('./services/ConnectInstanceSweeper');
+const { startRetentionSweeper } = require('./services/RetentionSweeper');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
 const { startAccountRecoveryScheduler } = require('./services/AccountRecoveryScheduler');
@@ -1126,6 +1127,7 @@ let operatorControl = null;
 let moderationScheduler = null;
 let pollExpirationScheduler = null;
 let connectInstanceSweeper = null;
+let retentionSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
 let postEventOutbox = null;
@@ -1206,6 +1208,7 @@ async function startServer() {
         ttlMs: config.limits?.connectEmptyInstanceTtlMs ?? 60 * 60 * 1000,
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
+    retentionSweeper = startRetentionSweeper(dbAdapter);
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     operatorControl = await startOperatorControlServer({
@@ -1311,6 +1314,8 @@ async function shutdown(signal) {
         pollExpirationScheduler = null;
         scheduledPostPublisher?.stop();
         scheduledPostPublisher = null;
+        retentionSweeper?.stop();
+        retentionSweeper = null;
         accountRecoveryScheduler?.stop();
         accountRecoveryScheduler = null;
         autoModerationService.stop();

@@ -1,0 +1,45 @@
+'use strict';
+
+// 保持期間を過ぎた一過性の記録を定期的に削除する。
+const MOD_LOG_RETRY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const NOTIFICATION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+function startRetentionSweeper(
+  dbAdapter,
+  { intervalMs = 24 * 60 * 60 * 1000, batchSize = 1000, logger = console, autoStart = true } = {},
+) {
+  let running = false;
+
+  const run = async () => {
+    if (running || !dbAdapter || typeof dbAdapter.deleteExpiredRetentionRows !== 'function') return;
+    running = true;
+    try {
+      const now = Date.now();
+      const deleted = await dbAdapter.deleteExpiredRetentionRows({
+        modLogRetryBefore: new Date(now - MOD_LOG_RETRY_RETENTION_MS).toISOString(),
+        notificationsBefore: new Date(now - NOTIFICATION_RETENTION_MS).toISOString(),
+        expiredBefore: new Date(now).toISOString(),
+        batchSize,
+      });
+      const total = Object.values(deleted || {}).reduce((sum, count) => sum + (Number(count) || 0), 0);
+      if (total > 0) {
+        logger.log?.(`[retention] deleted ${total} expired row(s)`);
+      }
+    } catch (error) {
+      logger.error?.('[retention] sweep failed:', error.message);
+    } finally {
+      running = false;
+    }
+  };
+
+  if (autoStart) void run();
+  const timer = setInterval(() => void run(), intervalMs);
+  timer.unref?.();
+
+  return {
+    run,
+    stop: () => clearInterval(timer),
+  };
+}
+
+module.exports = { startRetentionSweeper };

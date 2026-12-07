@@ -1844,6 +1844,21 @@ class D1Adapter extends DatabaseAdapter {
 		return Number(result?.deleted) || 0;
 	}
 
+	async deleteExpiredRetentionRows({ modLogRetryBefore, notificationsBefore, expiredBefore, batchSize = 1000 } = {}) {
+		const result = await this._write('/maintenance/retention-sweep', {
+			modLogRetryBefore: new Date(modLogRetryBefore).toISOString(),
+			notificationsBefore: new Date(notificationsBefore).toISOString(),
+			expiredBefore: new Date(expiredBefore).toISOString(),
+			batchSize,
+		});
+		return {
+			modLogs: Number(result?.modLogs) || 0,
+			notifications: Number(result?.notifications) || 0,
+			sessions: Number(result?.sessions) || 0,
+			loginApprovals: Number(result?.loginApprovals) || 0,
+		};
+	}
+
 	async listUserConnectInstances(userId, { limit = 50, offset = 0 } = {}) {
 		const instances = await this._read(this._query(`/users/${requireId(userId, 'userId')}/connect/instances`, {
 			limit: this._limit(limit, 50, 100), offset: Math.max(0, Number(offset) || 0),

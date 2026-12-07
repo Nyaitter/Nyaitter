@@ -3120,6 +3120,35 @@ export default {
 				return json({ deleted: Number(info?.meta?.changes || 0) });
 			}
 
+			if (method === 'POST' && pathname === '/maintenance/retention-sweep') {
+				const body = await request.json();
+				const modLogRetryBefore = String(body.modLogRetryBefore || '');
+				const notificationsBefore = String(body.notificationsBefore || '');
+				const expiredBefore = String(body.expiredBefore || '');
+				if (!modLogRetryBefore || !notificationsBefore || !expiredBefore) return badRequest('Invalid cutoff');
+				const limit = Math.max(1, Math.min(Math.trunc(Number(body.batchSize)) || 1000, 10000));
+				const targets = [
+					['modLogs', 'mod_logs', 'id', `action = 'moderate_post_retry' AND created_at < ?`, modLogRetryBefore],
+					['notifications', 'notifications', 'id', 'created_at < ?', notificationsBefore],
+					['sessions', 'sessions', 'token', 'expires_at < ?', expiredBefore],
+					['loginApprovals', 'login_approvals', 'id', 'expires_at < ?', expiredBefore],
+				];
+				const counts = {};
+				for (const [key, table, keyColumn, condition, cutoff] of targets) {
+					let total = 0;
+					for (;;) {
+						const info = await db.prepare(
+							`DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT ?)`
+						).bind(cutoff, limit).run();
+						const deleted = Number(info?.meta?.changes || 0);
+						total += deleted;
+						if (deleted < limit) break;
+					}
+					counts[key] = total;
+				}
+				return json(counts);
+			}
+
 			if (method === 'POST' && pathname === '/connect/instances') {
 				const body = await request.json();
 				const id = String(body.id || '').trim();

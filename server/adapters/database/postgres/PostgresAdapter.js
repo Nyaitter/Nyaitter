@@ -3574,6 +3574,32 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
+	async deleteExpiredRetentionRows({ modLogRetryBefore, notificationsBefore, expiredBefore, batchSize = 1000 } = {}) {
+		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
+		const targets = [
+			['modLogs', 'mod_logs', 'id', `action = 'moderate_post_retry' AND created_at < $1`, modLogRetryBefore],
+			['notifications', 'notifications', 'id', 'created_at < $1', notificationsBefore],
+			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
+			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
+		];
+		const counts = {};
+		for (const [key, table, keyColumn, condition, cutoff] of targets) {
+			const cutoffIso = toIsoString(cutoff) || new Date(cutoff).toISOString();
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT $2)`,
+					[cutoffIso, limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts[key] = total;
+		}
+		return counts;
+	}
+
 	async createSpaceMessage(messageData) {
 		const { rows } = await this.pool.query(
 			`INSERT INTO space_messages (space_id, channel_id, user_id, content, created_at)

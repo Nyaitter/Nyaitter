@@ -3071,6 +3071,52 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return deleted;
 	}
 
+	async deleteExpiredRetentionRows({ modLogRetryBefore, notificationsBefore, expiredBefore } = {}) {
+		const counts = { modLogs: 0, notifications: 0, sessions: 0, loginApprovals: 0 };
+		const isBefore = (value, cutoff) => {
+			const time = new Date(value).getTime();
+			const cutoffTime = new Date(cutoff).getTime();
+			return Number.isFinite(time) && Number.isFinite(cutoffTime) && time < cutoffTime;
+		};
+
+		const modLogsBefore = this.modLogs.length;
+		this.modLogs = this.modLogs.filter(
+			(row) => !(row.action === 'moderate_post_retry' && isBefore(row.createdAt, modLogRetryBefore)),
+		);
+		counts.modLogs = modLogsBefore - this.modLogs.length;
+
+		for (const notification of [...this.notificationsById.values()]) {
+			if (!isBefore(notification.createdAt, notificationsBefore)) continue;
+			this.notificationsById.delete(notification.id);
+			const list = this.notifications.get(notification.userId);
+			if (Array.isArray(list)) {
+				const index = list.indexOf(notification);
+				if (index >= 0) list.splice(index, 1);
+			}
+			if (!notification.read) {
+				this.unreadNotificationCounts.set(
+					notification.userId,
+					Math.max(0, (this.unreadNotificationCounts.get(notification.userId) || 0) - 1),
+				);
+			}
+			counts.notifications += 1;
+		}
+
+		for (const [token, session] of [...this.sessions.entries()]) {
+			if (!isBefore(session.expiresAt, expiredBefore)) continue;
+			this.sessions.delete(token);
+			counts.sessions += 1;
+		}
+
+		for (const [id, approval] of [...this.loginApprovals.entries()]) {
+			if (!isBefore(approval.expiresAt, expiredBefore)) continue;
+			this.loginApprovals.delete(id);
+			counts.loginApprovals += 1;
+		}
+
+		return counts;
+	}
+
 	async createPost(postData) {
 		const id = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0
 			? Number(postData.id)
