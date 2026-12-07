@@ -39,11 +39,15 @@ class PostService {
 
         // 先に /uploads で所有者検証済みのファイルは、key の参照だけで投稿へ関連付ける。
         if (att.key) {
+          const type = att.type || (att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'));
           attachmentData.push({
             id: takeAttachmentId(att),
             key: att.key,
-            type: att.type || (att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file')),
+            type,
             name: att.name || att.fileName || '添付ファイル',
+            ...(type === 'image' && Number.isInteger(att.width) && att.width > 0 && Number.isInteger(att.height) && att.height > 0
+              ? { width: att.width, height: att.height }
+              : {}),
             ...(att.mask ? { mask: true } : {}),
           });
           continue;
@@ -65,6 +69,9 @@ class PostService {
           key: uploaded.id,
           type: att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'),
           name: att.fileName,
+          ...(Number.isInteger(uploaded.width) && uploaded.width > 0 && Number.isInteger(uploaded.height) && uploaded.height > 0
+            ? { width: uploaded.width, height: uploaded.height }
+            : {}),
           ...(att.mask ? { mask: true } : {}),
         });
       }

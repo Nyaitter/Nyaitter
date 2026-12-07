@@ -7,6 +7,14 @@ function getFileSize(file) {
   return null;
 }
 
+// 正規化で確定した画像の寸法を、保存結果へ引き継ぐ。
+function withImageDimensions(result, normalizedParams) {
+  if (!result || typeof result !== 'object') return result;
+  const { width, height } = normalizedParams || {};
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) return result;
+  return { ...result, width, height };
+}
+
 function getUserStorageFolder(folder) {
   const normalizedFolder = normalizeFolder(folder || 'attachments');
   return /^attachments\/\d+$/.test(normalizedFolder) ? normalizedFolder : null;
@@ -74,17 +82,18 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     const userFolder = getUserStorageFolder(normalizedParams.folder);
     const fileSize = getFileSize(normalizedParams.file);
     if (!userFolder || fileSize == null || typeof this.storageAdapter.getUsage !== 'function') {
-      return this.storageAdapter.upload(normalizedParams);
+      return withImageDimensions(await this.storageAdapter.upload(normalizedParams), normalizedParams);
     }
 
     const poolFolders = await this._resolvePoolFolders(userFolder);
-    return this._withFolderUploadLock(poolFolders[0], async () => {
+    const result = await this._withFolderUploadLock(poolFolders[0], async () => {
       const usedBytes = await this._sumUsageBytes(poolFolders);
       if (usedBytes + fileSize > this.userQuotaBytes) {
         throw new StorageQuotaExceededError(this.userQuotaBytes, usedBytes, fileSize);
       }
       return this.storageAdapter.upload(normalizedParams);
     });
+    return withImageDimensions(result, normalizedParams);
   }
 
   createUploadTarget(params) {
@@ -96,11 +105,11 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     const userFolder = getUserStorageFolder(normalizedParams.folder);
     const fileSize = getFileSize(normalizedParams.file);
     if (!userFolder || fileSize == null || typeof this.storageAdapter.getUsage !== 'function') {
-      return this.storageAdapter.uploadToId(normalizedParams);
+      return withImageDimensions(await this.storageAdapter.uploadToId(normalizedParams), normalizedParams);
     }
 
     const poolFolders = await this._resolvePoolFolders(userFolder);
-    return this._withFolderUploadLock(poolFolders[0], async () => {
+    const result = await this._withFolderUploadLock(poolFolders[0], async () => {
       const usedBytes = await this._sumUsageBytes(poolFolders);
       let replacedBytes = 0;
       try {
@@ -111,6 +120,7 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
       }
       return this.storageAdapter.uploadToId(normalizedParams);
     });
+    return withImageDimensions(result, normalizedParams);
   }
 
   async delete(fileId) {
