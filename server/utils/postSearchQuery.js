@@ -129,6 +129,14 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
         switch (token.type) {
             case 'text': {
                 const needle = `%${value.replace(/[\\%_]/g, '\\$&')}%`;
+                // Postgres では trigram 索引が効く形にする。本文は ILIKE、タグは
+                // 要素を区切り文字で連結した検索用テキストへの ILIKE で、要素単位の
+                // 部分一致と等価になる。区切り文字を含む語と空の語だけは従来形で判定する。
+                if (dialect === 'postgres' && value !== '' && !value.includes('\u0001')) {
+                    const bound = bind(needle);
+                    clause = `((view_content IS NOT NULL AND view_content ILIKE ${bound}) OR tags_search_text ILIKE ${bound})`;
+                    break;
+                }
                 const fields = ['view_content'].map(column => `${text(column)} LIKE ${bind(needle)} ESCAPE '\\'`);
                 const tagSource = dialect === 'postgres'
                     ? "jsonb_array_elements_text(CASE WHEN jsonb_typeof(tags::jsonb) = 'array' THEN tags::jsonb ELSE '[]'::jsonb END)"
@@ -154,7 +162,7 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
     const clauses = effectiveGroups.length > 1
         ? [`(${effectiveGroups.map((group) => `(${group.join(' AND ')})`).join(' OR ')})`]
         : (effectiveGroups[0] || []);
-    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content|tags|attachments|reply_to|repost_to)\b/g, column => `${alias}.${column}`)) : clauses, values };
+    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content|tags_search_text|tags|attachments|reply_to|repost_to)\b/g, column => `${alias}.${column}`)) : clauses, values };
 }
 
 module.exports = { parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql };
