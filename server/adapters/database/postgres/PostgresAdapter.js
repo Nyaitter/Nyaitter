@@ -3926,6 +3926,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._postMetricsCache;
 	}
 
+	_getPostReactionCache() {
+		if (!this._postReactionCache) {
+			this._postReactionCache = new MemoryBoundedCache({
+				maxSize: 8000,
+				ttlMs: 3600000,
+				maxHeapMb: appConfig.cache?.memoryCacheMaxHeapMb || 0,
+			});
+		}
+		return this._postReactionCache;
+	}
+
 	_updateCachedPostMetrics(postId, metrics) {
 		const cache = this._getPostMetricsCache();
 		const normalizedPostId = Number(postId);
@@ -3940,8 +3951,18 @@ class PostgresAdapter extends DatabaseAdapter {
 		const cache = this._getPostMetricsCache();
 		const normalizedPostId = Number(postId);
 		const normalizedUserId = Number(userId);
+		if (!Number.isSafeInteger(normalizedPostId) || !Number.isSafeInteger(normalizedUserId)) return;
+		const reactionCache = this._getPostReactionCache();
+		const reactionKey = `${normalizedPostId}:${normalizedUserId}`;
+		const reaction = reactionCache?.get(reactionKey);
+		if (reaction) {
+			reactionCache.set(reactionKey, {
+				liked: type === 'star' ? reaction.liked : Boolean(active),
+				starred: type === 'star' ? Boolean(active) : reaction.starred,
+			});
+		}
 		const cached = cache?.get(normalizedPostId);
-		if (!cached || !cached.reactionStateReady || !Number.isSafeInteger(normalizedUserId)) return;
+		if (!cached || !cached.reactionStateReady) return;
 		const key = type === 'star' ? 'starredBy' : 'likedBy';
 		const users = new Set(cached[key] || []);
 		if (active) users.add(normalizedUserId);
@@ -4164,6 +4185,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			: null;
 
 		const metricsCache = this._getPostMetricsCache();
+		const reactionCache = this._getPostReactionCache();
 		const metricsByPostId = new Map();
 		const missingIds = [];
 		const reactionOnlyIds = [];
@@ -4182,12 +4204,21 @@ class PostgresAdapter extends DatabaseAdapter {
 					starred_by_me: viewerId != null ? cached.starredBy?.includes(viewerId) : false,
 				});
 			} else if (cached?.countersReady && viewerId != null) {
-				metricsByPostId.set(id, {
-					...cached,
-					liked_by_me: false,
-					starred_by_me: false,
-				});
-				reactionOnlyIds.push(id);
+				const reaction = reactionCache?.get(`${id}:${viewerId}`);
+				if (reaction) {
+					metricsByPostId.set(id, {
+						...cached,
+						liked_by_me: Boolean(reaction.liked),
+						starred_by_me: Boolean(reaction.starred),
+					});
+				} else {
+					metricsByPostId.set(id, {
+						...cached,
+						liked_by_me: false,
+						starred_by_me: false,
+					});
+					reactionOnlyIds.push(id);
+				}
 			} else {
 				missingIds.push(id);
 			}
@@ -4212,6 +4243,10 @@ class PostgresAdapter extends DatabaseAdapter {
 							starred_by_me: Boolean(row.starred_by_me),
 						});
 					}
+					reactionCache?.set(`${id}:${viewerId}`, {
+						liked: Boolean(row.liked_by_me),
+						starred: Boolean(row.starred_by_me),
+					});
 				}
 			}
 		}
@@ -4261,6 +4296,12 @@ class PostgresAdapter extends DatabaseAdapter {
 					starred_by_me: viewerId != null ? Boolean(row?.starred_by_me) : false,
 				});
 				metricsCache?.set(id, value);
+				if (viewerId != null && row) {
+					reactionCache?.set(`${id}:${viewerId}`, {
+						liked: Boolean(row.liked_by_me),
+						starred: Boolean(row.starred_by_me),
+					});
+				}
 			}
 		}
 		return ids.map((id) => {
