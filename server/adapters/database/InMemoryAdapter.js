@@ -156,8 +156,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const key = `${record.sourceHash}|${row.targetLanguage}`;
 		(this.translations ||= new Map());
 		(this.translationTerms ||= new Map());
+		(this.translationCreatedAt ||= new Map());
 		if (this.translations.has(key)) {
 			for (const keys of this.translationTerms.values()) keys.delete(key);
+		} else {
+			this.translationCreatedAt.set(key, Date.now());
 		}
 		this.translations.set(key, row);
 		for (const term of Array.isArray(record.terms) ? record.terms : []) {
@@ -3101,8 +3104,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return deleted;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, notificationsBefore, expiredBefore } = {}) {
-		const counts = { modLogs: 0, notifications: 0, sessions: 0, loginApprovals: 0 };
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, expiredBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, sessions: 0, loginApprovals: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3114,6 +3117,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 			(row) => !(row.action === 'moderate_post_retry' && isBefore(row.createdAt, modLogRetryBefore)),
 		);
 		counts.modLogs = modLogsBefore - this.modLogs.length;
+
+		const modLogsSuccessBefore = this.modLogs.length;
+		this.modLogs = this.modLogs.filter(
+			(row) => !(row.result === 'success' && isBefore(row.createdAt, modLogSuccessBefore)),
+		);
+		counts.modLogSuccess = modLogsSuccessBefore - this.modLogs.length;
+
+		const termsCutoffMs = new Date(translationTermsBefore).getTime();
+		if (Number.isFinite(termsCutoffMs)) {
+			for (const [key, createdAt] of [...(this.translationCreatedAt || new Map()).entries()]) {
+				if (!(createdAt < termsCutoffMs)) continue;
+				for (const [term, keys] of [...(this.translationTerms || new Map()).entries()]) {
+					if (keys.delete(key)) {
+						counts.translationTerms += 1;
+						if (keys.size === 0) this.translationTerms.delete(term);
+					}
+				}
+			}
+		}
 
 		for (const notification of [...this.notificationsById.values()]) {
 			if (!isBefore(notification.createdAt, notificationsBefore)) continue;

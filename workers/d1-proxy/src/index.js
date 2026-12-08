@@ -3139,6 +3139,17 @@ export default {
 					['sessions', 'sessions', 'token', 'expires_at < ?', expiredBefore],
 					['loginApprovals', 'login_approvals', 'id', 'expires_at < ?', expiredBefore],
 				];
+				// 新しい締め切りは任意。無い場合はその対象を飛ばす。
+				// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値で比較する。
+				if (body.modLogSuccessBefore) {
+					targets.push(['modLogSuccess', 'mod_logs', 'id', `result = 'success' AND created_at < ?`, String(body.modLogSuccessBefore)]);
+				}
+				if (body.translationTermsBefore) {
+					const termsCutoffMs = new Date(body.translationTermsBefore).getTime();
+					if (Number.isFinite(termsCutoffMs)) {
+						targets.push(['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < ?)', termsCutoffMs]);
+					}
+				}
 				const counts = {};
 				for (const [key, table, keyColumn, condition, cutoff] of targets) {
 					let total = 0;

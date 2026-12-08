@@ -2,7 +2,9 @@
 
 // 保持期間を過ぎた一過性の記録を定期的に削除する。
 const MOD_LOG_RETRY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MOD_LOG_SUCCESS_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const NOTIFICATION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+const TRANSLATION_TERMS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 function startRetentionSweeper(
   dbAdapter,
@@ -17,7 +19,9 @@ function startRetentionSweeper(
       const now = Date.now();
       const deleted = await dbAdapter.deleteExpiredRetentionRows({
         modLogRetryBefore: new Date(now - MOD_LOG_RETRY_RETENTION_MS).toISOString(),
+        modLogSuccessBefore: new Date(now - MOD_LOG_SUCCESS_RETENTION_MS).toISOString(),
         notificationsBefore: new Date(now - NOTIFICATION_RETENTION_MS).toISOString(),
+        translationTermsBefore: new Date(now - TRANSLATION_TERMS_RETENTION_MS).toISOString(),
         expiredBefore: new Date(now).toISOString(),
         batchSize,
       });

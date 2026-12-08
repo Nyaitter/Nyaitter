@@ -36,6 +36,17 @@ function isMissingGroupDmSummaryColumn(error) {
 		|| /column .*latest_message.* does not exist/i.test(error?.message || '');
 }
 
+// 簡易検索のタグ照合先。基本は検索用テキストで、要素単位の部分一致と等価になる。
+// JSON 表記そのものに当たってしまう語と、区切り内の空白に当たる空白だけの語は従来形で判定する。
+function simpleTagMatchColumn(word) {
+	if (/["\\\[\],%_]/.test(word) || word === ' ') return 'tags::text';
+	for (const ch of word) {
+		const cp = ch.codePointAt(0);
+		if (cp < 0x20 || cp === 0x7f) return 'tags::text';
+	}
+	return 'tags_search_text';
+}
+
 
 function parseJsonSafe(value, fallback = null) {
 	if (value === null || value === undefined) return fallback;
@@ -3645,22 +3656,28 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, notificationsBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, expiredBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
+		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
 			['modLogs', 'mod_logs', 'id', `action = 'moderate_post_retry' AND created_at < $1`, modLogRetryBefore],
+			['modLogSuccess', 'mod_logs', 'id', `result = 'success' AND created_at < $1`, modLogSuccessBefore],
 			['notifications', 'notifications', 'id', 'created_at < $1', notificationsBefore],
+			['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < $1)', translationTermsBefore,
+				(cutoffIso) => String(new Date(cutoffIso).getTime())],
 			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
 			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
 		];
 		const counts = {};
-		for (const [key, table, keyColumn, condition, cutoff] of targets) {
+		for (const [key, table, keyColumn, condition, cutoff, transformCutoff] of targets) {
+			if (cutoff == null) { counts[key] = 0; continue; }
 			const cutoffIso = toIsoString(cutoff) || new Date(cutoff).toISOString();
+			const cutoffValue = transformCutoff ? transformCutoff(cutoffIso) : cutoffIso;
 			let total = 0;
 			for (;;) {
 				const { rowCount } = await this.pool.query(
 					`DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT $2)`,
-					[cutoffIso, limit],
+					[cutoffValue, limit],
 				);
 				const deleted = Number(rowCount) || 0;
 				total += deleted;
@@ -5350,7 +5367,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (!tiered) {
 			const values = [`%${q}%`];
-			const clauses = ['group_id IS NULL', '(view_content ILIKE $1 OR tags::text ILIKE $1)'];
+			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
@@ -5384,8 +5401,9 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
 		// 前の段だけで必要件数が埋まれば後の段は引かずに済み、結果は変わらない。
-		const baseValues = [`%${q}%`, ...relatedWords.map((word) => `%${word}%`)];
-		const matchFor = (i) => `(view_content ILIKE $${i} OR tags::text ILIKE $${i})`;
+		const words = [q, ...relatedWords];
+		const baseValues = words.map((word) => `%${word}%`);
+		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
 		const tier0Match = matchFor(1);
 		const tier1Match = relatedWords.length > 0
 			? `((${relatedWords.map((_, i) => matchFor(i + 2)).join(' OR ')}) AND NOT ${tier0Match})`
