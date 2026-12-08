@@ -275,7 +275,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.spaceChannels = new Map(); // channelId -> channel
 		this.spaceMembers = new Map(); // `${spaceId}:${userId}` -> member
 		this.spaceMessages = new Map(); // messageId -> message
-		this.spaceInvites = new Map(); // inviteId -> invite
 		this.nextSpaceMessageId = 1;
 
 		this.connectInstances = new Map(); // instanceId -> instance
@@ -2671,13 +2670,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
-	_cloneSpaceInvite(invite) {
-		if (!invite) return null;
-		return { id: invite.id, spaceId: invite.spaceId, space_id: invite.spaceId, inviterId: invite.inviterId, inviter_id: invite.inviterId,
-			inviteeId: invite.inviteeId, invitee_id: invite.inviteeId, status: invite.status,
-			createdAt: invite.createdAt, created_at: invite.createdAt, respondedAt: invite.respondedAt, responded_at: invite.respondedAt };
-	}
-
+	
 	_spaceMemberCount(spaceId) {
 		let count = 0;
 		for (const key of this.spaceMembers.keys()) {
@@ -2736,9 +2729,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		for (const [messageId, message] of [...this.spaceMessages.entries()]) {
 			if (message.spaceId === id) this.spaceMessages.delete(messageId);
-		}
-		for (const [inviteId, invite] of [...this.spaceInvites.entries()]) {
-			if (invite.spaceId === id) this.spaceInvites.delete(inviteId);
 		}
 		return true;
 	}
@@ -2875,34 +2865,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._spaceMemberCount(String(spaceId));
 	}
 
-	async createSpaceInvite(inviteData) {
-		const invite = { id: String(inviteData.id), spaceId: String(inviteData.spaceId ?? inviteData.space_id), inviterId: Number(inviteData.inviterId ?? inviteData.inviter_id),
-			inviteeId: Number(inviteData.inviteeId ?? inviteData.invitee_id), status: String(inviteData.status || 'pending'),
-			createdAt: inviteData.createdAt ? new Date(inviteData.createdAt).toISOString() : new Date().toISOString(), respondedAt: null };
-		this.spaceInvites.set(invite.id, invite);
-		return this._cloneSpaceInvite(invite);
-	}
+	
+	
 
-	async getSpaceInvite(inviteId) { return this._cloneSpaceInvite(this.spaceInvites.get(String(inviteId)) || null); }
-
-	async getSpaceInvites({ spaceId = null, inviteeId = null, status = null, limit = 100, offset = 0 } = {}) {
-		if (spaceId == null && inviteeId == null) return [];
-		const start = Math.max(0, Number(offset) || 0);
-		const end = start + Math.max(1, Math.min(Number(limit) || 100, 200));
-		return [...this.spaceInvites.values()].filter((invite) =>
-			(spaceId == null || invite.spaceId === String(spaceId)) && (inviteeId == null || invite.inviteeId === Number(inviteeId)) && (!status || invite.status === status)
-		).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(start, end).map((invite) => this._cloneSpaceInvite(invite));
-	}
-
-	async updateSpaceInvite(inviteId, fields) {
-		const invite = this.spaceInvites.get(String(inviteId));
-		if (!invite) return null;
-		if (fields.status !== undefined) invite.status = String(fields.status);
-		if (fields.respondedAt !== undefined || fields.responded_at !== undefined) invite.respondedAt = fields.respondedAt ?? fields.responded_at ?? null;
-		else if (fields.status && fields.status !== 'pending') invite.respondedAt = new Date().toISOString();
-		return this._cloneSpaceInvite(invite);
-	}
-
+	
 	async createSpaceMessage(messageData) {
 		const id = messageData.id != null && Number(messageData.id) > 0 ? Number(messageData.id) : this.nextSpaceMessageId++;
 		const message = {

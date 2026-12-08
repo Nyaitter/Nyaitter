@@ -329,10 +329,6 @@ class DatabaseAdapter {
 	async listSpaceMessages(channelId, params = {}) { throw new Error('listSpaceMessages() must be implemented'); }
 	async getSpaceMessageById(messageId) { throw new Error('getSpaceMessageById() must be implemented'); }
 	async deleteSpaceMessage(messageId) { throw new Error('deleteSpaceMessage() must be implemented'); }
-	async createSpaceInvite(inviteData) { throw new Error('createSpaceInvite() must be implemented'); }
-	async getSpaceInvite(inviteId) { throw new Error('getSpaceInvite() must be implemented'); }
-	async getSpaceInvites(params = {}) { throw new Error('getSpaceInvites() must be implemented'); }
-	async updateSpaceInvite(inviteId, fields) { throw new Error('updateSpaceInvite() must be implemented'); }
 
 	// ==================== NyaitterConnect（インスタンス管理と接続仲介） ====================
 	async createConnectInstance(instanceData) { throw new Error('createConnectInstance() must be implemented'); }

@@ -12,7 +12,6 @@ const NOTIFICATION_TYPES = new Set([
   'dm_call',
   'group_call',
   'stage_invite',
-  'space_invite',
   'group_invite',
   'group_join_request',
   'group_announcement',
@@ -155,7 +154,6 @@ function getNotificationActionText(notification) {
     case 'dm_call': return `${actor} さんからコールされました。`;
     case 'group_call': return `${actor} さんがグループコールを開始しました。`;
     case 'stage_invite': return `${actor} さんがあなたをステージに招待しました。`;
-    case 'space_invite': return `${actor} さんがあなたをスペースに招待しました。`;
     case 'group_invite': return `${actor} さんからグループ招待が届いています。`;
     case 'group_join_request': return `${actor} さんからグループへの参加申請が届いています。`;
     case 'group_announcement': return `${actor} さんがグループアナウンスを投稿しました。`;

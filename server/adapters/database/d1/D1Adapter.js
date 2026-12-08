@@ -218,16 +218,6 @@ function normalizeSpaceMember(member) {
 		role: member.role || 'member', joinedAt, joined_at: joinedAt };
 }
 
-function normalizeSpaceInvite(invite) {
-	if (!invite) return null;
-	const spaceId = String(invite.spaceId ?? invite.space_id);
-	const inviterId = Number(invite.inviterId ?? invite.inviter_id);
-	const inviteeId = Number(invite.inviteeId ?? invite.invitee_id);
-	const createdAt = invite.createdAt ?? invite.created_at ?? null;
-	const respondedAt = invite.respondedAt ?? invite.responded_at ?? null;
-	return { ...invite, id: String(invite.id), spaceId, space_id: spaceId, inviterId, inviter_id: inviterId, inviteeId, invitee_id: inviteeId,
-		status: invite.status || 'pending', createdAt, created_at: createdAt, respondedAt, responded_at: respondedAt };
-}
 
 function normalizeConnectInstance(instance) {
 	if (!instance) return null;
@@ -1802,24 +1792,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Number(result?.memberCount ?? result?.member_count) || 0;
 	}
 
-	async createSpaceInvite(inviteData) {
-		return normalizeSpaceInvite(await this._write(`/spaces/${encodeURIComponent(String(inviteData.spaceId ?? inviteData.space_id))}/invites`, inviteData));
-	}
+	
+	
 
-	async getSpaceInvite(inviteId) {
-		return normalizeSpaceInvite(await this._read(`/space-invites/${encodeURIComponent(String(inviteId))}`, { cacheSeconds: 0 }));
-	}
-
-	async getSpaceInvites({ spaceId = null, inviteeId = null, status = null, limit = 100, offset = 0 } = {}) {
-		const invites = await this._read(this._query('/space-invites', { spaceId: spaceId || undefined, inviteeId: inviteeId ?? undefined,
-			status: status || undefined, limit: this._limit(limit, 100, 200), offset: Math.max(0, Number(offset) || 0) }), { cacheSeconds: 0 });
-		return Array.isArray(invites) ? invites.map(normalizeSpaceInvite) : [];
-	}
-
-	async updateSpaceInvite(inviteId, fields) {
-		return normalizeSpaceInvite(await this._write(`/space-invites/${encodeURIComponent(String(inviteId))}`, fields, 'PATCH'));
-	}
-
+	
 	async createSpaceMessage(messageData) {
 		return normalizeSpaceMessage(await this._write(`/spaces/channels/${encodeURIComponent(String(messageData.channelId ?? messageData.channel_id))}/messages`, messageData));
 	}

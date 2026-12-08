@@ -71,12 +71,6 @@ const TABLE_SPECS = Object.freeze([
     sequence: 'space_messages_id_seq',
   },
   {
-    table: 'space_invites',
-    columns: ['id', 'space_id', 'inviter_id', 'invitee_id', 'status', 'created_at', 'responded_at'],
-    integers: ['inviter_id', 'invitee_id'],
-    dates: ['created_at', 'responded_at'],
-  },
-  {
     table: 'sessions',
     columns: ['session_id', 'token', 'user_id', 'ip_hash', 'ip_masked', 'user_agent', 'ip', 'expires_at', 'created_at'],
     integers: ['user_id'],
@@ -383,7 +377,6 @@ const INSERT_ORDER = Object.freeze([
   'space_channels',
   'space_members',
   'space_messages',
-  'space_invites',
   'groups',
   'group_roles',
   'group_memberships',
