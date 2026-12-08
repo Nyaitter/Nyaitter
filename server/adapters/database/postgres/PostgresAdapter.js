@@ -2819,7 +2819,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const missingIds = [];
 		for (const id of ids) {
 			const cached = cache?.get(id);
-			if (cached !== undefined) {
+			if (cached != null) {
 				result.set(id, cached);
 			} else {
 				result.set(id, []);
@@ -2830,24 +2830,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (missingIds.length === 0) return result;
 
 		const { rows } = await this.pool.query(
-			`WITH ranked_badges AS (
-				SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data,
-				       ROW_NUMBER() OVER (
-				           PARTITION BY gm.user_id
-				           ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC
-				       ) AS rn
-				FROM group_memberships gm
-				JOIN groups g ON g.id = gm.group_id
-				WHERE gm.user_id = ANY($1::int[])
-				  AND gm.status = 'active'
-				  AND g.deleted_at IS NULL
-				  AND g.icon_data IS NOT NULL
-				  AND g.icon_data <> ''
-				  AND g.visibility IN ('open', 'open_invite')
-			)
-			SELECT user_id, group_id, name, icon_data
-			FROM ranked_badges
-			ORDER BY user_id, rn ASC`,
+			`SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data
+			FROM group_memberships gm
+			JOIN groups g ON g.id = gm.group_id
+			WHERE gm.user_id = ANY($1::int[])
+			  AND gm.status = 'active'
+			  AND g.deleted_at IS NULL
+			  AND g.icon_data IS NOT NULL
+			  AND g.icon_data <> ''
+			  AND g.visibility IN ('open', 'open_invite')
+			ORDER BY gm.user_id, gm.joined_at DESC NULLS LAST, g.created_at DESC`,
 			[missingIds],
 		);
 
