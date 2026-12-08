@@ -30,6 +30,11 @@ function normalizeIds(values) {
 		.filter((id) => Number.isSafeInteger(id) && id > 0));
 }
 
+async function fetchRecentScoringPosts(db, limit) {
+	if (typeof db.getRecentPostScoringRows === 'function') return db.getRecentPostScoringRows(limit);
+	return db.getRecentPosts(limit);
+}
+
 async function getFallbackUsers(db, limit) {
 	if (typeof db.getRecommendedUsers !== 'function') return [];
 	const users = await db.getRecommendedUsers(limit, null);
@@ -61,7 +66,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		: normalizeIds(profile.dislikedAuthors);
 	const negativeTagCounts = profile.negativeTagCounts || {};
 	const viewerBlocks = normalizeIds(profile.blockedAuthors);
-	const recentPosts = await db.getRecentPosts(100);
+	const recentPosts = await fetchRecentScoringPosts(db, 100);
 
 	const postsByAuthor = new Map();
 	for (const post of recentPosts || []) {
@@ -157,7 +162,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 	const following = normalizeIds(profile.follows);
 	const dislikedAuthors = normalizeIds(profile.dislikedAuthors);
 	const viewerBlocks = normalizeIds(profile.blockedAuthors);
-	const recentPosts = await db.getRecentPosts(100).catch(() => []);
+	const recentPosts = await fetchRecentScoringPosts(db, 100).catch(() => []);
 	const postsByAuthor = new Map();
 	for (const post of recentPosts || []) {
 		const authorId = Number(post?.userId ?? post?.user_id);

@@ -867,7 +867,7 @@ const config = {
     ),
     memoryCacheMaxHeapMb: envNonNegativeInteger(
       'MEMORY_CACHE_MAX_HEAP_MB',
-      get('cache.memoryCacheMaxHeapMb', 0),
+      get('cache.memoryCacheMaxHeapMb', 256),
     ),
   },
 

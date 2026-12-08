@@ -1334,10 +1334,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		const provider = userData.auth_provider || 'local';
 		const now = new Date().toISOString();
 
+		const countResult = await this.pool.query('SELECT COUNT(*)::bigint AS count FROM users');
+		const count = Number(countResult.rows[0].count);
+		const digits = Math.max(4, String(Math.max(count, 1)).length);
+
 		for (let attempt = 0; attempt < 20; attempt += 1) {
-			const countResult = await this.pool.query('SELECT COUNT(*)::bigint AS count FROM users');
-			const count = Number(countResult.rows[0].count);
-			const digits = Math.max(4, String(Math.max(count, 1)).length);
 			const id = crypto.randomInt(1, 10 ** digits);
 			const { rows: retiredRows } = await this.pool.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
 			if (retiredRows.length > 0) continue;
@@ -1772,14 +1773,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			const postIds = postRows.map((row) => Number(row.id));
 			if (postIds.length > 0) {
 				// Decrement reply/repost counters on parents of posts created by this user
-				for (const p of postRows) {
-					if (p.reply_to) {
-						await client.query('UPDATE posts SET reply_count = GREATEST(0, reply_count - 1) WHERE id = $1', [Number(p.reply_to)]);
-					}
-					if (p.repost_to) {
-						await client.query('UPDATE posts SET repost_count = GREATEST(0, repost_count - 1) WHERE id = $1', [Number(p.repost_to)]);
-					}
-				}
+				await client.query(
+					`UPDATE posts p SET reply_count = GREATEST(0, p.reply_count - c.n)
+					 FROM (SELECT reply_to AS parent_id, COUNT(*)::int AS n FROM posts
+					       WHERE user_id = $1 AND reply_to IS NOT NULL GROUP BY reply_to) c
+					 WHERE p.id = c.parent_id`,
+					[userId],
+				);
+				await client.query(
+					`UPDATE posts p SET repost_count = GREATEST(0, p.repost_count - c.n)
+					 FROM (SELECT repost_to AS parent_id, COUNT(*)::int AS n FROM posts
+					       WHERE user_id = $1 AND repost_to IS NOT NULL GROUP BY repost_to) c
+					 WHERE p.id = c.parent_id`,
+					[userId],
+				);
 				await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = ANY($1::int[])', [postIds]);
 			}
 
@@ -2123,24 +2130,37 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getLoginApproval(id) {
 		if (!id) return null;
 		const now = new Date().toISOString();
-		await this.pool.query(
-			"UPDATE login_approvals SET status = 'expired' WHERE id = $1 AND status = 'pending' AND expires_at <= $2",
+		const { rows } = await this.pool.query(
+			`WITH expired AS (
+				UPDATE login_approvals SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM login_approvals WHERE id = $1
+			)
+			SELECT * FROM expired
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
 			[String(id), now],
 		);
-		const { rows } = await this.pool.query('SELECT * FROM login_approvals WHERE id = $1', [String(id)]);
 		return mapLoginApproval(rows[0]);
 	}
 
 	async getLoginApprovalByPollToken(id, pollTokenHash) {
 		if (!id || !pollTokenHash) return null;
 		const now = new Date().toISOString();
-		await this.pool.query(
-			"UPDATE login_approvals SET status = 'expired' WHERE id = $1 AND status = 'pending' AND expires_at <= $2",
-			[String(id), now],
-		);
 		const { rows } = await this.pool.query(
-			'SELECT * FROM login_approvals WHERE id = $1 AND poll_token_hash = $2',
-			[String(id), String(pollTokenHash)],
+			`WITH expired AS (
+				UPDATE login_approvals SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM login_approvals WHERE id = $1 AND poll_token_hash = $3
+			)
+			SELECT * FROM expired WHERE poll_token_hash = $3
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
+			[String(id), now, String(pollTokenHash)],
 		);
 		return mapLoginApproval(rows[0]);
 	}
@@ -2696,9 +2716,14 @@ class PostgresAdapter extends DatabaseAdapter {
 				gm.joined_at AS membership_joined_at, (
 					SELECT COUNT(*)::int FROM group_memberships count_gm
 					WHERE count_gm.group_id = g.id AND count_gm.status = 'active'
-				) AS member_count
+				) AS member_count,
+				gr.id AS membership_role_pk, gr.name AS membership_role_name,
+				gr.permissions AS membership_role_permissions, gr.is_system AS membership_role_is_system,
+				gr.sort_order AS membership_role_sort_order, gr.created_at AS membership_role_created_at,
+				gr.updated_at AS membership_role_updated_at
 			FROM group_memberships gm
 			JOIN groups g ON g.id = gm.group_id
+			LEFT JOIN group_roles gr ON gr.id = gm.role_id AND gr.group_id = gm.group_id
 			WHERE gm.user_id = $1 AND gm.status = $2 AND g.deleted_at IS NULL
 			ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC
 			LIMIT $3 OFFSET $4`,
@@ -2706,10 +2731,20 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return rows.map((row) => ({
 			...normalizeGroupRow(row),
-			membership: normalizeGroupMembershipRow({
-				group_id: row.id, user_id: userId, role_id: row.membership_role_id,
-				status: row.membership_status, joined_at: row.membership_joined_at,
-			}),
+			membership: {
+				...normalizeGroupMembershipRow({
+					group_id: row.id, user_id: userId, role_id: row.membership_role_id,
+					status: row.membership_status, joined_at: row.membership_joined_at,
+				}),
+				role: row.membership_role_pk
+					? normalizeGroupRoleRow({
+						id: row.membership_role_pk, group_id: row.id, name: row.membership_role_name,
+						permissions: row.membership_role_permissions, is_system: row.membership_role_is_system,
+						sort_order: row.membership_role_sort_order, created_at: row.membership_role_created_at,
+						updated_at: row.membership_role_updated_at,
+					})
+					: null,
+			},
 		}));
 	}
 
@@ -4164,16 +4199,19 @@ class PostgresAdapter extends DatabaseAdapter {
 				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = $2)) AS starred_by_me
 				FROM posts p
 				WHERE p.id = ANY($1::int[])`;
-			const { rows: reactionRows } = await this.pool.query(reactionQuery, [reactionOnlyIds, viewerId]);
-			for (const row of reactionRows) {
-				const id = Number(row.post_id);
-				const current = metricsByPostId.get(id);
-				if (current) {
-					metricsByPostId.set(id, {
-						...current,
-						liked_by_me: Boolean(row.liked_by_me),
-						starred_by_me: Boolean(row.starred_by_me),
-					});
+			for (let offset = 0; offset < reactionOnlyIds.length; offset += 500) {
+				const chunk = reactionOnlyIds.slice(offset, offset + 500);
+				const { rows: reactionRows } = await this.pool.query(reactionQuery, [chunk, viewerId]);
+				for (const row of reactionRows) {
+					const id = Number(row.post_id);
+					const current = metricsByPostId.get(id);
+					if (current) {
+						metricsByPostId.set(id, {
+							...current,
+							liked_by_me: Boolean(row.liked_by_me),
+							starred_by_me: Boolean(row.starred_by_me),
+						});
+					}
 				}
 			}
 		}
@@ -4196,31 +4234,34 @@ class PostgresAdapter extends DatabaseAdapter {
 			   FROM posts p
 			   WHERE p.id = ANY($1::int[])`;
 
-		const params = viewerId == null ? [missingIds] : [missingIds, viewerId];
-		const { rows } = await this.pool.query(query, params);
-		const rowMap = new Map(rows.map((r) => [Number(r.post_id), r]));
-		for (const id of missingIds) {
-			const row = rowMap.get(id);
-			const value = {
-				post_id: id,
-				like_count: Math.max(0, Number(row?.like_count) || 0),
-				star_count: Math.max(0, Number(row?.star_count) || 0),
-				repost_count: Math.max(0, Number(row?.repost_count) || 0),
-				reply_count: Math.max(0, Number(row?.reply_count) || 0),
-				impression_view_count: Math.max(0, Number(row?.impression_view_count) || 0),
-				impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
-				impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
-				likedBy: [],
-				starredBy: [],
-				reactionStateReady: false,
-				countersReady: true,
-			};
-			metricsByPostId.set(id, {
-				...value,
-				liked_by_me: viewerId != null ? Boolean(row?.liked_by_me) : false,
-				starred_by_me: viewerId != null ? Boolean(row?.starred_by_me) : false,
-			});
-			metricsCache?.set(id, value);
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
+			const chunk = missingIds.slice(offset, offset + 500);
+			const params = viewerId == null ? [chunk] : [chunk, viewerId];
+			const { rows } = await this.pool.query(query, params);
+			const rowMap = new Map(rows.map((r) => [Number(r.post_id), r]));
+			for (const id of chunk) {
+				const row = rowMap.get(id);
+				const value = {
+					post_id: id,
+					like_count: Math.max(0, Number(row?.like_count) || 0),
+					star_count: Math.max(0, Number(row?.star_count) || 0),
+					repost_count: Math.max(0, Number(row?.repost_count) || 0),
+					reply_count: Math.max(0, Number(row?.reply_count) || 0),
+					impression_view_count: Math.max(0, Number(row?.impression_view_count) || 0),
+					impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
+					impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
+					likedBy: [],
+					starredBy: [],
+					reactionStateReady: false,
+					countersReady: true,
+				};
+				metricsByPostId.set(id, {
+					...value,
+					liked_by_me: viewerId != null ? Boolean(row?.liked_by_me) : false,
+					starred_by_me: viewerId != null ? Boolean(row?.starred_by_me) : false,
+				});
+				metricsCache?.set(id, value);
+			}
 		}
 		return ids.map((id) => {
 			return metricsByPostId.get(id);
@@ -4478,6 +4519,18 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
 		const { rows } = await this.pool.query(
 			`SELECT * FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
+			[safeLimit],
+		);
+		return rows.map(normalizePostRow);
+	}
+
+	// おすすめ採点用に、採点が読む列だけを返す。
+	async getRecentPostScoringRows(limit = 30) {
+		const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+		const { rows } = await this.pool.query(
+			`SELECT id, user_id, created_at, like_count, star_count, repost_count, reply_count,
+				tags, genres, recommendation_penalty
+			 FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
 			[safeLimit],
 		);
 		return rows.map(normalizePostRow);
@@ -6782,8 +6835,31 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 会話の窓取得用メタ情報。post 全件は読まず、件数だけを返す。
-	async getGroupDmWindowMeta(dmId) {
+	// forCall の場合は通話の参加判定に要る列だけを読み、読み取りキャッシュに相乗りする。
+	async getGroupDmWindowMeta(dmId, { forCall = false } = {}) {
 		if (!dmId) return null;
+		if (forCall) {
+			return this._cachedGroupDmRead(`callmeta:${String(dmId)}`, async () => {
+				let row;
+				try {
+					({ rows: [row] } = await this.pool.query(
+						`SELECT id, host_id, title, member, unread, time, created_at, state_version, message_count
+						   FROM group_dms WHERE id = $1 LIMIT 1`,
+						[String(dmId)],
+					));
+				} catch (error) {
+					if (!isMissingGroupDmSummaryColumn(error)) throw error;
+					({ rows: [row] } = await this.pool.query(
+						`SELECT id, host_id, title, member, unread, time, created_at, state_version
+						   FROM group_dms WHERE id = $1 LIMIT 1`,
+						[String(dmId)],
+					));
+					if (row) row.message_count = 0;
+				}
+				if (!row) return null;
+				return normalizeGroupDmRow({ ...row, post: undefined, latest_message: null });
+			});
+		}
 		let row;
 		try {
 			({ rows: [row] } = await this.pool.query(

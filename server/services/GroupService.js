@@ -124,7 +124,11 @@ async function isAnyGroupAdmin(db, userId) {
     const groups = await db.getUserGroups(userId, { status: 'active', limit: pageSize, offset });
     if (!Array.isArray(groups) || groups.length === 0) return false;
     for (const group of groups) {
-      const { membership, role } = await resolveGroupMembership(db, group, userId);
+      // getUserGroups がロールまで含めて返すアダプタでは再取得しない。
+      const embedded = group?.membership;
+      const { membership, role } = embedded && Object.prototype.hasOwnProperty.call(embedded, 'role')
+        ? { membership: embedded, role: embedded.role }
+        : await resolveGroupMembership(db, group, userId);
       if (isAdmin(group, membership, role)) return true;
     }
     if (groups.length < pageSize) return false;

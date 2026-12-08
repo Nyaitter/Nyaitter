@@ -56,7 +56,9 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
             role: isGuest ? 'audience' : stage.owner_id === numericUserId ? 'host' : (stage.speaker_ids || []).map(Number).includes(numericUserId) ? 'speaker' : 'audience', guest: isGuest, stage };
     }
     if (kind === 'dm') {
-        const dm = await db.getGroupDm(id);
+        const dm = typeof db.getGroupDmWindowMeta === 'function'
+            ? await db.getGroupDmWindowMeta(id, { forCall: true })
+            : await db.getGroupDm(id);
         if (!dm || !dm.member?.map(Number).includes(userId)) fail(403, 'このメッセージの通話には参加できません。');
         const accepted = dm.accepted ?? dm.unread?._accepted ?? dm.member;
         if (!accepted.map(Number).includes(userId)) fail(403, 'メッセージへの招待を承諾してから通話してください。');

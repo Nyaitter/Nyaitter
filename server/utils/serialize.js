@@ -983,7 +983,9 @@ async function serializePostsBatch(
 
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	await attachGroupBadgesToUsers(db, Array.from(usersById.values()));
+	// fetchUsersByIds が返したユーザーは取得時にバッジとランクを付与済みなので、二度目の付与から外す。
+	const fetchedUsers = new Set(additionalUsers);
+	await attachGroupBadgesToUsers(db, Array.from(usersById.values()).filter((user) => !fetchedUsers.has(user)));
 	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
 	const visibilityContext = await extendPostVisibilityContext(
 		db,
