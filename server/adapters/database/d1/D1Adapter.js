@@ -578,7 +578,17 @@ class D1Adapter extends DatabaseAdapter {
 
 	_normalizeIds(ids, { fieldName = 'id', minimum = 0 } = {}) {
 		if (!Array.isArray(ids)) throw new TypeError('ids must be an array');
-		return [...new Set(ids.map((id) => requireId(id, fieldName, minimum)))].slice(0, this.batchMaxItems);
+		return [...new Set(ids.map((id) => requireId(id, fieldName, minimum)))];
+	}
+
+	// Worker へのバッチ取得は batchMaxItems 件ずつに分け、全件を順に集める。
+	async _fetchBatched(ids, fetchChunk) {
+		const results = [];
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			const chunk = await fetchChunk(ids.slice(offset, offset + this.batchMaxItems));
+			if (Array.isArray(chunk)) results.push(...chunk);
+		}
+		return results;
 	}
 
 	_limit(value, fallback = 20, maximum = 100) {
@@ -1095,8 +1105,8 @@ class D1Adapter extends DatabaseAdapter {
 	async getUsersByIds(userIds) {
 		const ids = this._normalizeIds(userIds);
 		if (ids.length === 0) return [];
-		const users = await this._read('/users/batch', { body: { ids } });
-		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
+		const users = await this._fetchBatched(ids, (chunk) => this._read('/users/batch', { body: { ids: chunk } }));
+		return users.map(normalizeUser).filter(Boolean);
 	}
 
 	// おすすめの年齢近接専用に、id と推定年齢だけを軽量に引く。
@@ -1104,9 +1114,13 @@ class D1Adapter extends DatabaseAdapter {
 		const ids = this._normalizeIds(userIds);
 		if (ids.length === 0) return new Map();
 		try {
-			const raw = await this._read('/users/age-estimates', { body: { ids }, cacheSeconds: 0 });
-			if (!raw || typeof raw !== 'object') throw new Error('Malformed age estimates response');
-			const users = Array.isArray(raw) ? raw : (raw?.users || []);
+			const users = await this._fetchBatched(ids, async (chunk) => {
+				const raw = await this._read('/users/age-estimates', { body: { ids: chunk }, cacheSeconds: 0 });
+				if (!raw || typeof raw !== 'object') throw new Error('Malformed age estimates response');
+				const list = Array.isArray(raw) ? raw : (raw?.users || []);
+				if (!Array.isArray(list)) throw new Error('Malformed age estimates response');
+				return list;
+			});
 			return new Map(users
 				.filter((user) => user?.age_estimate != null)
 				.map((user) => [Number(user.id), Number(user.age_estimate)]));
@@ -1122,10 +1136,10 @@ class D1Adapter extends DatabaseAdapter {
 	async getPostAuthorsByIds(userIds) {
 		const ids = this._normalizeIds(userIds);
 		if (ids.length === 0) return [];
-		const users = await this._read('/users/batch', {
-			body: { ids, projection: 'post_author' },
-		});
-		return Array.isArray(users) ? users.map(normalizeUser).filter(Boolean) : [];
+		const users = await this._fetchBatched(ids, (chunk) => this._read('/users/batch', {
+			body: { ids: chunk, projection: 'post_author' },
+		}));
+		return users.map(normalizeUser).filter(Boolean);
 	}
 
 	async getUsersByFlag(flag) {
@@ -1277,7 +1291,7 @@ class D1Adapter extends DatabaseAdapter {
 			// Fallback to manual update below
 		}
 
-		const user = await this.getUser(uid);
+		const user = await this.getUserById(uid);
 		if (!user) throw new Error('User not found');
 		const currentBlock = normalizeBlockList(user.block, uid);
 		const isBlocked = currentBlock.includes(tid);
@@ -1388,18 +1402,21 @@ class D1Adapter extends DatabaseAdapter {
 		const candidateIds = this._normalizeIds(candidateUserIds, { fieldName: 'candidateUserId' })
 			.filter((id) => id !== normalizedUserId);
 		if (candidateIds.length === 0) return { followingIds: [], followerIds: [] };
-		const result = await this._read('/users/follow-relationships', {
-			body: { userId: normalizedUserId, candidateIds },
-			cacheSeconds: 0,
-		});
-		return {
-			followingIds: Array.isArray(result?.following_ids ?? result?.followingIds)
-				? (result.following_ids ?? result.followingIds).map(Number).filter(Number.isInteger)
-				: [],
-			followerIds: Array.isArray(result?.follower_ids ?? result?.followerIds)
-				? (result.follower_ids ?? result.followerIds).map(Number).filter(Number.isInteger)
-				: [],
-		};
+		const followingIds = [];
+		const followerIds = [];
+		for (let offset = 0; offset < candidateIds.length; offset += this.batchMaxItems) {
+			const result = await this._read('/users/follow-relationships', {
+				body: { userId: normalizedUserId, candidateIds: candidateIds.slice(offset, offset + this.batchMaxItems) },
+				cacheSeconds: 0,
+			});
+			if (Array.isArray(result?.following_ids ?? result?.followingIds)) {
+				followingIds.push(...(result.following_ids ?? result.followingIds).map(Number).filter(Number.isInteger));
+			}
+			if (Array.isArray(result?.follower_ids ?? result?.followerIds)) {
+				followerIds.push(...(result.follower_ids ?? result.followerIds).map(Number).filter(Number.isInteger));
+			}
+		}
+		return { followingIds, followerIds };
 	}
 
 	// ==================== Groups ====================
@@ -1919,8 +1936,8 @@ class D1Adapter extends DatabaseAdapter {
 	async getPostsByIds(postIds) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return [];
-		const posts = await this._read('/posts/batch', { body: { ids } });
-		return Array.isArray(posts) ? posts.map(normalizePost) : [];
+		const posts = await this._fetchBatched(ids, (chunk) => this._read('/posts/batch', { body: { ids: chunk } }));
+		return posts.map(normalizePost);
 	}
 
 	async getPostReferencesByIds(postIds, maxDepth = 2) {
@@ -1964,40 +1981,43 @@ class D1Adapter extends DatabaseAdapter {
 	async getPostMetricsBatch(postIds, currentUserId = null) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return [];
-		const body = {
-			ids,
-			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
-		};
-		return this._read('/posts/metrics/batch', { body });
+		const viewerId = currentUserId == null ? null : requireId(currentUserId, 'currentUserId');
+		return this._fetchBatched(ids, (chunk) => this._read('/posts/metrics/batch', {
+			body: { ids: chunk, currentUserId: viewerId },
+		}));
 	}
 
 	async getViewerPostReactions(postIds, currentUserId) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return [];
-		return this._read('/posts/reactions/batch', {
-			body: {
-				ids,
-				currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
-			},
-		});
+		const viewerId = currentUserId == null ? null : requireId(currentUserId, 'currentUserId');
+		return this._fetchBatched(ids, (chunk) => this._read('/posts/reactions/batch', {
+			body: { ids: chunk, currentUserId: viewerId },
+		}));
 	}
 
 	async recordImpressions(userId, postIds, kind) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return [];
 		if (!['view', 'reaction', 'detail'].includes(kind)) return [];
-		const result = await this._write('/posts/impressions/record', {
-			userId: requireId(userId, 'userId'),
-			postIds: ids,
-			kind,
-		});
-		return Array.isArray(result?.recorded) ? result.recorded.map(Number) : [];
+		const recorded = [];
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			const result = await this._write('/posts/impressions/record', {
+				userId: requireId(userId, 'userId'),
+				postIds: ids.slice(offset, offset + this.batchMaxItems),
+				kind,
+			});
+			if (Array.isArray(result?.recorded)) recorded.push(...result.recorded.map(Number));
+		}
+		return recorded;
 	}
 
 	async addRawImpressions(postIds) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return;
-		await this._write('/posts/impressions/raw', { postIds: ids });
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			await this._write('/posts/impressions/raw', { postIds: ids.slice(offset, offset + this.batchMaxItems) });
+		}
 	}
 
 	async getImpressionCounts(postId) {
@@ -2613,8 +2633,10 @@ class D1Adapter extends DatabaseAdapter {
 	async getDmPublicKeys(userIds) {
 		const ids = this._normalizeIds(userIds);
 		if (ids.length === 0) return [];
-		const list = await this._read(`/dm-e2e-keys?user_ids=${encodeURIComponent(ids.join(','))}`, { cacheSeconds: 0 });
-		return Array.isArray(list) ? list : [];
+		return this._fetchBatched(ids, async (chunk) => {
+			const list = await this._read(`/dm-e2e-keys?user_ids=${encodeURIComponent(chunk.join(','))}`, { cacheSeconds: 0 });
+			return Array.isArray(list) ? list : [];
+		});
 	}
 
 	async setDmPublicKey(userId, publicKey) {
