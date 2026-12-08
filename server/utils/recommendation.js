@@ -223,6 +223,8 @@ function scoreRecommendedPosts(candidatePosts, {
 	authorTrustScores = null,
 	now = Date.now(),
 	limit = 30,
+	affinityHalfLifeHours = null,
+	genreHalfLifeHours = null,
 } = {}) {
 	const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 	const parsedViewerId = Number(viewerId);
@@ -330,6 +332,10 @@ function scoreRecommendedPosts(candidatePosts, {
 					}
 					if (matched > 0) {
 						affinityScore = AFFINITY_MAX * (1 - Math.exp(-matched * AFFINITY_SCALE));
+						// 親和性は投稿の鮮度でも割り引く。古い投稿が一致だけで上位を占めないようにする。
+						if (affinityHalfLifeHours != null && affinityHalfLifeHours > 0) {
+							affinityScore *= Math.pow(2, -ageHours / affinityHalfLifeHours);
+						}
 					}
 				}
 				if (negativeTags.size > 0) {
@@ -354,6 +360,9 @@ function scoreRecommendedPosts(candidatePosts, {
 				}
 				if (genreMatched > 0) {
 					genreBonus = GENRE_BONUS_MAX * (1 - Math.exp(-genreMatched * GENRE_BONUS_SCALE));
+					if (genreHalfLifeHours != null && genreHalfLifeHours > 0) {
+						genreBonus *= Math.pow(2, -ageHours / genreHalfLifeHours);
+					}
 				}
 			}
 

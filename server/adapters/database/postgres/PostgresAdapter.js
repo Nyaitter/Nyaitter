@@ -5137,6 +5137,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
+		// 親和性は投稿の経過時間でも割り引く（半減期48時間）。一致だけで古い投稿が
+		// 新しい投稿を押し出さないようにするためで、候補の集め方は変えない。
 		const scored = scoreRecommendedPosts(candidateRows, {
 			viewerId: validViewerId,
 			keywordProfile,
@@ -5153,6 +5155,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			authorTrustScores,
 			now,
 			limit: normalizedLimit,
+			affinityHalfLifeHours: 48,
+			genreHalfLifeHours: 48,
 		});
 
 		const selectedIds = scored.map((s) => s.id);
