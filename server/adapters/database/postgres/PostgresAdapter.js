@@ -1063,18 +1063,27 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (ids.length === 0) return [];
 
-		const users = [];
-		for (let offset = 0; offset < ids.length; offset += 500) {
-			const { rows } = await this.pool.query(
-				`SELECT id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image,
-						verify, admin, settings, block, shadow
-				 FROM users
-				 WHERE id = ANY($1::int[])`,
-				[ids.slice(offset, offset + 500)],
-			);
-			users.push(...rows.map(normalizeUserRow).filter(Boolean));
-		}
-		return users;
+		// The author shape is a fixed projection of the user row. Serve it
+		// from the shared user cache (through getUsersByIds) and re-run the
+		// projection through normalizeUserRow so the result matches what
+		// the direct query returned.
+		const users = await this.getUsersByIds(ids);
+		return users.map((user) => normalizeUserRow({
+			id: user.id,
+			auth_provider: user.auth_provider,
+			external_id: user.external_id,
+			name: user.name,
+			scid: user.scid,
+			handle_id: user.handle_id,
+			icon_data: user.icon_data,
+			bio: user.bio,
+			header_image: user.header_image,
+			verify: user.verify,
+			admin: user.admin,
+			settings: user.settings,
+			block: user.block,
+			shadow: user.shadow,
+		}));
 	}
 
 	_invalidateUserCache(userId) {
@@ -3923,7 +3932,6 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		const post = normalizePostRow(rows[0] || null);
 		if (post) {
-			if (post.author) this._setCachedUser(post.author);
 			cache?.set(postId, post);
 		}
 		return post;
@@ -3957,7 +3965,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			for (const row of rows) {
 				const post = normalizePostRow(row);
 				if (post) {
-					if (post.author) this._setCachedUser(post.author);
 					cache?.set(post.id, post);
 					postMap.set(post.id, post);
 				}
@@ -4002,7 +4009,6 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map((row) => {
 			const post = normalizePostRow(row);
 			if (post) {
-				if (post.author) this._setCachedUser(post.author);
 				cache?.set(post.id, post);
 			}
 			return post;
@@ -4049,7 +4055,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				for (const row of rows) {
 					const post = normalizePostRow(row);
 					if (post) {
-						if (post.author) this._setCachedUser(post.author);
 						cache?.set(post.id, post);
 						resolved.set(post.id, post);
 						if (depth < normalizedMaxDepth) {
@@ -4650,11 +4655,6 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const { rows } = await this.pool.query(query, values);
 		const normalizedRows = rows.map(normalizePostRow);
-		for (const post of normalizedRows) {
-			if (post?.author) {
-				this._setCachedUser(post.author);
-			}
-		}
 		const posts = normalizedRows.slice(0, normalizedLimit);
 		const ids = posts.map((post) => Number(post.id));
 		const lastPost = posts.length > 0 ? posts[posts.length - 1] : null;

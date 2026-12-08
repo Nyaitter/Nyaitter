@@ -75,7 +75,11 @@ function extractToken(req) {
 async function getSessionPrincipal(req, token) {
   const tokenHash = SessionManager.hashToken(token);
   const db = req.app.locals.dbAdapter;
-  const user = typeof db.getUserBySessionToken === 'function'
+  // getUserBySessionToken reads the full user row with the session lookup,
+  // so a principal built from it already holds a current row. The fallback
+  // path may return a cached row and is not marked.
+  const fromSessionQuery = typeof db.getUserBySessionToken === 'function';
+  const user = fromSessionQuery
     ? await db.getUserBySessionToken(tokenHash)
     : await (async () => {
       const sessionInfo = await new SessionManager({ dbAdapter: db }).validateToken(token);
@@ -97,6 +101,11 @@ async function getSessionPrincipal(req, token) {
 
   Object.defineProperty(principal, 'visibilityUser', {
     value: user,
+    enumerable: false,
+    writable: true,
+  });
+  Object.defineProperty(principal, 'sessionUserCurrent', {
+    value: fromSessionQuery,
     enumerable: false,
     writable: true,
   });
@@ -179,7 +188,9 @@ async function requireAuthAllowFrozen(req, res, next) {
         message: 'この操作にはログインが必要です。',
       });
     }
-    const user = await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
+    const user = principal.sessionUserCurrent && principal.visibilityUser
+      ? principal.visibilityUser
+      : await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
     if (!user) return res.status(401).json({ error: 'Authentication required' });
     principal.admin = principal.admin === true && user.admin === true;
     principal.frozen = Boolean(user.freeze);
@@ -203,7 +214,9 @@ async function requireAuth(req, res, next) {
         message: 'この操作にはログインが必要です。',
       });
     }
-    const user = await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
+    const user = principal.sessionUserCurrent && principal.visibilityUser
+      ? principal.visibilityUser
+      : await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
     if (!user) return res.status(401).json({ error: 'Authentication required' });
     principal.admin = principal.admin === true && user.admin === true;
     principal.frozen = Boolean(user.freeze);

@@ -81,7 +81,7 @@ class TimelineCacheManager {
 		const entry = this.cache.get(key);
 		if (!entry || !entry.payload) return null;
 		if (entry.expiresAt <= Date.now()) {
-			this.cache.delete(key);
+			this._deleteTracked(key);
 			return null;
 		}
 		this.cache.delete(key);
@@ -156,7 +156,7 @@ class TimelineCacheManager {
 		if (!entry) return null;
 
 		if (entry.expiresAt <= Date.now()) {
-			this.cache.delete(key);
+			this._deleteTracked(key);
 			return null;
 		}
 		this.cache.delete(key);
@@ -254,7 +254,7 @@ class TimelineCacheManager {
 			// Payload entries cannot be patched reliably because their shape varies by
 			// endpoint/viewer. Drop them so the next read is rebuilt from the DB.
 			if (entry.payload) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 			const cached = entry.postsById?.get(postId);
@@ -262,12 +262,31 @@ class TimelineCacheManager {
 		}
 	}
 
+	_payloadContainsPost(payload, postId) {
+		const visited = new Set();
+		const visit = (post) => {
+			if (!post || typeof post !== 'object') return false;
+			const id = Number(post.id);
+			if (!Number.isInteger(id) || visited.has(id)) return false;
+			visited.add(id);
+			if (id === postId) return true;
+			return visit(post.reply_to_post) || visit(post.reposted_post);
+		};
+		for (const post of payload?.posts || []) {
+			if (visit(post)) return true;
+		}
+		return false;
+	}
+
 	updatePostMetrics(postId, metrics = {}) {
 		const normalizedId = Number(postId);
 		if (!Number.isInteger(normalizedId) || normalizedId <= 0) return;
 		for (const [key, entry] of this.cache.entries()) {
 			if (entry.payload) {
-				this.cache.delete(key);
+				// Payload entries hold fully serialized posts, so their metrics
+				// cannot be patched in place. Drop only entries that contain
+				// the post, including nested reply/repost targets.
+				if (this._payloadContainsPost(entry.payload, normalizedId)) this._deleteTracked(key);
 				continue;
 			}
 			const cached = entry.postsById?.get(normalizedId);
@@ -361,7 +380,7 @@ class TimelineCacheManager {
 		if (!Number.isInteger(targetUserId) || targetUserId <= 0 || !authorPatch) return;
 		for (const [key, entry] of this.cache.entries()) {
 			if (entry.payload) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 			if (entry.postsById) {
@@ -431,7 +450,7 @@ class TimelineCacheManager {
 
 		for (const [key, entry] of this.cache.entries()) {
 			if (entry.expiresAt <= now) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 
@@ -439,14 +458,14 @@ class TimelineCacheManager {
 			// Entries written without discriminators cannot be classified: drop them
 			// rather than risk serving a stale timeline.
 			if (!meta) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 			const { mode, tab, query, profileUserId, subType, viewerId } = meta;
 
 			// If it's a search query cache, invalidate it
 			if (query.length > 0) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 
@@ -455,7 +474,7 @@ class TimelineCacheManager {
 				if (profileUserId === postAuthorId) {
 					if (subType === 'replies_only' && !isReply) continue;
 					if (subType === 'posts_only' && isReply) continue;
-					if (entry.payload) this.cache.delete(key);
+					if (entry.payload) this._deleteTracked(key);
 					else this._appendPost(entry, postId, post);
 				}
 				continue;
@@ -470,7 +489,7 @@ class TimelineCacheManager {
 				if (groupId) {
 					// Group post: only update matching group caches or invalidate
 					if (tab === `group:${groupId}`) {
-						if (entry.payload) this.cache.delete(key);
+						if (entry.payload) this._deleteTracked(key);
 						else this._appendPost(entry, postId, post);
 					}
 					continue;
@@ -483,22 +502,22 @@ class TimelineCacheManager {
 					// appended post has not passed that filter, so drop the
 					// entry and let the next read recompute it, as with
 					// recommended timelines.
-					this.cache.delete(key);
+					this._deleteTracked(key);
 				} else if (tab === 'following') {
 					// If author matches viewer
 					if (viewerId === postAuthorId) {
-						if (entry.payload) this.cache.delete(key);
+						if (entry.payload) this._deleteTracked(key);
 						else this._appendPost(entry, postId, post);
 					} else {
 						// For other viewers' following tabs, invalidate so next fetch queries DB
-						this.cache.delete(key);
+						this._deleteTracked(key);
 					}
 				}
 			} else if (mode === 'recommended') {
 				if (!isReply && !groupId) {
 					// Recommendation order is score based. A newly created post has not been
 					// scored for this viewer yet, so force a rebuild instead of appending it.
-					this.cache.delete(key);
+					this._deleteTracked(key);
 				}
 			}
 		}
@@ -513,11 +532,11 @@ class TimelineCacheManager {
 
 		for (const [key, entry] of this.cache.entries()) {
 			if (entry.expiresAt <= now) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 			if (entry.payload) {
-				this.cache.delete(key);
+				this._deleteTracked(key);
 				continue;
 			}
 			const idx = entry.idsAsc.indexOf(pId);
@@ -533,7 +552,7 @@ class TimelineCacheManager {
 		const pId = Number(postId);
 		if (!Number.isInteger(pId) || pId <= 0) return;
 		for (const [key, entry] of this.cache) {
-			if (entry.idsAsc.includes(pId)) this.cache.delete(key);
+			if (entry.idsAsc?.includes(pId)) this._deleteTracked(key);
 		}
 	}
 
