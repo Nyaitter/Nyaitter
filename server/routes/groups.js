@@ -73,11 +73,14 @@ function recommendedScore(post) {
     + Number(post.repost_count ?? post.repostCount ?? 0) * 3;
 }
 
-async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeId, authorId, subType, rawCursor, viewerId }) {
+async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeId, authorId, subType, rawCursor, viewerId, order = 'latest' }) {
   const windowSize = Math.min(limit * 4, 100);
+  // latest 以外の並びではアダプタがカーソルを返さないため、窓の前進は
+  // 候補の消費件数（offset）で管理する。
+  const useOffsetAdvance = order !== 'latest';
   const resumed = decodeRecommendedCursor(rawCursor);
-  let windowCursor = resumed ? resumed.cursor : (rawCursor || null);
-  let windowBeforeId = resumed ? resumed.beforeId : beforeId;
+  let windowCursor = resumed ? resumed.cursor : (useOffsetAdvance ? null : (rawCursor || null));
+  let windowBeforeId = resumed ? resumed.beforeId : (useOffsetAdvance ? null : beforeId);
   let windowOffset = resumed ? resumed.offset : offset;
   let skip = resumed ? resumed.returned : 0;
   const ids = [];
@@ -87,7 +90,7 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
   for (let windowIndex = 0; windowIndex < RECOMMENDED_MAX_WINDOWS; windowIndex += 1) {
     const isLastWindow = windowIndex === RECOMMENDED_MAX_WINDOWS - 1;
     const candidatePage = await db.getGroupPostIds(groupId, {
-      limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, authorId, subType, cursor: windowCursor, order: 'latest',
+      limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, authorId, subType, cursor: windowCursor, order,
     });
     const candidatePosts = await db.getPostsByIds(candidatePage.ids || []);
     const rankedIds = (candidatePosts || [])
@@ -96,9 +99,13 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
       .map((post) => Number(post.id));
     const remaining = rankedIds.slice(skip);
     const rawNext = candidatePage.next_cursor;
-    const nextWindowCursor = typeof rawNext === 'string' && rawNext ? rawNext : null;
-    const nextWindowBeforeId = !nextWindowCursor && Number.isInteger(Number(rawNext)) && Number(rawNext) > 0 ? Number(rawNext) : null;
-    const canAdvance = Boolean(candidatePage.has_more) && (nextWindowCursor != null || nextWindowBeforeId != null);
+    const nextWindowCursor = !useOffsetAdvance && typeof rawNext === 'string' && rawNext ? rawNext : null;
+    const nextWindowBeforeId = !useOffsetAdvance && !nextWindowCursor && Number.isInteger(Number(rawNext)) && Number(rawNext) > 0 ? Number(rawNext) : null;
+    const consumed = (candidatePage.ids || []).length;
+    const nextWindowOffset = useOffsetAdvance ? windowOffset + consumed : 0;
+    const canAdvance = Boolean(candidatePage.has_more)
+      && (useOffsetAdvance ? consumed > 0 : (nextWindowCursor != null || nextWindowBeforeId != null));
+    const nextWindowState = { c: nextWindowCursor, b: nextWindowBeforeId, o: nextWindowOffset, n: 0 };
 
     if (ids.length >= limit) {
       // ページは埋まっている。未返却の適格投稿が残る位置を探す。
@@ -107,7 +114,7 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
         nextCursor = encodeRecommendedCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip });
       } else if (canAdvance && isLastWindow) {
         hasMore = true;
-        nextCursor = encodeRecommendedCursor({ c: nextWindowCursor, b: nextWindowBeforeId, o: 0, n: 0 });
+        nextCursor = encodeRecommendedCursor(nextWindowState);
       }
       if (remaining.length > 0 || !canAdvance || isLastWindow) break;
     } else {
@@ -121,13 +128,13 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
       if (!canAdvance) break;
       if (isLastWindow) {
         hasMore = true;
-        nextCursor = encodeRecommendedCursor({ c: nextWindowCursor, b: nextWindowBeforeId, o: 0, n: 0 });
+        nextCursor = encodeRecommendedCursor(nextWindowState);
         break;
       }
     }
     windowCursor = nextWindowCursor;
     windowBeforeId = nextWindowBeforeId;
-    windowOffset = 0;
+    windowOffset = nextWindowOffset;
     skip = 0;
   }
   return { ids, has_more: hasMore, next_cursor: nextCursor };
@@ -922,19 +929,10 @@ router.get({
     let page;
     if (mode === 'announcements') {
       page = await getDb(req).getGroupAnnouncementPostIds(group.id, { limit, offset, beforeId, cursor: rawCursor });
-    } else if (mode === 'recommended' && order === 'latest') {
-      page = await getRecommendedGroupPostPage(getDb(req), group.id, {
-        limit, offset, beforeId, authorId, subType, rawCursor, viewerId: req.user.id,
-      });
     } else if (mode === 'recommended') {
-      const candidatePage = await getDb(req).getGroupPostIds(group.id, { limit: Math.min(limit * 4, 100), offset, beforeId, authorId, subType, cursor: rawCursor, order });
-      const candidatePosts = await getDb(req).getPostsByIds(candidatePage.ids || []);
-      const eligiblePosts = (candidatePosts || [])
-        .filter((post) => Number(post.userId ?? post.user_id) !== Number(req.user.id));
-      const rankedIds = [...eligiblePosts].sort((left, right) => {
-        return recommendedScore(right) - recommendedScore(left) || Number(right.id) - Number(left.id);
-      }).map((post) => Number(post.id));
-      page = { ...candidatePage, ids: rankedIds.slice(0, limit) };
+      page = await getRecommendedGroupPostPage(getDb(req), group.id, {
+        limit, offset, beforeId, authorId, subType, rawCursor, viewerId: req.user.id, order,
+      });
     } else {
       page = await getDb(req).getGroupPostIds(group.id, { limit, offset, beforeId, authorId, subType, cursor: rawCursor, order });
     }

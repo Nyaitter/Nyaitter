@@ -75,13 +75,14 @@ async function fetchPage({ server, token }, params) {
   return body;
 }
 
-async function collectRecommended(ctx, { limit, cursor = null, beforeId = null }) {
+async function collectRecommended(ctx, { limit, cursor = null, beforeId = null, order = null }) {
   const seen = [];
   let pages = 0;
   for (;;) {
     pages += 1;
     assert.ok(pages <= 100, 'ページングが終わらない');
     const params = { mode: 'recommended', limit: String(limit) };
+    if (order) params.order = order;
     if (cursor) params.cursor = cursor;
     if (beforeId != null) params.before_id = String(beforeId);
     const body = await fetchPage(ctx, params);
@@ -146,6 +147,20 @@ test('recommended は従来形式のカーソルを窓の開始位置として�
   const expected = ctx.eligible.filter((id) => !windowIds.has(id));
   const seen = await collectRecommended(ctx, { limit: 20, cursor: firstWindow.next_cursor });
   assertComplete(seen, expected);
+});
+
+test('recommended は order=oldest でも全件に到達できる', async (t) => {
+  const ctx = await setup({ authorPosts: 50 });
+  t.after(() => ctx.server.close());
+  const seen = await collectRecommended(ctx, { limit: 10, order: 'oldest' });
+  assertComplete(seen, ctx.eligible);
+});
+
+test('recommended は order=recommended でも全件に到達できる', async (t) => {
+  const ctx = await setup({ authorPosts: 50 });
+  t.after(() => ctx.server.close());
+  const seen = await collectRecommended(ctx, { limit: 10, order: 'recommended' });
+  assertComplete(seen, ctx.eligible);
 });
 
 test('recommended は before_id を窓の開始位置として扱う', async (t) => {
