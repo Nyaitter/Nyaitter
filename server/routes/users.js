@@ -148,6 +148,16 @@ async function deleteOwnedImposterAccounts(req, db, storage, parentId) {
 	}
 }
 
+// フォロー・ブロック・公開範囲の変更で、見られなくなったポストの購読を外す。
+function revalidateAuthorPostSubscriptions(req, authorIds) {
+	const realtime = req.app?.locals?.realtime;
+	if (!realtime || typeof realtime.revalidateAuthorPostSubscriptions !== 'function') return;
+	const db = getDbAdapter(req);
+	for (const authorId of new Set(authorIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))) {
+		Promise.resolve(realtime.revalidateAuthorPostSubscriptions(authorId, db)).catch(() => {});
+	}
+}
+
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
 }
@@ -420,6 +430,50 @@ async function getAllActiveUserGroups(db, userId) {
 	}
 }
 
+async function getAllMutualUserGroups(db, userId, viewerId) {
+	const groups = [];
+	const limit = 200;
+	for (let offset = 0; ; offset += limit) {
+		const page = await db.getMutualUserGroups(userId, viewerId, { limit, offset });
+		groups.push(...page);
+		if (page.length < limit) return groups;
+	}
+}
+
+const PROFILE_GROUPS_PAGE_SIZE = 30;
+
+function mapProfileGroup(group) {
+	return {
+		id: String(group.id),
+		name: group.name || '',
+		description: group.description || '',
+		icon_data: group.iconData ?? group.icon_data ?? null,
+		header_image: group.headerImage ?? group.header_image ?? null,
+		visibility: group.visibility || 'open',
+		member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
+		has_posts: Boolean(group.hasPosts ?? group.has_posts),
+	};
+}
+
+async function fetchProfileGroupsPage(db, userId, viewerId, { limit, offset }) {
+	if (viewerId == null) return { groups: [], total: 0 };
+	const isSelf = Number(viewerId) === Number(userId);
+	const countFn = isSelf ? db.countUserGroups : db.countMutualUserGroups;
+	if (typeof countFn === 'function') {
+		const [page, total] = await Promise.all([
+			isSelf
+				? db.getUserGroups(userId, { status: 'active', limit, offset })
+				: db.getMutualUserGroups(userId, viewerId, { limit, offset }),
+			isSelf ? countFn.call(db, userId, { status: 'active' }) : countFn.call(db, userId, viewerId),
+		]);
+		return { groups: page.map(mapProfileGroup), total: Number(total) || 0 };
+	}
+	const all = isSelf
+		? await getAllActiveUserGroups(db, userId)
+		: await getAllMutualUserGroups(db, userId, viewerId);
+	return { groups: all.slice(offset, offset + limit).map(mapProfileGroup), total: all.length };
+}
+
 router.get({
 	path: '/:userId/icon',
 	summary: 'ユーザーアバターアイコン画像の取得',
@@ -571,49 +625,18 @@ router.get({
 
 		const viewerId = req.user ? req.user.id : null;
 		let groups = [];
+		let groupsTotal = 0;
 		let targetGroups = null;
 
 		if (viewerId != null) {
 			if (viewerId === userId) {
 				targetGroups = await getAllActiveUserGroups(db, userId);
-				groups = targetGroups.map((group) => ({
-					id: String(group.id),
-					name: group.name || '',
-					description: group.description || '',
-					icon_data: group.iconData ?? group.icon_data ?? null,
-					header_image: group.headerImage ?? group.header_image ?? null,
-					visibility: group.visibility || 'open',
-					member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
-				}));
-			} else if (typeof db.getMutualUserGroups === 'function') {
-				const mutualGroups = await db.getMutualUserGroups(userId, viewerId, { limit: 200, offset: 0 });
-				groups = mutualGroups.map((group) => ({
-					id: String(group.id),
-					name: group.name || '',
-					description: group.description || '',
-					icon_data: group.iconData ?? group.icon_data ?? null,
-					header_image: group.headerImage ?? group.header_image ?? null,
-					visibility: group.visibility || 'open',
-					member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
-				}));
+				groupsTotal = targetGroups.length;
+				groups = targetGroups.slice(0, PROFILE_GROUPS_PAGE_SIZE).map(mapProfileGroup);
 			} else {
-				const [viewerGroups, fetchedTargetGroups] = await Promise.all([
-					db.getUserGroups(viewerId, { status: 'active', limit: 200, offset: 0 }),
-					getAllActiveUserGroups(db, userId),
-				]);
-				targetGroups = fetchedTargetGroups;
-				const targetGroupIds = new Set(targetGroups.map((group) => String(group.id)));
-				groups = viewerGroups
-					.filter((group) => targetGroupIds.has(String(group.id)))
-					.map((group) => ({
-						id: String(group.id),
-						name: group.name || '',
-						description: group.description || '',
-						icon_data: group.iconData ?? group.icon_data ?? null,
-						header_image: group.headerImage ?? group.header_image ?? null,
-						visibility: group.visibility || 'open',
-						member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
-					}));
+				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+				groups = page.groups;
+				groupsTotal = page.total;
 			}
 		}
 
@@ -629,10 +652,52 @@ router.get({
 			req.user?.visibilityUser || req.user || null,
 			targetGroups,
 		);
-		res.json({ user: { ...profile, groups } });
+		res.json({ user: { ...profile, groups, groups_total: groupsTotal, groups_has_more: groups.length < groupsTotal } });
 	} catch (err) {
 		console.error('[users] profile error:', err);
 		res.status(500).json({ error: 'プロフィール取得に失敗しました' });
+	}
+});
+
+router.get({
+	path: '/:userId/groups',
+	summary: 'プロフィールの所属グループ一覧の取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const rawParam = String(req.params.userId || '').trim();
+	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+
+	if (userId === null) {
+		if (!rawParam) {
+			return res.status(400).json({ error: 'Invalid user id' });
+		}
+		const byHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
+		if (!byHandle) {
+			return res.status(404).json({ error: 'User not found' });
+		}
+		userId = byHandle.id;
+	}
+
+	try {
+		const user = await db.getUserById(userId);
+		if (!user) {
+			return res.status(404).json({ error: 'User not found' });
+		}
+		const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || PROFILE_GROUPS_PAGE_SIZE, 100));
+		const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+		const viewerId = req.user ? req.user.id : null;
+		const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit, offset });
+		res.json({
+			groups: page.groups,
+			total: page.total,
+			limit,
+			offset,
+			has_more: offset + page.groups.length < page.total,
+		});
+	} catch (err) {
+		console.error('[users] profile groups error:', err);
+		res.status(500).json({ error: 'グループ一覧の取得に失敗しました' });
 	}
 });
 
@@ -928,10 +993,14 @@ router.post({
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.getFollowIds === 'function') {
 			const follows = await db.getFollowIds(followerId);
-			const currentlyFollowing = follows.some((id) => Number(id) === followingId);
+			const currentlyFollowing = typeof db.isFollowing === 'function'
+				? await db.isFollowing(followerId, followingId)
+				: follows.some((id) => Number(id) === followingId);
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
 				const result = await db.toggleFollow(followerId, followingId);
+				timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
+				revalidateAuthorPostSubscriptions(req, [followerId, followingId]);
 				if (result.following) {
 					await createNotificationIfAllowed(db, {
 						userId: followingId,
@@ -947,6 +1016,8 @@ router.post({
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, following: !currentlyFollowing, updated_follows: [...updatedFollows] });
 		}
 		const result = await db.toggleFollow(followerId, followingId);
+		timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
+		revalidateAuthorPostSubscriptions(req, [followerId, followingId]);
 
 			if (result.following) {
 				await createNotificationIfAllowed(db, {
@@ -992,6 +1063,8 @@ router.post({
 		const result = await db.toggleBlock(userId, targetUserId);
 		invalidateUserBriefCache(userId);
 		invalidateUserBriefCache(targetUserId);
+		timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
+		revalidateAuthorPostSubscriptions(req, [userId, targetUserId]);
 		res.json({
 			success: true,
 			blocked: result.blocked,
@@ -1328,8 +1401,10 @@ router.put({
 	}
 
 	let nextSettings = settings;
+	let previousLock = false;
 	if (settings !== undefined) {
 		const [current, profile] = await Promise.all([db.getUserById(userId), db.getReputationProfile(userId)]);
+		previousLock = Boolean(current?.settings?.lock);
 		const displayError = validateDisplaySettings(settings, actualRanks(profile));
 		if (displayError) errors.push(displayError);
 		if (settings.presence_text !== undefined) {
@@ -1347,6 +1422,12 @@ router.put({
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
+	let previousBlock = null;
+	if (block !== undefined) {
+		const current = await db.getUserById(userId);
+		previousBlock = normalizeBlockList(current?.block, userId);
+	}
+
 	try {
 		const updated = await db.updateUserProfile(userId, {
 			name,
@@ -1363,6 +1444,22 @@ router.put({
 		}
 		invalidateUserBriefCache(userId);
 		updateUserBriefCache(updated, getPublicUrl(req));
+		if (previousBlock) {
+			const nextBlock = normalizeBlockList(updated.block, userId);
+			const changedTargetIds = [
+				...previousBlock.filter((id) => !nextBlock.includes(id)),
+				...nextBlock.filter((id) => !previousBlock.includes(id)),
+			];
+			for (const targetId of changedTargetIds) {
+				timelineCacheManager.invalidateRelationshipEntries(userId, targetId);
+			}
+			if (changedTargetIds.length > 0) {
+				revalidateAuthorPostSubscriptions(req, [userId, ...changedTargetIds]);
+			}
+		}
+		if (settings !== undefined && Boolean(updated.settings?.lock) && !previousLock) {
+			revalidateAuthorPostSubscriptions(req, [userId]);
+		}
 		timelineCacheManager.updatePostAuthor(userId, {
 			name: updated.name,
 			me: updated.me || updated.bio || '',

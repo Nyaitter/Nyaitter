@@ -320,6 +320,7 @@ function inspect() {
     const rateLimitSettings = [
         ['一般APIのレート制限時間', 'NYAITTER_RATE_LIMIT_GENERAL_WINDOW', 'rateLimit.general.window', '1min', null, 'rateLimit.windowMs'],
         ['認証APIのレート制限時間', 'NYAITTER_RATE_LIMIT_AUTH_WINDOW', 'rateLimit.auth.window', '1min', 'RATE_LIMIT_AUTH_WINDOW_MS', 'rateLimit.auth.windowMs'],
+        ['認証試行のレート制限時間', 'NYAITTER_RATE_LIMIT_AUTH_ATTEMPT_WINDOW', 'rateLimit.authAttempt.window', '1min'],
         ['投稿操作のレート制限時間', 'NYAITTER_RATE_LIMIT_POST_WRITE_WINDOW', 'rateLimit.postWrite.window', '1min'],
         ['プロフィール更新のレート制限時間', 'NYAITTER_RATE_LIMIT_PROFILE_UPDATE_WINDOW', 'rateLimit.profileUpdate.window', '1min'],
         ['DM送信のレート制限時間', 'NYAITTER_RATE_LIMIT_DM_SEND_WINDOW', 'rateLimit.dmSend.window', '1min'],
@@ -443,16 +444,16 @@ function inspect() {
     const storageAdapter = String(
         setting('STORAGE_ADAPTER', config, 'storage.adapter', 'local'),
     ).toLowerCase();
-    if (!['local', 'filesystem', 'r2', 'cloudflare-r2'].includes(storageAdapter)) {
+    if (!['local', 'filesystem', 'r2', 'cloudflare-r2', 'composite'].includes(storageAdapter)) {
         addIssue(
             'error',
             'STORAGE_ADAPTER_UNSUPPORTED',
             `未対応のSTORAGE_ADAPTERです: ${storageAdapter || '(空)'}`,
-            'STORAGE_ADAPTER を local または r2 に設定してください。',
+            'STORAGE_ADAPTER を local、r2、composite のいずれかに設定してください。',
         );
     }
 
-    if (storageAdapter === 'r2' || storageAdapter === 'cloudflare-r2') {
+    if (storageAdapter === 'r2' || storageAdapter === 'cloudflare-r2' || storageAdapter === 'composite') {
         const requiredR2Settings = [
             ['R2_ACCOUNT_ID', 'storage.r2.accountId'],
             ['R2_BUCKET', 'storage.r2.bucket'],
@@ -543,6 +544,11 @@ function inspect() {
     const autoModAuthorAge = firstSetting(['AUTOMOD_AUTHOR_AGE'], config, ['autoMod.authorAge', 'automod.authorAge']);
     if (autoModAuthorAge !== undefined && autoModAuthorAge !== '' && !['on', 'off'].includes(String(autoModAuthorAge).trim().toLowerCase())) {
         addIssue('error', 'AUTOMOD_AUTHOR_AGE_INVALID', '投稿者年齢の同時評価の設定値が不正です。', 'AUTOMOD_AUTHOR_AGE / autoMod.authorAge には on / off のいずれかを設定するか、未設定にしてください（未設定時は on）。');
+    }
+
+    const autoModActions = firstSetting(['AUTOMOD_ACTIONS'], config, ['autoMod.actions', 'automod.actions']);
+    if (autoModActions !== undefined && autoModActions !== '' && !['on', 'off'].includes(String(autoModActions).trim().toLowerCase())) {
+        addIssue('error', 'AUTOMOD_ACTIONS_INVALID', '自動モデレーションの処分の設定値が不正です。', 'AUTOMOD_ACTIONS / autoMod.actions には on / off のいずれかを設定するか、未設定にしてください（未設定時は on）。');
     }
 
     const ageVerifyMargin = firstSetting(['AGE_VERIFY_MARGIN'], config, ['ageVerify.margin']);

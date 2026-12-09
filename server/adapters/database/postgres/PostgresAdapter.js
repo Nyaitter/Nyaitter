@@ -10,7 +10,7 @@ const {
 } = require('../../../utils/nyaitterAddress');
 const appConfig = require('../../../config');
 const MemoryBoundedCache = require('../../../utils/MemoryBoundedCache');
-const { normalizeTarget } = require('../../../utils/notification');
+const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../../utils/notification');
 const { normalizeBlockList } = require('../../../utils/blockList');
 const {
 	exportPostgresSnapshot,
@@ -18,8 +18,11 @@ const {
 } = require('../../../services/DataMigrationSql');
 const { normalizeSnapshot } = require('../../../services/DataMigrationService');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
+const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
-const { extractViewContent } = require('../../../utils/viewContent');
+const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
+const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/PostBodyArchive');
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 
@@ -32,6 +35,17 @@ function isMissingGroupDmSummaryColumn(error) {
 	return error?.code === '42703'
 		|| /column .*message_count.* does not exist/i.test(error?.message || '')
 		|| /column .*latest_message.* does not exist/i.test(error?.message || '');
+}
+
+// 簡易検索のタグ照合先。基本は検索用テキストで、要素単位の部分一致と等価になる。
+// JSON 表記そのものに当たってしまう語と、区切り内の空白に当たる空白だけの語は従来形で判定する。
+function simpleTagMatchColumn(word) {
+	if (/["\\\[\],%_]/.test(word) || word === ' ') return 'tags::text';
+	for (const ch of word) {
+		const cp = ch.codePointAt(0);
+		if (cp < 0x20 || cp === 0x7f) return 'tags::text';
+	}
+	return 'tags_search_text';
 }
 
 
@@ -113,6 +127,8 @@ function normalizePostRow(row) {
 		? rawAttachments
 		: (rawAttachments ? [rawAttachments] : []);
 	const tags = normalizePostTags(row.tags);
+	const genres = normalizePostGenres(row.genres);
+	const extractionVersion = Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0);
 	const groupId = row.group_id ?? row.groupId ?? null;
 	const groupAnnouncement = Boolean(row.group_announcement ?? row.groupAnnouncement);
 	const viewContent = row.view_content ?? row.viewContent ?? extractViewContent(row.content || '');
@@ -148,8 +164,11 @@ function normalizePostRow(row) {
 		viewContent,
 		view_content: viewContent,
 		tags,
+		genres,
 		tagsGeneratedAt,
 		tags_generated_at: tagsGeneratedAt,
+		extractionVersion,
+		extraction_version: extractionVersion,
 		attachments,
 		mask: Boolean(row.mask),
 		maskReason: row.mask_reason ?? row.maskReason ?? null,
@@ -178,6 +197,14 @@ function normalizePostRow(row) {
 		repostCount: Math.max(0, Number(row.repost_count ?? row.repostCount) || 0),
 		reply_count: Math.max(0, Number(row.reply_count ?? row.replyCount) || 0),
 		replyCount: Math.max(0, Number(row.reply_count ?? row.replyCount) || 0),
+		impression_view_count: Math.max(0, Number(row.impression_view_count ?? row.impressionViewCount) || 0),
+		impressionViewCount: Math.max(0, Number(row.impression_view_count ?? row.impressionViewCount) || 0),
+		impression_reaction_count: Math.max(0, Number(row.impression_reaction_count ?? row.impressionReactionCount) || 0),
+		impressionReactionCount: Math.max(0, Number(row.impression_reaction_count ?? row.impressionReactionCount) || 0),
+		impression_detail_count: Math.max(0, Number(row.impression_detail_count ?? row.impressionDetailCount) || 0),
+		impressionDetailCount: Math.max(0, Number(row.impression_detail_count ?? row.impressionDetailCount) || 0),
+		impression_raw_count: Math.max(0, Number(row.impression_raw_count ?? row.impressionRawCount) || 0),
+		impressionRawCount: Math.max(0, Number(row.impression_raw_count ?? row.impressionRawCount) || 0),
 		recommendation_penalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		recommendationPenalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		...(row.liked_by_me !== undefined ? { liked_by_me: Boolean(row.liked_by_me) } : {}),
@@ -263,6 +290,49 @@ function normalizeSpaceMemberRow(row) {
 	const userId = Number(row.user_id ?? row.userId);
 	const joinedAt = toIsoString(row.joined_at ?? row.joinedAt);
 	return { spaceId, space_id: spaceId, userId, user_id: userId, role: row.role || 'member', joinedAt, joined_at: joinedAt };
+}
+
+
+function normalizeConnectInstanceRow(row) {
+	if (!row) return null;
+	const id = String(row.id);
+	const hostId = Number(row.host_id ?? row.hostId);
+	const createdAt = toIsoString(row.created_at ?? row.createdAt);
+	const updatedAt = toIsoString(row.updated_at ?? row.updatedAt);
+	const participantCount = Math.max(0, Number(row.participant_count ?? row.participantCount) || 0);
+	const maxParticipants = row.max_participants ?? row.maxParticipants ?? null;
+	return {
+		id, hostId, host_id: hostId,
+		name: row.name || '',
+		ref: row.ref ?? null,
+		type: row.type || 'public',
+		groupId: row.group_id ?? row.groupId ?? null,
+		group_id: row.group_id ?? row.groupId ?? null,
+		tags: Array.isArray(row.tags) ? row.tags.map(String) : (typeof row.tags === 'string' ? safeParseTags(row.tags) : []),
+		memory: row.memory ?? null,
+		maxParticipants: maxParticipants == null ? null : Number(maxParticipants),
+		max_participants: maxParticipants == null ? null : Number(maxParticipants),
+		participantCount, participant_count: participantCount,
+		createdAt, created_at: createdAt,
+		updatedAt, updated_at: updatedAt,
+	};
+}
+
+function safeParseTags(value) {
+	try {
+		const parsed = JSON.parse(value);
+		return Array.isArray(parsed) ? parsed.map(String) : [];
+	} catch {
+		return [];
+	}
+}
+
+function normalizeConnectParticipantRow(row) {
+	if (!row) return null;
+	const instanceId = String(row.instance_id ?? row.instanceId);
+	const userId = Number(row.user_id ?? row.userId);
+	const joinedAt = toIsoString(row.joined_at ?? row.joinedAt);
+	return { instanceId, instance_id: instanceId, userId, user_id: userId, role: row.role || 'member', joinedAt, joined_at: joinedAt };
 }
 
 function normalizeSpaceMessageRow(row) {
@@ -505,6 +575,39 @@ function mapBlockedLoginIp(row) {
 	};
 }
 
+function hubListPage(filters = {}) {
+	const limit = Math.max(1, Math.min(Number(filters.limit) || 100, 200));
+	const offset = Math.max(0, Number(filters.offset) || 0);
+	return { limit, offset };
+}
+
+function hubListOrder(sort, values) {
+	if (sort === 'latest') return ' ORDER BY created_at DESC, id DESC';
+	const likes = `COALESCE(jsonb_array_length(data->'likedBy'), 0)`;
+	if (sort === 'popular') return ` ORDER BY ${likes} DESC, created_at DESC, id DESC`;
+	values.push(Date.now());
+	const nowIndex = values.length;
+	return ` ORDER BY (${likes} + CASE WHEN created_at >= $${nowIndex}::bigint - 604800000 THEN 3 WHEN created_at >= $${nowIndex}::bigint - 2592000000 THEN 1 ELSE 0 END) DESC, created_at DESC, id DESC`;
+}
+
+function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) {
+	const clauses = [];
+	const values = [];
+	if (ownerId != null) {
+		values.push(ownerId);
+		clauses.push(`owner_id = $${values.length}`);
+	}
+	if (likedById != null) {
+		values.push(JSON.stringify([likedById]));
+		clauses.push(`data->'likedBy' @> $${values.length}::jsonb`);
+	}
+	if (query) {
+		values.push(`%${String(query).replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`);
+		clauses.push(`(data->>'name' ILIKE $${values.length} OR data->>'summary' ILIKE $${values.length} OR data->>'ownerName' ILIKE $${values.length})`);
+	}
+	return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', values };
+}
+
 class PostgresAdapter extends DatabaseAdapter {
 	async createModLog(input) {
 		const m = require('../modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
@@ -519,6 +622,78 @@ class PostgresAdapter extends DatabaseAdapter {
 		const m = require('../modLogs'); const q = m.query(input, 'postgres');
 		const { rows } = await this.pool.query(q.sql, q.args);
 		return m.page(rows.map(m.mapRow), q.limit);
+	}
+	async getHubEmojiSets(filters = {}) {
+		const { where, values } = hubListFilter(filters);
+		const { limit, offset } = hubListPage(filters);
+		const order = hubListOrder(filters.sort, values);
+		values.push(limit + 1, offset);
+		const { rows } = await this.pool.query(
+			`SELECT data FROM hub_emoji_sets${where}${order} LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return { items: rows.slice(0, limit).map((row) => row.data), hasMore: rows.length > limit };
+	}
+	async getHubEmojiSet(id) {
+		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets WHERE id = $1', [String(id)]);
+		return rows[0]?.data || null;
+	}
+	async createHubEmojiSet(record) {
+		await this.pool.query(
+			'INSERT INTO hub_emoji_sets (id, owner_id, created_at, data) VALUES ($1, $2, $3, $4)',
+			[record.id, record.ownerId, record.createdAt, JSON.stringify(record)],
+		);
+		return record;
+	}
+	async updateHubEmojiSet(record) {
+		const result = await this.pool.query(
+			'UPDATE hub_emoji_sets SET data = $2 WHERE id = $1',
+			[record.id, JSON.stringify(record)],
+		);
+		return result.rowCount ? record : null;
+	}
+	async deleteHubEmojiSet(id) {
+		const result = await this.pool.query(
+			'DELETE FROM hub_emoji_sets WHERE id = $1',
+			[String(id)],
+		);
+		return result.rowCount > 0;
+	}
+	async getHubThemes(filters = {}) {
+		const { where, values } = hubListFilter(filters);
+		const { limit, offset } = hubListPage(filters);
+		const order = hubListOrder(filters.sort, values);
+		values.push(limit + 1, offset);
+		const { rows } = await this.pool.query(
+			`SELECT data FROM hub_themes${where}${order} LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return { items: rows.slice(0, limit).map((row) => row.data), hasMore: rows.length > limit };
+	}
+	async getHubTheme(id) {
+		const { rows } = await this.pool.query('SELECT data FROM hub_themes WHERE id = $1', [String(id)]);
+		return rows[0]?.data || null;
+	}
+	async createHubTheme(record) {
+		await this.pool.query(
+			'INSERT INTO hub_themes (id, owner_id, created_at, data) VALUES ($1, $2, $3, $4)',
+			[record.id, record.ownerId, record.createdAt, JSON.stringify(record)],
+		);
+		return record;
+	}
+	async updateHubTheme(record) {
+		const result = await this.pool.query(
+			'UPDATE hub_themes SET data = $2 WHERE id = $1',
+			[record.id, JSON.stringify(record)],
+		);
+		return result.rowCount ? record : null;
+	}
+	async deleteHubTheme(id) {
+		const result = await this.pool.query(
+			'DELETE FROM hub_themes WHERE id = $1',
+			[String(id)],
+		);
+		return result.rowCount > 0;
 	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const { rows } = await this.pool.query(
@@ -589,6 +764,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		this.groupDmReadCache = new Map();
 		this.groupDmReadCacheGeneration = 0;
 		this.supportsGroupDmSendIdempotency = true;
+		this.postArchiveStats = {
+			shadowChecks: 0,
+			shadowMismatches: 0,
+			archiveServed: 0,
+		};
+		this._postBodyArchiveStore = null;
+		this._postArchiveUnavailable = false;
 	}
 
 	async connect() {
@@ -878,10 +1060,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
-		if (missingIds.length > 0) {
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
 				'SELECT * FROM users WHERE id = ANY($1::int[])',
-				[missingIds],
+				[missingIds.slice(offset, offset + 500)],
 			);
 			for (const row of rows) {
 				const user = normalizeUserRow(row);
@@ -900,14 +1082,27 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (ids.length === 0) return [];
 
-		const { rows } = await this.pool.query(
-			`SELECT id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image,
-					verify, admin, settings, block, shadow
-			 FROM users
-			 WHERE id = ANY($1::int[])`,
-			[ids],
-		);
-		return rows.map(normalizeUserRow).filter(Boolean);
+		// The author shape is a fixed projection of the user row. Serve it
+		// from the shared user cache (through getUsersByIds) and re-run the
+		// projection through normalizeUserRow so the result matches what
+		// the direct query returned.
+		const users = await this.getUsersByIds(ids);
+		return users.map((user) => normalizeUserRow({
+			id: user.id,
+			auth_provider: user.auth_provider,
+			external_id: user.external_id,
+			name: user.name,
+			scid: user.scid,
+			handle_id: user.handle_id,
+			icon_data: user.icon_data,
+			bio: user.bio,
+			header_image: user.header_image,
+			verify: user.verify,
+			admin: user.admin,
+			settings: user.settings,
+			block: user.block,
+			shadow: user.shadow,
+		}));
 	}
 
 	_invalidateUserCache(userId) {
@@ -1158,10 +1353,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		const provider = userData.auth_provider || 'local';
 		const now = new Date().toISOString();
 
+		const countResult = await this.pool.query('SELECT COUNT(*)::bigint AS count FROM users');
+		const count = Number(countResult.rows[0].count);
+		const digits = Math.max(4, String(Math.max(count, 1)).length);
+
 		for (let attempt = 0; attempt < 20; attempt += 1) {
-			const countResult = await this.pool.query('SELECT COUNT(*)::bigint AS count FROM users');
-			const count = Number(countResult.rows[0].count);
-			const digits = Math.max(4, String(Math.max(count, 1)).length);
 			const id = crypto.randomInt(1, 10 ** digits);
 			const { rows: retiredRows } = await this.pool.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
 			if (retiredRows.length > 0) continue;
@@ -1211,7 +1407,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
 		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
 		const digits = q.replace(/^#/, '').replace(/\D/g, '');
-		const pattern = `%${q}%`;
+		const pattern = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 
 		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
 		const values = [pattern];
@@ -1256,9 +1452,60 @@ class PostgresAdapter extends DatabaseAdapter {
 		return slice;
 	}
 
-	async getAllUsers() {
-		const { rows } = await this.pool.query('SELECT * FROM users ORDER BY id ASC');
+	async getUsersByFlag(flag) {
+		if (!['admin', 'verify'].includes(flag)) return [];
+		const { rows } = await this.pool.query(
+			`SELECT * FROM users WHERE ${flag} = TRUE ORDER BY id ASC`,
+		);
 		return rows.map(normalizeUserRow);
+	}
+
+	async getImpostersByParentId(parentId) {
+		const id = Number(parentId);
+		if (!Number.isSafeInteger(id) || id <= 0) return [];
+		const { rows } = await this.pool.query(
+			`SELECT * FROM users
+			 WHERE (auth_provider = 'imposter'
+			    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter'))
+			   AND jsonb_typeof(settings -> 'imposter') = 'object'
+			   AND settings -> 'imposter' ->> 'parent_id' = $1
+			 ORDER BY id ASC`,
+			[String(id)],
+		);
+		return rows.map(normalizeUserRow);
+	}
+
+	async getImpostersRelatedToUserIds(userIds) {
+		const ids = [...new Set((userIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return [];
+		const users = [];
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const chunk = ids.slice(offset, offset + 500);
+			const { rows } = await this.pool.query(
+				`SELECT * FROM users
+				 WHERE (auth_provider = 'imposter'
+				    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter'))
+				   AND (
+				     id = ANY($1::int[])
+				     OR (jsonb_typeof(settings -> 'imposter') = 'object' AND (
+				       settings -> 'imposter' ->> 'parent_id' = ANY($2::text[])
+				       OR EXISTS (
+				         SELECT 1
+				         FROM jsonb_array_elements(
+				           CASE WHEN jsonb_typeof(settings -> 'imposter' -> 'members') = 'array'
+				                THEN settings -> 'imposter' -> 'members' ELSE '[]'::jsonb END
+				         ) AS member
+				         WHERE member ->> 'user_id' = ANY($2::text[])
+				       )
+				     ))
+				   )
+				 ORDER BY id ASC`,
+				[chunk, chunk.map(String)],
+			);
+			users.push(...rows.map(normalizeUserRow).filter(Boolean));
+		}
+		return users;
 	}
 
 	async getImposterUsers() {
@@ -1292,15 +1539,19 @@ class PostgresAdapter extends DatabaseAdapter {
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return {
-				affinities: [], follows: [], extendedFollows: [], reacted: [],
+				affinities: [], genreAffinities: [], follows: [], extendedFollows: [], reacted: [],
 				dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 			};
 		}
-		const [affinityResult, followResult, extendedResult, reactionResult, feedback, user] = await Promise.all([
+		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user] = await Promise.all([
 			this.pool.query(
 				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
 			),
+			this.pool.query(
+				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			).catch(() => ({ rows: [] })),
 			this.pool.query(
 				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC LIMIT 500',
 				[id],
@@ -1336,6 +1587,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		return {
 			affinities: (affinityResult.rows || []).map((row) => ({
 				keyword: row.keyword,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})),
+			genreAffinities: (genreAffinityResult.rows || []).map((row) => ({
+				genre: row.genre,
 				score: Number(row.score) || 0,
 				updated_at: row.updated_at,
 			})),
@@ -1536,14 +1792,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			const postIds = postRows.map((row) => Number(row.id));
 			if (postIds.length > 0) {
 				// Decrement reply/repost counters on parents of posts created by this user
-				for (const p of postRows) {
-					if (p.reply_to) {
-						await client.query('UPDATE posts SET reply_count = GREATEST(0, reply_count - 1) WHERE id = $1', [Number(p.reply_to)]);
-					}
-					if (p.repost_to) {
-						await client.query('UPDATE posts SET repost_count = GREATEST(0, repost_count - 1) WHERE id = $1', [Number(p.repost_to)]);
-					}
-				}
+				await client.query(
+					`UPDATE posts p SET reply_count = GREATEST(0, p.reply_count - c.n)
+					 FROM (SELECT reply_to AS parent_id, COUNT(*)::int AS n FROM posts
+					       WHERE user_id = $1 AND reply_to IS NOT NULL GROUP BY reply_to) c
+					 WHERE p.id = c.parent_id`,
+					[userId],
+				);
+				await client.query(
+					`UPDATE posts p SET repost_count = GREATEST(0, p.repost_count - c.n)
+					 FROM (SELECT repost_to AS parent_id, COUNT(*)::int AS n FROM posts
+					       WHERE user_id = $1 AND repost_to IS NOT NULL GROUP BY repost_to) c
+					 WHERE p.id = c.parent_id`,
+					[userId],
+				);
 				await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = ANY($1::int[])', [postIds]);
 			}
 
@@ -1789,7 +2051,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getUserSessions(userId) {
 		const now = new Date().toISOString();
 		const { rows } = await this.pool.query(
-			`SELECT * FROM sessions WHERE user_id = $1 AND expires_at > $2 ORDER BY created_at DESC`,
+			`SELECT * FROM sessions WHERE user_id = $1 AND expires_at > $2 ORDER BY created_at DESC LIMIT 200`,
 			[Number(userId), now],
 		);
 		return rows.map(mapSession);
@@ -1887,24 +2149,37 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getLoginApproval(id) {
 		if (!id) return null;
 		const now = new Date().toISOString();
-		await this.pool.query(
-			"UPDATE login_approvals SET status = 'expired' WHERE id = $1 AND status = 'pending' AND expires_at <= $2",
+		const { rows } = await this.pool.query(
+			`WITH expired AS (
+				UPDATE login_approvals SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM login_approvals WHERE id = $1
+			)
+			SELECT * FROM expired
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
 			[String(id), now],
 		);
-		const { rows } = await this.pool.query('SELECT * FROM login_approvals WHERE id = $1', [String(id)]);
 		return mapLoginApproval(rows[0]);
 	}
 
 	async getLoginApprovalByPollToken(id, pollTokenHash) {
 		if (!id || !pollTokenHash) return null;
 		const now = new Date().toISOString();
-		await this.pool.query(
-			"UPDATE login_approvals SET status = 'expired' WHERE id = $1 AND status = 'pending' AND expires_at <= $2",
-			[String(id), now],
-		);
 		const { rows } = await this.pool.query(
-			'SELECT * FROM login_approvals WHERE id = $1 AND poll_token_hash = $2',
-			[String(id), String(pollTokenHash)],
+			`WITH expired AS (
+				UPDATE login_approvals SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM login_approvals WHERE id = $1 AND poll_token_hash = $3
+			)
+			SELECT * FROM expired WHERE poll_token_hash = $3
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
+			[String(id), now, String(pollTokenHash)],
 		);
 		return mapLoginApproval(rows[0]);
 	}
@@ -2113,7 +2388,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async listBlockedLoginIps(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT * FROM blocked_login_ips WHERE user_id = $1 ORDER BY created_at DESC',
+			'SELECT * FROM blocked_login_ips WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
 			[Number(userId)],
 		);
 		return rows.map(mapBlockedLoginIp);
@@ -2168,7 +2443,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getUserBotTokens(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT token_id, name, created_at, last_used_at FROM bot_tokens WHERE user_id = $1 ORDER BY created_at DESC',
+			'SELECT token_id, name, created_at, last_used_at FROM bot_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
 			[Number(userId)],
 		);
 		return rows.map((r) => ({
@@ -2237,7 +2512,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getUserAuthorizedApps(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT * FROM authorized_apps WHERE user_id = $1 ORDER BY created_at DESC',
+			'SELECT * FROM authorized_apps WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
 			[Number(userId)],
 		);
 		return rows.map((r) => this._mapAuthorizedApp(r));
@@ -2460,9 +2735,18 @@ class PostgresAdapter extends DatabaseAdapter {
 				gm.joined_at AS membership_joined_at, (
 					SELECT COUNT(*)::int FROM group_memberships count_gm
 					WHERE count_gm.group_id = g.id AND count_gm.status = 'active'
-				) AS member_count
+				) AS member_count,
+				EXISTS (
+					SELECT 1 FROM posts
+					WHERE posts.group_id = g.id AND posts.user_id = $1 AND posts.reply_to IS NULL
+				) AS has_posts,
+				gr.id AS membership_role_pk, gr.name AS membership_role_name,
+				gr.permissions AS membership_role_permissions, gr.is_system AS membership_role_is_system,
+				gr.sort_order AS membership_role_sort_order, gr.created_at AS membership_role_created_at,
+				gr.updated_at AS membership_role_updated_at
 			FROM group_memberships gm
 			JOIN groups g ON g.id = gm.group_id
+			LEFT JOIN group_roles gr ON gr.id = gm.role_id AND gr.group_id = gm.group_id
 			WHERE gm.user_id = $1 AND gm.status = $2 AND g.deleted_at IS NULL
 			ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC
 			LIMIT $3 OFFSET $4`,
@@ -2470,11 +2754,34 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return rows.map((row) => ({
 			...normalizeGroupRow(row),
-			membership: normalizeGroupMembershipRow({
-				group_id: row.id, user_id: userId, role_id: row.membership_role_id,
-				status: row.membership_status, joined_at: row.membership_joined_at,
-			}),
+			hasPosts: Boolean(row.has_posts),
+			has_posts: Boolean(row.has_posts),
+			membership: {
+				...normalizeGroupMembershipRow({
+					group_id: row.id, user_id: userId, role_id: row.membership_role_id,
+					status: row.membership_status, joined_at: row.membership_joined_at,
+				}),
+				role: row.membership_role_pk
+					? normalizeGroupRoleRow({
+						id: row.membership_role_pk, group_id: row.id, name: row.membership_role_name,
+						permissions: row.membership_role_permissions, is_system: row.membership_role_is_system,
+						sort_order: row.membership_role_sort_order, created_at: row.membership_role_created_at,
+						updated_at: row.membership_role_updated_at,
+					})
+					: null,
+			},
 		}));
+	}
+
+	async countUserGroups(userId, { status = 'active' } = {}) {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count
+			FROM group_memberships gm
+			JOIN groups g ON g.id = gm.group_id
+			WHERE gm.user_id = $1 AND gm.status = $2 AND g.deleted_at IS NULL`,
+			[Number(userId), String(status)],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	async getMutualUserGroups(userId1, userId2, { limit = 100, offset = 0 } = {}) {
@@ -2489,7 +2796,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT g.*, (
 				SELECT COUNT(*)::int FROM group_memberships count_gm
 				WHERE count_gm.group_id = g.id AND count_gm.status = 'active'
-			) AS member_count
+			) AS member_count,
+			EXISTS (
+				SELECT 1 FROM posts
+				WHERE posts.group_id = g.id AND posts.user_id = $1 AND posts.reply_to IS NULL
+			) AS has_posts
 			FROM groups g
 			JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = $1 AND gm1.status = 'active'
 			JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = $2 AND gm2.status = 'active'
@@ -2498,7 +2809,28 @@ class PostgresAdapter extends DatabaseAdapter {
 			LIMIT $3 OFFSET $4`,
 			[u1, u2, safeLimit, safeOffset],
 		);
-		return rows.map(normalizeGroupRow);
+		return rows.map((row) => ({
+			...normalizeGroupRow(row),
+			hasPosts: Boolean(row.has_posts),
+			has_posts: Boolean(row.has_posts),
+		}));
+	}
+
+	async countMutualUserGroups(userId1, userId2) {
+		const u1 = Number(userId1);
+		const u2 = Number(userId2);
+		if (!Number.isSafeInteger(u1) || !Number.isSafeInteger(u2) || u1 <= 0 || u2 <= 0) return 0;
+		if (u1 === u2) return this.countUserGroups(u1, { status: 'active' });
+
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count
+			FROM groups g
+			JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = $1 AND gm1.status = 'active'
+			JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = $2 AND gm2.status = 'active'
+			WHERE g.deleted_at IS NULL`,
+			[u1, u2],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	_getGroupBadgesCache() {
@@ -2520,7 +2852,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const missingIds = [];
 		for (const id of ids) {
 			const cached = cache?.get(id);
-			if (cached !== undefined) {
+			if (cached != null) {
 				result.set(id, cached);
 			} else {
 				result.set(id, []);
@@ -2531,24 +2863,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (missingIds.length === 0) return result;
 
 		const { rows } = await this.pool.query(
-			`WITH ranked_badges AS (
-				SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data,
-				       ROW_NUMBER() OVER (
-				           PARTITION BY gm.user_id
-				           ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC
-				       ) AS rn
-				FROM group_memberships gm
-				JOIN groups g ON g.id = gm.group_id
-				WHERE gm.user_id = ANY($1::int[])
-				  AND gm.status = 'active'
-				  AND g.deleted_at IS NULL
-				  AND g.icon_data IS NOT NULL
-				  AND g.icon_data <> ''
-				  AND g.visibility IN ('open', 'open_invite')
-			)
-			SELECT user_id, group_id, name, icon_data
-			FROM ranked_badges
-			ORDER BY user_id, rn ASC`,
+			`SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data
+			FROM group_memberships gm
+			JOIN groups g ON g.id = gm.group_id
+			WHERE gm.user_id = ANY($1::int[])
+			  AND gm.status = 'active'
+			  AND g.deleted_at IS NULL
+			  AND g.icon_data IS NOT NULL
+			  AND g.icon_data <> ''
+			  AND g.visibility IN ('open', 'open_invite')
+			ORDER BY gm.user_id, gm.joined_at DESC NULLS LAST, g.created_at DESC`,
 			[missingIds],
 		);
 
@@ -2591,6 +2915,38 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(groupId)],
 		);
 		return rows.map(normalizeGroupRoleRow);
+	}
+
+	async getGroupRoleById(groupId, roleId) {
+		if (roleId == null) return null;
+		const { rows } = await this.pool.query(
+			'SELECT * FROM group_roles WHERE group_id = $1 AND id = $2 LIMIT 1',
+			[String(groupId), String(roleId)],
+		);
+		return normalizeGroupRoleRow(rows[0] || null);
+	}
+
+	// GroupService.hasPermission と同じ判定: アクティブなメンバーのうち、オーナー、
+	// または 'admin' か対象権限を持つロール（既定オーナーロールを除く）のメンバー。
+	async getGroupMemberIdsWithPermission(groupId, permission) {
+		const { rows } = await this.pool.query(
+			`SELECT gm.user_id
+			 FROM group_memberships gm
+			 JOIN groups g ON g.id = gm.group_id
+			 LEFT JOIN group_roles r ON r.id = gm.role_id AND r.group_id = gm.group_id
+			 WHERE gm.group_id = $1 AND gm.status = 'active' AND g.deleted_at IS NULL
+			   AND (
+			     g.owner_id = gm.user_id
+			     OR (
+			       NOT (COALESCE(r.is_system, FALSE) AND r.name = 'owner')
+			       AND r.permissions IS NOT NULL
+			       AND (r.permissions ? 'admin' OR r.permissions ? $2)
+			     )
+			   )
+			 ORDER BY gm.joined_at ASC NULLS LAST, gm.user_id ASC`,
+			[String(groupId), String(permission)],
+		);
+		return rows.map((row) => Number(row.user_id)).filter(Number.isInteger);
 	}
 
 	async updateGroupRole(roleId, fields) {
@@ -2854,7 +3210,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!normalizedQuery && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const values = searchFilters ? [Number(userId)] : [Number(userId), `%${normalizedQuery}%`];
-		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ['(LOWER(COALESCE(p.view_content, p.content)) LIKE $2 OR LOWER(p.content) LIKE $2)'])];
+		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ["LOWER(COALESCE(p.view_content, '')) LIKE $2"])];
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
 			: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
@@ -2997,6 +3353,30 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rows[0]?.count || 0);
 	}
 
+	async countGroupsByOwner(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT COUNT(*)::int AS count FROM groups WHERE owner_id = $1 AND deleted_at IS NULL',
+			[Number(userId)],
+		);
+		return Number(rows[0]?.count || 0);
+	}
+
+	// stage_settings は JSON.stringify された文字列で保存されるため、終了済み判定は文字列パターンで行う。
+	async countNonEndedStagesByOwner(ownerId) {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count
+			 FROM space_members sm
+			 JOIN spaces s ON s.id = sm.space_id
+			 WHERE sm.user_id = $1 AND sm.role = 'owner'
+			   AND NOT (
+			     s.stage_settings ~ '"version"\\s*:\\s*1'
+			     AND s.stage_settings ~ '"status"\\s*:\\s*"ended"'
+			   )`,
+			[Number(ownerId)],
+		);
+		return Number(rows[0]?.count || 0);
+	}
+
 	async createSpaceChannel(channelData) {
 		const { rows } = await this.pool.query(
 			`INSERT INTO space_channels (id, space_id, name, kind, sort_order, created_at)
@@ -3100,6 +3480,236 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rows[0]?.member_count || 0);
 	}
 
+	
+	
+
+	
+	async createConnectInstance(instanceData) {
+		const now = instanceData.createdAt ? toIsoString(instanceData.createdAt) : new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`INSERT INTO connect_instances (id, host_id, name, ref, type, group_id, tags, memory, max_participants, created_at, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $10) RETURNING *`,
+			[
+				String(instanceData.id), Number(instanceData.hostId ?? instanceData.host_id), String(instanceData.name || ''),
+				instanceData.ref ?? null, String(instanceData.type || 'public'),
+				instanceData.groupId ?? instanceData.group_id ?? null,
+				JSON.stringify(Array.isArray(instanceData.tags) ? instanceData.tags.map(String) : []),
+				instanceData.memory ?? null,
+				instanceData.maxParticipants ?? instanceData.max_participants ?? null,
+				now,
+			],
+		);
+		return normalizeConnectInstanceRow(rows[0] || null);
+	}
+
+	async getConnectInstanceById(instanceId) {
+		const { rows } = await this.pool.query(
+			`SELECT i.*, (SELECT COUNT(*)::int FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+			 FROM connect_instances i WHERE i.id = $1 LIMIT 1`,
+			[String(instanceId)],
+		);
+		return normalizeConnectInstanceRow(rows[0] || null);
+	}
+
+	async updateConnectInstance(instanceId, fields) {
+		const fieldMap = {
+			name: 'name', ref: 'ref', type: 'type',
+			groupId: 'group_id', group_id: 'group_id',
+			tags: 'tags', memory: 'memory',
+			maxParticipants: 'max_participants', max_participants: 'max_participants',
+		};
+		const sets = [];
+		const values = [];
+		const assigned = new Set();
+		for (const [key, column] of Object.entries(fieldMap)) {
+			if (fields[key] === undefined || assigned.has(column)) continue;
+			assigned.add(column);
+			if (column === 'tags') {
+				values.push(JSON.stringify(Array.isArray(fields[key]) ? fields[key].map(String) : []));
+				sets.push(`tags = $${values.length}::jsonb`);
+			} else {
+				values.push(column === 'max_participants' ? (fields[key] == null ? null : Number(fields[key])) : fields[key]);
+				sets.push(`${column} = $${values.length}`);
+			}
+		}
+		if (sets.length === 0) return this.getConnectInstanceById(instanceId);
+		sets.push('updated_at = NOW()');
+		values.push(String(instanceId));
+		await this.pool.query(
+			`UPDATE connect_instances SET ${sets.join(', ')} WHERE id = $${values.length}`,
+			values,
+		);
+		return this.getConnectInstanceById(instanceId);
+	}
+
+	async deleteConnectInstance(instanceId) {
+		const { rowCount } = await this.pool.query('DELETE FROM connect_instances WHERE id = $1', [String(instanceId)]);
+		return Number(rowCount) > 0;
+	}
+
+	async listConnectInstances({ query = '', ref = null, tag = null, limit = 20, offset = 0, viewerId = null } = {}) {
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
+		const safeOffset = Math.max(0, Number(offset) || 0);
+		const clauses = [];
+		const values = [];
+		if (ref != null) {
+			values.push(String(ref));
+			clauses.push(`i.ref = $${values.length}`);
+		}
+		if (tag != null) {
+			values.push(String(tag));
+			clauses.push(`EXISTS (SELECT 1 FROM jsonb_array_elements_text(i.tags) AS t WHERE t = $${values.length})`);
+		}
+		const normalizedQuery = String(query || '').trim().toLowerCase();
+		if (normalizedQuery) {
+			values.push(`%${normalizedQuery}%`);
+			clauses.push(`LOWER(i.name) LIKE $${values.length}`);
+		}
+		values.push(Number(viewerId));
+		const v = `$${values.length}`;
+		clauses.push(`(
+			i.host_id = ${v}
+			OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ${v})
+			OR i.type = 'public'
+			OR (i.type = 'follower' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ${v} AND f.following_id = i.host_id))
+			OR (i.type = 'friend' AND EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = ${v} AND f1.following_id = i.host_id)
+			    AND EXISTS (SELECT 1 FROM follows f2 WHERE f2.follower_id = i.host_id AND f2.following_id = ${v}))
+			OR (i.type = 'group' AND i.group_id IS NOT NULL AND EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = i.group_id AND gm.user_id = ${v} AND gm.status = 'active'))
+		)`);
+		values.push(safeLimit, safeOffset);
+		const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+		const { rows } = await this.pool.query(
+			`SELECT i.*, (SELECT COUNT(*)::int FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+			 FROM connect_instances i ${where}
+			 ORDER BY i.created_at DESC, i.id DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return rows.map(normalizeConnectInstanceRow);
+	}
+
+	async listUserConnectInstances(userId, { limit = 50, offset = 0 } = {}) {
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		const safeOffset = Math.max(0, Number(offset) || 0);
+		const { rows } = await this.pool.query(
+			`SELECT i.*, cp.role AS participant_role, cp.joined_at AS participant_joined_at,
+				(SELECT COUNT(*)::int FROM connect_participants count_cp WHERE count_cp.instance_id = i.id AND count_cp.role <> 'invited') AS participant_count
+			 FROM connect_participants cp JOIN connect_instances i ON i.id = cp.instance_id
+			 WHERE cp.user_id = $1
+			 ORDER BY i.created_at DESC, i.id DESC LIMIT $2 OFFSET $3`,
+			[Number(userId), safeLimit, safeOffset],
+		);
+		return rows.map((row) => ({
+			...normalizeConnectInstanceRow(row),
+			participant: normalizeConnectParticipantRow({
+				instance_id: row.id, user_id: row.user_id ?? userId, role: row.participant_role, joined_at: row.participant_joined_at,
+			}),
+		}));
+	}
+
+	async countConnectInstancesByHost(hostId) {
+		const { rows } = await this.pool.query('SELECT COUNT(*)::int AS count FROM connect_instances WHERE host_id = $1', [Number(hostId)]);
+		return Number(rows[0]?.count || 0);
+	}
+
+	async createConnectParticipant(participantData) {
+		const { rows } = await this.pool.query(
+			`INSERT INTO connect_participants (instance_id, user_id, role, joined_at)
+			 VALUES ($1, $2, $3, $4)
+			 ON CONFLICT (instance_id, user_id) DO UPDATE SET role = EXCLUDED.role
+			 RETURNING *`,
+			[
+				String(participantData.instanceId ?? participantData.instance_id),
+				Number(participantData.userId ?? participantData.user_id),
+				String(participantData.role || 'member'),
+				participantData.joinedAt ? toIsoString(participantData.joinedAt) : new Date().toISOString(),
+			],
+		);
+		return normalizeConnectParticipantRow(rows[0] || null);
+	}
+
+	async getConnectParticipant(instanceId, userId) {
+		const { rows } = await this.pool.query(
+			'SELECT * FROM connect_participants WHERE instance_id = $1 AND user_id = $2 LIMIT 1',
+			[String(instanceId), Number(userId)],
+		);
+		return normalizeConnectParticipantRow(rows[0] || null);
+	}
+
+	async listConnectParticipants(instanceId, { limit = 100, offset = 0 } = {}) {
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 200));
+		const safeOffset = Math.max(0, Number(offset) || 0);
+		const { rows } = await this.pool.query(
+			'SELECT * FROM connect_participants WHERE instance_id = $1 ORDER BY joined_at ASC LIMIT $2 OFFSET $3',
+			[String(instanceId), safeLimit, safeOffset],
+		);
+		return rows.map(normalizeConnectParticipantRow);
+	}
+
+	async deleteConnectParticipant(instanceId, userId) {
+		const { rowCount } = await this.pool.query(
+			'DELETE FROM connect_participants WHERE instance_id = $1 AND user_id = $2',
+			[String(instanceId), Number(userId)],
+		);
+		return Number(rowCount) > 0;
+	}
+
+	async updateConnectInstanceParticipantCount(instanceId) {
+		const { rows } = await this.pool.query(
+			`UPDATE connect_instances SET updated_at = NOW(),
+				empty_since = CASE
+					WHEN (SELECT COUNT(*) FROM connect_participants WHERE instance_id = $1 AND role <> 'invited') = 0
+						THEN COALESCE(empty_since, NOW())
+					ELSE NULL
+				END
+			 WHERE id = $1
+			 RETURNING (SELECT COUNT(*)::int FROM connect_participants WHERE instance_id = $1 AND role <> 'invited') AS participant_count`,
+			[String(instanceId)],
+		);
+		return Number(rows[0]?.participant_count || 0);
+	}
+
+	async deleteEmptyConnectInstancesBefore(cutoff) {
+		const { rowCount } = await this.pool.query(
+			`DELETE FROM connect_instances
+			 WHERE empty_since IS NOT NULL AND empty_since <= $1
+			 AND NOT EXISTS (SELECT 1 FROM connect_participants WHERE instance_id = connect_instances.id AND role <> 'invited')`,
+			[toIsoString(cutoff) || new Date(cutoff).toISOString()],
+		);
+		return Number(rowCount) || 0;
+	}
+
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, expiredBefore, batchSize = 1000 } = {}) {
+		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
+		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
+		const targets = [
+			['modLogs', 'mod_logs', 'id', `action = 'moderate_post_retry' AND created_at < $1`, modLogRetryBefore],
+			['modLogSuccess', 'mod_logs', 'id', `result = 'success' AND created_at < $1`, modLogSuccessBefore],
+			['notifications', 'notifications', 'id', 'created_at < $1', notificationsBefore],
+			['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < $1)', translationTermsBefore,
+				(cutoffIso) => String(new Date(cutoffIso).getTime())],
+			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
+			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
+		];
+		const counts = {};
+		for (const [key, table, keyColumn, condition, cutoff, transformCutoff] of targets) {
+			if (cutoff == null) { counts[key] = 0; continue; }
+			const cutoffIso = toIsoString(cutoff) || new Date(cutoff).toISOString();
+			const cutoffValue = transformCutoff ? transformCutoff(cutoffIso) : cutoffIso;
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT $2)`,
+					[cutoffValue, limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts[key] = total;
+		}
+		return counts;
+	}
+
 	async createSpaceMessage(messageData) {
 		const { rows } = await this.pool.query(
 			`INSERT INTO space_messages (space_id, channel_id, user_id, content, created_at)
@@ -3148,6 +3758,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			: (postData.view_content != null ? String(postData.view_content) : extractViewContent(postData.content || ''));
 		const replyControl = String(postData.replyControl ?? postData.reply_control ?? 'everyone');
 		const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
+		// 主要語を生成済みの投稿は現行の定義の版、それ以外は未生成として記録する。
+		const extractionVersion = Math.max(0, Math.trunc(Number(
+			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
+		)) || 0);
 
 		const values = [
 			Number(postData.userId),
@@ -3168,14 +3782,16 @@ class PostgresAdapter extends DatabaseAdapter {
 			postData.scheduledAt ?? null,
 			(postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
 			postData.language ? String(postData.language) : null,
+			JSON.stringify(normalizePostGenres(postData.genres)),
+			extractionVersion,
 		];
 
 		const insertQuery = hasExplicitId
-			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language)
-			   VALUES ($19, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18)
+			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version)
+			   VALUES ($21, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)
 			   RETURNING *`
-			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language)
-			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18)
+			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version)
+			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)
 			   RETURNING *`;
 
 		if (hasExplicitId) {
@@ -3256,6 +3872,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!post) return;
 		// 単発の UPDATE なので専用クライアントを確保せずプールに任せる。
 		await this._adjustUserKeywordAffinitiesForTags(this.pool, post.userId, post.tags, 1);
+		await this._adjustUserGenreAffinitiesForGenres(this.pool, post.userId, post.genres, 1);
 	}
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null, client = null } = {}) {
@@ -3340,6 +3957,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._postMetricsCache;
 	}
 
+	_getPostReactionCache() {
+		if (!this._postReactionCache) {
+			this._postReactionCache = new MemoryBoundedCache({
+				maxSize: 8000,
+				ttlMs: 3600000,
+				maxHeapMb: appConfig.cache?.memoryCacheMaxHeapMb || 0,
+			});
+		}
+		return this._postReactionCache;
+	}
+
 	_updateCachedPostMetrics(postId, metrics) {
 		const cache = this._getPostMetricsCache();
 		const normalizedPostId = Number(postId);
@@ -3354,13 +3982,136 @@ class PostgresAdapter extends DatabaseAdapter {
 		const cache = this._getPostMetricsCache();
 		const normalizedPostId = Number(postId);
 		const normalizedUserId = Number(userId);
+		if (!Number.isSafeInteger(normalizedPostId) || !Number.isSafeInteger(normalizedUserId)) return;
+		const reactionCache = this._getPostReactionCache();
+		const reactionKey = `${normalizedPostId}:${normalizedUserId}`;
+		const reaction = reactionCache?.get(reactionKey);
+		if (reaction) {
+			reactionCache.set(reactionKey, {
+				liked: type === 'star' ? reaction.liked : Boolean(active),
+				starred: type === 'star' ? Boolean(active) : reaction.starred,
+			});
+		}
 		const cached = cache?.get(normalizedPostId);
-		if (!cached || !cached.reactionStateReady || !Number.isSafeInteger(normalizedUserId)) return;
+		if (!cached || !cached.reactionStateReady) return;
 		const key = type === 'star' ? 'starredBy' : 'likedBy';
 		const users = new Set(cached[key] || []);
 		if (active) users.add(normalizedUserId);
 		else users.delete(normalizedUserId);
 		cache.set(normalizedPostId, { ...cached, [key]: [...users] });
+	}
+
+	_postArchiveStore() {
+		if (!this._postBodyArchiveStore) {
+			this._postBodyArchiveStore = new PostBodyArchiveStore(this.pool);
+		}
+		return this._postBodyArchiveStore;
+	}
+
+	_postArchiveReadMode() {
+		const mode = appConfig.postArchive?.readMode;
+		return mode === 'shadow' || mode === 'archive' ? mode : 'off';
+	}
+
+	_postArchiveActive() {
+		return Boolean(appConfig.postArchive?.enabled) || this._postArchiveReadMode() !== 'off';
+	}
+
+	// 全文の行に対して、アーカイブ側の本文系を影で照合する（shadow）か差し替える（archive）。
+	// アーカイブが無い・壊れている行は PostgreSQL 側の値のまま返す。
+	async _applyPostBodyArchive(rows) {
+		const mode = this._postArchiveReadMode();
+		if (mode === 'off' || this._postArchiveUnavailable || !Array.isArray(rows) || rows.length === 0) {
+			return rows;
+		}
+		const targets = rows.filter((row) => row && row.id != null && row.content !== undefined);
+		if (targets.length === 0) return rows;
+		let bodies;
+		try {
+			bodies = await this._postArchiveStore().getMany(targets.map((row) => row.id));
+		} catch (error) {
+			if (error?.code === '42P01') this._postArchiveUnavailable = true;
+			console.warn('[post-archive] read failed, using PostgreSQL body:', error.message);
+			return rows;
+		}
+		for (const row of targets) {
+			const body = bodies.get(Number(row.id));
+			if (!body) continue;
+			if (mode === 'archive') {
+				row.content = body.content;
+				row.tags = body.tags;
+				row.genres = body.genres;
+				row.attachments = body.attachments;
+				delete row.view_content;
+				delete row.viewContent;
+				this.postArchiveStats.archiveServed += 1;
+			} else {
+				this.postArchiveStats.shadowChecks += 1;
+				const matches = body.content === (row.content || '')
+					&& JSON.stringify(body.tags ?? null) === JSON.stringify(row.tags ?? null)
+					&& JSON.stringify(body.genres ?? null) === JSON.stringify(row.genres ?? null)
+					&& JSON.stringify(body.attachments ?? null) === JSON.stringify(row.attachments ?? null)
+					&& (row.view_content == null || extractViewContent(body.content) === row.view_content);
+				if (!matches) {
+					this.postArchiveStats.shadowMismatches += 1;
+					if (this.postArchiveStats.shadowMismatches <= 5) {
+						console.warn(`[post-archive] shadow mismatch on post ${row.id}`);
+					}
+				}
+			}
+		}
+		return rows;
+	}
+
+	// 本文が変わったポストのアーカイブ側を消す。アーカイブの表が無い DB では何もしない。
+	async _invalidatePostBodyArchive(client, postId) {
+		if (this._postArchiveUnavailable) return;
+		try {
+			await this._postArchiveStore().delete(client, postId);
+		} catch (error) {
+			if (error?.code === '42P01') {
+				this._postArchiveUnavailable = true;
+				return;
+			}
+			throw error;
+		}
+	}
+
+	// 期限を過ぎたポストの本文系をアーカイブへ複製する。PostgreSQL 側は消さない。
+	async archiveColdPostBodies({ limit = null, coldAfterDays = null } = {}) {
+		const cfg = appConfig.postArchive || {};
+		const days = Math.max(1, Math.trunc(Number(coldAfterDays ?? cfg.coldAfterDays)) || 30);
+		const batch = Math.min(5000, Math.max(1, Math.trunc(Number(limit ?? cfg.batchSize)) || 500));
+		if (this._postArchiveUnavailable) return { archived: 0, candidates: 0 };
+		try {
+			return await this._withTransaction(async (client) => {
+				const { rows } = await client.query(
+					`SELECT p.id, p.content, p.tags, p.genres, p.attachments
+					 FROM posts p
+					 WHERE p.created_at < NOW() - ($1 || ' days')::interval
+					   AND p.scheduled_at IS NULL
+					   AND (p.archive_hold_until IS NULL OR p.archive_hold_until <= NOW())
+					   AND NOT EXISTS (SELECT 1 FROM post_body_archive a WHERE a.post_id = p.id)
+					 ORDER BY p.id ASC
+					 LIMIT $2
+					 FOR UPDATE OF p`,
+					[String(days), batch],
+				);
+				let archived = 0;
+				for (let offset = 0; offset < rows.length; offset += BLOCK_MAX_POSTS) {
+					const { stored } = await this._postArchiveStore()
+						.putBatch(client, rows.slice(offset, offset + BLOCK_MAX_POSTS));
+					archived += stored;
+				}
+				return { archived, candidates: rows.length };
+			});
+		} catch (error) {
+			if (error?.code === '42P01') {
+				this._postArchiveUnavailable = true;
+				return { archived: 0, candidates: 0 };
+			}
+			throw error;
+		}
 	}
 
 	async getPostById(id) {
@@ -3379,9 +4130,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE p.id = $1`,
 			[postId],
 		);
+		await this._applyPostBodyArchive(rows);
 		const post = normalizePostRow(rows[0] || null);
 		if (post) {
-			if (post.author) this._setCachedUser(post.author);
 			cache?.set(postId, post);
 		}
 		return post;
@@ -3404,18 +4155,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
-		if (missingIds.length > 0) {
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
 				`SELECT p.*, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
 				 FROM posts p
 				 LEFT JOIN users u ON u.id = p.user_id
 				 WHERE p.id = ANY($1::int[])`,
-				[missingIds],
+				[missingIds.slice(offset, offset + 500)],
 			);
+			await this._applyPostBodyArchive(rows);
 			for (const row of rows) {
 				const post = normalizePostRow(row);
 				if (post) {
-					if (post.author) this._setCachedUser(post.author);
 					cache?.set(post.id, post);
 					postMap.set(post.id, post);
 				}
@@ -3456,11 +4207,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY a.anc_depth`,
 			[rootId, limit],
 		);
+		await this._applyPostBodyArchive(rows);
 		const cache = this._getPostCache();
 		return rows.map((row) => {
 			const post = normalizePostRow(row);
 			if (post) {
-				if (post.author) this._setCachedUser(post.author);
 				cache?.set(post.id, post);
 			}
 			return post;
@@ -3504,10 +4255,10 @@ class PostgresAdapter extends DatabaseAdapter {
 					 WHERE p.id = ANY($1::int[])`,
 					[uncachedIds],
 				);
+				await this._applyPostBodyArchive(rows);
 				for (const row of rows) {
 					const post = normalizePostRow(row);
 					if (post) {
-						if (post.author) this._setCachedUser(post.author);
 						cache?.set(post.id, post);
 						resolved.set(post.id, post);
 						if (depth < normalizedMaxDepth) {
@@ -3535,7 +4286,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				 SET like_count = (SELECT COUNT(*)::int FROM likes WHERE post_id = $1),
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
-				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1)
+				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1),
+				     impression_view_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'view'),
+				     impression_reaction_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'reaction'),
+				     impression_detail_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'detail')
 				 WHERE id = $1
 				 RETURNING *`,
 				[id],
@@ -3579,6 +4333,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			: null;
 
 		const metricsCache = this._getPostMetricsCache();
+		const reactionCache = this._getPostReactionCache();
 		const metricsByPostId = new Map();
 		const missingIds = [];
 		const reactionOnlyIds = [];
@@ -3597,12 +4352,21 @@ class PostgresAdapter extends DatabaseAdapter {
 					starred_by_me: viewerId != null ? cached.starredBy?.includes(viewerId) : false,
 				});
 			} else if (cached?.countersReady && viewerId != null) {
-				metricsByPostId.set(id, {
-					...cached,
-					liked_by_me: false,
-					starred_by_me: false,
-				});
-				reactionOnlyIds.push(id);
+				const reaction = reactionCache?.get(`${id}:${viewerId}`);
+				if (reaction) {
+					metricsByPostId.set(id, {
+						...cached,
+						liked_by_me: Boolean(reaction.liked),
+						starred_by_me: Boolean(reaction.starred),
+					});
+				} else {
+					metricsByPostId.set(id, {
+						...cached,
+						liked_by_me: false,
+						starred_by_me: false,
+					});
+					reactionOnlyIds.push(id);
+				}
 			} else {
 				missingIds.push(id);
 			}
@@ -3614,15 +4378,22 @@ class PostgresAdapter extends DatabaseAdapter {
 				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = $2)) AS starred_by_me
 				FROM posts p
 				WHERE p.id = ANY($1::int[])`;
-			const { rows: reactionRows } = await this.pool.query(reactionQuery, [reactionOnlyIds, viewerId]);
-			for (const row of reactionRows) {
-				const id = Number(row.post_id);
-				const current = metricsByPostId.get(id);
-				if (current) {
-					metricsByPostId.set(id, {
-						...current,
-						liked_by_me: Boolean(row.liked_by_me),
-						starred_by_me: Boolean(row.starred_by_me),
+			for (let offset = 0; offset < reactionOnlyIds.length; offset += 500) {
+				const chunk = reactionOnlyIds.slice(offset, offset + 500);
+				const { rows: reactionRows } = await this.pool.query(reactionQuery, [chunk, viewerId]);
+				for (const row of reactionRows) {
+					const id = Number(row.post_id);
+					const current = metricsByPostId.get(id);
+					if (current) {
+						metricsByPostId.set(id, {
+							...current,
+							liked_by_me: Boolean(row.liked_by_me),
+							starred_by_me: Boolean(row.starred_by_me),
+						});
+					}
+					reactionCache?.set(`${id}:${viewerId}`, {
+						liked: Boolean(row.liked_by_me),
+						starred: Boolean(row.starred_by_me),
 					});
 				}
 			}
@@ -3639,32 +4410,47 @@ class PostgresAdapter extends DatabaseAdapter {
 				COALESCE(p.star_count, 0)::int AS star_count,
 				COALESCE(p.repost_count, 0)::int AS repost_count,
 				COALESCE(p.reply_count, 0)::int AS reply_count,
+				COALESCE(p.impression_view_count, 0)::int AS impression_view_count,
+				COALESCE(p.impression_reaction_count, 0)::int AS impression_reaction_count,
+				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
 				${viewerReactionColumns}
 			   FROM posts p
 			   WHERE p.id = ANY($1::int[])`;
 
-		const params = viewerId == null ? [missingIds] : [missingIds, viewerId];
-		const { rows } = await this.pool.query(query, params);
-		const rowMap = new Map(rows.map((r) => [Number(r.post_id), r]));
-		for (const id of missingIds) {
-			const row = rowMap.get(id);
-			const value = {
-				post_id: id,
-				like_count: Math.max(0, Number(row?.like_count) || 0),
-				star_count: Math.max(0, Number(row?.star_count) || 0),
-				repost_count: Math.max(0, Number(row?.repost_count) || 0),
-				reply_count: Math.max(0, Number(row?.reply_count) || 0),
-				likedBy: [],
-				starredBy: [],
-				reactionStateReady: false,
-				countersReady: true,
-			};
-			metricsByPostId.set(id, {
-				...value,
-				liked_by_me: viewerId != null ? Boolean(row?.liked_by_me) : false,
-				starred_by_me: viewerId != null ? Boolean(row?.starred_by_me) : false,
-			});
-			metricsCache?.set(id, value);
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
+			const chunk = missingIds.slice(offset, offset + 500);
+			const params = viewerId == null ? [chunk] : [chunk, viewerId];
+			const { rows } = await this.pool.query(query, params);
+			const rowMap = new Map(rows.map((r) => [Number(r.post_id), r]));
+			for (const id of chunk) {
+				const row = rowMap.get(id);
+				const value = {
+					post_id: id,
+					like_count: Math.max(0, Number(row?.like_count) || 0),
+					star_count: Math.max(0, Number(row?.star_count) || 0),
+					repost_count: Math.max(0, Number(row?.repost_count) || 0),
+					reply_count: Math.max(0, Number(row?.reply_count) || 0),
+					impression_view_count: Math.max(0, Number(row?.impression_view_count) || 0),
+					impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
+					impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
+					likedBy: [],
+					starredBy: [],
+					reactionStateReady: false,
+					countersReady: true,
+				};
+				metricsByPostId.set(id, {
+					...value,
+					liked_by_me: viewerId != null ? Boolean(row?.liked_by_me) : false,
+					starred_by_me: viewerId != null ? Boolean(row?.starred_by_me) : false,
+				});
+				metricsCache?.set(id, value);
+				if (viewerId != null && row) {
+					reactionCache?.set(`${id}:${viewerId}`, {
+						liked: Boolean(row.liked_by_me),
+						starred: Boolean(row.starred_by_me),
+					});
+				}
+			}
 		}
 		return ids.map((id) => {
 			return metricsByPostId.get(id);
@@ -3689,6 +4475,15 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
 		const { rows } = await this.pool.query('SELECT id FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2', [now, limit]);
 		return rows;
+	}
+
+	async getStaleExtractionPostIds(currentVersion, limit = 100) {
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		const { rows } = await this.pool.query(
+			'SELECT id FROM posts WHERE extraction_version < $1 ORDER BY id ASC LIMIT $2',
+			[Math.max(0, Math.trunc(Number(currentVersion)) || 0), safeLimit],
+		);
+		return rows.map((row) => Number(row.id));
 	}
 
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
@@ -3725,9 +4520,17 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(JSON.stringify(normalizePostTags(fields.tags)));
 			sets.push(`tags = $${values.length}::jsonb`);
 		}
+		if (fields.genres !== undefined) {
+			values.push(JSON.stringify(normalizePostGenres(fields.genres)));
+			sets.push(`genres = $${values.length}::jsonb`);
+		}
 		if (fields.tagsGeneratedAt !== undefined) {
 			values.push(fields.tagsGeneratedAt ? toIsoString(fields.tagsGeneratedAt) : null);
 			sets.push(`tags_generated_at = $${values.length}`);
+		}
+		if (fields.extractionVersion !== undefined || fields.extraction_version !== undefined) {
+			values.push(Math.max(0, Math.trunc(Number(fields.extractionVersion ?? fields.extraction_version)) || 0));
+			sets.push(`extraction_version = $${values.length}`);
 		}
 		if (fields.attachments !== undefined) {
 			values.push(fields.attachments ? JSON.stringify(fields.attachments) : null);
@@ -3758,12 +4561,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone'));
 			sets.push(`reply_control = $${values.length}`);
 		}
+		const touchesBody = fields.content !== undefined
+			|| fields.tags !== undefined
+			|| fields.genres !== undefined
+			|| fields.attachments !== undefined;
+		if (touchesBody && this._postArchiveActive()) {
+			values.push(String(Math.max(1, Math.trunc(Number(appConfig.postArchive?.coldAfterDays)) || 30)));
+			sets.push(`archive_hold_until = NOW() + ($${values.length} || ' days')::interval`);
+		}
 		if (sets.length === 0) {
 			return this.getPostById(postId);
 		}
 		return this._withTransaction(async (client) => {
 			const existingResult = await client.query(
-				'SELECT user_id, tags FROM posts WHERE id = $1 FOR UPDATE',
+				'SELECT user_id, tags, genres FROM posts WHERE id = $1 FOR UPDATE',
 				[Number(postId)],
 			);
 			const existing = existingResult.rows[0];
@@ -3774,9 +4585,16 @@ class PostgresAdapter extends DatabaseAdapter {
 				updateValues,
 			);
 			const updated = normalizePostRow(rows[0] || null);
+			if (updated && touchesBody) {
+				await this._invalidatePostBodyArchive(client, postId);
+			}
 			if (updated && fields.tags !== undefined) {
 				await this._adjustUserKeywordAffinitiesForTags(client, existing.user_id, existing.tags, -1);
 				await this._adjustUserKeywordAffinitiesForTags(client, existing.user_id, updated.tags, 1);
+			}
+			if (updated && fields.genres !== undefined) {
+				await this._adjustUserGenreAffinitiesForGenres(client, existing.user_id, existing.genres, -1);
+				await this._adjustUserGenreAffinitiesForGenres(client, existing.user_id, updated.genres, 1);
 			}
 			if (updated) {
 				this._getPostCache()?.set(updated.id, updated);
@@ -3903,6 +4721,19 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT * FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
 			[safeLimit],
 		);
+		await this._applyPostBodyArchive(rows);
+		return rows.map(normalizePostRow);
+	}
+
+	// おすすめ採点用に、採点が読む列だけを返す。
+	async getRecentPostScoringRows(limit = 30) {
+		const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+		const { rows } = await this.pool.query(
+			`SELECT id, user_id, created_at, like_count, star_count, repost_count, reply_count,
+				tags, genres, recommendation_penalty
+			 FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
+			[safeLimit],
+		);
 		return rows.map(normalizePostRow);
 	}
 
@@ -3912,6 +4743,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2`,
 			[Number(userId), safeLimit],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -3922,6 +4754,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NOT NULL AND scheduled_at > $2 ORDER BY scheduled_at ASC LIMIT $3 OFFSET $4`,
 			[Number(userId), now, safeLimit, safeOffset],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -3965,53 +4798,58 @@ class PostgresAdapter extends DatabaseAdapter {
 		let values;
 
 		if (tab === 'following' || tab === 'friends') {
+			let authorSource;
+			let authorValues;
 			if (validViewerId != null) {
-				const authorCondition = tab === 'friends'
-					? `p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)
-						  AND p.user_id IN (SELECT follower_id FROM follows WHERE following_id = $1)`
-					: `p.user_id IN (SELECT following_id FROM follows WHERE follower_id = $1)`;
-				if (decodedCursor) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND ${authorCondition}
-						  AND (p.created_at, p.id) < ($2, $3)
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
-					values = [validViewerId, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-				} else if (normalizedBeforeId != null) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND ${authorCondition}
-						  AND p.id < $2
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-					values = [validViewerId, normalizedBeforeId, normalizedLimit + 1];
-				} else {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.group_id IS NULL AND p.reply_to IS NULL
-						  AND ${authorCondition}
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
-					values = [validViewerId, normalizedLimit + 1, normalizedOffset];
-				}
+				authorSource = tab === 'friends'
+					? `(SELECT f1.following_id AS author_id FROM follows f1
+						JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = $1
+						WHERE f1.follower_id = $1)`
+					: `(SELECT following_id AS author_id FROM follows WHERE follower_id = $1)`;
+				authorValues = [validViewerId];
 			} else {
 				const ids = [...new Set((followIds || []).map(Number).filter(Number.isSafeInteger))];
 				if (ids.length === 0) return { ids: [], posts: [], has_more: false, next_cursor: null };
-				if (decodedCursor) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.user_id = ANY($1::int[]) AND p.group_id IS NULL AND p.reply_to IS NULL
-						  AND (p.created_at, p.id) < ($2, $3)
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
-					values = [ids, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-				} else if (normalizedBeforeId != null) {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.user_id = ANY($1::int[]) AND p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $2
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-					values = [ids, normalizedBeforeId, normalizedLimit + 1];
-				} else {
-					query = wrapCte(`SELECT p.* FROM posts p
-						WHERE p.user_id = ANY($1::int[]) AND p.group_id IS NULL AND p.reply_to IS NULL
-						ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
-					values = [ids, normalizedLimit + 1, normalizedOffset];
-				}
+				authorSource = `(SELECT unnest($1::int[]) AS author_id)`;
+				authorValues = [ids];
 			}
+
+			// 著者ごとに新しい順で id だけを集めてから全体を並べ替え、本文は
+			// 最終的な取得分だけを引く。著者単位の上限は全体の取得範囲以上に
+			// 取るため、結果は全投稿を走査する形と一致する。
+			const pageLimit = Math.trunc(normalizedLimit) + 1;
+			let pagingCondition = '';
+			let rangeLimit = pageLimit;
+			let offsetClause = '';
+			if (decodedCursor) {
+				pagingCondition = 'AND (created_at, id) < ($2, $3)';
+				values = [...authorValues, decodedCursor.createdAt, decodedCursor.id];
+			} else if (normalizedBeforeId != null) {
+				pagingCondition = 'AND id < $2';
+				values = [...authorValues, normalizedBeforeId];
+			} else {
+				rangeLimit = Math.trunc(normalizedOffset) + pageLimit;
+				offsetClause = ' OFFSET $2';
+				values = [...authorValues, normalizedOffset];
+			}
+			query = `
+				WITH top_ids AS (
+					SELECT p.id, p.created_at
+					FROM ${authorSource} a
+					JOIN LATERAL (
+						SELECT id, created_at FROM posts
+						WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+						  ${pagingCondition}
+						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
+					) p ON TRUE
+					ORDER BY p.created_at DESC, p.id DESC LIMIT ${rangeLimit}${offsetClause}
+				)
+				SELECT ${outerSelect}
+				FROM top_ids t
+				JOIN posts p ON p.id = t.id
+				LEFT JOIN users u ON u.id = p.user_id
+				ORDER BY p.created_at DESC, p.id DESC
+			`;
 		} else if (tab === 'announce') {
 			if (decodedCursor) {
 				query = wrapCte(`SELECT p.* FROM posts p
@@ -4072,12 +4910,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		const { rows } = await this.pool.query(query, values);
+		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow);
-		for (const post of normalizedRows) {
-			if (post?.author) {
-				this._setCachedUser(post.author);
-			}
-		}
 		const posts = normalizedRows.slice(0, normalizedLimit);
 		const ids = posts.map((post) => Number(post.id));
 		const lastPost = posts.length > 0 ? posts[posts.length - 1] : null;
@@ -4109,15 +4943,18 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidateLimit = Math.min(800, Math.max(240, normalizedLimit * 8)) + 1;
 
 		if (!this._affinityCache) this._affinityCache = new Map();
+		if (!this._genreAffinityCache) this._genreAffinityCache = new Map();
 		if (!this._followCache) this._followCache = new Map();
 		if (!this._reactionCache) this._reactionCache = new Map();
 		if (!this._feedbackCache) this._feedbackCache = new Map();
 		if (!this._extendedFollowCache) this._extendedFollowCache = new Map();
 		if (!this._blockCache) this._blockCache = new Map();
 		if (!this._candidatePostsCache) this._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
+		if (!this._popularPostsCache) this._popularPostsCache = { posts: [], expiresAt: 0 };
 		const now = Date.now();
 
 		let keywordProfile = new Map();
+		let genreProfile = new Map();
 		let directFollows = new Set();
 		let extendedFollows = new Set();
 		let reactedPostIds = new Set();
@@ -4129,6 +4966,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (validViewerId != null) {
 			const cachedAffinity = this._affinityCache.get(validViewerId);
+			const cachedGenreAffinity = this._genreAffinityCache.get(validViewerId);
 			const cachedFollows = this._followCache.get(validViewerId);
 			const cachedReactions = this._reactionCache.get(validViewerId);
 			const cachedFeedback = this._feedbackCache.get(validViewerId);
@@ -4136,6 +4974,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const cachedBlock = this._blockCache.get(validViewerId);
 
 			if (cachedAffinity && cachedAffinity.expiresAt > now) keywordProfile = cachedAffinity.profile;
+			if (cachedGenreAffinity && cachedGenreAffinity.expiresAt > now) genreProfile = cachedGenreAffinity.profile;
 			if (cachedFollows && cachedFollows.expiresAt > now) directFollows = cachedFollows.follows;
 			if (cachedReactions && cachedReactions.expiresAt > now) reactedPostIds = cachedReactions.posts;
 			if (cachedFeedback && cachedFeedback.expiresAt > now) {
@@ -4148,15 +4987,17 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (cachedBlock && cachedBlock.expiresAt > now) blockedAuthors = cachedBlock.blocks;
 
 			const needsAffinity = !cachedAffinity || cachedAffinity.expiresAt <= now;
+			const needsGenreAffinity = !cachedGenreAffinity || cachedGenreAffinity.expiresAt <= now;
 			const needsFollows = !cachedFollows || cachedFollows.expiresAt <= now;
 			const needsReactions = !cachedReactions || cachedReactions.expiresAt <= now;
 			const needsFeedback = !cachedFeedback || cachedFeedback.expiresAt <= now;
 			const needsExtended = !cachedExtended || cachedExtended.expiresAt <= now;
 			const needsBlock = !cachedBlock || cachedBlock.expiresAt <= now;
 
-			if (needsAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock) {
+			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock) {
 				const [
 					affinityRows,
+					genreAffinityRows,
 					followRows,
 					reactionRows,
 					feedbackRows,
@@ -4168,6 +5009,12 @@ class PostgresAdapter extends DatabaseAdapter {
 							'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 							[validViewerId],
 						)
+						: Promise.resolve({ rows: [] }),
+					needsGenreAffinity
+						? this.pool.query(
+							'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+							[validViewerId],
+						).catch(() => ({ rows: [] }))
 						: Promise.resolve({ rows: [] }),
 					needsFollows
 						? this.pool.query(
@@ -4212,6 +5059,14 @@ class PostgresAdapter extends DatabaseAdapter {
 					if (this._affinityCache.size >= 2000) this._affinityCache.clear();
 					this._affinityCache.set(validViewerId, { profile: keywordProfile, expiresAt: Date.now() + 60000 });
 				}
+				if (needsGenreAffinity) {
+					genreProfile = buildAffinityProfile(
+						(genreAffinityRows.rows || []).map((row) => ({ keyword: row.genre, score: row.score, updated_at: row.updated_at })),
+						{ now, limit: 40 },
+					);
+					if (this._genreAffinityCache.size >= 2000) this._genreAffinityCache.clear();
+					this._genreAffinityCache.set(validViewerId, { profile: genreProfile, expiresAt: Date.now() + 60000 });
+				}
 				if (needsFollows) {
 					directFollows = new Set((followRows.rows || []).map((r) => Number(r.following_id)));
 					if (this._followCache.size >= 2000) this._followCache.clear();
@@ -4249,13 +5104,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
-		// ブロック・「興味なし」著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
+		// ブロック著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
+		// 「関連性が低いと評価」の著者は除外せず、採点側のペナルティで扱う。
 		// NOT IN はリテラル連結なので、フォロー補完チャネルと同じ300件上限でSQL自体を有界化する。
-		// 削れても採点側でブロック・嫌い著者は完全に除外されるため、これは候補確保の最適化に過ぎない。
-		const hardDislikedAuthors = [...dislikedAuthorCounts.entries()]
-			.filter(([, count]) => count >= 2)
-			.map(([id]) => id);
-		const excludedAuthorIds = [...new Set([...blockedAuthors, ...hardDislikedAuthors])]
+		const excludedAuthorIds = [...blockedAuthors]
 			.filter((id) => Number.isSafeInteger(id) && id > 0)
 			.slice(0, 300);
 		const exclusionSql = excludedAuthorIds.length > 0
@@ -4267,10 +5119,12 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (validViewerId != null) {
 			if (decodedCursor) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count
+				          COALESCE(p.repost_count, 0)::int AS repost_count,
+				          COALESCE(p.reply_count, 0)::int AS reply_count,
+				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
 				   WHERE p.reply_to IS NULL AND p.user_id != $1
 				     AND (p.group_id IS NULL OR EXISTS (
@@ -4282,10 +5136,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				   LIMIT $4`;
 				params = [validViewerId, decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 			} else if (normalizedBeforeId != null) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count
+				          COALESCE(p.repost_count, 0)::int AS repost_count,
+				          COALESCE(p.reply_count, 0)::int AS reply_count,
+				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
 				   WHERE p.reply_to IS NULL AND p.user_id != $1 AND p.id < $2${exclusionSql}
 				     AND (p.group_id IS NULL OR EXISTS (
@@ -4296,10 +5152,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				   LIMIT $3`;
 				params = [validViewerId, normalizedBeforeId, candidateLimit];
 			} else {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count
+				          COALESCE(p.repost_count, 0)::int AS repost_count,
+				          COALESCE(p.reply_count, 0)::int AS reply_count,
+				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
 				   WHERE p.reply_to IS NULL AND p.user_id != $1${exclusionSql}
 				     AND (p.group_id IS NULL OR EXISTS (
@@ -4311,10 +5169,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				params = [validViewerId, candidateLimit, normalizedOffset];
 			}
 		} else if (decodedCursor) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count
+			          COALESCE(p.repost_count, 0)::int AS repost_count,
+			          COALESCE(p.reply_count, 0)::int AS reply_count,
+			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL
 			     AND (p.created_at < $1 OR (p.created_at = $1 AND p.id < $2))
@@ -4322,20 +5182,24 @@ class PostgresAdapter extends DatabaseAdapter {
 			   LIMIT $3`;
 			params = [decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 		} else if (normalizedBeforeId != null) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count
+			          COALESCE(p.repost_count, 0)::int AS repost_count,
+			          COALESCE(p.reply_count, 0)::int AS reply_count,
+			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1
 			   ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $2`;
 			params = [normalizedBeforeId, candidateLimit];
 		} else {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count
+			          COALESCE(p.repost_count, 0)::int AS repost_count,
+			          COALESCE(p.reply_count, 0)::int AS reply_count,
+			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL
 			   ORDER BY p.created_at DESC, p.id DESC
@@ -4368,10 +5232,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
 				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags,
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
-					        COALESCE(p.repost_count, 0)::int AS repost_count
+					        COALESCE(p.repost_count, 0)::int AS repost_count,
+					        COALESCE(p.reply_count, 0)::int AS reply_count,
+					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 					 FROM posts p
 					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
 					   AND p.user_id = ANY($1::int[])
@@ -4386,7 +5252,88 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		})();
 
-		const [, followedRows] = await Promise.all([candidateTask, followChannelTask]);
+		const affinityChannelTask = (async () => {
+			// 親和性チャネル: 新しい順の主窓では届かない、閲覧者の上位キーワード・ジャンルに
+			// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
+			// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
+			// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
+			if (validViewerId == null || decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
+			const keywords = [...keywordProfile.keys()]
+				.filter((key) => typeof key === 'string' && key.length > 0)
+				.slice(0, 25);
+			const genreIds = [...new Set(
+				[...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean),
+			)].slice(0, 40);
+			if (keywords.length === 0 && genreIds.length === 0) return [];
+			const channelParams = [validViewerId];
+			const matchClauses = [];
+			if (keywords.length > 0) {
+				channelParams.push(keywords);
+				matchClauses.push(`p.tags ?| $${channelParams.length}::text[]`);
+			}
+			if (genreIds.length > 0) {
+				channelParams.push(genreIds.map((id) => JSON.stringify([{ id }])));
+				matchClauses.push(`p.genres @> ANY($${channelParams.length}::jsonb[])`);
+			}
+			channelParams.push(200);
+			try {
+				const { rows } = await this.pool.query(
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					        COALESCE(p.like_count, 0)::int AS like_count,
+					        COALESCE(p.star_count, 0)::int AS star_count,
+					        COALESCE(p.repost_count, 0)::int AS repost_count,
+					        COALESCE(p.reply_count, 0)::int AS reply_count,
+					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					 FROM posts p
+					 WHERE p.reply_to IS NULL AND p.user_id != $1
+					   AND (p.group_id IS NULL OR EXISTS (
+					     SELECT 1 FROM group_memberships gm
+					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
+					   ))${exclusionSql}
+					   AND p.created_at > NOW() - INTERVAL '90 days'
+					   AND (${matchClauses.join(' OR ')})
+					 ORDER BY p.created_at DESC, p.id DESC
+					 LIMIT $${channelParams.length}`,
+					channelParams,
+				);
+				return rows;
+			} catch (_) {
+				return [];
+			}
+		})();
+
+		const popularityChannelTask = (async () => {
+			// 人気チャネル: 直近7日の高反応投稿の共有リスト（全閲覧者共通）を合流する。
+			// 共有のためグループ投稿は含めず、閲覧者ごとの除外は合流時に適用する。
+			// 並びは採点の反応数と同じ重み（いいね×1・スター×1.5・リポスト×3）で決める。
+			if (decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
+			if (this._popularPostsCache.expiresAt > now && this._popularPostsCache.posts.length > 0) {
+				return this._popularPostsCache.posts;
+			}
+			try {
+				const { rows } = await this.pool.query(
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					        COALESCE(p.like_count, 0)::int AS like_count,
+					        COALESCE(p.star_count, 0)::int AS star_count,
+					        COALESCE(p.repost_count, 0)::int AS repost_count,
+					        COALESCE(p.reply_count, 0)::int AS reply_count,
+					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					 FROM posts p
+					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
+					   AND p.created_at > NOW() - INTERVAL '7 days'
+					 ORDER BY (COALESCE(p.like_count, 0) + COALESCE(p.star_count, 0) * 1.5 + COALESCE(p.repost_count, 0) * 3) DESC, p.created_at DESC, p.id DESC
+					 LIMIT 100`,
+				);
+				this._popularPostsCache = { posts: rows, expiresAt: now + 30000 };
+				return rows;
+			} catch (_) {
+				return [];
+			}
+		})();
+
+		const [, followedRows, affinityRows, popularRows] = await Promise.all([
+			candidateTask, followChannelTask, affinityChannelTask, popularityChannelTask,
+		]);
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
@@ -4399,6 +5346,28 @@ class PostgresAdapter extends DatabaseAdapter {
 			candidateRows = [...merged.values()]
 				.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || Number(b.id) - Number(a.id))
 				.slice(0, candidateLimit - 1);
+		}
+		// オフセットは主窓（＋フォロー補完）の件数だけで進める。チャネルで足した分まで
+		// 進めると、次ページが主窓の未取得範囲を飛ばしてしまう。
+		const windowRowCount = candidateRows.length;
+		// 親和性・人気チャネルは主窓の外を拾うことが目的なので、フォロー補完のような
+		// 新しい順への並べ直しと切り捨てはせず、各チャネルの上限の範囲で候補に足す。
+		// 人気チャネルは共有リストのため、自分の投稿とブロック著者は合流時に除く
+		// （グループ投稿と返信は取得時点で含まれない）。
+		const channelRows = [...affinityRows];
+		for (const row of popularRows) {
+			const authorId = Number(row.user_id);
+			if (validViewerId != null && authorId === validViewerId) continue;
+			if (blockedAuthors.has(authorId)) continue;
+			channelRows.push(row);
+		}
+		if (channelRows.length > 0) {
+			const merged = new Map();
+			for (const row of candidateRows) merged.set(Number(row.id), row);
+			for (const row of channelRows) {
+				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
+			}
+			candidateRows = [...merged.values()];
 		}
 
 		// 年齢近接ボーナス用に、閲覧者と候補の投稿者の推定年齢をまとめて引く。
@@ -4439,10 +5408,82 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
+		// いいねの評価価値: 候補へのいいねを、付けた人の選択性で重み付けして合計する。
+		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
+		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。集計は候補の投稿に
+		// 対してだけ SQL 側で行う。失敗した場合は生カウントで採点する。
+		let likeWeights = new Map();
+		if (candidateRows.length > 0) {
+			try {
+				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const { rows: weightRows } = await this.pool.query(
+					`WITH likers AS (
+					   SELECT DISTINCT user_id FROM likes WHERE post_id = ANY($1::int[])
+					 ), recent_counts AS (
+					   SELECT k.user_id, (SELECT COUNT(*) FROM likes l
+					     WHERE l.user_id = k.user_id AND l.created_at > NOW() - INTERVAL '90 days')::float AS total
+					   FROM likers k
+					 )
+					 SELECT l.post_id,
+					        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(c.total, 0))))::float AS weighted_likes
+					 FROM likes l LEFT JOIN recent_counts c ON c.user_id = l.user_id
+					 WHERE l.post_id = ANY($1::int[])
+					 GROUP BY l.post_id`,
+					[postIds],
+				);
+				likeWeights = new Map((weightRows || []).map((row) => [Number(row.post_id), Number(row.weighted_likes)]));
+			} catch (err) {
+				console.warn('[recommendations] Postgres like weight lookup failed:', err?.message || err);
+				likeWeights = new Map();
+			}
+		}
+
+		// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
+		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
+		let viewedPostIds = new Set();
+		if (validViewerId != null && candidateRows.length > 0) {
+			try {
+				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const { rows: viewRows } = await this.pool.query(
+					'SELECT post_id FROM post_impressions WHERE user_id = $1 AND kind = $2 AND post_id = ANY($3::int[])',
+					[validViewerId, 'view', postIds],
+				);
+				viewedPostIds = new Set((viewRows || []).map((row) => Number(row.post_id)));
+			} catch (err) {
+				console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
+				viewedPostIds = new Set();
+			}
+		}
+
+		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
+		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
+		let authorExposureCounts = new Map();
+		if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
+			try {
+				const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const { rows: exposureRows } = await this.pool.query(
+					`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
+					 FROM posts
+					 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
+					 GROUP BY user_id`,
+					[authorIds],
+				);
+				authorExposureCounts = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+			} catch (err) {
+				console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
+				authorExposureCounts = new Map();
+			}
+		}
+
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
+		// 親和性は投稿の経過時間でも割り引く（半減期48時間）。一致だけで古い投稿が
+		// 新しい投稿を押し出さないようにするためで、候補の集め方は変えない。
+		// 反応数の飽和スケールは、重み付きいいねが典型的に生カウントの約3分の1に
+		// 圧縮される分に合わせて 8 から 3 に置く。
 		const scored = scoreRecommendedPosts(candidateRows, {
 			viewerId: validViewerId,
 			keywordProfile,
+			genreProfile,
 			directFollows,
 			extendedFollows,
 			reactedPostIds,
@@ -4455,6 +5496,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			authorTrustScores,
 			now,
 			limit: normalizedLimit,
+			affinityHalfLifeHours: 48,
+			genreHalfLifeHours: 48,
+			likeWeights,
+			engagementScale: 3,
+			viewedPostIds,
+			authorDecayPerExtra: 0.7,
+			authorDecayFloor: 0.3,
+			authorExposureCounts,
 		});
 
 		const selectedIds = scored.map((s) => s.id);
@@ -4465,8 +5514,80 @@ class PostgresAdapter extends DatabaseAdapter {
 			next_cursor: hasMore && lastCandidateId
 				? (encodePostCursor(windowBoundaryRow) || lastCandidateId)
 				: null,
-			next_offset: normalizedOffset + candidateRows.length,
+			next_offset: normalizedOffset + windowRowCount,
 			use_offset_pagination: normalizedBeforeId == null && !decodedCursor,
+		};
+	}
+
+	async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+		const normalizedPostId = Number(postId);
+		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
+		const normalizedOffset = Math.max(0, Number(offset) || 0);
+		const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
+		if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+
+		const { rows: targetRows } = await this.pool.query(
+			'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
+			[normalizedPostId],
+		);
+		if (targetRows.length === 0) return emptyPage;
+		const targetTags = normalizePostTags(targetRows[0].tags);
+		const targetGenreIds = normalizePostGenres(targetRows[0].genres).map((genre) => genre.id);
+		if (targetTags.length === 0 && targetGenreIds.length === 0) return emptyPage;
+
+		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+		// 適格な候補は GIN インデックスで先に絞り、スコア計算は候補だけに行う。
+		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
+		const { rows } = await this.pool.query(
+			`WITH RECURSIVE thread_ids AS (
+				SELECT id FROM posts WHERE id = $1
+				UNION
+				SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
+			),
+			ancestor_ids AS (
+				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
+				UNION
+				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+			),
+			excluded_ids AS (
+				SELECT id FROM thread_ids
+				UNION
+				SELECT id FROM ancestor_ids
+			),
+			candidates AS (
+				SELECT p.id, p.created_at, p.tags, p.genres,
+					p.impression_view_count, p.impression_reaction_count, p.impression_detail_count
+				FROM posts p
+				WHERE p.reply_to IS NULL
+				  AND p.id NOT IN (SELECT id FROM excluded_ids)
+				  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+				  AND (
+					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
+					OR (
+						COALESCE(array_length($2::text[], 1), 0) = 0
+						AND p.genres @> ANY($6::jsonb[])
+					)
+				  )
+			)
+			SELECT scored.id
+			FROM (
+				SELECT c.id, c.created_at,
+					(((SELECT COUNT(*) FROM jsonb_array_elements_text(c.tags) AS t WHERE t = ANY($2::text[])) * 2
+						+ (SELECT COUNT(*) FROM jsonb_array_elements(c.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
+						+ (COALESCE(c.impression_view_count, 0) + COALESCE(c.impression_reaction_count, 0) + COALESCE(c.impression_detail_count, 0)) / 3.0) AS related_score
+				FROM candidates c
+			) scored
+			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+			LIMIT $4 OFFSET $5`,
+			[normalizedPostId, targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset, genreProbes],
+		);
+		const pageRows = rows.slice(0, normalizedLimit);
+		return {
+			ids: pageRows.map((row) => Number(row.id)),
+			has_more: rows.length > normalizedLimit,
+			next_cursor: null,
+			next_offset: normalizedOffset + pageRows.length,
+			use_offset_pagination: true,
 		};
 	}
 
@@ -4504,6 +5625,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY ${orderSql} LIMIT $${limitParam}${offsetSql}`,
 			values,
 		);
+		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow).filter(Boolean);
 		const ids = normalizedRows.slice(0, normalizedLimit).map((post) => Number(post.id));
 		return {
@@ -4515,6 +5637,17 @@ class PostgresAdapter extends DatabaseAdapter {
 				? (encodePostCursor(normalizedRows[normalizedLimit - 1]) || ids[ids.length - 1])
 				: null,
 		};
+	}
+
+	// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+	async _getTagRelations() {
+		if (!this._tagRelationsCache) this._tagRelationsCache = new TagRelationsCache();
+		return this._tagRelationsCache.get(async () => {
+			const { rows } = await this.pool.query(
+				`SELECT tags FROM posts WHERE group_id IS NULL AND tags IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT ${RELATIONS_CORPUS_LIMIT}`,
+			);
+			return rows.map((row) => (Array.isArray(row.tags) ? row.tags : parseJsonSafe(row.tags, [])));
+		});
 	}
 
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
@@ -4529,11 +5662,19 @@ class PostgresAdapter extends DatabaseAdapter {
 			? Number(beforeId)
 			: null;
 
-		const pattern = `%${q}%`;
-		const values = options.searchFilters ? [] : [pattern];
-		const clauses = ['group_id IS NULL', ...(options.searchFilters
-			? buildPostSearchSql(options.searchFilters, { values }).clauses
-			: ['(view_content ILIKE $1 OR content ILIKE $1 OR tags::text ILIKE $1)'])];
+		if (!options.searchFilters) {
+			// カーソル文字列側にだけ残る段（関連語の段）を取り戻す。
+			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
+				? decodePostCursor(options.cursor.trim())
+				: null;
+			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
+			return this._searchSimplePostIds(q, {
+				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier,
+			});
+		}
+
+		const values = [];
+		const clauses = ['group_id IS NULL', ...buildPostSearchSql(options.searchFilters, { values }).clauses];
 
 		if (decodedCursor) {
 			values.push(decodedCursor.createdAt, decodedCursor.id);
@@ -4569,6 +5710,119 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
+	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
+	async _searchSimplePostIds(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
+		const relations = await this._getTagRelations();
+		const relatedWords = findRelatedWords(relations, q);
+		const tiered = relatedWords.length > 0 || cursorTier != null;
+
+		if (!tiered) {
+			const values = [`%${q}%`];
+			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
+			if (decodedCursor) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				clauses.push(`id < $${values.length}`);
+			}
+			values.push(normalizedLimit + 1);
+			const limitIdx = values.length;
+			let offsetSql = '';
+			if (normalizedBeforeId == null && !decodedCursor && normalizedOffset > 0) {
+				values.push(normalizedOffset);
+				offsetSql = ` OFFSET $${values.length}`;
+			}
+			const { rows } = await this.pool.query(
+				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				values,
+			);
+			const hasMore = rows.length > normalizedLimit;
+			const slice = rows.slice(0, normalizedLimit);
+			const ids = slice.map((r) => Number(r.id));
+			const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+			return {
+				ids,
+				has_more: hasMore,
+				next_cursor: hasMore && lastRow
+					? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
+					: null,
+			};
+		}
+
+		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
+		// 前の段だけで必要件数が埋まれば後の段は引かずに済み、結果は変わらない。
+		const words = [q, ...relatedWords];
+		const baseValues = words.map((word) => `%${word}%`);
+		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
+		const tier0Match = matchFor(1);
+		const tier1Match = relatedWords.length > 0
+			? `((${relatedWords.map((_, i) => matchFor(i + 2)).join(' OR ')}) AND NOT ${tier0Match})`
+			: 'FALSE';
+		const want = normalizedLimit + 1;
+		const fetchTier = async (tier, need, applyCursorDate) => {
+			if (need <= 0) return [];
+			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
+			const where = ['group_id IS NULL', tier === 0 ? tier0Match : tier1Match];
+			if (decodedCursor && applyCursorDate) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				where.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (!decodedCursor && normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				where.push(`id < $${values.length}`);
+			}
+			values.push(need);
+			const { rows } = await this.pool.query(
+				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				values,
+			);
+			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
+		};
+
+		let combined;
+		if (decodedCursor) {
+			const cursorT = cursorTier != null ? cursorTier : 0;
+			combined = [];
+			if (cursorT <= 0) {
+				combined = await fetchTier(0, want, cursorT === 0);
+				if (combined.length < want) {
+					combined = combined.concat(await fetchTier(1, want - combined.length, false));
+				}
+			} else if (cursorT === 1) {
+				combined = await fetchTier(1, want, true);
+			} else {
+				combined = [];
+			}
+		} else if (normalizedBeforeId != null) {
+			combined = await fetchTier(0, want, false);
+			if (combined.length < want) {
+				combined = combined.concat(await fetchTier(1, want - combined.length, false));
+			}
+		} else {
+			const need = normalizedOffset + want;
+			combined = await fetchTier(0, need, false);
+			if (combined.length < need) {
+				combined = combined.concat(await fetchTier(1, need - combined.length, false));
+			}
+			combined = combined.slice(normalizedOffset, normalizedOffset + want);
+		}
+		const hasMore = combined.length > normalizedLimit;
+		const slice = combined.slice(0, normalizedLimit);
+		const ids = slice.map((r) => Number(r.id));
+		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+		const tiers = {};
+		for (const row of slice) tiers[Number(row.id)] = Number(row.tier);
+		return {
+			ids,
+			tiers,
+			has_more: hasMore,
+			next_cursor: hasMore && lastRow
+				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at, position: Number(lastRow.tier) }) || ids[ids.length - 1])
+				: null,
+		};
+	}
+
 	async searchPosts(query, limit = 20) {
 		const result = await this.searchPostIds(query, limit, 0);
 		if (!result.ids.length) return [];
@@ -4576,12 +5830,59 @@ class PostgresAdapter extends DatabaseAdapter {
 			'SELECT * FROM posts WHERE id = ANY($1::int[])',
 			[result.ids],
 		);
+		await this._applyPostBodyArchive(rows);
 		const map = new Map(rows.map((r) => [Number(r.id), normalizePostRow(r)]));
 		return result.ids.map((id) => map.get(id)).filter(Boolean);
 	}
 
 	async getReplyPostIds(parentPostId, limit = 50, offset = 0, options = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		if (options?.order === 'related') {
+			// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
+			const normalizedOffset = Math.max(0, Number(offset) || 0);
+			const { rows: targetRows } = await this.pool.query(
+				'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
+				[Number(parentPostId)],
+			);
+			const targetTags = targetRows.length > 0 ? normalizePostTags(targetRows[0].tags) : [];
+			const targetGenreIds = targetRows.length > 0 ? normalizePostGenres(targetRows[0].genres).map((genre) => genre.id) : [];
+			const { rows } = await this.pool.query(
+				`SELECT scored.id, scored.created_at
+				FROM (
+					SELECT p.id, p.created_at,
+						(((SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) * 2
+							+ (SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
+							+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) AS related_score
+					FROM posts p
+					WHERE p.reply_to = $1
+				) scored
+				ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+				LIMIT $4 OFFSET $5`,
+				[Number(parentPostId), targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset],
+			);
+			const selectedRows = rows.slice(0, normalizedLimit);
+			return {
+				ids: selectedRows.map((row) => Number(row.id)),
+				has_more: rows.length > normalizedLimit,
+				next_cursor: null,
+			};
+		}
+		if (options?.order === 'popular') {
+			// 好評順は平均関与ユーザー数（3経路の平均）の降順。オフセットでページングする。
+			const normalizedOffset = Math.max(0, Number(offset) || 0);
+			const { rows } = await this.pool.query(
+				`SELECT id, created_at FROM posts WHERE reply_to = $1
+				 ORDER BY (COALESCE(impression_view_count, 0) + COALESCE(impression_reaction_count, 0) + COALESCE(impression_detail_count, 0)) DESC,
+				 created_at DESC, id DESC LIMIT $2 OFFSET $3`,
+				[Number(parentPostId), normalizedLimit + 1, normalizedOffset],
+			);
+			const selectedRows = rows.slice(0, normalizedLimit);
+			return {
+				ids: selectedRows.map((row) => Number(row.id)),
+				has_more: rows.length > normalizedLimit,
+				next_cursor: null,
+			};
+		}
 		const cursor = options?.cursor || null;
 		const cursorCreatedAt = options?.cursorCreatedAt || null;
 		const cursorId = options?.cursorId || null;
@@ -4687,6 +5988,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE p.id = $1`,
 			[Number(id)],
 		);
+		await this._applyPostBodyArchive(rows);
 		const detail = rows[0];
 		if (!detail) return null;
 		const [metric] = await this.getPostMetricsBatch([Number(id)], currentUserId);
@@ -4715,7 +6017,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
 		const { rows } = await this.pool.query(
 			`WITH recent_posts AS (
-				SELECT id, user_id, content, attachments, mask, mask_reason, lock, announcement, group_id, group_announcement, reply_to, repost_to, tags, tags_generated_at, created_at
+				SELECT id, user_id, content, attachments, mask, mask_reason, lock, announcement, group_id, group_announcement, reply_to, repost_to, tags, tags_generated_at, extraction_version, created_at
 				FROM posts
 				WHERE group_id IS NULL
 				  AND reply_to IS NULL
@@ -4751,6 +6053,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			LIMIT $1`,
 			[safeLimit],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -4777,6 +6080,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			for (const match of hashtagMatches) {
 				const rawTag = match.replace(/^[#＃]/, '');
 				if (rawTag.length <= 2) continue;
+				// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
+				if (/^\d+$/.test(rawTag)) continue;
 				const lowerTag = rawTag.toLowerCase();
 				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
 			}
@@ -4826,49 +6131,94 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 判定は「類似度が閾値を超えるか」だけを使う。各成分の上限が閾値以下の
 		// ときは厳密な計算を省いても判定は変わらない。
+		// bigram と判定結果は文字列・ペア単位で再利用する（同じ文字列が
+		// 複数の代表・一覧に繰り返し現れるため）。
+		const bigramCache = new Map();
+		const getBigrams = (s) => {
+			let bigrams = bigramCache.get(s);
+			if (!bigrams) {
+				bigrams = new Map();
+				for (let i = 0; i < s.length - 1; i++) {
+					const bg = s.slice(i, i + 2);
+					bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+				}
+				bigramCache.set(s, bigrams);
+			}
+			return bigrams;
+		};
+		const similarityCache = new Map();
+		const normalizedTagCache = new Map();
+		const normalizeTagString = (value) => {
+			let normalized = normalizedTagCache.get(value);
+			if (normalized === undefined) {
+				normalized = String(value || '').trim().toLowerCase().replace(/^[#＃]/, '');
+				normalizedTagCache.set(value, normalized);
+			}
+			return normalized;
+		};
 		const isTagSimilarityAboveThreshold = (str1, str2, threshold) => {
-			const s1 = String(str1 || '').trim().toLowerCase().replace(/^[#＃]/, '');
-			const s2 = String(str2 || '').trim().toLowerCase().replace(/^[#＃]/, '');
+			const s1 = normalizeTagString(str1);
+			const s2 = normalizeTagString(str2);
 			if (s1 === s2) return 1.0 > threshold;
 			if (!s1 || !s2) return false;
 
+			const cacheKey = s1 < s2 ? `${threshold}:${s1}\0${s2}` : `${threshold}:${s2}\0${s1}`;
+			const cached = similarityCache.get(cacheKey);
+			if (cached !== undefined) return cached;
+			const result = computeTagSimilarityAboveThreshold(s1, s2, threshold);
+			similarityCache.set(cacheKey, result);
+			return result;
+		};
+		const computeTagSimilarityAboveThreshold = (s1, s2, threshold) => {
 			const len1 = s1.length;
 			const len2 = s2.length;
 			const maxLen = Math.max(len1, len2);
 			const minLen = Math.min(len1, len2);
 
+			// 長さ比と bigram 類似度の上限がどちらも閾値以下なら、包含・
+			// bigram・編集距離の全成分が閾値を超えないため不一致で確定する。
+			if (minLen / maxLen <= threshold
+				&& (minLen < 2 || (2 * (minLen - 1)) / ((len1 - 1) + (len2 - 1)) <= threshold)) {
+				return false;
+			}
+
 			if ((s1.includes(s2) || s2.includes(s1)) && minLen / maxLen > threshold) return true;
 
-			if (len1 >= 2 && len2 >= 2
-				&& (2 * (minLen - 1)) / ((len1 - 1) + (len2 - 1)) > threshold) {
-				const bg1 = new Map();
-				for (let i = 0; i < len1 - 1; i++) {
-					const bg = s1.slice(i, i + 2);
-					bg1.set(bg, (bg1.get(bg) || 0) + 1);
-				}
-				const bg2 = new Map();
-				for (let i = 0; i < len2 - 1; i++) {
-					const bg = s2.slice(i, i + 2);
-					bg2.set(bg, (bg2.get(bg) || 0) + 1);
-				}
+			// 編集距離が閾値を超えるために許される上限。
+			const maxDist = Math.ceil((1 - threshold) * maxLen) - 1;
+
+			if (len1 >= 2 && len2 >= 2) {
+				const bg1 = getBigrams(s1);
+				const bg2 = getBigrams(s2);
 				let intersection = 0;
 				for (const [bg, count1] of bg1.entries()) {
 					if (bg2.has(bg)) intersection += Math.min(count1, bg2.get(bg));
 				}
 				if ((2 * intersection) / ((len1 - 1) + (len2 - 1)) > threshold) return true;
+				// 編集距離が maxDist 以下なら、短い方の bigram は少なくとも
+				// (minLen - 1) - 2 * maxDist 個が相手にも現れる。それ未満なら
+				// 編集距離でも閾値を超えないため、距離計算を省ける。
+				if (intersection < (minLen - 1) - 2 * maxDist) return false;
 			}
 
 			if (1 - Math.abs(len1 - len2) / maxLen > threshold) {
-				const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
-				for (let i = 0; i <= len1; i++) d[i][0] = i;
-				for (let j = 0; j <= len2; j++) d[0][j] = j;
-				for (let i = 1; i <= len1; i++) {
-					for (let j = 1; j <= len2; j++) {
-						const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-						d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+				// 行の最小値が上限を超えた時点で、最終的な距離も超えるため打ち切る。
+				if (maxDist >= 0) {
+					const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
+					for (let i = 0; i <= len1; i++) d[i][0] = i;
+					for (let j = 0; j <= len2; j++) d[0][j] = j;
+					let withinBound = true;
+					for (let i = 1; i <= len1; i++) {
+						let rowMin = Infinity;
+						for (let j = 1; j <= len2; j++) {
+							const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
+							d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+							if (d[i][j] < rowMin) rowMin = d[i][j];
+						}
+						if (rowMin > maxDist) { withinBound = false; break; }
 					}
+					if (withinBound && 1 - d[len1][len2] / maxLen > threshold) return true;
 				}
-				if (1 - d[len1][len2] / maxLen > threshold) return true;
 			}
 
 			return false;
@@ -4962,11 +6312,14 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getMediaCount(userId) {
 		const { rows } = await this.pool.query(
-			`SELECT COUNT(*)::int AS count FROM posts
-			 WHERE user_id = $1
-			   AND attachments IS NOT NULL
-			   AND jsonb_typeof(attachments) = 'array'
-			   AND jsonb_array_length(attachments) > 0`,
+			`SELECT COUNT(*)::int AS count FROM posts p
+			 WHERE p.user_id = $1
+			   AND p.attachments IS NOT NULL
+			   AND jsonb_typeof(p.attachments) = 'array'
+			   AND EXISTS (
+					SELECT 1 FROM jsonb_array_elements(p.attachments) AS attachment(file)
+					WHERE COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')
+			   )`,
 			[Number(userId)],
 		);
 		return Number(rows[0]?.count || 0);
@@ -4996,6 +6349,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (type && (type === 'image' || type === 'video')) {
 			query += ` AND COALESCE(attachment.file->>'type', 'file') = $${params.length + 1}`;
 			params.push(type);
+		} else {
+			query += ` AND COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')`;
 		}
 		if (decodedCursor) {
 			if (decodedCursor.position != null) {
@@ -5077,14 +6432,51 @@ class PostgresAdapter extends DatabaseAdapter {
 		await this._adjustUserKeywordAffinitiesForTags(client, userId, rows[0]?.tags, delta);
 	}
 
+	async _adjustUserGenreAffinitiesForGenres(client, userId, genres, delta) {
+		const normalizedDelta = Number(delta);
+		const keys = genreAffinityKeys(genres);
+		if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || keys.length === 0) return;
+		if (normalizedDelta > 0) {
+			await client.query(
+				`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
+				 SELECT $1, genre, $3::numeric, NOW() FROM unnest($2::text[]) AS genre
+				 ON CONFLICT (user_id, genre) DO UPDATE
+				 SET score = user_genre_affinities.score + EXCLUDED.score,
+					 updated_at = NOW()`,
+				[Number(userId), keys, normalizedDelta],
+			);
+		} else {
+			await client.query(
+				`UPDATE user_genre_affinities
+				 SET score = GREATEST(0, score + $3::numeric),
+					 updated_at = NOW()
+				 WHERE user_id = $1 AND genre = ANY($2::text[])`,
+				[Number(userId), keys, normalizedDelta],
+			);
+			await client.query(
+				'DELETE FROM user_genre_affinities WHERE user_id = $1 AND score <= 0',
+				[Number(userId)],
+			);
+		}
+	}
+
+	async _adjustUserGenreAffinities(client, userId, postId, delta) {
+		const { rows } = await client.query(
+			'SELECT genres FROM posts WHERE id = $1 LIMIT 1',
+			[Number(postId)],
+		);
+		await this._adjustUserGenreAffinitiesForGenres(client, userId, rows[0]?.genres, delta);
+	}
+
 	async dislikePost(userId, postId) {
 		const uId = Number(userId);
 		const pId = Number(postId);
 		this._affinityCache?.delete(uId);
+		this._genreAffinityCache?.delete(uId);
 		this._feedbackCache?.delete(uId);
 		return this._withTransaction(async (client) => {
 			const { rows } = await client.query(
-				'SELECT tags, content, view_content FROM posts WHERE id = $1 LIMIT 1',
+				'SELECT tags, genres, content, view_content FROM posts WHERE id = $1 LIMIT 1',
 				[pId],
 			);
 			const post = rows[0];
@@ -5097,6 +6489,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (tags.length > 0) {
 				await this._adjustUserKeywordAffinitiesForTags(client, uId, tags, -15);
 			}
+			await this._adjustUserGenreAffinitiesForGenres(client, uId, post.genres, -15);
 			// 「関連性が低いと評価」を推薦の負のシグナルとして永続化する。
 			await client.query(
 				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
@@ -5157,7 +6550,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const pId = Number(postId);
 		const now = new Date().toISOString();
 
-		const { liked, unliked, count, tags } = await this._withTransaction(async (client) => {
+		const { liked, unliked, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
 				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING 1',
 				[uId, pId],
@@ -5175,7 +6568,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				`UPDATE posts
 				 SET like_count = GREATEST(0, like_count + $1)
 				 WHERE id = $2
-				 RETURNING like_count, tags`,
+				 RETURNING like_count, tags, genres`,
 				[delta, pId],
 			);
 			return {
@@ -5183,6 +6576,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				unliked: removed.rowCount > 0,
 				count: Math.max(0, Number(updated.rows[0]?.like_count) || 0),
 				tags: updated.rows[0]?.tags,
+				genres: updated.rows[0]?.genres,
 			};
 		});
 
@@ -5190,6 +6584,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const delta = liked ? 1 : -1;
 			this._adjustUserKeywordAffinitiesForTags(this.pool, uId, tags, delta)
 				.then(() => this._affinityCache?.delete(uId))
+				.catch(() => {});
+		}
+		if (liked || unliked) {
+			const delta = liked ? 1 : -1;
+			this._adjustUserGenreAffinitiesForGenres(this.pool, uId, genres, delta)
+				.then(() => this._genreAffinityCache?.delete(uId))
 				.catch(() => {});
 		}
 		this._reactionCache?.delete(uId);
@@ -5216,6 +6616,61 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rows[0]?.like_count || 0);
 	}
 
+	async recordImpressions(userId, postIds, kind) {
+		const columnByKind = {
+			view: 'impression_view_count',
+			reaction: 'impression_reaction_count',
+			detail: 'impression_detail_count',
+		};
+		const column = columnByKind[kind];
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!column || !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
+		const { rows } = await this.pool.query(
+			`WITH inserted AS (
+				INSERT INTO post_impressions (post_id, user_id, kind)
+				SELECT p.id, $1, $3 FROM posts p WHERE p.id = ANY($2::int[])
+				ON CONFLICT DO NOTHING
+				RETURNING post_id
+			)
+			UPDATE posts p SET ${column} = ${column} + 1
+			FROM inserted i
+			WHERE p.id = i.post_id
+			RETURNING p.id`,
+			[viewerId, ids, kind],
+		);
+		const recorded = rows.map((row) => Number(row.id));
+		for (const id of recorded) {
+			this._getPostMetricsCache()?.delete(id);
+			this._getPostCache()?.delete(id);
+		}
+		return recorded;
+	}
+
+	async addRawImpressions(postIds) {
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return;
+		await this.pool.query(
+			'UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id = ANY($1::int[])',
+			[ids],
+		);
+	}
+
+	async getImpressionCounts(postId) {
+		const { rows } = await this.pool.query(
+			'SELECT impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count FROM posts WHERE id = $1',
+			[Number(postId)],
+		);
+		return {
+			view: Math.max(0, Number(rows[0]?.impression_view_count) || 0),
+			reaction: Math.max(0, Number(rows[0]?.impression_reaction_count) || 0),
+			detail: Math.max(0, Number(rows[0]?.impression_detail_count) || 0),
+			raw: Math.max(0, Number(rows[0]?.impression_raw_count) || 0),
+		};
+	}
+
 	async hasUserLikedPost(userId, postId) {
 		const { rows } = await this.pool.query(
 			'SELECT 1 FROM likes WHERE user_id = $1 AND post_id = $2 LIMIT 1',
@@ -5237,7 +6692,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const pId = Number(postId);
 		const now = new Date().toISOString();
 
-		const { starred, unstarred, count, tags } = await this._withTransaction(async (client) => {
+		const { starred, unstarred, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
 				'DELETE FROM stars WHERE user_id = $1 AND post_id = $2 RETURNING 1',
 				[uId, pId],
@@ -5255,7 +6710,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				`UPDATE posts
 				 SET star_count = GREATEST(0, star_count + $1)
 				 WHERE id = $2
-				 RETURNING star_count, tags`,
+				 RETURNING star_count, tags, genres`,
 				[delta, pId],
 			);
 			return {
@@ -5263,6 +6718,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				unstarred: removed.rowCount > 0,
 				count: Math.max(0, Number(updated.rows[0]?.star_count) || 0),
 				tags: updated.rows[0]?.tags,
+				genres: updated.rows[0]?.genres,
 			};
 		});
 
@@ -5270,6 +6726,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const delta = starred ? 3 : -3;
 			this._adjustUserKeywordAffinitiesForTags(this.pool, uId, tags, delta)
 				.then(() => this._affinityCache?.delete(uId))
+				.catch(() => {});
+		}
+		if (starred || unstarred) {
+			const delta = starred ? 3 : -3;
+			this._adjustUserGenreAffinitiesForGenres(this.pool, uId, genres, delta)
+				.then(() => this._genreAffinityCache?.delete(uId))
 				.catch(() => {});
 		}
 		this._reactionCache?.delete(uId);
@@ -5353,6 +6815,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY pp.created_at DESC`,
 			[Number(userId)],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -5438,19 +6901,29 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY r.created_at DESC`,
 			[Number(userId)],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
-	async getRepostsOfPost(postId, limit = 50) {
+	async hasRepostedPost(userId, postId) {
+		const { rows } = await this.pool.query(
+			'SELECT 1 AS hit FROM reposts WHERE user_id = $1 AND post_id = $2 LIMIT 1',
+			[Number(userId), Number(postId)],
+		);
+		return rows.length > 0;
+	}
+
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
 			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, r.created_at as reposted_at
 			 FROM reposts r
 			 JOIN users u ON u.id = r.user_id
 			 WHERE r.post_id = $1
 			 ORDER BY r.created_at DESC
-			 LIMIT $2`,
-			[Number(postId), safeLimit],
+			 LIMIT $2 OFFSET $3`,
+			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
 			user_id: Number(r.user_id),
@@ -5465,16 +6938,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getLikesOfPost(postId, limit = 50) {
+	async getLikesOfPost(postId, limit = 50, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
 			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, l.created_at as liked_at
 			 FROM likes l
 			 JOIN users u ON u.id = l.user_id
 			 WHERE l.post_id = $1
 			 ORDER BY l.created_at DESC
-			 LIMIT $2`,
-			[Number(postId), safeLimit],
+			 LIMIT $2 OFFSET $3`,
+			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
 			user_id: Number(r.user_id),
@@ -5513,15 +6987,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getQuotesOfPost(postId, limit = 50) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
 			`SELECT * FROM posts
 			 WHERE repost_to = $1 AND content IS NOT NULL AND content != ''
 			 ORDER BY created_at DESC
-			 LIMIT $2`,
-			[Number(postId), safeLimit],
+			 LIMIT $2 OFFSET $3`,
+			[Number(postId), safeLimit, safeOffset],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -5741,8 +7217,8 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getGroupDmVisibilityDataForUser(userId) {
 		return this._cachedGroupDmRead(`visibility:${Number(userId)}`, async () => {
 			const { rows } = await this.pool.query(
-				`SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[]`,
-				[Number(userId)],
+				`SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
+				[Number(userId), String(userId)],
 			);
 			return rows.map((row) => ({
 				id: String(row.id),
@@ -5765,6 +7241,130 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(dmId)],
 		);
 		return normalizeGroupDmRow(rows[0] || null);
+	}
+
+	// 会話の窓取得用メタ情報。post 全件は読まず、件数だけを返す。
+	// forCall の場合は通話の参加判定に要る列だけを読み、読み取りキャッシュに相乗りする。
+	async getGroupDmWindowMeta(dmId, { forCall = false } = {}) {
+		if (!dmId) return null;
+		if (forCall) {
+			return this._cachedGroupDmRead(`callmeta:${String(dmId)}`, async () => {
+				let row;
+				try {
+					({ rows: [row] } = await this.pool.query(
+						`SELECT id, host_id, title, member, unread, time, created_at, state_version, message_count
+						   FROM group_dms WHERE id = $1 LIMIT 1`,
+						[String(dmId)],
+					));
+				} catch (error) {
+					if (!isMissingGroupDmSummaryColumn(error)) throw error;
+					({ rows: [row] } = await this.pool.query(
+						`SELECT id, host_id, title, member, unread, time, created_at, state_version
+						   FROM group_dms WHERE id = $1 LIMIT 1`,
+						[String(dmId)],
+					));
+					if (row) row.message_count = 0;
+				}
+				if (!row) return null;
+				return normalizeGroupDmRow({ ...row, post: undefined, latest_message: null });
+			});
+		}
+		let row;
+		try {
+			({ rows: [row] } = await this.pool.query(
+				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version,
+				        message_count, jsonb_array_length(post) AS total_count
+				   FROM group_dms WHERE id = $1 LIMIT 1`,
+				[String(dmId)],
+			));
+		} catch (error) {
+			if (!isMissingGroupDmSummaryColumn(error)) throw error;
+			({ rows: [row] } = await this.pool.query(
+				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version,
+				        jsonb_array_length(post) AS total_count
+				   FROM group_dms WHERE id = $1 LIMIT 1`,
+				[String(dmId)],
+			));
+			if (row) row.message_count = row.total_count;
+		}
+		if (!row) return null;
+		const dm = normalizeGroupDmRow({ ...row, post: undefined, latest_message: null });
+		dm.total_count = Number(row.total_count) || 0;
+		return dm;
+	}
+
+	// post 配列の [start, end]（両端含む）の範囲だけを返す。
+	async getGroupDmMessageSlice(dmId, start, end) {
+		const s = Math.max(0, Math.floor(Number(start)) || 0);
+		const e = Math.floor(Number(end));
+		if (!Number.isFinite(e) || e < s) return [];
+		const { rows } = await this.pool.query(
+			`SELECT jsonb_path_query_array(post, '$[${s} to ${e}]') AS slice FROM group_dms WHERE id = $1`,
+			[String(dmId)],
+		);
+		return Array.isArray(rows[0]?.slice) ? rows[0].slice : [];
+	}
+
+	// 全メッセージの userid 値（重複あり、順序保持）を返す。著者集合の判定用。
+	// start/end 指定時はその範囲（両端含む）の分だけを返す。
+	async getGroupDmAuthorIds(dmId, start = null, end = null) {
+		let path = '$[*].userid';
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return [];
+			path = `$[${s} to ${e}].userid`;
+		}
+		const { rows } = await this.pool.query(
+			`SELECT jsonb_path_query_array(post, '${path}') AS ids FROM group_dms WHERE id = $1`,
+			[String(dmId)],
+		);
+		return Array.isArray(rows[0]?.ids) ? rows[0].ids : [];
+	}
+
+	// 指定 ID のうち会話内に実在するものの集合を返す。
+	async getGroupDmExistingMessageIds(dmId, messageIds) {
+		const ids = [...new Set((messageIds || []).map(String))];
+		const existing = new Set();
+		if (ids.length === 0) return existing;
+		if (ids.length > 32) {
+			const { rows } = await this.pool.query(
+				`SELECT DISTINCT e->>'id' AS id FROM group_dms, jsonb_array_elements(post) e
+				  WHERE group_dms.id = $1 AND (e->>'id') = ANY($2::text[])`,
+				[String(dmId), ids],
+			);
+			for (const row of rows) existing.add(row.id);
+			return existing;
+		}
+		await Promise.all(ids.map(async (messageId) => {
+			const { rows } = await this.pool.query(
+				`SELECT jsonb_path_exists(post, '$[*] ? (@.id == $x)', $2::jsonb) AS ex FROM group_dms WHERE id = $1`,
+				[String(dmId), JSON.stringify({ x: messageId })],
+			);
+			if (rows[0]?.ex) existing.add(messageId);
+		}));
+		return existing;
+	}
+
+	// メッセージ ID の配列内位置（0始まり）。無ければ -1。
+	async getGroupDmMessageIndex(dmId, messageId) {
+		const { rows } = await this.pool.query(
+			`SELECT (ord - 1)::int AS idx FROM group_dms, jsonb_array_elements(post) WITH ORDINALITY AS t(e, ord)
+			  WHERE group_dms.id = $1 AND (e->>'id') = $2 LIMIT 1`,
+			[String(dmId), String(messageId)],
+		);
+		return rows[0] ? Number(rows[0].idx) : -1;
+	}
+
+	// 対象ユーザーをブロックしているユーザーの ID 一覧。
+	async getBlockerUserIds(userId) {
+		const uid = Number(userId);
+		if (!Number.isInteger(uid) || uid < 0) return [];
+		const { rows } = await this.pool.query(
+			'SELECT id FROM users WHERE "block" @> $1::jsonb OR "block" @> $2::jsonb',
+			[JSON.stringify([uid]), JSON.stringify([String(uid)])],
+		);
+		return rows.map((row) => Number(row.id));
 	}
 
 	async createGroupDm(dmData) {
@@ -5952,15 +7552,10 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getGroupDmUnreadCounts(userId) {
 		return this._cachedGroupDmRead(`unread-counts:${Number(userId)}`, async () => {
 			const { rows } = await this.pool.query(
-				'SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[]',
-				[Number(userId)],
+				`SELECT id, COALESCE((unread ->> $2)::int, 0) AS unread_count FROM group_dms WHERE member @> ARRAY[$1]::int[]`,
+				[Number(userId), String(userId)],
 			);
-			const counts = [];
-			for (const r of rows) {
-				const unread = typeof r.unread === 'object' && r.unread !== null ? r.unread : parseJsonSafe(r.unread, {});
-				counts.push({ dm_id: r.id, unread_count: Number(unread[String(userId)] || 0) });
-			}
-			return counts;
+			return rows.map((r) => ({ dm_id: r.id, unread_count: Number(r.unread_count || 0) }));
 		});
 	}
 
@@ -6152,11 +7747,14 @@ class PostgresAdapter extends DatabaseAdapter {
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
 				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL) AS post_count,
-				(SELECT COUNT(*)::int FROM posts
-					WHERE user_id = $1 AND group_id IS NULL
-						AND attachments IS NOT NULL
-						AND jsonb_typeof(attachments) = 'array'
-						AND jsonb_array_length(attachments) > 0) AS media_count,
+				(SELECT COUNT(*)::int FROM posts p
+					WHERE p.user_id = $1 AND p.group_id IS NULL
+						AND p.attachments IS NOT NULL
+						AND jsonb_typeof(p.attachments) = 'array'
+						AND EXISTS (
+							SELECT 1 FROM jsonb_array_elements(p.attachments) AS attachment(file)
+							WHERE COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')
+						)) AS media_count,
 				(SELECT post_id FROM pinned_posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1) AS pinned_post_id,
 				COALESCE((
 					SELECT jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data))
@@ -6375,35 +7973,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 		const now = notificationData.createdAt ? toIsoString(notificationData.createdAt) : new Date().toISOString();
 		const hasExplicitId = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0;
+		const userId = Number(notificationData.userId);
+		const type = String(notificationData.type);
+		const fromUserId = notificationData.fromUserId != null ? Number(notificationData.fromUserId) : null;
+		const postId = target?.kind === 'post' ? Number(target.id) : (notificationData.postId != null ? Number(notificationData.postId) : null);
 
-		const values = [
-			Number(notificationData.userId),
-			String(notificationData.type),
-			notificationData.fromUserId != null ? Number(notificationData.fromUserId) : null,
-			target?.kind === 'post' ? Number(target.id) : (notificationData.postId != null ? Number(notificationData.postId) : null),
-			target ? JSON.stringify(target) : null,
-			typeof notificationData.message === 'string' ? notificationData.message : null,
-			now,
-		];
-
-		const insertQuery = hasExplicitId
-			? `INSERT INTO notifications
-				 (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-				 VALUES ($8, $1, $2, $3, $4, $5::jsonb, $6, false, false, $7)
-			   RETURNING *`
-			: `INSERT INTO notifications
-				 (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-				 VALUES ($1, $2, $3, $4, $5::jsonb, $6, false, false, $7)
-			   RETURNING *`;
-
-		if (hasExplicitId) {
-			values.push(Number(notificationData.id));
-		}
-
-		const { rows } = await this.pool.query(insertQuery, values);
-		const row = rows[0];
-		if (!row) return null;
-		return {
+		const mapRow = (row) => ({
 			id: Number(row.id),
 			userId: Number(row.user_id),
 			user_id: Number(row.user_id),
@@ -6413,17 +7988,114 @@ class PostgresAdapter extends DatabaseAdapter {
 			postId: row.post_id != null ? Number(row.post_id) : null,
 			post_id: row.post_id != null ? Number(row.post_id) : null,
 			target: parseJsonSafe(row.target, null),
+			actors: normalizeNotificationActors(row.actors),
+			actorCount: row.actor_count != null ? Number(row.actor_count) : null,
+			actor_count: row.actor_count != null ? Number(row.actor_count) : null,
 			message: row.message || null,
 			read: Boolean(row.read),
 			clicked: Boolean(row.clicked),
 			createdAt: toIsoString(row.created_at),
 			created_at: toIsoString(row.created_at),
-		};
+		});
+
+		// いいね通知は同じポストへの既存の行に集約する。
+		if (!hasExplicitId && type === 'like' && postId != null && fromUserId != null) {
+			const { rows: existingRows } = await this.pool.query(
+				`SELECT * FROM notifications
+				 WHERE user_id = $1 AND type = 'like' AND post_id = $2
+				 ORDER BY created_at DESC, id DESC
+				 LIMIT 1`,
+				[userId, postId],
+			);
+			const existing = existingRows[0];
+			if (existing) {
+				const previousActors = normalizeNotificationActors(existing.actors);
+				const previousCount = existing.actor_count != null
+					? Number(existing.actor_count)
+					: (previousActors.length || (existing.from_user_id != null ? 1 : 0));
+				const merged = mergeNotificationActors(
+					previousActors.length ? previousActors : (existing.from_user_id != null ? [Number(existing.from_user_id)] : []),
+					previousCount,
+					fromUserId,
+				);
+				const { rows } = await this.pool.query(
+					`UPDATE notifications
+					 SET from_user_id = $2, actors = $3::jsonb, actor_count = $4,
+					     read = false, clicked = false, created_at = $5
+					 WHERE id = $1
+					 RETURNING *`,
+					[Number(existing.id), fromUserId, JSON.stringify(merged.actors), merged.actorCount, now],
+				);
+				return rows[0] ? mapRow(rows[0]) : null;
+			}
+		}
+
+		let actors = null;
+		let actorCount = null;
+		if (notificationData.actors != null || notificationData.actorCount != null || notificationData.actor_count != null) {
+			actors = normalizeNotificationActors(notificationData.actors);
+			actorCount = Number(notificationData.actorCount ?? notificationData.actor_count);
+			if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+		} else if (type === 'like' && fromUserId != null) {
+			actors = [fromUserId];
+			actorCount = 1;
+		}
+
+		const values = [
+			userId,
+			type,
+			fromUserId,
+			postId,
+			target ? JSON.stringify(target) : null,
+			typeof notificationData.message === 'string' ? notificationData.message : null,
+			now,
+			actors ? JSON.stringify(actors) : null,
+			actorCount,
+		];
+
+		const insertQuery = hasExplicitId
+			? `INSERT INTO notifications
+				 (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+				 VALUES ($10, $1, $2, $3, $4, $5::jsonb, $6, false, false, $7, $8::jsonb, $9)
+			   RETURNING *`
+			: `INSERT INTO notifications
+				 (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+				 VALUES ($1, $2, $3, $4, $5::jsonb, $6, false, false, $7, $8::jsonb, $9)
+			   RETURNING *`;
+
+		if (hasExplicitId) {
+			values.push(Number(notificationData.id));
+		}
+
+		const { rows } = await this.pool.query(insertQuery, values);
+		const row = rows[0];
+		if (!row) return null;
+		return mapRow(row);
 	}
 
-	async getNotifications(userId, limit = 50, offset = 0) {
+	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
+		const values = [Number(userId)];
+		let where = 'n.user_id = $1';
+		const types = Array.isArray(filters?.types)
+			? [...new Set(filters.types.filter((type) => typeof type === 'string' && type))]
+			: [];
+		if (types.length) {
+			values.push(types);
+			where += ` AND n.type = ANY($${values.length})`;
+		}
+		const fromUserIds = Array.isArray(filters?.fromUserIds)
+			? [...new Set(filters.fromUserIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))]
+			: [];
+		if (fromUserIds.length) {
+			values.push(fromUserIds);
+			const idsParam = values.length;
+			values.push(fromUserIds.map(String));
+			where += ` AND (n.from_user_id = ANY($${idsParam})
+				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(n.actors) AS a(v) WHERE a.v = ANY($${values.length})))`;
+		}
+		values.push(safeLimit, safeOffset);
 		const { rows } = await this.pool.query(
 			`SELECT n.*,
 			        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
@@ -6431,10 +8103,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			 FROM notifications n
 			 LEFT JOIN users u ON u.id = n.from_user_id
 			 LEFT JOIN posts p ON p.id = n.post_id
-			 WHERE n.user_id = $1
+			 WHERE ${where}
 			 ORDER BY n.created_at DESC, n.id DESC
-			 LIMIT $2 OFFSET $3`,
-			[Number(userId), safeLimit, safeOffset],
+			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
 		);
 		return rows.map((r) => {
 			const fromUser = r.from_user_id != null ? {
@@ -6465,6 +8137,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				post_id: r.post_id != null ? Number(r.post_id) : null,
 				targetPost,
 				target: parseJsonSafe(r.target, null),
+				actors: normalizeNotificationActors(r.actors),
+				actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+				actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 				message: r.message || null,
 				read: Boolean(r.read),
 				clicked: Boolean(r.clicked),
@@ -6507,6 +8182,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			postId: r.post_id != null ? Number(r.post_id) : null,
 			post_id: r.post_id != null ? Number(r.post_id) : null,
 			target: parseJsonSafe(r.target, null),
+			actors: normalizeNotificationActors(r.actors),
+			actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+			actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 			message: r.message || null,
 			read: Boolean(r.read),
 			clicked: Boolean(r.clicked),
@@ -6529,6 +8207,16 @@ class PostgresAdapter extends DatabaseAdapter {
 			[Number(userId)],
 		);
 		return { success: true };
+	}
+
+	async markNotificationsAsReadByPostId(userId, postId) {
+		const { rowCount } = await this.pool.query(
+			`UPDATE notifications SET read = true, clicked = true
+			 WHERE user_id = $1 AND (read = false OR clicked = false)
+			   AND (post_id = $2 OR post_id IN (SELECT id FROM posts WHERE reply_to = $2 OR repost_to = $2))`,
+			[Number(userId), Number(postId)],
+		);
+		return rowCount;
 	}
 
 	async deleteNotification(notificationId) {
@@ -6634,15 +8322,41 @@ class PostgresAdapter extends DatabaseAdapter {
 		const status = options.status || 'assigned';
 		const limit = Math.max(1, Math.min(Number(options.limit) || 50, 100));
 		const offset = Math.max(0, Number(options.offset) || 0);
+		const targetKind = options.targetKind ? String(options.targetKind) : null;
+		const groupId = options.groupId != null ? String(options.groupId) : null;
 		const { rows } = await this.pool.query(
 			`SELECT * FROM moderation_reports
 			 WHERE assigned_admin_id = $1
 			   AND ($2::text IS NULL OR status = $2)
+			   AND ($5::text IS NULL OR target_kind = $5)
+			   AND ($6::text IS NULL OR COALESCE(target_snapshot->'post'->>'groupId', '') = $6)
 			 ORDER BY COALESCE(assigned_at, created_at) DESC, id DESC
 			 LIMIT $3 OFFSET $4`,
-			[Number(adminId), status || null, limit, offset],
+			[Number(adminId), status || null, limit, offset, targetKind, groupId],
 		);
 		return rows.map(normalizeModerationReportRow);
+	}
+
+	async getModerationReportSummaryForAdmin(adminId, options = {}) {
+		const status = options.status || 'assigned';
+		const { rows } = await this.pool.query(
+			`SELECT target_kind, COALESCE(target_snapshot->'post'->>'groupId', '') AS group_id, COUNT(*)::int AS total
+			 FROM moderation_reports
+			 WHERE assigned_admin_id = $1 AND ($2::text IS NULL OR status = $2)
+			 GROUP BY target_kind, group_id`,
+			[Number(adminId), status || null],
+		);
+		const byTargetKind = {};
+		const byGroup = {};
+		let total = 0;
+		for (const row of rows) {
+			const n = Number(row.total || 0);
+			total += n;
+			byTargetKind[row.target_kind || ''] = (byTargetKind[row.target_kind || ''] || 0) + n;
+			const key = row.group_id || '';
+			byGroup[key] = (byGroup[key] || 0) + n;
+		}
+		return { total, by_target_kind: byTargetKind, by_group: byGroup };
 	}
 
 	async getModerationAdminWorkloads(excludedAdminIds = []) {
@@ -6721,23 +8435,33 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 	}
 
-	async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null) {
+	async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null, limit = 100) {
 		const cutoffIso = toIsoString(cutoff);
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 100));
 		// lease は SQL 側で除外する。JS フィルタだと read→assign の窓で再割り当てが走り二重対応が残る。
 		const claimClause = claimStaleBeforeIso == null || claimStaleBeforeIso === ''
 			? ''
 			: 'AND (claimed_at IS NULL OR claimed_at <= $2::timestamptz)';
 		const values = claimClause
-			? [cutoffIso, toIsoString(claimStaleBeforeIso)]
-			: [cutoffIso];
+			? [cutoffIso, toIsoString(claimStaleBeforeIso), safeLimit]
+			: [cutoffIso, safeLimit];
 		const { rows } = await this.pool.query(
 			`SELECT * FROM moderation_reports
 			 WHERE status = 'assigned' AND assigned_at IS NOT NULL AND assigned_at <= $1::timestamptz
 			 ${claimClause}
-			 ORDER BY assigned_at ASC`,
+			 ORDER BY assigned_at ASC LIMIT $${values.length}`,
 			values,
 		);
 		return rows.map(normalizeModerationReportRow);
+	}
+
+	async countModerationReportsForAdmin(adminId, status = 'assigned') {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int AS count FROM moderation_reports
+			 WHERE assigned_admin_id = $1 AND ($2::text IS NULL OR status = $2)`,
+			[Number(adminId), status || null],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	async getUnassignedModerationReports(limit = 100) {
@@ -6830,7 +8554,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(
 			`SELECT endpoint, expiration_time, p256dh, auth, session_token
 			 FROM push_subscriptions
-			 WHERE user_id = $1`,
+			 WHERE user_id = $1
+			 ORDER BY created_at DESC
+			 LIMIT 200`,
 			[Number(userId)],
 		);
 		return rows.map((row) => ({
@@ -7011,6 +8737,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				postId: r.post_id != null ? Number(r.post_id) : null,
 				post_id: r.post_id != null ? Number(r.post_id) : null,
 				target: parseJsonSafe(r.target, null),
+				actors: normalizeNotificationActors(r.actors),
+				actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+				actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 				message: r.message || null,
 				read: Boolean(r.read),
 				clicked: Boolean(r.clicked),
@@ -7094,79 +8823,49 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
+	// 順位の分布は種別ごとに全ユーザー共通なので、60秒キャッシュして共有する。
+	async _getRankingDistribution(type) {
+		if (!this._rankingDistributionCache) this._rankingDistributionCache = new Map();
+		const cached = this._rankingDistributionCache.get(type);
+		if (cached && cached.expiresAt > Date.now()) return cached.counts;
+		const distributionSql = {
+			followers: 'SELECT COUNT(*)::int AS c FROM follows GROUP BY following_id',
+			posts: 'SELECT COUNT(*)::int AS c FROM posts WHERE group_id IS NULL GROUP BY user_id',
+			likes: 'SELECT COALESCE(SUM(like_count), 0)::int AS c FROM posts GROUP BY user_id',
+			stars: 'SELECT COALESCE(SUM(star_count), 0)::int AS c FROM posts GROUP BY user_id',
+		}[type];
+		const { rows } = await this.pool.query(distributionSql);
+		const counts = rows.map((row) => Number(row.c) || 0).sort((a, b) => b - a);
+		this._rankingDistributionCache.set(type, { counts, expiresAt: Date.now() + 60000 });
+		return counts;
+	}
+
 	async getUserRanking(type, userId) {
 		const targetId = Number(userId);
-		let query;
-		if (type === 'followers') {
-			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt FROM follows WHERE following_id = $1
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT following_id, COUNT(*)::int AS c
-					FROM follows
-					GROUP BY following_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS follower_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else if (type === 'posts') {
-			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt FROM posts WHERE user_id = $1 AND group_id IS NULL
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT user_id, COUNT(*)::int AS c
-					FROM posts
-					WHERE group_id IS NULL
-					GROUP BY user_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS post_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else if (type === 'likes') {
-			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt
-				FROM likes l JOIN posts p ON p.id = l.post_id
-				WHERE p.user_id = $1
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT p.user_id, COUNT(*)::int AS c
-					FROM likes l JOIN posts p ON p.id = l.post_id
-					GROUP BY p.user_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS like_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else if (type === 'stars') {
-			query = `WITH my_count AS (
-				SELECT COUNT(*)::int AS cnt
-				FROM stars s JOIN posts p ON p.id = s.post_id
-				WHERE p.user_id = $1
-			), higher AS (
-				SELECT COUNT(*)::int AS rank_offset
-				FROM (
-					SELECT p.user_id, COUNT(*)::int AS c
-					FROM stars s JOIN posts p ON p.id = s.post_id
-					GROUP BY p.user_id
-					HAVING COUNT(*)::int > (SELECT cnt FROM my_count)
-				) h
-			)
-			SELECT (SELECT cnt FROM my_count) AS star_count,
-			       (SELECT rank_offset + 1 FROM higher) AS rank`;
-		} else {
-			throw new Error('Invalid ranking type');
+		const myCountSql = {
+			followers: 'SELECT COUNT(*)::int AS cnt FROM follows WHERE following_id = $1',
+			posts: 'SELECT COUNT(*)::int AS cnt FROM posts WHERE user_id = $1 AND group_id IS NULL',
+			likes: 'SELECT COALESCE(SUM(like_count), 0)::int AS cnt FROM posts WHERE user_id = $1',
+			stars: 'SELECT COALESCE(SUM(star_count), 0)::int AS cnt FROM posts WHERE user_id = $1',
+		}[type];
+		if (!myCountSql) throw new Error('Invalid ranking type');
+		const [{ rows }, counts] = await Promise.all([
+			this.pool.query(myCountSql, [targetId]),
+			this._getRankingDistribution(type),
+		]);
+		const myCount = Number(rows[0]?.cnt || 0);
+		let lo = 0;
+		let hi = counts.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (counts[mid] > myCount) lo = mid + 1;
+			else hi = mid;
 		}
-		const { rows } = await this.pool.query(query, [targetId]);
 		const metricField = type === 'followers' ? 'follower_count' : (type === 'posts' ? 'post_count' : (type === 'likes' ? 'like_count' : 'star_count'));
-		return rows[0] ? {
-			rank: Number(rows[0].rank || 1),
-			[metricField]: Number(rows[0][metricField] || 0),
-		} : { rank: null, [metricField]: 0 };
+		return {
+			rank: lo + 1,
+			[metricField]: myCount,
+		};
 	}
 
 	// ==================== Logs ====================
@@ -7201,11 +8900,19 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getUserPostSubscribers(authorUserId) {
+		const authorKey = String(authorUserId);
 		const { rows } = await this.pool.query(
 			`SELECT id, settings->'user_notifications'->>$1 AS mode
 			 FROM users
-			 WHERE settings->'user_notifications'->>$1 IN ('important', 'media', 'all')`,
-			[String(authorUserId)],
+			 WHERE (settings->'user_notifications') @> $2::jsonb
+			    OR (settings->'user_notifications') @> $3::jsonb
+			    OR (settings->'user_notifications') @> $4::jsonb`,
+			[
+				authorKey,
+				JSON.stringify({ [authorKey]: 'important' }),
+				JSON.stringify({ [authorKey]: 'media' }),
+				JSON.stringify({ [authorKey]: 'all' }),
+			],
 		);
 		return rows.map((r) => ({
 			userId: Number(r.id),
@@ -7636,11 +9343,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._formatNote(rows[0], summary, tags, currentUserId);
 	}
 
-	async listNotesByPost(postId, currentUserId = null) {
+	async listNotesByPost(postId, currentUserId = null, { limit = 100, offset = 0 } = {}) {
 		const pId = Number(postId);
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows: noteRows } = await this.pool.query(
-			'SELECT * FROM community_notes WHERE post_id = $1 ORDER BY created_at DESC',
-			[pId],
+			'SELECT * FROM community_notes WHERE post_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+			[pId, safeLimit, safeOffset],
 		);
 		if (noteRows.length === 0) return [];
 		const noteIds = noteRows.map((r) => Number(r.id));
@@ -7884,6 +9593,51 @@ class PostgresAdapter extends DatabaseAdapter {
 				notified: Boolean(r.notified),
 				createdAt: toIsoString(r.created_at),
 			}));
+	}
+
+	async listNoteDistributionsByUserForNotes(userId, noteIds) {
+		const ids = [...new Set((noteIds || []).map(Number).filter(Number.isSafeInteger))];
+		if (ids.length === 0) return [];
+		const { rows } = await this.pool.query('SELECT note_id, user_id FROM note_distribution WHERE user_id=$1 AND note_id = ANY($2::int[])', [Number(userId), ids]);
+		return rows.map((r) => ({ noteId: Number(r.note_id), userId: Number(r.user_id) }));
+	}
+
+	async getNoteDistributionSummaryByNote(noteId) {
+		const { rows } = await this.pool.query('SELECT user_id FROM note_distribution WHERE note_id=$1', [Number(noteId)]);
+		const userIds = rows.map((r) => Number(r.user_id)).filter(Number.isSafeInteger);
+		return { count: userIds.length, userIds };
+	}
+
+	async hasUserEngagedWithPost(postId, userId) {
+		const { rows } = await this.pool.query(
+			`SELECT 1 AS hit FROM (
+				SELECT user_id FROM likes WHERE post_id = $1 AND user_id = $2
+				UNION SELECT user_id FROM stars WHERE post_id = $1 AND user_id = $2
+				UNION SELECT user_id FROM reposts WHERE post_id = $1 AND user_id = $2
+				UNION SELECT user_id FROM posts WHERE reply_to = $1 AND user_id = $2
+			) engaged LIMIT 1`,
+			[Number(postId), Number(userId)],
+		);
+		return rows.length > 0;
+	}
+
+	async getCommonFollowIds(userId, otherUserId) {
+		const data = await this.getCommonFollowData(userId, otherUserId);
+		return data.commonIds;
+	}
+
+	async getCommonFollowData(userId, otherUserId) {
+		const { rows } = await this.pool.query(
+			`SELECT f1.following_id FROM follows f1 JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = $2 WHERE f1.follower_id = $1`,
+			[Number(userId), Number(otherUserId)],
+		);
+		const commonIds = rows.map((r) => Number(r.following_id)).filter(Number.isSafeInteger);
+		const { rows: counts } = await this.pool.query(
+			'SELECT follower_id, COUNT(*)::int AS total FROM follows WHERE follower_id = ANY($1::int[]) GROUP BY follower_id',
+			[[Number(userId), Number(otherUserId)]],
+		);
+		const totals = new Map(counts.map((r) => [Number(r.follower_id), Number(r.total)]));
+		return { commonIds, userCount: totals.get(Number(userId)) || 0, authorCount: totals.get(Number(otherUserId)) || 0 };
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {

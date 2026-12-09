@@ -107,7 +107,7 @@ test('PG の著者プロジェクションは shadow を含み、値が伝わる
   const authors = await adapter.getPostAuthorsByIds([7]);
   assert.equal(authors.length, 1);
   assert.equal(authors[0].shadow, true);
-  assert.ok(/shadow/.test(calls[0].sql), 'SELECT に shadow 列が含まれる');
+  assert.ok(calls.some((c) => /FROM users/.test(c.sql) && (/SELECT \*/.test(c.sql) || /shadow/.test(c.sql))), 'shadow を含む形でユーザーを取得する');
 });
 
 test('PG の setUserStatus は shadow 未指定で既存の除外を上書きしない', async () => {

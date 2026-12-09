@@ -159,12 +159,17 @@ async function normalizeImageUpload(params, configuredOptions = {}) {
 
   try {
     const output = await encodeCompressedWebp(input, options, isAnimated);
+    const outputMetadata = await sharp(output).metadata().catch(() => null);
     return {
       ...params,
       file: output,
       originalFileName: params.originalFileName || params.fileName || 'image',
       fileName: `${String(params.fileName || 'image').replace(/\.[A-Za-z0-9]{1,10}$/, '') || 'image'}.webp`,
       contentType: 'image/webp',
+      ...(Number.isInteger(outputMetadata?.width) && outputMetadata.width > 0
+        && Number.isInteger(outputMetadata?.height) && outputMetadata.height > 0
+        ? { width: outputMetadata.width, height: outputMetadata.height }
+        : {}),
     };
   } catch (error) {
     if (error instanceof ImageUploadError) throw error;

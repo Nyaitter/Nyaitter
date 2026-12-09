@@ -151,7 +151,7 @@ function dmState(dm) {
 	};
 }
 
-async function buildDmPayload(db, dms, userId, { includePosts = true } = {}) {
+async function buildDmPayload(db, dms, userId, { includePosts = true, messageLimit = null, messageBefore = null } = {}) {
 	const memberIds = [...new Set((dms || []).flatMap((dm) => dm.member || []))];
 	let users = [];
 	let usersFetchSucceeded = true;
@@ -189,6 +189,8 @@ async function buildDmPayload(db, dms, userId, { includePosts = true } = {}) {
 			}
 			return serializeGroupDm(db, source, userId, {
 				includePosts,
+				messageLimit,
+				messageBefore,
 				usersById,
 				iconMemberIds: rankMembers
 					? rankMembers((source.member || []).filter((id) => Number(id) !== Number(userId)), 3)
@@ -556,7 +558,7 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
 	const authorIds = rawMessages.map((message) => Number(message?.userid)).filter(Number.isInteger);
@@ -583,6 +585,18 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 			return serialized;
 		});
 	const latestMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+	let windowedMessages = messages;
+	let hasMoreMessages = false;
+	if (includePosts && messageLimit != null) {
+		let eligible = messages;
+		if (messageBefore != null && messageBefore !== '') {
+			const beforeIndex = eligible.findIndex((m) => String(m.id) === String(messageBefore));
+			if (beforeIndex >= 0) eligible = eligible.slice(0, beforeIndex);
+		}
+		const safeLimit = Math.min(Math.max(Number(messageLimit) || 30, 1), 100);
+		hasMoreMessages = eligible.length > safeLimit;
+		windowedMessages = eligible.slice(-safeLimit);
+	}
 	const unreadCount = Number(
 		dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0,
 	);
@@ -612,7 +626,8 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		host_id: dm.host_id,
 		...(dm.state_version == null ? {} : { state_version: String(dm.state_version) }),
 		created_at: dm.created_at || dm.createdAt || dm.time || null,
-		post: includePosts ? messages : [],
+		post: includePosts ? windowedMessages : [],
+		...(includePosts && messageLimit != null ? { has_more_messages: hasMoreMessages } : {}),
 		message_count: messageCount,
 		latest_message: includePosts ? null : (latestMessage ? {
 			id: latestMessage.id,
@@ -626,6 +641,194 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		} : null),
 		// ブロックした相手の未読数から、メッセージの存在を推測できないようにする。
 		unread_count: blockedMemberIds.size > 0 || isPending ? 0 : unreadCount,
+	};
+}
+
+// 会話の窓だけを取得して serializeGroupDm(includePosts=true, messageLimit 指定時)と
+// 同じ応答を作る。アダプタが窓取得に対応していない場合は呼び出し側が従来経路を使う。
+async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, messageBefore = null, usersById = null, iconMemberIds = undefined } = {}) {
+	const safeLimit = Math.min(Math.max(Number(messageLimit) || 30, 1), 100);
+	const totalRawCount = Number(meta.total_count) || 0;
+
+	const blockedMemberIds = new Set(
+		[...(await getBlockedDmMemberIds(db, userId, meta.member || [], usersById))].map(Number),
+	);
+	// メンバーでない著者とのブロック関係は、閲覧者とブロック関係にあるユーザー全体
+	// （閲覧者のブロック一覧と、閲覧者をブロックしているユーザー）との積集合で決まる。
+	const candidateIds = new Set();
+	let viewerUser = usersById instanceof Map ? usersById.get(Number(userId)) : null;
+	if (!viewerUser && typeof db.getUserById === 'function') {
+		try { viewerUser = await db.getUserById(userId); } catch (_) { viewerUser = null; }
+	}
+	if (viewerUser) {
+		for (const id of normalizeBlockList(viewerUser.block, userId)) candidateIds.add(id);
+	}
+	if (typeof db.getBlockerUserIds === 'function') {
+		try {
+			for (const id of await db.getBlockerUserIds(userId)) candidateIds.add(Number(id));
+		} catch (_) {
+			// ブロック側一覧が取れない場合は著者側の判定を従来経路に委ねられないため、
+			// 候補なしとはせず全著者で個別確認する。
+			candidateIds.clear();
+			const authorIds = await db.getGroupDmAuthorIds(meta.id);
+			for (const value of authorIds || []) {
+				const id = Number(value);
+				if (Number.isInteger(id)) candidateIds.add(id);
+			}
+		}
+	}
+	candidateIds.delete(Number(userId));
+	for (const memberId of meta.member || []) candidateIds.delete(Number(memberId));
+	let allAuthorIds = null;
+	const fetchAllAuthorIds = async () => {
+		if (allAuthorIds === null) {
+			allAuthorIds = await db.getGroupDmAuthorIds(meta.id);
+		}
+		return allAuthorIds;
+	};
+	if (candidateIds.size > 0) {
+		const authorIds = await fetchAllAuthorIds();
+		const authorSet = new Set((authorIds || []).map((value) => Number(value)).filter(Number.isInteger));
+		for (const candidateId of candidateIds) {
+			if (!authorSet.has(candidateId)) continue;
+			if (await hasBlockRelationship(db, userId, candidateId)) {
+				blockedMemberIds.add(candidateId);
+			}
+		}
+	}
+	const blocked = blockedMemberIds;
+
+	// before は表示可能なメッセージの中で探す。対象がブロック著者の発言なら切り捨てない。
+	let cutoff = totalRawCount;
+	if (messageBefore != null && messageBefore !== '') {
+		const beforeIndex = await db.getGroupDmMessageIndex(meta.id, messageBefore);
+		if (beforeIndex >= 0) {
+			const [target] = await db.getGroupDmMessageSlice(meta.id, beforeIndex, beforeIndex);
+			if (target && !blocked.has(Number(target?.userid))) {
+				cutoff = beforeIndex;
+			}
+		}
+	}
+
+	let visibleTotal;
+	let eligibleVisibleTotal;
+	if (blocked.size === 0) {
+		visibleTotal = totalRawCount;
+		eligibleVisibleTotal = cutoff;
+	} else {
+		// 表示可能件数は著者 ID 列からブロック著者の件数を引いて求める。
+		const countBlocked = (values) => (values || []).reduce(
+			(sum, value) => sum + (blocked.has(Number(value)) ? 1 : 0), 0,
+		);
+		visibleTotal = totalRawCount - countBlocked(await fetchAllAuthorIds());
+		eligibleVisibleTotal = cutoff === totalRawCount
+			? visibleTotal
+			: cutoff - countBlocked(await db.getGroupDmAuthorIds(meta.id, 0, cutoff - 1));
+	}
+
+	let windowed = [];
+	if (cutoff > 0) {
+		let span = safeLimit;
+		for (;;) {
+			const start = Math.max(0, cutoff - span);
+			const slice = await db.getGroupDmMessageSlice(meta.id, start, cutoff - 1);
+			const visible = [];
+			(slice || []).forEach((message, offset) => {
+				if (!blocked.has(Number(message?.userid))) {
+					visible.push({ message, rawIndex: start + offset });
+				}
+			});
+			windowed = visible.slice(-safeLimit);
+			if (visible.length >= safeLimit || start === 0) break;
+			span *= 4;
+		}
+	}
+
+	const sliceIds = new Set(windowed.map(({ message }) => message?.id));
+	const externalReplyIds = [...new Set(
+		windowed.map(({ message }) => message?.reply_to).filter((value) => value !== undefined && !sliceIds.has(value)),
+	)];
+	const existingIds = new Set(sliceIds);
+	if (externalReplyIds.length > 0) {
+		const found = await db.getGroupDmExistingMessageIds(meta.id, externalReplyIds);
+		for (const id of found || []) existingIds.add(id);
+	}
+
+	const messages = windowed.map(({ message, rawIndex }) => {
+		const { time, createdAt, ...rest } = message || {};
+		const serialized = {
+			...rest,
+			created_at: message?.created_at || createdAt || time || null,
+			read_count: computeSerializedReadCount(meta, message || {}, rawIndex, totalRawCount),
+		};
+		if (serialized.reply_to !== undefined && !existingIds.has(serialized.reply_to)) {
+			delete serialized.reply_to;
+		}
+		return serialized;
+	});
+
+	const unreadCount = Number(
+		meta.unread?.[userId] ?? meta.unread?.[String(userId)] ?? meta.unread_count ?? 0,
+	);
+	const acceptedList = getAcceptedDmMemberIds(meta);
+	const isPending = !acceptedList.includes(Number(userId));
+	const rawMessageCount = Number(meta.message_count);
+	const messageCount = blocked.size > 0
+		? visibleTotal
+		: (meta.message_count !== undefined && meta.message_count !== null && Number.isFinite(rawMessageCount))
+			? rawMessageCount
+			: visibleTotal;
+
+	return {
+		id: meta.id,
+		title: meta.title || '',
+		icon_data: meta.icon_data || null,
+		...(iconMemberIds === undefined ? {} : { icon_member_ids: iconMemberIds }),
+		member: meta.member.slice(),
+		is_accepted: !isPending,
+		is_pending: isPending,
+		host_id: meta.host_id,
+		...(meta.state_version == null ? {} : { state_version: String(meta.state_version) }),
+		created_at: meta.created_at || meta.createdAt || meta.time || null,
+		post: messages,
+		has_more_messages: eligibleVisibleTotal > safeLimit,
+		message_count: messageCount,
+		latest_message: null,
+		unread_count: blocked.size > 0 || isPending ? 0 : unreadCount,
+	};
+}
+
+async function buildDmWindowPayload(db, meta, userId, { messageLimit = null, messageBefore = null } = {}) {
+	const memberIds = [...new Set(meta.member || [])];
+	let users = [];
+	let usersFetchSucceeded = true;
+	if (memberIds.length > 0) {
+		try {
+			users = db.getUsersByIds
+				? await db.getUsersByIds(memberIds)
+				: await Promise.all(memberIds.map((id) => db.getUserById(id)));
+		} catch (_) {
+			users = [];
+			usersFetchSucceeded = false;
+		}
+	}
+	await attachDisplayRanks(db, users);
+	const usersById = usersFetchSucceeded
+		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
+		: null;
+	const rankMembers = await buildMemberRanker(db, userId, memberIds).catch(() => null);
+	const record = await serializeGroupDmWindow(db, meta, userId, {
+		messageLimit,
+		messageBefore,
+		usersById,
+		iconMemberIds: rankMembers
+			? rankMembers((meta.member || []).filter((id) => Number(id) !== Number(userId)), 3)
+			: undefined,
+	});
+	return {
+		dm: [record],
+		members: (users || []).filter(Boolean).map(serializeDmMember),
+		unread_total: Number(record.unread_count || 0),
 	};
 }
 
@@ -675,14 +878,31 @@ router.get({
 	const userId = req.user.id;
 
 	try {
-		const dms = await db.getGroupDmsForUser(userId);
-		const payload = await buildDmPayload(db, dms, userId, { includePosts: false });
+		if (typeof db.getGroupDmUnreadCounts !== 'function') throw new Error('getGroupDmUnreadCounts unavailable');
+		const counts = await db.getGroupDmUnreadCounts(userId);
+		const visibility = typeof db.getGroupDmVisibilityDataForUser === 'function'
+			? await db.getGroupDmVisibilityDataForUser(userId)
+			: [];
+		const visibilityById = new Map((visibility || []).map((dm) => [String(dm.id), dm]));
 		const unreadByDm = {};
-		for (const d of payload.dm) {
-			unreadByDm[d.id] = d.unread_count || 0;
+		let unreadTotal = 0;
+		for (const row of counts || []) {
+			const dmId = row.dm_id ?? row.dmId ?? row.id;
+			let count = Number(row.unread_count ?? row.unreadCount ?? 0) || 0;
+			if (count > 0) {
+				const vis = visibilityById.get(String(dmId));
+				const accepted = vis ? (Array.isArray(vis.accepted) ? vis.accepted.map(Number) : (vis.member || []).map(Number)) : null;
+				if (!vis || (accepted && !accepted.includes(Number(userId)))) {
+					count = 0;
+				} else if (await getBlockedDmMemberIds(db, userId, vis.member || []).then((s) => s.size > 0).catch(() => false)) {
+					count = 0;
+				}
+			}
+			unreadByDm[dmId] = count;
+			unreadTotal += count;
 		}
 		res.json({
-			unread_total: payload.unread_total,
+			unread_total: unreadTotal,
 			unread_by_dm: unreadByDm,
 		});
 	} catch (err) {
@@ -864,6 +1084,29 @@ router.get({
 	const dmId = req.params.dmId;
 
 	try {
+		const messageLimit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
+		const messageBefore = req.query.before ?? null;
+		if (typeof db.getGroupDmWindowMeta === 'function') {
+			let meta = await db.getGroupDmWindowMeta(dmId);
+			if (!meta) {
+				return res.status(404).json({ error: 'DM not found' });
+			}
+			if (!meta.member.includes(userId)) {
+				return res.status(403).json({ error: 'Forbidden' });
+			}
+			if (req.query.mark_read === '1' && getAcceptedDmMemberIds(meta).includes(Number(userId))) {
+				const unreadBefore = Number(meta.unread?.[userId] || 0);
+				// 未読が無い場合は既読化で状態版を進めない（連打による他メンバーの更新妨害を防ぐ）。
+				if (unreadBefore > 0) {
+					await db.markGroupDmRead(dmId, userId);
+					await publishDmUnreadCounts(req, [userId], dmId);
+					const otherMembers = (meta.member || []).filter((id) => Number(id) !== Number(userId));
+					await publishDmReadEvent(req, otherMembers, dmId, userId);
+					meta = await db.getGroupDmWindowMeta(dmId) || meta;
+				}
+			}
+			return res.json(await buildDmWindowPayload(db, meta, userId, { messageLimit, messageBefore }));
+		}
 		const dm = await db.getGroupDm(dmId);
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
@@ -881,9 +1124,9 @@ router.get({
 						await publishDmReadEvent(req, otherMembers, dmId, userId);
 					}
 					const refreshed = await db.getGroupDm(dmId);
-				return res.json(await buildDmPayload(db, [refreshed || dm], userId));
+				return res.json(await buildDmPayload(db, [refreshed || dm], userId, { messageLimit, messageBefore }));
 				}
-		res.json(await buildDmPayload(db, [dm], userId));
+		res.json(await buildDmPayload(db, [dm], userId, { messageLimit, messageBefore }));
 	} catch (err) {
 		console.error('[dm] get error:', err);
 		res.status(500).json({ error: 'DM 取得に失敗しました' });
@@ -1215,7 +1458,15 @@ router.post({
 			return res.status(503).json({ error: 'DM send idempotency is unavailable' });
 		}
 
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		// 送信の可否判定に全履歴は要らない。窓メタが使えるアダプタでは
+		// メタと著者 ID だけで判定し、全履歴の取得と複製を避ける。
+		const useWindowMeta = typeof db.getGroupDmWindowMeta === 'function'
+			&& typeof db.getGroupDmAuthorIds === 'function'
+			&& typeof db.getGroupDmMessageIndex === 'function'
+			&& typeof db.getGroupDmMessageSlice === 'function';
+		const dm = useWindowMeta
+			? await db.getGroupDmWindowMeta(dmId)
+			: structuredClone(await db.getGroupDm(dmId));
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
 		}
@@ -1245,9 +1496,18 @@ router.post({
 
 		const sender = await db.getUserById(userId);
 		await attachDisplayRanks(db, [sender]);
-		const blockedMemberIds = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...(dm.post || []).map((item) => Number(item?.userid)).filter(Number.isInteger)]);
+		const authorIds = useWindowMeta
+			? await db.getGroupDmAuthorIds(dmId)
+			: (dm.post || []).map((item) => Number(item?.userid)).filter(Number.isInteger);
+		const blockedMemberIds = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds]);
 		if (msg.reply_to !== undefined) {
-			const target = (dm.post || []).find((item) => item.id === msg.reply_to);
+			let target;
+			if (useWindowMeta) {
+				const targetIndex = await db.getGroupDmMessageIndex(dmId, msg.reply_to);
+				target = targetIndex >= 0 ? (await db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex))[0] : undefined;
+			} else {
+				target = (dm.post || []).find((item) => item.id === msg.reply_to);
+			}
 			if (!target || target.type !== 'user' || target.deleted || target.deleted_at || blockedMemberIds.has(Number(target.userid))) {
 				return res.status(400).json({ error: 'Reply target is unavailable' });
 			}

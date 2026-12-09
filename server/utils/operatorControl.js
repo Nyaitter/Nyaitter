@@ -47,14 +47,9 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
     // ── ユーザー / 管理者 ──────────────────────────────────────────────────
     if (command.action === 'get-admins') {
       try {
-        let admins = [];
-        if (typeof dbAdapter.getAllUsers === 'function') {
-          const users = await dbAdapter.getAllUsers();
-          admins = users.filter((u) => u.admin === true || u.is_admin === true);
-        } else if (typeof dbAdapter.searchUsers === 'function') {
-          const users = await dbAdapter.searchUsers({ query: '', limit: 1000 });
-          admins = users.filter((u) => u.admin === true || u.is_admin === true);
-        }
+        const admins = typeof dbAdapter.getUsersByFlag === 'function'
+          ? await dbAdapter.getUsersByFlag('admin')
+          : [];
         return { ok: true, admins };
       } catch (err) {
         return { ok: false, error: err.message };
@@ -63,8 +58,10 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
 
     if (command.action === 'list-operator-users') {
       if (!['admin', 'verify'].includes(command.field)) return { ok: false, error: 'Invalid field' };
-      const users = await dbAdapter.getAllUsers();
-      return { ok: true, users: users.filter((user) => user[command.field] === true).map((user) => ({
+      const users = typeof dbAdapter.getUsersByFlag === 'function'
+        ? await dbAdapter.getUsersByFlag(command.field)
+        : [];
+      return { ok: true, users: users.map((user) => ({
         id: Number(user.id), name: user.name, scid: user.scid,
         ...(command.field === 'admin' ? { requests: user.admin_request_excluded ? '対象外' : '対象' } : {}),
       })) };
@@ -295,8 +292,9 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
       if (!managers.pushNotificationService) return { ok: false, error: 'Push service not available' };
       const notification = command.notification || {};
       try {
-        const users = typeof dbAdapter.getAllUsers === 'function' ? await dbAdapter.getAllUsers() : [];
-        const admins = users.filter((user) => user.admin === true || user.is_admin === true);
+        const admins = typeof dbAdapter.getUsersByFlag === 'function'
+          ? await dbAdapter.getUsersByFlag('admin')
+          : [];
         await Promise.all(admins.map((user) => managers.pushNotificationService.sendNotificationToUser(
           user.id,
           notification,

@@ -4,7 +4,8 @@ const config = require('../config');
 const modLog = require('./ModLogService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 
-const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message']);
+const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
+const STRING_TARGET_KINDS = new Set(['dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
 const REPORT_DESCRIPTION_MAX_LENGTH = config.moderation?.descriptionMaxLength || 2000;
 const REPORT_REASSIGN_AFTER_MS = config.moderation?.reassignAfterMs || (24 * 60 * 60 * 1000);
 // 破壊的処理前の lease(claimed_at) が「作業中」と見なされる猶予。この間だけ再割り当てスイープが行を飛ばす。
@@ -106,10 +107,10 @@ class ModerationReportService {
     const reporterId = toSafeInteger(reporterUserId ?? altReporterId, 'reporterUserId');
     const kind = String(targetKind || '');
     if (!REPORT_TARGET_KINDS.has(kind)) throw new Error('targetKind is invalid');
-    const id = ['dm', 'dm_message'].includes(kind)
+    const id = STRING_TARGET_KINDS.has(kind)
       ? String(targetId ?? '').trim()
       : toSafeInteger(targetId, 'targetId', { minimum: kind === 'user' ? 0 : 1 });
-    if (['dm', 'dm_message'].includes(kind) && (!id || id.length > 256)) {
+    if (STRING_TARGET_KINDS.has(kind) && (!id || id.length > 256)) {
       throw new Error('targetId is invalid');
     }
 
@@ -272,12 +273,13 @@ class ModerationReportService {
     };
   }
 
-  async listReports({ status = 'assigned', limit = 50, offset = 0, adminId = null } = {}) {
+  // groupId: null は絞り込みなし、'' はグループ外への絞り込みとしてそのままアダプタへ渡す
+  async listReports({ status = 'assigned', limit = 50, offset = 0, adminId = null, targetKind = null, groupId = null } = {}) {
     let reports;
     if (adminId != null && typeof this.db.listModerationReportsForAdmin === 'function') {
-      reports = await this.db.listModerationReportsForAdmin(adminId, { status, limit, offset });
+      reports = await this.db.listModerationReportsForAdmin(adminId, { status, limit, offset, targetKind, groupId });
     } else if (typeof this.db.listModerationReports === 'function') {
-      reports = await this.db.listModerationReports({ status, limit, offset });
+      reports = await this.db.listModerationReports({ status, limit, offset, targetKind, groupId });
     } else if (typeof this.db.getUnassignedModerationReports === 'function') {
       const unassigned = await this.db.getUnassignedModerationReports(limit + offset);
       reports = unassigned.slice(offset, offset + limit);
@@ -286,6 +288,13 @@ class ModerationReportService {
     }
     for (const report of reports) report.reports = reportEntriesOf(report);
     return reports;
+  }
+
+  async getAssignedReportSummary({ adminId = null, status = 'assigned' } = {}) {
+    if (adminId != null && typeof this.db.getModerationReportSummaryForAdmin === 'function') {
+      return this.db.getModerationReportSummaryForAdmin(adminId, { status });
+    }
+    return { total: 0, by_target_kind: {}, by_group: {} };
   }
 
   async updateReportStatus(reportId, { status, note, action, moderatorId } = {}) {
@@ -332,6 +341,50 @@ class ModerationReportService {
           lock: Boolean(post.lock),
           groupId: post.groupId ?? post.group_id ?? null,
           createdAt: post.createdAt ?? post.created_at ?? null,
+        },
+      };
+    }
+
+    if (targetKind === 'hub_emoji_set') {
+      const set = typeof this.db.getHubEmojiSet === 'function'
+        ? await this.db.getHubEmojiSet(targetId)
+        : null;
+      if (!set) throw new Error('報告対象の絵文字セットが見つかりません');
+      if (Number(set.ownerId) === Number(reporterUserId)) throw new Error('自分の絵文字セットは報告できません');
+      const owner = await this.db.getUserById(Number(set.ownerId));
+      return {
+        subjectUser: snapshotUser(owner),
+        hubEmojiSet: {
+          id: String(set.id),
+          name: set.name || '',
+          summary: set.summary || '',
+          creditSuffix: set.creditSuffix || '',
+          createdAt: set.createdAt ?? null,
+          emojis: (set.emojis || []).map((emoji) => ({
+            id: emoji.id,
+            name: emoji.name || emoji.id,
+            format: emoji.format || '',
+          })),
+        },
+      };
+    }
+
+    if (targetKind === 'hub_theme') {
+      const theme = typeof this.db.getHubTheme === 'function'
+        ? await this.db.getHubTheme(targetId)
+        : null;
+      if (!theme) throw new Error('報告対象のテーマが見つかりません');
+      if (Number(theme.ownerId) === Number(reporterUserId)) throw new Error('自分のテーマは報告できません');
+      const owner = await this.db.getUserById(Number(theme.ownerId));
+      return {
+        subjectUser: snapshotUser(owner),
+        hubTheme: {
+          id: String(theme.id),
+          name: theme.name || '',
+          summary: theme.summary || '',
+          creditSuffix: theme.creditSuffix || '',
+          createdAt: theme.createdAt ?? null,
+          colors: cloneJson(theme.colors, {}),
         },
       };
     }
@@ -394,12 +447,9 @@ class ModerationReportService {
     if (!groupId || typeof this.db.getGroupById !== 'function') return null;
     const group = await this.db.getGroupById(groupId).catch(() => null);
     if (!group) return null;
-    const { listActiveGroupMemberIds, resolveGroupMembership, isAdmin } = require('./GroupService');
-    const memberIds = await listActiveGroupMemberIds(this.db, group.id ?? groupId);
+    const memberIds = await this.db.getGroupMemberIdsWithPermission(group.id ?? groupId, 'admin');
     const moderators = [];
     for (const userId of memberIds) {
-      const { membership, role } = await resolveGroupMembership(this.db, group, userId);
-      if (!isAdmin(group, membership, role)) continue;
       const user = await this.db.getUserById(userId).catch(() => null);
       if (!user || user.freeze) continue;
       moderators.push(userId);
@@ -412,10 +462,10 @@ class ModerationReportService {
     if (candidates.length === 0) return null;
     const counts = [];
     for (const id of candidates) {
-      const assigned = typeof this.db.listModerationReportsForAdmin === 'function'
-        ? await this.db.listModerationReportsForAdmin(id, { status: 'assigned', limit: 100, offset: 0 })
-        : [];
-      counts.push({ adminId: id, activeCount: Array.isArray(assigned) ? assigned.length : 0 });
+      const activeCount = typeof this.db.countModerationReportsForAdmin === 'function'
+        ? await this.db.countModerationReportsForAdmin(id, 'assigned')
+        : 0;
+      counts.push({ adminId: id, activeCount: Number(activeCount) || 0 });
     }
     const minimum = Math.min(...counts.map((row) => row.activeCount));
     const least = counts.filter((row) => row.activeCount === minimum);
@@ -465,8 +515,11 @@ class ModerationReportService {
   }
 
   async _notifyReporter(report, actionTaken) {
-    await modLog.operation(this.db, 'system', null, 'reporter_notice', 'user', report.reporterUserId, () => createNotificationIfAllowed(this.db, {
-      userId: report.reporterUserId,
+    const reporterId = Number(report.reporterUserId);
+    // システムからの報告には通知先のユーザーがいないため、報告者への通知は行わない。
+    if (!Number.isSafeInteger(reporterId) || reporterId <= 0) return;
+    await modLog.operation(this.db, 'system', null, 'reporter_notice', 'user', reporterId, () => createNotificationIfAllowed(this.db, {
+      userId: reporterId,
       type: actionTaken ? 'moderation_action_taken' : 'moderation_no_action',
       target: { kind: 'route', value: '#notifications' },
     }));
@@ -483,7 +536,8 @@ class ModerationReportService {
     const cutoff = new Date(this.now().getTime() - this.reassignAfterMs).toISOString();
     // lease が生きている行はスイープから外す。判定を JS 側でやると read→assign の窓が残って二重対応が消えない。
     const claimStaleBefore = new Date(this.now().getTime() - this.claimStaleAfterMs).toISOString();
-    const overdue = await this.db.getOverdueModerationReports(cutoff, claimStaleBefore);
+    // 1サイクルで処理する期限切れは上限まで。残りは次サイクルのスイープで処理する。
+    const overdue = await this.db.getOverdueModerationReports(cutoff, claimStaleBefore, 100);
     for (const report of overdue) {
       const excluded = [...new Set([
         ...(report.excludedAdminIds || []),

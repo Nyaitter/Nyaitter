@@ -75,7 +75,11 @@ function extractToken(req) {
 async function getSessionPrincipal(req, token) {
   const tokenHash = SessionManager.hashToken(token);
   const db = req.app.locals.dbAdapter;
-  const user = typeof db.getUserBySessionToken === 'function'
+  // getUserBySessionToken reads the full user row with the session lookup,
+  // so a principal built from it already holds a current row. The fallback
+  // path may return a cached row and is not marked.
+  const fromSessionQuery = typeof db.getUserBySessionToken === 'function';
+  const user = fromSessionQuery
     ? await db.getUserBySessionToken(tokenHash)
     : await (async () => {
       const sessionInfo = await new SessionManager({ dbAdapter: db }).validateToken(token);
@@ -97,6 +101,11 @@ async function getSessionPrincipal(req, token) {
 
   Object.defineProperty(principal, 'visibilityUser', {
     value: user,
+    enumerable: false,
+    writable: true,
+  });
+  Object.defineProperty(principal, 'sessionUserCurrent', {
+    value: fromSessionQuery,
     enumerable: false,
     writable: true,
   });
@@ -179,7 +188,9 @@ async function requireAuthAllowFrozen(req, res, next) {
         message: 'この操作にはログインが必要です。',
       });
     }
-    const user = await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
+    const user = principal.sessionUserCurrent && principal.visibilityUser
+      ? principal.visibilityUser
+      : await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
     if (!user) return res.status(401).json({ error: 'Authentication required' });
     principal.admin = principal.admin === true && user.admin === true;
     principal.frozen = Boolean(user.freeze);
@@ -203,7 +214,9 @@ async function requireAuth(req, res, next) {
         message: 'この操作にはログインが必要です。',
       });
     }
-    const user = await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
+    const user = principal.sessionUserCurrent && principal.visibilityUser
+      ? principal.visibilityUser
+      : await req.app.locals.dbAdapter.getUserById(principal.id, { fresh: true });
     if (!user) return res.status(401).json({ error: 'Authentication required' });
     principal.admin = principal.admin === true && user.admin === true;
     principal.frozen = Boolean(user.freeze);
@@ -322,7 +335,7 @@ function flexibleCors(req, res, next) {
 
   res.header(
     'Access-Control-Allow-Headers',
-    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id, X-Nyaitter-JS-Version, X-Nyaitter-Extension-Key',
   );
   res.header(
     'Access-Control-Allow-Methods',
@@ -334,6 +347,36 @@ function flexibleCors(req, res, next) {
     return res.sendStatus(204);
   }
 
+  return next();
+}
+
+// NyaitterConnect は外部アプリがブラウザから直接使う前提のため、
+// そのエンドポイントに限って CORS を既定で許可する。
+function connectCors(req, res, next) {
+  const base = String(config.server?.apiEndpoint || '').replace(/\/+$/, '');
+  const requestPath = String(req.path || '').replace(/\/+$/, '');
+  const isConnectPath = requestPath === `${base}/connect`
+    || requestPath.startsWith(`${base}/connect/`)
+    || requestPath === `${base}/api/connect`
+    || requestPath.startsWith(`${base}/api/connect/`);
+  if (!isConnectPath) return next();
+
+  const origin = req.headers.origin;
+  res.header('Access-Control-Allow-Origin', origin || '*');
+  res.header('Vary', 'Origin');
+  res.header(
+    'Access-Control-Allow-Headers',
+    'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id, X-Nyaitter-JS-Version, X-Nyaitter-Extension-Key',
+  );
+  res.header(
+    'Access-Control-Allow-Methods',
+    'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  );
+  res.header('Access-Control-Max-Age', String(config.cors?.preflightMaxAge || 600));
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
   return next();
 }
 
@@ -366,6 +409,7 @@ module.exports = {
   optionalAuth,
   csrfProtection,
   flexibleCors,
+  connectCors,
   securityHeaders,
   getAuthenticatedPrincipal,
   extractToken,

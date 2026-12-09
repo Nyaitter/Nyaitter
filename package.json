@@ -10,12 +10,13 @@
     "check:config": "node server/check-config.js",
     "model:update": "node server/model-update.js",
     "sync:client": "node server/sync-client.js",
+    "sync:uploads-backup": "node server/sync-uploads-to-r2.js",
     "migrate": "node server/migrations/migrate.js",
     "migrate:data": "node server/migrations/migrate-data.js",
     "swagger": "node server/swagger.js",
     "cli": "node server/cli.js",
     "nscli": "node server/cli.js",
-    "test": "node --test server/services/DataMigrationService.test.js server/migrations/migrate.test.js server/adapters/database/repost.test.js server/services/CommunityNoteService.test.js server/services/ai/AiService.test.js server/adapters/database/reputation-claims.test.js server/services/PostActionProcessor.test.js server/services/AutoModAgeVerification.test.js server/services/ModerationReportService.test.js server/services/TranslationService.test.js server/utils/searchExclusion.test.js server/utils/nyarkdown.test.js server/services/OgpService.test.js server/utils/recommendation.test.js server/services/PushNotificationService.test.js server/services/DecorationsService.test.js server/services/ScheduledPostPublisher.test.js"
+    "test": "node --test server/services/DataMigrationService.test.js server/migrations/migrate.test.js server/adapters/database/repost.test.js server/services/CommunityNoteService.test.js server/services/ai/AiService.test.js server/adapters/database/reputation-claims.test.js server/services/PostActionProcessor.test.js server/services/AutoModAgeVerification.test.js server/services/ModerationReportService.test.js server/services/TranslationService.test.js server/utils/searchExclusion.test.js server/utils/postSearchQuery.test.js server/utils/nyarkdown.test.js server/services/OgpService.test.js server/utils/recommendation.test.js server/services/PushNotificationService.test.js server/services/DecorationsService.test.js server/services/ScheduledPostPublisher.test.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1154.0",
@@ -36,7 +37,8 @@
   "overrides": {
     "qs": "^6.16.0",
     "proxy-addr": "^2.0.8",
-    "brace-expansion": "^1.1.21"
+    "brace-expansion": "^1.1.21",
+    "glob": "14.0.8"
   },
   "devDependencies": {
     "@emoji-mart/data": "1.2.1",

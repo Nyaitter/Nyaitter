@@ -123,6 +123,21 @@ async function requireSpaceMembership(db, space, userId) {
   return membership;
 }
 
+function stageSettingsOf(space) {
+  const raw = space?.stage_settings ?? space?.stageSettings;
+  if (!raw) return null;
+  let value;
+  try { value = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+  catch { return null; }
+  return value?.version === 1 ? value : null;
+}
+
+async function countNonEndedStagesByOwner(db, ownerId) {
+  const normalizedOwnerId = normalizeUserId(ownerId);
+  if (normalizedOwnerId === null) return 0;
+  return Number(await db.countNonEndedStagesByOwner(normalizedOwnerId)) || 0;
+}
+
 async function countSpacesByOwner(db, ownerId) {
   const normalizedOwnerId = normalizeUserId(ownerId);
   if (normalizedOwnerId === null) return 0;
@@ -207,5 +222,7 @@ module.exports = {
   requireSpaceOwner,
   requireSpaceMembership,
   countSpacesByOwner,
+  countNonEndedStagesByOwner,
+  stageSettingsOf,
   createSpaceWithDefaults,
 };

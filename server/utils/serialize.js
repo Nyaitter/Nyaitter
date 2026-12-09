@@ -10,14 +10,20 @@ const {
 	getFollowRelationshipSnapshot,
 	isPrivatePost,
 } = require('./postVisibility');
-const { extractViewContent } = require('./viewContent');
 const { getUserReactions, invalidateUserReactions } = require('./UserReactionCache');
+const { extractViewContent } = require('./viewContent');
+const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { publicSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges } = require('./groupBadgeDisplay');
 const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
-const { isAnyGroupAdmin } = require('../services/GroupService');
+const { isAdmin, isAnyGroupAdmin, resolveGroupMembership } = require('../services/GroupService');
+const {
+	averageEngagementCount,
+	recordPostImpressionsInBackground,
+	recordRawImpressionsInBackground,
+} = require('../services/ImpressionService');
 
 function getAgeDisplayConfig() {
 	try {
@@ -157,25 +163,34 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		}
 	}
 
+	const optionFromUsers = Array.isArray(options.fromUsers) ? options.fromUsers : null;
+	const coveredUserIds = new Set(preloadedUsersById.keys());
+	if (optionFromUsers) {
+		for (const user of optionFromUsers) {
+			if (user?.id != null) coveredUserIds.add(Number(user.id));
+		}
+	}
 	const missingFromUserIds = [...new Set(normalizedNotifications
-		.map((notification) => Number(notification.fromUserId))
-		.filter((id) => Number.isInteger(id) && !preloadedUsersById.has(id)))];
+		.flatMap((notification) => [
+			Number(notification.fromUserId),
+			...(Array.isArray(notification.actors) ? notification.actors.map(Number) : []),
+		])
+		.filter((id) => Number.isInteger(id) && !coveredUserIds.has(id)))];
 	const missingTargetPostIds = [...new Set(normalizedNotifications
 		.map((notification) => (
 			notification.target?.kind === 'post' ? Number(notification.target.id) : null
 		))
 		.filter((postId) => Number.isInteger(postId) && postId > 0 && !preloadedPostsById.has(postId)))];
 
-	const [fromUsers, targetPosts] = await Promise.all([
-		Array.isArray(options.fromUsers)
-			? options.fromUsers
-			: (missingFromUserIds.length > 0 ? fetchNotificationUsersByIds(db, missingFromUserIds) : []),
+	const [fetchedFromUsers, targetPosts] = await Promise.all([
+		missingFromUserIds.length > 0 ? fetchNotificationUsersByIds(db, missingFromUserIds) : [],
 		Array.isArray(options.targetPosts)
 			? options.targetPosts
 			: (missingTargetPostIds.length > 0 ? db.getPostsByIds(missingTargetPostIds) : []),
 	]);
 	const fromUsersById = new Map(preloadedUsersById);
-	for (const user of fromUsers) fromUsersById.set(Number(user.id), user);
+	for (const user of optionFromUsers || []) fromUsersById.set(Number(user.id), user);
+	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
 	await attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
 	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
@@ -189,6 +204,15 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				: null,
 			publicUrl,
 		),
+		...(notification.type === 'like'
+			? {
+				actors: (Array.isArray(notification.actors) ? notification.actors : [])
+					.slice(0, 10)
+					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl))
+					.filter(Boolean),
+				actor_count: notification.actorCount,
+			}
+			: {}),
 		target: notification.target,
 		target_post: notification.target?.kind === 'post'
 			? (() => {
@@ -600,6 +624,43 @@ async function fetchUsersByIds(db, userIds) {
 	return resultUsers;
 }
 
+function inlineImpressionCount(post, snakeKey, camelKey) {
+	const value = post[snakeKey] ?? post[camelKey];
+	return value === undefined ? null : Math.max(0, Number(value) || 0);
+}
+
+// インプレッションの内訳が投稿オブジェクトに無い場合は、バッチ取得で一度だけ補う。
+async function fillImpressionCounts(db, metrics) {
+	const missing = metrics.some((metric) => (
+		metric.impression_view_count == null
+		|| metric.impression_reaction_count == null
+		|| metric.impression_detail_count == null
+	));
+	if (missing && typeof db.getPostMetricsBatch === 'function') {
+		try {
+			const rows = await db.getPostMetricsBatch(metrics.map((metric) => metric.post_id), null);
+			if (Array.isArray(rows)) {
+				const byId = new Map(rows.map((row) => [Number(row.post_id), row]));
+				for (const metric of metrics) {
+					const row = byId.get(Number(metric.post_id));
+					if (!row) continue;
+					if (metric.impression_view_count == null) metric.impression_view_count = Math.max(0, Number(row.impression_view_count) || 0);
+					if (metric.impression_reaction_count == null) metric.impression_reaction_count = Math.max(0, Number(row.impression_reaction_count) || 0);
+					if (metric.impression_detail_count == null) metric.impression_detail_count = Math.max(0, Number(row.impression_detail_count) || 0);
+				}
+			}
+		} catch (_) {
+			// 補完できなければ 0 として組み立てを続行する。
+		}
+	}
+	for (const metric of metrics) {
+		metric.impression_view_count = Math.max(0, Number(metric.impression_view_count) || 0);
+		metric.impression_reaction_count = Math.max(0, Number(metric.impression_reaction_count) || 0);
+		metric.impression_detail_count = Math.max(0, Number(metric.impression_detail_count) || 0);
+	}
+	return metrics;
+}
+
 async function fetchPostMetrics(db, allPosts, currentUserId, knownViewer = null) {
 	// ページ内のリアクションは、アダプタのインライン状態かページ単位の問い合わせで
 	// 解決できる。ユーザーの全リアクション一覧(getUserReactions)は「いいね/スター
@@ -670,7 +731,7 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 	)) {
 		const likedSet = new Set((knownViewer?.like || []).map(Number));
 		const starredSet = new Set((knownViewer?.star || []).map(Number));
-		return allPosts.map((post) => {
+		const metrics = allPosts.map((post) => {
 			const postId = Number(post.id);
 			const reaction = viewerReactions?.get(postId);
 			return {
@@ -679,6 +740,9 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 				star_count: Math.max(0, Number(post.star_count ?? post.starCount) || 0),
 				repost_count: Math.max(0, Number(post.repost_count ?? post.repostCount) || 0),
 				reply_count: Math.max(0, Number(post.reply_count ?? post.replyCount) || 0),
+				impression_view_count: inlineImpressionCount(post, 'impression_view_count', 'impressionViewCount'),
+				impression_reaction_count: inlineImpressionCount(post, 'impression_reaction_count', 'impressionReactionCount'),
+				impression_detail_count: inlineImpressionCount(post, 'impression_detail_count', 'impressionDetailCount'),
 				liked_by_me: currentUserId != null
 					? (hasInlineViewerReaction ? Boolean(post.liked_by_me) : viewerReactions instanceof Map ? Boolean(reaction?.liked_by_me) : likedSet.has(postId))
 					: false,
@@ -687,28 +751,37 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 					: false,
 			};
 		});
+		return fillImpressionCounts(db, metrics);
 	}
 
 	// Fallback to database batch query if counters or user reaction set are missing
 	try {
 		const metrics = await db.getPostMetricsBatch(ids, currentUserId);
-		if (Array.isArray(metrics)) return metrics;
+		if (Array.isArray(metrics)) return fillImpressionCounts(db, metrics);
 	} catch (_) {
 		// バッチ取得に失敗したら、続く単件取得へ後退する。
 	}
-	return Promise.all(ids.map(async (postId) => ({
-		post_id: postId,
-		like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
-		star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
-		reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
-		repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
-		liked_by_me: currentUserId != null && db.hasUserLikedPost
-			? await db.hasUserLikedPost(currentUserId, postId)
-			: false,
-		starred_by_me: currentUserId != null && db.hasUserStarredPost
-			? await db.hasUserStarredPost(currentUserId, postId)
-			: false,
-	})));
+	return Promise.all(ids.map(async (postId) => {
+		const impressions = typeof db.getImpressionCounts === 'function'
+			? await db.getImpressionCounts(postId).catch(() => null)
+			: null;
+		return {
+			post_id: postId,
+			like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
+			star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
+			reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
+			repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
+			impression_view_count: Math.max(0, Number(impressions?.view) || 0),
+			impression_reaction_count: Math.max(0, Number(impressions?.reaction) || 0),
+			impression_detail_count: Math.max(0, Number(impressions?.detail) || 0),
+			liked_by_me: currentUserId != null && db.hasUserLikedPost
+				? await db.hasUserLikedPost(currentUserId, postId)
+				: false,
+			starred_by_me: currentUserId != null && db.hasUserStarredPost
+				? await db.hasUserStarredPost(currentUserId, postId)
+				: false,
+		};
+	}));
 }
 
 const EMBEDDED_POST_PATTERNS = [
@@ -743,6 +816,7 @@ async function serializePostsBatch(
 	publicUrl = null,
 	knownViewer = null,
 	knownVisibilityContext = null,
+	options = {},
 ) {
 	const initialPosts = (rootPosts || []).filter(Boolean);
 	if (initialPosts.length === 0) return [];
@@ -909,7 +983,9 @@ async function serializePostsBatch(
 
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	await attachGroupBadgesToUsers(db, Array.from(usersById.values()));
+	// fetchUsersByIds が返したユーザーは取得時にバッジとランクを付与済みなので、二度目の付与から外す。
+	const fetchedUsers = new Set(additionalUsers);
+	await attachGroupBadgesToUsers(db, Array.from(usersById.values()).filter((user) => !fetchedUsers.has(user)));
 	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
 	const visibilityContext = await extendPostVisibilityContext(
 		db,
@@ -986,6 +1062,21 @@ async function serializePostsBatch(
 				if (group) groupsById.set(String(id), group);
 			}
 		}
+	}
+	// 閲覧者が各グループのモデレーターかどうかを、投稿の属するグループごとに判定する。
+	// 画面の文脈に依らず、同じ投稿には同じ判定を付けるためのもの。
+	const groupModeratorById = new Map();
+	if (normalizedViewerId != null && groupIds.length > 0) {
+		await Promise.all(groupIds.map(async (groupId) => {
+			try {
+				const group = groupsById.get(String(groupId));
+				if (!group) return;
+				const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
+				groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
+			} catch (_) {
+				// 判定に失敗したらモデレート不可として扱う。
+			}
+		}));
 	}
 	if (postKeywordBackfillService) {
 		for (const post of allPosts) {
@@ -1066,6 +1157,7 @@ async function serializePostsBatch(
 				content: post.content,
 				view_content: post.view_content ?? post.viewContent ?? extractViewContent(post.content || ''),
 				tags: Array.isArray(post.tags) ? post.tags : [],
+				genres: Array.isArray(post.genres) ? post.genres : [],
 				mask: !!post.mask,
 				mask_reason: post.mask_reason ?? post.maskReason ?? null,
 				language: post.language ?? null,
@@ -1139,7 +1231,13 @@ async function serializePostsBatch(
 			group_announcement: Boolean(post.groupAnnouncement ?? post.group_announcement),
 			group: (() => {
 				const group = groupsById.get(String(post.groupId ?? post.group_id));
-				return group ? { id: group.id, name: group.name, icon_data: group.iconData ?? group.icon_data ?? null } : null;
+				if (!group) return null;
+				return {
+					id: group.id,
+					name: group.name,
+					icon_data: group.iconData ?? group.icon_data ?? null,
+					can_moderate: groupModeratorById.get(String(group.id)) === true,
+				};
 			})(),
 			user: brief,
 			author: brief,
@@ -1153,6 +1251,14 @@ async function serializePostsBatch(
 			star_count: Number(metric.star_count || 0),
 			reply_count: Number(metric.reply_count || 0),
 			repost_count: Number(metric.repost_count || 0),
+			impression_view_count: Number(metric.impression_view_count || 0),
+			impression_reaction_count: Number(metric.impression_reaction_count || 0),
+			impression_detail_count: Number(metric.impression_detail_count || 0),
+			impression_count: averageEngagementCount(
+				metric.impression_view_count,
+				metric.impression_reaction_count,
+				metric.impression_detail_count,
+			),
 			liked_by_me: !!metric.liked_by_me,
 			starred_by_me: !!metric.starred_by_me,
 			// コミュニティノート公開時の推薦スコア減衰。キャッシュ対象外の値なので
@@ -1162,11 +1268,54 @@ async function serializePostsBatch(
 			community_notes: noteSummariesByPostId.get(postId)?.notes || [],
 			community_notes_eligible: noteSummariesByPostId.get(postId)?.eligible || false,
 		};
+		if (isLightPayload()) {
+			delete serialized.user;
+			delete serialized.view_content;
+		}
 		visitingPostIds.delete(postId);
 		return serialized;
 	}
 
-	return initialPosts.map((post) => compose(post)).filter(Boolean);
+	const serializedPosts = initialPosts.map((post) => compose(post)).filter(Boolean);
+	recordSerializedImpressions(db, serializedPosts, currentUserId, options);
+	return serializedPosts;
+}
+
+// 返した投稿は「表示された」ものとして数える。詳細として開いた投稿だけは
+// detail 経路に分け、埋め込みの元投稿も表示に含める。
+// 生の表示回数はログイン状態や投稿者を問わず、返した投稿すべてに加算する。
+function recordSerializedImpressions(db, serializedPosts, currentUserId, options) {
+	const skipPostId = Number(options?.impressionSkipPostId) || null;
+	const allTargets = [];
+	for (const post of serializedPosts) {
+		if (!post || post.unknown) continue;
+		if (Number(post.id) !== skipPostId) allTargets.push(post);
+		if (post.reposted_post && !post.reposted_post.unknown) {
+			allTargets.push(post.reposted_post);
+		}
+	}
+	if (allTargets.length > 0) {
+		recordRawImpressionsInBackground(db, allTargets);
+	}
+	const viewerId = Number(currentUserId);
+	if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return;
+	const detailPostId = Number(options?.impressionDetailPostId) || null;
+	const viewTargets = [];
+	const detailTargets = [];
+	for (const post of serializedPosts) {
+		if (!post || post.unknown) continue;
+		const targets = Number(post.id) === detailPostId ? detailTargets : viewTargets;
+		if (Number(post.id) !== skipPostId) targets.push(post);
+		if (post.reposted_post && !post.reposted_post.unknown) {
+			targets.push(post.reposted_post);
+		}
+	}
+	if (viewTargets.length > 0) {
+		recordPostImpressionsInBackground(db, viewerId, 'view', viewTargets);
+	}
+	if (detailTargets.length > 0) {
+		recordPostImpressionsInBackground(db, viewerId, 'detail', detailTargets);
+	}
 }
 
 async function serializePost(
@@ -1176,6 +1325,7 @@ async function serializePost(
 	depth = 0,
 	publicUrl = null,
 	knownViewer = null,
+	options = {},
 ) {
 	if (!post) return null;
 	const [serialized] = await serializePostsBatch(
@@ -1184,6 +1334,8 @@ async function serializePost(
 		currentUserId,
 		publicUrl,
 		knownViewer,
+		null,
+		options,
 	);
 	return serialized || null;
 }
@@ -1205,6 +1357,7 @@ async function serializeReply(db, post, currentUserId = null, publicUrl = null) 
 			userid: post.userId,
 				content: post.content,
 				tags: Array.isArray(post.tags) ? post.tags : [],
+				genres: Array.isArray(post.genres) ? post.genres : [],
 				mask: !!post.mask || ageFields.age_penalty === 'mask',
 				mask_reason: (!!post.mask || ageFields.age_penalty === 'mask') ? (post.mask_reason ?? post.maskReason ?? null) : null,
 				language: post.language ?? null,

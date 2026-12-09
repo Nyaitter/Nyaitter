@@ -38,6 +38,7 @@ const DatabaseAdapter = require('./adapters/database/DatabaseAdapter');
 const {
     csrfProtection,
     flexibleCors,
+    connectCors,
     securityHeaders,
     getAuthenticatedPrincipal,
 } = require('./middleware/auth');
@@ -48,9 +49,11 @@ const {
     httpCompression,
     compressedStatic,
 } = require('./middleware/system');
-const { createRateLimiter, generalLimiter, authLimiter } = require('./middleware/rateLimit');
+const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter } = require('./middleware/rateLimit');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
+const { sdkVersionContext } = require('./utils/sdkVersion');
+const { filterViewablePosts } = require('./utils/postVisibility');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
 const PushNotificationService = require('./services/PushNotificationService');
 const { ModerationReportService } = require('./services/ModerationReportService');
@@ -60,6 +63,9 @@ const { AutoModerationService } = require('./services/AutoModerationService');
 const { TranslationService } = require('./services/TranslationService');
 const { DecorationsService } = require('./services/DecorationsService');
 const { startPollExpirationScheduler } = require('./services/PollExpirationScheduler');
+const { startConnectInstanceSweeper } = require('./services/ConnectInstanceSweeper');
+const { startRetentionSweeper } = require('./services/RetentionSweeper');
+const { startPostArchiveSweeper } = require('./services/PostArchiveSweeper');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
 const { startAccountRecoveryScheduler } = require('./services/AccountRecoveryScheduler');
@@ -67,6 +73,7 @@ const PostActionQueue = require('./services/PostActionQueue');
 const ReadOnlyRequestQueue = require('./services/ReadOnlyRequestQueue');
 const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
+const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
@@ -122,11 +129,16 @@ const uploadsDir = path.isAbsolute(configuredUploadDir)
     : path.resolve(process.cwd(), configuredUploadDir);
 const userFilesEndpoint = config.userFiles?.endpoint;
 const userFilesPort = config.userFiles?.port;
+// 専用ポートの配信は、公開先がフルURLのときはそのパス部分で受ける。
+const userFilesMountPath = userFilesEndpoint && /^https?:\/\//i.test(userFilesEndpoint)
+    ? new URL(userFilesEndpoint).pathname || '/'
+    : userFilesEndpoint;
 const userFilesStaticOptions = {
-    maxAge: '7d',
+    maxAge: '365d',
     etag: true,
     lastModified: true,
     setHeaders: (res) => {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
     },
@@ -220,6 +232,7 @@ applyTrustProxy(app);
 app.use(httpCompression);
 // CORS はボディパーサーより前に置く。JSON 不正や容量超過でパーサーが
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
+app.use(connectCors);
 app.use(flexibleCors);
 app.use(API_ENDPOINT, express.json({ limit: config.server.jsonBodyLimit }));
 app.use(
@@ -231,6 +244,7 @@ app.use(
     }),
 );
 app.use(API_ENDPOINT, requestId);
+app.use(API_ENDPOINT, sdkVersionContext);
 app.use(securityHeaders);
 app.use(API_ENDPOINT, csrfProtection);
 const healthPaths = new Set([apiPath('/health'), apiPath('/ready')]);
@@ -244,6 +258,11 @@ app.use(API_ENDPOINT, (req, res, next) => {
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, rejectExcessiveOffset);
+const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|turnstile\/verify|dev-login)$/;
+app.use(apiPath('/auth'), (req, res, next) => {
+    if (req.method === 'POST' && authAttemptPath.test(req.path)) return authAttemptLimiter(req, res, next);
+    return next();
+});
 app.use(apiPath('/auth'), authLimiter);
 app.use(API_ENDPOINT, requestLogger);
 
@@ -357,10 +376,13 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     const spaceId = String(message.spaceId || '').trim();
     if (!spaceId) return;
 
+    const sendSpaceError = (errorMessage) => {
+        if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'space:error', message: errorMessage }));
+    };
     const membership = await db.getSpaceMember(spaceId, userId).catch(() => null);
     const space = await db.getSpaceById(spaceId).catch(() => null);
-    if (!space) return;
-    if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return;
+    if (!space) return sendSpaceError('スペースが見つかりません。');
+    if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return sendSpaceError('このスペースに参加している必要があります。');
 
     if (message.type === 'space:subscribe') {
         realtimeConnections.subscribeToSpace(userId, spaceId);
@@ -376,7 +398,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
         const channelId = String(message.channelId || '').trim();
         if (!channelId) return;
         const channel = await db.getSpaceChannel(channelId).catch(() => null);
-        if (!channel || String(channel.spaceId ?? channel.space_id) !== spaceId || (channel.kind || 'text') !== 'voice') return;
+        if (!channel || String(channel.spaceId ?? channel.space_id) !== spaceId || (channel.kind || 'text') !== 'voice') return sendSpaceError('ボイスチャンネルが見つかりません。');
         const roster = realtimeConnections.joinSpaceVoice(userId, spaceId, channelId, webSocket, {
             muted: Boolean(message.muted),
             deafened: Boolean(message.deafened),
@@ -408,6 +430,101 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
         const toUserId = Number(message.toUserId);
         if (!channelId || !Number.isInteger(toUserId) || !message.data) return;
         realtimeConnections.relaySpaceSignal(userId, spaceId, channelId, toUserId, message.data);
+        return;
+    }
+}
+
+// NyaitterConnect の接続仲介を WebSocket 上で処理する。
+// 参加の記録は DB から毎回確認する（メモリ上のロスターだけを信用しない）。
+async function handleRealtimeConnectMessage(webSocket, principal, message) {
+    if (!message || typeof message.type !== 'string' || !message.type.startsWith('connect:')) return;
+    const db = app.locals.dbAdapter;
+    if (!db) return;
+    const userId = principal.id;
+
+    const sendConnectError = (errorMessage) => {
+        if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'connect:error', message: errorMessage }));
+    };
+    if (principal.tokenType === 'app') {
+        const scopes = Array.isArray(principal.scopes) ? principal.scopes : [];
+        if (!scopes.includes('connect:use') && !scopes.includes('*')) {
+            return sendConnectError('このアプリには NyaitterConnect の利用が許可されていません。');
+        }
+    }
+    const { normalizeConnectInstanceId } = require('./services/ConnectService');
+    const instanceId = normalizeConnectInstanceId(message.instanceId);
+    if (!instanceId) return sendConnectError('インスタンスIDが正しくありません。');
+    const instance = await db.getConnectInstanceById(instanceId).catch(() => null);
+    if (!instance) return sendConnectError('インスタンスが見つかりません。');
+    const participant = await db.getConnectParticipant(instanceId, userId).catch(() => null);
+    if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
+
+    if (message.type === 'connect:join') {
+        const roster = realtimeConnections.joinConnect(userId, instanceId, webSocket);
+        webSocket.send(JSON.stringify({ type: 'connect_roster', instance_id: instanceId, roster }));
+        return;
+    }
+
+    if (message.type === 'connect:leave') {
+        const roster = realtimeConnections.leaveConnect(userId, instanceId);
+        webSocket.send(JSON.stringify({ type: 'connect_roster', instance_id: instanceId, roster }));
+        return;
+    }
+
+    if (message.type === 'connect:signal') {
+        const toUserId = Number(message.toUserId);
+        if (!Number.isInteger(toUserId) || !message.data) return;
+        const delivered = realtimeConnections.relayConnectSignal(userId, instanceId, toUserId, message.data);
+        if (!delivered) sendConnectError('接続先の参加者が見つかりません。');
+        return;
+    }
+}
+
+// リアルタイム反映の購読登録。接続が切れると購読も消える。
+async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
+    if (!message || typeof message.type !== 'string') return;
+
+    if (message.type === 'posts:subscribe') {
+        // 購読は接続者が表示できるポストだけに限る。
+        const db = app.locals.dbAdapter;
+        const requestedIds = (Array.isArray(message.post_ids) ? message.post_ids : [])
+            .map(Number)
+            .filter((postId) => Number.isInteger(postId) && postId > 0)
+            .slice(0, 500);
+        if (!db || typeof db.getPostsByIds !== 'function' || requestedIds.length === 0) {
+            realtimeConnections.setPostSubscriptions(userId, webSocket, []);
+            return;
+        }
+        const posts = await db.getPostsByIds(requestedIds).catch(() => []);
+        const viewable = await filterViewablePosts(db, posts, userId).catch(() => []);
+        realtimeConnections.setPostSubscriptions(userId, webSocket, viewable.map((post) => post.id));
+        return;
+    }
+
+    if (message.type === 'timeline:subscribe' || message.type === 'timeline:unsubscribe') {
+        const stream = typeof message.stream === 'string' ? message.stream : '';
+        if (message.type === 'timeline:unsubscribe') {
+            realtimeConnections.unsubscribeTimeline(webSocket, stream || null);
+            return;
+        }
+        if (stream === 'following' || stream === 'all' || stream === 'foryou') {
+            realtimeConnections.subscribeTimeline(userId, webSocket, stream);
+            return;
+        }
+        const groupMatch = /^group:(\S+)$/.exec(stream);
+        if (groupMatch) {
+            const db = app.locals.dbAdapter;
+            if (!db) return;
+            const group = await db.getGroupById(groupMatch[1]).catch(() => null);
+            if (!group) return;
+            const { requireActiveMembership } = require('./services/GroupService');
+            try {
+                await requireActiveMembership(db, group, userId);
+            } catch (_) {
+                return;
+            }
+            realtimeConnections.subscribeTimeline(userId, webSocket, stream);
+        }
         return;
     }
 }
@@ -476,9 +593,31 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                     webSocket.send(JSON.stringify({ type: message.type?.startsWith('call:') ? 'call:error' : 'space:error', request_id: message.request_id, message: '現在のアカウント状態ではこの機能を利用できません' }));
                     return;
                 }
-                await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
+                // アプリトークンのスペース・通話メッセージは spaces:use の承認が要る。
+                const isVoiceMessage = typeof message.type === 'string'
+                    && (message.type.startsWith('call:') || message.type.startsWith('space:'));
+                let voiceAllowed = true;
+                if (isVoiceMessage && principal.tokenType === 'app') {
+                    const scopes = Array.isArray(principal.scopes) ? principal.scopes : [];
+                    voiceAllowed = scopes.includes('*')
+                        || scopes.includes('spaces:use')
+                        || scopes.includes('spaces:write')
+                        || scopes.includes('write:spaces');
+                    if (!voiceAllowed) {
+                        webSocket.send(JSON.stringify({
+                            type: message.type.startsWith('call:') ? 'call:error' : 'space:error',
+                            request_id: message.request_id,
+                            message: 'このアプリにはスペース・通話の利用が許可されていません。',
+                        }));
+                    }
+                }
+                if (voiceAllowed) {
+                    await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
+                }
                 if (!principal.guest && webSocket.readyState === 1) {
-                    await handleRealtimeSpaceMessage(webSocket, userId, message);
+                    await handleRealtimeSubscriptionMessage(webSocket, userId, message);
+                    if (voiceAllowed) await handleRealtimeSpaceMessage(webSocket, userId, message);
+                    await handleRealtimeConnectMessage(webSocket, principal, message);
                 }
             } catch (_) {
                 // 1通の処理例外で接続を切らず、後続メッセージの処理を続ける。
@@ -487,8 +626,8 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
             }
         });
     });
-    webSocket.on('close', () => { calls.disconnect(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
-    webSocket.on('error', () => { calls.disconnect(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
+    webSocket.on('close', () => { calls.disconnect(webSocket); realtimeConnections.clearSocketSubscriptions(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
+    webSocket.on('error', () => { calls.disconnect(webSocket); realtimeConnections.clearSocketSubscriptions(webSocket); if (!principal.guest) realtimeConnections.unregister(userId, webSocket); });
 
     if (!principal.guest) Promise.all([
         realtimeConnections.publishNotificationUnreadCount(userId, app.locals.dbAdapter),
@@ -545,6 +684,7 @@ const restRoutes = [
     ['translate', require('./routes/translate')],
     ['decorations', require('./routes/decorations')],
     ['ranking', require('./routes/ranking')],
+    ['hub', require('./routes/hub')],
     ['ui', require('./routes/ui')],
     ['dm', require('./routes/dm')],
     ['users', require('./routes/users')],
@@ -552,6 +692,7 @@ const restRoutes = [
     ['groups', require('./routes/groups')],
     ['spaces', require('./routes/spaces')],
     ['calls', require('./routes/calls')],
+    ['connect', require('./routes/connect')],
     ['notifications', require('./routes/notifications')],
     ['reports', require('./routes/reports')],
     ['appeals', require('./routes/appeals')],
@@ -567,8 +708,78 @@ const restRoutes = [
     ['docs', require('./routes/docs')],
 ];
 
+// NyaitterAuth のアプリトークンは、ユーザーが承認したスコープの範囲でのみ
+// 各リソースへアクセスできる。セッションと Bot トークンには適用しない。
+const APP_RESOURCE_SCOPES = {
+    posts: { read: ['posts:read', 'read:posts'], write: ['posts:write', 'write:posts'] },
+    polls: { read: ['posts:read', 'read:posts'], write: ['posts:write', 'write:posts'] },
+    dm: { read: ['dm:read', 'read:dm'], write: ['dm:write', 'write:dm'] },
+    notifications: { read: ['notifications:read', 'read:notifications'], write: ['notifications:read', 'read:notifications'] },
+    uploads: { read: ['storage:access'], write: ['storage:access'] },
+    users: {
+        read: ['profile:read', 'read:profile', 'users:read', 'read:users'],
+        write: ['users:write', 'write:users'],
+    },
+    groups: { read: ['groups:read', 'read:groups'], write: ['groups:write', 'write:groups'] },
+    hub: { read: ['hub:read', 'read:hub'], write: ['hub:write', 'write:hub'] },
+    notes: { read: ['notes:read', 'read:notes'], write: ['notes:write', 'write:notes'] },
+    spaces: {
+        read: ['spaces:read', 'read:spaces', 'spaces:use'],
+        write: ['spaces:write', 'write:spaces', 'spaces:use'],
+    },
+    calls: {
+        read: ['spaces:read', 'read:spaces', 'spaces:use'],
+        write: ['spaces:write', 'write:spaces', 'spaces:use'],
+    },
+    'verification-applications': {
+        read: ['verification:read', 'read:verification'],
+        write: ['verification:write', 'write:verification'],
+    },
+};
+
+function createAppScopeGuard(resourcePath) {
+    const policy = APP_RESOURCE_SCOPES[resourcePath];
+    return async (req, res, next) => {
+        try {
+            const principal = await getAuthenticatedPrincipal(req);
+            if (!principal || principal.tokenType !== 'app') return next();
+            const scopes = Array.isArray(principal.scopes) ? principal.scopes : [];
+            if (scopes.includes('*')) return next();
+            // 添付の公開取得はトークンの有無によらず従来どおり公開する。
+            if (resourcePath === 'uploads' && req.method === 'GET'
+                && (req.path === '/preview' || req.path === '/download')) {
+                return next();
+            }
+            const isRead = req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS';
+            const required = isRead ? policy.read : policy.write;
+            if (required.some((scope) => scopes.includes(scope))) return next();
+            return res.status(403).json({
+                error: 'Insufficient scope',
+                message: 'このアプリには必要な権限が許可されていません。',
+            });
+        } catch (error) {
+            console.error('[auth] app scope guard error:', error);
+            return res.status(500).json({ error: 'Authentication error' });
+        }
+    };
+}
+
+const appScopeGuards = {};
+for (const resourcePath of Object.keys(APP_RESOURCE_SCOPES)) {
+    appScopeGuards[resourcePath] = createAppScopeGuard(resourcePath);
+}
+
+// コミュニティノートのルーターはルート直下に載るため、/notes 配下だけを先に絞る。
+app.use(apiPath('/notes'), appScopeGuards.notes);
+app.use(apiPath('/api/notes'), appScopeGuards.notes);
+
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';
+    const scopeGuard = appScopeGuards[resourcePath];
+    if (scopeGuard) {
+        app.use(apiPath(resourceSuffix), scopeGuard);
+        app.use(apiPath(`/api${resourceSuffix}`), scopeGuard);
+    }
     app.use(apiPath(resourceSuffix), router);
     app.use(apiPath(`/api${resourceSuffix}`), router);
 }
@@ -875,8 +1086,8 @@ if (hasStaticPage) {
 if (userFilesEndpoint && userFilesPort) {
     const userFilesApp = express();
     userFilesApp.disable('x-powered-by');
-    userFilesApp.use(userFilesEndpoint, resizedIconUpload);
-    userFilesApp.use(userFilesEndpoint, express.static(uploadsDir, userFilesStaticOptions));
+    userFilesApp.use(userFilesMountPath, resizedIconUpload);
+    userFilesApp.use(userFilesMountPath, express.static(uploadsDir, userFilesStaticOptions));
     userFilesServer = http.createServer(userFilesApp);
 }
 
@@ -921,8 +1132,12 @@ if (typeof storageAdapter.setUsagePoolFoldersResolver === 'function') {
 let operatorControl = null;
 let moderationScheduler = null;
 let pollExpirationScheduler = null;
+let connectInstanceSweeper = null;
+let retentionSweeper = null;
+let postArchiveSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
+let postExtractionSweep = null;
 let postEventOutbox = null;
 
 const pushNotificationService = new PushNotificationService({
@@ -997,6 +1212,17 @@ async function startServer() {
 
     moderationScheduler = startModerationAssignmentScheduler(moderationReportService);
     pollExpirationScheduler = startPollExpirationScheduler(dbAdapter);
+    connectInstanceSweeper = startConnectInstanceSweeper(dbAdapter, {
+        ttlMs: config.limits?.connectEmptyInstanceTtlMs ?? 60 * 60 * 1000,
+        intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
+    });
+    retentionSweeper = startRetentionSweeper(dbAdapter);
+    if (config.postArchive?.enabled && typeof dbAdapter.archiveColdPostBodies === 'function') {
+        postArchiveSweeper = startPostArchiveSweeper(dbAdapter, {
+            intervalMs: config.postArchive.sweepIntervalMs,
+        });
+    }
+    postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter);
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     operatorControl = await startOperatorControlServer({
@@ -1102,6 +1328,10 @@ async function shutdown(signal) {
         pollExpirationScheduler = null;
         scheduledPostPublisher?.stop();
         scheduledPostPublisher = null;
+        retentionSweeper?.stop();
+        retentionSweeper = null;
+        postArchiveSweeper?.stop();
+        postArchiveSweeper = null;
         accountRecoveryScheduler?.stop();
         accountRecoveryScheduler = null;
         autoModerationService.stop();

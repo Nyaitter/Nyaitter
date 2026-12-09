@@ -13,6 +13,7 @@ const {
   specFor,
   transferableColumns,
 } = require('./DataMigrationSchema');
+const { normalizePostGenres } = require('./PostGenreService');
 
 // バージョン2: スナップショットが「どのテーブルを実際に含むか」を tables_present で明示する。
 // バージョン1: 旧形式。テーブルの欠落が「空」なのか「未対応」なのか区別できない。
@@ -136,6 +137,7 @@ function normalizeRow(table, input) {
       reply_to: normalizeInteger(value.reply_to ?? value.replyTo),
       repost_to: normalizeInteger(value.repost_to ?? value.repostTo),
       tags: parseJson(value.tags, []).map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP')).filter((tag) => tag.length > 0 && tag.length <= 48).slice(0, 5),
+      genres: normalizePostGenres(parseJson(value.genres, [])),
       tags_generated_at: normalizeDate(value.tags_generated_at ?? value.tagsGeneratedAt),
       group_id: value.group_id ?? value.groupId ?? null,
       group_announcement: normalizeBoolean(value.group_announcement ?? value.groupAnnouncement),
@@ -368,6 +370,15 @@ function normalizeRow(table, input) {
     };
   }
 
+  if (table === 'user_genre_affinities') {
+    return {
+      user_id: normalizeInteger(value.user_id ?? value.userId),
+      genre: String(value.genre || '').trim().slice(0, 64),
+      score: Math.max(0, Number(value.score) || 0),
+      updated_at: normalizeDate(value.updated_at ?? value.updatedAt),
+    };
+  }
+
   if (['likes', 'stars', 'reposts', 'pinned_posts'].includes(table)) {
     return {
       user_id: normalizeInteger(value.user_id ?? value.userId),
@@ -453,6 +464,8 @@ function normalizeRow(table, input) {
       read: normalizeBoolean(value.read),
       clicked: normalizeBoolean(value.clicked),
       created_at: normalizeDate(value.created_at ?? value.createdAt),
+      actors: parseJson(value.actors, null),
+      actor_count: normalizeInteger(value.actor_count ?? value.actorCount),
     };
   }
 
@@ -547,6 +560,7 @@ function normalizeRow(table, input) {
       created_at: normalizeDate(value.created_at ?? value.createdAt),
     };
   }
+
 
   if (table === 'mod_logs') {
     return {

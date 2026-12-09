@@ -1,5 +1,6 @@
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
 const { postGroupBadges } = require('../utils/groupBadgeDisplay');
+const { isLightPayload } = require('../utils/sdkVersion');
 const express = require('express');
 const PostService = require('../services/PostService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
@@ -9,7 +10,7 @@ const { extractViewContent } = require('../utils/viewContent');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const config = require('../config');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
-const { countEffectiveCharacters } = require('../utils/nyarkdown');
+const { countEffectiveCharacters, expandAbbreviatedTags } = require('../utils/nyarkdown');
 const {
 	serializePost,
 	serializeReply,
@@ -40,7 +41,12 @@ const {
 	processEditPostAction,
 } = require('../services/PostActionProcessor');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { distributeTimeline } = require('../services/CommunityNoteService');
+const { distributeTimelineInBackground } = require('../services/CommunityNoteService');
+const {
+	averageEngagementCount,
+	recordPostImpressionsInBackground,
+	recordRawImpressionsInBackground,
+} = require('../services/ImpressionService');
 const path = require('path');
 const fs = require('fs');
 const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../services/OgpService');
@@ -265,6 +271,14 @@ function collectPostContext(posts) {
 	};
 }
 
+function publishPostMetricsEvent(req, postId, metrics) {
+	try {
+		req.app.locals.realtime?.publishPostMetrics?.(postId, metrics);
+	} catch (error) {
+		console.warn('[posts] metrics realtime delivery failed:', error.message);
+	}
+}
+
 function createPostActionContext(req) {
 	return {
 		db: getDbAdapter(req),
@@ -302,6 +316,8 @@ router.post({
 		reply_control,
 		replyControl,
 		post_as_user_id,
+		client_nonce,
+		clientNonce,
 	} = req.body || {};
 	const normalizedReplyTo = reply_to ?? replyTo ?? reply_id ?? null;
 	const normalizedRepostTo = repost_to ?? repostTo ?? repost_id ?? null;
@@ -313,7 +329,8 @@ router.post({
 	if (!hasContent && !hasAttachments && !isSimpleRepost) {
 		return res.status(400).json({ error: 'content, attachments, or repost_to is required' });
 	}
-	if (hasContent && !isWithinRange(countEffectiveCharacters(content), config.limits.postContentLength)) {
+	const expandedContent = hasContent ? expandAbbreviatedTags(content) : content;
+	if (hasContent && !isWithinRange(countEffectiveCharacters(expandedContent), config.limits.postContentLength)) {
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	if (!Array.isArray(attachments)) {
@@ -328,7 +345,7 @@ router.post({
 	try {
 		const context = createPostActionContext(req);
 		const actionId = queue.enqueue('create', () => processCreatePostAction(context, {
-			content,
+			content: expandedContent,
 			attachments,
 			mask,
 			mask_reason,
@@ -341,6 +358,7 @@ router.post({
 			repostTo: normalizedRepostTo,
 			replyControl: normalizedReplyControl,
 			postAsUserId: post_as_user_id,
+			clientNonce: clientNonce ?? client_nonce,
 		}), req.trustPolicy);
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
@@ -397,7 +415,7 @@ router.get({
 		if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
 		}
-		await distributeTimeline(db,enriched.map(p=>Number(p.id)),currentUserId);
+		distributeTimelineInBackground(db,enriched.map(p=>Number(p.id)),currentUserId);
 		res.json({
 			posts: enriched,
 			has_more: !!has_more,
@@ -533,8 +551,14 @@ router.get({
 			}
 			const { page, groupPage, posts, groupPosts } = searchResult;
 			const { has_more, next_cursor } = page;
+				// 関連語の一致は段が後ろなので、段を優先してから作成日時で並べる。
+				const postTiers = page.post_tiers || {};
 				const mergedPosts = [...posts, ...groupPosts]
-					.sort((left, right) => new Date(right.created_at || 0).getTime() - new Date(left.created_at || 0).getTime())
+					.sort((left, right) => {
+						const tierDiff = (postTiers[Number(left.id)] || 0) - (postTiers[Number(right.id)] || 0);
+						if (tierDiff !== 0) return tierDiff;
+						return new Date(right.created_at || 0).getTime() - new Date(left.created_at || 0).getTime();
+					})
 					.slice(0, limit);
 				res.json({ posts: mergedPosts, has_next: has_more || Boolean(groupPage.has_more), next_cursor: next_cursor || groupPage.next_cursor || null });
 		} catch (err) {
@@ -580,7 +604,7 @@ router.get({
 				knownViewer,
 				visibilityContext,
 			);
-			await distributeTimeline(db,posts.map(p=>Number(p.id)),currentUserId);
+			distributeTimelineInBackground(db,posts.map(p=>Number(p.id)),currentUserId);
 			res.json({ posts, has_next: has_more, next_cursor });
 	} catch (err) {
 		console.error('[posts] recommended error:', err);
@@ -620,7 +644,7 @@ router.get({
 	const pinIdParam = req.query.pin_id || req.query.pinId || '';
 	const idsParam = req.query.ids || '';
 	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
-	const cacheKey = `${mode}:${tab}:${order}:${req.query.q || ''}:${userIdParam}:${subTypeParam}:${pinIdParam}:${idsParam}:${currentUserId || 0}:${ngWordsKey}:${limit}:${offset}:${beforeId || 0}:${rawSinceId || 0}:${rawCursor || ''}`;
+	const cacheKey = `${mode}:${tab}:${order}:${req.query.q || ''}:${userIdParam}:${subTypeParam}:${pinIdParam}:${idsParam}:${currentUserId || 0}:${ngWordsKey}:${limit}:${offset}:${beforeId || 0}:${rawSinceId || 0}:${rawCursor || ''}:${isLightPayload() ? 'light' : 'full'}`;
 	// 無効化の判定材料はキーから復元せず添えて渡す。q にコロンが含まれるとキーのフィールド境界がずれるため。
 	const cacheMeta = {
 		mode,
@@ -633,7 +657,7 @@ router.get({
 	};
 	const cachedPayload = timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
-		if (['timeline','recommended'].includes(mode)) await distributeTimeline(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
+		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
 		return res.json(await applyUserReactionsToPayload(db,cachedPayload,currentUserId));
 	}
 	const cachedResult = timelineCacheManager.getIds(cacheKey);
@@ -795,15 +819,15 @@ router.get({
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
-		if (['timeline','recommended'].includes(mode)) await distributeTimeline(db,posts.map(p=>Number(p.id)),currentUserId);
-		const contextUsers = Array.from(postContext.authors.values());
-		
+		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,posts.map(p=>Number(p.id)),currentUserId);
+		const contextUsers = isLightPayload() ? [] : Array.from(postContext.authors.values());
+
 		const payload = {
 			posts,
 			has_more: !!result.has_more,
 			next_cursor: nextCursor,
 			context: {
-				users: (contextUsers || []).map((user) => ({
+				users: contextUsers.map((user) => ({
 					id: user.id,
 					name: user.name || '',
 					scid: user.scid || null,
@@ -956,13 +980,21 @@ router.post({
 			);
 		const metrics = db.getPostMetricsBatch
 			? await db.getPostMetricsBatch(viewableIds, currentUserId)
-			: await Promise.all(viewableIds.map(async (postId) => ({
-				post_id: postId,
-				like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
-				star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
-				reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
-				repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
-			})));
+			: await Promise.all(viewableIds.map(async (postId) => {
+				const impressions = typeof db.getImpressionCounts === 'function'
+					? await db.getImpressionCounts(postId)
+					: { view: 0, reaction: 0, detail: 0 };
+				return {
+					post_id: postId,
+					like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
+					star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
+					reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
+					repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
+					impression_view_count: impressions.view,
+					impression_reaction_count: impressions.reaction,
+					impression_detail_count: impressions.detail,
+				};
+			}));
 		res.json({ metrics });
 	} catch (err) {
 		console.error('[posts] metrics error:', err);
@@ -1022,19 +1054,31 @@ router.get({
 			}
 
 		// 先祖の解決
-		const ancestorPosts = [];
-		let currentParentId = root.replyTo ?? root.reply_id ?? root.reply_to;
-		const visitedParentIds = new Set([postId]);
-		while (currentParentId != null) {
-			const numParentId = Number(currentParentId);
-			if (!Number.isInteger(numParentId) || numParentId <= 0 || visitedParentIds.has(numParentId)) {
-				break;
+		let ancestorPosts;
+		if (typeof db.getPostAncestors === 'function') {
+			const walked = await db.getPostAncestors(postId, 50);
+			const seenParentIds = new Set([postId]);
+			ancestorPosts = walked.filter((post) => {
+				const id = Number(post?.id);
+				if (!Number.isInteger(id) || id <= 0 || seenParentIds.has(id)) return false;
+				seenParentIds.add(id);
+				return true;
+			}).reverse(); // ルート親から直前親への昇順
+		} else {
+			ancestorPosts = [];
+			let currentParentId = root.replyTo ?? root.reply_id ?? root.reply_to;
+			const visitedParentIds = new Set([postId]);
+			while (currentParentId != null) {
+				const numParentId = Number(currentParentId);
+				if (!Number.isInteger(numParentId) || numParentId <= 0 || visitedParentIds.has(numParentId)) {
+					break;
+				}
+				visitedParentIds.add(numParentId);
+				const parentPost = await db.getPostById(numParentId);
+				if (!parentPost) break;
+				ancestorPosts.unshift(parentPost); // ルート親から直前親への昇順
+				currentParentId = parentPost.replyTo ?? parentPost.reply_id ?? parentPost.reply_to;
 			}
-			visitedParentIds.add(numParentId);
-			const parentPost = await db.getPostById(numParentId);
-			if (!parentPost) break;
-			ancestorPosts.unshift(parentPost); // ルート親から直前親への昇順
-			currentParentId = parentPost.replyTo ?? parentPost.reply_id ?? parentPost.reply_to;
 		}
 
 		const postsToSerialize = [...ancestorPosts, root, ...orderedReplyPosts];
@@ -1044,6 +1088,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
+			null,
+			{ impressionSkipPostId: postId },
 		);
 		const serializedAncestors = serializedPosts.slice(0, ancestorPosts.length);
 		const mainPost = serializedPosts[ancestorPosts.length] || null;
@@ -1065,6 +1111,32 @@ router.get({
 	} catch (err) {
 		console.error('[posts] thread error:', err);
 		res.status(500).json({ error: '投稿スレッドの取得に失敗しました' });
+	}
+});
+
+router.post({
+	path: '/:id/detail-view',
+	summary: '投稿の詳細閲覧の記録',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const postId = safeParsePostId(req.params.id);
+	if (!postId) return res.status(400).json({ error: 'Invalid post id' });
+
+	try {
+		const currentUserId = req.user ? req.user.id : null;
+		const post = await db.getPostById(postId);
+		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		recordRawImpressionsInBackground(db, [post]);
+		if (currentUserId) {
+			recordPostImpressionsInBackground(db, currentUserId, 'detail', [post]);
+		}
+		return res.status(204).end();
+	} catch (err) {
+		console.error('[posts] detail-view error:', err);
+		return res.status(500).json({ error: '詳細閲覧の記録に失敗しました' });
 	}
 });
 
@@ -1123,6 +1195,7 @@ router.get({
 			0,
 			getPublicUrl(req),
 			knownViewer,
+			{ impressionDetailPostId: postId },
 		);
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -1155,9 +1228,10 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
-		const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+		const order = ['popular', 'related'].includes(req.query.order) ? req.query.order : 'latest';
+		const rawCursor = order === 'latest' && typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 		const offset = !rawCursor ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
-		const page = await db.getReplyPostIds(postId, limit, offset, { cursor: rawCursor });
+		const page = await db.getReplyPostIds(postId, limit, offset, { cursor: rawCursor, order });
 		const replyPostsById = new Map(
 			(await db.getPostsByIds(page.ids)).filter(Boolean).map((post) => [Number(post.id), post]),
 		);
@@ -1184,6 +1258,71 @@ router.get({
 	} catch (err) {
 		console.error('[posts] replies error:', err);
 		res.status(500).json({ error: 'リプライの取得に失敗しました' });
+	}
+});
+
+router.get({
+	path: '/:id/related',
+	summary: '関連ポストの取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const postId = safeParsePostId(req.params.id);
+	const currentUserId = req.user ? req.user.id : null;
+	const knownViewer = req.user?.visibilityUser || null;
+
+	if (!postId) {
+		return res.status(400).json({ error: 'Invalid post id' });
+	}
+
+	try {
+		const root = await db.getPostById(postId);
+		if (!root) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		const serializedRoot = await serializePost(
+			db,
+			root,
+			currentUserId,
+			0,
+			getPublicUrl(req),
+			knownViewer,
+		);
+		if (!serializedRoot) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
+		const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+		const page = await getDiscoverablePostPage({
+			db,
+			viewerId: currentUserId,
+			knownViewer,
+			limit,
+			offset,
+			ngWords: getViewerNgWords(req),
+			fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset }) => db.getRelatedPostIds({
+				postId,
+				limit: candidateLimit,
+				offset: candidateOffset,
+			}),
+		});
+		const posts = await serializePostsBatch(
+			db,
+			page.posts,
+			currentUserId,
+			getPublicUrl(req),
+			knownViewer,
+			page.visibilityContext,
+		);
+		res.json({
+			posts,
+			has_more: page.has_more,
+			offset,
+			limit,
+		});
+	} catch (err) {
+		console.error('[posts] related error:', err);
+		res.status(500).json({ error: '関連ポストの取得に失敗しました' });
 	}
 });
 
@@ -1214,6 +1353,10 @@ router.post({
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleLike(userId, postId);
+				publishPostMetricsEvent(req, postId, { like_count: result.count });
+				if (result.liked) {
+					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+				}
 				if (result.liked && post.userId !== userId) {
 					await createNotificationIfAllowed(db, {
 						userId: post.userId,
@@ -1227,10 +1370,14 @@ router.post({
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, liked: !currentlyLiked, count: Math.max(0, count + (currentlyLiked ? -1 : 1)), updated_likes: null });
 		}
 		const result = await postService.toggleLike(userId, postId);
+		publishPostMetricsEvent(req, postId, { like_count: result.count });
 		timelineCacheManager.updatePostMetrics(postId, {
 			like_count: result.count,
 			likeCount: result.count,
 		});
+		if (result.liked) {
+			recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+		}
 
 		if (result.liked) {
 			if (post.userId !== userId) {
@@ -1287,16 +1434,25 @@ router.post({
 			const currentlyStarred = await db.hasUserStarredPost(userId, postId);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
-				return postService.toggleStar(userId, postId);
+				const result = await postService.toggleStar(userId, postId);
+				publishPostMetricsEvent(req, postId, { star_count: result.count });
+				if (result.starred) {
+					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+				}
+				return result;
 			}, req.trustPolicy);
 			const count = typeof db.getStarCount === 'function' ? await db.getStarCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
 		}
 		const result = await postService.toggleStar(userId, postId);
+		publishPostMetricsEvent(req, postId, { star_count: result.count });
 		timelineCacheManager.updatePostMetrics(postId, {
 			star_count: result.count,
 			starCount: result.count,
 		});
+		if (result.starred) {
+			recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+		}
 
 		res.json({
 			success: true,
@@ -1388,7 +1544,7 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 
-		const isAuthor = Boolean(currentUserId && (Number(post.userId) === currentUserId || req.user?.admin));
+		const isAuthor = Boolean(currentUserId && Number(post.userId) === currentUserId);
 
 		// リポスト数・引用ポスト数
 		const reposts = await db.getRepostsOfPost(postId, 100);
@@ -1401,6 +1557,10 @@ router.get({
 			likesCount = Array.isArray(likes) ? likes.length : 0;
 		}
 
+		const impressionCounts = typeof db.getImpressionCounts === 'function'
+			? await db.getImpressionCounts(postId)
+			: { view: 0, reaction: 0, detail: 0, raw: 0 };
+
 		res.json({
 			success: true,
 			is_author: isAuthor,
@@ -1408,6 +1568,17 @@ router.get({
 				reposts: Array.isArray(reposts) ? reposts.length : 0,
 				quotes: Array.isArray(quotePosts) ? quotePosts.length : 0,
 				likes: likesCount,
+			},
+			impressions: {
+				average: averageEngagementCount(
+					impressionCounts.view,
+					impressionCounts.reaction,
+					impressionCounts.detail,
+				),
+				view: impressionCounts.view,
+				reaction: impressionCounts.reaction,
+				detail: impressionCounts.detail,
+				raw: impressionCounts.raw || 0,
 			},
 		});
 	} catch (err) {
@@ -1424,6 +1595,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
 	if (!postId) {
 		return res.status(400).json({ error: 'Invalid post id' });
@@ -1435,7 +1607,7 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const quotePosts = await db.getQuotesOfPost(postId, limit);
+		const quotePosts = await db.getQuotesOfPost(postId, limit, offset);
 		const serializedQuotes = await serializePostsBatch(db, quotePosts, currentUserId, getPublicUrl(req));
 		res.json({ quotes: serializedQuotes });
 	} catch (err) {
@@ -1452,6 +1624,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
 	if (!postId) {
 		return res.status(400).json({ error: 'Invalid post id' });
@@ -1463,7 +1636,7 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const reposts = await db.getRepostsOfPost(postId, limit);
+		const reposts = await db.getRepostsOfPost(postId, limit, offset);
 		res.json({ reposts });
 	} catch (err) {
 		console.error('[posts] reposts list error:', err);
@@ -1479,6 +1652,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
 	if (!postId) {
 		return res.status(400).json({ error: 'Invalid post id' });
@@ -1490,11 +1664,11 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const isAuthor = Boolean(currentUserId && (Number(post.userId) === currentUserId || req.user?.admin));
+		const isAuthor = Boolean(currentUserId && Number(post.userId) === currentUserId);
 		if (!isAuthor) {
 			return res.status(403).json({ error: 'いいね一覧の閲覧権限がありません' });
 		}
-		const likes = await db.getLikesOfPost(postId, limit);
+		const likes = await db.getLikesOfPost(postId, limit, offset);
 		if (currentUserId && likes.length > 0) {
 			const { followerIds } = await getFollowRelationshipSnapshot(
 				db,
@@ -1531,12 +1705,14 @@ router.post({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const repost = await db.repostPost(userId, postId);
+		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost);
 		const newRepostCount = (Number(original.repost_count ?? original.repostCount) || 0) + 1;
 		timelineCacheManager.updatePostMetrics(postId, {
 			repost_count: newRepostCount,
 			repostCount: newRepostCount,
 		});
+		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount });
 		res.status(201).json({
 			success: true,
 			post: await serializePost(db, repost, userId, 0, getPublicUrl(req)),
@@ -1589,11 +1765,14 @@ router.post({
 			if (queue) {
 				const actionId = queue.enqueue('dislike', async () => {
 					await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
-					return db.dislikePost(userId, postId);
+					const result = await db.dislikePost(userId, postId);
+					timelineCacheManager.invalidateViewerEntries(userId);
+					return result;
 				}, req.trustPolicy);
 				return res.status(202).json({ success: true, queued: true, action_id: actionId });
 			}
 			await db.dislikePost(userId, postId);
+			timelineCacheManager.invalidateViewerEntries(userId);
 		}
 		res.json({ success: true, message: '関連性が低いと評価しました' });
 	} catch (err) {

@@ -2,6 +2,7 @@
 
 const { getAiService, parseToolCalls } = require('./ai/AiService');
 const { calculateStringSimilarity } = require('../utils/fuzzySearch');
+const { protectTranslationMarkup } = require('../utils/translationMarkup');
 const {
   normalizeText,
   textHash,
@@ -245,7 +246,8 @@ class TranslationService {
       'If you keep a slang expression in the original language, keep the whole expression; do not translate half of it.',
       'When you keep slang in the original language, word the rest of the sentence so its meaning stays clear from the context. If a slang term is not widely known, work a brief hint at its meaning into the wording of the sentence itself; do not transliterate kept slang into the target language\u2019s script, and do not attach a parenthetical gloss to it.',
       'Keep proper nouns as they are, or write them as they are read in the target language.',
-      'Keep placeholders such as {name}, mentions, hashtags, URLs, and line breaks unchanged.',
+      'Keep placeholders such as {name} and markup tokens such as {ND0} unchanged: never translate, split, drop, or repeat them. Keep mentions, hashtags, URLs, and line breaks unchanged.',
+      'Markup tokens are fixed points in the text. Translate each part in place and in the original order: never move words or clauses across a markup token, and keep the text that sits between two tokens between those same two tokens.',
       'If the text is already in the target language, write the original text unchanged as the translation.',
       `Write the translation in ${targetLabel} only. Before finishing, check that the translation is written in ${targetLabel}, not in the language you identified or in any other language.`,
     ].join(' ');
@@ -316,12 +318,24 @@ class TranslationService {
     if (hinted && sameLanguage(hinted, job.targetLanguage)) {
       translatedText = job.text;
     } else {
-      // 途中で切れた翻訳と、翻訳先の言語で書かれていない翻訳は保存せず、1回だけ訳し直す。
-      let attempt = await this._generateTranslation(job, hinted);
-      if (attempt.truncated || !this._isUsableTranslation(job.text, job.targetLanguage, attempt.translatedText)) {
-        attempt = await this._generateTranslation(job, hinted);
+      // NyarkDown のコードと絵文字コードはプレースホルダに置き換えてから訳し、訳し終わってから戻す。
+      // 途中で切れた翻訳と、翻訳先の言語で書かれていない翻訳と、元に戻せない翻訳は保存せず、1回だけ訳し直す。
+      const protection = protectTranslationMarkup(job.text);
+      const generationJob = protection ? { ...job, text: protection.text } : job;
+      const generate = async () => {
+        const attempt = await this._generateTranslation(generationJob, hinted);
+        return {
+          sourceLanguage: attempt.sourceLanguage,
+          truncated: attempt.truncated,
+          translatedText: protection ? protection.restore(attempt.translatedText) : attempt.translatedText,
+        };
+      };
+      let attempt = await generate();
+      if (attempt.truncated || attempt.translatedText === null || !this._isUsableTranslation(job.text, job.targetLanguage, attempt.translatedText)) {
+        attempt = await generate();
       }
       if (attempt.truncated) throw new Error('翻訳結果が途中で切れました');
+      if (attempt.translatedText === null) throw new Error('翻訳結果を復元できませんでした');
       if (!this._isUsableTranslation(job.text, job.targetLanguage, attempt.translatedText)) {
         throw new Error('翻訳結果の言語が正しくありませんでした');
       }

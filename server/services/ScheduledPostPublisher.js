@@ -1,6 +1,6 @@
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
-const { publishNewTimelinePost } = require('./PostActionProcessor');
+const { publishNewTimelinePost, publishNewPostReply } = require('./PostActionProcessor');
 
 function startScheduledPostPublisher(
   dbAdapter,
@@ -30,6 +30,10 @@ function startScheduledPostPublisher(
 
           timelineCacheManager.onPostCreated(published);
           await publishNewTimelinePost({
+            db: dbAdapter,
+            realtime: realtimeConnections,
+          }, published);
+          publishNewPostReply({
             db: dbAdapter,
             realtime: realtimeConnections,
           }, published);

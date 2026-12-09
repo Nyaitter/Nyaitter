@@ -60,14 +60,19 @@ function hasPermission(group, membership, role, permission) {
 }
 
 async function resolveGroupMembership(db, group, userId) {
-  if (!group || userId == null) return { membership: null, role: null, roles: [] };
-  const [membership, roles] = await Promise.all([
-    db.getGroupMembership(group.id, userId),
-    db.getGroupRoles(group.id),
-  ]);
+  if (!group || userId == null) return { membership: null, role: null };
+  const membership = await db.getGroupMembership(group.id, userId);
   const roleId = membership?.roleId ?? membership?.role_id ?? null;
-  const role = roles.find((candidate) => String(candidate.id) === String(roleId)) || null;
-  return { membership, role, roles };
+  let role = null;
+  if (roleId != null) {
+    if (typeof db.getGroupRoleById === 'function') {
+      role = await db.getGroupRoleById(group.id, roleId);
+    } else {
+      const roles = await db.getGroupRoles(group.id);
+      role = roles.find((candidate) => String(candidate.id) === String(roleId)) || null;
+    }
+  }
+  return { membership, role };
 }
 
 async function requireGroupPermission(db, group, userId, permission) {
@@ -101,6 +106,17 @@ async function listActiveGroupMemberIds(db, groupId) {
   return [...new Set(ids)];
 }
 
+// アクティブメンバーのIDをページ単位で handler へ渡す。全件をメモリに貯めない処理用。
+async function forEachActiveGroupMemberPage(db, groupId, handler, pageSize = 200) {
+  const size = Math.max(1, Math.min(Number(pageSize) || 200, 200));
+  for (let offset = 0; ; offset += size) {
+    const page = await db.getGroupMemberships(groupId, { status: 'active', limit: size, offset });
+    const ids = [...new Set(page.map((membership) => Number(membership.userId ?? membership.user_id)).filter(Number.isInteger))];
+    if (ids.length > 0) await handler(ids);
+    if (page.length < size) break;
+  }
+}
+
 async function isAnyGroupAdmin(db, userId) {
   if (!db || userId == null || typeof db.getUserGroups !== 'function') return false;
   const pageSize = 200;
@@ -108,7 +124,11 @@ async function isAnyGroupAdmin(db, userId) {
     const groups = await db.getUserGroups(userId, { status: 'active', limit: pageSize, offset });
     if (!Array.isArray(groups) || groups.length === 0) return false;
     for (const group of groups) {
-      const { membership, role } = await resolveGroupMembership(db, group, userId);
+      // getUserGroups がロールまで含めて返すアダプタでは再取得しない。
+      const embedded = group?.membership;
+      const { membership, role } = embedded && Object.prototype.hasOwnProperty.call(embedded, 'role')
+        ? { membership: embedded, role: embedded.role }
+        : await resolveGroupMembership(db, group, userId);
       if (isAdmin(group, membership, role)) return true;
     }
     if (groups.length < pageSize) return false;
@@ -116,12 +136,7 @@ async function isAnyGroupAdmin(db, userId) {
 }
 
 async function countCreatedGroups(db, userId) {
-  if (typeof db.getGroupsByOwner === 'function') {
-    const groups = await db.getGroupsByOwner(userId, { limit: 100000 });
-    return groups.length;
-  }
-  const groups = await db.getUserGroups(userId, { status: 'active', limit: 200, offset: 0 });
-  return groups.filter((group) => Number(group.ownerId ?? group.owner_id) === Number(userId)).length;
+  return Number(await db.countGroupsByOwner(userId)) || 0;
 }
 
 async function createGroupWithDefaultRoles(db, {
@@ -228,6 +243,7 @@ module.exports = {
   requireGroupPermission,
   requireActiveMembership,
   listActiveGroupMemberIds,
+  forEachActiveGroupMemberPage,
   isAnyGroupAdmin,
   countCreatedGroups,
   createGroupWithDefaultRoles,

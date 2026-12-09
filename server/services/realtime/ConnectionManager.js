@@ -1,6 +1,11 @@
 const {
   getVisibleDmUnreadCount,
 } = require('../DmVisibilityService');
+const { buildAffinityProfile } = require('../../utils/recommendation');
+const { canViewPost } = require('../../utils/postVisibility');
+const { genreAffinityKeys } = require('../PostGenreService');
+
+const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
 
 function getBlockedUserIds(user) {
   return new Set(
@@ -32,6 +37,23 @@ class ConnectionManager {
     // どちらもプロセスメモリ上の状態で、再起動で消える。
     this.spaceSubscriptionsByUser = new Map(); // userId -> Set<spaceId>
     this.spaceVoiceRosters = new Map(); // `${spaceId}:${channelId}` -> Map<userId, {socket, muted, deafened, joinedAt}>
+
+    // NyaitterConnect の接続中ロスター。参加の記録は DB が持ち、ここは接続中かどうかだけを持つ。
+    this.connectRosters = new Map(); // instanceId -> Map<userId, {socket, joinedAt}>
+
+    // 切断時に参加中ロスターだけを辿るための、接続からロスターへの逆引き。
+    this.voiceRosterKeysBySocket = new WeakMap(); // socket -> Set<`${spaceId}:${channelId}`>
+    this.connectRosterKeysBySocket = new WeakMap(); // socket -> Set<instanceId>
+
+    // リアルタイム反映の購読。どちらも接続単位で持ち、切断時に消える。
+    this.userIdBySocket = new WeakMap(); // socket -> userId
+    this.timelineStreamsBySocket = new WeakMap(); // socket -> Set<stream>
+    this.socketsByTimelineStream = new Map(); // stream -> Set<socket>
+    this.postSubscriptionsBySocket = new WeakMap(); // socket -> Set<postId>
+    this.socketsByPostId = new Map(); // postId -> Set<socket>
+
+    // おすすめ合図の宛先絞り込みに使う、ユーザーの関心キーの短期キャッシュ。
+    this.foryouRelevanceCache = new Map(); // userId -> { keys, blockedAuthorIds, expiresAt }
   }
 
   register(userId, socket, sessionTokenHash = null) {
@@ -67,6 +89,7 @@ class ConnectionManager {
     }
 
     userSockets.add(socket);
+    this.userIdBySocket.set(socket, normalizedUserId);
     if (typeof sessionTokenHash === 'string' && sessionTokenHash) {
       this.sessionHashBySocket.set(socket, sessionTokenHash);
     }
@@ -107,6 +130,7 @@ class ConnectionManager {
 
   unregister(userId, socket) {
     const normalizedUserId = Number(userId);
+    this.clearSocketSubscriptions(socket);
     const sockets = this.connectionsByUser.get(normalizedUserId);
     if (!sockets) return;
 
@@ -117,11 +141,30 @@ class ConnectionManager {
     }
 
     // 切断されたソケットがボイス在室状態に残っていたら、その場で在室解除して配信する。
-    for (const roster of this.spaceVoiceRosters.values()) {
-      const entry = roster.get(normalizedUserId);
-      if (entry && entry.socket === socket) {
-        roster.delete(normalizedUserId);
-        this._publishSpaceVoiceRoster(entry.spaceId, entry.channelId, roster);
+    // 参加中ロスターは逆引きで辿り、全ロスターの走査はしない。
+    const voiceKeys = this.voiceRosterKeysBySocket.get(socket);
+    if (voiceKeys) {
+      for (const key of [...voiceKeys]) {
+        const roster = this.spaceVoiceRosters.get(key);
+        const entry = roster?.get(normalizedUserId);
+        if (entry && entry.socket === socket) {
+          roster.delete(normalizedUserId);
+          this._publishSpaceVoiceRoster(entry.spaceId, entry.channelId, roster);
+        }
+        voiceKeys.delete(key);
+      }
+    }
+    const connectKeys = this.connectRosterKeysBySocket.get(socket);
+    if (connectKeys) {
+      for (const instanceId of [...connectKeys]) {
+        const roster = this.connectRosters.get(instanceId);
+        const entry = roster?.get(normalizedUserId);
+        if (entry && entry.socket === socket) {
+          roster.delete(normalizedUserId);
+          if (roster.size === 0) this.connectRosters.delete(instanceId);
+          else this._publishConnectRoster(instanceId, roster, { left_user_id: normalizedUserId });
+        }
+        connectKeys.delete(instanceId);
       }
     }
     this.spaceSubscriptionsByUser.delete(normalizedUserId);
@@ -158,6 +201,39 @@ class ConnectionManager {
     return false;
   }
 
+  _sendSerializedToSocket(userId, socket, serialized) {
+    const normalizedUserId = Number(userId);
+    if (!socket || socket.readyState !== 1) {
+      this.unregister(normalizedUserId, socket);
+      return false;
+    }
+
+    if (socket.bufferedAmount > this.maxSocketBufferSize) {
+      console.warn(`[realtime] Client buffer exceeded (${socket.bufferedAmount} bytes), terminating stalled socket for user ${normalizedUserId}`);
+      this.unregister(normalizedUserId, socket);
+      try {
+        socket.terminate();
+      } catch (_) {
+        // バッファ超過で強制終了するソケットは、既に破棄済みなら無視する。
+      }
+      return false;
+    }
+
+    try {
+      socket.send(serialized);
+      return true;
+    } catch (error) {
+      console.warn('[realtime] Event delivery failed:', error.message);
+      this.unregister(normalizedUserId, socket);
+      try {
+        socket.terminate();
+      } catch (_) {
+        // Socket has already been torn down.
+      }
+      return false;
+    }
+  }
+
   _sendSerializedToUser(userId, serialized) {
     const normalizedUserId = Number(userId);
     const sockets = this.connectionsByUser.get(normalizedUserId);
@@ -165,33 +241,8 @@ class ConnectionManager {
 
     let delivered = false;
     for (const socket of Array.from(sockets)) {
-      if (!socket || socket.readyState !== 1) {
-        this.unregister(normalizedUserId, socket);
-        continue;
-      }
-
-      if (socket.bufferedAmount > this.maxSocketBufferSize) {
-        console.warn(`[realtime] Client buffer exceeded (${socket.bufferedAmount} bytes), terminating stalled socket for user ${normalizedUserId}`);
-        this.unregister(normalizedUserId, socket);
-        try {
-          socket.terminate();
-        } catch (_) {
-          // バッファ超過で強制終了するソケットは、既に破棄済みなら無視する。
-        }
-        continue;
-      }
-
-      try {
-        socket.send(serialized);
+      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized)) {
         delivered = true;
-      } catch (error) {
-        console.warn('[realtime] Event delivery failed:', error.message);
-        this.unregister(normalizedUserId, socket);
-        try {
-          socket.terminate();
-        } catch (_) {
-          // Socket has already been torn down.
-        }
       }
     }
 
@@ -267,6 +318,7 @@ class ConnectionManager {
       socket, muted: Boolean(muted), deafened: Boolean(deafened),
       joinedAt: new Date().toISOString(), spaceId, channelId,
     });
+    this._indexRosterSocket(this.voiceRosterKeysBySocket, socket, key);
     const rosterSnapshot = this.getSpaceVoiceRoster(spaceId, channelId);
     // 既存在室者に新規参加者を通知し、新規参加者には現状の在室リストを返す。
     this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: rosterSnapshot, joined_user_id: normalizedUserId });
@@ -278,6 +330,8 @@ class ConnectionManager {
     const key = `${spaceId}:${channelId}`;
     const roster = this.spaceVoiceRosters.get(key);
     if (!roster) return [];
+    const leaving = roster.get(normalizedUserId);
+    if (leaving) this._unindexRosterSocket(this.voiceRosterKeysBySocket, leaving.socket, key);
     roster.delete(normalizedUserId);
     if (roster.size === 0) this.spaceVoiceRosters.delete(key);
     else {
@@ -318,6 +372,84 @@ class ConnectionManager {
       from_user_id: normalizedFrom,
       data,
     });
+  }
+
+  // ==================== NyaitterConnect ====================
+  /** インスタンスの接続中ロスターのスナップショット。 */
+  getConnectRoster(instanceId) {
+    const roster = this.connectRosters.get(String(instanceId));
+    if (!roster) return [];
+    return [...roster.entries()].map(([userId, entry]) => ({
+      user_id: userId,
+      joined_at: entry.joinedAt,
+    }));
+  }
+
+  /** インスタンスへ接続し、ロスターを全員へ配信する。 */
+  joinConnect(userId, instanceId, socket) {
+    const normalizedUserId = Number(userId);
+    const key = String(instanceId);
+    if (!this.connectRosters.has(key)) this.connectRosters.set(key, new Map());
+    const roster = this.connectRosters.get(key);
+    roster.set(normalizedUserId, { socket, joinedAt: new Date().toISOString() });
+    this._indexRosterSocket(this.connectRosterKeysBySocket, socket, key);
+    const snapshot = this.getConnectRoster(key);
+    this._publishConnectRoster(key, roster, { joined_user_id: normalizedUserId });
+    return snapshot;
+  }
+
+  leaveConnect(userId, instanceId) {
+    const normalizedUserId = Number(userId);
+    const key = String(instanceId);
+    const roster = this.connectRosters.get(key);
+    if (!roster || !roster.has(normalizedUserId)) return this.getConnectRoster(key);
+    const leaving = roster.get(normalizedUserId);
+    if (leaving) this._unindexRosterSocket(this.connectRosterKeysBySocket, leaving.socket, key);
+    roster.delete(normalizedUserId);
+    if (roster.size === 0) {
+      this.connectRosters.delete(key);
+      return [];
+    }
+    this._publishConnectRoster(key, roster, { left_user_id: normalizedUserId });
+    return this.getConnectRoster(key);
+  }
+
+  /** インスタンス終了時にロスターを解散し、接続中の全員へ知らせる。 */
+  closeConnectRoster(instanceId) {
+    const key = String(instanceId);
+    const roster = this.connectRosters.get(key);
+    if (!roster) return;
+    this.connectRosters.delete(key);
+    for (const userId of roster.keys()) {
+      this.sendToUser(userId, { type: 'connect_instance_ended', instance_id: key });
+    }
+  }
+
+  /** P2Pシグナリング（offer/answer/ICE）を同じインスタンス内の特定ユーザーへ中継する。内容は保持しない。 */
+  relayConnectSignal(fromUserId, instanceId, toUserId, data) {
+    const normalizedFrom = Number(fromUserId);
+    const normalizedTo = Number(toUserId);
+    const roster = this.connectRosters.get(String(instanceId));
+    if (!roster) return false;
+    if (!roster.has(normalizedFrom) || !roster.has(normalizedTo)) return false;
+    return this.sendToUser(normalizedTo, {
+      type: 'connect_signal',
+      instance_id: String(instanceId),
+      from_user_id: normalizedFrom,
+      data,
+    });
+  }
+
+  _publishConnectRoster(instanceId, roster, extra = {}) {
+    const event = {
+      type: 'connect_roster',
+      instance_id: String(instanceId),
+      roster: [...roster.entries()].map(([userId, entry]) => ({ user_id: userId, joined_at: entry.joinedAt })),
+      ...extra,
+    };
+    for (const userId of roster.keys()) {
+      this.sendToUser(userId, event);
+    }
   }
 
   _publishSpaceVoiceRoster(spaceId, channelId, roster) {
@@ -385,6 +517,254 @@ class ConnectionManager {
     return unreadCount;
   }
 
+  // ==================== リアルタイム反映の購読 ====================
+  // 配信は購読している接続にだけ行う。1回の配信コストは、その対象を
+  // 実際に見ている接続数に比例し、接続総数には比例しない。
+
+  subscribeTimeline(userId, socket, stream) {
+    const normalizedUserId = Number(userId);
+    if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0 || !socket || !stream) return;
+    this.userIdBySocket.set(socket, normalizedUserId);
+    if (!this.timelineStreamsBySocket.has(socket)) {
+      this.timelineStreamsBySocket.set(socket, new Set());
+    }
+    const streams = this.timelineStreamsBySocket.get(socket);
+    if (streams.has(stream)) return;
+    streams.add(stream);
+    if (!this.socketsByTimelineStream.has(stream)) {
+      this.socketsByTimelineStream.set(stream, new Set());
+    }
+    this.socketsByTimelineStream.get(stream).add(socket);
+  }
+
+  unsubscribeTimeline(socket, stream = null) {
+    const streams = this.timelineStreamsBySocket.get(socket);
+    if (!streams) return;
+    const targets = stream ? [stream] : [...streams];
+    for (const target of targets) {
+      streams.delete(target);
+      const sockets = this.socketsByTimelineStream.get(target);
+      if (sockets) {
+        sockets.delete(socket);
+        if (sockets.size === 0) this.socketsByTimelineStream.delete(target);
+      }
+    }
+    if (streams.size === 0) this.timelineStreamsBySocket.delete(socket);
+  }
+
+  /** 表示中ポストの購読集合を丸ごと差し替える。 */
+  setPostSubscriptions(userId, socket, postIds) {
+    const normalizedUserId = Number(userId);
+    if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0 || !socket) return;
+    this.userIdBySocket.set(socket, normalizedUserId);
+    const next = new Set(
+      (Array.isArray(postIds) ? postIds : [])
+        .map(Number)
+        .filter((postId) => Number.isInteger(postId) && postId > 0)
+        .slice(0, 500),
+    );
+    const previous = this.postSubscriptionsBySocket.get(socket) || new Set();
+    for (const postId of previous) {
+      if (next.has(postId)) continue;
+      const sockets = this.socketsByPostId.get(postId);
+      if (sockets) {
+        sockets.delete(socket);
+        if (sockets.size === 0) this.socketsByPostId.delete(postId);
+      }
+    }
+    for (const postId of next) {
+      if (previous.has(postId)) continue;
+      if (!this.socketsByPostId.has(postId)) this.socketsByPostId.set(postId, new Set());
+      this.socketsByPostId.get(postId).add(socket);
+    }
+    if (next.size === 0) this.postSubscriptionsBySocket.delete(socket);
+    else this.postSubscriptionsBySocket.set(socket, next);
+  }
+
+  _removePostSubscription(socket, postId) {
+    const sockets = this.socketsByPostId.get(postId);
+    if (sockets) {
+      sockets.delete(socket);
+      if (sockets.size === 0) this.socketsByPostId.delete(postId);
+    }
+    const postIds = this.postSubscriptionsBySocket.get(socket);
+    if (postIds) {
+      postIds.delete(postId);
+      if (postIds.size === 0) this.postSubscriptionsBySocket.delete(socket);
+    }
+  }
+
+  /** ポストの公開範囲が変わったときに、そのポストの購読を見直す。 */
+  async revalidatePostSubscriptions(postId, dbAdapter) {
+    const normalizedPostId = Number(postId);
+    if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || !dbAdapter) return 0;
+    const sockets = this.socketsByPostId.get(normalizedPostId);
+    if (!sockets || sockets.size === 0) return 0;
+    const posts = await dbAdapter.getPostsByIds([normalizedPostId]).catch(() => []);
+    const post = Array.isArray(posts) ? posts[0] : null;
+    const targets = Array.from(sockets)
+      .map((socket) => ({ socket, userId: this.userIdBySocket.get(socket) }))
+      .filter(({ userId }) => userId !== undefined);
+    const viewable = await Promise.all(targets.map(({ userId }) =>
+      post ? canViewPost(dbAdapter, post, userId).catch(() => false) : false,
+    ));
+    let removed = 0;
+    targets.forEach(({ socket }, index) => {
+      if (viewable[index]) return;
+      this._removePostSubscription(socket, normalizedPostId);
+      removed += 1;
+    });
+    return removed;
+  }
+
+  /** そのグループのポストで、現在購読されているものの ID を返す。 */
+  async getSubscribedGroupPostIds(groupId, dbAdapter) {
+    const normalizedGroupId = String(groupId ?? '').trim();
+    if (!normalizedGroupId || !dbAdapter) return [];
+    const subscribedPostIds = Array.from(this.socketsByPostId.keys());
+    if (subscribedPostIds.length === 0) return [];
+    const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
+    return (Array.isArray(posts) ? posts : [])
+      .filter((post) => String(post?.groupId ?? post?.group_id ?? '') === normalizedGroupId)
+      .map((post) => Number(post.id))
+      .filter((postId) => Number.isInteger(postId) && postId > 0);
+  }
+
+  /** グループの参加状態が変わったときに、そのグループのポストの購読を見直す。 */
+  async revalidateGroupPostSubscriptions(groupId, dbAdapter, knownPostIds = null) {
+    const targetPostIds = Array.isArray(knownPostIds)
+      ? knownPostIds
+      : await this.getSubscribedGroupPostIds(groupId, dbAdapter);
+    let removed = 0;
+    for (const postId of targetPostIds) {
+      removed += await this.revalidatePostSubscriptions(postId, dbAdapter);
+    }
+    return removed;
+  }
+
+  /** 投稿者の公開範囲が変わったときに、その投稿者のポストの購読を見直す。 */
+  async revalidateAuthorPostSubscriptions(authorId, dbAdapter) {
+    const normalizedAuthorId = Number(authorId);
+    if (!Number.isInteger(normalizedAuthorId) || normalizedAuthorId < 1 || !dbAdapter) return 0;
+    const subscribedPostIds = Array.from(this.socketsByPostId.keys());
+    if (subscribedPostIds.length === 0) return 0;
+    const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
+    let removed = 0;
+    for (const post of Array.isArray(posts) ? posts : []) {
+      const postAuthorId = Number(post?.userId ?? post?.user_id ?? post?.userid);
+      if (postAuthorId !== normalizedAuthorId) continue;
+      removed += await this.revalidatePostSubscriptions(post.id, dbAdapter);
+    }
+    return removed;
+  }
+
+  clearSocketSubscriptions(socket) {
+    if (!socket) return;
+    this.unsubscribeTimeline(socket);
+    const postIds = this.postSubscriptionsBySocket.get(socket);
+    if (postIds) {
+      for (const postId of postIds) {
+        const sockets = this.socketsByPostId.get(postId);
+        if (sockets) {
+          sockets.delete(socket);
+          if (sockets.size === 0) this.socketsByPostId.delete(postId);
+        }
+      }
+      this.postSubscriptionsBySocket.delete(socket);
+    }
+    this.userIdBySocket.delete(socket);
+  }
+
+  _sendToPostSubscribers(postId, event) {
+    const sockets = this.socketsByPostId.get(Number(postId));
+    if (!sockets || sockets.size === 0) return 0;
+    let serialized;
+    try {
+      serialized = JSON.stringify(event);
+    } catch (error) {
+      console.warn('[realtime] Event serialization failed:', error.message);
+      return 0;
+    }
+    let delivered = 0;
+    for (const socket of Array.from(sockets)) {
+      const userId = this.userIdBySocket.get(socket);
+      if (userId === undefined) continue;
+      if (this._sendSerializedToSocket(userId, socket, serialized)) delivered += 1;
+    }
+    return delivered;
+  }
+
+  /** カウントの変化を、そのポストを表示している接続にだけ届ける。 */
+  publishPostMetrics(postId, metrics) {
+    const normalizedPostId = Number(postId);
+    if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || !metrics) return 0;
+    const payload = { type: 'post_metrics', post_id: normalizedPostId };
+    for (const key of ['like_count', 'star_count', 'reply_count', 'repost_count']) {
+      const value = Number(metrics[key]);
+      if (Number.isFinite(value)) payload[key] = Math.max(0, Math.trunc(value));
+    }
+    if (Object.keys(payload).length <= 2) return 0;
+    return this._sendToPostSubscribers(normalizedPostId, payload);
+  }
+
+  /** 編集の発生を、そのポストを表示している接続にだけ知らせる。 */
+  publishPostUpdated(postId) {
+    const normalizedPostId = Number(postId);
+    if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1) return 0;
+    return this._sendToPostSubscribers(normalizedPostId, {
+      type: 'post_updated',
+      post_id: normalizedPostId,
+    });
+  }
+
+  /** 返信の発生を、親ポストを表示している接続にだけ知らせる。 */
+  publishPostReply(parentPostId, replyPost) {
+    const normalizedParentId = Number(parentPostId);
+    const replyId = Number(replyPost?.id);
+    const authorId = Number(replyPost?.userId ?? replyPost?.user_id ?? replyPost?.userid);
+    if (!Number.isInteger(normalizedParentId) || normalizedParentId < 1) return 0;
+    if (!Number.isInteger(replyId) || replyId < 1) return 0;
+    return this._sendToPostSubscribers(normalizedParentId, {
+      type: 'post_reply',
+      post_id: normalizedParentId,
+      reply_id: replyId,
+      ...(Number.isInteger(authorId) && authorId > 0 ? { author_id: authorId } : {}),
+    });
+  }
+
+  _socketsSubscribedToStream(stream) {
+    const sockets = this.socketsByTimelineStream.get(stream);
+    return sockets ? [...sockets] : [];
+  }
+
+  _indexRosterSocket(index, socket, key) {
+    if (!socket) return;
+    let keys = index.get(socket);
+    if (!keys) {
+      keys = new Set();
+      index.set(socket, keys);
+    }
+    keys.add(key);
+  }
+
+  _unindexRosterSocket(index, socket, key) {
+    const keys = socket ? index.get(socket) : null;
+    if (keys) keys.delete(key);
+  }
+
+  // 配信対象の接続をユーザーごとに引けるよう、ストリームの接続一覧を索引化する。
+  _socketsByUserId(streamSockets) {
+    const byUserId = new Map();
+    for (const socket of streamSockets) {
+      const userId = this.userIdBySocket.get(socket);
+      if (!Number.isInteger(userId)) continue;
+      const list = byUserId.get(userId);
+      if (list) list.push(socket);
+      else byUserId.set(userId, [socket]);
+    }
+    return byUserId;
+  }
+
   async publishPostToFollowers(authorUserId, dbAdapter, post) {
     if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
       return 0;
@@ -395,9 +775,13 @@ class ConnectionManager {
       return 0;
     }
 
-    const connectedUserIds = [...this.connectionsByUser.keys()].filter(
-      (userId) => Number(userId) !== authorId,
-    );
+    // フォローのタイムラインを開いている接続だけが配信対象。
+    const streamSockets = this._socketsSubscribedToStream('following');
+    const connectedUserIds = [...new Set(
+      streamSockets
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
+    )];
     if (connectedUserIds.length === 0) return 0;
 
     let recipientIds = [];
@@ -410,19 +794,6 @@ class ConnectionManager {
         recipientIds = Array.isArray(snapshot?.followerIds)
           ? snapshot.followerIds.map(Number).filter(Number.isInteger)
           : [];
-      } else if (typeof dbAdapter.getFollowIds === 'function') {
-        // 一括取得が無い場合はフォロー一覧から該当者を求める。
-        const following = await Promise.all(
-          connectedUserIds.map(async (recipientId) => ({
-            recipientId,
-            followingIds: await dbAdapter.getFollowIds(recipientId),
-          })),
-        );
-        recipientIds = following
-          .filter(({ followingIds }) =>
-            (followingIds || []).some((id) => Number(id) === authorId),
-          )
-          .map(({ recipientId }) => recipientId);
       }
     } catch (error) {
       console.warn('[realtime] Failed to determine post recipients:', error.message);
@@ -458,6 +829,226 @@ class ConnectionManager {
       serializedEvent = JSON.stringify({
         type: 'timeline_post',
         timeline: 'following',
+        stream: 'following',
+        author_id: authorId,
+        post_id: Number(postId),
+      });
+    } catch (error) {
+      console.warn('[realtime] Timeline event serialization failed:', error.message);
+      return 0;
+    }
+
+    const socketsByUserId = this._socketsByUserId(streamSockets);
+    let deliveredCount = 0;
+    for (const recipientId of recipientIds) {
+      const recipient = usersById.get(recipientId);
+      if (!recipient) continue;
+      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
+        continue;
+      }
+      for (const socket of socketsByUserId.get(recipientId) || []) {
+        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
+          deliveredCount += 1;
+        }
+      }
+    }
+
+    return deliveredCount;
+  }
+
+  /** 全体タイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
+  async publishPostToAllStream(authorUserId, dbAdapter, post) {
+    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
+      return 0;
+    }
+    const postId = Number(post && typeof post === 'object' ? post.id : post);
+    const authorId = Number(authorUserId);
+    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1 || !dbAdapter) {
+      return 0;
+    }
+
+    const streamSockets = this._socketsSubscribedToStream('all');
+    const recipientIds = [...new Set(
+      streamSockets
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
+    )];
+    if (recipientIds.length === 0) return 0;
+
+    let usersById = new Map();
+    try {
+      const userIds = [authorId, ...recipientIds];
+      const users = typeof dbAdapter.getUsersByIds === 'function'
+        ? await dbAdapter.getUsersByIds(userIds)
+        : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId)));
+      usersById = new Map(
+        (users || [])
+          .filter(Boolean)
+          .map((user) => [Number(user.id), user]),
+      );
+    } catch (error) {
+      console.warn('[realtime] Failed to load post recipient visibility:', error.message);
+      return 0;
+    }
+
+    const authorBlocks = getBlockedUserIds(usersById.get(authorId));
+    let serializedEvent;
+    try {
+      serializedEvent = JSON.stringify({
+        type: 'timeline_post',
+        timeline: 'all',
+        stream: 'all',
+        author_id: authorId,
+        post_id: Number(postId),
+      });
+    } catch (error) {
+      console.warn('[realtime] Timeline event serialization failed:', error.message);
+      return 0;
+    }
+
+    const socketsByUserId = this._socketsByUserId(streamSockets);
+    let deliveredCount = 0;
+    for (const recipientId of recipientIds) {
+      const recipient = usersById.get(recipientId);
+      if (!recipient) continue;
+      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
+        continue;
+      }
+      for (const socket of socketsByUserId.get(recipientId) || []) {
+        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
+          deliveredCount += 1;
+        }
+      }
+    }
+
+    return deliveredCount;
+  }
+
+  async _foryouRelevanceEntry(userId, dbAdapter) {
+    const now = Date.now();
+    const cached = this.foryouRelevanceCache.get(userId);
+    if (cached && cached.expiresAt > now) return cached;
+    const entry = {
+      keys: new Set(),
+      blockedAuthorIds: new Set(),
+      expiresAt: now + FORYOU_RELEVANCE_TTL_MS,
+    };
+    try {
+      const profile = await dbAdapter.getUserRecommendationProfile(userId);
+      for (const followedId of profile?.follows || []) {
+        const normalized = Number(followedId);
+        if (Number.isInteger(normalized) && normalized > 0) entry.keys.add(`author:${normalized}`);
+      }
+      for (const keyword of buildAffinityProfile(profile?.affinities, { limit: 25 }).keys()) {
+        entry.keys.add(`tag:${keyword}`);
+      }
+      const genreRows = [...(profile?.genreAffinities || [])]
+        .filter((row) => row && Number(row.score) > 0)
+        .sort((a, b) => Number(b.score) - Number(a.score))
+        .slice(0, 25);
+      for (const row of genreRows) {
+        const genre = String(row.genre || '').trim();
+        if (genre) entry.keys.add(`genre:${genre}`);
+      }
+      for (const blockedId of profile?.blockedAuthors || []) {
+        const normalized = Number(blockedId);
+        if (Number.isInteger(normalized)) entry.blockedAuthorIds.add(normalized);
+      }
+    } catch (error) {
+      console.warn('[realtime] Failed to load foryou relevance profile:', error.message);
+    }
+    if (this.foryouRelevanceCache.size > 5000) this.foryouRelevanceCache.clear();
+    this.foryouRelevanceCache.set(userId, entry);
+    return entry;
+  }
+
+  /**
+   * おすすめを開いている接続のうち、新しいポストと関連のあるユーザーの
+   * 接続へだけ、新着の合図を送る。本文も対象ポストも含めない。
+   * 関連の判定はメモリ上のキー照合だけで、再計算は行わない。
+   */
+  async publishPostToForyouStream(authorUserId, dbAdapter, post) {
+    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
+      return 0;
+    }
+    const authorId = Number(authorUserId);
+    if (!Number.isInteger(authorId) || authorId < 0) return 0;
+    if (!dbAdapter || typeof dbAdapter.getUserRecommendationProfile !== 'function') return 0;
+    const streamSockets = this._socketsSubscribedToStream('foryou');
+    if (streamSockets.length === 0) return 0;
+    const candidateIds = [...new Set(
+      streamSockets
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
+    )];
+    if (candidateIds.length === 0) return 0;
+
+    const postKeys = new Set([`author:${authorId}`]);
+    for (const tag of Array.isArray(post?.tags) ? post.tags : []) {
+      const normalized = String(tag || '').trim().toLowerCase();
+      if (normalized) postKeys.add(`tag:${normalized}`);
+    }
+    for (const key of genreAffinityKeys(post?.genres)) {
+      postKeys.add(`genre:${key}`);
+    }
+
+    const relevantIds = new Set();
+    await Promise.all(candidateIds.map(async (userId) => {
+      const entry = await this._foryouRelevanceEntry(userId, dbAdapter);
+      if (entry.blockedAuthorIds.has(authorId)) return;
+      for (const key of postKeys) {
+        if (entry.keys.has(key)) {
+          relevantIds.add(userId);
+          return;
+        }
+      }
+    }));
+    if (relevantIds.size === 0) return 0;
+
+    let serializedEvent;
+    try {
+      serializedEvent = JSON.stringify({
+        type: 'timeline_new',
+        stream: 'foryou',
+        author_id: authorId,
+      });
+    } catch (error) {
+      console.warn('[realtime] Timeline event serialization failed:', error.message);
+      return 0;
+    }
+
+    let deliveredCount = 0;
+    for (const socket of streamSockets) {
+      const userId = this.userIdBySocket.get(socket);
+      if (!relevantIds.has(userId)) continue;
+      if (this._sendSerializedToSocket(userId, socket, serializedEvent)) {
+        deliveredCount += 1;
+      }
+    }
+    return deliveredCount;
+  }
+
+  /** グループのタイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
+  publishPostToGroupStream(groupId, authorUserId, post) {
+    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
+      return 0;
+    }
+    const postId = Number(post && typeof post === 'object' ? post.id : post);
+    const authorId = Number(authorUserId);
+    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1) {
+      return 0;
+    }
+    const stream = `group:${String(groupId)}`;
+    const streamSockets = this._socketsSubscribedToStream(stream);
+    if (streamSockets.length === 0) return 0;
+
+    let serializedEvent;
+    try {
+      serializedEvent = JSON.stringify({
+        type: 'timeline_post',
+        timeline: 'group',
+        stream,
+        group_id: String(groupId),
         author_id: authorId,
         post_id: Number(postId),
       });
@@ -467,17 +1058,13 @@ class ConnectionManager {
     }
 
     let deliveredCount = 0;
-    for (const recipientId of recipientIds) {
-      const recipient = usersById.get(recipientId);
-      if (!recipient) continue;
-      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
-        continue;
-      }
-      if (this._sendSerializedToUser(recipientId, serializedEvent)) {
+    for (const socket of streamSockets) {
+      const userId = this.userIdBySocket.get(socket);
+      if (!Number.isInteger(userId) || userId === authorId) continue;
+      if (this._sendSerializedToSocket(userId, socket, serializedEvent)) {
         deliveredCount += 1;
       }
     }
-
     return deliveredCount;
   }
 

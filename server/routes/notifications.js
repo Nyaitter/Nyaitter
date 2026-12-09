@@ -21,7 +21,7 @@ const router = api.createRouter({
 const notificationLimiter = createRateLimiter(config.rateLimit.notification);
 
 // サーバー側イベントで自動生成される通知タイプ。クライアントからは作成できない。
-const SERVER_GENERATED_TYPES = new Set(['post', 'like', 'star', 'follow', 'repost', 'reply', 'login_approval', 'group_invite', 'group_join_request', 'group_announcement', 'dm_call', 'group_call']);
+const SERVER_GENERATED_TYPES = new Set(['post', 'like', 'star', 'follow', 'repost', 'reply', 'login_approval', 'group_invite', 'group_join_request', 'group_announcement', 'dm_call', 'group_call', 'stage_invite']);
 
 async function validateClientNotification(db, senderId, recipientId, type, target) {
 	if (SERVER_GENERATED_TYPES.has(type)) {
@@ -40,11 +40,12 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 			return { error: '対象の投稿が見つからないか、自分の投稿ではありません。' };
 		}
 		if (type === 'repost') {
-			const reposts = db.getReposts ? await db.getReposts(senderId) : [];
-			const reposted = reposts.some((row) => {
-				const ref = Number(row.repostOf ?? row.repost_to ?? row.repostTo ?? row.post_id ?? row.postId);
-				return ref === Number(target.id);
-			});
+			const reposted = typeof db.hasRepostedPost === 'function'
+				? await db.hasRepostedPost(senderId, target.id)
+				: (db.getReposts ? await db.getReposts(senderId) : []).some((row) => {
+					const ref = Number(row.repostOf ?? row.repost_to ?? row.repostTo ?? row.post_id ?? row.postId);
+					return ref === Number(target.id);
+				});
 			if (!reposted) {
 				return { error: 'この投稿をリポストした実績がありません。' };
 			}
@@ -170,8 +171,25 @@ router.get({
 	const rawSince = req.query.since ? new Date(req.query.since) : null;
 	const since = rawSince && !Number.isNaN(rawSince.getTime()) ? rawSince : null;
 
+	const filters = {};
+	if (req.query.types != null && String(req.query.types).trim() !== '') {
+		const types = [...new Set(String(req.query.types).split(',').map((type) => type.trim()).filter(Boolean))];
+		const invalidType = types.find((type) => !NOTIFICATION_TYPES.has(type));
+		if (!types.length || invalidType) {
+			return res.status(400).json({ error: `Invalid notification type: ${invalidType ?? ''}` });
+		}
+		filters.types = types;
+	}
+	if (req.query.from_user_ids != null && String(req.query.from_user_ids).trim() !== '') {
+		const fromUserIds = [...new Set(String(req.query.from_user_ids).split(',').map((id) => Number(id.trim())))];
+		if (!fromUserIds.length || fromUserIds.some((id) => !Number.isInteger(id) || id <= 0)) {
+			return res.status(400).json({ error: 'Invalid from_user_ids' });
+		}
+		filters.fromUserIds = fromUserIds;
+	}
+
 	try {
-		let notifications = await db.getNotifications(userId, limit, offset);
+		let notifications = await db.getNotifications(userId, limit, offset, filters);
 
 		if (since) {
 			notifications = notifications.filter(n => new Date(n.created_at || n.createdAt) > since);
@@ -303,6 +321,32 @@ router.delete({
 	} catch (err) {
 		console.error('[notifications] delete error:', err);
 		res.status(500).json({ error: '通知の削除に失敗しました' });
+	}
+});
+
+router.put({
+	path: '/read-by-post',
+	summary: 'ポストに紐づく通知の既読化',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const userId = req.user.id;
+	const postId = parseInt(req.body?.post_id, 10);
+
+	if (!Number.isInteger(postId) || postId <= 0) {
+		return res.status(400).json({ error: 'Invalid post_id' });
+	}
+
+	try {
+		if (typeof db.markNotificationsAsReadByPostId === 'function') {
+			await db.markNotificationsAsReadByPostId(userId, postId);
+		}
+		const unreadCount = await db.getUnreadNotificationCount(userId);
+		await publishNotificationUnreadCount(req, userId);
+		res.json({ success: true, notification_unread_count: unreadCount });
+	} catch (err) {
+		console.error('[notifications] mark read by post error:', err);
+		res.status(500).json({ error: '既読処理に失敗しました' });
 	}
 });
 

@@ -12,7 +12,7 @@ const router = api.createRouter({
 
 const config = require('../config');
 
-const translateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
+const translateLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 60 });
 
 const MAX_BATCH = config.limits.translateMaxBatch;
 

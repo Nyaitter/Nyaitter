@@ -13,9 +13,9 @@ const defaults = {
   },
   dailyCaps: { trust: null, ban: 1 },
   trust: {
-    Trusted: { minScore: 500, rateMultiplier: 1.5, queuePriority: 3, disabledFeatures: [], publicRatioReduction: 0.05, dailyNotes: null, ratingWeight: 1.3, publicBonus: 1, noteVisibility: 1 },
-    Reliable: { minScore: 250, rateMultiplier: 1.3, queuePriority: 2, disabledFeatures: [], publicRatioReduction: 0.04, dailyNotes: null, ratingWeight: 1.2, publicBonus: 0.5, noteVisibility: 0.5 },
-    Credible: { minScore: 100, rateMultiplier: 1.1, queuePriority: 1, disabledFeatures: [], publicRatioReduction: 0.02, dailyNotes: null, ratingWeight: 1.1, publicBonus: 0.25, noteVisibility: 0.25 },
+    Trusted: { minScore: 1000, rateMultiplier: 1.5, queuePriority: 3, disabledFeatures: [], publicRatioReduction: 0.05, dailyNotes: null, ratingWeight: 1.3, publicBonus: 1, noteVisibility: 1 },
+    Reliable: { minScore: 500, rateMultiplier: 1.3, queuePriority: 2, disabledFeatures: [], publicRatioReduction: 0.04, dailyNotes: null, ratingWeight: 1.2, publicBonus: 0.5, noteVisibility: 0.5 },
+    Credible: { minScore: 200, rateMultiplier: 1.1, queuePriority: 1, disabledFeatures: [], publicRatioReduction: 0.02, dailyNotes: null, ratingWeight: 1.1, publicBonus: 0.25, noteVisibility: 0.25 },
     Neutral: { minScore: 0, rateMultiplier: 1, queuePriority: 0, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
     Nuisance: { minScore: -100, maxScore: -30, rateMultiplier: 1, queuePriority: -1, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
     Banned: { minScore: -1000001, rateMultiplier: 0.25, queuePriority: -3, disabledFeatures: ['write', 'notes', 'uploads'], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },

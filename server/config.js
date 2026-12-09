@@ -144,6 +144,15 @@ function maximumRangeSetting(label, envNames, configPaths, legacyConfigPaths, fa
   return rangeSetting(label, [], [], fallback, minimum);
 }
 
+function stringSetting(label, envNames, configPaths, fallback, allowed) {
+  const value = readSetting(envNames, configPaths, fallback);
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (allowed.includes(normalized)) return normalized;
+
+  console.warn(`[config] ${label} must be one of ${allowed.join(', ')}; using configured default.`);
+  return fallback;
+}
+
 function exactIntegerSetting(label, envNames, configPaths, fallback, minimum = 0) {
   const value = readSetting(envNames, configPaths, fallback);
   const parsed = parseIntegerRange(value, { minimum });
@@ -513,6 +522,27 @@ const config = {
       20,
       0,
     ),
+    connectMaxInstancesPerHost: exactIntegerSetting(
+      'connect instances created per user',
+      ['NYAITTER_CONNECT_MAX_INSTANCES_PER_HOST'],
+      ['limits.connectMaxInstancesPerHost'],
+      20,
+      0,
+    ),
+    connectEmptyInstanceTtlMs: exactIntegerSetting(
+      'connect empty instance ttl ms',
+      ['NYAITTER_CONNECT_EMPTY_INSTANCE_TTL_MS'],
+      ['limits.connectEmptyInstanceTtlMs'],
+      60 * 60 * 1000,
+      0,
+    ),
+    connectSweepIntervalMs: exactIntegerSetting(
+      'connect sweep interval ms',
+      ['NYAITTER_CONNECT_SWEEP_INTERVAL_MS'],
+      ['limits.connectSweepIntervalMs'],
+      60 * 1000,
+      1000,
+    ),
     groupMaxMembershipsPerUser: exactIntegerSetting(
       'group memberships per user',
       ['NYAITTER_GROUP_MAX_MEMBERSHIPS_PER_USER'],
@@ -650,6 +680,41 @@ const config = {
       'space message length',
       ['NYAITTER_LIMIT_SPACE_MESSAGE_LENGTH'],
       ['limits.spaceMessageLength'],
+      2000,
+      1,
+    ),
+    connectInstanceNameLength: exactIntegerSetting(
+      'connect instance name length',
+      ['NYAITTER_LIMIT_CONNECT_INSTANCE_NAME_LENGTH'],
+      ['limits.connectInstanceNameLength'],
+      50,
+      1,
+    ),
+    connectMaxParticipants: exactIntegerSetting(
+      'connect instance max participants',
+      ['NYAITTER_LIMIT_CONNECT_MAX_PARTICIPANTS'],
+      ['limits.connectMaxParticipants'],
+      100,
+      2,
+    ),
+    connectTagLength: exactIntegerSetting(
+      'connect instance tag length',
+      ['NYAITTER_LIMIT_CONNECT_TAG_LENGTH'],
+      ['limits.connectTagLength'],
+      30,
+      1,
+    ),
+    connectMaxTags: exactIntegerSetting(
+      'connect instance max tags',
+      ['NYAITTER_LIMIT_CONNECT_MAX_TAGS'],
+      ['limits.connectMaxTags'],
+      10,
+      0,
+    ),
+    connectMemoryLength: exactIntegerSetting(
+      'connect instance memory length',
+      ['NYAITTER_LIMIT_CONNECT_MEMORY_LENGTH'],
+      ['limits.connectMemoryLength'],
       2000,
       1,
     ),
@@ -811,7 +876,38 @@ const config = {
     ),
     memoryCacheMaxHeapMb: envNonNegativeInteger(
       'MEMORY_CACHE_MAX_HEAP_MB',
-      get('cache.memoryCacheMaxHeapMb', 0),
+      get('cache.memoryCacheMaxHeapMb', 256),
+    ),
+  },
+
+  postArchive: {
+    enabled: envBoolean('POST_ARCHIVE_ENABLED', get('postArchive.enabled', false)),
+    readMode: stringSetting(
+      'post archive read mode',
+      ['POST_ARCHIVE_READ_MODE'],
+      ['postArchive.readMode'],
+      'off',
+      ['off', 'shadow', 'archive'],
+    ),
+    coldAfterDays: exactIntegerSetting(
+      'post archive cold after days',
+      ['POST_ARCHIVE_COLD_AFTER_DAYS'],
+      ['postArchive.coldAfterDays'],
+      30,
+      1,
+    ),
+    batchSize: exactIntegerSetting(
+      'post archive batch size',
+      ['POST_ARCHIVE_BATCH_SIZE'],
+      ['postArchive.batchSize'],
+      500,
+      1,
+    ),
+    sweepIntervalMs: durationSetting(
+      'post archive sweep interval',
+      ['POST_ARCHIVE_SWEEP_INTERVAL_MS'],
+      ['postArchive.sweepIntervalMs'],
+      '360min',
     ),
   },
 
@@ -1085,11 +1181,17 @@ const config = {
     if (!['on', 'off'].includes(authorAgeRaw)) console.warn(`[config] AUTOMOD_AUTHOR_AGE must be on or off; using on.`);
     const toolCallRaw = String(readSetting(['AUTOMOD_TOOL_CALL'], ['autoMod.toolCall', 'automod.toolCall'], 'on')).trim().toLowerCase();
     if (!['on', 'off'].includes(toolCallRaw)) console.warn(`[config] AUTOMOD_TOOL_CALL must be on or off; using on.`);
+    const actionsRaw = String(readSetting(['AUTOMOD_ACTIONS'], ['autoMod.actions', 'automod.actions'], 'on')).trim().toLowerCase();
+    if (!['on', 'off'].includes(actionsRaw)) console.warn(`[config] AUTOMOD_ACTIONS must be on or off; using on.`);
+    const ageRatingActionsRaw = String(readSetting(['AUTOMOD_AGE_RATING_ACTIONS'], ['autoMod.ageRatingActions', 'automod.ageRatingActions'], 'off')).trim().toLowerCase();
+    if (!['on', 'off'].includes(ageRatingActionsRaw)) console.warn(`[config] AUTOMOD_AGE_RATING_ACTIONS must be on or off; using off.`);
     const providers = aiProviderSettings();
     return {
       provider, model, prompt, reasoningEffort, mode,
       authorAge: authorAgeRaw !== 'off',
       toolCall: toolCallRaw !== 'off',
+      actions: actionsRaw !== 'off',
+      ageRatingActions: ageRatingActionsRaw === 'on',
       toolMaxTurns: exactIntegerSetting(
         'AutoMod tool max turns',
         ['AUTOMOD_TOOL_MAX_TURNS'],
@@ -1292,7 +1394,7 @@ const config = {
       envPrefix: 'NYAITTER_RATE_LIMIT_GENERAL',
       configPath: 'rateLimit.general',
       defaultWindow: '1min',
-      defaultMax: 800,
+      defaultMax: 600,
       legacyWindowPaths: ['rateLimit.windowMs'],
       legacyMaxPaths: ['rateLimit.max'],
     }),
@@ -1301,9 +1403,16 @@ const config = {
       envPrefix: 'NYAITTER_RATE_LIMIT_AUTH',
       configPath: 'rateLimit.auth',
       defaultWindow: '1min',
-      defaultMax: 120,
+      defaultMax: 60,
       legacyWindowEnv: ['RATE_LIMIT_AUTH_WINDOW_MS'],
       legacyMaxEnv: ['RATE_LIMIT_AUTH_MAX'],
+    }),
+    authAttempt: rateLimitSetting({
+      label: 'auth attempt rate limit',
+      envPrefix: 'NYAITTER_RATE_LIMIT_AUTH_ATTEMPT',
+      configPath: 'rateLimit.authAttempt',
+      defaultWindow: '1min',
+      defaultMax: 10,
     }),
     postWrite: rateLimitSetting({
       label: 'post write rate limit',
@@ -1324,7 +1433,7 @@ const config = {
       envPrefix: 'NYAITTER_RATE_LIMIT_DM_SEND',
       configPath: 'rateLimit.dmSend',
       defaultWindow: '1min',
-      defaultMax: 48,
+      defaultMax: 30,
     }),
     upload: rateLimitSetting({
       label: 'upload rate limit',

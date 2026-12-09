@@ -3,7 +3,8 @@
 const PostService = require('./PostService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 const { extractPostKeywords } = require('./PostKeywordService');
-const { extractViewContent } = require('../utils/viewContent');
+const { classifyPostGenres } = require('./PostGenreService');
+const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 const {
   invalidateImmutablePostCache,
 } = require('../utils/serialize');
@@ -26,6 +27,9 @@ const {
   createNotificationIfAllowed,
 } = require('./NotificationDeliveryService');
 const {
+  recordPostImpressionsInBackground,
+} = require('./ImpressionService');
+const {
   resolvePostingUser,
   assertPostingUserAccess,
   assertAuthenticatedUserAccess,
@@ -34,6 +38,7 @@ const {
   normalizeGroupId,
   requireGroupPermission,
   listActiveGroupMemberIds,
+  forEachActiveGroupMemberPage,
   hasPermission,
 } = require('./GroupService');
 const {
@@ -56,6 +61,16 @@ async function extractPostKeywordsSafely(viewContent) {
     return await extractPostKeywords(viewContent);
   } catch (error) {
     console.warn('[post-actions] keyword extraction failed; saving without tags:', error.message);
+    return [];
+  }
+}
+
+// ジャンル分類も投稿保存を妨げない。失敗時はジャンル無しで保存を継続する。
+function classifyPostGenresSafely(tags) {
+  try {
+    return classifyPostGenres(tags);
+  } catch (error) {
+    console.warn('[post-actions] genre classification failed; saving without genres:', error.message);
     return [];
   }
 }
@@ -138,11 +153,55 @@ async function fetchExistingUserIds(db, ids) {
   return found;
 }
 
-async function publishNewTimelinePost(context, post) {
-  if (!post || post.groupId || post.group_id || post.replyTo != null || post.reply_to != null) return;
-  if (!context.realtime?.publishPostToFollowers) return;
+async function syncParentPostMetrics(context, post) {
+  const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
+  const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
   try {
-    await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+    if (replyTo && typeof context.db.getReplyCount === 'function') {
+      const replyCount = await context.db.getReplyCount(replyTo);
+      timelineCacheManager.updatePostMetrics(replyTo, { reply_count: replyCount, replyCount });
+      context.realtime?.publishPostMetrics?.(replyTo, { reply_count: replyCount });
+    }
+    if (repostTo && typeof context.db.getRepostCount === 'function') {
+      const repostCount = await context.db.getRepostCount(repostTo);
+      timelineCacheManager.updatePostMetrics(repostTo, { repost_count: repostCount, repostCount });
+      context.realtime?.publishPostMetrics?.(repostTo, { repost_count: repostCount });
+    }
+  } catch (error) {
+    console.warn('[post-actions] parent metrics sync failed:', error.message);
+  }
+}
+
+function publishNewPostReply(context, post) {
+  const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
+  if (!replyTo || !context.realtime?.publishPostReply) return;
+  try {
+    context.realtime.publishPostReply(replyTo, post);
+  } catch (error) {
+    console.warn('[post-actions] reply realtime delivery failed:', error.message);
+  }
+}
+
+async function publishNewTimelinePost(context, post) {
+  if (!post || post.replyTo != null || post.reply_to != null) return;
+  if (!context.realtime) return;
+  const groupId = post.groupId ?? post.group_id;
+  try {
+    if (groupId) {
+      if (context.realtime.publishPostToGroupStream) {
+        context.realtime.publishPostToGroupStream(groupId, post.userId, post);
+      }
+    } else {
+      if (context.realtime.publishPostToFollowers) {
+        await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+      }
+      if (context.realtime.publishPostToAllStream) {
+        await context.realtime.publishPostToAllStream(post.userId, context.db, post);
+      }
+      if (context.realtime.publishPostToForyouStream) {
+        await context.realtime.publishPostToForyouStream(post.userId, context.db, post);
+      }
+    }
   } catch (error) {
     console.warn('[post-actions] timeline realtime delivery failed:', error.message);
   }
@@ -164,18 +223,25 @@ function normalizeTargetPostId(value) {
 }
 
 async function notifyGroupAnnouncement(context, group, post, knownMemberIds = null) {
-  const memberIds = knownMemberIds || await listActiveGroupMemberIds(context.db, group.id);
-  await Promise.all(memberIds
-    .filter((memberId) => Number(memberId) !== Number(post.userId))
-    .map(async (memberId) => {
-      await createNotificationIfAllowed(context.db, {
-        userId: memberId,
-        type: 'group_announcement',
-        fromUserId: post.userId,
-        target: { kind: 'post', id: Number(post.id) },
-        message: `「${group.name}」のグループアナウンスが投稿されました。`,
-      });
-    }));
+  const notifyPage = async (memberIds) => {
+    await Promise.all(memberIds
+      .filter((memberId) => Number(memberId) !== Number(post.userId))
+      .map(async (memberId) => {
+        await createNotificationIfAllowed(context.db, {
+          userId: memberId,
+          type: 'group_announcement',
+          fromUserId: post.userId,
+          target: { kind: 'post', id: Number(post.id) },
+          message: `「${group.name}」のグループアナウンスが投稿されました。`,
+        });
+      }));
+  };
+  if (knownMemberIds) {
+    await notifyPage(knownMemberIds);
+    return;
+  }
+  // 宛先チェックと共有しない場合は、全IDを貯めずページ単位で通知する。
+  await forEachActiveGroupMemberPage(context.db, group.id, notifyPage);
 }
 
 async function processCreatePostAction(context, payload) {
@@ -409,6 +475,7 @@ async function processCreatePostAction(context, payload) {
 
   const viewContent = isSimpleRepost ? '' : extractViewContent(content);
   const tags = isSimpleRepost ? [] : await extractPostKeywordsSafely(viewContent);
+  const genres = isSimpleRepost ? [] : classifyPostGenresSafely(tags);
   const postService = new PostService({
     dbAdapter: context.db,
     storageAdapter: context.storage,
@@ -419,7 +486,9 @@ async function processCreatePostAction(context, payload) {
     viewContent,
     view_content: viewContent,
     tags,
+    genres,
     tagsGeneratedAt: new Date().toISOString(),
+    extractionVersion: EXTRACTION_VERSION,
     attachments: processedAttachments,
     mask: Boolean(payload.mask),
     maskReason: Boolean(payload.mask) ? normalizeMaskReason(payload.mask_reason ?? payload.maskReason) : null,
@@ -481,6 +550,9 @@ async function processCreatePostAction(context, payload) {
   const replyTarget = replyTo ? relatedPosts.get(replyTo) : null;
   const repostTarget = repostTo ? relatedPosts.get(repostTo) : null;
 
+  // 返信・リポスト・引用は、対象ポストへの反応として数える。
+  recordPostImpressionsInBackground(context.db, userId, 'reaction', [replyTarget, repostTarget].filter(Boolean));
+
   // @メンションと、実在ユーザーに一致する純粋数値ハッシュタグを同一の宛先集合として扱う。
   const mentionUserIds = new Set();
   for (const match of content.matchAll(/@(\d+)/g)) {
@@ -506,9 +578,9 @@ async function processCreatePostAction(context, payload) {
   const needsGroupRecipientCheck = Boolean(group && (
     replyTarget || repostTarget || mentionUserIds.size > 0
   ));
-  // グループメンバー一覧は、宛先チェックとグループアナウンス通知の双方で
-  // 必要になる場合があるため、1回だけ取得して共有する。
-  const groupMemberIds = (group && (needsGroupRecipientCheck || groupAnnouncement))
+  // グループメンバー一覧は、宛先チェックで必要になる場合だけ取得して共有する。
+  // アナウンス通知だけの場合は notifyGroupAnnouncement がページ単位で処理する。
+  const groupMemberIds = (group && needsGroupRecipientCheck)
     ? await listActiveGroupMemberIds(context.db, group.id)
     : null;
   const activeGroupMemberIds = needsGroupRecipientCheck ? new Set(groupMemberIds) : null;
@@ -600,7 +672,9 @@ async function processCreatePostAction(context, payload) {
   }
 
   timelineCacheManager.onPostCreated(post);
+  await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
+  publishNewPostReply(context, post);
   void Promise.allSettled(notificationTasks).catch((err) => {
     console.warn('[post-actions] background notification delivery error:', err.message);
   });
@@ -643,6 +717,7 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
 
   timelineCacheManager.onPostDeleted(postId);
   invalidateImmutablePostCache(postId);
+  await syncParentPostMetrics(context, postToDelete);
   await deleteStoredAttachments(
     context.storage,
     postToDelete.attachments,
@@ -655,7 +730,7 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   if (!post) throw new Error('Post not found');
   if (post.userId !== userId) throw new Error('You can only edit your own posts');
 
-  const { extractViewContent } = require('../utils/viewContent');
+  const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 
   const normalizedContent = content.trim();
   const viewContent = extractViewContent(normalizedContent);
@@ -698,12 +773,15 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     }
   }
 
+  const editedTags = await extractPostKeywordsSafely(viewContent);
   const updatePayload = {
     content: normalizedContent,
     viewContent,
     view_content: viewContent,
-    tags: await extractPostKeywordsSafely(viewContent),
+    tags: editedTags,
+    genres: classifyPostGenresSafely(editedTags),
     tagsGeneratedAt: new Date().toISOString(),
+    extractionVersion: EXTRACTION_VERSION,
     attachments: finalAttachments,
     mask: !!mask,
     mask_reason: mask ? normalizeMaskReason(mask_reason ?? maskReason) : null,
@@ -770,6 +848,16 @@ async function runEditPostAction(context, { postId, userId, content, attachments
 
   const moderatedPost = updated || post;
   timelineCacheManager.updatePost(moderatedPost);
+  try {
+    await context.realtime?.revalidatePostSubscriptions?.(postId, context.db);
+  } catch (error) {
+    console.warn('[post-actions] post subscription revalidation failed:', error.message);
+  }
+  try {
+    context.realtime?.publishPostUpdated?.(postId);
+  } catch (error) {
+    console.warn('[post-actions] post update realtime delivery failed:', error.message);
+  }
   enqueueGeminiModeration(context, moderatedPost);
   return moderatedPost;
 }
@@ -829,6 +917,7 @@ async function processEditPostAction(context, payload) {
 
 module.exports = {
   publishNewTimelinePost,
+  publishNewPostReply,
   notifyPostAction,
   processCreatePostAction,
   processDeletePostAction,

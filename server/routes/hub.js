@@ -1,0 +1,396 @@
+const api = require('../utils/ApiRegistry');
+const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
+const hub = require('../services/HubService');
+
+const router = api.createRouter({
+	tag: 'hub',
+	basePath: '/hub',
+	description: 'NyaitterHub API',
+});
+
+const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const THEME_COLOR_KEYS = [
+	'primary_color',
+	'primary_hover_color',
+	'light_primary_color',
+	'dark_light_primary_color',
+	'light_background_color',
+	'light_surface_color',
+	'dark_background_color',
+	'dark_surface_color',
+];
+const THEME_COLOR_DEFAULTS = {
+	primary_color: '#ff9900',
+	primary_hover_color: '#e88b00',
+	light_primary_color: '#ffebcc',
+	dark_light_primary_color: '#8f5600',
+	light_background_color: '#f9f9f9',
+	light_surface_color: '#ffffff',
+	dark_background_color: '#18191d',
+	dark_surface_color: '#1c1d21',
+};
+const EMOJI_ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
+
+function cleanText(value, maxLength) {
+	return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
+}
+
+function parsePage(req) {
+	return {
+		limit: Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 200),
+		offset: Math.max(parseInt(req.query.offset, 10) || 0, 0),
+	};
+}
+
+async function ownerName(req) {
+	const user = await req.app.locals.dbAdapter.getUserById(req.user.id);
+	return user?.name || '';
+}
+
+function parseSetFields(req, body, existing) {
+	const name = cleanText(body.name, 50);
+	if (!name) return { status: 400, error: '名前を入力してください' };
+	if (!Array.isArray(body.emojis) || body.emojis.length === 0 || body.emojis.length > 100) {
+		return { status: 400, error: '絵文字を1つ以上選んでください' };
+	}
+	const existingById = existing
+		? new Map((existing.emojis || []).map((emoji) => [emoji.id, emoji]))
+		: null;
+	const seen = new Set();
+	const emojis = [];
+	for (const entry of body.emojis) {
+		const emojiId = cleanText(entry?.id, 40);
+		if (!EMOJI_ID_PATTERN.test(emojiId)) {
+			return { status: 400, error: '絵文字IDは半角英数字とハイフン、アンダースコアで40文字以内にしてください' };
+		}
+		if (seen.has(emojiId)) {
+			return { status: 400, error: '絵文字IDが重複しています' };
+		}
+		seen.add(emojiId);
+		const emojiName = cleanText(entry?.name, 50) || emojiId;
+		const key = typeof entry?.key === 'string' ? entry.key : '';
+		if (!key && existingById) {
+			const kept = existingById.get(emojiId);
+			if (!kept) return { status: 400, error: '新しい絵文字には画像が必要です' };
+			emojis.push({ id: emojiId, name: emojiName, key: kept.key, format: kept.format });
+			continue;
+		}
+		if (!isOwnedAttachmentKey(key, req.user.id)) {
+			return { status: 403, error: '自分のファイルだけを登録できます' };
+		}
+		const format = String(entry?.format || '').toLowerCase();
+		if (!hub.EMOJI_FORMAT_CONTENT_TYPES[format]) {
+			return { status: 400, error: '対応していない画像形式です' };
+		}
+		emojis.push({ id: emojiId, name: emojiName, key, format });
+	}
+	return { name, emojis };
+}
+
+function parseThemeFields(body) {
+	const name = cleanText(body.name, 50);
+	if (!name) return { status: 400, error: '名前を入力してください' };
+	const colors = {};
+	for (const key of THEME_COLOR_KEYS) {
+		const value = typeof body.colors?.[key] === 'string' ? body.colors[key] : '';
+		colors[key] = HEX_COLOR_PATTERN.test(value) ? value.toLowerCase() : THEME_COLOR_DEFAULTS[key];
+	}
+	return { name, colors };
+}
+
+router.get({
+	path: '/emoji-sets',
+	summary: 'CustomEmojiセット一覧の取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user?.id,
+		...parsePage(req),
+	});
+	res.json({ sets: items, has_more: hasMore });
+});
+
+router.get({
+	path: '/me/emoji',
+	summary: '自分のCustomEmojiセット一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user.id,
+		ownerId: req.user.id,
+		...parsePage(req),
+	});
+	res.json({ sets: items, has_more: hasMore });
+});
+
+router.get({
+	path: '/me/emoji/liked',
+	summary: 'いいねしたCustomEmojiセット一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listEmojiSets(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user.id,
+		likedById: req.user.id,
+		...parsePage(req),
+	});
+	res.json({ sets: items, has_more: hasMore });
+});
+
+router.post({
+	path: '/emoji-sets/lookup',
+	summary: 'CustomEmojiセットのID指定取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+	const ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && hub.SET_ID_PATTERN.test(id)))].slice(0, 200);
+	const sets = await hub.getEmojiSetsByIds(req.app.locals.dbAdapter, ids, req.user?.id);
+	res.json({ sets });
+});
+
+router.get({
+	path: '/emoji-sets/:setId',
+	summary: 'CustomEmojiセットの取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const set = await hub.getEmojiSet(req.app.locals.dbAdapter, req.params.setId);
+	if (!set) return res.status(404).json({ error: 'セットが見つかりません' });
+	res.json({ set: hub.publicEmojiSet(set, req.user?.id) });
+});
+
+router.post({
+	path: '/emoji-sets',
+	summary: 'CustomEmojiセットの作成',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const body = req.body || {};
+	const id = cleanText(body.id, 40);
+	if (!hub.SET_ID_PATTERN.test(id)) {
+		return res.status(400).json({ error: 'セットIDは半角英数字とハイフン、アンダースコアで40文字以内にしてください' });
+	}
+	if (await hub.getEmojiSet(db, id)) {
+		return res.status(409).json({ error: 'このセットIDは既に使われています' });
+	}
+	const parsed = parseSetFields(req, body, null);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+	const record = await hub.createEmojiSet(db, {
+		id,
+		name: parsed.name,
+		summary: cleanText(body.summary, 200),
+		ownerId: req.user.id,
+		ownerName: await ownerName(req),
+		creditSuffix: cleanText(body.creditSuffix, 100),
+		createdAt: Date.now(),
+		likedBy: [],
+		emojis: parsed.emojis,
+	});
+	res.status(201).json({ set: hub.publicEmojiSet(record, req.user.id) });
+});
+
+router.put({
+	path: '/emoji-sets/:setId',
+	summary: 'CustomEmojiセットの更新',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getEmojiSet(db, req.params.setId);
+	if (!existing) return res.status(404).json({ error: 'セットが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のセットだけを編集できます' });
+	}
+	const body = req.body || {};
+	const parsed = parseSetFields(req, body, existing);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+	const record = await hub.updateEmojiSet(db, {
+		...existing,
+		name: parsed.name,
+		summary: cleanText(body.summary, 200),
+		creditSuffix: cleanText(body.creditSuffix, 100),
+		emojis: parsed.emojis,
+	});
+	res.json({ set: hub.publicEmojiSet(record, req.user.id) });
+});
+
+router.delete({
+	path: '/emoji-sets/:setId',
+	summary: 'CustomEmojiセットの削除',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getEmojiSet(db, req.params.setId);
+	if (!existing) return res.status(404).json({ error: 'セットが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のセットだけを削除できます' });
+	}
+	await hub.deleteEmojiSet(db, req.params.setId);
+	res.json({ ok: true });
+});
+
+router.post({
+	path: '/emoji-sets/:setId/like',
+	summary: 'CustomEmojiセットのいいね切り替え',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const set = await hub.toggleEmojiSetLike(req.app.locals.dbAdapter, req.params.setId, req.user.id);
+	if (!set) return res.status(404).json({ error: 'セットが見つかりません' });
+	res.json({ set: hub.publicEmojiSet(set, req.user.id) });
+});
+
+router.get({
+	path: '/emoji-file/:setId/:emojiId',
+	summary: 'CustomEmoji画像の取得',
+	auth: 'none',
+}, async (req, res) => {
+	const found = await hub.findEmoji(req.app.locals.dbAdapter, req.params.setId, req.params.emojiId);
+	if (!found) return res.status(404).json({ error: '絵文字が見つかりません' });
+	const storage = req.app.locals.storageAdapter;
+	if (!storage || typeof storage.read !== 'function') {
+		return res.status(501).json({ error: 'Storage adapter not available' });
+	}
+	try {
+		const file = await storage.read(found.emoji.key);
+		if (!file?.buffer) return res.status(404).json({ error: '絵文字が見つかりません' });
+		res.set({
+			'Content-Type': hub.EMOJI_FORMAT_CONTENT_TYPES[found.emoji.format] || 'application/octet-stream',
+			'Cache-Control': 'public, max-age=604800, immutable',
+			'X-Content-Type-Options': 'nosniff',
+		});
+		return res.send(file.buffer);
+	} catch (_) {
+		return res.status(404).json({ error: '絵文字が見つかりません' });
+	}
+});
+
+router.get({
+	path: '/themes',
+	summary: 'テーマ一覧の取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listThemes(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user?.id,
+		...parsePage(req),
+	});
+	res.json({ themes: items, has_more: hasMore });
+});
+
+router.get({
+	path: '/themes/:themeId',
+	summary: 'テーマの取得',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const theme = await hub.getTheme(req.app.locals.dbAdapter, req.params.themeId);
+	if (!theme) return res.status(404).json({ error: 'テーマが見つかりません' });
+	res.json({ theme: hub.publicTheme(theme, req.user?.id) });
+});
+
+router.get({
+	path: '/me/theme',
+	summary: '自分のテーマ一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listThemes(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user.id,
+		ownerId: req.user.id,
+		...parsePage(req),
+	});
+	res.json({ themes: items, has_more: hasMore });
+});
+
+router.get({
+	path: '/me/theme/liked',
+	summary: 'いいねしたテーマ一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listThemes(req.app.locals.dbAdapter, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		viewerId: req.user.id,
+		likedById: req.user.id,
+		...parsePage(req),
+	});
+	res.json({ themes: items, has_more: hasMore });
+});
+
+router.post({
+	path: '/themes',
+	summary: 'テーマの作成',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const body = req.body || {};
+	const parsed = parseThemeFields(body);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+	const record = await hub.createTheme(req.app.locals.dbAdapter, {
+		id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+		name: parsed.name,
+		summary: cleanText(body.summary, 200),
+		ownerId: req.user.id,
+		ownerName: await ownerName(req),
+		creditSuffix: cleanText(body.creditSuffix, 100),
+		createdAt: Date.now(),
+		likedBy: [],
+		colors: parsed.colors,
+	});
+	res.status(201).json({ theme: hub.publicTheme(record, req.user.id) });
+});
+
+router.put({
+	path: '/themes/:themeId',
+	summary: 'テーマの更新',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getTheme(db, req.params.themeId);
+	if (!existing) return res.status(404).json({ error: 'テーマが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のテーマだけを編集できます' });
+	}
+	const body = req.body || {};
+	const parsed = parseThemeFields(body);
+	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
+	const record = await hub.updateTheme(db, {
+		...existing,
+		name: parsed.name,
+		summary: cleanText(body.summary, 200),
+		creditSuffix: cleanText(body.creditSuffix, 100),
+		colors: parsed.colors,
+	});
+	res.json({ theme: hub.publicTheme(record, req.user.id) });
+});
+
+router.delete({
+	path: '/themes/:themeId',
+	summary: 'テーマの削除',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getTheme(db, req.params.themeId);
+	if (!existing) return res.status(404).json({ error: 'テーマが見つかりません' });
+	if (existing.ownerId !== req.user.id) {
+		return res.status(403).json({ error: '自分のテーマだけを削除できます' });
+	}
+	await hub.deleteTheme(db, req.params.themeId);
+	res.json({ ok: true });
+});
+
+router.post({
+	path: '/themes/:themeId/like',
+	summary: 'テーマのいいね切り替え',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const theme = await hub.toggleThemeLike(req.app.locals.dbAdapter, req.params.themeId, req.user.id);
+	if (!theme) return res.status(404).json({ error: 'テーマが見つかりません' });
+	res.json({ theme: hub.publicTheme(theme, req.user.id) });
+});
+
+module.exports = router;

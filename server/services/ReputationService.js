@@ -59,7 +59,7 @@ const noteBenefits=rules=>rules.disabledFeatures.includes('notes')?[]:[
   ...(rules.publicBonus>0?['作成したノートが公開されると、信頼スコアが上がります']:[]),
 ];
 const noteRestrictions=['自分のノートは評価できません','同じ投稿にノートを作成できるのは一度だけです',`1つの投稿に作成できるノートは全員で${policy.notes.maxNotesPerPost}件までです`,'公開前のノートの閲覧範囲は、見る人の信頼ランクで広がります','公開後も、投稿の公開範囲やブロックによる閲覧制限は変わりません','反応していない投稿の公開前のノートは通知されません'];
-const rateLimitLabels={general:'全体の操作',auth:'ログイン・認証',postWrite:'投稿',profileUpdate:'プロフィールの変更',dmSend:'メッセージ送信',upload:'アップロード',notification:'通知の確認',reportCreate:'通報',reportAction:'通報への対応',verificationApplication:'認証の申請'};
+const rateLimitLabels={general:'全体の操作',auth:'ログイン・認証',authAttempt:'ログイン試行',postWrite:'投稿',profileUpdate:'プロフィールの変更',dmSend:'メッセージ送信',upload:'アップロード',notification:'通知の確認',reportCreate:'通報',reportAction:'通報への対応',verificationApplication:'認証の申請'};
 
 async function getStatus(db,userId) {
   const profile=await db.getReputationProfile(userId);
@@ -69,7 +69,7 @@ async function getStatus(db,userId) {
     const features=Object.entries(featureLabels).map(([feature,label])=>({label,allowed:hasFeatureAccess(policy,rank,feature==='write'?['write']:['write',feature])}));
     const limits=config.rateLimit.enabled?Object.entries(rateLimitLabels).filter(([name])=>Number.isFinite(config.rateLimit[name]?.max)).map(([name,label])=>{
       const limit=config.rateLimit[name];
-      const max=name==='auth'?limit.max:rules.rateLimits?.[name] ?? Math.max(1,Math.floor(limit.max*rules.rateMultiplier));
+      const max=(name==='auth'||name==='authAttempt')?limit.max:rules.rateLimits?.[name] ?? Math.max(1,Math.floor(limit.max*rules.rateMultiplier));
       const seconds=Math.round(limit.windowMs/1000);
       return `${label}: ${seconds%60===0?`${seconds/60}分`:`${seconds}秒`}あたり${max}回まで`;
     }):[];
@@ -82,7 +82,10 @@ async function getStatus(db,userId) {
 
 async function independenceContext(db,ids) {
   const wanted=new Set(ids.map(Number));
-  const [snapshot,imposters]=await Promise.all([db.getReputationContext([...wanted]),db.getImposterUsers()]);
+  const imposterUsers = typeof db.getImpostersRelatedToUserIds === 'function'
+    ? db.getImpostersRelatedToUserIds([...wanted])
+    : db.getImposterUsers();
+  const [snapshot,imposters]=await Promise.all([db.getReputationContext([...wanted]),imposterUsers]);
   const edges=new Set(snapshot.edges.flatMap(([a,b])=>[`${a}:${b}`,`${b}:${a}`]));
   for (const user of imposters) {
     const metadata=getImposterMetadata(user);if (!metadata) continue;
@@ -143,18 +146,24 @@ async function positivePostEvidence(db,authorId,ids) {
 
 async function syncPostTrust(db,postId) {
   return serialized(db,`post:${postId}`,async()=>{
-    const post=await db.getPostById(postId);
+    const [post,notes]=await Promise.all([db.getPostById(postId),db.listNotesByPost(postId)]);
     if (!post) {await db.replaceReputationEvents(`post-trust:${postId}`,[]);return;}
     const authorId=Number(post.userId ?? post.user_id);
     const day=new Date(post.createdAt || post.created_at || Date.now()).toISOString().slice(0,10);
-    const notes=await db.listNotesByPost(postId);
     const moderated=(await db.getReputationEvidence(authorId,`moderation-post:${postId}:`)).some(e=>e.amount<0);
     let amount=0;
     if (notes.some(n=>n.status==='public')) amount=moderated?0:policy.penalties.publicNote;
     else if (!moderated && !post.lock && !post.groupId && !post.group_id && !(post.scheduledAt ?? post.scheduled_at)) {
       const ids=await db.listPositivePostUsers(postId,policy.notes.maxRatings);
       const visible=[];
-      for (const uid of ids) if (uid!==authorId && await canViewPost(db,post,uid)) visible.push(uid);
+      const targets=ids.filter((uid)=>uid!==authorId);
+      const viewable=new Array(targets.length).fill(false);
+      for (let i=0;i<targets.length;i+=8) {
+        const chunk=targets.slice(i,i+8);
+        const results=await Promise.all(chunk.map((uid)=>canViewPost(db,post,uid)));
+        for (let j=0;j<chunk.length;j++) viewable[i+j]=results[j];
+      }
+      for (let i=0;i<targets.length;i++) if (viewable[i]) visible.push(targets[i]);
       if (visible.length) {
         const evidence=await positivePostEvidence(db,authorId,visible);
         const {award,halfSaturation}=policy.positivePost;

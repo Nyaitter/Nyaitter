@@ -11,7 +11,7 @@ const { AutoModerationService, parseClassification } = require('./AutoModeration
 const { aggregateAuthorAge, nextAgeEstimate } = require('./AgeEstimateService');
 const { serializePostsBatch, serializePost, serializeReply } = require('../utils/serialize');
 
-function makeService(db, { mode = 'v2', respond = '<safe>', authorAge = true, toolCall = false } = {}) {
+function makeService(db, { mode = 'v2', respond = '<safe>', authorAge = true, toolCall = false, actions, ageRatingActions } = {}) {
   const calls = { count: 0 };
   const aiService = {
     generate: async () => {
@@ -22,7 +22,11 @@ function makeService(db, { mode = 'v2', respond = '<safe>', authorAge = true, to
   const service = new AutoModerationService({
     dbAdapter: db,
     storageAdapter: undefined,
-    moderationConfig: { enabled: true, prompt: '基準', provider: 'mock', model: 'mock', mode, authorAge, toolCall },
+    moderationConfig: {
+      enabled: true, prompt: '基準', provider: 'mock', model: 'mock', mode, authorAge, toolCall,
+      ...(actions !== undefined ? { actions } : {}),
+      ...(ageRatingActions !== undefined ? { ageRatingActions } : {}),
+    },
     ageVerifyConfig: { margin: 5, unknown: 'warn', postMinSamples: 5 },
     aiService,
   });
@@ -52,7 +56,7 @@ test('(c) parseClassification は3出力を取り、欠落ラベルは null', ()
   assert.deepEqual(parseClassification('<middle> <age:all> <author:unknown>'), { level: 3, ageRating: 0, authorAgeBand: null, reason: null, report: false });
   // 違反ラベル欠落時は従来どおり safe 扱い。年齢系だけが null（＝変更なし）になる。
   assert.deepEqual(parseClassification('ラベルなし'), { level: 1, ageRating: null, authorAgeBand: null, reason: null, report: false });
-  assert.deepEqual(parseClassification('<low> <reason>Graphic violence</reason>'), { level: 2, ageRating: null, authorAgeBand: null, reason: 'Graphic violence', report: false });
+  assert.deepEqual(parseClassification('<low> <reason>Graphic violence: Shows a bleeding injury in detail</reason>'), { level: 2, ageRating: null, authorAgeBand: null, reason: 'Graphic violence: Shows a bleeding injury in detail', report: false });
 });
 
 test('(a) off では評価が一切走らず投稿も変わらない', async () => {
@@ -71,13 +75,13 @@ test('(a) off では評価が一切走らず投稿も変わらない', async () 
 
 test('(b) legacy では違反側だけが動き、年齢系の列は変わらない', async () => {
   const { db, author } = await setup();
-  const { service, calls } = makeService(db, { mode: 'legacy', respond: '<low> <age:18> <author:13-15> <reason>Graphic violence</reason>' });
+  const { service, calls } = makeService(db, { mode: 'legacy', respond: '<low> <age:18> <author:13-15> <reason>Graphic violence: Shows a bleeding injury in detail</reason>' });
   for (let i = 0; i < 3; i += 1) {
     const post = await db.createPost({ userId: author.id, content: `post ${i}` });
     await moderate(service, db, post.id);
     const after = await db.getPostById(post.id);
     assert.equal(after.mask, true, 'V1 の mask は従来どおり付く');
-    assert.equal(after.mask_reason, 'Graphic violence', 'ペナルティの理由が保存される');
+    assert.equal(after.mask_reason, 'Graphic violence: Shows a bleeding injury in detail', 'ペナルティの理由が保存される');
     assert.equal(after.age_rating, 0, 'legacy では age_rating は変わらない');
   }
   assert.equal(calls.count, 3);
@@ -90,14 +94,15 @@ test('(c) v2 は対象年齢を保存し、欠落時は不変、再評価で下�
   const { db, author } = await setup();
   const post = await db.createPost({ userId: author.id, content: 'post' });
 
-  const first = makeService(db, { respond: '<safe> <age:18> <reason>Graphic violence</reason>' });
+  const first = makeService(db, { respond: '<safe> <age:18> <reason>Graphic violence: Shows a bleeding injury in detail</reason>' });
   await moderate(first.service, db, post.id);
   assert.equal((await db.getPostById(post.id)).age_rating, 18);
 
   const notifications = await db.getNotifications(author.id, 50, 0);
-  assert.ok(
-    notifications.some((n) => n.type === 'auto_moderation' && String(n.message || '').includes('対象年齢18歳以上')),
-    '対象年齢が付いたことが投稿者へ通知される',
+  assert.equal(
+    notifications.some((n) => n.type === 'auto_moderation'),
+    false,
+    '対象年齢の設定は投稿者へ通知されない',
   );
 
   const missing = makeService(db, { respond: '<safe>' });
@@ -204,7 +209,7 @@ test('(f) lock+mask 投稿も v2 では年齢分類の対象になり、mask/loc
   const { db, author } = await setup();
   const post = await db.createPost({ userId: author.id, content: 'private post', mask: true, lock: true });
 
-  const v2 = makeService(db, { respond: '<safe> <age:18> <author:25-34> <reason>Graphic violence</reason>' });
+  const v2 = makeService(db, { respond: '<safe> <age:18> <author:25-34> <reason>Graphic violence: Shows a bleeding injury in detail</reason>' });
   await moderate(v2.service, db, post.id);
   const afterV2 = await db.getPostById(post.id);
   assert.equal(afterV2.age_rating, 18, 'v2 では lock+mask でも対象年齢が付く');
@@ -358,10 +363,10 @@ test('(o) テキスト判定でラベルの無い応答は安全とみなさず�
     empty.service._classify(post, ''),
     (error) => error.code === 'AI_INVALID_RESPONSE',
   );
-  const labeled = makeService(db, { respond: '<low> <reason>Harassment</reason>' });
+  const labeled = makeService(db, { respond: '<low> <reason>Harassment: Targets a named user with repeated insults</reason>' });
   const result = await labeled.service._classify(post, '');
   assert.equal(result.level, 2);
-  assert.equal(result.reason, 'Harassment');
+  assert.equal(result.reason, 'Harassment: Targets a named user with repeated insults');
 });
 
 test('(q) ツール判定が失敗したらテキスト判定へ切り替える', async () => {
@@ -375,7 +380,7 @@ test('(q) ツール判定が失敗したらテキスト判定へ切り替える'
     aiService: {
       generate: async (request) => {
         if (request.tools) throw Object.assign(new Error('AI API timed out'), { code: 'AI_TIMEOUT' });
-        return '<low> <age:all> <author:unknown> <reason>Harassment</reason>';
+        return '<low> <age:all> <author:unknown> <reason>Harassment: Targets a named user with repeated insults</reason>';
       },
     },
   });
@@ -410,7 +415,7 @@ test('(j) ツールモードではツール呼び出しでモデレーション�
     if (turn === 1) {
       return toolResponse([
         ['apply_cushion', {}],
-        ['set_moderation_reason', { reason: 'graphic content' }],
+        ['set_moderation_reason', { reason: 'Graphic violence: The image shows a bloody injury' }],
         ['set_age_rating', { rating: 15 }],
         ['set_author_age', { band: '18-24' }],
       ]);
@@ -420,7 +425,7 @@ test('(j) ツールモードではツール呼び出しでモデレーション�
   await moderate(service, db, post.id);
   const updated = await db.getPostById(post.id);
   assert.equal(updated.mask, true);
-  assert.equal(updated.mask_reason, 'graphic content');
+  assert.equal(updated.mask_reason, 'Graphic violence: The image shows a bloody injury');
   assert.equal(updated.age_rating, 15);
   assert.ok(requests[0].tools.some((tool) => tool.name === 'get_attachments'), 'ツール定義が渡される');
   assert.equal(requests[0].turns[0].images, undefined, 'アタッチメントは最初からは付与されない');
@@ -462,7 +467,7 @@ test('(l) 既存のワンクッション理由はモデレーションの理由�
     if (turn === 1) {
       return toolResponse([
         ['apply_cushion', {}],
-        ['set_moderation_reason', { reason: 'explicit gore' }],
+        ['set_moderation_reason', { reason: 'Graphic violence: Shows explicit gore' }],
         ['set_author_age', { band: '18-24' }],
       ]);
     }
@@ -471,7 +476,7 @@ test('(l) 既存のワンクッション理由はモデレーションの理由�
   await moderate(service, db, post.id);
   const updated = await db.getPostById(post.id);
   assert.equal(updated.mask, true);
-  assert.equal(updated.mask_reason, 'explicit gore');
+  assert.equal(updated.mask_reason, 'Graphic violence: Shows explicit gore');
 });
 
 test('(m) get_attachments は指定したIDのアタッチメントだけを次のターンに提示する', async () => {
@@ -516,13 +521,13 @@ test('(o) プロンプトが無くてもAutoModは有効になり判定が動く
       authorAge: true, toolCall: false,
     },
     ageVerifyConfig: { margin: 5, unknown: 'warn', postMinSamples: 5 },
-    aiService: { generate: async () => '<low> <reason>Graphic violence</reason>' },
+    aiService: { generate: async () => '<low> <reason>Graphic violence: Shows a bleeding injury in detail</reason>' },
   });
   assert.equal(service.enabled, true);
   await moderate(service, db, post.id);
   const after = await db.getPostById(post.id);
   assert.equal(after.mask, true);
-  assert.equal(after.mask_reason, 'Graphic violence');
+  assert.equal(after.mask_reason, 'Graphic violence: Shows a bleeding injury in detail');
 });
 
 test('nextAgeEstimate: 高い方向も差が小さければ最低1は進む（デッドゾーンなし）', () => {
@@ -577,20 +582,20 @@ test('(s) 理由のないペナルティ判定は1回だけ判定し直して理
   const post = await db.createPost({ userId: author.id, content: 'threat' });
   let n = 0;
   const { service, calls } = makeService(db, {
-    respond: () => (++n === 1 ? '<low>' : '<low> <reason>Harassment</reason>'),
+    respond: () => (++n === 1 ? '<low>' : '<low> <reason>Harassment: Targets a named user with repeated insults</reason>'),
   });
   await moderate(service, db, post.id);
   assert.equal(calls.count, 2);
   const after = await db.getPostById(post.id);
   assert.equal(Boolean(after.mask), true);
-  assert.equal(after.mask_reason ?? after.maskReason, 'Harassment');
+  assert.equal(after.mask_reason ?? after.maskReason, 'Harassment: Targets a named user with repeated insults');
 });
 
 test('(t) <report> はAutoModからの報告を作成し、重複は作らない', async () => {
   const { db, author } = await setup();
   const post = await db.createPost({ userId: author.id, content: 'borderline' });
   const { service } = makeService(db, {
-    respond: '<safe> <age:all> <author:25-34> <report> <reason>Needs human review</reason>',
+    respond: '<safe> <age:all> <author:25-34> <report> <reason>Harassment: Targets a named user with repeated insults</reason>',
   });
   await moderate(service, db, post.id);
   const openReports = async () => {
@@ -600,8 +605,79 @@ test('(t) <report> はAutoModからの報告を作成し、重複は作らない
   const first = await openReports();
   assert.equal(first.length, 1);
   assert.equal(Number(first[0].reporterUserId), 0);
-  assert.equal(first[0].description, 'Needs human review');
+  assert.equal(first[0].description, 'Harassment: Targets a named user with repeated insults');
   assert.equal(first[0].targetSnapshot.automod, true);
   await moderate(service, db, post.id);
   assert.equal((await openReports()).length, 1);
+});
+
+test('(x) 理由は「カテゴリ: 根拠」の形だけが採用され、描写や要約は理由にならない', () => {
+  assert.equal(
+    parseClassification('<low> <reason>Photo of a young woman posted with photo-editing app filter; limited visibility already applied</reason>').reason,
+    null,
+    '投稿内容の描写は理由にならない',
+  );
+  assert.equal(parseClassification('<low> <reason>短い英語の理由</reason>').reason, null, '指示文の写しは理由にならない');
+  assert.equal(parseClassification('<low> <reason>Harassment</reason>').reason, null, 'カテゴリだけでは根拠がない');
+  assert.equal(parseClassification('<low> <reason>Unknown category: Some basis</reason>').reason, null, '未知のカテゴリは使えない');
+  assert.equal(
+    parseClassification('<low> <reason>harassment: Targets a named user with repeated insults</reason>').reason,
+    'Harassment: Targets a named user with repeated insults',
+    'カテゴリは正規の表記に直される',
+  );
+});
+
+test('(u) 処分が無効でも対象年齢だけ有効なら自動設定され、通知も報告も出ない', async () => {
+  const { db, author } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'adult post' });
+  const { service } = makeService(db, {
+    actions: false,
+    ageRatingActions: true,
+    respond: '<safe> <age:18> <author:25-34> <reason>Sexual content: The image shows a person posing in revealing clothing</reason>',
+  });
+  await moderate(service, db, post.id);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.age_rating, 18, '対象年齢が自動設定される');
+  assert.equal(after.mask, false, 'ワンクッションは付かない');
+  assert.equal(after.lock, false, '限定公開にはならない');
+  assert.equal(after.mask_reason ?? null, null, '理由は上書きされない');
+  const notifications = await db.getNotifications(author.id, 50, 0);
+  assert.equal(notifications.some((n) => n.type === 'auto_moderation'), false, '投稿者への通知は出ない');
+  const reports = (await db.getUnassignedModerationReports(200))
+    .filter((row) => Number(row.targetId) === Number(post.id));
+  assert.equal(reports.length, 0, '自動設定できた判定は報告に回らない');
+});
+
+test('(v) 対象年齢だけ有効なとき、処分相当の判定は適用されず報告になる', async () => {
+  const { db, author } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'violent post' });
+  const { service } = makeService(db, {
+    actions: false,
+    ageRatingActions: true,
+    respond: '<low> <age:all> <author:25-34> <reason>Graphic violence: Shows a bleeding injury in detail</reason>',
+  });
+  await moderate(service, db, post.id);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.mask, false, 'ワンクッションは適用されない');
+  assert.equal(after.mask_reason ?? null, null, '理由は上書きされない');
+  const reports = (await db.getUnassignedModerationReports(200))
+    .filter((row) => Number(row.targetId) === Number(post.id));
+  assert.equal(reports.length, 1, '処分相当の判定は報告になる');
+  assert.equal(reports[0].description, 'Graphic violence: Shows a bleeding injury in detail');
+});
+
+test('(w) 処分も対象年齢も無効なとき、対象年齢の判定は自動設定されず報告になる', async () => {
+  const { db, author } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'adult post' });
+  const { service } = makeService(db, {
+    actions: false,
+    respond: '<safe> <age:18> <author:25-34> <reason>Sexual content: The image shows a person posing in revealing clothing</reason>',
+  });
+  await moderate(service, db, post.id);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.age_rating, 0, '対象年齢は自動設定されない');
+  const reports = (await db.getUnassignedModerationReports(200))
+    .filter((row) => Number(row.targetId) === Number(post.id));
+  assert.equal(reports.length, 1, '対象年齢の判定は報告になる');
+  assert.equal(reports[0].description, 'Sexual content: The image shows a person posing in revealing clothing');
 });

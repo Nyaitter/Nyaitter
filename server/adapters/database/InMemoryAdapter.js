@@ -5,13 +5,46 @@ const crypto = require('crypto');
 const {
 	formatNyaitterId,
 } = require('../../utils/nyaitterAddress');
-const { normalizeTarget } = require('../../utils/notification');
+const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
+const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
-const { extractViewContent } = require('../../utils/viewContent');
+const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
+
+function filterHubRecords(records, { ownerId = null, likedById = null, query = null } = {}) {
+	const needle = query ? String(query).toLowerCase() : null;
+	return records.filter((record) => (ownerId == null || record.ownerId === ownerId)
+		&& (likedById == null || (record.likedBy || []).includes(likedById))
+		&& (!needle || [record.name, record.summary, record.ownerName]
+			.some((value) => String(value || '').toLowerCase().includes(needle))));
+}
+
+function hubRecommendedScore(record, now) {
+	const ageMs = now - Number(record.createdAt || 0);
+	const recencyBonus = ageMs < 7 * 24 * 60 * 60 * 1000 ? 3 : ageMs < 30 * 24 * 60 * 60 * 1000 ? 1 : 0;
+	return (Array.isArray(record.likedBy) ? record.likedBy.length : 0) + recencyBonus;
+}
+
+function pageHubRecords(records, filters = {}) {
+	const limit = Math.max(1, Math.min(Number(filters.limit) || 100, 200));
+	const offset = Math.max(0, Number(filters.offset) || 0);
+	const now = Date.now();
+	const byIdDesc = (a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+	const sorted = [...records].sort((a, b) => {
+		if (filters.sort === 'popular') {
+			return (b.likedBy?.length || 0) - (a.likedBy?.length || 0) || b.createdAt - a.createdAt || byIdDesc(a, b);
+		}
+		if (filters.sort === 'latest') {
+			return b.createdAt - a.createdAt || byIdDesc(a, b);
+		}
+		return hubRecommendedScore(b, now) - hubRecommendedScore(a, now) || b.createdAt - a.createdAt || byIdDesc(a, b);
+	});
+	return { items: sorted.slice(offset, offset + limit), hasMore: sorted.length > offset + limit };
+}
 
 class InMemoryAdapter extends DatabaseAdapter {
 	async createModLog(input) {
@@ -32,6 +65,58 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.sort((a, b) => a.createdAt === b.createdAt ? (a.id < b.id ? 1 : -1) : (a.createdAt < b.createdAt ? 1 : -1))
 			.slice(0, f.limit + 1).map(row => ({ ...row }));
 		return m.page(rows, f.limit);
+	}
+	async getHubEmojiSets(filters = {}) {
+		const { items, hasMore } = pageHubRecords(filterHubRecords(this.hubEmojiSets || [], filters), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
+	}
+	async getHubEmojiSet(id) {
+		const record = (this.hubEmojiSets || []).find((entry) => entry.id === id);
+		return record ? structuredClone(record) : null;
+	}
+	async createHubEmojiSet(record) {
+		(this.hubEmojiSets ||= []);
+		if (this.hubEmojiSets.some((entry) => entry.id === record.id)) throw new Error('Hub emoji set ID conflict');
+		this.hubEmojiSets.push(structuredClone(record));
+		return structuredClone(record);
+	}
+	async updateHubEmojiSet(record) {
+		const index = (this.hubEmojiSets || []).findIndex((entry) => entry.id === record.id);
+		if (index < 0) return null;
+		this.hubEmojiSets[index] = structuredClone(record);
+		return structuredClone(record);
+	}
+	async deleteHubEmojiSet(id) {
+		const index = (this.hubEmojiSets || []).findIndex((entry) => entry.id === id);
+		if (index < 0) return false;
+		this.hubEmojiSets.splice(index, 1);
+		return true;
+	}
+	async getHubThemes(filters = {}) {
+		const { items, hasMore } = pageHubRecords(filterHubRecords(this.hubThemes || [], filters), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
+	}
+	async getHubTheme(id) {
+		const record = (this.hubThemes || []).find((entry) => entry.id === id);
+		return record ? structuredClone(record) : null;
+	}
+	async createHubTheme(record) {
+		(this.hubThemes ||= []);
+		if (this.hubThemes.some((entry) => entry.id === record.id)) throw new Error('Hub theme ID conflict');
+		this.hubThemes.push(structuredClone(record));
+		return structuredClone(record);
+	}
+	async updateHubTheme(record) {
+		const index = (this.hubThemes || []).findIndex((entry) => entry.id === record.id);
+		if (index < 0) return null;
+		this.hubThemes[index] = structuredClone(record);
+		return structuredClone(record);
+	}
+	async deleteHubTheme(id) {
+		const index = (this.hubThemes || []).findIndex((entry) => entry.id === id);
+		if (index < 0) return false;
+		this.hubThemes.splice(index, 1);
+		return true;
 	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const row = (this.translations || new Map()).get(`${sourceHash}|${targetLanguage}`);
@@ -71,8 +156,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const key = `${record.sourceHash}|${row.targetLanguage}`;
 		(this.translations ||= new Map());
 		(this.translationTerms ||= new Map());
+		(this.translationCreatedAt ||= new Map());
 		if (this.translations.has(key)) {
 			for (const keys of this.translationTerms.values()) keys.delete(key);
+		} else {
+			this.translationCreatedAt.set(key, Date.now());
 		}
 		this.translations.set(key, row);
 		for (const term of Array.isArray(record.terms) ? record.terms : []) {
@@ -120,6 +208,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost = new Map();
 		this.starCountByPost = new Map();
 		this.repostCountByPost = new Map();
+		this.impressions = new Set(); // `${userId}:${postId}:${kind}`
+		this.impressionCountsByPost = new Map(); // postId -> { view, reaction, detail }
 		this.likes = new Map(); // `${userId}:${postId}` -> true
 		this.likedUserIdsByPost = new Map();
 		this.starredUserIdsByPost = new Map();
@@ -127,6 +217,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likedPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.starredPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.userKeywordAffinityByUser = new Map(); // userId -> Map(keyword -> { score, updatedAt })
+		this.userGenreAffinityByUser = new Map(); // userId -> Map(genreKey -> { score, updatedAt })
 		this.postFeedbackByUser = new Map(); // userId -> Map(postId -> kind)
 
 
@@ -188,6 +279,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.spaceMembers = new Map(); // `${spaceId}:${userId}` -> member
 		this.spaceMessages = new Map(); // messageId -> message
 		this.nextSpaceMessageId = 1;
+
+		this.connectInstances = new Map(); // instanceId -> instance
+		this.connectParticipants = new Map(); // `${instanceId}:${userId}` -> participant
 	}
 
 	async exportDataSnapshot() {
@@ -270,6 +364,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 					[...affinities.entries()].map(([keyword, entry]) => ({
 						user_id,
 						keyword,
+						score: entry?.score ?? 0,
+						updated_at: new Date(entry?.updatedAt ?? Date.now()).toISOString(),
+					}))
+				)),
+				user_genre_affinities: [...this.userGenreAffinityByUser.entries()].flatMap(([user_id, affinities]) => (
+					[...affinities.entries()].map(([genre, entry]) => ({
+						user_id,
+						genre,
 						score: entry?.score ?? 0,
 						updated_at: new Date(entry?.updatedAt ?? Date.now()).toISOString(),
 					}))
@@ -471,7 +573,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const post = {
 				id: Number(row.id), userId: Number(row.user_id), content: row.content,
 				tags: Array.isArray(row.tags) ? row.tags : [],
-				tagsGeneratedAt: row.tags_generated_at ?? row.tagsGeneratedAt ?? null, attachments: row.attachments,
+				tagsGeneratedAt: row.tags_generated_at ?? row.tagsGeneratedAt ?? null,
+				extractionVersion: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0),
+				extraction_version: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0), attachments: row.attachments,
 				mask: Boolean(row.mask), maskReason: row.mask_reason ?? row.maskReason ?? null, mask_reason: row.mask_reason ?? row.maskReason ?? null, language: row.language ?? null, lock: Boolean(row.lock), announcement: Boolean(row.announcement),
 				ageRating: Number(row.age_rating ?? row.ageRating ?? 0) || 0,
 				age_rating: Number(row.age_rating ?? row.ageRating ?? 0) || 0,
@@ -567,6 +671,18 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (!this.userKeywordAffinityByUser.has(userId)) this.userKeywordAffinityByUser.set(userId, new Map());
 				const updatedAt = new Date(row.updated_at ?? Date.now()).getTime();
 				this.userKeywordAffinityByUser.get(userId).set(keyword, {
+					score,
+					updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+				});
+			}
+			for (const row of data.tables.user_genre_affinities || []) {
+				const userId = Number(row.user_id);
+				const genre = String(row.genre || '').trim();
+				const score = Math.max(0, Number(row.score) || 0);
+				if (!genre || score <= 0) continue;
+				if (!this.userGenreAffinityByUser.has(userId)) this.userGenreAffinityByUser.set(userId, new Map());
+				const updatedAt = new Date(row.updated_at ?? Date.now()).getTime();
+				this.userGenreAffinityByUser.get(userId).set(genre, {
 					score,
 					updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
 				});
@@ -933,10 +1049,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._adjustUserKeywordAffinitiesForTags(userId, post?.tags, delta);
 			}
 
+			_adjustUserGenreAffinitiesForGenres(userId, genres, delta) {
+				const keys = genreAffinityKeys(genres);
+				if (!Number.isFinite(Number(delta)) || keys.length === 0) return;
+				const normalizedUserId = Number(userId);
+				if (!this.userGenreAffinityByUser.has(normalizedUserId)) {
+					this.userGenreAffinityByUser.set(normalizedUserId, new Map());
+				}
+				const affinities = this.userGenreAffinityByUser.get(normalizedUserId);
+				for (const key of keys) {
+					const current = affinities.get(key);
+					const nextScore = Math.max(0, (current?.score || 0) + Number(delta));
+					if (nextScore === 0) affinities.delete(key);
+					else affinities.set(key, { score: nextScore, updatedAt: Date.now() });
+				}
+				if (affinities.size === 0) this.userGenreAffinityByUser.delete(normalizedUserId);
+			}
+
+			_adjustUserGenreAffinities(userId, postId, delta) {
+				const post = this.posts.get(Number(postId));
+				this._adjustUserGenreAffinitiesForGenres(userId, post?.genres, delta);
+			}
+
 			async dislikePost(userId, postId) {
 				const post = this.posts.get(Number(postId));
 				if (!post) return false;
 				this._adjustUserKeywordAffinities(Number(userId), Number(postId), -15);
+				this._adjustUserGenreAffinities(Number(userId), Number(postId), -15);
 				await this.recordPostFeedback(userId, postId, 'not_interested');
 				return true;
 			}
@@ -985,13 +1124,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const id = Number(userId);
 				if (!Number.isInteger(id)) {
 					return {
-						affinities: [], follows: [], extendedFollows: [], reacted: [],
+						affinities: [], genreAffinities: [], follows: [], extendedFollows: [], reacted: [],
 						dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 					};
 				}
 				const affinityMap = this.userKeywordAffinityByUser.get(id) || new Map();
 				const affinities = [...affinityMap.entries()].map(([keyword, value]) => ({
 					keyword,
+					score: Number(value?.score) || 0,
+					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
+				}));
+				const genreAffinityMap = this.userGenreAffinityByUser.get(id) || new Map();
+				const genreAffinities = [...genreAffinityMap.entries()].map(([genre, value]) => ({
+					genre,
 					score: Number(value?.score) || 0,
 					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
 				}));
@@ -1016,6 +1161,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const user = this.users.get(id);
 				return {
 					affinities,
+					genreAffinities,
 					follows,
 					extendedFollows: [...extendedFollows],
 					reacted: [...reacted],
@@ -1451,10 +1597,43 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
-	async getAllUsers() {
-		return Array.from(this.users.values()).map((user) =>
-			this._normalizeUserBlockList(user),
-		);
+	async getUsersByFlag(flag) {
+		if (!['admin', 'verify'].includes(flag)) return [];
+		return Array.from(this.users.values())
+			.filter((user) => user && user[flag] === true)
+			.sort((a, b) => Number(a.id) - Number(b.id))
+			.map((user) => this._normalizeUserBlockList(user));
+	}
+
+	async getImpostersByParentId(parentId) {
+		const id = Number(parentId);
+		if (!Number.isSafeInteger(id) || id <= 0) return [];
+		return (await this.getImposterUsers())
+			.filter((user) => Number(user.settings?.imposter?.parent_id) === id);
+	}
+
+	async getImpostersRelatedToUserIds(userIds) {
+		const ids = new Set((userIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0));
+		if (ids.size === 0) return [];
+		return (await this.getImposterUsers()).filter((user) => {
+			const imposter = user.settings?.imposter || {};
+			if (ids.has(Number(user.id))) return true;
+			if (ids.has(Number(imposter.parent_id))) return true;
+			return (Array.isArray(imposter.members) ? imposter.members : [])
+				.some((member) => ids.has(Number(member?.user_id)));
+		});
+	}
+
+	async getRecommendedUsers(limit = 3, excludedUserId = null) {
+		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
+		const excludedId = excludedUserId != null ? Number(excludedUserId) : null;
+		return Array.from(this.users.values())
+			.filter((user) => user && (excludedId == null || Number(user.id) !== excludedId))
+			.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0)
+				|| Number(a.id) - Number(b.id))
+			.slice(0, normalizedLimit)
+			.map((user) => this._normalizeUserBlockList(user));
 	}
 
 	async getImposterUsers() {
@@ -1535,7 +1714,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			if (Number(session.userId) === Number(userId)) result.push({ ...session, token });
 		}
-		return result.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+		return result.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 200);
 	}
 
 	async invalidateAllSessions(userId) {
@@ -1813,7 +1992,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(record.userId) === normalizedUserId) records.push({ ...record });
 		}
 		records.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-		return records;
+		return records.slice(0, 200);
 	}
 
 	async unblockLoginIp(userId, ipHash) {
@@ -1850,7 +2029,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				});
 			}
 		}
-		return result;
+		return result.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 200);
 	}
 
 	async revokeBotToken(userId, tokenId) {
@@ -1929,7 +2108,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		results.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-		return results;
+		return results.slice(0, 200);
 	}
 
 	async getAuthorizedAppById(id, userId = null) {
@@ -2093,6 +2272,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((group) => this._cloneGroup(group));
 	}
 
+	_hasGroupPostByUser(userId, groupId) {
+		const ids = this.groupPostIdsByGroup.get(String(groupId)) || [];
+		for (const id of ids) {
+			const post = this.posts.get(Number(id));
+			if (post && Number(post.userId) === Number(userId) && post.replyTo == null) return true;
+		}
+		return false;
+	}
+
 	async getUserGroups(userId, { status = 'active', limit = 100, offset = 0 } = {}) {
 		const ids = this.groupIdsByUser.get(Number(userId)) || new Set();
 		const start = Math.max(0, Number(offset) || 0);
@@ -2102,7 +2290,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.filter(({ group, membership }) => group && !group.deletedAt && membership?.status === status)
 			.sort((a, b) => String(b.membership.joinedAt || '').localeCompare(String(a.membership.joinedAt || '')))
 			.slice(start, end)
-			.map(({ group, membership }) => ({ ...this._cloneGroup(group), membership: this._cloneGroupMembership(membership) }));
+			.map(({ group, membership }) => {
+				const hasPosts = this._hasGroupPostByUser(userId, group.id);
+				return { ...this._cloneGroup(group), hasPosts, has_posts: hasPosts, membership: this._cloneGroupMembership(membership) };
+			});
+	}
+
+	async countUserGroups(userId, { status = 'active' } = {}) {
+		const ids = this.groupIdsByUser.get(Number(userId)) || new Set();
+		let count = 0;
+		for (const id of ids) {
+			const group = this.groups.get(id);
+			const membership = this.groupMemberships.get(this._groupMemberKey(id, userId));
+			if (group && !group.deletedAt && membership?.status === status) count += 1;
+		}
+		return count;
 	}
 
 	async getMutualUserGroups(userId1, userId2, { limit = 100, offset = 0 } = {}) {
@@ -2121,7 +2323,27 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((id) => this.groups.get(id))
 			.filter((group) => group && !group.deletedAt && !group.deleted_at)
 			.slice(start, end)
-			.map((group) => this._cloneGroup(group));
+			.map((group) => {
+				const hasPosts = this._hasGroupPostByUser(u1, group.id);
+				return { ...this._cloneGroup(group), hasPosts, has_posts: hasPosts };
+			});
+	}
+
+	async countMutualUserGroups(userId1, userId2) {
+		const u1 = Number(userId1);
+		const u2 = Number(userId2);
+		if (!Number.isSafeInteger(u1) || !Number.isSafeInteger(u2) || u1 <= 0 || u2 <= 0) return 0;
+		if (u1 === u2) return this.countUserGroups(u1, { status: 'active' });
+
+		const u1Groups = this.groupIdsByUser.get(u1) || new Set();
+		const u2Groups = this.groupIdsByUser.get(u2) || new Set();
+		let count = 0;
+		for (const id of u1Groups) {
+			if (!u2Groups.has(id)) continue;
+			const group = this.groups.get(id);
+			if (group && !group.deletedAt && !group.deleted_at) count += 1;
+		}
+		return count;
 	}
 
 	async getUsersGroupBadgesBatch(userIds) {
@@ -2193,6 +2415,45 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((id) => this.groupRoles.get(id)).filter(Boolean)
 			.sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
 			.map((role) => this._cloneGroupRole(role));
+	}
+
+	async getGroupRoleById(groupId, roleId) {
+		if (roleId == null) return null;
+		const role = this.groupRoles.get(String(roleId));
+		if (!role || role.groupId !== String(groupId)) return null;
+		return this._cloneGroupRole(role);
+	}
+
+	// GroupService.hasPermission と同じ判定をメンバーシップ走査で行う。
+	async getGroupMemberIdsWithPermission(groupId, permission) {
+		const group = this.groups.get(String(groupId));
+		if (!group || group.deletedAt) return [];
+		const userIds = this.groupMemberIdsByGroup.get(String(groupId)) || new Set();
+		const result = [];
+		const memberships = [...userIds]
+			.map((id) => this.groupMemberships.get(this._groupMemberKey(groupId, id)))
+			.filter((membership) => membership && membership.status === 'active')
+			.sort((a, b) => String(a.joinedAt || '').localeCompare(String(b.joinedAt || '')) || a.userId - b.userId);
+		for (const membership of memberships) {
+			if (Number(group.ownerId ?? group.owner_id) === Number(membership.userId)) {
+				result.push(Number(membership.userId));
+				continue;
+			}
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			if (!role || role.groupId !== String(groupId)) continue;
+			if (role.isSystem && role.name === 'owner') continue;
+			const permissions = Array.isArray(role.permissions) ? role.permissions : [];
+			if (permissions.includes('admin') || permissions.includes(String(permission))) {
+				result.push(Number(membership.userId));
+			}
+		}
+		return result;
+	}
+
+	async countGroupsByOwner(userId) {
+		return [...this.groups.values()]
+			.filter((group) => !group.deletedAt && Number(group.ownerId ?? group.owner_id) === Number(userId))
+			.length;
 	}
 
 	async updateGroupRole(roleId, fields) {
@@ -2373,7 +2634,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const activeGroupIds = new Set((this.groupIdsByUser.get(Number(userId)) || new Set()).values());
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
-			(searchFilters ? matchesPostSearch(post, searchFilters) : (String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q) || String(post.content || '').toLowerCase().includes(q))));
+			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		return this._groupPostResult(posts, limit, offset, beforeId, null, { cursor, cursorCreatedAt, cursorId });
 	}
 
@@ -2427,6 +2688,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
+	
 	_spaceMemberCount(spaceId) {
 		let count = 0;
 		for (const key of this.spaceMembers.keys()) {
@@ -2517,6 +2779,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return [...this.spaces.values()].filter((space) => space.ownerId === targetId).length;
 	}
 
+	async countNonEndedStagesByOwner(ownerId) {
+		const targetId = Number(ownerId);
+		let count = 0;
+		for (const member of this.spaceMembers.values()) {
+			if (member.userId !== targetId || member.role !== 'owner') continue;
+			const space = this.spaces.get(member.spaceId);
+			if (!space) continue;
+			const raw = space.stage_settings ?? space.stageSettings;
+			let settings = null;
+			if (raw) {
+				try { settings = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { settings = null; }
+				if (settings?.version !== 1) settings = null;
+			}
+			if (settings?.status === 'ended') continue;
+			count += 1;
+		}
+		return count;
+	}
+
 	async createSpaceChannel(channelData) {
 		const id = String(channelData.id || crypto.randomUUID());
 		const channel = {
@@ -2602,6 +2883,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._spaceMemberCount(String(spaceId));
 	}
 
+	
+	
+
+	
 	async createSpaceMessage(messageData) {
 		const id = messageData.id != null && Number(messageData.id) > 0 ? Number(messageData.id) : this.nextSpaceMessageId++;
 		const message = {
@@ -2638,6 +2923,267 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return true;
 	}
 
+	// ==================== NyaitterConnect ====================
+	_connectParticipantKey(instanceId, userId) {
+		return `${instanceId}:${userId}`;
+	}
+
+	_connectParticipantCount(instanceId) {
+		let count = 0;
+		for (const participant of this.connectParticipants.values()) {
+			if (participant.instanceId === String(instanceId) && participant.role !== 'invited') count += 1;
+		}
+		return count;
+	}
+
+	_cloneConnectInstance(instance) {
+		if (!instance) return null;
+		const participantCount = this._connectParticipantCount(instance.id);
+		return {
+			id: instance.id, hostId: instance.hostId, host_id: instance.hostId,
+			name: instance.name, ref: instance.ref,
+			type: instance.type,
+			groupId: instance.groupId ?? null, group_id: instance.groupId ?? null,
+			tags: Array.isArray(instance.tags) ? [...instance.tags] : [],
+			memory: instance.memory ?? null,
+			maxParticipants: instance.maxParticipants, max_participants: instance.maxParticipants,
+			participantCount, participant_count: participantCount,
+			createdAt: instance.createdAt, created_at: instance.createdAt,
+			updatedAt: instance.updatedAt, updated_at: instance.updatedAt,
+		};
+	}
+
+	_cloneConnectParticipant(participant) {
+		if (!participant) return null;
+		return {
+			instanceId: participant.instanceId, instance_id: participant.instanceId,
+			userId: participant.userId, user_id: participant.userId,
+			role: participant.role, joinedAt: participant.joinedAt, joined_at: participant.joinedAt,
+		};
+	}
+
+	async createConnectInstance(instanceData) {
+		const id = String(instanceData.id || crypto.randomUUID());
+		const now = instanceData.createdAt ? new Date(instanceData.createdAt).toISOString() : new Date().toISOString();
+		const instance = {
+			id,
+			hostId: Number(instanceData.hostId ?? instanceData.host_id),
+			name: String(instanceData.name || '').trim(),
+			ref: instanceData.ref ?? null,
+			type: String(instanceData.type || 'public'),
+			groupId: instanceData.groupId ?? instanceData.group_id ?? null,
+			tags: Array.isArray(instanceData.tags) ? [...instanceData.tags] : [],
+			memory: instanceData.memory ?? null,
+			maxParticipants: instanceData.maxParticipants ?? instanceData.max_participants ?? null,
+			emptySince: null,
+			createdAt: now,
+			updatedAt: now,
+		};
+		this.connectInstances.set(id, instance);
+		return this._cloneConnectInstance(instance);
+	}
+
+	async getConnectInstanceById(instanceId) {
+		return this._cloneConnectInstance(this.connectInstances.get(String(instanceId)) || null);
+	}
+
+	async updateConnectInstance(instanceId, fields) {
+		const instance = this.connectInstances.get(String(instanceId));
+		if (!instance) return null;
+		if (fields.name !== undefined) instance.name = String(fields.name).trim();
+		if (fields.ref !== undefined) instance.ref = fields.ref ?? null;
+		if (fields.type !== undefined) instance.type = String(fields.type);
+		if (fields.groupId !== undefined || fields.group_id !== undefined) instance.groupId = fields.groupId ?? fields.group_id ?? null;
+		if (fields.tags !== undefined) instance.tags = Array.isArray(fields.tags) ? [...fields.tags] : [];
+		if (fields.memory !== undefined) instance.memory = fields.memory ?? null;
+		if (fields.maxParticipants !== undefined || fields.max_participants !== undefined) {
+			instance.maxParticipants = fields.maxParticipants ?? fields.max_participants ?? null;
+		}
+		instance.updatedAt = new Date().toISOString();
+		return this._cloneConnectInstance(instance);
+	}
+
+	async deleteConnectInstance(instanceId) {
+		const id = String(instanceId);
+		if (!this.connectInstances.has(id)) return false;
+		this.connectInstances.delete(id);
+		for (const key of [...this.connectParticipants.keys()]) {
+			if (key.startsWith(`${id}:`)) this.connectParticipants.delete(key);
+		}
+		return true;
+	}
+
+	_isConnectJoinable(instance, viewerId) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer < 0) return false;
+		if (instance.hostId === viewer) return true;
+		if (this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer))) return true;
+		const hostId = instance.hostId;
+		if (instance.type === 'public') return true;
+		if (instance.type === 'follower') return this.follows.has(`${viewer}:${hostId}`);
+		if (instance.type === 'friend') {
+			return this.follows.has(`${viewer}:${hostId}`) && this.follows.has(`${hostId}:${viewer}`);
+		}
+		if (instance.type === 'group') {
+			const membership = instance.groupId
+				? this.groupMemberships.get(this._groupMemberKey(instance.groupId, viewer))
+				: null;
+			return membership?.status === 'active';
+		}
+		return false;
+	}
+
+	async listConnectInstances({ query = '', ref = null, tag = null, limit = 20, offset = 0, viewerId = null } = {}) {
+		const q = String(query || '').trim().toLowerCase();
+		const matched = [...this.connectInstances.values()]
+			.filter((instance) => ref == null || instance.ref === ref)
+			.filter((instance) => tag == null || (Array.isArray(instance.tags) && instance.tags.includes(tag)))
+			.filter((instance) => !q || instance.name.toLowerCase().includes(q))
+			.filter((instance) => this._isConnectJoinable(instance, viewerId))
+			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 20, 100)));
+		return window.map((instance) => this._cloneConnectInstance(instance));
+	}
+
+	async listUserConnectInstances(userId, { limit = 50, offset = 0 } = {}) {
+		const targetId = Number(userId);
+		const matched = [...this.connectParticipants.values()]
+			.filter((participant) => participant.userId === targetId)
+			.map((participant) => this.connectInstances.get(participant.instanceId))
+			.filter(Boolean)
+			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 50, 100)));
+		return window.map((instance) => ({
+			...this._cloneConnectInstance(instance),
+			participant: this._cloneConnectParticipant(this.connectParticipants.get(this._connectParticipantKey(instance.id, targetId))),
+		}));
+	}
+
+	async countConnectInstancesByHost(hostId) {
+		const targetId = Number(hostId);
+		return [...this.connectInstances.values()].filter((instance) => instance.hostId === targetId).length;
+	}
+
+	async createConnectParticipant(participantData) {
+		const key = this._connectParticipantKey(String(participantData.instanceId ?? participantData.instance_id), Number(participantData.userId ?? participantData.user_id));
+		const participant = {
+			instanceId: String(participantData.instanceId ?? participantData.instance_id),
+			userId: Number(participantData.userId ?? participantData.user_id),
+			role: String(participantData.role || 'member'),
+			joinedAt: participantData.joinedAt ? new Date(participantData.joinedAt).toISOString() : new Date().toISOString(),
+		};
+		this.connectParticipants.set(key, participant);
+		return this._cloneConnectParticipant(participant);
+	}
+
+	async getConnectParticipant(instanceId, userId) {
+		return this._cloneConnectParticipant(this.connectParticipants.get(this._connectParticipantKey(String(instanceId), Number(userId))) || null);
+	}
+
+	async listConnectParticipants(instanceId, { limit = 100, offset = 0 } = {}) {
+		const targetInstanceId = String(instanceId);
+		const matched = [...this.connectParticipants.values()]
+			.filter((participant) => participant.instanceId === targetInstanceId)
+			.sort((a, b) => new Date(a.joinedAt) - new Date(b.joinedAt));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 100, 200)));
+		return window.map((participant) => this._cloneConnectParticipant(participant));
+	}
+
+	async deleteConnectParticipant(instanceId, userId) {
+		const key = this._connectParticipantKey(String(instanceId), Number(userId));
+		if (!this.connectParticipants.has(key)) return false;
+		this.connectParticipants.delete(key);
+		return true;
+	}
+
+	async updateConnectInstanceParticipantCount(instanceId) {
+		const instance = this.connectInstances.get(String(instanceId));
+		if (!instance) return null;
+		const count = this._connectParticipantCount(String(instanceId));
+		instance.emptySince = count === 0 ? (instance.emptySince || new Date().toISOString()) : null;
+		instance.updatedAt = new Date().toISOString();
+		return count;
+	}
+
+	async deleteEmptyConnectInstancesBefore(cutoff) {
+		const cutoffTime = new Date(cutoff).getTime();
+		if (!Number.isFinite(cutoffTime)) return 0;
+		let deleted = 0;
+		for (const instance of [...this.connectInstances.values()]) {
+			if (!instance.emptySince) continue;
+			if (new Date(instance.emptySince).getTime() > cutoffTime) continue;
+			if (this._connectParticipantCount(instance.id) > 0) continue;
+			await this.deleteConnectInstance(instance.id);
+			deleted += 1;
+		}
+		return deleted;
+	}
+
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, expiredBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, sessions: 0, loginApprovals: 0 };
+		const isBefore = (value, cutoff) => {
+			const time = new Date(value).getTime();
+			const cutoffTime = new Date(cutoff).getTime();
+			return Number.isFinite(time) && Number.isFinite(cutoffTime) && time < cutoffTime;
+		};
+
+		const modLogsBefore = this.modLogs.length;
+		this.modLogs = this.modLogs.filter(
+			(row) => !(row.action === 'moderate_post_retry' && isBefore(row.createdAt, modLogRetryBefore)),
+		);
+		counts.modLogs = modLogsBefore - this.modLogs.length;
+
+		const modLogsSuccessBefore = this.modLogs.length;
+		this.modLogs = this.modLogs.filter(
+			(row) => !(row.result === 'success' && isBefore(row.createdAt, modLogSuccessBefore)),
+		);
+		counts.modLogSuccess = modLogsSuccessBefore - this.modLogs.length;
+
+		const termsCutoffMs = new Date(translationTermsBefore).getTime();
+		if (Number.isFinite(termsCutoffMs)) {
+			for (const [key, createdAt] of [...(this.translationCreatedAt || new Map()).entries()]) {
+				if (!(createdAt < termsCutoffMs)) continue;
+				for (const [term, keys] of [...(this.translationTerms || new Map()).entries()]) {
+					if (keys.delete(key)) {
+						counts.translationTerms += 1;
+						if (keys.size === 0) this.translationTerms.delete(term);
+					}
+				}
+			}
+		}
+
+		for (const notification of [...this.notificationsById.values()]) {
+			if (!isBefore(notification.createdAt, notificationsBefore)) continue;
+			this.notificationsById.delete(notification.id);
+			const list = this.notifications.get(notification.userId);
+			if (Array.isArray(list)) {
+				const index = list.indexOf(notification);
+				if (index >= 0) list.splice(index, 1);
+			}
+			if (!notification.read) {
+				this.unreadNotificationCounts.set(
+					notification.userId,
+					Math.max(0, (this.unreadNotificationCounts.get(notification.userId) || 0) - 1),
+				);
+			}
+			counts.notifications += 1;
+		}
+
+		for (const [token, session] of [...this.sessions.entries()]) {
+			if (!isBefore(session.expiresAt, expiredBefore)) continue;
+			this.sessions.delete(token);
+			counts.sessions += 1;
+		}
+
+		for (const [id, approval] of [...this.loginApprovals.entries()]) {
+			if (!isBefore(approval.expiresAt, expiredBefore)) continue;
+			this.loginApprovals.delete(id);
+			counts.loginApprovals += 1;
+		}
+
+		return counts;
+	}
+
 	async createPost(postData) {
 		const id = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0
 			? Number(postData.id)
@@ -2650,6 +3196,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const repostTo = postData.repostTo ?? postData.repost_to ?? postData.repost_id ?? null;
 		const normalizedReplyTo = replyTo != null && Number.isInteger(Number(replyTo)) && Number(replyTo) > 0 ? Number(replyTo) : null;
 		const normalizedRepostTo = repostTo != null && Number.isInteger(Number(repostTo)) && Number(repostTo) > 0 ? Number(repostTo) : null;
+		const extractionVersion = Math.max(0, Math.trunc(Number(
+			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
+		)) || 0);
 		const post = {
 			id,
 			userId: postData.userId,
@@ -2657,7 +3206,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 				viewContent,
 				view_content: viewContent,
 				tags: Array.isArray(postData.tags) ? [...new Set(postData.tags.map((tag) => String(tag || '').trim().toLowerCase()).filter(Boolean))].slice(0, 10) : [],
+				genres: normalizePostGenres(postData.genres),
 				tagsGeneratedAt: postData.tagsGeneratedAt || null,
+				extractionVersion,
+				extraction_version: extractionVersion,
 				attachments: postData.attachments || null,
 			mask: !!postData.mask,
 			maskReason: (postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
@@ -2686,12 +3238,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 			repostCount: 0,
 			reply_count: 0,
 			replyCount: 0,
+			impression_view_count: 0,
+			impressionViewCount: 0,
+			impression_reaction_count: 0,
+			impressionReactionCount: 0,
+			impression_detail_count: 0,
+			impressionDetailCount: 0,
+			impression_raw_count: 0,
+			impressionRawCount: 0,
 			createdAt: now,
 		};
 		this.posts.set(id, post);
 		this._addPostIndexes(post);
+		if (normalizedRepostTo && !post.scheduledAt) {
+			this._registerRepost(post.userId, normalizedRepostTo, post.createdAt);
+		}
 		if (!post.scheduledAt) {
 			this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
+			this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 			await this.enqueuePostEvent('post.created', { postId: id, userId: Number(post.userId) }, { postId: id });
 		}
 		return post;
@@ -2720,6 +3284,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.sort((a,b) => a.scheduledAt.localeCompare(b.scheduledAt)).slice(0, limit);
 	}
 
+	async getStaleExtractionPostIds(currentVersion, limit = 100) {
+		const version = Math.max(0, Math.trunc(Number(currentVersion)) || 0);
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		return [...this.posts.values()]
+			.filter((post) => (Math.max(0, Math.trunc(Number(post.extractionVersion ?? post.extraction_version)) || 0)) < version)
+			.map((post) => Number(post.id))
+			.sort((a, b) => a - b)
+			.slice(0, safeLimit);
+	}
+
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
 		const post = this.posts.get(Number(postId));
 		if (!post?.scheduledAt || post.scheduledAt > now) return null;
@@ -2739,7 +3313,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (otherTime < time || (otherTime === time && ids[i] < Number(post.id))) { to = i; break; }
 		}
 		ids.splice(to, 0, Number(post.id));
+		if (post.repostTo != null) {
+			this._registerRepost(post.userId, Number(post.repostTo), post.createdAt);
+		}
 		this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
+		this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 		await this.enqueuePostEvent('post.created', { postId: Number(post.id), userId: Number(post.userId) }, { postId: Number(post.id) });
 		return post;
 	}
@@ -2820,7 +3398,37 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return Array.from(result.values());
 		}
 
-		async auditAndHealPostCounters(postId) {
+		_registerRepost(userId, originalId, createdAt) {
+		const key = `${userId}:${originalId}`;
+		if (this.reposts.has(key)) return;
+		this.reposts.set(key, createdAt ? new Date(createdAt).toISOString() : new Date().toISOString());
+		this._updateRepostIndexes(userId, originalId, true);
+		this.repostCountByPost.set(originalId, (this.repostCountByPost.get(originalId) || 0) + 1);
+		this._syncPostRowCounters(originalId);
+	}
+
+	_syncPostRowCounters(postId) {
+		const id = Number(postId);
+		const post = this.posts.get(id);
+		if (!post) return;
+		post.like_count = this.likeCountByPost.get(id) || 0;
+		post.likeCount = post.like_count;
+		post.star_count = this.starCountByPost.get(id) || 0;
+		post.starCount = post.star_count;
+		post.repost_count = this.repostCountByPost.get(id) || 0;
+		post.repostCount = post.repost_count;
+		post.reply_count = this.replyCountByParent.get(id) || 0;
+		post.replyCount = post.reply_count;
+		const impressions = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+		post.impression_view_count = impressions.view;
+		post.impressionViewCount = impressions.view;
+		post.impression_reaction_count = impressions.reaction;
+		post.impressionReactionCount = impressions.reaction;
+		post.impression_detail_count = impressions.detail;
+		post.impressionDetailCount = impressions.detail;
+	}
+
+	async auditAndHealPostCounters(postId) {
 			const id = Number(postId);
 			const post = this.posts.get(id);
 			if (!post) return null;
@@ -2841,16 +3449,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (const candidate of this.posts.values()) {
 				if (Number(candidate.replyTo) === id) replies += 1;
 			}
+			const impressions = { view: 0, reaction: 0, detail: 0 };
+			for (const key of this.impressions) {
+				const parts = key.split(':');
+				if (Number(parts[1]) === id && impressions[parts[2]] !== undefined) {
+					impressions[parts[2]] += 1;
+				}
+			}
 
 			this.likeCountByPost.set(id, likes);
 			this.starCountByPost.set(id, stars);
 			this.repostCountByPost.set(id, reposts);
 			this.replyCountByParent.set(id, replies);
+			this.impressionCountsByPost.set(id, impressions);
 
 			post.likeCount = likes;
 			post.starCount = stars;
 			post.repostCount = reposts;
 			post.replyCount = replies;
+			this._syncPostRowCounters(id);
 			return post;
 		}
 
@@ -2873,15 +3490,60 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		async getPostMetricsBatch(postIds, currentUserId = null) {
 			const ids = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
-			return ids.map((id) => ({
-				post_id: id,
-				like_count: this.likeCountByPost.get(id) || 0,
-				star_count: this.starCountByPost.get(id) || 0,
-				reply_count: this.replyCountByParent.get(id) || 0,
-				repost_count: this.repostCountByPost.get(id) || 0,
-				liked_by_me: currentUserId != null && this.likes.has(`${Number(currentUserId)}:${id}`),
-				starred_by_me: currentUserId != null && this.stars.has(`${Number(currentUserId)}:${id}`),
-			}));
+			return ids.map((id) => {
+				const impressions = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+				return {
+					post_id: id,
+					like_count: this.likeCountByPost.get(id) || 0,
+					star_count: this.starCountByPost.get(id) || 0,
+					reply_count: this.replyCountByParent.get(id) || 0,
+					repost_count: this.repostCountByPost.get(id) || 0,
+					impression_view_count: impressions.view,
+					impression_reaction_count: impressions.reaction,
+					impression_detail_count: impressions.detail,
+					liked_by_me: currentUserId != null && this.likes.has(`${Number(currentUserId)}:${id}`),
+					starred_by_me: currentUserId != null && this.stars.has(`${Number(currentUserId)}:${id}`),
+				};
+			});
+		}
+
+		async recordImpressions(userId, postIds, kind) {
+			const viewerId = Number(userId);
+			if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return [];
+			if (!['view', 'reaction', 'detail'].includes(kind)) return [];
+			const recorded = [];
+			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
+				if (postId <= 0 || !this.posts.has(postId)) continue;
+				const key = `${viewerId}:${postId}:${kind}`;
+				if (this.impressions.has(key)) continue;
+				this.impressions.add(key);
+				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
+				counts[kind] += 1;
+				this.impressionCountsByPost.set(postId, counts);
+				this._syncPostRowCounters(postId);
+				recorded.push(postId);
+			}
+			return recorded;
+		}
+
+		async addRawImpressions(postIds) {
+			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
+				const post = this.posts.get(postId);
+				if (!post) continue;
+				post.impression_raw_count = (Number(post.impression_raw_count) || 0) + 1;
+				post.impressionRawCount = post.impression_raw_count;
+			}
+		}
+
+		async getImpressionCounts(postId) {
+			const counts = this.impressionCountsByPost.get(Number(postId)) || { view: 0, reaction: 0, detail: 0 };
+			const post = this.posts.get(Number(postId));
+			return {
+				view: counts.view,
+				reaction: counts.reaction,
+				detail: counts.detail,
+				raw: Number(post?.impression_raw_count ?? post?.impressionRawCount) || 0,
+			};
 		}
 
 		async getViewerPostReactions(postIds, currentUserId) {
@@ -2899,6 +3561,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const post = this.posts.get(postId);
 		if (!post) return null;
 		const previousTags = Array.isArray(post.tags) ? [...post.tags] : [];
+		const previousGenres = normalizePostGenres(post.genres);
 			if (fields.content !== undefined) {
 				post.content = fields.content;
 				post.viewContent = extractViewContent(fields.content);
@@ -2909,7 +3572,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 				post.view_content = post.viewContent;
 			}
 			if (fields.tags !== undefined) post.tags = Array.isArray(fields.tags) ? [...new Set(fields.tags.map((tag) => String(tag || '').trim().toLowerCase()).filter(Boolean))].slice(0, 10) : [];
+			if (fields.genres !== undefined) post.genres = normalizePostGenres(fields.genres);
 			if (fields.tagsGeneratedAt !== undefined) post.tagsGeneratedAt = fields.tagsGeneratedAt || null;
+			if (fields.extractionVersion !== undefined || fields.extraction_version !== undefined) {
+				post.extractionVersion = Math.max(0, Math.trunc(Number(fields.extractionVersion ?? fields.extraction_version)) || 0);
+				post.extraction_version = post.extractionVersion;
+			}
 			if (fields.attachments !== undefined) post.attachments = fields.attachments;
 					if (fields.mask !== undefined) post.mask = !!fields.mask;
 					if (fields.mask_reason !== undefined || fields.maskReason !== undefined) {
@@ -2930,6 +3598,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (fields.tags !== undefined) {
 				this._adjustUserKeywordAffinitiesForTags(post.userId, previousTags, -1);
 				this._adjustUserKeywordAffinitiesForTags(post.userId, post.tags, 1);
+			}
+			if (fields.genres !== undefined) {
+				this._adjustUserGenreAffinitiesForGenres(post.userId, previousGenres, -1);
+				this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 			}
 			return post;
 
@@ -2991,6 +3663,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			liked_by_me: likedByMe,
 			star_count: starCount,
 			starred_by_me: starredByMe,
+			impression_view_count: (this.impressionCountsByPost.get(postId) || { view: 0 }).view,
+			impression_reaction_count: (this.impressionCountsByPost.get(postId) || { reaction: 0 }).reaction,
+			impression_detail_count: (this.impressionCountsByPost.get(postId) || { detail: 0 }).detail,
 			parent_post: parentPost,
 		};
 	}
@@ -3044,15 +3719,18 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._updateUserReactionIndex(this.likedPostIdsByUser, userId, postId, false);
 				this.likeCountByPost.set(postId, Math.max(0, currentCount - 1));
 				this._adjustUserKeywordAffinities(userId, postId, -1);
+				this._adjustUserGenreAffinities(userId, postId, -1);
 							} else {
 					this.likes.set(key, new Date().toISOString());
 					this._updateUserReactionIndex(this.likedPostIdsByUser, userId, postId, true);
 
 					this.likeCountByPost.set(postId, currentCount + 1);
 					this._adjustUserKeywordAffinities(userId, postId, 1);
+					this._adjustUserGenreAffinities(userId, postId, 1);
 				}
 
 		const count = this.likeCountByPost.get(postId) || 0;
+		this._syncPostRowCounters(postId);
 
 		return {
 			liked: !currentlyLiked,
@@ -3083,15 +3761,18 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, false);
 				this.starCountByPost.set(postId, Math.max(0, currentCount - 1));
 				this._adjustUserKeywordAffinities(userId, postId, -3);
+				this._adjustUserGenreAffinities(userId, postId, -3);
 							} else {
 					this.stars.set(key, new Date().toISOString());
 					this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, true);
 
 					this.starCountByPost.set(postId, currentCount + 1);
 					this._adjustUserKeywordAffinities(userId, postId, 3);
+					this._adjustUserGenreAffinities(userId, postId, 3);
 				}
 
 		const count = this.starCountByPost.get(postId) || 0;
+		this._syncPostRowCounters(postId);
 
 		return {
 			starred: !currentlyStarred,
@@ -3266,7 +3947,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async getGroupDmVisibilityDataForUser(userId) {
 		const dmIds = this.groupDmIdsByMember.get(Number(userId)) || new Set();
-		return [...dmIds].map((dmId) => {
+		return [...dmIds].filter((dmId) => Number(this.groupDms.get(dmId)?.unread?.[userId] ?? this.groupDms.get(dmId)?.unread?.[String(userId)] ?? 0) > 0).map((dmId) => {
 			const dm = this.groupDms.get(dmId);
 			return dm ? {
 				id: dm.id,
@@ -3282,6 +3963,75 @@ class InMemoryAdapter extends DatabaseAdapter {
 				|| this.groupDms.get(Number(dmId))
 				|| null;
 		}
+
+	async getGroupDmWindowMeta(dmId) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm) return null;
+		const total = Array.isArray(dm.post) ? dm.post.length : 0;
+		return {
+			id: dm.id,
+			host_id: dm.host_id,
+			state_version: dm.state_version,
+			title: dm.title || '',
+			icon_data: dm.icon_data || null,
+			member: (dm.member || []).slice(),
+			accepted: Array.isArray(dm.accepted) ? dm.accepted.slice() : (dm.member || []).slice(),
+			unread: dm.unread ? { ...dm.unread } : {},
+			post: [],
+			message_count: total,
+			total_count: total,
+			time: dm.time,
+			created_at: dm.created_at,
+		};
+	}
+
+	async getGroupDmMessageSlice(dmId, start, end) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return [];
+		const s = Math.max(0, Math.floor(Number(start)) || 0);
+		const e = Math.floor(Number(end));
+		if (!Number.isFinite(e) || e < s) return [];
+		return dm.post.slice(s, e + 1);
+	}
+
+	async getGroupDmAuthorIds(dmId, start = null, end = null) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return [];
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return [];
+			return dm.post.slice(s, e + 1).map((message) => message?.userid);
+		}
+		return dm.post.map((message) => message?.userid);
+	}
+
+	async getGroupDmExistingMessageIds(dmId, messageIds) {
+		const dm = await this.getGroupDm(dmId);
+		const existing = new Set();
+		if (!dm || !Array.isArray(dm.post)) return existing;
+		const present = new Set(dm.post.map((message) => String(message?.id)));
+		for (const messageId of messageIds || []) {
+			if (present.has(String(messageId))) existing.add(String(messageId));
+		}
+		return existing;
+	}
+
+	async getGroupDmMessageIndex(dmId, messageId) {
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return -1;
+		return dm.post.findIndex((message) => String(message?.id) === String(messageId));
+	}
+
+	async getBlockerUserIds(userId) {
+		const uid = Number(userId);
+		if (!Number.isInteger(uid) || uid < 0) return [];
+		const blockers = [];
+		for (const user of this.users.values()) {
+			if (normalizeBlockList(user?.block, user?.id).includes(uid)) blockers.push(Number(user.id));
+		}
+		return blockers;
+	}
 
 	async createGroupDm(dmData) {
 		const id = this.nextDmId++;
@@ -3715,6 +4465,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const originalId = Number(post.repostTo);
 				this._updateRepostIndexes(post.userId, originalId, false);
 				this.repostCountByPost.set(originalId, Math.max(0, (this.repostCountByPost.get(originalId) || 1) - 1));
+				this._syncPostRowCounters(originalId);
 			}
 		}
 
@@ -3762,6 +4513,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const originalId = Number(post.repostTo);
 				this._updateRepostIndexes(post.userId, originalId, false);
 				this.repostCountByPost.set(originalId, Math.max(0, (this.repostCountByPost.get(originalId) || 1) - 1));
+				this._syncPostRowCounters(originalId);
 			}
 		}
 
@@ -3844,6 +4596,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			this.reposts.set(key, new Date().toISOString());
 			this._updateRepostIndexes(userId, postId, true);
 			this.repostCountByPost.set(postId, (this.repostCountByPost.get(postId) || 0) + 1);
+			this._syncPostRowCounters(postId);
 
 		const repostId = this.nextPostId++;
 		const repost = {
@@ -3880,13 +4633,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getRepostsOfPost(postId, limit = 50) {
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		const result = [];
 		const pIdNum = Number(postId);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		let skipped = 0;
 		const userIds = this.repostsByPost?.get(pIdNum) || [];
 		for (const uId of userIds) {
 			const user = this.users.get(Number(uId));
 			if (user) {
+				if (skipped < safeOffset) { skipped++; continue; }
 				result.push({
 					user_id: Number(user.id),
 					id: Number(user.id),
@@ -3903,14 +4659,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getLikesOfPost(postId, limit = 50) {
+	async getLikesOfPost(postId, limit = 50, offset = 0) {
 		const result = [];
 		const pIdNum = Number(postId);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		let skippedLikes = 0;
 		for (const [key] of this.likes.entries()) {
 			const [uId, pId] = key.split(':').map(Number);
 			if (pId === pIdNum) {
 				const user = this.users.get(uId);
 				if (user) {
+					if (skippedLikes < safeOffset) { skippedLikes++; continue; }
 					result.push({
 						user_id: Number(user.id),
 						id: Number(user.id),
@@ -3953,7 +4712,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getQuotesOfPost(postId, limit = 50) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0) {
 		const pIdNum = Number(postId);
 		const result = [];
 		for (const post of this.posts.values()) {
@@ -3962,7 +4721,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		result.sort((a, b) => new Date(b.createdAt || b.time || 0) - new Date(a.createdAt || a.time || 0));
-		return result.slice(0, limit);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		return result.slice(safeOffset, safeOffset + Math.min(Math.max(Number(limit) || 50, 1), 100));
+	}
+
+	async hasRepostedPost(userId, postId) {
+		return (this.repostsByPost?.get(Number(postId)) || []).map(Number).includes(Number(userId));
 	}
 
 	getRepostCountForPost(postId) {
@@ -3974,22 +4738,77 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 		async createNotification(notificationData) {
-			const id = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0
-				? Number(notificationData.id)
-				: this.nextNotificationId++;
+			const hasExplicitId = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0;
 			const userId = Number(notificationData.userId);
 			const now = notificationData.createdAt ? new Date(notificationData.createdAt) : new Date();
+			const fromUserId = notificationData.fromUserId ?? notificationData.from_user_id ?? null;
+			const target = normalizeTarget(notificationData.target, {
+				postId: notificationData.postId,
+				open: notificationData.open,
+			});
+
+			// いいね通知は同じポストへの既存の行に集約する。
+			if (!hasExplicitId && notificationData.type === 'like' && target?.kind === 'post' && fromUserId != null) {
+				const list = this.notifications.get(userId) || [];
+				const existing = list.find((entry) =>
+					entry.type === 'like' && entry.target?.kind === 'post' && Number(entry.target.id) === Number(target.id));
+				if (existing) {
+					const previousActors = normalizeNotificationActors(existing.actors);
+					const previousCount = existing.actorCount != null
+						? Number(existing.actorCount)
+						: (previousActors.length || (existing.fromUserId != null ? 1 : 0));
+					const merged = mergeNotificationActors(
+						previousActors.length ? previousActors : (existing.fromUserId != null ? [Number(existing.fromUserId)] : []),
+						previousCount,
+						Number(fromUserId),
+					);
+					const wasRead = Boolean(existing.read);
+					existing.fromUserId = Number(fromUserId);
+					existing.from_user_id = Number(fromUserId);
+					existing.actors = merged.actors;
+					existing.actorCount = merged.actorCount;
+					existing.actor_count = merged.actorCount;
+					existing.read = false;
+					existing.clicked = false;
+					existing.createdAt = now;
+					existing.created_at = now.toISOString();
+					const index = list.indexOf(existing);
+					if (index >= 0) {
+						list.splice(index, 1);
+						list.push(existing);
+					}
+					if (wasRead) {
+						this.unreadNotificationCounts.set(
+							userId,
+							(this.unreadNotificationCounts.get(userId) || 0) + 1,
+						);
+					}
+					return existing;
+				}
+			}
+
+			const id = hasExplicitId ? Number(notificationData.id) : this.nextNotificationId++;
+			let actors = null;
+			let actorCount = null;
+			if (notificationData.actors != null || notificationData.actorCount != null || notificationData.actor_count != null) {
+				actors = normalizeNotificationActors(notificationData.actors);
+				actorCount = Number(notificationData.actorCount ?? notificationData.actor_count);
+				if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+			} else if (notificationData.type === 'like' && fromUserId != null) {
+				actors = [Number(fromUserId)];
+				actorCount = 1;
+			}
 			const notification = {
 				id,
 				userId,
 				user_id: userId,
 				type: notificationData.type,
-				fromUserId: notificationData.fromUserId ?? notificationData.from_user_id ?? null,
-				from_user_id: notificationData.fromUserId ?? notificationData.from_user_id ?? null,
-				target: normalizeTarget(notificationData.target, {
-					postId: notificationData.postId,
-					open: notificationData.open,
-				}),
+				fromUserId: fromUserId != null ? Number(fromUserId) : null,
+				from_user_id: fromUserId != null ? Number(fromUserId) : null,
+				target,
+				actors,
+				actorCount,
+				actor_count: actorCount,
 				read: false,
 				clicked: false,
 				message: typeof notificationData.message === 'string' ? notificationData.message : null,
@@ -4007,8 +4826,18 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return notification;
 		}
 
-		async getNotifications(userId, limit = 50, offset = 0) {
-			const notifications = this.notifications.get(Number(userId)) || [];
+		async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
+			let notifications = this.notifications.get(Number(userId)) || [];
+			const types = Array.isArray(filters?.types) && filters.types.length ? new Set(filters.types) : null;
+			const fromUserIds = Array.isArray(filters?.fromUserIds) && filters.fromUserIds.length
+				? new Set(filters.fromUserIds.map(Number))
+				: null;
+			if (types || fromUserIds) {
+				notifications = notifications.filter((notification) =>
+					(!types || types.has(notification.type)) &&
+					(!fromUserIds || fromUserIds.has(Number(notification.fromUserId ?? notification.from_user_id))
+						|| normalizeNotificationActors(notification.actors).some((actorId) => fromUserIds.has(actorId))));
+			}
 			// 追加順が古い→新しいなので、配列の複製・全件ソートを避けて後方から切り出す。
 			const start = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0) - Math.max(0, Number(limit) || 0));
 			const end = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0));
@@ -4068,6 +4897,39 @@ class InMemoryAdapter extends DatabaseAdapter {
 				notification.clicked = true;
 			}
 			this.unreadNotificationCounts.set(normalizedUserId, 0);
+		}
+
+		async markNotificationsAsReadByPostId(userId, postId) {
+			const normalizedUserId = Number(userId);
+			const normalizedPostId = Number(postId);
+			const notifications = this.notifications.get(normalizedUserId) || [];
+			const isRelated = (notification) => {
+				const targetPostId = notification.target?.kind === 'post'
+					? Number(notification.target.id)
+					: Number(notification.postId ?? notification.post_id);
+				if (targetPostId === normalizedPostId) return true;
+				if (!Number.isInteger(targetPostId)) return false;
+				const targetPost = this.posts.get(targetPostId);
+				if (!targetPost) return false;
+				const parentId = Number(
+					targetPost.replyTo ?? targetPost.reply_to ?? targetPost.repostTo ?? targetPost.repost_to,
+				);
+				return parentId === normalizedPostId;
+			};
+			let unreadCleared = 0;
+			for (const notification of notifications) {
+				if (!isRelated(notification)) continue;
+				if (!notification.read) unreadCleared += 1;
+				notification.read = true;
+				notification.clicked = true;
+			}
+			if (unreadCleared > 0) {
+				this.unreadNotificationCounts.set(
+					normalizedUserId,
+					Math.max(0, (this.unreadNotificationCounts.get(normalizedUserId) || 0) - unreadCleared),
+				);
+			}
+			return unreadCleared;
 		}
 
 		async getUnreadNotificationCount(userId) {
@@ -4150,12 +5012,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const status = options.status || 'assigned';
 			const limit = Math.max(1, Math.min(Number(options.limit) || 50, 100));
 			const offset = Math.max(0, Number(options.offset) || 0);
+			const targetKind = options.targetKind ? String(options.targetKind) : null;
+			const groupId = options.groupId != null ? String(options.groupId) : null;
 			return [...this.moderationReports.values()]
 				.filter((report) => Number(report.assignedAdminId) === Number(adminId))
 				.filter((report) => !status || report.status === status)
+				.filter((report) => !targetKind || String(report.targetKind || '') === targetKind)
+				.filter((report) => groupId === null || String(report.targetSnapshot?.post?.groupId ?? '') === groupId)
 				.sort((left, right) => new Date(right.assignedAt || right.createdAt) - new Date(left.assignedAt || left.createdAt))
 				.slice(offset, offset + limit)
 				.map((report) => this._copyModerationReport(report));
+		}
+
+		async getModerationReportSummaryForAdmin(adminId, options = {}) {
+			const status = options.status || 'assigned';
+			const byTargetKind = {};
+			const byGroup = {};
+			let total = 0;
+			for (const report of this.moderationReports.values()) {
+				if (Number(report.assignedAdminId) !== Number(adminId)) continue;
+				if (status && report.status !== status) continue;
+				total++;
+				const kind = String(report.targetKind || '');
+				byTargetKind[kind] = (byTargetKind[kind] || 0) + 1;
+				const group = String(report.targetSnapshot?.post?.groupId ?? '');
+				byGroup[group] = (byGroup[group] || 0) + 1;
+			}
+			return { total, by_target_kind: byTargetKind, by_group: byGroup };
 		}
 
 		async getModerationAdminWorkloads(excludedAdminIds = []) {
@@ -4204,13 +5087,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return this._copyModerationReport(report);
 		}
 
-		async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null) {
+		async getOverdueModerationReports(cutoff, claimStaleBeforeIso = null, limit = 100) {
 			const deadline = new Date(cutoff);
 			const claimDeadline = claimStaleBeforeIso == null || claimStaleBeforeIso === '' ? null : new Date(claimStaleBeforeIso);
+			const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 100));
 			return [...this.moderationReports.values()]
 				.filter((report) => report.status === 'assigned' && report.assignedAt && new Date(report.assignedAt) <= deadline)
 				.filter((report) => !claimDeadline || !report.claimedAt || new Date(report.claimedAt) <= claimDeadline)
+				.sort((a, b) => new Date(a.assignedAt) - new Date(b.assignedAt))
+				.slice(0, safeLimit)
 				.map((report) => this._copyModerationReport(report));
+		}
+
+		async countModerationReportsForAdmin(adminId, status = 'assigned') {
+			return [...this.moderationReports.values()]
+				.filter((report) => Number(report.assignedAdminId) === Number(adminId))
+				.filter((report) => !status || report.status === status)
+				.length;
 		}
 
 		async getUnassignedModerationReports(limit = 100) {
@@ -4282,7 +5175,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async getPushSubscriptions(userId) {
 		const subscriptions = this.pushSubscriptions.get(Number(userId));
 		if (!subscriptions) return [];
-		return [...subscriptions.values()].map((subscription) => ({
+		return [...subscriptions.values()]
+			.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+			.slice(0, 200)
+			.map((subscription) => ({
 			endpoint: subscription.endpoint,
 			expirationTime: subscription.expiration_time,
 			keys: { p256dh: subscription.p256dh, auth: subscription.auth },
@@ -4516,7 +5412,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		let count = 0;
 		for (const postId of postIds) {
 			const post = this.posts.get(postId);
-			if (Array.isArray(post?.attachments) && post.attachments.length > 0) count++;
+			if (!Array.isArray(post?.attachments)) continue;
+			const hasMedia = post.attachments.some((att) => {
+				const attType = att?.type || 'file';
+				return attType === 'image' || attType === 'video';
+			});
+			if (hasMedia) count++;
 		}
 		return count;
 	}
@@ -4543,7 +5444,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (let position = 0; position < post.attachments.length; position++) {
 				const att = post.attachments[position];
 				const attType = att.type || 'file';
-				if (type && attType !== type) continue;
+				if (type ? attType !== type : (attType !== 'image' && attType !== 'video')) continue;
 				if (decodedCursor && Number.isFinite(cursorTime)) {
 					const pos1Based = position + 1;
 					const cursorPosition = decodedCursor.position != null ? Number(decodedCursor.position) : 0;
@@ -4606,6 +5507,56 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const replyIds = this.replyIdsByParent.get(Number(parentPostId)) || [];
 			let candidatePosts = replyIds.map((id) => this.posts.get(Number(id))).filter(Boolean);
 
+			if (options?.order === 'popular') {
+				const impressionAvg = (post) => {
+					const counts = this.impressionCountsByPost.get(Number(post.id)) || { view: 0, reaction: 0, detail: 0 };
+					return (counts.view + counts.reaction + counts.detail) / 3;
+				};
+				candidatePosts = [...candidatePosts].sort((a, b) =>
+					impressionAvg(b) - impressionAvg(a)
+					|| new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime()
+					|| Number(b.id) - Number(a.id));
+				const normalizedOffset = Math.max(0, Number(offset) || 0);
+				const window = candidatePosts.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				const selectedPosts = window.slice(0, normalizedLimit);
+				return {
+					ids: selectedPosts.map((p) => Number(p.id)),
+					has_more: window.length > normalizedLimit,
+					next_cursor: null,
+				};
+			}
+
+			if (options?.order === 'related') {
+				// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
+				const target = this.posts.get(Number(parentPostId));
+				const tagSetOf = (post) => new Set((Array.isArray(post?.tags) ? post.tags : [])
+					.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
+					.filter((tag) => tag.length > 0 && tag.length <= 48));
+				const genreIdSetOf = (post) => new Set(normalizePostGenres(post?.genres).map((genre) => genre.id));
+				const targetTags = tagSetOf(target);
+				const targetGenreIds = genreIdSetOf(target);
+				const relatedScore = (post) => {
+					let sharedTags = 0;
+					for (const tag of tagSetOf(post)) if (targetTags.has(tag)) sharedTags += 1;
+					let sharedGenres = 0;
+					for (const genreId of genreIdSetOf(post)) if (targetGenreIds.has(genreId)) sharedGenres += 1;
+					const counts = this.impressionCountsByPost.get(Number(post.id)) || { view: 0, reaction: 0, detail: 0 };
+					return (sharedTags * 2 + sharedGenres) * 2 + (counts.view + counts.reaction + counts.detail) / 3;
+				};
+				candidatePosts = [...candidatePosts].sort((a, b) =>
+					relatedScore(b) - relatedScore(a)
+					|| new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime()
+					|| Number(b.id) - Number(a.id));
+				const normalizedOffset = Math.max(0, Number(offset) || 0);
+				const window = candidatePosts.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				const selectedPosts = window.slice(0, normalizedLimit);
+				return {
+					ids: selectedPosts.map((p) => Number(p.id)),
+					has_more: window.length > normalizedLimit,
+					next_cursor: null,
+				};
+			}
+
 			if (decodedCursor && Number.isFinite(cursorTime)) {
 				candidatePosts = candidatePosts.filter((post) => {
 					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
@@ -4654,7 +5605,81 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 		
-			async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+			async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+			const normalizedPostId = Number(postId);
+			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
+			const normalizedOffset = Math.max(0, Number(offset) || 0);
+			const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
+			if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+			const target = this.posts.get(normalizedPostId);
+			if (!target) return emptyPage;
+			const tagSetOf = (post) => new Set((Array.isArray(post?.tags) ? post.tags : [])
+				.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
+				.filter((tag) => tag.length > 0 && tag.length <= 48));
+			const genreIdSetOf = (post) => new Set(normalizePostGenres(post?.genres).map((genre) => genre.id));
+			const targetTags = tagSetOf(target);
+			const targetGenreIds = genreIdSetOf(target);
+			if (targetTags.size === 0 && targetGenreIds.size === 0) return emptyPage;
+
+			// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+			const excluded = new Set([normalizedPostId]);
+			let ancestorId = target.replyTo ?? target.reply_to ?? null;
+			while (ancestorId != null && !excluded.has(Number(ancestorId))) {
+				const ancestorPost = this.posts.get(Number(ancestorId));
+				if (!ancestorPost) break;
+				excluded.add(Number(ancestorId));
+				ancestorId = ancestorPost.replyTo ?? ancestorPost.reply_to ?? null;
+			}
+			const childrenByParent = new Map();
+			for (const post of this.posts.values()) {
+				const parentId = post.replyTo ?? post.reply_to ?? null;
+				if (parentId == null) continue;
+				if (!childrenByParent.has(Number(parentId))) childrenByParent.set(Number(parentId), []);
+				childrenByParent.get(Number(parentId)).push(Number(post.id));
+			}
+			const queue = [normalizedPostId];
+			while (queue.length > 0) {
+				const current = queue.shift();
+				for (const childId of childrenByParent.get(current) || []) {
+					if (excluded.has(childId)) continue;
+					excluded.add(childId);
+					queue.push(childId);
+				}
+			}
+
+			const scored = [];
+			for (const post of this.posts.values()) {
+				const id = Number(post.id);
+				if (excluded.has(id)) continue;
+				if ((post.replyTo ?? post.reply_to ?? null) != null) continue;
+				const repostTo = post.repostTo ?? post.repost_to ?? null;
+				if (repostTo != null && excluded.has(Number(repostTo))) continue;
+				let sharedTags = 0;
+				for (const tag of tagSetOf(post)) if (targetTags.has(tag)) sharedTags += 1;
+				let sharedGenres = 0;
+				for (const genreId of genreIdSetOf(post)) if (targetGenreIds.has(genreId)) sharedGenres += 1;
+				if (sharedTags === 0 && !(targetTags.size === 0 && sharedGenres > 0)) continue;
+				const counts = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+				const engagement = (counts.view + counts.reaction + counts.detail) / 3;
+				scored.push({
+					id,
+					// 関係性と平均関与ユーザー数のバランスで並べる。
+					score: (sharedTags * 2 + sharedGenres) * 2 + engagement,
+					createdAt: new Date(post.createdAt || post.created_at || 0).getTime(),
+				});
+			}
+			scored.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || b.id - a.id);
+			const page = scored.slice(normalizedOffset, normalizedOffset + normalizedLimit);
+			return {
+				ids: page.map((entry) => entry.id),
+				has_more: scored.length > normalizedOffset + normalizedLimit,
+				next_cursor: null,
+				next_offset: normalizedOffset + page.length,
+				use_offset_pagination: true,
+			};
+		}
+
+		async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const decodedCursor = cursorCreatedAt && cursorId
@@ -4809,6 +5834,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 					})),
 					{ limit: 25 },
 				);
+			const rawGenreAffinities = normalizedViewerId == null
+				? null
+				: this.userGenreAffinityByUser.get(normalizedViewerId);
+			const genreAffinities = !rawGenreAffinities || rawGenreAffinities.size === 0
+				? new Map()
+				: buildAffinityProfile(
+					[...rawGenreAffinities.entries()].map(([genre, entry]) => ({
+						keyword: genre,
+						score: entry.score,
+						updated_at: new Date(entry.updatedAt).toISOString(),
+					})),
+					{ limit: 40 },
+				);
 
 			const reactedPostIds = normalizedViewerId == null
 				? new Set()
@@ -4879,6 +5917,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const scored = scoreRecommendedPosts(candidates, {
 				viewerId: normalizedViewerId,
 				keywordProfile: keywordAffinities,
+				genreProfile: genreAffinities,
 				directFollows: directFollowIds,
 				extendedFollows: extendedFollowIds,
 				reactedPostIds,
@@ -4904,6 +5943,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
+		// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+		async _getTagRelations() {
+			if (!this._tagRelationsCache) this._tagRelationsCache = new TagRelationsCache();
+			return this._tagRelationsCache.get(async () => {
+				const tagArrays = [];
+				for (const id of this.postIdsNewest) {
+					if (tagArrays.length >= RELATIONS_CORPUS_LIMIT) break;
+					const post = this.posts.get(id);
+					if (!post || post.groupId || post.group_id) continue;
+					if (Array.isArray(post.tags) && post.tags.length > 0) tagArrays.push(post.tags);
+				}
+				return tagArrays;
+			});
+		}
+
 		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
 			if (!options.searchFilters && (!query || query.trim().length === 0)) return { ids: [], has_more: false, next_cursor: null };
 			const q = query.toLowerCase().trim();
@@ -4916,32 +5970,79 @@ class InMemoryAdapter extends DatabaseAdapter {
 				? Number(beforeId)
 				: null;
 			const normalizedOffset = normalizedBeforeId == null && !decodedCursor ? Math.max(0, Number(offset) || 0) : 0;
-			const matched = [];
+
+			if (options.searchFilters) {
+				const matched = [];
+				for (const id of this.postIdsNewest) {
+					const post = this.posts.get(id);
+					if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) continue;
+					if (decodedCursor) {
+						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
+						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
+					}
+					if (!matchesPostSearch(post, options.searchFilters)) continue;
+					matched.push(id);
+					if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
+				}
+				const window = matched.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				const ids = window.slice(0, normalizedLimit);
+				return {
+					ids,
+					has_more: window.length > normalizedLimit,
+					next_cursor: window.length > normalizedLimit && ids.length > 0
+						? (encodePostCursor(this.posts.get(ids[ids.length - 1])) || ids[ids.length - 1])
+						: null,
+				};
+			}
+
+			// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
+			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
+				? decodePostCursor(options.cursor.trim())
+				: null;
+			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
+			const relations = await this._getTagRelations();
+			const relatedWords = findRelatedWords(relations, q);
+			const tiered = relatedWords.length > 0 || cursorTier != null;
+			const effectiveCursorTier = cursorTier != null ? cursorTier : 0;
+			const tier0 = [];
+			const tier1 = [];
 			for (const id of this.postIdsNewest) {
 				const post = this.posts.get(id);
 				if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) continue;
-				if (decodedCursor) {
-					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
-					if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
-				}
 				const targetText = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
-				const contentText = String(post.content || '').toLowerCase();
 				const tags = Array.isArray(post.tags) ? post.tags : [];
-				const isMatched = options.searchFilters ? matchesPostSearch(post, options.searchFilters) :
-					isFuzzyMatch(targetText, q, 0.8) ||
-					isFuzzyMatch(contentText, q, 0.8) ||
-					tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8));
-				if (!isMatched) continue;
-				matched.push(id);
-				if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
+				let tier = -1;
+				if (isFuzzyMatch(targetText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))) {
+					tier = 0;
+				} else if (relatedWords.length > 0
+					&& relatedWords.some((word) => targetText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
+					tier = 1;
+				}
+				if (tier < 0) continue;
+				if (decodedCursor) {
+					if (tier < effectiveCursorTier) continue;
+					if (tier === effectiveCursorTier) {
+						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
+						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
+					}
+				}
+				(tier === 0 ? tier0 : tier1).push(id);
+				// 前の段だけで表示範囲が埋まる場合は、後ろの段を集める必要がない。
+				if (tier0.length >= normalizedOffset + normalizedLimit + 1) break;
+				if (effectiveCursorTier >= 1 && tier1.length >= normalizedOffset + normalizedLimit + 1) break;
 			}
+			const matched = [...tier0, ...tier1];
 			const window = matched.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
 			const ids = window.slice(0, normalizedLimit);
+			const lastId = ids.length > 0 ? ids[ids.length - 1] : null;
+			const tiers = {};
+			if (tiered) for (const id of ids) tiers[id] = tier0.includes(id) ? 0 : 1;
 			return {
 				ids,
+				...(tiered ? { tiers } : {}),
 				has_more: window.length > normalizedLimit,
-				next_cursor: window.length > normalizedLimit && ids.length > 0
-					? (encodePostCursor(this.posts.get(ids[ids.length - 1])) || ids[ids.length - 1])
+				next_cursor: window.length > normalizedLimit && lastId != null
+					? (encodePostCursor(this.posts.get(lastId), tiered ? (tier0.includes(lastId) ? 0 : 1) : null) || lastId)
 					: null,
 			};
 		}
@@ -4970,6 +6071,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (const match of hashtagMatches) {
 				const rawTag = match.replace(/^[#＃]/, '');
 				if (rawTag.length <= 2) continue;
+				// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
+				if (/^\d+$/.test(rawTag)) continue;
 				const lowerTag = rawTag.toLowerCase();
 				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
 			}
@@ -5264,6 +6367,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.starredPostIdsByUser.delete(normalizedUserId);
 		this.postFeedbackByUser.delete(normalizedUserId);
 		this.userKeywordAffinityByUser.delete(normalizedUserId);
+		this.userGenreAffinityByUser.delete(normalizedUserId);
 		for (const key of [...this.likes.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.likes.delete(key);
 		for (const key of [...this.stars.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.stars.delete(key);
 		for (const key of [...this.reposts.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.reposts.delete(key);
@@ -5711,11 +6815,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._formatNote(note, summary, currentUserId);
 	}
 
-	async listNotesByPost(postId, currentUserId = null) {
+	async listNotesByPost(postId, currentUserId = null, { limit = 100, offset = 0 } = {}) {
 		const pId = Number(postId);
 		const notes = [...(this.noteIdsByPost.get(pId) || [])].map(id=>this.communityNotes.get(id)).filter(Boolean);
 		notes.sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt));
-		return notes.map(n => {
+		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		const safeOffset = Math.max(Number(offset) || 0, 0);
+		return notes.slice(safeOffset, safeOffset + safeLimit).map(n => {
 			const summary = this._getNoteRatingSummary(n.id, currentUserId);
 			return this._formatNote(n, summary, currentUserId);
 		});
@@ -5908,6 +7014,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(row.userId) === uId) out.push({ ...row, createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt });
 		}
 		return out;
+	}
+
+	async listNoteDistributionsByUserForNotes(userId, noteIds) {
+		const ids = new Set((noteIds || []).map(Number));
+		return (await this.listNoteDistributionsByUser(userId)).filter((row) => ids.has(Number(row.noteId)));
+	}
+
+	async getNoteDistributionSummaryByNote(noteId) {
+		const userIds = [...(this.noteDistributionUsersByNote.get(Number(noteId)) || [])].map(Number).filter(Number.isSafeInteger);
+		return { count: userIds.length, userIds };
+	}
+
+	async hasUserEngagedWithPost(postId, userId) {
+		return (await this.listEngagedUsersByPost(postId)).map(Number).includes(Number(userId));
+	}
+
+	async getCommonFollowIds(userId, otherUserId) {
+		return (await this.getCommonFollowData(userId, otherUserId)).commonIds;
+	}
+
+	async getCommonFollowData(userId, otherUserId) {
+		const a = new Set([...(this.followingIdsByUser.get(Number(userId)) || [])].map(Number));
+		const b = new Set([...(this.followingIdsByUser.get(Number(otherUserId)) || [])].map(Number));
+		return { commonIds: [...a].filter((id) => b.has(id)), userCount: a.size, authorCount: b.size };
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {

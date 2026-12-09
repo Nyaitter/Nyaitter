@@ -1,0 +1,375 @@
+{
+  "ai": {
+    "providers": [
+      {
+        "id": "",
+        "type": "",
+        "url": "",
+        "apikey": "",
+        "defmodel": ""
+      }
+    ]
+  },
+  "translation": {
+    "reasoningEffort": "",
+    "maxConcurrent": 0
+  },
+  "autoMod": {
+    "maxConcurrent": 0,
+    "reasoningEffort": "",
+    "toolCall": "",
+    "actions": "",
+    "ageRatingActions": ""
+  },
+  "reputation": {
+    "featureAccess": {},
+    "notes": {
+      "engagedRate": 0,
+      "incidentalRate": 0,
+      "reviewEngagedRate": 0,
+      "reviewIncidentalRate": 0,
+      "relevanceLimit": 0,
+      "reviewRelevanceLimit": 0,
+      "minReviewVotes": 0,
+      "minPublicSample": 0,
+      "quorumRate": 0,
+      "reviewRatio": 0,
+      "publicRatio": 0,
+      "rejectRatio": 0,
+      "minIndependentAgeDays": 0,
+      "minLaterVotes": 0,
+      "laterRatio": 0,
+      "maxWeight": 0,
+      "maxRatings": 0,
+      "maxCandidates": 0,
+      "maxNotesPerPost": 0,
+      "penalty": 0
+    },
+    "dailyCaps": {
+      "trust": null,
+      "ban": 0
+    },
+    "positivePost": {
+      "award": 0,
+      "halfSaturation": 0,
+      "minAgeDays": 0,
+      "minTrust": 0
+    },
+    "penalties": {
+      "publicNote": 0,
+      "rejectedNote": 0,
+      "approvedReport": 0,
+      "falseReports": 0,
+      "falseReportRepeat": 0
+    },
+    "trust": {
+      "Trusted": {
+        "minScore": 0,
+        "rateMultiplier": 0,
+        "queuePriority": 0,
+        "disabledFeatures": [],
+        "rateLimits": {},
+        "publicRatioReduction": 0,
+        "dailyNotes": null,
+        "ratingWeight": 0,
+        "publicBonus": 0,
+        "noteVisibility": 0
+      },
+      "Reliable": {
+        "minScore": 0,
+        "rateMultiplier": 0,
+        "queuePriority": 0,
+        "disabledFeatures": [],
+        "rateLimits": {},
+        "publicRatioReduction": 0,
+        "dailyNotes": null,
+        "ratingWeight": 0,
+        "publicBonus": 0,
+        "noteVisibility": 0
+      },
+      "Credible": {
+        "minScore": 0,
+        "rateMultiplier": 0,
+        "queuePriority": 0,
+        "disabledFeatures": [],
+        "rateLimits": {},
+        "publicRatioReduction": 0,
+        "dailyNotes": null,
+        "ratingWeight": 0,
+        "publicBonus": 0,
+        "noteVisibility": 0
+      },
+      "Neutral": {
+        "minScore": 0,
+        "rateMultiplier": 0,
+        "queuePriority": 0,
+        "disabledFeatures": [],
+        "rateLimits": {},
+        "publicRatioReduction": 0,
+        "dailyNotes": null,
+        "ratingWeight": 0,
+        "publicBonus": 0,
+        "noteVisibility": 0
+      },
+      "Nuisance": {
+        "minScore": 0,
+        "maxScore": 0,
+        "rateMultiplier": 0,
+        "queuePriority": 0,
+        "disabledFeatures": [],
+        "rateLimits": {},
+        "publicRatioReduction": 0,
+        "dailyNotes": null,
+        "ratingWeight": 0,
+        "publicBonus": 0,
+        "noteVisibility": 0
+      },
+      "Banned": {
+        "minScore": 0,
+        "rateMultiplier": 0,
+        "queuePriority": 0,
+        "disabledFeatures": [],
+        "rateLimits": {},
+        "publicRatioReduction": 0,
+        "dailyNotes": null,
+        "ratingWeight": 0,
+        "publicBonus": 0,
+        "noteVisibility": 0
+      }
+    }
+  },
+  "server": {
+    "port": 0,
+    "jsonBodyLimit": "",
+    "trustProxy": false,
+    "apiEndpoint": ""
+  },
+  "userFiles": {
+    "port": null
+  },
+  "static": {
+    "jsCssCacheMaxAge": 0,
+    "assetCacheMaxAge": 0
+  },
+  "client": {
+    "repository": ""
+  },
+  "cors": {
+    "allowedOrigins": [],
+    "allowUnknownClient": false,
+    "credentials": false,
+    "preflightMaxAge": 0
+  },
+  "limits": {
+    "postContentLength": "",
+    "dmContentLength": "",
+    "dmE2eEphemeralKeyLength": "",
+    "dmE2eCiphertextLength": "",
+    "dmE2ePayloadLength": "",
+    "userNameLength": "",
+    "profileBioLength": "",
+    "scratchUsernameLength": "",
+    "timelinePageSize": 0,
+    "impostersPerParent": 0,
+    "userSearchPageSize": "",
+    "userSearchDefaultLimit": 0,
+    "dmMessagesPageSize": "",
+    "dmMessagesDefaultLimit": 0,
+    "followingPageSize": 0,
+    "parentPostPreviewLength": 0,
+    "maxFileUploadSizeMB": 0,
+    "fileDeleteBatchSize": 0,
+    "postBatchSize": 0,
+    "storageListPageSize": 0
+  },
+  "dm": {
+    "e2eEnabled": false
+  },
+  "imageUpload": {
+    "maxWidth": 0,
+    "maxHeight": 0,
+    "maxPixels": 0,
+    "maxOutputSizeMB": 0,
+    "webpQuality": 0,
+    "minWebpQuality": 0
+  },
+  "geminiModeration": {
+    "apiKey": "",
+    "model": "",
+    "prompt": "",
+    "maxImages": 0
+  },
+  "auth": {
+    "sessionExpiryDays": 0,
+    "verificationCodeExpiryMinutes": 0,
+    "botTokenPrefix": "",
+    "sessionTokenBytes": 0,
+    "botTokenIdBytes": 0,
+    "verificationCodeBytes": 0,
+    "methods": {
+      "scratch": {
+        "enabled": false,
+        "verificationProjectId": "",
+        "ipRestrictionEnabled": false,
+        "rejectNewScratcher": false,
+        "rejectStudentAccounts": false,
+        "minQualifiedFollowers": 0
+      },
+      "passkey": {
+        "enabled": false,
+        "rpName": "",
+        "rpId": "",
+        "origin": ""
+      },
+      "email": {
+        "enabled": false,
+        "codeExpiryMinutes": 0,
+        "codeLength": 0,
+        "smtp": {
+          "host": "",
+          "port": 0,
+          "secure": false,
+          "user": "",
+          "pass": "",
+          "from": ""
+        },
+        "embeddedServer": {
+          "enabled": false,
+          "port": 0,
+          "host": "",
+          "directDelivery": false,
+          "hostname": ""
+        }
+      },
+      "oauth": {
+        "enabled": false,
+        "providers": {}
+      },
+      "password": {
+        "enabled": false
+      }
+    },
+    "accountRecovery": {
+      "enabled": false,
+      "minWaitHours": 0,
+      "maxWaitHours": 0,
+      "notificationIntervalHours": 0
+    },
+    "scratchVerification": {
+      "ipRestrictionEnabled": false,
+      "rejectNewScratcher": false,
+      "rejectStudentAccounts": false,
+      "minQualifiedFollowers": 0
+    }
+  },
+  "inMemory": {
+    "initialUserId": 0
+  },
+  "database": {
+    "adapter": "",
+    "postgres": {
+      "connectionString": "",
+      "poolSize": 0,
+      "poolMin": 0,
+      "poolIdleTimeoutMs": 0,
+      "poolMaxLifetimeSeconds": 0,
+      "connectionTimeoutMs": 0,
+      "transactionRetries": 0,
+      "retryBaseDelayMs": 0,
+      "ssl": false,
+      "sslCa": ""
+    },
+    "d1": {
+      "workerUrl": "",
+      "authToken": ""
+    }
+  },
+  "storage": {
+    "adapter": "",
+    "userQuotaMB": 0,
+    "local": {
+      "uploadDir": ""
+    },
+    "r2": {
+      "accountId": "",
+      "bucket": "",
+      "accessKeyId": "",
+      "secretAccessKey": "",
+      "publicDomain": ""
+    }
+  },
+  "logging": {
+    "level": "",
+    "pretty": false,
+    "requestIdHeader": ""
+  },
+  "rateLimit": {
+    "enabled": false,
+    "general": {
+      "window": "",
+      "max": 0
+    },
+    "auth": {
+      "window": "",
+      "max": 0
+    },
+    "authAttempt": {
+      "window": "",
+      "max": 0
+    },
+    "postWrite": {
+      "window": "",
+      "max": 0
+    },
+    "profileUpdate": {
+      "window": "",
+      "max": 0
+    },
+    "dmSend": {
+      "window": "",
+      "max": 0
+    },
+    "upload": {
+      "window": "",
+      "max": 0
+    },
+    "notification": {
+      "window": "",
+      "max": 0
+    },
+    "reportCreate": {
+      "window": "",
+      "max": 0
+    },
+    "reportAction": {
+      "window": "",
+      "max": 0
+    },
+    "verificationApplication": {
+      "window": "",
+      "max": 0
+    }
+  },
+  "security": {
+    "hsts": {
+      "enabled": false,
+      "maxAge": 0,
+      "includeSubDomains": false
+    },
+    "helmet": {
+      "enabled": false
+    }
+  },
+  "health": {
+    "detailed": false
+  },
+  "rules": {
+    "filePath": ""
+  },
+  "federation": {
+    "publicUrl": "",
+    "domain": "",
+    "allow_external_login": false,
+    "trusted_servers": []
+  }
+}

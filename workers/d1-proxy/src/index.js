@@ -1,4 +1,8 @@
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
+import viewContentUtil from '../../../server/utils/viewContent.js';
+import relatedWordsUtil from '../../../server/utils/relatedWords.js';
+const { extractViewContent, EXTRACTION_VERSION } = viewContentUtil;
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
@@ -63,7 +67,7 @@ async function secureTokenEqual(provided, expected) {
 	return diff === 0;
 }
 
-function encodePostCursor(post) {
+function encodePostCursor(post, extra = null) {
 	if (!post) return null;
 	const id = Number(post.id ?? post.i);
 	if (!Number.isInteger(id) || id <= 0) return null;
@@ -71,7 +75,8 @@ function encodePostCursor(post) {
 	const parsedDate = rawDate ? new Date(rawDate) : null;
 	if (!parsedDate || Number.isNaN(parsedDate.getTime())) return null;
 
-	const payload = JSON.stringify([parsedDate.toISOString(), id]);
+	const pos = post.position != null ? Number(post.position) : (extra != null ? Number(extra) : null);
+	const payload = JSON.stringify(Number.isInteger(pos) ? [parsedDate.toISOString(), id, pos] : [parsedDate.toISOString(), id]);
 	if (typeof Buffer !== 'undefined') {
 		return Buffer.from(payload, 'utf8').toString('base64url');
 	}
@@ -90,12 +95,14 @@ function decodePostCursor(cursor) {
 		}
 		let createdAt = null;
 		let id = null;
+		let position = null;
 
 		if (raw.startsWith('[') && raw.endsWith(']')) {
 			const parsed = JSON.parse(raw);
 			if (Array.isArray(parsed) && parsed.length >= 2) {
 				createdAt = parsed[0];
 				id = Number(parsed[1]);
+				if (parsed.length >= 3 && Number.isInteger(Number(parsed[2]))) position = Number(parsed[2]);
 			}
 		} else if (raw.startsWith('{') && raw.endsWith('}')) {
 			const parsed = JSON.parse(raw);
@@ -114,6 +121,7 @@ function decodePostCursor(cursor) {
 		return {
 			createdAt: parsedDate.toISOString(),
 			id,
+			position,
 		};
 	} catch {
 		return null;
@@ -145,6 +153,41 @@ function parseJsonSafe(value, fallback = null) {
 	}
 }
 
+const MAX_NOTIFICATION_ACTORS = 100;
+
+function normalizeNotificationActors(value) {
+	const list = parseJsonSafe(value, Array.isArray(value) ? value : []);
+	if (!Array.isArray(list)) return [];
+	const seen = new Set();
+	const actors = [];
+	for (const entry of list) {
+		const id = Number(entry);
+		if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+		seen.add(id);
+		actors.push(id);
+		if (actors.length >= MAX_NOTIFICATION_ACTORS) break;
+	}
+	return actors;
+}
+
+function mergeNotificationActors(existingActors, existingCount, fromUserId) {
+	const actors = normalizeNotificationActors(existingActors);
+	const actorId = Number(fromUserId);
+	let count = Number.isInteger(Number(existingCount)) && Number(existingCount) >= actors.length
+		? Number(existingCount)
+		: actors.length;
+	if (Number.isInteger(actorId) && actorId > 0) {
+		const index = actors.indexOf(actorId);
+		if (index === -1) {
+			count += 1;
+		} else {
+			actors.splice(index, 1);
+		}
+		actors.unshift(actorId);
+	}
+	return { actors: actors.slice(0, MAX_NOTIFICATION_ACTORS), actorCount: count };
+}
+
 function normalizePostTags(value) {
 	const rawTags = parseJsonSafe(value, Array.isArray(value) ? value : []);
 	if (!Array.isArray(rawTags)) return [];
@@ -152,6 +195,44 @@ function normalizePostTags(value) {
 		.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
 		.filter((tag) => tag.length > 0 && tag.length <= 48))]
 		.slice(0, 10);
+}
+
+// ジャンル分類の形だけを整える。ID の正しさは分類側（Node サーバー）が担保する。
+function normalizePostGenres(value) {
+	const raw = parseJsonSafe(value, Array.isArray(value) ? value : []);
+	if (!Array.isArray(raw)) return [];
+	const seen = new Set();
+	const genres = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== 'object') continue;
+		const id = String(entry.id || '').trim();
+		if (!id || id.length > 32 || seen.has(id)) continue;
+		seen.add(id);
+		const score = Number(entry.score);
+		const minis = [];
+		const seenMinis = new Set();
+		for (const rawMini of Array.isArray(entry.minis) ? entry.minis : []) {
+			if (!rawMini || typeof rawMini !== 'object') continue;
+			const miniId = String(rawMini.id || '').trim();
+			if (!miniId || miniId.length > 32 || seenMinis.has(miniId)) continue;
+			seenMinis.add(miniId);
+			const miniScore = Number(rawMini.score);
+			minis.push({ id: miniId, score: Number.isFinite(miniScore) && miniScore > 0 ? Math.round(miniScore * 100) / 100 : 0 });
+		}
+		minis.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+		genres.push({ id, score: Number.isFinite(score) && score > 0 ? Math.round(score * 100) / 100 : 0, minis: minis.slice(0, 3) });
+	}
+	genres.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+	return genres.slice(0, 3);
+}
+
+function genreAffinityKeys(genres) {
+	const keys = [];
+	for (const genre of normalizePostGenres(genres)) {
+		keys.push(genre.id);
+		for (const mini of genre.minis) keys.push(`${genre.id}/${mini.id}`);
+	}
+	return [...new Set(keys)];
 }
 
 function normalizePostEventRow(row) {
@@ -244,6 +325,17 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 	}
 
 	return false;
+}
+
+// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+const tagRelationsCache = new TagRelationsCache();
+async function getWorkerTagRelations(db) {
+	return tagRelationsCache.get(async () => {
+		const { results } = await db.prepare(
+			`SELECT tags FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ${RELATIONS_CORPUS_LIMIT}`
+		).all();
+		return (results || []).map((row) => normalizePostTags(row.tags));
+	});
 }
 
 function createAttachmentReplacementMap(replacements) {
@@ -374,7 +466,7 @@ const MIGRATION_DERIVED_COLUMNS = Object.fromEntries(
 	TABLE_SPECS.filter((spec) => spec.derived?.length).map((spec) => [spec.table, spec.derived]),
 );
 const MIGRATION_JSON_COLUMNS = new Set([
-	'external_profile', 'settings', 'block', 'attachments', 'tags', 'stage_settings', 'participants', 'member', 'post',
+	'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'participants', 'member', 'post',
 	'unread', 'target', 'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'options', 'scopes',
 	'provider_profile', 'latest_message', 'response_message',
 ]);
@@ -806,6 +898,32 @@ function normalizeSpaceMemberRow(row) {
 	};
 }
 
+
+function normalizeConnectInstanceRow(row) {
+	if (!row) return null;
+	return {
+		id: String(row.id), hostId: Number(row.host_id), host_id: Number(row.host_id),
+		name: row.name || '', ref: row.ref ?? null,
+		type: row.type || 'public',
+		groupId: row.group_id ?? null, group_id: row.group_id ?? null,
+		tags: (() => { try { const parsed = JSON.parse(row.tags || '[]'); return Array.isArray(parsed) ? parsed.map(String) : []; } catch { return []; } })(),
+		memory: row.memory ?? null,
+		maxParticipants: row.max_participants ?? null, max_participants: row.max_participants ?? null,
+		participantCount: Number(row.participant_count) || 0, participant_count: Number(row.participant_count) || 0,
+		createdAt: row.created_at ?? null, created_at: row.created_at ?? null,
+		updatedAt: row.updated_at ?? null, updated_at: row.updated_at ?? null,
+	};
+}
+
+function normalizeConnectParticipantRow(row) {
+	if (!row) return null;
+	return {
+		instanceId: String(row.instance_id), instance_id: String(row.instance_id),
+		userId: Number(row.user_id), user_id: Number(row.user_id),
+		role: row.role || 'member', joinedAt: row.joined_at ?? null, joined_at: row.joined_at ?? null,
+	};
+}
+
 function normalizeSpaceMessageRow(row) {
 	if (!row) return null;
 	return {
@@ -824,8 +942,11 @@ function normalizePostRow(row) {
 		user_id: row.user_id,
 		content: row.content || '',
 		tags: normalizePostTags(row.tags),
+		genres: normalizePostGenres(row.genres),
 		tagsGeneratedAt: row.tags_generated_at || null,
 		tags_generated_at: row.tags_generated_at || null,
+		extractionVersion: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0),
+		extraction_version: Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0),
 		attachments: parseJsonSafe(row.attachments, []),
 		mask: Boolean(row.mask),
 		maskReason: row.mask_reason ?? row.maskReason ?? null,
@@ -925,6 +1046,28 @@ async function adjustUserKeywordAffinities(db, userId, postId, delta) {
 	await adjustUserKeywordAffinitiesForTags(db, userId, post?.tags, delta);
 }
 
+async function adjustUserGenreAffinitiesForGenres(db, userId, genres, delta) {
+	const normalizedDelta = Number(delta);
+	const keys = genreAffinityKeys(genres);
+	if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || keys.length === 0) return;
+	const now = new Date().toISOString();
+	const statements = keys.map((genre) => db.prepare(
+		`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(user_id, genre) DO UPDATE SET
+		 score = MAX(0, user_genre_affinities.score + excluded.score),
+		 updated_at = excluded.updated_at`,
+	).bind(Number(userId), genre, normalizedDelta, now));
+	if (statements.length > 0) await db.batch(statements);
+	await db.prepare('DELETE FROM user_genre_affinities WHERE user_id = ? AND score <= 0')
+		.bind(Number(userId)).run();
+}
+
+async function adjustUserGenreAffinities(db, userId, postId, delta) {
+	const post = await db.prepare('SELECT genres FROM posts WHERE id = ?').bind(Number(postId)).first();
+	await adjustUserGenreAffinitiesForGenres(db, userId, post?.genres, delta);
+}
+
 function normalizeGroupDmRow(row, viewerId = null) {
 	if (!row) return null;
 	const member = parseJsonSafe(row.member, []);
@@ -979,7 +1122,7 @@ export default {
 				headers: {
 					'Access-Control-Allow-Origin': '*',
 					'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-					'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+					'Access-Control-Allow-Headers': 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Api-Key, X-As-User-Id, X-Nyaitter-JS-Version, X-Nyaitter-Extension-Key',
 				},
 			});
 		}
@@ -1207,7 +1350,7 @@ export default {
 				const userId = Number(pathname.split('/')[2]);
 				const now = new Date().toISOString();
 				const { results } = await db.prepare(
-					`SELECT * FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC`
+					`SELECT * FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 200`
 				).bind(userId, now).all();
 				return json(results || []);
 			}
@@ -1537,7 +1680,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/blocked-login-ips$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT * FROM blocked_login_ips WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const { results } = await db.prepare('SELECT * FROM blocked_login_ips WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((row) => ({
 					userId: Number(row.user_id),
 					ipHash: row.ip_hash,
@@ -1580,7 +1723,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/bot-tokens$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT * FROM bot_tokens WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const { results } = await db.prepare('SELECT * FROM bot_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((r) => ({ tokenId: r.token_id, name: r.name, createdAt: r.created_at, lastUsedAt: r.last_used_at })));
 			}
 
@@ -1622,7 +1765,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/authorized-apps$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT * FROM authorized_apps WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const { results } = await db.prepare('SELECT * FROM authorized_apps WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((row) => ({ ...row, scopes: parseJsonSafe(row.scopes, []) })));
 			}
 
@@ -1818,7 +1961,7 @@ export default {
 				const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 				const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
-				const queryPattern = `%${q.toLowerCase()}%`;
+				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 				const digits = q.replace(/^#/, '').replace(/\D/g, '');
 				const fetchLimit = limit + 1;
 
@@ -1828,11 +1971,11 @@ export default {
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
 						 WHERE id > ? AND (
-						    LOWER(COALESCE(name, '')) LIKE ?
-						    OR LOWER(COALESCE(handle, '')) LIKE ?
-						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
-						    OR LOWER(COALESCE(bio, '')) LIKE ?
-						    OR CAST(id AS TEXT) LIKE ?
+						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
+						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
 						 )
 						 ORDER BY id ASC LIMIT ?`;
 					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
@@ -1840,11 +1983,11 @@ export default {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
 						 FROM users
-						 WHERE LOWER(COALESCE(name, '')) LIKE ?
-						    OR LOWER(COALESCE(handle, '')) LIKE ?
-						    OR LOWER(COALESCE(handle_id, '')) LIKE ?
-						    OR LOWER(COALESCE(bio, '')) LIKE ?
-						    OR CAST(id AS TEXT) LIKE ?
+						 WHERE LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
+						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
 						 ORDER BY id ASC LIMIT ? OFFSET ?`;
 					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
 				}
@@ -1885,9 +2028,60 @@ export default {
 				return json((results || []).map(normalizeUserRow));
 			}
 
-			if (method === 'GET' && pathname === '/users') {
-				const { results } = await db.prepare('SELECT * FROM users ORDER BY id ASC').all();
+			if (method === 'GET' && pathname === '/users/by-flag') {
+				const field = url.searchParams.get('field');
+				if (!['admin', 'verify'].includes(field)) return badRequest('Invalid field');
+				const { results } = await db.prepare(`SELECT * FROM users WHERE ${field} = 1 ORDER BY id ASC`).all();
 				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'GET' && pathname === '/users/recommended') {
+				const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 3) || 3, 1), 100);
+				const excludedRaw = url.searchParams.get('excludedUserId');
+				const excludedId = excludedRaw != null && Number.isSafeInteger(Number(excludedRaw)) ? Number(excludedRaw) : null;
+				const stmt = excludedId != null
+					? db.prepare('SELECT * FROM users WHERE id <> ? ORDER BY created_at DESC, id ASC LIMIT ?').bind(excludedId, limit)
+					: db.prepare('SELECT * FROM users ORDER BY created_at DESC, id ASC LIMIT ?').bind(limit);
+				const { results } = await stmt.all();
+				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/imposters\/by-parent\/(\d+)$/)) {
+				const parentId = Number(pathname.split('/')[4]);
+				const { results } = await db.prepare(`SELECT * FROM users
+					WHERE (auth_provider = 'imposter'
+					   OR (settings IS NOT NULL AND json_valid(settings) = 1 AND json_extract(settings, '$.imposter') IS NOT NULL))
+					  AND CAST(json_extract(settings, '$.imposter.parent_id') AS INTEGER) = ?
+					ORDER BY id ASC`).bind(parentId).all();
+				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'POST' && pathname === '/users/imposters/related') {
+				const body = await request.json();
+				const ids = (Array.isArray(body.ids) ? body.ids : []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+				if (ids.length === 0) return json([]);
+				const users = [];
+				for (let offset = 0; offset < ids.length; offset += 500) {
+					const chunk = ids.slice(offset, offset + 500);
+					const placeholders = chunk.map(() => '?').join(', ');
+					const { results } = await db.prepare(`SELECT * FROM users
+						WHERE (auth_provider = 'imposter'
+						   OR (settings IS NOT NULL AND json_valid(settings) = 1 AND json_extract(settings, '$.imposter') IS NOT NULL))
+						  AND (
+						    id IN (${placeholders})
+						    OR CAST(json_extract(settings, '$.imposter.parent_id') AS INTEGER) IN (${placeholders})
+						    OR EXISTS (
+						      SELECT 1 FROM json_each(
+						        CASE WHEN json_type(settings, '$.imposter.members') = 'array'
+						             THEN json_extract(settings, '$.imposter.members') ELSE '[]' END
+						      ) AS member
+						      WHERE CAST(json_extract(member.value, '$.user_id') AS INTEGER) IN (${placeholders})
+						    )
+						  )
+						ORDER BY id ASC`).bind(...chunk, ...chunk, ...chunk).all();
+					users.push(...(results || []));
+				}
+				return json(users.map(normalizeUserRow));
 			}
 
 			if (method === 'GET' && pathname === '/users/imposters') {
@@ -2322,12 +2516,13 @@ export default {
 						? null
 						: String(body.claimStaleBefore);
 					const claimClause = claimStaleBefore ? 'AND (claimed_at IS NULL OR claimed_at <= ?)' : '';
-					const bindings = claimStaleBefore ? [cutoff, claimStaleBefore] : [cutoff];
+					const limit = Math.max(1, Math.min(Number(body.limit) || 100, 100));
+					const bindings = claimStaleBefore ? [cutoff, claimStaleBefore, limit] : [cutoff, limit];
 					const { results } = await db.prepare(
 						`SELECT * FROM moderation_reports
 						 WHERE status = 'assigned' AND assigned_at IS NOT NULL AND assigned_at <= ?
 						 ${claimClause}
-						 ORDER BY assigned_at ASC`
+						 ORDER BY assigned_at ASC LIMIT ?`
 					).bind(...bindings).all();
 					return json((results || []).map(normalizeModerationReportRow));
 				}
@@ -2342,16 +2537,43 @@ export default {
 					return json((results || []).map(normalizeModerationReportRow));
 				}
 
+				if (method === 'GET' && pathname.match(/^\/moderation-reports\/admin\/(\d+)\/summary$/)) {
+					const adminId = Number(pathname.split('/')[3]);
+					const status = url.searchParams.get('status') || 'assigned';
+					const { results } = await db.prepare(
+						`SELECT target_kind, COALESCE(json_extract(target_snapshot, '$.post.groupId'), '') AS group_id, COUNT(*) AS total
+						 FROM moderation_reports WHERE assigned_admin_id = ? AND (? = '' OR status = ?) GROUP BY target_kind, group_id`
+					).bind(adminId, status, status).all();
+					const by_target_kind = {}; const by_group = {}; let total = 0;
+					for (const row of results || []) { const n = Number(row.total || 0); total += n; by_target_kind[row.target_kind || ''] = (by_target_kind[row.target_kind || ''] || 0) + n; const g = String(row.group_id ?? ''); by_group[g] = (by_group[g] || 0) + n; }
+					return json({ total, by_target_kind, by_group });
+				}
+
+				if (method === 'GET' && pathname.match(/^\/moderation-reports\/admin\/(\d+)\/count$/)) {
+					const adminId = Number(pathname.split('/')[3]);
+					const status = url.searchParams.get('status') || 'assigned';
+					const row = await db.prepare(
+						`SELECT COUNT(*) AS count FROM moderation_reports
+						 WHERE assigned_admin_id = ? AND (? = '' OR status = ?)`
+					).bind(adminId, status, status).first();
+					return json({ count: Number(row?.count || 0) });
+				}
+
 				if (method === 'GET' && pathname.match(/^\/moderation-reports\/admin\/(\d+)$/)) {
 					const adminId = Number(pathname.split('/')[3]);
 					const status = url.searchParams.get('status') || 'assigned';
 					const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 100));
 					const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+					const targetKind = url.searchParams.get('targetKind') || '';
+					const hasGroupId = url.searchParams.has('groupId');
+					const groupId = url.searchParams.get('groupId') || '';
 					const { results } = await db.prepare(
 						`SELECT * FROM moderation_reports
 						 WHERE assigned_admin_id = ? AND (? = '' OR status = ?)
+						 AND (? = '' OR target_kind = ?)
+						 AND (? = 0 OR COALESCE(CAST(json_extract(target_snapshot, '$.post.groupId') AS TEXT), '') = ?)
 						 ORDER BY COALESCE(assigned_at, created_at) DESC, id DESC LIMIT ? OFFSET ?`
-					).bind(adminId, status, status, limit, offset).all();
+					).bind(adminId, status, status, targetKind, targetKind, hasGroupId ? 1 : 0, groupId, limit, offset).all();
 					return json((results || []).map(normalizeModerationReportRow));
 				}
 
@@ -2640,7 +2862,10 @@ export default {
 						(SELECT COUNT(*) FROM posts WHERE user_id = ?) AS post_count,
 						(SELECT COUNT(*) FROM posts
 						 WHERE user_id = ?
-						   AND json_array_length(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) > 0) AS media_count,
+						   AND EXISTS (
+								SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
+								WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
+						   )) AS media_count,
 						(SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1) AS pinned_post_id`,
 				).bind(userId, userId, userId, userId, userId).first();
 				return json({
@@ -2726,6 +2951,12 @@ export default {
 				return json(normalizeGroupRow(row));
 			}
 
+			if (method === 'GET' && pathname === '/groups/created-count') {
+				const ownerId = Number(url.searchParams.get('ownerId') || 0);
+				const row = await db.prepare('SELECT COUNT(*) AS count FROM groups WHERE owner_id = ? AND deleted_at IS NULL').bind(ownerId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
 			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+$/)) {
 				const groupId = decodeURIComponent(pathname.split('/')[2]);
 				const row = await db.prepare(`SELECT g.*, (SELECT COUNT(*) FROM group_memberships gm WHERE gm.group_id = g.id AND gm.status = 'active') AS member_count FROM groups g WHERE g.id = ? AND g.deleted_at IS NULL`).bind(groupId).first();
@@ -2785,10 +3016,19 @@ export default {
 				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200));
 				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(`SELECT g.*, gm.role_id AS membership_role_id, gm.status AS membership_status, gm.joined_at AS membership_joined_at,
-					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count
+					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count,
+					EXISTS (SELECT 1 FROM posts WHERE posts.group_id = g.id AND posts.user_id = ? AND posts.reply_to IS NULL) AS has_posts
 					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = ? AND g.deleted_at IS NULL
-					ORDER BY gm.joined_at DESC, g.created_at DESC LIMIT ? OFFSET ?`).bind(userId, status, limit, offset).all();
-				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), membership: normalizeGroupMembershipRow({ group_id: row.id, user_id: userId, role_id: row.membership_role_id, status: row.membership_status, joined_at: row.membership_joined_at }) })));
+					ORDER BY gm.joined_at DESC, g.created_at DESC LIMIT ? OFFSET ?`).bind(userId, userId, status, limit, offset).all();
+				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), hasPosts: Boolean(row.has_posts), has_posts: Boolean(row.has_posts), membership: normalizeGroupMembershipRow({ group_id: row.id, user_id: userId, role_id: row.membership_role_id, status: row.membership_status, joined_at: row.membership_joined_at }) })));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const status = String(url.searchParams.get('status') || 'active');
+				const row = await db.prepare(`SELECT COUNT(*) AS count
+					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = ? AND g.deleted_at IS NULL`).bind(userId, status).first();
+				return json({ count: Number(row?.count || 0) });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups$/)) {
@@ -2798,13 +3038,244 @@ export default {
 				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				if (!userId1 || !userId2) return json([]);
 				const { results } = await db.prepare(`SELECT g.*,
-					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count
+					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count,
+					EXISTS (SELECT 1 FROM posts WHERE posts.group_id = g.id AND posts.user_id = ? AND posts.reply_to IS NULL) AS has_posts
 					FROM groups g
 					JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = ? AND gm1.status = 'active'
 					JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = ? AND gm2.status = 'active'
 					WHERE g.deleted_at IS NULL
-					ORDER BY g.created_at DESC LIMIT ? OFFSET ?`).bind(userId1, userId2, limit, offset).all();
-				return json((results || []).map(normalizeGroupRow));
+					ORDER BY g.created_at DESC LIMIT ? OFFSET ?`).bind(userId1, userId1, userId2, limit, offset).all();
+				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), hasPosts: Boolean(row.has_posts), has_posts: Boolean(row.has_posts) })));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups\/count$/)) {
+				const userId1 = Number(pathname.split('/')[2]);
+				const userId2 = Number(url.searchParams.get('targetUserId') || 0);
+				if (!userId1 || !userId2) return json({ count: 0 });
+				const row = await db.prepare(`SELECT COUNT(*) AS count
+					FROM groups g
+					JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = ? AND gm1.status = 'active'
+					JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = ? AND gm2.status = 'active'
+					WHERE g.deleted_at IS NULL`).bind(userId1, userId2).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
+			// ==================== NyaitterConnect ====================
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/connect\/instances$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 100));
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const { results } = await db.prepare(
+					`SELECT i.*, cp.role AS participant_role, cp.joined_at AS participant_joined_at,
+						 (SELECT COUNT(*) FROM connect_participants count_cp WHERE count_cp.instance_id = i.id AND count_cp.role <> 'invited') AS participant_count
+					 FROM connect_participants cp JOIN connect_instances i ON i.id = cp.instance_id
+					 WHERE cp.user_id = ?
+					 ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`
+				).bind(userId, limit, offset).all();
+				return json((results || []).map((row) => ({
+					...normalizeConnectInstanceRow(row),
+					participant: normalizeConnectParticipantRow({ instance_id: row.id, user_id: userId, role: row.participant_role, joined_at: row.participant_joined_at }),
+				})));
+			}
+
+			if (method === 'GET' && pathname === '/connect/instances/count') {
+				const hostId = Number(url.searchParams.get('hostId') || 0);
+				const row = await db.prepare('SELECT COUNT(*) AS count FROM connect_instances WHERE host_id = ?').bind(hostId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
+			if (method === 'GET' && pathname === '/connect/instances') {
+				const query = String(url.searchParams.get('query') || '').trim().toLowerCase();
+				const ref = url.searchParams.get('ref');
+				const tag = url.searchParams.get('tag');
+				const viewerId = Number(url.searchParams.get('viewerId') || 0);
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 20), 100));
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const clauses = [];
+				const parameters = [];
+				if (ref != null) { clauses.push('i.ref = ?'); parameters.push(ref); }
+				if (tag != null) { clauses.push('EXISTS (SELECT 1 FROM json_each(i.tags) WHERE value = ?)'); parameters.push(tag); }
+				if (query) { clauses.push('LOWER(i.name) LIKE ?'); parameters.push(`%${query}%`); }
+				clauses.push(`(
+					i.host_id = ?
+					OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ?)
+					OR i.type = 'public'
+					OR (i.type = 'follower' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = i.host_id))
+					OR (i.type = 'friend' AND EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = ? AND f1.following_id = i.host_id)
+					    AND EXISTS (SELECT 1 FROM follows f2 WHERE f2.follower_id = i.host_id AND f2.following_id = ?))
+					OR (i.type = 'group' AND i.group_id IS NOT NULL AND EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = i.group_id AND gm.user_id = ? AND gm.status = 'active'))
+				)`);
+				parameters.push(viewerId, viewerId, viewerId, viewerId, viewerId, viewerId);
+				const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+				parameters.push(limit, offset);
+				const { results } = await db.prepare(
+					`SELECT i.*, (SELECT COUNT(*) FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+					 FROM connect_instances i ${where}
+					 ORDER BY i.created_at DESC, i.id DESC LIMIT ? OFFSET ?`
+				).bind(...parameters).all();
+				return json((results || []).map(normalizeConnectInstanceRow));
+			}
+
+			if (method === 'POST' && pathname === '/connect/instances/empty-expired') {
+				const body = await request.json();
+				const cutoff = String(body.cutoff || '');
+				if (!cutoff) return badRequest('Invalid cutoff');
+				const info = await db.prepare(
+					`DELETE FROM connect_instances
+					 WHERE empty_since IS NOT NULL AND empty_since <= ?
+					 AND NOT EXISTS (SELECT 1 FROM connect_participants WHERE instance_id = connect_instances.id AND role <> 'invited')`
+				).bind(cutoff).run();
+				return json({ deleted: Number(info?.meta?.changes || 0) });
+			}
+
+			if (method === 'POST' && pathname === '/maintenance/retention-sweep') {
+				const body = await request.json();
+				const modLogRetryBefore = String(body.modLogRetryBefore || '');
+				const notificationsBefore = String(body.notificationsBefore || '');
+				const expiredBefore = String(body.expiredBefore || '');
+				if (!modLogRetryBefore || !notificationsBefore || !expiredBefore) return badRequest('Invalid cutoff');
+				const limit = Math.max(1, Math.min(Math.trunc(Number(body.batchSize)) || 1000, 10000));
+				const targets = [
+					['modLogs', 'mod_logs', 'id', `action = 'moderate_post_retry' AND created_at < ?`, modLogRetryBefore],
+					['notifications', 'notifications', 'id', 'created_at < ?', notificationsBefore],
+					['sessions', 'sessions', 'token', 'expires_at < ?', expiredBefore],
+					['loginApprovals', 'login_approvals', 'id', 'expires_at < ?', expiredBefore],
+				];
+				// 新しい締め切りは任意。無い場合はその対象を飛ばす。
+				// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値で比較する。
+				if (body.modLogSuccessBefore) {
+					targets.push(['modLogSuccess', 'mod_logs', 'id', `result = 'success' AND created_at < ?`, String(body.modLogSuccessBefore)]);
+				}
+				if (body.translationTermsBefore) {
+					const termsCutoffMs = new Date(body.translationTermsBefore).getTime();
+					if (Number.isFinite(termsCutoffMs)) {
+						targets.push(['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < ?)', termsCutoffMs]);
+					}
+				}
+				const counts = {};
+				for (const [key, table, keyColumn, condition, cutoff] of targets) {
+					let total = 0;
+					for (;;) {
+						const info = await db.prepare(
+							`DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT ?)`
+						).bind(cutoff, limit).run();
+						const deleted = Number(info?.meta?.changes || 0);
+						total += deleted;
+						if (deleted < limit) break;
+					}
+					counts[key] = total;
+				}
+				return json(counts);
+			}
+
+			if (method === 'POST' && pathname === '/connect/instances') {
+				const body = await request.json();
+				const id = String(body.id || '').trim();
+				const hostId = Number(body.hostId ?? body.host_id);
+				const name = String(body.name || '').trim();
+				const type = String(body.type || 'public');
+				if (!id || !Number.isInteger(hostId) || hostId < 0 || !name || name.length > 50 || !['public', 'follower', 'friend', 'invite', 'group'].includes(type)) return badRequest('Invalid instance');
+				const now = body.createdAt || new Date().toISOString();
+				await db.prepare(
+					'INSERT INTO connect_instances (id, host_id, name, ref, type, group_id, tags, memory, max_participants, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+				).bind(id, hostId, name, body.ref ?? null, type, body.groupId ?? body.group_id ?? null, JSON.stringify(Array.isArray(body.tags) ? body.tags.map(String) : []), body.memory ?? null, body.maxParticipants ?? body.max_participants ?? null, now, now).run();
+				const row = await db.prepare('SELECT i.*, 0 AS participant_count FROM connect_instances i WHERE i.id = ?').bind(id).first();
+				return json(normalizeConnectInstanceRow(row));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/connect\/instances\/([^/]+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const row = await db.prepare(
+					`SELECT i.*, (SELECT COUNT(*) FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+					 FROM connect_instances i WHERE i.id = ? LIMIT 1`
+				).bind(instanceId).first();
+				return json(normalizeConnectInstanceRow(row));
+			}
+
+			if (method === 'PATCH' && pathname.match(/^\/connect\/instances\/([^/]+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const body = await request.json();
+				const sets = [];
+				const values = [];
+				if (body.name !== undefined) { sets.push('name = ?'); values.push(String(body.name).trim()); }
+				if (body.ref !== undefined) { sets.push('ref = ?'); values.push(body.ref ?? null); }
+				if (body.type !== undefined) {
+					const type = String(body.type);
+					if (!['public', 'follower', 'friend', 'invite', 'group'].includes(type)) return badRequest('Invalid type');
+					sets.push('type = ?'); values.push(type);
+				}
+				if (body.groupId !== undefined || body.group_id !== undefined) { sets.push('group_id = ?'); values.push(body.groupId ?? body.group_id ?? null); }
+				if (body.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(Array.isArray(body.tags) ? body.tags.map(String) : [])); }
+				if (body.memory !== undefined) { sets.push('memory = ?'); values.push(body.memory ?? null); }
+				if (body.maxParticipants !== undefined || body.max_participants !== undefined) { sets.push('max_participants = ?'); values.push(body.maxParticipants ?? body.max_participants ?? null); }
+				if (sets.length === 0) return badRequest('No instance fields');
+				sets.push('updated_at = ?');
+				values.push(new Date().toISOString(), instanceId);
+				await db.prepare(`UPDATE connect_instances SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run();
+				const row = await db.prepare(
+					`SELECT i.*, (SELECT COUNT(*) FROM connect_participants cp WHERE cp.instance_id = i.id AND cp.role <> 'invited') AS participant_count
+					 FROM connect_instances i WHERE i.id = ? LIMIT 1`
+				).bind(instanceId).first();
+				return json(normalizeConnectInstanceRow(row));
+			}
+
+			if (method === 'DELETE' && pathname.match(/^\/connect\/instances\/([^/]+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const info = await db.prepare('DELETE FROM connect_instances WHERE id = ?').bind(instanceId).run();
+				return json({ deleted: Number(info?.meta?.changes || 0) > 0 });
+			}
+
+			if (method === 'GET' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200));
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const { results } = await db.prepare('SELECT * FROM connect_participants WHERE instance_id = ? ORDER BY joined_at ASC LIMIT ? OFFSET ?')
+					.bind(instanceId, limit, offset).all();
+				return json((results || []).map(normalizeConnectParticipantRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants\/(\d+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const userId = Number(pathname.split('/')[5]);
+				const row = await db.prepare('SELECT * FROM connect_participants WHERE instance_id = ? AND user_id = ? LIMIT 1').bind(instanceId, userId).first();
+				return json(normalizeConnectParticipantRow(row));
+			}
+
+			if (method === 'POST' && pathname.match(/^\/connect\/instances\/([^/]+)\/participant-count$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const countRow = await db.prepare("SELECT COUNT(*) AS count FROM connect_participants WHERE instance_id = ? AND role <> 'invited'").bind(instanceId).first();
+				const count = Number(countRow?.count || 0);
+				if (count === 0) {
+					await db.prepare('UPDATE connect_instances SET updated_at = ?, empty_since = COALESCE(empty_since, ?) WHERE id = ?')
+						.bind(new Date().toISOString(), new Date().toISOString(), instanceId).run();
+				} else {
+					await db.prepare('UPDATE connect_instances SET updated_at = ?, empty_since = NULL WHERE id = ?')
+						.bind(new Date().toISOString(), instanceId).run();
+				}
+				return json({ participantCount: count, participant_count: count });
+			}
+
+			if (method === 'POST' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const body = await request.json();
+				const userId = Number(body.userId ?? body.user_id);
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('Invalid participant');
+				const role = String(body.role || 'member');
+				if (!['host', 'member', 'invited'].includes(role)) return badRequest('Invalid role');
+				const now = body.joinedAt || new Date().toISOString();
+				await db.prepare(
+					`INSERT INTO connect_participants (instance_id, user_id, role, joined_at) VALUES (?, ?, ?, ?)
+					 ON CONFLICT (instance_id, user_id) DO UPDATE SET role = EXCLUDED.role`
+				).bind(instanceId, userId, role, now).run();
+				const row = await db.prepare('SELECT * FROM connect_participants WHERE instance_id = ? AND user_id = ? LIMIT 1').bind(instanceId, userId).first();
+				return json(normalizeConnectParticipantRow(row));
+			}
+
+			if (method === 'DELETE' && pathname.match(/^\/connect\/instances\/([^/]+)\/participants\/(\d+)$/)) {
+				const instanceId = decodeURIComponent(pathname.split('/')[3]);
+				const userId = Number(pathname.split('/')[5]);
+				const info = await db.prepare('DELETE FROM connect_participants WHERE instance_id = ? AND user_id = ?').bind(instanceId, userId).run();
+				return json({ removed: Number(info?.meta?.changes || 0) > 0 });
 			}
 
 			// ==================== Spaces ====================
@@ -2828,6 +3299,21 @@ export default {
 			if (method === 'GET' && pathname === '/spaces/count') {
 				const ownerId = Number(url.searchParams.get('ownerId') || 0);
 				const row = await db.prepare('SELECT COUNT(*) AS count FROM spaces WHERE owner_id = ?').bind(ownerId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
+			if (method === 'GET' && pathname === '/spaces/count-non-ended') {
+				const ownerId = Number(url.searchParams.get('ownerId') || 0);
+				const row = await db.prepare(
+					`SELECT COUNT(*) AS count
+					 FROM space_members sm JOIN spaces s ON s.id = sm.space_id
+					 WHERE sm.user_id = ? AND sm.role = 'owner'
+					   AND NOT (
+					     s.stage_settings IS NOT NULL AND json_valid(s.stage_settings)
+					     AND json_extract(s.stage_settings, '$.version') = 1
+					     AND json_extract(s.stage_settings, '$.status') = 'ended'
+					   )`
+				).bind(ownerId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 
@@ -3011,6 +3497,10 @@ export default {
 				return json({ removed: Number(info?.meta?.changes || 0) > 0 });
 			}
 
+
+
+
+
 			if (method === 'GET' && pathname.match(/^\/spaces\/channels\/([^/]+)\/messages$/)) {
 				const channelId = decodeURIComponent(pathname.split('/')[3]);
 				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 100));
@@ -3093,6 +3583,9 @@ export default {
 					postId: r.post_id != null ? Number(r.post_id) : null,
 					post_id: r.post_id != null ? Number(r.post_id) : null,
 					target: parseJson(r.target, null),
+					actors: normalizeNotificationActors(r.actors),
+					actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+					actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 					message: r.message || null,
 					read: Boolean(r.read),
 					clicked: Boolean(r.clicked),
@@ -3119,6 +3612,35 @@ export default {
 				const groupId = decodeURIComponent(pathname.split('/')[2]);
 				const { results } = await db.prepare('SELECT * FROM group_roles WHERE group_id = ? ORDER BY sort_order ASC, name ASC, id ASC').bind(groupId).all();
 				return json((results || []).map(normalizeGroupRoleRow));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+\/roles\/[^/]+$/)) {
+				const groupId = decodeURIComponent(pathname.split('/')[2]);
+				const roleId = decodeURIComponent(pathname.split('/')[4]);
+				const row = await db.prepare('SELECT * FROM group_roles WHERE group_id = ? AND id = ?').bind(groupId, roleId).first();
+				return row ? json(normalizeGroupRoleRow(row)) : notFound('Group role not found');
+			}
+
+			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+\/member-ids-with-permission$/)) {
+				const groupId = decodeURIComponent(pathname.split('/')[2]);
+				const permission = String(url.searchParams.get('permission') || '');
+				const { results } = await db.prepare(
+					`SELECT gm.user_id
+					 FROM group_memberships gm
+					 JOIN groups g ON g.id = gm.group_id
+					 LEFT JOIN group_roles r ON r.id = gm.role_id AND r.group_id = gm.group_id
+					 WHERE gm.group_id = ? AND gm.status = 'active' AND g.deleted_at IS NULL
+					   AND (
+					     g.owner_id = gm.user_id
+					     OR (
+					       NOT (COALESCE(r.is_system, 0) = 1 AND r.name = 'owner')
+					       AND r.permissions IS NOT NULL AND json_valid(r.permissions)
+					       AND EXISTS (SELECT 1 FROM json_each(r.permissions) WHERE value IN ('admin', ?))
+					     )
+					   )
+					 ORDER BY gm.joined_at ASC, gm.user_id ASC`
+				).bind(groupId, permission).all();
+				return json((results || []).map((row) => Number(row.user_id)));
 			}
 
 			if (method === 'POST' && pathname.match(/^\/groups\/[^/]+\/roles$/)) {
@@ -3229,12 +3751,41 @@ export default {
 			if (method === 'GET' && pathname === '/group-posts/search') {
 				const searchFilters = url.searchParams.get('searchFilters'); const userId = Number(url.searchParams.get('userId')); const query = String(url.searchParams.get('query') || '').trim().toLowerCase(); if (!Number.isInteger(userId) || (!query && !searchFilters)) return json({ ids: [], has_more: false, next_cursor: null }); const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 30), 100)); const offset = Math.max(0, Number(url.searchParams.get('offset') || 0)); const beforeId = Number(url.searchParams.get('beforeId')) || null;
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
-				const values = searchFilters ? [userId] : [userId, `%${query}%`]; const clauses = ["gm.user_id = ?", "gm.status = 'active'", ...(searchFilters ? buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses : ['LOWER(p.content) LIKE ?'])];
+				if (!searchFilters) {
+					// 単純検索は表示本文だけを対象にするため、候補を取り出してから絞る。
+					const simpleOffset = (decodedCursor || beforeId) ? 0 : offset;
+					const fetchLimit = Math.max(200, (simpleOffset + limit) * 3);
+					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, fetchLimit).all();
+					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
+					const matchedRows = [];
+					for (const row of results || []) {
+						if (beforeId && Number(row.id) >= beforeId) continue;
+						if (decodedCursor) {
+							const rowTime = new Date(row.created_at || 0).getTime();
+							if (rowTime > cursorTime || (rowTime === cursorTime && Number(row.id) >= decodedCursor.id)) continue;
+						}
+						if (!extractViewContent(row.content || '').toLowerCase().includes(query)) continue;
+						matchedRows.push(row);
+					}
+					const windowRows = matchedRows.slice(simpleOffset, simpleOffset + limit + 1);
+					const selectedRows = windowRows.slice(0, limit);
+					const ids = selectedRows.map((row) => Number(row.id));
+					const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
+					const nextCursor = windowRows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null;
+					return json({ ids, has_more: windowRows.length > limit, next_cursor: nextCursor });
+				}
+				const values = [userId]; const clauses = ["gm.user_id = ?", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
 				if (decodedCursor) { clauses.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))'); values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id); } else if (beforeId) { clauses.push('p.id < ?'); values.push(beforeId); }
 				values.push(limit + 1); let offsetSql = ''; if (!beforeId && !decodedCursor) { values.push(offset); offsetSql = ' OFFSET ?'; }
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
 			}
 
+			if (method === 'GET' && pathname === '/posts/extraction/stale') {
+				const version = Math.max(0, Math.trunc(Number(url.searchParams.get('version'))) || 0);
+				const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+				const { results } = await db.prepare('SELECT id FROM posts WHERE extraction_version < ? ORDER BY id ASC LIMIT ?').bind(version, limit).all();
+				return json((results || []).map((row) => Number(row.id)));
+			}
 			if (method === 'GET' && pathname === '/posts/scheduled/due') {
 				const now = new Date(url.searchParams.get('now') || Date.now()).toISOString();
 				const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 100));
@@ -3249,6 +3800,7 @@ export default {
 				if (published?.reply_to) await db.prepare('UPDATE posts SET reply_count = reply_count + 1 WHERE id = ?').bind(published.reply_to).run();
 				if (published?.repost_to) await db.prepare('UPDATE posts SET repost_count = repost_count + 1 WHERE id = ?').bind(published.repost_to).run();
 				if (published) await adjustUserKeywordAffinitiesForTags(db, Number(published.user_id), normalizePostTags(published.tags), 1);
+				if (published) await adjustUserGenreAffinitiesForGenres(db, Number(published.user_id), normalizePostGenres(published.genres), 1);
 				return json(published ? normalizePostRow(published) : null);
 			}
 			if (method === 'POST' && pathname === '/posts') {
@@ -3265,7 +3817,12 @@ export default {
 				const repostTo = (postData.repostTo ?? postData.repost_to ?? postData.repost_id) ? Number(postData.repostTo ?? postData.repost_to ?? postData.repost_id) : null;
 				const normalizedTags = normalizePostTags(postData.tags);
 				const tags = JSON.stringify(normalizedTags);
+				const normalizedGenres = normalizePostGenres(postData.genres);
+				const genres = JSON.stringify(normalizedGenres);
 				const tagsGeneratedAt = postData.tagsGeneratedAt || null;
+				const extractionVersion = Math.max(0, Math.trunc(Number(
+					postData.extractionVersion ?? postData.extraction_version ?? (tagsGeneratedAt ? EXTRACTION_VERSION : 0),
+				)) || 0);
 				const groupId = postData.groupId ?? postData.group_id ?? null;
 				const groupAnnouncement = postData.groupAnnouncement ?? postData.group_announcement ? 1 : 0;
 				const scheduledAt = postData.scheduledAt ?? null;
@@ -3276,19 +3833,20 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres, extraction_version)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres, extractionVersion).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language).run();
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres, extraction_version)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres, extractionVersion).run();
 					createdId = res.meta.last_row_id;
 				}
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(createdId).first();
 				if (!scheduledAt) await adjustUserKeywordAffinitiesForTags(db, userId, normalizedTags, 1);
+				if (!scheduledAt) await adjustUserGenreAffinitiesForGenres(db, userId, normalizedGenres, 1);
 				return json(normalizePostRow(created));
 			}
 
@@ -3409,18 +3967,41 @@ export default {
 							SELECT posts.reply_to AS post_id, COUNT(*) AS count
 							FROM posts JOIN requested ON requested.id = posts.reply_to
 							GROUP BY posts.reply_to
+						), impression_view_counts AS (
+							SELECT post_impressions.post_id, COUNT(*) AS count
+							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
+							WHERE post_impressions.kind = 'view'
+							GROUP BY post_impressions.post_id
+						), impression_reaction_counts AS (
+							SELECT post_impressions.post_id, COUNT(*) AS count
+							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
+							WHERE post_impressions.kind = 'reaction'
+							GROUP BY post_impressions.post_id
+						), impression_detail_counts AS (
+							SELECT post_impressions.post_id, COUNT(*) AS count
+							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
+							WHERE post_impressions.kind = 'detail'
+							GROUP BY post_impressions.post_id
 						)
 						SELECT requested.id AS post_id,
 							COALESCE(like_counts.count, 0) AS like_count,
 							COALESCE(star_counts.count, 0) AS star_count,
 							COALESCE(repost_counts.count, 0) AS repost_count,
 							COALESCE(reply_counts.count, 0) AS reply_count,
+							COALESCE(impression_view_counts.count, 0) AS impression_view_count,
+							COALESCE(impression_reaction_counts.count, 0) AS impression_reaction_count,
+							COALESCE(impression_detail_counts.count, 0) AS impression_detail_count,
+							COALESCE(post_rows.impression_raw_count, 0) AS impression_raw_count,
 							${viewerColumns}
 						FROM requested
+						LEFT JOIN posts post_rows ON post_rows.id = requested.id
 						LEFT JOIN like_counts ON like_counts.post_id = requested.id
 						LEFT JOIN star_counts ON star_counts.post_id = requested.id
 						LEFT JOIN repost_counts ON repost_counts.post_id = requested.id
-						LEFT JOIN reply_counts ON reply_counts.post_id = requested.id`
+						LEFT JOIN reply_counts ON reply_counts.post_id = requested.id
+						LEFT JOIN impression_view_counts ON impression_view_counts.post_id = requested.id
+						LEFT JOIN impression_reaction_counts ON impression_reaction_counts.post_id = requested.id
+						LEFT JOIN impression_detail_counts ON impression_detail_counts.post_id = requested.id`
 				).bind(...bindings).all();
 
 				const metricsById = new Map((results || []).map((row) => [Number(row.post_id), {
@@ -3429,6 +4010,10 @@ export default {
 					star_count: Number(row.star_count) || 0,
 					repost_count: Number(row.repost_count) || 0,
 					reply_count: Number(row.reply_count) || 0,
+					impression_view_count: Number(row.impression_view_count) || 0,
+					impression_reaction_count: Number(row.impression_reaction_count) || 0,
+					impression_detail_count: Number(row.impression_detail_count) || 0,
+					impression_raw_count: Number(row.impression_raw_count) || 0,
 					liked_by_me: Boolean(row.liked_by_me),
 					starred_by_me: Boolean(row.starred_by_me),
 				}]));
@@ -3438,10 +4023,44 @@ export default {
 					star_count: 0,
 					repost_count: 0,
 					reply_count: 0,
+					impression_view_count: 0,
+					impression_reaction_count: 0,
+					impression_detail_count: 0,
+					impression_raw_count: 0,
 					liked_by_me: false,
 					starred_by_me: false,
 				});
 				return json(metrics);
+			}
+
+			if (method === 'POST' && pathname === '/posts/impressions/raw') {
+				const body = await request.json();
+				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (ids.length === 0) return json({ recorded: [] });
+				const placeholders = ids.map(() => '?').join(', ');
+				await db.prepare(
+					`UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id IN (${placeholders})`,
+				).bind(...ids).run();
+				return json({ recorded: ids });
+			}
+
+			if (method === 'POST' && pathname === '/posts/impressions/record') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const kind = String(body.kind || '');
+				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (!Number.isSafeInteger(userId) || userId <= 0 || ids.length === 0
+					|| !['view', 'reaction', 'detail'].includes(kind)) {
+					return json({ recorded: [] });
+				}
+				const statements = ids.map((postId) => db.prepare(
+					'INSERT OR IGNORE INTO post_impressions (post_id, user_id, kind) VALUES (?, ?, ?)',
+				).bind(postId, userId, kind));
+				const results = await db.batch(statements);
+				const recorded = ids.filter((_, index) => (results[index]?.meta?.changes || 0) > 0);
+				return json({ recorded });
 			}
 
 			if (method === 'POST' && pathname === '/posts/reactions/batch') {
@@ -3464,15 +4083,17 @@ export default {
 			if (method === 'POST' && pathname.match(/^\/posts\/(\d+)$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const fields = await request.json();
-				const existing = fields.tags !== undefined
-					? await db.prepare('SELECT user_id, tags FROM posts WHERE id = ?').bind(postId).first()
+				const existing = fields.tags !== undefined || fields.genres !== undefined
+					? await db.prepare('SELECT user_id, tags, genres FROM posts WHERE id = ?').bind(postId).first()
 					: null;
 				const sets = [];
 				const values = [];
 
 				if (fields.content !== undefined) { sets.push('content = ?'); values.push(fields.content); }
 				if (fields.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(normalizePostTags(fields.tags))); }
+				if (fields.genres !== undefined) { sets.push('genres = ?'); values.push(JSON.stringify(normalizePostGenres(fields.genres))); }
 				if (fields.tagsGeneratedAt !== undefined) { sets.push('tags_generated_at = ?'); values.push(fields.tagsGeneratedAt || null); }
+				if (fields.extractionVersion !== undefined || fields.extraction_version !== undefined) { sets.push('extraction_version = ?'); values.push(Math.max(0, Math.trunc(Number(fields.extractionVersion ?? fields.extraction_version)) || 0)); }
 				if (fields.attachments !== undefined) { sets.push('attachments = ?'); values.push(fields.attachments ? JSON.stringify(fields.attachments) : null); }
 				if (fields.mask !== undefined) { sets.push('mask = ?'); values.push(fields.mask ? 1 : 0); }
 				if (fields.mask_reason !== undefined || fields.maskReason !== undefined) { const reason = fields.maskReason ?? fields.mask_reason; sets.push('mask_reason = ?'); values.push(reason ? String(reason) : null); }
@@ -3485,9 +4106,13 @@ export default {
 					await db.prepare(`UPDATE posts SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run();
 				}
 				const row = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(postId).first();
-				if (row && existing) {
+				if (row && existing && fields.tags !== undefined) {
 					await adjustUserKeywordAffinitiesForTags(db, existing.user_id, existing.tags, -1);
 					await adjustUserKeywordAffinitiesForTags(db, existing.user_id, row.tags, 1);
+				}
+				if (row && existing && fields.genres !== undefined) {
+					await adjustUserGenreAffinitiesForGenres(db, existing.user_id, existing.genres, -1);
+					await adjustUserGenreAffinitiesForGenres(db, existing.user_id, row.genres, 1);
 				}
 				return json(normalizePostRow(row));
 			}
@@ -3595,6 +4220,14 @@ export default {
 				const body = await request.json();
 				const delta = Number(body.delta);
 				await adjustUserKeywordAffinitiesForTags(db, userId, body.tags, Number.isFinite(delta) ? delta : 1);
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/genre-affinity$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const body = await request.json();
+				const delta = Number(body.delta);
+				await adjustUserGenreAffinitiesForGenres(db, userId, body.genres, Number.isFinite(delta) ? delta : 1);
 				return json({ success: true });
 			}
 
@@ -3758,7 +4391,7 @@ export default {
 					const bindings = [...viewerBindings, ...(decodedCursor
 						? [decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, candidateLimit]
 						: (beforeId != null ? [beforeId, candidateLimit] : [candidateLimit, offset]))];
-					const query = `SELECT p.id, p.user_id, p.created_at, p.tags,
+					const query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 							COALESCE(p.like_count, 0) AS like_count,
 							COALESCE(p.star_count, 0) AS star_count,
 							COALESCE(p.repost_count, 0) AS repost_count
@@ -3774,6 +4407,7 @@ export default {
 						user_id: Number(row.user_id),
 						created_at: row.created_at,
 						tags: normalizePostTags(row.tags),
+						genres: normalizePostGenres(row.genres),
 						like_count: Number(row.like_count) || 0,
 						star_count: Number(row.star_count) || 0,
 						repost_count: Number(row.repost_count) || 0,
@@ -3789,10 +4423,71 @@ export default {
 					});
 				}
 
+				if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/related$/)) {
+					const relatedPostId = Number(pathname.split('/')[2]);
+					const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 30), 1), 100);
+					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
+					const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: offset, use_offset_pagination: true };
+					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(relatedPostId).first();
+					if (!targetRow) return json(emptyPage);
+					const targetTags = normalizePostTags(targetRow.tags);
+					const targetGenreIds = normalizePostGenres(targetRow.genres).map((genre) => genre.id);
+					if (targetTags.length === 0 && targetGenreIds.length === 0) return json(emptyPage);
+					const targetTagsJson = JSON.stringify(targetTags);
+					const targetGenreIdsJson = JSON.stringify(targetGenreIds);
+					// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
+					const { results } = await db.prepare(
+						`WITH RECURSIVE thread_ids(id) AS (
+							SELECT id FROM posts WHERE id = ?
+							UNION
+							SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
+						),
+						ancestor_ids(id) AS (
+							SELECT reply_to FROM posts WHERE id = ? AND reply_to IS NOT NULL
+							UNION
+							SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+						),
+						excluded_ids(id) AS (
+							SELECT id FROM thread_ids
+							UNION
+							SELECT id FROM ancestor_ids
+						)
+						SELECT p.id,
+							(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
+							(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres
+						FROM posts p
+						WHERE p.reply_to IS NULL
+						  AND p.id NOT IN (SELECT id FROM excluded_ids)
+						  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+						  AND (
+							EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
+							OR (
+								json_array_length(?) = 0
+								AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
+							)
+						  )
+						ORDER BY ((shared_tags * 2 + shared_genres) * 2
+							+ (SELECT COUNT(*) FROM post_impressions WHERE post_id = p.id) / 3.0) DESC,
+							p.created_at DESC, p.id DESC
+						LIMIT ? OFFSET ?`
+					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, limit + 1, offset).all();
+					const rows = results || [];
+					const pageRows = rows.slice(0, limit);
+					const ids = pageRows.map((row) => Number(row.id));
+					return json({
+						ids,
+						has_more: rows.length > limit,
+						next_cursor: null,
+						next_offset: offset + ids.length,
+						use_offset_pagination: true,
+					});
+				}
+
 				if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/recommendation-profile$/)) {
 					const profileUserId = Number(pathname.split('/')[2]);
-					const [affinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
+					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
 						db.prepare('SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all(),
+						db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all().catch(() => ({ results: [] })),
 						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC LIMIT 500').bind(profileUserId).all(),
 						db.prepare(`SELECT post_id FROM (
 								(SELECT post_id, created_at FROM likes WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
@@ -3812,6 +4507,11 @@ export default {
 					]);
 					const affinities = (affinityRows.results || []).map((row) => ({
 						keyword: row.keyword,
+						score: Number(row.score) || 0,
+						updated_at: row.updated_at,
+					}));
+					const genreAffinities = (genreAffinityRows.results || []).map((row) => ({
+						genre: row.genre,
 						score: Number(row.score) || 0,
 						updated_at: row.updated_at,
 					}));
@@ -3838,6 +4538,7 @@ export default {
 					if (Array.isArray(parsedBlock)) blockedAuthors = parsedBlock.map(Number).filter(Number.isSafeInteger);
 					return json({
 						affinities,
+						genreAffinities,
 						follows,
 						extendedFollows,
 						reacted,
@@ -3934,29 +4635,67 @@ export default {
                 }
 				if (!q.trim()) return json({ ids: [], has_more: false, next_cursor: null });
 
-				const fetchLimit = Math.max(200, (offset + limit) * 3);
-				const { results } = decodedCursor
-					? await db.prepare(
-						'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?'
-					).bind(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, fetchLimit).all()
-					: (beforeId != null
-						? await db.prepare(
-							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?'
-						).bind(beforeId, fetchLimit).all()
-						: await db.prepare(
-							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
-						).bind(fetchLimit).all());
-
-				const rows = results || [];
+				// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
+				const relations = await getWorkerTagRelations(db);
+				const relatedWords = findRelatedWords(relations, q);
+				const cursorTier = decodedCursor && Number.isInteger(decodedCursor.position) ? decodedCursor.position : null;
+				const tiered = relatedWords.length > 0 || cursorTier != null;
 				const matched = [];
-				for (const row of rows) {
-					const content = String(row.content || '').toLowerCase();
-					const tags = normalizePostTags(row.tags);
-					if (
-						isFuzzyMatch(content, q, 0.8) ||
-						tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
-					) {
-						matched.push(row);
+				const matchedTiers = [];
+				if (tiered) {
+					const fetchLimit = Math.max(600, (offset + limit) * 5);
+					const { results } = await db.prepare(
+						'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
+					).bind(fetchLimit).all();
+					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
+					const effectiveCursorTier = cursorTier != null ? cursorTier : 0;
+					const tier0 = [];
+					const tier1 = [];
+					for (const row of results || []) {
+						if (beforeId != null && Number(row.id) >= beforeId) continue;
+						const viewText = extractViewContent(row.content || '').toLowerCase();
+						const tags = normalizePostTags(row.tags);
+						let tier = -1;
+						if (isFuzzyMatch(viewText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))) {
+							tier = 0;
+						} else if (relatedWords.some((word) => viewText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
+							tier = 1;
+						}
+						if (tier < 0) continue;
+						if (decodedCursor) {
+							if (tier < effectiveCursorTier) continue;
+							if (tier === effectiveCursorTier) {
+								const rowTime = new Date(row.created_at || 0).getTime();
+								if (rowTime > cursorTime || (rowTime === cursorTime && Number(row.id) >= decodedCursor.id)) continue;
+							}
+						}
+						(tier === 0 ? tier0 : tier1).push(row);
+					}
+					for (const row of tier0) { matched.push(row); matchedTiers.push(0); }
+					for (const row of tier1) { matched.push(row); matchedTiers.push(1); }
+				} else {
+					const fetchLimit = Math.max(200, (offset + limit) * 3);
+					const { results } = decodedCursor
+						? await db.prepare(
+							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?'
+						).bind(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, fetchLimit).all()
+						: (beforeId != null
+							? await db.prepare(
+								'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?'
+							).bind(beforeId, fetchLimit).all()
+							: await db.prepare(
+								'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
+							).bind(fetchLimit).all());
+					for (const row of results || []) {
+						const viewText = extractViewContent(row.content || '').toLowerCase();
+						const tags = normalizePostTags(row.tags);
+						if (
+							isFuzzyMatch(viewText, q, 0.8) ||
+							tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
+						) {
+							matched.push(row);
+							matchedTiers.push(0);
+						}
 					}
 				}
 
@@ -3971,11 +4710,15 @@ export default {
 					posts = ids.map((id) => postMap.get(Number(id))).filter(Boolean).map(normalizePostRow);
 				}
 				const lastMatched = matchedSlice.length > 0 ? matchedSlice[matchedSlice.length - 1] : null;
+				const lastTier = matchedSlice.length > 0 ? matchedTiers[offset + matchedSlice.length - 1] : null;
 				const nextCursor = matched.length > offset + limit && lastMatched
-					? (encodePostCursor(lastMatched) || ids[ids.length - 1])
+					? (encodePostCursor(lastMatched, tiered ? lastTier : null) || ids[ids.length - 1])
 					: null;
+				const tiers = {};
+				if (tiered) matchedSlice.forEach((row, i) => { tiers[Number(row.id)] = matchedTiers[offset + i]; });
 				return json({
 					ids,
+					...(tiered ? { tiers } : {}),
 					...(posts ? { posts } : {}),
 					has_more: matched.length > offset + limit,
 					next_cursor: nextCursor,
@@ -3987,33 +4730,81 @@ export default {
 				const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
 				if (!q.trim()) return json([]);
 
+				// 照合対象は表示本文とタグだけ。関連語の一致は後ろに置く。
+				const relations = await getWorkerTagRelations(db);
+				const relatedWords = findRelatedWords(relations, q);
 				const fetchLimit = Math.max(200, limit * 3);
 				const { results } = await db.prepare(
 					'SELECT * FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
 				).bind(fetchLimit).all();
 
-				const rows = results || [];
-				const matched = [];
-				for (const row of rows) {
-					const content = String(row.content || '').toLowerCase();
+				const tier0 = [];
+				const tier1 = [];
+				for (const row of results || []) {
+					const viewText = extractViewContent(row.content || '').toLowerCase();
 					const tags = normalizePostTags(row.tags);
 					if (
-						isFuzzyMatch(content, q, 0.8) ||
+						isFuzzyMatch(viewText, q, 0.8) ||
 						tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
 					) {
-						matched.push(normalizePostRow(row));
-						if (matched.length >= limit) break;
+						tier0.push(normalizePostRow(row));
+					} else if (relatedWords.length > 0
+						&& relatedWords.some((word) => viewText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
+						tier1.push(normalizePostRow(row));
 					}
 				}
 
-				return json(matched);
+				return json([...tier0, ...tier1].slice(0, limit));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reply-ids$/)) {
 				const parentPostId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
-				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
+				const popular = url.searchParams.get('order') === 'popular';
+				const related = url.searchParams.get('order') === 'related';
+				const decodedCursor = (popular || related) ? null : decodePostCursor(url.searchParams.get('cursor'));
 				const offset = !decodedCursor ? Number(url.searchParams.get('offset') || 0) : 0;
+
+				if (related) {
+					// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
+					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(parentPostId).first();
+					const targetTagsJson = JSON.stringify(targetRow ? normalizePostTags(targetRow.tags) : []);
+					const targetGenreIdsJson = JSON.stringify(targetRow ? normalizePostGenres(targetRow.genres).map((genre) => genre.id) : []);
+					const { results } = await db.prepare(
+						`SELECT p.id, p.created_at,
+							(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
+							(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres
+						FROM posts p
+						WHERE p.reply_to = ?
+						ORDER BY ((shared_tags * 2 + shared_genres) * 2
+							+ (SELECT COUNT(*) FROM post_impressions WHERE post_id = p.id) / 3.0) DESC,
+							p.created_at DESC, p.id DESC
+						LIMIT ? OFFSET ?`
+					).bind(targetTagsJson, targetGenreIdsJson, parentPostId, limit + 1, offset).all();
+					const rows = results || [];
+					const selectedRows = rows.slice(0, limit);
+					return json({
+						ids: selectedRows.map((r) => r.id),
+						has_more: rows.length > limit,
+						next_cursor: null,
+					});
+				}
+
+				if (popular) {
+					// 平均関与ユーザー数は post_impressions の行数 / 3 と単調なので、行数の降順で並べる。
+					const { results } = await db.prepare(
+						`SELECT id, created_at FROM posts WHERE reply_to = ?
+						 ORDER BY (SELECT COUNT(*) FROM post_impressions WHERE post_id = posts.id) DESC, created_at DESC, id DESC
+						 LIMIT ? OFFSET ?`
+					).bind(parentPostId, limit + 1, offset).all();
+					const rows = results || [];
+					const selectedRows = rows.slice(0, limit);
+					return json({
+						ids: selectedRows.map((r) => r.id),
+						has_more: rows.length > limit,
+						next_cursor: null,
+					});
+				}
 
 				const { results } = decodedCursor
 					? await db.prepare(
@@ -4148,12 +4939,14 @@ export default {
 
 				for (const row of results || []) {
 					const userId = row.user_id || 'anonymous';
-					const content = row.content || '';
+					const content = extractViewContent(row.content || '');
 					const hashtagMatches = content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || [];
 					const postHashtagForms = new Map();
 					for (const match of hashtagMatches) {
 						const rawTag = match.replace(/^[#＃]/, '');
 						if (rawTag.length <= 2) continue;
+						// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
+						if (/^\d+$/.test(rawTag)) continue;
 						const lowerTag = rawTag.toLowerCase();
 						if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
 					}
@@ -4334,7 +5127,10 @@ export default {
 					 WHERE user_id = ?
 					   AND json_valid(attachments)
 					   AND json_type(attachments) = 'array'
-					   AND json_array_length(attachments) > 0`
+					   AND EXISTS (
+							SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
+							WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
+					   )`
 				).bind(userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
@@ -4355,6 +5151,8 @@ export default {
 				if (type && (type === 'image' || type === 'video')) {
 					clauses.push("COALESCE(json_extract(attachment.value, '$.type'), 'file') = ?");
 					values.push(type);
+				} else {
+					clauses.push("COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')");
 				}
 				if (decodedCursor) {
 					if (decodedCursor.position != null) {
@@ -4422,10 +5220,12 @@ export default {
 				if (existing) {
 					await db.prepare('DELETE FROM likes WHERE user_id = ? AND post_id = ?').bind(userId, postId).run();
 					await adjustUserKeywordAffinities(db, userId, postId, -1);
+					await adjustUserGenreAffinities(db, userId, postId, -1);
 				} else {
 					const now = new Date().toISOString();
 					await db.prepare('INSERT INTO likes (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
 					await adjustUserKeywordAffinities(db, userId, postId, 1);
+					await adjustUserGenreAffinities(db, userId, postId, 1);
 				}
 				const countRow = await db.prepare('SELECT COUNT(*) as count FROM likes WHERE post_id = ?').bind(postId).first();
 				return json({ liked: !existing, count: Number(countRow?.count || 0) });
@@ -4459,10 +5259,12 @@ export default {
 				if (existing) {
 					await db.prepare('DELETE FROM stars WHERE user_id = ? AND post_id = ?').bind(userId, postId).run();
 					await adjustUserKeywordAffinities(db, userId, postId, -3);
+					await adjustUserGenreAffinities(db, userId, postId, -3);
 				} else {
 					const now = new Date().toISOString();
 					await db.prepare('INSERT INTO stars (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
 					await adjustUserKeywordAffinities(db, userId, postId, 3);
+					await adjustUserGenreAffinities(db, userId, postId, 3);
 				}
 				const countRow = await db.prepare('SELECT COUNT(*) as count FROM stars WHERE post_id = ?').bind(postId).first();
 				return json({ starred: !existing, count: Number(countRow?.count || 0) });
@@ -4512,6 +5314,7 @@ export default {
 				const body = await request.json();
 				const userId = Number(body.userId);
 				await adjustUserKeywordAffinities(db, userId, postId, -15);
+				await adjustUserGenreAffinities(db, userId, postId, -15);
 				await db.prepare(
 					`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
 					 VALUES (?, ?, 'not_interested', ?)
@@ -4572,10 +5375,11 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT u.id AS user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, r.created_at AS reposted_at FROM reposts r
-					 JOIN users u ON u.id = r.user_id WHERE r.post_id = ? ORDER BY r.created_at DESC LIMIT ?`
-				).bind(postId, limit).all();
+					 JOIN users u ON u.id = r.user_id WHERE r.post_id = ? ORDER BY r.created_at DESC LIMIT ? OFFSET ?`
+				).bind(postId, limit, offset).all();
 				return json((results || []).map((row) => ({
 					user_id: Number(row.user_id),
 					id: Number(row.user_id),
@@ -4587,6 +5391,13 @@ export default {
 					bio: row.bio,
 					reposted_at: row.reposted_at ?? null,
 				})));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts\/check$/)) {
+				const postId = Number(pathname.split('/')[2]);
+				const userId = Number(url.searchParams.get('userId'));
+				const row = await db.prepare('SELECT 1 AS hit FROM reposts WHERE post_id = ? AND user_id = ? LIMIT 1').bind(postId, userId).first();
+				return json({ exists: Boolean(row) });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts\/count$/)) {
@@ -4702,16 +5513,20 @@ export default {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
 					`SELECT id, member, unread FROM group_dms
-					 WHERE host_id = ? OR EXISTS (
+					 WHERE (host_id = ? OR EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
-					 )`,
-				).bind(userId, userId).all();
-				return json((results || []).map((row) => ({
+					 )) AND CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) > 0`,
+				).bind(userId, userId, String(userId)).all();
+				return json((results || []).map((row) => {
+					const unread = parseJsonSafe(row.unread, {});
+					const member = parseJsonSafe(row.member, []);
+					return {
 					id: row.id,
-					member: parseJsonSafe(row.member, []),
-					unread: parseJsonSafe(row.unread, {}),
-				})));
+					member,
+					accepted: Array.isArray(unread._accepted) ? unread._accepted.map(Number) : member.map(Number),
+					unread,
+				};}));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/group-dms\/([^/]+)$/)) {
@@ -4924,21 +5739,13 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/unread-counts$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
-					`SELECT id, member, unread FROM group_dms
-					 WHERE host_id = ? OR EXISTS (
+					`SELECT id, CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) AS unread_count FROM group_dms
+					 WHERE EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
 					 )`,
-				).bind(userId, userId).all();
-				const counts = [];
-				for (const r of results || []) {
-					const members = parseJsonSafe(r.member, []);
-					if (Array.isArray(members) && members.map(Number).includes(userId)) {
-						const unread = parseJsonSafe(r.unread, {});
-						counts.push({ dm_id: r.id, unread_count: Number(unread[String(userId)] || 0) });
-					}
-				}
-				return json(counts);
+				).bind(String(userId), userId).all();
+				return json((results || []).map((r) => ({ dm_id: r.id, unread_count: Number(r.unread_count || 0) })));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/unread-total$/)) {
@@ -5056,23 +5863,7 @@ export default {
 				const now = body.createdAt ? new Date(body.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = body.id != null && Number.isSafeInteger(Number(body.id)) && Number(body.id) > 0;
 
-				let createdId;
-				if (hasExplicitId) {
-					createdId = Number(body.id);
-					await db.prepare(
-						`INSERT INTO notifications (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`
-					).bind(createdId, userId, type, fromUserId, postId, target, message, now).run();
-				} else {
-					const res = await db.prepare(
-						`INSERT INTO notifications (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at)
-						 VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`
-					).bind(userId, type, fromUserId, postId, target, message, now).run();
-					createdId = res.meta.last_row_id;
-				}
-
-				const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(createdId).first();
-				return json(row ? {
+				const mapNotificationRow = (row) => (row ? {
 					id: Number(row.id),
 					userId: Number(row.user_id),
 					user_id: Number(row.user_id),
@@ -5082,26 +5873,103 @@ export default {
 					postId: row.post_id != null ? Number(row.post_id) : null,
 					post_id: row.post_id != null ? Number(row.post_id) : null,
 					target: parseJsonSafe(row.target, null),
+					actors: normalizeNotificationActors(row.actors),
+					actorCount: row.actor_count != null ? Number(row.actor_count) : null,
+					actor_count: row.actor_count != null ? Number(row.actor_count) : null,
 					message: row.message || null,
 					read: Boolean(row.read),
 					clicked: Boolean(row.clicked),
 					createdAt: row.created_at,
 					created_at: row.created_at,
 				} : null);
+
+				// いいね通知は同じポストへの既存の行に集約する。
+				if (!hasExplicitId && type === 'like' && postId != null && fromUserId != null) {
+					const existing = await db.prepare(
+						`SELECT * FROM notifications
+						 WHERE user_id = ? AND type = 'like' AND post_id = ?
+						 ORDER BY created_at DESC, id DESC
+						 LIMIT 1`
+					).bind(userId, postId).first();
+					if (existing) {
+						const previousActors = normalizeNotificationActors(existing.actors);
+						const previousCount = existing.actor_count != null
+							? Number(existing.actor_count)
+							: (previousActors.length || (existing.from_user_id != null ? 1 : 0));
+						const merged = mergeNotificationActors(
+							previousActors.length ? previousActors : (existing.from_user_id != null ? [Number(existing.from_user_id)] : []),
+							previousCount,
+							fromUserId,
+						);
+						await db.prepare(
+							`UPDATE notifications
+							 SET from_user_id = ?, actors = ?, actor_count = ?, read = 0, clicked = 0, created_at = ?
+							 WHERE id = ?`
+						).bind(fromUserId, JSON.stringify(merged.actors), merged.actorCount, now, Number(existing.id)).run();
+						const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(Number(existing.id)).first();
+						return json(mapNotificationRow(row));
+					}
+				}
+
+				let actors = null;
+				let actorCount = null;
+				if (body.actors != null || body.actorCount != null || body.actor_count != null) {
+					actors = normalizeNotificationActors(body.actors);
+					actorCount = Number(body.actorCount ?? body.actor_count);
+					if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
+				} else if (type === 'like' && fromUserId != null) {
+					actors = [fromUserId];
+					actorCount = 1;
+				}
+
+				let createdId;
+				if (hasExplicitId) {
+					createdId = Number(body.id);
+					await db.prepare(
+						`INSERT INTO notifications (id, user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+					).bind(createdId, userId, type, fromUserId, postId, target, message, now, actors ? JSON.stringify(actors) : null, actorCount).run();
+				} else {
+					const res = await db.prepare(
+						`INSERT INTO notifications (user_id, type, from_user_id, post_id, target, message, read, clicked, created_at, actors, actor_count)
+						 VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+					).bind(userId, type, fromUserId, postId, target, message, now, actors ? JSON.stringify(actors) : null, actorCount).run();
+					createdId = res.meta.last_row_id;
+				}
+
+				const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(createdId).first();
+				return json(mapNotificationRow(row));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/notifications$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 200);
 				const offset = Number(url.searchParams.get('offset') || 0);
+				const types = String(url.searchParams.get('types') || '').split(',').map((type) => type.trim()).filter(Boolean);
+				const fromUserIds = String(url.searchParams.get('from_user_ids') || '').split(',').map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+				const conditions = ['user_id = ?'];
+				const binds = [userId];
+				if (types.length) {
+					conditions.push(`type IN (${types.map(() => '?').join(', ')})`);
+					binds.push(...types);
+				}
+				if (fromUserIds.length) {
+					conditions.push(`(from_user_id IN (${fromUserIds.map(() => '?').join(', ')})
+						OR EXISTS (SELECT 1 FROM json_each(actors) WHERE value IN (${fromUserIds.map(() => '?').join(', ')})))`);
+					binds.push(...fromUserIds, ...fromUserIds);
+				}
+				binds.push(limit, offset);
 
 				const { results } = await db.prepare(
-					'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?'
-				).bind(userId, limit, offset).all();
+					`SELECT * FROM notifications WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+				).bind(...binds).all();
 
 				return json((results || []).map((r) => ({
 					...r,
 					target: parseJsonSafe(r.target, null),
+					actors: normalizeNotificationActors(r.actors),
+					actorCount: r.actor_count != null ? Number(r.actor_count) : null,
+					actor_count: r.actor_count != null ? Number(r.actor_count) : null,
 					read: Boolean(r.read),
 					clicked: Boolean(r.clicked),
 				})));
@@ -5122,7 +5990,15 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/notifications\/(\d+)$/)) {
 				const id = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT * FROM notifications WHERE id = ?').bind(id).first();
-				return json(row ? { ...row, target: parseJsonSafe(row.target, null), read: Boolean(row.read), clicked: Boolean(row.clicked) } : null);
+				return json(row ? {
+					...row,
+					target: parseJsonSafe(row.target, null),
+					actors: normalizeNotificationActors(row.actors),
+					actorCount: row.actor_count != null ? Number(row.actor_count) : null,
+					actor_count: row.actor_count != null ? Number(row.actor_count) : null,
+					read: Boolean(row.read),
+					clicked: Boolean(row.clicked),
+				} : null);
 			}
 
 			if (method === 'POST' && pathname.match(/^\/notifications\/(\d+)\/delete$/)) {
@@ -5140,6 +6016,16 @@ export default {
 					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/click-all$/)) {
 						const userId = Number(pathname.split('/')[2]);
 						await db.prepare('UPDATE notifications SET read = 1, clicked = 1 WHERE user_id = ? AND (read = 0 OR clicked = 0)').bind(userId).run();
+						return json({ success: true });
+					}
+
+					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/read-by-post$/)) {
+						const userId = Number(pathname.split('/')[2]);
+						const body = await request.json();
+						const postId = Number(body.postId);
+						if (Number.isSafeInteger(postId) && postId > 0) {
+							await db.prepare('UPDATE notifications SET read = 1, clicked = 1 WHERE user_id = ? AND (read = 0 OR clicked = 0) AND (post_id = ? OR post_id IN (SELECT id FROM posts WHERE reply_to = ? OR repost_to = ?))').bind(userId, postId, postId, postId).run();
+						}
 						return json({ success: true });
 					}
 
@@ -5175,7 +6061,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/push-subscriptions$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT endpoint, expiration_time, p256dh, auth, session_token FROM push_subscriptions WHERE user_id = ?').bind(userId).all();
+				const { results } = await db.prepare('SELECT endpoint, expiration_time, p256dh, auth, session_token FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
 				return json((results || []).map((r) => ({
 					endpoint: r.endpoint,
 					expirationTime: r.expiration_time ? Number(r.expiration_time) : null,
@@ -5429,25 +6315,27 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/quotes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT p.*
 					 FROM posts p
 					 WHERE p.repost_to = ? AND p.content != ''
-					 ORDER BY p.created_at DESC LIMIT ?`
-				).bind(postId, limit).all();
+					 ORDER BY p.created_at DESC LIMIT ? OFFSET ?`
+				).bind(postId, limit, offset).all();
 				return json((results || []).map(normalizePostRow));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/likes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT u.id AS user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, l.created_at AS liked_at
 					 FROM likes l
 					 JOIN users u ON u.id = l.user_id
 					 WHERE l.post_id = ?
-					 ORDER BY l.created_at DESC LIMIT ?`
-				).bind(postId, limit).all();
+					 ORDER BY l.created_at DESC LIMIT ? OFFSET ?`
+				).bind(postId, limit, offset).all();
 				return json((results || []).map((row) => ({
 					user_id: Number(row.user_id),
 					id: Number(row.user_id),
@@ -5583,10 +6471,11 @@ export default {
 				return json({version:Number(note.results[0].rating_version),ratings:ratings.results.map(row=>({userId:Number(row.user_id),helpful:Boolean(row.helpful),weight:Number(row.weight),revision:row.vote_legacy||row.revision==null?null:Number(row.revision),castAt:row.vote_legacy?null:row.cast_at,createdAt:row.created_at,updatedAt:row.updated_at})),admissions:admissions.results.map(row=>({noteId,userId:Number(row.user_id),revision:Number(row.revision),admittedAt:row.admitted_at,authorized:Boolean(row.authorized),weight:Number(row.weight),evidenceRef:row.evidence_ref,relationManifest:parseJsonMaybe(row.relation_manifest,null),legacy:Boolean(row.legacy)}))});
 			}
 			if (method === 'POST' && pathname === '/community-notes/by-posts') {
-				const body=await request.json(); const ids=[...new Set((body.ids || []).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0))].slice(0,100);
+				const body=await request.json(); const ids=[...new Set((body.ids || []).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0))];
+				const currentUserId=body.currentUserId != null ? Number(body.currentUserId) : null;
 				if (!ids.length) return json([]);
-				const rows=await db.prepare(`SELECT * FROM community_notes WHERE post_id IN (${ids.map(()=>'?').join(',')})`).bind(...ids).all();
-				return json(await Promise.all(rows.results.map(n=>formatCommunityNoteRow(n))));
+				const rows=await db.prepare(`SELECT * FROM community_notes WHERE post_id IN (${ids.map(()=>'?').join(',')}) ORDER BY created_at DESC`).bind(...ids).all();
+				return json(await formatCommunityNoteRows(rows.results, currentUserId));
 			}
 			if (method === 'GET' && /^\/posts\/\d+\/positive-users$/.test(pathname)) {
 				const id=Number(pathname.split('/')[2]);
@@ -5618,10 +6507,7 @@ export default {
 				return (results || []).map((r) => ({ side: r.side, code: r.code }));
 			}
 
-			async function formatCommunityNoteRow(note, currentUserId = null) {
-				if (!note) return null;
-				const summary = await communityNoteRatingsSummary(Number(note.id), currentUserId);
-				const tags = await communityNoteTagRows(Number(note.id));
+			function shapeCommunityNoteRow(note, summary, tags) {
 				const sources = parseJsonMaybe(note.sources, []);
 				return {
 					id: Number(note.id),
@@ -5640,6 +6526,38 @@ export default {
 					myRating: summary.myRating,
 					reasons: tags,
 				};
+			}
+
+			async function formatCommunityNoteRow(note, currentUserId = null) {
+				if (!note) return null;
+				const summary = await communityNoteRatingsSummary(Number(note.id), currentUserId);
+				const tags = await communityNoteTagRows(Number(note.id));
+				return shapeCommunityNoteRow(note, summary, tags);
+			}
+
+			async function formatCommunityNoteRows(notes, currentUserId = null) {
+				const list = (notes || []).filter(Boolean);
+				if (!list.length) return [];
+				const noteIds = list.map((n) => Number(n.id));
+				const placeholders = noteIds.map(() => '?').join(',');
+				const [ratingRows, tagRows] = await db.batch([
+					db.prepare(`SELECT note_id, helpful, user_id FROM note_ratings WHERE note_id IN (${placeholders})`).bind(...noteIds),
+					db.prepare(`SELECT note_id, side, code FROM note_reason_tags WHERE note_id IN (${placeholders})`).bind(...noteIds),
+				]);
+				const summaries = new Map(noteIds.map((id) => [id, { helpfulCount: 0, totalRatingCount: 0, myRating: null }]));
+				for (const r of ratingRows.results || []) {
+					const entry = summaries.get(Number(r.note_id));
+					if (!entry) continue;
+					entry.totalRatingCount += 1;
+					if (Number(r.helpful) === 1 || r.helpful === true) entry.helpfulCount += 1;
+					if (currentUserId != null && Number(r.user_id) === Number(currentUserId)) entry.myRating = (Number(r.helpful) === 1 || r.helpful === true);
+				}
+				const tagsByNote = new Map(noteIds.map((id) => [id, []]));
+				for (const r of tagRows.results || []) {
+					const entry = tagsByNote.get(Number(r.note_id));
+					if (entry) entry.push({ side: r.side, code: r.code });
+				}
+				return list.map((note) => shapeCommunityNoteRow(note, summaries.get(Number(note.id)), tagsByNote.get(Number(note.id))));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/engaged-users$/)) {
@@ -5759,7 +6677,9 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/notes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
-				const { results: notes } = await db.prepare('SELECT * FROM community_notes WHERE post_id = ? ORDER BY created_at DESC').bind(postId).all();
+				const noteLimit = Math.min(Math.max(Number(url.searchParams.get('limit') || 100), 1), 1000);
+				const noteOffset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+				const { results: notes } = await db.prepare('SELECT * FROM community_notes WHERE post_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(postId, noteLimit, noteOffset).all();
 				const out = [];
 				for (const n of notes || []) {
 					out.push(await formatCommunityNoteRow(n, currentUserId));
@@ -5919,6 +6839,11 @@ export default {
 				const binds = [];
 				if (noteId != null) { sql += ' AND note_id = ?'; binds.push(noteId); }
 				if (userId != null) { sql += ' AND user_id = ?'; binds.push(userId); }
+				const noteIdsParam = url.searchParams.get('noteIds');
+				if (noteIdsParam) {
+					const noteIds = noteIdsParam.split(',').map(Number).filter(Number.isSafeInteger);
+					if (noteIds.length) { sql += ` AND note_id IN (${noteIds.map(() => '?').join(',')})`; binds.push(...noteIds); }
+				}
 				const { results } = await db.prepare(sql).bind(...binds).all();
 				const out = (results || []).map((r) => ({ noteId: Number(r.note_id), userId: Number(r.user_id), tier: Number(r.tier), notified: Boolean(r.notified), createdAt: r.created_at ?? null }));
 				return json(out);
@@ -5942,6 +6867,16 @@ export default {
 					await db.prepare('DELETE FROM note_distribution WHERE note_id = ? AND user_id = ?').bind(noteId, userId).run();
 				}
 				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/users/common-follows') {
+				const body = await request.json();
+				const u1 = Number(body.userId);
+				const u2 = Number(body.authorId ?? body.otherUserId);
+				const { results } = await db.prepare('SELECT f1.following_id FROM follows f1 JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = ? WHERE f1.follower_id = ?').bind(u2, u1).all();
+				const c1 = await db.prepare('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?').bind(u1).first();
+				const c2 = await db.prepare('SELECT COUNT(*) AS c FROM follows WHERE follower_id = ?').bind(u2).first();
+				return json({ commonIds: (results || []).map((r) => Number(r.following_id)).filter(Number.isSafeInteger), userCount: Number(c1?.c || 0), authorCount: Number(c2?.c || 0) });
 			}
 
 			if (method === 'GET' && pathname === '/shared-group-membership') {

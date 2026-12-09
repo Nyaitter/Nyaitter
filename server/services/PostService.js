@@ -1,5 +1,6 @@
 const { extractViewContent } = require('../utils/viewContent');
 const { updateUserReaction } = require('../utils/UserReactionCache');
+const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { generateAttachmentId, isValidAttachmentId } = require('../utils/attachments');
 
 class PostService {
@@ -15,7 +16,7 @@ class PostService {
    * - アップロード済みファイル: { id, key, type, name }
    * - 投票: { id, type: 'poll' }。集計データへの参照 poll_id は作成後に付く。
    */
-  async createPost({ userId, content, viewContent = null, tags = [], tagsGeneratedAt = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
+  async createPost({ userId, content, viewContent = null, tags = [], genres = [], tagsGeneratedAt = null, extractionVersion = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
     const attachmentData = [];
     const uploadedKeys = [];
     const usedAttachmentIds = new Set();
@@ -38,11 +39,15 @@ class PostService {
 
         // 先に /uploads で所有者検証済みのファイルは、key の参照だけで投稿へ関連付ける。
         if (att.key) {
+          const type = att.type || (att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'));
           attachmentData.push({
             id: takeAttachmentId(att),
             key: att.key,
-            type: att.type || (att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file')),
+            type,
             name: att.name || att.fileName || '添付ファイル',
+            ...(type === 'image' && Number.isInteger(att.width) && att.width > 0 && Number.isInteger(att.height) && att.height > 0
+              ? { width: att.width, height: att.height }
+              : {}),
             ...(att.mask ? { mask: true } : {}),
           });
           continue;
@@ -64,6 +69,9 @@ class PostService {
           key: uploaded.id,
           type: att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'),
           name: att.fileName,
+          ...(Number.isInteger(uploaded.width) && uploaded.width > 0 && Number.isInteger(uploaded.height) && uploaded.height > 0
+            ? { width: uploaded.width, height: uploaded.height }
+            : {}),
           ...(att.mask ? { mask: true } : {}),
         });
       }
@@ -74,7 +82,9 @@ class PostService {
         viewContent: normalizedViewContent,
         view_content: normalizedViewContent,
         tags,
+        genres,
         tagsGeneratedAt,
+        extractionVersion,
         attachments: attachmentData.length > 0 ? attachmentData : null,
         mask,
         maskReason: maskReason ?? mask_reason ?? null,
@@ -124,6 +134,10 @@ class PostService {
 
     const result = await this.db.toggleLike(userId, postId);
     updateUserReaction(this.db,userId,postId,'like',result.liked);
+    timelineCacheManager.updatePostMetrics(postId, {
+      like_count: result.count,
+      likeCount: result.count,
+    });
     await require('./ReputationService').syncPostTrust(this.db,postId);
     return result;
   }
@@ -141,6 +155,10 @@ class PostService {
     }
     const result = await this.db.toggleStar(userId, postId);
     updateUserReaction(this.db,userId,postId,'star',result.starred);
+    timelineCacheManager.updatePostMetrics(postId, {
+      star_count: result.count,
+      starCount: result.count,
+    });
     await require('./ReputationService').syncPostTrust(this.db,postId);
     return result;
   }

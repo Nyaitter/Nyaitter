@@ -64,7 +64,7 @@ function createRateLimiter(options = {}) {
     let effectiveMax=max; let rules=null;
     try {
       if (options.resolvePrincipal && !req.user && req.app?.locals?.dbAdapter) req.user=await require('./auth').getAuthenticatedPrincipal(req);
-      if (req.user && category!=='auth') {
+      if (req.user && category!=='auth' && category!=='authAttempt') {
         const reputation=require('../services/ReputationService');
         rules=req.trustPolicy || await reputation.effectivePolicy(req.app.locals.dbAdapter,req.user);
         req.trustPolicy=rules;
@@ -138,10 +138,17 @@ const authLimiter = createRateLimiter({
   windowMs: config.rateLimit?.auth?.windowMs,
   max: config.rateLimit?.auth?.max || 20,
 });
+const authAttemptLimiter = createRateLimiter({
+  category: 'authAttempt',
+  keyGenerator: req => `ip:${getClientIp(req)}`,
+  windowMs: config.rateLimit?.authAttempt?.windowMs,
+  max: config.rateLimit?.authAttempt?.max || 10,
+});
 
 module.exports = {
   createRateLimiter,
   generalLimiter,
   authLimiter,
+  authAttemptLimiter,
   getClientIp,
 };
