@@ -174,6 +174,74 @@ test('D-Low: protectedStatus のキー漏れ対策', () => {
   assert.deepEqual(publicSettings({ TrustScore: 5, bio: 'hi' }), { bio: 'hi' });
 });
 
+// canRead 用の最小フェイク。閲覧者単位の取得回数を数える。
+function makeCanReadDb() {
+  const post = { id: 10, userId: POST_AUTHOR, createdAt: '2026-01-01T00:00:00.000Z' };
+  const users = new Map([
+    [1, { id: 1, settings: {}, block: [] }],
+    [2, { id: 2, settings: {}, block: [] }],
+    [3, { id: 3, settings: {}, block: [] }],
+    [4, { id: 4, settings: {}, block: [] }],
+    [NOTE_AUTHOR, { id: NOTE_AUTHOR, settings: {}, block: [4] }],
+    [POST_AUTHOR, { id: POST_AUTHOR, settings: {}, block: [] }],
+  ]);
+  const notes = {
+    pub: { id: 1, postId: 10, userId: NOTE_AUTHOR, status: 'public' },
+    lim: { id: 2, postId: 10, userId: NOTE_AUTHOR, status: 'limited' },
+    rev: { id: 3, postId: 10, userId: NOTE_AUTHOR, status: 'review' },
+    rej: { id: 4, postId: 10, userId: NOTE_AUTHOR, status: 'rejected' },
+  };
+  // 閲覧者1はエンゲージ済みで関連サンプルを通過し、閲覧者3は通過せず候補選択へ進むキーを選ぶ。
+  const findKey = (note, uid, wantBelow, rate) => {
+    for (let i = 0; i < 100000; i++) {
+      const key = `test-key-${i}`;
+      if ((notesService.sample(note, uid, key) < rate) === wantBelow) return key;
+    }
+    throw new Error('key not found');
+  };
+  const keys = new Map([[1, findKey(notes.lim, 1, true, 0.25)], [3, findKey(notes.lim, 3, false, 0.5)]]);
+  const counts = new Map();
+  const track = (name, key) => counts.set(`${name}:${key}`, (counts.get(`${name}:${key}`) || 0) + 1);
+  const db = {
+    async getPostById() { return post; },
+    async getUserById(id) { track('getUserById', id); return users.get(Number(id)) || null; },
+    async getUsersByIds(ids) { return ids.map((id) => users.get(Number(id))).filter(Boolean); },
+    async getFollowRelationshipSnapshot() { return { followingIds: new Set(), followerIds: new Set() }; },
+    async getRatingsSummary(noteId, userId) {
+      const rated = (Number(noteId) === 2 || Number(noteId) === 4) && Number(userId) === 2;
+      return { myRating: rated ? true : null };
+    },
+    async hasUserEngagedWithPost(postId, userId) { return [1, 3].includes(Number(userId)); },
+    async listEngagedUsersByPostPage(postId, { afterUserId = 0 } = {}) { return [1, 3].filter((id) => id > Number(afterUserId)); },
+    async getReputationProfile(userId) { track('getReputationProfile', userId); return {}; },
+    async getNoteSelectionKeys(ids) { if (ids.length === 1) track('getNoteSelectionKeys', ids[0]); return Object.fromEntries(ids.map((id) => [id, keys.get(Number(id)) || 'fixed-key'])); },
+    async getSharedGroupMembership() { return { total: 0 }; },
+    async getCommonFollowData() { return { commonIds: [], userCount: 0, authorCount: 0 }; },
+  };
+  return { db, post, notes, counts };
+}
+
+test('canRead: リクエスト共有キャッシュでも判定が一致し、閲覧者単位の取得が重複しない', async () => {
+  const { db, post, notes, counts } = makeCanReadDb();
+  const viewers = [1, 2, 3, 4, NOTE_AUTHOR, 999];
+  const noteList = Object.values(notes);
+  const plain = [];
+  for (const note of noteList) for (const uid of viewers) plain.push(await notesService.canRead(db, note, uid, post));
+  const plainProfile = counts.get('getReputationProfile:1') || 0;
+  const plainKeys = counts.get('getNoteSelectionKeys:1') || 0;
+  const plainUserFetches = counts.get('getUserById:1') || 0;
+  assert.ok(plainProfile >= 2 && plainKeys >= 2);
+  counts.clear();
+  const cache = notesService.createReadCache();
+  const cached = [];
+  for (const note of noteList) for (const uid of viewers) cached.push(await notesService.canRead(db, note, uid, post, cache));
+  assert.deepEqual(cached, plain);
+  assert.equal(counts.get('getReputationProfile:1'), 1);
+  assert.equal(counts.get('getNoteSelectionKeys:1'), 1);
+  // 閲覧者自身の取得も、候補選択内の個別判定を除けば投稿単位で共有され、単発実行より減る。
+  assert.ok((counts.get('getUserById:1') || 0) < plainUserFetches);
+});
+
 test('統合: 公開・却下の reputation イベントは trust ディメンションに一本化される', async () => {
   const helpfulVotes = [
     { userId: 1, helpful: true, castAt: '2026-01-02T00:00:00.000Z' },

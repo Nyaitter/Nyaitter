@@ -73,19 +73,38 @@ async function cachedValue(cache,key,load) {
   return cache.get(key);
 }
 
-async function canRead(db,note,userId,post=null) {
+// 1リクエスト内の canRead 群で共有する取得キャッシュを作る。
+// 閲覧者・投稿・ノート著者はリクエスト中は不変として、重複取得だけを省く。
+function createReadCache() {
+  return {users:new Map(),viewable:new Map(),blocks:new Map(),engaged:new Map(),profiles:new Map(),follows:new Map(),shared:new Map(),selectionKeys:new Map()};
+}
+
+async function canRead(db,note,userId,post=null,cache=null) {
   const uid=Number(userId);
   if (!note || !Number.isSafeInteger(uid) || uid<=0) return false;
+  if (cache) for (const key of ['users','viewable','blocks','engaged']) cache[key] ||= new Map();
   post ||= await db.getPostById(note.postId);
-  if (!await db.getUserById(uid)) return false;
-  if (!post || !await canViewPost(db,post,userId) || await hasBlockRelationship(db,userId,note.userId)) return false;
+  if (!await cachedValue(cache?.users,uid,()=>db.getUserById(uid))) return false;
+  if (!post) return false;
+  const postId=Number(note.postId);
+  const viewable=Number.isSafeInteger(postId)
+    ? await cachedValue(cache?.viewable,`${postId}:${uid}`,()=>canViewPost(db,post,userId))
+    : await canViewPost(db,post,userId);
+  if (!viewable) return false;
+  const authorId=Number(note.userId);
+  const blocked=Number.isSafeInteger(authorId)
+    ? await cachedValue(cache?.blocks,`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`,()=>hasBlockRelationship(db,userId,note.userId))
+    : await hasBlockRelationship(db,userId,note.userId);
+  if (blocked) return false;
   if (Number(note.userId)===Number(userId) || note.status==='public') return true;
   const rated=(await db.getRatingsSummary(note.id,userId)).myRating!==null;
   if (note.status==='rejected') return rated;
   if (!['limited','review'].includes(note.status)) return false;
   if (rated) return true;
-  const engaged=await isUserEngagedWithPost(db,note.postId,uid);
-  if (await computeNoteRelevance(db,note,uid,engaged)) return true;
+  const engaged=Number.isSafeInteger(postId)
+    ? await cachedValue(cache?.engaged,`${postId}:${uid}`,()=>isUserEngagedWithPost(db,note.postId,uid))
+    : await isUserEngagedWithPost(db,note.postId,uid);
+  if (await computeNoteRelevance(db,note,uid,engaged,null,null,cache)) return true;
   // 通知の最低一人選択も、保存済みシードではなく現在の閲覧条件から再計算する。
   if (!engaged) return false;
   try {
@@ -104,7 +123,7 @@ async function computeNoteRelevance(db,note,userId,engaged=false,review=null,sel
   const coverage=policy.trust[trustRank(profile,policy)].noteVisibility;
   const baseRate=engaged?(review?policy.notes.reviewEngagedRate:policy.notes.engagedRate):(review?policy.notes.reviewIncidentalRate:policy.notes.incidentalRate);
   const rate=baseRate+(1-baseRate)*coverage;
-  selectionKey ||= (await db.getNoteSelectionKeys([userId]))[userId];
+  if (!selectionKey) selectionKey=await cachedValue(cache?.selectionKeys,Number(userId),async()=>(await db.getNoteSelectionKeys([userId]))[userId]);
   if (!selectionKey || sample(note,userId,selectionKey)>=rate) return false;
   const limit=review?policy.notes.reviewRelevanceLimit:policy.notes.relevanceLimit;
   const maxRelevance=1+sharedGroupRelevance;
@@ -497,4 +516,4 @@ function publicNote(note) {
   return value;
 }
 
-module.exports={sample,relevance,canRead,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,evaluate,deleteNote,publicNote};
+module.exports={sample,relevance,canRead,createReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,evaluate,deleteNote,publicNote};

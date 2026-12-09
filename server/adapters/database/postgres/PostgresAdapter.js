@@ -9456,19 +9456,27 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (noteRows.length === 0) return byPost;
 		const noteIds = noteRows.map((r) => Number(r.id));
 		const tags = await this._reasonTagsForNotes(noteIds);
-		const { rows: ratingRows } = await this.pool.query(
-			'SELECT note_id, helpful, user_id FROM note_ratings WHERE note_id = ANY($1::int[])',
+		const { rows: aggRows } = await this.pool.query(
+			'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
 			[noteIds],
 		);
 		const byNote = new Map();
 		for (const id of noteIds) byNote.set(id, { helpfulCount: 0, totalRatingCount: 0, myRating: null });
-		for (const rr of ratingRows) {
-			const nid = Number(rr.note_id);
-			const entry = byNote.get(nid);
+		for (const rr of aggRows) {
+			const entry = byNote.get(Number(rr.note_id));
 			if (!entry) continue;
-			entry.totalRatingCount += 1;
-			if (rr.helpful === true) entry.helpfulCount += 1;
-			if (currentUserId != null && Number(rr.user_id) === Number(currentUserId)) entry.myRating = Boolean(rr.helpful);
+			entry.totalRatingCount = Number(rr.total) || 0;
+			entry.helpfulCount = Number(rr.helpful) || 0;
+		}
+		if (currentUserId != null) {
+			const { rows: myRows } = await this.pool.query(
+				'SELECT note_id, helpful FROM note_ratings WHERE note_id = ANY($1::int[]) AND user_id = $2',
+				[noteIds, Number(currentUserId)],
+			);
+			for (const rr of myRows) {
+				const entry = byNote.get(Number(rr.note_id));
+				if (entry) entry.myRating = Boolean(rr.helpful);
+			}
 		}
 		const formatted = await Promise.all(noteRows.map((r) => this._formatNote(r, byNote.get(Number(r.id)), tags, currentUserId)));
 		for (let i = 0; i < noteRows.length; i += 1) {
