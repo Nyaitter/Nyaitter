@@ -330,12 +330,17 @@ function distributeTimelineInBackground(db,postIds,userId) {
   });
 }
 
-async function distributeTimeline(db,postIds,userId) {
-  if (!userId || !postIds.length) return;
+async function distributeTimeline(db,postIdsOrPosts,userId) {
+  if (!userId || !postIdsOrPosts.length) return;
+  const providedPosts=(postIdsOrPosts || []).filter(p=>p && typeof p==='object');
+  const hasProvidedPosts=providedPosts.length>0 && providedPosts.length===postIdsOrPosts.length;
+  const postIds=hasProvidedPosts ? providedPosts.map(p=>Number(p.id)) : postIdsOrPosts;
   const notes=await db.listNotesForPosts(postIds.slice(0,100));
   if (!notes.length) return;
   const key=(await db.getNoteSelectionKeys([userId]))[userId];
-  const posts=new Map((await db.getPostsByIds(postIds)).map(p=>[Number(p.id),p]));
+  const posts=hasProvidedPosts
+    ? new Map(providedPosts.map(p=>[Number(p.id),p]))
+    : new Map((await db.getPostsByIds(postIds)).map(p=>[Number(p.id),p]));
   const engaged=new Map();
   const noteIdsForExisting=notes.map(n=>Number(n.id)).filter(Number.isSafeInteger);
   const bulkExisting=typeof db.listNoteDistributionsByUserForNotes==='function';

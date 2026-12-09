@@ -415,7 +415,7 @@ router.get({
 		if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
 		}
-		distributeTimelineInBackground(db,enriched.map(p=>Number(p.id)),currentUserId);
+		distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 		res.json({
 			posts: enriched,
 			has_more: !!has_more,
@@ -604,7 +604,7 @@ router.get({
 				knownViewer,
 				visibilityContext,
 			);
-			distributeTimelineInBackground(db,posts.map(p=>Number(p.id)),currentUserId);
+			distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 			res.json({ posts, has_next: has_more, next_cursor });
 	} catch (err) {
 		console.error('[posts] recommended error:', err);
@@ -819,7 +819,7 @@ router.get({
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
-		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,posts.map(p=>Number(p.id)),currentUserId);
+		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,discoveredPosts || posts.map(p=>Number(p.id)),currentUserId);
 		const contextUsers = isLightPayload() ? [] : Array.from(postContext.authors.values());
 
 		const payload = {

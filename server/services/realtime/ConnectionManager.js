@@ -138,6 +138,7 @@ class ConnectionManager {
     this.sessionHashBySocket.delete(socket);
     if (sockets.size === 0) {
       this.connectionsByUser.delete(normalizedUserId);
+      this.lastActivityByUser.delete(normalizedUserId);
     }
 
     // 切断されたソケットがボイス在室状態に残っていたら、その場で在室解除して配信する。
@@ -809,9 +810,11 @@ class ConnectionManager {
     let usersById = new Map();
     try {
       const userIds = [authorId, ...recipientIds];
-      const users = typeof dbAdapter.getUsersByIds === 'function'
-        ? await dbAdapter.getUsersByIds(userIds)
-        : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId)));
+      const users = typeof dbAdapter.getUsersBlockListsByIds === 'function'
+        ? await dbAdapter.getUsersBlockListsByIds(userIds)
+        : (typeof dbAdapter.getUsersByIds === 'function'
+          ? await dbAdapter.getUsersByIds(userIds)
+          : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId))));
       usersById = new Map(
         (users || [])
           .filter(Boolean)
@@ -878,9 +881,11 @@ class ConnectionManager {
     let usersById = new Map();
     try {
       const userIds = [authorId, ...recipientIds];
-      const users = typeof dbAdapter.getUsersByIds === 'function'
-        ? await dbAdapter.getUsersByIds(userIds)
-        : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId)));
+      const users = typeof dbAdapter.getUsersBlockListsByIds === 'function'
+        ? await dbAdapter.getUsersBlockListsByIds(userIds)
+        : (typeof dbAdapter.getUsersByIds === 'function'
+          ? await dbAdapter.getUsersByIds(userIds)
+          : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId))));
       usersById = new Map(
         (users || [])
           .filter(Boolean)

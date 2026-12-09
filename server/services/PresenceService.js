@@ -15,7 +15,9 @@ async function getPresenceForUsers(db, realtime, userIds) {
 		.filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 100);
 	const result = {};
 	if (ids.length === 0) return result;
-	const users = await db.getUsersByIds(ids);
+	const users = typeof db.getUsersPresenceByIds === 'function'
+		? await db.getUsersPresenceByIds(ids)
+		: await db.getUsersByIds(ids);
 	const byId = new Map((users || []).map((user) => [Number(user.id), user]));
 	const states = typeof realtime?.getPresenceStates === 'function'
 		? realtime.getPresenceStates(ids, config.presence.afkThresholdMs)
