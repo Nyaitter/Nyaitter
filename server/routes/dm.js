@@ -10,6 +10,8 @@ const config = require('../config');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters } = require('../utils/nyarkdown');
+const { decodeBase64File } = require('../utils/attachments');
+const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 
 const router = api.createRouter({
 	tag: 'dm',
@@ -217,7 +219,15 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 	};
 }
 
-function validatedDmAttachments(message) {
+function isOwnedDmAttachmentKey(key, userId) {
+	try {
+		return isOwnedAttachmentKey(key, userId);
+	} catch (_) {
+		return false;
+	}
+}
+
+function validatedDmAttachments(message, userId) {
 	if (message.attachments === undefined) return undefined;
 	if (!Array.isArray(message.attachments)) {
 		throw new Error('attachments must be an array');
@@ -228,6 +238,20 @@ function validatedDmAttachments(message) {
 	for (const attachment of message.attachments) {
 		if (!attachment || typeof attachment !== 'object' || Array.isArray(attachment)) {
 			throw new Error('Invalid attachment');
+		}
+		if (attachment.data !== undefined) {
+			// 投稿と同じ検証を通す。
+			normalizeContentType(attachment.contentType);
+			decodeBase64File(attachment.data);
+			continue;
+		}
+		// DM では保存先キーが id に入る形と key に入る形の両方がある。
+		// どちらでも参照先は送信者自身のファイルでなければならない（投稿と同じ規則）。
+		const reference = typeof attachment.key === 'string' && attachment.key
+			? attachment.key
+			: (typeof attachment.id === 'string' ? attachment.id : null);
+		if (!reference || !isOwnedDmAttachmentKey(reference, userId)) {
+			throw new Error('Attachment does not belong to the current user');
 		}
 	}
 	return message.attachments;
@@ -240,7 +264,7 @@ function normalizeClientMessage(message, userId) {
 	if (message.type === 'system') {
 		throw new Error('System messages cannot be sent by users');
 	}
-	const attachments = validatedDmAttachments(message);
+	const attachments = validatedDmAttachments(message, userId);
 	if (message.reply_to !== undefined && (typeof message.reply_to !== 'string' || !message.reply_to.trim() || message.reply_to.length > config.limits.dmReplyToLength || message.reply_to !== message.reply_to.trim())) {
 		throw new Error('Invalid reply_to');
 	}
@@ -450,7 +474,7 @@ function validateMessageHistoryUpdate(existingMessages, requestedMessages, userI
 		if (!original.e2e && message.content !== undefined && typeof message.content !== 'string') {
 			throw new Error('Invalid message content');
 		}
-		validatedDmAttachments(message);
+		validatedDmAttachments(message, userId);
 		const content = String(message.content || '').trim();
 		if (content && !message.e2e && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 			throw new Error(lengthError('DM content', config.limits.dmContentLength));
@@ -1386,6 +1410,15 @@ router.delete({
 		if (typeof db.getGroupDmMessageIndex === 'function'
 			&& await db.getGroupDmMessageIndex(dmId, messageId) < 0) {
 			return res.status(404).json({ error: 'Message not found' });
+		}
+		// 行単位の削除に対応するアダプタでは、全履歴の読み戻しと全置換を避ける。
+		if (typeof db.deleteGroupDmMessage === 'function') {
+			const result = await db.deleteGroupDmMessage(dmId, messageId, userId, dmState(meta));
+			if (!result || result.error) {
+				if (result?.error === 'conflict') return res.status(409).json({ error: 'DM changed; reload and retry' });
+				return res.status(404).json({ error: 'Message not found' });
+			}
+			return res.json({ success: true });
 		}
 		const dm = structuredClone(await db.getGroupDm(dmId));
 		// 存在と所有の区別が付かないよう、この経路の失敗はすべて同じ応答にする。

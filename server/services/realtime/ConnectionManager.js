@@ -343,6 +343,18 @@ class ConnectionManager {
     return [];
   }
 
+  /** スペースの全ボイスチャンネルから対象ユーザーを退出させる。 */
+  leaveAllSpaceVoice(userId, spaceId) {
+    const prefix = `${spaceId}:`;
+    for (const key of [...this.spaceVoiceRosters.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      const channelId = key.slice(prefix.length);
+      if (this.spaceVoiceRosters.get(key)?.has(Number(userId))) {
+        this.leaveSpaceVoice(userId, spaceId, channelId);
+      }
+    }
+  }
+
   /** ミュート・スピーカーオフの状態を在室者全員に通知する。 */
   updateSpaceVoiceState(userId, spaceId, channelId, { muted, deafened }) {
     const normalizedUserId = Number(userId);

@@ -37,6 +37,11 @@ function isMissingGroupDmSummaryColumn(error) {
 		|| /column .*latest_message.* does not exist/i.test(error?.message || '');
 }
 
+// LIKE パターン内のワイルドカード（% と _）とエスケープ文字自体を無効化する。
+function escapeLikePattern(value) {
+	return String(value).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 // 簡易検索のタグ照合先。基本は検索用テキストで、要素単位の部分一致と等価になる。
 // JSON 表記そのものに当たってしまう語と、区切り内の空白に当たる空白だけの語は従来形で判定する。
 function simpleTagMatchColumn(word) {
@@ -3011,7 +3016,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const clauses = ['g.deleted_at IS NULL', 'g.visibility = ANY($1::text[])'];
 		const normalizedQuery = String(query || '').trim().toLowerCase();
 		if (normalizedQuery) {
-			values.push(`%${normalizedQuery}%`);
+			values.push(`%${escapeLikePattern(normalizedQuery)}%`);
 			clauses.push(`(LOWER(g.name) LIKE $${values.length} OR LOWER(g.description) LIKE $${values.length})`);
 		}
 		values.push(safeLimit, safeOffset);
@@ -3509,7 +3514,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const normalizedQuery = String(query || '').trim().toLowerCase();
 		if (!normalizedQuery && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
-		const values = searchFilters ? [Number(userId)] : [Number(userId), `%${normalizedQuery}%`];
+		const values = searchFilters ? [Number(userId)] : [Number(userId), `%${escapeLikePattern(normalizedQuery)}%`];
 		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ["LOWER(COALESCE(p.view_content, '')) LIKE $2"])];
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -3615,7 +3620,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		const normalizedQuery = String(query || '').trim().toLowerCase();
 		if (normalizedQuery) {
-			values.push(`%${normalizedQuery}%`);
+			values.push(`%${escapeLikePattern(normalizedQuery)}%`);
 			clauses.push(`(LOWER(s.name) LIKE $${values.length} OR LOWER(s.description) LIKE $${values.length})`);
 		}
 		values.push(safeLimit, safeOffset);
@@ -3862,7 +3867,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		const normalizedQuery = String(query || '').trim().toLowerCase();
 		if (normalizedQuery) {
-			values.push(`%${normalizedQuery}%`);
+			values.push(`%${escapeLikePattern(normalizedQuery)}%`);
 			clauses.push(`LOWER(i.name) LIKE $${values.length}`);
 		}
 		values.push(Number(viewerId));
@@ -6097,7 +6102,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const tiered = relatedWords.length > 0 || cursorTier != null;
 
 		if (!tiered) {
-			const values = [`%${q}%`];
+			const values = [`%${escapeLikePattern(q)}%`];
 			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
@@ -6133,7 +6138,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
 		// 前の段だけで必要件数が埋まれば後の段は引かずに済み、結果は変わらない。
 		const words = [q, ...relatedWords];
-		const baseValues = words.map((word) => `%${word}%`);
+		const baseValues = words.map((word) => `%${escapeLikePattern(word)}%`);
 		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
 		const tier0Match = matchFor(1);
 		const tier1Match = relatedWords.length > 0
@@ -8044,6 +8049,107 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 			}
 			return { message: posts[index], member: row.member.filter((id) => accepted.map(Number).includes(Number(id))) };
+		});
+		this._clearGroupDmReadCache();
+		return result;
+	}
+
+	async deleteGroupDmMessage(dmId, messageId, userId, expectedState = undefined) {
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			return this._deleteGroupDmMessageFromTable(dmId, messageId, userId, expectedState);
+		}
+		return this._deleteGroupDmMessageLegacy(dmId, messageId, userId, expectedState);
+	}
+
+	// メッセージ別テーブルを正とする削除経路。全履歴は読まず、対象の行だけを
+	// 削除して seq を詰める。自分のメッセージの返信参照だけを外す範囲と、
+	// 世代の進み幅は従来の全置換経路と一致させる。
+	async _deleteGroupDmMessageFromTable(dmId, messageId, userId, expectedState = undefined) {
+		const result = await this._withTransaction(async (client) => {
+			const { rows } = await client.query('SELECT host_id, member, unread, state_version FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
+			const row = rows[0];
+			if (!row) return { error: 'not_found' };
+			const members = (row.member || []).map(Number);
+			const unread = typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {});
+			const accepted = Array.isArray(unread._accepted) ? unread._accepted.map(Number) : members;
+			if (expectedState && (String(row.state_version) !== String(expectedState.state_version)
+				|| Number(row.host_id) !== Number(expectedState.host_id)
+				|| JSON.stringify(members) !== JSON.stringify((expectedState.member || []).map(Number))
+				|| JSON.stringify(accepted) !== JSON.stringify((expectedState.accepted || []).map(Number)))) {
+				return { error: 'conflict' };
+			}
+			if (!members.includes(Number(userId)) || !accepted.includes(Number(userId))) return { error: 'not_found' };
+			const { rows: msgRows } = await client.query(
+				'SELECT seq, body FROM group_dm_messages WHERE dm_id = $1 AND message_id = $2 ORDER BY seq',
+				[String(dmId), String(messageId)],
+			);
+			if (msgRows.length !== 1) return { error: 'not_found' };
+			const target = msgRows[0];
+			if (!target.body || target.body.type !== 'user' || Number(target.body.userid) !== Number(userId)) return { error: 'not_found' };
+			await client.query('DELETE FROM group_dm_messages WHERE dm_id = $1 AND seq = $2', [String(dmId), target.seq]);
+			await client.query(
+				`UPDATE group_dm_messages SET body = body - 'reply_to'
+				  WHERE dm_id = $1 AND body ->> 'reply_to' = $2 AND body ->> 'type' = 'user' AND body ->> 'userid' = $3`,
+				[String(dmId), String(messageId), String(userId)],
+			);
+			// seq を詰める。主キーと衝突しないよう負数へ退避してから戻す。
+			await client.query('UPDATE group_dm_messages SET seq = -seq WHERE dm_id = $1 AND seq > $2', [String(dmId), target.seq]);
+			await client.query('UPDATE group_dm_messages SET seq = -seq - 1 WHERE dm_id = $1 AND seq < 0', [String(dmId)]);
+			const { rows: tailRows } = await client.query(
+				'SELECT body FROM group_dm_messages WHERE dm_id = $1 ORDER BY seq DESC LIMIT 1',
+				[String(dmId)],
+			);
+			await client.query(
+				`UPDATE group_dms
+				    SET message_count = (SELECT COUNT(*)::int FROM group_dm_messages WHERE dm_id = $1),
+				        latest_message = $2::jsonb,
+				        state_version = state_version + 1
+				  WHERE id = $1`,
+				[String(dmId), tailRows[0] ? JSON.stringify(tailRows[0].body) : null],
+			);
+			return { success: true };
+		});
+		this._clearGroupDmReadCache();
+		return result;
+	}
+
+	async _deleteGroupDmMessageLegacy(dmId, messageId, userId, expectedState = undefined) {
+		const result = await this._withTransaction(async (client) => {
+			const { rows } = await client.query('SELECT * FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
+			const row = rows[0];
+			if (!row) return { error: 'not_found' };
+			const members = (row.member || []).map(Number);
+			const unread = typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {});
+			const accepted = Array.isArray(unread._accepted) ? unread._accepted.map(Number) : members;
+			if (expectedState && (String(row.state_version) !== String(expectedState.state_version)
+				|| Number(row.host_id) !== Number(expectedState.host_id)
+				|| JSON.stringify(members) !== JSON.stringify((expectedState.member || []).map(Number))
+				|| JSON.stringify(accepted) !== JSON.stringify((expectedState.accepted || []).map(Number)))) {
+				return { error: 'conflict' };
+			}
+			if (!members.includes(Number(userId)) || !accepted.includes(Number(userId))) return { error: 'not_found' };
+			const posts = Array.isArray(row.post) ? row.post : parseJsonSafe(row.post, []);
+			const matches = posts.filter((message) => String(message?.id) === String(messageId));
+			if (matches.length !== 1) return { error: 'not_found' };
+			const target = matches[0];
+			if (!target || target.type !== 'user' || Number(target.userid) !== Number(userId)) return { error: 'not_found' };
+			const next = posts.filter((message) => message !== target).map((message) => {
+				if (!message || message.type !== 'user' || Number(message.userid) !== Number(userId) || String(message.reply_to) !== String(messageId)) return message;
+				const { reply_to: _replyTo, ...rest } = message;
+				return rest;
+			});
+			await client.query(
+				`UPDATE group_dms
+				    SET post = $2::jsonb,
+				        message_count = jsonb_array_length($2::jsonb),
+				        latest_message = CASE WHEN jsonb_array_length($2::jsonb) > 0 THEN ($2::jsonb) -> -1 ELSE NULL END
+				  WHERE id = $1`,
+				[String(dmId), JSON.stringify(next)],
+			);
+			if (await this._groupDmMessagesTableReady(client)) {
+				await this._syncGroupDmMessages(client, dmId, next);
+			}
+			return { success: true };
 		});
 		this._clearGroupDmReadCache();
 		return result;

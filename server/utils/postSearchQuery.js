@@ -11,12 +11,17 @@ function parseDate(value, operator) {
     return time;
 }
 
+const MAX_SEARCH_QUERY_LENGTH = 1000;
+const MAX_SEARCH_TOKENS = 100;
+
 function parsePostSearchQuery(query) {
     const input = String(query || '').trim();
+    if (input.length > MAX_SEARCH_QUERY_LENGTH) invalid('検索クエリが長すぎます');
     const tokens = [];
     const pattern = /(-?\w+:)?"((?:\\.|[^"\\])*)"|(\S+)/g;
     let match;
     while ((match = pattern.exec(input))) {
+        if (tokens.length >= MAX_SEARCH_TOKENS) invalid('検索クエリの語数が多すぎます');
         const raw = match[3] ?? `${match[1] || ''}${match[2].replace(/\\(["\\])/g, '$1')}`;
         const operator = (match[2] != null && !match[1]) ? null : /^(-?)(from|at|since|until|has|is):([\s\S]*)$/i.exec(raw);
         if (!operator) {
@@ -61,17 +66,21 @@ function parsePostSearchQuery(query) {
 async function resolvePostSearchQuery(db, query) {
     const parsed = parsePostSearchQuery(query);
     if (!parsed.advanced) return null;
+    const resolvedFrom = new Map();
     for (const token of parsed.tokens) {
         if (token.type !== 'from') continue;
         const identifier = token.value.replace(/^@/, '');
-        const numeric = identifier.replace(/^#/, '');
-        let user = null;
-        if (/^\d+$/.test(numeric) && Number.isSafeInteger(Number(numeric))) {
-            user = await db.getUserById(Number(numeric));
-        } else {
-            user = await db.getUserByScid(identifier);
+        if (!resolvedFrom.has(identifier)) {
+            const numeric = identifier.replace(/^#/, '');
+            let user = null;
+            if (/^\d+$/.test(numeric) && Number.isSafeInteger(Number(numeric))) {
+                user = await db.getUserById(Number(numeric));
+            } else {
+                user = await db.getUserByScid(identifier);
+            }
+            resolvedFrom.set(identifier, user ? Number(user.id) : -1);
         }
-        token.userId = user ? Number(user.id) : -1;
+        token.userId = resolvedFrom.get(identifier);
     }
     return parsed;
 }

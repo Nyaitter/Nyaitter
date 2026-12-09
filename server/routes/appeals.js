@@ -1,5 +1,9 @@
 const api = require('../utils/ApiRegistry');
+const config = require('../config');
 const { requireAuthAllowFrozen } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
+
+const appealCreateLimiter = createRateLimiter(config.rateLimit.reportCreate);
 
 const router = api.createRouter({
   tag: 'appeals',
@@ -52,7 +56,7 @@ router.post({
   path: '/',
   summary: '凍結異議申し立ての提出',
   auth: 'frozen_session',
-}, requireAuthAllowFrozen, requireFrozenSession, async (req, res) => {
+}, requireAuthAllowFrozen, requireFrozenSession, appealCreateLimiter, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {

@@ -190,9 +190,12 @@ async function getDiscoverableModePage(
 		cursor = null,
 		ngWords = null,
 		order = 'latest',
+		searchFilters: providedSearchFilters = undefined,
 	},
 ) {
-	const searchFilters = mode === 'search' ? await resolvePostSearchQuery(db, query) : null;
+	const searchFilters = providedSearchFilters !== undefined
+		? providedSearchFilters
+		: (mode === 'search' ? await resolvePostSearchQuery(db, query) : null);
 	return getDiscoverablePostPage({
 		db,
 		viewerId,
@@ -511,6 +514,8 @@ router.get({
 				}
 			}
 			const runSearch = async () => {
+				// 解決は1回だけ行い、全体検索とグループ検索で共有する。
+				const searchFilters = await resolvePostSearchQuery(db, q);
 				const [page, groupPage] = await Promise.all([
 					getDiscoverableModePage(db, {
 						mode: 'search',
@@ -522,9 +527,10 @@ router.get({
 						beforeId,
 						cursor: rawCursor,
 						ngWords: getViewerNgWords(req),
+						searchFilters,
 					}),
 					currentUserId != null && typeof db.searchGroupPostIds === 'function'
-						? db.searchGroupPostIds(currentUserId, q, { limit, offset, beforeId, cursor: rawCursor, searchFilters: await resolvePostSearchQuery(db, q) })
+						? db.searchGroupPostIds(currentUserId, q, { limit, offset, beforeId, cursor: rawCursor, searchFilters })
 						: Promise.resolve({ ids: [], has_more: false, next_cursor: null }),
 				]);
 				const [posts, groupPosts] = await Promise.all([

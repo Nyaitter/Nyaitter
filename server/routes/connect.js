@@ -383,6 +383,8 @@ router.delete({
     const realtime = req.app.locals.realtime;
     if (realtime?.closeConnectRoster) realtime.closeConnectRoster(instance.id);
     await db.deleteConnectInstance(instance.id);
+    req.app.locals.invalidateRealtimeMembership?.(`connect-instance:${instance.id}`);
+    req.app.locals.invalidateRealtimeMembershipByPrefix?.(`connect-participant:${instance.id}:`);
     res.json({ deleted: true });
   } catch (error) {
     errorResponse(res, error, 'delete error');
@@ -436,6 +438,7 @@ router.post({
     const realtime = req.app.locals.realtime;
     if (realtime?.leaveConnect) realtime.leaveConnect(req.user.id, instance.id);
     const removed = await db.deleteConnectParticipant(instance.id, req.user.id);
+    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${req.user.id}`);
     if (removed) {
       await db.updateConnectInstanceParticipantCount(instance.id);
       notifyParticipants(req, instance.id, {
@@ -502,6 +505,7 @@ router.delete({
     const existing = await db.getConnectParticipant(instance.id, targetUserId);
     if (!existing || existing.role !== 'invited') return res.json({ removed: false });
     const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
+    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${targetUserId}`);
     res.json({ removed });
   } catch (error) {
     errorResponse(res, error, 'invite delete error');
@@ -525,6 +529,7 @@ router.delete({
     const realtime = req.app.locals.realtime;
     if (realtime?.leaveConnect) realtime.leaveConnect(targetUserId, instance.id);
     const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
+    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${targetUserId}`);
     if (removed) {
       await db.updateConnectInstanceParticipantCount(instance.id);
       if (realtime?.sendToUser) {

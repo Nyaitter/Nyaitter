@@ -29,6 +29,7 @@ const {
 } = require('../services/NotificationDeliveryService');
 const { getRecommendedUsers } = require('../services/UserRecommendationService');
 const { getPresenceForUsers, normalizePresenceStatus } = require('../services/PresenceService');
+const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -40,6 +41,7 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const accountOperationLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const adminActionLimiter = createRateLimiter(config.rateLimit.reportAction);
 const accountDeletionConfirmations = new Map();
 const reputation = require('../services/ReputationService');
 const { containsProtectedStatus } = require('../utils/protectedStatus');
@@ -57,7 +59,7 @@ router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},r
 	catch(error) { console.error('[users] status:',error.message); return res.status(503).json({error:'利用状態を取得できませんでした'}); }
 });
 
-router.post({path:'/:userId/trust-moderation',summary:'管理者による利用制限の指定・取消',auth:'admin'},requireAuth,async(req,res)=>{
+router.post({path:'/:userId/trust-moderation',summary:'管理者による利用制限の指定・取消',auth:'admin'},requireAuth,adminActionLimiter,async(req,res)=>{
 	if (!req.user.admin) return res.status(403).json({error:'管理者権限が必要です'});
 	const id=await resolveUserIdValue(getDbAdapter(req), req.params.userId); const reason=String(req.body?.reason || '').trim();
 	if (!Number.isSafeInteger(id) || id<=0 || typeof req.body?.banned!=='boolean' || reason.length<10) return res.status(400).json({error:'対象と判断理由を指定してください'});
@@ -73,7 +75,7 @@ router.post({path:'/:userId/trust-moderation',summary:'管理者による利用�
 	} catch(error) { return res.status(500).json({error:'利用制限を更新できませんでした'}); }
 });
 
-router.post({path:'/:userId/note-outcome-retract',summary:'管理者による削除済みノート実績の取消',auth:'admin'},requireAuth,async(req,res)=>{
+router.post({path:'/:userId/note-outcome-retract',summary:'管理者による削除済みノート実績の取消',auth:'admin'},requireAuth,adminActionLimiter,async(req,res)=>{
 	if (!req.user.admin) return res.status(403).json({error:'管理者権限が必要です'});
 	const userId=await resolveUserIdValue(getDbAdapter(req), req.params.userId);const noteId=Number(req.body?.noteId);const reason=String(req.body?.reason || '').trim();
 	if (![userId,noteId].every(id=>Number.isSafeInteger(id)&&id>0) || reason.length<10) return res.status(400).json({error:'対象と取消理由を指定してください'});
@@ -225,6 +227,32 @@ function isAllowedIconRedirectUrl(value) {
 	}
 }
 
+function isOwnedIconKey(key, userId) {
+	try {
+		return isOwnedAttachmentKey(key, userId);
+	} catch (_) {
+		return false;
+	}
+}
+
+// プロフィール画像に新しく指定できるのは、自分のファイル、許可済みCDNのURL、
+// データURLだけ。相対パスや他人のファイルは指定できない。
+function isAcceptableProfileImageValue(value, userId) {
+	if (value == null) return true;
+	const text = String(value).trim();
+	if (text === '') return true;
+	if (text.startsWith('data:image/')) return true;
+	if (/^(?:https?:)?\/\//i.test(text)) return isAllowedIconRedirectUrl(text);
+	if (text.startsWith('/')) return false;
+	return isOwnedIconKey(text, userId);
+}
+
+function normalizeProfileImageValue(value) {
+	if (value == null) return null;
+	const text = String(value).trim();
+	return text === '' ? null : text;
+}
+
 // Icons are displayed at <= ~170 CSS px everywhere in the UI, but users can
 // upload multi-megapixel originals. Serve a variant capped at 512px (enough
 // for high-DPR profile headers) generated on demand and cached in memory;
@@ -285,6 +313,8 @@ async function sendStoredIcon(req, res, fileId) {
 	const sendEntry = (entry) => {
 		res.setHeader('Cache-Control', 'public, max-age=21600, stale-while-revalidate=86400');
 		res.setHeader('Content-Type', entry.contentType);
+		res.setHeader('X-Content-Type-Options', 'nosniff');
+		res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
 		res.setHeader('ETag', entry.etag);
 		if (req.headers['if-none-match'] === entry.etag) {
 			res.status(304).end();
@@ -386,7 +416,11 @@ async function handleUserIcon(req, res) {
 
 			// R2/D1・ローカルストレージに保存されたアイコンはキーだけをDBへ保存する。
 			// キーを相対リダイレクトすると現在の /server/api/users/... 配下として解決されるため、
+			// 配信も公開URLへのリダイレクトも、本人のファイルの場合だけ行う。
 			if (!/^(?:https?:)?\/\//i.test(iconData) && !iconData.startsWith('/')) {
+				if (!isOwnedIconKey(iconData, userId)) {
+					return res.redirect(302, '/emoji/neko.svg');
+				}
 				if (await sendStoredIcon(req, res, iconData)) return;
 				const storage = getStorageAdapter(req);
 				if (storage && typeof storage.getPublicUrl === 'function') {
@@ -406,7 +440,21 @@ async function handleUserIcon(req, res) {
 				return res.redirect(302, '/emoji/neko.svg');
 			}
 
-			// 同一オリジン相対パス、または許可済みScratch CDNのURLだけをリダイレクトする。
+			// 相対パスは自分のユーザーファイルへのものだけをリダイレクトする。
+			if (iconData.startsWith('/')) {
+				let owned = false;
+				if (iconData.startsWith('/user_files/')) {
+					try {
+						owned = isOwnedIconKey(decodeURIComponent(iconData.slice('/user_files/'.length)), userId);
+					} catch (_) {
+						owned = false;
+					}
+				}
+				if (owned) return res.redirect(302, iconData);
+				return res.redirect(302, '/emoji/neko.svg');
+			}
+
+			// 許可済みScratch CDNのURLだけをリダイレクトする。
 			// それ以外はフォールバック画像へ倒す。
 			if (isAllowedIconRedirectUrl(iconData)) {
 				return res.redirect(302, iconData);
@@ -940,7 +988,7 @@ router.put({
 	path: '/:userId/status',
 	summary: 'ユーザー関係状態の更新',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, adminActionLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 
@@ -957,6 +1005,13 @@ router.put({
 		// shadow が真偽値で指定されていない場合は書き込まない（未指定を解除と解釈しない）。
 		if (typeof shadow !== 'boolean') {
 			return res.status(400).json({ error: 'shadow には真偽値を指定してください' });
+		}
+		if (Number(userId) === Number(req.user.id)) {
+			return res.status(403).json({ error: '自分自身の利用制限は変更できません' });
+		}
+		const target = await db.getUserById(userId);
+		if (target?.admin === true) {
+			return res.status(403).json({ error: '他の管理者の利用制限は変更できません' });
 		}
 		const status = await require('../services/ModLogService').operation(db, 'admin', req.user.id, shadow ? 'search_exclude' : 'search_include', 'user', userId, () => db.setUserStatus(userId, { shadow }), 'failure');
 		if (!status) {
@@ -1388,6 +1443,21 @@ router.put({
 		...collectProfileTextErrors(bio, '自己紹介', config.limits.profileBioLength, { allowLineBreaks: true }),
 	])];
 
+	// 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
+	if (icon_data !== undefined || header_image !== undefined) {
+		const currentForImages = await db.getUserById(userId);
+		if (icon_data !== undefined
+			&& normalizeProfileImageValue(icon_data) !== normalizeProfileImageValue(currentForImages?.icon_data)
+			&& !isAcceptableProfileImageValue(icon_data, userId)) {
+			errors.push('アイコンに指定できないファイルです');
+		}
+		if (header_image !== undefined
+			&& normalizeProfileImageValue(header_image) !== normalizeProfileImageValue(currentForImages?.header_image)
+			&& !isAcceptableProfileImageValue(header_image, userId)) {
+			errors.push('ヘッダー画像に指定できないファイルです');
+		}
+	}
+
 	let nextHandleId;
 	if (handle_id !== undefined) {
 		nextHandleId = normalizeHandleId(handle_id);
@@ -1421,6 +1491,10 @@ router.put({
 		}
 		nextSettings = { ...current?.settings, ...settings };
 		if (settings.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settings.display_ranks };
+		// imposter はインポスター管理経路だけで書き換える。プロフィール更新では
+		// 自己申告も消去もできないよう、保存済みの値を常に引き継ぐ。
+		if (current?.settings?.imposter !== undefined) nextSettings.imposter = current.settings.imposter;
+		else delete nextSettings.imposter;
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
@@ -1482,7 +1556,7 @@ router.put({
 	path: '/:userId',
 	summary: 'ユーザープロフィールの更新',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, adminActionLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 
@@ -1503,6 +1577,16 @@ router.put({
 	const modLog = require('../services/ModLogService');
 
 	try {
+		// 利用制限の変更は trust-moderation と同じく、自分自身と他の管理者を対象にできない。
+		if (freeze !== undefined || admin !== undefined) {
+			if (Number(userId) === Number(req.user.id)) {
+				return res.status(403).json({ error: '自分自身の利用制限は変更できません' });
+			}
+			const target = await db.getUserById(userId);
+			if (target?.admin === true) {
+				return res.status(403).json({ error: '他の管理者の利用制限は変更できません' });
+			}
+		}
 		let updated;
 		try {
 			updated = await db.updateUserProfile(userId, { verify, freeze, admin });

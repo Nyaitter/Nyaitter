@@ -626,6 +626,17 @@ class ModerationReportService {
     if (needsTargetUser && !candidateUserIds.includes(Number(normalizedActions.targetUserId))) {
       throw new Error('対応対象ユーザーが報告対象に含まれていません');
     }
+    // アカウントへの処分は trust-moderation と同じく、自分自身と他の管理者を対象にできない。
+    const touchesAccountSanction = normalizedActions.searchExclude || normalizedActions.freeze || normalizedActions.removeHandleId || normalizedActions.resetDisplayName || normalizedActions.resetBio || normalizedActions.resetIcon;
+    if (touchesAccountSanction && normalizedActions.targetUserId != null) {
+      if (Number(normalizedActions.targetUserId) === Number(adminId)) {
+        throw new Error('自分自身への処分は実行できません');
+      }
+      const targetUser = await this.db.getUserById(normalizedActions.targetUserId);
+      if (targetUser && (targetUser.role === 'admin' || targetUser.admin)) {
+        throw new Error('他の管理者への処分は実行できません');
+      }
+    }
 
     // 破壊的処理の前に lease を取る: read から resolve までの窓でスイープが割り直しても、
     // claim が assigned_admin_id 一致を要求するので旧担当者はここで止まる。

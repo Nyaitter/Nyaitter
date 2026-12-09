@@ -3,7 +3,7 @@
 const api = require('../utils/ApiRegistry');
 const config = require('../config');
 const { attachDisplayRanks } = require('../utils/rankDisplay');
-const { requireAuthAllowFrozen } = require('../middleware/auth');
+const { requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
 const { serializeUserBrief, invalidateUserBriefCache } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
@@ -94,7 +94,7 @@ router.post({
   path: '/',
   summary: '新規インポスターの作成',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const db = getDbAdapter(req);
   const parent = await db.getUserById(req.user.id);
   if (!parent || isImposter(parent)) {
@@ -133,7 +133,7 @@ router.post({
   path: '/:imposterId/members',
   summary: 'インポスターに共同運用メンバーを追加',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.body?.user_id);
   if (!imposterId || !memberId) {
@@ -170,7 +170,7 @@ router.patch({
   path: '/:imposterId/members/:memberId',
   summary: 'インポスターの共同運用メンバーのロール変更',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.params.memberId);
   if (!imposterId || !memberId) {

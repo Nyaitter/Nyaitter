@@ -70,7 +70,7 @@ async function loadReportForHandler(req, res) {
     res.status(503).json({ error: 'Moderation service is unavailable' });
     return null;
   }
-  const reportId = parseInt(req.params.id, 10);
+  const reportId = /^\d+$/.test(String(req.params.id ?? '')) ? Number(req.params.id) : NaN;
   if (!Number.isInteger(reportId) || reportId < 1) {
     res.status(400).json({ error: '通報IDが不正です' });
     return null;
@@ -130,7 +130,7 @@ router.post({
   } else {
     parsedTargetId = target_kind === 'user'
       ? await resolveUserIdValue(req.app.locals.dbAdapter, target_id)
-      : parseInt(target_id, 10);
+      : (/^\d+$/.test(String(target_id ?? '').trim()) ? Number(target_id) : NaN);
     if (!Number.isInteger(parsedTargetId) || parsedTargetId <= 0) {
       return res.status(400).json({ error: 'Invalid target_id' });
     }
