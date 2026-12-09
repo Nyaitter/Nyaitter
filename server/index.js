@@ -258,7 +258,7 @@ app.use(API_ENDPOINT, (req, res, next) => {
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, rejectExcessiveOffset);
-const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/(?:poll|decision))?|turnstile\/verify|dev-login)$/;
+const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login)$/;
 app.use(apiPath('/auth'), (req, res, next) => {
     if (req.method === 'POST' && authAttemptPath.test(req.path)) return authAttemptLimiter(req, res, next);
     return next();
