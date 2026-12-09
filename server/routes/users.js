@@ -1014,9 +1014,7 @@ router.post({
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.getFollowIds === 'function') {
 			const follows = await db.getFollowIds(followerId);
-			const currentlyFollowing = typeof db.isFollowing === 'function'
-				? await db.isFollowing(followerId, followingId)
-				: follows.some((id) => Number(id) === followingId);
+			const currentlyFollowing = follows.some((id) => Number(id) === followingId);
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
 				const result = await db.toggleFollow(followerId, followingId);

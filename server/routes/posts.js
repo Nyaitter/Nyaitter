@@ -1629,7 +1629,7 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const quotePosts = await db.getQuotesOfPost(postId, limit, offset);
-		const serializedQuotes = await serializePostsBatch(db, quotePosts, currentUserId, getPublicUrl(req));
+		const serializedQuotes = await serializePostsBatch(db, quotePosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null);
 		res.json({ quotes: serializedQuotes });
 	} catch (err) {
 		console.error('[posts] quotes list error:', err);
