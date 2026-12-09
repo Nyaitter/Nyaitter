@@ -1544,6 +1544,13 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(groups) ? groups.map((group) => ({ ...normalizeGroup(group), membership: normalizeGroupMembership(group.membership) })) : [];
 	}
 
+	async getUserGroupIds(userId, { status = 'active' } = {}) {
+		const ids = await this._read(this._query(`/users/${requireId(userId, 'userId')}/group-ids`, {
+			status,
+		}), { cacheSeconds: 0 });
+		return Array.isArray(ids) ? ids.map((id) => String(id)) : [];
+	}
+
 	async countUserGroups(userId, { status = 'active' } = {}) {
 		const result = await this._read(this._query(`/users/${requireId(userId, 'userId')}/groups/count`, {
 			status,
@@ -2469,7 +2476,7 @@ class D1Adapter extends DatabaseAdapter {
 
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
 		return this._read(this._query(`/posts/${requireId(parentPostId, 'parentPostId', 1)}/thread-reply-ids`, {
-			limit: this._limit(limit, 50), offset: this._offset(offset),
+			limit: this._limit(limit, 50, 500), offset: this._offset(offset),
 		}), { cacheSeconds: 0 });
 	}
 
@@ -2832,8 +2839,10 @@ class D1Adapter extends DatabaseAdapter {
 		));
 	}
 
-	async getOpenModerationReportByTarget(targetKind, targetId) {
-		return mapModerationReport(await this._write('/moderation-reports/open-by-target', { targetKind, targetId }));
+	async getOpenModerationReportByTarget(targetKind, targetId, options = {}) {
+		const body = { targetKind, targetId };
+		if (options.reporterUserId != null) body.reporterUserId = Number(options.reporterUserId);
+		return mapModerationReport(await this._write('/moderation-reports/open-by-target', body));
 	}
 
 	async updateModerationReportSnapshot(reportId, targetSnapshot) {

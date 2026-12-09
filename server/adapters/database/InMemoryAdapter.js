@@ -1790,6 +1790,56 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this.sessions.delete(token);
 	}
 
+	async invalidateUserSessionById(userId, sessionId) {
+		const now = new Date();
+		for (const [token, session] of this.sessions.entries()) {
+			if (Number(session.userId) === Number(userId)
+				&& session.id === String(sessionId)
+				&& session.expiresAt > now) {
+				this.sessions.delete(token);
+				return token;
+			}
+		}
+		return null;
+	}
+
+	async revokeUserSessionsBySessionId(userId, sessionId) {
+		const now = new Date();
+		let target = null;
+		for (const session of this.sessions.values()) {
+			if (Number(session.userId) === Number(userId)
+				&& session.id === String(sessionId)
+				&& session.expiresAt > now) {
+				target = session;
+				break;
+			}
+		}
+		if (!target) {
+			return { found: false, ipHash: null, tokens: [], invalidated: 0, trustRevoked: false };
+		}
+		const ipHash = target.ipHash || null;
+		let trustRevoked = false;
+		const tokens = [];
+		if (ipHash) {
+			trustRevoked = await this.revokeTrustedLoginIp(userId, ipHash);
+			for (const [token, session] of this.sessions.entries()) {
+				if (Number(session.userId) === Number(userId) && session.ipHash === ipHash) {
+					this.sessions.delete(token);
+					tokens.push(token);
+				}
+			}
+		} else {
+			for (const [token, session] of this.sessions.entries()) {
+				if (Number(session.userId) === Number(userId) && session.id === String(sessionId)) {
+					this.sessions.delete(token);
+					tokens.push(token);
+					break;
+				}
+			}
+		}
+		return { found: true, ipHash, tokens, invalidated: tokens.length, trustRevoked };
+	}
+
 	async getUserSessions(userId) {
 		const now = new Date();
 		const result = [];
@@ -2443,6 +2493,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const hasPosts = this._hasGroupPostByUser(userId, group.id);
 				return { ...this._cloneGroup(group), hasPosts, has_posts: hasPosts, membership: this._cloneGroupMembership(membership) };
 			});
+	}
+
+	async getUserGroupIds(userId, { status = 'active' } = {}) {
+		const ids = this.groupIdsByUser.get(Number(userId)) || new Set();
+		return [...ids].filter((groupId) => {
+			const group = this.groups.get(groupId);
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, userId));
+			return group && !group.deletedAt && membership?.status === status;
+		}).map((groupId) => String(groupId));
 	}
 
 	async countUserGroups(userId, { status = 'active' } = {}) {
@@ -5273,10 +5332,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return this._copyModerationReport(this.moderationReports.get(Number(reportId)));
 		}
 
-		async getOpenModerationReportByTarget(targetKind, targetId) {
+		async getOpenModerationReportByTarget(targetKind, targetId, options = {}) {
+			const reporterUserId = options.reporterUserId != null ? Number(options.reporterUserId) : null;
 			const report = [...this.moderationReports.values()]
 				.filter((entry) => entry.assignmentType === 'report' && entry.status !== 'resolved')
 				.filter((entry) => entry.targetKind === String(targetKind) && String(entry.targetId) === String(targetId))
+				.filter((entry) => reporterUserId === null || Number(entry.reporterUserId) === reporterUserId)
 				.sort((left, right) => new Date(left.createdAt) - new Date(right.createdAt))[0];
 			return this._copyModerationReport(report);
 		}
@@ -5457,7 +5518,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!subscriptions) return [];
 		return [...subscriptions.values()]
 			.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
-			.slice(0, 200)
 			.map((subscription) => ({
 			endpoint: subscription.endpoint,
 			expirationTime: subscription.expiration_time,

@@ -191,11 +191,8 @@ class ModerationReportService {
     if (normalizedDescription.length > this.descriptionMaxLength) {
       throw new Error(`description must be ${this.descriptionMaxLength} characters or less`);
     }
-    for (const status of ['pending', 'assigned']) {
-      const open = await this.listReports({ status, limit: 200 });
-      const existing = open.find((report) => Number(report.reporterUserId) === 0
-        && report.targetKind === 'post'
-        && Number(report.targetId) === id);
+    if (typeof this.db.getOpenModerationReportByTarget === 'function') {
+      const existing = await this.db.getOpenModerationReportByTarget('post', id, { reporterUserId: 0 });
       if (existing) return existing;
     }
     const snapshot = await this._captureTargetSnapshot({ reporterUserId: 0, targetKind: 'post', targetId: id });

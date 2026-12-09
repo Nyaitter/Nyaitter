@@ -945,18 +945,23 @@ router.post({
 	const db = getDbAdapter(req);
 	const postIds = [...new Set((req.body.post_ids || [])
 		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))].slice(0, config.limits.postBatchSize);
+		.filter((id) => Number.isInteger(id) && id > 0))];
 
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			const posts = await serializePostsByIds(
-				db,
-				postIds,
-				currentUserId,
-				getPublicUrl(req),
-				knownViewer,
-			);
+			// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
+			const posts = [];
+			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
+				const chunk = await serializePostsByIds(
+					db,
+					postIds.slice(offset, offset + config.limits.postBatchSize),
+					currentUserId,
+					getPublicUrl(req),
+					knownViewer,
+				);
+				posts.push(...chunk);
+			}
 		res.json({ posts });
 	} catch (err) {
 		console.error('[posts] hydrate error:', err);
@@ -972,17 +977,22 @@ router.post({
 	const db = getDbAdapter(req);
 	const postIds = [...new Set((req.body.post_ids || [])
 		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))].slice(0, config.limits.postBatchSize);
+		.filter((id) => Number.isInteger(id) && id > 0))];
 
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			const viewableIds = await getViewablePostIds(
-				db,
-				postIds,
-				currentUserId,
-				knownViewer,
-			);
+			// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
+			const viewableIds = [];
+			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
+				const chunkIds = await getViewablePostIds(
+					db,
+					postIds.slice(offset, offset + config.limits.postBatchSize),
+					currentUserId,
+					knownViewer,
+				);
+				viewableIds.push(...chunkIds);
+			}
 		const metrics = db.getPostMetricsBatch
 			? await db.getPostMetricsBatch(viewableIds, currentUserId)
 			: await Promise.all(viewableIds.map(async (postId) => {
@@ -1408,6 +1418,9 @@ router.post({
 			updated_likes: null,
 		});
 	} catch (err) {
+		if (err && err.statusCode === 503) {
+			return res.status(503).json({ error: err.message });
+		}
 		console.error('[posts] like error:', err);
 		res.status(500).json({ error: 'いいね処理に失敗しました' });
 	}
@@ -1466,6 +1479,9 @@ router.post({
 			updated_stars: null,
 		});
 	} catch (err) {
+		if (err && err.statusCode === 503) {
+			return res.status(503).json({ error: err.message });
+		}
 		console.error('[posts] star error:', err);
 		res.status(500).json({ error: 'スター処理に失敗しました' });
 	}
@@ -1781,6 +1797,9 @@ router.post({
 		}
 		res.json({ success: true, message: '関連性が低いと評価しました' });
 	} catch (err) {
+		if (err && err.statusCode === 503) {
+			return res.status(503).json({ error: err.message });
+		}
 		console.error('[posts] dislike error:', err);
 		res.status(500).json({ error: '処理に失敗しました' });
 	}

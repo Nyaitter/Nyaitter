@@ -1714,6 +1714,21 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map(normalizeUserRow);
 	}
 
+	// フォローの完全な集合を500件ずつのページで取得する（配信・候補の判定に使うため切り捨てない）。
+	async _getAllFollowIdRows(userId) {
+		const rows = [];
+		const pageSize = 500;
+		for (let offset = 0; ; offset += pageSize) {
+			const { rows: page } = await this.pool.query(
+				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC, following_id ASC LIMIT $2 OFFSET $3',
+				[Number(userId), pageSize, offset],
+			);
+			rows.push(...page);
+			if (page.length < pageSize) break;
+		}
+		return rows;
+	}
+
 	async getUserRecommendationProfile(userId) {
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
@@ -1731,10 +1746,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
 			).catch(() => ({ rows: [] })),
-			this.pool.query(
-				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC LIMIT 500',
-				[id],
-			),
+			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
 			this.pool.query(
 				`SELECT DISTINCT f2.following_id AS user_id
 				 FROM follows f1
@@ -3078,6 +3090,17 @@ class PostgresAdapter extends DatabaseAdapter {
 					: null,
 			},
 		}));
+	}
+
+	// 可視性判定など集合として使う用途向けに、所属グループの ID を全件返す。
+	async getUserGroupIds(userId, { status = 'active' } = {}) {
+		const { rows } = await this.pool.query(
+			`SELECT gm.group_id FROM group_memberships gm
+			 JOIN groups g ON g.id = gm.group_id
+			 WHERE gm.user_id = $1 AND gm.status = $2 AND g.deleted_at IS NULL`,
+			[Number(userId), String(status)],
+		);
+		return rows.map((row) => String(row.group_id));
 	}
 
 	async countUserGroups(userId, { status = 'active' } = {}) {
@@ -5483,10 +5506,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						).catch(() => ({ rows: [] }))
 						: Promise.resolve({ rows: [] }),
 					needsFollows
-						? this.pool.query(
-							'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC LIMIT 500',
-							[validViewerId],
-						)
+						? this._getAllFollowIdRows(validViewerId).then((rows) => ({ rows }))
 						: Promise.resolve({ rows: [] }),
 					needsReactions
 						? this.pool.query(
@@ -6483,7 +6503,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
-		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 500));
 		const normalizedOffset = Math.max(0, Number(offset) || 0);
 		// 取得範囲が小さい場合は深さ優先の反復走査、大きい場合は再帰 CTE を使う。
 		if (normalizedOffset + normalizedLimit <= 1000) {
@@ -6498,7 +6518,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT child.id, child.reply_to, tree.depth + 1, tree.path || child.id
 				FROM posts child
 				JOIN reply_tree tree ON child.reply_to = tree.id
-				WHERE tree.depth < 10 AND NOT child.id = ANY(tree.path)
+				WHERE NOT child.id = ANY(tree.path)
 			)
 			SELECT id FROM reply_tree
 			ORDER BY path
@@ -6528,7 +6548,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			for (const row of rows) childCache.get(Number(row.reply_to)).push(Number(row.id));
 			for (const id of targets) childCache.get(id).sort((a, b) => a - b);
 		};
-		// 深さ優先の前順走査。子は id 順、深さ上限は10、祖先と重なる子は辿らない。
+		// 深さ優先の前順走査。子は id 順、祖先と重なる子は辿らない。
 		const visit = async (id, depth, path) => {
 			if (ids.length >= want) return;
 			await fetchChildren([id]);
@@ -6540,11 +6560,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				const childId = children[i];
 				if (path.has(childId)) continue;
 				ids.push(childId);
-				if (depth < 10) {
-					path.add(childId);
-					await visit(childId, depth + 1, path);
-					path.delete(childId);
-				}
+				path.add(childId);
+				await visit(childId, depth + 1, path);
+				path.delete(childId);
 			}
 		};
 		await visit(rootId, 0, new Set());
@@ -9282,12 +9300,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		return normalizeModerationReportRow(rows[0]);
 	}
 
-	async getOpenModerationReportByTarget(targetKind, targetId) {
+	async getOpenModerationReportByTarget(targetKind, targetId, options = {}) {
+		const reporterUserId = options.reporterUserId != null ? Number(options.reporterUserId) : null;
 		const { rows } = await this.pool.query(
 			`SELECT * FROM moderation_reports
 			 WHERE target_kind = $1 AND target_id = $2 AND assignment_type = 'report' AND status IN ('pending', 'assigned')
+			   AND ($3::int IS NULL OR reporter_user_id = $3)
 			 ORDER BY created_at ASC, id ASC LIMIT 1`,
-			[String(targetKind), String(targetId)],
+			[String(targetKind), String(targetId), reporterUserId],
 		);
 		return rows[0] ? normalizeModerationReportRow(rows[0]) : null;
 	}
@@ -9537,8 +9557,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT endpoint, expiration_time, p256dh, auth, session_token
 			 FROM push_subscriptions
 			 WHERE user_id = $1
-			 ORDER BY created_at DESC
-			 LIMIT 200`,
+			 ORDER BY created_at DESC`,
 			[Number(userId)],
 		);
 		return rows.map((row) => ({
@@ -9569,7 +9588,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						FROM follows
 						WHERE follower_id = $1
 						ORDER BY created_at DESC, following_id ASC
-						LIMIT 1000
 					) recent_follows
 				), ARRAY[]::INTEGER[]) AS follow_ids,
 				COALESCE((
@@ -9579,7 +9597,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						FROM likes
 						WHERE user_id = $1
 						ORDER BY created_at DESC
-						LIMIT 1000
 					) recent_likes
 				), ARRAY[]::INTEGER[]) AS like_ids,
 				COALESCE((
@@ -9589,7 +9606,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						FROM stars
 						WHERE user_id = $1
 						ORDER BY created_at DESC
-						LIMIT 1000
 					) recent_stars
 				), ARRAY[]::INTEGER[]) AS star_ids,
 				(
@@ -9638,7 +9654,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						FROM follows
 						WHERE follower_id = $1
 						ORDER BY created_at DESC, following_id ASC
-						LIMIT 1000
 					) recent_follows
 				), ARRAY[]::INTEGER[]) AS follow_ids,
 				COALESCE((
@@ -9648,7 +9663,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						FROM likes
 						WHERE user_id = $1
 						ORDER BY created_at DESC
-						LIMIT 1000
 					) recent_likes
 				), ARRAY[]::INTEGER[]) AS like_ids,
 				COALESCE((
@@ -9658,7 +9672,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						FROM stars
 						WHERE user_id = $1
 						ORDER BY created_at DESC
-						LIMIT 1000
 					) recent_stars
 				), ARRAY[]::INTEGER[]) AS star_ids,
 				(

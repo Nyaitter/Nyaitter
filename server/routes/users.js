@@ -1057,6 +1057,9 @@ router.post({
 			updated_follows: updatedFollows,
 		});
 	} catch (err) {
+		if (err && err.statusCode === 503) {
+			return res.status(503).json({ error: err.message });
+		}
 		console.error('[users] follow error:', err);
 		res.status(400).json({
 			error: err.message || 'フォロー処理に失敗しました',

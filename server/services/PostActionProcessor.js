@@ -804,7 +804,15 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     try {
       let replyIds = [];
       if (typeof context.db.getThreadReplyPostIds === 'function') {
-        replyIds = (await context.db.getThreadReplyPostIds(postId, 500, 0))?.ids || [];
+        // 伝播対象はスレッド全体。ページを最後まで辿って集める。
+        let offset = 0;
+        for (;;) {
+          const page = await context.db.getThreadReplyPostIds(postId, 500, offset);
+          const pageIds = page?.ids || [];
+          replyIds.push(...pageIds);
+          if (!page?.has_more || pageIds.length === 0) break;
+          offset += pageIds.length;
+        }
       } else if (typeof context.db.getReplyPostIds === 'function') {
         replyIds = (await context.db.getReplyPostIds(postId, 500, 0))?.ids || [];
       }

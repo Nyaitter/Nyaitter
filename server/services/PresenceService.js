@@ -12,7 +12,7 @@ function normalizePresenceStatus(value) {
 async function getPresenceForUsers(db, realtime, userIds) {
 	const ids = [...new Set((userIds || [])
 		.map(Number)
-		.filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 100);
+		.filter((id) => Number.isSafeInteger(id) && id > 0))];
 	const result = {};
 	if (ids.length === 0) return result;
 	const users = typeof db.getUsersPresenceByIds === 'function'
