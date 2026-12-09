@@ -1958,12 +1958,13 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
 		const result = await this._write('/maintenance/retention-sweep', {
 			modLogRetryBefore: new Date(modLogRetryBefore).toISOString(),
 			modLogSuccessBefore: modLogSuccessBefore ? new Date(modLogSuccessBefore).toISOString() : null,
 			notificationsBefore: new Date(notificationsBefore).toISOString(),
 			translationTermsBefore: translationTermsBefore ? new Date(translationTermsBefore).toISOString() : null,
+			translationsBefore: translationsBefore ? new Date(translationsBefore).toISOString() : null,
 			postEventsCompletedBefore: postEventsCompletedBefore ? new Date(postEventsCompletedBefore).toISOString() : null,
 			postEventsFailedBefore: postEventsFailedBefore ? new Date(postEventsFailedBefore).toISOString() : null,
 			deviceLoginBefore: deviceLoginBefore ? new Date(deviceLoginBefore).toISOString() : null,
@@ -1977,6 +1978,7 @@ class D1Adapter extends DatabaseAdapter {
 			modLogSuccess: Number(result?.modLogSuccess) || 0,
 			notifications: Number(result?.notifications) || 0,
 			translationTerms: Number(result?.translationTerms) || 0,
+			translations: Number(result?.translations) || 0,
 			postEventsCompleted: Number(result?.postEventsCompleted) || 0,
 			postEventsFailed: Number(result?.postEventsFailed) || 0,
 			deviceLoginRequests: Number(result?.deviceLoginRequests) || 0,

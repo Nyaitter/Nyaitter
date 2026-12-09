@@ -3985,7 +3985,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -3993,6 +3993,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			['modLogSuccess', 'mod_logs', 'id', `result = 'success' AND created_at < $1`, modLogSuccessBefore],
 			['notifications', 'notifications', 'id', 'created_at < $1', notificationsBefore],
 			['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < $1)', translationTermsBefore,
+				(cutoffIso) => String(new Date(cutoffIso).getTime())],
+			['translations', 'translations', 'id', 'created_at < $1', translationsBefore,
 				(cutoffIso) => String(new Date(cutoffIso).getTime())],
 			['postEventsCompleted', 'post_events', 'id', `status = 'completed' AND processed_at < $1`, postEventsCompletedBefore],
 			['postEventsFailed', 'post_events', 'id', `status = 'failed' AND created_at < $1`, postEventsFailedBefore],
