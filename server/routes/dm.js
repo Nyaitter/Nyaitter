@@ -1458,7 +1458,15 @@ router.post({
 			return res.status(503).json({ error: 'DM send idempotency is unavailable' });
 		}
 
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		// 送信の可否判定に全履歴は要らない。窓メタが使えるアダプタでは
+		// メタと著者 ID だけで判定し、全履歴の取得と複製を避ける。
+		const useWindowMeta = typeof db.getGroupDmWindowMeta === 'function'
+			&& typeof db.getGroupDmAuthorIds === 'function'
+			&& typeof db.getGroupDmMessageIndex === 'function'
+			&& typeof db.getGroupDmMessageSlice === 'function';
+		const dm = useWindowMeta
+			? await db.getGroupDmWindowMeta(dmId)
+			: structuredClone(await db.getGroupDm(dmId));
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
 		}
@@ -1488,9 +1496,18 @@ router.post({
 
 		const sender = await db.getUserById(userId);
 		await attachDisplayRanks(db, [sender]);
-		const blockedMemberIds = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...(dm.post || []).map((item) => Number(item?.userid)).filter(Number.isInteger)]);
+		const authorIds = useWindowMeta
+			? await db.getGroupDmAuthorIds(dmId)
+			: (dm.post || []).map((item) => Number(item?.userid)).filter(Number.isInteger);
+		const blockedMemberIds = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds]);
 		if (msg.reply_to !== undefined) {
-			const target = (dm.post || []).find((item) => item.id === msg.reply_to);
+			let target;
+			if (useWindowMeta) {
+				const targetIndex = await db.getGroupDmMessageIndex(dmId, msg.reply_to);
+				target = targetIndex >= 0 ? (await db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex))[0] : undefined;
+			} else {
+				target = (dm.post || []).find((item) => item.id === msg.reply_to);
+			}
 			if (!target || target.type !== 'user' || target.deleted || target.deleted_at || blockedMemberIds.has(Number(target.userid))) {
 				return res.status(400).json({ error: 'Reply target is unavailable' });
 			}

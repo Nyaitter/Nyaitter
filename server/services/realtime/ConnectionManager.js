@@ -41,6 +41,10 @@ class ConnectionManager {
     // NyaitterConnect の接続中ロスター。参加の記録は DB が持ち、ここは接続中かどうかだけを持つ。
     this.connectRosters = new Map(); // instanceId -> Map<userId, {socket, joinedAt}>
 
+    // 切断時に参加中ロスターだけを辿るための、接続からロスターへの逆引き。
+    this.voiceRosterKeysBySocket = new WeakMap(); // socket -> Set<`${spaceId}:${channelId}`>
+    this.connectRosterKeysBySocket = new WeakMap(); // socket -> Set<instanceId>
+
     // リアルタイム反映の購読。どちらも接続単位で持ち、切断時に消える。
     this.userIdBySocket = new WeakMap(); // socket -> userId
     this.timelineStreamsBySocket = new WeakMap(); // socket -> Set<stream>
@@ -137,19 +141,30 @@ class ConnectionManager {
     }
 
     // 切断されたソケットがボイス在室状態に残っていたら、その場で在室解除して配信する。
-    for (const roster of this.spaceVoiceRosters.values()) {
-      const entry = roster.get(normalizedUserId);
-      if (entry && entry.socket === socket) {
-        roster.delete(normalizedUserId);
-        this._publishSpaceVoiceRoster(entry.spaceId, entry.channelId, roster);
+    // 参加中ロスターは逆引きで辿り、全ロスターの走査はしない。
+    const voiceKeys = this.voiceRosterKeysBySocket.get(socket);
+    if (voiceKeys) {
+      for (const key of [...voiceKeys]) {
+        const roster = this.spaceVoiceRosters.get(key);
+        const entry = roster?.get(normalizedUserId);
+        if (entry && entry.socket === socket) {
+          roster.delete(normalizedUserId);
+          this._publishSpaceVoiceRoster(entry.spaceId, entry.channelId, roster);
+        }
+        voiceKeys.delete(key);
       }
     }
-    for (const [instanceId, roster] of this.connectRosters.entries()) {
-      const entry = roster.get(normalizedUserId);
-      if (entry && entry.socket === socket) {
-        roster.delete(normalizedUserId);
-        if (roster.size === 0) this.connectRosters.delete(instanceId);
-        else this._publishConnectRoster(instanceId, roster, { left_user_id: normalizedUserId });
+    const connectKeys = this.connectRosterKeysBySocket.get(socket);
+    if (connectKeys) {
+      for (const instanceId of [...connectKeys]) {
+        const roster = this.connectRosters.get(instanceId);
+        const entry = roster?.get(normalizedUserId);
+        if (entry && entry.socket === socket) {
+          roster.delete(normalizedUserId);
+          if (roster.size === 0) this.connectRosters.delete(instanceId);
+          else this._publishConnectRoster(instanceId, roster, { left_user_id: normalizedUserId });
+        }
+        connectKeys.delete(instanceId);
       }
     }
     this.spaceSubscriptionsByUser.delete(normalizedUserId);
@@ -303,6 +318,7 @@ class ConnectionManager {
       socket, muted: Boolean(muted), deafened: Boolean(deafened),
       joinedAt: new Date().toISOString(), spaceId, channelId,
     });
+    this._indexRosterSocket(this.voiceRosterKeysBySocket, socket, key);
     const rosterSnapshot = this.getSpaceVoiceRoster(spaceId, channelId);
     // 既存在室者に新規参加者を通知し、新規参加者には現状の在室リストを返す。
     this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: rosterSnapshot, joined_user_id: normalizedUserId });
@@ -314,6 +330,8 @@ class ConnectionManager {
     const key = `${spaceId}:${channelId}`;
     const roster = this.spaceVoiceRosters.get(key);
     if (!roster) return [];
+    const leaving = roster.get(normalizedUserId);
+    if (leaving) this._unindexRosterSocket(this.voiceRosterKeysBySocket, leaving.socket, key);
     roster.delete(normalizedUserId);
     if (roster.size === 0) this.spaceVoiceRosters.delete(key);
     else {
@@ -374,6 +392,7 @@ class ConnectionManager {
     if (!this.connectRosters.has(key)) this.connectRosters.set(key, new Map());
     const roster = this.connectRosters.get(key);
     roster.set(normalizedUserId, { socket, joinedAt: new Date().toISOString() });
+    this._indexRosterSocket(this.connectRosterKeysBySocket, socket, key);
     const snapshot = this.getConnectRoster(key);
     this._publishConnectRoster(key, roster, { joined_user_id: normalizedUserId });
     return snapshot;
@@ -384,6 +403,8 @@ class ConnectionManager {
     const key = String(instanceId);
     const roster = this.connectRosters.get(key);
     if (!roster || !roster.has(normalizedUserId)) return this.getConnectRoster(key);
+    const leaving = roster.get(normalizedUserId);
+    if (leaving) this._unindexRosterSocket(this.connectRosterKeysBySocket, leaving.socket, key);
     roster.delete(normalizedUserId);
     if (roster.size === 0) {
       this.connectRosters.delete(key);
@@ -581,15 +602,18 @@ class ConnectionManager {
     if (!sockets || sockets.size === 0) return 0;
     const posts = await dbAdapter.getPostsByIds([normalizedPostId]).catch(() => []);
     const post = Array.isArray(posts) ? posts[0] : null;
+    const targets = Array.from(sockets)
+      .map((socket) => ({ socket, userId: this.userIdBySocket.get(socket) }))
+      .filter(({ userId }) => userId !== undefined);
+    const viewable = await Promise.all(targets.map(({ userId }) =>
+      post ? canViewPost(dbAdapter, post, userId).catch(() => false) : false,
+    ));
     let removed = 0;
-    for (const socket of Array.from(sockets)) {
-      const userId = this.userIdBySocket.get(socket);
-      if (userId === undefined) continue;
-      const viewable = post ? await canViewPost(dbAdapter, post, userId).catch(() => false) : false;
-      if (viewable) continue;
+    targets.forEach(({ socket }, index) => {
+      if (viewable[index]) return;
       this._removePostSubscription(socket, normalizedPostId);
       removed += 1;
-    }
+    });
     return removed;
   }
 
@@ -713,6 +737,34 @@ class ConnectionManager {
     return sockets ? [...sockets] : [];
   }
 
+  _indexRosterSocket(index, socket, key) {
+    if (!socket) return;
+    let keys = index.get(socket);
+    if (!keys) {
+      keys = new Set();
+      index.set(socket, keys);
+    }
+    keys.add(key);
+  }
+
+  _unindexRosterSocket(index, socket, key) {
+    const keys = socket ? index.get(socket) : null;
+    if (keys) keys.delete(key);
+  }
+
+  // 配信対象の接続をユーザーごとに引けるよう、ストリームの接続一覧を索引化する。
+  _socketsByUserId(streamSockets) {
+    const byUserId = new Map();
+    for (const socket of streamSockets) {
+      const userId = this.userIdBySocket.get(socket);
+      if (!Number.isInteger(userId)) continue;
+      const list = byUserId.get(userId);
+      if (list) list.push(socket);
+      else byUserId.set(userId, [socket]);
+    }
+    return byUserId;
+  }
+
   async publishPostToFollowers(authorUserId, dbAdapter, post) {
     if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
       return 0;
@@ -786,6 +838,7 @@ class ConnectionManager {
       return 0;
     }
 
+    const socketsByUserId = this._socketsByUserId(streamSockets);
     let deliveredCount = 0;
     for (const recipientId of recipientIds) {
       const recipient = usersById.get(recipientId);
@@ -793,8 +846,7 @@ class ConnectionManager {
       if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
         continue;
       }
-      for (const socket of streamSockets) {
-        if (this.userIdBySocket.get(socket) !== recipientId) continue;
+      for (const socket of socketsByUserId.get(recipientId) || []) {
         if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
           deliveredCount += 1;
         }
@@ -854,6 +906,7 @@ class ConnectionManager {
       return 0;
     }
 
+    const socketsByUserId = this._socketsByUserId(streamSockets);
     let deliveredCount = 0;
     for (const recipientId of recipientIds) {
       const recipient = usersById.get(recipientId);
@@ -861,8 +914,7 @@ class ConnectionManager {
       if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
         continue;
       }
-      for (const socket of streamSockets) {
-        if (this.userIdBySocket.get(socket) !== recipientId) continue;
+      for (const socket of socketsByUserId.get(recipientId) || []) {
         if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
           deliveredCount += 1;
         }

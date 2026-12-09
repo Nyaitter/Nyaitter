@@ -182,10 +182,11 @@ router.get({
     const noteOffset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
     const notes = await db.listNotesByPost(postId, req.user.id, { limit: noteLimit, offset: noteOffset });
 
+    const readable = await Promise.all(notes.map((note) => notesService.canRead(db,note,req.user.id,post)));
     const filtered = [];
-    for (const note of notes) {
-      if (await notesService.canRead(db,note,req.user.id,post)) filtered.push({...notesService.publicNote(note),eligible:true});
-    }
+    notes.forEach((note, index) => {
+      if (readable[index]) filtered.push({...notesService.publicNote(note),eligible:true});
+    });
 
     return res.json({ notes: filtered, eligible: filtered.some(n=>n.status==='limited' || n.status==='review') });
   } catch (error) {
@@ -218,23 +219,43 @@ router.post({
 
   const db = getDbAdapter(req);
   try {
+    // 投稿とノートは一括取得し、閲覧判定は投稿単位で並行に進める。
+    // 応答の並びと missing の順序は従来どおり postIds の指定順を保つ。
+    const posts = typeof db.getPostsByIds === 'function'
+      ? await db.getPostsByIds(postIds)
+      : await Promise.all(postIds.map((postId) => db.getPostById(postId)));
+    const postsById = new Map((Array.isArray(posts) ? posts : []).filter(Boolean).map((post) => [Number(post.id), post]));
+    const notesMap = typeof db.listNotesByPostIds === 'function'
+      ? await db.listNotesByPostIds(postIds, req.user.id)
+      : null;
+    const results = await Promise.all(postIds.map(async (postId) => {
+      const post = postsById.get(Number(postId));
+      if (!post || !await canViewPost(db, post, req.user.id)) {
+        return { postId, missing: true };
+      }
+      // 一括取得は件数上限を持たないため、従来の一覧取得と同じ先頭100件にそろえる。
+      const notes = notesMap
+        ? (notesMap.get(Number(postId)) || []).slice(0, 100)
+        : await db.listNotesByPost(postId, req.user.id);
+      const readable = await Promise.all(notes.map((note) => notesService.canRead(db, note, req.user.id, post)));
+      const filtered = [];
+      notes.forEach((note, index) => {
+        if (readable[index]) filtered.push({ ...notesService.publicNote(note), eligible: true });
+      });
+      return {
+        postId,
+        missing: false,
+        entry: {
+          notes: filtered,
+          eligible: filtered.some((n) => n.status === 'limited' || n.status === 'review'),
+        },
+      };
+    }));
     const notesByPost = {};
     const missingPostIds = [];
-    for (const postId of postIds) {
-      const post = await db.getPostById(postId);
-      if (!post || !await canViewPost(db, post, req.user.id)) {
-        missingPostIds.push(postId);
-        continue;
-      }
-      const notes = await db.listNotesByPost(postId, req.user.id);
-      const filtered = [];
-      for (const note of notes) {
-        if (await notesService.canRead(db, note, req.user.id, post)) filtered.push({ ...notesService.publicNote(note), eligible: true });
-      }
-      notesByPost[postId] = {
-        notes: filtered,
-        eligible: filtered.some((n) => n.status === 'limited' || n.status === 'review'),
-      };
+    for (const result of results) {
+      if (result.missing) missingPostIds.push(result.postId);
+      else notesByPost[result.postId] = result.entry;
     }
     return res.json({ notes_by_post: notesByPost, missing_post_ids: missingPostIds });
   } catch (error) {
