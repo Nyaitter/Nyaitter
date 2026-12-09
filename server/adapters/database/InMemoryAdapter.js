@@ -74,6 +74,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const record = (this.hubEmojiSets || []).find((entry) => entry.id === id);
 		return record ? structuredClone(record) : null;
 	}
+	async getHubEmojiSetsByIds(ids) {
+		const wanted = new Set(ids || []);
+		return (this.hubEmojiSets || []).filter((entry) => wanted.has(entry.id)).map((record) => structuredClone(record));
+	}
 	async createHubEmojiSet(record) {
 		(this.hubEmojiSets ||= []);
 		if (this.hubEmojiSets.some((entry) => entry.id === record.id)) throw new Error('Hub emoji set ID conflict');
@@ -5062,6 +5066,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 		result.sort((a, b) => new Date(b.createdAt || b.time || 0) - new Date(a.createdAt || a.time || 0));
 		const safeOffset = Math.max(Number(offset) || 0, 0);
 		return result.slice(safeOffset, safeOffset + Math.min(Math.max(Number(limit) || 50, 1), 100));
+	}
+
+	async getQuoteCount(postId) {
+		const pIdNum = Number(postId);
+		let count = 0;
+		for (const post of this.posts.values()) {
+			if (Number(post.repostTo || post.repost_to) === pIdNum && post.content) count += 1;
+		}
+		return count;
 	}
 
 	async hasRepostedPost(userId, postId) {

@@ -11,6 +11,7 @@ class DatabaseAdapter {
 	async searchModLogs() { throw new Error('searchModLogs not implemented'); }
 	async getHubEmojiSets(filters = {}) { throw new Error('getHubEmojiSets not implemented'); }
 	async getHubEmojiSet() { throw new Error('getHubEmojiSet not implemented'); }
+	async getHubEmojiSetsByIds() { throw new Error('getHubEmojiSetsByIds not implemented'); }
 	async createHubEmojiSet() { throw new Error('createHubEmojiSet not implemented'); }
 	async updateHubEmojiSet() { throw new Error('updateHubEmojiSet not implemented'); }
 	async deleteHubEmojiSet() { throw new Error('deleteHubEmojiSet not implemented'); }
@@ -709,6 +710,10 @@ class DatabaseAdapter {
 	
 	async getRepostsOfPost(postId, limit = 50, offset = 0) {
 		throw new Error('getRepostsOfPost() must be implemented');
+	}
+
+	async getQuoteCount(postId) {
+		throw new Error('getQuoteCount() must be implemented');
 	}
 
 	

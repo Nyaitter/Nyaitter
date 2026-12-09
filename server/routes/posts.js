@@ -1567,16 +1567,14 @@ router.get({
 
 		const isAuthor = Boolean(currentUserId && Number(post.userId) === currentUserId);
 
-		// リポスト数・引用ポスト数
-		const reposts = await db.getRepostsOfPost(postId, 100);
-		const quotePosts = await db.getQuotesOfPost(postId, 100);
-
-		// いいね数
-		let likesCount = undefined;
-		if (isAuthor) {
-			const likes = await db.getLikesOfPost(postId, 100);
-			likesCount = Array.isArray(likes) ? likes.length : 0;
-		}
+		// リポスト数・引用ポスト数・いいね数は件数だけを取得する（一覧の取得件数で数えない）
+		const [repostCount, quoteCount, likesCount] = await Promise.all([
+			db.getRepostCount(postId),
+			typeof db.getQuoteCount === 'function'
+				? db.getQuoteCount(postId)
+				: db.getQuotesOfPost(postId, 100).then((rows) => rows.length),
+			isAuthor ? db.getLikeCount(postId) : Promise.resolve(undefined),
+		]);
 
 		const impressionCounts = typeof db.getImpressionCounts === 'function'
 			? await db.getImpressionCounts(postId)
@@ -1586,8 +1584,8 @@ router.get({
 			success: true,
 			is_author: isAuthor,
 			counts: {
-				reposts: Array.isArray(reposts) ? reposts.length : 0,
-				quotes: Array.isArray(quotePosts) ? quotePosts.length : 0,
+				reposts: repostCount,
+				quotes: quoteCount,
 				likes: likesCount,
 			},
 			impressions: {
