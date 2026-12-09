@@ -8903,25 +8903,29 @@ class PostgresAdapter extends DatabaseAdapter {
 		const normalizedUserId = Number(userId);
 		const ids = [...new Set((candidateUserIds || [])
 			.map(Number)
-			.filter((id) => Number.isInteger(id) && id !== normalizedUserId))].slice(0, 500);
+			.filter((id) => Number.isInteger(id) && id !== normalizedUserId))];
 		if (!Number.isSafeInteger(normalizedUserId) || ids.length === 0) {
 			return { followingIds: [], followerIds: [] };
 		}
-		const { rows } = await this.pool.query(
-			`SELECT following_id AS user_id, 'following' AS direction
-			 FROM follows
-			 WHERE follower_id = $1 AND following_id = ANY($2::int[])
-			 UNION ALL
-			 SELECT follower_id AS user_id, 'follower' AS direction
-			 FROM follows
-			 WHERE following_id = $1 AND follower_id = ANY($2::int[])`,
-			[normalizedUserId, ids],
-		);
 		const followingIds = [];
 		const followerIds = [];
-		for (const row of rows) {
-			if (row.direction === 'following') followingIds.push(Number(row.user_id));
-			if (row.direction === 'follower') followerIds.push(Number(row.user_id));
+		// 候補は呼び出し側が渡した ID のみで、絞り込みは DB 側で行う。
+		// 1クエリの対象は500件までに区切り、候補全体を処理する。
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const { rows } = await this.pool.query(
+				`SELECT following_id AS user_id, 'following' AS direction
+				 FROM follows
+				 WHERE follower_id = $1 AND following_id = ANY($2::int[])
+				 UNION ALL
+				 SELECT follower_id AS user_id, 'follower' AS direction
+				 FROM follows
+				 WHERE following_id = $1 AND follower_id = ANY($2::int[])`,
+				[normalizedUserId, ids.slice(offset, offset + 500)],
+			);
+			for (const row of rows) {
+				if (row.direction === 'following') followingIds.push(Number(row.user_id));
+				if (row.direction === 'follower') followerIds.push(Number(row.user_id));
+			}
 		}
 		return { followingIds, followerIds };
 	}

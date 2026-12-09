@@ -5,7 +5,6 @@ const express = require('express');
 const PostService = require('../services/PostService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const { applyUserReactionsToPayload } = require('../utils/UserReactionCache');
-const { extractPostKeywords } = require('../services/PostKeywordService');
 const { extractViewContent } = require('../utils/viewContent');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const config = require('../config');
