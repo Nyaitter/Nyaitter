@@ -1016,14 +1016,15 @@ async function serializePostsBatch(
 	// 可視でない投稿についてはノートの存在自体を秘匿する。
 	const noteSummariesByPostId = new Map();
 	if (rawNotesByPostId && rawNotesByPostId.size > 0) {
-		const { canRead: canReadNote, publicNote } = require('../services/CommunityNoteService');
+		const { canRead: canReadNote, publicNote, createReadCache } = require('../services/CommunityNoteService');
+		const noteReadCache = createReadCache();
 		await Promise.all([...rawNotesByPostId.entries()].map(async ([pid, notes]) => {
 			const post = postsById.get(pid);
 			if (!post || !visibleByPostId.get(pid) || !Array.isArray(notes)) return;
 			const readable = [];
 			for (const note of notes) {
 				try {
-					if (await canReadNote(db, note, normalizedViewerId, post)) {
+					if (await canReadNote(db, note, normalizedViewerId, post, noteReadCache)) {
 						readable.push({ ...publicNote(note), eligible: true });
 					}
 				} catch (error) {

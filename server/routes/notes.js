@@ -182,7 +182,8 @@ router.get({
     const noteOffset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
     const notes = await db.listNotesByPost(postId, req.user.id, { limit: noteLimit, offset: noteOffset });
 
-    const readable = await Promise.all(notes.map((note) => notesService.canRead(db,note,req.user.id,post)));
+    const readCache = notesService.createReadCache();
+    const readable = await Promise.all(notes.map((note) => notesService.canRead(db,note,req.user.id,post,readCache)));
     const filtered = [];
     notes.forEach((note, index) => {
       if (readable[index]) filtered.push({...notesService.publicNote(note),eligible:true});
@@ -228,6 +229,7 @@ router.post({
     const notesMap = typeof db.listNotesByPostIds === 'function'
       ? await db.listNotesByPostIds(postIds, req.user.id)
       : null;
+    const readCache = notesService.createReadCache();
     const results = await Promise.all(postIds.map(async (postId) => {
       const post = postsById.get(Number(postId));
       if (!post || !await canViewPost(db, post, req.user.id)) {
@@ -237,7 +239,7 @@ router.post({
       const notes = notesMap
         ? (notesMap.get(Number(postId)) || []).slice(0, 100)
         : await db.listNotesByPost(postId, req.user.id);
-      const readable = await Promise.all(notes.map((note) => notesService.canRead(db, note, req.user.id, post)));
+      const readable = await Promise.all(notes.map((note) => notesService.canRead(db, note, req.user.id, post, readCache)));
       const filtered = [];
       notes.forEach((note, index) => {
         if (readable[index]) filtered.push({ ...notesService.publicNote(note), eligible: true });
