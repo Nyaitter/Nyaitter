@@ -59,6 +59,9 @@ const DISLIKED_AUTHOR_PENALTY_MAX = 105;
 const NEGATIVE_TAG_MAX_PENALTY = 14;
 // 反応済みの投稿は加算ペナルティではなく乗算で強く沈める（高い素点でも再浮上しにくくする）。
 const REACTED_SCORE_FACTOR = 0.3;
+// 表示済み（見たが反応していない）投稿の減点。反応済みより弱い信号なので、
+// 減点も反応済み（0.3）より弱く、無減点（1.0）との中間に置く。
+const VIEWED_SCORE_FACTOR = 0.7;
 // 信頼スコアが負の投稿者は、スコアの下限までの割合に応じて最大でこの割合まで沈める。
 const LOW_TRUST_DEMOTION_MAX = 0.5;
 const LOW_TRUST_RANGE = 50;
@@ -69,6 +72,9 @@ const TOPIC_CAP = 4;
 // 発見枠: フォロー中著者だけで上位が埋まる場合に、非フォローの最良候補を1件だけ5位へ入れる。
 const EXPLORATION_POSITION = 4;
 const EXPLORATION_MIN_FOLLOWS = 5;
+// 発見枠で低露出の著者を優先するときの品質の下限: 最良候補のスコアのこの割合を
+// 下回る投稿は、露出が少なくても救済の対象にしない。
+const EXPLORATION_EXPOSURE_SCORE_RATIO = 0.5;
 
 function parseTags(tags) {
 	if (Array.isArray(tags)) return tags;
@@ -173,12 +179,38 @@ function toCountMap(source, { numericKeys = false } = {}) {
 // 発見枠: 先頭 EXPLORATION_POSITION+1 件が全てフォロー中著者なら、非フォロー著者の
 // 最良候補を5位へ入れる。選択済みの中に候補があれば5位と入れ替え、無ければ圏外から
 // 挿入して末尾を落とす（件数は維持し、多様性キャップも維持する）。順序の決定性は保つ。
-function applyExploration(selected, pool, followCount) {
+// 発見枠の候補が複数あるときは、露出の少ない著者を優先する。ただし最良候補の
+// スコアの半分を下回る投稿は対象にしない（質の下限）。露出の記録が無い著者は
+// 露出ゼロとして扱う。露出マップが渡されなければ従来どおりプールの先頭を選ぶ。
+function pickExplorationCandidate(candidates, exposureById) {
+	if (candidates.length === 0) return null;
+	if (!exposureById) return candidates[0];
+	const bestScore = candidates[0].score;
+	const qualified = candidates.filter(
+		(item) => item.score >= bestScore * EXPLORATION_EXPOSURE_SCORE_RATIO,
+	);
+	const pool = qualified.length > 0 ? qualified : candidates;
+	let best = pool[0];
+	let bestExposure = exposureById.get(best.authorId) || 0;
+	for (let i = 1; i < pool.length; i += 1) {
+		const exposure = exposureById.get(pool[i].authorId) || 0;
+		if (exposure < bestExposure) {
+			best = pool[i];
+			bestExposure = exposure;
+		}
+	}
+	return best;
+}
+
+function applyExploration(selected, pool, followCount, exposureById = null) {
 	if (followCount < EXPLORATION_MIN_FOLLOWS) return selected;
 	if (selected.length <= EXPLORATION_POSITION) return selected;
 	const head = selected.slice(0, EXPLORATION_POSITION + 1);
 	if (head.some((item) => !item.directFollowed)) return selected;
-	const inSelected = selected.slice(EXPLORATION_POSITION + 1).find((item) => !item.directFollowed);
+	const inSelected = pickExplorationCandidate(
+		selected.slice(EXPLORATION_POSITION + 1).filter((item) => !item.directFollowed),
+		exposureById,
+	);
 	if (inSelected) {
 		const at = selected.indexOf(inSelected);
 		selected[at] = selected[EXPLORATION_POSITION];
@@ -192,12 +224,15 @@ function applyExploration(selected, pool, followCount) {
 		if (item.authorId != null) authorCounts.set(item.authorId, (authorCounts.get(item.authorId) || 0) + 1);
 		if (item.topTag) topicCounts.set(item.topTag, (topicCounts.get(item.topTag) || 0) + 1);
 	}
-	const outsider = pool.find((item) => {
-		if (item.directFollowed || selectedIds.has(item.id)) return false;
-		if (item.authorId != null && (authorCounts.get(item.authorId) || 0) >= AUTHOR_CAP) return false;
-		if (item.topTag && (topicCounts.get(item.topTag) || 0) >= TOPIC_CAP) return false;
-		return true;
-	});
+	const outsider = pickExplorationCandidate(
+		pool.filter((item) => {
+			if (item.directFollowed || selectedIds.has(item.id)) return false;
+			if (item.authorId != null && (authorCounts.get(item.authorId) || 0) >= AUTHOR_CAP) return false;
+			if (item.topTag && (topicCounts.get(item.topTag) || 0) >= TOPIC_CAP) return false;
+			return true;
+		}),
+		exposureById,
+	);
 	if (!outsider) return selected;
 	// 挿入で元の5位が落ちてしまう小さいページでは挿入しない。
 	if (selected.length <= EXPLORATION_POSITION + 1) return selected;
@@ -225,6 +260,12 @@ function scoreRecommendedPosts(candidatePosts, {
 	limit = 30,
 	affinityHalfLifeHours = null,
 	genreHalfLifeHours = null,
+	likeWeights = null,
+	engagementScale = null,
+	viewedPostIds = null,
+	authorDecayPerExtra = null,
+	authorDecayFloor = null,
+	authorExposureCounts = null,
 } = {}) {
 	const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 	const parsedViewerId = Number(viewerId);
@@ -235,6 +276,13 @@ function scoreRecommendedPosts(candidatePosts, {
 		? toCountMap(authorAgeEstimates, { numericKeys: true })
 		: new Map();
 	const authorTrustById = toCountMap(authorTrustScores, { numericKeys: true });
+	const likeWeightById = toCountMap(likeWeights, { numericKeys: true });
+	const exposureById = authorExposureCounts == null
+		? null
+		: toCountMap(authorExposureCounts, { numericKeys: true });
+	const effectiveEngagementScale = engagementScale != null && Number(engagementScale) > 0
+		? Number(engagementScale)
+		: ENGAGEMENT_SCALE;
 	const dislikedCounts = toCountMap(dislikedAuthorCounts, { numericKeys: true });
 	const negativeTags = new Map();
 	for (const [tag, count] of toCountMap(negativeTagCounts).entries()) {
@@ -299,8 +347,15 @@ function scoreRecommendedPosts(candidatePosts, {
 		const sCount = Math.max(0, Number(post.starCount ?? post.star_count) || 0);
 		const rCount = Math.max(0, Number(post.repostCount ?? post.repost_count) || 0);
 		const replyCount = Math.max(0, Number(post.replyCount ?? post.reply_count) || 0);
-		const engagementRaw = (lCount * 1) + (sCount * 1.5) + (rCount * 3) + (replyCount * 1.5);
-		const engagementScore = ENGAGEMENT_MAX * (1 - Math.exp(-engagementRaw / ENGAGEMENT_SCALE));
+		// いいねは、付けた人の選択性で重み付けした合計が渡された場合はそちらを使う。
+		// 重みは「多く配る人の1件は情報量が小さい」という評価価値の換算で、
+		// 表示件数そのものには影響しない。
+		const weightedLikes = likeWeightById.get(postId);
+		const likeComponent = weightedLikes != null && Number.isFinite(weightedLikes)
+			? Math.max(0, weightedLikes)
+			: lCount;
+		const engagementRaw = (likeComponent * 1) + (sCount * 1.5) + (rCount * 3) + (replyCount * 1.5);
+		const engagementScore = ENGAGEMENT_MAX * (1 - Math.exp(-engagementRaw / effectiveEngagementScale));
 
 		let followScore = 0;
 		let affinityScore = 0;
@@ -372,6 +427,9 @@ function scoreRecommendedPosts(candidatePosts, {
 
 		let totalScoreRaw = Math.max(0, recencyScore + engagementScore + followScore + affinityScore + genreBonus + ageProximity - penalty);
 		if (validViewerId != null && reactedPostIds?.has(postId)) totalScoreRaw *= REACTED_SCORE_FACTOR;
+		// 見たが反応しなかった投稿は、既に見て素通りした分だけ再浮上の価値を下げる。
+		// 反応済みとは重ねない（反応した時点で表示済みでもあるため）。
+		else if (validViewerId != null && viewedPostIds?.has(postId)) totalScoreRaw *= VIEWED_SCORE_FACTOR;
 		if (validViewerId != null && dislikedPostIds?.has(postId)) totalScoreRaw *= DISLIKED_POST_SCORE_FACTOR;
 		const recommendationPenalty = Math.max(0, Math.min(1, Number(post?.recommendation_penalty ?? post?.recommendationPenalty) || 0));
 		const authorTrust = authorTrustById.get(authorId);
@@ -396,7 +454,16 @@ function scoreRecommendedPosts(candidatePosts, {
 	scored.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || (b.id || 0) - (a.id || 0));
 	// 発見枠の発動条件は直接フォローの数だけで数える（拡張フォローは含めない）。
 	const followCount = validViewerId == null ? 0 : (directFollows?.size || 0);
-	if (scored.length <= normalizedLimit) return applyExploration(scored, scored, followCount);
+	if (scored.length <= normalizedLimit) return applyExploration(scored, scored, followCount, exposureById);
+
+	if (authorDecayPerExtra != null && Number(authorDecayPerExtra) > 0 && Number(authorDecayPerExtra) < 1) {
+		return applyExploration(
+			selectWithAuthorDecay(scored, normalizedLimit, Number(authorDecayPerExtra), Number(authorDecayFloor) || 0),
+			scored,
+			followCount,
+			exposureById,
+		);
+	}
 
 	// Diversity: avoid a single prolific account or a single topic filling the page.
 	const selected = [];
@@ -414,13 +481,52 @@ function scoreRecommendedPosts(candidatePosts, {
 		selected.push(item);
 		if (authorId != null) authorCounts.set(authorId, authorCount + 1);
 		if (item.topTag) topicCounts.set(item.topTag, topicCount + 1);
-		if (selected.length >= normalizedLimit) return applyExploration(selected, scored, followCount);
+		if (selected.length >= normalizedLimit) return applyExploration(selected, scored, followCount, exposureById);
 	}
 	for (const item of deferred) {
 		selected.push(item);
 		if (selected.length >= normalizedLimit) break;
 	}
-	return applyExploration(selected, scored, followCount);
+	return applyExploration(selected, scored, followCount, exposureById);
+}
+
+// 著者多様性のソフト化: 著者の k 件目（0始まり）はスコアに decay^k（下限つき）を
+// 掛けた実効スコアで競わせる。ハードキャップと違い、十分に強い投稿は3件目以降も
+// 上位に残れる。話題キャップは従来どおり上限として働き、上限で残った分は
+// スコア順に末尾へ足す（従来の後回し分と同じ扱い）。
+function selectWithAuthorDecay(scored, normalizedLimit, decayPerExtra, decayFloor) {
+	const remaining = scored.slice();
+	const selected = [];
+	const authorCounts = new Map();
+	const topicCounts = new Map();
+	const factorOf = (item) => {
+		if (item.authorId == null) return 1;
+		const count = authorCounts.get(item.authorId) || 0;
+		return Math.max(decayFloor, Math.pow(decayPerExtra, count));
+	};
+	while (selected.length < normalizedLimit && remaining.length > 0) {
+		let bestIndex = -1;
+		let bestEffective = -Infinity;
+		for (let i = 0; i < remaining.length; i += 1) {
+			const item = remaining[i];
+			if (item.topTag && (topicCounts.get(item.topTag) || 0) >= TOPIC_CAP) continue;
+			const effective = item.score * factorOf(item);
+			if (effective > bestEffective) {
+				bestEffective = effective;
+				bestIndex = i;
+			}
+		}
+		if (bestIndex < 0) break;
+		const [item] = remaining.splice(bestIndex, 1);
+		selected.push(item);
+		if (item.authorId != null) authorCounts.set(item.authorId, (authorCounts.get(item.authorId) || 0) + 1);
+		if (item.topTag) topicCounts.set(item.topTag, (topicCounts.get(item.topTag) || 0) + 1);
+	}
+	for (const item of remaining) {
+		if (selected.length >= normalizedLimit) break;
+		selected.push(item);
+	}
+	return selected;
 }
 
 /**
@@ -453,6 +559,7 @@ module.exports = {
 	DISLIKED_POST_SCORE_FACTOR,
 	NEGATIVE_TAG_MAX_PENALTY,
 	REACTED_SCORE_FACTOR,
+	VIEWED_SCORE_FACTOR,
 	GENRE_BONUS_MAX,
 	parseGenres,
 };

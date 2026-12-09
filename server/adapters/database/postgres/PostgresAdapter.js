@@ -4796,6 +4796,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!this._extendedFollowCache) this._extendedFollowCache = new Map();
 		if (!this._blockCache) this._blockCache = new Map();
 		if (!this._candidatePostsCache) this._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
+		if (!this._popularPostsCache) this._popularPostsCache = { posts: [], expiresAt: 0 };
 		const now = Date.now();
 
 		let keywordProfile = new Map();
@@ -4967,7 +4968,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count
+				          COALESCE(p.repost_count, 0)::int AS repost_count,
+				          COALESCE(p.reply_count, 0)::int AS reply_count,
+				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
 				   WHERE p.reply_to IS NULL AND p.user_id != $1
 				     AND (p.group_id IS NULL OR EXISTS (
@@ -4982,7 +4985,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count
+				          COALESCE(p.repost_count, 0)::int AS repost_count,
+				          COALESCE(p.reply_count, 0)::int AS reply_count,
+				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
 				   WHERE p.reply_to IS NULL AND p.user_id != $1 AND p.id < $2${exclusionSql}
 				     AND (p.group_id IS NULL OR EXISTS (
@@ -4996,7 +5001,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count
+				          COALESCE(p.repost_count, 0)::int AS repost_count,
+				          COALESCE(p.reply_count, 0)::int AS reply_count,
+				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
 				   WHERE p.reply_to IS NULL AND p.user_id != $1${exclusionSql}
 				     AND (p.group_id IS NULL OR EXISTS (
@@ -5011,7 +5018,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count
+			          COALESCE(p.repost_count, 0)::int AS repost_count,
+			          COALESCE(p.reply_count, 0)::int AS reply_count,
+			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL
 			     AND (p.created_at < $1 OR (p.created_at = $1 AND p.id < $2))
@@ -5022,7 +5031,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count
+			          COALESCE(p.repost_count, 0)::int AS repost_count,
+			          COALESCE(p.reply_count, 0)::int AS reply_count,
+			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1
 			   ORDER BY p.created_at DESC, p.id DESC
@@ -5032,7 +5043,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count
+			          COALESCE(p.repost_count, 0)::int AS repost_count,
+			          COALESCE(p.reply_count, 0)::int AS reply_count,
+			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL
 			   ORDER BY p.created_at DESC, p.id DESC
@@ -5068,7 +5081,9 @@ class PostgresAdapter extends DatabaseAdapter {
 					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
-					        COALESCE(p.repost_count, 0)::int AS repost_count
+					        COALESCE(p.repost_count, 0)::int AS repost_count,
+					        COALESCE(p.reply_count, 0)::int AS reply_count,
+					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 					 FROM posts p
 					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
 					   AND p.user_id = ANY($1::int[])
@@ -5083,7 +5098,88 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		})();
 
-		const [, followedRows] = await Promise.all([candidateTask, followChannelTask]);
+		const affinityChannelTask = (async () => {
+			// 親和性チャネル: 新しい順の主窓では届かない、閲覧者の上位キーワード・ジャンルに
+			// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
+			// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
+			// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
+			if (validViewerId == null || decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
+			const keywords = [...keywordProfile.keys()]
+				.filter((key) => typeof key === 'string' && key.length > 0)
+				.slice(0, 25);
+			const genreIds = [...new Set(
+				[...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean),
+			)].slice(0, 40);
+			if (keywords.length === 0 && genreIds.length === 0) return [];
+			const channelParams = [validViewerId];
+			const matchClauses = [];
+			if (keywords.length > 0) {
+				channelParams.push(keywords);
+				matchClauses.push(`p.tags ?| $${channelParams.length}::text[]`);
+			}
+			if (genreIds.length > 0) {
+				channelParams.push(genreIds.map((id) => JSON.stringify([{ id }])));
+				matchClauses.push(`p.genres @> ANY($${channelParams.length}::jsonb[])`);
+			}
+			channelParams.push(200);
+			try {
+				const { rows } = await this.pool.query(
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					        COALESCE(p.like_count, 0)::int AS like_count,
+					        COALESCE(p.star_count, 0)::int AS star_count,
+					        COALESCE(p.repost_count, 0)::int AS repost_count,
+					        COALESCE(p.reply_count, 0)::int AS reply_count,
+					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					 FROM posts p
+					 WHERE p.reply_to IS NULL AND p.user_id != $1
+					   AND (p.group_id IS NULL OR EXISTS (
+					     SELECT 1 FROM group_memberships gm
+					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
+					   ))${exclusionSql}
+					   AND p.created_at > NOW() - INTERVAL '90 days'
+					   AND (${matchClauses.join(' OR ')})
+					 ORDER BY p.created_at DESC, p.id DESC
+					 LIMIT $${channelParams.length}`,
+					channelParams,
+				);
+				return rows;
+			} catch (_) {
+				return [];
+			}
+		})();
+
+		const popularityChannelTask = (async () => {
+			// 人気チャネル: 直近7日の高反応投稿の共有リスト（全閲覧者共通）を合流する。
+			// 共有のためグループ投稿は含めず、閲覧者ごとの除外は合流時に適用する。
+			// 並びは採点の反応数と同じ重み（いいね×1・スター×1.5・リポスト×3）で決める。
+			if (decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
+			if (this._popularPostsCache.expiresAt > now && this._popularPostsCache.posts.length > 0) {
+				return this._popularPostsCache.posts;
+			}
+			try {
+				const { rows } = await this.pool.query(
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					        COALESCE(p.like_count, 0)::int AS like_count,
+					        COALESCE(p.star_count, 0)::int AS star_count,
+					        COALESCE(p.repost_count, 0)::int AS repost_count,
+					        COALESCE(p.reply_count, 0)::int AS reply_count,
+					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					 FROM posts p
+					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
+					   AND p.created_at > NOW() - INTERVAL '7 days'
+					 ORDER BY (COALESCE(p.like_count, 0) + COALESCE(p.star_count, 0) * 1.5 + COALESCE(p.repost_count, 0) * 3) DESC, p.created_at DESC, p.id DESC
+					 LIMIT 100`,
+				);
+				this._popularPostsCache = { posts: rows, expiresAt: now + 30000 };
+				return rows;
+			} catch (_) {
+				return [];
+			}
+		})();
+
+		const [, followedRows, affinityRows, popularRows] = await Promise.all([
+			candidateTask, followChannelTask, affinityChannelTask, popularityChannelTask,
+		]);
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
@@ -5096,6 +5192,28 @@ class PostgresAdapter extends DatabaseAdapter {
 			candidateRows = [...merged.values()]
 				.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || Number(b.id) - Number(a.id))
 				.slice(0, candidateLimit - 1);
+		}
+		// オフセットは主窓（＋フォロー補完）の件数だけで進める。チャネルで足した分まで
+		// 進めると、次ページが主窓の未取得範囲を飛ばしてしまう。
+		const windowRowCount = candidateRows.length;
+		// 親和性・人気チャネルは主窓の外を拾うことが目的なので、フォロー補完のような
+		// 新しい順への並べ直しと切り捨てはせず、各チャネルの上限の範囲で候補に足す。
+		// 人気チャネルは共有リストのため、自分の投稿とブロック著者は合流時に除く
+		// （グループ投稿と返信は取得時点で含まれない）。
+		const channelRows = [...affinityRows];
+		for (const row of popularRows) {
+			const authorId = Number(row.user_id);
+			if (validViewerId != null && authorId === validViewerId) continue;
+			if (blockedAuthors.has(authorId)) continue;
+			channelRows.push(row);
+		}
+		if (channelRows.length > 0) {
+			const merged = new Map();
+			for (const row of candidateRows) merged.set(Number(row.id), row);
+			for (const row of channelRows) {
+				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
+			}
+			candidateRows = [...merged.values()];
 		}
 
 		// 年齢近接ボーナス用に、閲覧者と候補の投稿者の推定年齢をまとめて引く。
@@ -5136,9 +5254,78 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 
+		// いいねの評価価値: 候補へのいいねを、付けた人の選択性で重み付けして合計する。
+		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
+		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。集計は候補の投稿に
+		// 対してだけ SQL 側で行う。失敗した場合は生カウントで採点する。
+		let likeWeights = new Map();
+		if (candidateRows.length > 0) {
+			try {
+				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const { rows: weightRows } = await this.pool.query(
+					`WITH likers AS (
+					   SELECT DISTINCT user_id FROM likes WHERE post_id = ANY($1::int[])
+					 ), recent_counts AS (
+					   SELECT k.user_id, (SELECT COUNT(*) FROM likes l
+					     WHERE l.user_id = k.user_id AND l.created_at > NOW() - INTERVAL '90 days')::float AS total
+					   FROM likers k
+					 )
+					 SELECT l.post_id,
+					        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(c.total, 0))))::float AS weighted_likes
+					 FROM likes l LEFT JOIN recent_counts c ON c.user_id = l.user_id
+					 WHERE l.post_id = ANY($1::int[])
+					 GROUP BY l.post_id`,
+					[postIds],
+				);
+				likeWeights = new Map((weightRows || []).map((row) => [Number(row.post_id), Number(row.weighted_likes)]));
+			} catch (err) {
+				console.warn('[recommendations] Postgres like weight lookup failed:', err?.message || err);
+				likeWeights = new Map();
+			}
+		}
+
+		// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
+		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
+		let viewedPostIds = new Set();
+		if (validViewerId != null && candidateRows.length > 0) {
+			try {
+				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const { rows: viewRows } = await this.pool.query(
+					'SELECT post_id FROM post_impressions WHERE user_id = $1 AND kind = $2 AND post_id = ANY($3::int[])',
+					[validViewerId, 'view', postIds],
+				);
+				viewedPostIds = new Set((viewRows || []).map((row) => Number(row.post_id)));
+			} catch (err) {
+				console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
+				viewedPostIds = new Set();
+			}
+		}
+
+		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
+		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
+		let authorExposureCounts = new Map();
+		if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
+			try {
+				const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const { rows: exposureRows } = await this.pool.query(
+					`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
+					 FROM posts
+					 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
+					 GROUP BY user_id`,
+					[authorIds],
+				);
+				authorExposureCounts = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+			} catch (err) {
+				console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
+				authorExposureCounts = new Map();
+			}
+		}
+
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
 		// 親和性は投稿の経過時間でも割り引く（半減期48時間）。一致だけで古い投稿が
 		// 新しい投稿を押し出さないようにするためで、候補の集め方は変えない。
+		// 反応数の飽和スケールは、重み付きいいねが典型的に生カウントの約3分の1に
+		// 圧縮される分に合わせて 8 から 3 に置く。
 		const scored = scoreRecommendedPosts(candidateRows, {
 			viewerId: validViewerId,
 			keywordProfile,
@@ -5157,6 +5344,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			limit: normalizedLimit,
 			affinityHalfLifeHours: 48,
 			genreHalfLifeHours: 48,
+			likeWeights,
+			engagementScale: 3,
+			viewedPostIds,
+			authorDecayPerExtra: 0.7,
+			authorDecayFloor: 0.3,
+			authorExposureCounts,
 		});
 
 		const selectedIds = scored.map((s) => s.id);
@@ -5167,7 +5360,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			next_cursor: hasMore && lastCandidateId
 				? (encodePostCursor(windowBoundaryRow) || lastCandidateId)
 				: null,
-			next_offset: normalizedOffset + candidateRows.length,
+			next_offset: normalizedOffset + windowRowCount,
 			use_offset_pagination: normalizedBeforeId == null && !decodedCursor,
 		};
 	}
