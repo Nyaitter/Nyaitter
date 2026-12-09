@@ -5362,12 +5362,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._normalizeUserBlockList(user);
 	}
 
-		async getLikeIds(userId) {
-			return [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse();
+		async getLikeIds(userId, options = {}) {
+			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const limit = Number(options?.limit);
+			if (Number.isSafeInteger(limit) && limit > 0) {
+				const offset = Number(options?.offset);
+				return all.slice(Number.isSafeInteger(offset) && offset > 0 ? offset : 0, (Number.isSafeInteger(offset) && offset > 0 ? offset : 0) + limit);
+			}
+			return all;
 		}
 
-		async getStarIds(userId) {
-			return [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse();
+		async getStarIds(userId, options = {}) {
+			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const limit = Number(options?.limit);
+			if (Number.isSafeInteger(limit) && limit > 0) {
+				const offset = Number(options?.offset);
+				return all.slice(Number.isSafeInteger(offset) && offset > 0 ? offset : 0, (Number.isSafeInteger(offset) && offset > 0 ? offset : 0) + limit);
+			}
+			return all;
 		}
 
 		async getFollowIds(userId) {
