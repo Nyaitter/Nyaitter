@@ -1297,6 +1297,59 @@ class PostgresAdapter extends DatabaseAdapter {
 		return records;
 	}
 
+	// 認証プロバイダの紐づけ行そのものを返す（保存済みプロファイルが必要な
+	// 検証フロー用）。紐づけ行が無い場合は users 側の主方式としての保存分も見る。
+	async getAuthProviderRecord(provider, providerUserId) {
+		if (!provider || providerUserId == null) return null;
+		const normProvider = String(provider).toLowerCase();
+		const normUserId = String(providerUserId).trim();
+
+		const { rows } = await this.pool.query(
+			`SELECT user_id, provider_profile FROM user_auth_providers
+			 WHERE LOWER(provider) = $1 AND LOWER(provider_user_id) = $2
+			 LIMIT 1`,
+			[normProvider, normUserId.toLowerCase()],
+		);
+		if (rows[0]) {
+			const profile = typeof rows[0].provider_profile === 'string'
+				? parseJsonSafe(rows[0].provider_profile, {})
+				: (rows[0].provider_profile || {});
+			return { userId: Number(rows[0].user_id), providerProfile: profile };
+		}
+
+		const { rows: userRows } = await this.pool.query(
+			'SELECT id, external_profile FROM users WHERE auth_provider = $1 AND external_id = $2 LIMIT 1',
+			[normProvider, normUserId],
+		);
+		if (userRows[0]) {
+			const profile = typeof userRows[0].external_profile === 'string'
+				? parseJsonSafe(userRows[0].external_profile, {})
+				: (userRows[0].external_profile || {});
+			return { userId: Number(userRows[0].id), providerProfile: profile };
+		}
+		return null;
+	}
+
+	async updateAuthProviderProfile(provider, providerUserId, providerProfile) {
+		if (!provider || providerUserId == null) return;
+		const normProvider = String(provider).toLowerCase();
+		const normUserId = String(providerUserId).trim();
+		const profileJson = JSON.stringify(providerProfile || {});
+
+		const { rowCount } = await this.pool.query(
+			`UPDATE user_auth_providers SET provider_profile = $3::jsonb
+			 WHERE LOWER(provider) = $1 AND LOWER(provider_user_id) = $2`,
+			[normProvider, normUserId.toLowerCase(), profileJson],
+		);
+		if (!rowCount) {
+			await this.pool.query(
+				`UPDATE users SET external_profile = $3::jsonb
+				 WHERE auth_provider = $1 AND external_id = $2`,
+				[normProvider, normUserId, profileJson],
+			);
+		}
+	}
+
 	async findUserByAuthProvider(provider, providerUserId) {
 		if (!provider || providerUserId == null) return null;
 		const normProvider = String(provider).toLowerCase();
@@ -5649,24 +5702,55 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
 		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。集計は候補の投稿に
 		// 対してだけ SQL 側で行う。失敗した場合は生カウントで採点する。
+		// 付けた人の90日いいね総数は利用者単位で60秒キャッシュし、未取得の分だけを
+		// 数える。総数は重みの近似にだけ使うため、60秒の遅れは並びに影響しない。
 		let likeWeights = new Map();
 		if (candidateRows.length > 0) {
 			try {
 				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (!this._likerTotalCache) this._likerTotalCache = new Map();
+				const likerTotalCache = this._likerTotalCache;
+				if (likerTotalCache.size > 20000) {
+					for (const [id, entry] of likerTotalCache) {
+						if (entry.expiresAt <= now) likerTotalCache.delete(id);
+					}
+				}
+				const { rows: likerRows } = await this.pool.query(
+					'SELECT DISTINCT user_id FROM likes WHERE post_id = ANY($1::int[])',
+					[postIds],
+				);
+				const likerIds = (likerRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0);
+				const totals = new Map();
+				const missingIds = [];
+				for (const id of likerIds) {
+					const entry = likerTotalCache.get(id);
+					if (entry && entry.expiresAt > now) totals.set(id, entry.total);
+					else missingIds.push(id);
+				}
+				if (missingIds.length > 0) {
+					const { rows: countRows } = await this.pool.query(
+						`SELECT k.user_id, (SELECT COUNT(*) FROM likes l
+						   WHERE l.user_id = k.user_id AND l.created_at > NOW() - INTERVAL '90 days')::float AS total
+						 FROM unnest($1::int[]) AS k(user_id)`,
+						[missingIds],
+					);
+					const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
+					for (const id of missingIds) {
+						const total = fetched.get(id) || 0;
+						likerTotalCache.set(id, { total, expiresAt: now + 60000 });
+						totals.set(id, total);
+					}
+				}
 				const { rows: weightRows } = await this.pool.query(
-					`WITH likers AS (
-					   SELECT DISTINCT user_id FROM likes WHERE post_id = ANY($1::int[])
-					 ), recent_counts AS (
-					   SELECT k.user_id, (SELECT COUNT(*) FROM likes l
-					     WHERE l.user_id = k.user_id AND l.created_at > NOW() - INTERVAL '90 days')::float AS total
-					   FROM likers k
+					`WITH recent_counts AS (
+					   SELECT unnest($2::int[]) AS user_id, unnest($3::float[]) AS total
 					 )
 					 SELECT l.post_id,
 					        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(c.total, 0))))::float AS weighted_likes
 					 FROM likes l LEFT JOIN recent_counts c ON c.user_id = l.user_id
 					 WHERE l.post_id = ANY($1::int[])
 					 GROUP BY l.post_id`,
-					[postIds],
+					[postIds, likerIds, likerIds.map((id) => totals.get(id) || 0)],
 				);
 				likeWeights = new Map((weightRows || []).map((row) => [Number(row.post_id), Number(row.weighted_likes)]));
 			} catch (err) {
@@ -7414,9 +7498,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		this.groupDmReadCache.clear();
 	}
 
-	// グループ DM のメッセージ別テーブル (migration 069) への二重書き。
-	// 読み取りは当面 post のままで、このテーブルは段階移行の下準備として
-	// post と常に一致させる。テーブル未作成の環境では書き込みを省く。
+	// グループ DM のメッセージ別テーブル (migration 069)。
+	// 書き込みは post とこのテーブルへ二重に行い、窓・スライス系の読み取りは
+	// このテーブルから返す。テーブル未作成の環境では post 側で処理する。
 	async _groupDmMessagesTableReady(client) {
 		const cached = this._groupDmMessagesTableState;
 		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
@@ -7629,11 +7713,18 @@ class PostgresAdapter extends DatabaseAdapter {
 		return dm;
 	}
 
-	// post 配列の [start, end]（両端含む）の範囲だけを返す。
+	// メッセージ列の [start, end]（両端含む）の範囲だけを返す。
 	async getGroupDmMessageSlice(dmId, start, end) {
 		const s = Math.max(0, Math.floor(Number(start)) || 0);
 		const e = Math.floor(Number(end));
 		if (!Number.isFinite(e) || e < s) return [];
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = await this.pool.query(
+				'SELECT body FROM group_dm_messages WHERE dm_id = $1 AND seq >= $2 AND seq <= $3 ORDER BY seq',
+				[String(dmId), s, e],
+			);
+			return rows.map((row) => row.body);
+		}
 		const { rows } = await this.pool.query(
 			`SELECT jsonb_path_query_array(post, '$[${s} to ${e}]') AS slice FROM group_dms WHERE id = $1`,
 			[String(dmId)],
@@ -7663,6 +7754,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		const ids = [...new Set((messageIds || []).map(String))];
 		const existing = new Set();
 		if (ids.length === 0) return existing;
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = await this.pool.query(
+				'SELECT DISTINCT message_id AS id FROM group_dm_messages WHERE dm_id = $1 AND message_id = ANY($2::text[])',
+				[String(dmId), ids],
+			);
+			for (const row of rows) existing.add(row.id);
+			return existing;
+		}
 		if (ids.length > 32) {
 			const { rows } = await this.pool.query(
 				`SELECT DISTINCT e->>'id' AS id FROM group_dms, jsonb_array_elements(post) e
@@ -7684,6 +7783,13 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// メッセージ ID の配列内位置（0始まり）。無ければ -1。
 	async getGroupDmMessageIndex(dmId, messageId) {
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = await this.pool.query(
+				'SELECT seq FROM group_dm_messages WHERE dm_id = $1 AND message_id = $2 ORDER BY seq LIMIT 1',
+				[String(dmId), String(messageId)],
+			);
+			return rows[0] ? Number(rows[0].seq) : -1;
+		}
 		const { rows } = await this.pool.query(
 			`SELECT (ord - 1)::int AS idx FROM group_dms, jsonb_array_elements(post) WITH ORDINALITY AS t(e, ord)
 			  WHERE group_dms.id = $1 AND (e->>'id') = $2 LIMIT 1`,
@@ -9382,7 +9488,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const pollId = id != null
 			? (Number(id) || String(id).trim())
-			: Number(`${Date.now() % 1000000000}${crypto.randomInt(0, 1000).toString().padStart(3, '0')}`);
+			: crypto.randomInt(100000000000, 999999999999);
 		const pId = Number(postId) || String(postId).trim();
 		const uId = Number(userId) || String(userId).trim();
 

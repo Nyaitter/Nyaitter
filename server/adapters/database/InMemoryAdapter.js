@@ -1299,6 +1299,49 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return records;
 	}
 
+	async getAuthProviderRecord(provider, providerUserId) {
+		if (!provider || providerUserId == null) return null;
+		const normProvider = String(provider).toLowerCase();
+		const normUserId = String(providerUserId).trim();
+		const key = `${normProvider}:${normUserId.toLowerCase()}`;
+
+		const recordId = this.authProviderLookup.get(key);
+		if (recordId !== undefined) {
+			const record = this.userAuthProviders.get(recordId);
+			if (record) return { userId: record.userId, providerProfile: record.providerProfile || {} };
+		}
+
+		for (const user of this.users.values()) {
+			if (String(user.auth_provider || '').toLowerCase() === normProvider && String(user.external_id) === normUserId) {
+				return { userId: user.id, providerProfile: user.external_profile || {} };
+			}
+		}
+		return null;
+	}
+
+	async updateAuthProviderProfile(provider, providerUserId, providerProfile) {
+		if (!provider || providerUserId == null) return;
+		const normProvider = String(provider).toLowerCase();
+		const normUserId = String(providerUserId).trim();
+		const key = `${normProvider}:${normUserId.toLowerCase()}`;
+
+		const recordId = this.authProviderLookup.get(key);
+		if (recordId !== undefined) {
+			const record = this.userAuthProviders.get(recordId);
+			if (record) {
+				record.providerProfile = providerProfile || {};
+				return;
+			}
+		}
+
+		for (const user of this.users.values()) {
+			if (String(user.auth_provider || '').toLowerCase() === normProvider && String(user.external_id) === normUserId) {
+				user.external_profile = providerProfile || {};
+				return;
+			}
+		}
+	}
+
 	async findUserByAuthProvider(provider, providerUserId) {
 		if (!provider || providerUserId == null) return null;
 		const normProvider = String(provider).toLowerCase();
@@ -1342,10 +1385,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 			throw err;
 		}
 
-		// If already linked to this exact user, return existing record
+		// If already linked to this exact user, update the stored profile
+		// (Postgres 側の ON CONFLICT 更新と揃える。再連携で保存内容を置き換える)
 		const existingRecordId = this.authProviderLookup.get(key);
 		if (existingRecordId !== undefined) {
-			return this.userAuthProviders.get(existingRecordId);
+			const existing = this.userAuthProviders.get(existingRecordId);
+			if (existing) {
+				existing.providerProfile = providerProfile || {};
+				return existing;
+			}
 		}
 
 		const id = this.nextAuthProviderId++;
@@ -6630,7 +6678,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const pollId = id != null
 			? (Number(id) || String(id).trim())
-			: Number(`${Date.now() % 1000000000}${crypto.randomInt(0, 1000).toString().padStart(3, '0')}`);
+			: crypto.randomInt(100000000000, 999999999999);
 		const pId = Number(postId) || String(postId).trim();
 		const uId = Number(userId) || String(userId).trim();
 		const poll = {

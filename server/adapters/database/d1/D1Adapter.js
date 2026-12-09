@@ -2978,7 +2978,7 @@ class D1Adapter extends DatabaseAdapter {
 	async createPoll(pollData) {
 		const payload = { ...pollData };
 		if (payload.id == null) {
-			payload.id = Number(`${Date.now() % 1000000000}${Math.floor(Math.random() * 1000).toString().padStart(3, '0')}`);
+			payload.id = Math.floor(Math.random() * 900000000000) + 100000000000;
 		}
 		return this._write('/polls', payload);
 	}

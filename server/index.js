@@ -53,7 +53,7 @@ const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter } = r
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
-const { filterViewablePosts } = require('./utils/postVisibility');
+const { filterViewablePosts, canViewPost } = require('./utils/postVisibility');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
 const PushNotificationService = require('./services/PushNotificationService');
 const { ModerationReportService } = require('./services/ModerationReportService');
@@ -979,14 +979,17 @@ if (hasStaticPage) {
                         const publicUrl = getPublicUrl(req);
                         const userAgent = req.headers['user-agent'] || '';
                         if (isCrawler(userAgent)) {
-                            const html = generatePostHtml({
-                                post,
-                                author,
-                                publicUrl,
-                                frontendUrl: getFrontendUrl(req),
-                            });
-                            res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                            return res.send(html);
+                            // 匿名で見られない投稿は埋め込み HTML を出さず、汎用ページに倒す
+                            if (await canViewPost(db, post, null)) {
+                                const html = generatePostHtml({
+                                    post,
+                                    author,
+                                    publicUrl,
+                                    frontendUrl: getFrontendUrl(req),
+                                });
+                                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                                return res.send(html);
+                            }
                         }
                         return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
                     }

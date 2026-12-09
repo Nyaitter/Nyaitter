@@ -2,6 +2,7 @@
 
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { canViewPost } = require('../utils/postVisibility');
 
 const router = api.createRouter({
 	tag: 'polls',
@@ -11,6 +12,19 @@ const router = api.createRouter({
 
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
+}
+
+// 投票は親ポストに属する。親ポストを見られない閲覧者には、投票の存在自体を
+// 見せない（ポスト詳細と同じ 404 の扱いに揃える）。
+async function loadViewablePoll(req, db, pollId) {
+	const poll = await db.getPollById(pollId, req.user?.id || null);
+	if (!poll) return null;
+	const post = typeof db.getPostById === 'function'
+		? await db.getPostById(poll.post_id)
+		: null;
+	if (!post) return null;
+	const viewable = await canViewPost(db, post, req.user?.id || null, null, null, req.user?.visibilityUser || null);
+	return viewable ? poll : null;
 }
 
 function safeParsePollId(id) {
@@ -32,7 +46,7 @@ router.get({
 
 	const db = getDbAdapter(req);
 	try {
-		const poll = await db.getPollById(pollId, req.user?.id || null);
+		const poll = await loadViewablePoll(req, db, pollId);
 		if (!poll) {
 			return res.status(404).json({ error: '投票が見つかりません' });
 		}
@@ -66,6 +80,10 @@ router.post({
 		: (typeof body.otherText === 'string' ? body.otherText : null);
 
 	try {
+		const existing = await loadViewablePoll(req, db, pollId);
+		if (!existing) {
+			return res.status(404).json({ error: '投票が見つかりません' });
+		}
 		const poll = await db.votePoll({
 			pollId,
 			userId: req.user.id,
