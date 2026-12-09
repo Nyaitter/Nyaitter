@@ -833,10 +833,12 @@ class D1Adapter extends DatabaseAdapter {
 		}));
 	}
 
-	async listAccountRecoveryRequestsToNotify(cutoff) {
+	async listAccountRecoveryRequestsToNotify(cutoff, maxNotifications = null) {
+		const max = Number(maxNotifications);
 		const requests = await this._read(this._query('/account-recovery/waiting', {
 			mode: 'notify',
 			cutoff: new Date(cutoff).toISOString(),
+			maxNotifications: Number.isFinite(max) && max > 0 ? Math.trunc(max) : undefined,
 		}), { cacheSeconds: 0 });
 		return (Array.isArray(requests) ? requests : []).map(mapAccountRecovery);
 	}

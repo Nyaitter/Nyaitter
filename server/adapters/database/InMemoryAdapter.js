@@ -2103,11 +2103,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { ...stored };
 	}
 
-	async listAccountRecoveryRequestsToNotify(cutoff) {
+	async listAccountRecoveryRequestsToNotify(cutoff, maxNotifications = null) {
 		const cutoffTime = new Date(cutoff).getTime();
+		const max = Number(maxNotifications);
+		const hasMax = Number.isFinite(max) && max > 0;
 		const result = [];
 		for (const request of this.accountRecoveryRequests.values()) {
 			if (request.status !== 'waiting') continue;
+			if (hasMax && Number(request.notifiedCount || 0) >= max) continue;
 			if (!request.lastNotifiedAt || new Date(request.lastNotifiedAt).getTime() <= cutoffTime) result.push({ ...request });
 		}
 		return result;

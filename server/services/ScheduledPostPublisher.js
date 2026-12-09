@@ -48,12 +48,19 @@ async function assertScheduledPostPublishable(db, post) {
   }
 }
 
+const BASE_SCAN_LIMIT = 100;
+const MAX_SCAN_LIMIT = 1000;
+const RETRY_DELAY_MS = 60 * 60 * 1000;
+
 function startScheduledPostPublisher(
   dbAdapter,
   realtimeConnections,
-  { intervalMs = 15 * 1000, logger = console, autoStart = true } = {},
+  { intervalMs = 15 * 1000, logger = console, autoStart = true, retryDelayMs = RETRY_DELAY_MS } = {},
 ) {
   let running = false;
+  // 投稿単位の失敗記録。繰り返し失敗する投稿は retryAfter まで再試行せず、
+  // その分だけ走査窓を広げて後続の予約投稿を先に公開する。
+  const failuresByPostId = new Map();
 
   const run = async () => {
     if (
@@ -64,12 +71,21 @@ function startScheduledPostPublisher(
 
     running = true;
     try {
-      const now = new Date().toISOString();
-      const duePosts = await dbAdapter.getDueScheduledPosts(now, 100);
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      let deferredCount = 0;
+      for (const entry of failuresByPostId.values()) {
+        if (entry.retryAfter > nowMs) deferredCount += 1;
+      }
+      const limit = Math.min(MAX_SCAN_LIMIT, BASE_SCAN_LIMIT + deferredCount);
+      const duePosts = await dbAdapter.getDueScheduledPosts(now, limit);
       for (const duePost of Array.isArray(duePosts) ? duePosts : []) {
         const postId = Number(duePost?.id);
         if (!Number.isSafeInteger(postId) || postId <= 0) continue;
+        const failure = failuresByPostId.get(postId);
+        if (failure && failure.retryAfter > Date.now()) continue;
 
+        let publishedPost = null;
         try {
           const scheduledPost = typeof dbAdapter.getPostById === 'function'
             ? await dbAdapter.getPostById(postId)
@@ -77,7 +93,12 @@ function startScheduledPostPublisher(
           if (scheduledPost) await assertScheduledPostPublishable(dbAdapter, scheduledPost);
 
           const published = await dbAdapter.publishScheduledPost(postId, now);
-          if (!published) continue;
+          if (!published) {
+            failuresByPostId.delete(postId);
+            continue;
+          }
+          publishedPost = published;
+          failuresByPostId.delete(postId);
 
           timelineCacheManager.onPostCreated(published);
           await publishNewTimelinePost({
@@ -100,6 +121,13 @@ function startScheduledPostPublisher(
             message: '予約投稿を公開しました。',
           });
         } catch (error) {
+          if (!publishedPost) {
+            const count = (failuresByPostId.get(postId)?.count || 0) + 1;
+            failuresByPostId.set(postId, {
+              count,
+              retryAfter: count >= 2 ? Date.now() + retryDelayMs : 0,
+            });
+          }
           logger.warn?.(`[scheduled-posts] failed to publish post #${postId}:`, error.message);
         }
       }

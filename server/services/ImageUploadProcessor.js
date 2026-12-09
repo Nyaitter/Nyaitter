@@ -1,10 +1,16 @@
 const path = require('path');
-const sharp = require('sharp');
 const { normalizeContentType, CONTENT_TYPE_EXTENSIONS } = require('../adapters/storage/safeStoragePath');
 
-// Bound libvips memory usage and enable SIMD acceleration
-sharp.cache({ memory: 50, files: 20, items: 100 });
-sharp.simd(true);
+let sharpModule = null;
+function loadSharp() {
+  if (!sharpModule) {
+    sharpModule = require('sharp');
+    // Bound libvips memory usage and enable SIMD acceleration
+    sharpModule.cache({ memory: 50, files: 20, items: 100 });
+    sharpModule.simd(true);
+  }
+  return sharpModule;
+}
 
 const SUPPORTED_IMAGE_TYPES = new Set([
   'image/jpeg',
@@ -113,7 +119,7 @@ async function readFileToBuffer(file, maxBytes) {
 }
 
 function createPipeline(input, options, isAnimated = false) {
-  return sharp(input, {
+  return loadSharp()(input, {
     animated: isAnimated,
     pages: isAnimated ? (options.maxFrames || 100) : 1,
     limitInputPixels: options.maxPixels,
@@ -159,7 +165,7 @@ async function normalizeImageUpload(params, configuredOptions = {}) {
 
   try {
     const output = await encodeCompressedWebp(input, options, isAnimated);
-    const outputMetadata = await sharp(output).metadata().catch(() => null);
+    const outputMetadata = await loadSharp()(output).metadata().catch(() => null);
     return {
       ...params,
       file: output,
