@@ -70,6 +70,51 @@ test('PostgresAdapter.repostPost は元本文・添付をコピーしない', as
   assert.equal(Number(post.repost_to ?? post.repostTo), 1);
 });
 
+test('PostgresAdapter.repostPost は取得済みの元投稿を渡されると再取得しない', async () => {
+  const recorded = [];
+  const client = {
+    async query(sql, params) {
+      recorded.push({ sql, params });
+      const s = sql.trim().toUpperCase();
+      if (s.startsWith('SELECT * FROM POSTS')) throw new Error('再取得は発生しないはず');
+      if (s.startsWith('SELECT 1 FROM REPOSTS')) return { rows: [] };
+      if (s.startsWith('INSERT INTO POSTS')) {
+        const [userId, content, attachments, mask, lock, repostTo, now, maskReason] = params;
+        return {
+          rows: [{
+            id: 99,
+            user_id: userId,
+            content,
+            attachments,
+            mask,
+            lock,
+            repost_to: repostTo,
+            created_at: now,
+            mask_reason: maskReason,
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  const adapter = new PostgresAdapter({});
+  adapter.pool = { async connect() { return client; } };
+
+  const knownOriginal = { id: 1, userId: 10, mask: true, lock: false, maskReason: 'reason-y' };
+  const post = await adapter.repostPost(20, 1, knownOriginal);
+
+  const insert = recorded.find((r) => r.sql.trim().toUpperCase().startsWith('INSERT INTO POSTS'));
+  assert.ok(insert, 'posts への INSERT が実行されること');
+  const [, content, attachments, mask, lock, , , maskReason] = insert.params;
+  assert.equal(content, '');
+  assert.equal(attachments, null);
+  assert.equal(mask, true, 'mask は取得済みの元投稿から引き継ぐこと');
+  assert.equal(lock, false);
+  assert.equal(maskReason, 'reason-y', 'mask_reason は取得済みの元投稿から引き継ぐこと');
+  assert.equal(post.mask, true);
+});
+
 test('InMemoryAdapter.repostPost は元本文・添付をコピーしない', async () => {
   const adapter = new InMemoryAdapter();
   const author = await adapter.createUser({ name: 'author' });

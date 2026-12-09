@@ -697,7 +697,7 @@ class DatabaseAdapter {
 	}
 
 	
-	async repostPost(userId, postId) {
+	async repostPost(userId, postId, knownOriginal = null) {
 		throw new Error('repostPost() must be implemented');
 	}
 

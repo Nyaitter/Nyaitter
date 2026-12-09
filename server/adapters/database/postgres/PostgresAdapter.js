@@ -7459,11 +7459,23 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.length > 0 ? Number(rows[0].post_id) : null;
 	}
 
-	async repostPost(userId, postId) {
+	async repostPost(userId, postId, knownOriginal = null) {
 		const normalizedUserId = Number(userId);
 		const repost = await this._withTransaction(async (client) => {
-			const original = await client.query('SELECT * FROM posts WHERE id = $1', [Number(postId)]);
-			if (!original.rows[0]) throw new Error('Post not found');
+			// 呼び出し元が取得済みの元投稿を渡した場合は再取得しない。
+			// 存在は reposts への INSERT の外部キーで担保される。
+			let origRow = null;
+			if (knownOriginal) {
+				origRow = {
+					mask: knownOriginal.mask,
+					lock: knownOriginal.lock,
+					mask_reason: knownOriginal.mask_reason ?? knownOriginal.maskReason ?? null,
+				};
+			} else {
+				const original = await client.query('SELECT * FROM posts WHERE id = $1', [Number(postId)]);
+				if (!original.rows[0]) throw new Error('Post not found');
+				origRow = original.rows[0];
+			}
 
 			const existing = await client.query(
 				'SELECT 1 FROM reposts WHERE user_id = $1 AND post_id = $2',
@@ -7472,16 +7484,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (existing.rows.length > 0) throw new Error('Already reposted');
 
 			const now = new Date().toISOString();
-			await client.query(
-				'INSERT INTO reposts (user_id, post_id, created_at) VALUES ($1, $2, $3)',
-				[Number(userId), Number(postId), now],
-			);
+			try {
+				await client.query(
+					'INSERT INTO reposts (user_id, post_id, created_at) VALUES ($1, $2, $3)',
+					[Number(userId), Number(postId), now],
+				);
+			} catch (error) {
+				if (knownOriginal && error?.code === '23503') throw new Error('Post not found');
+				throw error;
+			}
 			await client.query(
 				'UPDATE posts SET repost_count = repost_count + 1 WHERE id = $1',
 				[Number(postId)],
 			);
 
-			const origRow = original.rows[0];
 			// 純粋なリポスト行は content を空・attachments を NULL のままにする。
 			// 元投稿の本文/添付をコピーすると、クライアントが content の有無で
 			// リポストを引用ポストと誤判定してしまうため。
