@@ -351,6 +351,7 @@ class DatabaseAdapter {
 	async updateConnectInstanceParticipantCount(instanceId) { throw new Error('updateConnectInstanceParticipantCount() must be implemented'); }
 	async deleteEmptyConnectInstancesBefore(cutoff) { throw new Error('deleteEmptyConnectInstancesBefore() must be implemented'); }
 	async deleteExpiredRetentionRows(params) { throw new Error('deleteExpiredRetentionRows() must be implemented'); }
+	async recomputeUserAffinities(params) { throw new Error('recomputeUserAffinities() must be implemented'); }
 
 	async createPost(postData) {
 		throw new Error('createPost() must be implemented');

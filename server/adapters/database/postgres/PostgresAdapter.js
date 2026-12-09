@@ -25,6 +25,8 @@ const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/Pos
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
+const { createAffinityAccumulator, normalizeAffinityTags, summarizeAffinityDiff } = require('../../../utils/affinityRecompute');
+const { extractPostKeywords } = require('../../../services/PostKeywordService');
 
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
@@ -3983,7 +3985,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -3994,6 +3996,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				(cutoffIso) => String(new Date(cutoffIso).getTime())],
 			['postEventsCompleted', 'post_events', 'id', `status = 'completed' AND processed_at < $1`, postEventsCompletedBefore],
 			['postEventsFailed', 'post_events', 'id', `status = 'failed' AND created_at < $1`, postEventsFailedBefore],
+			['deviceLoginRequests', 'device_login_requests', 'id', 'expires_at < $1', deviceLoginBefore],
+			['accountRecoveryRequests', 'account_recovery_requests', 'id', `status IN ('blocked', 'expired', 'consumed') AND COALESCE(consumed_at, decided_at, started_at) < $1`, accountRecoveryBefore],
+			['logs', 'logs', 'id', 'log_time < $1', logsBefore],
 			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
 			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
 		];
@@ -4180,6 +4185,144 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 単発の UPDATE なので専用クライアントを確保せずプールに任せる。
 		await this._adjustUserKeywordAffinitiesForTags(this.pool, post.userId, post.tags, 1);
 		await this._adjustUserGenreAffinitiesForGenres(this.pool, post.userId, post.genres, 1);
+	}
+
+	// 親和度を現在の投稿・いいね・スター・「興味なし」から再導出して置き換える。
+	// 加算規則は通常経路と同一で、削除済み投稿への反応や消えた投稿の分は残らない。
+	async recomputeUserAffinities({ dryRun = false } = {}) {
+		const toMs = (value) => {
+			const time = new Date(value).getTime();
+			return Number.isFinite(time) ? time : 0;
+		};
+		const acc = createAffinityAccumulator();
+
+		// 反応のある投稿だけを索引化する（全投稿をメモリに載せない）。
+		const reactedPostIds = new Set();
+		for (const table of ['likes', 'stars', 'post_feedback']) {
+			let lastPostId = '0';
+			for (;;) {
+				const { rows } = await this.pool.query(
+					`SELECT post_id FROM ${table} WHERE post_id > $1::bigint GROUP BY post_id ORDER BY post_id LIMIT 5000`,
+					[lastPostId],
+				);
+				if (rows.length === 0) break;
+				for (const row of rows) reactedPostIds.add(String(row.post_id));
+				lastPostId = String(rows[rows.length - 1].post_id);
+			}
+		}
+
+		const postIndex = new Map();
+		{
+			let lastId = '0';
+			for (;;) {
+				const { rows } = await this.pool.query(
+					'SELECT id, user_id, tags, genres, created_at, view_content, content FROM posts WHERE id > $1::bigint ORDER BY id LIMIT 2000',
+					[lastId],
+				);
+				if (rows.length === 0) break;
+				for (const row of rows) {
+					acc.add(row.user_id, row.tags, row.genres, 1, toMs(row.created_at));
+					const postId = String(row.id);
+					if (reactedPostIds.has(postId)) {
+						const tags = normalizeAffinityTags(row.tags);
+						postIndex.set(postId, {
+							tags,
+							genres: row.genres,
+							// タグが無い投稿への「興味なし」は通常経路と同じく本文から抽出する。
+							fallbackText: tags.length === 0 ? (row.view_content || row.content || '') : null,
+						});
+					}
+				}
+				lastId = String(rows[rows.length - 1].id);
+			}
+		}
+
+		const scanReactions = async (table, delta, feedbackOnly = false) => {
+			let lastUserId = -1;
+			let lastPostId = '0';
+			for (;;) {
+				const { rows } = await this.pool.query(
+					`SELECT user_id, post_id, created_at FROM ${table}
+					 WHERE (user_id, post_id) > ($1, $2::bigint)${feedbackOnly ? " AND kind = 'not_interested'" : ''}
+					 ORDER BY user_id, post_id LIMIT 5000`,
+					[lastUserId, lastPostId],
+				);
+				if (rows.length === 0) break;
+				for (const row of rows) {
+					const post = postIndex.get(String(row.post_id));
+					if (!post) continue;
+					const at = toMs(row.created_at);
+					if (feedbackOnly && post.tags.length === 0 && post.fallbackText != null) {
+						const extracted = normalizeAffinityTags(await extractPostKeywords(post.fallbackText));
+						acc.addWithTags(row.user_id, extracted, post.genres, delta, at);
+					} else {
+						acc.addWithTags(row.user_id, post.tags, post.genres, delta, at);
+					}
+				}
+				lastUserId = Number(rows[rows.length - 1].user_id);
+				lastPostId = String(rows[rows.length - 1].post_id);
+			}
+		};
+		await scanReactions('likes', 1);
+		await scanReactions('stars', 3);
+		await scanReactions('post_feedback', -15, true);
+
+		const derived = acc.build();
+
+		const readCurrent = async (table, keyColumn) => {
+			const map = new Map();
+			const { rows } = await this.pool.query(`SELECT user_id, ${keyColumn} AS key, score FROM ${table}`);
+			for (const row of rows) {
+				if (!map.has(Number(row.user_id))) map.set(Number(row.user_id), new Map());
+				map.get(Number(row.user_id)).set(String(row.key), Number(row.score) || 0);
+			}
+			return map;
+		};
+
+		const keywordCurrent = await readCurrent('user_keyword_affinities', 'keyword');
+		const genreCurrent = await readCurrent('user_genre_affinities', 'genre');
+		const summary = {
+			dryRun: Boolean(dryRun),
+			keyword: summarizeAffinityDiff(keywordCurrent, derived.keyword),
+			genre: summarizeAffinityDiff(genreCurrent, derived.genre),
+		};
+		if (dryRun) return summary;
+
+		const insertAll = async (client, table, keyColumn, next) => {
+			await client.query(`DELETE FROM ${table}`);
+			const userIds = [];
+			const keys = [];
+			const scores = [];
+			const updatedAts = [];
+			for (const [userId, perUser] of next) {
+				for (const [key, entry] of perUser) {
+					userIds.push(userId);
+					keys.push(key);
+					scores.push(entry.score);
+					updatedAts.push(new Date(entry.updatedAt || Date.now()).toISOString());
+				}
+			}
+			const chunkSize = 5000;
+			for (let i = 0; i < userIds.length; i += chunkSize) {
+				await client.query(
+					`INSERT INTO ${table} (user_id, ${keyColumn}, score, updated_at)
+					 SELECT * FROM unnest($1::int[], $2::text[], $3::numeric[], $4::timestamptz[])`,
+					[
+						userIds.slice(i, i + chunkSize),
+						keys.slice(i, i + chunkSize),
+						scores.slice(i, i + chunkSize),
+						updatedAts.slice(i, i + chunkSize),
+					],
+				);
+			}
+		};
+		await this._withTransaction(async (client) => {
+			await insertAll(client, 'user_keyword_affinities', 'keyword', derived.keyword);
+			await insertAll(client, 'user_genre_affinities', 'genre', derived.genre);
+		});
+		this._affinityCache?.clear();
+		this._genreAffinityCache?.clear();
+		return summary;
 	}
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null, client = null } = {}) {
@@ -8414,6 +8557,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const members = currentMembers.filter((id) => id !== Number(userId));
 			unread._accepted = accepted.filter((id) => id !== Number(userId));
 			delete unread[String(userId)];
+
+			if (members.length === 0) {
+				// 最後の参加者が抜けたらルームごと消す。メッセージは外部キーで連動削除される。
+				await client.query('DELETE FROM group_dms WHERE id = $1', [String(dmId)]);
+				return true;
+			}
 
 			await client.query(
 				'UPDATE group_dms SET member = $2::int[], unread = $3::jsonb WHERE id = $1',

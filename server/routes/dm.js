@@ -1729,7 +1729,10 @@ router.post({
 
 		if (!await db.leaveGroupDm(dmId, userId, dmState(dm))) return res.status(409).json({ error: 'DM changed; reload and retry' });
         await req.app.locals.calls?.refreshDm(dmId);
-		await appendSystemEvent(req, dmId, userId, `@${userId}が退出しました`);
+		// 最後の参加者の退出ではルーム自体が消えるため、退出イベントは残りにいる場合だけ追記する。
+		if (dm.member.length > 1) {
+			await appendSystemEvent(req, dmId, userId, `@${userId}が退出しました`);
+		}
 		await publishDmUnreadCounts(req, [userId], dmId);
 		res.json({ success: true });
 	} catch (err) {
