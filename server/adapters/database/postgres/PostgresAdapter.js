@@ -25,6 +25,8 @@ const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/Pos
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
+const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
+const { extractPostKeywords } = require('../../../services/PostKeywordService');
 
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
@@ -3983,7 +3985,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -3994,6 +3996,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				(cutoffIso) => String(new Date(cutoffIso).getTime())],
 			['postEventsCompleted', 'post_events', 'id', `status = 'completed' AND processed_at < $1`, postEventsCompletedBefore],
 			['postEventsFailed', 'post_events', 'id', `status = 'failed' AND created_at < $1`, postEventsFailedBefore],
+			['deviceLoginRequests', 'device_login_requests', 'id', 'expires_at < $1', deviceLoginBefore],
+			['accountRecoveryRequests', 'account_recovery_requests', 'id', `status IN ('blocked', 'expired', 'consumed') AND COALESCE(consumed_at, decided_at, started_at) < $1`, accountRecoveryBefore],
+			['logs', 'logs', 'id', 'log_time < $1', logsBefore],
 			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
 			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
 		];
@@ -4180,6 +4185,152 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 単発の UPDATE なので専用クライアントを確保せずプールに任せる。
 		await this._adjustUserKeywordAffinitiesForTags(this.pool, post.userId, post.tags, 1);
 		await this._adjustUserGenreAffinitiesForGenres(this.pool, post.userId, post.genres, 1);
+	}
+
+	// 親和度を現在の投稿・いいね・スター・「興味なし」から再導出して置き換える。
+	// 集計は SQL 側で行い、投稿や反応をメモリに載せない。
+	// 加算規則は通常経路と同一で、削除済み投稿への反応や消えた投稿の分は残らない。
+	async recomputeUserAffinities({ dryRun = false } = {}) {
+		const client = await this.pool.connect();
+		try {
+			await client.query('BEGIN');
+			await client.query(
+				'CREATE TEMP TABLE _affinity_contrib (kind text, user_id int, key text, delta numeric, at timestamptz) ON COMMIT DROP',
+			);
+			const postTagKeys = `SELECT DISTINCT p.id, p.user_id, t AS key, p.created_at AS at
+				FROM posts p, jsonb_array_elements_text(COALESCE(p.tags, '[]'::jsonb)) t`;
+			const postGenreKeys = `SELECT DISTINCT id, user_id, key, at FROM (
+					SELECT p.id, p.user_id, g->>'id' AS key, p.created_at AS at
+					FROM posts p, jsonb_array_elements(COALESCE(p.genres, '[]'::jsonb)) g
+					WHERE g->>'id' IS NOT NULL
+					UNION ALL
+					SELECT p.id, p.user_id, (g->>'id') || '/' || (m->>'id') AS key, p.created_at AS at
+					FROM posts p, jsonb_array_elements(COALESCE(p.genres, '[]'::jsonb)) g,
+						jsonb_array_elements(COALESCE(g->'minis', '[]'::jsonb)) m
+					WHERE g->>'id' IS NOT NULL AND m->>'id' IS NOT NULL
+				) genre_keys`;
+			// 投稿ごとのキーは一度だけ展開して使い回す。
+			await client.query(
+				'CREATE TEMP TABLE _post_keys (post_id bigint, author_id int, kind text, key text, at timestamptz) ON COMMIT DROP',
+			);
+			await client.query(
+				`INSERT INTO _post_keys (post_id, author_id, kind, key, at)
+				 SELECT id, user_id, 'keyword', key, at FROM (${postTagKeys}) tag_keys`,
+			);
+			await client.query(
+				`INSERT INTO _post_keys (post_id, author_id, kind, key, at)
+				 SELECT id, user_id, 'genre', key, at FROM (${postGenreKeys}) genre_key_rows`,
+			);
+			await client.query('CREATE INDEX _post_keys_post_id_idx ON _post_keys (post_id)');
+			await client.query(
+				`INSERT INTO _affinity_contrib (kind, user_id, key, delta, at)
+				 SELECT kind, author_id, key, COUNT(*)::numeric, MAX(at) FROM _post_keys GROUP BY kind, author_id, key`,
+			);
+			const insertContrib = async (kind, sourceSql, deltaExpr) => {
+				await client.query(
+					`INSERT INTO _affinity_contrib (kind, user_id, key, delta, at)
+					 SELECT $1, s.user_id, k.key, ${deltaExpr}, MAX(s.at)
+					 FROM _post_keys k JOIN (${sourceSql}) s ON s.post_id = k.post_id
+					 WHERE k.kind = $1
+					 GROUP BY s.user_id, k.key`,
+					[kind],
+				);
+			};
+			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM likes', 'COUNT(*)::numeric');
+			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM likes', 'COUNT(*)::numeric');
+			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM stars', '(3 * COUNT(*))::numeric');
+			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM stars', '(3 * COUNT(*))::numeric');
+			await insertContrib('keyword', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
+			await insertContrib('genre', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
+
+			// タグが無い投稿への「興味なし」は通常経路と同じく本文から抽出する（対象は少数）。
+			const { rows: taglessFeedback } = await client.query(
+				`SELECT pf.user_id, pf.created_at, p.view_content, p.content, p.genres
+				 FROM post_feedback pf JOIN posts p ON p.id = pf.post_id
+				 WHERE pf.kind = 'not_interested'
+				   AND jsonb_array_length(COALESCE(p.tags, '[]'::jsonb)) = 0`,
+			);
+			for (const row of taglessFeedback) {
+				const extracted = normalizeAffinityTags(await extractPostKeywords(row.view_content || row.content || ''));
+				for (const tag of extracted) {
+					await client.query(
+						"INSERT INTO _affinity_contrib (kind, user_id, key, delta, at) VALUES ('keyword', $1, $2, -15, $3)",
+						[Number(row.user_id), tag, row.created_at],
+					);
+				}
+				for (const key of genreAffinityKeys(row.genres)) {
+					await client.query(
+						"INSERT INTO _affinity_contrib (kind, user_id, key, delta, at) VALUES ('genre', $1, $2, -15, $3)",
+						[Number(row.user_id), key, row.created_at],
+					);
+				}
+			}
+
+			await client.query(
+				`CREATE TEMP TABLE _affinity_derived (kind text, user_id int, key text, score numeric, updated_at timestamptz) ON COMMIT DROP`,
+			);
+			await client.query(
+				`INSERT INTO _affinity_derived
+				 SELECT kind, user_id, key, SUM(delta), MAX(at) FROM _affinity_contrib
+				 GROUP BY kind, user_id, key HAVING SUM(delta) > 0`,
+			);
+
+			const diffFor = async (table, keyColumn, kind) => {
+				const { rows } = await client.query(
+					`SELECT
+						(SELECT COUNT(*)::int FROM ${table}) AS rows_before,
+						(SELECT COUNT(*)::int FROM _affinity_derived WHERE kind = $1) AS rows_after,
+						(SELECT COUNT(*)::int FROM _affinity_derived d WHERE d.kind = $1
+							AND NOT EXISTS (SELECT 1 FROM ${table} c WHERE c.user_id = d.user_id AND c.${keyColumn} = d.key)) AS added,
+						(SELECT COUNT(*)::int FROM ${table} c WHERE NOT EXISTS
+							(SELECT 1 FROM _affinity_derived d WHERE d.kind = $1 AND d.user_id = c.user_id AND d.key = c.${keyColumn})) AS removed,
+						(SELECT COUNT(*)::int FROM _affinity_derived d JOIN ${table} c
+							ON c.user_id = d.user_id AND c.${keyColumn} = d.key WHERE d.kind = $1 AND c.score <> d.score) AS changed,
+						(SELECT COALESCE(MAX(score), 0) FROM ${table}) AS max_before,
+						(SELECT COALESCE(MAX(score), 0) FROM _affinity_derived WHERE kind = $1) AS max_after`,
+					[kind],
+				);
+				const row = rows[0];
+				return {
+					rowsBefore: row.rows_before,
+					rowsAfter: row.rows_after,
+					added: row.added,
+					removed: row.removed,
+					changed: row.changed,
+					maxScoreBefore: Number(row.max_before) || 0,
+					maxScoreAfter: Number(row.max_after) || 0,
+				};
+			};
+			const summary = {
+				dryRun: Boolean(dryRun),
+				keyword: await diffFor('user_keyword_affinities', 'keyword', 'keyword'),
+				genre: await diffFor('user_genre_affinities', 'genre', 'genre'),
+			};
+
+			if (dryRun) {
+				await client.query('ROLLBACK');
+				return summary;
+			}
+			await client.query('DELETE FROM user_keyword_affinities');
+			await client.query(
+				`INSERT INTO user_keyword_affinities (user_id, keyword, score, updated_at)
+				 SELECT user_id, key, score, COALESCE(updated_at, NOW()) FROM _affinity_derived WHERE kind = 'keyword'`,
+			);
+			await client.query('DELETE FROM user_genre_affinities');
+			await client.query(
+				`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
+				 SELECT user_id, key, score, COALESCE(updated_at, NOW()) FROM _affinity_derived WHERE kind = 'genre'`,
+			);
+			await client.query('COMMIT');
+			this._affinityCache?.clear();
+			this._genreAffinityCache?.clear();
+			return summary;
+		} catch (error) {
+			try { await client.query('ROLLBACK'); } catch (_) { /* 接続側の失敗時は無視する */ }
+			throw error;
+		} finally {
+			client.release();
+		}
 	}
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null, client = null } = {}) {
@@ -8414,6 +8565,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const members = currentMembers.filter((id) => id !== Number(userId));
 			unread._accepted = accepted.filter((id) => id !== Number(userId));
 			delete unread[String(userId)];
+
+			if (members.length === 0) {
+				// 最後の参加者が抜けたらルームごと消す。メッセージは外部キーで連動削除される。
+				await client.query('DELETE FROM group_dms WHERE id = $1', [String(dmId)]);
+				return true;
+			}
 
 			await client.query(
 				'UPDATE group_dms SET member = $2::int[], unread = $3::jsonb WHERE id = $1',

@@ -3268,8 +3268,67 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return deleted;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, expiredBefore } = {}) {
-		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, postEventsCompleted: 0, postEventsFailed: 0, sessions: 0, loginApprovals: 0 };
+	async recomputeUserAffinities({ dryRun = false } = {}) {
+		const { createAffinityAccumulator, summarizeAffinityDiff } = require('../../utils/affinityRecompute');
+		const toMs = (value) => {
+			const time = new Date(value).getTime();
+			return Number.isFinite(time) ? time : 0;
+		};
+		const acc = createAffinityAccumulator();
+		for (const post of this.posts.values()) {
+			acc.add(post.userId, post.tags, post.genres, 1, toMs(post.createdAt));
+		}
+		const scanReactions = (store, delta) => {
+			for (const [key, createdAt] of store.entries()) {
+				const [userId, postId] = String(key).split(':').map(Number);
+				const post = this.posts.get(postId);
+				if (!post) continue;
+				acc.add(userId, post.tags, post.genres, delta, toMs(createdAt));
+			}
+		};
+		scanReactions(this.likes, 1);
+		scanReactions(this.stars, 3);
+		for (const [userId, feedbacks] of this.postFeedbackByUser.entries()) {
+			for (const [postId, kind] of feedbacks.entries()) {
+				if (kind !== 'not_interested') continue;
+				const post = this.posts.get(Number(postId));
+				if (!post) continue;
+				acc.add(userId, post.tags, post.genres, -15, toMs(post.createdAt));
+			}
+		}
+		const derived = acc.build();
+		const toScoreMap = (store) => {
+			const map = new Map();
+			for (const [userId, perUser] of store.entries()) {
+				const scores = new Map();
+				for (const [key, entry] of perUser.entries()) scores.set(key, Number(entry.score) || 0);
+				map.set(Number(userId), scores);
+			}
+			return map;
+		};
+		const summary = {
+			dryRun: Boolean(dryRun),
+			keyword: summarizeAffinityDiff(toScoreMap(this.userKeywordAffinityByUser), derived.keyword),
+			genre: summarizeAffinityDiff(toScoreMap(this.userGenreAffinityByUser), derived.genre),
+		};
+		if (dryRun) return summary;
+		const applyDerived = (store, next) => {
+			store.clear();
+			for (const [userId, perUser] of next) {
+				const applied = new Map();
+				for (const [key, entry] of perUser) {
+					applied.set(key, { score: entry.score, updatedAt: entry.updatedAt || Date.now() });
+				}
+				if (applied.size > 0) store.set(userId, applied);
+			}
+		};
+		applyDerived(this.userKeywordAffinityByUser, derived.keyword);
+		applyDerived(this.userGenreAffinityByUser, derived.genre);
+		return summary;
+	}
+
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3339,6 +3398,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 				counts.postEventsFailed += 1;
 			}
 		}
+
+		for (const [id, request] of [...this.deviceLoginRequests.entries()]) {
+			if (!isBefore(request.expiresAt, deviceLoginBefore)) continue;
+			this.deviceLoginRequests.delete(id);
+			counts.deviceLoginRequests += 1;
+		}
+
+		for (const [id, request] of [...this.accountRecoveryRequests.entries()]) {
+			if (!['blocked', 'expired', 'consumed'].includes(request.status)) continue;
+			if (!isBefore(request.consumedAt || request.decidedAt || request.startedAt, accountRecoveryBefore)) continue;
+			this.accountRecoveryRequests.delete(id);
+			counts.accountRecoveryRequests += 1;
+		}
+
+		const logsBeforeCount = this.logs.length;
+		this.logs = this.logs.filter((row) => !isBefore(row.log_time ?? row.logTime, logsBefore));
+		counts.logs = logsBeforeCount - this.logs.length;
 
 		return counts;
 	}
@@ -4379,6 +4455,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		dm.member = dm.member.filter((id) => Number(id) !== Number(userId));
 		if (Array.isArray(dm.accepted)) dm.accepted = dm.accepted.filter((id) => Number(id) !== Number(userId));
 		if (dm.unread) delete dm.unread[userId];
+		if (dm.member.length === 0) {
+			// 最後の参加者が抜けたらルームごと消す。
+			for (const key of this.groupDmSendRequests.keys()) {
+				if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
+			}
+			this.groupDms.delete(Number(dmId));
+			return true;
+		}
 		dm.state_version = (dm.state_version ?? 0) + 1;
 		this._addGroupDmMemberIndexes(dm);
 		return true;

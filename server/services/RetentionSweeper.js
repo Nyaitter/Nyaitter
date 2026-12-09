@@ -8,6 +8,12 @@ const TRANSLATION_TERMS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 // 処理済みの投稿イベントは読み返す経路がなく、履歴としてだけ残る。
 const POST_EVENTS_COMPLETED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const POST_EVENTS_FAILED_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+// デバイスログイン要求は有効期限が短く、期限から30日を過ぎた行は参照されない。
+const DEVICE_LOGIN_REQUESTS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// アカウント復旧の終端行は監査として成功モデレーションログと同じ180日だけ残す。
+const ACCOUNT_RECOVERY_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
+// ログインログは通知と同じ90日で十分。
+const LOGS_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 function startRetentionSweeper(
   dbAdapter,
@@ -27,6 +33,9 @@ function startRetentionSweeper(
         translationTermsBefore: new Date(now - TRANSLATION_TERMS_RETENTION_MS).toISOString(),
         postEventsCompletedBefore: new Date(now - POST_EVENTS_COMPLETED_RETENTION_MS).toISOString(),
         postEventsFailedBefore: new Date(now - POST_EVENTS_FAILED_RETENTION_MS).toISOString(),
+        deviceLoginBefore: new Date(now - DEVICE_LOGIN_REQUESTS_RETENTION_MS).toISOString(),
+        accountRecoveryBefore: new Date(now - ACCOUNT_RECOVERY_RETENTION_MS).toISOString(),
+        logsBefore: new Date(now - LOGS_RETENTION_MS).toISOString(),
         expiredBefore: new Date(now).toISOString(),
         batchSize,
       });
