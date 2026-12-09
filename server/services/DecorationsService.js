@@ -18,7 +18,6 @@ const MAX_NAME_LENGTH = 64;
 const MAX_FORMAT_LENGTH = 300;
 const MAX_RESUBMISSIONS = 2;
 const MAX_PROBLEM_LINES = 10;
-const TOOL_MODE_RETRY_MS = 600_000;
 const OBJ_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 function serviceError(status, message) {
@@ -205,7 +204,6 @@ class DecorationsService {
     this.config = decorationsConfig || {};
     this.queue = [];
     this.activeCount = 0;
-    this.toolModeRetryAfter = 0;
     this.resultCache = new Map();
     this.pending = new Map();
   }
@@ -345,8 +343,6 @@ class DecorationsService {
 
   // 結果はツール呼び出しで受け取る。本文フィールドにはモデルの思考がそのまま
   // 入って返ることがあるため、ツール形式では本文を結果として採用しない。
-  // ツール応答が途中で切れた場合は結果が含まれないため、テキスト形式で
-  // 受け取り直し、しばらくの間はツール形式を試さない。
   async _generateDecoration(job, revision) {
     const request = {
       provider: this.config.provider || 'auto',
@@ -357,38 +353,35 @@ class DecorationsService {
       timeoutMs: REQUEST_TIMEOUT_MS,
       routingTimeoutMs: ROUTING_TIMEOUT_MS,
     };
-    if (Date.now() >= this.toolModeRetryAfter) {
-      let response;
-      try {
-        response = await this.ai.generate({
-          ...request,
-          system: this._system(job, true, revision),
-          tools: [{
-            name: 'submit_decoration',
-            description: 'Report the decorated text.',
-            parameters: {
-              type: 'object',
-              properties: {
-                decorated_text: { type: 'string', description: 'The decorated text' },
-              },
-              required: ['decorated_text'],
+    let response;
+    let toolMode = true;
+    try {
+      response = await this.ai.generate({
+        ...request,
+        system: this._system(job, true, revision),
+        tools: [{
+          name: 'submit_decoration',
+          description: 'Report the decorated text.',
+          parameters: {
+            type: 'object',
+            properties: {
+              decorated_text: { type: 'string', description: 'The decorated text' },
             },
-          }],
-          toolChoice: 'submit_decoration',
-        });
-      } catch (error) {
-        if (!error || error.code !== 'AI_CAPABILITY') throw error;
-        this.toolModeRetryAfter = Date.now() + TOOL_MODE_RETRY_MS;
-      }
-      if (response) {
-        if (!responseTruncated(response)) {
-          const call = parseToolCalls(response).find((entry) => entry.name === 'submit_decoration');
-          return call ? stripOuterFence(call.args.decorated_text) : '';
-        }
-        this.toolModeRetryAfter = Date.now() + TOOL_MODE_RETRY_MS;
-      }
+            required: ['decorated_text'],
+          },
+        }],
+        toolChoice: 'submit_decoration',
+      });
+    } catch (error) {
+      if (!error || error.code !== 'AI_CAPABILITY') throw error;
+      toolMode = false;
+      response = await this.ai.generate({ ...request, system: this._system(job, false, revision) });
     }
-    const response = await this.ai.generate({ ...request, system: this._system(job, false, revision) });
+    if (toolMode) {
+      if (responseTruncated(response)) return '';
+      const call = parseToolCalls(response).find((entry) => entry.name === 'submit_decoration');
+      return call ? stripOuterFence(call.args.decorated_text) : '';
+    }
     return stripOuterFence(extractAiText(response));
   }
 
