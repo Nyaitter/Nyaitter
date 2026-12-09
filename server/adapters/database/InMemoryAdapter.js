@@ -2848,6 +2848,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
 			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
+		// 他アダプタと同じく新しい順で窓を切る。
+		posts.sort((a, b) => {
+			const timeDiff = new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime();
+			return timeDiff !== 0 ? timeDiff : Number(b.id) - Number(a.id);
+		});
 		return this._groupPostResult(posts, limit, offset, beforeId, null, { cursor, cursorCreatedAt, cursorId });
 	}
 

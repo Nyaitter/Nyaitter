@@ -24,6 +24,9 @@ function safeParsePositiveInt(value) {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+const NOTES_PAGE_CHUNK = 100;
+const NOTES_PAGE_MAX_WINDOWS = 20;
+
 const MAX_SOURCES = config.limits.noteMaxSources;
 const MAX_SOURCE_URL_LENGTH = config.limits.noteSourceUrlLength;
 const MAX_SOURCE_TITLE_LENGTH = config.limits.noteSourceTitleLength;
@@ -180,16 +183,44 @@ router.get({
     if (!post || !await canViewPost(db,post,req.user.id)) return res.status(404).json({error:'投稿が見つかりません'});
     const noteLimit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 1000);
     const noteOffset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
-    const notes = await db.listNotesByPost(postId, req.user.id, { limit: noteLimit, offset: noteOffset });
 
+    // offset と limit は閲覧可能なノートに対するもの。閲覧できないノートが
+    // 窓を占有してもページが欠けないよう、窓を辿って表示分を数える。
     const readCache = notesService.createReadCache();
-    const readable = await Promise.all(notes.map((note) => notesService.canRead(db,note,req.user.id,post,readCache)));
     const filtered = [];
-    notes.forEach((note, index) => {
-      if (readable[index]) filtered.push({...notesService.publicNote(note),eligible:true});
-    });
+    let remainingSkip = noteOffset;
+    let rawOffset = 0;
+    let hasMore = false;
+    let sourceExhausted = false;
+    for (let windowIndex = 0; windowIndex < NOTES_PAGE_MAX_WINDOWS; windowIndex += 1) {
+      const rawNotes = await db.listNotesByPost(postId, req.user.id, { limit: NOTES_PAGE_CHUNK, offset: rawOffset });
+      const rawList = Array.isArray(rawNotes) ? rawNotes : [];
+      rawOffset += rawList.length;
+      if (rawList.length < NOTES_PAGE_CHUNK) sourceExhausted = true;
+      const readable = await Promise.all(rawList.map((note) => notesService.canRead(db,note,req.user.id,post,readCache)));
+      const visible = rawList.filter((note, index) => readable[index]);
+      let idx = 0;
+      while (idx < visible.length && remainingSkip > 0) { remainingSkip -= 1; idx += 1; }
+      while (idx < visible.length && filtered.length < noteLimit) {
+        filtered.push({...notesService.publicNote(visible[idx]),eligible:true});
+        idx += 1;
+      }
+      if (filtered.length >= noteLimit) {
+        if (idx < visible.length) { hasMore = true; break; }
+        if (sourceExhausted) break;
+        if (windowIndex === NOTES_PAGE_MAX_WINDOWS - 1) { hasMore = true; break; }
+        // ページが窓の末尾でちょうど埋まった。続きの閲覧可能なノートが
+        // あるか、次の窓で確認する。
+        continue;
+      }
+      if (sourceExhausted) break;
+      if (windowIndex === NOTES_PAGE_MAX_WINDOWS - 1) {
+        // 走査上限に達した。未走査分に続きが残り得るため終端と偽らない。
+        hasMore = true;
+      }
+    }
 
-    return res.json({ notes: filtered, eligible: filtered.some(n=>n.status==='limited' || n.status==='review') });
+    return res.json({ notes: filtered, eligible: filtered.some(n=>n.status==='limited' || n.status==='review'), has_more: hasMore });
   } catch (error) {
     console.error('[notes] list error:', error.message);
     return res.status(500).json({ error: 'ノートの取得に失敗しました' });

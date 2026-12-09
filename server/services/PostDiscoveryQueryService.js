@@ -58,6 +58,8 @@ async function getDiscoverablePostPage({
 	let requiresOffsetPagination = false;
 	let visibilityContext = null;
 	let chunkAttempts = 0;
+	let lastCandidatePost = null;
+	let lastChunkHasMore = false;
 
 	while (chunkAttempts < MAX_CHUNK_ATTEMPTS) {
 		chunkAttempts += 1;
@@ -70,6 +72,7 @@ async function getDiscoverablePostPage({
 			cursorId: candidateCursor?.id || null,
 		});
 		const candidateIds = normalizePostIds(candidatePage?.ids);
+		lastChunkHasMore = Boolean(candidatePage?.has_more);
 		if (candidatePage?.tiers && typeof candidatePage.tiers === 'object') {
 			for (const [id, tier] of Object.entries(candidatePage.tiers)) {
 				if (Number.isInteger(Number(tier))) postTiers[Number(id)] = Number(tier);
@@ -119,6 +122,9 @@ async function getDiscoverablePostPage({
 			orderedPosts = candidateIds
 				.map((id) => postsById.get(id))
 				.filter(Boolean);
+		}
+		if (orderedPosts.length > 0) {
+			lastCandidatePost = orderedPosts[orderedPosts.length - 1];
 		}
 
 		const candidateVisibilityContext = await createPostVisibilityContext(
@@ -196,15 +202,40 @@ async function getDiscoverablePostPage({
 	const ids = posts.map((post) => Number(post.id));
 	const lastPost = posts.length > 0 ? posts[posts.length - 1] : null;
 	const lastTier = lastPost ? postTiers[Number(lastPost.id)] : null;
-	const nextCursor = !requiresOffsetPagination && order === 'latest' && (hasMore || collectedPosts.length > normalizedLimit) && lastPost
-		? (encodePostCursor(lastPost, Number.isInteger(lastTier) ? lastTier : null) || ids[ids.length - 1])
+	// チャンク反復の上限で打ち切った場合も、候補側に続きが残っていれば
+	// 終端と偽らない。走査済み候補の末尾まで表示分は全て返却済みなので、
+	// 再開位置は最後に走査した候補に置ける。
+	const hitChunkCap = chunkAttempts >= MAX_CHUNK_ATTEMPTS
+		&& lastChunkHasMore
+		&& !hasMore
+		&& collectedPosts.length <= normalizedLimit;
+	// カーソルで再開できる経路でのみ、打ち切りを継続ありとして返す。
+	const canResumeAfterCap = hitChunkCap && !requiresOffsetPagination && order === 'latest';
+	const effectiveHasMore = hasMore || collectedPosts.length > normalizedLimit || canResumeAfterCap;
+	let resumeCursor = null;
+	if (canResumeAfterCap) {
+		if (lastCandidatePost) {
+			const candidateTier = postTiers[Number(lastCandidatePost.id)];
+			resumeCursor = encodePostCursor(lastCandidatePost, Number.isInteger(candidateTier) ? candidateTier : null);
+		}
+		if (!resumeCursor && candidateCursor) {
+			resumeCursor = encodePostCursor(
+				{ id: candidateCursor.id, created_at: candidateCursor.createdAt },
+				Number.isInteger(candidateCursor.position) ? candidateCursor.position : null,
+			);
+		}
+	}
+	const nextCursor = !requiresOffsetPagination && order === 'latest' && effectiveHasMore
+		? (resumeCursor || (lastPost
+			? (encodePostCursor(lastPost, Number.isInteger(lastTier) ? lastTier : null) || ids[ids.length - 1])
+			: null))
 		: null;
 	return {
 		ids,
 		posts,
 		post_tiers: postTiers,
 		visibilityContext,
-		has_more: hasMore || (collectedPosts.length > normalizedLimit),
+		has_more: effectiveHasMore,
 		use_offset_pagination: requiresOffsetPagination,
 		next_cursor: nextCursor,
 	};

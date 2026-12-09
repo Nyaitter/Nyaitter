@@ -49,7 +49,7 @@ const {
 const path = require('path');
 const fs = require('fs');
 const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../services/OgpService');
-const { decodePostCursor } = require('../utils/postCursor');
+const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 
 const api = require("../utils/ApiRegistry");
@@ -383,6 +383,215 @@ async function collectVisibleReplyPage({
 	return { posts: collected, has_more: hasMore, resume };
 }
 
+const SEARCH_MERGE_CURSOR_PREFIX = 'srch1.';
+const SEARCH_MERGE_MAX_ROUNDS = 50;
+
+function encodeSearchMergeCursor(state) {
+	return SEARCH_MERGE_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+}
+
+function decodeSearchMergeCursor(rawCursor) {
+	if (typeof rawCursor !== 'string' || !rawCursor.startsWith(SEARCH_MERGE_CURSOR_PREFIX)) return null;
+	try {
+		const parsed = JSON.parse(Buffer.from(rawCursor.slice(SEARCH_MERGE_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
+		if (!parsed || typeof parsed !== 'object') return null;
+		return {
+			p: typeof parsed.p === 'string' && parsed.p ? parsed.p : null,
+			g: typeof parsed.g === 'string' && parsed.g ? parsed.g : null,
+		};
+	} catch {
+		return null;
+	}
+}
+
+// 全体検索とグループ検索は独立したカーソルで進む2つの流れで、片方の
+// カーソルをもう片方へ流用すると未返却分が欠落したり重複したりする。
+// マージ後の並びで消費した位置を流れごとに保持し、再開は流れ単位で行う。
+async function collectMergedSearchPage({
+	db,
+	query,
+	searchFilters,
+	viewerId = null,
+	knownViewer = null,
+	publicUrl,
+	limit,
+	offset = 0,
+	beforeId = null,
+	cursor = null,
+	ngWords = null,
+}) {
+	const resumed = decodeSearchMergeCursor(cursor);
+	const startCursor = {
+		p: resumed ? resumed.p : (cursor || null),
+		g: resumed ? resumed.g : (cursor || null),
+	};
+	let remainingSkip = (resumed || cursor) ? 0 : Math.max(0, Number(offset) || 0);
+	const target = remainingSkip + limit;
+	let taken = 0;
+	const emitted = [];
+	const sources = {
+		p: { fetchCursor: startCursor.p, responseCursor: startCursor.p, done: false, processedTotal: 0, fetchedAny: false },
+		g: { fetchCursor: startCursor.g, responseCursor: startCursor.g, done: viewerId == null || typeof db.searchGroupPostIds !== 'function', processedTotal: 0, fetchedAny: false },
+	};
+	let pBeforeId = resumed ? null : beforeId;
+	let gBeforeId = resumed ? null : beforeId;
+	let hasNext = false;
+
+	for (let round = 0; round < SEARCH_MERGE_MAX_ROUNDS; round += 1) {
+		const [page, groupPage] = await Promise.all([
+			sources.p.done
+				? Promise.resolve(null)
+				: getDiscoverableModePage(db, {
+					mode: 'search',
+					query,
+					viewerId,
+					knownViewer,
+					limit,
+					offset: 0,
+					beforeId: pBeforeId,
+					cursor: sources.p.fetchCursor,
+					ngWords,
+					searchFilters,
+				}),
+			viewerId != null && !sources.g.done && typeof db.searchGroupPostIds === 'function'
+				? db.searchGroupPostIds(viewerId, query, { limit, offset: 0, beforeId: gBeforeId, cursor: sources.g.fetchCursor, searchFilters })
+				: Promise.resolve(null),
+		]);
+		pBeforeId = null;
+		gBeforeId = null;
+
+		const candidates = [];
+		if (page) {
+			const tiers = page.post_tiers || {};
+			for (const post of page.posts || []) {
+				candidates.push({
+					source: 'p',
+					post,
+					tier: Number.isInteger(tiers[Number(post.id)]) ? tiers[Number(post.id)] : 0,
+					visibilityContext: page.visibilityContext || null,
+				});
+			}
+		}
+		if (groupPage) {
+			const groupPosts = await db.getPostsByIds(groupPage.ids || []);
+			const seenGlobal = new Set(candidates.map((c) => Number(c.post.id)));
+			for (const post of groupPosts || []) {
+				// 全体検索と重なる投稿は全体側で数える。
+				if (!post || seenGlobal.has(Number(post.id))) continue;
+				candidates.push({ source: 'g', post, tier: 0, visibilityContext: null });
+			}
+		}
+		candidates.sort((left, right) => {
+			if (left.tier !== right.tier) return left.tier - right.tier;
+			const timeDiff = new Date(right.post.created_at || right.post.createdAt || 0).getTime()
+				- new Date(left.post.created_at || left.post.createdAt || 0).getTime();
+			if (timeDiff !== 0) return timeDiff;
+			return Number(right.post.id) - Number(left.post.id);
+		});
+
+		const fetchedCount = { p: 0, g: 0 };
+		const processedCount = { p: 0, g: 0 };
+		for (const candidate of candidates) {
+			fetchedCount[candidate.source] += 1;
+		}
+		let idx = 0;
+		while (idx < candidates.length && taken < target) {
+			const candidate = candidates[idx];
+			idx += 1;
+			taken += 1;
+			processedCount[candidate.source] += 1;
+			sources[candidate.source].processedTotal += 1;
+			sources[candidate.source].responseCursor = encodePostCursor(
+				candidate.post,
+				candidate.source === 'p' && candidate.tier ? candidate.tier : null,
+			) || sources[candidate.source].responseCursor;
+			if (remainingSkip > 0) {
+				remainingSkip -= 1;
+				continue;
+			}
+			emitted.push(candidate);
+		}
+		if (page && fetchedCount.p > 0) sources.p.fetchedAny = true;
+		if (groupPage && fetchedCount.g > 0) sources.g.fetchedAny = true;
+
+		const advanceSource = (key, sourcePage, sourceCandidates) => {
+			const src = sources[key];
+			if (src.done || !sourcePage) return;
+			const unprocessed = fetchedCount[key] - processedCount[key];
+			if (unprocessed > 0) return;
+			if (!sourcePage.has_more) {
+				src.done = true;
+				return;
+			}
+			const lastFetched = sourceCandidates[sourceCandidates.length - 1];
+			const advanced = (typeof sourcePage.next_cursor === 'string' && sourcePage.next_cursor)
+				? sourcePage.next_cursor
+				: (lastFetched
+					? encodePostCursor(lastFetched.post, key === 'p' && lastFetched.tier ? lastFetched.tier : null)
+					: null);
+			if (advanced) {
+				src.fetchCursor = advanced;
+			} else {
+				src.done = true;
+			}
+		};
+		if (page) advanceSource('p', page, candidates.filter((c) => c.source === 'p'));
+		if (groupPage) advanceSource('g', groupPage, candidates.filter((c) => c.source === 'g'));
+		if (viewerId == null) sources.g.done = true;
+
+		if (taken >= target) {
+			hasNext = !(sources.p.done && sources.g.done);
+			break;
+		}
+		if (sources.p.done && sources.g.done) {
+			hasNext = false;
+			break;
+		}
+		if (round === SEARCH_MERGE_MAX_ROUNDS - 1) {
+			// 走査上限に達した。未走査分に続きが残り得るため終端と偽らない。
+			hasNext = true;
+			for (const key of ['p', 'g']) {
+				const src = sources[key];
+				if (src.processedTotal === 0 && !src.fetchedAny && !src.done) {
+					src.responseCursor = src.fetchCursor;
+				}
+			}
+		}
+	}
+
+	// 返却分だけを直列化し、マージ後の並び順に組み直す。
+	const serializedById = new Map();
+	const globalEmitted = emitted.filter((c) => c.source === 'p');
+	const byContext = new Map();
+	for (const candidate of globalEmitted) {
+		const key = candidate.visibilityContext || null;
+		if (!byContext.has(key)) byContext.set(key, []);
+		byContext.get(key).push(candidate.post);
+	}
+	for (const [visibilityContext, posts] of byContext) {
+		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext);
+		for (const post of serialized || []) serializedById.set(Number(post.id), post);
+	}
+	const groupEmitted = emitted.filter((c) => c.source === 'g');
+	if (groupEmitted.length > 0) {
+		const serialized = await serializePostsByIds(db, groupEmitted.map((c) => Number(c.post.id)), viewerId, publicUrl, knownViewer);
+		for (const post of serialized || []) serializedById.set(Number(post.id), post);
+	}
+	const posts = [];
+	for (const candidate of emitted) {
+		const serialized = serializedById.get(Number(candidate.post.id));
+		if (serialized) posts.push(serialized);
+	}
+
+	return {
+		posts,
+		has_next: hasNext,
+		next_cursor: hasNext
+			? encodeSearchMergeCursor({ p: sources.p.responseCursor, g: sources.g.responseCursor })
+			: null,
+	};
+}
+
 function collectPostContext(posts) {
 	const authors = new Map();
 	const mentionedIds = new Set();
@@ -622,6 +831,9 @@ router.get({
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
 	const offset = beforeId == null && !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
+	// マージ検索の再開トークンは投稿カーソルとして解釈できないため、別に拾う。
+	const rawQueryCursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : null;
+	const mergeResumed = rawQueryCursor ? decodeSearchMergeCursor(rawQueryCursor) : null;
 
 	if (!q.trim()) {
 		return res.json({ posts: [], has_next: false });
@@ -647,28 +859,19 @@ router.get({
 			const runSearch = async () => {
 				// 解決は1回だけ行い、全体検索とグループ検索で共有する。
 				const searchFilters = await resolvePostSearchQuery(db, q);
-				const [page, groupPage] = await Promise.all([
-					getDiscoverableModePage(db, {
-						mode: 'search',
-						query: q,
-						viewerId: currentUserId,
-						knownViewer,
-						limit,
-						offset,
-						beforeId,
-						cursor: rawCursor,
-						ngWords: getViewerNgWords(req),
-						searchFilters,
-					}),
-					currentUserId != null && typeof db.searchGroupPostIds === 'function'
-						? db.searchGroupPostIds(currentUserId, q, { limit, offset, beforeId, cursor: rawCursor, searchFilters })
-						: Promise.resolve({ ids: [], has_more: false, next_cursor: null }),
-				]);
-				const [posts, groupPosts] = await Promise.all([
-					serializePostsBatch(db, page.posts || [], currentUserId, getPublicUrl(req), knownViewer, page.visibilityContext),
-					serializePostsByIds(db, groupPage.ids || [], currentUserId, getPublicUrl(req), knownViewer),
-				]);
-				return { page, groupPage, posts, groupPosts };
+				return collectMergedSearchPage({
+					db,
+					query: q,
+					searchFilters,
+					viewerId: currentUserId,
+					knownViewer,
+					publicUrl: getPublicUrl(req),
+					limit,
+					offset: mergeResumed ? 0 : offset,
+					beforeId: mergeResumed ? null : beforeId,
+					cursor: mergeResumed ? rawQueryCursor : rawCursor,
+					ngWords: getViewerNgWords(req),
+				});
 			};
 			let searchResult;
 			if (queue) {
@@ -686,18 +889,7 @@ router.get({
 			} else {
 				searchResult = await runSearch();
 			}
-			const { page, groupPage, posts, groupPosts } = searchResult;
-			const { has_more, next_cursor } = page;
-				// 関連語の一致は段が後ろなので、段を優先してから作成日時で並べる。
-				const postTiers = page.post_tiers || {};
-				const mergedPosts = [...posts, ...groupPosts]
-					.sort((left, right) => {
-						const tierDiff = (postTiers[Number(left.id)] || 0) - (postTiers[Number(right.id)] || 0);
-						if (tierDiff !== 0) return tierDiff;
-						return new Date(right.created_at || 0).getTime() - new Date(left.created_at || 0).getTime();
-					})
-					.slice(0, limit);
-				res.json({ posts: mergedPosts, has_next: has_more || Boolean(groupPage.has_more), next_cursor: next_cursor || groupPage.next_cursor || null });
+			res.json({ posts: searchResult.posts, has_next: searchResult.has_next, next_cursor: searchResult.next_cursor });
 		} catch (err) {
 			console.error('[posts] search error:', err);
 			if (err.statusCode === 499 || res.destroyed || res.writableEnded) return;

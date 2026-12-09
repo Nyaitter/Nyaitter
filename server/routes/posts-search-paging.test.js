@@ -1,0 +1,153 @@
+'use strict';
+
+// 投稿検索のマージ（全体検索＋グループ検索）で、カーソル・offset の
+// どちらの辿り方でも適格な投稿が欠けたり重複したりせず全件に到達
+// できることと、発見可能ページのチャンク上限で終端と偽らないことの
+// 回帰テスト。
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const express = require('express');
+const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const SessionManager = require('../services/auth/SessionManager');
+const postsRouter = require('./posts');
+
+const GROUP_ID = '123e4567-e89b-42d3-a456-426614174001';
+const BASE = Date.UTC(2026, 0, 1, 0, 0, 0);
+const Q = 'apple';
+
+async function startApp(db) {
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.use('/posts', postsRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  return server;
+}
+
+async function setup() {
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'viewer' });
+  const author = await db.createUser({ name: 'author' });
+  const group = await db.createGroup({ id: GROUP_ID, ownerId: author.id, name: 'g', visibility: 'open' });
+  await db.createGroupMembership({ groupId: group.id, userId: viewer.id, status: 'active' });
+  await db.createGroupMembership({ groupId: group.id, userId: author.id, status: 'active' });
+  const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
+  const server = await startApp(db);
+  return { db, server, token: session.token, author, group };
+}
+
+async function addPost(ctx, { t, groupPost }) {
+  const post = await ctx.db.createPost({
+    userId: ctx.author.id,
+    content: `${Q} ${groupPost ? 'group' : 'global'} t${t}`,
+    ...(groupPost ? { groupId: ctx.group.id } : {}),
+    createdAt: new Date(BASE + t * 1000),
+  });
+  return post.id;
+}
+
+async function searchPage(ctx, params) {
+  const query = new URLSearchParams({ q: Q, ...params });
+  const res = await fetch(`http://127.0.0.1:${ctx.server.address().port}/posts/search?${query}`, {
+    headers: { authorization: `Bearer ${ctx.token}` },
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+  return body;
+}
+
+async function traverseCursor(ctx, { limit }) {
+  const seen = [];
+  let cursor = null;
+  for (let i = 0; i < 20; i += 1) {
+    const body = await searchPage(ctx, { limit: String(limit), ...(cursor ? { cursor } : {}) });
+    seen.push(...body.posts.map((p) => Number(p.id)));
+    if (!body.has_next) {
+      assert.equal(body.next_cursor, null, 'has_next=false のとき next_cursor は null');
+      return seen;
+    }
+    assert.ok(body.next_cursor, 'has_next=true のとき next_cursor がある');
+    cursor = body.next_cursor;
+  }
+  assert.fail('カーソル遍歴が終わらない');
+}
+
+function assertComplete(seen, expectedIds) {
+  assert.equal(new Set(seen).size, seen.length, '重複がある');
+  assert.deepEqual(new Set(seen), new Set(expectedIds), '到達した投稿の集合が適格な投稿と一致しない');
+}
+
+test('検索マージは両ソースとも単独では続きが無くても切り捨てない', async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  const ids = [];
+  ids.push(await addPost(ctx, { t: 1, groupPost: false }));
+  ids.push(await addPost(ctx, { t: 2, groupPost: false }));
+  ids.push(await addPost(ctx, { t: 3, groupPost: true }));
+  ids.push(await addPost(ctx, { t: 4, groupPost: true }));
+  const seen = await traverseCursor(ctx, { limit: 2 });
+  assertComplete(seen, ids);
+});
+
+test('検索マージは交互配置でもカーソル遍歴で全件に到達できる', async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  const ids = [];
+  for (let i = 1; i <= 8; i += 1) {
+    ids.push(await addPost(ctx, { t: i, groupPost: i % 2 === 0 }));
+  }
+  const seen = await traverseCursor(ctx, { limit: 2 });
+  assertComplete(seen, ids);
+});
+
+test('検索マージは片方のソースが先に尽きても残りに到達できる', async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  const ids = [];
+  for (let i = 1; i <= 4; i += 1) {
+    ids.push(await addPost(ctx, { t: i, groupPost: true }));
+  }
+  ids.push(await addPost(ctx, { t: 10, groupPost: false }));
+  const seen = await traverseCursor(ctx, { limit: 3 });
+  assertComplete(seen, ids);
+});
+
+test('検索マージは offset 遍歴でも全件に到達できる', async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  const ids = [];
+  for (let i = 1; i <= 8; i += 1) {
+    ids.push(await addPost(ctx, { t: i, groupPost: i % 2 === 0 }));
+  }
+  const seen = [];
+  for (let offset = 0; offset < 20; offset += 2) {
+    const body = await searchPage(ctx, { limit: '2', offset: String(offset) });
+    seen.push(...body.posts.map((p) => Number(p.id)));
+    if (body.posts.length < 2) break;
+  }
+  assertComplete(seen, ids);
+});
+
+test('検索は不可視投稿の長い連なりの先にある公開投稿にも到達できる', async (t) => {
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'viewer' });
+  const locked = await db.createUser({ name: 'locked', settings: { lock: true } });
+  const pub = await db.createUser({ name: 'pub' });
+  const server = await startApp(db);
+  t.after(() => server.close());
+  const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
+  const ctx = { server, token: session.token };
+  const pubIds = [];
+  for (let i = 1; i <= 3; i += 1) {
+    const p = await db.createPost({ userId: pub.id, content: `${Q} public t${i}`, createdAt: new Date(BASE + i * 1000) });
+    pubIds.push(p.id);
+  }
+  for (let i = 10; i < 10 + 105; i += 1) {
+    await db.createPost({ userId: locked.id, content: `${Q} locked t${i}`, createdAt: new Date(BASE + i * 1000) });
+  }
+  const seen = await traverseCursor(ctx, { limit: 2 });
+  assertComplete(seen, pubIds);
+});
