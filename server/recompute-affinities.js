@@ -9,6 +9,7 @@ const { createDatabaseAdapter } = require('./adapters');
 (async () => {
 	const dryRun = process.argv.includes('--dry-run');
 	const dbAdapter = createDatabaseAdapter();
+	if (typeof dbAdapter.connect === 'function') await dbAdapter.connect();
 	if (typeof dbAdapter.recomputeUserAffinities !== 'function') {
 		console.error('[affinity] recomputeUserAffinities is not available for this adapter');
 		process.exit(1);
