@@ -3,6 +3,20 @@
 const BaseAuthProvider = require('./BaseAuthProvider');
 const NyaitterAuthManager = require('../NyaitterAuthManager');
 const { getPublicUrl } = require('../../../utils/nyaitterAddress');
+const { fetchPublicJson } = require('../../../utils/publicFetch');
+
+// 認証先サーバーは利用者が指定する。内部アドレスへの接続を防ぐため、
+// 実際の通信は公開アドレス検証付きの fetchPublicJson に限る。
+function normalizeRemoteServerUrl(rawServerUrl) {
+  const trimmed = String(rawServerUrl || '').trim();
+  if (trimmed.includes('://') && !trimmed.toLowerCase().startsWith('https://')) {
+    const err = new Error('認証先サーバーは https のURLで指定してください。');
+    err.status = 400;
+    err.code = 'invalid_remote_server';
+    throw err;
+  }
+  return (trimmed.includes('://') ? trimmed : `https://${trimmed}`).replace(/\/+$/, '');
+}
 
 class NyaitterAuthProvider extends BaseAuthProvider {
   get name() {
@@ -97,7 +111,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
     }
 
     const currentOrigin = req ? getPublicUrl(req) : 'http://localhost:3000';
-    const serverUrl = (rawServerUrl.includes('://') ? rawServerUrl : `https://${rawServerUrl}`).replace(/\/+$/, '');
+    const serverUrl = normalizeRemoteServerUrl(rawServerUrl);
 
     if (this._isSameServer(serverUrl, req)) {
       const err = new Error('同一のNyaitterサーバーを認証先として指定することはできません。別のNyaitterサーバーのURLを入力してください。');
@@ -107,10 +121,9 @@ class NyaitterAuthProvider extends BaseAuthProvider {
     }
 
     const redirectUri = `${currentOrigin}/#login-callback?provider=nyaitter&server_url=${encodeURIComponent(serverUrl)}`;
-    const remoteRes = await fetch(`${serverUrl}/server/auth/nyaitter-auth/initiate`, {
+    const remoteRes = await fetchPublicJson(`${serverUrl}/server/auth/nyaitter-auth/initiate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: {
         app_id: 'nyaitter_client_login',
         api_token: 'nyaitter_login_token',
         name: 'Nyaitter Client',
@@ -118,9 +131,9 @@ class NyaitterAuthProvider extends BaseAuthProvider {
         scopes: [
           { scope: 'profile:read', required: true, name: '基本情報の閲覧' },
         ],
-      }),
+      },
     });
-    const remoteData = await remoteRes.json().catch(() => ({}));
+    const remoteData = remoteRes.data || {};
     if (!remoteRes.ok || !remoteData.success || !remoteData.auth_url) {
       throw new Error(remoteData.error || 'リモートNyaitterでの認証開始に失敗しました。');
     }
@@ -146,7 +159,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       throw err;
     }
 
-    const serverUrl = (rawServerUrl.includes('://') ? rawServerUrl : `https://${rawServerUrl}`).replace(/\/+$/, '');
+    const serverUrl = normalizeRemoteServerUrl(rawServerUrl);
 
     if (this._isSameServer(serverUrl, req)) {
       const err = new Error('同一のNyaitterサーバーからの認証は許可されていません。別のNyaitterサーバーを使用してください。');
@@ -162,16 +175,15 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       serverDomain = 'remote';
     }
 
-    const tokenRes = await fetch(`${serverUrl}/server/auth/nyaitter-auth/token`, {
+    const tokenRes = await fetchPublicJson(`${serverUrl}/server/auth/nyaitter-auth/token`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+      body: {
         app_id: 'nyaitter_client_login',
         api_token: 'nyaitter_login_token',
         code,
-      }),
+      },
     });
-    const tokenData = await tokenRes.json().catch(() => ({}));
+    const tokenData = tokenRes.data || {};
     if (!tokenRes.ok || !tokenData.success || !tokenData.user) {
       throw new Error(tokenData.error || 'リモート認証トークンの交換に失敗しました。');
     }

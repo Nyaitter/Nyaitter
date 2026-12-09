@@ -1,6 +1,5 @@
-const dns = require('dns').promises;
 const https = require('https');
-const net = require('net');
+const { resolvePublicAddresses } = require('../utils/publicAddress');
 const { serializePost } = require('../utils/serialize');
 const { parseEmbedTarget, getPublicGroup, getPublicStage } = require('./EmbedService');
 
@@ -58,48 +57,6 @@ const KNOWN_OEMBED_PROVIDERS = [
   { domains: ['streamable.com'], endpoint: 'https://api.streamable.com/oembed.json' },
 ];
 
-function isPrivateIpv4(address) {
-  const octets = address.split('.').map(Number);
-  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return true;
-  }
-  const [first, second] = octets;
-  return (
-    first === 0 ||
-    first === 10 ||
-    first === 127 ||
-    first >= 224 ||
-    (first === 100 && second >= 64 && second <= 127) ||
-    (first === 169 && second === 254) ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 0) ||
-    (first === 192 && second === 168) ||
-    (first === 198 && (second === 18 || second === 19))
-  );
-}
-
-function isPublicAddress(address) {
-  const family = net.isIP(address);
-  if (family === 4) return !isPrivateIpv4(address);
-  if (family !== 6) return false;
-
-  const normalized = address.toLowerCase();
-  if (normalized.startsWith('::ffff:')) {
-    return !isPrivateIpv4(normalized.slice('::ffff:'.length));
-  }
-  return !(
-    normalized === '::' ||
-    normalized === '::1' ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd') ||
-    normalized.startsWith('fe8') ||
-    normalized.startsWith('fe9') ||
-    normalized.startsWith('fea') ||
-    normalized.startsWith('feb') ||
-    normalized.startsWith('ff')
-  );
-}
-
 function decodeUrlEntities(value) {
   return String(value || '')
     .replace(/&amp;|&#0*38;|&#x0*26;/gi, '&');
@@ -132,17 +89,6 @@ function normalizeTargetUrl(value) {
   } catch (_) {
     return null;
   }
-}
-
-async function resolvePublicAddresses(hostname) {
-  const records = await dns.lookup(hostname, { all: true, verbatim: true });
-  if (!Array.isArray(records) || records.length === 0 || records.length > 16) {
-    throw new Error('URL host could not be resolved');
-  }
-  if (records.some((record) => !isPublicAddress(record.address))) {
-    throw new Error('URL host resolves to a non-public address');
-  }
-  return records;
 }
 
 function readAttribute(tag, name) {

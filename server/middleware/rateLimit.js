@@ -1,6 +1,76 @@
 'use strict';
 
+const net = require('node:net');
 const config = require('../config');
+const { isPublicAddress } = require('../utils/publicAddress');
+
+// Cloudflare の公開送信元レンジ（https://www.cloudflare.com/ips/ ）。
+// 転送ヘッダーは、直接の接続元がこのレンジか、同一ホスト・プライベート網の
+// 前段プロキシ（cloudflared や nginx 等）のときだけ採用する。公開アドレスから
+// 直接届いたリクエストのヘッダーは、送信者が自由に書けるため使わない。
+const CLOUDFLARE_CIDRS = [
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+  '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+  '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+  '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+  '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
+  '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+];
+
+function ipv4ToInt(address) {
+  const parts = address.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return null;
+  return ((parts[0] * 256 + parts[1]) * 256 + parts[2]) * 256 + parts[3];
+}
+
+function ipv6ToBigInt(address) {
+  let addr = address.toLowerCase();
+  if (addr.includes('.')) {
+    const lastColon = addr.lastIndexOf(':');
+    const v4 = ipv4ToInt(addr.slice(lastColon + 1));
+    if (v4 === null || lastColon < 0) return null;
+    addr = `${addr.slice(0, lastColon)}:${Math.floor(v4 / 65536).toString(16)}:${(v4 % 65536).toString(16)}`;
+  }
+  const [head, tail] = addr.split('::');
+  const headParts = head ? head.split(':') : [];
+  const tailParts = tail ? tail.split(':') : [];
+  if (headParts.length + tailParts.length > 8) return null;
+  const zeros = Array(8 - headParts.length - tailParts.length).fill('0');
+  const parts = [...headParts, ...zeros, ...tailParts];
+  if (parts.length !== 8 || parts.some((p) => !/^[0-9a-f]{1,4}$/.test(p))) return null;
+  return parts.reduce((acc, p) => (acc << 16n) + BigInt(parseInt(p, 16)), 0n);
+}
+
+function ipInCidr(address, cidr) {
+  const [base, prefixText] = cidr.split('/');
+  const prefix = Number(prefixText);
+  const family = net.isIP(address);
+  if (!family || family !== net.isIP(base)) return false;
+  if (family === 4) {
+    const addrInt = ipv4ToInt(address);
+    const baseInt = ipv4ToInt(base);
+    if (addrInt === null || baseInt === null || prefix < 0 || prefix > 32) return false;
+    if (prefix === 0) return true;
+    const mask = (0xffffffff << (32 - prefix)) >>> 0;
+    return (addrInt & mask) === (baseInt & mask);
+  }
+  const addrBig = ipv6ToBigInt(address);
+  const baseBig = ipv6ToBigInt(base);
+  if (addrBig === null || baseBig === null || prefix < 0 || prefix > 128) return false;
+  if (prefix === 0) return true;
+  const shift = BigInt(128 - prefix);
+  return (addrBig >> shift) === (baseBig >> shift);
+}
+
+function isTrustedProxyPeer(remoteAddress) {
+  if (!remoteAddress || typeof remoteAddress !== 'string') return false;
+  let address = remoteAddress.trim().toLowerCase();
+  if (address.startsWith('::ffff:')) address = address.slice('::ffff:'.length);
+  if (!net.isIP(address)) return false;
+  // ループバック・プライベートな接続元は同一ホスト/網内の前段プロキシとみなす
+  if (!isPublicAddress(address)) return true;
+  return CLOUDFLARE_CIDRS.some((cidr) => ipInCidr(address, cidr));
+}
 
 /**
  * 堅牢なIPアドレス抽出ヘルパー
@@ -8,13 +78,18 @@ const config = require('../config');
  */
 function getClientIp(req) {
   if (config.server?.trustProxy) {
-    const cfIp = req.headers['cf-connecting-ip'];
-    if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+    const peerTrusted = isTrustedProxyPeer(req.socket?.remoteAddress);
+    if (peerTrusted) {
+      const cfIp = req.headers['cf-connecting-ip'];
+      if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+    }
 
     if (req.ip) return req.ip;
 
-    const xRealIp = req.headers['x-real-ip'];
-    if (typeof xRealIp === 'string' && xRealIp.trim()) return xRealIp.trim();
+    if (peerTrusted) {
+      const xRealIp = req.headers['x-real-ip'];
+      if (typeof xRealIp === 'string' && xRealIp.trim()) return xRealIp.trim();
+    }
   }
   return req.ip || req.socket?.remoteAddress || 'unknown';
 }

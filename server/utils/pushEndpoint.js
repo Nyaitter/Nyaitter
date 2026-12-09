@@ -2,7 +2,7 @@
 
 const dns = require('node:dns').promises;
 const https = require('node:https');
-const net = require('node:net');
+const { isPublicAddress } = require('./publicAddress');
 
 // 購読先のホストはブラウザや端末のプッシュサービスごとに異なるため、
 // 特定のベンダー名では絞らない。https の公開ホスト名であることだけを
@@ -22,48 +22,6 @@ function isAllowedPushEndpoint(endpoint) {
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return false;
   if (host.startsWith('[')) return false;
   return true;
-}
-
-function isPrivateIpv4(address) {
-  const octets = address.split('.').map(Number);
-  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return true;
-  }
-  const [first, second] = octets;
-  return (
-    first === 0 ||
-    first === 10 ||
-    first === 127 ||
-    first >= 224 ||
-    (first === 100 && second >= 64 && second <= 127) ||
-    (first === 169 && second === 254) ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 0) ||
-    (first === 192 && second === 168) ||
-    (first === 198 && (second === 18 || second === 19))
-  );
-}
-
-function isPublicAddress(address) {
-  const family = net.isIP(address);
-  if (family === 4) return !isPrivateIpv4(address);
-  if (family !== 6) return false;
-
-  const normalized = address.toLowerCase();
-  if (normalized.startsWith('::ffff:')) {
-    return !isPrivateIpv4(normalized.slice('::ffff:'.length));
-  }
-  return !(
-    normalized === '::' ||
-    normalized === '::1' ||
-    normalized.startsWith('fc') ||
-    normalized.startsWith('fd') ||
-    normalized.startsWith('fe8') ||
-    normalized.startsWith('fe9') ||
-    normalized.startsWith('fea') ||
-    normalized.startsWith('feb') ||
-    normalized.startsWith('ff')
-  );
 }
 
 const PUSH_AGENT_CACHE_TTL_MS = 60 * 1000;

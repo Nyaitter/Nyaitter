@@ -449,13 +449,19 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	const authorUrl = author ? `${publicUrl}/#profile/${author.id}` : publicUrl;
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
 
-	const { images, videos, audios } = extractMediaAttachments(post?.attachments, publicUrl);
+	// マスク・対象年齢付きの投稿は、埋め込みでも本文・添付を出さない
+	// （OGP タグ側の抑制と揃える。title にも生の本文を使わない）。
+	const ageRestricted = Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
+	const suppressed = Boolean(post?.mask) || ageRestricted;
+	const { images, videos, audios } = suppressed
+		? { images: [], videos: [], audios: [] }
+		: extractMediaAttachments(post?.attachments, publicUrl);
 	const firstImage = images[0]?.url || null;
 	const firstVideo = videos[0] || null;
 
 	const cleanContent = extractViewContent(post?.content || '');
 	const decoratedHtml = renderDecoratedContentHtml(
-		post?.mask ? '🔒 [この投稿はマスクされています]' : (post?.content || ''),
+		suppressed ? '🔒 [この投稿はマスクされています]' : (post?.content || ''),
 		publicUrl,
 	);
 
@@ -467,7 +473,7 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 		author_name: fullAuthorTitle,
 		author_url: authorUrl,
 		author_icon_url: avatarUrl,
-		title: cleanContent.slice(0, 100) || 'Nyaitter Post',
+		title: suppressed ? '🔒 [この投稿はマスクされています]' : (cleanContent.slice(0, 100) || 'Nyaitter Post'),
 	};
 
 	if (firstImage) {

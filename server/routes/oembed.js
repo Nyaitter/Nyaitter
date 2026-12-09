@@ -8,6 +8,7 @@ const {
 } = require('../services/OgpService');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const { parseEmbedTarget, getPublicGroup, getPublicStage } = require('../services/EmbedService');
+const { canViewPost } = require('../utils/postVisibility');
 
 const router = api.createRouter({
 	tag: 'oembed',
@@ -68,7 +69,7 @@ router.get({
 		}
 
 		const post = await db.getPostById(postId);
-		if (!post) {
+		if (!post || !(await canViewPost(db, post, null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
 

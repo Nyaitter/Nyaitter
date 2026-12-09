@@ -257,10 +257,19 @@ router.get({
 	try {
 		const file = await storage.read(found.emoji.key);
 		if (!file?.buffer) return res.status(404).json({ error: '絵文字が見つかりません' });
+		let contentType = hub.EMOJI_FORMAT_CONTENT_TYPES[found.emoji.format] || 'application/octet-stream';
+		if (found.emoji.format === 'svg') {
+			// 申告形式と実内容が食い違うファイルは SVG として配信しない
+			const head = file.buffer.subarray(0, 1024).toString('utf8').toLowerCase();
+			if (!head.includes('<svg')) contentType = 'application/octet-stream';
+		}
 		res.set({
-			'Content-Type': hub.EMOJI_FORMAT_CONTENT_TYPES[found.emoji.format] || 'application/octet-stream',
+			'Content-Type': contentType,
 			'Cache-Control': 'public, max-age=604800, immutable',
 			'X-Content-Type-Options': 'nosniff',
+			// 直接開かれても文書として実行されないよう、user_files 配信と同じ
+			// サンドボックスを付ける（SVG 内スクリプトの実行経路を断つ）。
+			'Content-Security-Policy': "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'",
 		});
 		return res.send(file.buffer);
 	} catch (_) {
