@@ -57,7 +57,7 @@ test('isReasoningEffortError matches only effort rejections', () => {
   assert.equal(isReasoningEffortError(new Error('boom')), false);
 });
 
-async function withFakeOpenAi(run, onChat) {
+async function withFakeOpenAi(run, onChat, providerExtra = {}) {
   const requests = [];
   const server = http.createServer((req, res) => {
     let body = '';
@@ -83,7 +83,7 @@ async function withFakeOpenAi(run, onChat) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aisvc-test-'));
   try {
     const service = new AiService({
-      providers: [{ id: 'fake', type: 'openai', url: `http://127.0.0.1:${server.address().port}/v1`, apikey: 'test-key' }],
+      providers: [{ id: 'fake', type: 'openai', url: `http://127.0.0.1:${server.address().port}/v1`, apikey: 'test-key', ...providerExtra }],
       modelDbPath: path.join(dir, 'models.json'),
       workDir: dir,
     });
@@ -235,6 +235,87 @@ test('generate forces the chosen tool when toolChoice is set', async () => {
     assert.ok(chat, 'chat completion request captured');
     assert.deepEqual(chat.body.tool_choice, { type: 'function', function: { name: 'submit_decoration' } });
   });
+});
+
+const toolCallReply = {
+  status: 200,
+  payload: {
+    choices: [{ message: { tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'submit_translation', arguments: '{"source_language":"en","translated_text":"こんにちは"}' } }] } }],
+  },
+};
+const translationTools = [{ name: 'submit_translation', description: 'Report the translation.', parameters: { type: 'object', properties: { translated_text: { type: 'string' } } } }];
+
+test('generate sends tool_choice required from the start when the provider declares toolcall required', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({
+      provider: 'fake', model: 'gpt-5', text: 'hello',
+      tools: translationTools, toolChoice: 'submit_translation',
+    });
+    assert.equal(parseToolCalls(response).length, 1);
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 1);
+    assert.equal(chats[0].body.tool_choice, 'required');
+  }, (body) => (body.tool_choice === 'required' ? toolCallReply : { status: 400, payload: { message: 'Invalid JSON' } }), { toolcall: 'required' });
+});
+
+test('generate adds tool_choice required when a required provider gets tools without a choice', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({ provider: 'fake', model: 'gpt-5', text: 'hello', tools: translationTools });
+    assert.equal(parseToolCalls(response).length, 1);
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 1);
+    assert.equal(chats[0].body.tool_choice, 'required');
+  }, (body) => (body.tool_choice === 'required' ? toolCallReply : null), { toolcall: 'required' });
+});
+
+test('generate falls back to required once when the named tool_choice form is rejected', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({
+      provider: 'fake', model: 'gpt-5', text: 'hi',
+      tools: translationTools, toolChoice: 'submit_translation',
+    });
+    assert.equal(parseToolCalls(response).length, 1);
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 2);
+    assert.deepEqual(chats[0].body.tool_choice, { type: 'function', function: { name: 'submit_translation' } });
+    assert.equal(chats[1].body.tool_choice, 'required');
+  }, (body) => (body.tool_choice === 'required' ? toolCallReply : { status: 400, payload: { message: 'Invalid JSON' } }));
+});
+
+test('generate retries with required when tools were given but not called', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({ provider: 'fake', model: 'gpt-5', text: 'hello', tools: translationTools });
+    assert.equal(parseToolCalls(response).length, 1);
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 2);
+    assert.ok(!('tool_choice' in chats[0].body));
+    assert.equal(chats[1].body.tool_choice, 'required');
+  }, (body) => (body.tool_choice === 'required' ? toolCallReply : null));
+});
+
+test('generate returns the text response when the required retry still makes no tool call', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({ provider: 'fake', model: 'gpt-5', text: 'hello', tools: translationTools });
+    assert.equal(response.choices[0].message.content, '<safe>');
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 2);
+  });
+});
+
+test('request errors keep a top-level message as the detail', async () => {
+  await withFakeOpenAi(async (service) => {
+    await assert.rejects(
+      service.generate({ provider: 'fake', model: 'gpt-5', text: 'hi' }),
+      (error) => error.statusCode === 400 && error.detailMessage === 'plain failure',
+    );
+  }, () => ({ status: 400, payload: { message: 'plain failure' } }));
+});
+
+test('normalizeProviders validates the toolcall declaration', () => {
+  const { normalizeProviders } = require('../../utils/aiSettings');
+  assert.equal(normalizeProviders([{ type: 'openai' }])[0].toolcall, 'auto');
+  assert.equal(normalizeProviders([{ type: 'openai', toolcall: 'required' }])[0].toolcall, 'required');
+  assert.throws(() => normalizeProviders([{ type: 'openai', toolcall: 'always' }]), /toolcall must be auto or required/);
 });
 
 test('generate does not retry unrelated API errors', async () => {

@@ -28,11 +28,12 @@ async function requestJson(url, options, timeoutMs = 15000) {
       let param = '';
       let detailMessage = '';
       try {
-        const detail = (await response.json())?.error;
-        code = detail?.code || '';
-        param = detail?.param || '';
-        detailMessage = detail?.message || '';
-        if (response.status === 400 && (detail?.param === 'model' || /(?:model.*(?:not supported|not found|unavailable)|unknown model)/i.test(detail?.message || ''))) {
+        const body = await response.json();
+        const detail = body?.error;
+        code = (typeof detail === 'object' && detail !== null ? detail.code : '') || body?.code || '';
+        param = (typeof detail === 'object' && detail !== null ? detail.param : '') || body?.param || '';
+        detailMessage = (typeof detail === 'string' ? detail : detail?.message) || body?.message || '';
+        if (response.status === 400 && (param === 'model' || /(?:model.*(?:not supported|not found|unavailable)|unknown model)/i.test(detailMessage))) {
           code = 'AI_MODEL_UNAVAILABLE';
         }
       } catch {}
@@ -265,6 +266,14 @@ function isReasoningEffortError(error) {
   return /reasoning/.test(error.code || '') || /reasoning/.test(error.detailMessage || '');
 }
 
+// Providers declare how tool calls are sent in their definition
+// (toolcall: 'required' always forces a call in the generic form).
+// The retry with that form below is only a safety net for providers
+// whose definition does not declare it.
+function isToolChoiceRejection(error) {
+  return [400, 422].includes(error?.statusCode);
+}
+
 // A 429 is a per-account limit: trying another model on the same
 // provider cannot help and only adds load, so the same model is
 // retried after a wait (Retry-After when given, else backoff).
@@ -438,7 +447,8 @@ class AiService {
       if (resolveReasoningEffort(request.reasoningEffort) === 'none') {
         payload.generationConfig.thinkingConfig = { thinkingBudget: 0 };
       }
-      if (Array.isArray(request.tools) && request.tools.length) {
+      const hasTools = Array.isArray(request.tools) && request.tools.length > 0;
+      if (hasTools) {
         payload.tools = [{
           functionDeclarations: request.tools.map(tool => ({
             name: tool.name,
@@ -450,10 +460,29 @@ class AiService {
           payload.toolConfig = { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [request.toolChoice] } };
         }
       }
-      return requestJson(`${baseUrl(provider)}/models/${encodeURIComponent(String(model).replace(/^models\//, ''))}:generateContent`, {
+      const sendGemini = (body) => requestJson(`${baseUrl(provider)}/models/${encodeURIComponent(String(model).replace(/^models\//, ''))}:generateContent`, {
         method: 'POST', headers: headers(provider),
-        body: JSON.stringify(payload),
+        body: JSON.stringify(body),
       }, request.timeoutMs || 45000);
+      if (!hasTools) return sendGemini(payload);
+      const requiredPayload = { ...payload, toolConfig: { functionCallingConfig: { mode: 'ANY' } } };
+      if (provider.toolcall === 'required') return sendGemini(requiredPayload);
+      let response;
+      let requiredTried = false;
+      try {
+        response = await sendGemini(payload);
+      } catch (error) {
+        if (!payload.toolConfig || !isToolChoiceRejection(error)) throw error;
+        requiredTried = true;
+        response = await sendGemini(requiredPayload);
+      }
+      if (!requiredTried && !parseToolCalls(response).length) {
+        try {
+          const retry = await sendGemini(requiredPayload);
+          if (parseToolCalls(retry).length) response = retry;
+        } catch {}
+      }
+      return response;
     }
     const content = [{ type: 'text', text: request.text || '' }, ...(request.images || []).map(image => ({
       type: 'image_url', image_url: { url: `data:${image.mimeType};base64,${image.data}` },
@@ -484,15 +513,36 @@ class AiService {
       method: 'POST', headers: headers(provider),
       body: JSON.stringify(payload),
     }, request.timeoutMs || 45000);
-    if (!reasoningEffort) return send(body);
+    const sendOnce = async (payload) => {
+      if (!reasoningEffort) return send(payload);
+      try {
+        return await send(payload);
+      } catch (error) {
+        if (!isReasoningEffortError(error)) throw error;
+        console.warn(`[ai] reasoning_effort '${reasoningEffort}' was rejected for model ${model}; retrying without it`);
+        const { reasoning_effort: _dropped, ...retryBody } = payload;
+        return send(retryBody);
+      }
+    };
+    const hasTools = Array.isArray(request.tools) && request.tools.length > 0;
+    if (!hasTools) return sendOnce(body);
+    if (provider.toolcall === 'required') return sendOnce({ ...body, tool_choice: 'required' });
+    let response;
+    let requiredTried = false;
     try {
-      return await send(body);
+      response = await sendOnce(body);
     } catch (error) {
-      if (!isReasoningEffortError(error)) throw error;
-      console.warn(`[ai] reasoning_effort '${reasoningEffort}' was rejected for model ${model}; retrying without it`);
-      const { reasoning_effort: _dropped, ...retryBody } = body;
-      return send(retryBody);
+      if (!body.tool_choice || !isToolChoiceRejection(error)) throw error;
+      requiredTried = true;
+      response = await sendOnce({ ...body, tool_choice: 'required' });
     }
+    if (!requiredTried && !parseToolCalls(response).length) {
+      try {
+        const retry = await sendOnce({ ...body, tool_choice: 'required' });
+        if (parseToolCalls(retry).length) response = retry;
+      } catch {}
+    }
+    return response;
   }
 }
 

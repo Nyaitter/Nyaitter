@@ -25,11 +25,16 @@ function normalizeProviders(value) {
     if (entry.roumodels !== undefined && (!Array.isArray(entry.roumodels) || entry.roumodels.some(m => typeof m !== 'string' || !m.trim()))) {
       throw new Error(`AI provider ${id} roumodels must be an array of model names`);
     }
+    const toolcall = String(entry.toolcall || 'auto').trim().toLowerCase();
+    if (!['auto', 'required'].includes(toolcall)) {
+      throw new Error(`AI provider ${id} toolcall must be auto or required`);
+    }
     return {
       id, type, url, apikey: String(entry.apikey || ''),
       defmodel: String(entry.defmodel || '').trim(),
       roumodels: entry.roumodels === undefined ? null : [...new Set(entry.roumodels.map(m => m.trim()))],
       command: String(entry.command || '').trim(),
+      toolcall,
     };
   });
 }
