@@ -384,6 +384,9 @@
   "health": {
     "detailed": false
   },
+  "apiDocs": {
+    "enabled": false
+  },
   "rules": {
     "filePath": ""
   },

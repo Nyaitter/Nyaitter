@@ -1571,6 +1571,10 @@ const config = {
     detailed: get('health.detailed', false),
   },
 
+  apiDocs: {
+    enabled: envBoolean('NYAITTER_API_DOCS_ENABLED', get('apiDocs.enabled', false)),
+  },
+
   presence: {
     afkThresholdMs: Math.min(3600000, Math.max(1000, Math.floor(Number(process.env.NYAITTER_PRESENCE_AFK_MS || get('presence.afkThresholdMs', 300000)) || 300000))),
   },
