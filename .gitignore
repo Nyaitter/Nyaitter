@@ -18,3 +18,4 @@ node_modules
 
 # Local server configuration (per-instance, same handling as .env)
 /server/config.json
+/server/rule.nd
