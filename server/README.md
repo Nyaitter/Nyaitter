@@ -9,6 +9,7 @@ Node.js 22.23.4 以上が必要です（Node.js 20 は 2026-07 に EOL）。
 ```bash
 npm install
 cp server/.env.example server/.env
+cp server/config.example.json server/config.json
 npm start
 ```
 

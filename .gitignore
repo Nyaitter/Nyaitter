@@ -15,3 +15,6 @@ node_modules
 
 /data/
 /server/data/
+
+# Local server configuration (per-instance, same handling as .env)
+/server/config.json
