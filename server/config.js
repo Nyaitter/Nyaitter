@@ -1308,6 +1308,13 @@ const config = {
         5000,
         1,
       ),
+      queueTimeoutMs: exactIntegerSetting(
+        'Translation queue timeout ms',
+        ['TRANSLATION_QUEUE_TIMEOUT_MS'],
+        ['translation.queueTimeoutMs'],
+        30000,
+        1,
+      ),
       similarityThreshold: Number.isFinite(similarityRaw) && similarityRaw >= 0 && similarityRaw <= 1 ? similarityRaw : 0.9,
     };
   })(),

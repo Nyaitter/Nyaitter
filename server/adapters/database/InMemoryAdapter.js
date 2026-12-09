@@ -3268,8 +3268,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return deleted;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, expiredBefore } = {}) {
-		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, sessions: 0, loginApprovals: 0 };
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, expiredBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, postEventsCompleted: 0, postEventsFailed: 0, sessions: 0, loginApprovals: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3328,6 +3328,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!isBefore(approval.expiresAt, expiredBefore)) continue;
 			this.loginApprovals.delete(id);
 			counts.loginApprovals += 1;
+		}
+
+		for (const [id, event] of [...this.postEvents.entries()]) {
+			if (event.status === 'completed' && isBefore(event.processed_at, postEventsCompletedBefore)) {
+				this.postEvents.delete(id);
+				counts.postEventsCompleted += 1;
+			} else if (event.status === 'failed' && isBefore(event.created_at, postEventsFailedBefore)) {
+				this.postEvents.delete(id);
+				counts.postEventsFailed += 1;
+			}
 		}
 
 		return counts;

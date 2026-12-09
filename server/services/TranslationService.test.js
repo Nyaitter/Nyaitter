@@ -285,6 +285,17 @@ test('キューで待機中の文へのリクエストは、新しく追加せ�
   assert.equal(state.translateCalls, 2);
 });
 
+test('キューの待機が制限時間を超えた翻訳は503で落ち、キューに残らない', async () => {
+  const { ai } = makeAi({ delayMs: 300 });
+  const { service } = makeService(ai, { maxConcurrent: 1, queueTimeoutMs: 50 });
+  const first = service.translate({ text: 'Blocking sentence', targetLanguage: 'ja' });
+  const queued = service.translate({ text: 'Waiting sentence', targetLanguage: 'ja' });
+  await assert.rejects(queued, (error) => error.statusCode === 503);
+  assert.equal(service.queue.length, 0);
+  const firstResult = await first;
+  assert.equal(firstResult.translatedText, '«やく Blocking sentence»');
+});
+
 test('設定した reasoning effort が翻訳リクエストに渡り、未設定では渡らない', async () => {
   const configured = makeAi();
   const { service } = makeService(configured.ai, { reasoningEffort: 'none' });
