@@ -2609,13 +2609,15 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// 待機行の処理は 1 サイクル 50 件まで。D1 proxy と同じ上限にして、バックエンドごとに
 	// 自動承認の速さを変えない。
-	async listAccountRecoveryRequestsToNotify(cutoff) {
+	async listAccountRecoveryRequestsToNotify(cutoff, maxNotifications = null) {
+		const max = Number(maxNotifications);
+		const hasMax = Number.isFinite(max) && max > 0;
 		const { rows } = await this.pool.query(
 			`SELECT * FROM account_recovery_requests
-			 WHERE status = 'waiting' AND (last_notified_at IS NULL OR last_notified_at <= $1)
+			 WHERE status = 'waiting' AND (last_notified_at IS NULL OR last_notified_at <= $1)${hasMax ? ' AND notified_count < $2' : ''}
 			 ORDER BY started_at ASC
 			 LIMIT 50`,
-			[toIsoString(cutoff)],
+			hasMax ? [toIsoString(cutoff), Math.trunc(max)] : [toIsoString(cutoff)],
 		);
 		return rows.map(mapAccountRecovery);
 	}

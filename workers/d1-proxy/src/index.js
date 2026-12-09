@@ -1607,11 +1607,17 @@ export default {
 						 ORDER BY wait_until ASC
 						 LIMIT 50`;
 				} else if (mode === 'notify') {
+					const maxNotifications = Number(url.searchParams.get('maxNotifications'));
+					const hasMax = Number.isFinite(maxNotifications) && maxNotifications > 0;
 					sql = `SELECT id, user_id, status, wait_until, started_at, last_notified_at, notified_count
 						 FROM account_recovery_requests
-						 WHERE status = 'waiting' AND (last_notified_at IS NULL OR last_notified_at <= ?)
+						 WHERE status = 'waiting' AND (last_notified_at IS NULL OR last_notified_at <= ?)${hasMax ? ' AND notified_count < ?' : ''}
 						 ORDER BY started_at ASC
 						 LIMIT 50`;
+					const { results } = await db.prepare(sql).bind(...(hasMax
+						? [new Date(cutoffTime).toISOString(), Math.trunc(maxNotifications)]
+						: [new Date(cutoffTime).toISOString()])).all();
+					return json(results || []);
 				} else {
 					return badRequest('Invalid account recovery mode');
 				}

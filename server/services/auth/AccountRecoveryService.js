@@ -398,7 +398,7 @@ class AccountRecoveryService {
 
   async _notifyPending(now) {
     const cutoff = new Date(now.getTime() - this.recoveryConfig.notificationIntervalHours * 3600 * 1000);
-    const pending = await this.db.listAccountRecoveryRequestsToNotify(cutoff);
+    const pending = await this.db.listAccountRecoveryRequestsToNotify(cutoff, this.recoveryConfig.maxNotifications);
     let sent = 0;
     for (const request of pending) {
       // アドレス側が応答しない（端末が手元にない等）と、上限がないと通知と行が無限に増える。

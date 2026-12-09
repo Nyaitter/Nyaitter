@@ -464,7 +464,17 @@ class ModerationReportService {
     };
   }
 
-  async _chooseLeastLoadedAdmin(excludedAdminIds = []) {
+  async _chooseLeastLoadedAdmin(excludedAdminIds = [], workloadsCache = null) {
+    if (workloadsCache) {
+      const excluded = new Set((excludedAdminIds || []).map(Number));
+      const rows = [...workloadsCache.entries()]
+        .filter(([adminId]) => !excluded.has(adminId))
+        .map(([adminId, activeCount]) => ({ adminId, activeCount }));
+      if (rows.length === 0) return null;
+      const minimum = Math.min(...rows.map((row) => row.activeCount));
+      const candidates = rows.filter((row) => row.activeCount === minimum);
+      return candidates[crypto.randomInt(candidates.length)];
+    }
     const workloads = await this.db.getModerationAdminWorkloads(excludedAdminIds);
     if (!Array.isArray(workloads) || workloads.length === 0) return null;
     const minimum = Math.min(...workloads.map((row) => Number(row.activeCount || 0)));
@@ -503,7 +513,7 @@ class ModerationReportService {
     return least[crypto.randomInt(least.length)];
   }
 
-  async _assignReport(report, { expectedAdminId, excludedAdminIds, claimStaleBefore } = {}) {
+  async _assignReport(report, { expectedAdminId, excludedAdminIds, claimStaleBefore, workloadsCache = null } = {}) {
     if (!report || report.status === 'resolved') return null;
     const excluded = [...new Set((excludedAdminIds || report.excludedAdminIds || [])
       .map(Number)
@@ -519,7 +529,7 @@ class ModerationReportService {
       }
     }
     if (!selected && !groupModerator) {
-      selected = await this._chooseLeastLoadedAdmin(excluded);
+      selected = await this._chooseLeastLoadedAdmin(excluded, workloadsCache);
     }
     if (!selected) return null;
 
@@ -532,7 +542,12 @@ class ModerationReportService {
     if (expectedAdminId !== undefined) assignment.expectedAdminId = expectedAdminId;
     if (claimStaleBefore) assignment.claimStaleBefore = claimStaleBefore;
     const assigned = await this.db.assignModerationReport(report.id, assignment);
-    if (assigned) await this._notifyAssignment(assigned);
+    if (assigned) {
+      if (workloadsCache?.has(assignment.adminId)) {
+        workloadsCache.set(assignment.adminId, workloadsCache.get(assignment.adminId) + 1);
+      }
+      await this._notifyAssignment(assigned);
+    }
     return assigned;
   }
 
@@ -558,9 +573,18 @@ class ModerationReportService {
 
   async runAssignmentSweep() {
     const assigned = [];
+    // 負荷はスイープ冒頭に1回だけ取得し、割当のたびにローカルで加算する。
+    // 割当ごとに取り直すと、同一スイープ内の割当が最少負荷判定に反映されない。
+    let workloadsCache = null;
+    if (typeof this.db.getModerationAdminWorkloads === 'function') {
+      const workloads = await this.db.getModerationAdminWorkloads([]);
+      if (Array.isArray(workloads)) {
+        workloadsCache = new Map(workloads.map((row) => [Number(row.adminId), Number(row.activeCount || 0)]));
+      }
+    }
     const pending = await this.db.getUnassignedModerationReports(100);
     for (const report of pending) {
-      const result = await this._assignReport(report);
+      const result = await this._assignReport(report, { workloadsCache });
       if (result) assigned.push(result);
     }
 
@@ -578,6 +602,7 @@ class ModerationReportService {
         expectedAdminId: report.assignedAdminId,
         excludedAdminIds: excluded,
         claimStaleBefore,
+        workloadsCache,
       });
       if (result) assigned.push(result);
     }

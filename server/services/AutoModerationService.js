@@ -21,6 +21,8 @@ const MODERATION_MESSAGES = Object.freeze({
 
 const RATE_LIMIT_BACKOFF_MS = 90 * 1000;
 const ERROR_BACKOFF_MS = 10 * 1000;
+const RETRY_BACKOFF_BASE_MS = 1000;
+const MAX_JOB_RETRIES = 5;
 const REQUEST_TIMEOUT_MS = 45 * 1000;
 const AUTHOR_AGE_BANDS = Object.freeze(['under13', '13-15', '16-17', '18-24', '25-34', '35over', 'unknown']);
 const AGE_RATINGS = Object.freeze([0, 12, 15, 18]);
@@ -41,6 +43,18 @@ const MODERATION_REASON_CATEGORIES = Object.freeze([
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+// バックオフはジョブの失敗回数だけで決める。キュー長に依存させると、
+// 失敗ジョブが後続ジョブの再試行間隔まで左右してしまう。
+function jobBackoffMs(error, retries) {
+  if (Number(error?.statusCode) === 429) {
+    const retryAfterMs = Number(error?.retryAfterMs);
+    return Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? Math.min(retryAfterMs, RATE_LIMIT_BACKOFF_MS)
+      : RATE_LIMIT_BACKOFF_MS;
+  }
+  return Math.min(ERROR_BACKOFF_MS, RETRY_BACKOFF_BASE_MS * 2 ** Math.max(0, retries - 1));
 }
 
 function normalizeAttachments(attachments) {
@@ -267,21 +281,23 @@ class AutoModerationService {
           );
           continue;
         }
+        if (job.retries >= MAX_JOB_RETRIES) {
+          console.warn(
+            `[automod] post=${job.postId} failed ${job.retries} times; dropping the job:`,
+            error.message,
+          );
+          if (!error?.failureRecorded) {
+            await modLog.record(this.db, 'automod', null, 'moderate_post', 'post', job.postId, 'failure').catch(() => {});
+          }
+          continue;
+        }
         console.warn(
           `[automod] post=${job.postId} failed; moving to the end of the queue (failure ${job.retries}):`,
           error.message,
         );
         this.pendingJobsByPostId.set(job.postId, job);
         this.queue.push(job);
-        if (Number(error?.statusCode) === 429) {
-          const retryAfterMs = Number(error?.retryAfterMs);
-          const waitMs = Number.isFinite(retryAfterMs) && retryAfterMs > 0
-            ? Math.min(retryAfterMs, RATE_LIMIT_BACKOFF_MS)
-            : RATE_LIMIT_BACKOFF_MS;
-          await delay(waitMs);
-        } else if (this.queue.length - this.queueHead <= 1 && this.activeCount <= 1) {
-          await delay(ERROR_BACKOFF_MS);
-        }
+        await delay(jobBackoffMs(error, job.retries));
       }
       if (this.queueHead > 64 && this.queueHead * 2 >= this.queue.length) {
         this.queue = this.queue.slice(this.queueHead);
@@ -297,6 +313,7 @@ class AutoModerationService {
       post = await this.db.getPostById(job.postId);
     } catch (error) {
       await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'failure');
+      error.failureRecorded = true;
       throw error;
     }
     if (!post) {
@@ -332,10 +349,12 @@ class AutoModerationService {
           classification = await this._classify(post, context);
         } catch (fallbackError) {
           await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'failure');
+          fallbackError.failureRecorded = true;
           throw fallbackError;
         }
       } else {
         await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'failure');
+        error.failureRecorded = true;
         throw error;
       }
     }
@@ -974,6 +993,7 @@ class AutoModerationService {
 
 module.exports = {
   AutoModerationService,
+  MAX_JOB_RETRIES,
   MODERATION_LEVELS,
   MODERATION_REASON_CATEGORIES,
   getPrivateLevel,

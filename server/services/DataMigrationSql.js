@@ -244,23 +244,49 @@ async function resetPostgresDestination(client, plan) {
   return { deleted: deleteOrder, cascaded: combined };
 }
 
+const INSERT_BATCH_ROWS = 1000;
+// PostgreSQL のパラメータ上限（65535）に収まるよう、列数に応じてバッチを調整する。
+const MAX_STATEMENT_PARAMS = 60000;
+
 async function insertRows(client, table, rows, columns) {
   if (!columns || columns.length === 0 || rows.length === 0) return;
   const quotedColumns = columns.map(quoteIdentifier).join(', ');
-  const placeholders = columns.map((column, index) => placeholderForColumn(column, index + 1)).join(', ');
-  const statement = `INSERT INTO ${quoteIdentifier(table)} (${quotedColumns}) VALUES (${placeholders})`;
-  for (const row of rows) {
-    const values = columns.map((column) => valueForColumn(column, row[column]));
-    await client.query(statement, values);
+  const batchSize = Math.max(1, Math.min(INSERT_BATCH_ROWS, Math.floor(MAX_STATEMENT_PARAMS / columns.length)));
+  for (let offset = 0; offset < rows.length; offset += batchSize) {
+    const batch = rows.slice(offset, offset + batchSize);
+    const values = [];
+    const tuples = batch.map((row, rowIndex) => {
+      const base = rowIndex * columns.length;
+      const placeholders = columns.map((column, columnIndex) => {
+        values.push(valueForColumn(column, row[column]));
+        return placeholderForColumn(column, base + columnIndex + 1);
+      });
+      return `(${placeholders.join(', ')})`;
+    });
+    await client.query(
+      `INSERT INTO ${quoteIdentifier(table)} (${quotedColumns}) VALUES ${tuples.join(', ')}`,
+      values,
+    );
   }
 }
 
 async function restorePostReferences(client, rows) {
-  for (const row of rows) {
-    if (row.reply_to == null && row.repost_to == null) continue;
+  const targets = (rows || []).filter((row) => row.reply_to != null || row.repost_to != null);
+  const batchSize = 1000;
+  for (let offset = 0; offset < targets.length; offset += batchSize) {
+    const batch = targets.slice(offset, offset + batchSize);
     await client.query(
-      'UPDATE posts SET reply_to = $1, repost_to = $2 WHERE id = $3',
-      [row.reply_to, row.repost_to, row.id],
+      `UPDATE posts AS p
+          SET reply_to = v.reply_to, repost_to = v.repost_to
+         FROM (SELECT unnest($1::int[]) AS id,
+                      unnest($2::int[]) AS reply_to,
+                      unnest($3::int[]) AS repost_to) AS v
+        WHERE p.id = v.id`,
+      [
+        batch.map((row) => row.id),
+        batch.map((row) => row.reply_to ?? null),
+        batch.map((row) => row.repost_to ?? null),
+      ],
     );
   }
 }

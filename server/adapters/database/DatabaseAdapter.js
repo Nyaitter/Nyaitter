@@ -76,7 +76,7 @@ class DatabaseAdapter {
 	async getActiveAccountRecoveryRequest(userId, ipHash) { throw new Error('getActiveAccountRecoveryRequest() must be implemented'); }
 	async getOpenAccountRecoveryRequest(userId) { throw new Error('getOpenAccountRecoveryRequest() must be implemented'); }
 	async rotateAccountRecoveryToken(id, tokenHash) { throw new Error('rotateAccountRecoveryToken() must be implemented'); }
-	async listAccountRecoveryRequestsToNotify(cutoff) { throw new Error('listAccountRecoveryRequestsToNotify() must be implemented'); }
+	async listAccountRecoveryRequestsToNotify(cutoff, maxNotifications = null) { throw new Error('listAccountRecoveryRequestsToNotify() must be implemented'); }
 	async markAccountRecoveryNotified(id, notifiedAt) { throw new Error('markAccountRecoveryNotified() must be implemented'); }
 	async listDueAccountRecoveryRequests(now) { throw new Error('listDueAccountRecoveryRequests() must be implemented'); }
 	async decideAccountRecoveryRequest(userId, id, decision) { throw new Error('decideAccountRecoveryRequest() must be implemented'); }

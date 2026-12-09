@@ -1,6 +1,6 @@
 'use strict';
 
-const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
+const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 
 function startPollExpirationScheduler(
   dbAdapter,
@@ -33,33 +33,40 @@ function startPollExpirationScheduler(
           ? await dbAdapter.getPollVoters(pollId)
           : [];
 
-        // 1. ポスト主への通知
-        try {
-          await createNotificationIfAllowed(dbAdapter, {
+        // 投稿者と対象ポストは投票ごとに1回だけ読み、通知作成と配信をまとめる。
+        const [authorUser, targetPost] = await Promise.all([
+          typeof dbAdapter.getUserById === 'function'
+            ? dbAdapter.getUserById(authorId).catch(() => null)
+            : null,
+          typeof dbAdapter.getPostById === 'function'
+            ? dbAdapter.getPostById(postId).catch(() => null)
+            : null,
+        ]);
+
+        const recipientVoters = voters.filter((vId) => Number(vId) !== authorId);
+        const notifications = [
+          {
             userId: authorId,
             type: 'poll_ended',
             fromUserId: authorId,
             target: { kind: 'post', id: postId },
             message: `投票「${title}」が終了しました。結果を確認しましょう！`,
+          },
+          ...recipientVoters.map((voterId) => ({
+            userId: voterId,
+            type: 'poll_ended',
+            fromUserId: authorId,
+            target: { kind: 'post', id: postId },
+            message: `あなたが投票した「${title}」の投票が終了しました。結果を確認しましょう！`,
+          })),
+        ];
+        try {
+          await createNotificationsIfAllowed(dbAdapter, notifications, {
+            fromUsers: authorUser ? [authorUser] : [],
+            targetPosts: targetPost ? [targetPost] : [],
           });
         } catch (err) {
-          logger.warn?.('[polls] failed to notify author:', err.message);
-        }
-
-        // 2. 投票者への通知
-        const recipientVoters = voters.filter((vId) => Number(vId) !== authorId);
-        for (const voterId of recipientVoters) {
-          try {
-            await createNotificationIfAllowed(dbAdapter, {
-              userId: voterId,
-              type: 'poll_ended',
-              fromUserId: authorId,
-              target: { kind: 'post', id: postId },
-              message: `あなたが投票した「${title}」の投票が終了しました。結果を確認しましょう！`,
-            });
-          } catch (err) {
-            logger.warn?.('[polls] failed to notify voter:', err.message);
-          }
+          logger.warn?.('[polls] failed to notify poll recipients:', err.message);
         }
       }
     } catch (error) {

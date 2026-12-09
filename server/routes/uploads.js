@@ -1,6 +1,11 @@
 const api = require('../utils/ApiRegistry');
 const express = require('express');
-const sharp = require('sharp');
+
+let sharpModule = null;
+function loadSharp() {
+	if (!sharpModule) sharpModule = require('sharp');
+	return sharpModule;
+}
 const { requireAuth } = require('../middleware/auth');
 const config = require('../config');
 const {
@@ -143,7 +148,7 @@ router.get({
 		if (!contentType.startsWith('image/')) {
 			return res.status(415).json({ error: 'Preview is only available for images' });
 		}
-		const preview = await sharp(file.buffer, {
+		const preview = await loadSharp()(file.buffer, {
 			animated: false,
 			limitInputPixels: 40_000_000,
 			failOn: 'error',
