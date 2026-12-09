@@ -3327,8 +3327,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return summary;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore } = {}) {
-		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0 };
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3356,6 +3356,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 						counts.translationTerms += 1;
 						if (keys.size === 0) this.translationTerms.delete(term);
 					}
+				}
+			}
+		}
+
+		const translationsCutoffMs = new Date(translationsBefore).getTime();
+		if (Number.isFinite(translationsCutoffMs)) {
+			for (const [key, createdAt] of [...(this.translationCreatedAt || new Map()).entries()]) {
+				if (!(createdAt < translationsCutoffMs)) continue;
+				if ((this.translations || new Map()).delete(key)) {
+					counts.translations += 1;
+				}
+				this.translationCreatedAt.delete(key);
+				for (const [term, keys] of [...(this.translationTerms || new Map()).entries()]) {
+					if (keys.delete(key) && keys.size === 0) this.translationTerms.delete(term);
 				}
 			}
 		}
