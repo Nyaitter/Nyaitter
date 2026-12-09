@@ -2119,8 +2119,8 @@ export default {
 				const excludedRaw = url.searchParams.get('excludedUserId');
 				const excludedId = excludedRaw != null && Number.isSafeInteger(Number(excludedRaw)) ? Number(excludedRaw) : null;
 				const stmt = excludedId != null
-					? db.prepare('SELECT * FROM users WHERE id <> ? ORDER BY created_at DESC, id ASC LIMIT ?').bind(excludedId, limit)
-					: db.prepare('SELECT * FROM users ORDER BY created_at DESC, id ASC LIMIT ?').bind(limit);
+					? db.prepare("SELECT * FROM users WHERE id <> ? AND (shadow IS NULL OR shadow = 0) AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
+					: db.prepare("SELECT * FROM users WHERE (shadow IS NULL OR shadow = 0) AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
 				const { results } = await stmt.all();
 				return json((results || []).map(normalizeUserRow));
 			}
@@ -3372,7 +3372,7 @@ export default {
 			// ==================== Spaces ====================
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/spaces$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 100));
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 50), 101));
 				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(
 					`SELECT s.*, sm.role AS membership_role, sm.joined_at AS membership_joined_at,
@@ -3458,7 +3458,7 @@ export default {
 				const query = String(url.searchParams.get('query') || '').trim().toLowerCase();
 				const includePrivate = url.searchParams.get('include_private') === 'true';
 				const groupIds = String(url.searchParams.get('group_ids') || '').split(',').map((value) => value.trim()).filter(Boolean);
-				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 20), 100));
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 20), 101));
 				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const clauses = groupIds.length ? [] : includePrivate ? [] : ["s.visibility = 'public'"];
 				const parameters = [];

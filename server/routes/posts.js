@@ -251,6 +251,138 @@ async function getThreadReplyPostIds(db, postId, limit, offset) {
 	return db.getReplyPostIds(postId, limit, offset);
 }
 
+const REPLY_PAGE_CURSOR_PREFIX = 'prep1.';
+const THREAD_PAGE_CURSOR_PREFIX = 'pthr1.';
+const REPLY_PAGE_MAX_WINDOWS = 20;
+
+function encodeReplyPageCursor(prefix, state) {
+	return prefix + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+}
+
+function decodeReplyPageCursor(prefix, rawCursor) {
+	if (typeof rawCursor !== 'string' || !rawCursor.startsWith(prefix)) return null;
+	try {
+		const parsed = JSON.parse(Buffer.from(rawCursor.slice(prefix.length), 'base64url').toString('utf8'));
+		if (!parsed || typeof parsed !== 'object') return null;
+		return {
+			cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+			offset: Math.max(0, Number(parsed.o) || 0),
+			skipInWindow: Math.max(0, Number(parsed.n) || 0),
+			skipRemaining: Math.max(0, Number(parsed.s) || 0),
+			order: typeof parsed.r === 'string' && parsed.r ? parsed.r : null,
+		};
+	} catch {
+		return null;
+	}
+}
+
+// 返信一覧は表示可能な返信を基準にページングする。取得窓を順に辿り、
+// 表示可能なものだけを数えてページを組み立てる。再開位置は窓の開始位置と
+// その窓で返却済みの表示可能件数を resume で返し、呼び出し側がトークン化する。
+async function collectVisibleReplyPage({
+	db,
+	viewerId = null,
+	knownViewer = null,
+	limit,
+	fetchWindow,
+	startCursor = null,
+	startOffset = 0,
+	startSkipInWindow = 0,
+	skipRemaining: initialSkipRemaining = 0,
+}) {
+	const chunkSize = Math.min(100, Math.max(limit * 2 + 1, 1));
+	let windowCursor = startCursor;
+	let windowOffset = startOffset;
+	let skipInWindow = startSkipInWindow;
+	let skipRemaining = initialSkipRemaining;
+	const collected = [];
+	let hasMore = false;
+	let resume = null;
+	// ページが窓の末尾でちょうど埋まった場合の再開位置。続きの表示可能な
+	// 返信が残っているかを確認する間だけ保持する。
+	let fillResume = null;
+
+	for (let windowIndex = 0; windowIndex < REPLY_PAGE_MAX_WINDOWS; windowIndex += 1) {
+		const isLastWindow = windowIndex === REPLY_PAGE_MAX_WINDOWS - 1;
+		const windowStart = { cursor: windowCursor, offset: windowOffset };
+		const page = await fetchWindow({ limit: chunkSize, offset: windowOffset, cursor: windowCursor });
+		const ids = [...new Set((Array.isArray(page?.ids) ? page.ids : []).map(Number).filter(Number.isInteger))];
+		const sourceHasMore = Boolean(page?.has_more);
+		let nextWindow = null;
+		if (typeof page?.next_cursor === 'string' && page.next_cursor) {
+			nextWindow = { cursor: page.next_cursor, offset: 0 };
+		} else if (!windowCursor && ids.length > 0) {
+			nextWindow = { cursor: null, offset: windowOffset + ids.length };
+		}
+
+		let consumedInWindow = skipInWindow;
+		if (ids.length > 0) {
+			const postsById = new Map(
+				(await db.getPostsByIds(ids)).filter(Boolean).map((post) => [Number(post.id), post]),
+			);
+			const orderedPosts = ids.map((id) => postsById.get(id)).filter(Boolean);
+			const chunkContext = await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+			const viewable = await filterViewablePosts(db, orderedPosts, viewerId, chunkContext);
+			const remaining = viewable.slice(skipInWindow);
+			if (fillResume) {
+				// ページは埋まっている。表示可能な続きが1件でもあれば継続あり。
+				// この窓に無ければ次の窓へ進む。
+				if (remaining.length > 0) {
+					hasMore = true;
+					resume = fillResume;
+					break;
+				}
+			} else {
+				let idx = 0;
+				while (idx < remaining.length && skipRemaining > 0) {
+					skipRemaining -= 1;
+					idx += 1;
+					consumedInWindow += 1;
+				}
+				while (idx < remaining.length && collected.length < limit) {
+					collected.push(remaining[idx]);
+					idx += 1;
+					consumedInWindow += 1;
+				}
+				if (collected.length >= limit) {
+					if (idx < remaining.length) {
+						hasMore = true;
+						resume = { ...windowStart, skipInWindow: consumedInWindow, skipRemaining: 0 };
+						break;
+					}
+					if (!sourceHasMore) break;
+					fillResume = { ...windowStart, skipInWindow: consumedInWindow, skipRemaining: 0 };
+					if (!nextWindow || isLastWindow) {
+						hasMore = true;
+						resume = fillResume;
+						break;
+					}
+				}
+			}
+		} else if (fillResume && !sourceHasMore) {
+			break;
+		}
+
+		if (!sourceHasMore) break;
+		if (!nextWindow) {
+			// 進み先が返らない場合は現在窓の消費位置を再開位置にして前進を保証する。
+			hasMore = true;
+			resume = fillResume || { ...windowStart, skipInWindow: consumedInWindow, skipRemaining };
+			break;
+		}
+		if (isLastWindow) {
+			hasMore = true;
+			resume = fillResume || { ...nextWindow, skipInWindow: 0, skipRemaining };
+			break;
+		}
+		windowCursor = nextWindow.cursor;
+		windowOffset = nextWindow.offset;
+		skipInWindow = 0;
+	}
+
+	return { posts: collected, has_more: hasMore, resume };
+}
+
 function collectPostContext(posts) {
 	const authors = new Map();
 	const mentionedIds = new Set();
@@ -1031,14 +1163,30 @@ router.get({
 			const knownViewer = req.user?.visibilityUser || null;
 			const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
 			const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+			const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+			const resumed = rawCursor ? decodeReplyPageCursor(THREAD_PAGE_CURSOR_PREFIX, rawCursor) : null;
 			const root = await db.getPostById(postId);
-			const replyPage = await getThreadReplyPostIds(db, postId, limit, offset);
-			const replyPostsById = new Map(
-				(await db.getPostsByIds(replyPage.ids)).filter(Boolean).map((post) => [Number(post.id), post]),
-			);
-			const orderedReplyPosts = replyPage.ids
-				.map((id) => replyPostsById.get(Number(id)))
-				.filter(Boolean);
+			const replyPage = await collectVisibleReplyPage({
+				db,
+				viewerId: currentUserId,
+				knownViewer,
+				limit,
+				startOffset: resumed ? resumed.offset : 0,
+				startSkipInWindow: resumed ? resumed.skipInWindow : 0,
+				skipRemaining: resumed ? resumed.skipRemaining : offset,
+				fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset }) => {
+					const windowPage = await getThreadReplyPostIds(db, postId, chunkLimit, chunkOffset);
+					return { ids: windowPage?.ids || [], has_more: Boolean(windowPage?.has_more) };
+				},
+			});
+			const orderedReplyPosts = replyPage.posts;
+			const replyNextCursor = replyPage.has_more && replyPage.resume
+				? encodeReplyPageCursor(THREAD_PAGE_CURSOR_PREFIX, {
+					o: replyPage.resume.offset,
+					n: replyPage.resume.skipInWindow,
+					s: replyPage.resume.skipRemaining,
+				})
+				: null;
 
 			if (!root) {
 				// 削除済みの親投稿は返信が存在する場合だけ仮想的に表示する。
@@ -1062,7 +1210,7 @@ router.get({
 					},
 					replies,
 					has_more: replyPage.has_more,
-					next_cursor: replyPage.next_cursor || null,
+					next_cursor: replyNextCursor,
 					offset,
 					limit,
 				});
@@ -1119,7 +1267,7 @@ router.get({
 			ancestors: serializedAncestors,
 			replies: serializedReplies,
 			has_more: replyPage.has_more,
-			next_cursor: replyPage.next_cursor || null,
+			next_cursor: replyNextCursor,
 			offset,
 			limit,
 		});
@@ -1244,15 +1392,29 @@ router.get({
 		}
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
 		const order = ['popular', 'related'].includes(req.query.order) ? req.query.order : 'latest';
-		const rawCursor = order === 'latest' && typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
-		const offset = !rawCursor ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
-		const page = await db.getReplyPostIds(postId, limit, offset, { cursor: rawCursor, order });
-		const replyPostsById = new Map(
-			(await db.getPostsByIds(page.ids)).filter(Boolean).map((post) => [Number(post.id), post]),
-		);
-		const orderedReplyPosts = page.ids
-			.map((id) => replyPostsById.get(Number(id)))
-			.filter(Boolean);
+		const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+		const resumed = rawCursor ? decodeReplyPageCursor(REPLY_PAGE_CURSOR_PREFIX, rawCursor) : null;
+		const useResume = Boolean(resumed && resumed.order === order);
+		// 再開トークンでない従来形式のカーソルはアダプタの再開位置として扱う。
+		const isRouteToken = Boolean(rawCursor && rawCursor.startsWith(REPLY_PAGE_CURSOR_PREFIX));
+		const legacyCursor = !isRouteToken && rawCursor && order === 'latest' ? rawCursor : null;
+		// offset は表示可能な返信を基準に数える。カーソル指定時はそちらを優先する。
+		const offset = (useResume || legacyCursor)
+			? 0
+			: Math.max(parseInt(req.query.offset, 10) || 0, 0);
+		const page = await collectVisibleReplyPage({
+			db,
+			viewerId: currentUserId,
+			knownViewer,
+			limit,
+			startCursor: useResume ? resumed.cursor : legacyCursor,
+			startOffset: useResume ? resumed.offset : 0,
+			startSkipInWindow: useResume ? resumed.skipInWindow : 0,
+			skipRemaining: useResume ? resumed.skipRemaining : offset,
+			fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
+				db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order }),
+		});
+		const orderedReplyPosts = page.posts;
 		const serializedPosts = await serializePostsBatch(
 			db,
 			[root, ...orderedReplyPosts],
@@ -1266,7 +1428,15 @@ router.get({
 		res.json({
 			replies: serializedPosts.slice(1),
 			has_more: page.has_more,
-			next_cursor: page.next_cursor || null,
+			next_cursor: page.has_more && page.resume
+				? encodeReplyPageCursor(REPLY_PAGE_CURSOR_PREFIX, {
+					c: page.resume.cursor,
+					o: page.resume.offset,
+					n: page.resume.skipInWindow,
+					s: page.resume.skipRemaining,
+					r: order,
+				})
+				: null,
 			offset,
 			limit,
 		});

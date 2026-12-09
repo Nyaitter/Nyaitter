@@ -1706,13 +1706,14 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getRecommendedUsers(limit = 3, excludedUserId = null) {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const values = [normalizedLimit];
-		const exclusion = excludedUserId != null && Number.isSafeInteger(Number(excludedUserId))
-			? `WHERE id <> $${values.push(Number(excludedUserId))}`
-			: '';
+		const conditions = ["(shadow IS NULL OR shadow = false)", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
+		if (excludedUserId != null && Number.isSafeInteger(Number(excludedUserId))) {
+			conditions.push(`id <> $${values.push(Number(excludedUserId))}`);
+		}
 		const { rows } = await this.pool.query(
 			`SELECT *
 			 FROM users
-			 ${exclusion}
+			 WHERE ${conditions.join(' AND ')}
 			 ORDER BY created_at DESC, id ASC
 			 LIMIT $1`,
 			values,
@@ -3640,7 +3641,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async listSpaces({ query = '', includePrivate = false, groupIds = null, limit = 20, offset = 0 } = {}) {
-		const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 101));
 		const safeOffset = Math.max(0, Number(offset) || 0);
 		const groups = Array.isArray(groupIds) ? groupIds.map(String).filter(Boolean) : [];
 		const clauses = groups.length ? [] : includePrivate ? [] : ["s.visibility = 'public'"];
@@ -3666,7 +3667,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async listUserSpaces(userId, { limit = 50, offset = 0 } = {}) {
-		const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 101));
 		const safeOffset = Math.max(0, Number(offset) || 0);
 		const { rows } = await this.pool.query(
 			`SELECT s.*, sm.role AS membership_role, sm.joined_at AS membership_joined_at,

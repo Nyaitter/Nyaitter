@@ -811,6 +811,39 @@ router.get({
 	}
 });
 
+const MEDIA_CURSOR_PREFIX = 'umed1.';
+const MEDIA_MAX_WINDOWS = 20;
+
+function encodeMediaCursor(state) {
+	return MEDIA_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+}
+
+function decodeMediaCursor(rawCursor) {
+	if (typeof rawCursor !== 'string' || !rawCursor.startsWith(MEDIA_CURSOR_PREFIX)) return null;
+	try {
+		const parsed = JSON.parse(Buffer.from(rawCursor.slice(MEDIA_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
+		if (!parsed || typeof parsed !== 'object') return null;
+		return {
+			cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+			offset: Math.max(0, Number(parsed.o) || 0),
+			returned: Math.max(0, Number(parsed.n) || 0),
+		};
+	} catch {
+		return null;
+	}
+}
+
+async function visibleMediaItems(db, mediaItems, viewerId) {
+	const mediaPostIds = [...new Set(mediaItems.map((item) => Number(item.post_id)).filter(Number.isInteger))];
+	const mediaPosts = typeof db.getPostsByIds === 'function'
+		? await db.getPostsByIds(mediaPostIds)
+		: [];
+	const viewablePostIds = new Set((await filterViewablePosts(db, mediaPosts, viewerId))
+		.filter((post) => !(post.scheduledAt ?? post.scheduled_at))
+		.map((post) => Number(post.id)));
+	return mediaItems.filter((item) => viewablePostIds.has(Number(item.post_id)));
+}
+
 router.get({
 	path: '/:userId/media',
 	summary: 'ユーザーの投稿メディア一覧取得',
@@ -818,7 +851,7 @@ router.get({
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
-	const limit = Math.min(parseInt(req.query.limit, 10) || 15, 50);
+	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 15, 1), 50);
 	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
 	const type = req.query.type;
@@ -834,19 +867,78 @@ router.get({
 		if (req.user?.id && await hasBlockRelationship(db, req.user.id, userId)) {
 			return res.json({ media_items: [], next_cursor: null });
 		}
-		const mediaResult = await db.getMediaPosts(userId, limit, offset, type, { cursor: rawCursor, withNextCursor: true });
-		const mediaItems = Array.isArray(mediaResult) ? mediaResult : (mediaResult?.media_items || []);
-		const mediaPostIds = [...new Set(mediaItems.map((item) => Number(item.post_id)).filter(Number.isInteger))];
-		const mediaPosts = typeof db.getPostsByIds === 'function'
-			? await db.getPostsByIds(mediaPostIds)
-			: [];
-		const viewablePostIds = new Set((await filterViewablePosts(db, mediaPosts, req.user?.id || null))
-			.filter((post) => !(post.scheduledAt ?? post.scheduled_at))
-			.map((post) => Number(post.id)));
-		const visibleMediaItems = mediaItems.filter((item) => viewablePostIds.has(Number(item.post_id)));
-		const nextCursor = mediaResult?.next_cursor || mediaItems?.next_cursor || null;
+		// offset は表示可能な項目を基準に数える。ソースの窓を順に辿り、
+		// 表示可能なものだけを数えてページを組み立てる。再開位置は
+		// 窓の開始位置と、その窓で返却済みの表示可能件数をトークンで保持する。
+		const resumed = decodeMediaCursor(rawCursor);
+		let windowCursor = resumed ? resumed.cursor : (rawCursor || null);
+		let windowOffset = resumed ? resumed.offset : 0;
+		let skipInWindow = resumed ? resumed.returned : 0;
+		let skipRemaining = (resumed || rawCursor) ? 0 : offset;
+		const windowSize = Math.max(1, Math.min(limit * 2, 100));
+		const pageItems = [];
+		let nextCursor = null;
+		for (let windowIndex = 0; windowIndex < MEDIA_MAX_WINDOWS; windowIndex += 1) {
+			const isLastWindow = windowIndex === MEDIA_MAX_WINDOWS - 1;
+			const windowStart = { cursor: windowCursor, offset: windowOffset };
+			const mediaResult = await db.getMediaPosts(userId, windowSize, windowOffset, type, { cursor: windowCursor, withNextCursor: true });
+			const mediaItems = Array.isArray(mediaResult) ? mediaResult : (mediaResult?.media_items || []);
+			const adapterNextCursor = mediaResult?.next_cursor || mediaItems?.next_cursor || null;
+			const visibleItems = await visibleMediaItems(db, mediaItems, req.user?.id || null);
+			const remaining = visibleItems.slice(skipInWindow);
+			let consumedInWindow = skipInWindow;
+			let idx = 0;
+			while (idx < remaining.length && skipRemaining > 0) {
+				skipRemaining -= 1;
+				idx += 1;
+				consumedInWindow += 1;
+			}
+			while (idx < remaining.length && pageItems.length < limit) {
+				pageItems.push(remaining[idx]);
+				idx += 1;
+				consumedInWindow += 1;
+			}
+			const nextWindow = adapterNextCursor
+				? { cursor: adapterNextCursor, offset: 0 }
+				: (!windowCursor && mediaItems.length >= windowSize
+					? { cursor: null, offset: windowOffset + mediaItems.length }
+					: null);
+			const sourceHasMore = mediaResult?.has_more != null
+				? Boolean(mediaResult.has_more)
+				: Boolean(nextWindow);
+			if (pageItems.length >= limit) {
+				if (idx < remaining.length) {
+					nextCursor = encodeMediaCursor({ c: windowStart.cursor, o: windowStart.offset, n: consumedInWindow });
+				} else if (sourceHasMore && nextWindow) {
+					if (isLastWindow) {
+						nextCursor = encodeMediaCursor({ c: nextWindow.cursor, o: nextWindow.offset, n: 0 });
+					} else {
+						// ページは埋まったが、続きがあるか次の窓で先読みする。
+						windowCursor = nextWindow.cursor;
+						windowOffset = nextWindow.offset;
+						skipInWindow = 0;
+						continue;
+					}
+				} else if (sourceHasMore) {
+					nextCursor = encodeMediaCursor({ c: windowStart.cursor, o: windowStart.offset, n: consumedInWindow });
+				}
+				break;
+			}
+			if (!sourceHasMore) break;
+			if (!nextWindow) {
+				nextCursor = encodeMediaCursor({ c: windowStart.cursor, o: windowStart.offset, n: consumedInWindow });
+				break;
+			}
+			if (isLastWindow) {
+				nextCursor = encodeMediaCursor({ c: nextWindow.cursor, o: nextWindow.offset, n: 0 });
+				break;
+			}
+			windowCursor = nextWindow.cursor;
+			windowOffset = nextWindow.offset;
+			skipInWindow = 0;
+		}
 		res.json({
-			media_items: visibleMediaItems,
+			media_items: pageItems,
 			next_cursor: nextCursor,
 		});
 	} catch (err) {
@@ -1113,23 +1205,76 @@ router.get({
 		const user = await db.getUserById(userId);
 		if (!user) return res.status(404).json({ error: 'User not found' });
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
-		const fetched = section === 'likes'
-			? await db.getLikeIds(userId, { limit: limit + 1, offset })
-			: await db.getStarIds(userId, { limit: limit + 1, offset });
-		const fetchedIds = Array.isArray(fetched) ? fetched : [];
-		// ページ取得に対応しないアダプタは全件を返すため、その場合は従来どおり切り出す。
-		const paged = fetchedIds.length <= limit + 1;
-		const pageIds = paged ? fetchedIds.slice(0, limit) : fetchedIds.slice(offset, offset + limit);
-			const posts = await serializePostsByIds(
+		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
+		// 表示可能なものだけを数えてページを組み立てる。
+		const fetchIds = section === 'likes'
+			? (options) => db.getLikeIds(userId, options)
+			: (options) => db.getStarIds(userId, options);
+		const CHUNK_SIZE = 100;
+		const MAX_SCAN = 5000;
+		const collected = [];
+		const seenIds = new Set();
+		let hasMore = false;
+		let skipRemaining = offset;
+		let scanned = 0;
+		let sourceOffset = 0;
+		let sourceList = null;
+		let sourceDone = false;
+		while (collected.length <= limit && !sourceDone) {
+			if (scanned >= MAX_SCAN) {
+				// 走査上限では、残りがあるものとして返す（前進保証）。
+				hasMore = true;
+				break;
+			}
+			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned);
+			let chunkIds;
+			if (sourceList) {
+				chunkIds = sourceList.slice(sourceOffset, sourceOffset + want);
+				sourceOffset += chunkIds.length;
+				if (sourceOffset >= sourceList.length) sourceDone = true;
+			} else {
+				const fetched = await fetchIds({ limit: want, offset: sourceOffset });
+				const fetchedIds = Array.isArray(fetched) ? fetched : [];
+				if (fetchedIds.length > want) {
+					// ページ取得に対応しないアダプタは全件を返すため、受け取った一覧をソースとして辿る。
+					sourceList = fetchedIds;
+					chunkIds = sourceList.slice(sourceOffset, sourceOffset + want);
+					sourceOffset += chunkIds.length;
+					if (sourceOffset >= sourceList.length) sourceDone = true;
+				} else {
+					chunkIds = fetchedIds;
+					sourceOffset += fetchedIds.length;
+					if (fetchedIds.length < want) sourceDone = true;
+				}
+			}
+			const freshIds = chunkIds.filter((id) => {
+				const key = Number(id);
+				if (seenIds.has(key)) return false;
+				seenIds.add(key);
+				return true;
+			});
+			if (freshIds.length === 0) break;
+			scanned += freshIds.length;
+			const serialized = await serializePostsByIds(
 				db,
-				pageIds,
+				freshIds,
 				req.user?.id ?? null,
 				getPublicUrl(req),
 				req.user?.visibilityUser || null,
 			);
+			for (const post of serialized) {
+				if (skipRemaining > 0) {
+					skipRemaining -= 1;
+					continue;
+				}
+				collected.push(post);
+				if (collected.length > limit) break;
+			}
+		}
+		if (collected.length > limit) hasMore = true;
 		res.json({
-			posts,
-			has_more: paged ? fetchedIds.length > limit : fetchedIds.length > offset + limit,
+			posts: collected.slice(0, limit),
+			has_more: hasMore,
 		});
 	} catch (err) {
 		console.error(`[users] ${section} error:`, err);

@@ -1719,7 +1719,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const excludedId = excludedUserId != null ? Number(excludedUserId) : null;
 		return Array.from(this.users.values())
-			.filter((user) => user && (excludedId == null || Number(user.id) !== excludedId))
+			.filter((user) => user && !user.shadow && user.auth_provider !== 'imposter'
+				&& (excludedId == null || Number(user.id) !== excludedId))
 			.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0)
 				|| Number(a.id) - Number(b.id))
 			.slice(0, normalizedLimit)
@@ -2970,7 +2971,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.filter((space) => (groups ? groups.has(String(space.groupId)) : includePrivate ? true : space.visibility === 'public'))
 			.filter((space) => !q || space.name.toLowerCase().includes(q) || String(space.description || '').toLowerCase().includes(q))
 			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 20, 100)));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 20, 101)));
 		return window.map((space) => this._cloneSpace(space));
 	}
 
@@ -2981,7 +2982,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((member) => this.spaces.get(member.spaceId))
 			.filter(Boolean)
 			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 50, 100)));
+		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 50, 101)));
 		return window.map((space) => ({ ...this._cloneSpace(space),
 			membership: this._cloneSpaceMember(this.spaceMembers.get(this._spaceMemberKey(space.id, targetId))), }));
 	}

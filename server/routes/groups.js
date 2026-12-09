@@ -44,6 +44,95 @@ function getDb(req) {
   return req.app.locals.dbAdapter;
 }
 
+const RECOMMENDED_CURSOR_PREFIX = 'grec1.';
+const RECOMMENDED_MAX_WINDOWS = 10;
+
+function encodeRecommendedCursor(state) {
+  return RECOMMENDED_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+}
+
+function decodeRecommendedCursor(rawCursor) {
+  if (typeof rawCursor !== 'string' || !rawCursor.startsWith(RECOMMENDED_CURSOR_PREFIX)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(rawCursor.slice(RECOMMENDED_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+      beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
+      offset: Math.max(0, Number(parsed.o) || 0),
+      returned: Math.max(0, Number(parsed.n) || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function recommendedScore(post) {
+  return Number(post.like_count ?? post.likeCount ?? 0)
+    + Number(post.star_count ?? post.starCount ?? 0) * 2
+    + Number(post.repost_count ?? post.repostCount ?? 0) * 3;
+}
+
+async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeId, authorId, subType, rawCursor, viewerId }) {
+  const windowSize = Math.min(limit * 4, 100);
+  const resumed = decodeRecommendedCursor(rawCursor);
+  let windowCursor = resumed ? resumed.cursor : (rawCursor || null);
+  let windowBeforeId = resumed ? resumed.beforeId : beforeId;
+  let windowOffset = resumed ? resumed.offset : offset;
+  let skip = resumed ? resumed.returned : 0;
+  const ids = [];
+  let hasMore = false;
+  let nextCursor = null;
+
+  for (let windowIndex = 0; windowIndex < RECOMMENDED_MAX_WINDOWS; windowIndex += 1) {
+    const isLastWindow = windowIndex === RECOMMENDED_MAX_WINDOWS - 1;
+    const candidatePage = await db.getGroupPostIds(groupId, {
+      limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, authorId, subType, cursor: windowCursor, order: 'latest',
+    });
+    const candidatePosts = await db.getPostsByIds(candidatePage.ids || []);
+    const rankedIds = (candidatePosts || [])
+      .filter((post) => Number(post.userId ?? post.user_id) !== Number(viewerId))
+      .sort((left, right) => recommendedScore(right) - recommendedScore(left) || Number(right.id) - Number(left.id))
+      .map((post) => Number(post.id));
+    const remaining = rankedIds.slice(skip);
+    const rawNext = candidatePage.next_cursor;
+    const nextWindowCursor = typeof rawNext === 'string' && rawNext ? rawNext : null;
+    const nextWindowBeforeId = !nextWindowCursor && Number.isInteger(Number(rawNext)) && Number(rawNext) > 0 ? Number(rawNext) : null;
+    const canAdvance = Boolean(candidatePage.has_more) && (nextWindowCursor != null || nextWindowBeforeId != null);
+
+    if (ids.length >= limit) {
+      // ページは埋まっている。未返却の適格投稿が残る位置を探す。
+      if (remaining.length > 0) {
+        hasMore = true;
+        nextCursor = encodeRecommendedCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip });
+      } else if (canAdvance && isLastWindow) {
+        hasMore = true;
+        nextCursor = encodeRecommendedCursor({ c: nextWindowCursor, b: nextWindowBeforeId, o: 0, n: 0 });
+      }
+      if (remaining.length > 0 || !canAdvance || isLastWindow) break;
+    } else {
+      const take = remaining.slice(0, limit - ids.length);
+      ids.push(...take);
+      if (ids.length >= limit && take.length < remaining.length) {
+        hasMore = true;
+        nextCursor = encodeRecommendedCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip + take.length });
+        break;
+      }
+      if (!canAdvance) break;
+      if (isLastWindow) {
+        hasMore = true;
+        nextCursor = encodeRecommendedCursor({ c: nextWindowCursor, b: nextWindowBeforeId, o: 0, n: 0 });
+        break;
+      }
+    }
+    windowCursor = nextWindowCursor;
+    windowBeforeId = nextWindowBeforeId;
+    windowOffset = 0;
+    skip = 0;
+  }
+  return { ids, has_more: hasMore, next_cursor: nextCursor };
+}
+
 function errorResponse(res, error, contextMessage = 'server error') {
   console.error(`[groups] ${contextMessage}:`, error);
   const status = error.statusCode || error.status || (error.message?.includes('見つかりません') ? 404 : 500);
@@ -833,14 +922,17 @@ router.get({
     let page;
     if (mode === 'announcements') {
       page = await getDb(req).getGroupAnnouncementPostIds(group.id, { limit, offset, beforeId, cursor: rawCursor });
+    } else if (mode === 'recommended' && order === 'latest') {
+      page = await getRecommendedGroupPostPage(getDb(req), group.id, {
+        limit, offset, beforeId, authorId, subType, rawCursor, viewerId: req.user.id,
+      });
     } else if (mode === 'recommended') {
       const candidatePage = await getDb(req).getGroupPostIds(group.id, { limit: Math.min(limit * 4, 100), offset, beforeId, authorId, subType, cursor: rawCursor, order });
       const candidatePosts = await getDb(req).getPostsByIds(candidatePage.ids || []);
       const eligiblePosts = (candidatePosts || [])
         .filter((post) => Number(post.userId ?? post.user_id) !== Number(req.user.id));
-      const score = (post) => Number(post.like_count ?? post.likeCount ?? 0) + Number(post.star_count ?? post.starCount ?? 0) * 2 + Number(post.repost_count ?? post.repostCount ?? 0) * 3;
       const rankedIds = [...eligiblePosts].sort((left, right) => {
-        return score(right) - score(left) || Number(right.id) - Number(left.id);
+        return recommendedScore(right) - recommendedScore(left) || Number(right.id) - Number(left.id);
       }).map((post) => Number(post.id));
       page = { ...candidatePage, ids: rankedIds.slice(0, limit) };
     } else {
