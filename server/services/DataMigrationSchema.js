@@ -93,6 +93,13 @@ const TABLE_SPECS = Object.freeze([
     dates: ['created_at', 'expires_at', 'decided_at', 'consumed_at'],
   },
   {
+    table: 'device_login_requests',
+    columns: ['id', 'code_hash', 'user_id', 'ip_hash', 'ip_masked', 'user_agent', 'poll_token_hash', 'status',
+      'created_at', 'expires_at', 'decided_at', 'consumed_at'],
+    integers: ['user_id'],
+    dates: ['created_at', 'expires_at', 'decided_at', 'consumed_at'],
+  },
+  {
     table: 'account_recovery_requests',
     columns: ['id', 'user_id', 'ip_hash', 'ip_masked', 'user_agent', 'auth_provider', 'request_token_hash', 'status',
       'trust_score', 'wait_until', 'started_at', 'last_notified_at', 'notified_count', 'decided_at', 'decided_by',
@@ -393,6 +400,7 @@ const INSERT_ORDER = Object.freeze([
   'sessions',
   'trusted_login_ips',
   'login_approvals',
+  'device_login_requests',
   'account_recovery_requests',
   'blocked_login_ips',
   'bot_tokens',

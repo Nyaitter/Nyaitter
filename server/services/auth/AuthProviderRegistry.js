@@ -6,6 +6,9 @@ const EmailAuthProvider = require('./providers/EmailAuthProvider');
 const NyaitterAuthProvider = require('./providers/NyaitterAuthProvider');
 const GoogleAuthProvider = require('./providers/GoogleAuthProvider');
 const MicrosoftAuthProvider = require('./providers/MicrosoftAuthProvider');
+const GithubAuthProvider = require('./providers/GithubAuthProvider');
+const TelegramAuthProvider = require('./providers/TelegramAuthProvider');
+const WhatsAppAuthProvider = require('./providers/WhatsAppAuthProvider');
 
 class AuthProviderRegistry {
   constructor() {
@@ -20,6 +23,9 @@ class AuthProviderRegistry {
     this.register(new NyaitterAuthProvider());
     this.register(new GoogleAuthProvider());
     this.register(new MicrosoftAuthProvider());
+    this.register(new GithubAuthProvider());
+    this.register(new TelegramAuthProvider());
+    this.register(new WhatsAppAuthProvider());
   }
 
   /**

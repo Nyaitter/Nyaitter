@@ -541,6 +541,24 @@ function mapLoginApproval(approval) {
 	};
 }
 
+function mapDeviceLoginRequest(request) {
+	if (!request) return null;
+	return {
+		id: String(request.id),
+		codeHash: String(request.code_hash ?? request.codeHash ?? ''),
+		userId: request.user_id ?? request.userId ?? null,
+		ipHash: request.ip_hash ?? request.ipHash ?? null,
+		ipMasked: request.ip_masked ?? request.ipMasked ?? '不明なIPアドレス',
+		userAgent: request.user_agent ?? request.userAgent ?? '不明な端末',
+		pollTokenHash: String(request.poll_token_hash ?? request.pollTokenHash ?? ''),
+		status: String(request.status || 'pending'),
+		createdAt: toIsoString(request.created_at ?? request.createdAt),
+		expiresAt: toIsoString(request.expires_at ?? request.expiresAt),
+		decidedAt: toIsoString(request.decided_at ?? request.decidedAt),
+		consumedAt: toIsoString(request.consumed_at ?? request.consumedAt),
+	};
+}
+
 function mapAccountRecovery(row) {
 	if (!row) return null;
 	return {
@@ -2281,6 +2299,110 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(id), String(pollTokenHash), now],
 		);
 		return mapLoginApproval(rows[0]);
+	}
+
+	// ==================== Device Login Requests ====================
+
+	async createDeviceLoginRequest(requestData) {
+		const id = requestData.id || crypto.randomUUID();
+		const now = new Date().toISOString();
+		const expiresAt = requestData.expiresAt ? toIsoString(requestData.expiresAt) : new Date(Date.now() + 10 * 60000).toISOString();
+		const { rows } = await this.pool.query(
+			`INSERT INTO device_login_requests (id, code_hash, ip_hash, ip_masked, user_agent, poll_token_hash, status, expires_at, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+			 RETURNING *`,
+			[
+				id,
+				String(requestData.codeHash),
+				requestData.ipHash || null,
+				requestData.ipMasked || '不明なIPアドレス',
+				requestData.userAgent || '不明な端末',
+				String(requestData.pollTokenHash),
+				expiresAt,
+				now,
+			],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async getDeviceLoginRequest(id) {
+		if (!id) return null;
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`WITH expired AS (
+				UPDATE device_login_requests SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM device_login_requests WHERE id = $1
+			)
+			SELECT * FROM expired
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
+			[String(id), now],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async getDeviceLoginRequestByPollToken(id, pollTokenHash) {
+		if (!id || !pollTokenHash) return null;
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`WITH expired AS (
+				UPDATE device_login_requests SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM device_login_requests WHERE id = $1 AND poll_token_hash = $3
+			)
+			SELECT * FROM expired WHERE poll_token_hash = $3
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
+			[String(id), now, String(pollTokenHash)],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async getDeviceLoginRequestByCodeHash(codeHash) {
+		if (!codeHash) return null;
+		const now = new Date().toISOString();
+		await this.pool.query(
+			`UPDATE device_login_requests SET status = 'expired'
+			 WHERE code_hash = $1 AND status = 'pending' AND expires_at <= $2`,
+			[String(codeHash), now],
+		);
+		const { rows } = await this.pool.query(
+			`SELECT * FROM device_login_requests
+			 WHERE code_hash = $1 AND status = 'pending'
+			 ORDER BY created_at DESC
+			 LIMIT 1`,
+			[String(codeHash)],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async decideDeviceLoginRequest(userId, id, decision) {
+		const status = (decision === 'approve' || decision === 'approved') ? 'approved' : 'denied';
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`UPDATE device_login_requests SET status = $3, user_id = $2, decided_at = $4
+			 WHERE id = $1 AND status = 'pending' AND expires_at > $4
+			 RETURNING *`,
+			[String(id), Number(userId), status, now],
+		);
+		if (rows[0]) return mapDeviceLoginRequest(rows[0]);
+		return await this.getDeviceLoginRequest(id);
+	}
+
+	async consumeDeviceLoginRequest(id, pollTokenHash) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`UPDATE device_login_requests SET status = 'consumed', consumed_at = $3
+			 WHERE id = $1 AND poll_token_hash = $2 AND status = 'approved' AND expires_at > $3
+			 RETURNING *`,
+			[String(id), String(pollTokenHash), now],
+		);
+		return mapDeviceLoginRequest(rows[0]);
 	}
 
 	// ==================== Account Recovery ====================

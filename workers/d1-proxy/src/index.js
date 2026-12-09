@@ -1482,6 +1482,85 @@ export default {
 				return json(row || null);
 			}
 
+			if (method === 'POST' && pathname === '/device-login-requests') {
+				const body = await request.json();
+				const id = body.id || crypto.randomUUID();
+				const codeHash = String(body.codeHash);
+				const ipHash = body.ipHash || null;
+				const ipMasked = body.ipMasked || '不明なIPアドレス';
+				const userAgent = body.userAgent || '不明な端末';
+				const pollTokenHash = String(body.pollTokenHash);
+				const expiresAt = body.expiresAt || new Date(Date.now() + 10 * 60000).toISOString();
+				const createdAt = new Date().toISOString();
+
+				await db.prepare(
+					`INSERT INTO device_login_requests (id, code_hash, ip_hash, ip_masked, user_agent, poll_token_hash, status, expires_at, created_at)
+					 VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+				).bind(id, codeHash, ipHash, ipMasked, userAgent, pollTokenHash, expiresAt, createdAt).run();
+
+				return json({ id, codeHash, userId: null, ipHash, ipMasked, userAgent, pollTokenHash, status: 'pending', expiresAt, createdAt });
+			}
+
+			if (method === 'GET' && pathname.match(/^\/device-login-requests\/([^/]+)$/)) {
+				const id = decodeURIComponent(pathname.split('/')[2]);
+				const now = new Date().toISOString();
+				await db.prepare("UPDATE device_login_requests SET status = 'expired' WHERE id = ? AND status = 'pending' AND expires_at <= ?").bind(id, now).run();
+				const row = await db.prepare('SELECT * FROM device_login_requests WHERE id = ?').bind(id).first();
+				return json(row || null);
+			}
+
+			if (method === 'POST' && pathname.match(/^\/device-login-requests\/([^/]+)\/poll$/)) {
+				const id = decodeURIComponent(pathname.split('/')[2]);
+				const body = await request.json();
+				const now = new Date().toISOString();
+				await db.prepare("UPDATE device_login_requests SET status = 'expired' WHERE id = ? AND status = 'pending' AND expires_at <= ?").bind(id, now).run();
+				const row = await db.prepare('SELECT * FROM device_login_requests WHERE id = ? AND poll_token_hash = ?').bind(id, String(body.pollTokenHash)).first();
+				return json(row || null);
+			}
+
+			if (method === 'POST' && pathname === '/device-login-requests/by-code') {
+				const body = await request.json();
+				const now = new Date().toISOString();
+				await db.prepare("UPDATE device_login_requests SET status = 'expired' WHERE code_hash = ? AND status = 'pending' AND expires_at <= ?").bind(String(body.codeHash), now).run();
+				const row = await db.prepare("SELECT * FROM device_login_requests WHERE code_hash = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1").bind(String(body.codeHash)).first();
+				return json(row || null);
+			}
+
+			if (method === 'POST' && pathname.match(/^\/device-login-requests\/([^/]+)\/decision$/)) {
+				const id = decodeURIComponent(pathname.split('/')[2]);
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const decision = body.decision === 'approve' ? 'approved' : 'denied';
+				const now = new Date().toISOString();
+
+				const res = await db.prepare(
+					`UPDATE device_login_requests SET status = ?, user_id = ?, decided_at = ?
+					 WHERE id = ? AND status = 'pending' AND expires_at > ?`
+				).bind(decision, userId, now, id, now).run();
+
+				if (res.meta.changes > 0) {
+					const row = await db.prepare('SELECT * FROM device_login_requests WHERE id = ?').bind(id).first();
+					return json(row);
+				}
+				const existing = await db.prepare('SELECT * FROM device_login_requests WHERE id = ?').bind(id).first();
+				return json(existing || null);
+			}
+
+			if (method === 'POST' && pathname.match(/^\/device-login-requests\/([^/]+)\/consume$/)) {
+				const id = decodeURIComponent(pathname.split('/')[2]);
+				const body = await request.json();
+				const now = new Date().toISOString();
+
+				const res = await db.prepare(
+					`UPDATE device_login_requests SET status = 'consumed', consumed_at = ?
+					 WHERE id = ? AND poll_token_hash = ? AND status = 'approved' AND expires_at > ?`
+				).bind(now, id, String(body.pollTokenHash), now).run();
+				if (res.meta.changes === 0) return json(null);
+
+				const row = await db.prepare('SELECT * FROM device_login_requests WHERE id = ?').bind(id).first();
+				return json(row || null);
+			}
+
 			if (method === 'POST' && pathname === '/account-recovery') {
 				const body = await request.json();
 				const id = body.id || crypto.randomUUID();
@@ -2168,6 +2247,7 @@ export default {
 						db.prepare('DELETE FROM bot_tokens WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM trusted_login_ips WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM login_approvals WHERE user_id = ?').bind(userId),
+						db.prepare('DELETE FROM device_login_requests WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM account_recovery_requests WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM blocked_login_ips WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM push_subscriptions WHERE user_id = ?').bind(userId),
@@ -3140,6 +3220,7 @@ export default {
 					['notifications', 'notifications', 'id', 'created_at < ?', notificationsBefore],
 					['sessions', 'sessions', 'token', 'expires_at < ?', expiredBefore],
 					['loginApprovals', 'login_approvals', 'id', 'expires_at < ?', expiredBefore],
+					['deviceLoginRequests', 'device_login_requests', 'id', 'expires_at < ?', expiredBefore],
 				];
 				// 新しい締め切りは任意。無い場合はその対象を飛ばす。
 				// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値で比較する。

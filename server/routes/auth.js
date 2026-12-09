@@ -42,6 +42,12 @@ const {
   isUnknownLoginProtectionEnabled,
 } = require('../services/auth/LoginSecurityService');
 const AuthService = require('../services/auth/AuthService');
+const {
+  generateDeviceLoginCode,
+  hashDeviceLoginCode,
+  normalizeDeviceLoginCode,
+  deviceLoginLookupLimiter,
+} = require('../services/auth/DeviceLoginService');
 const { defaultRegistry: authProviderRegistry } = require('../services/auth/AuthProviderRegistry');
 const { AccountRecoveryService } = require('../services/auth/AccountRecoveryService');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
@@ -308,9 +314,17 @@ router.get({
 	auth: 'none',
 }, (req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json({
-    providers: authService.getPublicProviders(req),
-  });
+  const providers = authService.getPublicProviders(req);
+  if (config.auth?.methods?.device?.enabled) {
+    providers.push({
+      name: 'device',
+      displayName: 'ログイン済デバイス',
+      enabled: true,
+      allowSignup: false,
+      type: 'device',
+    });
+  }
+  res.json({ providers });
 });
 
 /**
@@ -708,6 +722,229 @@ router.post({
     await db.trustLoginIp(req.user.id, { ipHash: approval.ipHash, ipMasked: approval.ipMasked });
   }
   return res.json({ success: true, approval: serializeLoginApprovalForOwner(approval) });
+});
+
+function isDeviceLoginEnabled() {
+  return Boolean(config.auth?.methods?.device?.enabled);
+}
+
+function serializeDeviceLoginRequest(request) {
+  if (!request) return null;
+  return {
+    id: request.id,
+    ip_masked: request.ipMasked,
+    user_agent: request.userAgent,
+    status: request.status,
+    created_at: request.createdAt,
+    expires_at: request.expiresAt,
+    decided_at: request.decidedAt || null,
+  };
+}
+
+/**
+ * POST /server/auth/device/requests
+ * ログインしたいデバイスがコードとポーリング用トークンを発行する。
+ * ログインは、ログイン済みデバイス側の許可があって初めて完了する。
+ */
+router.post({
+	path: '/device/requests',
+	summary: 'ログイン済デバイス認証のリクエスト作成',
+	auth: 'none',
+}, async (req, res) => {
+  res.set('Cache-Control', 'no-store, private');
+  if (!isDeviceLoginEnabled()) {
+    return res.status(403).json({ error: 'この認証方式は無効化されています。', code: 'auth_provider_disabled' });
+  }
+
+  const db = getDbAdapter(req);
+  const metadata = getRequestLoginMetadata(req);
+  try {
+    let code = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = generateDeviceLoginCode();
+      const existing = await db.getDeviceLoginRequestByCodeHash(hashDeviceLoginCode(candidate));
+      if (!existing) {
+        code = candidate;
+        break;
+      }
+    }
+    if (!code) {
+      return res.status(503).json({ error: 'コードを発行できませんでした。もう一度お試しください。' });
+    }
+
+    const pollToken = generateApprovalPollToken();
+    const request = await db.createDeviceLoginRequest({
+      codeHash: hashDeviceLoginCode(code),
+      ipHash: metadata.ipHash,
+      ipMasked: metadata.ipMasked,
+      userAgent: metadata.userAgent,
+      pollTokenHash: hashApprovalPollToken(pollToken),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    });
+
+    const base = getPublicUrl(req).replace(/\/+$/, '');
+    return res.status(201).json({
+      success: true,
+      request_id: request.id,
+      code,
+      poll_token: pollToken,
+      verification_url: `${base}/?device_login=${encodeURIComponent(code)}`,
+      expires_at: request.expiresAt,
+    });
+  } catch (error) {
+    const status = error.status || 500;
+    return res.status(status).json({
+      error: error.message || 'ログインリクエストの作成に失敗しました。',
+      code: error.code || undefined,
+    });
+  }
+});
+
+/**
+ * POST /server/auth/device/requests/:requestId/poll
+ * 要求側デバイスが許可を照合する。許可済みかつ同一IPの時だけセッションを発行する。
+ * 許可はログイン済みデバイスでの明示操作のため、未知IPの承認ゲートには再投入しない。
+ */
+router.post({
+	path: '/device/requests/:requestId/poll',
+	summary: 'ログイン済デバイス認証のポーリング待機',
+	auth: 'none',
+}, async (req, res) => {
+  res.set('Cache-Control', 'no-store, private');
+  if (!isDeviceLoginEnabled()) {
+    return res.status(403).json({ error: 'この認証方式は無効化されています。', code: 'auth_provider_disabled' });
+  }
+  const requestId = String(req.params.requestId || '');
+  const pollToken = String(req.body?.poll_token || '');
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(requestId) || !/^[A-Za-z0-9_-]{20,128}$/.test(pollToken)) {
+    return res.status(400).json({ error: 'ログイン情報が無効です。ログインを最初からやり直してください。' });
+  }
+
+  const db = getDbAdapter(req);
+  const request = await db.getDeviceLoginRequestByPollToken(requestId, hashApprovalPollToken(pollToken));
+  if (!request) {
+    return res.status(404).json({ error: 'ログインリクエストが見つかりません。' });
+  }
+  if (request.status === 'pending') {
+    return res.status(202).json({ success: false, pending: true, expires_at: request.expiresAt });
+  }
+  if (request.status !== 'approved') {
+    return res.status(403).json({ error: 'このログインは許可されなかったか、期限切れです。' });
+  }
+
+  const metadata = getRequestLoginMetadata(req);
+  if (metadata.ipHash !== request.ipHash) {
+    return res.status(403).json({ error: 'ログイン要求時と異なるIPアドレスからログインを完了することはできません。' });
+  }
+
+  const user = await db.getUserById(request.userId);
+  if (!user) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
+
+  if (typeof db.getBlockedLoginIp === 'function') {
+    const blocked = await db.getBlockedLoginIp(user.id, metadata.ipHash);
+    if (blocked) {
+      return res.status(403).json({
+        success: false,
+        code: 'login_ip_blocked',
+        error: 'この場所からのログインは恒久的にブロックされています。',
+      });
+    }
+  }
+
+  try {
+    const consumed = await db.consumeDeviceLoginRequest(request.id, hashApprovalPollToken(pollToken));
+    if (!consumed) {
+      return res.status(409).json({ error: 'このログインは既に使用されたか、期限切れです。' });
+    }
+
+    await db.trustLoginIp(user.id, metadata);
+    const session = await createAuthenticatedSession(req, res, user, metadata);
+    return res.json({
+      success: true,
+      expires_at: session.expiresAt,
+      user: serializeLoginUser(user, req),
+    });
+  } catch (error) {
+    const status = error.status || 500;
+    return res.status(status).json({
+      error: error.message || 'ログインの完了に失敗しました。',
+      code: error.code || undefined,
+    });
+  }
+});
+
+/**
+ * GET /server/auth/device/requests/lookup?code=XXXXXXXX
+ * ログイン済みデバイスが、入力されたコードからログインリクエストを表示する。
+ */
+router.get({
+	path: '/device/requests/lookup',
+	summary: 'ログイン済デバイス認証リクエストのコード検索',
+	auth: 'session',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store, private');
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントではログイン済デバイス認証を管理できません。' });
+  }
+  if (!isDeviceLoginEnabled()) {
+    return res.status(403).json({ error: 'この認証方式は無効化されています。', code: 'auth_provider_disabled' });
+  }
+  if (deviceLoginLookupLimiter.isLocked(req.user.id)) {
+    return res.status(429).json({ error: 'コードの確認に失敗した回数が上限に達しました。しばらく待ってから再度お試しください。', code: 'rate_limit_exceeded' });
+  }
+
+  const code = normalizeDeviceLoginCode(req.query?.code);
+  if (!/^[A-Z0-9]{8}$/.test(code)) {
+    return res.status(400).json({ error: 'コードは8文字で入力してください。' });
+  }
+
+  const db = getDbAdapter(req);
+  const request = await db.getDeviceLoginRequestByCodeHash(hashDeviceLoginCode(code));
+  if (!request) {
+    deviceLoginLookupLimiter.recordFailure(req.user.id);
+    return res.status(404).json({ error: 'このコードのログインリクエストが見つかりません。コードを確認してください。' });
+  }
+  deviceLoginLookupLimiter.clear(req.user.id);
+  return res.json({ request: serializeDeviceLoginRequest(request) });
+});
+
+/**
+ * POST /server/auth/device/requests/:requestId/decision
+ * ログイン済みデバイスが新しいデバイスのログインを許可または拒否する。
+ * 許可したユーザーのアカウントで、要求側デバイスのログインが完了する。
+ */
+router.post({
+	path: '/device/requests/:requestId/decision',
+	summary: 'ログイン済デバイス認証リクエストへの許可・拒否',
+	auth: 'session',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store, private');
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントではログイン済デバイス認証を管理できません。' });
+  }
+  if (!isDeviceLoginEnabled()) {
+    return res.status(403).json({ error: 'この認証方式は無効化されています。', code: 'auth_provider_disabled' });
+  }
+  const decision = req.body?.decision;
+  if (!['approve', 'deny'].includes(decision)) {
+    return res.status(400).json({ error: 'decision must be approve or deny' });
+  }
+  const db = getDbAdapter(req);
+  const request = await db.decideDeviceLoginRequest(req.user.id, req.params.requestId, decision);
+  if (!request) return res.status(404).json({ error: 'ログインリクエストが見つかりません。' });
+  if (request.status === 'approved') {
+    if (typeof db.getBlockedLoginIp === 'function') {
+      const blocked = await db.getBlockedLoginIp(req.user.id, request.ipHash);
+      if (blocked) {
+        return res.status(403).json({
+          error: 'この場所からのログインは恒久的にブロックされています。',
+          code: 'login_ip_blocked',
+        });
+      }
+    }
+    await db.trustLoginIp(req.user.id, { ipHash: request.ipHash, ipMasked: request.ipMasked });
+  }
+  return res.json({ success: true, request: serializeDeviceLoginRequest(request) });
 });
 
 function serializeAccountRecoveryForOwner(request, service, currentIpHash = null) {

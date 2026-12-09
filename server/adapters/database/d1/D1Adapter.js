@@ -56,6 +56,24 @@ function mapLoginApproval(approval) {
 	};
 }
 
+function mapDeviceLoginRequest(request) {
+	if (!request) return null;
+	return {
+		id: request.id,
+		codeHash: request.codeHash ?? request.code_hash,
+		userId: request.userId ?? request.user_id ?? null,
+		ipHash: request.ipHash ?? request.ip_hash,
+		ipMasked: request.ipMasked ?? request.ip_masked,
+		userAgent: request.userAgent ?? request.user_agent,
+		pollTokenHash: request.pollTokenHash ?? request.poll_token_hash,
+		status: request.status,
+		createdAt: request.createdAt ?? request.created_at,
+		expiresAt: request.expiresAt ?? request.expires_at,
+		decidedAt: request.decidedAt ?? request.decided_at,
+		consumedAt: request.consumedAt ?? request.consumed_at,
+	};
+}
+
 function mapAccountRecovery(request) {
 	if (!request) return null;
 	return {
@@ -716,6 +734,50 @@ class D1Adapter extends DatabaseAdapter {
 			pollTokenHash: String(pollTokenHash),
 		});
 		return mapLoginApproval(approval);
+	}
+
+	async createDeviceLoginRequest(requestData) {
+		const request = await this._write('/device-login-requests', requestData);
+		return mapDeviceLoginRequest(request);
+	}
+
+	async getDeviceLoginRequest(id) {
+		if (!id) return null;
+		const request = await this._read(`/device-login-requests/${encodeURIComponent(String(id))}`, { cacheSeconds: 0 });
+		return mapDeviceLoginRequest(request);
+	}
+
+	async getDeviceLoginRequestByPollToken(id, pollTokenHash) {
+		if (!id || !pollTokenHash) return null;
+		const request = await this._read(`/device-login-requests/${encodeURIComponent(String(id))}/poll`, {
+			body: { pollTokenHash: String(pollTokenHash) },
+			cacheSeconds: 0,
+		});
+		return mapDeviceLoginRequest(request);
+	}
+
+	async getDeviceLoginRequestByCodeHash(codeHash) {
+		if (!codeHash) return null;
+		const request = await this._read('/device-login-requests/by-code', {
+			body: { codeHash: String(codeHash) },
+			cacheSeconds: 0,
+		});
+		return mapDeviceLoginRequest(request);
+	}
+
+	async decideDeviceLoginRequest(userId, id, decision) {
+		const request = await this._write(`/device-login-requests/${encodeURIComponent(String(id))}/decision`, {
+			userId: requireId(userId, 'userId'),
+			decision: String(decision),
+		});
+		return mapDeviceLoginRequest(request);
+	}
+
+	async consumeDeviceLoginRequest(id, pollTokenHash) {
+		const request = await this._write(`/device-login-requests/${encodeURIComponent(String(id))}/consume`, {
+			pollTokenHash: String(pollTokenHash),
+		});
+		return mapDeviceLoginRequest(request);
 	}
 
 	// ==================== Account Recovery ====================

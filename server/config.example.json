@@ -241,6 +241,27 @@
           "hostname": ""
         }
       },
+      "github": {
+        "enabled": false,
+        "clientId": "",
+        "clientSecret": "",
+        "redirectUri": ""
+      },
+      "telegram": {
+        "enabled": false,
+        "botToken": "",
+        "botUsername": ""
+      },
+      "whatsapp": {
+        "enabled": false,
+        "phoneNumberId": "",
+        "accessToken": "",
+        "templateName": "",
+        "templateLanguage": "ja"
+      },
+      "device": {
+        "enabled": false
+      },
       "oauth": {
         "enabled": false,
         "providers": {}
