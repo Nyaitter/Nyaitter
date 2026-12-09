@@ -268,6 +268,38 @@ test('generate adds tool_choice required when a required provider gets tools wit
   }, (body) => (body.tool_choice === 'required' ? toolCallReply : null), { toolcall: 'required' });
 });
 
+test('generate does not force a tool call on a continuation request even for required providers', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({
+      provider: 'fake', model: 'gpt-5',
+      tools: translationTools,
+      turns: [
+        { role: 'user', text: '判定してください' },
+        { role: 'assistant', toolCalls: [{ id: 'call_1', name: 'submit_translation', args: { translated_text: 'x' } }] },
+        { role: 'tool', results: [{ id: 'call_1', name: 'submit_translation', result: { ok: true } }] },
+      ],
+    });
+    assert.equal(response.choices[0].message.content, '<safe>');
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 1);
+    assert.ok(!('tool_choice' in chats[0].body));
+  }, null, { toolcall: 'required' });
+});
+
+test('generate forces required on the first request of a tool conversation for required providers', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    const response = await service.generate({
+      provider: 'fake', model: 'gpt-5',
+      tools: translationTools,
+      turns: [{ role: 'user', text: '判定してください' }],
+    });
+    assert.equal(parseToolCalls(response).length, 1);
+    const chats = requests.filter((r) => r.url.endsWith('/chat/completions'));
+    assert.equal(chats.length, 1);
+    assert.equal(chats[0].body.tool_choice, 'required');
+  }, (body) => (body.tool_choice === 'required' ? toolCallReply : null), { toolcall: 'required' });
+});
+
 test('generate falls back to required once when the named tool_choice form is rejected', async () => {
   await withFakeOpenAi(async (service, requests) => {
     const response = await service.generate({

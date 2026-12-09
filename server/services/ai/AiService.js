@@ -274,6 +274,16 @@ function isToolChoiceRejection(error) {
   return [400, 422].includes(error?.statusCode);
 }
 
+// A request that already carries tool results continues a tool
+// conversation. Forcing a call there would keep the conversation
+// from ending, so forced forms apply only to its first request.
+function isToolContinuation(request) {
+  return Array.isArray(request.turns) && request.turns.some((turn) => turn && (
+    (turn.role === 'assistant' && Array.isArray(turn.toolCalls) && turn.toolCalls.length > 0)
+    || (turn.role === 'tool' && Array.isArray(turn.results) && turn.results.length > 0)
+  ));
+}
+
 // A 429 is a per-account limit: trying another model on the same
 // provider cannot help and only adds load, so the same model is
 // retried after a wait (Retry-After when given, else backoff).
@@ -466,7 +476,7 @@ class AiService {
       }, request.timeoutMs || 45000);
       if (!hasTools) return sendGemini(payload);
       const requiredPayload = { ...payload, toolConfig: { functionCallingConfig: { mode: 'ANY' } } };
-      if (provider.toolcall === 'required') return sendGemini(requiredPayload);
+      if (provider.toolcall === 'required' && !isToolContinuation(request)) return sendGemini(requiredPayload);
       let response;
       let requiredTried = false;
       try {
@@ -476,7 +486,7 @@ class AiService {
         requiredTried = true;
         response = await sendGemini(requiredPayload);
       }
-      if (!requiredTried && !parseToolCalls(response).length) {
+      if (!requiredTried && !isToolContinuation(request) && !parseToolCalls(response).length) {
         try {
           const retry = await sendGemini(requiredPayload);
           if (parseToolCalls(retry).length) response = retry;
@@ -526,7 +536,7 @@ class AiService {
     };
     const hasTools = Array.isArray(request.tools) && request.tools.length > 0;
     if (!hasTools) return sendOnce(body);
-    if (provider.toolcall === 'required') return sendOnce({ ...body, tool_choice: 'required' });
+    if (provider.toolcall === 'required' && !isToolContinuation(request)) return sendOnce({ ...body, tool_choice: 'required' });
     let response;
     let requiredTried = false;
     try {
@@ -536,7 +546,7 @@ class AiService {
       requiredTried = true;
       response = await sendOnce({ ...body, tool_choice: 'required' });
     }
-    if (!requiredTried && !parseToolCalls(response).length) {
+    if (!requiredTried && !isToolContinuation(request) && !parseToolCalls(response).length) {
       try {
         const retry = await sendOnce({ ...body, tool_choice: 'required' });
         if (parseToolCalls(retry).length) response = retry;
