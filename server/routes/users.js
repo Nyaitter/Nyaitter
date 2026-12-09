@@ -205,27 +205,11 @@ function collectProfileTextErrors(value, label, range, { allowLineBreaks = false
 	return errors;
 }
 
-// アイコン画像を実際に配信しているScratch CDNのみを許可し、任意サイトへの
-const ALLOWED_ICON_REDIRECT_HOSTS = new Set([
-	'uploads.scratch.mit.edu',
-	'cdn2.scratch.mit.edu',
-]);
-
-function isAllowedIconRedirectUrl(value) {
-	let candidate = String(value || '');
-	if (candidate.startsWith('//')) {
-		candidate = `https:${candidate}`;
-	}
-	if (candidate.startsWith('/')) {
-		return !candidate.startsWith('//') && !/[\u0000-\u001F\u007F]/.test(candidate);
-	}
-	try {
-		const url = new URL(candidate);
-		return url.protocol === 'https:' && ALLOWED_ICON_REDIRECT_HOSTS.has(url.hostname.toLowerCase());
-	} catch (_) {
-		return false;
-	}
-}
+const {
+	isAllowedDesignatedImageUrl: isAllowedIconRedirectUrl,
+	isAcceptableDesignatedImageValue: isAcceptableProfileImageValue,
+	normalizeDesignatedImageValue: normalizeProfileImageValue,
+} = require('../utils/designatedImage');
 
 function isOwnedIconKey(key, userId) {
 	try {
@@ -233,24 +217,6 @@ function isOwnedIconKey(key, userId) {
 	} catch (_) {
 		return false;
 	}
-}
-
-// プロフィール画像に新しく指定できるのは、自分のファイル、許可済みCDNのURL、
-// データURLだけ。相対パスや他人のファイルは指定できない。
-function isAcceptableProfileImageValue(value, userId) {
-	if (value == null) return true;
-	const text = String(value).trim();
-	if (text === '') return true;
-	if (text.startsWith('data:image/')) return true;
-	if (/^(?:https?:)?\/\//i.test(text)) return isAllowedIconRedirectUrl(text);
-	if (text.startsWith('/')) return false;
-	return isOwnedIconKey(text, userId);
-}
-
-function normalizeProfileImageValue(value) {
-	if (value == null) return null;
-	const text = String(value).trim();
-	return text === '' ? null : text;
 }
 
 // Icons are displayed at <= ~170 CSS px everywhere in the UI, but users can

@@ -6324,6 +6324,10 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
 		const normalizedOffset = Math.max(0, Number(offset) || 0);
+		// 取得範囲が小さい場合は深さ優先の反復走査、大きい場合は再帰 CTE を使う。
+		if (normalizedOffset + normalizedLimit <= 1000) {
+			return this._getThreadReplyPostIdsWalk(parentPostId, normalizedLimit, normalizedOffset);
+		}
 		const { rows } = await this.pool.query(
 			`WITH RECURSIVE reply_tree AS (
 				SELECT id, reply_to, 0 AS depth, ARRAY[id] AS path
@@ -6343,6 +6347,50 @@ class PostgresAdapter extends DatabaseAdapter {
 		return {
 			ids: rows.slice(0, normalizedLimit).map((row) => Number(row.id)),
 			has_more: rows.length > normalizedLimit,
+		};
+	}
+
+	async _getThreadReplyPostIdsWalk(parentPostId, normalizedLimit, normalizedOffset) {
+		const rootId = Number(parentPostId);
+		const want = normalizedOffset + normalizedLimit + 1;
+		const ids = [];
+		// 子リストは親ごとにまとめて取り、id 順に並べ替えて使う。
+		const childCache = new Map();
+		const fetchChildren = async (parentIds) => {
+			const targets = parentIds.filter((id) => !childCache.has(id));
+			if (targets.length === 0) return;
+			const { rows } = await this.pool.query(
+				'SELECT reply_to, id FROM posts WHERE reply_to = ANY($1::int[])',
+				[targets],
+			);
+			for (const id of targets) childCache.set(id, []);
+			for (const row of rows) childCache.get(Number(row.reply_to)).push(Number(row.id));
+			for (const id of targets) childCache.get(id).sort((a, b) => a - b);
+		};
+		// 深さ優先の前順走査。子は id 順、深さ上限は10、祖先と重なる子は辿らない。
+		const visit = async (id, depth, path) => {
+			if (ids.length >= want) return;
+			await fetchChildren([id]);
+			const children = childCache.get(id);
+			for (let i = 0; i < children.length; i++) {
+				if (ids.length >= want) return;
+				// 辿る可能性のある範囲の兄弟だけ子リストを先読みする。
+				if (i % 64 === 0) await fetchChildren(children.slice(i, i + 64));
+				const childId = children[i];
+				if (path.has(childId)) continue;
+				ids.push(childId);
+				if (depth < 10) {
+					path.add(childId);
+					await visit(childId, depth + 1, path);
+					path.delete(childId);
+				}
+			}
+		};
+		await visit(rootId, 0, new Set());
+		const window = ids.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+		return {
+			ids: window.slice(0, normalizedLimit),
+			has_more: window.length > normalizedLimit,
 		};
 	}
 

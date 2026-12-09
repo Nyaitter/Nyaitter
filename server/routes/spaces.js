@@ -13,6 +13,7 @@ const {
   stageSettingsOf,
 } = require('../services/SpaceService');
 const { invalidateUserBriefCache } = require('../utils/serialize');
+const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
 
 const api = require('../utils/ApiRegistry');
 
@@ -136,8 +137,21 @@ router.patch({
       fields.name = name;
     }
     if (req.body?.description !== undefined) fields.description = String(req.body.description || '');
-    if (req.body?.iconData !== undefined) fields.iconData = req.body.iconData || null;
-    if (req.body?.headerImage !== undefined) fields.headerImage = req.body.headerImage || null;
+    // 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
+    if (req.body?.iconData !== undefined) {
+      if (normalizeDesignatedImageValue(req.body.iconData) !== normalizeDesignatedImageValue(space.iconData ?? space.icon_data ?? null)
+        && !isAcceptableDesignatedImageValue(req.body.iconData, req.user.id)) {
+        return res.status(400).json({ error: 'アイコンに指定できないファイルです。' });
+      }
+      fields.iconData = req.body.iconData || null;
+    }
+    if (req.body?.headerImage !== undefined) {
+      if (normalizeDesignatedImageValue(req.body.headerImage) !== normalizeDesignatedImageValue(space.headerImage ?? space.header_image ?? null)
+        && !isAcceptableDesignatedImageValue(req.body.headerImage, req.user.id)) {
+        return res.status(400).json({ error: 'ヘッダー画像に指定できないファイルです。' });
+      }
+      fields.headerImage = req.body.headerImage || null;
+    }
     if (req.body?.visibility !== undefined) {
       const visibility = normalizeSpaceVisibility(req.body.visibility);
       if (!visibility) return res.status(400).json({ error: 'スペースの公開範囲が正しくありません。' });
