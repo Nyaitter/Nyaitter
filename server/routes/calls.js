@@ -47,6 +47,7 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
         groupIds.length ? db(req).listSpaces({ query, groupIds, limit: 100, offset }) : Promise.resolve([]),
     ]);
     const spaces = [...new Map([...publicSpaces, ...mine, ...groupSpaces].map(s => [s.id, s])).values()];
+    const spacesById = new Map(spaces.map(s => [String(s.id), s]));
     const joinedIds = new Set(mine.map(space => String(space.id)));
     const stages = [];
     for (const space of spaces) {
@@ -58,7 +59,7 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
             if (stage.visibility === 'public') stages.push(stage);
             continue;
         }
-        try { await authorizeRoom(db(req), 'stage', stage.id, req.user.id); stages.push(stage); }
+        try { await authorizeRoom(db(req), 'stage', stage.id, req.user.id, { prefetchedSpace: spacesById.get(String(stage.id)) || null }); stages.push(stage); }
         catch (error) { if (error.statusCode !== 403) throw error; }
     }
     res.json({ stages, has_more: publicSpaces.length === 100 || mine.length === 100 || groupSpaces.length === 100 });

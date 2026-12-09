@@ -30,11 +30,13 @@ function stagePayload(space) {
     };
 }
 
-async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null } = {}) {
+async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, prefetchedSpace = null } = {}) {
     if (!id || String(id).length > 128) fail(400, '通話IDが正しくありません。');
     if (kind === 'stage') {
         if (!normalizeSpaceId(id)) fail(404, 'ステージが見つかりません。');
-        const space = await db.getSpaceById(id);
+        const space = prefetchedSpace && String(prefetchedSpace.id) === String(id)
+            ? prefetchedSpace
+            : await db.getSpaceById(id);
         const stage = stagePayload(space);
         if (!stage) fail(404, 'ステージが見つかりません。');
         const isGuest = typeof userId === 'string' && userId.startsWith('guest:');
@@ -42,11 +44,10 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
         if (isGuest) {
             if (!stage.allow_guest_join || guestStageId !== String(id)) fail(403, 'ゲスト参加は許可されていません。');
         } else {
-            const member = await db.getSpaceMember(id, numericUserId);
             if (stage.owner_id !== numericUserId && stage.visibility !== 'public') {
                 const allowed = stage.visibility === 'group'
                     ? await isActiveGroupMember(db, stage.group_id, numericUserId)
-                    : Boolean(member);
+                    : Boolean(await db.getSpaceMember(id, numericUserId));
                 if (!allowed) fail(403, '参加権限がありません。');
             }
             if (stage.owner_id !== numericUserId && await hasBlockRelationship(db, numericUserId, stage.owner_id)) fail(403, '参加できません。');

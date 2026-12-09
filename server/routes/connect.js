@@ -483,11 +483,16 @@ router.post({
     if (userIds.length > (config.limits?.callInviteMaxUsers ?? 50)) {
       return res.status(400).json({ error: '招待するユーザーが多すぎます。' });
     }
+    const targetIds = userIds.filter((userId) => userId !== Number(req.user.id));
+    const fetchedUsers = typeof db.getUsersByIds === 'function'
+      ? await db.getUsersByIds(targetIds)
+      : await Promise.all(targetIds.map((userId) => db.getUserById(userId)));
+    const usersById = new Map((fetchedUsers || []).filter(Boolean).map((user) => [Number(user.id), user]));
+    if (targetIds.some((userId) => !usersById.has(userId))) {
+      return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
+    }
     const invited = [];
-    for (const userId of userIds) {
-      if (userId === Number(req.user.id)) continue;
-      const user = await db.getUserById(userId);
-      if (!user) return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
+    for (const userId of targetIds) {
       const existing = await db.getConnectParticipant(instance.id, userId);
       if (existing) continue;
       await db.createConnectParticipant({ instanceId: instance.id, userId, role: 'invited' });
