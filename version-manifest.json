@@ -145,7 +145,7 @@
     "server/migrations/migrate.js": "9aadf0b7513146d699d45c92573ae8d9237c88af7b650ba5055ea8455b957a60",
     "server/migrations/migrate.test.js": "d76201af3f3acf8b6c1c3f444de27700a5ed4d4b10bd4c2f47bdcd5d73f1eeed",
     "server/model-update.js": "e37a37f106f1c3b3d531df1dbde0de109231358513c2b464a4481b78a1586e0a",
-    "server/recompute-affinities.js": "43e43600734c9edaefdcad89bf7255c47f20c3f2af07892ff279b1998c87b9c1",
+    "server/recompute-affinities.js": "c23a61f20ec2b4dd9e3e785771037200d7896f946a58dcd9781740f91fff9395",
     "server/routes/appeals.js": "264fc4fe98173e40de3eb9428db371cb4099c74ffc5a40be9bd9fc5491ddad36",
     "server/routes/auth.js": "f9e2a66fd03cbf6f8a6d6885b2d6bd581f4c4fbd7d494303e6ccf8c0e7698d0a",
     "server/routes/calls.js": "787f157ffda4962103ab587d2614abd909d95948cc670a2d71c23f3204781294",
