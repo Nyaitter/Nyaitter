@@ -809,6 +809,27 @@ for (const resourcePath of Object.keys(APP_RESOURCE_SCOPES)) {
     appScopeGuards[resourcePath] = createAppScopeGuard(resourcePath);
 }
 
+// スコープが定義されていないリソースは、ユーザーがアプリへ許可する手段が
+// ないため、アプリトークンでは使えない。
+function createAppDenyGuard() {
+    return async (req, res, next) => {
+        try {
+            const principal = await getAuthenticatedPrincipal(req);
+            if (!principal || principal.tokenType !== 'app') return next();
+            return res.status(403).json({
+                error: 'Insufficient scope',
+                message: 'このアプリには必要な権限が許可されていません。',
+            });
+        } catch (error) {
+            console.error('[auth] app scope guard error:', error);
+            return res.status(500).json({ error: 'Authentication error' });
+        }
+    };
+}
+for (const resourcePath of ['translate', 'decorations', 'reports', 'appeals']) {
+    appScopeGuards[resourcePath] = createAppDenyGuard();
+}
+
 // コミュニティノートのルーターはルート直下に載るため、/notes 配下だけを先に絞る。
 app.use(apiPath('/notes'), appScopeGuards.notes);
 app.use(apiPath('/api/notes'), appScopeGuards.notes);

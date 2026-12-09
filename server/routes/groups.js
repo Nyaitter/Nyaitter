@@ -32,6 +32,7 @@ const {
 } = require('../services/GroupService');
 
 const api = require('../utils/ApiRegistry');
+const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
 
 const router = api.createRouter({
   tag: 'groups',
@@ -184,6 +185,15 @@ router.post({
     return res.status(400).json({ error: 'グループ名の長さが正しくありません。' });
   }
 
+  const iconData = req.body?.icon_data ?? req.body?.iconData ?? null;
+  const headerImage = req.body?.header_image ?? req.body?.headerImage ?? null;
+  if (!isAcceptableDesignatedImageValue(iconData, req.user.id)) {
+    return res.status(400).json({ error: 'アイコンに指定できないファイルです。' });
+  }
+  if (!isAcceptableDesignatedImageValue(headerImage, req.user.id)) {
+    return res.status(400).json({ error: 'ヘッダー画像に指定できないファイルです。' });
+  }
+
   try {
     const createdCount = await countCreatedGroups(db, req.user.id);
     if (createdCount >= config.limits.groupsPerUser) {
@@ -196,8 +206,8 @@ router.post({
       visibility,
       category,
       ownerId: req.user.id,
-      iconData: req.body?.icon_data ?? req.body?.iconData ?? null,
-      headerImage: req.body?.header_image ?? req.body?.headerImage ?? null,
+      iconData,
+      headerImage,
     });
     invalidateUserBriefCache(req.user.id);
 
@@ -356,8 +366,21 @@ router.patch({
     const fields = {};
     if (req.body?.name !== undefined) fields.name = String(req.body.name).trim();
     if (req.body?.description !== undefined) fields.description = String(req.body.description);
-    if (req.body?.icon_data !== undefined) fields.iconData = req.body.icon_data;
-    if (req.body?.header_image !== undefined) fields.headerImage = req.body.header_image;
+    // 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
+    if (req.body?.icon_data !== undefined) {
+      if (normalizeDesignatedImageValue(req.body.icon_data) !== normalizeDesignatedImageValue(group.iconData ?? group.icon_data ?? null)
+        && !isAcceptableDesignatedImageValue(req.body.icon_data, req.user.id)) {
+        return res.status(400).json({ error: 'アイコンに指定できないファイルです。' });
+      }
+      fields.iconData = req.body.icon_data;
+    }
+    if (req.body?.header_image !== undefined) {
+      if (normalizeDesignatedImageValue(req.body.header_image) !== normalizeDesignatedImageValue(group.headerImage ?? group.header_image ?? null)
+        && !isAcceptableDesignatedImageValue(req.body.header_image, req.user.id)) {
+        return res.status(400).json({ error: 'ヘッダー画像に指定できないファイルです。' });
+      }
+      fields.headerImage = req.body.header_image;
+    }
     if (req.body?.visibility !== undefined) fields.visibility = normalizeVisibility(req.body.visibility);
     if ((fields.name !== undefined && (!fields.name || fields.name.length > config.limits.groupNameLength)) || (fields.description !== undefined && fields.description.length > config.limits.groupDescriptionLength) || fields.visibility === null) {
       return res.status(400).json({ error: '更新内容が正しくありません。' });

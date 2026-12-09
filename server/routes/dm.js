@@ -12,6 +12,7 @@ const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats
 const { countEffectiveCharacters } = require('../utils/nyarkdown');
 const { decodeBase64File } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
+const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
 
 const router = api.createRouter({
 	tag: 'dm',
@@ -1261,7 +1262,12 @@ router.put({
 					return res.status(400).json({ error: 'Invalid icon' });
 				}
 				const iconData = typeof body.icon_data === 'string' ? body.icon_data.trim() : '';
-				updates.icon_data = iconData === '' ? null : iconData;
+				const nextIconData = iconData === '' ? null : iconData;
+				// アイコンの差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
+				if (nextIconData !== previousIconData && !isAcceptableDesignatedImageValue(nextIconData, userId)) {
+					return res.status(400).json({ error: 'Invalid icon' });
+				}
+				updates.icon_data = nextIconData;
 			}
 			if (body.member !== undefined) {
 				const memberIds = Array.from(new Set(body.member)).map(Number);
