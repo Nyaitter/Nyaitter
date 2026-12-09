@@ -5,6 +5,9 @@ const MOD_LOG_RETRY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MOD_LOG_SUCCESS_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const NOTIFICATION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const TRANSLATION_TERMS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// 処理済みの投稿イベントは読み返す経路がなく、履歴としてだけ残る。
+const POST_EVENTS_COMPLETED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const POST_EVENTS_FAILED_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 function startRetentionSweeper(
   dbAdapter,
@@ -22,6 +25,8 @@ function startRetentionSweeper(
         modLogSuccessBefore: new Date(now - MOD_LOG_SUCCESS_RETENTION_MS).toISOString(),
         notificationsBefore: new Date(now - NOTIFICATION_RETENTION_MS).toISOString(),
         translationTermsBefore: new Date(now - TRANSLATION_TERMS_RETENTION_MS).toISOString(),
+        postEventsCompletedBefore: new Date(now - POST_EVENTS_COMPLETED_RETENTION_MS).toISOString(),
+        postEventsFailedBefore: new Date(now - POST_EVENTS_FAILED_RETENTION_MS).toISOString(),
         expiredBefore: new Date(now).toISOString(),
         batchSize,
       });

@@ -52,6 +52,43 @@ test('予約時刻が来ていない投稿は公開されない', async () => {
   assert.equal(published, null);
 });
 
+test('発行前にグループから外れた著者の予約投稿は公開されず予約のまま残る', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'scheduler5' });
+  const group = await db.createGroup({ name: 'g-sched', ownerId: author.id, hostId: author.id, visibility: 'private' });
+  await db.createGroupMembership({ groupId: group.id, userId: author.id, role: 'member' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'group scheduled', groupId: group.id, scheduledAt });
+  const memKey = [...db.groupMemberships.keys()].find((key) => {
+    const membership = db.groupMemberships.get(key);
+    return Number(membership.userId) === Number(author.id);
+  });
+  db.groupMemberships.delete(memKey);
+
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  publisher.stop();
+  const stored = db.posts.get(Number(post.id));
+  assert.equal(stored.scheduledAt, scheduledAt);
+});
+
+test('発行前に凍結された著者の予約投稿は公開されず、解凍後は公開される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'scheduler6' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'frozen scheduled', scheduledAt });
+  db.users.get(Number(author.id)).freeze = '2030-01-01T00:00:00.000Z';
+
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+
+  db.users.get(Number(author.id)).freeze = null;
+  await publisher.run();
+  publisher.stop();
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+});
+
 test('発行スイープで公開された投稿も作成日時が予約日時になる', async () => {
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'scheduler3' });

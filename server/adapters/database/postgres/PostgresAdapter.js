@@ -3983,7 +3983,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, postEventsCompletedBefore, postEventsFailedBefore, expiredBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -3992,6 +3992,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			['notifications', 'notifications', 'id', 'created_at < $1', notificationsBefore],
 			['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < $1)', translationTermsBefore,
 				(cutoffIso) => String(new Date(cutoffIso).getTime())],
+			['postEventsCompleted', 'post_events', 'id', `status = 'completed' AND processed_at < $1`, postEventsCompletedBefore],
+			['postEventsFailed', 'post_events', 'id', `status = 'failed' AND created_at < $1`, postEventsFailedBefore],
 			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
 			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
 		];
@@ -4216,23 +4218,29 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async completePostEvent(eventId) {
+		// post_events の ID は 2^53 を超えることがあるため、Number を経由すると
+		// 別 ID に化けて更新が永久に届かなくなる。文字列のまま渡す。
+		const id = String(eventId ?? '');
+		if (!/^\d+$/.test(id)) return false;
 		const result = await this.pool.query(
 			`UPDATE post_events
 			 SET status = 'completed', locked_at = NULL, processed_at = NOW(), last_error = NULL
 			 WHERE id = $1 AND status = 'processing'`,
-			[Number(eventId)],
+			[id],
 		);
 		return result.rowCount > 0;
 	}
 
 	async failPostEvent(eventId, error, retryAt = null) {
+		const id = String(eventId ?? '');
+		if (!/^\d+$/.test(id)) return false;
 		const result = await this.pool.query(
 			`UPDATE post_events
 			 SET status = CASE WHEN $2::timestamptz IS NULL THEN 'failed' ELSE 'pending' END,
 			     available_at = COALESCE($2::timestamptz, available_at), locked_at = NULL,
 			     last_error = LEFT($3, 2000)
 			 WHERE id = $1 AND status = 'processing'`,
-			[Number(eventId), toIsoString(retryAt), String(error?.message || error || 'Unknown error')],
+			[id, toIsoString(retryAt), String(error?.message || error || 'Unknown error')],
 		);
 		return result.rowCount > 0;
 	}

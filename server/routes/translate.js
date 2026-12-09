@@ -47,7 +47,7 @@ router.post({
     const result = await service.translate({ text: body.text, targetLanguage, sourceLanguage });
     return res.json(toResponse(result));
   } catch (error) {
-    return res.status(400).json({ error: error.message || '翻訳に失敗しました' });
+    return res.status(error.statusCode || 400).json({ error: error.message || '翻訳に失敗しました' });
   }
 });
 
