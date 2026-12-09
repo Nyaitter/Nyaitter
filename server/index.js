@@ -65,6 +65,7 @@ const { DecorationsService } = require('./services/DecorationsService');
 const { startPollExpirationScheduler } = require('./services/PollExpirationScheduler');
 const { startConnectInstanceSweeper } = require('./services/ConnectInstanceSweeper');
 const { startRetentionSweeper } = require('./services/RetentionSweeper');
+const { startPostArchiveSweeper } = require('./services/PostArchiveSweeper');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
 const { startAccountRecoveryScheduler } = require('./services/AccountRecoveryScheduler');
@@ -1133,6 +1134,7 @@ let moderationScheduler = null;
 let pollExpirationScheduler = null;
 let connectInstanceSweeper = null;
 let retentionSweeper = null;
+let postArchiveSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
 let postExtractionSweep = null;
@@ -1215,6 +1217,11 @@ async function startServer() {
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
     retentionSweeper = startRetentionSweeper(dbAdapter);
+    if (config.postArchive?.enabled && typeof dbAdapter.archiveColdPostBodies === 'function') {
+        postArchiveSweeper = startPostArchiveSweeper(dbAdapter, {
+            intervalMs: config.postArchive.sweepIntervalMs,
+        });
+    }
     postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter);
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
@@ -1323,6 +1330,8 @@ async function shutdown(signal) {
         scheduledPostPublisher = null;
         retentionSweeper?.stop();
         retentionSweeper = null;
+        postArchiveSweeper?.stop();
+        postArchiveSweeper = null;
         accountRecoveryScheduler?.stop();
         accountRecoveryScheduler = null;
         autoModerationService.stop();

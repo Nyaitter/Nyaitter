@@ -144,6 +144,15 @@ function maximumRangeSetting(label, envNames, configPaths, legacyConfigPaths, fa
   return rangeSetting(label, [], [], fallback, minimum);
 }
 
+function stringSetting(label, envNames, configPaths, fallback, allowed) {
+  const value = readSetting(envNames, configPaths, fallback);
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (allowed.includes(normalized)) return normalized;
+
+  console.warn(`[config] ${label} must be one of ${allowed.join(', ')}; using configured default.`);
+  return fallback;
+}
+
 function exactIntegerSetting(label, envNames, configPaths, fallback, minimum = 0) {
   const value = readSetting(envNames, configPaths, fallback);
   const parsed = parseIntegerRange(value, { minimum });
@@ -868,6 +877,37 @@ const config = {
     memoryCacheMaxHeapMb: envNonNegativeInteger(
       'MEMORY_CACHE_MAX_HEAP_MB',
       get('cache.memoryCacheMaxHeapMb', 256),
+    ),
+  },
+
+  postArchive: {
+    enabled: envBoolean('POST_ARCHIVE_ENABLED', get('postArchive.enabled', false)),
+    readMode: stringSetting(
+      'post archive read mode',
+      ['POST_ARCHIVE_READ_MODE'],
+      ['postArchive.readMode'],
+      'off',
+      ['off', 'shadow', 'archive'],
+    ),
+    coldAfterDays: exactIntegerSetting(
+      'post archive cold after days',
+      ['POST_ARCHIVE_COLD_AFTER_DAYS'],
+      ['postArchive.coldAfterDays'],
+      30,
+      1,
+    ),
+    batchSize: exactIntegerSetting(
+      'post archive batch size',
+      ['POST_ARCHIVE_BATCH_SIZE'],
+      ['postArchive.batchSize'],
+      500,
+      1,
+    ),
+    sweepIntervalMs: durationSetting(
+      'post archive sweep interval',
+      ['POST_ARCHIVE_SWEEP_INTERVAL_MS'],
+      ['postArchive.sweepIntervalMs'],
+      '360min',
     ),
   },
 

@@ -21,6 +21,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
+const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/PostBodyArchive');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
@@ -763,6 +764,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		this.groupDmReadCache = new Map();
 		this.groupDmReadCacheGeneration = 0;
 		this.supportsGroupDmSendIdempotency = true;
+		this.postArchiveStats = {
+			shadowChecks: 0,
+			shadowMismatches: 0,
+			archiveServed: 0,
+		};
+		this._postBodyArchiveStore = null;
+		this._postArchiveUnavailable = false;
 	}
 
 	async connect() {
@@ -3993,6 +4001,119 @@ class PostgresAdapter extends DatabaseAdapter {
 		cache.set(normalizedPostId, { ...cached, [key]: [...users] });
 	}
 
+	_postArchiveStore() {
+		if (!this._postBodyArchiveStore) {
+			this._postBodyArchiveStore = new PostBodyArchiveStore(this.pool);
+		}
+		return this._postBodyArchiveStore;
+	}
+
+	_postArchiveReadMode() {
+		const mode = appConfig.postArchive?.readMode;
+		return mode === 'shadow' || mode === 'archive' ? mode : 'off';
+	}
+
+	_postArchiveActive() {
+		return Boolean(appConfig.postArchive?.enabled) || this._postArchiveReadMode() !== 'off';
+	}
+
+	// 全文の行に対して、アーカイブ側の本文系を影で照合する（shadow）か差し替える（archive）。
+	// アーカイブが無い・壊れている行は PostgreSQL 側の値のまま返す。
+	async _applyPostBodyArchive(rows) {
+		const mode = this._postArchiveReadMode();
+		if (mode === 'off' || this._postArchiveUnavailable || !Array.isArray(rows) || rows.length === 0) {
+			return rows;
+		}
+		const targets = rows.filter((row) => row && row.id != null && row.content !== undefined);
+		if (targets.length === 0) return rows;
+		let bodies;
+		try {
+			bodies = await this._postArchiveStore().getMany(targets.map((row) => row.id));
+		} catch (error) {
+			if (error?.code === '42P01') this._postArchiveUnavailable = true;
+			console.warn('[post-archive] read failed, using PostgreSQL body:', error.message);
+			return rows;
+		}
+		for (const row of targets) {
+			const body = bodies.get(Number(row.id));
+			if (!body) continue;
+			if (mode === 'archive') {
+				row.content = body.content;
+				row.tags = body.tags;
+				row.genres = body.genres;
+				row.attachments = body.attachments;
+				delete row.view_content;
+				delete row.viewContent;
+				this.postArchiveStats.archiveServed += 1;
+			} else {
+				this.postArchiveStats.shadowChecks += 1;
+				const matches = body.content === (row.content || '')
+					&& JSON.stringify(body.tags ?? null) === JSON.stringify(row.tags ?? null)
+					&& JSON.stringify(body.genres ?? null) === JSON.stringify(row.genres ?? null)
+					&& JSON.stringify(body.attachments ?? null) === JSON.stringify(row.attachments ?? null)
+					&& (row.view_content == null || extractViewContent(body.content) === row.view_content);
+				if (!matches) {
+					this.postArchiveStats.shadowMismatches += 1;
+					if (this.postArchiveStats.shadowMismatches <= 5) {
+						console.warn(`[post-archive] shadow mismatch on post ${row.id}`);
+					}
+				}
+			}
+		}
+		return rows;
+	}
+
+	// 本文が変わったポストのアーカイブ側を消す。アーカイブの表が無い DB では何もしない。
+	async _invalidatePostBodyArchive(client, postId) {
+		if (this._postArchiveUnavailable) return;
+		try {
+			await this._postArchiveStore().delete(client, postId);
+		} catch (error) {
+			if (error?.code === '42P01') {
+				this._postArchiveUnavailable = true;
+				return;
+			}
+			throw error;
+		}
+	}
+
+	// 期限を過ぎたポストの本文系をアーカイブへ複製する。PostgreSQL 側は消さない。
+	async archiveColdPostBodies({ limit = null, coldAfterDays = null } = {}) {
+		const cfg = appConfig.postArchive || {};
+		const days = Math.max(1, Math.trunc(Number(coldAfterDays ?? cfg.coldAfterDays)) || 30);
+		const batch = Math.min(5000, Math.max(1, Math.trunc(Number(limit ?? cfg.batchSize)) || 500));
+		if (this._postArchiveUnavailable) return { archived: 0, candidates: 0 };
+		try {
+			return await this._withTransaction(async (client) => {
+				const { rows } = await client.query(
+					`SELECT p.id, p.content, p.tags, p.genres, p.attachments
+					 FROM posts p
+					 WHERE p.created_at < NOW() - ($1 || ' days')::interval
+					   AND p.scheduled_at IS NULL
+					   AND (p.archive_hold_until IS NULL OR p.archive_hold_until <= NOW())
+					   AND NOT EXISTS (SELECT 1 FROM post_body_archive a WHERE a.post_id = p.id)
+					 ORDER BY p.id ASC
+					 LIMIT $2
+					 FOR UPDATE OF p`,
+					[String(days), batch],
+				);
+				let archived = 0;
+				for (let offset = 0; offset < rows.length; offset += BLOCK_MAX_POSTS) {
+					const { stored } = await this._postArchiveStore()
+						.putBatch(client, rows.slice(offset, offset + BLOCK_MAX_POSTS));
+					archived += stored;
+				}
+				return { archived, candidates: rows.length };
+			});
+		} catch (error) {
+			if (error?.code === '42P01') {
+				this._postArchiveUnavailable = true;
+				return { archived: 0, candidates: 0 };
+			}
+			throw error;
+		}
+	}
+
 	async getPostById(id) {
 		if (id == null) return null;
 		const postId = Number(id);
@@ -4009,6 +4130,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE p.id = $1`,
 			[postId],
 		);
+		await this._applyPostBodyArchive(rows);
 		const post = normalizePostRow(rows[0] || null);
 		if (post) {
 			cache?.set(postId, post);
@@ -4041,6 +4163,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				 WHERE p.id = ANY($1::int[])`,
 				[missingIds.slice(offset, offset + 500)],
 			);
+			await this._applyPostBodyArchive(rows);
 			for (const row of rows) {
 				const post = normalizePostRow(row);
 				if (post) {
@@ -4084,6 +4207,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY a.anc_depth`,
 			[rootId, limit],
 		);
+		await this._applyPostBodyArchive(rows);
 		const cache = this._getPostCache();
 		return rows.map((row) => {
 			const post = normalizePostRow(row);
@@ -4131,6 +4255,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					 WHERE p.id = ANY($1::int[])`,
 					[uncachedIds],
 				);
+				await this._applyPostBodyArchive(rows);
 				for (const row of rows) {
 					const post = normalizePostRow(row);
 					if (post) {
@@ -4436,6 +4561,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone'));
 			sets.push(`reply_control = $${values.length}`);
 		}
+		const touchesBody = fields.content !== undefined
+			|| fields.tags !== undefined
+			|| fields.genres !== undefined
+			|| fields.attachments !== undefined;
+		if (touchesBody && this._postArchiveActive()) {
+			values.push(String(Math.max(1, Math.trunc(Number(appConfig.postArchive?.coldAfterDays)) || 30)));
+			sets.push(`archive_hold_until = NOW() + ($${values.length} || ' days')::interval`);
+		}
 		if (sets.length === 0) {
 			return this.getPostById(postId);
 		}
@@ -4452,6 +4585,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				updateValues,
 			);
 			const updated = normalizePostRow(rows[0] || null);
+			if (updated && touchesBody) {
+				await this._invalidatePostBodyArchive(client, postId);
+			}
 			if (updated && fields.tags !== undefined) {
 				await this._adjustUserKeywordAffinitiesForTags(client, existing.user_id, existing.tags, -1);
 				await this._adjustUserKeywordAffinitiesForTags(client, existing.user_id, updated.tags, 1);
@@ -4585,6 +4721,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT * FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
 			[safeLimit],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -4606,6 +4743,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2`,
 			[Number(userId), safeLimit],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -4616,6 +4754,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NOT NULL AND scheduled_at > $2 ORDER BY scheduled_at ASC LIMIT $3 OFFSET $4`,
 			[Number(userId), now, safeLimit, safeOffset],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -4771,6 +4910,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		const { rows } = await this.pool.query(query, values);
+		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow);
 		const posts = normalizedRows.slice(0, normalizedLimit);
 		const ids = posts.map((post) => Number(post.id));
@@ -5485,6 +5625,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY ${orderSql} LIMIT $${limitParam}${offsetSql}`,
 			values,
 		);
+		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow).filter(Boolean);
 		const ids = normalizedRows.slice(0, normalizedLimit).map((post) => Number(post.id));
 		return {
@@ -5689,6 +5830,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			'SELECT * FROM posts WHERE id = ANY($1::int[])',
 			[result.ids],
 		);
+		await this._applyPostBodyArchive(rows);
 		const map = new Map(rows.map((r) => [Number(r.id), normalizePostRow(r)]));
 		return result.ids.map((id) => map.get(id)).filter(Boolean);
 	}
@@ -5846,6 +5988,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE p.id = $1`,
 			[Number(id)],
 		);
+		await this._applyPostBodyArchive(rows);
 		const detail = rows[0];
 		if (!detail) return null;
 		const [metric] = await this.getPostMetricsBatch([Number(id)], currentUserId);
@@ -5910,6 +6053,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			LIMIT $1`,
 			[safeLimit],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -6671,6 +6815,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY pp.created_at DESC`,
 			[Number(userId)],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -6756,6 +6901,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY r.created_at DESC`,
 			[Number(userId)],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
@@ -6851,6 +6997,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 LIMIT $2 OFFSET $3`,
 			[Number(postId), safeLimit, safeOffset],
 		);
+		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	}
 
