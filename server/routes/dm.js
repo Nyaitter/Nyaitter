@@ -1050,9 +1050,13 @@ router.post({
 		}
 
 		const membersToValidate = memberIds.filter((id) => id !== userId);
+		const fetchedTargets = db.getUsersByIds
+			? await db.getUsersByIds(membersToValidate)
+			: await Promise.all(membersToValidate.map((id) => db.getUserById(id)));
+		const targetsById = new Map((fetchedTargets || []).filter(Boolean).map((user) => [Number(user.id), user]));
 		const targetUsers = [];
 		for (const memberId of membersToValidate) {
-			const user = await db.getUserById(memberId);
+			const user = targetsById.get(Number(memberId));
 			if (!user) {
 				return res
 					.status(404)
@@ -1081,15 +1085,16 @@ router.post({
 		}
 
 		const acceptedMembers = [userId];
-		for (const targetUser of targetUsers) {
-			const memberId = targetUser.id;
+		const followResults = await Promise.all(targetUsers.map(async (targetUser) => {
 			const invitationPolicy = targetUser.settings?.dm_invitation || targetUser.settings?.dm_permission || 'require_approval';
-			if (invitationPolicy === 'always' || invitationPolicy === 'allow') {
-				acceptedMembers.push(memberId);
-			} else if (typeof db.isFollowing === 'function' && await db.isFollowing(memberId, userId)) {
-				acceptedMembers.push(memberId);
-			}
-		}
+			if (invitationPolicy === 'always' || invitationPolicy === 'allow') return true;
+			return typeof db.isFollowing === 'function'
+				? Boolean(await db.isFollowing(targetUser.id, userId))
+				: false;
+		}));
+		targetUsers.forEach((targetUser, index) => {
+			if (followResults[index]) acceptedMembers.push(targetUser.id);
+		});
 
 		let dm = await db.createGroupDm({
 			hostId: userId,
@@ -1290,8 +1295,13 @@ router.put({
 					: (Array.isArray(dm.unread?._accepted) ? dm.unread._accepted.slice() : (dm.member || []).slice()))
 					.filter((id) => dm.member.includes(Number(id)));
 				const newlyAddedMemberIds = memberIds.filter((id) => !dm.member.includes(id));
+				const fetchedNewMembers = db.getUsersByIds
+					? await db.getUsersByIds(newlyAddedMemberIds)
+					: await Promise.all(newlyAddedMemberIds.map((id) => db.getUserById(id)));
+				const newMembersById = new Map((fetchedNewMembers || []).filter(Boolean).map((user) => [Number(user.id), user]));
+				const newMemberFollowResults = new Map();
 				for (const newMemberId of newlyAddedMemberIds) {
-					const user = await db.getUserById(newMemberId);
+					const user = newMembersById.get(Number(newMemberId));
 					if (!user) {
 						return res.status(404).json({ error: `User ${newMemberId} not found` });
 					}
@@ -1301,14 +1311,21 @@ router.put({
 							error: `${user.name || 'ユーザー'}はDMの招待を受け付けていません`,
 						});
 					}
+				}
+				await Promise.all(newlyAddedMemberIds.map(async (newMemberId) => {
+					const user = newMembersById.get(Number(newMemberId));
+					const invitationPolicy = user.settings?.dm_invitation || user.settings?.dm_permission || 'require_approval';
 					if (invitationPolicy === 'always' || invitationPolicy === 'allow') {
-						if (!currentAccepted.includes(newMemberId)) {
-							currentAccepted.push(newMemberId);
-						}
-					} else if (typeof db.isFollowing === 'function' && await db.isFollowing(newMemberId, userId)) {
-						if (!currentAccepted.includes(newMemberId)) {
-							currentAccepted.push(newMemberId);
-						}
+						newMemberFollowResults.set(newMemberId, true);
+					} else {
+						newMemberFollowResults.set(newMemberId, typeof db.isFollowing === 'function'
+							? Boolean(await db.isFollowing(newMemberId, userId))
+							: false);
+					}
+				}));
+				for (const newMemberId of newlyAddedMemberIds) {
+					if (newMemberFollowResults.get(newMemberId) && !currentAccepted.includes(newMemberId)) {
+						currentAccepted.push(newMemberId);
 					}
 				}
 
