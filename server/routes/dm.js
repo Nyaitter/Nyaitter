@@ -129,13 +129,15 @@ function serializeDmMember(user) {
 async function appendSystemEvent(req, dmId, actorId, content) {
 	const db = getDbAdapter(req);
 	const message = { id: crypto.randomUUID(), type: 'system', userid: Number(actorId), content, created_at: new Date().toISOString() };
-	const updated = await db.appendToGroupDm(dmId, message, Number(actorId));
-	if (!updated) throw new Error('DM system event could not be saved');
+	const appended = await db.appendToGroupDm(dmId, message, Number(actorId));
+	if (!appended) throw new Error('DM system event could not be saved');
 	const actor = await db.getUserById(actorId);
 	await attachDisplayRanks(db, [actor]);
-	await publishDmMessage(req, updated.member || [], dmId, message, actor ? serializeDmMember(actor) : null);
-	await publishDmUnreadCounts(req, updated.member || [], dmId);
-	return updated;
+	await publishDmMessage(req, appended.member || [], dmId, message, actor ? serializeDmMember(actor) : null);
+	await publishDmUnreadCounts(req, appended.member || [], dmId);
+	// 呼び出し側は応答の組み立てに全履歴を使うため、追記結果ではなく最新の全件を返す。
+	const full = await db.getGroupDm(dmId).catch(() => null);
+	return full || appended;
 }
 
 function invitationEvent(actorId, invitedIds) {
@@ -1541,7 +1543,16 @@ router.post({
 		const updated = await db.appendToGroupDm(dmId, msg, userId, { expectedState: dmState(dm), joinEvent, ...(requestId === undefined ? {} : { requestId: requestId.toLowerCase(), requestHash }) });
 		if (!updated) return res.status(409).json({ error: 'DM changed; reload and retry' });
 		if (updated.idempotencyConflict) return res.status(409).json({ error: 'request_id was already used for a different message' });
-		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeGroupDm(db, updated, userId, { blockedMemberIds }), message: updated.idempotencyReplay });
+		// 送信応答の会話部分は、取得経路と同じ窓形（直近分＋has_more_messages）で返す。
+		// 公式クライアントは送信応答の dm.post を読まず message だけを使うことを確認済み。
+		const serializeSentDm = async () => {
+			if (useWindowMeta) {
+				const meta = await db.getGroupDmWindowMeta(dmId);
+				if (meta) return serializeGroupDmWindow(db, meta, userId, { messageLimit: 30 });
+			}
+			return serializeGroupDm(db, updated, userId, { blockedMemberIds });
+		};
+		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: updated.idempotencyReplay });
 		try {
 			if (joinEvent) await publishDmMessage(req, updated.member || [], dmId, joinEvent, sender ? serializeDmMember(sender) : null);
 			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null);
@@ -1555,7 +1566,7 @@ router.post({
 		}
 
 		res.status(201).json({
-			dm: await serializeGroupDm(db, updated, userId, { blockedMemberIds }),
+			dm: await serializeSentDm(),
 			message: msg,
 		});
 	} catch (err) {

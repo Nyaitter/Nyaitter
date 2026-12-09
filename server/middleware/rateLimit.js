@@ -119,10 +119,15 @@ function createRateLimiter(options = {}) {
 
   const trimStore = (now = Date.now()) => {
     pruneExpiredEntries(now);
-    while (store.size >= maxTrackedKeys) {
-      const oldestKey = store.keys().next().value;
-      if (oldestKey === undefined) break;
-      store.delete(oldestKey);
+    if (store.size < maxTrackedKeys) return;
+    // 上限超過時は失効済みエントリだけを落とす。ブロック中・ウィンドウ内の
+    // エントリを追い出すと、別キーを大量に作るだけで制限を回避できてしまう。
+    // 落とせるものが無ければ一時的に上限を超えて保持する。
+    for (const [key, entry] of store) {
+      if (store.size < maxTrackedKeys) break;
+      if (!entry || (entry.resetTime <= now && (!entry.blockedUntil || entry.blockedUntil <= now))) {
+        store.delete(key);
+      }
     }
   };
 
@@ -152,14 +157,25 @@ function createRateLimiter(options = {}) {
     }
     const now = Date.now();
     const ipKey=`ip:${getClientIp(req)}`;
-    if (options.resolvePrincipal && req.user && !rules?.exempt) {
+    // ユーザー単位の制限は、同じ接続元でアカウントを切り替えると素通りになる。
+    // ユーザーキーで数える場合は接続元キーでも数え、両方に上限を効かせる。
+    const consumeIpBudget = () => {
       let ipEntry=store.get(ipKey);
-      if (ipEntry?.blockedUntil && now<ipEntry.blockedUntil) {res.setHeader('Retry-After',Math.max(1,Math.ceil((ipEntry.blockedUntil-now)/1000)));return res.status(429).json({error:'Too Many Requests'});}
+      if (ipEntry?.blockedUntil && now<ipEntry.blockedUntil) {res.setHeader('Retry-After',Math.max(1,Math.ceil((ipEntry.blockedUntil-now)/1000)));res.status(429).json({error:'Too Many Requests'});return true;}
       if (!ipEntry || now>=ipEntry.resetTime) {if (!ipEntry) trimStore(now);ipEntry={count:0,resetTime:now+windowMs};store.set(ipKey,ipEntry);}
       ipEntry.count++;
-      if (ipEntry.count>max) {res.setHeader('Retry-After',Math.max(1,Math.ceil((ipEntry.resetTime-now)/1000)));return res.status(429).json({error:'Too Many Requests',message:'接続元からのリクエストが多すぎます。'});}
+      if (ipEntry.count>max) {res.setHeader('Retry-After',Math.max(1,Math.ceil((ipEntry.resetTime-now)/1000)));res.status(429).json({error:'Too Many Requests',message:'接続元からのリクエストが多すぎます。'});return true;}
+      return false;
+    };
+    let ipCounted = false;
+    if (options.resolvePrincipal && req.user && !rules?.exempt) {
+      if (consumeIpBudget()) return;
+      ipCounted = true;
     }
     const key = options.resolvePrincipal && (!req.user || rules?.exempt)?ipKey:keyGenerator(req);
+    if (!ipCounted && key !== ipKey && key.startsWith('user:')) {
+      if (consumeIpBudget()) return;
+    }
     let entry = store.get(key);
 
     // 継続的過剰リクエストによる一時ブロック判定

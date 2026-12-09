@@ -11,8 +11,9 @@ const router = api.createRouter({
 });
 
 const reportRateLimiter = createRateLimiter(config.rateLimit.reportCreate);
+const reportActionLimiter = createRateLimiter(config.rateLimit.reportAction);
 
-router.post({path:'/:id/trust-retract',summary:'報告による利用状態への影響を取消',auth:'admin'},requireAuth,requireAdmin,async(req,res)=>{
+router.post({path:'/:id/trust-retract',summary:'報告による利用状態への影響を取消',auth:'admin'},requireAuth,requireAdmin,reportActionLimiter,async(req,res)=>{
   const reportId=Number(req.params.id); const {userId,targetKind,targetId,reporterId,reason}=req.body || {};
   const validId=id=>typeof id==='number' && Number.isSafeInteger(id) && id>0;
   if (!Number.isSafeInteger(reportId) || reportId<=0 || [userId,targetId,reporterId].some(id=>id!=null && !validId(id))
@@ -254,7 +255,7 @@ router.patch({
   path: '/:id',
   summary: '通報の審査ステータス更新・処置実行',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, reportActionLimiter, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;
@@ -273,7 +274,7 @@ router.post({
   path: '/:id/resolve',
   summary: '通報・申請の対応完了',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, reportActionLimiter, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;
@@ -303,7 +304,7 @@ router.post({
   path: '/direct',
   summary: '直接モデレート',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, reportActionLimiter, async (req, res) => {
   try {
     const service = getModerationService(req);
     if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
@@ -336,7 +337,7 @@ router.post({
   path: '/:id/undo',
   summary: '対応済みリクエストの対応取り消し',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, reportActionLimiter, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;

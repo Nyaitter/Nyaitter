@@ -905,8 +905,15 @@ class PostgresAdapter extends DatabaseAdapter {
 	async importDataSnapshot(snapshot, options = {}) {
 		if (!this.pool) throw new Error('PostgreSQL adapter is not connected');
 		const result = await importPostgresSnapshot(this.pool, normalizeSnapshot(snapshot), options);
-		// 移行で入れ替えた group_dms に合わせて、メッセージ別テーブルを作り直す。
+		// メッセージ別テーブルは書き込み側の正なので、スナップショットに含まれて
+		// 投入済みなら作り直さない。テーブル分が無い古いスナップショットだけ、
+		// 移行で入れ替えた group_dms に合わせて post から作り直す。
 		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows: existingMessages } = await this.pool.query('SELECT 1 FROM group_dm_messages LIMIT 1');
+			if (existingMessages.length > 0) {
+				this._clearGroupDmReadCache();
+				return result;
+			}
 			await this.pool.query('DELETE FROM group_dm_messages');
 			await this.pool.query(
 				`INSERT INTO group_dm_messages (dm_id, seq, message_id, sender_id, body)
@@ -918,6 +925,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				          CASE WHEN jsonb_typeof(g.post) = 'array' THEN g.post ELSE '[]'::jsonb END
 				        ) WITH ORDINALITY AS elem(value, ord)`,
 			);
+			// 作り直したテーブルに合わせて集約カラムも揃える（列が無い移行先では失敗させない）。
+			await this.pool.query(
+				`UPDATE group_dms
+				    SET message_count = (SELECT COUNT(*)::int FROM group_dm_messages m WHERE m.dm_id = group_dms.id),
+				        latest_message = (SELECT m.body FROM group_dm_messages m WHERE m.dm_id = group_dms.id ORDER BY m.seq DESC LIMIT 1)`,
+			).catch(() => {});
 		}
 		this._clearGroupDmReadCache();
 		return result;
@@ -1999,24 +2012,47 @@ class PostgresAdapter extends DatabaseAdapter {
 					 FOR UPDATE`,
 				[userId],
 			);
+			const gdmTableReady = await this._groupDmMessagesTableReady(client);
 			for (const group of groupRows) {
 				const members = (group.member || []).map(Number).filter((id) => id !== Number(userId));
 				if (members.length === 0) {
 					await client.query('DELETE FROM group_dms WHERE id = $1', [group.id]);
 					continue;
 				}
-				const rawPost = Array.isArray(group.post) ? group.post : parseJsonSafe(group.post, []);
+				// テーブルが正の環境では履歴をテーブルから読む。post 列は全置換の
+				// 機会に合わせて更新し、集約カラムも実件数に揃える。
+				let rawPost;
+				if (gdmTableReady) {
+					const { rows: bodyRows } = await client.query(
+						'SELECT body FROM group_dm_messages WHERE dm_id = $1 ORDER BY seq',
+						[group.id],
+					);
+					rawPost = bodyRows.map((row) => row.body);
+				} else {
+					rawPost = Array.isArray(group.post) ? group.post : parseJsonSafe(group.post, []);
+				}
 				const messages = rawPost.filter((message) => Number(message?.userid) !== Number(userId));
 				const unread = { ...(typeof group.unread === 'object' && group.unread !== null ? group.unread : parseJsonSafe(group.unread, {})) };
 				if (Array.isArray(unread._accepted)) unread._accepted = unread._accepted.filter((id) => Number(id) !== Number(userId));
 				delete unread[String(userId)];
 				const hostId = Number(group.host_id) === Number(userId) ? members[0] : Number(group.host_id);
-				await client.query(
-					`UPDATE group_dms
-					 SET host_id = $2, member = $3::int[], post = $4::jsonb, unread = $5::jsonb
-					 WHERE id = $1`,
-					[group.id, hostId, members, JSON.stringify(messages), JSON.stringify(unread)],
-				);
+				if (gdmTableReady) {
+					await client.query(
+						`UPDATE group_dms
+						 SET host_id = $2, member = $3::int[], post = $4::jsonb, unread = $5::jsonb,
+						     message_count = $6, latest_message = $7::jsonb
+						 WHERE id = $1`,
+						[group.id, hostId, members, JSON.stringify(messages), JSON.stringify(unread),
+							messages.length, messages.length > 0 ? JSON.stringify(messages[messages.length - 1]) : null],
+					);
+				} else {
+					await client.query(
+						`UPDATE group_dms
+						 SET host_id = $2, member = $3::int[], post = $4::jsonb, unread = $5::jsonb
+						 WHERE id = $1`,
+						[group.id, hostId, members, JSON.stringify(messages), JSON.stringify(unread)],
+					);
+				}
 				await this._syncGroupDmMessages(client, group.id, messages);
 			}
 
@@ -7656,6 +7692,19 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getGroupDm(dmId) {
 		if (!dmId) return null;
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = await this.pool.query(
+				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version, message_count, latest_message
+				   FROM group_dms WHERE id = $1 LIMIT 1`,
+				[String(dmId)],
+			);
+			if (!rows[0]) return null;
+			const { rows: msgRows } = await this.pool.query(
+				'SELECT body FROM group_dm_messages WHERE dm_id = $1 ORDER BY seq',
+				[String(dmId)],
+			);
+			return normalizeGroupDmRow({ ...rows[0], post: msgRows.map((row) => row.body) });
+		}
 		const { rows } = await this.pool.query(
 			'SELECT * FROM group_dms WHERE id = $1 LIMIT 1',
 			[String(dmId)],
@@ -7690,10 +7739,13 @@ class PostgresAdapter extends DatabaseAdapter {
 			});
 		}
 		let row;
+		const totalCountExpr = await this._groupDmMessagesTableReady(this.pool)
+			? '(SELECT COUNT(*)::int FROM group_dm_messages WHERE dm_id = group_dms.id)'
+			: 'jsonb_array_length(post)';
 		try {
 			({ rows: [row] } = await this.pool.query(
 				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version,
-				        message_count, jsonb_array_length(post) AS total_count
+				        message_count, ${totalCountExpr} AS total_count
 				   FROM group_dms WHERE id = $1 LIMIT 1`,
 				[String(dmId)],
 			));
@@ -7701,7 +7753,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (!isMissingGroupDmSummaryColumn(error)) throw error;
 			({ rows: [row] } = await this.pool.query(
 				`SELECT id, host_id, title, icon_data, member, unread, time, created_at, state_version,
-				        jsonb_array_length(post) AS total_count
+				        ${totalCountExpr} AS total_count
 				   FROM group_dms WHERE id = $1 LIMIT 1`,
 				[String(dmId)],
 			));
@@ -7735,13 +7787,26 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 全メッセージの userid 値（重複あり、順序保持）を返す。著者集合の判定用。
 	// start/end 指定時はその範囲（両端含む）の分だけを返す。
 	async getGroupDmAuthorIds(dmId, start = null, end = null) {
-		let path = '$[*].userid';
+		let range = null;
 		if (start != null && end != null) {
 			const s = Math.max(0, Math.floor(Number(start)) || 0);
 			const e = Math.floor(Number(end));
 			if (!Number.isFinite(e) || e < s) return [];
-			path = `$[${s} to ${e}].userid`;
+			range = { s, e };
 		}
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = range
+				? await this.pool.query(
+					'SELECT array_agg(sender_id ORDER BY seq) FILTER (WHERE sender_id IS NOT NULL) AS ids FROM group_dm_messages WHERE dm_id = $1 AND seq >= $2 AND seq <= $3',
+					[String(dmId), range.s, range.e],
+				)
+				: await this.pool.query(
+					'SELECT array_agg(sender_id ORDER BY seq) FILTER (WHERE sender_id IS NOT NULL) AS ids FROM group_dm_messages WHERE dm_id = $1',
+					[String(dmId)],
+				);
+			return Array.isArray(rows[0]?.ids) ? rows[0].ids : [];
+		}
+		const path = range ? `$[${range.s} to ${range.e}].userid` : '$[*].userid';
 		const { rows } = await this.pool.query(
 			`SELECT jsonb_path_query_array(post, '${path}') AS ids FROM group_dms WHERE id = $1`,
 			[String(dmId)],
@@ -7879,7 +7944,13 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		values.push(String(dmId));
 		let condition = '';
-		if (expectedPost !== undefined) { values.push(JSON.stringify(expectedPost)); condition += ` AND post = $${values.length}::jsonb`; }
+		const expectedPostFromTable = expectedPost !== undefined && await this._groupDmMessagesTableReady(this.pool);
+		if (expectedPost !== undefined) {
+			values.push(JSON.stringify(expectedPost));
+			condition += expectedPostFromTable
+				? ` AND COALESCE((SELECT jsonb_agg(body ORDER BY seq) FROM group_dm_messages WHERE dm_id = $${i}), '[]'::jsonb) = $${values.length}::jsonb`
+				: ` AND post = $${values.length}::jsonb`;
+		}
 		if (expectedState) {
 			values.push(Number(expectedState.host_id), expectedState.member, JSON.stringify(expectedState.accepted));
 			condition += ` AND host_id = $${values.length - 2} AND member = $${values.length - 1}::int[] AND COALESCE(unread->'_accepted', to_jsonb(member)) = $${values.length}::jsonb`;
@@ -7898,10 +7969,59 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 		this._clearGroupDmReadCache();
 		if (!rows[0]) return null;
+		// テーブルが正の環境では、post 列でなくテーブルから組み立てた行を返す。
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			return this.getGroupDm(dmId);
+		}
 		return normalizeGroupDmRow(rows[0]);
 	}
 
 	async editGroupDmMessage(dmId, messageId, userId, content) {
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			return this._editGroupDmMessageFromTable(dmId, messageId, userId, content);
+		}
+		return this._editGroupDmMessageLegacy(dmId, messageId, userId, content);
+	}
+
+	// メッセージ別テーブルを正とする編集経路。全履歴は読まず、対象の行だけを書き換える。
+	async _editGroupDmMessageFromTable(dmId, messageId, userId, content) {
+		const result = await this._withTransaction(async (client) => {
+			const { rows } = await client.query('SELECT member, unread FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
+			const row = rows[0];
+			if (!row) return { error: 'not_found' };
+			if (!(row.member || []).map(Number).includes(Number(userId))) return { error: 'forbidden' };
+			const unread = typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {});
+			const accepted = Array.isArray(unread._accepted) ? unread._accepted : row.member;
+			if (!accepted.map(Number).includes(Number(userId))) return { error: 'forbidden' };
+			const { rows: msgRows } = await client.query(
+				'SELECT seq, body FROM group_dm_messages WHERE dm_id = $1 AND message_id = $2 ORDER BY seq LIMIT 1',
+				[String(dmId), String(messageId)],
+			);
+			if (!msgRows[0]) return { error: 'not_found' };
+			const message = msgRows[0].body;
+			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
+			const edited = { ...message, content, edited_at: new Date().toISOString() };
+			await client.query(
+				'UPDATE group_dm_messages SET body = $3::jsonb WHERE dm_id = $1 AND seq = $2',
+				[String(dmId), msgRows[0].seq, JSON.stringify(edited)],
+			);
+			// 最終メッセージの編集では集約カラムも合わせる。世代は従来どおり
+			// 編集ごとに進める（トリガーは集約列の変化では進めないため明示加算）。
+			const { rows: tailRows } = await client.query(
+				'SELECT body FROM group_dm_messages WHERE dm_id = $1 ORDER BY seq DESC LIMIT 1',
+				[String(dmId)],
+			);
+			await client.query(
+				'UPDATE group_dms SET latest_message = $2::jsonb, state_version = state_version + 1 WHERE id = $1',
+				[String(dmId), JSON.stringify(tailRows[0]?.body ?? null)],
+			);
+			return { message: edited, member: row.member.filter((id) => accepted.map(Number).includes(Number(id))) };
+		});
+		this._clearGroupDmReadCache();
+		return result;
+	}
+
+	async _editGroupDmMessageLegacy(dmId, messageId, userId, content) {
 		const result = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT * FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
 			const row = rows[0];
@@ -7930,6 +8050,85 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async appendToGroupDm(dmId, message, senderId = null, options = undefined) {
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			return this._appendToGroupDmTable(dmId, message, senderId, options);
+		}
+		return this._appendToGroupDmLegacy(dmId, message, senderId, options);
+	}
+
+	// メッセージ別テーブルを正とする追記経路。全履歴は読まず、メタ列の行ロックで
+	// 採番し、新しい行だけを挿入する。message_count はテーブル側の最大 seq から
+	// 導き直すため、集約カラムがずれていてもここで揃う。
+	async _appendToGroupDmTable(dmId, message, senderId = null, options = undefined) {
+		const result = await this._withTransaction(async (client) => {
+			const { rows: existingRows } = await client.query(
+				'SELECT host_id, title, icon_data, member, unread, time, created_at, state_version, latest_message FROM group_dms WHERE id = $1 FOR UPDATE',
+				[String(dmId)],
+			);
+			const row = existingRows[0];
+			if (!row) return null;
+
+			const unread = { ...(typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {})) };
+			const members = (row.member || []).map(Number);
+			const accepted = Array.isArray(unread._accepted) ? unread._accepted.map(Number) : members;
+			if (options?.requestId != null && members.includes(Number(senderId))) {
+				const { rows } = await client.query('SELECT request_hash, response_message FROM group_dm_send_requests WHERE dm_id = $1 AND sender_id = $2 AND request_id = $3', [String(dmId), Number(senderId), options.requestId]);
+				if (rows[0]) {
+					if (rows[0].request_hash !== options.requestHash) return { idempotencyConflict: true };
+					return { ...normalizeGroupDmRow({ ...row, id: String(dmId) }, senderId), idempotencyReplay: rows[0].response_message };
+				}
+			}
+			if (options) {
+				const expected = options.expectedState;
+				if (!expected || !members.includes(Number(senderId)) || String(row.state_version) !== String(expected.state_version) || Number(row.host_id) !== Number(expected.host_id) || JSON.stringify(members) !== JSON.stringify(expected.member) || JSON.stringify(accepted) !== JSON.stringify(expected.accepted)) return null;
+				if (!accepted.includes(Number(senderId))) {
+					if (!options.joinEvent) return null;
+					unread._accepted = [...accepted, Number(senderId)];
+				} else if (options.joinEvent) return null;
+			}
+			const time = message.time ? toIsoString(message.time) : new Date().toISOString();
+			const appended = options?.joinEvent ? [options.joinEvent, message] : [message];
+			const { rows: seqRows } = await client.query(
+				'SELECT COALESCE(MAX(seq), -1) AS max_seq FROM group_dm_messages WHERE dm_id = $1',
+				[String(dmId)],
+			);
+			const baseSeq = Number(seqRows[0]?.max_seq ?? -1) + 1;
+			await this._insertGroupDmMessages(client, dmId, baseSeq, appended);
+
+			if (senderId !== null) {
+				unread[String(senderId)] = 0;
+				for (const memberId of row.member || []) {
+					const normalizedMemberId = Number(memberId);
+					if (normalizedMemberId === Number(senderId)) continue;
+					const key = String(normalizedMemberId);
+					unread[key] = Number(unread[key] || 0) + appended.length;
+				}
+			}
+
+			// 世代は従来どおり追記ごとに1つ進める。トリガーは post / time の変化で
+			// 進める作りだが、この経路では post を書かず time が前回と同値になり得る
+			// ため、明示的に加算して進み幅を一致させる。
+			const { rows } = await client.query(
+				`UPDATE group_dms
+				 SET message_count = $2,
+				     latest_message = $3::jsonb,
+				     time = $4,
+				     unread = $5::jsonb,
+				     state_version = state_version + 1
+				 WHERE id = $1
+				 RETURNING host_id, title, icon_data, member, unread, time, created_at, state_version, message_count, latest_message`,
+				[String(dmId), baseSeq + appended.length, JSON.stringify(message), time, JSON.stringify(unread)],
+			);
+			if (options?.requestId != null) {
+				await client.query('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, request_hash, response_message) VALUES ($1, $2, $3, $4, $5::jsonb)', [String(dmId), Number(senderId), options.requestId, options.requestHash, JSON.stringify(message)]);
+			}
+			return normalizeGroupDmRow({ ...rows[0], id: String(dmId) }, senderId);
+		});
+		this._clearGroupDmReadCache();
+		return result;
+	}
+
+	async _appendToGroupDmLegacy(dmId, message, senderId = null, options = undefined) {
 		const result = await this._withTransaction(async (client) => {
 			const { rows: existingRows } = await client.query(
 				'SELECT * FROM group_dms WHERE id = $1 FOR UPDATE',

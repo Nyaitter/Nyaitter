@@ -139,14 +139,21 @@ async function recomputeDerivedColumns(client, clientColumns) {
     if (assignments.length) await client.query(`UPDATE posts SET ${assignments.join(', ')}`);
   }
   const groupDmColumns = clientColumns.get('group_dms');
+  // メッセージ別テーブルがある移行先では、集約カラムはテーブルの実件数から導く。
+  const groupDmFromTable = clientColumns.has('group_dm_messages');
   if (groupDmColumns?.has('message_count') && groupDmColumns.has('latest_message')) {
-    await client.query(
-      `UPDATE group_dms
-          SET message_count = COALESCE(jsonb_array_length(post), 0),
-              latest_message = CASE WHEN COALESCE(jsonb_array_length(post), 0) > 0 THEN post -> -1 ELSE NULL END`,
+    await client.query(groupDmFromTable
+      ? `UPDATE group_dms
+            SET message_count = (SELECT COUNT(*)::int FROM group_dm_messages m WHERE m.dm_id = group_dms.id),
+                latest_message = (SELECT m.body FROM group_dm_messages m WHERE m.dm_id = group_dms.id ORDER BY m.seq DESC LIMIT 1)`
+      : `UPDATE group_dms
+            SET message_count = COALESCE(jsonb_array_length(post), 0),
+                latest_message = CASE WHEN COALESCE(jsonb_array_length(post), 0) > 0 THEN post -> -1 ELSE NULL END`,
     );
   } else if (groupDmColumns?.has('message_count')) {
-    await client.query('UPDATE group_dms SET message_count = COALESCE(jsonb_array_length(post), 0)');
+    await client.query(groupDmFromTable
+      ? 'UPDATE group_dms SET message_count = (SELECT COUNT(*)::int FROM group_dm_messages m WHERE m.dm_id = group_dms.id)'
+      : 'UPDATE group_dms SET message_count = COALESCE(jsonb_array_length(post), 0)');
   }
 }
 
