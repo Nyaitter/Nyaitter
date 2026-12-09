@@ -25,7 +25,7 @@ const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/Pos
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
-const { createAffinityAccumulator, normalizeAffinityTags, summarizeAffinityDiff } = require('../../../utils/affinityRecompute');
+const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
@@ -4188,141 +4188,149 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 親和度を現在の投稿・いいね・スター・「興味なし」から再導出して置き換える。
+	// 集計は SQL 側で行い、投稿や反応をメモリに載せない。
 	// 加算規則は通常経路と同一で、削除済み投稿への反応や消えた投稿の分は残らない。
 	async recomputeUserAffinities({ dryRun = false } = {}) {
-		const toMs = (value) => {
-			const time = new Date(value).getTime();
-			return Number.isFinite(time) ? time : 0;
-		};
-		const acc = createAffinityAccumulator();
-
-		// 反応のある投稿だけを索引化する（全投稿をメモリに載せない）。
-		const reactedPostIds = new Set();
-		for (const table of ['likes', 'stars', 'post_feedback']) {
-			let lastPostId = '0';
-			for (;;) {
-				const { rows } = await this.pool.query(
-					`SELECT post_id FROM ${table} WHERE post_id > $1::bigint GROUP BY post_id ORDER BY post_id LIMIT 5000`,
-					[lastPostId],
-				);
-				if (rows.length === 0) break;
-				for (const row of rows) reactedPostIds.add(String(row.post_id));
-				lastPostId = String(rows[rows.length - 1].post_id);
-			}
-		}
-
-		const postIndex = new Map();
-		{
-			let lastId = '0';
-			for (;;) {
-				const { rows } = await this.pool.query(
-					'SELECT id, user_id, tags, genres, created_at, view_content, content FROM posts WHERE id > $1::bigint ORDER BY id LIMIT 2000',
-					[lastId],
-				);
-				if (rows.length === 0) break;
-				for (const row of rows) {
-					acc.add(row.user_id, row.tags, row.genres, 1, toMs(row.created_at));
-					const postId = String(row.id);
-					if (reactedPostIds.has(postId)) {
-						const tags = normalizeAffinityTags(row.tags);
-						postIndex.set(postId, {
-							tags,
-							genres: row.genres,
-							// タグが無い投稿への「興味なし」は通常経路と同じく本文から抽出する。
-							fallbackText: tags.length === 0 ? (row.view_content || row.content || '') : null,
-						});
-					}
-				}
-				lastId = String(rows[rows.length - 1].id);
-			}
-		}
-
-		const scanReactions = async (table, delta, feedbackOnly = false) => {
-			let lastUserId = -1;
-			let lastPostId = '0';
-			for (;;) {
-				const { rows } = await this.pool.query(
-					`SELECT user_id, post_id, created_at FROM ${table}
-					 WHERE (user_id, post_id) > ($1, $2::bigint)${feedbackOnly ? " AND kind = 'not_interested'" : ''}
-					 ORDER BY user_id, post_id LIMIT 5000`,
-					[lastUserId, lastPostId],
-				);
-				if (rows.length === 0) break;
-				for (const row of rows) {
-					const post = postIndex.get(String(row.post_id));
-					if (!post) continue;
-					const at = toMs(row.created_at);
-					if (feedbackOnly && post.tags.length === 0 && post.fallbackText != null) {
-						const extracted = normalizeAffinityTags(await extractPostKeywords(post.fallbackText));
-						acc.addWithTags(row.user_id, extracted, post.genres, delta, at);
-					} else {
-						acc.addWithTags(row.user_id, post.tags, post.genres, delta, at);
-					}
-				}
-				lastUserId = Number(rows[rows.length - 1].user_id);
-				lastPostId = String(rows[rows.length - 1].post_id);
-			}
-		};
-		await scanReactions('likes', 1);
-		await scanReactions('stars', 3);
-		await scanReactions('post_feedback', -15, true);
-
-		const derived = acc.build();
-
-		const readCurrent = async (table, keyColumn) => {
-			const map = new Map();
-			const { rows } = await this.pool.query(`SELECT user_id, ${keyColumn} AS key, score FROM ${table}`);
-			for (const row of rows) {
-				if (!map.has(Number(row.user_id))) map.set(Number(row.user_id), new Map());
-				map.get(Number(row.user_id)).set(String(row.key), Number(row.score) || 0);
-			}
-			return map;
-		};
-
-		const keywordCurrent = await readCurrent('user_keyword_affinities', 'keyword');
-		const genreCurrent = await readCurrent('user_genre_affinities', 'genre');
-		const summary = {
-			dryRun: Boolean(dryRun),
-			keyword: summarizeAffinityDiff(keywordCurrent, derived.keyword),
-			genre: summarizeAffinityDiff(genreCurrent, derived.genre),
-		};
-		if (dryRun) return summary;
-
-		const insertAll = async (client, table, keyColumn, next) => {
-			await client.query(`DELETE FROM ${table}`);
-			const userIds = [];
-			const keys = [];
-			const scores = [];
-			const updatedAts = [];
-			for (const [userId, perUser] of next) {
-				for (const [key, entry] of perUser) {
-					userIds.push(userId);
-					keys.push(key);
-					scores.push(entry.score);
-					updatedAts.push(new Date(entry.updatedAt || Date.now()).toISOString());
-				}
-			}
-			const chunkSize = 5000;
-			for (let i = 0; i < userIds.length; i += chunkSize) {
+		const client = await this.pool.connect();
+		try {
+			await client.query('BEGIN');
+			await client.query(
+				'CREATE TEMP TABLE _affinity_contrib (kind text, user_id int, key text, delta numeric, at timestamptz) ON COMMIT DROP',
+			);
+			const postTagKeys = `SELECT DISTINCT p.id, p.user_id, t AS key, p.created_at AS at
+				FROM posts p, jsonb_array_elements_text(COALESCE(p.tags, '[]'::jsonb)) t`;
+			const postGenreKeys = `SELECT DISTINCT id, user_id, key, at FROM (
+					SELECT p.id, p.user_id, g->>'id' AS key, p.created_at AS at
+					FROM posts p, jsonb_array_elements(COALESCE(p.genres, '[]'::jsonb)) g
+					WHERE g->>'id' IS NOT NULL
+					UNION ALL
+					SELECT p.id, p.user_id, (g->>'id') || '/' || (m->>'id') AS key, p.created_at AS at
+					FROM posts p, jsonb_array_elements(COALESCE(p.genres, '[]'::jsonb)) g,
+						jsonb_array_elements(COALESCE(g->'minis', '[]'::jsonb)) m
+					WHERE g->>'id' IS NOT NULL AND m->>'id' IS NOT NULL
+				) genre_keys`;
+			// 投稿ごとのキーは一度だけ展開して使い回す。
+			await client.query(
+				'CREATE TEMP TABLE _post_keys (post_id bigint, author_id int, kind text, key text, at timestamptz) ON COMMIT DROP',
+			);
+			await client.query(
+				`INSERT INTO _post_keys (post_id, author_id, kind, key, at)
+				 SELECT id, user_id, 'keyword', key, at FROM (${postTagKeys}) tag_keys`,
+			);
+			await client.query(
+				`INSERT INTO _post_keys (post_id, author_id, kind, key, at)
+				 SELECT id, user_id, 'genre', key, at FROM (${postGenreKeys}) genre_key_rows`,
+			);
+			await client.query('CREATE INDEX _post_keys_post_id_idx ON _post_keys (post_id)');
+			await client.query(
+				`INSERT INTO _affinity_contrib (kind, user_id, key, delta, at)
+				 SELECT kind, author_id, key, COUNT(*)::numeric, MAX(at) FROM _post_keys GROUP BY kind, author_id, key`,
+			);
+			const insertContrib = async (kind, sourceSql, deltaExpr) => {
 				await client.query(
-					`INSERT INTO ${table} (user_id, ${keyColumn}, score, updated_at)
-					 SELECT * FROM unnest($1::int[], $2::text[], $3::numeric[], $4::timestamptz[])`,
-					[
-						userIds.slice(i, i + chunkSize),
-						keys.slice(i, i + chunkSize),
-						scores.slice(i, i + chunkSize),
-						updatedAts.slice(i, i + chunkSize),
-					],
+					`INSERT INTO _affinity_contrib (kind, user_id, key, delta, at)
+					 SELECT $1, s.user_id, k.key, ${deltaExpr}, MAX(s.at)
+					 FROM _post_keys k JOIN (${sourceSql}) s ON s.post_id = k.post_id
+					 WHERE k.kind = $1
+					 GROUP BY s.user_id, k.key`,
+					[kind],
 				);
+			};
+			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM likes', 'COUNT(*)::numeric');
+			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM likes', 'COUNT(*)::numeric');
+			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM stars', '(3 * COUNT(*))::numeric');
+			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM stars', '(3 * COUNT(*))::numeric');
+			await insertContrib('keyword', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
+			await insertContrib('genre', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
+
+			// タグが無い投稿への「興味なし」は通常経路と同じく本文から抽出する（対象は少数）。
+			const { rows: taglessFeedback } = await client.query(
+				`SELECT pf.user_id, pf.created_at, p.view_content, p.content, p.genres
+				 FROM post_feedback pf JOIN posts p ON p.id = pf.post_id
+				 WHERE pf.kind = 'not_interested'
+				   AND jsonb_array_length(COALESCE(p.tags, '[]'::jsonb)) = 0`,
+			);
+			for (const row of taglessFeedback) {
+				const extracted = normalizeAffinityTags(await extractPostKeywords(row.view_content || row.content || ''));
+				for (const tag of extracted) {
+					await client.query(
+						"INSERT INTO _affinity_contrib (kind, user_id, key, delta, at) VALUES ('keyword', $1, $2, -15, $3)",
+						[Number(row.user_id), tag, row.created_at],
+					);
+				}
+				for (const key of genreAffinityKeys(row.genres)) {
+					await client.query(
+						"INSERT INTO _affinity_contrib (kind, user_id, key, delta, at) VALUES ('genre', $1, $2, -15, $3)",
+						[Number(row.user_id), key, row.created_at],
+					);
+				}
 			}
-		};
-		await this._withTransaction(async (client) => {
-			await insertAll(client, 'user_keyword_affinities', 'keyword', derived.keyword);
-			await insertAll(client, 'user_genre_affinities', 'genre', derived.genre);
-		});
-		this._affinityCache?.clear();
-		this._genreAffinityCache?.clear();
-		return summary;
+
+			await client.query(
+				`CREATE TEMP TABLE _affinity_derived (kind text, user_id int, key text, score numeric, updated_at timestamptz) ON COMMIT DROP`,
+			);
+			await client.query(
+				`INSERT INTO _affinity_derived
+				 SELECT kind, user_id, key, SUM(delta), MAX(at) FROM _affinity_contrib
+				 GROUP BY kind, user_id, key HAVING SUM(delta) > 0`,
+			);
+
+			const diffFor = async (table, keyColumn, kind) => {
+				const { rows } = await client.query(
+					`SELECT
+						(SELECT COUNT(*)::int FROM ${table}) AS rows_before,
+						(SELECT COUNT(*)::int FROM _affinity_derived WHERE kind = $1) AS rows_after,
+						(SELECT COUNT(*)::int FROM _affinity_derived d WHERE d.kind = $1
+							AND NOT EXISTS (SELECT 1 FROM ${table} c WHERE c.user_id = d.user_id AND c.${keyColumn} = d.key)) AS added,
+						(SELECT COUNT(*)::int FROM ${table} c WHERE NOT EXISTS
+							(SELECT 1 FROM _affinity_derived d WHERE d.kind = $1 AND d.user_id = c.user_id AND d.key = c.${keyColumn})) AS removed,
+						(SELECT COUNT(*)::int FROM _affinity_derived d JOIN ${table} c
+							ON c.user_id = d.user_id AND c.${keyColumn} = d.key WHERE d.kind = $1 AND c.score <> d.score) AS changed,
+						(SELECT COALESCE(MAX(score), 0) FROM ${table}) AS max_before,
+						(SELECT COALESCE(MAX(score), 0) FROM _affinity_derived WHERE kind = $1) AS max_after`,
+					[kind],
+				);
+				const row = rows[0];
+				return {
+					rowsBefore: row.rows_before,
+					rowsAfter: row.rows_after,
+					added: row.added,
+					removed: row.removed,
+					changed: row.changed,
+					maxScoreBefore: Number(row.max_before) || 0,
+					maxScoreAfter: Number(row.max_after) || 0,
+				};
+			};
+			const summary = {
+				dryRun: Boolean(dryRun),
+				keyword: await diffFor('user_keyword_affinities', 'keyword', 'keyword'),
+				genre: await diffFor('user_genre_affinities', 'genre', 'genre'),
+			};
+
+			if (dryRun) {
+				await client.query('ROLLBACK');
+				return summary;
+			}
+			await client.query('DELETE FROM user_keyword_affinities');
+			await client.query(
+				`INSERT INTO user_keyword_affinities (user_id, keyword, score, updated_at)
+				 SELECT user_id, key, score, COALESCE(updated_at, NOW()) FROM _affinity_derived WHERE kind = 'keyword'`,
+			);
+			await client.query('DELETE FROM user_genre_affinities');
+			await client.query(
+				`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
+				 SELECT user_id, key, score, COALESCE(updated_at, NOW()) FROM _affinity_derived WHERE kind = 'genre'`,
+			);
+			await client.query('COMMIT');
+			this._affinityCache?.clear();
+			this._genreAffinityCache?.clear();
+			return summary;
+		} catch (error) {
+			try { await client.query('ROLLBACK'); } catch (_) { /* 接続側の失敗時は無視する */ }
+			throw error;
+		} finally {
+			client.release();
+		}
 	}
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null, client = null } = {}) {

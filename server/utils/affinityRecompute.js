@@ -31,20 +31,22 @@ function createAffinityAccumulator() {
 		perUser.set(key, current);
 	};
 
-	const addNormalized = (userId, tags, genres, delta, atMs) => {
+	const addDerived = (userId, tags, genreKeys, delta, atMs) => {
 		const uid = Number(userId);
 		if (!Number.isInteger(uid)) return;
 		for (const tag of tags || []) addTo(keyword, uid, tag, delta, atMs);
-		for (const key of genreAffinityKeys(genres)) addTo(genre, uid, key, delta, atMs);
+		for (const key of genreKeys || []) addTo(genre, uid, key, delta, atMs);
 	};
 
 	return {
 		add(userId, tags, genres, delta, atMs) {
-			addNormalized(userId, normalizeAffinityTags(tags), genres, delta, atMs);
+			addDerived(userId, normalizeAffinityTags(tags), genreAffinityKeys(genres), delta, atMs);
 		},
 		addWithTags(userId, normalizedTags, genres, delta, atMs) {
-			addNormalized(userId, normalizedTags, genres, delta, atMs);
+			addDerived(userId, normalizedTags, genreAffinityKeys(genres), delta, atMs);
 		},
+		// タグとジャンルキーが正規化済みのときに使う（投稿単位で使い回す）。
+		addDerived,
 		build() {
 			const finalize = (store) => {
 				const result = new Map();
