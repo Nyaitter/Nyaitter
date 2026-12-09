@@ -654,10 +654,6 @@ router.get({
 			}
 		}
 
-		if (targetGroups === null && typeof db.getUserGroups === 'function') {
-			targetGroups = await getAllActiveUserGroups(db, userId);
-		}
-
 		const profile = await serializePublicProfile(
 			db,
 			user,
@@ -1277,38 +1273,53 @@ router.get({
 	}
 
 	try {
-		const all = await db.getPostsByUserId(
-			userId,
-			offset + limit + 1,
-			req.user ? req.user.id : null,
-		);
-			const currentUserId = req.user ? req.user.id : null;
-			const knownViewer = req.user?.visibilityUser || null;
-			const visibilityContext = await createPostVisibilityContext(
+		const currentUserId = req.user ? req.user.id : null;
+		const knownViewer = req.user?.visibilityUser || null;
+		// 可視性・予約・返信の条件で落ちる分があるため、ページが埋まるか
+		// 取得元が尽きるまで有界なチャンクで辿る（窓の外で欠けさせない）。
+		const collected = [];
+		let scanned = 0;
+		let exhausted = false;
+		while (collected.length < offset + limit + 1 && !exhausted) {
+			const chunkSize = scanned === 0 ? Math.min(100, offset + limit + 1) : 100;
+			const chunk = await db.getPostsByUserId(userId, chunkSize, currentUserId, scanned);
+			scanned += chunk.length;
+			if (chunk.length < chunkSize) exhausted = true;
+			if (chunk.length === 0) break;
+			const chunkContext = await createPostVisibilityContext(
 				db,
-				all,
+				chunk,
 				currentUserId,
 				null,
 				knownViewer,
 			);
-			let filtered = await filterViewablePosts(db, all, currentUserId, visibilityContext);
-		filtered = filtered.filter((post) => !(post.scheduledAt ?? post.scheduled_at));
-		if (mode === 'posts') {
-			filtered = filtered.filter((p) => !p.replyTo);
-		} else if (mode === 'replies') {
-			filtered = filtered.filter((p) => p.replyTo);
+			let viewable = await filterViewablePosts(db, chunk, currentUserId, chunkContext);
+			viewable = viewable.filter((post) => !(post.scheduledAt ?? post.scheduled_at));
+			if (mode === 'posts') {
+				viewable = viewable.filter((p) => !p.replyTo);
+			} else if (mode === 'replies') {
+				viewable = viewable.filter((p) => p.replyTo);
+			}
+			collected.push(...viewable);
 		}
-		const slice = filtered.slice(offset, offset + limit);
-		const has_more = filtered.length > offset + limit;
+		const slice = collected.slice(offset, offset + limit);
+		const has_more = collected.length > offset + limit;
+		const visibilityContext = await createPostVisibilityContext(
+			db,
+			slice,
+			currentUserId,
+			null,
+			knownViewer,
+		);
 		res.json({
-				posts: await serializePostsBatch(
-					db,
-					slice,
-					currentUserId,
-					getPublicUrl(req),
-					knownViewer,
-					visibilityContext,
-				),
+			posts: await serializePostsBatch(
+				db,
+				slice,
+				currentUserId,
+				getPublicUrl(req),
+				knownViewer,
+				visibilityContext,
+			),
 			has_more,
 		});
 	} catch (err) {

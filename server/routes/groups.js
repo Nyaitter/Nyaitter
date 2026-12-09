@@ -253,17 +253,23 @@ router.get({
       limit: normalizeLimit(req.query.limit, 100, 100),
       offset: normalizeOffset(req.query.offset),
     });
-    const invites = await Promise.all(
-      rawInvites.map(async (inv) => {
-        const group = await db.getGroupById(inv.groupId ?? inv.group_id);
-        const inviter = await db.getUserById(inv.inviterId ?? inv.inviter_id);
-        return {
-          ...inv,
-          group: group ? groupPayload(group) : null,
-          inviter: inviter ? { id: inviter.id, name: inviter.name, scid: inviter.scid, icon: inviter.icon } : null,
-        };
-      })
-    );
+    const groupIds = [...new Set(rawInvites.map((inv) => inv.groupId ?? inv.group_id).filter((id) => id != null))];
+    const inviterIds = [...new Set(rawInvites.map((inv) => inv.inviterId ?? inv.inviter_id).filter((id) => id != null))];
+    const [groups, inviters] = await Promise.all([
+      groupIds.length ? db.getGroupsByIds(groupIds) : [],
+      inviterIds.length ? db.getUsersByIds(inviterIds) : [],
+    ]);
+    const groupsById = new Map((groups || []).filter(Boolean).map((group) => [String(group.id), group]));
+    const invitersById = new Map((inviters || []).filter(Boolean).map((user) => [Number(user.id), user]));
+    const invites = rawInvites.map((inv) => {
+      const group = groupsById.get(String(inv.groupId ?? inv.group_id)) || null;
+      const inviter = invitersById.get(Number(inv.inviterId ?? inv.inviter_id)) || null;
+      return {
+        ...inv,
+        group: group ? groupPayload(group) : null,
+        inviter: inviter ? { id: inviter.id, name: inviter.name, scid: inviter.scid, icon: inviter.icon } : null,
+      };
+    });
     res.json({ invites });
   } catch (error) {
     console.error('[groups] user invites error:', error);

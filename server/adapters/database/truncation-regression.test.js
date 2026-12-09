@@ -138,3 +138,31 @@ test('セッションが200件を超えても最古のセッションを ID 指�
   const again = await db.invalidateUserSessionById(user.id, oldest.id);
   assert.equal(again, null);
 });
+
+test('getPostsByUserId は offset で後続チャンクを返し、全件を重複なく辿れる', async () => {
+  const db = new InMemoryAdapter();
+  const user = await db.createUser({ name: 'pager' });
+  for (let i = 0; i < 150; i += 1) {
+    await db.createPost({ userId: user.id, content: `p${i}` });
+  }
+  const first = await db.getPostsByUserId(user.id, 100, null, 0);
+  const second = await db.getPostsByUserId(user.id, 100, null, 100);
+  assert.equal(first.length, 100);
+  assert.equal(second.length, 50);
+  const ids = new Set([...first, ...second].map((post) => post.id));
+  assert.equal(ids.size, 150);
+});
+
+test('getPostsByUserId (Postgres) は offset を SQL に渡す', async () => {
+  const adapter = new PostgresAdapter({});
+  let seen = null;
+  adapter.pool = {
+    async query(sql, params) {
+      seen = { sql: String(sql), params };
+      return { rows: [] };
+    },
+  };
+  await adapter.getPostsByUserId(42, 30, null, 60);
+  assert.ok(seen.sql.includes('OFFSET'), 'OFFSET 句があるはず: ' + seen.sql);
+  assert.deepEqual(seen.params, [42, 30, 60]);
+});

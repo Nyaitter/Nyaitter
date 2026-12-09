@@ -5232,11 +5232,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map(normalizePostRow);
 	}
 
-	async getPostsByUserId(userId, limit = 50, _currentUserId = null) {
+	async getPostsByUserId(userId, limit = 50, _currentUserId = null, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		const safeOffset = Math.max(0, Number(offset) || 0);
 		const { rows } = await this.pool.query(
-			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2`,
-			[Number(userId), safeLimit],
+			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`,
+			[Number(userId), safeLimit, safeOffset],
 		);
 		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
@@ -9597,6 +9598,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			keys: { p256dh: row.p256dh, auth: row.auth },
 			sessionToken: row.session_token || null,
 		}));
+	}
+
+	async countPushSubscriptions(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT COUNT(*)::int AS count FROM push_subscriptions WHERE user_id = $1',
+			[Number(userId)],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	async deletePushSubscription(userId, endpoint) {

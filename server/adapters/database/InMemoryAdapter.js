@@ -3996,12 +3996,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
-		async getPostsByUserId(userId, limit = config.limits.timelinePageSize, _currentUserId = null) {
+		async getPostsByUserId(userId, limit = config.limits.timelinePageSize, _currentUserId = null, offset = 0) {
 			const ids = this.postIdsByUser.get(Number(userId)) || [];
+			const start = Math.max(0, Number(offset) || 0);
 			return ids
 				.map((id) => this.posts.get(id))
 				.filter((post) => post && !post.groupId && !post.group_id)
-				.slice(0, Math.max(0, Number(limit) || 0));
+				.slice(start, start + Math.max(0, Number(limit) || 0));
 		}
 
 		async getScheduledPostsByUser(userId, now = new Date().toISOString(), { limit = 50, offset = 0 } = {}) {
@@ -5537,6 +5538,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			keys: { p256dh: subscription.p256dh, auth: subscription.auth },
 			sessionToken: subscription.session_token || null,
 		}));
+	}
+
+	async countPushSubscriptions(userId) {
+		return this.pushSubscriptions.get(Number(userId))?.size || 0;
 	}
 
 	async deletePushSubscription(userId, endpoint) {

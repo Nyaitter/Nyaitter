@@ -2200,9 +2200,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
 	}
 
-	async getPostsByUserId(userId, limit = 50, currentUserId = null) {
+	async getPostsByUserId(userId, limit = 50, currentUserId = null, offset = 0) {
 		const posts = await this._read(this._query(`/users/${requireId(userId, 'userId')}/posts`, {
 			limit: this._limit(limit, 50),
+			offset: this._offset(offset),
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
 		}));
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
@@ -2961,6 +2962,11 @@ class D1Adapter extends DatabaseAdapter {
 	async getPushSubscriptions(userId) {
 		const list = await this._read(`/users/${requireId(userId, 'userId')}/push-subscriptions`, { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
+	}
+
+	async countPushSubscriptions(userId) {
+		const res = await this._read(`/users/${requireId(userId, 'userId')}/push-subscriptions/count`, { cacheSeconds: 0 });
+		return Number(res?.count || 0);
 	}
 
 	async deletePushSubscription(userId, endpoint) {
