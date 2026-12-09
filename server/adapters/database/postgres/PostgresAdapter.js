@@ -663,6 +663,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets WHERE id = $1', [String(id)]);
 		return rows[0]?.data || null;
 	}
+	async getHubEmojiSetsByIds(ids) {
+		const unique = [...new Set((ids || []).map(String))];
+		if (unique.length === 0) return [];
+		const { rows } = await this.pool.query('SELECT data FROM hub_emoji_sets WHERE id = ANY($1)', [unique]);
+		return rows.map((row) => row.data);
+	}
 	async createHubEmojiSet(record) {
 		await this.pool.query(
 			'INSERT INTO hub_emoji_sets (id, owner_id, created_at, data) VALUES ($1, $2, $3, $4)',
@@ -7644,6 +7650,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
+	}
+
+	async getQuoteCount(postId) {
+		const { rows } = await this.pool.query(
+			`SELECT COUNT(*)::int as count FROM posts
+			 WHERE repost_to = $1 AND content IS NOT NULL AND content != ''`,
+			[Number(postId)],
+		);
+		return Number(rows[0]?.count || 0);
 	}
 
 	async getRepostCount(postId) {

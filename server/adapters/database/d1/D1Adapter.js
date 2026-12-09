@@ -3096,6 +3096,11 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list.map(normalizePost) : [];
 	}
 
+	async getQuoteCount(postId) {
+		const res = await this._read(`/posts/${requireId(postId, 'postId', 1)}/quotes/count`, { cacheSeconds: 0 });
+		return Number(res?.count ?? res ?? 0);
+	}
+
 	// ==================== Post Events (Outbox) ====================
 
 	async processPostCreatedEvent(event) {

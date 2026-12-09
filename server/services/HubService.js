@@ -46,8 +46,12 @@ async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById, li
 }
 
 async function getEmojiSetsByIds(db, ids, viewerId) {
-	const found = await Promise.all((ids || []).map((id) => db.getHubEmojiSet(id)));
-	return found.filter(Boolean).map((set) => publicEmojiSet(set, viewerId));
+	const list = ids || [];
+	const records = typeof db.getHubEmojiSetsByIds === 'function'
+		? await db.getHubEmojiSetsByIds(list)
+		: await Promise.all(list.map((id) => db.getHubEmojiSet(id)));
+	const byId = new Map((records || []).filter(Boolean).map((set) => [set.id, set]));
+	return list.map((id) => byId.get(id)).filter(Boolean).map((set) => publicEmojiSet(set, viewerId));
 }
 
 async function getEmojiSet(db, setId) {

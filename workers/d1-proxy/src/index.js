@@ -6416,6 +6416,15 @@ export default {
 				return json((results || []).map(normalizePostRow));
 			}
 
+			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/quotes\/count$/)) {
+				const postId = Number(pathname.split('/')[2]);
+				const row = await db.prepare(
+					`SELECT COUNT(*) as count FROM posts p
+					 WHERE p.repost_to = ? AND p.content != ''`
+				).bind(postId).first();
+				return json({ count: Number(row?.count || 0) });
+			}
+
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/likes$/)) {
 				const postId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
