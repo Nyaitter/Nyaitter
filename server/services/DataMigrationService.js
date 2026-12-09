@@ -648,16 +648,18 @@ function resolvePresentTables(snapshot, sourceTables) {
   return present;
 }
 
+function assertValidModLogRow(row, ids) {
+  if (typeof row.id !== 'string' || !row.id || ids.has(row.id) ||
+      ['created_at', 'actor_type', 'action', 'target_type', 'target_id', 'result'].some((key) => typeof row[key] !== 'string' || !row[key]) ||
+      (row.actor_id !== null && typeof row.actor_id !== 'string')) {
+    throw new TypeError('Invalid or duplicate mod log in migration snapshot');
+  }
+  ids.add(row.id);
+}
+
 function validateModLogs(rows) {
   const ids = new Set();
-  for (const row of rows) {
-    if (typeof row.id !== 'string' || !row.id || ids.has(row.id) ||
-        ['created_at', 'actor_type', 'action', 'target_type', 'target_id', 'result'].some((key) => typeof row[key] !== 'string' || !row[key]) ||
-        (row.actor_id !== null && typeof row.actor_id !== 'string')) {
-      throw new TypeError('Invalid or duplicate mod log in migration snapshot');
-    }
-    ids.add(row.id);
-  }
+  for (const row of rows) assertValidModLogRow(row, ids);
 }
 
 function normalizeSnapshot(snapshot) {
@@ -794,6 +796,8 @@ module.exports = {
   normalizeSnapshot,
   createSnapshot,
   signSnapshot,
+  assertValidModLogRow,
+  normalizeRow,
   normalizeEpochMilliseconds,
   verifySnapshotChecksum,
   createAdapter,

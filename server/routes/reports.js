@@ -147,7 +147,7 @@ router.post({
     return res.status(201).json({ success: true, report: serializeReportBrief(report) });
   } catch (error) {
     console.error('[reports] create error:', error);
-    return res.status(500).json({ error: error.message || '通報を送信できませんでした' });
+    return res.status(500).json({ error: '通報を送信できませんでした' });
   }
 });
 
@@ -266,7 +266,7 @@ router.patch({
     res.json({ success: true, report: updated });
   } catch (error) {
     console.error('[reports] update error:', error);
-    res.status(500).json({ error: error.message || '通報の更新に失敗しました' });
+    res.status(500).json({ error: '通報の更新に失敗しました' });
   }
 });
 
@@ -296,7 +296,7 @@ router.post({
     res.json({ success: true, report: resolved });
   } catch (error) {
     console.error('[reports] resolve error:', error);
-    res.status(500).json({ error: error.message || '通報の処理に失敗しました' });
+    res.status(500).json({ error: '通報の処理に失敗しました' });
   }
 });
 
@@ -329,7 +329,7 @@ router.post({
     res.json({ success: true, report: serializeReport(resolved) });
   } catch (error) {
     console.error('[reports] direct moderation error:', error);
-    res.status(error.statusCode || 500).json({ error: error.message || 'モデレートに失敗しました' });
+    res.status(error.statusCode || 500).json({ error: (error.statusCode && error.statusCode < 500) ? error.message : 'モデレートに失敗しました' });
   }
 });
 
@@ -346,7 +346,7 @@ router.post({
     res.json({ success: true, report: { ...serializeReport(updated), target_state: typeof service.getTargetState === 'function' ? await service.getTargetState(updated) : null } });
   } catch (error) {
     console.error('[reports] undo error:', error);
-    res.status(500).json({ error: error.message || '対応の取り消しに失敗しました' });
+    res.status(500).json({ error: '対応の取り消しに失敗しました' });
   }
 });
 

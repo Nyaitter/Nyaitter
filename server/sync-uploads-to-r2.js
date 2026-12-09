@@ -2,13 +2,15 @@
 'use strict';
 
 const fs = require('fs').promises;
+const { createReadStream } = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const { ListObjectsV2Command } = require('@aws-sdk/client-s3');
 
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const config = require('./config');
 const R2StorageAdapter = require('./adapters/storage/r2/R2StorageAdapter');
-const { CONTENT_TYPE_EXTENSIONS } = require('./adapters/storage/safeStoragePath');
+const { CONTENT_TYPE_EXTENSIONS, normalizeStorageKey } = require('./adapters/storage/safeStoragePath');
 
 const EXTENSION_CONTENT_TYPES = new Map();
 for (const [contentType, extension] of CONTENT_TYPE_EXTENSIONS) {
@@ -48,11 +50,44 @@ async function listR2Objects(adapter) {
       MaxKeys: 1000,
     }));
     for (const object of page.Contents || []) {
-      if (object.Key) objects.set(object.Key, Math.max(0, Number(object.Size) || 0));
+      if (object.Key) {
+        objects.set(object.Key, {
+          size: Math.max(0, Number(object.Size) || 0),
+          etag: String(object.ETag || '').replaceAll('"', ''),
+        });
+      }
     }
     continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
   } while (continuationToken);
   return objects;
+}
+
+function md5OfFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('md5');
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+// 差分判定。サイズが同じでも内容が変わっていることがあるため、
+// リモートの ETag が単一パートの MD5 なら内容ハッシュでも比べる。
+async function findPending(localFiles, remoteObjects) {
+  const pending = [];
+  for (const item of localFiles) {
+    const remote = remoteObjects.get(item.key);
+    if (!remote || remote.size !== item.size) {
+      pending.push(item);
+      continue;
+    }
+    if (/^[0-9a-f]{32}$/.test(remote.etag)) {
+      const localMd5 = await md5OfFile(item.filePath);
+      if (localMd5 !== remote.etag) pending.push(item);
+    }
+  }
+  return pending;
 }
 
 async function main() {
@@ -65,12 +100,23 @@ async function main() {
   const remoteObjects = await listR2Objects(adapter);
 
   const localFiles = [];
+  const invalidKeys = [];
   await walkFiles(uploadsDir, uploadsDir, async (filePath, key) => {
+    try {
+      normalizeStorageKey(key);
+    } catch {
+      // 保存キーの形式に合わないファイルは同期対象外。毎回失敗として数えない。
+      invalidKeys.push(key);
+      return;
+    }
     const stat = await fs.stat(filePath);
     localFiles.push({ filePath, key, size: stat.size });
   });
+  if (invalidKeys.length) {
+    console.warn(`[sync-uploads-to-r2] skipped ${invalidKeys.length} file(s) with invalid storage keys: ${invalidKeys.slice(0, 5).join(', ')}${invalidKeys.length > 5 ? ', ...' : ''}`);
+  }
 
-  const pending = localFiles.filter(({ key, size }) => remoteObjects.get(key) !== size);
+  const pending = await findPending(localFiles, remoteObjects);
   let uploaded = 0;
   let failed = 0;
   let nextIndex = 0;

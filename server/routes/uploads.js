@@ -83,7 +83,8 @@ router.post({
 		});
 		return res.json({ id: target.id, url: target.url, key: target.key });
 	} catch (error) {
-		return res.status(error.statusCode || 500).json({ error: error.message });
+		if (!error.statusCode) console.error('[uploads] direct upload error:', error);
+		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
 	}
 });
 
@@ -118,7 +119,8 @@ router.put({
 		});
 		return res.json(result);
 	} catch (error) {
-		return res.status(error.statusCode || 500).json({ error: error.message });
+		if (!error.statusCode) console.error('[uploads] direct upload error:', error);
+		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
 	}
 });
 
@@ -232,7 +234,8 @@ router.post({
 			await resolvePostingUser(req, req.app.locals.dbAdapter, as_user_id),
 		);
 	} catch (error) {
-		return res.status(error.statusCode || 403).json({ error: error.message });
+		if (!error.statusCode) console.error('[uploads] resolve posting user error:', error);
+		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
 	}
 	if (!file || typeof fileName !== 'string' || !fileName.trim()) {
 		return res.status(400).json({ error: 'file and fileName are required' });
@@ -329,7 +332,8 @@ router.delete({
 			await resolvePostingUser(req, req.app.locals.dbAdapter, as_user_id),
 		);
 	} catch (error) {
-		return res.status(error.statusCode || 403).json({ error: error.message });
+		if (!error.statusCode) console.error('[uploads] resolve posting user error:', error);
+		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
 	}
 	if (!Array.isArray(fileIds) || fileIds.length === 0) {
 		return res.status(400).json({ error: 'fileIds is required' });

@@ -1,14 +1,22 @@
 #!/usr/bin/env node
 'use strict';
 
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {
+  TABLES,
   normalizeAdapterName,
   createAdapter,
   writeSnapshot,
   readSnapshot,
 } = require('../services/DataMigrationService');
+const {
+  exportPostgresSnapshotToFile,
+  importPostgresSnapshotFromFile,
+  summarizeNdjsonSnapshotFile,
+} = require('../services/DataMigrationSql');
+const { isNdjsonHeader, collectNdjsonSnapshot } = require('../services/DataMigrationStream');
 const { requestOperatorCommand } = require('../utils/operatorControl');
 
 function usage() {
@@ -91,6 +99,59 @@ function socketFor(prefix) {
   return process.env[`NYAITTER_DATA_${prefix}_OPERATOR_SOCKET`] || undefined;
 }
 
+// 従来形式のスナップショットから、CLI が必要とする要約だけを取り出す。
+function summarizeSnapshot(snapshot) {
+  return {
+    format: 'json',
+    snapshot,
+    source_adapter: snapshot.source_adapter || null,
+    tables_present: Array.isArray(snapshot.tables_present) ? snapshot.tables_present : null,
+    preserved_tables: snapshot.tables_present
+      ? Object.keys(snapshot.tables).filter((table) => !snapshot.tables_present.includes(table))
+      : [],
+    excluded_tables: snapshot.excluded_tables || [],
+    skipped_columns: snapshot.skipped_columns || {},
+    counts: countTables(snapshot),
+  };
+}
+
+function summarizeNdjson(header, counts, tablesPresent) {
+  return {
+    format: 'ndjson',
+    snapshot: null,
+    source_adapter: header.source_adapter || null,
+    tables_present: tablesPresent,
+    preserved_tables: TABLES.filter((table) => !tablesPresent.includes(table)),
+    excluded_tables: header.excluded_tables || [],
+    skipped_columns: header.skipped_columns || {},
+    counts: Object.fromEntries(TABLES.map((table) => [table, counts[table] || 0])),
+  };
+}
+
+async function summarizeSnapshotFile(snapshotFile) {
+  const firstLine = await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(snapshotFile, { encoding: 'utf8' });
+    let buffer = '';
+    stream.on('data', (chunk) => {
+      buffer += chunk;
+      const index = buffer.indexOf('\n');
+      if (index >= 0) {
+        stream.destroy();
+        resolve(buffer.slice(0, index));
+      }
+    });
+    stream.on('end', () => resolve(buffer));
+    stream.on('error', reject);
+  });
+  let header = null;
+  try { header = JSON.parse(firstLine); } catch { header = null; }
+  if (isNdjsonHeader(header)) {
+    const { header: scanned, counts, tablesPresent } = await summarizeNdjsonSnapshotFile(snapshotFile);
+    return summarizeNdjson(scanned, counts, tablesPresent);
+  }
+  return summarizeSnapshot(await readSnapshot(snapshotFile));
+}
+
 async function exportFromAdapter(adapterName, snapshotFile) {
   if (adapterName === 'memory') {
     const response = await requestOperatorCommand(
@@ -98,20 +159,29 @@ async function exportFromAdapter(adapterName, snapshotFile) {
       { socketPath: socketFor('SOURCE') },
     );
     if (!response?.ok) throw new Error(response?.error || 'Unable to export InMemory data');
-    return readSnapshot(snapshotFile);
+    return summarizeSnapshot(await readSnapshot(snapshotFile));
   }
   const adapter = createAdapter(adapterName, 'NYAITTER_DATA_SOURCE');
   await adapter.connect();
   try {
+    if (adapterName === 'postgres') {
+      // 大規模データでは全件をメモリに載せられないため、ファイルへ直接書き出す。
+      const exported = await exportPostgresSnapshotToFile(adapter.pool, 'postgres', snapshotFile);
+      return summarizeNdjson(
+        { source_adapter: exported.source_adapter, excluded_tables: exported.excluded_tables, skipped_columns: exported.skipped_columns },
+        exported.counts,
+        exported.tables_present,
+      );
+    }
     const snapshot = await adapter.exportDataSnapshot();
     await writeSnapshot(snapshotFile, snapshot);
-    return readSnapshot(snapshotFile);
+    return summarizeSnapshot(await readSnapshot(snapshotFile));
   } finally {
     await adapter.disconnect();
   }
 }
 
-async function importToAdapter(adapterName, snapshot, snapshotFile) {
+async function importToAdapter(adapterName, summary, snapshotFile) {
   if (adapterName === 'memory') {
     const response = await requestOperatorCommand(
       { action: 'import-data', filePath: snapshotFile, replace: true },
@@ -123,30 +193,49 @@ async function importToAdapter(adapterName, snapshot, snapshotFile) {
   const adapter = createAdapter(adapterName, 'NYAITTER_DATA_DESTINATION');
   await adapter.connect();
   try {
+    if (adapterName === 'postgres' && summary.format === 'ndjson') {
+      return await importPostgresSnapshotFromFile(adapter.pool, snapshotFile, { replace: true });
+    }
+    const snapshot = summary.snapshot || await readSnapshot(snapshotFile);
     return await adapter.importDataSnapshot(snapshot, { replace: true });
   } finally {
     await adapter.disconnect();
   }
 }
 
-async function exportFromDestination(adapterName, snapshotFile) {
+// 検証用の再エクスポート。件数だけを返す。
+async function exportCountsFromDestination(adapterName, snapshotFile) {
   if (adapterName === 'memory') {
     const response = await requestOperatorCommand(
       { action: 'export-data', filePath: snapshotFile },
       { socketPath: socketFor('DESTINATION') },
     );
     if (!response?.ok) throw new Error(response?.error || 'Unable to verify InMemory data');
-    return readSnapshot(snapshotFile);
+    return countTables(await readSnapshot(snapshotFile));
   }
   const adapter = createAdapter(adapterName, 'NYAITTER_DATA_DESTINATION');
   await adapter.connect();
   try {
+    if (adapterName === 'postgres') {
+      const exported = await exportPostgresSnapshotToFile(adapter.pool, 'postgres', snapshotFile);
+      return Object.fromEntries(TABLES.map((table) => [table, exported.counts[table] || 0]));
+    }
     const snapshot = await adapter.exportDataSnapshot();
     await writeSnapshot(snapshotFile, snapshot);
-    return readSnapshot(snapshotFile);
+    return countTables(await readSnapshot(snapshotFile));
   } finally {
     await adapter.disconnect();
   }
+}
+
+// 行指向形式は PostgreSQL 宛先だけが直接読める。他の宛先では
+// 従来形式へ集め直してから渡す。
+async function materializeJsonSnapshot(summary, snapshotFile) {
+  if (summary.format !== 'ndjson') return { summary, snapshotFile };
+  const collected = await collectNdjsonSnapshot(snapshotFile);
+  const jsonFile = `${snapshotFile}.json`;
+  await writeSnapshot(jsonFile, collected);
+  return { summary: summarizeSnapshot(await readSnapshot(jsonFile)), snapshotFile: jsonFile };
 }
 
 async function main() {
@@ -167,13 +256,17 @@ async function main() {
   if (input && output && input === output) throw new Error('--input and --output must use different files');
 
   const snapshotFile = output || input || path.join(os.tmpdir(), `nyaitter-data-migration-${Date.now()}.json`);
-  const snapshot = input ? await readSnapshot(input) : await exportFromAdapter(from, snapshotFile);
-  const sourceCounts = countTables(snapshot);
-  const preserved = snapshot.tables_present
-    ? Object.keys(snapshot.tables).filter((table) => !snapshot.tables_present.includes(table))
-    : [];
-  const excludedTables = (snapshot.excluded_tables || []).map((entry) => entry.table);
-  const skippedColumns = snapshot.skipped_columns || {};
+  let summary = input ? await summarizeSnapshotFile(input) : await exportFromAdapter(from, snapshotFile);
+  let effectiveSnapshotFile = snapshotFile;
+  if (to && to !== 'postgres' && summary.format === 'ndjson') {
+    const materialized = await materializeJsonSnapshot(summary, snapshotFile);
+    summary = materialized.summary;
+    effectiveSnapshotFile = materialized.snapshotFile;
+  }
+  const sourceCounts = summary.counts;
+  const preserved = summary.preserved_tables;
+  const excludedTables = (summary.excluded_tables || []).map((entry) => entry.table);
+  const skippedColumns = summary.skipped_columns || {};
 
   if (!to) {
     console.log(JSON.stringify({
@@ -187,11 +280,10 @@ async function main() {
     return;
   }
 
-  const importReport = await importToAdapter(to, snapshot, snapshotFile);
+  const importReport = await importToAdapter(to, summary, effectiveSnapshotFile);
   const verificationFile = path.join(os.tmpdir(), `nyaitter-data-migration-verify-${Date.now()}.json`);
-  const destinationSnapshot = await exportFromDestination(to, verificationFile);
-  const destinationCounts = countTables(destinationSnapshot);
-  const comparison = compareCounts(sourceCounts, destinationCounts, snapshot);
+  const destinationCounts = await exportCountsFromDestination(to, verificationFile);
+  const comparison = compareCounts(sourceCounts, destinationCounts, summary);
   if (comparison.mismatched.length) {
     throw new Error(`Destination row-count verification failed: ${JSON.stringify({
       mismatched: comparison.mismatched,
@@ -201,7 +293,7 @@ async function main() {
   }
   console.log(JSON.stringify({
     action: 'migrate',
-    from: from || snapshot.source_adapter,
+    from: from || summary.source_adapter,
     to,
     snapshot: snapshotFile,
     counts: destinationCounts,

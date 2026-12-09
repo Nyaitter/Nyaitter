@@ -393,3 +393,28 @@ test('AutoMod報告は未処理の報告が100件を超えても重複作成さ�
     .filter((report) => Number(report.reporterUserId) === 0 && Number(report.targetId) === Number(target.id));
   assert.equal(automodReports.length, 1);
 });
+
+test('割当スイープは1件の失敗で止まらず、後続の報告が割り当てられる', async () => {
+  const assignCalls = [];
+  const report1 = { id: 1, status: 'pending', targetSnapshot: { post: { groupId: 55 } } };
+  const report2 = { id: 2, status: 'pending', targetSnapshot: {} };
+  const db = {
+    async getModerationAdminWorkloads() { return [{ adminId: 9, activeCount: 0 }]; },
+    async getUnassignedModerationReports() { return [report1, report2]; },
+    async getOverdueModerationReports() { return []; },
+    async getGroupById() { return { id: 55 }; },
+    async getGroupMemberIdsWithPermission() { throw new Error('member fetch failed'); },
+    async assignModerationReport(id, assignment) {
+      assignCalls.push(id);
+      return { id, status: 'assigned', assignedAdminId: assignment.adminId };
+    },
+    async getUserById(id) { return { id }; },
+    async createNotification(data) { return data; },
+    async createModLog() { return null; },
+  };
+  const service = new ModerationReportService({ dbAdapter: db });
+  const assigned = await service.runAssignmentSweep();
+  assert.deepEqual(assignCalls, [2]);
+  assert.equal(assigned.length, 1);
+  assert.equal(Number(assigned[0].id), 2);
+});

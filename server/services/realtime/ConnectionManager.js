@@ -139,6 +139,9 @@ class ConnectionManager {
     if (sockets.size === 0) {
       this.connectionsByUser.delete(normalizedUserId);
       this.lastActivityByUser.delete(normalizedUserId);
+      // 購読はユーザー単位のため、最後の接続が切れたときだけ消す。
+      // 残っている接続があるのに消すと、その接続への配信が止まってしまう。
+      this.spaceSubscriptionsByUser.delete(normalizedUserId);
     }
 
     // 切断されたソケットがボイス在室状態に残っていたら、その場で在室解除して配信する。
@@ -151,6 +154,7 @@ class ConnectionManager {
         if (entry && entry.socket === socket) {
           roster.delete(normalizedUserId);
           this._publishSpaceVoiceRoster(entry.spaceId, entry.channelId, roster);
+          if (roster.size === 0) this.spaceVoiceRosters.delete(key);
         }
         voiceKeys.delete(key);
       }
@@ -168,7 +172,6 @@ class ConnectionManager {
         connectKeys.delete(instanceId);
       }
     }
-    this.spaceSubscriptionsByUser.delete(normalizedUserId);
   }
 
   hasActiveSession(userId, sessionTokenHash) {

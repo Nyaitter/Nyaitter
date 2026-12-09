@@ -32,7 +32,7 @@ function errorResponse(res, error, contextMessage = 'server error') {
     return res.status(error.statusCode).json({ error: error.message });
   }
   console.error(`[spaces] ${contextMessage}:`, error);
-  return res.status(500).json({ error: error.message || '内部エラーが発生しました。' });
+  return res.status(500).json({ error: '内部エラーが発生しました。' });
 }
 
 function spacePayload(space, { membership = null } = {}) {

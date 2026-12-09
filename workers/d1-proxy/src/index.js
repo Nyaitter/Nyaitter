@@ -3236,7 +3236,8 @@ export default {
 					['notifications', 'notifications', 'id', 'created_at < ?', notificationsBefore],
 					['sessions', 'sessions', 'token', 'expires_at < ?', expiredBefore],
 					['loginApprovals', 'login_approvals', 'id', 'expires_at < ?', expiredBefore],
-					['deviceLoginRequests', 'device_login_requests', 'id', 'expires_at < ?', expiredBefore],
+					// 保持期間は「期限＋30日」。専用の締め切りが来た場合はそちらを使う。
+					['deviceLoginRequests', 'device_login_requests', 'id', 'expires_at < ?', String(body.deviceLoginBefore || expiredBefore)],
 				];
 				// 新しい締め切りは任意。無い場合はその対象を飛ばす。
 				// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値で比較する。
@@ -3248,6 +3249,24 @@ export default {
 					if (Number.isFinite(termsCutoffMs)) {
 						targets.push(['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < ?)', termsCutoffMs]);
 					}
+				}
+				if (body.translationsBefore) {
+					const translationsCutoffMs = new Date(body.translationsBefore).getTime();
+					if (Number.isFinite(translationsCutoffMs)) {
+						targets.push(['translations', 'translations', 'id', 'created_at < ?', translationsCutoffMs]);
+					}
+				}
+				if (body.postEventsCompletedBefore) {
+					targets.push(['postEventsCompleted', 'post_events', 'id', `status = 'completed' AND processed_at < ?`, String(body.postEventsCompletedBefore)]);
+				}
+				if (body.postEventsFailedBefore) {
+					targets.push(['postEventsFailed', 'post_events', 'id', `status = 'failed' AND created_at < ?`, String(body.postEventsFailedBefore)]);
+				}
+				if (body.accountRecoveryBefore) {
+					targets.push(['accountRecoveryRequests', 'account_recovery_requests', 'id', `status IN ('blocked', 'expired', 'consumed') AND COALESCE(consumed_at, decided_at, started_at) < ?`, String(body.accountRecoveryBefore)]);
+				}
+				if (body.logsBefore) {
+					targets.push(['logs', 'logs', 'id', 'log_time < ?', String(body.logsBefore)]);
 				}
 				const counts = {};
 				for (const [key, table, keyColumn, condition, cutoff] of targets) {
@@ -7001,22 +7020,28 @@ export default {
 					groups = Number(row?.c || 0);
 				} catch (_) {}
 				let dms = 0;
-				try {
-					const { results: dmRows } = await db.prepare('SELECT participants FROM dm_channels').all();
-					for (const r of dmRows || []) {
-						let parts = [];
-						try { parts = JSON.parse(r.participants); } catch (_) { parts = String(r.participants || '').split(',').map((x) => Number(String(x).trim())); }
-						if (parts.map(Number).includes(u1) && parts.map(Number).includes(u2)) dms++;
-					}
-				} catch (_) {}
-				try {
-					const { results: gdmRows } = await db.prepare('SELECT member FROM group_dms').all();
-					for (const r of gdmRows || []) {
-						let members = [];
-						try { members = JSON.parse(r.member); } catch (_) { members = String(r.member || '').split(',').map((x) => Number(String(x).trim())); }
-						if (members.map(Number).includes(u1) && members.map(Number).includes(u2)) dms++;
-					}
-				} catch (_) {}
+				// 全件を Worker へ運ばず、JSON 配列は json_each で、カンマ区切りの
+				// 旧形式は文字列条件で、どちらも DB 側で数える。
+				const countShared = async (table, column) => {
+					let total = 0;
+					const jsonRow = await db.prepare(
+						`SELECT COUNT(*) AS c FROM ${table}
+						  WHERE ${column} LIKE '[%'
+						    AND EXISTS (SELECT 1 FROM json_each(${table}.${column}) WHERE CAST(value AS INTEGER) = ?)
+						    AND EXISTS (SELECT 1 FROM json_each(${table}.${column}) WHERE CAST(value AS INTEGER) = ?)`
+					).bind(u1, u2).first();
+					total += Number(jsonRow?.c || 0);
+					const legacyRow = await db.prepare(
+						`SELECT COUNT(*) AS c FROM ${table}
+						  WHERE ${column} NOT LIKE '[%'
+						    AND (',' || REPLACE(${column}, ' ', '') || ',') LIKE ('%,' || CAST(CAST(? AS INTEGER) AS TEXT) || ',%')
+						    AND (',' || REPLACE(${column}, ' ', '') || ',') LIKE ('%,' || CAST(CAST(? AS INTEGER) AS TEXT) || ',%')`
+					).bind(u1, u2).first();
+					total += Number(legacyRow?.c || 0);
+					return total;
+				};
+				try { dms += await countShared('dm_channels', 'participants'); } catch (_) {}
+				try { dms += await countShared('group_dms', 'member'); } catch (_) {}
 				const total = groups + dms;
 				const bonus = total > 0 ? 0.2 : 0;
 				return json({ groups, dms, total, bonus });

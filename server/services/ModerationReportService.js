@@ -584,8 +584,13 @@ class ModerationReportService {
     }
     const pending = await this.db.getUnassignedModerationReports(100);
     for (const report of pending) {
-      const result = await this._assignReport(report, { workloadsCache });
-      if (result) assigned.push(result);
+      // 1件の失敗でスイープ全体を止めない。失敗した報告は次回に回し、後続を先に割り当てる。
+      try {
+        const result = await this._assignReport(report, { workloadsCache });
+        if (result) assigned.push(result);
+      } catch (error) {
+        console.warn(`[moderation] assignment failed for report ${report.id}:`, error.message);
+      }
     }
 
     const cutoff = new Date(this.now().getTime() - this.reassignAfterMs).toISOString();
@@ -594,17 +599,21 @@ class ModerationReportService {
     // 1サイクルで処理する期限切れは上限まで。残りは次サイクルのスイープで処理する。
     const overdue = await this.db.getOverdueModerationReports(cutoff, claimStaleBefore, 100);
     for (const report of overdue) {
-      const excluded = [...new Set([
-        ...(report.excludedAdminIds || []),
-        Number(report.assignedAdminId),
-      ].filter(Number.isInteger))];
-      const result = await this._assignReport(report, {
-        expectedAdminId: report.assignedAdminId,
-        excludedAdminIds: excluded,
-        claimStaleBefore,
-        workloadsCache,
-      });
-      if (result) assigned.push(result);
+      try {
+        const excluded = [...new Set([
+          ...(report.excludedAdminIds || []),
+          Number(report.assignedAdminId),
+        ].filter(Number.isInteger))];
+        const result = await this._assignReport(report, {
+          expectedAdminId: report.assignedAdminId,
+          excludedAdminIds: excluded,
+          claimStaleBefore,
+          workloadsCache,
+        });
+        if (result) assigned.push(result);
+      } catch (error) {
+        console.warn(`[moderation] reassignment failed for report ${report.id}:`, error.message);
+      }
     }
     return assigned;
   }

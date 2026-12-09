@@ -11,7 +11,10 @@ const {
   specFor,
   transferableColumns,
 } = require('./DataMigrationSchema');
-const { normalizeSnapshot, createSnapshot, signSnapshot } = require('./DataMigrationService');
+const {
+  normalizeSnapshot, createSnapshot, signSnapshot, normalizeRow, assertValidModLogRow, normalizeAdapterName,
+} = require('./DataMigrationService');
+const { createNdjsonWriter, scanNdjsonSnapshot } = require('./DataMigrationStream');
 const { orderDeletions, tablesToClear } = require('./DataMigrationOrder');
 const fs = require('fs');
 const path = require('path');
@@ -304,6 +307,13 @@ async function resetIdentitySequences(pool) {
   }
 }
 
+// 行数の取得。行指向形式では実データを持たず件数だけを持つため、
+// table_counts があればそちらを使う。
+function snapshotRowCount(normalized, table) {
+  if (normalized.table_counts) return Number(normalized.table_counts[table] || 0);
+  return (normalized.tables?.[table] || []).length;
+}
+
 // 置換計画の検証。トランザクションを開く前に「安全に置換できるか」を判断する。
 // - スナップショットが含むテーブルだけを対象にする（含まれないものは保持）。
 // - データを入れるのに宛先にテーブルが無ければ、黙って抜けずに失敗する。
@@ -314,14 +324,14 @@ async function planPostgresImport(client, normalized) {
   const missingTables = [];
   const skipped = {};
   for (const table of includedTables) {
-    const rows = normalized.tables[table] || [];
+    const rowCount = snapshotRowCount(normalized, table);
     if (!clientColumns.get(table)) {
-      if (rows.length) missingTables.push(table);
+      if (rowCount) missingTables.push(table);
       continue;
     }
     const missing = missingColumns(clientColumns, table);
-    if (table === 'group_dm_send_requests' && missing.length && rows.length) throw new Error('Destination is missing DM send request columns');
-    if (missing.length && rows.length) skipped[table] = missing;
+    if (table === 'group_dm_send_requests' && missing.length && rowCount) throw new Error('Destination is missing DM send request columns');
+    if (missing.length && rowCount) skipped[table] = missing;
   }
   if (missingTables.length) {
     throw new Error(`Destination is missing tables required by the snapshot: ${missingTables.join(', ')}`);
@@ -340,7 +350,7 @@ async function importPostgresSnapshot(pool, snapshot, { replace = false } = {}) 
     throw new Error('Destination replacement requires replace=true');
   }
   const normalized = normalizeSnapshot(snapshot);
-  if (normalized.tables.group_dms.length && !normalized.tables_present.includes('group_dm_send_requests')) throw new Error('DM snapshot is missing send request history');
+  if (snapshotRowCount(normalized, 'group_dms') && !normalized.tables_present.includes('group_dm_send_requests')) throw new Error('DM snapshot is missing send request history');
   // 検証と実置換を同じトランザクション内で行う（途中で他プロセスが状態を変えない）。
   const client = await pool.connect();
   let plan;
@@ -389,6 +399,218 @@ async function importPostgresSnapshot(pool, snapshot, { replace = false } = {}) 
   };
 }
 
+const EXPORT_FETCH_ROWS = 5000;
+const IMPORT_BUFFER_ROWS = 5000;
+
+// PostgreSQL から行指向形式（v3）でファイルへ直接書き出す。
+// 全件をメモリに載せないため、テーブル単位でカーソルから少しずつ読む。
+async function exportPostgresSnapshotToFile(pool, adapterName, filePath) {
+  const client = await pool.connect();
+  let writer = null;
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const clientColumns = await loadPostgresColumns(client);
+    const present = [];
+    const skipped = {};
+    for (const table of TABLES) {
+      if (!columnsFor(clientColumns, table).length) {
+        // テーブル自体が無い（migration 未適用）。「省略」として扱う。
+        continue;
+      }
+      present.push(table);
+      const missing = missingColumns(clientColumns, table);
+      if (missing.length) skipped[table] = missing;
+    }
+    const sourceAdapter = normalizeAdapterName(adapterName);
+    const excludedTables = EXCLUDED_TABLES.map((entry) => ({ table: entry.table, reason: entry.reason }));
+    writer = await createNdjsonWriter(filePath);
+    await writer.writeHeader({
+      version: 3,
+      created_at: new Date().toISOString(),
+      source_adapter: sourceAdapter,
+      tables_present: present,
+      mod_logs_present: present.includes('mod_logs'),
+      excluded_tables: excludedTables,
+      ...(Object.keys(skipped).length ? { skipped_columns: skipped } : {}),
+    });
+    const counts = {};
+    const modLogIds = new Set();
+    for (const table of present) {
+      const columns = columnsFor(clientColumns, table);
+      await client.query(`DECLARE migration_export_cursor CURSOR FOR SELECT ${columns.map(quoteIdentifier).join(', ')} FROM ${quoteIdentifier(table)}`);
+      let count = 0;
+      try {
+        for (;;) {
+          const { rows } = await client.query(`FETCH ${EXPORT_FETCH_ROWS} FROM migration_export_cursor`);
+          if (!rows.length) break;
+          for (const rawRow of rows) {
+            const row = normalizeRow(table, rawRow);
+            if (!row) continue;
+            if (table === 'mod_logs') assertValidModLogRow(row, modLogIds);
+            await writer.writeRow(table, row);
+            count += 1;
+          }
+          if (rows.length < EXPORT_FETCH_ROWS) break;
+        }
+      } finally {
+        await client.query('CLOSE migration_export_cursor').catch(() => {});
+      }
+      counts[table] = count;
+    }
+    await writer.finish();
+    writer = null;
+    await client.query('COMMIT');
+    return {
+      filePath,
+      source_adapter: sourceAdapter,
+      tables_present: present,
+      excluded_tables: excludedTables,
+      skipped_columns: skipped,
+      counts,
+    };
+  } catch (error) {
+    if (writer) await writer.abort().catch(() => {});
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+// 行指向形式の検証と件数集計。チェックサム照合込みで1回走査する。
+async function summarizeNdjsonSnapshotFile(filePath) {
+  const counts = {};
+  const modLogIds = new Set();
+  const { header } = await scanNdjsonSnapshot(filePath, {
+    onRow: (table, rawRow) => {
+      if (!TABLES.includes(table)) throw new Error(`Migration snapshot contains unknown table: ${table}`);
+      const row = normalizeRow(table, rawRow);
+      if (!row) return;
+      if (table === 'mod_logs') assertValidModLogRow(row, modLogIds);
+      counts[table] = (counts[table] || 0) + 1;
+    },
+  });
+  if (Number(header.version) !== 3) throw new Error(`Unsupported migration snapshot version: ${header.version}`);
+  const present = new Set(
+    (Array.isArray(header.tables_present) ? header.tables_present : []).filter((table) => TABLES.includes(table)),
+  );
+  for (const table of Object.keys(counts)) {
+    if (!present.has(table)) {
+      throw new Error(`Migration snapshot table ${table} has rows but is not listed in tables_present`);
+    }
+  }
+  if (header.mod_logs_present === false) present.delete('mod_logs');
+  return { header, counts, tablesPresent: [...present] };
+}
+
+// 行指向形式から PostgreSQL へ置換する。検証の走査と投入の走査の
+// 2回に分け、投入はトランザクション内で少しずつ流し込む。
+async function importPostgresSnapshotFromFile(pool, filePath, { replace = false } = {}) {
+  if (replace !== true) {
+    throw new Error('Destination replacement requires replace=true');
+  }
+  const { header, counts, tablesPresent } = await summarizeNdjsonSnapshotFile(filePath);
+  if ((counts.group_dms || 0) > 0 && !tablesPresent.includes('group_dm_send_requests')) {
+    throw new Error('DM snapshot is missing send request history');
+  }
+  const normalized = {
+    tables_present: tablesPresent,
+    excluded_tables: Array.isArray(header.excluded_tables) ? header.excluded_tables : [],
+    skipped_columns: header.skipped_columns || {},
+    tables: {},
+    table_counts: counts,
+  };
+  const client = await pool.connect();
+  const refsPath = `${filePath}.post-refs.tmp`;
+  let plan;
+  try {
+    await client.query('BEGIN');
+    plan = await planPostgresImport(client, normalized);
+    plan.reset = await resetPostgresDestination(client, plan);
+
+    let currentTable = null;
+    let buffer = [];
+    let refsChunk = '';
+    const flush = async () => {
+      if (!currentTable || !buffer.length) { buffer = []; return; }
+      await insertRows(client, currentTable, buffer, columnsFor(plan.clientColumns, currentTable));
+      buffer = [];
+    };
+    await scanNdjsonSnapshot(filePath, {
+      onRow: async (table, rawRow) => {
+        if (!plan.includedTables.has(table)) return;
+        const row = normalizeRow(table, rawRow);
+        if (!row) return;
+        if (table !== currentTable) {
+          await flush();
+          currentTable = table;
+        }
+        if (table === 'posts') {
+          if (row.reply_to != null || row.repost_to != null) {
+            refsChunk += `${JSON.stringify([row.id, row.reply_to ?? null, row.repost_to ?? null])}\n`;
+            if (refsChunk.length >= 1024 * 1024) {
+              fs.appendFileSync(refsPath, refsChunk);
+              refsChunk = '';
+            }
+          }
+          buffer.push({ ...row, reply_to: null, repost_to: null });
+        } else {
+          buffer.push(row);
+        }
+        if (buffer.length >= IMPORT_BUFFER_ROWS) await flush();
+      },
+    });
+    await flush();
+    if (refsChunk) {
+      fs.appendFileSync(refsPath, refsChunk);
+      refsChunk = '';
+    }
+    if (fs.existsSync(refsPath)) {
+      const readline = require('readline');
+      const lines = readline.createInterface({
+        input: fs.createReadStream(refsPath, { encoding: 'utf8' }),
+        crlfDelay: Infinity,
+      });
+      let batch = [];
+      for await (const line of lines) {
+        if (!line) continue;
+        const [id, replyTo, repostTo] = JSON.parse(line);
+        batch.push({ id, reply_to: replyTo, repost_to: repostTo });
+        if (batch.length >= 1000) {
+          await restorePostReferences(client, batch);
+          batch = [];
+        }
+      }
+      if (batch.length) await restorePostReferences(client, batch);
+    }
+    await recomputeDerivedColumns(client, plan.clientColumns);
+    await client.query('COMMIT');
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (_) {}
+    throw error;
+  } finally {
+    client.release();
+    await fs.promises.unlink(refsPath).catch(() => {});
+  }
+  await resetIdentitySequences(pool);
+  const imported = Object.fromEntries(TABLES.map((table) => [
+    table,
+    plan.includedTables.has(table) ? (counts[table] || 0) : null,
+  ]));
+  return {
+    imported,
+    imported_tables: TABLES.filter((table) => plan.includedTables.has(table)),
+    preserved_tables: plan.preservedTables
+      .filter((table) => !plan.reset.cascaded.includes(table))
+      .filter((table) => !EXCLUDED_TABLE_NAMES.includes(table)),
+    cascaded_tables: plan.reset.cascaded,
+    skipped_columns: plan.skippedColumns,
+    excluded_tables: normalized.excluded_tables.length
+      ? normalized.excluded_tables
+      : EXCLUDED_TABLES.map((entry) => ({ table: entry.table, reason: entry.reason })),
+  };
+}
+
 module.exports = {
   TABLE_COLUMNS,
   INSERT_ORDER,
@@ -399,6 +621,9 @@ module.exports = {
   DATE_COLUMNS,
   exportPostgresSnapshot,
   importPostgresSnapshot,
+  exportPostgresSnapshotToFile,
+  importPostgresSnapshotFromFile,
+  summarizeNdjsonSnapshotFile,
   planPostgresImport,
   loadPostgresColumns,
   loadPostgresForeignKeys,
