@@ -2728,6 +2728,10 @@ class PostgresAdapter extends DatabaseAdapter {
 					SELECT COUNT(*)::int FROM group_memberships count_gm
 					WHERE count_gm.group_id = g.id AND count_gm.status = 'active'
 				) AS member_count,
+				EXISTS (
+					SELECT 1 FROM posts
+					WHERE posts.group_id = g.id AND posts.user_id = $1 AND posts.reply_to IS NULL
+				) AS has_posts,
 				gr.id AS membership_role_pk, gr.name AS membership_role_name,
 				gr.permissions AS membership_role_permissions, gr.is_system AS membership_role_is_system,
 				gr.sort_order AS membership_role_sort_order, gr.created_at AS membership_role_created_at,
@@ -2742,6 +2746,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return rows.map((row) => ({
 			...normalizeGroupRow(row),
+			hasPosts: Boolean(row.has_posts),
+			has_posts: Boolean(row.has_posts),
 			membership: {
 				...normalizeGroupMembershipRow({
 					group_id: row.id, user_id: userId, role_id: row.membership_role_id,
@@ -2782,7 +2788,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT g.*, (
 				SELECT COUNT(*)::int FROM group_memberships count_gm
 				WHERE count_gm.group_id = g.id AND count_gm.status = 'active'
-			) AS member_count
+			) AS member_count,
+			EXISTS (
+				SELECT 1 FROM posts
+				WHERE posts.group_id = g.id AND posts.user_id = $1 AND posts.reply_to IS NULL
+			) AS has_posts
 			FROM groups g
 			JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = $1 AND gm1.status = 'active'
 			JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = $2 AND gm2.status = 'active'
@@ -2791,7 +2801,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			LIMIT $3 OFFSET $4`,
 			[u1, u2, safeLimit, safeOffset],
 		);
-		return rows.map(normalizeGroupRow);
+		return rows.map((row) => ({
+			...normalizeGroupRow(row),
+			hasPosts: Boolean(row.has_posts),
+			has_posts: Boolean(row.has_posts),
+		}));
 	}
 
 	async countMutualUserGroups(userId1, userId2) {

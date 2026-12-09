@@ -2272,6 +2272,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((group) => this._cloneGroup(group));
 	}
 
+	_hasGroupPostByUser(userId, groupId) {
+		const ids = this.groupPostIdsByGroup.get(String(groupId)) || [];
+		for (const id of ids) {
+			const post = this.posts.get(Number(id));
+			if (post && Number(post.userId) === Number(userId) && post.replyTo == null) return true;
+		}
+		return false;
+	}
+
 	async getUserGroups(userId, { status = 'active', limit = 100, offset = 0 } = {}) {
 		const ids = this.groupIdsByUser.get(Number(userId)) || new Set();
 		const start = Math.max(0, Number(offset) || 0);
@@ -2281,7 +2290,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.filter(({ group, membership }) => group && !group.deletedAt && membership?.status === status)
 			.sort((a, b) => String(b.membership.joinedAt || '').localeCompare(String(a.membership.joinedAt || '')))
 			.slice(start, end)
-			.map(({ group, membership }) => ({ ...this._cloneGroup(group), membership: this._cloneGroupMembership(membership) }));
+			.map(({ group, membership }) => {
+				const hasPosts = this._hasGroupPostByUser(userId, group.id);
+				return { ...this._cloneGroup(group), hasPosts, has_posts: hasPosts, membership: this._cloneGroupMembership(membership) };
+			});
 	}
 
 	async countUserGroups(userId, { status = 'active' } = {}) {
@@ -2311,7 +2323,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			.map((id) => this.groups.get(id))
 			.filter((group) => group && !group.deletedAt && !group.deleted_at)
 			.slice(start, end)
-			.map((group) => this._cloneGroup(group));
+			.map((group) => {
+				const hasPosts = this._hasGroupPostByUser(u1, group.id);
+				return { ...this._cloneGroup(group), hasPosts, has_posts: hasPosts };
+			});
 	}
 
 	async countMutualUserGroups(userId1, userId2) {

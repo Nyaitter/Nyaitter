@@ -451,6 +451,7 @@ function mapProfileGroup(group) {
 		header_image: group.headerImage ?? group.header_image ?? null,
 		visibility: group.visibility || 'open',
 		member_count: Math.max(0, Number(group.memberCount ?? group.member_count) || 0),
+		has_posts: Boolean(group.hasPosts ?? group.has_posts),
 	};
 }
 

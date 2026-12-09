@@ -3016,10 +3016,11 @@ export default {
 				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200));
 				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				const { results } = await db.prepare(`SELECT g.*, gm.role_id AS membership_role_id, gm.status AS membership_status, gm.joined_at AS membership_joined_at,
-					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count
+					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count,
+					EXISTS (SELECT 1 FROM posts WHERE posts.group_id = g.id AND posts.user_id = ? AND posts.reply_to IS NULL) AS has_posts
 					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = ? AND g.deleted_at IS NULL
-					ORDER BY gm.joined_at DESC, g.created_at DESC LIMIT ? OFFSET ?`).bind(userId, status, limit, offset).all();
-				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), membership: normalizeGroupMembershipRow({ group_id: row.id, user_id: userId, role_id: row.membership_role_id, status: row.membership_status, joined_at: row.membership_joined_at }) })));
+					ORDER BY gm.joined_at DESC, g.created_at DESC LIMIT ? OFFSET ?`).bind(userId, userId, status, limit, offset).all();
+				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), hasPosts: Boolean(row.has_posts), has_posts: Boolean(row.has_posts), membership: normalizeGroupMembershipRow({ group_id: row.id, user_id: userId, role_id: row.membership_role_id, status: row.membership_status, joined_at: row.membership_joined_at }) })));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
@@ -3037,13 +3038,14 @@ export default {
 				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 				if (!userId1 || !userId2) return json([]);
 				const { results } = await db.prepare(`SELECT g.*,
-					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count
+					(SELECT COUNT(*) FROM group_memberships count_gm WHERE count_gm.group_id = g.id AND count_gm.status = 'active') AS member_count,
+					EXISTS (SELECT 1 FROM posts WHERE posts.group_id = g.id AND posts.user_id = ? AND posts.reply_to IS NULL) AS has_posts
 					FROM groups g
 					JOIN group_memberships gm1 ON gm1.group_id = g.id AND gm1.user_id = ? AND gm1.status = 'active'
 					JOIN group_memberships gm2 ON gm2.group_id = g.id AND gm2.user_id = ? AND gm2.status = 'active'
 					WHERE g.deleted_at IS NULL
-					ORDER BY g.created_at DESC LIMIT ? OFFSET ?`).bind(userId1, userId2, limit, offset).all();
-				return json((results || []).map(normalizeGroupRow));
+					ORDER BY g.created_at DESC LIMIT ? OFFSET ?`).bind(userId1, userId1, userId2, limit, offset).all();
+				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), hasPosts: Boolean(row.has_posts), has_posts: Boolean(row.has_posts) })));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups\/count$/)) {
