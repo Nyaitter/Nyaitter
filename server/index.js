@@ -1283,10 +1283,11 @@ async function startServer() {
         ttlMs: config.limits?.connectEmptyInstanceTtlMs ?? 60 * 60 * 1000,
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
-    retentionSweeper = startRetentionSweeper(dbAdapter);
+    retentionSweeper = startRetentionSweeper(dbAdapter, { initialDelayMs: 5 * 60 * 1000 });
     if (config.postArchive?.enabled && typeof dbAdapter.archiveColdPostBodies === 'function') {
         postArchiveSweeper = startPostArchiveSweeper(dbAdapter, {
             intervalMs: config.postArchive.sweepIntervalMs,
+            initialDelayMs: 15 * 60 * 1000,
         });
     }
     postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter);

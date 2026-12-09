@@ -58,3 +58,26 @@ test('翻訳本体は180日で保持削除され、境界と未指定では残�
   assert.equal(counts3.translations, 0);
   assert.ok(await db3.findTranslationByHash('h-any', 'en'));
 });
+
+// 初回実行の遅延指定では、遅延前は未実行・遅延後に1回実行され、
+// 遅延前に止めると初回も実行されないことを固定する。
+test('保持スイーパーの初回実行は遅延でき、停止で初回も止まる', async () => {
+  const { startRetentionSweeper } = require('./RetentionSweeper');
+  let calls = 0;
+  const db = { async deleteExpiredRetentionRows() { calls += 1; return {}; } };
+  const logger = { log: () => {}, error: () => {} };
+
+  const sweeper = startRetentionSweeper(db, { initialDelayMs: 60, logger });
+  assert.equal(calls, 0);
+  const deadline = Date.now() + 5000;
+  while (calls === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(calls, 1);
+  sweeper.stop();
+
+  const stopped = startRetentionSweeper(db, { initialDelayMs: 60, logger });
+  stopped.stop();
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  assert.equal(calls, 1);
+});

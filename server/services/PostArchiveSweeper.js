@@ -4,7 +4,7 @@
 // PostgreSQL 側の本文系は消さない。読み取りの切り替えは設定側で別に行う。
 function startPostArchiveSweeper(
 	dbAdapter,
-	{ intervalMs = 6 * 60 * 60 * 1000, logger = console, autoStart = true } = {},
+	{ intervalMs = 6 * 60 * 60 * 1000, logger = console, autoStart = true, initialDelayMs = 0 } = {},
 ) {
 	let running = false;
 
@@ -32,13 +32,25 @@ function startPostArchiveSweeper(
 		}
 	};
 
-	if (autoStart) void run();
+	// 滞留量に比例して重くなるため、初回だけ起動直後の混雑を避けて遅らせる。
+	let initialTimer = null;
+	if (autoStart) {
+		if (initialDelayMs > 0) {
+			initialTimer = setTimeout(() => void run(), initialDelayMs);
+			initialTimer.unref?.();
+		} else {
+			void run();
+		}
+	}
 	const timer = setInterval(() => void run(), intervalMs);
 	timer.unref?.();
 
 	return {
 		run,
-		stop: () => clearInterval(timer),
+		stop: () => {
+			if (initialTimer) clearTimeout(initialTimer);
+			clearInterval(timer);
+		},
 	};
 }
 

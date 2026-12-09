@@ -1,0 +1,110 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { DatabaseSync } = require('node:sqlite');
+const { test } = require('node:test');
+
+// D1 プロキシの保持掃除が、Postgres 実装と同じ対象・同じ条件で
+// 削除することを、実物の Worker を SQLite スタブで実行して固定する。
+function d1Binding(sqlite) {
+  return {
+    prepare(sql) {
+      let args = [];
+      return {
+        bind(...values) { args = values; return this; },
+        async run() {
+          const info = sqlite.prepare(sql).run(...args);
+          return { meta: { changes: info.changes } };
+        },
+        async all() { return { results: sqlite.prepare(sql).all(...args) }; },
+        async first() { return sqlite.prepare(sql).get(...args) || null; },
+      };
+    },
+    async batch(statements) {
+      sqlite.exec('BEGIN');
+      try {
+        for (const statement of statements) await statement.run();
+        sqlite.exec('COMMIT');
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  };
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+
+test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE mod_logs (id TEXT PRIMARY KEY, action TEXT, result TEXT, created_at TEXT);
+    CREATE TABLE notifications (id INTEGER PRIMARY KEY, created_at TEXT);
+    CREATE TABLE sessions (token TEXT PRIMARY KEY, expires_at TEXT);
+    CREATE TABLE login_approvals (id INTEGER PRIMARY KEY, expires_at TEXT);
+    CREATE TABLE device_login_requests (id INTEGER PRIMARY KEY, expires_at TEXT);
+    CREATE TABLE translations (id INTEGER PRIMARY KEY, created_at INTEGER);
+    CREATE TABLE translation_terms (translation_id INTEGER);
+    CREATE TABLE post_events (id TEXT PRIMARY KEY, status TEXT, processed_at TEXT, created_at TEXT);
+    CREATE TABLE account_recovery_requests (id INTEGER PRIMARY KEY, status TEXT, consumed_at TEXT, decided_at TEXT, started_at TEXT);
+    CREATE TABLE logs (id INTEGER PRIMARY KEY, log_time TEXT);
+  `);
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  // 期限切れ（消える）と新しい（残る）を1件ずつ入れる。
+  sqlite.prepare('INSERT INTO translations (id, created_at) VALUES (?, ?)').run(1, now - 200 * DAY);
+  sqlite.prepare('INSERT INTO translations (id, created_at) VALUES (?, ?)').run(2, now);
+  sqlite.prepare('INSERT INTO translation_terms (translation_id) VALUES (?)').run(1);
+  sqlite.prepare('INSERT INTO translation_terms (translation_id) VALUES (?)').run(2);
+  sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e1', 'completed', iso(now - 40 * DAY), iso(now - 40 * DAY));
+  sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e2', 'completed', iso(now), iso(now));
+  sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e3', 'failed', iso(now), iso(now - 100 * DAY));
+  sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e4', 'pending', iso(now), iso(now - 100 * DAY));
+  sqlite.prepare('INSERT INTO account_recovery_requests (id, status, consumed_at, decided_at, started_at) VALUES (?, ?, ?, ?, ?)').run(1, 'consumed', iso(now - 200 * DAY), null, iso(now - 210 * DAY));
+  sqlite.prepare('INSERT INTO account_recovery_requests (id, status, consumed_at, decided_at, started_at) VALUES (?, ?, ?, ?, ?)').run(2, 'pending', null, null, iso(now - 200 * DAY));
+  sqlite.prepare('INSERT INTO logs (id, log_time) VALUES (?, ?)').run(1, iso(now - 100 * DAY));
+  sqlite.prepare('INSERT INTO logs (id, log_time) VALUES (?, ?)').run(2, iso(now));
+  // device_login_requests は「期限＋30日」が締め切り。期限から10日の行は残り、40日の行は消える。
+  sqlite.prepare('INSERT INTO device_login_requests (id, expires_at) VALUES (?, ?)').run(1, iso(now - 10 * DAY));
+  sqlite.prepare('INSERT INTO device_login_requests (id, expires_at) VALUES (?, ?)').run(2, iso(now - 40 * DAY));
+
+  const workerUrl = pathToFileURL(path.join(__dirname, '../../workers/d1-proxy/src/index.js')).href;
+  const worker = (await import(workerUrl)).default;
+  const request = new Request('https://d1-proxy.test/maintenance/retention-sweep', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-token' },
+    body: JSON.stringify({
+      modLogRetryBefore: iso(now),
+      modLogSuccessBefore: iso(now),
+      notificationsBefore: iso(now),
+      translationTermsBefore: iso(now - 30 * DAY),
+      translationsBefore: iso(now - 180 * DAY),
+      postEventsCompletedBefore: iso(now - 30 * DAY),
+      postEventsFailedBefore: iso(now - 90 * DAY),
+      deviceLoginBefore: iso(now - 30 * DAY),
+      accountRecoveryBefore: iso(now - 180 * DAY),
+      logsBefore: iso(now - 90 * DAY),
+      expiredBefore: iso(now),
+      batchSize: 1000,
+    }),
+  });
+  const response = await worker.fetch(request, { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' }, {});
+  assert.equal(response.status, 200);
+  const counts = await response.json();
+  assert.equal(counts.translations, 1);
+  assert.equal(counts.translationTerms, 1);
+  assert.equal(counts.postEventsCompleted, 1);
+  assert.equal(counts.postEventsFailed, 1);
+  assert.equal(counts.accountRecoveryRequests, 1);
+  assert.equal(counts.logs, 1);
+  assert.equal(counts.deviceLoginRequests, 1);
+
+  const remaining = (table) => sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
+  assert.equal(remaining('translations'), 1);
+  assert.equal(remaining('post_events'), 2);
+  assert.equal(remaining('account_recovery_requests'), 1);
+  assert.equal(remaining('logs'), 1);
+  assert.equal(remaining('device_login_requests'), 1);
+});

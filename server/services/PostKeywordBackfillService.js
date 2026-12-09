@@ -21,14 +21,21 @@ function needsExtraction(post) {
  * DB上でtags_generated_atを持つ投稿は、本文が空でも補完済みとして扱う。
  * 主要語はあるがジャンルが無い投稿には、既存の主要語からジャンルだけを補う。
  */
+// 失敗した投稿を sweep の窓から外す間隔。予約投稿の発行と同じ考え方。
+const FAILURE_RETRY_DELAY_MS = 60 * 60 * 1000;
+const MAX_SWEEP_LIMIT = 1000;
+
 class PostKeywordBackfillService {
-  constructor({ postActionQueue, maxPendingPosts = 2000 } = {}) {
+  constructor({ postActionQueue, maxPendingPosts = 2000, failureRetryDelayMs = FAILURE_RETRY_DELAY_MS } = {}) {
     if (!postActionQueue || typeof postActionQueue.enqueue !== 'function') {
       throw new TypeError('Post keyword backfill requires a post action queue');
     }
     this.postActionQueue = postActionQueue;
     this.maxPendingPosts = maxPendingPosts;
+    this.failureRetryDelayMs = failureRetryDelayMs;
     this.pendingPostIds = new Set();
+    // 投稿単位の失敗記録。繰り返し失敗する投稿が最古の窓を占有し続けないようにする。
+    this.failuresByPostId = new Map();
     this.stopped = false;
   }
 
@@ -65,13 +72,18 @@ class PostKeywordBackfillService {
         try {
           const currentPost = await db.getPostById(normalizedId);
           if (!currentPost) {
+            this.failuresByPostId.delete(normalizedId);
             return;
           }
           if (!needsExtraction(currentPost)) {
             // 主要語は現行の定義で生成済み。ジャンルだけが無ければ既存の主要語から分類する。
-            if (normalizePostGenres(currentPost.genres).length > 0) return;
+            if (normalizePostGenres(currentPost.genres).length > 0) {
+              this.failuresByPostId.delete(normalizedId);
+              return;
+            }
             const existingTags = Array.isArray(currentPost.tags) ? currentPost.tags : [];
             await db.updatePost(normalizedId, { genres: classifyPostGenres(existingTags) });
+            this.failuresByPostId.delete(normalizedId);
             return;
           }
           const viewContent = extractViewContent(currentPost.content || '');
@@ -84,6 +96,14 @@ class PostKeywordBackfillService {
             tagsGeneratedAt: new Date().toISOString(),
             extractionVersion: EXTRACTION_VERSION,
           });
+          this.failuresByPostId.delete(normalizedId);
+        } catch (error) {
+          const count = (this.failuresByPostId.get(normalizedId)?.count || 0) + 1;
+          this.failuresByPostId.set(normalizedId, {
+            count,
+            retryAfter: count >= 2 ? Date.now() + this.failureRetryDelayMs : 0,
+          });
+          throw error;
         } finally {
           this.pendingPostIds.delete(normalizedId);
         }
@@ -100,14 +120,24 @@ class PostKeywordBackfillService {
   }
 
   // 版が古いポストのIDをDB側で絞って取得し、付け直しキューへ流す。
+  // 失敗が続く投稿は retryAfter まで対象から外し、その分だけ取得窓を広げて
+  // 後続の投稿が窓に入れるようにする。
   async sweep(db, { limit = 100 } = {}) {
     if (this.stopped || !db || typeof db.getStaleExtractionPostIds !== 'function') {
       return 0;
     }
-    const postIds = await db.getStaleExtractionPostIds(EXTRACTION_VERSION, limit);
+    const nowMs = Date.now();
+    let deferredCount = 0;
+    for (const entry of this.failuresByPostId.values()) {
+      if (entry.retryAfter > nowMs) deferredCount += 1;
+    }
+    const fetchLimit = Math.min(MAX_SWEEP_LIMIT, limit + deferredCount);
+    const postIds = await db.getStaleExtractionPostIds(EXTRACTION_VERSION, fetchLimit);
     if (!Array.isArray(postIds)) return 0;
     let enqueued = 0;
     for (const postId of postIds) {
+      const failure = this.failuresByPostId.get(Number(postId));
+      if (failure && failure.retryAfter > Date.now()) continue;
       if (this.enqueueById(db, postId)) enqueued += 1;
     }
     return enqueued;
@@ -116,6 +146,7 @@ class PostKeywordBackfillService {
   stop() {
     this.stopped = true;
     this.pendingPostIds.clear();
+    this.failuresByPostId.clear();
   }
 }
 

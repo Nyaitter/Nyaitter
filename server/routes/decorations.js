@@ -30,8 +30,9 @@ router.post({
     });
     return res.json({ text: result.text });
   } catch (error) {
-    const status = Number.isInteger(error?.status) ? error.status : 400;
-    return res.status(status).json({ error: error.message || '装飾に失敗しました' });
+    if (!Number.isInteger(error?.status)) console.error('[decorations] decoration error:', error);
+    const status = Number.isInteger(error?.status) ? error.status : 500;
+    return res.status(status).json({ error: Number.isInteger(error?.status) ? error.message : '装飾に失敗しました' });
   }
 });
 

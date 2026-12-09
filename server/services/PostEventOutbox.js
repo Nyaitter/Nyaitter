@@ -2,6 +2,9 @@
 
 const crypto = require('crypto');
 
+// 決定的に失敗するイベントを無期限に再試行しないための上限。
+const MAX_ATTEMPTS = 5;
+
 class PostEventOutbox {
   constructor({ db, handlers = {}, batchSize = 50, intervalMs = 250, maxIntervalMs = 2000, concurrency = 4 } = {}) {
     if (!db) throw new TypeError('db is required');
@@ -30,7 +33,13 @@ class PostEventOutbox {
       await handler(event);
       await this.db.completePostEvent(event.id);
     } catch (error) {
-      const retryAt = new Date(Date.now() + Math.min(60000, 1000 * (2 ** Math.min(event.attempts, 6))));
+      const exhausted = (Number(event.attempts) || 0) >= MAX_ATTEMPTS;
+      const retryAt = exhausted
+        ? null
+        : new Date(Date.now() + Math.min(60000, 1000 * (2 ** Math.min(event.attempts, 6))));
+      if (exhausted) {
+        console.warn(`[post-events] event ${event.id} (${event.event_type}) failed ${event.attempts} times; giving up:`, error.message);
+      }
       try {
         await this.db.failPostEvent(event.id, error, retryAt);
       } catch (failError) {

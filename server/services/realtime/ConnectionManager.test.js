@@ -36,3 +36,28 @@ test('broadcastToSpace はメンバーが200人を超えても全員へ配信す
     assert.equal(sockets.get(member.userId).sent.length, 1);
   }
 });
+
+test('unregister は残っている接続のスペース購読を消さず、最後の切断で消す', () => {
+  const manager = new ConnectionManager();
+  const socketA = fakeSocket();
+  const socketB = fakeSocket();
+  manager.register(7, socketA);
+  manager.register(7, socketB);
+  manager.subscribeToSpace(7, 'space-1');
+
+  manager.unregister(7, socketA);
+  assert.deepEqual([...(manager.spaceSubscriptionsByUser.get(7) || [])], ['space-1']);
+
+  manager.unregister(7, socketB);
+  assert.equal(manager.spaceSubscriptionsByUser.has(7), false);
+});
+
+test('unregister で空になったボイスロスターはエントリごと消える', () => {
+  const manager = new ConnectionManager();
+  const socket = fakeSocket();
+  manager.register(7, socket);
+  manager.joinSpaceVoice(7, 'space-1', 'ch-1', socket);
+  assert.equal(manager.spaceVoiceRosters.has('space-1:ch-1'), true);
+  manager.unregister(7, socket);
+  assert.equal(manager.spaceVoiceRosters.has('space-1:ch-1'), false);
+});
