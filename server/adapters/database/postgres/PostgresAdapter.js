@@ -5925,12 +5925,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(
 			`WITH RECURSIVE thread_ids AS (
 				SELECT id FROM posts WHERE id = $1
-				UNION
+				UNION ALL
 				SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
 			),
 			ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
-				UNION
+				UNION ALL
 				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
 			),
 			excluded_ids AS (
@@ -9968,7 +9968,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 新規投票を挿入
 			const now = new Date().toISOString();
 			for (const optId of targetOptionIds) {
-				const voteId = Number(`${Date.now() % 1000000000}${crypto.randomInt(0, 1000).toString().padStart(3, '0')}`);
+				const voteId = crypto.randomInt(100000000000, 999999999999);
 				await client.query(
 					`INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at)
 					 VALUES ($1, $2, $3, $4, $5, $6)`,

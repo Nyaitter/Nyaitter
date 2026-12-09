@@ -3006,7 +3006,7 @@ class D1Adapter extends DatabaseAdapter {
 	async votePoll({ pollId, userId, optionIds = [], otherText = null }) {
 		const validOptionIds = (optionIds || []).map(Number);
 		const votes = validOptionIds.map((optId) => ({
-			id: Number(`${Date.now() % 1000000000}${Math.floor(Math.random() * 1000).toString().padStart(3, '0')}`),
+			id: require('crypto').randomInt(100000000000, 999999999999),
 			optionId: optId,
 		}));
 		return this._write(`/polls/${requireId(pollId, 'pollId')}/vote`, {

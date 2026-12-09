@@ -330,10 +330,10 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 
 	// 9. 保護していたコードブロックとインラインコードの復元
 	inlineCodes.forEach((html, idx) => {
-		text = text.replace(`\u0000INLINECODE${idx}\u0000`, html);
+		text = text.replace(`\u0000INLINECODE${idx}\u0000`, () => html);
 	});
 	codeBlocks.forEach((html, idx) => {
-		text = text.replace(`\u0000CODEBLOCK${idx}\u0000`, html);
+		text = text.replace(`\u0000CODEBLOCK${idx}\u0000`, () => html);
 	});
 
 	return text;
