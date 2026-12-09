@@ -1099,6 +1099,69 @@ const config = {
 	          process.env.MICROSOFT_TENANT || get('auth.methods.microsoft.tenant', 'common'),
 	        ).trim() || 'common',
 	      },
+	      github: {
+	        enabled: envBoolean(
+	          'AUTH_METHOD_GITHUB_ENABLED',
+	          envBoolean('AUTH_GITHUB_ENABLED', get('auth.methods.github.enabled', false)),
+	        ),
+	        allowSignup: envBoolean(
+	          'AUTH_METHOD_GITHUB_ALLOW_SIGNUP',
+	          envBoolean('AUTH_GITHUB_ALLOW_SIGNUP', get('auth.methods.github.allowSignup', true)),
+	        ),
+	        clientId: String(
+	          process.env.GITHUB_CLIENT_ID || get('auth.methods.github.clientId', ''),
+	        ).trim(),
+	        clientSecret: String(
+	          process.env.GITHUB_CLIENT_SECRET || get('auth.methods.github.clientSecret', ''),
+	        ).trim(),
+	        redirectUri: String(
+	          process.env.GITHUB_REDIRECT_URI || get('auth.methods.github.redirectUri', ''),
+	        ).trim(),
+	      },
+	      telegram: {
+	        enabled: envBoolean(
+	          'AUTH_METHOD_TELEGRAM_ENABLED',
+	          envBoolean('AUTH_TELEGRAM_ENABLED', get('auth.methods.telegram.enabled', false)),
+	        ),
+	        allowSignup: envBoolean(
+	          'AUTH_METHOD_TELEGRAM_ALLOW_SIGNUP',
+	          envBoolean('AUTH_TELEGRAM_ALLOW_SIGNUP', get('auth.methods.telegram.allowSignup', true)),
+	        ),
+	        botToken: String(
+	          process.env.TELEGRAM_BOT_TOKEN || get('auth.methods.telegram.botToken', ''),
+	        ).trim(),
+	        botUsername: String(
+	          process.env.TELEGRAM_BOT_USERNAME || get('auth.methods.telegram.botUsername', ''),
+	        ).trim().replace(/^@/, ''),
+	      },
+	      whatsapp: {
+	        enabled: envBoolean(
+	          'AUTH_METHOD_WHATSAPP_ENABLED',
+	          envBoolean('AUTH_WHATSAPP_ENABLED', get('auth.methods.whatsapp.enabled', false)),
+	        ),
+	        allowSignup: envBoolean(
+	          'AUTH_METHOD_WHATSAPP_ALLOW_SIGNUP',
+	          envBoolean('AUTH_WHATSAPP_ALLOW_SIGNUP', get('auth.methods.whatsapp.allowSignup', true)),
+	        ),
+	        phoneNumberId: String(
+	          process.env.WHATSAPP_PHONE_NUMBER_ID || get('auth.methods.whatsapp.phoneNumberId', ''),
+	        ).trim(),
+	        accessToken: String(
+	          process.env.WHATSAPP_ACCESS_TOKEN || get('auth.methods.whatsapp.accessToken', ''),
+	        ).trim(),
+	        templateName: String(
+	          process.env.WHATSAPP_AUTH_TEMPLATE_NAME || get('auth.methods.whatsapp.templateName', ''),
+	        ).trim(),
+	        templateLanguage: String(
+	          process.env.WHATSAPP_AUTH_TEMPLATE_LANGUAGE || get('auth.methods.whatsapp.templateLanguage', 'ja'),
+	        ).trim() || 'ja',
+	      },
+	      device: {
+	        enabled: envBoolean(
+	          'AUTH_METHOD_DEVICE_ENABLED',
+	          envBoolean('AUTH_DEVICE_ENABLED', get('auth.methods.device.enabled', false)),
+	        ),
+	      },
 	      oauth: {
 	        enabled: envBoolean(
 	          'AUTH_METHOD_OAUTH_ENABLED',

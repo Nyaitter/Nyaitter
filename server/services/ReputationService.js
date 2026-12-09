@@ -19,10 +19,39 @@ function event(key,userId,dimension,amount,successes=0,day=new Date().toISOStrin
   return {key,userId:Number(userId),dimension,amount,successes,day,cap:policy.dailyCaps[dimension],metadata};
 }
 
+// 認証済みリクエストのたびに走る実効ポリシー解決を、プロセス内で短く
+// キャッシュする。信頼ランクの反映は最大でこの TTL 分遅れるが、ランクは
+// 日単位の集計で動くため利用者への影響は小さい。自プロセスで信頼イベントを
+// 書き換えた場合は invalidateEffectivePolicy で即時に落とす。
+const EFFECTIVE_POLICY_TTL_MS = 30000;
+const effectivePolicyCaches = new WeakMap();
+
+function effectivePolicyCacheFor(db) {
+  let cache = effectivePolicyCaches.get(db);
+  if (!cache) { cache = new Map(); effectivePolicyCaches.set(db, cache); }
+  return cache;
+}
+
+function invalidateEffectivePolicy(db, userId) {
+  const cache = effectivePolicyCaches.get(db);
+  if (!cache) return;
+  if (userId == null) { cache.clear(); return; }
+  for (const key of cache.keys()) {
+    if (key.startsWith(`${Number(userId)}:`)) cache.delete(key);
+  }
+}
+
 async function effectivePolicy(db,principal) {
+  const cache = effectivePolicyCacheFor(db);
+  const key = `${Number(principal.id)}:${principal.admin===true?1:0}${principal.guest===true?1:0}${principal.isBot===true?1:0}${principal.isApp===true?1:0}`;
+  const cached = cache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
   const profile=await db.getReputationProfile(principal.id);
   const rank=trustRank(profile,policy);
-  return {rank,...policy.trust[rank],profile,exempt:principal.admin===true || principal.guest===true || principal.isBot===true || principal.isApp===true};
+  const value = {rank,...policy.trust[rank],profile,exempt:principal.admin===true || principal.guest===true || principal.isBot===true || principal.isApp===true};
+  if (cache.size > 2000) cache.clear();
+  cache.set(key, { value, expiresAt: Date.now() + EFFECTIVE_POLICY_TTL_MS });
+  return value;
 }
 
 async function enforceAccess(req,res,principal) {
@@ -171,6 +200,7 @@ async function syncPostTrust(db,postId) {
       }
     }
     await db.replaceReputationEvents(`post-trust:${postId}`,amount?[event('post',authorId,'trust',amount,0,day)]:[]);
+    invalidateEffectivePolicy(db, authorId);
   });
 }
 
@@ -180,16 +210,23 @@ function reportRules() {
 
 async function syncReport(db,report) {
   const result=await db.syncReportReputation(Number(report.id),{rules:reportRules()});
+  invalidateEffectivePolicy(db, null);
   if (result.postId) await syncPostTrust(db,result.postId);
 }
 
 async function cancelPostEvents(db,postId,notes=[]) {
-  for (const note of notes) await db.replaceReputationEvents(`note:${note.id}`,note.status==='rejected'?[event('writer',note.userId,'trust',-2,0,new Date(note.createdAt).toISOString().slice(0,10)),event('rejected',note.userId,'trust',policy.penalties.rejectedNote,0,new Date(note.createdAt).toISOString().slice(0,10))]:[]);
+  for (const note of notes) {
+    await db.replaceReputationEvents(`note:${note.id}`,note.status==='rejected'?[event('writer',note.userId,'trust',-2,0,new Date(note.createdAt).toISOString().slice(0,10)),event('rejected',note.userId,'trust',policy.penalties.rejectedNote,0,new Date(note.createdAt).toISOString().slice(0,10))]:[]);
+    invalidateEffectivePolicy(db, Number(note.userId));
+  }
   await db.replaceReputationEvents(`post-trust:${postId}`,[]);
+  const post = await db.getPostById(postId).catch(() => null);
+  if (post) invalidateEffectivePolicy(db, Number(post.userId ?? post.user_id));
 }
 
 async function retractReportTrust(db,{reportId,userId,targetKind,targetId,reporterId,adminId,reason}) {
   const result=await require('./ModLogService').operation(db,'admin',adminId,'report_trust_retract','report',reportId,()=>db.syncReportReputation(Number(reportId),{rules:reportRules(),retract:true,expected:{userId,targetKind,targetId,reporterId},adminId:Number(adminId),reason}),'failure');
+  invalidateEffectivePolicy(db, null);
   if (result.postId) await syncPostTrust(db,result.postId);
 }
 
@@ -269,8 +306,9 @@ async function setTrustRank(db,userId,targetRank,positionValue) {
       updated=await db.getReputationProfile(uid);
       if (trustRank(updated,policy)===target) break;
     }
+    invalidateEffectivePolicy(db, uid);
     return {rank:trustRank(updated,policy),score:Number(updated?.trust?.score || 0),previousRank,previousScore,changed:true};
   });
 }
 
-module.exports={policy,event,serialized,effectivePolicy,enforceAccess,getStatus,independenceContext,positivePostEvidence,syncPostTrust,syncReport,cancelPostEvents,retractReportTrust,getTrustRank,setTrustRank};
+module.exports={policy,event,serialized,effectivePolicy,invalidateEffectivePolicy,enforceAccess,getStatus,independenceContext,positivePostEvidence,syncPostTrust,syncReport,cancelPostEvents,retractReportTrust,getTrustRank,setTrustRank};

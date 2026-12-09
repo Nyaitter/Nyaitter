@@ -8,6 +8,10 @@
 | メールアドレス | 届いた 6 桁コードを入力 |
 | パスキー | 指紋・顔認証・セキュリティキー |
 | Google / Microsoft | OAuth でログイン |
+| GitHub | OAuth でログイン |
+| Telegram | Telegram アカウントでログイン |
+| WhatsApp | 届いた 6 桁コードを入力 |
+| ログイン済デバイス | ログイン済みの端末で許可 |
 
 ## Scratch
 
@@ -104,6 +108,57 @@ MICROSOFT_TENANT=common
 
 `MICROSOFT_TENANT` は特定のテナントに限定する場合だけ変更します。メールアドレスを取得できないアカウントと `email_verified=false` のアカウントはログインできません。初回登録時は公開ユーザー名の入力を求められます。
 
+## GitHub
+
+```dotenv
+AUTH_METHOD_GITHUB_ENABLED=true
+GITHUB_CLIENT_ID=<クライアントID>
+GITHUB_CLIENT_SECRET=<クライアントシークレット>
+```
+
+GitHub の Settings → Developer settings → OAuth Apps でアプリを作り、Authorization callback URL にコールバック URL を登録します。既定は `https://あなたのドメイン/?oauth=github` です。別の URL を使う場合は完全一致する URL を設定します。
+
+```dotenv
+GITHUB_REDIRECT_URI=https://nyaitter.example.com/?oauth=github
+```
+
+GitHub のアプリにはコールバック URL を1つだけ登録できます。確認済みのメールアドレスがないアカウントはログインできません。初回登録時は公開ユーザー名の入力を求められます。
+
+## Telegram
+
+```dotenv
+AUTH_METHOD_TELEGRAM_ENABLED=true
+TELEGRAM_BOT_TOKEN=<Bot トークン>
+TELEGRAM_BOT_USERNAME=<Bot のユーザー名>
+```
+
+BotFather で Bot を作り、`/setdomain` であなたのドメインを設定します。Telegram のユーザー名を設定していないアカウントは、初回登録時に公開ユーザー名の入力を求められます。
+
+## WhatsApp
+
+```dotenv
+AUTH_METHOD_WHATSAPP_ENABLED=true
+WHATSAPP_PHONE_NUMBER_ID=<電話番号ID>
+WHATSAPP_ACCESS_TOKEN=<アクセストークン>
+WHATSAPP_AUTH_TEMPLATE_NAME=<認証テンプレート名>
+```
+
+Meta の WhatsApp Business Platform で、送信元の電話番号と認証用テンプレートを用意します。電話番号は国番号を含む形式で入力します。テンプレートの言語が日本語以外の場合は言語コードを設定します。
+
+```dotenv
+WHATSAPP_AUTH_TEMPLATE_LANGUAGE=en_US
+```
+
+初回登録時は公開ユーザー名の入力を求められます。
+
+## ログイン済デバイス
+
+```dotenv
+AUTH_METHOD_DEVICE_ENABLED=true
+```
+
+ログイン画面に表示されるコードを、ログイン済みの端末の設定から入力するか、QR コードを読み取って許可します。この方法で新しいアカウントは作れません。
+
 ## Cloudflare Turnstile（任意）
 
 ログイン画面にボット対策を追加します。
@@ -125,4 +180,7 @@ AUTH_METHOD_PASSKEY_ALLOW_SIGNUP=true
 AUTH_METHOD_NYAITTER_AUTH_ALLOW_SIGNUP=true
 AUTH_METHOD_GOOGLE_ALLOW_SIGNUP=true
 AUTH_METHOD_MICROSOFT_ALLOW_SIGNUP=true
+AUTH_METHOD_GITHUB_ALLOW_SIGNUP=true
+AUTH_METHOD_TELEGRAM_ALLOW_SIGNUP=true
+AUTH_METHOD_WHATSAPP_ALLOW_SIGNUP=true
 ```

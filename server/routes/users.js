@@ -1095,11 +1095,13 @@ router.get({
 		const user = await db.getUserById(userId);
 		if (!user) return res.status(404).json({ error: 'User not found' });
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
-		const ids = section === 'likes'
-			? await db.getLikeIds(userId)
-			: await db.getStarIds(userId);
-		const orderedIds = Array.isArray(ids) ? ids : [];
-		const pageIds = orderedIds.slice(offset, offset + limit);
+		const fetched = section === 'likes'
+			? await db.getLikeIds(userId, { limit: limit + 1, offset })
+			: await db.getStarIds(userId, { limit: limit + 1, offset });
+		const fetchedIds = Array.isArray(fetched) ? fetched : [];
+		// ページ取得に対応しないアダプタは全件を返すため、その場合は従来どおり切り出す。
+		const paged = fetchedIds.length <= limit + 1;
+		const pageIds = paged ? fetchedIds.slice(0, limit) : fetchedIds.slice(offset, offset + limit);
 			const posts = await serializePostsByIds(
 				db,
 				pageIds,
@@ -1109,7 +1111,7 @@ router.get({
 			);
 		res.json({
 			posts,
-			has_more: orderedIds.length > offset + limit,
+			has_more: paged ? fetchedIds.length > limit : fetchedIds.length > offset + limit,
 		});
 	} catch (err) {
 		console.error(`[users] ${section} error:`, err);

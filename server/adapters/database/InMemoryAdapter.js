@@ -179,6 +179,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					this.sessions = new Map(); // token -> { userId, expiresAt, ... }
 			this.trustedLoginIps = new Map(); // `${userId}:${ipHash}` -> trust record
 			this.loginApprovals = new Map(); // approvalId -> pending login approval
+			this.deviceLoginRequests = new Map(); // requestId -> device login request
 			this.accountRecoveryRequests = new Map(); // recoveryId -> account recovery request
 			this.blockedLoginIps = new Map(); // `${userId}:${ipHash}` -> permanent IP block
 			this.botTokens = new Map(); // tokenId -> { userId, tokenHash, name, ... }
@@ -297,6 +298,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			sessions: [...this.sessions.values()],
 			trusted_login_ips: [...this.trustedLoginIps.values()],
 			login_approvals: [...this.loginApprovals.values()],
+			device_login_requests: [...this.deviceLoginRequests.values()],
 			account_recovery_requests: [...this.accountRecoveryRequests.values()],
 			blocked_login_ips: [...this.blockedLoginIps.values()],
 			bot_tokens: [...this.botTokens.values()],
@@ -543,6 +545,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 				userAgent: row.user_agent, authProvider: row.auth_provider ?? row.authProvider ?? null,
 				pollTokenHash: row.poll_token_hash, status: row.status,
 				createdAt: row.created_at, expiresAt: row.expires_at, decidedAt: row.decided_at, consumedAt: row.consumed_at,
+			});
+		}
+		for (const row of data.tables.device_login_requests || []) {
+			this.deviceLoginRequests.set(row.id, {
+				id: row.id, codeHash: row.code_hash ?? row.codeHash, userId: row.user_id ?? row.userId ?? null,
+				ipHash: row.ip_hash ?? row.ipHash, ipMasked: row.ip_masked ?? row.ipMasked,
+				userAgent: row.user_agent ?? row.userAgent, pollTokenHash: row.poll_token_hash ?? row.pollTokenHash,
+				status: row.status, createdAt: row.created_at ?? row.createdAt, expiresAt: row.expires_at ?? row.expiresAt,
+				decidedAt: row.decided_at ?? row.decidedAt, consumedAt: row.consumed_at ?? row.consumedAt,
 			});
 		}
 		for (const row of data.tables.account_recovery_requests || []) {
@@ -1853,6 +1864,69 @@ class InMemoryAdapter extends DatabaseAdapter {
 		// インメモリだけ消費できてしまうと、開発環境のみ二重発行を隠す。
 		if (approval.expiresAt && new Date(approval.expiresAt) <= new Date()) return null;
 		const stored = this.loginApprovals.get(approval.id);
+		stored.status = 'consumed';
+		stored.consumedAt = new Date();
+		return { ...stored };
+	}
+
+	async createDeviceLoginRequest(requestData) {
+		const id = crypto.randomBytes(18).toString('base64url');
+		const request = {
+			id,
+			codeHash: String(requestData.codeHash),
+			userId: null,
+			ipHash: String(requestData.ipHash),
+			ipMasked: requestData.ipMasked || '不明なIPアドレス',
+			userAgent: requestData.userAgent || '不明な端末',
+			pollTokenHash: String(requestData.pollTokenHash),
+			status: 'pending',
+			createdAt: new Date(),
+			expiresAt: new Date(requestData.expiresAt),
+			decidedAt: null,
+			consumedAt: null,
+		};
+		this.deviceLoginRequests.set(id, request);
+		return { ...request };
+	}
+
+	async getDeviceLoginRequest(id) {
+		const request = this.deviceLoginRequests.get(String(id));
+		if (!request) return null;
+		if (request.status === 'pending' && request.expiresAt <= new Date()) request.status = 'expired';
+		return { ...request };
+	}
+
+	async getDeviceLoginRequestByPollToken(id, pollTokenHash) {
+		const request = await this.getDeviceLoginRequest(id);
+		if (!request || request.pollTokenHash !== String(pollTokenHash)) return null;
+		return request;
+	}
+
+	async getDeviceLoginRequestByCodeHash(codeHash) {
+		const now = new Date();
+		for (const request of this.deviceLoginRequests.values()) {
+			if (request.codeHash !== String(codeHash)) continue;
+			if (request.status === 'pending' && request.expiresAt <= now) request.status = 'expired';
+			if (request.status === 'pending') return { ...request };
+		}
+		return null;
+	}
+
+	async decideDeviceLoginRequest(userId, id, decision) {
+		const request = await this.getDeviceLoginRequest(id);
+		if (!request || request.status !== 'pending') return request;
+		const stored = this.deviceLoginRequests.get(String(id));
+		stored.userId = Number(userId);
+		stored.status = (decision === 'approve' || decision === 'approved') ? 'approved' : 'denied';
+		stored.decidedAt = new Date();
+		return { ...stored };
+	}
+
+	async consumeDeviceLoginRequest(id, pollTokenHash) {
+		const request = await this.getDeviceLoginRequestByPollToken(id, pollTokenHash);
+		if (!request || request.status !== 'approved') return null;
+		if (request.expiresAt && new Date(request.expiresAt) <= new Date()) return null;
+		const stored = this.deviceLoginRequests.get(request.id);
 		stored.status = 'consumed';
 		stored.consumedAt = new Date();
 		return { ...stored };
@@ -5288,12 +5362,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._normalizeUserBlockList(user);
 	}
 
-		async getLikeIds(userId) {
-			return [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse();
+		async getLikeIds(userId, options = {}) {
+			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const limit = Number(options?.limit);
+			if (Number.isSafeInteger(limit) && limit > 0) {
+				const offset = Number(options?.offset);
+				return all.slice(Number.isSafeInteger(offset) && offset > 0 ? offset : 0, (Number.isSafeInteger(offset) && offset > 0 ? offset : 0) + limit);
+			}
+			return all;
 		}
 
-		async getStarIds(userId) {
-			return [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse();
+		async getStarIds(userId, options = {}) {
+			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const limit = Number(options?.limit);
+			if (Number.isSafeInteger(limit) && limit > 0) {
+				const offset = Number(options?.offset);
+				return all.slice(Number.isSafeInteger(offset) && offset > 0 ? offset : 0, (Number.isSafeInteger(offset) && offset > 0 ? offset : 0) + limit);
+			}
+			return all;
 		}
 
 		async getFollowIds(userId) {

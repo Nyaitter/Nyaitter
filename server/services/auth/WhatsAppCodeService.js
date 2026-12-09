@@ -1,0 +1,146 @@
+'use strict';
+
+const crypto = require('crypto');
+
+const GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
+
+class WhatsAppCodeService {
+  constructor({ config = {} } = {}) {
+    this.config = config;
+    this.pendingCodes = new Map(); // normalizedPhone -> { codeHash, expiresAt, attempts, lastSentAt }
+    this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
+    if (this.cleanupInterval.unref) this.cleanupInterval.unref();
+  }
+
+  normalizePhone(phone) {
+    return String(phone || '').replace(/[\s\-()]/g, '').trim();
+  }
+
+  isValidPhone(phone) {
+    return /^\+[1-9]\d{7,14}$/.test(this.normalizePhone(phone));
+  }
+
+  hashCode(code, phone) {
+    return crypto
+      .createHash('sha256')
+      .update(`${this.normalizePhone(phone)}:${String(code).trim()}`)
+      .digest('hex');
+  }
+
+  cleanupExpired() {
+    const now = Date.now();
+    for (const [phone, record] of this.pendingCodes.entries()) {
+      if (record.expiresAt <= now) {
+        this.pendingCodes.delete(phone);
+      }
+    }
+  }
+
+  generateCode(phone, { expiryMinutes = 10, codeLength = 6 } = {}) {
+    const normalized = this.normalizePhone(phone);
+    const now = Date.now();
+
+    const existing = this.pendingCodes.get(normalized);
+    if (existing && existing.lastSentAt && now - existing.lastSentAt < 60000) {
+      const remainingSeconds = Math.ceil((60000 - (now - existing.lastSentAt)) / 1000);
+      const err = new Error(`認証コードを再送信するには、あと${remainingSeconds}秒お待ちください。`);
+      err.status = 429;
+      err.code = 'rate_limit_exceeded';
+      throw err;
+    }
+
+    let code = '';
+    const digits = '0123456789';
+    const randomBytes = crypto.randomBytes(codeLength);
+    for (let i = 0; i < codeLength; i++) {
+      code += digits[randomBytes[i] % digits.length];
+    }
+
+    const expiresAt = now + expiryMinutes * 60 * 1000;
+    this.pendingCodes.set(normalized, {
+      codeHash: this.hashCode(code, normalized),
+      expiresAt,
+      attempts: 0,
+      lastSentAt: now,
+    });
+
+    return { code, expiresAt, expiresIn: expiryMinutes * 60 };
+  }
+
+  verifyCode(phone, inputCode, { consume = true } = {}) {
+    const normalized = this.normalizePhone(phone);
+    const record = this.pendingCodes.get(normalized);
+
+    if (!record) {
+      return { success: false, reason: '認証コードが発行されていないか、有効期限が切れています。最初からやり直してください。' };
+    }
+
+    if (Date.now() > record.expiresAt) {
+      this.pendingCodes.delete(normalized);
+      return { success: false, reason: '認証コードの有効期限が切れました。再発行してください。' };
+    }
+
+    record.attempts += 1;
+    if (record.attempts > 5) {
+      this.pendingCodes.delete(normalized);
+      return { success: false, reason: '認証コードの試行回数を超過しました。再度発行してください。' };
+    }
+
+    const inputHash = this.hashCode(inputCode, normalized);
+    if (!crypto.timingSafeEqual(Buffer.from(record.codeHash), Buffer.from(inputHash))) {
+      return { success: false, reason: '認証コードが一致しません。正しく入力してください。' };
+    }
+
+    if (consume) {
+      this.pendingCodes.delete(normalized);
+    }
+    return { success: true };
+  }
+
+  consumeCode(phone) {
+    this.pendingCodes.delete(this.normalizePhone(phone));
+  }
+
+  async sendVerificationCode(phone, code) {
+    const method = this.config?.auth?.methods?.whatsapp || {};
+    const normalized = this.normalizePhone(phone);
+    const response = await fetch(`${GRAPH_API_BASE}/${encodeURIComponent(String(method.phoneNumberId))}/messages`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${String(method.accessToken || '')}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: normalized.replace(/^\+/, ''),
+        type: 'template',
+        template: {
+          name: String(method.templateName || ''),
+          language: { code: String(method.templateLanguage || 'ja') },
+          components: [
+            {
+              type: 'body',
+              parameters: [{ type: 'text', text: String(code) }],
+            },
+            {
+              type: 'button',
+              sub_type: 'url',
+              index: '0',
+              parameters: [{ type: 'text', text: String(code) }],
+            },
+          ],
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      console.error('[auth:whatsapp] 送信エラー:', data?.error?.message || response.status);
+      throw new Error('認証コードの送信に失敗しました。しばらく待ってから再度お試しください。');
+    }
+    return true;
+  }
+}
+
+module.exports = WhatsAppCodeService;

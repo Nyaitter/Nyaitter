@@ -3,12 +3,16 @@
 const crypto = require('crypto');
 
 class PostEventOutbox {
-  constructor({ db, handlers = {}, batchSize = 50, intervalMs = 250, concurrency = 4 } = {}) {
+  constructor({ db, handlers = {}, batchSize = 50, intervalMs = 250, maxIntervalMs = 2000, concurrency = 4 } = {}) {
     if (!db) throw new TypeError('db is required');
     this.db = db;
     this.handlers = new Map(Object.entries(handlers));
     this.batchSize = Math.max(1, Math.min(Number(batchSize) || 50, 500));
     this.intervalMs = Math.max(50, Number(intervalMs) || 250);
+    // イベントが無い間はポーリング間隔を伸ばし、空振りの取得を減らす。
+    // 上限は初回イベントの遅延がこの範囲に収まるよう短く保つ。
+    this.maxIntervalMs = Math.max(this.intervalMs, Number(maxIntervalMs) || 2000);
+    this.currentIntervalMs = this.intervalMs;
     // 取得件数 (batchSize) と並列度を分離する。全件を同時処理すると
     // 1イベントごとに接続を要求し、PostgreSQL の接続上限を使い切るため。
     this.concurrency = Math.max(1, Math.min(Number(concurrency) || 4, 16));
@@ -65,15 +69,32 @@ class PostEventOutbox {
 
   start() {
     if (this.timer) return this;
-    this.timer = setInterval(() => {
-      this.runOnce().catch((error) => console.error('[post-events] poll failed:', error.message));
-    }, this.intervalMs);
+    const tick = async () => {
+      let processed = 0;
+      try {
+        processed = await this.runOnce();
+      } catch (error) {
+        console.error('[post-events] poll failed:', error.message);
+      }
+      if (!this.timer) return;
+      if (processed > 0) {
+        // 処理があった間は最短間隔に戻す。バッチを取り切った場合は
+        // 間隔を空けずに続けて取りにいく。
+        this.currentIntervalMs = this.intervalMs;
+        this.timer = setTimeout(tick, processed >= this.batchSize ? 0 : this.currentIntervalMs);
+      } else {
+        this.currentIntervalMs = Math.min(this.maxIntervalMs, this.currentIntervalMs * 2);
+        this.timer = setTimeout(tick, this.currentIntervalMs);
+      }
+      this.timer.unref?.();
+    };
+    this.timer = setTimeout(tick, this.intervalMs);
     this.timer.unref?.();
     return this;
   }
 
   stop() {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 }

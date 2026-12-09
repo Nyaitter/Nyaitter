@@ -60,6 +60,12 @@ class DatabaseAdapter {
 	async getLoginApprovalByPollToken(id, pollTokenHash) { throw new Error('getLoginApprovalByPollToken() must be implemented'); }
 	async decideLoginApproval(userId, id, decision) { throw new Error('decideLoginApproval() must be implemented'); }
 	async consumeLoginApproval(id, pollTokenHash) { throw new Error('consumeLoginApproval() must be implemented'); }
+	async createDeviceLoginRequest(requestData) { throw new Error('createDeviceLoginRequest() must be implemented'); }
+	async getDeviceLoginRequest(id) { throw new Error('getDeviceLoginRequest() must be implemented'); }
+	async getDeviceLoginRequestByPollToken(id, pollTokenHash) { throw new Error('getDeviceLoginRequestByPollToken() must be implemented'); }
+	async getDeviceLoginRequestByCodeHash(codeHash) { throw new Error('getDeviceLoginRequestByCodeHash() must be implemented'); }
+	async decideDeviceLoginRequest(userId, id, decision) { throw new Error('decideDeviceLoginRequest() must be implemented'); }
+	async consumeDeviceLoginRequest(id, pollTokenHash) { throw new Error('consumeDeviceLoginRequest() must be implemented'); }
 
 	// ==================== Account Recovery ====================
 

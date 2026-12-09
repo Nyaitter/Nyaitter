@@ -258,7 +258,7 @@ app.use(API_ENDPOINT, (req, res, next) => {
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, rejectExcessiveOffset);
-const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|turnstile\/verify|dev-login)$/;
+const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/(?:poll|decision))?|turnstile\/verify|dev-login)$/;
 app.use(apiPath('/auth'), (req, res, next) => {
     if (req.method === 'POST' && authAttemptPath.test(req.path)) return authAttemptLimiter(req, res, next);
     return next();
@@ -367,8 +367,23 @@ httpServer.on('upgrade', (request, socket, head) => {
     void handleRealtimeUpgrade(request, socket, head);
 });
 
+// スペース・Connect の参加確認は短い TTL でキャッシュする。シグナリングは
+// 接続確立時に集中し、毎回 DB を引くとメッセージ数だけ往復が増えるため。
+// 参加の取消や削除の反映は最大でこの TTL 分遅れる。
+const REALTIME_MEMBERSHIP_CACHE_TTL_MS = 10000;
+const realtimeMembershipCache = new Map();
+async function cachedRealtimeLookup(key, loader) {
+    const now = Date.now();
+    const entry = realtimeMembershipCache.get(key);
+    if (entry && entry.expiresAt > now) return entry.value;
+    const value = await loader();
+    if (realtimeMembershipCache.size > 5000) realtimeMembershipCache.clear();
+    realtimeMembershipCache.set(key, { value, expiresAt: now + (value ? REALTIME_MEMBERSHIP_CACHE_TTL_MS : 2000) });
+    return value;
+}
+
 // スペースのテキスト購読とボイス通話のシグナリングを WebSocket 上で処理する。
-// メンバー権限は DB から毎回確認する（メモリ上の在室状態だけを信用しない）。
+// メンバー権限は DB で確認する（メモリ上の在室状態だけを信用しない）。
 async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     if (!message || typeof message.type !== 'string' || !message.type.startsWith('space:')) return;
     const db = app.locals.dbAdapter;
@@ -379,8 +394,8 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     const sendSpaceError = (errorMessage) => {
         if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'space:error', message: errorMessage }));
     };
-    const membership = await db.getSpaceMember(spaceId, userId).catch(() => null);
-    const space = await db.getSpaceById(spaceId).catch(() => null);
+    const membership = await cachedRealtimeLookup(`space-member:${spaceId}:${userId}`, () => db.getSpaceMember(spaceId, userId).catch(() => null));
+    const space = await cachedRealtimeLookup(`space:${spaceId}`, () => db.getSpaceById(spaceId).catch(() => null));
     if (!space) return sendSpaceError('スペースが見つかりません。');
     if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return sendSpaceError('このスペースに参加している必要があります。');
 
@@ -435,7 +450,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
 }
 
 // NyaitterConnect の接続仲介を WebSocket 上で処理する。
-// 参加の記録は DB から毎回確認する（メモリ上のロスターだけを信用しない）。
+// 参加の記録は DB で確認する（メモリ上のロスターだけを信用しない）。
 async function handleRealtimeConnectMessage(webSocket, principal, message) {
     if (!message || typeof message.type !== 'string' || !message.type.startsWith('connect:')) return;
     const db = app.locals.dbAdapter;
@@ -454,9 +469,9 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     const { normalizeConnectInstanceId } = require('./services/ConnectService');
     const instanceId = normalizeConnectInstanceId(message.instanceId);
     if (!instanceId) return sendConnectError('インスタンスIDが正しくありません。');
-    const instance = await db.getConnectInstanceById(instanceId).catch(() => null);
+    const instance = await cachedRealtimeLookup(`connect-instance:${instanceId}`, () => db.getConnectInstanceById(instanceId).catch(() => null));
     if (!instance) return sendConnectError('インスタンスが見つかりません。');
-    const participant = await db.getConnectParticipant(instanceId, userId).catch(() => null);
+    const participant = await cachedRealtimeLookup(`connect-participant:${instanceId}:${userId}`, () => db.getConnectParticipant(instanceId, userId).catch(() => null));
     if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
 
     if (message.type === 'connect:join') {

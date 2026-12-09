@@ -541,6 +541,24 @@ function mapLoginApproval(approval) {
 	};
 }
 
+function mapDeviceLoginRequest(request) {
+	if (!request) return null;
+	return {
+		id: String(request.id),
+		codeHash: String(request.code_hash ?? request.codeHash ?? ''),
+		userId: request.user_id ?? request.userId ?? null,
+		ipHash: request.ip_hash ?? request.ipHash ?? null,
+		ipMasked: request.ip_masked ?? request.ipMasked ?? '不明なIPアドレス',
+		userAgent: request.user_agent ?? request.userAgent ?? '不明な端末',
+		pollTokenHash: String(request.poll_token_hash ?? request.pollTokenHash ?? ''),
+		status: String(request.status || 'pending'),
+		createdAt: toIsoString(request.created_at ?? request.createdAt),
+		expiresAt: toIsoString(request.expires_at ?? request.expiresAt),
+		decidedAt: toIsoString(request.decided_at ?? request.decidedAt),
+		consumedAt: toIsoString(request.consumed_at ?? request.consumedAt),
+	};
+}
+
 function mapAccountRecovery(row) {
 	if (!row) return null;
 	return {
@@ -887,6 +905,20 @@ class PostgresAdapter extends DatabaseAdapter {
 	async importDataSnapshot(snapshot, options = {}) {
 		if (!this.pool) throw new Error('PostgreSQL adapter is not connected');
 		const result = await importPostgresSnapshot(this.pool, normalizeSnapshot(snapshot), options);
+		// 移行で入れ替えた group_dms に合わせて、メッセージ別テーブルを作り直す。
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			await this.pool.query('DELETE FROM group_dm_messages');
+			await this.pool.query(
+				`INSERT INTO group_dm_messages (dm_id, seq, message_id, sender_id, body)
+				 SELECT g.id, elem.ord - 1, elem.value ->> 'id',
+				        CASE WHEN elem.value ->> 'userid' ~ '^-?[0-9]+$' THEN (elem.value ->> 'userid')::int END,
+				        elem.value
+				   FROM group_dms g
+				  CROSS JOIN LATERAL jsonb_array_elements(
+				          CASE WHEN jsonb_typeof(g.post) = 'array' THEN g.post ELSE '[]'::jsonb END
+				        ) WITH ORDINALITY AS elem(value, ord)`,
+			);
+		}
 		this._clearGroupDmReadCache();
 		return result;
 	}
@@ -1932,6 +1964,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					 WHERE id = $1`,
 					[group.id, hostId, members, JSON.stringify(messages), JSON.stringify(unread)],
 				);
+				await this._syncGroupDmMessages(client, group.id, messages);
 			}
 
 			const { rows: blockedUsers } = await client.query(
@@ -2281,6 +2314,110 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(id), String(pollTokenHash), now],
 		);
 		return mapLoginApproval(rows[0]);
+	}
+
+	// ==================== Device Login Requests ====================
+
+	async createDeviceLoginRequest(requestData) {
+		const id = requestData.id || crypto.randomUUID();
+		const now = new Date().toISOString();
+		const expiresAt = requestData.expiresAt ? toIsoString(requestData.expiresAt) : new Date(Date.now() + 10 * 60000).toISOString();
+		const { rows } = await this.pool.query(
+			`INSERT INTO device_login_requests (id, code_hash, ip_hash, ip_masked, user_agent, poll_token_hash, status, expires_at, created_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+			 RETURNING *`,
+			[
+				id,
+				String(requestData.codeHash),
+				requestData.ipHash || null,
+				requestData.ipMasked || '不明なIPアドレス',
+				requestData.userAgent || '不明な端末',
+				String(requestData.pollTokenHash),
+				expiresAt,
+				now,
+			],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async getDeviceLoginRequest(id) {
+		if (!id) return null;
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`WITH expired AS (
+				UPDATE device_login_requests SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM device_login_requests WHERE id = $1
+			)
+			SELECT * FROM expired
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
+			[String(id), now],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async getDeviceLoginRequestByPollToken(id, pollTokenHash) {
+		if (!id || !pollTokenHash) return null;
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`WITH expired AS (
+				UPDATE device_login_requests SET status = 'expired'
+				WHERE id = $1 AND status = 'pending' AND expires_at <= $2
+				RETURNING *
+			), current_row AS (
+				SELECT * FROM device_login_requests WHERE id = $1 AND poll_token_hash = $3
+			)
+			SELECT * FROM expired WHERE poll_token_hash = $3
+			UNION ALL
+			SELECT * FROM current_row WHERE NOT EXISTS (SELECT 1 FROM expired)`,
+			[String(id), now, String(pollTokenHash)],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async getDeviceLoginRequestByCodeHash(codeHash) {
+		if (!codeHash) return null;
+		const now = new Date().toISOString();
+		await this.pool.query(
+			`UPDATE device_login_requests SET status = 'expired'
+			 WHERE code_hash = $1 AND status = 'pending' AND expires_at <= $2`,
+			[String(codeHash), now],
+		);
+		const { rows } = await this.pool.query(
+			`SELECT * FROM device_login_requests
+			 WHERE code_hash = $1 AND status = 'pending'
+			 ORDER BY created_at DESC
+			 LIMIT 1`,
+			[String(codeHash)],
+		);
+		return mapDeviceLoginRequest(rows[0]);
+	}
+
+	async decideDeviceLoginRequest(userId, id, decision) {
+		const status = (decision === 'approve' || decision === 'approved') ? 'approved' : 'denied';
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`UPDATE device_login_requests SET status = $3, user_id = $2, decided_at = $4
+			 WHERE id = $1 AND status = 'pending' AND expires_at > $4
+			 RETURNING *`,
+			[String(id), Number(userId), status, now],
+		);
+		if (rows[0]) return mapDeviceLoginRequest(rows[0]);
+		return await this.getDeviceLoginRequest(id);
+	}
+
+	async consumeDeviceLoginRequest(id, pollTokenHash) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`UPDATE device_login_requests SET status = 'consumed', consumed_at = $3
+			 WHERE id = $1 AND poll_token_hash = $2 AND status = 'approved' AND expires_at > $3
+			 RETURNING *`,
+			[String(id), String(pollTokenHash), now],
+		);
+		return mapDeviceLoginRequest(rows[0]);
 	}
 
 	// ==================== Account Recovery ====================
@@ -5380,11 +5517,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 人気チャネル: 直近7日の高反応投稿の共有リスト（全閲覧者共通）を合流する。
 			// 共有のためグループ投稿は含めず、閲覧者ごとの除外は合流時に適用する。
 			// 並びは採点の反応数と同じ重み（いいね×1・スター×1.5・リポスト×3）で決める。
+			// 集計クエリが重いため、結果は裏で更新する（stale-while-revalidate）。
+			// 7日窓の集計なので、鮮度は fresh 2分・stale 1時間でも利用者への影響は小さい。
 			if (decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
-			if (this._popularPostsCache.expiresAt > now && this._popularPostsCache.posts.length > 0) {
-				return this._popularPostsCache.posts;
-			}
-			try {
+			const POPULAR_FRESH_MS = 120000;
+			const POPULAR_STALE_MS = 3600000;
+			const loadPopular = async () => {
 				const { rows } = await this.pool.query(
 					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
@@ -5398,11 +5536,36 @@ class PostgresAdapter extends DatabaseAdapter {
 					 ORDER BY (COALESCE(p.like_count, 0) + COALESCE(p.star_count, 0) * 1.5 + COALESCE(p.repost_count, 0) * 3) DESC, p.created_at DESC, p.id DESC
 					 LIMIT 100`,
 				);
-				this._popularPostsCache = { posts: rows, expiresAt: now + 30000 };
 				return rows;
-			} catch (_) {
-				return [];
+			};
+			const cache = this._popularPostsCache;
+			if (cache.posts.length > 0 && cache.expiresAt > now) {
+				return cache.posts;
 			}
+			if (cache.posts.length > 0 && now - cache.expiresAt < POPULAR_STALE_MS && !cache.refreshing) {
+				cache.refreshing = true;
+				loadPopular()
+					.then((rows) => {
+						this._popularPostsCache = { posts: rows, expiresAt: Date.now() + POPULAR_FRESH_MS };
+					})
+					.catch(() => {
+						cache.refreshing = false;
+						cache.expiresAt = Date.now() + 5000;
+					});
+				return cache.posts;
+			}
+			if (cache.refreshPromise) return cache.refreshPromise;
+			const promise = loadPopular()
+				.then((rows) => {
+					this._popularPostsCache = { posts: rows, expiresAt: Date.now() + POPULAR_FRESH_MS };
+					return rows;
+				})
+				.catch(() => {
+					if (this._popularPostsCache === cache) cache.refreshPromise = null;
+					return cache.posts.length > 0 ? cache.posts : [];
+				});
+			cache.refreshPromise = promise;
+			return promise;
 		})();
 
 		const [, followedRows, affinityRows, popularRows] = await Promise.all([
@@ -5531,18 +5694,40 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
 		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
+		// 集計は著者単位で60秒キャッシュし、未取得の著者だけを引く。露出数は
+		// 発見枠の割り引きにだけ使う近似値で、60秒の遅れは並びに影響しない。
 		let authorExposureCounts = new Map();
 		if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
 			try {
+				if (!this._authorExposureCache) this._authorExposureCache = new Map();
+				const exposureCache = this._authorExposureCache;
+				if (exposureCache.size > 5000) {
+					for (const [id, entry] of exposureCache) {
+						if (entry.expiresAt <= now) exposureCache.delete(id);
+					}
+				}
 				const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const { rows: exposureRows } = await this.pool.query(
-					`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
-					 FROM posts
-					 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
-					 GROUP BY user_id`,
-					[authorIds],
-				);
-				authorExposureCounts = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+				const missingIds = [];
+				for (const id of authorIds) {
+					const entry = exposureCache.get(id);
+					if (entry && entry.expiresAt > now) authorExposureCounts.set(id, entry.views);
+					else missingIds.push(id);
+				}
+				if (missingIds.length > 0) {
+					const { rows: exposureRows } = await this.pool.query(
+						`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
+						 FROM posts
+						 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
+						 GROUP BY user_id`,
+						[missingIds],
+					);
+					const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+					for (const id of missingIds) {
+						const views = fetched.get(id) || 0;
+						exposureCache.set(id, { views, expiresAt: now + 60000 });
+						authorExposureCounts.set(id, views);
+					}
+				}
 			} catch (err) {
 				console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
 				authorExposureCounts = new Map();
@@ -6753,7 +6938,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.length > 0;
 	}
 
-	async getLikeIds(userId) {
+	async getLikeIds(userId, options = {}) {
+		const limit = Number(options?.limit);
+		const offset = Number(options?.offset);
+		if (Number.isSafeInteger(limit) && limit > 0) {
+			const { rows } = await this.pool.query(
+				'SELECT post_id FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+				[Number(userId), limit, Number.isSafeInteger(offset) && offset > 0 ? offset : 0],
+			);
+			return rows.map((row) => Number(row.post_id));
+		}
 		const { rows } = await this.pool.query(
 			'SELECT post_id FROM likes WHERE user_id = $1 ORDER BY created_at DESC',
 			[Number(userId)],
@@ -6840,7 +7034,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.length > 0;
 	}
 
-	async getStarIds(userId) {
+	async getStarIds(userId, options = {}) {
+		const limit = Number(options?.limit);
+		const offset = Number(options?.offset);
+		if (Number.isSafeInteger(limit) && limit > 0) {
+			const { rows } = await this.pool.query(
+				'SELECT post_id FROM stars WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+				[Number(userId), limit, Number.isSafeInteger(offset) && offset > 0 ? offset : 0],
+			);
+			return rows.map((row) => Number(row.post_id));
+		}
 		const { rows } = await this.pool.query(
 			'SELECT post_id FROM stars WHERE user_id = $1 ORDER BY created_at DESC',
 			[Number(userId)],
@@ -7211,6 +7414,65 @@ class PostgresAdapter extends DatabaseAdapter {
 		this.groupDmReadCache.clear();
 	}
 
+	// グループ DM のメッセージ別テーブル (migration 069) への二重書き。
+	// 読み取りは当面 post のままで、このテーブルは段階移行の下準備として
+	// post と常に一致させる。テーブル未作成の環境では書き込みを省く。
+	async _groupDmMessagesTableReady(client) {
+		const cached = this._groupDmMessagesTableState;
+		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
+		let ready = false;
+		try {
+			const { rows } = await client.query(
+				"SELECT 1 FROM information_schema.tables WHERE table_name = 'group_dm_messages' LIMIT 1",
+			);
+			ready = rows.length > 0;
+		} catch (_) {
+			ready = false;
+		}
+		this._groupDmMessagesTableState = { ready, checkedAt: Date.now() };
+		return ready;
+	}
+
+	async _insertGroupDmMessages(client, dmId, startSeq, messages) {
+		const CHUNK = 200;
+		for (let offset = 0; offset < messages.length; offset += CHUNK) {
+			const slice = messages.slice(offset, offset + CHUNK);
+			const placeholders = [];
+			const params = [];
+			slice.forEach((message, index) => {
+				const base = params.length;
+				placeholders.push(`($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}::jsonb)`);
+				params.push(
+					String(dmId),
+					startSeq + offset + index,
+					message?.id != null ? String(message.id) : null,
+					message?.userid != null && Number.isInteger(Number(message.userid)) ? Number(message.userid) : null,
+					JSON.stringify(message ?? null),
+				);
+			});
+			await client.query(
+				`INSERT INTO group_dm_messages (dm_id, seq, message_id, sender_id, body)
+				 VALUES ${placeholders.join(', ')}
+				 ON CONFLICT (dm_id, seq) DO UPDATE
+				 SET message_id = EXCLUDED.message_id, sender_id = EXCLUDED.sender_id, body = EXCLUDED.body`,
+				params,
+			);
+		}
+	}
+
+	async _syncGroupDmMessages(client, dmId, posts) {
+		if (!(await this._groupDmMessagesTableReady(client))) return;
+		await client.query('DELETE FROM group_dm_messages WHERE dm_id = $1', [String(dmId)]);
+		const list = Array.isArray(posts) ? posts : [];
+		if (list.length > 0) await this._insertGroupDmMessages(client, dmId, 0, list);
+	}
+
+	async _appendGroupDmMessages(client, dmId, startSeq, messages) {
+		if (!Array.isArray(messages) || messages.length === 0) return;
+		if (!(await this._groupDmMessagesTableReady(client))) return;
+		await this._insertGroupDmMessages(client, dmId, startSeq, messages);
+	}
+
 	_cachedGroupDmRead(key, loader) {
 		const now = Date.now();
 		const cached = this.groupDmReadCache.get(key);
@@ -7518,10 +7780,16 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(String(expectedState.state_version));
 			condition += ` AND state_version = $${values.length}::bigint`;
 		}
-		const { rows } = await this.pool.query(
-			`UPDATE group_dms SET ${sets.join(', ')} WHERE id = $${i}${condition} RETURNING *`,
-			values,
-		);
+		const rows = await this._withTransaction(async (client) => {
+			const { rows: updatedRows } = await client.query(
+				`UPDATE group_dms SET ${sets.join(', ')} WHERE id = $${i}${condition} RETURNING *`,
+				values,
+			);
+			if (updatedRows[0] && updates.post !== undefined) {
+				await this._syncGroupDmMessages(client, dmId, updates.post);
+			}
+			return updatedRows;
+		});
 		this._clearGroupDmReadCache();
 		if (!rows[0]) return null;
 		return normalizeGroupDmRow(rows[0]);
@@ -7543,6 +7811,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
 			posts[index] = { ...message, content, edited_at: new Date().toISOString() };
 			await client.query('UPDATE group_dms SET post = $2::jsonb, latest_message = $2::jsonb -> -1 WHERE id = $1', [String(dmId), JSON.stringify(posts)]);
+			if (await this._groupDmMessagesTableReady(client)) {
+				await client.query(
+					'UPDATE group_dm_messages SET body = $3::jsonb WHERE dm_id = $1 AND seq = $2',
+					[String(dmId), index, JSON.stringify(posts[index])],
+				);
+			}
 			return { message: posts[index], member: row.member.filter((id) => accepted.map(Number).includes(Number(id))) };
 		});
 		this._clearGroupDmReadCache();
@@ -7602,6 +7876,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				 RETURNING *`,
 				[JSON.stringify(posts), time, JSON.stringify(unread), String(dmId), options?.joinEvent ? 2 : 1],
 			);
+			if (rows[0]) {
+				const appendedCount = options?.joinEvent ? 2 : 1;
+				await this._appendGroupDmMessages(client, dmId, posts.length - appendedCount, posts.slice(posts.length - appendedCount));
+			}
 			if (options?.requestId != null) {
 				await client.query('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, request_hash, response_message) VALUES ($1, $2, $3, $4, $5::jsonb)', [String(dmId), Number(senderId), options.requestId, options.requestHash, JSON.stringify(message)]);
 			}
