@@ -20,8 +20,6 @@ const fs = require('fs');
 const http = require('http');
 const express = require('express');
 const { WebSocketServer } = require('ws');
-const swaggerUi = require('swagger-ui-express');
-const swaggerDocument = require('./swagger-output.json');
 
 const config = require('./config');
 
@@ -280,7 +278,11 @@ app.use(apiPath('/auth'), authLimiter);
 app.use(API_ENDPOINT, requestLogger);
 
 // API Documentation
-app.use(apiPath('/apidocs'), swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+if (config.apiDocs?.enabled) {
+    const swaggerUi = require('swagger-ui-express');
+    const swaggerDocument = require('./swagger-output.json');
+    app.use(apiPath('/apidocs'), swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+}
 
 // ── WebSocket Realtime Handling ────────────────────────────────────────────────
 const allowedOriginsSet = new Set(config.cors.allowedOrigins || []);
@@ -683,14 +685,14 @@ app.get(apiPath('/health'), healthLimiter, (req, res) => {
     const base = {
         status: 'ok',
         timestamp: new Date().toISOString(),
-        version: '0.1.0',
-        uptime: process.uptime(),
-        env: process.env.NODE_ENV || 'development',
     };
 
     if (config.health?.detailed) {
         const db = app.locals.dbAdapter;
         const dbStatus = db && typeof db.connect === 'function' ? 'connected' : 'unknown';
+        base.version = '0.1.0';
+        base.uptime = process.uptime();
+        base.env = process.env.NODE_ENV || 'development';
         base.details = {
             database: dbStatus,
             adapter: config.database.adapter,
@@ -709,7 +711,8 @@ app.get(apiPath('/ready'), healthLimiter, async (req, res) => {
         }
         res.json({ status: 'ready', timestamp: new Date().toISOString() });
     } catch (err) {
-        res.status(503).json({ status: 'not ready', error: err.message });
+        console.error('[ready] Readiness check failed:', err.message);
+        res.status(503).json({ status: 'not ready', timestamp: new Date().toISOString() });
     }
 });
 
