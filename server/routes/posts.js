@@ -1721,11 +1721,15 @@ router.post({
 	}
 
 	try {
+		const knownViewer = req.user?.visibilityUser || null;
 		const original = await db.getPostById(postId);
-		if (!original || !(await canViewPost(db, original, userId, null, null, req.user?.visibilityUser || null))) {
+		const visibilityContext = original
+			? await createPostVisibilityContext(db, [original], userId, null, knownViewer)
+			: null;
+		if (!original || !(await canViewPost(db, original, userId, null, visibilityContext, knownViewer))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const repost = await db.repostPost(userId, postId);
+		const repost = await db.repostPost(userId, postId, original);
 		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost);
 		const newRepostCount = (Number(original.repost_count ?? original.repostCount) || 0) + 1;
@@ -1736,7 +1740,7 @@ router.post({
 		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount });
 		res.status(201).json({
 			success: true,
-			post: await serializePost(db, repost, userId, 0, getPublicUrl(req)),
+			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),
 		});
 	} catch (err) {
 		console.error('[posts] repost error:', err);

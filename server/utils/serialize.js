@@ -599,7 +599,7 @@ async function fetchNotificationUsersByIds(db, userIds) {
 	return users;
 }
 
-async function fetchUsersByIds(db, userIds) {
+async function fetchUsersByIds(db, userIds, { attachBadges = true } = {}) {
 	const ids = [...new Set((userIds || []).map(Number).filter(Number.isInteger))];
 	if (ids.length === 0) return [];
 
@@ -620,7 +620,7 @@ async function fetchUsersByIds(db, userIds) {
 		for (const user of fetched.filter(Boolean)) usersById.set(Number(user.id), user);
 	}
 	const resultUsers = ids.map((id) => usersById.get(id)).filter(Boolean);
-	await attachGroupBadgesToUsers(db, resultUsers);
+	if (attachBadges) await attachGroupBadgesToUsers(db, resultUsers);
 	return resultUsers;
 }
 
@@ -948,7 +948,7 @@ async function serializePostsBatch(
 		.map((a) => String(a.poll_id))))];
 
 	const [additionalUsers, metrics, pollsById, followSnapshot, rawNotesByPostId] = await Promise.all([
-		fetchUsersByIds(db, missingAuthorIds),
+		fetchUsersByIds(db, missingAuthorIds, { attachBadges: false }),
 		fetchPostMetrics(db, allPosts, currentUserId, knownViewer),
 		typeof db.getPollsByIds === 'function' ? db.getPollsByIds(pollIds, currentUserId) : new Map(),
 		(followingCheckAuthorIds.length > 0 && typeof db.getFollowRelationshipSnapshot === 'function')
@@ -983,9 +983,8 @@ async function serializePostsBatch(
 
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	// fetchUsersByIds が返したユーザーは取得時にバッジとランクを付与済みなので、二度目の付与から外す。
-	const fetchedUsers = new Set(additionalUsers);
-	await attachGroupBadgesToUsers(db, Array.from(usersById.values()).filter((user) => !fetchedUsers.has(user)));
+	// バッジとランクは著者全員分を1回に束ねて付与する。
+	await attachGroupBadgesToUsers(db, Array.from(usersById.values()));
 	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
 	const visibilityContext = await extendPostVisibilityContext(
 		db,
@@ -1335,7 +1334,7 @@ async function serializePost(
 		currentUserId,
 		publicUrl,
 		knownViewer,
-		null,
+		options?.visibilityContext ?? null,
 		options,
 	);
 	return serialized || null;

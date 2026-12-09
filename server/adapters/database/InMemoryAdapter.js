@@ -4921,8 +4921,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async repostPost(userId, postId) {
-		const originalPost = this.posts.get(postId);
+	async repostPost(userId, postId, knownOriginal = null) {
+		const originalPost = knownOriginal || this.posts.get(postId);
 		if (!originalPost) {
 			throw new Error('Post not found');
 		}
