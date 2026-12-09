@@ -37,7 +37,9 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
     const offset = Math.max(0, Math.floor(Number(req.query.offset) || 0));
     // 公開分と本人の非公開分・所属グループ限定分をそれぞれページングし、権限のない部屋は取得しない。
     const groupIds = req.user
-        ? (await db(req).getUserGroups(req.user.id, { status: 'active', limit: 100 })).map(group => String(group.id ?? group.groupId)).filter(Boolean)
+        ? (typeof db(req).getUserGroupIds === 'function'
+            ? (await db(req).getUserGroupIds(req.user.id, { status: 'active' })).map(String).filter(Boolean)
+            : (await db(req).getUserGroups(req.user.id, { status: 'active', limit: 100 })).map(group => String(group.id ?? group.groupId)).filter(Boolean))
         : [];
     const [publicSpaces, mine, groupSpaces] = await Promise.all([
         db(req).listSpaces({ query, limit: 100, offset }),

@@ -371,3 +371,25 @@ test('Hubの報告は同じ対象への対応中の報告にまとめられる',
   const merged = await service.getReportById(first.id);
   assert.equal(merged.reports.length, 2);
 });
+
+test('AutoMod報告は未処理の報告が100件を超えても重複作成されない', async () => {
+  const { db, service, author, reporter } = await setup();
+  const target = await db.createPost({ userId: author.id, content: 'automod target' });
+  for (let i = 0; i < 150; i += 1) {
+    const other = await db.createPost({ userId: author.id, content: `filler ${i}` });
+    await db.createModerationReport({
+      reporterUserId: reporter.id,
+      targetKind: 'post',
+      targetId: other.id,
+      description: '未処理の報告',
+      targetSnapshot: {},
+      createdAt: new Date(Date.now() + i).toISOString(),
+    });
+  }
+  const first = await service.createAutomodReport({ postId: target.id, description: 'automod: 判定理由' });
+  const second = await service.createAutomodReport({ postId: target.id, description: 'automod: 判定理由' });
+  assert.equal(second.id, first.id);
+  const automodReports = [...db.moderationReports.values()]
+    .filter((report) => Number(report.reporterUserId) === 0 && Number(report.targetId) === Number(target.id));
+  assert.equal(automodReports.length, 1);
+});

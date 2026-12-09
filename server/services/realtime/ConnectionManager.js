@@ -288,8 +288,18 @@ class ConnectionManager {
     }
     let recipients;
     try {
-      const members = await dbAdapter.listSpaceMembers(targetSpaceId, { limit: 200, offset: 0 });
-      recipients = members.map((member) => Number(member.userId ?? member.user_id)).filter(Number.isInteger);
+      const pageSize = 200;
+      const seen = new Set();
+      for (let offset = 0; ; offset += pageSize) {
+        const members = await dbAdapter.listSpaceMembers(targetSpaceId, { limit: pageSize, offset });
+        if (!Array.isArray(members) || members.length === 0) break;
+        for (const member of members) {
+          const userId = Number(member.userId ?? member.user_id);
+          if (Number.isInteger(userId)) seen.add(userId);
+        }
+        if (members.length < pageSize) break;
+      }
+      recipients = [...seen];
     } catch (_) {
       return 0;
     }

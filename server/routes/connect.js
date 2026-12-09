@@ -107,10 +107,22 @@ async function resolveGroupId(req, type, groupIdRaw) {
   return resolvedId;
 }
 
+// 参加者一覧は通知・表示のどちらも全員分が前提なので、ページを最後まで辿る。
+async function listAllConnectParticipants(db, instanceId) {
+  const all = [];
+  const pageSize = 200;
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await db.listConnectParticipants(instanceId, { limit: pageSize, offset });
+    for (const participant of page || []) all.push(participant);
+    if (!page || page.length < pageSize) break;
+  }
+  return all;
+}
+
 function notifyParticipants(req, instanceId, event, exceptUserId = null) {
   const realtime = req.app.locals.realtime;
   if (!realtime?.sendToUser) return;
-  getDb(req).listConnectParticipants(instanceId, { limit: 200, offset: 0 })
+  listAllConnectParticipants(getDb(req), instanceId)
     .then((participants) => {
       for (const participant of participants || []) {
         const userId = Number(participant.userId ?? participant.user_id);
@@ -251,7 +263,7 @@ router.get({
       throw httpError(404, 'インスタンスが見つかりません。');
     }
     const participant = await db.getConnectParticipant(instance.id, req.user.id);
-    const participants = await db.listConnectParticipants(instance.id, { limit: 200, offset: 0 });
+    const participants = await listAllConnectParticipants(db, instance.id);
     const users = await db.getUsersByIds(participants.map((p) => p.userId ?? p.user_id));
     const usersById = new Map((users || []).map((user) => [Number(user.id), user]));
     const connectedIds = new Set((req.app.locals.realtime?.getConnectRoster?.(instance.id) || []).map((entry) => Number(entry.user_id)));

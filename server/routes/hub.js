@@ -169,8 +169,13 @@ router.post({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
-	const ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && hub.SET_ID_PATTERN.test(id)))].slice(0, 200);
-	const sets = await hub.getEmojiSetsByIds(req.app.locals.dbAdapter, ids, req.user?.id);
+	const ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && hub.SET_ID_PATTERN.test(id)))];
+	// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
+	const sets = [];
+	for (let offset = 0; offset < ids.length; offset += 200) {
+		const chunk = await hub.getEmojiSetsByIds(req.app.locals.dbAdapter, ids.slice(offset, offset + 200), req.user?.id);
+		sets.push(...chunk);
+	}
 	res.json({ sets });
 });
 

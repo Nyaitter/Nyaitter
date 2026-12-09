@@ -764,7 +764,7 @@ class DatabaseAdapter {
 	async getOpenModerationAppealByUserId(userId) { throw new Error('getOpenModerationAppealByUserId() must be implemented'); }
 	async getOpenModerationVerificationByUserId(userId) { throw new Error('getOpenModerationVerificationByUserId() must be implemented'); }
 	async getModerationReportById(reportId) { throw new Error('getModerationReportById() must be implemented'); }
-	async getOpenModerationReportByTarget(targetKind, targetId) { throw new Error('getOpenModerationReportByTarget() must be implemented'); }
+	async getOpenModerationReportByTarget(targetKind, targetId, options = {}) { throw new Error('getOpenModerationReportByTarget() must be implemented'); }
 	async updateModerationReportSnapshot(reportId, targetSnapshot) { throw new Error('updateModerationReportSnapshot() must be implemented'); }
 	async listModerationReportsForAdmin(adminId, options = {}) { throw new Error('listModerationReportsForAdmin() must be implemented'); }
 	async getModerationAdminWorkloads(excludedAdminIds = []) { throw new Error('getModerationAdminWorkloads() must be implemented'); }

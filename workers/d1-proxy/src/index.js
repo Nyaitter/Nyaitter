@@ -2531,11 +2531,13 @@ export default {
 					const targetId = ['dm', 'dm_message'].includes(targetKind)
 						? String(body.targetId || '').trim()
 						: Number(body.targetId);
+					const reporterUserId = body.reporterUserId != null ? Number(body.reporterUserId) : null;
 					const row = await db.prepare(
 						`SELECT * FROM moderation_reports
 						 WHERE target_kind = ? AND target_id = ? AND assignment_type = 'report' AND status IN ('pending', 'assigned')
+						   AND (? IS NULL OR reporter_user_id = ?)
 						 ORDER BY created_at ASC, id ASC LIMIT 1`
-					).bind(targetKind, targetId).first();
+					).bind(targetKind, targetId, reporterUserId, reporterUserId).first();
 					return json(normalizeModerationReportRow(row));
 				}
 
@@ -3101,6 +3103,14 @@ export default {
 					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = ? AND g.deleted_at IS NULL
 					ORDER BY gm.joined_at DESC, g.created_at DESC LIMIT ? OFFSET ?`).bind(userId, userId, status, limit, offset).all();
 				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), hasPosts: Boolean(row.has_posts), has_posts: Boolean(row.has_posts), membership: normalizeGroupMembershipRow({ group_id: row.id, user_id: userId, role_id: row.membership_role_id, status: row.membership_status, joined_at: row.membership_joined_at }) })));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-ids$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const status = String(url.searchParams.get('status') || 'active');
+				const { results } = await db.prepare(`SELECT gm.group_id AS group_id
+					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = ? AND g.deleted_at IS NULL`).bind(userId, status).all();
+				return json((results || []).map((row) => String(row.group_id)));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
@@ -4569,7 +4579,7 @@ export default {
 					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
 						db.prepare('SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all(),
 						db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all().catch(() => ({ results: [] })),
-						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC LIMIT 500').bind(profileUserId).all(),
+						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC, following_id ASC').bind(profileUserId).all(),
 						db.prepare(`SELECT post_id FROM (
 								(SELECT post_id, created_at FROM likes WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
 								UNION ALL
@@ -4911,16 +4921,16 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/thread-reply-ids$/)) {
 				const parentPostId = Number(pathname.split('/')[2]);
-				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
+				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 500);
 				const offset = Number(url.searchParams.get('offset') || 0);
 
 				const { results } = await db.prepare(
-					`WITH RECURSIVE reply_tree(id, reply_to, depth) AS (
-						SELECT id, reply_to, 0 FROM posts WHERE reply_to = ?
+					`WITH RECURSIVE reply_tree(id, reply_to, path) AS (
+						SELECT id, reply_to, CAST(id AS TEXT) FROM posts WHERE reply_to = ?
 						UNION ALL
-						SELECT p.id, p.reply_to, rt.depth + 1 FROM posts p
+						SELECT p.id, p.reply_to, rt.path || ',' || CAST(p.id AS TEXT) FROM posts p
 						JOIN reply_tree rt ON p.reply_to = rt.id
-						WHERE rt.depth < 10
+						WHERE instr(',' || rt.path || ',', ',' || CAST(p.id AS TEXT) || ',') = 0
 					)
 					SELECT id FROM reply_tree LIMIT ? OFFSET ?`
 				).bind(parentPostId, limit + 1, offset).all();
@@ -6142,7 +6152,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/push-subscriptions$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT endpoint, expiration_time, p256dh, auth, session_token FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 200').bind(userId).all();
+				const { results } = await db.prepare('SELECT endpoint, expiration_time, p256dh, auth, session_token FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
 				return json((results || []).map((r) => ({
 					endpoint: r.endpoint,
 					expirationTime: r.expiration_time ? Number(r.expiration_time) : null,

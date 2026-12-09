@@ -133,6 +133,22 @@ async function getFollowRelationshipSnapshot(db, viewerId, authorIds) {
  * 候補投稿者に限定した関係スナップショットで判定するため、投稿件数に比例した
  * DB/Worker呼び出しを発生させない。
  */
+// 所属グループの ID 集合は可視性判定の前提なので、ページ上限で切り捨てない。
+async function getAllActiveGroupIds(db, userId) {
+	if (typeof db.getUserGroupIds === 'function') {
+		const ids = await db.getUserGroupIds(userId, { status: 'active' });
+		return new Set((ids || []).map((id) => String(id)));
+	}
+	const ids = new Set();
+	const pageSize = 200;
+	for (let offset = 0; ; offset += pageSize) {
+		const groups = await db.getUserGroups(userId, { status: 'active', limit: pageSize, offset });
+		for (const group of groups || []) ids.add(String(group.id));
+		if (!groups || groups.length < pageSize) break;
+	}
+	return ids;
+}
+
 async function createPostVisibilityContext(
 	db,
 	posts,
@@ -172,9 +188,9 @@ async function createPostVisibilityContext(
 				return [];
 			})
 			: [],
-		hasGroupPosts && normalizedViewerId != null && typeof db.getUserGroups === 'function'
-			? db.getUserGroups(normalizedViewerId, { status: 'active', limit: 200, offset: 0 })
-				.then((groups) => new Set((groups || []).map((group) => String(group.id))))
+		hasGroupPosts && normalizedViewerId != null
+			&& (typeof db.getUserGroupIds === 'function' || typeof db.getUserGroups === 'function')
+			? getAllActiveGroupIds(db, normalizedViewerId)
 				.catch((err) => {
 					console.warn('[postVisibility] group membership fallback:', err.message);
 					return new Set();
