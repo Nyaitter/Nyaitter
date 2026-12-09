@@ -142,6 +142,16 @@ function invitationEvent(actorId, invitedIds) {
 	return `@${actorId}が@${invitedIds[0]}${invitedIds.length > 1 ? `、ほか${invitedIds.length - 1}人のユーザー` : ''}を招待しました`;
 }
 
+// メンバー・未読・状態版だけが要る経路向けの軽量取得。窓メタが無いアダプタでは従来どおり全件を返す。
+async function getDmMeta(db, dmId) {
+	if (typeof db.getGroupDmWindowMeta === 'function') {
+		const meta = await db.getGroupDmWindowMeta(dmId);
+		if (meta) return meta;
+	}
+	const dm = await db.getGroupDm(dmId);
+	return dm ? structuredClone(dm) : null;
+}
+
 function dmState(dm) {
 	return {
 		state_version: String(dm.state_version ?? 0),
@@ -1144,7 +1154,9 @@ router.put({
 	const body = req.body || {};
 
 	try {
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		const dm = body.post !== undefined
+			? structuredClone(await db.getGroupDm(dmId))
+			: await getDmMeta(db, dmId);
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
 		}
@@ -1280,8 +1292,9 @@ router.put({
 		}
 
 		if (Object.keys(updates).length === 0) {
+			const full = body.post !== undefined ? dm : (await db.getGroupDm(dmId)) || dm;
 			return res.json({
-				dm: await serializeGroupDm(db, dm, userId),
+				dm: await serializeGroupDm(db, full, userId),
 			});
 		}
 
@@ -1331,7 +1344,7 @@ router.delete({
 	const dmId = req.params.dmId;
 
 	try {
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		const dm = await getDmMeta(db, dmId);
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
 		}
@@ -1363,6 +1376,15 @@ router.delete({
 	const { dmId, messageId } = req.params;
 	const userId = Number(req.user.id);
 	try {
+		// 対象メッセージが無い場合は全履歴を読まずに返す。
+		const meta = await getDmMeta(db, dmId);
+		if (!meta) return res.status(404).json({ error: 'Message not found' });
+		if (!meta.member.map(Number).includes(userId) || !getAcceptedDmMemberIds(meta).includes(userId)) return res.status(404).json({ error: 'Message not found' });
+		if (meta.state_version == null) return res.status(503).json({ error: 'DM version checking is unavailable' });
+		if (typeof db.getGroupDmMessageIndex === 'function'
+			&& await db.getGroupDmMessageIndex(dmId, messageId) < 0) {
+			return res.status(404).json({ error: 'Message not found' });
+		}
 		const dm = structuredClone(await db.getGroupDm(dmId));
 		// 存在と所有の区別が付かないよう、この経路の失敗はすべて同じ応答にする。
 		if (!dm) return res.status(404).json({ error: 'Message not found' });
@@ -1405,7 +1427,7 @@ router.patch({
 			if (typeof req.body.state_version !== 'string' || !/^(0|[1-9]\d{0,14})$/.test(req.body.state_version)) {
 				return res.status(400).json({ error: 'Invalid state_version' });
 			}
-			const dmForCheck = await db.getGroupDm(dmId);
+			const dmForCheck = await getDmMeta(db, dmId);
 			if (!dmForCheck) return res.status(404).json({ error: 'Message or DM not found' });
 			if (dmForCheck.state_version == null) return res.status(503).json({ error: 'DM version checking is unavailable' });
 			if (String(dmForCheck.state_version) !== req.body.state_version) {
@@ -1552,7 +1574,7 @@ router.post({
 	const userId = req.user.id;
 
 	try {
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		const dm = await getDmMeta(db, dmId);
 		if (!dm) return res.status(404).json({ error: 'DM が見つかりません' });
 
 		const accepted = getAcceptedDmMemberIds(dm);
@@ -1583,7 +1605,7 @@ router.post({
 	const userId = req.user.id;
 
 	try {
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		const dm = await getDmMeta(db, dmId);
 		if (!dm) return res.status(404).json({ error: 'DM が見つかりません' });
 
 		if (!dm.member.includes(Number(userId))) return res.status(403).json({ error: 'Forbidden' });
@@ -1610,7 +1632,7 @@ router.post({
 	const userId = req.user.id;
 
 	try {
-		const dm = await db.getGroupDm(dmId);
+		const dm = await getDmMeta(db, dmId);
 		if (!dm) return res.status(404).json({ error: 'DM が見つかりません' });
 		if (!dm.member.includes(userId)) {
 			return res.status(403).json({ error: 'Forbidden' });
@@ -1647,7 +1669,7 @@ router.post({
 	const dmId = req.params.dmId;
 
 	try {
-		const dm = structuredClone(await db.getGroupDm(dmId));
+		const dm = await getDmMeta(db, dmId);
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
 		}

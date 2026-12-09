@@ -1077,6 +1077,80 @@ class PostgresAdapter extends DatabaseAdapter {
 		return ids.map((id) => userMap.get(id)).filter(Boolean);
 	}
 
+	// プレゼンス表示に要る項目だけを返す。キャッシュ済みの完全レコードは
+	// そのまま使い、未キャッシュ分だけ id と settings 列を読む。
+	// 部分レコードを完全レコード用キャッシュへは入れない。
+	async getUsersPresenceByIds(userIds) {
+		const ids = [...new Set((userIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return [];
+		const cache = this._getUserCache();
+		const resultById = new Map();
+		const missingIds = [];
+		for (const id of ids) {
+			const cached = cache?.get(id);
+			if (cached) {
+				const settings = cached.settings || {};
+				resultById.set(id, {
+					id,
+					settings: {
+						presence_status: settings.presence_status,
+						presence_text: settings.presence_text,
+					},
+				});
+			} else {
+				missingIds.push(id);
+			}
+		}
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
+			const { rows } = await this.pool.query(
+				'SELECT id, settings FROM users WHERE id = ANY($1::int[])',
+				[missingIds.slice(offset, offset + 500)],
+			);
+			for (const row of rows) {
+				const settings = parseJsonSafe(row.settings, {});
+				resultById.set(Number(row.id), {
+					id: Number(row.id),
+					settings: {
+						presence_status: settings.presence_status,
+						presence_text: settings.presence_text,
+					},
+				});
+			}
+		}
+		return ids.map((id) => resultById.get(id)).filter(Boolean);
+	}
+
+	// ブロック判定に要る項目だけを返す。取得時点とキャッシュの扱いは
+	// getUsersPresenceByIds と同じ。
+	async getUsersBlockListsByIds(userIds) {
+		const ids = [...new Set((userIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return [];
+		const cache = this._getUserCache();
+		const resultById = new Map();
+		const missingIds = [];
+		for (const id of ids) {
+			const cached = cache?.get(id);
+			if (cached) {
+				resultById.set(id, { id, block: [...(cached.block || [])] });
+			} else {
+				missingIds.push(id);
+			}
+		}
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
+			const { rows } = await this.pool.query(
+				'SELECT id, block FROM users WHERE id = ANY($1::int[])',
+				[missingIds.slice(offset, offset + 500)],
+			);
+			for (const row of rows) {
+				const id = Number(row.id);
+				resultById.set(id, { id, block: normalizeBlockList(parseJsonSafe(row.block, []), id) });
+			}
+		}
+		return ids.map((id) => resultById.get(id)).filter(Boolean);
+	}
+
 	async getPostAuthorsByIds(userIds) {
 		const ids = [...new Set((userIds || []).map(Number)
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];

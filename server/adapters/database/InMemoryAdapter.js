@@ -1592,6 +1592,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return results;
 	}
 
+	async getUsersPresenceByIds(userIds) {
+		const results = [];
+		for (const id of userIds || []) {
+			const user = this.users.get(id) || this.users.get(Number(id));
+			if (!user) continue;
+			const settings = user.settings || {};
+			results.push({
+				id: Number(user.id),
+				settings: {
+					presence_status: settings.presence_status,
+					presence_text: settings.presence_text,
+				},
+			});
+		}
+		return results;
+	}
+
+	async getUsersBlockListsByIds(userIds) {
+		const results = [];
+		for (const id of userIds || []) {
+			const user = this._normalizeUserBlockList(this.users.get(id) || this.users.get(Number(id)));
+			if (!user) continue;
+			results.push({ id: Number(user.id), block: [...(user.block || [])] });
+		}
+		return results;
+	}
+
 	async getPostAuthorsByIds(userIds) {
 		return this.getUsersByIds(userIds);
 	}
