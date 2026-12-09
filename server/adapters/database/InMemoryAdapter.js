@@ -6784,7 +6784,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		// 新規投票を挿入
 		for (const optId of targetOptionIds) {
-			const newVoteId = Number(`${Date.now() % 1000000000}${crypto.randomInt(0, 1000).toString().padStart(3, '0')}`);
+			const newVoteId = crypto.randomInt(100000000000, 999999999999);
 			const vote = {
 				id: newVoteId,
 				poll_id: pId,

@@ -101,6 +101,24 @@ class ModerationReportService {
     this.descriptionMaxLength = serviceConfig?.descriptionMaxLength || config.moderation?.descriptionMaxLength || REPORT_DESCRIPTION_MAX_LENGTH;
     this.reassignAfterMs = serviceConfig?.reassignAfterMs || config.moderation?.reassignAfterMs || REPORT_REASSIGN_AFTER_MS;
     this.claimStaleAfterMs = serviceConfig?.claimStaleAfterMs || config.moderation?.claimStaleAfterMs || REPORT_CLAIM_STALE_AFTER_MS;
+    this._openEntryLocks = new Map();
+  }
+
+  // 同一ユーザーの未処理申立ては1件だけに保つため、存在確認と作成を
+  // キー単位で直列化する（同時に投げられた申立てのすり抜け防止）。
+  async _withOpenEntryLock(key, fn) {
+    const prev = this._openEntryLocks.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const chain = prev.then(() => gate);
+    this._openEntryLocks.set(key, chain);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this._openEntryLocks.get(key) === chain) this._openEntryLocks.delete(key);
+    }
   }
 
   async createReport({ reporterUserId, reporterId: altReporterId, targetKind, targetId, description = '' }) {
@@ -201,24 +219,32 @@ class ModerationReportService {
       throw new Error(`description must be ${this.descriptionMaxLength} characters or less`);
     }
 
-    const appellant = await this.db.getUserById(appellantId);
-    if (!appellant || !appellant.freeze) throw new Error('凍結中のアカウントのみ異議申し立てできます');
-    const existing = await this.db.getOpenModerationAppealByUserId(appellantId);
-    if (existing) throw new Error('すでに確認中の異議申し立てがあります');
+    return this._withOpenEntryLock(`freeze_appeal:${appellantId}`, async () => {
+      const appellant = await this.db.getUserById(appellantId);
+      if (!appellant || !appellant.freeze) throw new Error('凍結中のアカウントのみ異議申し立てできます');
+      const existing = await this.db.getOpenModerationAppealByUserId(appellantId);
+      if (existing) throw new Error('すでに確認中の異議申し立てがあります');
 
-    const appeal = await this.db.createModerationReport({
-      reporterUserId: appellantId,
-      targetKind: 'user',
-      targetId: appellantId,
-      description: normalizedDescription,
-      targetSnapshot: {
-        subjectUser: snapshotUser(appellant),
-        freezeReason: String(appellant.freeze),
-      },
-      assignmentType: 'freeze_appeal',
-      createdAt: this.now().toISOString(),
+      let appeal;
+      try {
+        appeal = await this.db.createModerationReport({
+          reporterUserId: appellantId,
+          targetKind: 'user',
+          targetId: appellantId,
+          description: normalizedDescription,
+          targetSnapshot: {
+            subjectUser: snapshotUser(appellant),
+            freezeReason: String(appellant.freeze),
+          },
+          assignmentType: 'freeze_appeal',
+          createdAt: this.now().toISOString(),
+        });
+      } catch (error) {
+        if (error?.code === '23505') throw new Error('すでに確認中の異議申し立てがあります');
+        throw error;
+      }
+      return (await this._assignReport(appeal)) || appeal;
     });
-    return (await this._assignReport(appeal)) || appeal;
   }
 
   async getFreezeAppealStatus(userId) {
@@ -227,22 +253,30 @@ class ModerationReportService {
 
   async createVerificationApplication({ userId }) {
     const applicantId = toSafeInteger(userId, 'userId');
-    const applicant = await this.db.getUserById(applicantId);
-    if (!applicant) throw new Error('認証申請対象のユーザーが見つかりません');
-    if (applicant.verify) throw new Error('このアカウントはすでに認証済みです');
-    const existing = await this.db.getOpenModerationVerificationByUserId(applicantId);
-    if (existing) throw new Error('すでに確認中の認証申請があります');
+    return this._withOpenEntryLock(`verification_application:${applicantId}`, async () => {
+      const applicant = await this.db.getUserById(applicantId);
+      if (!applicant) throw new Error('認証申請対象のユーザーが見つかりません');
+      if (applicant.verify) throw new Error('このアカウントはすでに認証済みです');
+      const existing = await this.db.getOpenModerationVerificationByUserId(applicantId);
+      if (existing) throw new Error('すでに確認中の認証申請があります');
 
-    const application = await this.db.createModerationReport({
-      reporterUserId: applicantId,
-      targetKind: 'user',
-      targetId: applicantId,
-      description: '',
-      targetSnapshot: { subjectUser: snapshotUser(applicant) },
-      assignmentType: 'verification_application',
-      createdAt: this.now().toISOString(),
+      let application;
+      try {
+        application = await this.db.createModerationReport({
+          reporterUserId: applicantId,
+          targetKind: 'user',
+          targetId: applicantId,
+          description: '',
+          targetSnapshot: { subjectUser: snapshotUser(applicant) },
+          assignmentType: 'verification_application',
+          createdAt: this.now().toISOString(),
+        });
+      } catch (error) {
+        if (error?.code === '23505') throw new Error('すでに確認中の認証申請があります');
+        throw error;
+      }
+      return (await this._assignReport(application)) || application;
     });
-    return (await this._assignReport(application)) || application;
   }
 
   async getVerificationApplicationStatus(userId) {
