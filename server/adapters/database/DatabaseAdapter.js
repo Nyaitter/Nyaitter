@@ -435,7 +435,7 @@ class DatabaseAdapter {
 	}
 
 	
-	async getPostsByUserId(userId, limit = 50, currentUserId = null) {
+	async getPostsByUserId(userId, limit = 50, currentUserId = null, offset = 0) {
 		throw new Error('getPostsByUserId() must be implemented');
 	}
 
@@ -791,6 +791,11 @@ class DatabaseAdapter {
 	
 	async getPushSubscriptions(userId) {
 		throw new Error('getPushSubscriptions() must be implemented');
+	}
+
+
+	async countPushSubscriptions(userId) {
+		throw new Error('countPushSubscriptions() must be implemented');
 	}
 
 	

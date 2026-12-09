@@ -75,7 +75,7 @@ router.get({
 
   let subscriptionCount = 0;
   try {
-    subscriptionCount = (await req.app.locals.dbAdapter.getPushSubscriptions(req.user.id)).length;
+    subscriptionCount = await req.app.locals.dbAdapter.countPushSubscriptions(req.user.id);
   } catch (error) {
     console.warn('[push] Failed to count subscriptions:', error.message);
   }

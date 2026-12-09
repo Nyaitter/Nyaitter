@@ -419,8 +419,11 @@ async function serializePublicProfile(
 	let groupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
 		: (Array.isArray(stats?.group_badges || stats?.groupBadges) ? (stats.group_badges || stats.groupBadges) : null);
+	let badgesFromKnownGroups = false;
 	if (Array.isArray(knownGroups)) {
+		badgesFromKnownGroups = true;
 		groupBadges = knownGroups
+			.filter((g) => isSelf || ((g.visibility === 'open' || g.visibility === 'open_invite') && Boolean(g.icon_data || g.iconData)))
 			.map((g) => ({
 				id: String(g.id),
 				name: String(g.name || ''),
@@ -456,7 +459,8 @@ async function serializePublicProfile(
 			groupBadges = [];
 		}
 	}
-	if (groupBadges && groupBadges.length > 0) {
+	// 本人向けの未選別バッジは共有キャッシュへ入れない（他人向けの応答に混ざるため）。
+	if (groupBadges && groupBadges.length > 0 && !(badgesFromKnownGroups && isSelf)) {
 		userGroupBadgesCache.set(Number(user.id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
 		pruneUserGroupBadgesCache();
 	}

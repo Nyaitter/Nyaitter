@@ -4263,7 +4263,8 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/posts$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
-				const { results } = await db.prepare('SELECT * FROM posts WHERE user_id = ? AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, limit).all();
+				const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
+				const { results } = await db.prepare('SELECT * FROM posts WHERE user_id = ? AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?').bind(userId, limit, offset).all();
 				return json((results || []).map(normalizePostRow));
 			}
 
@@ -6148,6 +6149,12 @@ export default {
 				).bind(userId, endpoint, expirationTime, p256dh, auth, sessionToken, now, now).run();
 
 				return json({ userId, endpoint, expirationTime, keys: { p256dh, auth }, sessionToken });
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/push-subscriptions\/count$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const row = await db.prepare('SELECT COUNT(*) as count FROM push_subscriptions WHERE user_id = ?').bind(userId).first();
+				return json({ count: Number(row?.count || 0) });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/push-subscriptions$/)) {
