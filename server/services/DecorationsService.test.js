@@ -101,6 +101,41 @@ test('ツール非対応のプロバイダではテキスト形式で受け取�
   assert.ok(!state.requests[1].tools);
 });
 
+function makeTruncatingAi() {
+  const state = { calls: 0, requests: [] };
+  const ai = {
+    generate: async (request) => {
+      state.calls += 1;
+      state.requests.push(request);
+      if (request.tools) {
+        return { choices: [{ finish_reason: 'length', message: { content: '' } }] };
+      }
+      return { choices: [{ finish_reason: 'stop', message: { content: `**${request.text}**` } }] };
+    },
+  };
+  return { ai, state };
+}
+
+test('ツール応答が途中で切れた場合はテキスト形式で受け取る', async () => {
+  const { ai, state } = makeTruncatingAi();
+  const service = makeService(ai);
+  const result = await service.decorate({ text: '大事な文', direction: '読みやすく', decorations: LIST });
+  assert.equal(result.text, '**大事な文**');
+  assert.equal(state.calls, 2);
+  assert.ok(state.requests[0].tools);
+  assert.ok(!state.requests[1].tools);
+});
+
+test('ツール応答が切れた後は、しばらくツール形式を試さない', async () => {
+  const { ai, state } = makeTruncatingAi();
+  const service = makeService(ai);
+  await service.decorate({ text: '大事な文', direction: '読みやすく', decorations: LIST });
+  const result = await service.decorate({ text: '別の文', direction: '読みやすく', decorations: LIST });
+  assert.equal(result.text, '**別の文**');
+  assert.equal(state.calls, 3);
+  assert.ok(!state.requests[2].tools);
+});
+
 test('コードフェンスで包まれた応答はフェンスを取り除く', async () => {
   const { ai } = makeAi({ fenced: true });
   const service = makeService(ai);
