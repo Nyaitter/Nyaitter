@@ -6471,10 +6471,11 @@ export default {
 				return json({version:Number(note.results[0].rating_version),ratings:ratings.results.map(row=>({userId:Number(row.user_id),helpful:Boolean(row.helpful),weight:Number(row.weight),revision:row.vote_legacy||row.revision==null?null:Number(row.revision),castAt:row.vote_legacy?null:row.cast_at,createdAt:row.created_at,updatedAt:row.updated_at})),admissions:admissions.results.map(row=>({noteId,userId:Number(row.user_id),revision:Number(row.revision),admittedAt:row.admitted_at,authorized:Boolean(row.authorized),weight:Number(row.weight),evidenceRef:row.evidence_ref,relationManifest:parseJsonMaybe(row.relation_manifest,null),legacy:Boolean(row.legacy)}))});
 			}
 			if (method === 'POST' && pathname === '/community-notes/by-posts') {
-				const body=await request.json(); const ids=[...new Set((body.ids || []).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0))].slice(0,100);
+				const body=await request.json(); const ids=[...new Set((body.ids || []).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0))];
+				const currentUserId=body.currentUserId != null ? Number(body.currentUserId) : null;
 				if (!ids.length) return json([]);
-				const rows=await db.prepare(`SELECT * FROM community_notes WHERE post_id IN (${ids.map(()=>'?').join(',')})`).bind(...ids).all();
-				return json(await Promise.all(rows.results.map(n=>formatCommunityNoteRow(n))));
+				const rows=await db.prepare(`SELECT * FROM community_notes WHERE post_id IN (${ids.map(()=>'?').join(',')}) ORDER BY created_at DESC`).bind(...ids).all();
+				return json(await formatCommunityNoteRows(rows.results, currentUserId));
 			}
 			if (method === 'GET' && /^\/posts\/\d+\/positive-users$/.test(pathname)) {
 				const id=Number(pathname.split('/')[2]);
@@ -6506,10 +6507,7 @@ export default {
 				return (results || []).map((r) => ({ side: r.side, code: r.code }));
 			}
 
-			async function formatCommunityNoteRow(note, currentUserId = null) {
-				if (!note) return null;
-				const summary = await communityNoteRatingsSummary(Number(note.id), currentUserId);
-				const tags = await communityNoteTagRows(Number(note.id));
+			function shapeCommunityNoteRow(note, summary, tags) {
 				const sources = parseJsonMaybe(note.sources, []);
 				return {
 					id: Number(note.id),
@@ -6528,6 +6526,38 @@ export default {
 					myRating: summary.myRating,
 					reasons: tags,
 				};
+			}
+
+			async function formatCommunityNoteRow(note, currentUserId = null) {
+				if (!note) return null;
+				const summary = await communityNoteRatingsSummary(Number(note.id), currentUserId);
+				const tags = await communityNoteTagRows(Number(note.id));
+				return shapeCommunityNoteRow(note, summary, tags);
+			}
+
+			async function formatCommunityNoteRows(notes, currentUserId = null) {
+				const list = (notes || []).filter(Boolean);
+				if (!list.length) return [];
+				const noteIds = list.map((n) => Number(n.id));
+				const placeholders = noteIds.map(() => '?').join(',');
+				const [ratingRows, tagRows] = await db.batch([
+					db.prepare(`SELECT note_id, helpful, user_id FROM note_ratings WHERE note_id IN (${placeholders})`).bind(...noteIds),
+					db.prepare(`SELECT note_id, side, code FROM note_reason_tags WHERE note_id IN (${placeholders})`).bind(...noteIds),
+				]);
+				const summaries = new Map(noteIds.map((id) => [id, { helpfulCount: 0, totalRatingCount: 0, myRating: null }]));
+				for (const r of ratingRows.results || []) {
+					const entry = summaries.get(Number(r.note_id));
+					if (!entry) continue;
+					entry.totalRatingCount += 1;
+					if (Number(r.helpful) === 1 || r.helpful === true) entry.helpfulCount += 1;
+					if (currentUserId != null && Number(r.user_id) === Number(currentUserId)) entry.myRating = (Number(r.helpful) === 1 || r.helpful === true);
+				}
+				const tagsByNote = new Map(noteIds.map((id) => [id, []]));
+				for (const r of tagRows.results || []) {
+					const entry = tagsByNote.get(Number(r.note_id));
+					if (entry) entry.push({ side: r.side, code: r.code });
+				}
+				return list.map((note) => shapeCommunityNoteRow(note, summaries.get(Number(note.id)), tagsByNote.get(Number(note.id))));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/engaged-users$/)) {

@@ -453,6 +453,24 @@ class D1Adapter extends DatabaseAdapter {
 		this.readCache.clear();
 	}
 
+	// 書き込みの影響範囲は、そのリソース単位（先頭2セグメント）の接頭辞に限る。
+	// コレクションへの作成は単位が家族全体になり、家族内の読みを落とす。
+	// 移行と保持掃除はデータ全体が対象なので、全消去に倒す。
+	_invalidateReadCache(writePath) {
+		const segments = String(writePath || '').split('?')[0].split('/').filter(Boolean);
+		if (segments.length === 0 || segments[0] === 'migration' || segments[0] === 'maintenance') {
+			this._clearReadCache();
+			return;
+		}
+		const unit = segments.length > 1 ? `/${segments[0]}/${segments[1]}` : `/${segments[0]}`;
+		for (const [key, entry] of this.readCache) {
+			const entryPath = entry?.path || '';
+			if (entryPath === unit || entryPath.startsWith(`${unit}/`) || entryPath.startsWith(`${unit}?`)) {
+				this.readCache.delete(key);
+			}
+		}
+	}
+
 	_pruneReadCache(now = Date.now()) {
 		for (const [key, entry] of this.readCache) {
 			if (!entry || entry.expiresAt <= now) this.readCache.delete(key);
@@ -538,6 +556,7 @@ class D1Adapter extends DatabaseAdapter {
 						this.readCache.set(normalizedCacheKey, {
 							value,
 							expiresAt: Date.now() + cacheSeconds * 1000,
+							path,
 						});
 					}
 					return value;
@@ -563,7 +582,7 @@ class D1Adapter extends DatabaseAdapter {
 			body,
 			retry: false,
 		});
-		this._clearReadCache();
+		this._invalidateReadCache(path);
 		return result;
 	}
 
@@ -809,8 +828,7 @@ class D1Adapter extends DatabaseAdapter {
 
 	async getBlockedLoginIp(userId, ipHash) {
 		if (!ipHash) return null;
-		// ログイン試行ごとに呼ばれる。POST `_write` にすると `_clearReadCache()` で
-		// 全読み取りキャッシュを捨て続けるので、必ず読み取り専用の GET にする。
+		// ログイン試行ごとに呼ばれる照会なので、書き込みではなく読み取り専用の GET にする。
 		return this._read(`/users/${requireId(userId, 'userId')}/blocked-login-ips/${encodeURIComponent(String(ipHash))}`, { cacheSeconds: 0 });
 	}
 
@@ -3088,9 +3106,20 @@ class D1Adapter extends DatabaseAdapter {
 	async listNotesByPostIds(postIds, currentUserId = null) {
 		const byPost = new Map();
 		const ids = [...new Set((postIds || []).map((id) => Number(id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-		for (const postId of ids) {
-			const notes = await this.listNotesByPost(postId, currentUserId);
-			if (notes.length > 0) byPost.set(postId, notes);
+		if (ids.length === 0) return byPost;
+		const viewerId = currentUserId == null ? null : requireId(currentUserId, 'currentUserId');
+		const notes = await this._fetchBatched(ids, async (chunk) => {
+			const res = await this._read('/community-notes/by-posts', {
+				body: { ids: chunk, currentUserId: viewerId },
+				cacheSeconds: 0,
+			});
+			return Array.isArray(res) ? res : [];
+		});
+		for (const note of notes) {
+			const postId = Number(note?.postId ?? note?.post_id);
+			if (!Number.isSafeInteger(postId)) continue;
+			if (!byPost.has(postId)) byPost.set(postId, []);
+			byPost.get(postId).push(note);
 		}
 		return byPost;
 	}
