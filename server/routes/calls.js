@@ -5,6 +5,7 @@ const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner } = require('../services/SpaceService');
 const { authorizeRoom, stagePayload, fail } = require('../services/CallService');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
+const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
 const { publicDisplayRanks } = require('../utils/rankDisplay');
@@ -42,13 +43,19 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
             : (await db(req).getUserGroups(req.user.id, { status: 'active', limit: 100 })).map(group => String(group.id ?? group.groupId)).filter(Boolean))
         : [];
     const [publicSpaces, mine, groupSpaces] = await Promise.all([
-        db(req).listSpaces({ query, limit: 100, offset }),
-        req.user ? db(req).listUserSpaces(req.user.id, { limit: 100, offset }) : Promise.resolve([]),
-        groupIds.length ? db(req).listSpaces({ query, groupIds, limit: 100, offset }) : Promise.resolve([]),
+        db(req).listSpaces({ query, limit: 101, offset }),
+        req.user ? db(req).listUserSpaces(req.user.id, { limit: 101, offset }) : Promise.resolve([]),
+        groupIds.length ? db(req).listSpaces({ query, groupIds, limit: 101, offset }) : Promise.resolve([]),
     ]);
-    const spaces = [...new Map([...publicSpaces, ...mine, ...groupSpaces].map(s => [s.id, s])).values()];
+    // 101件目は次ページの有無の判定専用で、表示には混ぜない。
+    const hasMore = publicSpaces.length > 100 || mine.length > 100 || groupSpaces.length > 100;
+    const spaces = [...new Map([...publicSpaces.slice(0, 100), ...mine.slice(0, 100), ...groupSpaces.slice(0, 100)].map(s => [s.id, s])).values()];
     const spacesById = new Map(spaces.map(s => [String(s.id), s]));
-    const joinedIds = new Set(mine.map(space => String(space.id)));
+    // 所有者とのブロック関係は一覧分をまとめて1回で引く。
+    const blockedOwnerIds = req.user
+        ? await findBlockedTargetIds(db(req), req.user.id, spaces.map(s => s.ownerId ?? s.owner_id))
+        : null;
+    const joinedIds = new Set(mine.slice(0, 100).map(space => String(space.id)));
     const stages = [];
     for (const space of spaces) {
         const stage = stagePayload(space);
@@ -59,10 +66,10 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
             if (stage.visibility === 'public') stages.push(stage);
             continue;
         }
-        try { await authorizeRoom(db(req), 'stage', stage.id, req.user.id, { prefetchedSpace: spacesById.get(String(stage.id)) || null }); stages.push(stage); }
+        try { await authorizeRoom(db(req), 'stage', stage.id, req.user.id, { prefetchedSpace: spacesById.get(String(stage.id)) || null, prefetchedBlockedIds: blockedOwnerIds }); stages.push(stage); }
         catch (error) { if (error.statusCode !== 403) throw error; }
     }
-    res.json({ stages, has_more: publicSpaces.length === 100 || mine.length === 100 || groupSpaces.length === 100 });
+    res.json({ stages, has_more: hasMore });
 }));
 
 router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始・予約' }, requireAuth, wrap(async (req, res) => {

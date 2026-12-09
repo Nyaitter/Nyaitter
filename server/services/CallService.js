@@ -30,7 +30,7 @@ function stagePayload(space) {
     };
 }
 
-async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, prefetchedSpace = null } = {}) {
+async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, prefetchedSpace = null, prefetchedBlockedIds = null } = {}) {
     if (!id || String(id).length > 128) fail(400, '通話IDが正しくありません。');
     if (kind === 'stage') {
         if (!normalizeSpaceId(id)) fail(404, 'ステージが見つかりません。');
@@ -50,7 +50,12 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
                     : Boolean(await db.getSpaceMember(id, numericUserId));
                 if (!allowed) fail(403, '参加権限がありません。');
             }
-            if (stage.owner_id !== numericUserId && await hasBlockRelationship(db, numericUserId, stage.owner_id)) fail(403, '参加できません。');
+            if (stage.owner_id !== numericUserId) {
+                const blocked = prefetchedBlockedIds
+                    ? prefetchedBlockedIds.has(stage.owner_id)
+                    : await hasBlockRelationship(db, numericUserId, stage.owner_id);
+                if (blocked) fail(403, '参加できません。');
+            }
         }
         if (joining && stage.status === 'ended') fail(409, 'このステージは終了しました。');
         return { kind, id, title: stage.name, owner_id: stage.owner_id,

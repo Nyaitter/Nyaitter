@@ -1824,7 +1824,7 @@ class D1Adapter extends DatabaseAdapter {
 			query,
 			include_private: includePrivate ? 'true' : undefined,
 			group_ids: groups.length ? groups.join(',') : undefined,
-			limit: this._limit(limit, 20, 100),
+			limit: this._limit(limit, 20, 101),
 			offset: Math.max(0, Number(offset) || 0),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(spaces) ? spaces.map(normalizeSpace) : [];
@@ -1832,7 +1832,7 @@ class D1Adapter extends DatabaseAdapter {
 
 	async listUserSpaces(userId, { limit = 50, offset = 0 } = {}) {
 		const spaces = await this._read(this._query(`/users/${requireId(userId, 'userId')}/spaces`, {
-			limit: this._limit(limit, 50, 100), offset: Math.max(0, Number(offset) || 0),
+			limit: this._limit(limit, 50, 101), offset: Math.max(0, Number(offset) || 0),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(spaces)
 			? spaces.map((space) => ({ ...normalizeSpace(space), membership: normalizeSpaceMember(space.membership) }))
@@ -2200,9 +2200,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
 	}
 
-	async getPostsByUserId(userId, limit = 50, currentUserId = null) {
+	async getPostsByUserId(userId, limit = 50, currentUserId = null, offset = 0) {
 		const posts = await this._read(this._query(`/users/${requireId(userId, 'userId')}/posts`, {
 			limit: this._limit(limit, 50),
+			offset: this._offset(offset),
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
 		}));
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
@@ -2961,6 +2962,11 @@ class D1Adapter extends DatabaseAdapter {
 	async getPushSubscriptions(userId) {
 		const list = await this._read(`/users/${requireId(userId, 'userId')}/push-subscriptions`, { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
+	}
+
+	async countPushSubscriptions(userId) {
+		const res = await this._read(`/users/${requireId(userId, 'userId')}/push-subscriptions/count`, { cacheSeconds: 0 });
+		return Number(res?.count || 0);
 	}
 
 	async deletePushSubscription(userId, endpoint) {
