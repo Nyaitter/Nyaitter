@@ -32,6 +32,20 @@ const THEME_COLOR_DEFAULTS = {
 };
 const EMOJI_ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
 
+// 実内容の先頭バイトから画像形式を判定する。どの形式でもなければ null。
+function detectEmojiImageContentType(buffer) {
+	if (!Buffer.isBuffer(buffer) || buffer.length < 4) return null;
+	if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+	if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+	if (buffer.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+	if (buffer.length >= 12
+		&& buffer.subarray(0, 4).toString('ascii') === 'RIFF'
+		&& buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+	const head = buffer.subarray(0, 1024).toString('utf8').toLowerCase();
+	if (head.includes('<svg')) return 'image/svg+xml';
+	return null;
+}
+
 function cleanText(value, maxLength) {
 	return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
@@ -76,7 +90,13 @@ function parseSetFields(req, body, existing) {
 			emojis.push({ id: emojiId, name: emojiName, key: kept.key, format: kept.format });
 			continue;
 		}
-		if (!isOwnedAttachmentKey(key, req.user.id)) {
+		let owned = false;
+		try {
+			owned = isOwnedAttachmentKey(key, req.user.id);
+		} catch (_) {
+			return { status: 400, error: 'ファイルの指定が正しくありません' };
+		}
+		if (!owned) {
 			return { status: 403, error: '自分のファイルだけを登録できます' };
 		}
 		const format = String(entry?.format || '').toLowerCase();
@@ -258,10 +278,9 @@ router.get({
 		const file = await storage.read(found.emoji.key);
 		if (!file?.buffer) return res.status(404).json({ error: '絵文字が見つかりません' });
 		let contentType = hub.EMOJI_FORMAT_CONTENT_TYPES[found.emoji.format] || 'application/octet-stream';
-		if (found.emoji.format === 'svg') {
-			// 申告形式と実内容が食い違うファイルは SVG として配信しない
-			const head = file.buffer.subarray(0, 1024).toString('utf8').toLowerCase();
-			if (!head.includes('<svg')) contentType = 'application/octet-stream';
+		// 配信形式は申告でなく実内容で決める。画像でない内容は画像として配信しない。
+		if (contentType.startsWith('image/')) {
+			contentType = detectEmojiImageContentType(file.buffer) || 'application/octet-stream';
 		}
 		res.set({
 			'Content-Type': contentType,

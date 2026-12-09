@@ -384,7 +384,8 @@ httpServer.on('upgrade', (request, socket, head) => {
 
 // スペース・Connect の参加確認は短い TTL でキャッシュする。シグナリングは
 // 接続確立時に集中し、毎回 DB を引くとメッセージ数だけ往復が増えるため。
-// 参加の取消や削除の反映は最大でこの TTL 分遅れる。
+// 参加の取消や削除は該当する経路で即時に無効化する。それ以外の変更の
+// 反映は最大でこの TTL 分遅れる。
 const REALTIME_MEMBERSHIP_CACHE_TTL_MS = 10000;
 const realtimeMembershipCache = new Map();
 async function cachedRealtimeLookup(key, loader) {
@@ -396,6 +397,15 @@ async function cachedRealtimeLookup(key, loader) {
     realtimeMembershipCache.set(key, { value, expiresAt: now + (value ? REALTIME_MEMBERSHIP_CACHE_TTL_MS : 2000) });
     return value;
 }
+
+app.locals.invalidateRealtimeMembership = (key) => {
+    realtimeMembershipCache.delete(key);
+};
+app.locals.invalidateRealtimeMembershipByPrefix = (prefix) => {
+    for (const key of realtimeMembershipCache.keys()) {
+        if (key.startsWith(prefix)) realtimeMembershipCache.delete(key);
+    }
+};
 
 // スペースのテキスト購読とボイス通話のシグナリングを WebSocket 上で処理する。
 // メンバー権限は DB で確認する（メモリ上の在室状態だけを信用しない）。

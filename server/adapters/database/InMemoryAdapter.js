@@ -4245,6 +4245,29 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { message: dm.post[index], member: dm.member.filter((id) => accepted.map(Number).includes(Number(id))) };
 	}
 
+	async deleteGroupDmMessage(dmId, messageId, userId, expectedState = undefined) {
+		const dm = this.groupDms.get(Number(dmId));
+		if (!dm) return { error: 'not_found' };
+		if (expectedState && (String(dm.state_version ?? 0) !== String(expectedState.state_version) || Number(dm.host_id) !== Number(expectedState.host_id)
+			|| JSON.stringify(dm.member) !== JSON.stringify(expectedState.member)
+			|| JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expectedState.accepted))) return { error: 'conflict' };
+		const members = (dm.member || []).map(Number);
+		const accepted = Array.isArray(dm.accepted) ? dm.accepted.map(Number) : (Array.isArray(dm.unread?._accepted) ? dm.unread._accepted.map(Number) : members);
+		if (!members.includes(Number(userId)) || !accepted.includes(Number(userId))) return { error: 'not_found' };
+		const posts = Array.isArray(dm.post) ? dm.post : [];
+		const matches = posts.filter((message) => String(message?.id) === String(messageId));
+		if (matches.length !== 1) return { error: 'not_found' };
+		const target = matches[0];
+		if (!target || target.type !== 'user' || Number(target.userid) !== Number(userId)) return { error: 'not_found' };
+		dm.post = posts.filter((message) => message !== target).map((message) => {
+			if (!message || message.type !== 'user' || Number(message.userid) !== Number(userId) || String(message.reply_to) !== String(messageId)) return message;
+			const { reply_to: _replyTo, ...rest } = message;
+			return rest;
+		});
+		dm.state_version = (dm.state_version ?? 0) + 1;
+		return { success: true };
+	}
+
 	async appendToGroupDm(dmId, message, senderId = null, options = undefined) {
 		const dm = this.groupDms.get(Number(dmId));
 		if (!dm) return null;
