@@ -270,6 +270,15 @@ function isCorsOriginAllowed(origin) {
   );
 }
 
+// CSRF の信頼は CORS の許可範囲と分ける。'*' や allowUnknownClient は
+// 「どのオリジンでもよい」という指定であり、Cookie 付き状態変更を許す
+// 信頼先にはならない。信頼できるのは明示列挙されたオリジンだけとする。
+function isCsrfTrustedOrigin(origin) {
+  if (!origin) return false;
+  const allowedOrigins = config.cors?.allowedOrigins || [];
+  return allowedOrigins.includes(origin);
+}
+
 function isSameOriginRequest(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
@@ -289,7 +298,7 @@ function isSameOriginRequest(req) {
   // npm run devでは開発用認証バイパスと全オリジンCORSを同時に有効化するため、
   // Cookie付きの状態変更要求もオリジンで拒否しない。
   if (isDevelopmentCorsMode()) return true;
-  return config.cors?.credentials === true && isCorsOriginAllowed(origin);
+  return config.cors?.credentials === true && isCsrfTrustedOrigin(origin);
 }
 
 function csrfProtection(req, res, next) {

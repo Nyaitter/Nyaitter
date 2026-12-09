@@ -49,7 +49,7 @@ const {
     httpCompression,
     compressedStatic,
 } = require('./middleware/system');
-const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter } = require('./middleware/rateLimit');
+const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, getClientIp } = require('./middleware/rateLimit');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
@@ -234,6 +234,15 @@ app.use(httpCompression);
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
 app.use(connectCors);
 app.use(flexibleCors);
+// パーサーより前段の接続元単位の上限。不正なボディで弾かれる要求は後段の
+// 制限に数えられないため、解析コストだけを狙う洪水をここで止める。
+// 後段の全体制限より緩くし、正規の利用が先にここへ当たらないようにする。
+const preParseLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: Math.max(1200, (config.rateLimit?.general?.max || 600) * 2),
+    keyGenerator: (req) => `ip:${getClientIp(req)}`,
+});
+app.use(API_ENDPOINT, preParseLimiter);
 app.use(API_ENDPOINT, express.json({ limit: config.server.jsonBodyLimit }));
 app.use(
     API_ENDPOINT,
@@ -258,9 +267,13 @@ app.use(API_ENDPOINT, (req, res, next) => {
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, rejectExcessiveOffset);
-const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login)$/;
+const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login|nyaitter-auth\/token)$/;
 app.use(apiPath('/auth'), (req, res, next) => {
     if (req.method === 'POST' && authAttemptPath.test(req.path)) return authAttemptLimiter(req, res, next);
+    return next();
+});
+app.use(apiPath('/internal/extensions'), (req, res, next) => {
+    if (req.method === 'POST' && req.path === '/nyaitter-auth/token') return authAttemptLimiter(req, res, next);
     return next();
 });
 app.use(apiPath('/auth'), authLimiter);
@@ -292,8 +305,10 @@ function checkWsUpgradeRateLimit(ip) {
     entry.count += 1;
     wsUpgradeAttempts.set(ip, entry);
     if (wsUpgradeAttempts.size > 10000) {
-        const oldest = wsUpgradeAttempts.keys().next().value;
-        if (oldest) wsUpgradeAttempts.delete(oldest);
+        for (const [key, value] of wsUpgradeAttempts) {
+            if (wsUpgradeAttempts.size <= 10000) break;
+            if (now >= value.resetTime) wsUpgradeAttempts.delete(key);
+        }
     }
     return entry.count <= 60; // Max 60 upgrade attempts per minute per IP
 }
@@ -332,7 +347,7 @@ async function handleRealtimeUpgrade(request, socket, head) {
     if (parsedUrl.pathname !== apiPath('/realtime')) {
         return socket.destroy();
     }
-    const clientIp = request.socket?.remoteAddress || 'unknown';
+    const clientIp = getClientIp(request);
     if (!checkWsUpgradeRateLimit(clientIp)) {
         return rejectRealtimeUpgrade(socket, 429, 'Too Many Requests');
     }
