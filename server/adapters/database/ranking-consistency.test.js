@@ -75,7 +75,7 @@ async function buildWorker() {
   sqlite.exec(`
     CREATE TABLE users (id INTEGER PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT);
     CREATE TABLE follows (follower_id INTEGER, following_id INTEGER);
-    CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, group_id TEXT);
+    CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, group_id TEXT, like_count INTEGER NOT NULL DEFAULT 0, star_count INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE likes (user_id INTEGER, post_id INTEGER);
     CREATE TABLE stars (user_id INTEGER, post_id INTEGER);
     CREATE TABLE polls (id INTEGER PRIMARY KEY, post_id INTEGER, user_id INTEGER, title TEXT, options TEXT, allow_multiple INTEGER, allow_other INTEGER, show_results_before_voting INTEGER, expires_at TEXT, closed INTEGER, created_at TEXT);
@@ -88,12 +88,14 @@ async function buildWorker() {
   insUser.run(4, null, 'dave', 'dave_h', null);
   const insFollow = sqlite.prepare('INSERT INTO follows VALUES (?, ?)');
   insFollow.run(2, 1); insFollow.run(3, 1); insFollow.run(1, 2);
-  const insPost = sqlite.prepare('INSERT INTO posts VALUES (?, ?, ?)');
+  const insPost = sqlite.prepare('INSERT INTO posts (id, user_id, group_id) VALUES (?, ?, ?)');
   insPost.run(101, 1, null); insPost.run(102, 1, null); insPost.run(103, 1, 'g1');
   insPost.run(201, 2, null); insPost.run(202, 2, null); insPost.run(301, 3, null);
   const insLike = sqlite.prepare('INSERT INTO likes VALUES (?, ?)');
   insLike.run(2, 101); insLike.run(3, 103); insLike.run(1, 201); insLike.run(3, 201);
   sqlite.prepare('INSERT INTO stars VALUES (?, ?)').run(3, 201);
+  // 実運用ではトリガーが反応の付け外しと同時に投稿のカウンタ列を更新するため、同じ状態にする。
+  sqlite.exec('UPDATE posts SET like_count = (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id), star_count = (SELECT COUNT(*) FROM stars WHERE stars.post_id = posts.id)');
   sqlite.prepare('INSERT INTO polls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(10, 101, 1, 't', JSON.stringify([{ id: 1, text: 'a' }, { id: 2, text: 'b' }]), 0, 1, 1, null, 0, '2026-01-01T00:00:00.000Z');
   const insVote = sqlite.prepare('INSERT INTO poll_votes VALUES (?, ?, ?, ?, ?, ?)');

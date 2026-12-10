@@ -4612,7 +4612,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async toggleFollow(followerId, followingId) {
 		if (followerId === followingId) {
-			throw new Error('Cannot follow yourself');
+			throw Object.assign(new Error('Cannot follow yourself'), { statusCode: 400 });
 		}
 
 		const key = `${followerId}:${followingId}`;
@@ -4636,14 +4636,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const uid = Number(userId);
 		const tid = Number(targetUserId);
 		if (!Number.isInteger(uid) || !Number.isInteger(tid) || uid <= 0 || tid <= 0) {
-			throw new Error('Invalid user ID');
+			throw Object.assign(new Error('Invalid user ID'), { statusCode: 400 });
 		}
 		if (uid === tid) {
-			throw new Error('Cannot block yourself');
+			throw Object.assign(new Error('Cannot block yourself'), { statusCode: 400 });
 		}
 		const user = this.users.get(uid);
 		if (!user) {
-			throw new Error('User not found');
+			throw Object.assign(new Error('User not found'), { statusCode: 400 });
 		}
 		const currentBlock = normalizeBlockList(user.block, uid);
 		const isBlocked = currentBlock.includes(tid);
@@ -4925,7 +4925,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async togglePin(userId, postId) {
 		const post = this.posts.get(postId);
 		if (!post || post.userId !== userId) {
-			throw new Error('Cannot pin a post you do not own');
+			throw Object.assign(new Error('Cannot pin a post you do not own'), { statusCode: 400 });
 		}
 
 		const key = `${userId}:${postId}`;
@@ -4959,12 +4959,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async repostPost(userId, postId, knownOriginal = null) {
 		const originalPost = knownOriginal || this.posts.get(postId);
 		if (!originalPost) {
-			throw new Error('Post not found');
+			throw Object.assign(new Error('Post not found'), { statusCode: 400 });
 		}
 
 		const key = `${userId}:${postId}`;
 		if (this.reposts.has(key)) {
-			throw new Error('Already reposted');
+			throw Object.assign(new Error('Already reposted'), { statusCode: 400 });
 		}
 
 			this.reposts.set(key, new Date().toISOString());
@@ -6929,10 +6929,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		const uId = userId != null ? String(userId).trim() : '';
 		const poll = this.polls.get(pId) ?? this.polls.get(Number(pId));
-		if (!poll) throw new Error('投票が見つかりません');
+		if (!poll) throw Object.assign(new Error('投票が見つかりません'), { statusCode: 400 });
 
 		const isExpired = Boolean(poll.expires_at && new Date(poll.expires_at) <= new Date()) || Boolean(poll.closed);
-		if (isExpired) throw new Error('この投票は既に終了しています');
+		if (isExpired) throw Object.assign(new Error('この投票は既に終了しています'), { statusCode: 400 });
 
 		const rawOptions = Array.isArray(poll.options) ? poll.options : [];
 		const validOptionIds = new Set(rawOptions.map((o) => Number(o.id)));
@@ -6943,7 +6943,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const sanitizedOtherText = isOtherSelected && typeof otherText === 'string' ? otherText.trim().slice(0, 200) : null;
 
 		if (targetOptionIds.length === 0) {
-			throw new Error('選択肢を1つ以上選択してください');
+			throw Object.assign(new Error('選択肢を1つ以上選択してください'), { statusCode: 400 });
 		}
 
 		if (!poll.allow_multiple && targetOptionIds.length > 1) {

@@ -110,8 +110,11 @@ router.post({
 
 		return res.json({ poll });
 	} catch (error) {
-		console.error('[polls] vote error:', error.message);
-		return res.status(400).json({ error: error.message || '投票に失敗しました' });
+		if (Number.isInteger(error.statusCode) && error.statusCode >= 400 && error.statusCode < 500) {
+			return res.status(error.statusCode).json({ error: error.message || '投票に失敗しました' });
+		}
+		console.error('[polls] vote error:', error);
+		return res.status(500).json({ error: '投票に失敗しました' });
 	}
 });
 

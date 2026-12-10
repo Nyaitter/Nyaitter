@@ -1460,7 +1460,7 @@ class D1Adapter extends DatabaseAdapter {
 		}
 
 		const user = await this.getUserById(uid);
-		if (!user) throw new Error('User not found');
+		if (!user) throw Object.assign(new Error('User not found'), { statusCode: 400 });
 		const currentBlock = normalizeBlockList(user.block, uid);
 		const isBlocked = currentBlock.includes(tid);
 		const newBlock = isBlocked
