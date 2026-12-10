@@ -1291,7 +1291,7 @@ export default {
 				const now = new Date().toISOString();
 				const row = await db.prepare(
 					`SELECT s.session_id, s.token, s.user_id, s.ip_hash, s.ip_masked,
-							s.user_agent, s.expires_at, s.created_at,
+							s.user_agent, s.expires_at, s.created_at AS session_created_at,
 							u.*
 					 FROM sessions s INNER JOIN users u ON u.id = s.user_id
 					 WHERE s.token = ? AND s.expires_at > ? LIMIT 1`
@@ -1306,7 +1306,7 @@ export default {
 						token: row.token,
 						user_id: row.user_id,
 						expires_at: row.expires_at,
-						created_at: row.created_at,
+						created_at: row.session_created_at,
 						ip_hash: row.ip_hash,
 						ip_masked: row.ip_masked,
 						user_agent: row.user_agent,
@@ -1323,7 +1323,7 @@ export default {
 				const now = new Date().toISOString();
 				const { results } = await db.prepare(
 					`SELECT s.session_id, s.token, s.user_id, s.ip_hash, s.ip_masked,
-							s.user_agent, s.expires_at, s.created_at,
+							s.user_agent, s.expires_at, s.created_at AS session_created_at,
 							u.*
 					 FROM sessions s INNER JOIN users u ON u.id = s.user_id
 					 WHERE s.token IN (${placeholders}) AND s.expires_at > ?`
@@ -1334,7 +1334,7 @@ export default {
 						token: row.token,
 						userId: row.user_id,
 						expiresAt: row.expires_at,
-						createdAt: row.created_at,
+						createdAt: row.session_created_at,
 						ipHash: row.ip_hash,
 						ipMasked: row.ip_masked,
 						userAgent: row.user_agent,
@@ -3041,6 +3041,17 @@ export default {
 					.bind(id, ownerId, name, description, body.iconData ?? body.icon_data ?? null, body.headerImage ?? body.header_image ?? null, visibility, now, now).run();
 				const row = await db.prepare(`SELECT g.*, 0 AS member_count FROM groups g WHERE g.id = ?`).bind(id).first();
 				return json(normalizeGroupRow(row));
+			}
+
+			if (method === 'POST' && pathname === '/groups/batch') {
+				const body = await request.json().catch(() => ({}));
+				const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean))];
+				if (ids.length === 0) return json([]);
+				const placeholders = ids.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT g.*, (SELECT COUNT(*) FROM group_memberships gm WHERE gm.group_id = g.id AND gm.status = 'active') AS member_count FROM groups g WHERE g.id IN (${placeholders}) AND g.deleted_at IS NULL`
+				).bind(...ids).all();
+				return json((results || []).map(normalizeGroupRow));
 			}
 
 			if (method === 'GET' && pathname === '/groups/created-count') {

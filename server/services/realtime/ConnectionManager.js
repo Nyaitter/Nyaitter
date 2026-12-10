@@ -347,6 +347,12 @@ class ConnectionManager {
     const key = `${spaceId}:${channelId}`;
     if (!this.spaceVoiceRosters.has(key)) this.spaceVoiceRosters.set(key, new Map());
     const roster = this.spaceVoiceRosters.get(key);
+    const existing = roster.get(normalizedUserId);
+    // 同じ接続からの同じ状態での再参加は、在室者への再配信をしない。
+    if (existing && existing.socket === socket
+      && existing.muted === Boolean(muted) && existing.deafened === Boolean(deafened)) {
+      return this.getSpaceVoiceRoster(spaceId, channelId);
+    }
     roster.set(normalizedUserId, {
       socket, muted: Boolean(muted), deafened: Boolean(deafened),
       joinedAt: new Date().toISOString(), spaceId, channelId,
@@ -395,8 +401,15 @@ class ConnectionManager {
     const roster = this.spaceVoiceRosters.get(key);
     const entry = roster?.get(normalizedUserId);
     if (!entry) return null;
-    if (muted !== undefined) entry.muted = Boolean(muted);
-    if (deafened !== undefined) entry.deafened = Boolean(deafened);
+    const nextMuted = muted !== undefined ? Boolean(muted) : entry.muted;
+    const nextDeafened = deafened !== undefined ? Boolean(deafened) : entry.deafened;
+    // 状態が変わらない通知は配信しない。同じ内容の連投で在室者全員への
+    // 名簿配信が繰り返されるのを防ぐ。
+    if (nextMuted === entry.muted && nextDeafened === entry.deafened) {
+      return { muted: entry.muted, deafened: entry.deafened };
+    }
+    entry.muted = nextMuted;
+    entry.deafened = nextDeafened;
     this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: this.getSpaceVoiceRoster(spaceId, channelId) });
     return { muted: entry.muted, deafened: entry.deafened };
   }

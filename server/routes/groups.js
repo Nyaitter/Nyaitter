@@ -884,7 +884,7 @@ router.patch({
     const db = getDb(req);
     const state = await requireActiveMembership(db, group, req.user.id);
     if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
-    const role = (await db.getGroupRoles(group.id)).find((candidate) => String(candidate.id) === String(req.params.roleId));
+    const role = await db.getGroupRoleById(group.id, req.params.roleId);
     if (!role) return res.status(404).json({ error: 'ロールが見つかりません。' });
     if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは変更できません。' });
     if (req.body?.sort_order !== undefined && Boolean(role.isSystem ?? role.is_system)) {
@@ -914,7 +914,7 @@ router.delete({
     const db = getDb(req);
     const state = await requireActiveMembership(db, group, req.user.id);
     if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
-    const role = (await db.getGroupRoles(group.id)).find((candidate) => String(candidate.id) === String(req.params.roleId));
+    const role = await db.getGroupRoleById(group.id, req.params.roleId);
     if (!role) return res.status(404).json({ error: 'ロールが見つかりません。' });
     if (role.isSystem ?? role.is_system) return res.status(403).json({ error: 'システムロールは削除できません。' });
     await db.deleteGroupRole(role.id);
@@ -968,7 +968,7 @@ router.patch({
     const member = await db.getGroupMembership(group.id, memberId);
     if (!member || member.status !== 'active') return res.status(404).json({ error: '参加中のメンバーが見つかりません。' });
     const roleId = String(req.body?.role_id || '').trim();
-    const role = (await db.getGroupRoles(group.id)).find((candidate) => String(candidate.id) === roleId);
+    const role = roleId ? await db.getGroupRoleById(group.id, roleId) : null;
     if (!role) return res.status(400).json({ error: 'ロールが正しくありません。' });
     if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは割り当てできません。' });
     const updated = await db.updateGroupMembership(group.id, memberId, { roleId: role.id });
@@ -996,9 +996,8 @@ router.post({
     if (!await db.getUserById(memberId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
     const current = await db.getGroupMembership(group.id, memberId);
     if (current?.status === 'active' && !isOwner(group, req.user.id)) {
-      const roles = await db.getGroupRoles(group.id);
       const targetRoleId = current.roleId ?? current.role_id ?? null;
-      const targetRole = roles.find((role) => String(role.id) === String(targetRoleId)) || null;
+      const targetRole = targetRoleId != null ? await db.getGroupRoleById(group.id, targetRoleId) : null;
       if (isAdmin(group, current, targetRole)) {
         return res.status(403).json({ error: '管理者を禁止できるのはオーナーのみです。' });
       }
