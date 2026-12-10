@@ -64,6 +64,18 @@ function getDbAdapter(req) {
   return req.app.locals.dbAdapter;
 }
 
+// ステータスを持つエラーは利用者向けに用意されたものとして内容を返し、
+// それ以外の内部エラーは内容を出さず、サーバー側の記録だけに残す。
+function sendAuthError(res, error, fallbackMessage, { includePendingToken = false } = {}) {
+  const hasStatus = Number.isInteger(error?.status);
+  if (!hasStatus) console.error('[auth] unexpected error:', error);
+  res.status(hasStatus ? error.status : 500).json({
+    error: hasStatus ? (error.message || fallbackMessage) : fallbackMessage,
+    code: hasStatus ? (error.code || undefined) : undefined,
+    ...(includePendingToken && error?.pendingToken ? { pending_token: error.pendingToken } : {}),
+  });
+}
+
 function isValidScratchUsername(username) {
   return (
     typeof username === 'string' &&
@@ -344,11 +356,7 @@ router.post({
     });
     res.json(data);
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '認証の開始に失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, '認証の開始に失敗しました。');
   }
 });
 
@@ -378,12 +386,7 @@ router.post({
     }
     return sendLoginResult(req, res, user, result);
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '認証に失敗しました。',
-      code: error.code || undefined,
-      ...(error.pendingToken ? { pending_token: error.pendingToken } : {}),
-    });
+    sendAuthError(res, error, '認証に失敗しました。', { includePendingToken: true });
   }
 });
 
@@ -407,11 +410,7 @@ router.get({
       linked_providers: providers,
     });
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '連携済み認証方式の取得に失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, '連携済み認証方式の取得に失敗しました。');
   }
 });
 
@@ -435,11 +434,7 @@ router.post({
     });
     res.json(data);
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '認証の開始に失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, '認証の開始に失敗しました。');
   }
 });
 
@@ -469,11 +464,7 @@ router.post({
       linked_provider: result.linkedProvider,
     });
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '認証方法の紐づけに失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, '認証方法の紐づけに失敗しました。');
   }
 });
 
@@ -499,11 +490,7 @@ router.delete({
       message: '認証方法の連携を解除しました。',
     });
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '認証方法の連携解除に失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, '認証方法の連携解除に失敗しました。');
   }
 });
 
@@ -522,11 +509,7 @@ router.post({
     });
     res.json(data);
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || 'コードの生成に失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, 'コードの生成に失敗しました。');
   }
 });
 
@@ -555,11 +538,7 @@ router.post({
     }
     return sendLoginResult(req, res, user, result);
   } catch (error) {
-    const status = error.status || 500;
-    res.status(status).json({
-      error: error.message || '認証に失敗しました。',
-      code: error.code || undefined,
-    });
+    sendAuthError(res, error, '認証に失敗しました。');
   }
 });
 
@@ -625,11 +604,7 @@ router.post({
       user: serializeLoginUser(user, req),
     });
   } catch (error) {
-    const status = error.status || 500;
-    return res.status(status).json({
-      error: error.message || 'ログインの完了に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendAuthError(res, error, 'ログインの完了に失敗しました。');
   }
 });
 
@@ -792,11 +767,7 @@ router.post({
       expires_at: request.expiresAt,
     });
   } catch (error) {
-    const status = error.status || 500;
-    return res.status(status).json({
-      error: error.message || 'ログインリクエストの作成に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendAuthError(res, error, 'ログインリクエストの作成に失敗しました。');
   }
 });
 
@@ -865,11 +836,7 @@ router.post({
       user: serializeLoginUser(user, req),
     });
   } catch (error) {
-    const status = error.status || 500;
-    return res.status(status).json({
-      error: error.message || 'ログインの完了に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendAuthError(res, error, 'ログインの完了に失敗しました。');
   }
 });
 
@@ -1024,11 +991,7 @@ router.post({
       wait_until: request.waitUntil,
     });
   } catch (error) {
-    const status = error.status || 500;
-    return res.status(status).json({
-      error: error.message || '復旧の開始に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendAuthError(res, error, '復旧の開始に失敗しました。');
   }
 });
 
@@ -1111,11 +1074,7 @@ router.post({
       user: serializeLoginUser(user, req),
     });
   } catch (error) {
-    const status = error.status || 500;
-    return res.status(status).json({
-      error: error.message || '復旧の完了に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendAuthError(res, error, '復旧の完了に失敗しました。');
   }
 });
 
@@ -1181,11 +1140,7 @@ router.post({
     if (payload.recovery?.is_your_current_ip) payload.current_ip_blocked = true;
     return res.json(payload);
   } catch (error) {
-    const status = error.status || 500;
-    return res.status(status).json({
-      error: error.message || '復旧依頼の処理に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendAuthError(res, error, '復旧依頼の処理に失敗しました。');
   }
 });
 
