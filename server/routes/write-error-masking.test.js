@@ -11,7 +11,11 @@ const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const pollsRouter = require('./polls');
 const usersRouter = require('./users');
+const config = require('../config');
 const dmRouter = require('./dm');
+
+// エラー文言の検証のため、キーコードのゲートは切っておく
+config.dm.e2eEnabled = false;
 const postsRouter = require('./posts');
 
 const DB_ERROR_MESSAGE = 'violates unique constraint "fake_idx" on column fake_col (host=db.internal:5432)';

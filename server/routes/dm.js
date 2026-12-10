@@ -93,21 +93,21 @@ async function dmKeyLockState(db, userId, sessionHash) {
 	};
 }
 
-// 証明済みかどうか。未設定と、対話セッション以外は対象外として通す
+// 証明済みかどうか。未設定・未確認は通さない。対話セッション以外は対象外として通す
 async function dmKeyProved(db, req, knownMaterial = null) {
 	if (!config.dm.e2eEnabled || req.user?.tokenType !== 'session') return true;
 	if (knownMaterial) {
-		if (!knownMaterial.wrapped_private_key) return true;
+		if (!knownMaterial.wrapped_private_key) return false;
 		const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
 		return Number(state?.proved_version || 0) === Number(knownMaterial.version || 0);
 	}
 	if (typeof db.getDmKeyProofState === 'function') {
 		const proof = await db.getDmKeyProofState(req.user.id, req.user.sessionTokenHash);
-		return !proof?.configured
-			|| Number(proof.proved_version || 0) === Number(proof.version || 0);
+		return Boolean(proof?.configured)
+			&& Number(proof.proved_version || 0) === Number(proof.version || 0);
 	}
 	const material = await db.getDmKeyMaterial(req.user.id);
-	if (!material?.wrapped_private_key) return true;
+	if (!material?.wrapped_private_key) return false;
 	const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
 	return Number(state?.proved_version || 0) === Number(material.version || 0);
 }
