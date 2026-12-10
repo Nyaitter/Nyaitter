@@ -31,6 +31,7 @@ const THEME_COLOR_DEFAULTS = {
 	dark_surface_color: '#1c1d21',
 };
 const EMOJI_ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
+const MAX_LOOKUP_IDS = 1000;
 
 // 実内容の先頭バイトから画像形式を判定する。どの形式でもなければ null。
 function detectEmojiImageContentType(buffer) {
@@ -170,6 +171,9 @@ router.post({
 }, optionalAuth, async (req, res) => {
 	const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
 	const ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && hub.SET_ID_PATTERN.test(id)))];
+	if (ids.length > MAX_LOOKUP_IDS) {
+		return res.status(400).json({ error: `ids は最大${MAX_LOOKUP_IDS}件までです` });
+	}
 	// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
 	const sets = [];
 	for (let offset = 0; offset < ids.length; offset += 200) {

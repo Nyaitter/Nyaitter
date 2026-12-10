@@ -290,6 +290,7 @@ class DatabaseAdapter {
 	async getMutualUserGroups(userId1, userId2, params = {}) { throw new Error('getMutualUserGroups() must be implemented'); }
 	async countMutualUserGroups(userId1, userId2) { throw new Error('countMutualUserGroups() must be implemented'); }
 	async getUsersGroupBadgesBatch(userIds) { throw new Error('getUsersGroupBadgesBatch() must be implemented'); }
+	async getSelfGroupBadges(userId) { throw new Error('getSelfGroupBadges() must be implemented'); }
 	async getUserBootstrapData(userId, notificationLimit = 200) { throw new Error('getUserBootstrapData() must be implemented'); }
 	async createGroupRole(roleData) { throw new Error('createGroupRole() must be implemented'); }
 	async getGroupRoles(groupId) { throw new Error('getGroupRoles() must be implemented'); }
