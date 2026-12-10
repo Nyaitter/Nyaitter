@@ -1159,6 +1159,31 @@ export default {
 					const rows = await db.prepare(q.sql).bind(...q.args).all();
 					return json(modLogs.page(rows.results.map(modLogs.mapRow), q.limit));
 				}
+				const hubPocketMatch = /^\/users\/(\d+)\/hub-pocket(?:\/([A-Za-z0-9_-]{1,40}))?$/.exec(pathname);
+				if (hubPocketMatch && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+					const pocketUserId = Number(hubPocketMatch[1]);
+					const listPocket = async () => {
+						const rows = await db.prepare('SELECT set_id FROM hub_pocket_sets WHERE user_id = ? ORDER BY created_at ASC, set_id ASC').bind(pocketUserId).all();
+						return (rows.results || []).map((row) => row.set_id);
+					};
+					if (method === 'POST') {
+						let body; try { body = await request.json(); } catch (_) { return badRequest('Invalid pocket'); }
+						const setIds = [...new Set((Array.isArray(body.setIds) ? body.setIds : [])
+							.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(id)))];
+						if (setIds.length > 1000) return badRequest('Too many setIds');
+						const createdAt = Number(body.createdAt) || Date.now();
+						if (setIds.length > 0) {
+							await db.batch(setIds.map((setId, index) => db.prepare(
+								'INSERT INTO hub_pocket_sets (user_id, set_id, created_at) VALUES (?, ?, ?) ON CONFLICT(user_id, set_id) DO NOTHING',
+							).bind(pocketUserId, setId, createdAt + index)));
+						}
+					} else if (method === 'DELETE') {
+						if (!hubPocketMatch[2]) return badRequest('Invalid pocket');
+						await db.prepare('DELETE FROM hub_pocket_sets WHERE user_id = ? AND set_id = ?')
+							.bind(pocketUserId, hubPocketMatch[2]).run();
+					}
+					return json({ setIds: await listPocket() });
+				}
 				if (method === 'POST' && pathname === '/translations') {
 					let body; try { body = await request.json(); } catch (_) { return badRequest('Invalid translation'); }
 					const row = {

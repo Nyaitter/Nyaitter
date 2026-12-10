@@ -20,6 +20,10 @@ class DatabaseAdapter {
 	async createHubTheme() { throw new Error('createHubTheme not implemented'); }
 	async updateHubTheme() { throw new Error('updateHubTheme not implemented'); }
 	async deleteHubTheme() { throw new Error('deleteHubTheme not implemented'); }
+	async getHubPocketSetIds() { throw new Error('getHubPocketSetIds not implemented'); }
+	async addHubPocketSets() { throw new Error('addHubPocketSets not implemented'); }
+	async removeHubPocketSet() { throw new Error('removeHubPocketSet not implemented'); }
+	async getHubPocketEmojiSets() { throw new Error('getHubPocketEmojiSets not implemented'); }
 	async getReputationProfile(userId, {excludeScope=null}={}) { throw new Error('getReputationProfile() must be implemented'); }
 	async getTrustBasisProfile(userId, {excludeScope=null}={}) { throw new Error('getTrustBasisProfile() must be implemented'); }
 	async getNoteSelectionKeys(userIds) { throw new Error('getNoteSelectionKeys() must be implemented'); }

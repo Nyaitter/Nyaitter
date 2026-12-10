@@ -168,6 +168,52 @@ router.get({
 	res.json({ sets: items, has_more: hasMore });
 });
 
+router.get({
+	path: '/me/pocket',
+	summary: 'Pocketの絵文字セットID一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const setIds = await hub.getPocketSetIds(req.app.locals.dbAdapter, req.user.id);
+	res.json({ set_ids: setIds });
+});
+
+router.post({
+	path: '/me/pocket',
+	summary: 'Pocketへの絵文字セットの追加',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const setIds = await hub.addPocketSets(req.app.locals.dbAdapter, req.user.id, req.body?.set_ids);
+	if (!setIds) {
+		return res.status(400).json({ error: `set_ids は最大${hub.MAX_POCKET_ADD_IDS}件までです` });
+	}
+	res.json({ set_ids: setIds });
+});
+
+router.delete({
+	path: '/me/pocket/:setId',
+	summary: 'Pocketからの絵文字セットの削除',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	if (!hub.SET_ID_PATTERN.test(req.params.setId)) {
+		return res.status(400).json({ error: 'セットIDの指定が正しくありません' });
+	}
+	const setIds = await hub.removePocketSet(req.app.locals.dbAdapter, req.user.id, req.params.setId);
+	res.json({ set_ids: setIds });
+});
+
+router.get({
+	path: '/me/pocket/emoji',
+	summary: 'Pocketの絵文字セット一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listPocketEmojiSets(req.app.locals.dbAdapter, req.user.id, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		...parsePage(req),
+	});
+	res.json({ sets: items, has_more: hasMore });
+});
+
 router.post({
 	path: '/emoji-sets/lookup',
 	summary: 'CustomEmojiセットのID指定取得',

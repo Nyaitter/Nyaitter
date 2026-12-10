@@ -729,6 +729,52 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return result.rowCount > 0;
 	}
+	async getHubPocketSetIds(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT set_id FROM hub_pocket_sets WHERE user_id = $1 ORDER BY created_at ASC, set_id ASC',
+			[userId],
+		);
+		return rows.map((row) => row.set_id);
+	}
+	async addHubPocketSets(userId, setIds) {
+		const ids = [...new Set((setIds || []).map(String))];
+		if (ids.length > 0) {
+			const now = Date.now();
+			const values = [];
+			const tuples = ids.map((setId, index) => {
+				values.push(userId, setId, now + index);
+				return `($${values.length - 2}, $${values.length - 1}, $${values.length})`;
+			});
+			await this.pool.query(
+				`INSERT INTO hub_pocket_sets (user_id, set_id, created_at) VALUES ${tuples.join(', ')} ON CONFLICT (user_id, set_id) DO NOTHING`,
+				values,
+			);
+		}
+		return this.getHubPocketSetIds(userId);
+	}
+	async removeHubPocketSet(userId, setId) {
+		await this.pool.query(
+			'DELETE FROM hub_pocket_sets WHERE user_id = $1 AND set_id = $2',
+			[userId, String(setId)],
+		);
+		return this.getHubPocketSetIds(userId);
+	}
+	async getHubPocketEmojiSets(userId, filters = {}) {
+		const { where, values } = hubListFilter({ query: filters.query });
+		const { limit, offset } = hubListPage(filters);
+		const order = hubListOrder(filters.sort, values)
+			.replaceAll('created_at', 'hub_emoji_sets.created_at')
+			.replaceAll(' id DESC', ' hub_emoji_sets.id DESC');
+		values.push(userId, limit + 1, offset);
+		const { rows } = await this.pool.query(
+			`SELECT hub_emoji_sets.data FROM hub_emoji_sets
+			 JOIN hub_pocket_sets ON hub_pocket_sets.set_id = hub_emoji_sets.id
+			 WHERE hub_pocket_sets.user_id = $${values.length - 2}${where ? ` AND ${where.slice(' WHERE '.length)}` : ''}${order}
+			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return { items: rows.slice(0, limit).map((row) => row.data), hasMore: rows.length > limit };
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const { rows } = await this.pool.query(
 			'SELECT source_text AS "sourceText", source_normalized AS "sourceNormalized", source_language AS "sourceLanguage", target_language AS "targetLanguage", translated_text AS "translatedText" FROM translations WHERE source_hash = $1 AND target_language = $2 LIMIT 1',
@@ -3588,11 +3634,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!decodedCursor && !clauses.some((clause) => clause.startsWith('p.id <'))) {
 			values.push(Math.max(0, Number(offset) || 0)); offsetSql = ` OFFSET $${values.length}`;
 		}
-		const { rows } = await this.pool.query(
-			`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON ${clauses.join(' AND ')}
-			 ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitIndex}${offsetSql}`,
-			values,
-		);
+		const rows = searchFilters
+			? await this._runAdvancedSearchQuery(
+				`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON ${clauses.join(' AND ')}
+				 ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitIndex}${offsetSql}`,
+				values,
+			)
+			: (await this.pool.query(
+				`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON ${clauses.join(' AND ')}
+				 ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitIndex}${offsetSql}`,
+				values,
+			)).rows;
 		const selectedRows = rows.slice(0, safeLimit);
 		const ids = selectedRows.map((row) => Number(row.id));
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
@@ -6320,6 +6372,25 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 	}
 
+	// 詳細検索は条件の組み合わせで順序走査が全件走査に化けることがある。
+	// 制限時間を超えたら順序走査を使わないプランで同じクエリを再実行する。
+	async _runAdvancedSearchQuery(sql, values) {
+		try {
+			return await this._withTransaction(async (client) => {
+				await client.query("SET LOCAL statement_timeout = '3000ms'");
+				const { rows } = await client.query(sql, values);
+				return rows;
+			});
+		} catch (error) {
+			if (error?.code !== '57014') throw error;
+			return this._withTransaction(async (client) => {
+				await client.query('SET LOCAL enable_indexscan = off');
+				const { rows } = await client.query(sql, values);
+				return rows;
+			});
+		}
+	}
+
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
 		const q = String(query || '').trim();
 		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
@@ -6364,7 +6435,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		const sql = `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`;
-		const { rows } = await this.pool.query(sql, values);
+		const rows = await this._runAdvancedSearchQuery(sql, values);
 
 		const hasMore = rows.length > normalizedLimit;
 		const slice = rows.slice(0, normalizedLimit);
@@ -6945,12 +7016,23 @@ class PostgresAdapter extends DatabaseAdapter {
 				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
 
 			const clusters = [];
+			const clusterNormLens = [];
 			for (const [tag, users] of sorted) {
+				const tagNormLen = normalizeTagString(tag).length;
 				let merged = false;
-				for (const cluster of clusters) {
+				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
+					const cluster = clusters[clusterIndex];
 					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
 					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
 					if (isBothHashtags || isBothNonHashtags) {
+						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
+						const repNormLen = clusterNormLens[clusterIndex];
+						const minLen = Math.min(repNormLen, tagNormLen);
+						const maxLen = Math.max(repNormLen, tagNormLen);
+						if (minLen / maxLen <= threshold
+							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
+							continue;
+						}
 						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
 							for (const u of users) cluster.users.add(u);
 							merged = true;
@@ -6960,6 +7042,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 				if (!merged) {
 					clusters.push({ representative: tag, users: new Set(users) });
+					clusterNormLens.push(tagNormLen);
 				}
 			}
 

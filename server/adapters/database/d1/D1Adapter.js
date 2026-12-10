@@ -398,6 +398,25 @@ class D1Adapter extends DatabaseAdapter {
 		const filters = require('../modLogs').normalizeFilters(input);
 		return this._request('/mod-logs/search', { method: 'POST', body: filters, retry: true });
 	}
+	async getHubPocketSetIds(userId) {
+		const result = await this._read(`/users/${requireId(userId, 'userId')}/hub-pocket`, { cacheSeconds: 0 });
+		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
+	async addHubPocketSets(userId, setIds) {
+		const result = await this._write(`/users/${requireId(userId, 'userId')}/hub-pocket`, {
+			setIds: [...new Set((setIds || []).map(String))],
+			createdAt: Date.now(),
+		});
+		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
+	async removeHubPocketSet(userId, setId) {
+		const result = await this._write(
+			`/users/${requireId(userId, 'userId')}/hub-pocket/${encodeURIComponent(String(setId))}`,
+			null,
+			'DELETE',
+		);
+		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		return this._request('/translations/exact', { method: 'POST', body: { sourceHash: String(sourceHash), targetLanguage: String(targetLanguage) }, retry: true });
 	}

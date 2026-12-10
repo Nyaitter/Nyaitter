@@ -122,6 +122,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.hubThemes.splice(index, 1);
 		return true;
 	}
+	async getHubPocketSetIds(userId) {
+		return [...(this.hubPocketSets?.get(userId) || [])];
+	}
+	async addHubPocketSets(userId, setIds) {
+		this.hubPocketSets ||= new Map();
+		const current = this.hubPocketSets.get(userId) || [];
+		for (const setId of setIds || []) {
+			if (!current.includes(setId)) current.push(setId);
+		}
+		this.hubPocketSets.set(userId, current);
+		return [...current];
+	}
+	async removeHubPocketSet(userId, setId) {
+		const current = (this.hubPocketSets?.get(userId) || []).filter((id) => id !== setId);
+		this.hubPocketSets ||= new Map();
+		this.hubPocketSets.set(userId, current);
+		return [...current];
+	}
+	async getHubPocketEmojiSets(userId, filters = {}) {
+		const pocketIds = new Set(this.hubPocketSets?.get(userId) || []);
+		const records = (this.hubEmojiSets || []).filter((record) => pocketIds.has(record.id));
+		const { items, hasMore } = pageHubRecords(filterHubRecords(records, { query: filters.query }), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const row = (this.translations || new Map()).get(`${sourceHash}|${targetLanguage}`);
 		return row ? { ...row } : null;
@@ -6535,12 +6559,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
 
 			const clusters = [];
+			const clusterNormLens = [];
+			const normLenOf = (value) => String(value || '').trim().toLowerCase().replace(/^[#＃]/, '').length;
 			for (const [tag, users] of sorted) {
+				const tagNormLen = normLenOf(tag);
 				let merged = false;
-				for (const cluster of clusters) {
+				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
+					const cluster = clusters[clusterIndex];
 					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
 					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
 					if (isBothHashtags || isBothNonHashtags) {
+						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
+						const repNormLen = clusterNormLens[clusterIndex];
+						const minLen = Math.min(repNormLen, tagNormLen);
+						const maxLen = Math.max(repNormLen, tagNormLen);
+						if (minLen / maxLen <= threshold
+							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
+							continue;
+						}
 						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
 							for (const u of users) cluster.users.add(u);
 							merged = true;
@@ -6550,6 +6586,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				if (!merged) {
 					clusters.push({ representative: tag, users: new Set(users) });
+					clusterNormLens.push(tagNormLen);
 				}
 			}
 
