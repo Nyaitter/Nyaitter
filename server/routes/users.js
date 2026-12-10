@@ -43,6 +43,10 @@ const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
+// ブロック一覧はユーザー行にまとめて保存されるため総量に上限を置き、
+// 確認から保存までをユーザー単位で直列化して同時更新で超えないようにする。
+const MAX_BLOCKED_USERS = 10000;
+const runBlockUpdateSerialized = createKeyedLock();
 const accountOperationLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const adminActionLimiter = createRateLimiter(config.rateLimit.reportAction);
@@ -1194,16 +1198,23 @@ router.post({
 	}
 
 	try {
-		const result = await db.toggleBlock(userId, targetUserId);
-		invalidateUserBriefCache(userId);
-		invalidateUserBriefCache(targetUserId);
-		timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
-		revalidateAuthorPostSubscriptions(req, [userId, targetUserId]);
-		res.json({
-			success: true,
-			blocked: result.blocked,
-			block: result.block,
-			user_id: targetUserId,
+		await runBlockUpdateSerialized(String(userId), async () => {
+			const current = await db.getUserById(userId);
+			const currentBlock = normalizeBlockList(current?.block, userId);
+			if (!currentBlock.includes(targetUserId) && currentBlock.length >= MAX_BLOCKED_USERS) {
+				return res.status(400).json({ error: 'ブロックできる人数の上限に達しています。' });
+			}
+			const result = await db.toggleBlock(userId, targetUserId);
+			invalidateUserBriefCache(userId);
+			invalidateUserBriefCache(targetUserId);
+			timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
+			revalidateAuthorPostSubscriptions(req, [userId, targetUserId]);
+			return res.json({
+				success: true,
+				blocked: result.blocked,
+				block: result.block,
+				user_id: targetUserId,
+			});
 		});
 	} catch (err) {
 		if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
@@ -1621,11 +1632,14 @@ router.put({
 	summary: '自分のプロフィールの更新',
 	auth: 'required',
 }, requireAuth, profileUpdateLimiter, (req, res) => {
+	const run = () => (req.body?.block !== undefined
+		? runBlockUpdateSerialized(String(req.user.id), () => updateOwnProfile(req, res))
+		: updateOwnProfile(req, res));
 	const handleKey = req.body?.handle_id !== undefined ? normalizeHandleId(req.body.handle_id) : null;
 	if (handleKey !== null) {
-		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), () => updateOwnProfile(req, res));
+		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), run);
 	}
-	return updateOwnProfile(req, res);
+	return run();
 });
 
 async function updateOwnProfile(req, res) {
@@ -1706,6 +1720,22 @@ async function updateOwnProfile(req, res) {
 			errors.push('設定が大きすぎます');
 		}
 	}
+	let nextBlock;
+	if (block !== undefined) {
+		if (!Array.isArray(block)) {
+			errors.push('ブロック一覧の指定が正しくありません');
+		} else {
+			nextBlock = normalizeBlockList(block, userId);
+			if (nextBlock.length > MAX_BLOCKED_USERS) {
+				const current = await db.getUserById(userId);
+				const currentLength = normalizeBlockList(current?.block, userId).length;
+				// 上限を超えた保存済み一覧は、増やさない更新だけを通す。
+				if (nextBlock.length > currentLength) {
+					errors.push('ブロックできる人数の上限に達しています。');
+				}
+			}
+		}
+	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
 	let previousBlock = null;
@@ -1723,7 +1753,7 @@ async function updateOwnProfile(req, res) {
 			icon_data,
 			handle_id: nextHandleId,
 			settings: nextSettings,
-			block,
+			block: nextBlock,
 		});
 		if (!updated) {
 			return res.status(404).json({ error: 'User not found' });
