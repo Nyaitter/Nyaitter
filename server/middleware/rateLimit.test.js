@@ -5,7 +5,7 @@ process.env.TRUST_PROXY = 'true';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { getClientIp } = require('./rateLimit');
+const { getClientIp, createRateLimiter } = require('./rateLimit');
 
 function mockReq({ remoteAddress, headers = {}, ip = null }) {
   return { headers, ip, socket: { remoteAddress } };
@@ -52,4 +52,72 @@ test('IPv6 の Cloudflare レンジと ::ffff: 剥がしを扱える', () => {
     ip: '2606:4700:4700::1111',
   });
   assert.equal(getClientIp(req6), '2001:db8::6');
+});
+
+function mockRateLimitRes() {
+  return {
+    statusCode: 200,
+    headers: {},
+    setHeader(name, value) { this.headers[name] = value; },
+    status(code) { this.statusCode = code; return this; },
+    json() { return this; },
+  };
+}
+
+function mockRateLimitReq(ip) {
+  return { headers: {}, ip, socket: { remoteAddress: ip } };
+}
+
+test('上限超過で 429 になり、超過が続くとブロックされ、ブロック経過後は回復する', async () => {
+  const { mock } = require('node:test');
+  mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  try {
+    const limiter = createRateLimiter({ category: 'general', windowMs: 60000, max: 3 });
+    const run = async () => {
+      const res = mockRateLimitRes();
+      let passed = false;
+      await limiter(mockRateLimitReq('203.0.113.10'), res, () => { passed = true; });
+      return { passed, statusCode: res.statusCode };
+    };
+    for (let i = 0; i < 3; i += 1) assert.equal((await run()).passed, true);
+    for (let i = 0; i < 3; i += 1) assert.equal((await run()).statusCode, 429);
+    // 上限の2倍を超えたのでブロックされる。
+    assert.equal((await run()).statusCode, 429);
+    // ウィンドウが過ぎてもブロック中は 429 のまま。
+    mock.timers.tick(60000);
+    assert.equal((await run()).statusCode, 429);
+    // ブロック期間 (最低 300 秒) が過ぎると回復する。
+    mock.timers.tick(300000);
+    assert.equal((await run()).passed, true);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('ストアが上限を超えて溜まっても、新規キーの処理はストアサイズに比例しない', async () => {
+  let counter = 0;
+  const limiter = createRateLimiter({
+    category: 'general',
+    windowMs: 600000,
+    max: 1000000000,
+    maxTrackedKeys: 1000,
+    keyGenerator: () => `user:${counter}`,
+  });
+  const runOnce = async () => {
+    const res = mockRateLimitRes();
+    await limiter(mockRateLimitReq('127.0.0.1'), res, () => {});
+  };
+  const fillCount = 8000;
+  for (counter = 0; counter < fillCount; counter += 1) await runOnce();
+  const trials = 300;
+  const start = process.hrtime.bigint();
+  for (let i = 0; i < trials; i += 1) {
+    counter = fillCount + i;
+    await runOnce();
+  }
+  const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+  assert.ok(
+    elapsedMs < 30,
+    `新規キー ${trials} 件の処理に ${elapsedMs.toFixed(1)}ms かかった (ストア走査が残っている可能性)`,
+  );
 });

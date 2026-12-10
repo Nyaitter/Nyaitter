@@ -51,6 +51,7 @@ const auth = [requireAuth, requireConnectScope];
 
 const { createKeyedLock } = require('../utils/keyedLock');
 const runConnectJoinSerialized = createKeyedLock();
+const runConnectCreateSerialized = createKeyedLock();
 
 function errorResponse(res, error, contextMessage = 'server error') {
   if (error?.statusCode && error.statusCode < 500) {
@@ -218,24 +219,32 @@ router.post({
   try {
     const db = getDb(req);
     const groupId = await resolveGroupId(req, type, req.body?.group_id ?? req.body?.groupId);
-    const created = await db.countConnectInstancesByHost(req.user.id);
-    if (limitPerHost > 0 && created >= limitPerHost) {
+    // 件数確認から作成までをホスト単位で直列化し、同時作成で上限を超えないようにする。
+    const createdOutcome = await runConnectCreateSerialized(String(req.user.id), async () => {
+      const created = await db.countConnectInstancesByHost(req.user.id);
+      if (limitPerHost > 0 && created >= limitPerHost) {
+        return { limited: true };
+      }
+      const instanceId = newConnectInstanceId();
+      const instance = await db.createConnectInstance({
+        id: instanceId,
+        hostId: req.user.id,
+        name,
+        ref: normalizeConnectRef(req.body?.ref),
+        type,
+        groupId,
+        tags,
+        memory,
+        maxParticipants,
+      });
+      const participant = await db.createConnectParticipant({ instanceId, userId: req.user.id, role: 'host' });
+      await db.updateConnectInstanceParticipantCount(instanceId);
+      return { instance, participant, instanceId };
+    });
+    if (createdOutcome.limited) {
       return res.status(409).json({ error: `インスタンスは最大${limitPerHost}件まで作成できます。` });
     }
-    const instanceId = newConnectInstanceId();
-    const instance = await db.createConnectInstance({
-      id: instanceId,
-      hostId: req.user.id,
-      name,
-      ref: normalizeConnectRef(req.body?.ref),
-      type,
-      groupId,
-      tags,
-      memory,
-      maxParticipants,
-    });
-    const participant = await db.createConnectParticipant({ instanceId, userId: req.user.id, role: 'host' });
-    await db.updateConnectInstanceParticipantCount(instanceId);
+    const { instance, participant, instanceId } = createdOutcome;
     const fresh = await db.getConnectInstanceById(instanceId);
     res.status(201).json({ instance: instancePayload(fresh || instance, { participant }) });
   } catch (error) {

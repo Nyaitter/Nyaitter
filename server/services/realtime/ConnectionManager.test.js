@@ -169,3 +169,59 @@ test('unregister で空になったボイスロスターはエントリごと消
   manager.unregister(7, socket);
   assert.equal(manager.spaceVoiceRosters.has('space-1:ch-1'), false);
 });
+
+test('購読見直しは索引済みの無関係なポストを DB へ要求せず、判定結果は従来どおり', async () => {
+  const manager = new ConnectionManager();
+  const posts = new Map([
+    [1, { id: 1, userId: 10, groupId: null, lock: false }],
+    [2, { id: 2, userId: 20, groupId: null, lock: false }],
+    [3, { id: 3, userId: 20, groupId: 'g1', lock: false }],
+    [4, { id: 4, userId: 30, groupId: 'g1', lock: false }],
+  ]);
+  const users = new Map([
+    [10, { id: 10, settings: {}, block: [] }],
+    [20, { id: 20, settings: { lock: true }, block: [] }],
+    [30, { id: 30, settings: {}, block: [] }],
+    [99, { id: 99, settings: {}, block: [] }],
+  ]);
+  let requestedIds = 0;
+  const dbAdapter = {
+    async getPostsByIds(ids) {
+      requestedIds += ids.length;
+      return ids.map((id) => posts.get(Number(id))).filter(Boolean);
+    },
+    async getUsersByIds(ids) { return ids.map((id) => users.get(Number(id))).filter(Boolean); },
+    async getUserById(id) { return users.get(Number(id)) || null; },
+    async getFollowRelationshipSnapshot() { return { followingIds: [], followerIds: [] }; },
+    async getUserGroupIds() { return ['g1']; },
+  };
+  const socket = fakeSocket();
+  manager.register(99, socket);
+  manager.setPostSubscriptions(99, socket, [1, 2, 3, 4]);
+
+  // 鍵設定の著者 20 のポストは、相互フォローでない閲覧者の購読が外れる。
+  // 公開著者 10 のポストは残る。
+  const removed = await manager.revalidateAuthorPostSubscriptions(20, dbAdapter);
+  assert.equal(removed, 1);
+  assert.equal(manager.socketsByPostId.has(2), false);
+  assert.equal(manager.socketsByPostId.has(1), true);
+  assert.equal(manager.socketsByPostId.has(3), true);
+
+  // 索引が行き渡った後は、無関係な著者・グループの見直しで DB へ要求しない。
+  requestedIds = 0;
+  assert.equal(await manager.revalidateAuthorPostSubscriptions(777, dbAdapter), 0);
+  assert.equal(requestedIds, 0);
+  assert.deepEqual(await manager.getSubscribedGroupPostIds('g2', dbAdapter), []);
+  assert.equal(requestedIds, 0);
+
+  // 対象グループのポストは従来どおり返る。
+  assert.deepEqual(await manager.getSubscribedGroupPostIds('g1', dbAdapter), [3, 4]);
+
+  // 購読が無くなったポストは索引からも消え、再購読後は再び取得対象になる。
+  manager.setPostSubscriptions(99, socket, [1]);
+  assert.equal(manager.postMetaById.has(3), false);
+  manager.setPostSubscriptions(99, socket, [1, 3]);
+  requestedIds = 0;
+  assert.deepEqual(await manager.getSubscribedGroupPostIds('g1', dbAdapter), [3]);
+  assert.equal(requestedIds, 1);
+});

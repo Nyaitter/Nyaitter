@@ -1,5 +1,11 @@
 'use strict';
 
+const { createKeyedLock } = require('../../../utils/keyedLock');
+
+// 同じ外部identityの初回ログインが同時に走ると、存在確認と作成の間に
+// 割り込まれてアカウントが重複する。identity単位で解決処理を直列化する。
+const runResolveUserSerialized = createKeyedLock();
+
 /**
  * Base abstract class for Authentication Providers.
  * Any new authentication method (Scratch, Passkey, OAuth, Email, etc.)
@@ -104,10 +110,18 @@ class BaseAuthProvider {
    * @returns {Promise<object>} User record
    */
   async resolveUser(db, authResult, context = {}) {
-    const { identity, profile } = authResult;
+    const { identity } = authResult;
     if (!identity) {
       throw new Error('Authentication result missing identity');
     }
+    const lockProvider = identity.authProvider || this.name;
+    const lockUserId = identity.externalId || identity.scid;
+    const lockKey = `${String(lockProvider).toLowerCase()}:${String(lockUserId ?? '').toLowerCase()}`;
+    return runResolveUserSerialized(lockKey, () => this._resolveUser(db, authResult, context));
+  }
+
+  async _resolveUser(db, authResult, context = {}) {
+    const { identity, profile } = authResult;
 
     const providerName = identity.authProvider || this.name;
     const providerUserId = identity.externalId || identity.scid;
@@ -191,3 +205,4 @@ class BaseAuthProvider {
 }
 
 module.exports = BaseAuthProvider;
+module.exports.runResolveUserSerialized = runResolveUserSerialized;

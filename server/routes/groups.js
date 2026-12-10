@@ -44,6 +44,11 @@ function getDb(req) {
   return req.app.locals.dbAdapter;
 }
 
+const { createKeyedLock } = require('../utils/keyedLock');
+// 参加・招待・申請応答・ロール作成は、確認と作成の間に割り込まれると
+// 上限超過や重複ができるため、グループ単位で直列化する。
+const runGroupWriteSerialized = createKeyedLock();
+
 function requireInteractiveSession(req, res, next) {
   if (req.user?.tokenType !== 'session') {
     return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
@@ -487,6 +492,10 @@ router.post({
   const inviteId = String(req.params.inviteId || '').trim();
 
   try {
+    const peekInvite = await db.getGroupInvite(inviteId);
+    const inviteGroupId = peekInvite?.groupId ?? peekInvite?.group_id;
+    // 応答の確定とメンバーシップ作成をグループ単位で直列化し、招待は中で読み直す。
+    return await runGroupWriteSerialized(String(inviteGroupId ?? inviteId), async () => {
     const invite = await db.getGroupInvite(inviteId);
     if (!invite || invite.status !== 'pending') {
       return res.status(404).json({ error: '保留中の招待が見つかりません。' });
@@ -513,6 +522,7 @@ router.post({
       respondedAt: new Date().toISOString(),
     });
     res.json({ success: true, invite: updated });
+    });
   } catch (error) {
     console.error('[groups] respond invite error:', error);
     res.status(500).json({ error: '招待への応答に失敗しました。' });
@@ -657,10 +667,14 @@ router.post({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
+    // 状態確認から作成までをグループ単位で直列化し、判定は最新状態で読む。
+    return await runGroupWriteSerialized(String(group.id), async () => {
+    const freshGroup = await db.getGroupById(group.id);
+    if (!freshGroup) return res.status(404).json({ error: 'グループが見つかりません。' });
     const existing = await db.getGroupMembership(group.id, req.user.id);
     if (existing?.status === 'banned') return res.status(403).json({ error: 'このグループへの参加は禁止されています。' });
     if (existing?.status === 'active') return res.json({ membership: membershipPayload(existing), joined: true });
-    if (group.visibility === 'invite' || group.visibility === 'open_invite') {
+    if (freshGroup.visibility === 'invite' || freshGroup.visibility === 'open_invite') {
       const requests = await db.getGroupJoinRequests({ groupId: group.id, userId: req.user.id, status: 'pending', limit: 1 });
       if (requests.length > 0) return res.status(409).json({ error: '参加申請はすでに送信されています。' });
       const request = await db.createGroupJoinRequest({ id: crypto.randomUUID(), groupId: group.id, userId: req.user.id, status: 'pending' });
@@ -681,13 +695,14 @@ router.post({
       }));
       return res.status(202).json({ join_request: request, pending: true });
     }
-    await assertMembershipCapacity(req, group, req.user.id);
+    await assertMembershipCapacity(req, freshGroup, req.user.id);
     const memberRole = await getDefaultMemberRoleOrThrow(db, group.id);
     const membership = await db.createGroupMembership({ groupId: group.id, userId: req.user.id, roleId: memberRole.id, status: 'active', joinedAt: new Date().toISOString() });
     await cancelPendingGroupJoinRequests(db, group.id, req.user.id);
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(req.user.id);
     res.status(201).json({ membership: membershipPayload(membership), joined: true });
+    });
   } catch (error) {
     errorResponse(res, error, 'join error');
   }
@@ -727,12 +742,17 @@ router.post({
     await requireGroupPermission(db, group, req.user.id, 'invite');
     if (inviteeId === Number(req.user.id)) return res.status(400).json({ error: '自分自身を招待することはできません。' });
     if (!await db.getUserById(inviteeId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
-    const membership = await db.getGroupMembership(group.id, inviteeId);
-    if (membership?.status === 'banned') return res.status(403).json({ error: 'このユーザーはグループへの参加を禁止されています。' });
-    if (membership?.status === 'active') return res.status(409).json({ error: 'このユーザーはすでに参加しています。' });
-    const existing = await db.getGroupInvites({ groupId: group.id, inviteeId, status: 'pending', limit: 1 });
-    if (existing.length > 0) return res.status(409).json({ error: '保留中の招待がすでにあります。' });
-    const invite = await db.createGroupInvite({ id: crypto.randomUUID(), groupId: group.id, inviterId: req.user.id, inviteeId, status: 'pending' });
+    const inviteOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      const membership = await db.getGroupMembership(group.id, inviteeId);
+      if (membership?.status === 'banned') return { status: 403, error: 'このユーザーはグループへの参加を禁止されています。' };
+      if (membership?.status === 'active') return { status: 409, error: 'このユーザーはすでに参加しています。' };
+      const existing = await db.getGroupInvites({ groupId: group.id, inviteeId, status: 'pending', limit: 1 });
+      if (existing.length > 0) return { status: 409, error: '保留中の招待がすでにあります。' };
+      const created = await db.createGroupInvite({ id: crypto.randomUUID(), groupId: group.id, inviterId: req.user.id, inviteeId, status: 'pending' });
+      return { invite: created };
+    });
+    if (!inviteOutcome.invite) return res.status(inviteOutcome.status).json({ error: inviteOutcome.error });
+    const invite = inviteOutcome.invite;
     try {
       await createNotificationIfAllowed(db, {
         userId: inviteeId,
@@ -783,6 +803,8 @@ router.post({
     if (!group) return;
     const db = getDb(req);
     await requireGroupPermission(db, group, req.user.id, 'invite');
+    // 応答の確定とメンバーシップ作成をグループ単位で直列化し、申請は中で読み直す。
+    return await runGroupWriteSerialized(String(group.id), async () => {
     const request = await db.getGroupJoinRequest(req.params.requestId);
     if (!request || String(request.groupId ?? request.group_id) !== group.id || request.status !== 'pending') return res.status(404).json({ error: '保留中の参加申請が見つかりません。' });
     if (decision === 'approve') {
@@ -792,7 +814,8 @@ router.post({
         return res.status(403).json({ error: 'このユーザーはグループへの参加を禁止されています。' });
       }
       if (existingMembership?.status !== 'active') {
-        await assertMembershipCapacity(req, group, applicantId);
+        const freshGroup = await db.getGroupById(group.id);
+        await assertMembershipCapacity(req, freshGroup || group, applicantId);
         const memberRole = await getDefaultMemberRoleOrThrow(db, group.id);
         await db.createGroupMembership({ groupId: group.id, userId: applicantId, roleId: memberRole.id, status: 'active', joinedAt: new Date().toISOString() });
         revalidateGroupPostSubscriptions(req, group.id);
@@ -801,6 +824,7 @@ router.post({
     }
     const updated = await db.updateGroupJoinRequest(request.id, { status: decision === 'approve' ? 'approved' : 'declined', reviewedBy: req.user.id });
     res.json({ join_request: updated });
+    });
   } catch (error) {
     errorResponse(res, error, 'join request response error');
   }
@@ -835,9 +859,14 @@ router.post({
     if (!group) return;
     const state = await requireActiveMembership(getDb(req), group, req.user.id);
     if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
-    const roles = await getDb(req).getGroupRoles(group.id);
-    if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return res.status(409).json({ error: '同名のロールがすでにあります。' });
-    const role = await getDb(req).createGroupRole({ id: crypto.randomUUID(), groupId: group.id, name, permissions, isSystem: false, sortOrder: Number(req.body?.sort_order) || roles.length + 10 });
+    const roleOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      const roles = await getDb(req).getGroupRoles(group.id);
+      if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return { conflict: true };
+      const created = await getDb(req).createGroupRole({ id: crypto.randomUUID(), groupId: group.id, name, permissions, isSystem: false, sortOrder: Number(req.body?.sort_order) || roles.length + 10 });
+      return { role: created };
+    });
+    if (roleOutcome.conflict) return res.status(409).json({ error: '同名のロールがすでにあります。' });
+    const role = roleOutcome.role;
     res.status(201).json({ role: rolePayload(role) });
   } catch (error) {
     errorResponse(res, error, 'role create error');

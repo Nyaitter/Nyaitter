@@ -109,7 +109,11 @@ function createRateLimiter(options = {}) {
     Number(options.maxTrackedKeys ?? config.rateLimit?.maxTrackedKeys) || 10000,
   );
 
+  const PRUNE_INTERVAL_MS = 1000;
+  let lastPruneAt = 0;
+
   const pruneExpiredEntries = (now = Date.now()) => {
+    lastPruneAt = now;
     for (const [key, entry] of store) {
       if (!entry || (entry.resetTime <= now && (!entry.blockedUntil || entry.blockedUntil <= now))) {
         store.delete(key);
@@ -118,17 +122,14 @@ function createRateLimiter(options = {}) {
   };
 
   const trimStore = (now = Date.now()) => {
-    pruneExpiredEntries(now);
     if (store.size < maxTrackedKeys) return;
-    // 上限超過時は失効済みエントリだけを落とす。ブロック中・ウィンドウ内の
+    // 上限超過時の回収は失効済みエントリだけを落とす。ブロック中・ウィンドウ内の
     // エントリを追い出すと、別キーを大量に作るだけで制限を回避できてしまう。
     // 落とせるものが無ければ一時的に上限を超えて保持する。
-    for (const [key, entry] of store) {
-      if (store.size < maxTrackedKeys) break;
-      if (!entry || (entry.resetTime <= now && (!entry.blockedUntil || entry.blockedUntil <= now))) {
-        store.delete(key);
-      }
-    }
+    // 回収の全走査は間隔を空ける。失効済みエントリは判定に使われないため、
+    // 回収が遅れても制限の効きは変わらない。
+    if (now - lastPruneAt < PRUNE_INTERVAL_MS) return;
+    pruneExpiredEntries(now);
   };
 
   const timer = setInterval(() => {
