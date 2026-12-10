@@ -2286,6 +2286,7 @@ export default {
 						db.prepare('DELETE FROM account_recovery_requests WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM blocked_login_ips WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM push_subscriptions WHERE user_id = ?').bind(userId),
+						db.prepare('DELETE FROM dm_e2e_session_state WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM post_feedback WHERE user_id = ?').bind(userId),
 						db.prepare('DELETE FROM moderation_reports WHERE reporter_user_id = ?').bind(userId),
 						db.prepare('DELETE FROM post_age_estimates WHERE user_id = ?').bind(userId),
@@ -3401,6 +3402,28 @@ export default {
 						if (deleted < limit) break;
 					}
 					counts[key] = total;
+				}
+				// キーコード証明はセッション単位の記録。消えたセッションと
+				// 消えた利用者の分は残さない。利用者全体の行は残す。
+				{
+					let total = 0;
+					for (;;) {
+						const info = await db.prepare(
+							`DELETE FROM dm_e2e_session_state WHERE rowid IN (
+								SELECT s.rowid FROM dm_e2e_session_state s
+								 WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
+								    OR (s.session_hash <> '' AND NOT EXISTS (
+								          SELECT 1 FROM sessions sess
+								           WHERE sess.user_id = s.user_id
+								             AND sess.token = s.session_hash
+								             AND sess.expires_at > ?))
+								 LIMIT ?)`,
+						).bind(expiredBefore, limit).run();
+						const deleted = Number(info?.meta?.changes || 0);
+						total += deleted;
+						if (deleted < limit) break;
+					}
+					counts.dmE2eSessionStates = total;
 				}
 				return json(counts);
 			}

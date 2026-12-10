@@ -2220,6 +2220,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			await client.query('DELETE FROM account_recovery_requests WHERE user_id = $1', [userId]);
 			await client.query('DELETE FROM blocked_login_ips WHERE user_id = $1', [userId]);
 			await client.query('DELETE FROM push_subscriptions WHERE user_id = $1', [userId]);
+			await client.query('DELETE FROM dm_e2e_session_state WHERE user_id = $1', [userId]);
 			await client.query('DELETE FROM moderation_reports WHERE reporter_user_id = $1', [userId]);
 			await client.query('DELETE FROM logs WHERE nyaitter_id = $1', [Number(userId)]);
 			const result = await client.query('DELETE FROM users WHERE id = $1', [userId]);
@@ -4280,6 +4281,34 @@ class PostgresAdapter extends DatabaseAdapter {
 				if (deleted < limit) break;
 			}
 			counts.groupDmSendRequests = total;
+		}
+		// キーコード証明はセッション単位の記録。消えたセッションと
+		// 消えた利用者の分は残さない。利用者全体の行は残す。
+		if (expiredBefore == null) {
+			counts.dmE2eSessionStates = 0;
+		} else {
+			const cutoffIso = toIsoString(expiredBefore) || new Date(expiredBefore).toISOString();
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM dm_e2e_session_state
+					  WHERE (user_id, session_hash) IN (
+					    SELECT s.user_id, s.session_hash FROM dm_e2e_session_state s
+					     WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
+					        OR (s.session_hash <> '' AND NOT EXISTS (
+					              SELECT 1 FROM sessions sess
+					               WHERE sess.user_id = s.user_id
+					                 AND sess.token = s.session_hash
+					                 AND sess.expires_at > $1))
+					     LIMIT $2
+					  )`,
+					[cutoffIso, limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts.dmE2eSessionStates = total;
 		}
 		return counts;
 	}
@@ -8862,6 +8891,53 @@ class PostgresAdapter extends DatabaseAdapter {
 			[String(dmId)],
 		);
 		return Array.isArray(rows[0]?.ids) ? rows[0].ids : [];
+	}
+
+	// 候補著者だけの発言件数を返す。全履歴の著者ID列は返さない。
+	async getGroupDmAuthorCounts(dmId, authorIds, start = null, end = null) {
+		const counts = new Map();
+		const ids = [...new Set((authorIds || []).map(Number).filter(Number.isInteger))];
+		if (ids.length === 0) return counts;
+		let range = null;
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return counts;
+			range = { s, e };
+		}
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = range
+				? await this.pool.query(
+					'SELECT sender_id, COUNT(*)::int AS n FROM group_dm_messages WHERE dm_id = $1 AND sender_id = ANY($2::int[]) AND seq >= $3 AND seq <= $4 GROUP BY sender_id',
+					[String(dmId), ids, range.s, range.e],
+				)
+				: await this.pool.query(
+					'SELECT sender_id, COUNT(*)::int AS n FROM group_dm_messages WHERE dm_id = $1 AND sender_id = ANY($2::int[]) GROUP BY sender_id',
+					[String(dmId), ids],
+				);
+			for (const row of rows) counts.set(Number(row.sender_id), Number(row.n) || 0);
+			return counts;
+		}
+		const { rows } = range
+			? await this.pool.query(
+				`SELECT (e.value->>'userid')::int AS sender_id, COUNT(*)::int AS n
+				   FROM group_dms, jsonb_array_elements(post) WITH ORDINALITY AS e(value, ord)
+				  WHERE group_dms.id = $1 AND (e.value->>'userid') ~ '^-?[0-9]+$'
+				    AND (e.value->>'userid')::int = ANY($2::int[])
+				    AND e.ord - 1 >= $3 AND e.ord - 1 <= $4
+				  GROUP BY sender_id`,
+				[String(dmId), ids, range.s, range.e],
+			)
+			: await this.pool.query(
+				`SELECT (e->>'userid')::int AS sender_id, COUNT(*)::int AS n
+				   FROM group_dms, jsonb_array_elements(post) e
+				  WHERE group_dms.id = $1 AND (e->>'userid') ~ '^-?[0-9]+$'
+				    AND (e->>'userid')::int = ANY($2::int[])
+				  GROUP BY sender_id`,
+				[String(dmId), ids],
+			);
+		for (const row of rows) counts.set(Number(row.sender_id), Number(row.n) || 0);
+		return counts;
 	}
 
 	// 指定 ID のうち会話内に実在するものの集合を返す。

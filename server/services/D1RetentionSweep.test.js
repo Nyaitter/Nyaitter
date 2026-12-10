@@ -42,7 +42,9 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   sqlite.exec(`
     CREATE TABLE mod_logs (id TEXT PRIMARY KEY, action TEXT, result TEXT, created_at TEXT);
     CREATE TABLE notifications (id INTEGER PRIMARY KEY, created_at TEXT);
-    CREATE TABLE sessions (token TEXT PRIMARY KEY, expires_at TEXT);
+    CREATE TABLE sessions (token TEXT PRIMARY KEY, user_id INTEGER, expires_at TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY);
+    CREATE TABLE dm_e2e_session_state (user_id INTEGER, session_hash TEXT, PRIMARY KEY (user_id, session_hash));
     CREATE TABLE login_approvals (id INTEGER PRIMARY KEY, expires_at TEXT);
     CREATE TABLE device_login_requests (id INTEGER PRIMARY KEY, expires_at TEXT);
     CREATE TABLE translations (id INTEGER PRIMARY KEY, created_at INTEGER);
@@ -73,6 +75,14 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   // グループDM送信の冪等記録は作成から30日が締め切り。31日の行は消え、29日の行は残る。
   sqlite.prepare('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, created_at) VALUES (?, ?, ?, ?)').run('dm1', 1, 'r1', iso(now - 31 * DAY));
   sqlite.prepare('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, created_at) VALUES (?, ?, ?, ?)').run('dm1', 1, 'r2', iso(now - 29 * DAY));
+
+  // キーコード証明は生きているセッションと利用者全体の行だけ残る。
+  sqlite.prepare('INSERT INTO users (id) VALUES (?)').run(1);
+  sqlite.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run('live', 1, iso(now + DAY));
+  sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, 'live');
+  sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, 'dead');
+  sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, '');
+  sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(999, '');
 
   const workerUrl = pathToFileURL(path.join(__dirname, '../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
@@ -106,6 +116,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(counts.logs, 1);
   assert.equal(counts.deviceLoginRequests, 1);
   assert.equal(counts.groupDmSendRequests, 1);
+  assert.equal(counts.dmE2eSessionStates, 2);
 
   const remaining = (table) => sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
   assert.equal(remaining('translations'), 1);
@@ -114,4 +125,5 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(remaining('logs'), 1);
   assert.equal(remaining('device_login_requests'), 1);
   assert.equal(remaining('group_dm_send_requests'), 1);
+  assert.equal(remaining('dm_e2e_session_state'), 2);
 });

@@ -2175,6 +2175,7 @@ class D1Adapter extends DatabaseAdapter {
 			logs: Number(result?.logs) || 0,
 			sessions: Number(result?.sessions) || 0,
 			loginApprovals: Number(result?.loginApprovals) || 0,
+			dmE2eSessionStates: Number(result?.dmE2eSessionStates) || 0,
 		};
 	}
 

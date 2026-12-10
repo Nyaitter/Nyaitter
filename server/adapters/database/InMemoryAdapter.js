@@ -3511,7 +3511,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore } = {}) {
-		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0, groupDmSendRequests: 0 };
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0, groupDmSendRequests: 0, dmE2eSessionStates: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3578,6 +3578,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!isBefore(session.expiresAt, expiredBefore)) continue;
 			this.sessions.delete(token);
 			counts.sessions += 1;
+		}
+
+		// キーコード証明はセッション単位の記録。消えたセッションと
+		// 消えた利用者の分は残さない。利用者全体の行は残す。
+		if (expiredBefore != null) {
+			for (const key of [...this.dmE2ESessionState.keys()]) {
+				const separator = key.indexOf(':');
+				const userId = Number(key.slice(0, separator));
+				const sessionHash = key.slice(separator + 1);
+				const session = sessionHash ? this.sessions.get(sessionHash) : null;
+				const live = sessionHash === ''
+					? this.users.has(userId)
+					: Boolean(session) && Number(session.userId) === userId
+						&& new Date(session.expiresAt).getTime() > new Date(expiredBefore).getTime();
+				if (!live) {
+					this.dmE2ESessionState.delete(key);
+					counts.dmE2eSessionStates += 1;
+				}
+			}
 		}
 
 		for (const [id, approval] of [...this.loginApprovals.entries()]) {
@@ -4449,6 +4468,27 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return dm.post.slice(s, e + 1).map((message) => message?.userid);
 		}
 		return dm.post.map((message) => message?.userid);
+	}
+
+	// 候補著者だけの発言件数を返す。全履歴の著者ID列は返さない。
+	async getGroupDmAuthorCounts(dmId, authorIds, start = null, end = null) {
+		const counts = new Map();
+		const wanted = new Set((authorIds || []).map(Number).filter(Number.isInteger));
+		if (wanted.size === 0) return counts;
+		const dm = await this.getGroupDm(dmId);
+		if (!dm || !Array.isArray(dm.post)) return counts;
+		let messages = dm.post;
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return counts;
+			messages = messages.slice(s, e + 1);
+		}
+		for (const message of messages) {
+			const authorId = Number(message?.userid);
+			if (wanted.has(authorId)) counts.set(authorId, (counts.get(authorId) || 0) + 1);
+		}
+		return counts;
 	}
 
 	async getGroupDmExistingMessageIds(dmId, messageIds) {

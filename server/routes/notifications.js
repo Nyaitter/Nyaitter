@@ -189,7 +189,7 @@ router.get({
 	}
 	if (req.query.from_user_ids != null && String(req.query.from_user_ids).trim() !== '') {
 		const fromUserIds = [...new Set(String(req.query.from_user_ids).split(',').map((id) => Number(id.trim())))];
-		if (!fromUserIds.length || fromUserIds.some((id) => !Number.isInteger(id) || id <= 0)) {
+		if (!fromUserIds.length || fromUserIds.length > 1000 || fromUserIds.some((id) => !Number.isInteger(id) || id <= 0)) {
 			return res.status(400).json({ error: 'Invalid from_user_ids' });
 		}
 		filters.fromUserIds = fromUserIds;
