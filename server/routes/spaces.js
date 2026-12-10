@@ -182,6 +182,13 @@ router.patch({
     if (Object.keys(fields).length === 0) return res.status(400).json({ error: '更新する項目がありません。' });
 
     const updated = await db.updateSpace(space.id, fields);
+    const visibilityChanged = fields.visibility !== undefined
+      && fields.visibility !== (space.visibility ?? 'public');
+    const groupChanged = fields.groupId !== undefined
+      && String(fields.groupId ?? '') !== String(space.groupId ?? space.group_id ?? '');
+    if (visibilityChanged || groupChanged) {
+      await req.app.locals.calls?.refreshStage(space.id);
+    }
     res.json({ space: spacePayload(updated) });
   } catch (error) {
     errorResponse(res, error, 'update error');

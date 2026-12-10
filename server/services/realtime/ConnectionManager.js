@@ -2,7 +2,7 @@ const {
   getVisibleDmUnreadCount,
 } = require('../DmVisibilityService');
 const { buildAffinityProfile } = require('../../utils/recommendation');
-const { canViewPost } = require('../../utils/postVisibility');
+const { canViewPost, isPrivatePost } = require('../../utils/postVisibility');
 const { genreAffinityKeys } = require('../PostGenreService');
 
 const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
@@ -900,6 +900,45 @@ class ConnectionManager {
     );
   }
 
+  // 非公開ポストかどうか。投稿自体の lock は投稿オブジェクトで判定し、
+  // 著者設定の lock は usersById に settings が無ければ著者を取得して判定する。
+  async _isPrivatePost(dbAdapter, post, authorId, usersById = null) {
+    if (!post || typeof post !== 'object') return false;
+    if (post.lock) return true;
+    let author = usersById?.get(authorId) || null;
+    if (!author || !Object.prototype.hasOwnProperty.call(author, 'settings')) {
+      if (typeof dbAdapter?.getUserById !== 'function') return false;
+      try {
+        author = await dbAdapter.getUserById(authorId);
+      } catch (error) {
+        console.warn('[realtime] Failed to load post author visibility:', error.message);
+        return true;
+      }
+    }
+    return isPrivatePost(post, author);
+  }
+
+  // 候補のうち著者と相互フォローの関係にあるユーザーだけを返す。
+  async _mutualFollowerIds(authorId, dbAdapter, candidateIds) {
+    try {
+      if (typeof dbAdapter.getFollowRelationshipSnapshot === 'function') {
+        const snapshot = await dbAdapter.getFollowRelationshipSnapshot(authorId, candidateIds);
+        const followingIds = new Set((snapshot?.followingIds || []).map(Number).filter(Number.isInteger));
+        const followerIds = new Set((snapshot?.followerIds || []).map(Number).filter(Number.isInteger));
+        return candidateIds.filter((id) => followingIds.has(id) && followerIds.has(id));
+      }
+      if (typeof dbAdapter.getFollowIds === 'function') {
+        const followingIds = new Set(
+          (await dbAdapter.getFollowIds(authorId)).map(Number).filter(Number.isInteger),
+        );
+        return candidateIds.filter((id) => followingIds.has(id));
+      }
+    } catch (error) {
+      console.warn('[realtime] Failed to determine mutual followers:', error.message);
+    }
+    return [];
+  }
+
   _allStreamRecipients(authorId, streamSockets) {
     return [...new Set(
       streamSockets
@@ -931,6 +970,12 @@ class ConnectionManager {
       return 0;
     }
 
+    let targetIds = recipientIds;
+    if (await this._isPrivatePost(dbAdapter, post, authorId, usersById)) {
+      targetIds = await this._mutualFollowerIds(authorId, dbAdapter, recipientIds);
+      if (targetIds.length === 0) return 0;
+    }
+
     const serializedEvent = this._serializeTimelinePostEvent({
       timeline: 'following',
       stream: 'following',
@@ -939,7 +984,7 @@ class ConnectionManager {
     });
     if (serializedEvent == null) return 0;
 
-    return this._deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent);
+    return this._deliverTimelinePost(streamSockets, targetIds, usersById, authorId, serializedEvent);
   }
 
   /** 全体タイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
@@ -964,6 +1009,8 @@ class ConnectionManager {
       console.warn('[realtime] Failed to load post recipient visibility:', error.message);
       return 0;
     }
+
+    if (await this._isPrivatePost(dbAdapter, post, authorId, usersById)) return 0;
 
     const serializedEvent = this._serializeTimelinePostEvent({
       timeline: 'all',
@@ -1011,19 +1058,26 @@ class ConnectionManager {
       return 0;
     }
 
+    const privatePost = await this._isPrivatePost(dbAdapter, post, authorId, usersById);
+
     let deliveredCount = 0;
     if (hasFollowing) {
-      const serializedEvent = this._serializeTimelinePostEvent({
-        timeline: 'following',
-        stream: 'following',
-        author_id: authorId,
-        post_id: Number(postId),
-      });
-      if (serializedEvent != null) {
-        deliveredCount += this._deliverTimelinePost(followingSockets, followingRecipientIds, usersById, authorId, serializedEvent);
+      const targetIds = privatePost
+        ? await this._mutualFollowerIds(authorId, dbAdapter, followingRecipientIds)
+        : followingRecipientIds;
+      if (targetIds.length > 0) {
+        const serializedEvent = this._serializeTimelinePostEvent({
+          timeline: 'following',
+          stream: 'following',
+          author_id: authorId,
+          post_id: Number(postId),
+        });
+        if (serializedEvent != null) {
+          deliveredCount += this._deliverTimelinePost(followingSockets, targetIds, usersById, authorId, serializedEvent);
+        }
       }
     }
-    if (hasAll) {
+    if (hasAll && !privatePost) {
       const serializedEvent = this._serializeTimelinePostEvent({
         timeline: 'all',
         stream: 'all',
@@ -1095,6 +1149,7 @@ class ConnectionManager {
         .filter((userId) => Number.isInteger(userId) && userId !== authorId),
     )];
     if (candidateIds.length === 0) return 0;
+    if (await this._isPrivatePost(dbAdapter, post, authorId)) return 0;
 
     const postKeys = new Set([`author:${authorId}`]);
     for (const tag of Array.isArray(post?.tags) ? post.tags : []) {

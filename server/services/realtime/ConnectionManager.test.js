@@ -95,6 +95,71 @@ test('revalidateGroupStreamSubscriptions はグループが消えた場合に全
   assert.equal(socket.sent.length, 0);
 });
 
+function timelineSetup(authorSettings = {}) {
+  const manager = new ConnectionManager();
+  const follows = new Set(['2:1', '1:2', '3:1', '5:1']);
+  const users = new Map([1, 2, 3, 4, 5].map((id) => [
+    id,
+    { id, block: [], settings: id === 1 ? authorSettings : {} },
+  ]));
+  const dbAdapter = {
+    async getFollowRelationshipSnapshot(viewerId, candidateIds) {
+      const followingIds = [];
+      const followerIds = [];
+      for (const candidateId of candidateIds) {
+        if (follows.has(`${viewerId}:${candidateId}`)) followingIds.push(candidateId);
+        if (follows.has(`${candidateId}:${viewerId}`)) followerIds.push(candidateId);
+      }
+      return { followingIds, followerIds };
+    },
+    async getUsersByIds(ids) { return ids.map((id) => users.get(id)).filter(Boolean); },
+    async getUserById(id) { return users.get(id) || null; },
+    async getUserRecommendationProfile(userId) {
+      return { follows: userId === 5 ? [1] : [], affinities: [], genreAffinities: [], blockedAuthors: [] };
+    },
+  };
+  const sockets = {};
+  const subscribe = (userId, stream) => {
+    const socket = fakeSocket();
+    manager.register(userId, socket);
+    manager.subscribeTimeline(userId, socket, stream);
+    sockets[userId] = socket;
+  };
+  subscribe(2, 'following');
+  subscribe(3, 'following');
+  subscribe(4, 'all');
+  subscribe(5, 'foryou');
+  return { manager, dbAdapter, sockets };
+}
+
+test('鍵ポストの合図は相互フォロワーにだけ届き、all と foryou には届かない', async () => {
+  const { manager, dbAdapter, sockets } = timelineSetup();
+  const post = { id: 100, userId: 1, lock: true };
+  assert.equal(await manager.publishPostToTimelineStreams(1, dbAdapter, post), 1);
+  assert.equal(await manager.publishPostToForyouStream(1, dbAdapter, post), 0);
+  assert.equal(sockets[2].sent.length, 1);
+  assert.equal(sockets[3].sent.length, 0);
+  assert.equal(sockets[4].sent.length, 0);
+  assert.equal(sockets[5].sent.length, 0);
+});
+
+test('著者設定が鍵のポストも合図は相互フォロワーにだけ届く', async () => {
+  const { manager, dbAdapter, sockets } = timelineSetup({ lock: true });
+  const post = { id: 101, userId: 1, lock: false };
+  assert.equal(await manager.publishPostToTimelineStreams(1, dbAdapter, post), 1);
+  assert.equal(sockets[2].sent.length, 1);
+  assert.equal(sockets[3].sent.length, 0);
+  assert.equal(sockets[4].sent.length, 0);
+});
+
+test('公開ポストの合図は従来どおり全ストリームへ届く', async () => {
+  const { manager, dbAdapter, sockets } = timelineSetup();
+  const post = { id: 102, userId: 1, lock: false };
+  assert.equal(await manager.publishPostToTimelineStreams(1, dbAdapter, post), 3);
+  assert.equal(await manager.publishPostToForyouStream(1, dbAdapter, post), 1);
+  for (const userId of [2, 3, 4, 5]) assert.equal(sockets[userId].sent.length, 1);
+});
+
 test('unregister で空になったボイスロスターはエントリごと消える', () => {
   const manager = new ConnectionManager();
   const socket = fakeSocket();
