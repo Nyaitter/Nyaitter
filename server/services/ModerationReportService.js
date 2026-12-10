@@ -669,31 +669,39 @@ class ModerationReportService {
     const group = await this.db.getGroupById(groupId).catch(() => null);
     if (!group) return null;
     const memberIds = await this.db.getGroupMemberIdsWithPermission(group.id ?? groupId, 'admin');
-    const moderators = [];
-    for (const userId of memberIds) {
-      const user = await this.db.getUserById(userId).catch(() => null);
-      if (!user || user.freeze) continue;
-      moderators.push(userId);
+    let usersById = null;
+    if (typeof this.db.getUsersByIds === 'function') {
+      try {
+        const users = await this.db.getUsersByIds(memberIds);
+        usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
+      } catch (_) {
+        usersById = null;
+      }
     }
-    return moderators;
+    const fetched = usersById
+      ? memberIds.map((userId) => usersById.get(Number(userId)) || null)
+      : await Promise.all(memberIds.map((userId) => this.db.getUserById(userId).catch(() => null)));
+    return memberIds.filter((userId, index) => fetched[index] && !fetched[index].freeze);
   }
 
-  async _chooseGroupModerator(moderatorIds, excludedAdminIds = []) {
+  async _chooseGroupModerator(moderatorIds, excludedAdminIds = [], countsCache = null) {
     const candidates = (moderatorIds || []).filter((id) => !excludedAdminIds.includes(id));
     if (candidates.length === 0) return null;
-    const counts = [];
-    for (const id of candidates) {
+    const counts = await Promise.all(candidates.map(async (id) => {
+      if (countsCache?.has(Number(id))) return { adminId: id, activeCount: countsCache.get(Number(id)) };
       const activeCount = typeof this.db.countModerationReportsForAdmin === 'function'
         ? await this.db.countModerationReportsForAdmin(id, 'assigned')
         : 0;
-      counts.push({ adminId: id, activeCount: Number(activeCount) || 0 });
-    }
+      const normalized = Number(activeCount) || 0;
+      countsCache?.set(Number(id), normalized);
+      return { adminId: id, activeCount: normalized };
+    }));
     const minimum = Math.min(...counts.map((row) => row.activeCount));
     const least = counts.filter((row) => row.activeCount === minimum);
     return least[crypto.randomInt(least.length)];
   }
 
-  async _assignReport(report, { expectedAdminId, excludedAdminIds, claimStaleBefore, workloadsCache = null } = {}) {
+  async _assignReport(report, { expectedAdminId, excludedAdminIds, claimStaleBefore, workloadsCache = null, groupCache = null } = {}) {
     if (!report || report.status === 'resolved') return null;
     const excluded = [...new Set((excludedAdminIds || report.excludedAdminIds || [])
       .map(Number)
@@ -702,10 +710,17 @@ class ModerationReportService {
     let selected = null;
     let groupModerator = false;
     if (groupId) {
-      const moderatorIds = await this._groupModeratorIds(groupId);
+      // 同一スイープ内ではグループのモデレーターと負荷を1回だけ引く。
+      let moderatorIds;
+      if (groupCache?.moderatorsByGroup.has(groupId)) {
+        moderatorIds = groupCache.moderatorsByGroup.get(groupId);
+      } else {
+        moderatorIds = await this._groupModeratorIds(groupId);
+        groupCache?.moderatorsByGroup.set(groupId, moderatorIds);
+      }
       if (moderatorIds !== null) {
         groupModerator = true;
-        selected = await this._chooseGroupModerator(moderatorIds, excluded);
+        selected = await this._chooseGroupModerator(moderatorIds, excluded, groupCache?.countsByAdmin || null);
       }
     }
     if (!selected && !groupModerator) {
@@ -725,6 +740,9 @@ class ModerationReportService {
     if (assigned) {
       if (workloadsCache?.has(assignment.adminId)) {
         workloadsCache.set(assignment.adminId, workloadsCache.get(assignment.adminId) + 1);
+      }
+      if (groupModerator && groupCache?.countsByAdmin.has(assignment.adminId)) {
+        groupCache.countsByAdmin.set(assignment.adminId, groupCache.countsByAdmin.get(assignment.adminId) + 1);
       }
       await this._notifyAssignment(assigned);
     }
@@ -762,11 +780,12 @@ class ModerationReportService {
         workloadsCache = new Map(workloads.map((row) => [Number(row.adminId), Number(row.activeCount || 0)]));
       }
     }
+    const groupCache = { moderatorsByGroup: new Map(), countsByAdmin: new Map() };
     const pending = await this.db.getUnassignedModerationReports(100);
     for (const report of pending) {
       // 1件の失敗でスイープ全体を止めない。失敗した報告は次回に回し、後続を先に割り当てる。
       try {
-        const result = await this._assignReport(report, { workloadsCache });
+        const result = await this._assignReport(report, { workloadsCache, groupCache });
         if (result) assigned.push(result);
       } catch (error) {
         console.warn(`[moderation] assignment failed for report ${report.id}:`, error.message);
@@ -789,6 +808,7 @@ class ModerationReportService {
           excludedAdminIds: excluded,
           claimStaleBefore,
           workloadsCache,
+          groupCache,
         });
         if (result) assigned.push(result);
       } catch (error) {
