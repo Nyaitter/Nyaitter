@@ -9,6 +9,7 @@ const MAX_OEMBED_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 8000;
 const CACHE_TTL_MS = 60 * 60 * 1000;
+const POST_CARD_CACHE_TTL_MS = 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 1000;
 const cardCache = new Map();
@@ -443,9 +444,16 @@ async function getUrlCard(value, context = {}) {
   // 1. Check if raw URL/path matches a Nyaitter post and can be resolved via database
   const detectedPostId = extractNyaitterPostIdFromRawString(value);
   if (detectedPostId && context.db && typeof context.db.getPostById === 'function') {
-    try {
-      const post = await context.db.getPostById(detectedPostId);
-      if (post) {
+    const postCacheKey = `nyaitter:${detectedPostId}:${context.currentUserId || 0}`;
+    const cachedPost = cardCache.get(postCacheKey);
+    if (cachedPost && cachedPost.expiresAt > now) return cachedPost.card;
+    if (cachedPost) cardCache.delete(postCacheKey);
+    const pendingPost = pendingCardFetches.get(postCacheKey);
+    if (pendingPost) return pendingPost;
+    const postTask = (async () => {
+      try {
+        const post = await context.db.getPostById(detectedPostId);
+        if (!post) return null;
         const serialized = await serializePost(
           context.db,
           post,
@@ -454,20 +462,27 @@ async function getUrlCard(value, context = {}) {
           context.publicUrl || null,
           context.knownViewer || null,
         );
-        if (serialized) {
-          const cacheKey = `nyaitter:${detectedPostId}:${context.currentUserId || 0}`;
-          const postCard = {
-            type: 'nyaitter_post',
-            url: value,
-            post_id: Number(post.id),
-            post: serialized,
-          };
-          cardCache.set(cacheKey, { card: postCard, expiresAt: now + CACHE_TTL_MS });
-          pruneCardCache(now);
-          return postCard;
-        }
+        if (!serialized) return null;
+        const postCard = {
+          type: 'nyaitter_post',
+          url: value,
+          post_id: Number(post.id),
+          post: serialized,
+        };
+        cardCache.set(postCacheKey, { card: postCard, expiresAt: Date.now() + POST_CARD_CACHE_TTL_MS });
+        pruneCardCache(Date.now());
+        return postCard;
+      } catch (_) {
+        return null;
       }
-    } catch (_) {}
+    })();
+    pendingCardFetches.set(postCacheKey, postTask);
+    try {
+      const postCard = await postTask;
+      if (postCard) return postCard;
+    } finally {
+      if (pendingCardFetches.get(postCacheKey) === postTask) pendingCardFetches.delete(postCacheKey);
+    }
   }
 
   // 2. Nyaitter のグループ・ステージは、公開範囲を確認したうえで
@@ -550,7 +565,13 @@ async function getUrlCard(value, context = {}) {
   }
 }
 
+function clearUrlCardCache() {
+  cardCache.clear();
+  pendingCardFetches.clear();
+}
+
 module.exports = {
   getUrlCard,
   extractNyaitterPostIdFromRawString,
+  clearUrlCardCache,
 };

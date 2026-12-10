@@ -3269,6 +3269,19 @@ export default {
 					targets.push(['logs', 'logs', 'id', 'log_time < ?', String(body.logsBefore)]);
 				}
 				const counts = {};
+				// 主キーが複合のため、汎用の単一キー削除ではなく rowid でバッチ削除する。
+				if (body.groupDmSendRequestsBefore) {
+					let total = 0;
+					for (;;) {
+						const info = await db.prepare(
+							'DELETE FROM group_dm_send_requests WHERE rowid IN (SELECT rowid FROM group_dm_send_requests WHERE created_at < ? LIMIT ?)'
+						).bind(String(body.groupDmSendRequestsBefore), limit).run();
+						const deleted = Number(info?.meta?.changes || 0);
+						total += deleted;
+						if (deleted < limit) break;
+					}
+					counts.groupDmSendRequests = total;
+				}
 				for (const [key, table, keyColumn, condition, cutoff] of targets) {
 					let total = 0;
 					for (;;) {
@@ -5771,9 +5784,9 @@ export default {
 				for (const member of members) if (member !== Number(senderId)) unread[String(member)] = Number(unread[String(member)] || 0) + (joinEvent ? 2 : 1);
 				const token = crypto.randomUUID();
 				const results = await db.batch([
-					db.prepare(`INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, request_hash, response_message, attempt_token)
-						SELECT ?, ?, ?, ?, ?, ? FROM group_dms WHERE id = ? AND post = ? AND unread IS ? AND member = ? AND host_id = ? AND state_version = ?
-						ON CONFLICT (dm_id, sender_id, request_id) DO NOTHING`).bind(dmId, Number(senderId), requestId, requestHash, JSON.stringify(message), token, dmId, row.post, row.unread, row.member, row.host_id, row.state_version),
+					db.prepare(`INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, request_hash, response_message, attempt_token, created_at)
+						SELECT ?, ?, ?, ?, ?, ?, ? FROM group_dms WHERE id = ? AND post = ? AND unread IS ? AND member = ? AND host_id = ? AND state_version = ?
+						ON CONFLICT (dm_id, sender_id, request_id) DO NOTHING`).bind(dmId, Number(senderId), requestId, requestHash, JSON.stringify(message), token, new Date().toISOString(), dmId, row.post, row.unread, row.member, row.host_id, row.state_version),
 					db.prepare(`UPDATE group_dms SET post = ?, unread = ?, time = ? WHERE id = ? AND EXISTS
 						(SELECT 1 FROM group_dm_send_requests WHERE dm_id = ? AND sender_id = ? AND request_id = ? AND attempt_token = ?)`).bind(JSON.stringify(posts), JSON.stringify(unread), message.time || new Date().toISOString(), dmId, dmId, Number(senderId), requestId, token),
 				]);

@@ -26,6 +26,49 @@ const router = api.createRouter({
 	description: 'ファイルアップロード・メディア管理 API',
 });
 
+const PREVIEW_CACHE_TTL_MS = 10 * 60 * 1000;
+const PREVIEW_CACHE_MAX_ENTRIES = 100;
+const PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const previewCache = new Map();
+const pendingPreviews = new Map();
+let previewCacheBytes = 0;
+
+function getCachedPreview(fileId) {
+	const entry = previewCache.get(fileId);
+	if (!entry) return null;
+	if (entry.expiresAt <= Date.now()) {
+		previewCache.delete(fileId);
+		previewCacheBytes -= entry.buffer.length;
+		return null;
+	}
+	previewCache.delete(fileId);
+	previewCache.set(fileId, entry);
+	return entry.buffer;
+}
+
+function setCachedPreview(fileId, buffer) {
+	if (!Buffer.isBuffer(buffer) || buffer.length > PREVIEW_CACHE_MAX_BYTES) return;
+	const existing = previewCache.get(fileId);
+	if (existing) {
+		previewCache.delete(fileId);
+		previewCacheBytes -= existing.buffer.length;
+	}
+	while (previewCache.size >= PREVIEW_CACHE_MAX_ENTRIES || previewCacheBytes + buffer.length > PREVIEW_CACHE_MAX_BYTES) {
+		const oldestKey = previewCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		previewCacheBytes -= previewCache.get(oldestKey).buffer.length;
+		previewCache.delete(oldestKey);
+	}
+	previewCache.set(fileId, { buffer, expiresAt: Date.now() + PREVIEW_CACHE_TTL_MS });
+	previewCacheBytes += buffer.length;
+}
+
+function clearPreviewCache() {
+	previewCache.clear();
+	pendingPreviews.clear();
+	previewCacheBytes = 0;
+}
+
 const { createRateLimiter } = require('../middleware/rateLimit');
 const uploadLimiter = createRateLimiter(config.rateLimit.upload);
 const maxFileUploadSizeMB = config.limits.maxFileUploadSizeMB;
@@ -145,20 +188,36 @@ router.get({
 	}
 
 	try {
-		const file = await storage.read(fileId);
-		const contentType = normalizeContentType(file?.contentType);
-		if (!contentType.startsWith('image/')) {
-			return res.status(415).json({ error: 'Preview is only available for images' });
+		let preview = getCachedPreview(fileId);
+		if (!preview) {
+			if (!pendingPreviews.has(fileId)) {
+				const task = (async () => {
+					const file = await storage.read(fileId);
+					const contentType = normalizeContentType(file?.contentType);
+					if (!contentType.startsWith('image/')) {
+						const error = new Error('Preview is only available for images');
+						error.statusCode = 415;
+						throw error;
+					}
+					const generated = await loadSharp()(file.buffer, {
+						animated: false,
+						limitInputPixels: 40_000_000,
+						failOn: 'error',
+					})
+						.rotate()
+						.resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
+						.webp({ quality: 38, effort: 3, smartSubsample: true })
+						.toBuffer();
+					setCachedPreview(fileId, generated);
+					return generated;
+				})();
+				pendingPreviews.set(fileId, task);
+				task.catch(() => {}).finally(() => {
+					if (pendingPreviews.get(fileId) === task) pendingPreviews.delete(fileId);
+				});
+			}
+			preview = await pendingPreviews.get(fileId);
 		}
-		const preview = await loadSharp()(file.buffer, {
-			animated: false,
-			limitInputPixels: 40_000_000,
-			failOn: 'error',
-		})
-			.rotate()
-			.resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
-			.webp({ quality: 38, effort: 3, smartSubsample: true })
-			.toBuffer();
 		res.set({
 			'Content-Type': 'image/webp',
 			'Cache-Control': 'public, max-age=604800, immutable',
@@ -166,6 +225,9 @@ router.get({
 		});
 		res.send(preview);
 	} catch (err) {
+		if (err?.statusCode === 415) {
+			return res.status(415).json({ error: 'Preview is only available for images' });
+		}
 		if (err?.code === 'ENOENT' || err?.name === 'NoSuchKey') {
 			return res.status(404).json({ error: 'Preview not found' });
 		}
@@ -367,3 +429,4 @@ router.delete({
 });
 
 module.exports = router;
+module.exports.clearPreviewCache = clearPreviewCache;

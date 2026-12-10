@@ -4,7 +4,7 @@ const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner } = require('../services/SpaceService');
 const { authorizeRoom, stagePayload, fail } = require('../services/CallService');
-const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
+const { createNotificationsIfAllowed } = require('../services/NotificationDeliveryService');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
@@ -30,6 +30,26 @@ const rtcPolicy = () => ({
     bundle_policy: config.spaces?.bundlePolicy || 'max-bundle',
     rtcp_mux_policy: config.spaces?.rtcpMuxPolicy || 'require',
 });
+async function assertUsersExist(database, userIds) {
+    const unique = [...new Set(userIds)];
+    if (!unique.length) return;
+    const users = typeof database.getUsersByIds === 'function'
+        ? await database.getUsersByIds(unique)
+        : await Promise.all(unique.map((uid) => database.getUserById(uid)));
+    const found = new Set((users || []).filter(Boolean).map((user) => Number(user.id)));
+    if (unique.some((uid) => !found.has(Number(uid)))) fail(400, '招待先のユーザーが見つかりません。');
+}
+async function notifyStageInvites(database, userIds, fromUserId, stageId) {
+    const targets = [...new Set(userIds)].filter((uid) => uid !== fromUserId);
+    if (!targets.length) return;
+    try {
+        await createNotificationsIfAllowed(database, targets.map((uid) => ({
+            userId: uid, type: 'stage_invite', fromUserId, target: { kind: 'stage', id: stageId },
+        })));
+    } catch (error) {
+        console.warn('[calls] stage invite notification delivery failed:', error.message);
+    }
+}
 const guestCookiePath = config.server.apiEndpoint === '/' ? '/' : config.server.apiEndpoint;
 const guestCookie = req => String(req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('nyaitter_stage_guest='))?.slice('nyaitter_stage_guest='.length) || null;
 
@@ -90,21 +110,14 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
         const membership = await db(req).getGroupMembership(group.id ?? group.groupId ?? groupId, req.user.id);
         if (membership?.status !== 'active') fail(403, 'このグループのメンバーのみ作成できます。');
     }
-    for (const uid of [...new Set([...inviteIds, ...speakers])]) if (!await db(req).getUserById(uid)) fail(400, '招待先のユーザーが見つかりません。');
+    await assertUsersExist(db(req), [...inviteIds, ...speakers]);
     const space = await createSpaceWithDefaults(db(req), { ownerId: req.user.id, name: v.name, description, visibility, groupId });
     for (const uid of [...new Set([...inviteIds, ...speakers])]) {
         if (uid !== req.user.id) await db(req).createSpaceMember({ spaceId: space.id, userId: uid, role: 'member' });
     }
     const settings = { version: 1, scheduled_at: scheduled?.toISOString() || null, status: scheduled ? 'scheduled' : 'live', speaker_ids: speakers, allow_guest_join: v.allow_guest_join === true };
     const updated = await db(req).updateSpace(space.id, { stage_settings: JSON.stringify(settings) });
-    for (const uid of [...new Set([...inviteIds, ...speakers])]) {
-        if (uid === req.user.id) continue;
-        try {
-            await createNotificationIfAllowed(db(req), { userId: uid, type: 'stage_invite', fromUserId: req.user.id, target: { kind: 'stage', id: space.id } });
-        } catch (error) {
-            console.warn('[calls] stage invite notification delivery failed:', error.message);
-        }
-    }
+    await notifyStageInvites(db(req), [...inviteIds, ...speakers], req.user.id, space.id);
     res.status(201).json({ stage: stagePayload(updated) });
 }));
 
@@ -163,8 +176,8 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
             settings.allow_guest_join = req.body.allow_guest_join;
         }
         const invited = ids(req.body.invite_ids || []);
+        await assertUsersExist(db(req), [...(settings.speaker_ids || []), ...invited]);
         for (const uid of [...new Set([...(settings.speaker_ids || []), ...invited])]) {
-            if (!await db(req).getUserById(uid)) fail(400, '招待先のユーザーが見つかりません。');
             if (uid !== req.user.id) {
                 const isNewInvite = invited.includes(uid) && !await db(req).getSpaceMember(req.params.id, uid);
                 await db(req).createSpaceMember({ spaceId: req.params.id, userId: uid, role: 'member' });
@@ -173,13 +186,7 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
         }
         return settings;
     });
-    for (const uid of newInviteIds) {
-        try {
-            await createNotificationIfAllowed(db(req), { userId: uid, type: 'stage_invite', fromUserId: req.user.id, target: { kind: 'stage', id: req.params.id } });
-        } catch (error) {
-            console.warn('[calls] stage invite notification delivery failed:', error.message);
-        }
-    }
+    await notifyStageInvites(db(req), newInviteIds, req.user.id, req.params.id);
     res.json({ stage: stagePayload(updated) });
 }));
 

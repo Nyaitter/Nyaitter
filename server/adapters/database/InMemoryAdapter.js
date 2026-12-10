@@ -745,7 +745,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			this._addGroupDmMemberIndexes(dm);
 		}
 		for (const row of data.tables.group_dm_send_requests) {
-			this.groupDmSendRequests.set(JSON.stringify([String(row.dm_id), Number(row.sender_id), row.request_id]), { hash: row.request_hash, message: row.response_message });
+			this.groupDmSendRequests.set(JSON.stringify([String(row.dm_id), Number(row.sender_id), row.request_id]), { hash: row.request_hash, message: row.response_message, createdAt: row.created_at ?? row.createdAt ?? new Date().toISOString() });
 		}
 					for (const row of data.tables.dm_e2e_keys) {
 				this.dmE2EKeys.set(row.user_id, {
@@ -3399,8 +3399,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return summary;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore } = {}) {
-		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0 };
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0, groupDmSendRequests: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3501,6 +3501,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const logsBeforeCount = this.logs.length;
 		this.logs = this.logs.filter((row) => !isBefore(row.log_time ?? row.logTime, logsBefore));
 		counts.logs = logsBeforeCount - this.logs.length;
+
+		for (const [key, record] of [...this.groupDmSendRequests.entries()]) {
+			if (!isBefore(record.createdAt, groupDmSendRequestsBefore)) continue;
+			this.groupDmSendRequests.delete(key);
+			counts.groupDmSendRequests += 1;
+		}
 
 		return counts;
 	}
@@ -4488,7 +4494,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 
-		if (requestKey) this.groupDmSendRequests.set(requestKey, { hash: options.requestHash, message: structuredClone(message) });
+		if (requestKey) this.groupDmSendRequests.set(requestKey, { hash: options.requestHash, message: structuredClone(message), createdAt: new Date().toISOString() });
 		return this._serializeGroupDm(dm, senderId);
 	}
 

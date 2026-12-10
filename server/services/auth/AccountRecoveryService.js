@@ -403,9 +403,15 @@ class AccountRecoveryService {
     for (const request of pending) {
       // アドレス側が応答しない（端末が手元にない等）と、上限がないと通知と行が無限に増える。
       if (Number(request.notifiedCount || 0) >= this.recoveryConfig.maxNotifications) continue;
+      // 通知より先に送信を記録する。記録に失敗した場合は送らず、二重通知を防ぐ。
+      try {
+        await this.db.markAccountRecoveryNotified(request.id, now);
+      } catch (error) {
+        this.logger?.warn?.(`[account-recovery] notification record failed: ${error.message}`);
+        continue;
+      }
       try {
         await this.publishNotification(request);
-        await this.db.markAccountRecoveryNotified(request.id, now);
         sent += 1;
       } catch (error) {
         this.logger?.warn?.(`[account-recovery] notification failed: ${error.message}`);

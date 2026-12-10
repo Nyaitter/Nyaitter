@@ -66,3 +66,58 @@ test('stages は100件未満なら has_more が false になる', async (t) => {
   assert.equal(page.stages.length, 50);
   assert.equal(page.has_more, false);
 });
+
+const SessionManager = require('../services/auth/SessionManager');
+
+async function setupStageCreate(inviteCount) {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const inviteIds = [];
+  for (let i = 0; i < inviteCount; i += 1) {
+    const user = await db.createUser({ name: `invitee${i}` });
+    inviteIds.push(user.id);
+  }
+  let singleCalls = 0;
+  const originalSingle = db.getUserById.bind(db);
+  db.getUserById = async (...args) => { singleCalls += 1; return originalSingle(...args); };
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.use('/calls', callsRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const session = await new SessionManager({ dbAdapter: db }).createSession(owner.id, {});
+  return { db, server, inviteIds, token: session.token, countSingle: () => singleCalls, resetSingle: () => { singleCalls = 0; } };
+}
+
+async function postStage(ctx, body) {
+  const res = await fetch(`http://127.0.0.1:${ctx.server.address().port}/calls/stages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${ctx.token}` },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+test('ステージ作成の招待先確認は一括取得で済み、招待通知とメンバーが従来どおり作られる', async (t) => {
+  const ctx = await setupStageCreate(10);
+  t.after(() => ctx.server.close());
+  ctx.resetSingle();
+  const { status, body } = await postStage(ctx, { name: 'stage', invite_ids: ctx.inviteIds, speaker_ids: [] });
+  assert.equal(status, 201, JSON.stringify(body));
+  assert.ok(ctx.countSingle() <= 3, `getUserById は招待人数分呼ばれない (actual: ${ctx.countSingle()})`);
+  for (const inviteId of ctx.inviteIds) {
+    const member = await ctx.db.getSpaceMember(body.stage.id, inviteId);
+    assert.ok(member, '招待先がメンバーになる');
+    const notifications = await ctx.db.getNotifications(inviteId, 50, 0);
+    assert.equal(notifications.filter((n) => n.type === 'stage_invite').length, 1, '招待通知が1件届く');
+  }
+});
+
+test('ステージ作成は存在しない招待先を従来どおり400で弾く', async (t) => {
+  const ctx = await setupStageCreate(1);
+  t.after(() => ctx.server.close());
+  const { status } = await postStage(ctx, { name: 'stage', invite_ids: [999999001], speaker_ids: [] });
+  assert.equal(status, 400);
+});

@@ -28,6 +28,9 @@ const { encodePostCursor, decodePostCursor } = require('../../../utils/postCurso
 const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 
+// アーカイブに失敗したポストを再試行対象から外す時間。
+const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
+
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
 
@@ -4017,7 +4020,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -4052,6 +4055,28 @@ class PostgresAdapter extends DatabaseAdapter {
 				if (deleted < limit) break;
 			}
 			counts[key] = total;
+		}
+		// 冪等記録は複合主キーのため、キー列をまとめて照合して削除する。
+		if (groupDmSendRequestsBefore == null) {
+			counts.groupDmSendRequests = 0;
+		} else {
+			const cutoffIso = toIsoString(groupDmSendRequestsBefore) || new Date(groupDmSendRequestsBefore).toISOString();
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM group_dm_send_requests
+					 WHERE (dm_id, sender_id, request_id) IN (
+					   SELECT dm_id, sender_id, request_id FROM group_dm_send_requests
+					    WHERE created_at < $1
+					    LIMIT $2
+					 )`,
+					[cutoffIso, limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts.groupDmSendRequests = total;
 		}
 		return counts;
 	}
@@ -4576,40 +4601,92 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 期限を過ぎたポストの本文系をアーカイブへ複製する。PostgreSQL 側は消さない。
+	// バッチ全体を1トランザクションにすると、1件の決定的な失敗で全体が巻き戻り、
+	// 同じ先頭バッチが毎回再試行されて後続が進まなくなる。ブロック単位の
+	// トランザクションで進め、失敗したブロックは行単位に分けて、
+	// 失敗した行だけ保持期限で後回しにする。
 	async archiveColdPostBodies({ limit = null, coldAfterDays = null } = {}) {
 		const cfg = appConfig.postArchive || {};
 		const days = Math.max(1, Math.trunc(Number(coldAfterDays ?? cfg.coldAfterDays)) || 30);
 		const batch = Math.min(5000, Math.max(1, Math.trunc(Number(limit ?? cfg.batchSize)) || 500));
-		if (this._postArchiveUnavailable) return { archived: 0, candidates: 0 };
-		try {
-			return await this._withTransaction(async (client) => {
-				const { rows } = await client.query(
-					`SELECT p.id, p.content, p.tags, p.genres, p.attachments
-					 FROM posts p
+		if (this._postArchiveUnavailable) return { archived: 0, candidates: 0, failed: 0 };
+		const candidateSql = `
 					 WHERE p.created_at < NOW() - ($1 || ' days')::interval
 					   AND p.scheduled_at IS NULL
 					   AND (p.archive_hold_until IS NULL OR p.archive_hold_until <= NOW())
-					   AND NOT EXISTS (SELECT 1 FROM post_body_archive a WHERE a.post_id = p.id)
-					 ORDER BY p.id ASC
-					 LIMIT $2
-					 FOR UPDATE OF p`,
-					[String(days), batch],
-				);
-				let archived = 0;
-				for (let offset = 0; offset < rows.length; offset += BLOCK_MAX_POSTS) {
-					const { stored } = await this._postArchiveStore()
-						.putBatch(client, rows.slice(offset, offset + BLOCK_MAX_POSTS));
-					archived += stored;
-				}
-				return { archived, candidates: rows.length };
-			});
+					   AND NOT EXISTS (SELECT 1 FROM post_body_archive a WHERE a.post_id = p.id)`;
+		let rows;
+		try {
+			({ rows } = await this.pool.query(
+				`SELECT p.id, p.content, p.tags, p.genres, p.attachments
+				 FROM posts p
+				 ${candidateSql}
+				 ORDER BY p.id ASC
+				 LIMIT $2`,
+				[String(days), batch],
+			));
 		} catch (error) {
 			if (error?.code === '42P01') {
 				this._postArchiveUnavailable = true;
-				return { archived: 0, candidates: 0 };
+				return { archived: 0, candidates: 0, failed: 0 };
 			}
 			throw error;
 		}
+		// 対象行をロックして現在の本文を読み直してから保存する。編集で保持期限が
+		// 付いた行やアーカイブ済みの行は、この時点で対象から外れる。
+		const archiveRows = async (targets) => this._withTransaction(async (client) => {
+			const { rows: locked } = await client.query(
+				`SELECT p.id, p.content, p.tags, p.genres, p.attachments
+				 FROM posts p
+				 ${candidateSql}
+				   AND p.id = ANY($2::int[])
+				 ORDER BY p.id ASC
+				 FOR UPDATE OF p`,
+				[String(days), targets.map((row) => Number(row.id))],
+			);
+			let storedTotal = 0;
+			for (let offset = 0; offset < locked.length; offset += BLOCK_MAX_POSTS) {
+				const { stored } = await this._postArchiveStore()
+					.putBatch(client, locked.slice(offset, offset + BLOCK_MAX_POSTS));
+				storedTotal += stored;
+			}
+			return storedTotal;
+		});
+		let archived = 0;
+		let failed = 0;
+		for (let offset = 0; offset < rows.length; offset += BLOCK_MAX_POSTS) {
+			const block = rows.slice(offset, offset + BLOCK_MAX_POSTS);
+			try {
+				archived += await archiveRows(block);
+				continue;
+			} catch (error) {
+				if (error?.code === '42P01') {
+					this._postArchiveUnavailable = true;
+					return { archived, candidates: rows.length, failed };
+				}
+			}
+			for (const row of block) {
+				try {
+					archived += await archiveRows([row]);
+				} catch (error) {
+					if (error?.code === '42P01') {
+						this._postArchiveUnavailable = true;
+						return { archived, candidates: rows.length, failed };
+					}
+					failed += 1;
+					console.warn(`[post-archive] failed to archive post ${row.id}, deferring:`, error.message);
+					try {
+						await this.pool.query(
+							`UPDATE posts SET archive_hold_until = NOW() + ($1 || ' hours')::interval WHERE id = $2`,
+							[String(POST_ARCHIVE_FAILURE_HOLD_HOURS), Number(row.id)],
+						);
+					} catch (holdError) {
+						console.warn(`[post-archive] failed to defer post ${row.id}:`, holdError.message);
+					}
+				}
+			}
+		}
+		return { archived, candidates: rows.length, failed };
 	}
 
 	async getPostById(id) {

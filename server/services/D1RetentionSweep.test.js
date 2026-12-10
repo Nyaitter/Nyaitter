@@ -50,6 +50,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
     CREATE TABLE post_events (id TEXT PRIMARY KEY, status TEXT, processed_at TEXT, created_at TEXT);
     CREATE TABLE account_recovery_requests (id INTEGER PRIMARY KEY, status TEXT, consumed_at TEXT, decided_at TEXT, started_at TEXT);
     CREATE TABLE logs (id INTEGER PRIMARY KEY, log_time TEXT);
+    CREATE TABLE group_dm_send_requests (dm_id TEXT, sender_id INTEGER, request_id TEXT, created_at TEXT, PRIMARY KEY (dm_id, sender_id, request_id));
   `);
   const now = Date.now();
   const iso = (ms) => new Date(ms).toISOString();
@@ -69,6 +70,9 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   // device_login_requests は「期限＋30日」が締め切り。期限から10日の行は残り、40日の行は消える。
   sqlite.prepare('INSERT INTO device_login_requests (id, expires_at) VALUES (?, ?)').run(1, iso(now - 10 * DAY));
   sqlite.prepare('INSERT INTO device_login_requests (id, expires_at) VALUES (?, ?)').run(2, iso(now - 40 * DAY));
+  // グループDM送信の冪等記録は作成から30日が締め切り。31日の行は消え、29日の行は残る。
+  sqlite.prepare('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, created_at) VALUES (?, ?, ?, ?)').run('dm1', 1, 'r1', iso(now - 31 * DAY));
+  sqlite.prepare('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, created_at) VALUES (?, ?, ?, ?)').run('dm1', 1, 'r2', iso(now - 29 * DAY));
 
   const workerUrl = pathToFileURL(path.join(__dirname, '../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
@@ -86,6 +90,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
       deviceLoginBefore: iso(now - 30 * DAY),
       accountRecoveryBefore: iso(now - 180 * DAY),
       logsBefore: iso(now - 90 * DAY),
+      groupDmSendRequestsBefore: iso(now - 30 * DAY),
       expiredBefore: iso(now),
       batchSize: 1000,
     }),
@@ -100,6 +105,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(counts.accountRecoveryRequests, 1);
   assert.equal(counts.logs, 1);
   assert.equal(counts.deviceLoginRequests, 1);
+  assert.equal(counts.groupDmSendRequests, 1);
 
   const remaining = (table) => sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
   assert.equal(remaining('translations'), 1);
@@ -107,4 +113,5 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(remaining('account_recovery_requests'), 1);
   assert.equal(remaining('logs'), 1);
   assert.equal(remaining('device_login_requests'), 1);
+  assert.equal(remaining('group_dm_send_requests'), 1);
 });

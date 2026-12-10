@@ -59,6 +59,76 @@ test('翻訳本体は180日で保持削除され、境界と未指定では残�
   assert.ok(await db3.findTranslationByHash('h-any', 'en'));
 });
 
+// グループDM送信の冪等記録は30日で保持削除される。期間内の再送は従来どおり
+// 重複として弾け、境界ちょうどと未指定では残ることを固定する。
+test('グループDM送信の冪等記録は30日で保持削除され、期間内の再送は弾ける', async () => {
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const db = new InMemoryAdapter();
+  const dm = await db.createGroupDm({ hostId: 1, member: [1, 2] });
+  const message = { id: 'm1', type: 'user', userid: 1, content: 'こんにちは', time: iso(now) };
+  const state = { state_version: 0, host_id: 1, member: [1, 2], accepted: [1, 2] };
+  const options = { requestId: 'req-1', requestHash: 'h1', expectedState: state };
+
+  const sent = await db.appendToGroupDm(dm.id, message, 1, options);
+  assert.ok(sent && !sent.idempotencyReplay);
+  assert.equal(db.groupDmSendRequests.size, 1);
+
+  // 期間内の再送は replay として弾かれ、メッセージは増えない。
+  const replay = await db.appendToGroupDm(dm.id, message, 1, options);
+  assert.ok(replay.idempotencyReplay);
+  const afterReplay = await db.getGroupDm(dm.id);
+  assert.equal(afterReplay.post.length, 1);
+
+  // 30日未満では消えない。
+  const kept = await db.deleteExpiredRetentionRows({
+    groupDmSendRequestsBefore: iso(now - 30 * DAY),
+    expiredBefore: iso(now),
+  });
+  assert.equal(kept.groupDmSendRequests, 0);
+  assert.equal(db.groupDmSendRequests.size, 1);
+
+  // 作成から31日経った記録は消え、同じ request_id の再送は新規送信として通る。
+  const key = [...db.groupDmSendRequests.keys()][0];
+  db.groupDmSendRequests.get(key).createdAt = iso(now - 31 * DAY);
+  const swept = await db.deleteExpiredRetentionRows({
+    groupDmSendRequestsBefore: iso(now - 30 * DAY),
+    expiredBefore: iso(now),
+  });
+  assert.equal(swept.groupDmSendRequests, 1);
+  assert.equal(db.groupDmSendRequests.size, 0);
+  const resent = await db.appendToGroupDm(dm.id, { ...message, id: 'm2' }, 1, { ...options, expectedState: { ...state, state_version: 1 } });
+  assert.ok(resent && !resent.idempotencyReplay);
+
+  // 境界ちょうど（30日前）は保持され、締め切り未指定では消えない。
+  const db2 = new InMemoryAdapter();
+  const dm2 = await db2.createGroupDm({ hostId: 1, member: [1, 2] });
+  await db2.appendToGroupDm(dm2.id, message, 1, options);
+  const key2 = [...db2.groupDmSendRequests.keys()][0];
+  db2.groupDmSendRequests.get(key2).createdAt = iso(now - 30 * DAY);
+  const edge = await db2.deleteExpiredRetentionRows({
+    groupDmSendRequestsBefore: iso(now - 30 * DAY),
+    expiredBefore: iso(now),
+  });
+  assert.equal(edge.groupDmSendRequests, 0);
+  const unspecified = await db2.deleteExpiredRetentionRows({ expiredBefore: iso(now) });
+  assert.equal(unspecified.groupDmSendRequests, 0);
+  assert.equal(db2.groupDmSendRequests.size, 1);
+});
+
+// スイーパーは冪等記録へ30日の締め切りを渡す。
+test('保持スイーパーはグループDM送信の冪等記録へ30日の締め切りを渡す', async () => {
+  const { startRetentionSweeper } = require('./RetentionSweeper');
+  let params = null;
+  const db = { async deleteExpiredRetentionRows(p) { params = p; return {}; } };
+  const sweeper = startRetentionSweeper(db, { autoStart: false, logger: { log: () => {}, error: () => {} } });
+  const before = Date.now();
+  await sweeper.run();
+  sweeper.stop();
+  const cutoff = new Date(params.groupDmSendRequestsBefore).getTime();
+  assert.ok(Math.abs(cutoff - (before - 30 * DAY)) < 60 * 1000);
+});
+
 // 初回実行の遅延指定では、遅延前は未実行・遅延後に1回実行され、
 // 遅延前に止めると初回も実行されないことを固定する。
 test('保持スイーパーの初回実行は遅延でき、停止で初回も止まる', async () => {
