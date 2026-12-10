@@ -1,6 +1,6 @@
 'use strict';
 
-const { AttenClient } = require('atten.js');
+const { AttenClient } = require('../../../nap_modules/nyaxlab/atten.js/index.js');
 
 class AttenDmService {
   constructor({ config = {} } = {}) {

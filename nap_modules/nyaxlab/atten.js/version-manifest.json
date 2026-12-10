@@ -1,0 +1,19 @@
+{
+  "files": {
+    "index.d.ts": "09143b24f4108f3ce18f7b145ce557eb4ab6e3fdd0e630407826fe45f5e57c09",
+    "index.js": "5f83fe8ee5da01dc8988d0eb59d8ed800dea1ae5497426df781372f03dad9e63",
+    "src/atten-client.js": "c8143d105382ef1da12ec692328c09ead3fbc73c727119eeafe0442b3d6289e9",
+    "src/categories/account.js": "d4c2a5a36425ae7e7c508188b090e6ec344578647617066d7b8acdb67a8a9b28",
+    "src/categories/attachments.js": "1577d0ade77dbc16eb46f5c06c2cdb6fe3e729f8242704fc1f3f0824605e9f34",
+    "src/categories/chats.js": "28545e9ac39ba521dd9dc4b881e3a56aef6b5d25dd137fcebf84dcea2ceda9a6",
+    "src/categories/explore.js": "42fc57ce274a562450bd7b0f91fcc545c916d7ddd7732b89f35f3558c12a9faf",
+    "src/categories/notices.js": "7e7474e4416c7719c279dfc275666b8790deb3b2fa95ae6853e9444c60a969ee",
+    "src/categories/posts.js": "498fb80ec543e188fdd35d9cf6ff445bf78a08d79ae1644773f451b623dea501",
+    "src/categories/session.js": "3f6807c9c472340b2ebc1cc4ca2da05a7409871dd659121c4d20d5890a4fc003",
+    "src/categories/users.js": "cab308ebbe32c4c13d05cf73370364437a2e9f42497a7a8b4b55987731adca3b",
+    "src/client-core.js": "9b28cd48078d88fed55671f4646456e218d8b35d21399847fd9f1ac413c6b36c",
+    "src/errors.js": "4d5daa144a2a449fd2b928b169eeb6b007b6884e46664b970fece968ae39437a",
+    "src/realtime.js": "ad3a5d9c06251ec4715ce0b389c06d68665acde12bd27fa055c8d1aa9c32997f"
+  },
+  "libraries": {}
+}
