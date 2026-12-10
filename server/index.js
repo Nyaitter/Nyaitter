@@ -566,7 +566,7 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
 
 realtimeServer.on('connection', (webSocket, _request, principal) => {
     const userId = principal.id;
-    if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash);
+    if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash || principal.realtimeCredentialKey);
 
     // DB-backed realtime handlers must be serialized and bounded per socket.
     const MAX_REALTIME_MESSAGES_PER_WINDOW = 1000;

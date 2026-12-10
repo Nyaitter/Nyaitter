@@ -133,6 +133,7 @@ async function resolveAuthenticatedPrincipal(req) {
       const principal = {
         id: botInfo.userId,
         tokenType: 'bot',
+        realtimeCredentialKey: botInfo.tokenId ? `bot:${botInfo.tokenId}` : null,
         isBot: true,
         name: botInfo.name,
         admin: false,
@@ -159,6 +160,7 @@ async function resolveAuthenticatedPrincipal(req) {
       const principal = {
         id: appAuth.userId,
         tokenType: 'app',
+        realtimeCredentialKey: appAuth.id != null ? `app-auth:${appAuth.id}` : null,
         isApp: true,
         appId: appAuth.appId,
         appName: appAuth.appName,

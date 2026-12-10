@@ -971,7 +971,18 @@ router.post({
     if (typeof db.decideLoginApproval === 'function') {
       const settled = await db.decideLoginApproval(user.id, approval.id, 'deny');
       if (settled?.status === 'approved' && typeof db.invalidateSessionsByIp === 'function') {
+        let tokenHashes = [];
+        if (req.app.locals.realtime && typeof db.getUserSessions === 'function') {
+          const sessions = await db.getUserSessions(user.id).catch(() => []);
+          tokenHashes = (sessions || [])
+            .filter((session) => session.ipHash === metadata.ipHash)
+            .map((session) => session.token)
+            .filter((token) => typeof token === 'string' && token);
+        }
         await db.invalidateSessionsByIp(user.id, metadata.ipHash);
+        for (const tokenHash of tokenHashes) {
+          req.app.locals.realtime?.closeUserSession?.(user.id, tokenHash, 1012, 'Session revoked');
+        }
       }
     }
 
@@ -1489,6 +1500,7 @@ router.delete({
 
     const sessionManager = new SessionManager({ dbAdapter: db });
     await sessionManager.invalidateSession(selected.userId, selected.token);
+    req.app.locals.realtime?.closeUserSession?.(selected.userId, SessionManager.hashToken(selected.token), 1012, 'Logged out');
 
     // 親アカウントがログアウトした場合、その親が所有するインポスターも同時にログアウトする
     const imposterIds = new Set();
@@ -1579,6 +1591,7 @@ router.post({
     ) {
       if (account.token && account.token !== token) {
         await sessionManager.invalidateSession(account.userId, account.token).catch(() => {});
+        req.app.locals.realtime?.closeUserSession?.(account.userId, SessionManager.hashToken(account.token), 1012, 'Logged out');
       }
     } else {
       remainingAccounts.push(account);
@@ -1723,6 +1736,7 @@ router.delete({
   const success = await botTokenManager.revokeBotToken(userId, tokenId);
 
   if (success) {
+    req.app.locals.realtime?.closeUserSession?.(userId, `bot:${tokenId}`, 1012, 'Bot token revoked');
     res.json({ message: 'Botトークンを無効化しました' });
   } else {
     res.status(404).json({ error: 'トークンが見つかりません' });
