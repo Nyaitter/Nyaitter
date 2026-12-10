@@ -230,7 +230,8 @@ class AttenClientCore {
     if (path === '/session/refresh' && this.refreshToken) {
       parts.push(`production_refresh_token=${this.refreshToken}`);
     }
-    if (path === '/session/refresh' && this._csrfToken) {
+    // csrftoken は double-submit 方式のため、解決後は全経路で Cookie にも同乗させる
+    if (this._csrfToken) {
       parts.push(`csrftoken=${this._csrfToken}`);
     }
     return parts.join('; ');
