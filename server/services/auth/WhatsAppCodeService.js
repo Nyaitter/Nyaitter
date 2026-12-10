@@ -7,7 +7,7 @@ const GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
 class WhatsAppCodeService {
   constructor({ config = {} } = {}) {
     this.config = config;
-    this.pendingCodes = new Map(); // normalizedPhone -> { codeHash, expiresAt, attempts, lastSentAt }
+    this.pendingCodes = new Map(); // normalizedPhone -> { codeHash, sessionTokenHash, expiresAt, attempts, lastSentAt }
     this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
     if (this.cleanupInterval.unref) this.cleanupInterval.unref();
   }
@@ -57,17 +57,19 @@ class WhatsAppCodeService {
     }
 
     const expiresAt = now + expiryMinutes * 60 * 1000;
+    const sessionToken = crypto.randomBytes(32).toString('base64url');
     this.pendingCodes.set(normalized, {
       codeHash: this.hashCode(code, normalized),
+      sessionTokenHash: crypto.createHash('sha256').update(sessionToken).digest('hex'),
       expiresAt,
       attempts: 0,
       lastSentAt: now,
     });
 
-    return { code, expiresAt, expiresIn: expiryMinutes * 60 };
+    return { code, sessionToken, expiresAt, expiresIn: expiryMinutes * 60 };
   }
 
-  verifyCode(phone, inputCode, { consume = true } = {}) {
+  verifyCode(phone, inputCode, { consume = true, sessionToken = '' } = {}) {
     const normalized = this.normalizePhone(phone);
     const record = this.pendingCodes.get(normalized);
 
@@ -78,6 +80,12 @@ class WhatsAppCodeService {
     if (Date.now() > record.expiresAt) {
       this.pendingCodes.delete(normalized);
       return { success: false, reason: '認証コードの有効期限が切れました。再発行してください。' };
+    }
+
+    const sessionHash = Buffer.from(crypto.createHash('sha256').update(String(sessionToken || '')).digest('hex'));
+    const expectedHash = Buffer.from(String(record.sessionTokenHash || ''));
+    if (!sessionToken || sessionHash.length !== expectedHash.length || !crypto.timingSafeEqual(sessionHash, expectedHash)) {
+      return { success: false, reason: '認証セッションが無効です。最初からやり直してください。' };
     }
 
     record.attempts += 1;

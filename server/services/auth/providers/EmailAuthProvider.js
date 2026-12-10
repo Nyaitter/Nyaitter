@@ -54,7 +54,7 @@ class EmailAuthProvider extends BaseAuthProvider {
     const codeLength = emailConfig.codeLength || 6;
 
     this.emailService.config = config;
-    const { code, expiresAt, expiresIn } = this.emailService.generateCode(email, {
+    const { code, sessionToken, expiresAt, expiresIn } = this.emailService.generateCode(email, {
       expiryMinutes,
       codeLength,
     });
@@ -66,6 +66,7 @@ class EmailAuthProvider extends BaseAuthProvider {
     return {
       success: true,
       email: this.emailService.normalizeEmail(email),
+      session_token: sessionToken,
       expiresAt,
       expiresIn,
       message: '認証コードをメールに送信しました。',
@@ -92,7 +93,7 @@ class EmailAuthProvider extends BaseAuthProvider {
     }
 
     const normalizedEmail = this.emailService.normalizeEmail(email);
-    const result = this.emailService.verifyCode(normalizedEmail, code, { consume: false });
+    const result = this.emailService.verifyCode(normalizedEmail, code, { consume: false, sessionToken: payload.session_token });
     if (!result.success) {
       const err = new Error(result.reason || '認証コードの検証に失敗しました。');
       err.status = 400;

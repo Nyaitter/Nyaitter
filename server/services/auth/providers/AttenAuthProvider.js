@@ -3,7 +3,6 @@
 const BaseAuthProvider = require('./BaseAuthProvider');
 const AttenCodeService = require('../AttenCodeService');
 const AttenDmService = require('../AttenDmService');
-const { getRequestLoginMetadata} = require('../LoginSecurityService');
 
 class AttenAuthProvider extends BaseAuthProvider {
 constructor() {
@@ -68,12 +67,10 @@ throw err;
 }
 }
 
-const { ipHash} = getRequestLoginMetadata(req);
 this.codeService.config = config;
-const { code, expiresAt, expiresIn} = this.codeService.generateCode(attenId, {
+const { code, sessionToken, expiresAt, expiresIn} = this.codeService.generateCode(attenId, {
 expiryMinutes: Number(method.codeExpiryMinutes) || 10,
 codeLength: Number(method.codeLength) || 6,
-ipHash,
 });
 
 this.dmService.config = config;
@@ -87,6 +84,7 @@ throw err;
 return {
 success: true,
 attenId,
+session_token: sessionToken,
 expiresAt,
 expiresIn,
 message: '認証コードを Atten の DM に送信しました。',
@@ -114,8 +112,7 @@ throw err;
 }
 }
 
-const { ipHash} = getRequestLoginMetadata(req);
-const result = this.codeService.verifyCode(attenId, code, { consume: false, ipHash});
+const result = this.codeService.verifyCode(attenId, code, { consume: false, sessionToken: payload.session_token});
 if (!result.success) {
 const err = new Error(result.reason || '認証コードの検証に失敗しました。');
 err.status = 400;
@@ -123,16 +120,22 @@ throw err;
 }
 
 const providedName = payload.name? String(payload.name).trim(): null;
+let displayName = null;
+if (!providedName) {
+this.dmService.config = config;
+displayName = await this.dmService.getDisplayName(attenId);
+}
 
 return {
 success: true,
 identity: {
 authProvider: 'atten',
 externalId: attenId,
-name: providedName || attenId,
+name: providedName || displayName || attenId,
 },
 profile: {
 attenId,
+displayName,
 },
 };
 }
@@ -144,19 +147,12 @@ try {
 user = await super.resolveUser(db, authResult, context);
 } catch (err) {
 const message = String(err?.message || '');
-const isNameConflict = err?.code === '23505' || /unique|duplicate/i.test(message);
 const isNameTooLong = err?.status === 400 && message.includes('ユーザー名は');
-if (!providedName && (isNameConflict || isNameTooLong)) {
+if (!providedName && isNameTooLong) {
 const fallback = new Error('ユーザー名を設定してください。');
 fallback.status = 400;
 fallback.code = 'username_required';
 throw fallback;
-}
-if (providedName && isNameConflict) {
-const conflict = new Error('そのユーザー名は既に使用されています。');
-conflict.status = 400;
-conflict.code = 'username_taken';
-throw conflict;
 }
 throw err;
 }

@@ -6,7 +6,7 @@ const TARGET_PROJECT_ID = process.env.SCRATCH_PROJECT_ID || scratchConfig.verifi
 const PROJECT_OWNER_USERNAME = process.env.SCRATCH_PROJECT_OWNER || scratchConfig.verificationProjectOwner || '';
 
 // メモリ上に保存する一時的なコード
-// (code -> { code, expiresAt, issuedIpHash })
+// (code -> { code, expiresAt, sessionTokenHash })
 const pendingCodes = new Map();
 const MAX_PENDING_CODES = Math.max(
   1,
@@ -39,11 +39,10 @@ function matchesSecret(expectedValue, actualValue) {
 }
 
 /**
- * 検証コードを生成する。コードは利用者ではなく発行要求に紐付ける。
- * @param {string} issuedIpHash - 発行要求のIPハッシュ
- * @returns {{ code: string, expiresAt: number }}
+ * 検証コードを生成する。コードは発行時に渡す一時セッションに紐付ける。
+ * @returns {{ code: string, sessionToken: string, expiresAt: number }}
  */
-function generateVerificationCode(issuedIpHash) {
+function generateVerificationCode() {
   const code = crypto.randomBytes(config.auth?.verificationCodeBytes || 4).toString('hex').toUpperCase();
   const msPerMinute = 1000 * 60;
   const expiryMins = config.auth?.verificationCodeExpiryMinutes || 10;
@@ -51,13 +50,14 @@ function generateVerificationCode(issuedIpHash) {
 
   if (pendingCodes.has(code)) discardExpiredCodes();
   else makeRoomForPendingCode();
+  const sessionToken = crypto.randomBytes(32).toString('base64url');
   pendingCodes.set(code, {
     code,
     expiresAt,
-    issuedIpHash: String(issuedIpHash || ''),
+    sessionTokenHash: crypto.createHash('sha256').update(sessionToken).digest('hex'),
   });
 
-  return { code, expiresAt };
+  return { code, sessionToken, expiresAt };
 }
 
 /**
@@ -151,7 +151,7 @@ async function findScratchCodeAuthor(code) {
 /**
  * 発行済みコードの有効期限と一致を確認する。ここではコードを消費しない。
  */
-function checkVerificationCode(code, requestIpHash) {
+function checkVerificationCode(code, sessionToken) {
   const cleanInputCode = String(code || '').trim().toUpperCase();
   const record = pendingCodes.get(cleanInputCode);
   if (!record) {
@@ -161,8 +161,9 @@ function checkVerificationCode(code, requestIpHash) {
     pendingCodes.delete(cleanInputCode);
     return { success: false, reason: 'コードの有効期限が切れています。再度コードを取得してください。' };
   }
-  if (!record.issuedIpHash || !matchesSecret(record.issuedIpHash, requestIpHash)) {
-    return { success: false, reason: 'コードを発行したIPアドレスと同じ接続から認証してください。' };
+  const sessionTokenHash = crypto.createHash('sha256').update(String(sessionToken || '')).digest('hex');
+  if (!sessionToken || !matchesSecret(record.sessionTokenHash, sessionTokenHash)) {
+    return { success: false, reason: '認証セッションが無効です。最初からやり直してください。' };
   }
 
   if (!matchesSecret(record.code.toUpperCase(), cleanInputCode)) {
@@ -176,8 +177,8 @@ function checkVerificationCode(code, requestIpHash) {
  * 認証用プロジェクトのコメントを確認し、投稿者を Scratch ユーザー名として返す。
  * 確認失敗時も、コードは有効期限まで保持する。
  */
-async function verifyPendingCode(code, requestIpHash) {
-  const codeResult = checkVerificationCode(code, requestIpHash);
+async function verifyPendingCode(code, sessionToken) {
+  const codeResult = checkVerificationCode(code, sessionToken);
   if (!codeResult.success) return codeResult;
 
   const username = await findScratchCodeAuthor(codeResult.code);
@@ -194,18 +195,18 @@ async function verifyPendingCode(code, requestIpHash) {
 /**
  * 認証完了後にだけコードを消費する。別のリクエストで先に消費・更新された場合も防ぐ。
  */
-function consumeVerificationCode(code, requestIpHash) {
-  const codeResult = checkVerificationCode(code, requestIpHash);
+function consumeVerificationCode(code, sessionToken) {
+  const codeResult = checkVerificationCode(code, sessionToken);
   if (!codeResult.success) return codeResult;
 
   pendingCodes.delete(codeResult.code);
   return { success: true };
 }
 
-async function checkAndConsumeCode(code, requestIpHash) {
-  const verification = await verifyPendingCode(code, requestIpHash);
+async function checkAndConsumeCode(code, sessionToken) {
+  const verification = await verifyPendingCode(code, sessionToken);
   if (!verification.success) return verification;
-  const consumption = consumeVerificationCode(code, requestIpHash);
+  const consumption = consumeVerificationCode(code, sessionToken);
   if (!consumption.success) return consumption;
   return { success: true, username: verification.username };
 }

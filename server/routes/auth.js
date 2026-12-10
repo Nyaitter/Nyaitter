@@ -521,6 +521,7 @@ router.post({
   try {
     const { user } = await authService.verifyAndResolveUser('scratch', req, {
       code: req.body?.code,
+      session_token: req.body?.session_token,
       turnstile_token: req.body?.turnstile_token,
     }, {
       config,
@@ -771,7 +772,7 @@ router.post({
 
 /**
  * POST /server/auth/device/requests/:requestId/poll
- * 要求側デバイスが許可を照合する。許可済みかつ同一IPの時だけセッションを発行する。
+ * 要求側デバイスが許可を照合する。許可済みで poll_token が一致した時だけセッションを発行する。
  * 許可はログイン済みデバイスでの明示操作のため、未知IPの承認ゲートには再投入しない。
  */
 router.post({
@@ -802,10 +803,6 @@ router.post({
   }
 
   const metadata = getRequestLoginMetadata(req);
-  if (metadata.ipHash !== request.ipHash) {
-    return res.status(403).json({ error: 'ログイン要求時と異なるIPアドレスからログインを完了することはできません。' });
-  }
-
   const user = await db.getUserById(request.userId);
   if (!user) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
 
