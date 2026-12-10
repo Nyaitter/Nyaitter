@@ -3356,6 +3356,31 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map((row) => Number(row.user_id)).filter(Number.isInteger);
 	}
 
+	// GroupService.isAdmin と同じ判定を、所属グループの取得なしに1行で返す。
+	async hasAnyGroupAdmin(userId) {
+		const uid = Number(userId);
+		if (!Number.isSafeInteger(uid) || uid < 0) return false;
+		const { rows } = await this.pool.query(
+			`SELECT EXISTS (
+			   SELECT 1
+			   FROM group_memberships gm
+			   JOIN groups g ON g.id = gm.group_id
+			   LEFT JOIN group_roles r ON r.id = gm.role_id AND r.group_id = gm.group_id
+			   WHERE gm.user_id = $1 AND gm.status = 'active' AND g.deleted_at IS NULL
+			     AND (
+			       g.owner_id = gm.user_id
+			       OR (
+			         NOT (COALESCE(r.is_system, FALSE) AND r.name = 'owner')
+			         AND r.permissions IS NOT NULL
+			         AND r.permissions ? 'admin'
+			       )
+			     )
+			 ) AS is_admin`,
+			[uid],
+		);
+		return rows[0]?.is_admin === true;
+	}
+
 	async updateGroupRole(roleId, fields) {
 		const fieldMap = { name: 'name', permissions: 'permissions', sortOrder: 'sort_order', sort_order: 'sort_order' };
 		const sets = [];
