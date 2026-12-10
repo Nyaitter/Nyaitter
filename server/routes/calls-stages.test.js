@@ -67,6 +67,57 @@ test('stages は100件未満なら has_more が false になる', async (t) => {
   assert.equal(page.has_more, false);
 });
 
+async function setupMixedStages({ endedCount, liveCount }) {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  let seq = 0;
+  const liveIds = [];
+  const addStage = async (status) => {
+    seq += 1;
+    const space = await db.createSpace({
+      ownerId: owner.id,
+      name: `stage${seq}`,
+      visibility: 'public',
+      stage_settings: JSON.stringify({ version: 1, status, speaker_ids: [], allow_guest_join: false }),
+      createdAt: new Date(BASE_TIME + seq * 1000),
+    });
+    if (status === 'live') liveIds.push(space.id);
+    return space;
+  };
+  // 開催中は古い側、終了済みは新しい側に置く。
+  for (let i = 0; i < liveCount; i += 1) await addStage('live');
+  for (let i = 0; i < endedCount; i += 1) await addStage('ended');
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.use('/calls', callsRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  return { server, liveIds };
+}
+
+test('stages は終了済みが新しい側を占有しても空ページにならない', async (t) => {
+  const { server, liveIds } = await setupMixedStages({ endedCount: 120, liveCount: 30 });
+  t.after(() => server.close());
+  const page = await getStages(server, 0);
+  assert.deepEqual(page.stages.map((s) => s.id), [...liveIds].reverse());
+  assert.equal(page.has_more, false);
+});
+
+test('stages は offset が表示可能なステージ基準で重複なく全ページに到達できる', async (t) => {
+  const { server, liveIds } = await setupMixedStages({ endedCount: 100, liveCount: 150 });
+  t.after(() => server.close());
+  const page1 = await getStages(server, 0);
+  assert.equal(page1.stages.length, 100);
+  assert.equal(page1.has_more, true);
+  const page2 = await getStages(server, 100);
+  assert.equal(page2.stages.length, 50);
+  assert.equal(page2.has_more, false);
+  const all = [...page1.stages, ...page2.stages].map((s) => s.id);
+  assert.deepEqual(all, [...liveIds].reverse());
+});
+
 const SessionManager = require('../services/auth/SessionManager');
 
 async function setupStageCreate(inviteCount) {

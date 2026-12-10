@@ -1988,9 +1988,35 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const quotePosts = await db.getQuotesOfPost(postId, limit, offset);
-		const serializedQuotes = await serializePostsBatch(db, quotePosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null);
-		res.json({ quotes: serializedQuotes });
+		// offset は表示可能な引用を基準に数える。ソースをチャンクで辿り、
+		// 表示可能なものだけを数えてページを組み立てる。
+		const CHUNK_SIZE = 100;
+		const MAX_SCAN = 5000;
+		const collected = [];
+		let skipRemaining = offset;
+		let scanned = 0;
+		let sourceOffset = 0;
+		let sourceDone = false;
+		while (collected.length < limit && !sourceDone) {
+			if (scanned >= MAX_SCAN) break;
+			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned);
+			const chunk = await db.getQuotesOfPost(postId, want, sourceOffset);
+			const chunkPosts = Array.isArray(chunk) ? chunk : [];
+			sourceOffset += chunkPosts.length;
+			if (chunkPosts.length < want) sourceDone = true;
+			if (chunkPosts.length === 0) break;
+			scanned += chunkPosts.length;
+			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null);
+			for (const quote of serialized) {
+				if (skipRemaining > 0) {
+					skipRemaining -= 1;
+					continue;
+				}
+				collected.push(quote);
+				if (collected.length >= limit) break;
+			}
+		}
+		res.json({ quotes: collected });
 	} catch (err) {
 		console.error('[posts] quotes list error:', err);
 		res.status(500).json({ error: '引用ポスト一覧の取得に失敗しました' });

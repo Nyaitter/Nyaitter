@@ -4992,83 +4992,44 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async getRepostsOfPost(postId, limit = 50, offset = 0) {
-		const result = [];
+	// 反応したユーザーの一覧は、他のアダプタと同じく反応時刻の新しい順で返す。
+	_reactionUserPage(source, postId, limit, offset, timeField) {
 		const pIdNum = Number(postId);
+		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
-		let skipped = 0;
-		const userIds = this.repostsByPost?.get(pIdNum) || [];
-		for (const uId of userIds) {
-			const user = this.users.get(Number(uId));
-			if (user) {
-				if (skipped < safeOffset) { skipped++; continue; }
-				result.push({
-					user_id: Number(user.id),
-					id: Number(user.id),
-					name: user.name,
-					handle: user.handle,
-					icon_data: user.icon_data,
-					verify: Boolean(user.verify),
-					admin: Boolean(user.admin),
-					bio: user.bio,
-				});
-				if (result.length >= limit) break;
-			}
+		const entries = [];
+		for (const [key, value] of source.entries()) {
+			const [uId, pId] = key.split(':').map(Number);
+			if (pId !== pIdNum) continue;
+			const user = this.users.get(uId);
+			if (!user) continue;
+			const at = typeof value === 'string' && value ? value : null;
+			entries.push({ user, at });
 		}
-		return result;
+		entries.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || Number(b.user.id) - Number(a.user.id));
+		return entries.slice(safeOffset, safeOffset + safeLimit).map(({ user, at }) => ({
+			user_id: Number(user.id),
+			id: Number(user.id),
+			name: user.name,
+			handle: user.handle,
+			icon_data: user.icon_data,
+			verify: Boolean(user.verify),
+			admin: Boolean(user.admin),
+			bio: user.bio,
+			[timeField]: at,
+		}));
+	}
+
+	async getRepostsOfPost(postId, limit = 50, offset = 0) {
+		return this._reactionUserPage(this.reposts, postId, limit, offset, 'reposted_at');
 	}
 
 	async getLikesOfPost(postId, limit = 50, offset = 0) {
-		const result = [];
-		const pIdNum = Number(postId);
-		const safeOffset = Math.max(Number(offset) || 0, 0);
-		let skippedLikes = 0;
-		for (const [key] of this.likes.entries()) {
-			const [uId, pId] = key.split(':').map(Number);
-			if (pId === pIdNum) {
-				const user = this.users.get(uId);
-				if (user) {
-					if (skippedLikes < safeOffset) { skippedLikes++; continue; }
-					result.push({
-						user_id: Number(user.id),
-						id: Number(user.id),
-						name: user.name,
-						handle: user.handle,
-						icon_data: user.icon_data,
-						verify: Boolean(user.verify),
-						admin: Boolean(user.admin),
-						bio: user.bio,
-					});
-					if (result.length >= limit) break;
-				}
-			}
-		}
-		return result;
+		return this._reactionUserPage(this.likes, postId, limit, offset, 'liked_at');
 	}
 
 	async getStarsOfPost(postId, limit = 50) {
-		const result = [];
-		const pIdNum = Number(postId);
-		for (const [key] of this.stars.entries()) {
-			const [uId, pId] = key.split(':').map(Number);
-			if (pId === pIdNum) {
-				const user = this.users.get(uId);
-				if (user) {
-					result.push({
-						user_id: Number(user.id),
-						id: Number(user.id),
-						name: user.name,
-						handle: user.handle,
-						icon_data: user.icon_data,
-						verify: Boolean(user.verify),
-						admin: Boolean(user.admin),
-						bio: user.bio,
-					});
-					if (result.length >= limit) break;
-				}
-			}
-		}
-		return result;
+		return this._reactionUserPage(this.stars, postId, limit, 0, 'starred_at');
 	}
 
 	async getQuotesOfPost(postId, limit = 50, offset = 0) {
