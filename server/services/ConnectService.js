@@ -91,9 +91,12 @@ function joinDeniedError(message) {
  * 種類ごとの参加条件を判定し、参加できない理由を返す。参加できれば null。
  * 既に参加している人と招待済みの人は、種類によらず通す。
  */
-async function connectJoinDenial(db, instance, userId) {
+async function connectJoinDenial(db, instance, userId, existingParticipant = undefined) {
   if (isConnectHost(instance, userId)) return null;
-  const existing = await db.getConnectParticipant(instance.id, userId);
+  // 呼び出し側が既に取得した参加者行がある場合は再取得しない。
+  const existing = existingParticipant === undefined
+    ? await db.getConnectParticipant(instance.id, userId)
+    : existingParticipant;
   if (existing) return null;
 
   const type = String(instance.type || 'public');
@@ -127,13 +130,13 @@ async function connectJoinDenial(db, instance, userId) {
   return 'このインスタンスには参加できません。';
 }
 
-async function assertCanJoinConnectInstance(db, instance, userId) {
-  const denial = await connectJoinDenial(db, instance, userId);
+async function assertCanJoinConnectInstance(db, instance, userId, existingParticipant = undefined) {
+  const denial = await connectJoinDenial(db, instance, userId, existingParticipant);
   if (denial) throw joinDeniedError(denial);
 }
 
-async function canJoinConnectInstance(db, instance, userId) {
-  return (await connectJoinDenial(db, instance, userId)) === null;
+async function canJoinConnectInstance(db, instance, userId, existingParticipant = undefined) {
+  return (await connectJoinDenial(db, instance, userId, existingParticipant)) === null;
 }
 
 module.exports = {
