@@ -539,8 +539,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			users: slice.map((user) => serializeUserCard(user, getPublicUrl(req), {
 				includeSearchExclusion: Boolean(req.user?.admin),
@@ -660,10 +662,13 @@ router.get({
 
 		if (viewerId != null) {
 			if (viewerId === userId) {
-				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+				const [page, badgeGroups] = await Promise.all([
+					fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 }),
+					fetchSelfBadgeGroups(db, userId),
+				]);
 				groups = page.groups;
 				groupsTotal = page.total;
-				targetGroups = await fetchSelfBadgeGroups(db, userId);
+				targetGroups = badgeGroups;
 			} else {
 				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
 				groups = page.groups;
@@ -745,8 +750,10 @@ router.get({
 
 	try {
 		const users = await db.getUsersByIds(ids);
-		await attachGroupBadgesToUsers(db, users);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, users);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, users),
+			viewerFollowerIdSet(db, req.user?.id ?? null, users),
+		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
 			includeSearchExclusion: Boolean(req.user?.admin),
 			followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
@@ -1326,8 +1333,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			followers: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1365,8 +1374,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			following: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1407,8 +1418,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			friends: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,

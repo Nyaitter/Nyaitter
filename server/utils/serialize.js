@@ -613,11 +613,7 @@ async function fetchNotificationUsersByIds(db, userIds) {
 	if (users.length === 0 && typeof db.getUserById === 'function') {
 		users = (await Promise.all(ids.map((id) => db.getUserById(id)))).filter(Boolean);
 	}
-	if (isLightPayload()) {
-		await attachDisplayRanks(db, users);
-	} else {
-		await attachGroupBadgesToUsers(db, users);
-	}
+	// バッジとランクは呼び出し側が全送信者分をまとめて付与する。
 	return users;
 }
 
@@ -1098,16 +1094,33 @@ async function serializePostsBatch(
 	// 画面の文脈に依らず、同じ投稿には同じ判定を付けるためのもの。
 	const groupModeratorById = new Map();
 	if (normalizedViewerId != null && groupIds.length > 0) {
-		await Promise.all(groupIds.map(async (groupId) => {
+		let membershipStates = null;
+		if (typeof db.getGroupMembershipStatesForUser === 'function') {
 			try {
-				const group = groupsById.get(String(groupId));
-				if (!group) return;
-				const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
-				groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
+				membershipStates = await db.getGroupMembershipStatesForUser(normalizedViewerId, groupIds);
 			} catch (_) {
-				// 判定に失敗したらモデレート不可として扱う。
+				// 一括取得に失敗したら個別判定へ後退する。
 			}
-		}));
+		}
+		if (membershipStates instanceof Map) {
+			for (const groupId of groupIds) {
+				const group = groupsById.get(String(groupId));
+				if (!group) continue;
+				const state = membershipStates.get(String(groupId)) || {};
+				groupModeratorById.set(String(groupId), isAdmin(group, state.membership || null, state.role || null));
+			}
+		} else {
+			await Promise.all(groupIds.map(async (groupId) => {
+				try {
+					const group = groupsById.get(String(groupId));
+					if (!group) return;
+					const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
+					groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
+				} catch (_) {
+					// 判定に失敗したらモデレート不可として扱う。
+				}
+			}));
+		}
 	}
 	if (postKeywordBackfillService) {
 		for (const post of allPosts) {

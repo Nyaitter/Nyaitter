@@ -50,7 +50,10 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		return getFallbackUsers(db, normalizedLimit);
 	}
 
-	const profile = await db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile());
+	const [profile, recentPosts] = await Promise.all([
+		db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile()),
+		fetchRecentScoringPosts(db, 100),
+	]);
 	const following = normalizeIds(profile.follows);
 	// 「興味なし」は2回以上で初めて著者ごと除外し、1回は採点側のペナルティに留める。
 	// 回数情報が無い旧プロファイルでは従来どおり著者リストを除外に使う。
@@ -66,7 +69,6 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		: normalizeIds(profile.dislikedAuthors);
 	const negativeTagCounts = profile.negativeTagCounts || {};
 	const viewerBlocks = normalizeIds(profile.blockedAuthors);
-	const recentPosts = await fetchRecentScoringPosts(db, 100);
 
 	const postsByAuthor = new Map();
 	for (const post of recentPosts || []) {
@@ -158,20 +160,23 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 			.slice(0, Math.max(1, Math.min(Number(limit) || 3, 10)));
 	}
 
-	const profile = await db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile());
+	const [profile, recentPosts, snapshot] = await Promise.all([
+		db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile()),
+		fetchRecentScoringPosts(db, 100).catch(() => []),
+		db.getFollowRelationshipSnapshot(parsedViewerId, ids)
+			.catch(() => ({ followingIds: [], followerIds: [] })),
+	]);
 	const following = normalizeIds(profile.follows);
 	const dislikedAuthors = normalizeIds(profile.dislikedAuthors);
 	const viewerBlocks = normalizeIds(profile.blockedAuthors);
-	const recentPosts = await fetchRecentScoringPosts(db, 100).catch(() => []);
 	const postsByAuthor = new Map();
+	const idSet = new Set(ids);
 	for (const post of recentPosts || []) {
 		const authorId = Number(post?.userId ?? post?.user_id);
-		if (!ids.includes(authorId)) continue;
+		if (!idSet.has(authorId)) continue;
 		if (!postsByAuthor.has(authorId)) postsByAuthor.set(authorId, []);
 		postsByAuthor.get(authorId).push(post);
 	}
-	const snapshot = await db.getFollowRelationshipSnapshot(parsedViewerId, ids)
-		.catch(() => ({ followingIds: [], followerIds: [] }));
 	const mutualFollowers = normalizeIds(snapshot?.followerIds);
 	const keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
 	const scoringOptions = {
