@@ -2054,6 +2054,9 @@ class PostgresAdapter extends DatabaseAdapter {
 					[userId],
 				);
 				await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = ANY($1::int[])', [postIds]);
+				// 本人のポストへの他人のいいねはポストごと消えるため、
+				// 付けた人のいいね総数から先に差し引く。本人の分は行ごと消える。
+				await this._decrementLikeTotalsForPosts(client, postIds, Number(userId));
 			}
 
 			// Decrement like counters for posts liked by this user
@@ -3051,6 +3054,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const postIds = postRows.map((post) => Number(post.id));
 			if (postIds.length > 0) {
 				await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = ANY($1::int[])', [postIds]);
+				await this._decrementLikeTotalsForPosts(client, postIds);
 				await client.query('DELETE FROM likes WHERE post_id = ANY($1::int[])', [postIds]);
 				await client.query('DELETE FROM stars WHERE post_id = ANY($1::int[])', [postIds]);
 				await client.query('DELETE FROM reposts WHERE post_id = ANY($1::int[])', [postIds]);
@@ -5379,6 +5383,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 			}
 			await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = $1', [targetId]);
+			await this._decrementLikeTotalsForPosts(client, [targetId]);
 			await client.query('DELETE FROM likes WHERE post_id = $1', [targetId]);
 			await client.query('DELETE FROM stars WHERE post_id = $1', [targetId]);
 			await client.query('DELETE FROM reposts WHERE post_id = $1', [targetId]);
@@ -5436,6 +5441,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 			}
 			await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = $1', [Number(postId)]);
+			await this._decrementLikeTotalsForPosts(client, [Number(postId)]);
 			await client.query('DELETE FROM likes WHERE post_id = $1', [Number(postId)]);
 			await client.query('DELETE FROM stars WHERE post_id = $1', [Number(postId)]);
 			await client.query('DELETE FROM reposts WHERE post_id = $1', [Number(postId)]);
@@ -6173,10 +6179,10 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// いいねの評価価値: 候補へのいいねを、付けた人の選択性で重み付けして合計する。
 		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
-		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。集計は候補の投稿に
-		// 対してだけ SQL 側で行う。失敗した場合は生カウントで採点する。
-			// 付けた人の90日いいね総数は利用者単位で10分キャッシュし、未取得の分だけを
-		// 数える。総数は重みの近似にだけ使うため、10分の遅れは並びに影響しない。
+		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。失敗した場合は
+		// 生カウントで採点する。
+		// 付けた人の90日いいね総数は恒常カウンタ（user_like_totals）から引く。
+		// カウンタの行が無い利用者だけ、その場で数えて10分保持する。
 		// 候補へのいいね自体は (post_id, user_id) の組を1回だけ引き、重み付けは
 		// 手元で合計する。組の件数は候補へのいいね総数で有界である。
 		const likeWeightsTask = (async () => {
@@ -6197,22 +6203,33 @@ class PostgresAdapter extends DatabaseAdapter {
 					);
 					const likerIds = [...new Set((likeRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					const totals = new Map();
-					const missingIds = [];
-					for (const id of likerIds) {
+					let missingIds = likerIds;
+					if (likerIds.length > 0 && await this._likeTotalsReady(this.pool)) {
+						const { rows: totalRows } = await this.pool.query(
+							'SELECT user_id, total FROM user_like_totals WHERE user_id = ANY($1::int[])',
+							[likerIds],
+						);
+						for (const row of totalRows || []) {
+							totals.set(Number(row.user_id), Number(row.total) || 0);
+						}
+						missingIds = likerIds.filter((id) => !totals.has(id));
+					}
+					const uncountedIds = [];
+					for (const id of missingIds) {
 						const entry = likerTotalCache.get(id);
 						if (entry && entry.expiresAt > now) totals.set(id, entry.total);
-						else missingIds.push(id);
+						else uncountedIds.push(id);
 					}
-					if (missingIds.length > 0) {
+					if (uncountedIds.length > 0) {
 						const { rows: countRows } = await this.pool.query(
 							`SELECT user_id, COUNT(*)::float AS total
 							 FROM likes
 							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '90 days'
 							 GROUP BY user_id`,
-							[missingIds],
+							[uncountedIds],
 					);
 						const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
-						for (const id of missingIds) {
+						for (const id of uncountedIds) {
 							const total = fetched.get(id) || 0;
 							likerTotalCache.set(id, { total, expiresAt: now + 600000 });
 							totals.set(id, total);
@@ -7479,6 +7496,113 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
 	}
 
+	// 直近90日のいいね総数カウンタ（user_like_totals）の有無。
+	// マイグレーション前の DB では従来の数え直しに落とす。
+	async _likeTotalsReady(client) {
+		const cached = this._likeTotalsTableState;
+		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
+		let ready = false;
+		try {
+			const { rows } = await client.query(
+				"SELECT 1 FROM information_schema.tables WHERE table_name = 'user_like_totals' LIMIT 1",
+			);
+			ready = rows.length > 0;
+		} catch (_) {
+			ready = false;
+		}
+		this._likeTotalsTableState = { ready, checkedAt: Date.now() };
+		return ready;
+	}
+
+	// いいね1件分の増減をカウンタと日次内訳へ反映する。
+	// 期限切れの差し引き済みの日（swept_through_day 以前）の分は
+	// カウンタに含まれていないため、減らすときも触らない。
+	async _adjustLikeTotal(client, userId, delta, likeCreatedAt) {
+		if (!(await this._likeTotalsReady(client))) return;
+		await client.query(
+			`WITH bounds AS (
+				SELECT swept_through_day FROM user_like_totals_state WHERE id = 1
+			), adjusted AS (
+				INSERT INTO user_like_daily_counts (user_id, day, count)
+				SELECT $1, ($3::timestamptz AT TIME ZONE 'UTC')::date, GREATEST(0, $2)
+				FROM bounds
+				WHERE ($3::timestamptz AT TIME ZONE 'UTC')::date > bounds.swept_through_day
+				ON CONFLICT (user_id, day)
+				DO UPDATE SET count = GREATEST(0, user_like_daily_counts.count + $2)
+				RETURNING user_id
+			)
+			INSERT INTO user_like_totals (user_id, total)
+			SELECT user_id, GREATEST(0, $2) FROM adjusted
+			ON CONFLICT (user_id)
+			DO UPDATE SET total = GREATEST(0, user_like_totals.total + $2)`,
+			[userId, delta, likeCreatedAt],
+		);
+	}
+
+	// ポスト削除で消えるいいねの分を、付けた人ごとにまとめて差し引く。
+	// likes の削除より前に呼ぶこと。
+	async _decrementLikeTotalsForPosts(client, postIds, excludeUserId = null) {
+		if (!postIds.length || !(await this._likeTotalsReady(client))) return;
+		await client.query(
+			`WITH removed AS (
+				SELECT user_id, (created_at AT TIME ZONE 'UTC')::date AS day, COUNT(*)::int AS n
+				FROM likes
+				WHERE post_id = ANY($1::int[]) AND ($2::int IS NULL OR user_id <> $2)
+				GROUP BY user_id, (created_at AT TIME ZONE 'UTC')::date
+			), bucketed AS (
+				UPDATE user_like_daily_counts b
+				SET count = GREATEST(0, b.count - r.n)
+				FROM removed r
+				WHERE b.user_id = r.user_id AND b.day = r.day
+				RETURNING b.user_id
+			)
+			UPDATE user_like_totals t
+			SET total = GREATEST(0, t.total - c.n)
+			FROM (
+				SELECT user_id, SUM(n)::int AS n FROM removed
+				WHERE day > (SELECT swept_through_day FROM user_like_totals_state WHERE id = 1)
+				GROUP BY user_id
+			) c
+			WHERE t.user_id = c.user_id`,
+			[postIds, excludeUserId],
+		);
+	}
+
+	// 90日を過ぎた日の内訳をカウンタから差し引いて消す。
+	// 保持期間の定期掃除から1日1回呼ばれる想定で、遅れても
+	// 次回にまとめて追いつく。
+	async expireLikeTotals() {
+		if (!(await this._likeTotalsReady(this.pool))) return 0;
+		return this._withTransaction(async (client) => {
+			const { rows } = await client.query(
+				`SELECT swept_through_day,
+				        (NOW() AT TIME ZONE 'UTC')::date - 90 AS target_day
+				 FROM user_like_totals_state WHERE id = 1 FOR UPDATE`,
+			);
+			if (!rows[0]) return 0;
+			const swept = new Date(rows[0].swept_through_day).getTime();
+			const target = new Date(rows[0].target_day).getTime();
+			if (!(target > swept)) return 0;
+			const expired = await client.query(
+				`WITH expired AS (
+					DELETE FROM user_like_daily_counts
+					WHERE day <= $1::date
+					RETURNING user_id, count
+				)
+				UPDATE user_like_totals t
+				SET total = GREATEST(0, t.total - c.n)
+				FROM (SELECT user_id, SUM(count)::int AS n FROM expired GROUP BY user_id) c
+				WHERE t.user_id = c.user_id`,
+				[rows[0].target_day],
+			);
+			await client.query(
+				'UPDATE user_like_totals_state SET swept_through_day = $1::date WHERE id = 1',
+				[rows[0].target_day],
+			);
+			return expired.rowCount || 0;
+		});
+	}
+
 	async toggleLike(userId, postId) {
 		const uId = Number(userId);
 		const pId = Number(postId);
@@ -7486,7 +7610,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const { liked, unliked, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
-				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING 1',
+				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING created_at',
 				[uId, pId],
 			);
 			let added = false;
@@ -7498,6 +7622,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				added = inserted.rowCount > 0;
 			}
 			const delta = removed.rowCount > 0 ? -1 : (added ? 1 : 0);
+			if (delta !== 0) {
+				await this._adjustLikeTotal(client, uId, delta, removed.rows[0]?.created_at || now);
+			}
 			const updated = await client.query(
 				`UPDATE posts
 				 SET like_count = GREATEST(0, like_count + $1)
