@@ -72,7 +72,7 @@ function parseDmKeyMaterial(body, { requirePublicKey = false } = {}) {
 	if (!material.kdfParams || typeof material.kdfParams !== 'object'
 		|| material.kdfParams.algorithm !== 'PBKDF2-HMAC-SHA256'
 		|| !Number.isInteger(material.kdfParams.iterations)
-		|| material.kdfParams.iterations < 1200000
+		|| material.kdfParams.iterations < 1000000
 		|| material.kdfParams.iterations > 8000000) {
 		return null;
 	}

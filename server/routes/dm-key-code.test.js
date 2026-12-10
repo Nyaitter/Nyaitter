@@ -581,7 +581,10 @@ test('キーコード設定は反復数の下限未満を受け付けず、保�
     kdf_params: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 100000 },
   });
   assert.equal(low.status, 400);
-  const setup = await call('POST', '/dm/keys/setup', daveToken, material('F'));
+  const setup = await call('POST', '/dm/keys/setup', daveToken, {
+    ...material('F'),
+    kdf_params: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 1000000 },
+  });
   assert.equal(setup.status, 200);
 
   const erin = await db.createUser({ scid: 'erin_user', name: 'Erin', auth_provider: 'scratch' });
