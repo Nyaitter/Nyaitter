@@ -127,6 +127,7 @@ test('DM履歴更新: 内部エラーは汎用文で返し、検証エラーと�
   assert.equal(ok.status, 200);
 
   db.getUsersByIds = async () => { throw new Error(DB_ERROR_MESSAGE); };
+  db.getUsersBlockListsByIds = async () => { throw new Error(DB_ERROR_MESSAGE); };
   const origGetUserById = db.getUserById.bind(db);
   db.getUserById = async (id) => {
     if (Number(id) === other.id) throw new Error(DB_ERROR_MESSAGE);

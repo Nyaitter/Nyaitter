@@ -165,22 +165,28 @@ async function createGroupWithDefaultRoles(db, {
     visibility,
   });
   try {
-    await db.createGroupRole({
-      id: roles.admin,
-      groupId,
-      name: 'admin',
-      permissions: ADMIN_PERMISSIONS,
-      isSystem: true,
-      sortOrder: 1,
-    });
-    await db.createGroupRole({
-      id: roles.member,
-      groupId,
-      name: 'member',
-      permissions: MEMBER_PERMISSIONS,
-      isSystem: true,
-      sortOrder: 2,
-    });
+    // 2つの初期ロールは互いに独立しているため並行に作る。失敗時は
+    // 全て終わってから後片付けへ進み、削除後に作成が残らないようにする。
+    const createdRoles = await Promise.allSettled([
+      db.createGroupRole({
+        id: roles.admin,
+        groupId,
+        name: 'admin',
+        permissions: ADMIN_PERMISSIONS,
+        isSystem: true,
+        sortOrder: 1,
+      }),
+      db.createGroupRole({
+        id: roles.member,
+        groupId,
+        name: 'member',
+        permissions: MEMBER_PERMISSIONS,
+        isSystem: true,
+        sortOrder: 2,
+      }),
+    ]);
+    const failedRole = createdRoles.find((result) => result.status === 'rejected');
+    if (failedRole) throw failedRole.reason;
     await db.createGroupMembership({
       groupId,
       userId: ownerId,

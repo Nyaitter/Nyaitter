@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
-const { isAnyGroupAdmin } = require('./GroupService');
+const { isAnyGroupAdmin, createGroupWithDefaultRoles } = require('./GroupService');
 
 let groupSeq = 0;
 async function addGroup(db, { ownerId, userId, role = null, status = 'active', deleted = false }) {
@@ -91,4 +91,27 @@ test('Postgres の hasAnyGroupAdmin は EXISTS 1クエリで判定する', async
   assert.deepEqual(queries[0].values, [42]);
   assert.equal(await adapter.hasAnyGroupAdmin('not-a-number'), false);
   assert.equal(queries.length, 1);
+});
+
+test('初期ロール作成が失敗したら両方の完了後にグループを片付ける', async () => {
+  const events = [];
+  const db = {
+    async createGroup(record) { events.push('group'); return record; },
+    async createGroupRole(role) {
+      events.push(`role-start:${role.name}`);
+      await new Promise((resolve) => setTimeout(resolve, role.name === 'admin' ? 1 : 20));
+      events.push(`role-end:${role.name}`);
+      if (role.name === 'admin') throw new Error('role failed');
+    },
+    async createGroupMembership() { events.push('membership'); },
+    async deleteGroup() { events.push('delete'); },
+  };
+  await assert.rejects(
+    () => createGroupWithDefaultRoles(db, { ownerId: 1, name: 'g' }),
+    /role failed/,
+  );
+  assert.deepEqual(events, [
+    'group', 'role-start:admin', 'role-start:member',
+    'role-end:admin', 'role-end:member', 'delete',
+  ]);
 });
