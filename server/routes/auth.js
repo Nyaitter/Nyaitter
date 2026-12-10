@@ -1701,6 +1701,9 @@ router.post({
       name: result.name,
     });
   } catch (err) {
+    if (Number.isInteger(err.statusCode)) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
     console.error(err);
     res.status(500).json({ error: 'Botトークンの生成に失敗しました' });
   }
