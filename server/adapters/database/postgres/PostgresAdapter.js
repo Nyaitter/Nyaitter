@@ -5177,8 +5177,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
-		const { rows } = await this.pool.query('SELECT id FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2', [now, limit]);
-		return rows;
+		// 発行前検証に要る項目まで返し、投稿ごとの取り直しを省く。
+		const { rows } = await this.pool.query(
+			'SELECT id, user_id, attachments, group_id, announcement, group_announcement FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
+			[now, limit],
+		);
+		return rows.map((row) => normalizePostRow(row));
 	}
 
 	async getStaleExtractionPostIds(currentVersion, limit = 100) {
