@@ -2,18 +2,40 @@
 
 const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 
+// 期限切れの投票が無い周期が続く間は間隔を伸ばし、処理したら基本間隔に戻す。失敗時も間隔を伸ばす。
 function startPollExpirationScheduler(
   dbAdapter,
-  { intervalMs = 60 * 1000, logger = console, autoStart = true } = {},
+  {
+    intervalMs = 60 * 1000,
+    maxIntervalMs = 5 * 60 * 1000,
+    logger = console,
+    autoStart = true,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
 ) {
+  const baseIntervalMs = Math.max(1, Number(intervalMs) || 60 * 1000);
+  const maxMs = Math.max(baseIntervalMs, Number(maxIntervalMs) || 5 * 60 * 1000);
+  let currentIntervalMs = baseIntervalMs;
   let running = false;
+  let stopped = false;
+  let timer = null;
+
+  const schedule = () => {
+    if (stopped || !autoStart) return;
+    if (timer) clearTimer(timer);
+    timer = setTimer(() => void run(), currentIntervalMs);
+    timer.unref?.();
+  };
 
   const run = async () => {
     if (running || !dbAdapter || typeof dbAdapter.getExpiredUnnotifiedPolls !== 'function') return;
     running = true;
+    let active = false;
     try {
       const expiredPolls = await dbAdapter.getExpiredUnnotifiedPolls();
       if (!Array.isArray(expiredPolls) || expiredPolls.length === 0) return;
+      active = true;
 
       for (const poll of expiredPolls) {
         const pollId = Number(poll.id);
@@ -81,16 +103,22 @@ function startPollExpirationScheduler(
       logger.error?.('[polls] Poll expiration sweep failed:', error.message);
     } finally {
       running = false;
+      currentIntervalMs = active
+        ? baseIntervalMs
+        : Math.min(maxMs, currentIntervalMs * 2);
+      schedule();
     }
   };
 
   if (autoStart) void run();
-  const timer = setInterval(() => void run(), intervalMs);
-  timer.unref?.();
 
   return {
     run,
-    stop: () => clearInterval(timer),
+    stop: () => {
+      stopped = true;
+      if (timer) clearTimer(timer);
+      timer = null;
+    },
   };
 }
 
