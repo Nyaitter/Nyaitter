@@ -13,12 +13,21 @@ function pgAdapterWithChildren(childrenByParent) {
   const adapter = new PostgresAdapter({});
   adapter.pool = {
     async query(sql, params) {
-      assert.ok(String(sql).includes('reply_to = ANY'), 'walk 経路のクエリのはず: ' + sql);
+      const text = String(sql);
+      assert.ok(text.includes('reply_to'), 'walk 経路のクエリのはず: ' + sql);
       const rows = [];
-      for (const parentId of params[0]) {
-        for (const childId of childrenByParent.get(Number(parentId)) || []) {
-          rows.push({ reply_to: Number(parentId), id: childId });
+      if (Array.isArray(params[0])) {
+        const limit = Number(params[1]) || Infinity;
+        for (const parentId of params[0]) {
+          const children = [...(childrenByParent.get(Number(parentId)) || [])].sort((a, b) => a - b);
+          for (const childId of children.slice(0, limit)) {
+            rows.push({ reply_to: Number(parentId), id: childId });
+          }
         }
+      } else {
+        const [, limit, offset] = params;
+        const children = [...(childrenByParent.get(Number(params[0])) || [])].sort((a, b) => a - b);
+        for (const childId of children.slice(offset, offset + limit)) rows.push({ id: childId });
       }
       return { rows };
     },

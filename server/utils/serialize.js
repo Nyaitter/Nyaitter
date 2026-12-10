@@ -246,12 +246,12 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	for (const user of optionFromUsers || []) fromUsersById.set(Number(user.id), user);
 	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
 	// 軽量形の通知 brief はグループバッジを持たないため、バッジ取得を省きランクだけを付ける。
+	// バッジとランクの付与は対象ポストの可視性判定と独立しているため重ねる。
 	const light = isLightPayload();
-	if (light) {
-		await attachDisplayRanks(db, Array.from(fromUsersById.values()));
-	} else {
-		await attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
-	}
+	const badgesPromise = light
+		? attachDisplayRanks(db, Array.from(fromUsersById.values()))
+		: attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
+	badgesPromise.catch(() => {});
 	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
 
@@ -300,6 +300,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 			}
 		}));
 	}
+	await badgesPromise;
 
 	return normalizedNotifications.map((notification) => ({
 		id: notification.id,

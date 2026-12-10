@@ -5166,14 +5166,39 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		const viewerId = Number(currentUserId);
 		if (ids.length === 0 || !Number.isSafeInteger(viewerId) || viewerId <= 0) return [];
-		const { rows } = await this.pool.query(
-			`SELECT requested.post_id,
-				EXISTS (SELECT 1 FROM likes WHERE post_id = requested.post_id AND user_id = $2) AS liked_by_me,
-				EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = $2) AS starred_by_me
-			 FROM unnest($1::int[]) AS requested(post_id)`,
-			[ids, viewerId],
-		);
-		return rows;
+		const reactionCache = this._getPostReactionCache();
+		const byId = new Map();
+		const missingIds = [];
+		for (const id of ids) {
+			const cached = reactionCache?.get(`${id}:${viewerId}`);
+			if (cached) {
+				byId.set(id, {
+					post_id: id,
+					liked_by_me: Boolean(cached.liked),
+					starred_by_me: Boolean(cached.starred),
+				});
+			} else {
+				missingIds.push(id);
+			}
+		}
+		if (missingIds.length > 0) {
+			const { rows } = await this.pool.query(
+				`SELECT requested.post_id,
+					EXISTS (SELECT 1 FROM likes WHERE post_id = requested.post_id AND user_id = $2) AS liked_by_me,
+					EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = $2) AS starred_by_me
+				 FROM unnest($1::int[]) AS requested(post_id)`,
+				[missingIds, viewerId],
+			);
+			for (const row of rows) {
+				const id = Number(row.post_id);
+				byId.set(id, row);
+				reactionCache?.set(`${id}:${viewerId}`, {
+					liked: Boolean(row.liked_by_me),
+					starred: Boolean(row.starred_by_me),
+				});
+			}
+		}
+		return ids.map((id) => byId.get(id)).filter(Boolean);
 	}
 
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
@@ -6104,161 +6129,183 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 年齢近接ボーナス用に、閲覧者と候補の投稿者の推定年齢をまとめて引く。
 		// 列が無い旧 DB 等で失敗しても、おすすめ自体は止めない。
-		let viewerAgeEstimate = null;
-		let authorAgeEstimates = new Map();
-		if (isAgeFeaturesActive(appConfig.autoMod) && validViewerId != null && candidateRows.length > 0) {
-			try {
-				const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const { rows: ageRows } = await this.pool.query(
-					'SELECT id, age_estimate FROM users WHERE id = ANY($1::int[])',
-					[[validViewerId, ...authorIds]],
-				);
-				authorAgeEstimates = new Map((ageRows || []).filter((row) => row.age_estimate != null).map((row) => [Number(row.id), Number(row.age_estimate)]));
-				viewerAgeEstimate = authorAgeEstimates.get(validViewerId) ?? null;
-				authorAgeEstimates.delete(validViewerId);
-			} catch (err) {
-				console.warn('[recommendations] Postgres age lookup failed:', err?.message || err);
-				viewerAgeEstimate = null;
-				authorAgeEstimates = new Map();
+			const ageTask = (async () => {
+			let viewerAgeEstimate = null;
+			let authorAgeEstimates = new Map();
+				if (isAgeFeaturesActive(appConfig.autoMod) && validViewerId != null && candidateRows.length > 0) {
+				try {
+					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					const { rows: ageRows } = await this.pool.query(
+						'SELECT id, age_estimate FROM users WHERE id = ANY($1::int[])',
+						[[validViewerId, ...authorIds]],
+					);
+					authorAgeEstimates = new Map((ageRows || []).filter((row) => row.age_estimate != null).map((row) => [Number(row.id), Number(row.age_estimate)]));
+					viewerAgeEstimate = authorAgeEstimates.get(validViewerId) ?? null;
+					authorAgeEstimates.delete(validViewerId);
+				} catch (err) {
+					console.warn('[recommendations] Postgres age lookup failed:', err?.message || err);
+					viewerAgeEstimate = null;
+					authorAgeEstimates = new Map();
+				}
 			}
-		}
+			return { viewerAgeEstimate, authorAgeEstimates };
+		})();
 
 		// 信頼スコアが負の投稿者はおすすめで沈めるため、候補の投稿者の信頼スコアをまとめて引く。
 		// 失敗してもおすすめ自体は止めない。
-		let authorTrustScores = new Map();
-		if (candidateRows.length > 0) {
-			try {
-				const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const { rows: trustRows } = await this.pool.query(
-					'SELECT user_id, score FROM reputation_profiles WHERE dimension = $1 AND user_id = ANY($2::int[])',
-					['trust', authorIds],
-				);
-				authorTrustScores = new Map((trustRows || []).filter((row) => Number(row.score) < 0).map((row) => [Number(row.user_id), Math.max(-50, Number(row.score))]));
-			} catch (err) {
-				console.warn('[recommendations] Postgres trust lookup failed:', err?.message || err);
-				authorTrustScores = new Map();
+			const trustTask = (async () => {
+			let authorTrustScores = new Map();
+			if (candidateRows.length > 0) {
+				try {
+					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+						const { rows: trustRows } = await this.pool.query(
+						'SELECT user_id, score FROM reputation_profiles WHERE dimension = $1 AND user_id = ANY($2::int[])',
+						['trust', authorIds],
+					);
+					authorTrustScores = new Map((trustRows || []).filter((row) => Number(row.score) < 0).map((row) => [Number(row.user_id), Math.max(-50, Number(row.score))]));
+				} catch (err) {
+					console.warn('[recommendations] Postgres trust lookup failed:', err?.message || err);
+					authorTrustScores = new Map();
+				}
 			}
-		}
+			return authorTrustScores;
+		})();
 
 		// いいねの評価価値: 候補へのいいねを、付けた人の選択性で重み付けして合計する。
 		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
 		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。集計は候補の投稿に
 		// 対してだけ SQL 側で行う。失敗した場合は生カウントで採点する。
-		// 付けた人の90日いいね総数は利用者単位で60秒キャッシュし、未取得の分だけを
-		// 数える。総数は重みの近似にだけ使うため、60秒の遅れは並びに影響しない。
-		let likeWeights = new Map();
-		if (candidateRows.length > 0) {
-			try {
-				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				if (!this._likerTotalCache) this._likerTotalCache = new Map();
-				const likerTotalCache = this._likerTotalCache;
-				if (likerTotalCache.size > 20000) {
-					for (const [id, entry] of likerTotalCache) {
-						if (entry.expiresAt <= now) likerTotalCache.delete(id);
+			// 付けた人の90日いいね総数は利用者単位で10分キャッシュし、未取得の分だけを
+		// 数える。総数は重みの近似にだけ使うため、10分の遅れは並びに影響しない。
+		// 候補へのいいね自体は (post_id, user_id) の組を1回だけ引き、重み付けは
+		// 手元で合計する。組の件数は候補へのいいね総数で有界である。
+		const likeWeightsTask = (async () => {
+			let likeWeights = new Map();
+			if (candidateRows.length > 0) {
+				try {
+					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					if (!this._likerTotalCache) this._likerTotalCache = new Map();
+					const likerTotalCache = this._likerTotalCache;
+					if (likerTotalCache.size > 20000) {
+						for (const [id, entry] of likerTotalCache) {
+							if (entry.expiresAt <= now) likerTotalCache.delete(id);
+						}
 					}
-				}
-				const { rows: likerRows } = await this.pool.query(
-					'SELECT DISTINCT user_id FROM likes WHERE post_id = ANY($1::int[])',
-					[postIds],
-				);
-				const likerIds = (likerRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0);
-				const totals = new Map();
-				const missingIds = [];
-				for (const id of likerIds) {
-					const entry = likerTotalCache.get(id);
-					if (entry && entry.expiresAt > now) totals.set(id, entry.total);
-					else missingIds.push(id);
-				}
-				if (missingIds.length > 0) {
-					const { rows: countRows } = await this.pool.query(
-						`SELECT k.user_id, (SELECT COUNT(*) FROM likes l
-						   WHERE l.user_id = k.user_id AND l.created_at > NOW() - INTERVAL '90 days')::float AS total
-						 FROM unnest($1::int[]) AS k(user_id)`,
-						[missingIds],
+					const { rows: likeRows } = await this.pool.query(
+						'SELECT post_id, user_id FROM likes WHERE post_id = ANY($1::int[])',
+						[postIds],
 					);
-					const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
-					for (const id of missingIds) {
-						const total = fetched.get(id) || 0;
-						likerTotalCache.set(id, { total, expiresAt: now + 60000 });
-						totals.set(id, total);
+					const likerIds = [...new Set((likeRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					const totals = new Map();
+					const missingIds = [];
+					for (const id of likerIds) {
+						const entry = likerTotalCache.get(id);
+						if (entry && entry.expiresAt > now) totals.set(id, entry.total);
+						else missingIds.push(id);
 					}
+					if (missingIds.length > 0) {
+						const { rows: countRows } = await this.pool.query(
+							`SELECT user_id, COUNT(*)::float AS total
+							 FROM likes
+							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '90 days'
+							 GROUP BY user_id`,
+							[missingIds],
+					);
+						const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
+						for (const id of missingIds) {
+							const total = fetched.get(id) || 0;
+							likerTotalCache.set(id, { total, expiresAt: now + 600000 });
+							totals.set(id, total);
+						}
+					}
+					likeWeights = new Map();
+					for (const row of likeRows || []) {
+						const postId = Number(row.post_id);
+						const total = totals.get(Number(row.user_id)) || 0;
+						const weight = 0.1 + 0.9 / (1 + Math.log(1 + total));
+						likeWeights.set(postId, (likeWeights.get(postId) || 0) + weight);
+					}
+				} catch (err) {
+					console.warn('[recommendations] Postgres like weight lookup failed:', err?.message || err);
+					likeWeights = new Map();
 				}
-				const { rows: weightRows } = await this.pool.query(
-					`WITH recent_counts AS (
-					   SELECT unnest($2::int[]) AS user_id, unnest($3::float[]) AS total
-					 )
-					 SELECT l.post_id,
-					        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(c.total, 0))))::float AS weighted_likes
-					 FROM likes l LEFT JOIN recent_counts c ON c.user_id = l.user_id
-					 WHERE l.post_id = ANY($1::int[])
-					 GROUP BY l.post_id`,
-					[postIds, likerIds, likerIds.map((id) => totals.get(id) || 0)],
-				);
-				likeWeights = new Map((weightRows || []).map((row) => [Number(row.post_id), Number(row.weighted_likes)]));
-			} catch (err) {
-				console.warn('[recommendations] Postgres like weight lookup failed:', err?.message || err);
-				likeWeights = new Map();
 			}
-		}
+			return likeWeights;
+		})();
 
 		// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
 		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
-		let viewedPostIds = new Set();
-		if (validViewerId != null && candidateRows.length > 0) {
-			try {
-				const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const { rows: viewRows } = await this.pool.query(
-					'SELECT post_id FROM post_impressions WHERE user_id = $1 AND kind = $2 AND post_id = ANY($3::int[])',
-					[validViewerId, 'view', postIds],
-				);
-				viewedPostIds = new Set((viewRows || []).map((row) => Number(row.post_id)));
-			} catch (err) {
-				console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
-				viewedPostIds = new Set();
+			const viewedTask = (async () => {
+			let viewedPostIds = new Set();
+			if (validViewerId != null && candidateRows.length > 0) {
+				try {
+					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					const { rows: viewRows } = await this.pool.query(
+						'SELECT post_id FROM post_impressions WHERE user_id = $1 AND kind = $2 AND post_id = ANY($3::int[])',
+						[validViewerId, 'view', postIds],
+					);
+					viewedPostIds = new Set((viewRows || []).map((row) => Number(row.post_id)));
+				} catch (err) {
+					console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
+					viewedPostIds = new Set();
+				}
 			}
-		}
+			return viewedPostIds;
+		})();
 
 		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
 		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
 		// 集計は著者単位で60秒キャッシュし、未取得の著者だけを引く。露出数は
 		// 発見枠の割り引きにだけ使う近似値で、60秒の遅れは並びに影響しない。
-		let authorExposureCounts = new Map();
-		if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
-			try {
-				if (!this._authorExposureCache) this._authorExposureCache = new Map();
-				const exposureCache = this._authorExposureCache;
-				if (exposureCache.size > 5000) {
-					for (const [id, entry] of exposureCache) {
-						if (entry.expiresAt <= now) exposureCache.delete(id);
+			const exposureTask = (async () => {
+			let authorExposureCounts = new Map();
+			if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
+				try {
+					if (!this._authorExposureCache) this._authorExposureCache = new Map();
+					const exposureCache = this._authorExposureCache;
+					if (exposureCache.size > 5000) {
+						for (const [id, entry] of exposureCache) {
+							if (entry.expiresAt <= now) exposureCache.delete(id);
+						}
 					}
-				}
-				const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const missingIds = [];
-				for (const id of authorIds) {
-					const entry = exposureCache.get(id);
-					if (entry && entry.expiresAt > now) authorExposureCounts.set(id, entry.views);
-					else missingIds.push(id);
-				}
-				if (missingIds.length > 0) {
-					const { rows: exposureRows } = await this.pool.query(
-						`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
-						 FROM posts
-						 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
-						 GROUP BY user_id`,
-						[missingIds],
-					);
-					const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
-					for (const id of missingIds) {
-						const views = fetched.get(id) || 0;
-						exposureCache.set(id, { views, expiresAt: now + 60000 });
-						authorExposureCounts.set(id, views);
+					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					const missingIds = [];
+					for (const id of authorIds) {
+						const entry = exposureCache.get(id);
+						if (entry && entry.expiresAt > now) authorExposureCounts.set(id, entry.views);
+						else missingIds.push(id);
 					}
+					if (missingIds.length > 0) {
+						const { rows: exposureRows } = await this.pool.query(
+							`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
+							 FROM posts
+							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
+							 GROUP BY user_id`,
+							[missingIds],
+						);
+						const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+						for (const id of missingIds) {
+							const views = fetched.get(id) || 0;
+							exposureCache.set(id, { views, expiresAt: now + 60000 });
+							authorExposureCounts.set(id, views);
+						}
+					}
+				} catch (err) {
+					console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
+					authorExposureCounts = new Map();
 				}
-			} catch (err) {
-				console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
-				authorExposureCounts = new Map();
 			}
-		}
+			return authorExposureCounts;
+		})();
+
+			// 候補が揃った後の付随取得は互いに独立なので並行に進める。
+		const [
+			{ viewerAgeEstimate, authorAgeEstimates },
+			authorTrustScores,
+			likeWeights,
+			viewedPostIds,
+			authorExposureCounts,
+		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, exposureTask]);
 
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
 		// 親和性は投稿の経過時間でも割り引く（半減期48時間）。一致だけで古い投稿が
@@ -6774,34 +6821,59 @@ class PostgresAdapter extends DatabaseAdapter {
 		const rootId = Number(parentPostId);
 		const want = normalizedOffset + normalizedLimit + 1;
 		const ids = [];
-		// 子リストは親ごとにまとめて取り、id 順に並べ替えて使う。
+		// 子リストは親ごとに、走査で要る上限までだけ id 順に取る。
+		// 上限に達した親は、実際に辿り切ったときだけ続きを取り直す。
 		const childCache = new Map();
 		const fetchChildren = async (parentIds) => {
 			const targets = parentIds.filter((id) => !childCache.has(id));
 			if (targets.length === 0) return;
 			const { rows } = await this.pool.query(
-				'SELECT reply_to, id FROM posts WHERE reply_to = ANY($1::int[])',
-				[targets],
+				`SELECT a.reply_to, c.id
+				 FROM unnest($1::int[]) AS a(reply_to)
+				 JOIN LATERAL (
+					SELECT id FROM posts WHERE reply_to = a.reply_to ORDER BY id ASC LIMIT $2
+				 ) c ON TRUE`,
+				[targets, want],
 			);
-			for (const id of targets) childCache.set(id, []);
-			for (const row of rows) childCache.get(Number(row.reply_to)).push(Number(row.id));
-			for (const id of targets) childCache.get(id).sort((a, b) => a - b);
+			for (const id of targets) childCache.set(id, { ids: [], complete: true });
+			for (const row of rows) childCache.get(Number(row.reply_to)).ids.push(Number(row.id));
+			for (const id of targets) {
+				const entry = childCache.get(id);
+				entry.ids.sort((a, b) => a - b);
+				entry.complete = entry.ids.length < want;
+			}
+		};
+		const fetchMoreChildren = async (id) => {
+			const entry = childCache.get(id);
+			const { rows } = await this.pool.query(
+				'SELECT id FROM posts WHERE reply_to = $1 ORDER BY id ASC LIMIT $2 OFFSET $3',
+				[id, want, entry.ids.length],
+			);
+			for (const row of rows) entry.ids.push(Number(row.id));
+			entry.complete = rows.length < want;
+			return rows.length;
 		};
 		// 深さ優先の前順走査。子は id 順、祖先と重なる子は辿らない。
 		const visit = async (id, depth, path) => {
 			if (ids.length >= want) return;
 			await fetchChildren([id]);
-			const children = childCache.get(id);
-			for (let i = 0; i < children.length; i++) {
-				if (ids.length >= want) return;
-				// 辿る可能性のある範囲の兄弟だけ子リストを先読みする。
-				if (i % 64 === 0) await fetchChildren(children.slice(i, i + 64));
-				const childId = children[i];
-				if (path.has(childId)) continue;
-				ids.push(childId);
-				path.add(childId);
-				await visit(childId, depth + 1, path);
-				path.delete(childId);
+			const entry = childCache.get(id);
+			let i = 0;
+			while (true) {
+				while (i < entry.ids.length) {
+					if (ids.length >= want) return;
+					// 辿る可能性のある範囲の兄弟だけ子リストを先読みする。
+					if (i % 64 === 0) await fetchChildren(entry.ids.slice(i, i + 64));
+					const childId = entry.ids[i];
+					i += 1;
+					if (path.has(childId)) continue;
+					ids.push(childId);
+					path.add(childId);
+					await visit(childId, depth + 1, path);
+					path.delete(childId);
+				}
+				if (entry.complete || ids.length >= want) return;
+				if (await fetchMoreChildren(id) === 0) return;
 			}
 		};
 		await visit(rootId, 0, new Set());
@@ -10872,11 +10944,20 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		if (noteRows.length === 0) return byPost;
 		const noteIds = noteRows.map((r) => Number(r.id));
-		const tags = await this._reasonTagsForNotes(noteIds);
-		const { rows: aggRows } = await this.pool.query(
-			'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
-			[noteIds],
-		);
+		const [tags, aggResult, myResult] = await Promise.all([
+			this._reasonTagsForNotes(noteIds),
+			this.pool.query(
+				'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
+				[noteIds],
+			),
+			currentUserId != null
+				? this.pool.query(
+					'SELECT note_id, helpful FROM note_ratings WHERE note_id = ANY($1::int[]) AND user_id = $2',
+					[noteIds, Number(currentUserId)],
+				)
+				: Promise.resolve({ rows: [] }),
+		]);
+		const aggRows = aggResult.rows;
 		const byNote = new Map();
 		for (const id of noteIds) byNote.set(id, { helpfulCount: 0, totalRatingCount: 0, myRating: null });
 		for (const rr of aggRows) {
@@ -10885,15 +10966,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			entry.totalRatingCount = Number(rr.total) || 0;
 			entry.helpfulCount = Number(rr.helpful) || 0;
 		}
-		if (currentUserId != null) {
-			const { rows: myRows } = await this.pool.query(
-				'SELECT note_id, helpful FROM note_ratings WHERE note_id = ANY($1::int[]) AND user_id = $2',
-				[noteIds, Number(currentUserId)],
-			);
-			for (const rr of myRows) {
-				const entry = byNote.get(Number(rr.note_id));
-				if (entry) entry.myRating = Boolean(rr.helpful);
-			}
+		for (const rr of myResult.rows) {
+			const entry = byNote.get(Number(rr.note_id));
+			if (entry) entry.myRating = Boolean(rr.helpful);
 		}
 		const formatted = await Promise.all(noteRows.map((r) => this._formatNote(r, byNote.get(Number(r.id)), tags, currentUserId)));
 		for (let i = 0; i < noteRows.length; i += 1) {

@@ -2392,13 +2392,18 @@ class D1Adapter extends DatabaseAdapter {
 			: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
 		// 直近窓を広めに取得し、採点は Node.js 側の共通ユーティリティへ一本化する。
 		const windowSize = Math.min(800, Math.max(240, normalizedLimit * 8));
-		const candidatePage = await this._read(this._query('/posts/recommended/candidates', {
+		// 候補取得と閲覧者プロファイルは独立しているため重ねる。
+		const candidatePromise = this._read(this._query('/posts/recommended/candidates', {
 			viewerId: viewerId == null ? null : requireId(viewerId, 'viewerId'),
 			limit: windowSize,
 			offset: (decodedCursor || (beforeId != null && Number(beforeId) > 0)) ? 0 : this._offset(offset),
 			beforeId: beforeId == null ? null : requireId(beforeId, 'beforeId', 1),
 			cursor: decodedCursor ? encodePostCursor(decodedCursor) : (cursor || null),
 		}), { cacheSeconds: 0 });
+		const profilePromise = viewerId != null
+			? this._read(`/users/${requireId(viewerId, 'viewerId')}/recommendation-profile`, { cacheSeconds: 30 }).catch(() => null)
+			: Promise.resolve(null);
+		const [candidatePage, profile] = await Promise.all([candidatePromise, profilePromise]);
 
 		const candidates = Array.isArray(candidatePage?.posts) ? candidatePage.posts : [];
 		let keywordProfile = new Map();
@@ -2414,10 +2419,6 @@ class D1Adapter extends DatabaseAdapter {
 		let authorAgeEstimates = new Map();
 
 		if (viewerId != null) {
-			const profile = await this._read(
-				`/users/${requireId(viewerId, 'viewerId')}/recommendation-profile`,
-				{ cacheSeconds: 30 },
-			).catch(() => null);
 			if (profile) {
 				keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
 				genreProfile = buildAffinityProfile(
@@ -2441,10 +2442,12 @@ class D1Adapter extends DatabaseAdapter {
 			}
 		}
 
-		if (isAgeFeaturesActive(appConfig.autoMod) && viewerId != null && candidates.length > 0) {
+		// 年齢と信頼スコアの取得は互いに独立しているため重ねる。
+		const candidateAuthorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const ageTask = (async () => {
+			if (!isAgeFeaturesActive(appConfig.autoMod) || viewerId == null || candidates.length === 0) return;
 			try {
-				const authorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				authorAgeEstimates = await this.getUserAgeEstimatesByIds([Number(viewerId), ...authorIds]);
+				authorAgeEstimates = await this.getUserAgeEstimatesByIds([Number(viewerId), ...candidateAuthorIds]);
 				viewerAgeEstimate = authorAgeEstimates.get(Number(viewerId)) ?? null;
 				authorAgeEstimates.delete(Number(viewerId));
 			} catch (err) {
@@ -2452,13 +2455,12 @@ class D1Adapter extends DatabaseAdapter {
 				viewerAgeEstimate = null;
 				authorAgeEstimates = new Map();
 			}
-		}
-
+		})();
 		let authorTrustScores = new Map();
-		if (candidates.length > 0) {
+		const trustTask = (async () => {
+			if (candidates.length === 0) return;
 			try {
-				const authorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const profiles = await this.getReputationProfiles(authorIds);
+				const profiles = await this.getReputationProfiles(candidateAuthorIds);
 				for (const [id, profile] of Object.entries(profiles || {})) {
 					const score = Number(profile?.trust?.score);
 					if (Number.isFinite(score) && score < 0) authorTrustScores.set(Number(id), Math.max(-50, score));
@@ -2467,7 +2469,8 @@ class D1Adapter extends DatabaseAdapter {
 				console.warn('[recommendations] D1 trust lookup failed:', err?.message || err);
 				authorTrustScores = new Map();
 			}
-		}
+		})();
+		await Promise.all([ageTask, trustTask]);
 
 		const scored = scoreRecommendedPosts(candidates, {
 			viewerId: viewerId == null ? null : Number(viewerId),

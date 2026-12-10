@@ -163,21 +163,29 @@ async function fetchExistingUserIds(db, ids) {
 async function syncParentPostMetrics(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
-  // 返信先とリポスト先の集計は独立しているため重ねる。
-  const syncOne = async (targetId, countFn, key) => {
-    if (!targetId || typeof countFn !== 'function') return;
-    try {
-      const count = await countFn(targetId);
-      timelineCacheManager.updatePostMetrics(targetId, { [key]: count, [key === 'reply_count' ? 'replyCount' : 'repostCount']: count });
-      context.realtime?.publishPostMetrics?.(targetId, { [key]: count });
-    } catch (error) {
-      console.warn('[post-actions] parent metrics sync failed:', error.message);
+  const targets = [];
+  if (replyTo) targets.push({ targetId: replyTo, key: 'reply_count', camelKey: 'replyCount' });
+  if (repostTo) targets.push({ targetId: repostTo, key: 'repost_count', camelKey: 'repostCount' });
+  if (targets.length === 0) return;
+  // カウンタ列の現在値をまとめて読み、全件数え直しをしない。
+  // 返信数とリポスト数は投稿本体の表示と同じカウンタに揃える。
+  try {
+    if (typeof context.db.getPostMetricsBatch === 'function') {
+      const metrics = await context.db.getPostMetricsBatch([...new Set(targets.map((t) => t.targetId))]);
+      const byId = new Map((metrics || []).map((metric) => [Number(metric?.post_id ?? metric?.postId), metric]));
+      for (const { targetId, key, camelKey } of targets) {
+        const metric = byId.get(targetId);
+        if (!metric || metric[key] == null) continue;
+        const count = Math.max(0, Number(metric[key]) || 0);
+        timelineCacheManager.updatePostMetrics(targetId, { [key]: count, [camelKey]: count });
+        context.realtime?.publishPostMetrics?.(targetId, { [key]: count });
+      }
+      return;
     }
-  };
-  await Promise.all([
-    syncOne(replyTo, context.db.getReplyCount?.bind(context.db), 'reply_count'),
-    syncOne(repostTo, context.db.getRepostCount?.bind(context.db), 'repost_count'),
-  ]);
+    throw new Error('getPostMetricsBatch is unavailable');
+  } catch (error) {
+    console.warn('[post-actions] parent metrics sync failed:', error.message);
+  }
 }
 
 function publishNewPostReply(context, post) {
