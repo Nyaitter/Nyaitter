@@ -3,9 +3,10 @@
 const crypto = require('crypto');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { hasBlockedDmMember } = require('./DmVisibilityService');
-const { hasBlockRelationship } = require('../utils/blockRelationship');
+const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
+const { normalizeBlockList } = require('../utils/blockList');
 const { normalizeSpaceId, isActiveGroupMember } = require('./SpaceService');
-const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
+const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 
 const STAGE_RECOVERY_RETRY_MS = 30000;
 const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
@@ -33,7 +34,9 @@ function stagePayload(space) {
     };
 }
 
-async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, prefetchedSpace = null, prefetchedBlockedIds = null } = {}) {
+// prefetchedGroupIds / prefetchedJoinedSpaceIds は「所属している」ことの
+// 確定情報だけを渡す。集合に無い場合は従来どおり DB で確認する。
+async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, prefetchedSpace = null, prefetchedBlockedIds = null, prefetchedGroupIds = null, prefetchedJoinedSpaceIds = null, prefetchedDm = undefined, prefetchedBlockedMember = null } = {}) {
     if (!id || String(id).length > 128) fail(400, '通話IDが正しくありません。');
     if (kind === 'stage') {
         if (!normalizeSpaceId(id)) fail(404, 'ステージが見つかりません。');
@@ -49,8 +52,8 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
         } else {
             if (stage.owner_id !== numericUserId && stage.visibility !== 'public') {
                 const allowed = stage.visibility === 'group'
-                    ? await isActiveGroupMember(db, stage.group_id, numericUserId)
-                    : Boolean(await db.getSpaceMember(id, numericUserId));
+                    ? (prefetchedGroupIds?.has(String(stage.group_id)) || await isActiveGroupMember(db, stage.group_id, numericUserId))
+                    : (prefetchedJoinedSpaceIds?.has(String(id)) || Boolean(await db.getSpaceMember(id, numericUserId)));
                 if (!allowed) fail(403, '参加権限がありません。');
             }
             if (stage.owner_id !== numericUserId) {
@@ -65,13 +68,18 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
             role: isGuest ? 'audience' : stage.owner_id === numericUserId ? 'host' : (stage.speaker_ids || []).map(Number).includes(numericUserId) ? 'speaker' : 'audience', guest: isGuest, stage };
     }
     if (kind === 'dm') {
-        const dm = typeof db.getGroupDmWindowMeta === 'function'
-            ? await db.getGroupDmWindowMeta(id, { forCall: true })
-            : await db.getGroupDm(id);
+        const dm = prefetchedDm !== undefined
+            ? prefetchedDm
+            : typeof db.getGroupDmWindowMeta === 'function'
+                ? await db.getGroupDmWindowMeta(id, { forCall: true })
+                : await db.getGroupDm(id);
         if (!dm || !dm.member?.map(Number).includes(userId)) fail(403, 'このメッセージの通話には参加できません。');
         const accepted = dm.accepted ?? dm.unread?._accepted ?? dm.member;
         if (!accepted.map(Number).includes(userId)) fail(403, 'メッセージへの招待を承諾してから通話してください。');
-        if (await hasBlockedDmMember(db, userId, dm.member)) fail(403, 'ブロック関係のあるメッセージでは通話できません。');
+        const blockedMember = prefetchedBlockedMember !== null
+            ? prefetchedBlockedMember
+            : await hasBlockedDmMember(db, userId, dm.member);
+        if (blockedMember) fail(403, 'ブロック関係のあるメッセージでは通話できません。');
         return { kind, id, title: dm.title || 'メッセージの通話', role: 'member', dm };
     }
     fail(400, '通話の種類が正しくありません。');
@@ -383,10 +391,8 @@ class CallService {
                     content: '不在着信がありました。', created_at: new Date().toISOString() };
                 const appended = await db.appendToGroupDm(session.dmId, msg, session.callerId);
                 const members = (appended?.member?.length ? appended.member : [...session.notified, session.callerId]).map(Number);
-                for (const uid of members) {
-                    this.realtime.publishDmMessage(uid, session.dmId, msg, session.sender);
-                    await this.realtime.publishDmUnreadCount(uid, db);
-                }
+                for (const uid of members) this.realtime.publishDmMessage(uid, session.dmId, msg, session.sender);
+                await Promise.all(members.map((uid) => this.realtime.publishDmUnreadCount(uid, db)));
             } catch (error) {
                 console.warn('[calls] missed call record failed:', error.message);
             }
@@ -438,10 +444,33 @@ class CallService {
         await this.syncStagePresence(id, space);
         const room = this.rooms.get(key);
         if (!room) return;
-        let stageStatus = null;
-        for (const [uid, entry] of room) {
+        // スペース本体と所有者とのブロック関係は参加者全員で共通なので1回だけ引く。
+        // 参加者ごとの判定は並行に行い、部屋への反映は従来の順序で行う。
+        const db = this.getDb();
+        const entries = [...room.entries()];
+        const blockedParticipantIds = await findBlockedTargetIds(
+            db, stage.owner_id, entries.map(([uid]) => uid).filter((uid) => typeof uid === 'number'),
+        ).catch(() => null);
+        const results = await Promise.all(entries.map(async ([uid, entry]) => {
             try {
-                const info = await authorizeRoom(this.getDb(), 'stage', id, uid, { joining: true, guestStageId: entry.guestStageId });
+                const info = await authorizeRoom(db, 'stage', id, uid, {
+                    joining: true,
+                    guestStageId: entry.guestStageId,
+                    prefetchedSpace: space,
+                    prefetchedBlockedIds: blockedParticipantIds
+                        ? (blockedParticipantIds.has(Number(uid)) ? new Set([stage.owner_id]) : new Set())
+                        : null,
+                });
+                return { uid, entry, info };
+            } catch (error) {
+                return { uid, entry, error };
+            }
+        }));
+        let stageStatus = null;
+        for (const { uid, entry, info, error } of results) {
+            if (room.get(uid) !== entry) continue;
+            try {
+                if (error) throw error;
                 stageStatus = info.stage.status;
                 if (info.role === 'audience' && entry.screenStreamId) {
                     entry.screenStreamId = null;
@@ -471,13 +500,49 @@ class CallService {
         const key = `dm:${id}`;
         const room = this.rooms.get(key);
         if (!room) return;
-        for (const [uid, entry] of room) {
-            try { await authorizeRoom(this.getDb(), 'dm', String(id), uid); }
-            catch (error) {
-                if (!error.statusCode) throw error;
-                this.send(entry.socket, { type: 'call:ended', room: key, message: 'メッセージの参加権限が変更されたため通話から退出しました。' });
-                room.delete(uid);
+        // 会話本体とメンバーのブロック関係は参加者全員で共通なので1回だけ引く。
+        const db = this.getDb();
+        const dm = typeof db.getGroupDmWindowMeta === 'function'
+            ? await db.getGroupDmWindowMeta(String(id), { forCall: true })
+            : await db.getGroupDm(String(id));
+        let blockedByUserId = null;
+        if (dm?.member?.length && typeof db.getUsersByIds === 'function') {
+            try {
+                const memberIds = [...new Set(dm.member.map(Number).filter(Number.isInteger))];
+                const users = await db.getUsersByIds(memberIds);
+                const usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
+                if (memberIds.every((memberId) => usersById.has(memberId))) {
+                    const blockSets = new Map(memberIds.map((memberId) => [
+                        memberId,
+                        new Set(normalizeBlockList(usersById.get(memberId)?.block, memberId)),
+                    ]));
+                    blockedByUserId = new Map(memberIds.map((memberId) => [
+                        memberId,
+                        memberIds.some((otherId) => otherId !== memberId
+                            && (blockSets.get(memberId).has(otherId) || blockSets.get(otherId).has(memberId))),
+                    ]));
+                }
+            } catch (_) {
+                blockedByUserId = null;
             }
+        }
+        const entries = [...room.entries()];
+        const results = await Promise.all(entries.map(async ([uid, entry]) => {
+            try {
+                await authorizeRoom(db, 'dm', String(id), uid, {
+                    prefetchedDm: dm,
+                    prefetchedBlockedMember: blockedByUserId ? Boolean(blockedByUserId.get(Number(uid))) : null,
+                });
+                return { uid, entry };
+            } catch (error) {
+                return { uid, entry, error };
+            }
+        }));
+        for (const { uid, entry, error } of results) {
+            if (!error || room.get(uid) !== entry) continue;
+            if (!error.statusCode) throw error;
+            this.send(entry.socket, { type: 'call:ended', room: key, message: 'メッセージの参加権限が変更されたため通話から退出しました。' });
+            room.delete(uid);
         }
         if (!room.size) { this.rooms.delete(key); this.finalizeDmCall(key); }
         else await this.publishRoster(key);
@@ -586,15 +651,15 @@ class CallService {
                 const callType = info.dm.member.length > 2 ? 'group_call' : 'dm_call';
                 await attachDisplayRanks(db, [user]);
                 const sender = { id: userId, name: user?.name || '', display_ranks: publicDisplayRanks(user) };
-                for (const uid of accepted.map(Number)) {
-                    this.realtime.publishDmMessage(uid, id, msg, sender);
-                    await this.realtime.publishDmUnreadCount(uid, db);
-                    if (uid === userId) continue;
-                    try {
-                        await createNotificationIfAllowed(db, { userId: uid, type: callType, fromUserId: userId, target: { kind: 'dm', id } });
-                    } catch (error) {
-                        console.warn('[calls] call notification delivery failed:', error.message);
-                    }
+                const acceptedIds = accepted.map(Number);
+                for (const uid of acceptedIds) this.realtime.publishDmMessage(uid, id, msg, sender);
+                await Promise.all(acceptedIds.map((uid) => this.realtime.publishDmUnreadCount(uid, db)));
+                try {
+                    await createNotificationsIfAllowed(db, acceptedIds
+                        .filter((uid) => uid !== userId)
+                        .map((uid) => ({ userId: uid, type: callType, fromUserId: userId, target: { kind: 'dm', id } })));
+                } catch (error) {
+                    console.warn('[calls] call notification delivery failed:', error.message);
                 }
                 this.dmCallSessions.set(key, {
                     dmId: id, callerId: userId, sender,

@@ -525,17 +525,17 @@ router.post({
     if (targetIds.some((userId) => !usersById.has(userId))) {
       return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
     }
-    const invited = [];
-    for (const userId of targetIds) {
+    const realtime = req.app.locals.realtime;
+    const inviteResults = await Promise.all(targetIds.map(async (userId) => {
       const existing = await db.getConnectParticipant(instance.id, userId);
-      if (existing) continue;
+      if (existing) return null;
       await db.createConnectParticipant({ instanceId: instance.id, userId, role: 'invited' });
-      invited.push(userId);
-      const realtime = req.app.locals.realtime;
       if (realtime?.sendToUser) {
         realtime.sendToUser(userId, { type: 'connect_invited', instance_id: instance.id, from_user_id: req.user.id });
       }
-    }
+      return userId;
+    }));
+    const invited = inviteResults.filter((userId) => userId !== null);
     res.status(201).json({ invited });
   } catch (error) {
     errorResponse(res, error, 'invite error');
