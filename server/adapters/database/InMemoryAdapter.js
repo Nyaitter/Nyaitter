@@ -4742,6 +4742,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return record ? { ...record } : null;
 	}
 
+	async getDmKeyProofState(userId, sessionHash) {
+		const record = this.dmE2EKeys.get(Number(userId));
+		const state = this.dmE2ESessionState.get(`${Number(userId)}:${String(sessionHash)}`);
+		return {
+			configured: Boolean(record?.wrapped_private_key),
+			version: Number(record?.version || 0),
+			proved_version: Number(state?.proved_version || 0),
+		};
+	}
+
 	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
 		const record = this._dmUnlockStateRecord(userId, sessionHash);
 		record.pending_verifier = pending_verifier == null ? null : String(pending_verifier);
@@ -4793,6 +4803,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		return { current_version: currentVersion, versions: versionList, mine };
+	}
+
+	async getDmConversationKeyCurrent(dmId) {
+		const id = String(dmId);
+		let currentVersion = 0;
+		let memberIds = [];
+		for (const record of this.dmConversationKeys.values()) {
+			if (record.dm_id !== id) continue;
+			if (record.version > currentVersion) {
+				currentVersion = record.version;
+				memberIds = [record.user_id];
+			} else if (record.version === currentVersion) {
+				memberIds.push(record.user_id);
+			}
+		}
+		memberIds.sort((a, b) => a - b);
+		return { current_version: currentVersion, member_ids: memberIds };
 	}
 
 	async getDmConversationKey(dmId, version, userId) {

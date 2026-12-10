@@ -522,3 +522,78 @@ test('同じ正解の証明を並行に送っても成功するのは1つだけ'
   const rotated = await call('POST', '/dm/keys/challenge', winnerToken, { challenge: b64('r', 80) });
   assert.equal(rotated.status, 200);
 });
+
+test('証明状態と現在の会話鍵だけの取得が従来の取得と一致する', async () => {
+  const fresh = new InMemoryAdapter();
+  assert.deepEqual(await fresh.getDmKeyProofState(1, 'hash'), {
+    configured: false, version: 0, proved_version: 0,
+  });
+  assert.deepEqual(await fresh.getDmConversationKeyCurrent('none'), {
+    current_version: 0, member_ids: [],
+  });
+  await fresh.setDmKeyMaterial(1, {
+    publicKey: b64('P', 100), wrappedPrivateKey: b64('w', 120), salt: b64('s', 22),
+    challenge: b64('c', 80), verifier: b64('v', 43),
+    kdfParams: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 1200000 },
+  });
+  await fresh.markDmProved(1, 'hash', 1);
+  assert.deepEqual(await fresh.getDmKeyProofState(1, 'hash'), {
+    configured: true, version: 1, proved_version: 1,
+  });
+  assert.deepEqual(await fresh.getDmKeyProofState(1, 'other'), {
+    configured: true, version: 1, proved_version: 0,
+  });
+  const entry = (userId) => ({
+    userId, wrappedKey: b64('k', 80), wrapperPublicKey: b64('P', 100),
+    recipientPublicKey: b64('R', 100),
+  });
+  await fresh.setDmConversationKeys('dm-x', 1, [entry(2), entry(1)], { createVersion: true });
+  await fresh.setDmConversationKeys('dm-x', 2, [entry(3), entry(1)], { createVersion: true });
+  await fresh.setDmConversationKeys('dm-y', 5, [entry(9)], { createVersion: true });
+  assert.deepEqual(await fresh.getDmConversationKeyCurrent('dm-x'), {
+    current_version: 2, member_ids: [1, 3],
+  });
+  const state = await fresh.getDmConversationKeyState('dm-x', 1);
+  assert.equal(state.current_version, 2);
+  assert.deepEqual(
+    state.versions.at(-1).members.map((member) => member.user_id).sort((a, b) => a - b),
+    [1, 3],
+  );
+});
+
+test('D1 経路でも受信者の公開鍵が落ちず、軽量取得は旧応答からも組み立てられる', async () => {
+  const D1Adapter = require('../adapters/database/d1/D1Adapter');
+  const adapter = Object.create(D1Adapter.prototype);
+  let written = null;
+  adapter._write = async (path, body) => { written = { path, body }; return { created: true }; };
+  await adapter.setDmConversationKeys('dm-x', 1, [{
+    userId: 2, wrappedKey: b64('k', 80), wrapperPublicKey: b64('P', 100),
+    recipientPublicKey: b64('R', 100),
+  }], { createVersion: true, createdBy: 1 });
+  assert.equal(written.body.entries[0].recipientPublicKey, b64('R', 100));
+
+  adapter._read = async () => ({ wrapped_private_key: b64('w', 120), version: 3 });
+  adapter.getDmUnlockState = async () => ({ proved_version: 3 });
+  assert.deepEqual(await adapter.getDmKeyProofState(1, 'hash'), {
+    configured: true, version: 3, proved_version: 3,
+  });
+  adapter._read = async () => ({ configured: true, version: 3, proved_version: 2 });
+  assert.deepEqual(await adapter.getDmKeyProofState(1, 'hash'), {
+    configured: true, version: 3, proved_version: 2,
+  });
+  adapter._read = async () => ({
+    current_version: 2,
+    versions: [
+      { version: 1, members: [{ user_id: 1 }] },
+      { version: 2, members: [{ user_id: 1 }, { user_id: 3 }] },
+    ],
+    mine: null,
+  });
+  assert.deepEqual(await adapter.getDmConversationKeyCurrent('dm-x'), {
+    current_version: 2, member_ids: [1, 3],
+  });
+  adapter._read = async () => ({ current_version: 2, member_ids: [1, 3] });
+  assert.deepEqual(await adapter.getDmConversationKeyCurrent('dm-x'), {
+    current_version: 2, member_ids: [1, 3],
+  });
+});

@@ -6039,6 +6039,22 @@ export default {
 			if (method === 'GET' && pathname === '/dm-e2e-keys/material') {
 				const userId = Number(url.searchParams.get('user_id'));
 				if (!Number.isInteger(userId) || userId < 0) return badRequest('user_id is required');
+				if (url.searchParams.has('proof_session_hash')) {
+					const row = await db.prepare(
+						`SELECT k.wrapped_private_key IS NOT NULL AS configured,
+						        COALESCE(k.version, 0) AS version,
+						        COALESCE(s.proved_version, 0) AS proved_version
+						 FROM (SELECT ? AS user_id) u
+						 LEFT JOIN dm_e2e_keys k ON k.user_id = u.user_id
+						 LEFT JOIN dm_e2e_session_state s
+						   ON s.user_id = u.user_id AND s.session_hash = ?`,
+					).bind(userId, String(url.searchParams.get('proof_session_hash'))).first();
+					return json({
+						configured: Number(row?.configured || 0) === 1,
+						version: Number(row?.version || 0),
+						proved_version: Number(row?.proved_version || 0),
+					});
+				}
 				const row = await db.prepare(
 					'SELECT user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, prev_verifier, rotation_expires_at FROM dm_e2e_keys WHERE user_id = ?',
 				).bind(userId).first();
@@ -6211,6 +6227,18 @@ export default {
 				const dmId = String(url.searchParams.get('dm_id') || '');
 				const userId = Number(url.searchParams.get('user_id'));
 				if (!dmId || !Number.isInteger(userId) || userId < 0) return badRequest('dm_id and user_id are required');
+				if (url.searchParams.get('current_only') === '1') {
+					const { results } = await db.prepare(
+						`SELECT version, user_id FROM dm_conversation_keys
+						 WHERE dm_id = ?
+						   AND version = (SELECT MAX(version) FROM dm_conversation_keys WHERE dm_id = ?)
+						 ORDER BY user_id`,
+					).bind(dmId, dmId).all();
+					return json({
+						current_version: results?.length ? Number(results[0].version) : 0,
+						member_ids: (results || []).map((row) => Number(row.user_id)),
+					});
+				}
 				const { results } = await db.prepare(
 					'SELECT version, user_id, recipient_public_key FROM dm_conversation_keys WHERE dm_id = ? ORDER BY version, user_id',
 				).bind(dmId).all();

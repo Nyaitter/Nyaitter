@@ -2921,6 +2921,29 @@ class D1Adapter extends DatabaseAdapter {
 		return result || null;
 	}
 
+	async getDmKeyProofState(userId, sessionHash) {
+		const result = await this._read(
+			`/dm-e2e-keys/material?user_id=${requireId(userId, 'userId')}&proof_session_hash=${encodeURIComponent(String(sessionHash))}`,
+			{ cacheSeconds: 0 },
+		);
+		if (result && typeof result.configured === 'boolean') {
+			return {
+				configured: result.configured,
+				version: Number(result.version || 0),
+				proved_version: Number(result.proved_version || 0),
+			};
+		}
+		// 証明状態を返さない Worker では素材の応答から組み立て、必要なときだけ解錠状態を引く。
+		const configured = Boolean(result?.wrapped_private_key);
+		if (!configured) return { configured: false, version: 0, proved_version: 0 };
+		const state = await this.getDmUnlockState(userId, sessionHash);
+		return {
+			configured: true,
+			version: Number(result.version || 0),
+			proved_version: Number(state?.proved_version || 0),
+		};
+	}
+
 	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
 		await this._write('/dm-e2e-session-state/pending-verifier', {
 			userId: requireId(userId, 'userId'),
@@ -2963,6 +2986,26 @@ class D1Adapter extends DatabaseAdapter {
 			{ cacheSeconds: 0 },
 		);
 		return result || { current_version: 0, versions: [], mine: null };
+	}
+
+	async getDmConversationKeyCurrent(dmId) {
+		const result = await this._read(
+			`/dm-conversation-keys/state?dm_id=${encodeURIComponent(String(dmId))}&user_id=0&current_only=1`,
+			{ cacheSeconds: 0 },
+		);
+		if (result && Array.isArray(result.member_ids)) {
+			return {
+				current_version: Number(result.current_version || 0),
+				member_ids: result.member_ids.map(Number),
+			};
+		}
+		// 現在の版だけを返さない Worker では全版の応答から取り出す。
+		const currentVersion = Number(result?.current_version || 0);
+		const current = (result?.versions || []).find((entry) => Number(entry.version) === currentVersion);
+		return {
+			current_version: currentVersion,
+			member_ids: (current?.members || []).map((member) => Number(member.user_id)),
+		};
 	}
 
 	async getDmConversationKey(dmId, version, userId) {

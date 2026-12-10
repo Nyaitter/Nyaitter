@@ -94,12 +94,37 @@ async function dmKeyLockState(db, userId, sessionHash) {
 }
 
 // 証明済みかどうか。未設定と、対話セッション以外は対象外として通す
-async function dmKeyProved(db, req) {
+async function dmKeyProved(db, req, knownMaterial = null) {
 	if (!config.dm.e2eEnabled || req.user?.tokenType !== 'session') return true;
+	if (knownMaterial) {
+		if (!knownMaterial.wrapped_private_key) return true;
+		const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
+		return Number(state?.proved_version || 0) === Number(knownMaterial.version || 0);
+	}
+	if (typeof db.getDmKeyProofState === 'function') {
+		const proof = await db.getDmKeyProofState(req.user.id, req.user.sessionTokenHash);
+		return !proof?.configured
+			|| Number(proof.proved_version || 0) === Number(proof.version || 0);
+	}
 	const material = await db.getDmKeyMaterial(req.user.id);
 	if (!material?.wrapped_private_key) return true;
 	const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
 	return Number(state?.proved_version || 0) === Number(material.version || 0);
+}
+
+// 現在の会話鍵の版と、その鍵を持つメンバーだけを取る
+async function dmConversationKeyCurrent(db, dmId, userId) {
+	if (typeof db.getDmConversationKeyCurrent === 'function') {
+		return db.getDmConversationKeyCurrent(dmId);
+	}
+	const state = await db.getDmConversationKeyState(dmId, userId);
+	const current = (state.versions || []).find(
+		(entry) => entry.version === state.current_version,
+	);
+	return {
+		current_version: state.current_version,
+		member_ids: (current?.members || []).map((member) => Number(member.user_id)),
+	};
 }
 
 function dmKeyAnswerHash(answer) {
@@ -1226,7 +1251,7 @@ router.get({
 		const material = await db.getDmKeyMaterial(req.user.id);
 		const configured = Boolean(material?.wrapped_private_key);
 		const proved = configured
-			? await dmKeyProved(db, req)
+			? await dmKeyProved(db, req, material)
 			: false;
 		res.json({
 			configured,
@@ -1463,7 +1488,8 @@ router.post({
 
 async function loadDmForConversationKeys(req, res) {
 	const db = getDbAdapter(req);
-	const dm = await db.getGroupDm(req.params.dmId).catch(() => null);
+	// 参加判定に全履歴は要らないため、メタ取得で済ませる
+	const dm = await getDmMeta(db, req.params.dmId).catch(() => null);
 	if (!dm) {
 		res.status(404).json({ error: 'DMが見つかりません' });
 		return null;
@@ -1556,7 +1582,7 @@ router.post({
 			recipientPublicKey: entry.recipient_public_key,
 			});
 		}
-		const state = await db.getDmConversationKeyState(req.params.dmId, req.user.id);
+		const state = await dmConversationKeyCurrent(db, req.params.dmId, req.user.id);
 		if (version > state.current_version + 1) {
 			return res.status(400).json({ error: 'Invalid conversation key version' });
 		}
@@ -1564,7 +1590,7 @@ router.post({
 			createVersion: version === state.current_version + 1,
 			createdBy: req.user.id,
 		});
-		const nextState = await db.getDmConversationKeyState(req.params.dmId, req.user.id);
+		const nextState = await dmConversationKeyCurrent(db, req.params.dmId, req.user.id);
 		res.json({ created, current_version: nextState.current_version });
 	} catch (err) {
 		console.error('[dm] conversation keys save error:', err);
@@ -2128,11 +2154,8 @@ router.post({
 		}
 
 		if (msg.e2e) {
-			const keyState = await db.getDmConversationKeyState(dmId, userId);
-			const currentVersion = keyState.versions.find(
-				(entry) => entry.version === keyState.current_version,
-			);
-			const keyMemberIds = new Set((currentVersion?.members || []).map((member) => Number(member.user_id)));
+			const keyState = await dmConversationKeyCurrent(db, dmId, userId);
+			const keyMemberIds = new Set((keyState.member_ids || []).map(Number));
 			if (msg.e2e.kv !== keyState.current_version
 				|| dm.member.some((memberId) => !keyMemberIds.has(Number(memberId)))) {
 				return res

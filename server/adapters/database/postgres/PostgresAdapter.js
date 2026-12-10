@@ -8976,6 +8976,25 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	async getDmKeyProofState(userId, sessionHash) {
+		const { rows } = await this.pool.query(
+			`SELECT k.wrapped_private_key IS NOT NULL AS configured,
+			        COALESCE(k.version, 0) AS version,
+			        COALESCE(s.proved_version, 0) AS proved_version
+			 FROM (SELECT $1::int AS user_id) u
+			 LEFT JOIN dm_e2e_keys k ON k.user_id = u.user_id
+			 LEFT JOIN dm_e2e_session_state s
+			   ON s.user_id = u.user_id AND s.session_hash = $2`,
+			[Number(userId), String(sessionHash)],
+		);
+		const row = rows[0] || {};
+		return {
+			configured: row.configured === true,
+			version: Number(row.version || 0),
+			proved_version: Number(row.proved_version || 0),
+		};
+	}
+
 	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
 		await this.pool.query(
 			`INSERT INTO dm_e2e_session_state (user_id, session_hash, pending_verifier, pending_expires_at)
@@ -9052,6 +9071,20 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { current_version: currentVersion, versions: versionList, mine };
 	}
 
+	async getDmConversationKeyCurrent(dmId) {
+		const { rows } = await this.pool.query(
+			`SELECT version, user_id FROM dm_conversation_keys
+			 WHERE dm_id = $1
+			   AND version = (SELECT MAX(version) FROM dm_conversation_keys WHERE dm_id = $1)
+			 ORDER BY user_id`,
+			[String(dmId)],
+		);
+		return {
+			current_version: rows.length ? Number(rows[0].version) : 0,
+			member_ids: rows.map((row) => Number(row.user_id)),
+		};
+	}
+
 	async getDmConversationKey(dmId, version, userId) {
 		const { rows } = await this.pool.query(
 			`SELECT version, wrapped_key, wrapper_public_key FROM dm_conversation_keys
@@ -9081,18 +9114,27 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				if (claimed.rows.length === 0) return false;
 			}
-			let created = false;
+			if (entries.length === 0) return false;
+			const values = [];
+			const params = [id, ver];
 			for (const entry of entries) {
-				const inserted = await client.query(
-					`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key)
-					 VALUES ($1, $2, $3, $4, $5, $6)
-					 ON CONFLICT (dm_id, version, user_id) DO NOTHING
-					 RETURNING user_id`,
-					[id, ver, Number(entry.userId), String(entry.wrappedKey), String(entry.wrapperPublicKey), String(entry.recipientPublicKey)],
+				const base = params.length;
+				values.push(`($1, $2, $${base + 1}, $${base + 2}, $${base + 3}, $${base + 4})`);
+				params.push(
+					Number(entry.userId),
+					String(entry.wrappedKey),
+					String(entry.wrapperPublicKey),
+					String(entry.recipientPublicKey),
 				);
-				if (inserted.rows.length > 0) created = true;
 			}
-			return created;
+			const inserted = await client.query(
+				`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key)
+				 VALUES ${values.join(', ')}
+				 ON CONFLICT (dm_id, version, user_id) DO NOTHING
+				 RETURNING user_id`,
+				params,
+			);
+			return inserted.rows.length > 0;
 		});
 	}
 
