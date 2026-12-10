@@ -1270,8 +1270,8 @@ router.put({
 			if (!getAcceptedDmMemberIds(dm).includes(Number(userId))) return res.status(403).json({ error: 'DM invitation must be accepted' });
 			// 検証関数は受信配列をその場で正規化するため、破壊を局所化する。
 			const requestedPost = structuredClone(body.post);
+			const blocked = await getBlockedDmMemberIds(db, userId, expectedPost.map((message) => Number(message?.userid)).filter(Number.isInteger));
 			try {
-				const blocked = await getBlockedDmMemberIds(db, userId, expectedPost.map((message) => Number(message?.userid)).filter(Number.isInteger));
 				const visiblePost = expectedPost.filter((message) => !blocked.has(Number(message?.userid)));
 				const readCountById = new Map(expectedPost.map((message, index) => [message.id, computeSerializedReadCount(dm, message, index, expectedPost.length)]));
 				const removedIds = validateMessageHistoryUpdate(visiblePost, requestedPost, userId, readCountById);

@@ -2134,8 +2134,11 @@ router.post({
 			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),
 		});
 	} catch (err) {
+		if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+			return res.status(err.statusCode).json({ error: err.message || 'リポストに失敗しました' });
+		}
 		console.error('[posts] repost error:', err);
-		res.status(400).json({ error: err.message || 'リポストに失敗しました' });
+		res.status(500).json({ error: 'リポストに失敗しました' });
 	}
 });
 
@@ -2157,8 +2160,11 @@ router.post({
 		const pinId = result.pinned ? postId : null;
 		res.json({ success: true, pinned: result.pinned, pin_id: pinId });
 	} catch (err) {
+		if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+			return res.status(err.statusCode).json({ error: err.message || 'ピン留め処理に失敗しました' });
+		}
 		console.error('[posts] pin error:', err);
-		res.status(400).json({ error: err.message || 'ピン留め処理に失敗しました' });
+		res.status(500).json({ error: 'ピン留め処理に失敗しました' });
 	}
 });
 

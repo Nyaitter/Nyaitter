@@ -7535,7 +7535,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		`;
 		const { rows } = await this.pool.query(sql, [pId, uId, now]);
 		if (!rows[0]?.post_exists) {
-			throw new Error('Cannot pin a post you do not own');
+			throw Object.assign(new Error('Cannot pin a post you do not own'), { statusCode: 400 });
 		}
 		this._invalidateProfileStatsCache(uId);
 		return { pinned: Boolean(rows[0]?.pinned) };
@@ -7578,7 +7578,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				};
 			} else {
 				const original = await client.query('SELECT * FROM posts WHERE id = $1', [Number(postId)]);
-				if (!original.rows[0]) throw new Error('Post not found');
+				if (!original.rows[0]) throw Object.assign(new Error('Post not found'), { statusCode: 400 });
 				origRow = original.rows[0];
 			}
 
@@ -7586,7 +7586,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				'SELECT 1 FROM reposts WHERE user_id = $1 AND post_id = $2',
 				[Number(userId), Number(postId)],
 			);
-			if (existing.rows.length > 0) throw new Error('Already reposted');
+			if (existing.rows.length > 0) throw Object.assign(new Error('Already reposted'), { statusCode: 400 });
 
 			const now = new Date().toISOString();
 			try {
@@ -7595,7 +7595,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					[Number(userId), Number(postId), now],
 				);
 			} catch (error) {
-				if (knownOriginal && error?.code === '23503') throw new Error('Post not found');
+				if (knownOriginal && error?.code === '23503') throw Object.assign(new Error('Post not found'), { statusCode: 400 });
 				throw error;
 			}
 			await client.query(
@@ -8774,7 +8774,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const u1 = Number(followerId);
 		const u2 = Number(followingId);
 		if (u1 === u2) {
-			throw new Error('Cannot follow yourself');
+			throw Object.assign(new Error('Cannot follow yourself'), { statusCode: 400 });
 		}
 
 		const now = new Date().toISOString();
@@ -8807,16 +8807,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		const u1 = Number(userId);
 		const u2 = Number(targetUserId);
 		if (!Number.isInteger(u1) || !Number.isInteger(u2) || u1 <= 0 || u2 <= 0) {
-			throw new Error('Invalid user ID');
+			throw Object.assign(new Error('Invalid user ID'), { statusCode: 400 });
 		}
 		if (u1 === u2) {
-			throw new Error('Cannot block yourself');
+			throw Object.assign(new Error('Cannot block yourself'), { statusCode: 400 });
 		}
 
 		return this._withTransaction(async (client) => {
 			const userRes = await client.query('SELECT id, "block" FROM users WHERE id = $1 FOR UPDATE', [u1]);
 			if (userRes.rows.length === 0) {
-				throw new Error('User not found');
+				throw Object.assign(new Error('User not found'), { statusCode: 400 });
 			}
 			const rawBlock = parseJsonSafe(userRes.rows[0].block, []);
 			const currentBlock = normalizeBlockList(rawBlock, u1);
@@ -10190,7 +10190,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		const uId = userId != null ? String(userId).trim() : '';
 		if (!/^[A-Za-z0-9_-]+$/.test(pId) || !/^[A-Za-z0-9_-]+$/.test(uId)) {
-			throw new Error('無効なパラメータです');
+			throw Object.assign(new Error('無効なパラメータです'), { statusCode: 400 });
 		}
 
 		return this._withTransaction(async (client) => {
@@ -10199,10 +10199,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				[pId],
 			);
 			const poll = pollRows[0];
-			if (!poll) throw new Error('投票が見つかりません');
+			if (!poll) throw Object.assign(new Error('投票が見つかりません'), { statusCode: 400 });
 
 			const isExpired = Boolean(poll.expires_at && new Date(poll.expires_at) <= new Date()) || Boolean(poll.closed);
-			if (isExpired) throw new Error('この投票は既に終了しています');
+			if (isExpired) throw Object.assign(new Error('この投票は既に終了しています'), { statusCode: 400 });
 
 			let rawOptions = [];
 			if (Array.isArray(poll.options)) {
@@ -10225,7 +10225,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const sanitizedOtherText = isOtherSelected && typeof otherText === 'string' ? otherText.trim().slice(0, 200) : null;
 
 			if (targetOptionIds.length === 0) {
-				throw new Error('選択肢を1つ以上選択してください');
+				throw Object.assign(new Error('選択肢を1つ以上選択してください'), { statusCode: 400 });
 			}
 
 			if (!poll.allow_multiple && targetOptionIds.length > 1) {

@@ -1160,12 +1160,12 @@ router.post({
 			updated_follows: updatedFollows,
 		});
 	} catch (err) {
-		if (err && err.statusCode === 503) {
-			return res.status(503).json({ error: err.message });
+		if (err && (err.statusCode === 503 || (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500))) {
+			return res.status(err.statusCode).json({ error: err.message });
 		}
 		console.error('[users] follow error:', err);
-		res.status(400).json({
-			error: err.message || 'フォロー処理に失敗しました',
+		res.status(500).json({
+			error: 'フォロー処理に失敗しました',
 		});
 	}
 });
@@ -1199,9 +1199,12 @@ router.post({
 			user_id: targetUserId,
 		});
 	} catch (err) {
+		if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+			return res.status(err.statusCode).json({ error: err.message });
+		}
 		console.error('[users] block error:', err);
-		res.status(400).json({
-			error: err.message || 'ブロック処理に失敗しました',
+		res.status(500).json({
+			error: 'ブロック処理に失敗しました',
 		});
 	}
 });
