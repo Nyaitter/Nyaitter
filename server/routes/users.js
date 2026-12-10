@@ -23,7 +23,7 @@ const {
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
-const { listOwnedImposters } = require('../services/ImposterService');
+const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const {
 	createNotificationIfAllowed,
@@ -539,8 +539,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			users: slice.map((user) => serializeUserCard(user, getPublicUrl(req), {
 				includeSearchExclusion: Boolean(req.user?.admin),
@@ -660,10 +662,13 @@ router.get({
 
 		if (viewerId != null) {
 			if (viewerId === userId) {
-				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+				const [page, badgeGroups] = await Promise.all([
+					fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 }),
+					fetchSelfBadgeGroups(db, userId),
+				]);
 				groups = page.groups;
 				groupsTotal = page.total;
-				targetGroups = await fetchSelfBadgeGroups(db, userId);
+				targetGroups = badgeGroups;
 			} else {
 				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
 				groups = page.groups;
@@ -745,8 +750,10 @@ router.get({
 
 	try {
 		const users = await db.getUsersByIds(ids);
-		await attachGroupBadgesToUsers(db, users);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, users);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, users),
+			viewerFollowerIdSet(db, req.user?.id ?? null, users),
+		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
 			includeSearchExclusion: Boolean(req.user?.admin),
 			followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
@@ -1326,8 +1333,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			followers: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1365,8 +1374,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			following: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1407,8 +1418,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			friends: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1568,6 +1581,24 @@ router.delete({
 		if (!started) return res.status(409).json({ error: 'アカウント削除を開始できません。' });
 		req.app.locals.realtime?.closeUser?.(req.user.id, 1012, 'Account deletion');
 		await deleteOwnedImposterAccounts(req, db, storage, req.user.id);
+		// 共同運用メンバーとして参加しているインポスターからは外し、
+		// 切り替え済みセッションも残さない。
+		for (const imposter of await listAccessibleImposters(db, req.user.id)) {
+			const metadata = getImposterMetadata(imposter);
+			if (!metadata || metadata.parent_id === Number(req.user.id)) continue;
+			if (!metadata.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
+			await db.updateUserProfile(imposter.id, {
+				settings: {
+					...(imposter.settings || {}),
+					imposter: toImposterSettings(
+						metadata.parent_id,
+						metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
+					),
+				},
+			});
+			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member account deletion');
+			await db.invalidateAllSessions(imposter.id);
+		}
 		const attachmentKeys = await db.getAccountAttachmentKeys(req.user.id);
 		await db.invalidateAllSessions(req.user.id);
 		const deleted = await db.deleteAccount(req.user.id);

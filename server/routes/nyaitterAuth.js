@@ -266,6 +266,7 @@ router.patch({
       scopes,
       req.app.locals.dbAdapter,
     );
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, `app-auth:${req.params.id}`, 1012, 'Authorized app updated');
     return res.json({
       success: true,
       app: updated,
@@ -288,6 +289,7 @@ router.delete({
       req.user.id,
       req.app.locals.dbAdapter,
     );
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, `app-auth:${req.params.id}`, 1012, 'Authorized app revoked');
     return res.json(result);
   } catch (error) {
     return sendNyaitterAuthError(res, error, '連携アプリの解除に失敗しました。');

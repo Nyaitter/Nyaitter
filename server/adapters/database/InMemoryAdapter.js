@@ -2734,6 +2734,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._cloneGroupMembership(this.groupMemberships.get(this._groupMemberKey(groupId, userId)) || null);
 	}
 
+	async getGroupMembershipStatesForUser(userId, groupIds) {
+		const states = new Map();
+		for (const groupId of [...new Set((groupIds || []).map(String).filter(Boolean))]) {
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, userId));
+			if (!membership) continue;
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			states.set(groupId, {
+				membership: this._cloneGroupMembership(membership),
+				role: role && role.groupId === groupId ? this._cloneGroupRole(role) : null,
+			});
+		}
+		return states;
+	}
+
 	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
 		const userIds = this.groupMemberIdsByGroup.get(String(groupId)) || new Set();
 		const start = Math.max(0, Number(offset) || 0);

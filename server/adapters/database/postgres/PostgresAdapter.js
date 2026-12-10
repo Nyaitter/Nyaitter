@@ -3391,6 +3391,40 @@ class PostgresAdapter extends DatabaseAdapter {
 		return normalizeGroupMembershipRow(rows[0] || null);
 	}
 
+	// ページ内のグループごとにメンバーシップとロールを引く代わりに1クエリで返す。
+	async getGroupMembershipStatesForUser(userId, groupIds) {
+		const ids = [...new Set((groupIds || []).map(String).filter(Boolean))];
+		const states = new Map();
+		if (ids.length === 0) return states;
+		const { rows } = await this.pool.query(
+			`SELECT gm.*, gr.id AS role_pk, gr.group_id AS role_group_id, gr.name AS role_name,
+				gr.permissions AS role_permissions, gr.is_system AS role_is_system,
+				gr.sort_order AS role_sort_order, gr.created_at AS role_created_at,
+				gr.updated_at AS role_updated_at
+			 FROM group_memberships gm
+			 LEFT JOIN group_roles gr ON gr.id = gm.role_id AND gr.group_id = gm.group_id
+			 WHERE gm.user_id = $1 AND gm.group_id = ANY($2::uuid[])`,
+			[Number(userId), ids],
+		);
+		for (const row of rows) {
+			const membership = normalizeGroupMembershipRow(row);
+			states.set(membership.groupId, {
+				membership,
+				role: row.role_pk ? normalizeGroupRoleRow({
+					id: row.role_pk,
+					group_id: row.role_group_id,
+					name: row.role_name,
+					permissions: row.role_permissions,
+					is_system: row.role_is_system,
+					sort_order: row.role_sort_order,
+					created_at: row.role_created_at,
+					updated_at: row.role_updated_at,
+				}) : null,
+			});
+		}
+		return states;
+	}
+
 	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 200));
 		const safeOffset = Math.max(0, Number(offset) || 0);

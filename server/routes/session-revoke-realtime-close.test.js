@@ -135,3 +135,92 @@ test('同一IPのセッションをまとめて切断すると対象全ての接
     [SessionManager.hashToken(first.token), SessionManager.hashToken(second.token)].sort(),
   );
 });
+
+test('記憶アカウントの解除でそのセッションの接続も閉じられる', async (t) => {
+  const ctx = await setupRoute(t);
+  const { setRememberedAccountsCookie } = require('../services/auth/RememberedAccountService');
+  let cookie = '';
+  setRememberedAccountsCookie(
+    { cookie(name, value) { cookie = `${name}=${encodeURIComponent(value)}`; }, clearCookie() {} },
+    [{ token: ctx.first.token, userId: ctx.user.id }],
+  );
+  const res = await fetch(`${ctx.base}/auth/accounts/${ctx.user.id}`, {
+    method: 'DELETE',
+    headers: { cookie },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(ctx.calls.map((call) => call.tokenHash), [SessionManager.hashToken(ctx.first.token)]);
+});
+
+test('ログアウトで記憶済みの別セッションの接続も閉じられる', async (t) => {
+  const ctx = await setupRoute(t);
+  const { setRememberedAccountsCookie } = require('../services/auth/RememberedAccountService');
+  let cookie = '';
+  setRememberedAccountsCookie(
+    { cookie(name, value) { cookie = `${name}=${encodeURIComponent(value)}`; }, clearCookie() {} },
+    [
+      { token: ctx.first.token, userId: ctx.user.id },
+      { token: ctx.second.token, userId: ctx.user.id },
+    ],
+  );
+  const res = await fetch(`${ctx.base}/auth/logout`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${ctx.first.token}`, cookie, 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(
+    ctx.calls.map((call) => call.tokenHash).sort(),
+    [SessionManager.hashToken(ctx.first.token), SessionManager.hashToken(ctx.second.token)].sort(),
+  );
+});
+
+test('Botトークンの失効でそのトークンの接続が閉じられる', async (t) => {
+  const ctx = await setupRoute(t);
+  const BotTokenManager = require('../services/auth/BotTokenManager');
+  const created = await new BotTokenManager({ dbAdapter: ctx.db }).createBotToken(ctx.user.id, { name: 'bot' });
+  const res = await fetch(`${ctx.base}/auth/bot-tokens/${created.tokenId}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${ctx.first.token}` },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(ctx.calls.map((call) => call.tokenHash), [`bot:${created.tokenId}`]);
+});
+
+test('連携アプリの解除とスコープ変更でそのアプリの接続が閉じられる', async (t) => {
+  const db = new InMemoryAdapter();
+  const user = await db.createUser({ name: 'owner' });
+  const sessionManager = new SessionManager({ dbAdapter: db });
+  const session = await sessionManager.createSession(user.id, {});
+  const authorized = await db.createAuthorizedApp(
+    user.id, 'app-1', 'app-token-hash', 'App', null, ['spaces:use', 'continuous_access'], 'access-1', 'hash-1',
+  );
+  const calls = [];
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.locals.realtime = {
+    closeUserSession(userId, tokenHash) { calls.push([Number(userId), tokenHash]); },
+    closeUser() {},
+  };
+  app.use('/nyaitter-auth', require('./nyaitterAuth'));
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' };
+
+  const patched = await fetch(`${base}/nyaitter-auth/authorized-apps/${authorized.id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ scopes: ['continuous_access'] }),
+  });
+  assert.equal(patched.status, 200, await patched.clone().text());
+  const deleted = await fetch(`${base}/nyaitter-auth/authorized-apps/${authorized.id}`, {
+    method: 'DELETE', headers,
+  });
+  assert.equal(deleted.status, 200, await deleted.clone().text());
+  assert.deepEqual(calls, [
+    [user.id, `app-auth:${authorized.id}`],
+    [user.id, `app-auth:${authorized.id}`],
+  ]);
+});

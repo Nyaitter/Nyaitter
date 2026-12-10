@@ -1731,7 +1731,10 @@ router.post({
 		}
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.hasUserLikedPost === 'function') {
-			const currentlyLiked = await db.hasUserLikedPost(userId, postId);
+			const [currentlyLiked, count] = await Promise.all([
+				db.hasUserLikedPost(userId, postId),
+				typeof db.getLikeCount === 'function' ? db.getLikeCount(postId) : 0,
+			]);
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleLike(userId, postId);
@@ -1748,7 +1751,6 @@ router.post({
 					});
 				}
 			}, req.trustPolicy);
-			const count = typeof db.getLikeCount === 'function' ? await db.getLikeCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, liked: !currentlyLiked, count: Math.max(0, count + (currentlyLiked ? -1 : 1)), updated_likes: null });
 		}
 		const result = await postService.toggleLike(userId, postId);
@@ -1816,7 +1818,10 @@ router.post({
 		}
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.hasUserStarredPost === 'function') {
-			const currentlyStarred = await db.hasUserStarredPost(userId, postId);
+			const [currentlyStarred, count] = await Promise.all([
+				db.hasUserStarredPost(userId, postId),
+				typeof db.getStarCount === 'function' ? db.getStarCount(postId) : 0,
+			]);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleStar(userId, postId);
@@ -1826,7 +1831,6 @@ router.post({
 				}
 				return result;
 			}, req.trustPolicy);
-			const count = typeof db.getStarCount === 'function' ? await db.getStarCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
 		}
 		const result = await postService.toggleStar(userId, postId);

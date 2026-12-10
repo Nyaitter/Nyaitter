@@ -53,3 +53,16 @@ test('Pocket の一覧は Pocket の中だけを検索語で絞り込む', async
   const other = await hub.listPocketEmojiSets(db, 2, { sort: 'latest', limit: 100, offset: 0 });
   assert.deepEqual(other.items, []);
 });
+
+test('Pocket の総量にも上限があり、繰り返し追加しても超えない', async () => {
+  const db = new InMemoryAdapter();
+  const first = Array.from({ length: hub.MAX_POCKET_SETS }, (_, i) => `set${i}`);
+  assert.equal((await hub.addPocketSets(db, 1, first)).length, hub.MAX_POCKET_SETS);
+  assert.equal(await hub.addPocketSets(db, 1, ['one-more']), null);
+  assert.equal((await hub.getPocketSetIds(db, 1)).length, hub.MAX_POCKET_SETS);
+  // 上限到達後も既に入っているセットの再追加は通る。
+  assert.equal((await hub.addPocketSets(db, 1, ['set0'])).length, hub.MAX_POCKET_SETS);
+  // 削除すれば空き分だけ追加できる。
+  await hub.removePocketSet(db, 1, 'set0');
+  assert.equal((await hub.addPocketSets(db, 1, ['one-more'])).length, hub.MAX_POCKET_SETS);
+});
