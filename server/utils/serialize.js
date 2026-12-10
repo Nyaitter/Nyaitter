@@ -153,6 +153,52 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 	return brief;
 }
 
+// バッジの一括取得は「バッジ無し」も確定結果として返すため、空でも
+// 所属グループの再取得へは進まない。再取得は一括取得が使えない場合だけ。
+async function resolveUserGroupBadges(db, userId, initialBadges, { cacheInitial = false } = {}) {
+	const id = Number(userId);
+	if (Array.isArray(initialBadges)) {
+		if (cacheInitial && initialBadges.length > 0 && Number.isSafeInteger(id)) {
+			userGroupBadgesCache.set(id, { badges: initialBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
+			pruneUserGroupBadgesCache();
+		}
+		return initialBadges;
+	}
+	const cached = userGroupBadgesCache.get(id);
+	if (cached && cached.expiresAt > Date.now()) return cached.badges;
+
+	let badges = null;
+	let authoritative = false;
+	if (typeof db.getUsersGroupBadgesBatch === 'function') {
+		try {
+			const badgeMap = await db.getUsersGroupBadgesBatch([id]);
+			badges = badgeMap.get(id) || [];
+			authoritative = true;
+		} catch (_) {
+			// 一括取得に失敗したら所属グループ取得へ進む。
+		}
+	}
+	if (badges === null && typeof db.getUserGroups === 'function') {
+		try {
+			const groups = await db.getUserGroups(id, { status: 'active', limit: 100 });
+			badges = (groups || [])
+				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
+				.map((g) => ({
+					id: String(g.id),
+					name: String(g.name || ''),
+					icon_data: g.icon_data || g.iconData,
+				}));
+		} catch (_) {
+			badges = [];
+		}
+	}
+	if (badges && (authoritative || badges.length > 0)) {
+		userGroupBadgesCache.set(id, { badges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
+		pruneUserGroupBadgesCache();
+	}
+	return badges || [];
+}
+
 async function serializeNotifications(db, notifications, publicUrl = null, options = {}) {
 	const normalizedNotifications = (notifications || [])
 		.map(normalizeNotificationRecord)
@@ -347,42 +393,10 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 
 	const groupModerator = await groupModeratorPromise;
 
-	let groupBadges = Array.isArray(user.group_badges)
+	const initialGroupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
 		: (Array.isArray(accountState?.group_badges) ? accountState.group_badges : null);
-	if (groupBadges === null) {
-		const cached = userGroupBadgesCache.get(Number(id));
-		if (cached && cached.expiresAt > Date.now()) {
-			groupBadges = cached.badges;
-		}
-	}
-	if (groupBadges === null && typeof db.getUsersGroupBadgesBatch === 'function') {
-		try {
-			const badgeMap = await db.getUsersGroupBadgesBatch([id]);
-			const fetched = (badgeMap.get(Number(id)) || []);
-			if (fetched.length > 0) groupBadges = fetched;
-		} catch (_) {
-			// バッジの一括取得に失敗したら、未取得のまま次段の取得へ進む。
-		}
-	}
-	if (groupBadges === null && typeof db.getUserGroups === 'function') {
-		try {
-			const groups = await db.getUserGroups(id, { status: 'active', limit: 100 });
-			groupBadges = (groups || [])
-				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
-				.map((g) => ({
-					id: String(g.id),
-					name: String(g.name || ''),
-					icon_data: g.icon_data || g.iconData,
-				}));
-		} catch (_) {
-			groupBadges = [];
-		}
-	}
-	if (groupBadges && groupBadges.length > 0) {
-		userGroupBadgesCache.set(Number(id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
-		pruneUserGroupBadgesCache();
-	}
+	const groupBadges = await resolveUserGroupBadges(db, id, initialGroupBadges, { cacheInitial: true });
 	await ranksPromise;
 
 	return {
@@ -500,40 +514,10 @@ async function serializePublicProfile(
 				icon_data: g.icon_data || g.iconData,
 			}));
 	}
-	if (groupBadges === null) {
-		const cached = userGroupBadgesCache.get(Number(user.id));
-		if (cached && cached.expiresAt > Date.now()) {
-			groupBadges = cached.badges;
-		}
-	}
-	if (groupBadges === null && typeof db.getUsersGroupBadgesBatch === 'function') {
-		try {
-			const badgeMap = await db.getUsersGroupBadgesBatch([user.id]);
-			const fetched = badgeMap.get(Number(user.id)) || [];
-			if (fetched.length > 0) groupBadges = fetched;
-		} catch (_) {
-			// バッジの一括取得に失敗したら、未取得のまま次段の取得へ進む。
-		}
-	}
-	if (groupBadges === null && typeof db.getUserGroups === 'function') {
-		try {
-			const groups = await db.getUserGroups(user.id, { status: 'active', limit: 100 });
-			groupBadges = (groups || [])
-				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
-				.map((g) => ({
-					id: String(g.id),
-					name: String(g.name || ''),
-					icon_data: g.icon_data || g.iconData,
-				}));
-		} catch (_) {
-			groupBadges = [];
-		}
-	}
 	// 本人向けの未選別バッジは共有キャッシュへ入れない（他人向けの応答に混ざるため）。
-	if (groupBadges && groupBadges.length > 0 && !(badgesFromKnownGroups && isSelf)) {
-		userGroupBadgesCache.set(Number(user.id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
-		pruneUserGroupBadgesCache();
-	}
+	groupBadges = await resolveUserGroupBadges(db, user.id, groupBadges, {
+		cacheInitial: !(badgesFromKnownGroups && isSelf),
+	});
 	await ranksPromise;
 
 	return {

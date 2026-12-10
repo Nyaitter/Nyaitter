@@ -662,11 +662,27 @@ class D1Adapter extends DatabaseAdapter {
 		return [...new Set(ids.map((id) => requireId(id, fieldName, minimum)))];
 	}
 
-	// Worker へのバッチ取得は batchMaxItems 件ずつに分け、全件を順に集める。
+	// Worker へのバッチ取得は batchMaxItems 件ずつに分け、同時実行数を
+	// 抑えながら重ねて集める。結果の順序は入力順のまま保つ。
 	async _fetchBatched(ids, fetchChunk) {
-		const results = [];
+		const chunks = [];
 		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
-			const chunk = await fetchChunk(ids.slice(offset, offset + this.batchMaxItems));
+			chunks.push(ids.slice(offset, offset + this.batchMaxItems));
+		}
+		const fetched = new Array(chunks.length);
+		let nextIndex = 0;
+		const worker = async () => {
+			while (nextIndex < chunks.length) {
+				const index = nextIndex;
+				nextIndex += 1;
+				fetched[index] = await fetchChunk(chunks[index]);
+			}
+		};
+		await Promise.all(
+			Array.from({ length: Math.min(4, chunks.length) }, () => worker()),
+		);
+		const results = [];
+		for (const chunk of fetched) {
 			if (Array.isArray(chunk)) results.push(...chunk);
 		}
 		return results;

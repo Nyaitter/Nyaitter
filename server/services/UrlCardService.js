@@ -490,30 +490,40 @@ async function getUrlCard(value, context = {}) {
   const entity = parseEmbedTarget(value);
   if (entity && context.db) {
     try {
-      if (entity.kind === 'group') {
-        const group = await getPublicGroup(context.db, entity.id);
-        if (group) {
-          return {
-            type: 'link',
-            url: value,
-            hostname: 'Nyaitter',
-            title: `${group.name || 'グループ'} - Nyaitter`,
-            description: String(group.description || 'Nyaitterのグループ').slice(0, 280),
-            site_name: 'Nyaitter',
-          };
-        }
-      } else {
-        const result = await getPublicStage(context.db, entity.id);
-        if (result) {
-          return {
-            type: 'link',
-            url: value,
-            hostname: 'Nyaitter',
-            title: `${result.stage.name || 'ステージ'} - Nyaitter`,
-            description: String(result.stage.description || `${result.host?.name || 'ホスト'}が配信するステージ`).slice(0, 280),
-            site_name: 'Nyaitter',
-          };
-        }
+      // 同じグループ・ステージへの同時リクエストは1回の取得に集約する。
+      // 公開範囲の変更を遅らせないため、結果自体は保持しない。
+      const entityKey = `entity:${entity.kind}:${entity.id}`;
+      let entityTask = pendingCardFetches.get(entityKey);
+      if (!entityTask) {
+        entityTask = entity.kind === 'group'
+          ? getPublicGroup(context.db, entity.id)
+          : getPublicStage(context.db, entity.id);
+        pendingCardFetches.set(entityKey, entityTask);
+        const forget = () => {
+          if (pendingCardFetches.get(entityKey) === entityTask) pendingCardFetches.delete(entityKey);
+        };
+        entityTask.then(forget, forget);
+      }
+      const resolved = await entityTask;
+      if (entity.kind === 'group' && resolved) {
+        return {
+          type: 'link',
+          url: value,
+          hostname: 'Nyaitter',
+          title: `${resolved.name || 'グループ'} - Nyaitter`,
+          description: String(resolved.description || 'Nyaitterのグループ').slice(0, 280),
+          site_name: 'Nyaitter',
+        };
+      }
+      if (entity.kind !== 'group' && resolved) {
+        return {
+          type: 'link',
+          url: value,
+          hostname: 'Nyaitter',
+          title: `${resolved.stage.name || 'ステージ'} - Nyaitter`,
+          description: String(resolved.stage.description || `${resolved.host?.name || 'ホスト'}が配信するステージ`).slice(0, 280),
+          site_name: 'Nyaitter',
+        };
       }
     } catch (_) {}
   }

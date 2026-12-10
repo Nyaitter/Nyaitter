@@ -62,11 +62,10 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
   }
 
   async _sumUsageBytes(folders) {
-    let total = 0;
-    for (const folder of folders) {
-      total += Math.max(0, Number(await this.storageAdapter.getUsage(folder)) || 0);
-    }
-    return total;
+    const usages = await Promise.all(
+      folders.map((folder) => this.storageAdapter.getUsage(folder)),
+    );
+    return usages.reduce((total, usage) => total + Math.max(0, Number(usage) || 0), 0);
   }
 
   async _withFolderUploadLock(folder, operation) {
