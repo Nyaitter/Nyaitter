@@ -381,9 +381,8 @@ class CallService {
                 const db = this.getDb();
                 const msg = { id: crypto.randomUUID(), type: 'system', userid: session.callerId,
                     content: '不在着信がありました。', created_at: new Date().toISOString() };
-                await db.appendToGroupDm(session.dmId, msg, session.callerId);
-                const dm = await db.getGroupDm(session.dmId);
-                const members = (dm?.member?.length ? dm.member : [...session.notified, session.callerId]).map(Number);
+                const appended = await db.appendToGroupDm(session.dmId, msg, session.callerId);
+                const members = (appended?.member?.length ? appended.member : [...session.notified, session.callerId]).map(Number);
                 for (const uid of members) {
                     this.realtime.publishDmMessage(uid, session.dmId, msg, session.sender);
                     await this.realtime.publishDmUnreadCount(uid, db);

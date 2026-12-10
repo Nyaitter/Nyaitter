@@ -51,6 +51,7 @@ const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, getC
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
+const { createWsUpgradeRateLimiter } = require('./utils/wsUpgradeRateLimit');
 const { filterViewablePosts, canViewPost } = require('./utils/postVisibility');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
 const PushNotificationService = require('./services/PushNotificationService');
@@ -299,23 +300,9 @@ if (config.federation?.publicUrl) {
     }
 }
 
-const wsUpgradeAttempts = new Map();
+const wsUpgradeRateLimiter = createWsUpgradeRateLimiter();
 function checkWsUpgradeRateLimit(ip) {
-    const now = Date.now();
-    const entry = wsUpgradeAttempts.get(ip) || { count: 0, resetTime: now + 60000 };
-    if (now >= entry.resetTime) {
-        entry.count = 0;
-        entry.resetTime = now + 60000;
-    }
-    entry.count += 1;
-    wsUpgradeAttempts.set(ip, entry);
-    if (wsUpgradeAttempts.size > 10000) {
-        for (const [key, value] of wsUpgradeAttempts) {
-            if (wsUpgradeAttempts.size <= 10000) break;
-            if (now >= value.resetTime) wsUpgradeAttempts.delete(key);
-        }
-    }
-    return entry.count <= 60; // Max 60 upgrade attempts per minute per IP
+    return wsUpgradeRateLimiter.check(ip);
 }
 
 function isAllowedRealtimeOrigin(request) {

@@ -427,16 +427,36 @@ class ModerationReportService {
       throw new Error('targetId is invalid');
     }
 
-    const dm = await this.db.getGroupDm(dmId);
+    // 窓取得に対応するアダプタでは全履歴を読まず、対象メッセージと直近分だけを取得する。
+    const useWindow = typeof this.db.getGroupDmWindowMeta === 'function'
+      && typeof this.db.getGroupDmMessageIndex === 'function'
+      && typeof this.db.getGroupDmMessageSlice === 'function';
+    const dm = useWindow ? await this.db.getGroupDmWindowMeta(dmId) : await this.db.getGroupDm(dmId);
     if (!dm) throw new Error('報告対象のDMが見つかりません');
     const memberIds = [...new Set((dm.member || []).map(Number).filter(Number.isInteger))];
     if (!memberIds.includes(Number(reporterUserId))) {
       throw new Error('このDMを報告する権限がありません');
     }
-    const messages = Array.isArray(dm.post) ? dm.post : [];
-    const targetMessage = messageId
-      ? messages.find((message) => String(message?.id) === String(messageId))
-      : null;
+    let targetMessage = null;
+    let recentMessagesSource = null;
+    if (useWindow) {
+      const total = Number(dm.total_count) || 0;
+      if (messageId) {
+        const targetIndex = await this.db.getGroupDmMessageIndex(dmId, messageId);
+        if (targetIndex >= 0) {
+          [targetMessage] = await this.db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex);
+        }
+      }
+      recentMessagesSource = total > 0
+        ? await this.db.getGroupDmMessageSlice(dmId, Math.max(0, total - 10), total - 1)
+        : [];
+    } else {
+      const messages = Array.isArray(dm.post) ? dm.post : [];
+      targetMessage = messageId
+        ? messages.find((message) => String(message?.id) === String(messageId))
+        : null;
+      recentMessagesSource = messages.slice(-10);
+    }
     if (messageId && !targetMessage) {
       throw new Error('報告対象のDMメッセージが見つかりません');
     }
@@ -445,7 +465,7 @@ class ModerationReportService {
     }
 
     const members = await this.db.getUsersByIds(memberIds);
-    const recentMessages = messages.slice(-10).map((message) => cloneJson(message, {}));
+    const recentMessages = (recentMessagesSource || []).map((message) => cloneJson(message, {}));
     const author = targetMessage
       ? await this.db.getUserById(Number(targetMessage.userid))
       : null;
