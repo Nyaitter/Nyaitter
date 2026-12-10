@@ -2220,6 +2220,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			await client.query('DELETE FROM account_recovery_requests WHERE user_id = $1', [userId]);
 			await client.query('DELETE FROM blocked_login_ips WHERE user_id = $1', [userId]);
 			await client.query('DELETE FROM push_subscriptions WHERE user_id = $1', [userId]);
+			await client.query('DELETE FROM dm_e2e_session_state WHERE user_id = $1', [userId]);
 			await client.query('DELETE FROM moderation_reports WHERE reporter_user_id = $1', [userId]);
 			await client.query('DELETE FROM logs WHERE nyaitter_id = $1', [Number(userId)]);
 			const result = await client.query('DELETE FROM users WHERE id = $1', [userId]);
@@ -4281,6 +4282,34 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			counts.groupDmSendRequests = total;
 		}
+		// キーコード証明はセッション単位の記録。消えたセッションと
+		// 消えた利用者の分は残さない。利用者全体の行は残す。
+		if (expiredBefore == null) {
+			counts.dmE2eSessionStates = 0;
+		} else {
+			const cutoffIso = toIsoString(expiredBefore) || new Date(expiredBefore).toISOString();
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM dm_e2e_session_state
+					  WHERE (user_id, session_hash) IN (
+					    SELECT s.user_id, s.session_hash FROM dm_e2e_session_state s
+					     WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
+					        OR (s.session_hash <> '' AND NOT EXISTS (
+					              SELECT 1 FROM sessions sess
+					               WHERE sess.user_id = s.user_id
+					                 AND sess.token = s.session_hash
+					                 AND sess.expires_at > $1))
+					     LIMIT $2
+					  )`,
+					[cutoffIso, limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts.dmE2eSessionStates = total;
+		}
 		return counts;
 	}
 
@@ -5605,46 +5634,55 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		let query;
 		let values;
+		let rows;
 
 		if (tab === 'following' || tab === 'friends') {
-			let authorSource;
-			let authorValues;
+			let authorIds;
 			if (validViewerId != null) {
-				authorSource = tab === 'friends'
-					? `(SELECT f1.following_id AS author_id FROM follows f1
-						JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = $1
-						WHERE f1.follower_id = $1)`
-					: `(SELECT following_id AS author_id FROM follows WHERE follower_id = $1)`;
-				authorValues = [validViewerId];
+				const { rows: authorRows } = await this.pool.query(
+					tab === 'friends'
+						? `SELECT f1.following_id AS author_id FROM follows f1
+							JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = $1
+							WHERE f1.follower_id = $1`
+						: 'SELECT following_id AS author_id FROM follows WHERE follower_id = $1',
+					[validViewerId],
+				);
+				authorIds = authorRows.map((row) => Number(row.author_id));
 			} else {
-				const ids = [...new Set((followIds || []).map(Number).filter(Number.isSafeInteger))];
-				if (ids.length === 0) return { ids: [], posts: [], has_more: false, next_cursor: null };
-				authorSource = `(SELECT unnest($1::int[]) AS author_id)`;
-				authorValues = [ids];
+				authorIds = [...new Set((followIds || []).map(Number).filter(Number.isSafeInteger))];
 			}
+			if (authorIds.length === 0) return { ids: [], posts: [], has_more: false, next_cursor: null };
 
-			// 著者ごとに新しい順で id だけを集めてから全体を並べ替え、本文は
-			// 最終的な取得分だけを引く。著者単位の上限は全体の取得範囲以上に
-			// 取るため、結果は全投稿を走査する形と一致する。
+			// 本文は最終的な取得分だけを引く。取得方法は2つあり、結果は一致する。
+			// 著者ごとに新しい順で集める形は著者数に比例し、新しい順の走査で
+			// 著者を判定する形は対象著者の投稿の密度に比例する。著者が多い
+			// 場合は走査を短い制限時間で試し、超えたら著者ごとの形で引く。
 			const pageLimit = Math.trunc(normalizedLimit) + 1;
 			let pagingCondition = '';
 			let rangeLimit = pageLimit;
 			let offsetClause = '';
 			if (decodedCursor) {
 				pagingCondition = 'AND (created_at, id) < ($2, $3)';
-				values = [...authorValues, decodedCursor.createdAt, decodedCursor.id];
+				values = [authorIds, decodedCursor.createdAt, decodedCursor.id];
 			} else if (normalizedBeforeId != null) {
 				pagingCondition = 'AND id < $2';
-				values = [...authorValues, normalizedBeforeId];
+				values = [authorIds, normalizedBeforeId];
 			} else {
 				rangeLimit = Math.trunc(normalizedOffset) + pageLimit;
 				offsetClause = ' OFFSET $2';
-				values = [...authorValues, normalizedOffset];
+				values = [authorIds, normalizedOffset];
 			}
-			query = `
+			const outerFromTopIds = `
+				SELECT ${outerSelect}
+				FROM top_ids t
+				JOIN posts p ON p.id = t.id
+				LEFT JOIN users u ON u.id = p.user_id
+				ORDER BY p.created_at DESC, p.id DESC
+			`;
+			const lateralQuery = `
 				WITH top_ids AS (
 					SELECT p.id, p.created_at
-					FROM ${authorSource} a
+					FROM unnest($1::int[]) AS a(author_id)
 					JOIN LATERAL (
 						SELECT id, created_at FROM posts
 						WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
@@ -5653,12 +5691,31 @@ class PostgresAdapter extends DatabaseAdapter {
 					) p ON TRUE
 					ORDER BY p.created_at DESC, p.id DESC LIMIT ${rangeLimit}${offsetClause}
 				)
-				SELECT ${outerSelect}
-				FROM top_ids t
-				JOIN posts p ON p.id = t.id
-				LEFT JOIN users u ON u.id = p.user_id
-				ORDER BY p.created_at DESC, p.id DESC
+				${outerFromTopIds}
 			`;
+			if (authorIds.length < 50) {
+				({ rows } = await this.pool.query(lateralQuery, values));
+			} else {
+				const scanQuery = `
+					WITH top_ids AS (
+						SELECT id, created_at FROM posts
+						WHERE user_id = ANY($1::int[]) AND group_id IS NULL AND reply_to IS NULL
+						  ${pagingCondition}
+						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}${offsetClause}
+					)
+					${outerFromTopIds}
+				`;
+				try {
+					rows = await this._withTransaction(async (client) => {
+						await client.query(`SET LOCAL statement_timeout = '${Math.min(500, 30 + rangeLimit)}ms'`);
+						const result = await client.query(scanQuery, values);
+						return result.rows;
+					});
+				} catch (error) {
+					if (error?.code !== '57014') throw error;
+					({ rows } = await this.pool.query(lateralQuery, values));
+				}
+			}
 		} else if (tab === 'announce') {
 			if (decodedCursor) {
 				query = wrapCte(`SELECT p.* FROM posts p
@@ -5718,7 +5775,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			values = [normalizedLimit + 1, normalizedOffset];
 		}
 
-		const { rows } = await this.pool.query(query, values);
+		if (!rows) ({ rows } = await this.pool.query(query, values));
 		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow);
 		const posts = normalizedRows.slice(0, normalizedLimit);
@@ -6397,10 +6454,10 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
 		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
-		// 集計は著者単位で60秒保持し、期限切れ分は古い値を返しながら
+		// 集計は著者単位で60秒保持し、期限切れ分と未取得分は待たずに
 		// 裏で引き直す。露出数は発見枠の割り引きにだけ使う近似値で、
-		// 引き直しが終わるまでの遅れは並びに影響しない。10分を超えて
-		// 古い分だけは、その場で引き直してから使う。
+		// 引き直しが終わるまでの遅れは並びに影響しない。集計の初回は
+		// 候補著者の投稿をまとめて読むため、応答を待たせない。
 			const exposureTask = (async () => {
 			let authorExposureCounts = new Map();
 			if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
@@ -6413,58 +6470,49 @@ class PostgresAdapter extends DatabaseAdapter {
 						}
 					}
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-					const missingIds = [];
-					const staleIds = [];
+					const refreshIds = [];
 					for (const id of authorIds) {
 						const entry = exposureCache.get(id);
 						if (entry && entry.expiresAt > now) {
 							authorExposureCounts.set(id, entry.views);
-						} else if (entry && entry.expiresAt + 600000 > now) {
+						} else if (entry) {
 							authorExposureCounts.set(id, entry.views);
-							if (!entry.refreshing) staleIds.push(id);
+							if (!entry.refreshing) refreshIds.push(id);
 						} else {
-							missingIds.push(id);
+							refreshIds.push(id);
 						}
 					}
-					const fetchExposure = async (ids) => {
-						const { rows: exposureRows } = await this.pool.query(
-							`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
-							 FROM posts
-							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
-							 GROUP BY user_id`,
-							[ids],
-						);
-						return new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
-					};
-					if (staleIds.length > 0) {
-						for (const id of staleIds) {
+					if (refreshIds.length > 0) {
+						for (const id of refreshIds) {
 							const entry = exposureCache.get(id);
 							if (entry) entry.refreshing = true;
+							else exposureCache.set(id, { views: 0, expiresAt: now + 5000, refreshing: true });
 						}
-						void fetchExposure(staleIds)
-							.then((fetched) => {
-								const fetchedAt = Date.now();
-								for (const id of staleIds) {
-									exposureCache.set(id, { views: fetched.get(id) || 0, expiresAt: fetchedAt + 60000 });
+						// 著者ごとに索引だけで合計する。まとめて引く形は
+						// 投稿本体の読み取りに化ける場合がある。
+						void this.pool.query(
+							`SELECT a.user_id, COALESCE(s.views, 0)::float AS views
+							 FROM unnest($1::int[]) AS a(user_id)
+							 LEFT JOIN LATERAL (
+								SELECT SUM(impression_view_count) AS views FROM posts
+								WHERE user_id = a.user_id AND created_at > NOW() - INTERVAL '30 days'
+							 ) s ON TRUE`,
+							[refreshIds],
+						).then(({ rows: exposureRows }) => {
+							const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+							const fetchedAt = Date.now();
+							for (const id of refreshIds) {
+								exposureCache.set(id, { views: fetched.get(id) || 0, expiresAt: fetchedAt + 60000 });
+							}
+						}).catch(() => {
+							for (const id of refreshIds) {
+								const entry = exposureCache.get(id);
+								if (entry) {
+									entry.refreshing = false;
+									entry.expiresAt = Date.now() + 5000;
 								}
-							})
-							.catch(() => {
-								for (const id of staleIds) {
-									const entry = exposureCache.get(id);
-									if (entry) {
-										entry.refreshing = false;
-										entry.expiresAt = Date.now() + 5000;
-									}
-								}
-							});
-					}
-					if (missingIds.length > 0) {
-						const fetched = await fetchExposure(missingIds);
-						for (const id of missingIds) {
-							const views = fetched.get(id) || 0;
-							exposureCache.set(id, { views, expiresAt: now + 60000 });
-							authorExposureCounts.set(id, views);
-						}
+							}
+						});
 					}
 				} catch (err) {
 					console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
@@ -6635,7 +6683,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			SELECT scored.id
 			FROM (
 				SELECT c.id, c.created_at,
-					(((SELECT COUNT(*) FROM jsonb_array_elements_text(c.tags) AS t WHERE t = ANY($2::text[])) * 2
+					(((SELECT COUNT(*) FROM unnest($2::text[]) AS t WHERE c.tags ? t) * 2
 						+ (SELECT COUNT(*) FROM jsonb_array_elements(c.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
 						+ (COALESCE(c.impression_view_count, 0) + COALESCE(c.impression_reaction_count, 0) + COALESCE(c.impression_detail_count, 0)) / 3.0) AS related_score
 				FROM candidates c
@@ -6734,10 +6782,11 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// 単純検索の実行。候補確認型のプランは一致件数の見積もりが外れると
 	// 候補を全件確認するため、新しい順の索引走査で必要件数だけ拾う方が
-	// 速い場合がある。プランを確認し、候補確認型の場合だけ短い制限時間で
-	// 順序走査を試して、超えたら通常のプランで同じクエリを実行する。
+	// 速い場合がある。順序走査側は部分文字列の位置判定で照合し、
+	// パターン照合より速く判定する。短い制限時間で順序走査を試して、
+	// 超えたら通常のプランで同じ条件のクエリを実行する。
 	// 試行結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
-	async _runSimpleSearchQuery(sql, values) {
+	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
@@ -6749,7 +6798,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			await client.query('SET LOCAL enable_bitmapscan = off');
 			await client.query('SET LOCAL enable_seqscan = off');
 			await client.query("SET LOCAL statement_timeout = '60ms'");
-			const { rows } = await client.query(sql, values);
+			const { rows } = await client.query(orderedSql, orderedValues);
 			return rows;
 		});
 		const runPlain = async () => {
@@ -6773,10 +6822,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				return rows.map((row) => row['QUERY PLAN']).join('\n');
 			});
 		} catch (_) {
-			return runPlain();
-		}
-		if (plan.includes('Index Scan') && !plan.includes('Bitmap')) {
-			remember('plain');
 			return runPlain();
 		}
 		try {
@@ -6888,12 +6933,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!tiered) {
 			const values = [`%${escapeLikePattern(q)}%`];
 			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
+			const orderedClauses = ['group_id IS NULL', `(position(lower($1) in lower(view_content)) > 0 OR position(lower($1) in lower(${simpleTagMatchColumn(q)})) > 0)`];
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+				orderedClauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
 			} else if (normalizedBeforeId != null) {
 				values.push(normalizedBeforeId);
 				clauses.push(`id < $${values.length}`);
+				orderedClauses.push(`id < $${values.length}`);
 			}
 			values.push(normalizedLimit + 1);
 			const limitIdx = values.length;
@@ -6902,9 +6950,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				values.push(normalizedOffset);
 				offsetSql = ` OFFSET $${values.length}`;
 			}
+			const orderedValues = [q, ...values.slice(1)];
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
+				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				orderedValues,
 			);
 			const hasMore = rows.length > normalizedLimit;
 			const slice = rows.slice(0, normalizedLimit);
@@ -6924,26 +6975,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		const words = [q, ...relatedWords];
 		const baseValues = words.map((word) => `%${escapeLikePattern(word)}%`);
 		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
-		const tier0Match = matchFor(1);
-		const tier1Match = relatedWords.length > 0
-			? `((${relatedWords.map((_, i) => matchFor(i + 2)).join(' OR ')}) AND NOT ${tier0Match})`
-			: 'FALSE';
+		const orderedMatchFor = (i) => `(position(lower($${i}) in lower(view_content)) > 0 OR position(lower($${i}) in lower(${simpleTagMatchColumn(words[i - 1])})) > 0)`;
+		const tierMatch = (tier, match) => {
+			if (tier === 0) return match(1);
+			return relatedWords.length > 0
+				? `((${relatedWords.map((_, i) => match(i + 2)).join(' OR ')}) AND NOT ${match(1)})`
+				: 'FALSE';
+		};
 		const want = normalizedLimit + 1;
 		const fetchTier = async (tier, need, applyCursorDate) => {
 			if (need <= 0) return [];
 			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
-			const where = ['group_id IS NULL', tier === 0 ? tier0Match : tier1Match];
+			const wordCount = values.length;
+			const where = ['group_id IS NULL', tierMatch(tier, matchFor)];
+			const orderedWhere = ['group_id IS NULL', tierMatch(tier, orderedMatchFor)];
 			if (decodedCursor && applyCursorDate) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				where.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+				orderedWhere.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
 			} else if (!decodedCursor && normalizedBeforeId != null) {
 				values.push(normalizedBeforeId);
 				where.push(`id < $${values.length}`);
+				orderedWhere.push(`id < $${values.length}`);
 			}
 			values.push(need);
+			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
 				values,
+				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				orderedValues,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};
@@ -7018,7 +7079,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				`SELECT scored.id, scored.created_at
 				FROM (
 					SELECT p.id, p.created_at,
-						(((SELECT COUNT(*) FROM jsonb_array_elements_text(p.tags) AS t WHERE t = ANY($2::text[])) * 2
+						(((SELECT COUNT(*) FROM unnest($2::text[]) AS t WHERE p.tags ? t) * 2
 							+ (SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
 							+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) AS related_score
 					FROM posts p
@@ -8832,6 +8893,53 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Array.isArray(rows[0]?.ids) ? rows[0].ids : [];
 	}
 
+	// 候補著者だけの発言件数を返す。全履歴の著者ID列は返さない。
+	async getGroupDmAuthorCounts(dmId, authorIds, start = null, end = null) {
+		const counts = new Map();
+		const ids = [...new Set((authorIds || []).map(Number).filter(Number.isInteger))];
+		if (ids.length === 0) return counts;
+		let range = null;
+		if (start != null && end != null) {
+			const s = Math.max(0, Math.floor(Number(start)) || 0);
+			const e = Math.floor(Number(end));
+			if (!Number.isFinite(e) || e < s) return counts;
+			range = { s, e };
+		}
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const { rows } = range
+				? await this.pool.query(
+					'SELECT sender_id, COUNT(*)::int AS n FROM group_dm_messages WHERE dm_id = $1 AND sender_id = ANY($2::int[]) AND seq >= $3 AND seq <= $4 GROUP BY sender_id',
+					[String(dmId), ids, range.s, range.e],
+				)
+				: await this.pool.query(
+					'SELECT sender_id, COUNT(*)::int AS n FROM group_dm_messages WHERE dm_id = $1 AND sender_id = ANY($2::int[]) GROUP BY sender_id',
+					[String(dmId), ids],
+				);
+			for (const row of rows) counts.set(Number(row.sender_id), Number(row.n) || 0);
+			return counts;
+		}
+		const { rows } = range
+			? await this.pool.query(
+				`SELECT (e.value->>'userid')::int AS sender_id, COUNT(*)::int AS n
+				   FROM group_dms, jsonb_array_elements(post) WITH ORDINALITY AS e(value, ord)
+				  WHERE group_dms.id = $1 AND (e.value->>'userid') ~ '^-?[0-9]+$'
+				    AND (e.value->>'userid')::int = ANY($2::int[])
+				    AND e.ord - 1 >= $3 AND e.ord - 1 <= $4
+				  GROUP BY sender_id`,
+				[String(dmId), ids, range.s, range.e],
+			)
+			: await this.pool.query(
+				`SELECT (e->>'userid')::int AS sender_id, COUNT(*)::int AS n
+				   FROM group_dms, jsonb_array_elements(post) e
+				  WHERE group_dms.id = $1 AND (e->>'userid') ~ '^-?[0-9]+$'
+				    AND (e->>'userid')::int = ANY($2::int[])
+				  GROUP BY sender_id`,
+				[String(dmId), ids],
+			);
+		for (const row of rows) counts.set(Number(row.sender_id), Number(row.n) || 0);
+		return counts;
+	}
+
 	// 指定 ID のうち会話内に実在するものの集合を返す。
 	async getGroupDmExistingMessageIds(dmId, messageIds) {
 		const ids = [...new Set((messageIds || []).map(String))];
@@ -10201,16 +10309,21 @@ class PostgresAdapter extends DatabaseAdapter {
 				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(n.actors) AS a(v) WHERE a.v = ANY($${values.length})))`;
 		}
 		values.push(safeLimit, safeOffset);
+		// 取得範囲を先に絞ってから著者と対象ポストを結合する。
+		// 深い位置の取得で範囲外の行まで結合しないためで、結果は同じ。
 		const { rows } = await this.pool.query(
 			`SELECT n.*,
 			        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
 			        p.id AS target_post_id, p.content AS target_post_content, p.view_content AS target_post_view_content, p.created_at AS target_post_created_at
-			 FROM notifications n
+			 FROM (
+				SELECT * FROM notifications n
+				WHERE ${where}
+				ORDER BY n.created_at DESC, n.id DESC
+				LIMIT $${values.length - 1} OFFSET $${values.length}
+			 ) n
 			 LEFT JOIN users u ON u.id = n.from_user_id
 			 LEFT JOIN posts p ON p.id = n.post_id
-			 WHERE ${where}
-			 ORDER BY n.created_at DESC, n.id DESC
-			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			 ORDER BY n.created_at DESC, n.id DESC`,
 			values,
 		);
 		return rows.map((r) => {

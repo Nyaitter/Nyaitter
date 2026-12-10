@@ -94,7 +94,7 @@ test('グループ内詳細検索も同じフォールバックを使う', async
 function adapterWithSimplePlan({ failMode = 'timeout', plan = 'Bitmap Heap Scan on posts' } = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
-  const state = { settings: [], orderedSelects: 0, plainSelects: 0, explains: 0 };
+  const state = { settings: [], orderedSelects: 0, plainSelects: 0, explains: 0, orderedSql: [], plainSql: [] };
   const client = {
     async query(sql) {
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
@@ -102,6 +102,7 @@ function adapterWithSimplePlan({ failMode = 'timeout', plan = 'Bitmap Heap Scan 
       if (sql.startsWith('SET LOCAL')) { state.settings.push(sql); return { rows: [] }; }
       if (sql.startsWith('SELECT')) {
         state.orderedSelects += 1;
+        state.orderedSql.push(sql);
         if (failMode === 'ok') return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
         const error = new Error(failMode === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
         error.code = failMode === 'timeout' ? '57014' : 'XX000';
@@ -116,6 +117,7 @@ function adapterWithSimplePlan({ failMode = 'timeout', plan = 'Bitmap Heap Scan 
     async query(sql) {
       if (sql.startsWith('SELECT')) {
         state.plainSelects += 1;
+        state.plainSql.push(sql);
         return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
       }
       return { rows: [] };
@@ -157,13 +159,14 @@ test('単純検索は順序走査が制限時間内に終われば再実行さ�
   assert.equal(state.plainSelects, 0);
 });
 
-test('単純検索で通常プランが順序走査なら試行しない', async () => {
-  const { adapter, state } = adapterWithSimplePlan({ plan: 'Index Scan using idx_posts_timeline_covering on posts' });
+test('単純検索の順序走査は部分文字列の位置判定で照合し、通常プランはパターン照合のまま', async () => {
+  const { adapter, state } = adapterWithSimplePlan({ failMode: 'ok', plan: 'Index Scan using idx_posts_timeline_covering on posts' });
   const result = await adapter.searchPostIds('ねこ', 30, 0);
   assert.deepEqual(result.ids, [7]);
-  assert.equal(state.explains, 1);
-  assert.equal(state.orderedSelects, 0);
-  assert.equal(state.plainSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.plainSelects, 0);
+  assert.ok(state.orderedSql[0].includes('position(lower($1) in lower(view_content)) > 0'));
+  assert.ok(!state.orderedSql[0].includes('ILIKE'));
 });
 
 test('単純検索のタイムアウト以外のエラーはそのまま伝播する', async () => {

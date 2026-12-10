@@ -900,6 +900,7 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	// メンバーでない著者とのブロック関係は、閲覧者とブロック関係にあるユーザー全体
 	// （閲覧者のブロック一覧と、閲覧者をブロックしているユーザー）との積集合で決まる。
 	const candidateIds = new Set();
+	let blockersKnown = true;
 	let viewerUser = usersById instanceof Map ? usersById.get(Number(userId)) : null;
 	if (!viewerUser && typeof db.getUserById === 'function') {
 		try { viewerUser = await db.getUserById(userId); } catch (_) { viewerUser = null; }
@@ -911,8 +912,9 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 		try {
 			for (const id of await db.getBlockerUserIds(userId)) candidateIds.add(Number(id));
 		} catch (_) {
-			// ブロック側一覧が取れない場合は著者側の判定を従来経路に委ねられないため、
-			// 候補なしとはせず全著者で個別確認する。
+			// ブロック側一覧が取れない場合は候補を絞れないため、
+			// 候補なしとはせず全著者で個別確認する従来経路へ戻る。
+			blockersKnown = false;
 			candidateIds.clear();
 			const authorIds = await db.getGroupDmAuthorIds(meta.id);
 			for (const value of authorIds || []) {
@@ -923,6 +925,20 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	}
 	candidateIds.delete(Number(userId));
 	for (const memberId of meta.member || []) candidateIds.delete(Number(memberId));
+	// 候補著者の発言件数だけをアダプタ側で数え、全履歴の著者ID列は読まない。
+	const fetchAuthorCounts = async (authorIds, start = null, end = null) => {
+		const counts = new Map();
+		const ids = [...new Set((authorIds || []).map(Number).filter(Number.isInteger))];
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const chunk = await db.getGroupDmAuthorCounts(meta.id, ids.slice(offset, offset + 500), start, end);
+			for (const [authorId, count] of chunk || []) {
+				counts.set(Number(authorId), (counts.get(Number(authorId)) || 0) + (Number(count) || 0));
+			}
+		}
+		return counts;
+	};
+	const useAuthorCounts = blockersKnown && typeof db.getGroupDmAuthorCounts === 'function';
+	let authorCounts = null;
 	let allAuthorIds = null;
 	const fetchAllAuthorIds = async () => {
 		if (allAuthorIds === null) {
@@ -933,13 +949,30 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 		}
 		return allAuthorIds;
 	};
-	if (mutedIds.size > 0) await fetchAllAuthorIds();
-	if (candidateIds.size > 0) {
-		const authorIds = await fetchAllAuthorIds();
-		const authorSet = new Set((authorIds || []).map((value) => Number(value)).filter(Number.isInteger));
-		const targetIds = [...candidateIds].filter((id) => authorSet.has(id));
-		for (const candidateId of await findBlockedTargetIds(db, userId, targetIds)) {
-			blockedMemberIds.add(candidateId);
+	if (useAuthorCounts) {
+		if (mutedIds.size > 0 || candidateIds.size > 0 || blockedMemberIds.size > 0) {
+			authorCounts = await fetchAuthorCounts([
+				...(meta.member || []), ...mutedIds, ...candidateIds,
+			]);
+			for (const authorId of authorCounts.keys()) {
+				if (mutedIds.has(authorId)) blockedMemberIds.add(authorId);
+			}
+		}
+		if (candidateIds.size > 0) {
+			const targetIds = [...candidateIds].filter((id) => authorCounts?.has(id));
+			for (const candidateId of await findBlockedTargetIds(db, userId, targetIds)) {
+				blockedMemberIds.add(candidateId);
+			}
+		}
+	} else {
+		if (mutedIds.size > 0) await fetchAllAuthorIds();
+		if (candidateIds.size > 0) {
+			const authorIds = await fetchAllAuthorIds();
+			const authorSet = new Set((authorIds || []).map((value) => Number(value)).filter(Number.isInteger));
+			const targetIds = [...candidateIds].filter((id) => authorSet.has(id));
+			for (const candidateId of await findBlockedTargetIds(db, userId, targetIds)) {
+				blockedMemberIds.add(candidateId);
+			}
 		}
 	}
 	const blocked = blockedMemberIds;
@@ -961,8 +994,16 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	if (blocked.size === 0) {
 		visibleTotal = totalRawCount;
 		eligibleVisibleTotal = cutoff;
+	} else if (useAuthorCounts) {
+		// 表示可能件数は候補著者の件数からブロック著者の分を引いて求める。
+		const sumCounts = (counts) => [...blocked].reduce(
+			(sum, authorId) => sum + (counts?.get(authorId) || 0), 0,
+		);
+		visibleTotal = totalRawCount - sumCounts(authorCounts);
+		eligibleVisibleTotal = cutoff === totalRawCount
+			? visibleTotal
+			: cutoff - sumCounts(await fetchAuthorCounts([...blocked], 0, cutoff - 1));
 	} else {
-		// 表示可能件数は著者 ID 列からブロック著者の件数を引いて求める。
 		const countBlocked = (values) => (values || []).reduce(
 			(sum, value) => sum + (blocked.has(Number(value)) ? 1 : 0), 0,
 		);
@@ -2187,18 +2228,27 @@ router.post({
 
 		const sender = await db.getUserById(userId);
 		await attachDisplayRanks(db, [sender]);
-		const authorIds = useWindowMeta
-			? await db.getGroupDmAuthorIds(dmId)
-			: (dm.post || []).map((item) => Number(item?.userid)).filter(Number.isInteger);
-		const blockedMemberIds = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds]);
+		// 返信先の判定に要るのはメンバーと返信先の著者だけ。全履歴の著者ID列は読まない。
+		let replyTarget;
 		if (msg.reply_to !== undefined) {
-			let target;
 			if (useWindowMeta) {
 				const targetIndex = await db.getGroupDmMessageIndex(dmId, msg.reply_to);
-				target = targetIndex >= 0 ? (await db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex))[0] : undefined;
+				replyTarget = targetIndex >= 0 ? (await db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex))[0] : undefined;
 			} else {
-				target = (dm.post || []).find((item) => item.id === msg.reply_to);
+				replyTarget = (dm.post || []).find((item) => item.id === msg.reply_to);
 			}
+		}
+		const blockedMemberIds = useWindowMeta
+			? await getBlockedDmMemberIds(db, userId, [
+				...(dm.member || []),
+				...(replyTarget ? [Number(replyTarget.userid)] : []),
+			])
+			: await getBlockedDmMemberIds(db, userId, [
+				...(dm.member || []),
+				...(dm.post || []).map((item) => Number(item?.userid)).filter(Number.isInteger),
+			]);
+		if (msg.reply_to !== undefined) {
+			const target = replyTarget;
 			if (!target || target.type !== 'user' || target.deleted || target.deleted_at || blockedMemberIds.has(Number(target.userid))) {
 				return res.status(400).json({ error: 'Reply target is unavailable' });
 			}
@@ -2217,7 +2267,8 @@ router.post({
 				const meta = await db.getGroupDmWindowMeta(dmId);
 				if (meta) return serializeGroupDmWindow(db, meta, userId, { messageLimit: 30 });
 			}
-			return serializeGroupDm(db, updated, userId, { blockedMemberIds });
+			// 窓メタが取れない場合だけ全履歴から判定し直す。絞った集合を渡すと隠し漏れる。
+			return serializeGroupDm(db, updated, userId, useWindowMeta ? {} : { blockedMemberIds });
 		};
 		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: updated.idempotencyReplay });
 		try {
