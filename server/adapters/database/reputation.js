@@ -111,10 +111,13 @@ function installMemory(Adapter) {
   };
   require('./reportReputation').installMemory(Adapter);
   const floorTrustScore = profile => { if (profile?.trust) profile.trust.score = Math.max(-100, profile.trust.score); return profile; };
-  Adapter.prototype.getReputationDisplayContext = async function(ids) {
+  Adapter.prototype.getReputationProfiles = async function(ids) {
     const profiles = {};
     for (const id of ids) profiles[id] = floorTrustScore(structuredClone(this.reputationProfiles?.get(Number(id)) || {}));
-    return { users: await this.getUsersByIds(ids), profiles };
+    return profiles;
+  };
+  Adapter.prototype.getReputationDisplayContext = async function(ids) {
+    return { users: await this.getUsersByIds(ids), profiles: await this.getReputationProfiles(ids) };
   };
   const limited=(value,cap)=>cap===-1?value:Math.min(value,cap);
   const scoreOf=d=>limited(d.positive-(d.uncappedPositive || 0),d.cap)+(d.uncappedPositive || 0)+d.negative;
@@ -313,10 +316,14 @@ function installMemory(Adapter) {
 
 function installPostgres(Adapter) {
   require('./reportReputation').installPostgres(Adapter);
-  Adapter.prototype.getReputationDisplayContext = async function(ids) {
-    const [users, result] = await Promise.all([this.getUsersByIds(ids), this.pool.query('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id=ANY($1::int[])', [ids])]);
+  Adapter.prototype.getReputationProfiles = async function(ids) {
+    const { rows } = await this.pool.query('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id=ANY($1::int[])', [ids]);
     const profiles = {};
-    for (const row of result.rows) (profiles[Number(row.user_id)] ||= {})[row.dimension] = profileFromRows([row])[row.dimension];
+    for (const row of rows) (profiles[Number(row.user_id)] ||= {})[row.dimension] = profileFromRows([row])[row.dimension];
+    return profiles;
+  };
+  Adapter.prototype.getReputationDisplayContext = async function(ids) {
+    const [users, profiles] = await Promise.all([this.getUsersByIds(ids), this.getReputationProfiles(ids)]);
     return { users, profiles };
   };
   Adapter.prototype.getNoteSelectionKeys = async function(ids) {
@@ -405,6 +412,11 @@ function installPostgres(Adapter) {
 }
 
 function installD1(Adapter) {
+  Adapter.prototype.getReputationProfiles = async function(ids) {
+    const batches = [];
+    for (let offset = 0; offset < ids.length; offset += 500) batches.push(await this._write('/reputation/context', { ids: ids.slice(offset, offset + 500), displayOnly: true, profilesOnly: true }));
+    return Object.assign({}, ...batches.map(batch => batch.profiles));
+  };
   Adapter.prototype.getReputationDisplayContext = async function(ids) {
     const batches = [];
     for (let offset = 0; offset < ids.length; offset += 500) batches.push(await this._write('/reputation/context', { ids: ids.slice(offset, offset + 500), displayOnly: true }));

@@ -7,7 +7,9 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { serializePublicProfile, clearUserBriefCache } = require('./serialize');
+const { serializePublicProfile, serializeNotifications, clearUserBriefCache } = require('./serialize');
+const { sdkVersionContext } = require('./sdkVersion');
+const { attachDisplayRanks, publicDisplayRanks } = require('./rankDisplay');
 
 async function fixture() {
   const db = new InMemoryAdapter();
@@ -40,4 +42,93 @@ test('本人のバッジは従来どおり全グループで、共有キャッ�
   assert.deepEqual(self.group_badges.map((b) => b.name), ['open-group', 'secret-group', 'invite-group']);
   const guest = await serializePublicProfile(db, user, null, 'http://localhost', null, null);
   assert.deepEqual(guest.group_badges.map((b) => b.name), ['open-group']);
+});
+
+function withSdkVersion(version, fn) {
+  return new Promise((resolve, reject) => {
+    const req = { get: (header) => (header === 'x-nyaitter-js-version' ? version : undefined) };
+    sdkVersionContext(req, {}, () => { fn().then(resolve, reject); });
+  });
+}
+
+async function notificationFixture() {
+  const db = new InMemoryAdapter();
+  if (!db.reputationProfiles) db.reputationProfiles = new Map();
+  for (let i = 1; i <= 10; i++) {
+    db.users.set(i, {
+      id: i, name: `user${i}`, handle_id: `user${i}`, icon_data: `https://example.invalid/icon${i}.png`,
+      settings: i % 5 === 0 ? { display_ranks: { trust: 'Credible' } } : {},
+      created_at: '2026-01-01T00:00:00.000Z',
+    });
+    db.reputationProfiles.set(i, { trust: { score: (i * 137) % 1600 - 100, successes: i * 3, positiveDays: i } });
+  }
+  const group = await db.createGroup({ id: 'g1', name: 'group1', visibility: 'open', iconData: 'data:image/png;base64,AAAA', ownerId: 1 });
+  for (let i = 1; i <= 10; i++) await db.createGroupMembership({ groupId: group.id, userId: i, status: 'active', role: 'member' });
+  db.posts.set(900, { id: 900, userId: 2, user_id: 2, content: '対象ポスト本文', createdAt: new Date('2026-12-01T00:00:00Z') });
+  const notifications = [
+    { id: 1, type: 'like', fromUserId: 3, actors: [3, 4, 5, 6, 7], actorCount: 12, target: { kind: 'post', id: 900 }, read: false, clicked: false, message: null, createdAt: '2026-12-09T00:00:00.000Z' },
+    { id: 2, type: 'follow', fromUserId: 5, read: false, clicked: false, message: null, createdAt: '2026-12-09T00:00:00.000Z' },
+    { id: 3, type: 'reply', fromUserId: 10, target: { kind: 'post', id: 900 }, read: false, clicked: false, message: null, createdAt: '2026-12-09T00:00:00.000Z' },
+  ];
+  return { db, notifications };
+}
+
+function stripBadgeKeys(value) {
+  if (Array.isArray(value)) return value.map(stripBadgeKeys);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value)
+      .filter(([key]) => key !== 'group_badges' && key !== 'post_group_badges')
+      .map(([key, entry]) => [key, stripBadgeKeys(entry)]));
+  }
+  return value;
+}
+
+test('通知の軽量形はバッジ2キーだけが省かれ、バッジ取得自体も行われない', async () => {
+  const { db, notifications } = await notificationFixture();
+  let badgeFetches = 0;
+  const original = db.getUsersGroupBadgesBatch.bind(db);
+  db.getUsersGroupBadgesBatch = async (...args) => { badgeFetches += 1; return original(...args); };
+
+  clearUserBriefCache();
+  const full = await withSdkVersion('0.2.9', () => serializeNotifications(db, notifications));
+  assert.ok(badgeFetches > 0);
+  assert.equal(full[0].from.group_badges.length, 1);
+  assert.equal(full[0].from.post_group_badges.length, 1);
+
+  badgeFetches = 0;
+  clearUserBriefCache();
+  const light = await withSdkVersion('0.3.0', () => serializeNotifications(db, notifications));
+  assert.equal(badgeFetches, 0);
+  // brief 部分の差分はバッジ2キーの除去と actors の件数上限だけ
+  // （target_post はポスト側の軽量形で別途変わる）。
+  assert.deepEqual(stripBadgeKeys(full[0].from), light[0].from);
+  assert.equal(light[0].actors.length, 2);
+  assert.deepEqual(stripBadgeKeys(full[0].actors.slice(0, 2)), light[0].actors);
+  assert.deepEqual(stripBadgeKeys(full[1].from), light[1].from);
+  assert.deepEqual(stripBadgeKeys(full[2].from), light[2].from);
+  assert.ok(!('group_badges' in light[0].from));
+  assert.ok(!('post_group_badges' in light[0].actors[0]));
+  assert.deepEqual(light[0].from.display_ranks, full[0].from.display_ranks);
+});
+
+test('attachDisplayRanks は settings を持つ行では利用者を再取得せず、結果は従来経路と一致する', async () => {
+  const { db } = await notificationFixture();
+  const users = [];
+  for (let i = 1; i <= 10; i++) users.push(await db.getUserById(i));
+
+  let contextCalls = 0;
+  const originalContext = db.getReputationDisplayContext.bind(db);
+  db.getReputationDisplayContext = async (...args) => { contextCalls += 1; return originalContext(...args); };
+  await attachDisplayRanks(db, users);
+  assert.equal(contextCalls, 0);
+  const fastPath = users.map((user) => publicDisplayRanks(user));
+
+  const bare = users.map((user) => ({ id: user.id, name: user.name }));
+  await attachDisplayRanks(db, bare);
+  assert.equal(contextCalls, 1);
+  assert.deepEqual(bare.map((user) => publicDisplayRanks(user)), fastPath);
+
+  const profiles = await db.getReputationProfiles([1, 5, 10, 99999]);
+  const context = await originalContext([1, 5, 10, 99999]);
+  assert.deepEqual(profiles, context.profiles);
 });
