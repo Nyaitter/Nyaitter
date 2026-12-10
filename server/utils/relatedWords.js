@@ -82,6 +82,7 @@ function findRelatedWords(relations, query, { max = MAX_RELATED_WORDS } = {}) {
 }
 
 // コーパスの読み込みを TTL で再利用する。loadTagArrays はタグ配列の配列を返す。
+// 期限切れの場合は古い結果を返しながら背景で更新し、検索を待たせない。
 class TagRelationsCache {
   constructor() {
     this.cached = null;
@@ -91,19 +92,21 @@ class TagRelationsCache {
   async get(loadTagArrays) {
     const now = Date.now();
     if (this.cached && now - this.cached.at < RELATIONS_TTL_MS) return this.cached.relations;
-    if (this.pending) return this.pending;
-    this.pending = (async () => {
-      try {
-        const tagArrays = await loadTagArrays();
-        const relations = buildTagRelations(tagArrays || []);
-        this.cached = { at: Date.now(), relations };
-        return relations;
-      } catch {
-        return this.cached ? this.cached.relations : buildTagRelations([]);
-      } finally {
-        this.pending = null;
-      }
-    })();
+    if (!this.pending) {
+      this.pending = (async () => {
+        try {
+          const tagArrays = await loadTagArrays();
+          const relations = buildTagRelations(tagArrays || []);
+          this.cached = { at: Date.now(), relations };
+          return relations;
+        } catch {
+          return this.cached ? this.cached.relations : buildTagRelations([]);
+        } finally {
+          this.pending = null;
+        }
+      })();
+    }
+    if (this.cached) return this.cached.relations;
     return this.pending;
   }
 }
