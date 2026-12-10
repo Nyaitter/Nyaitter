@@ -3377,6 +3377,10 @@ export default {
 				if (body.logsBefore) {
 					targets.push(['logs', 'logs', 'id', 'log_time < ?', String(body.logsBefore)]);
 				}
+				if (body.groupHistoryBefore) {
+					targets.push(['groupInvites', 'group_invites', 'id', `status <> 'pending' AND COALESCE(responded_at, created_at) < ?`, String(body.groupHistoryBefore)]);
+					targets.push(['groupJoinRequests', 'group_join_requests', 'id', `status <> 'pending' AND COALESCE(reviewed_at, created_at) < ?`, String(body.groupHistoryBefore)]);
+				}
 				const counts = {};
 				// 主キーが複合のため、汎用の単一キー削除ではなく rowid でバッチ削除する。
 				if (body.groupDmSendRequestsBefore) {
@@ -3424,6 +3428,26 @@ export default {
 						if (deleted < limit) break;
 					}
 					counts.dmE2eSessionStates = total;
+				}
+				// 却下通知の記録は、対象ノートが消えた分だけ残さない。
+				{
+					let total = 0;
+					for (;;) {
+						const info = await db.prepare(
+							`DELETE FROM reputation_notice_claims WHERE rowid IN (
+								SELECT rowid FROM reputation_notice_claims
+								 WHERE notice_key GLOB 'note-rejected:[0-9]*'
+								   AND substr(notice_key, 15) NOT GLOB '*[^0-9]*'
+								   AND NOT EXISTS (
+								         SELECT 1 FROM community_notes n
+								          WHERE n.id = CAST(substr(notice_key, 15) AS INTEGER))
+								 LIMIT ?)`,
+						).bind(limit).run();
+						const deleted = Number(info?.meta?.changes || 0);
+						total += deleted;
+						if (deleted < limit) break;
+					}
+					counts.reputationNoticeClaims = total;
 				}
 				return json(counts);
 			}
@@ -3977,7 +4001,7 @@ export default {
 			if (method === 'PATCH' && pathname.match(/^\/group-invites\/[^/]+$/)) {
 				const inviteId = decodeURIComponent(pathname.split('/')[2]); const body = await request.json(); const sets = []; const values = [];
 				if (body.status !== undefined) { sets.push('status = ?'); values.push(String(body.status)); } if (body.respondedAt !== undefined || body.responded_at !== undefined) { sets.push('responded_at = ?'); values.push(body.respondedAt ?? body.responded_at ?? null); } else if (body.status && body.status !== 'pending') sets.push(`responded_at = '${new Date().toISOString()}'`);
-				if (!sets.length) return badRequest('No editable fields'); values.push(inviteId); await db.prepare(`UPDATE group_invites SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run(); const row = await db.prepare('SELECT * FROM group_invites WHERE id = ?').bind(inviteId).first(); return row ? json(normalizeGroupInviteRow(row)) : notFound('Group invite not found');
+				if (!sets.length) return badRequest('No editable fields'); if (body.status !== undefined) await db.prepare('DELETE FROM group_invites WHERE id <> ? AND status = ? AND (group_id, invitee_id) = (SELECT group_id, invitee_id FROM group_invites WHERE id = ?)').bind(inviteId, String(body.status), inviteId).run(); values.push(inviteId); await db.prepare(`UPDATE group_invites SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run(); const row = await db.prepare('SELECT * FROM group_invites WHERE id = ?').bind(inviteId).first(); return row ? json(normalizeGroupInviteRow(row)) : notFound('Group invite not found');
 			}
 
 			if (method === 'POST' && pathname.match(/^\/groups\/[^/]+\/join-requests$/)) {
@@ -3996,7 +4020,7 @@ export default {
 			if (method === 'PATCH' && pathname.match(/^\/group-join-requests\/[^/]+$/)) {
 				const requestId = decodeURIComponent(pathname.split('/')[2]); const body = await request.json(); const sets = []; const values = [];
 				if (body.status !== undefined) { sets.push('status = ?'); values.push(String(body.status)); } if (body.reviewedBy !== undefined || body.reviewed_by !== undefined) { sets.push('reviewed_by = ?'); values.push(body.reviewedBy ?? body.reviewed_by ?? null); } if (body.reviewedAt !== undefined || body.reviewed_at !== undefined) { sets.push('reviewed_at = ?'); values.push(body.reviewedAt ?? body.reviewed_at ?? null); } else if (body.status && body.status !== 'pending') sets.push(`reviewed_at = '${new Date().toISOString()}'`);
-				if (!sets.length) return badRequest('No editable fields'); values.push(requestId); await db.prepare(`UPDATE group_join_requests SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run(); const row = await db.prepare('SELECT * FROM group_join_requests WHERE id = ?').bind(requestId).first(); return row ? json(normalizeGroupJoinRequestRow(row)) : notFound('Group join request not found');
+				if (!sets.length) return badRequest('No editable fields'); if (body.status !== undefined) await db.prepare('DELETE FROM group_join_requests WHERE id <> ? AND status = ? AND (group_id, user_id) = (SELECT group_id, user_id FROM group_join_requests WHERE id = ?)').bind(requestId, String(body.status), requestId).run(); values.push(requestId); await db.prepare(`UPDATE group_join_requests SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run(); const row = await db.prepare('SELECT * FROM group_join_requests WHERE id = ?').bind(requestId).first(); return row ? json(normalizeGroupJoinRequestRow(row)) : notFound('Group join request not found');
 			}
 
 			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+\/(posts|announcements)$/)) {
@@ -5524,7 +5548,13 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/likes\/ids$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const rawLimit = Number(url.searchParams.get('limit'));
+				const paged = Number.isSafeInteger(rawLimit) && rawLimit > 0;
+				const rawOffset = Number(url.searchParams.get('offset'));
+				const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+				const { results } = paged
+					? await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(userId, rawLimit, offset).all()
+					: await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
 				return json((results || []).map((r) => r.post_id));
 			}
 
@@ -5563,7 +5593,13 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/stars\/ids$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+				const rawLimit = Number(url.searchParams.get('limit'));
+				const paged = Number.isSafeInteger(rawLimit) && rawLimit > 0;
+				const rawOffset = Number(url.searchParams.get('offset'));
+				const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+				const { results } = paged
+					? await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(userId, rawLimit, offset).all()
+					: await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
 				return json((results || []).map((r) => r.post_id));
 			}
 
@@ -5591,13 +5627,18 @@ export default {
 				const postId = Number(pathname.split('/')[2]);
 				const body = await request.json();
 				const userId = Number(body.userId);
-				await adjustUserKeywordAffinities(db, userId, postId, -15);
-				await adjustUserGenreAffinities(db, userId, postId, -15);
-				await db.prepare(
+				const post = await db.prepare('SELECT id FROM posts WHERE id = ?').bind(postId).first();
+				if (!post) return json({ success: false });
+				// 低評価の記録自体を一度だけの印にし、繰り返しで親和度を下げ続けない。
+				const claimed = await db.prepare(
 					`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
 					 VALUES (?, ?, 'not_interested', ?)
 					 ON CONFLICT(user_id, post_id, kind) DO NOTHING`,
 				).bind(userId, postId, new Date().toISOString()).run();
+				if (Number(claimed?.meta?.changes || 0) > 0) {
+					await adjustUserKeywordAffinities(db, userId, postId, -15);
+					await adjustUserGenreAffinities(db, userId, postId, -15);
+				}
 				return json({ success: true });
 			}
 

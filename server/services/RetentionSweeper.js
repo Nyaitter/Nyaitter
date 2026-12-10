@@ -18,6 +18,8 @@ const LOGS_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const TRANSLATIONS_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 // グループDM送信の冪等記録は再送の重複判定だけに使うため、30日で十分。
 const GROUP_DM_SEND_REQUESTS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// 応答済みのグループ招待と参加申請は履歴として180日だけ残す。保留中は消さない。
+const GROUP_HISTORY_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 
 function startRetentionSweeper(
   dbAdapter,
@@ -42,6 +44,7 @@ function startRetentionSweeper(
         logsBefore: new Date(now - LOGS_RETENTION_MS).toISOString(),
         translationsBefore: new Date(now - TRANSLATIONS_RETENTION_MS).toISOString(),
         groupDmSendRequestsBefore: new Date(now - GROUP_DM_SEND_REQUESTS_RETENTION_MS).toISOString(),
+        groupHistoryBefore: new Date(now - GROUP_HISTORY_RETENTION_MS).toISOString(),
         expiredBefore: new Date(now).toISOString(),
         batchSize,
       });

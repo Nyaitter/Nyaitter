@@ -3614,6 +3614,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(toIsoString(fields.respondedAt ?? fields.responded_at)); sets.push(`responded_at = $${values.length}`);
 		} else if (fields.status && fields.status !== 'pending') { sets.push('responded_at = NOW()'); }
 		if (sets.length === 0) return this.getGroupInvite(inviteId);
+		if (fields.status !== undefined) {
+			// 状態ごとの一意制約があるため、同じ状態の古い行を先に落とす。
+			await this.pool.query(
+				`DELETE FROM group_invites
+				  WHERE id <> $1 AND status = $2
+				    AND (group_id, invitee_id) = (SELECT group_id, invitee_id FROM group_invites WHERE id = $1)`,
+				[String(inviteId), String(fields.status)],
+			);
+		}
 		values.push(String(inviteId));
 		const { rows } = await this.pool.query(
 			`UPDATE group_invites SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values,
@@ -3663,6 +3672,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(toIsoString(fields.reviewedAt ?? fields.reviewed_at)); sets.push(`reviewed_at = $${values.length}`);
 		} else if (fields.status && fields.status !== 'pending') { sets.push('reviewed_at = NOW()'); }
 		if (sets.length === 0) return this.getGroupJoinRequest(requestId);
+		if (fields.status !== undefined) {
+			await this.pool.query(
+				`DELETE FROM group_join_requests
+				  WHERE id <> $1 AND status = $2
+				    AND (group_id, user_id) = (SELECT group_id, user_id FROM group_join_requests WHERE id = $1)`,
+				[String(requestId), String(fields.status)],
+			);
+		}
 		values.push(String(requestId));
 		const { rows } = await this.pool.query(
 			`UPDATE group_join_requests SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values,
@@ -4224,7 +4241,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, groupHistoryBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -4242,6 +4259,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			['logs', 'logs', 'id', 'log_time < $1', logsBefore],
 			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
 			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
+			['groupInvites', 'group_invites', 'id', `status <> 'pending' AND COALESCE(responded_at, created_at) < $1`, groupHistoryBefore],
+			['groupJoinRequests', 'group_join_requests', 'id', `status <> 'pending' AND COALESCE(reviewed_at, created_at) < $1`, groupHistoryBefore],
 		];
 		const counts = {};
 		for (const [key, table, keyColumn, condition, cutoff, transformCutoff] of targets) {
@@ -4309,6 +4328,28 @@ class PostgresAdapter extends DatabaseAdapter {
 				if (deleted < limit) break;
 			}
 			counts.dmE2eSessionStates = total;
+		}
+		// 却下通知の記録は、対象ノートが消えた分だけ残さない。
+		{
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM reputation_notice_claims
+					  WHERE notice_key IN (
+					    SELECT notice_key FROM reputation_notice_claims
+					     WHERE notice_key ~ '^note-rejected:[0-9]+$'
+					       AND NOT EXISTS (
+					             SELECT 1 FROM community_notes n
+					              WHERE n.id::bigint = substring(notice_key from 15)::bigint)
+					     LIMIT $1
+					  )`,
+					[limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts.reputationNoticeClaims = total;
 		}
 		return counts;
 	}
@@ -7930,6 +7971,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			const post = rows[0];
 			if (!post) return false;
+			// 低評価の記録自体を一度だけの印にし、繰り返しで親和度を下げ続けない。
+			const claimed = await client.query(
+				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
+				 VALUES ($1, $2, 'not_interested', NOW())
+				 ON CONFLICT (user_id, post_id, kind) DO NOTHING
+				 RETURNING post_id`,
+				[uId, pId],
+			);
+			if (claimed.rows.length === 0) return true;
 			let tags = normalizePostTags(post.tags);
 			if (tags.length === 0) {
 				const keywords = await extractPostKeywords(post.view_content || post.content || '');
@@ -7939,13 +7989,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				await this._adjustUserKeywordAffinitiesForTags(client, uId, tags, -15);
 			}
 			await this._adjustUserGenreAffinitiesForGenres(client, uId, post.genres, -15);
-			// 「関連性が低いと評価」を推薦の負のシグナルとして永続化する。
-			await client.query(
-				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
-				 VALUES ($1, $2, 'not_interested', NOW())
-				 ON CONFLICT (user_id, post_id, kind) DO NOTHING`,
-				[uId, pId],
-			);
 			return true;
 		});
 	}
