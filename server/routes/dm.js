@@ -959,6 +959,7 @@ router.get({
 		const visibilityById = new Map((visibility || []).map((dm) => [String(dm.id), dm]));
 		const unreadByDm = {};
 		let unreadTotal = 0;
+		const blockCheckEntries = [];
 		for (const row of counts || []) {
 			const dmId = row.dm_id ?? row.dmId ?? row.id;
 			let count = Number(row.unread_count ?? row.unreadCount ?? 0) || 0;
@@ -967,12 +968,23 @@ router.get({
 				const accepted = vis ? (Array.isArray(vis.accepted) ? vis.accepted.map(Number) : (vis.member || []).map(Number)) : null;
 				if (!vis || (accepted && !accepted.includes(Number(userId)))) {
 					count = 0;
-				} else if (await getBlockedDmMemberIds(db, userId, vis.member || []).then((s) => s.size > 0).catch(() => false)) {
-					count = 0;
+				} else {
+					blockCheckEntries.push({ dmId, memberIds: vis.member || [] });
 				}
 			}
 			unreadByDm[dmId] = count;
 			unreadTotal += count;
+		}
+		if (blockCheckEntries.length > 0) {
+			// ブロック関係は閲覧者と相手の組で決まるため、全DM分をまとめて1回で判定する。
+			const allMemberIds = [...new Set(blockCheckEntries.flatMap((entry) => entry.memberIds))];
+			const blockedMemberIds = await getBlockedDmMemberIds(db, userId, allMemberIds).catch(() => new Set());
+			for (const entry of blockCheckEntries) {
+				if (entry.memberIds.some((memberId) => blockedMemberIds.has(Number(memberId)))) {
+					unreadTotal -= unreadByDm[entry.dmId];
+					unreadByDm[entry.dmId] = 0;
+				}
+			}
 		}
 		res.json({
 			unread_total: unreadTotal,

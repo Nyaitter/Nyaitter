@@ -1438,11 +1438,21 @@ router.get({
 		const knownViewer = req.user?.visibilityUser || null;
 		// 可視性・予約・返信の条件で落ちる分があるため、ページが埋まるか
 		// 取得元が尽きるまで有界なチャンクで辿る（窓の外で欠けさせない）。
+		// 走査量には上限を置き、上限では残りがあるものとして返す（前進保証）。
+		const MAX_SCAN = 5000;
 		const collected = [];
 		let scanned = 0;
 		let exhausted = false;
+		let scanCapped = false;
 		while (collected.length < offset + limit + 1 && !exhausted) {
-			const chunkSize = scanned === 0 ? Math.min(100, offset + limit + 1) : 100;
+			if (scanned >= MAX_SCAN) {
+				scanCapped = true;
+				break;
+			}
+			const chunkSize = Math.min(
+				scanned === 0 ? Math.min(100, offset + limit + 1) : 100,
+				MAX_SCAN - scanned,
+			);
 			const chunk = await db.getPostsByUserId(userId, chunkSize, currentUserId, scanned);
 			scanned += chunk.length;
 			if (chunk.length < chunkSize) exhausted = true;
@@ -1464,7 +1474,7 @@ router.get({
 			collected.push(...viewable);
 		}
 		const slice = collected.slice(offset, offset + limit);
-		const has_more = collected.length > offset + limit;
+		const has_more = collected.length > offset + limit || scanCapped;
 		const visibilityContext = await createPostVisibilityContext(
 			db,
 			slice,
