@@ -362,7 +362,7 @@ function generatePostOgpTags({ post, author, publicUrl }) {
 
 	const postUrl = `${publicUrl}/posts/${post?.id}`;
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
-	const { images, videos, audios } = ageRestricted
+	const { images, videos, audios } = (post?.mask || ageRestricted)
 		? { images: [], videos: [], audios: [] }
 		: extractMediaAttachments(post?.attachments, publicUrl);
 
@@ -521,7 +521,7 @@ function generatePostHtml({ post, author, publicUrl, frontendUrl = null }) {
 	const userDisplayId = formatUserDisplayId(author);
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
 	const ageRestricted = Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
-	const { images, videos, audios } = ageRestricted
+	const { images, videos, audios } = (post?.mask || ageRestricted)
 		? { images: [], videos: [], audios: [] }
 		: extractMediaAttachments(post?.attachments, publicUrl);
 
