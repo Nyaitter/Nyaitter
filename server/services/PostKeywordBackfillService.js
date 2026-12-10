@@ -174,6 +174,7 @@ function startPostExtractionSweep(
     batchSize = 100,
     logger = console,
     autoStart = true,
+    initialDelayMs = 0,
     setTimer = setTimeout,
     clearTimer = clearTimeout,
   } = {},
@@ -210,7 +211,15 @@ function startPostExtractionSweep(
     schedule();
   };
 
-  if (autoStart) void run();
+  if (autoStart) {
+    const delayMs = Math.max(0, Number(initialDelayMs) || 0);
+    if (delayMs > 0) {
+      timer = setTimer(() => void run(), delayMs);
+      timer.unref?.();
+    } else {
+      void run();
+    }
+  }
 
   return {
     run,

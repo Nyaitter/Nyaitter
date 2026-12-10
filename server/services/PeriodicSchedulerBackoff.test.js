@@ -162,3 +162,19 @@ test('抽出スイープは失敗でも間隔を伸ばす', async () => {
   assert.equal(scheduledDelay(timers), 2000);
   sweep.stop();
 });
+
+test('抽出スイープは初回遅延を指定すると即時実行しない', async () => {
+  const { timers, setTimer, clearTimer } = fakeTimers();
+  let sweeps = 0;
+  const service = { async sweep() { sweeps += 1; return 0; } };
+  const sweep = startPostExtractionSweep(service, {}, {
+    intervalMs: 1000, maxIntervalMs: 4000, initialDelayMs: 60000, logger, setTimer, clearTimer,
+  });
+  await flush();
+  assert.equal(sweeps, 0);
+  assert.equal(scheduledDelay(timers), 60000);
+  assert.equal(await fireNext(timers), 2000);
+  assert.equal(sweeps, 1);
+  sweep.stop();
+  assert.equal(timers.length, 0);
+});
