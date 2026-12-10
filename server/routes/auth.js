@@ -423,7 +423,7 @@ router.post({
 	path: '/link/:provider/initiate',
 	summary: '外部認証プロバイダー連携の開始',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   if (isImposterRequest(req)) {
     return res.status(403).json({ error: 'インポスターアカウントでは認証プロバイダーの連携を行えません。' });
   }
@@ -451,7 +451,7 @@ router.post({
 	path: '/link/:provider/verify',
 	summary: '外部認証プロバイダー連携の完了',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   if (isImposterRequest(req)) {
     return res.status(403).json({ error: 'インポスターアカウントでは認証プロバイダーの連携を行えません。' });
   }
@@ -485,7 +485,7 @@ router.delete({
 	path: '/link/:provider',
 	summary: '外部認証プロバイダー連携の解除',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   if (isImposterRequest(req)) {
     return res.status(403).json({ error: 'インポスターアカウントでは認証プロバイダーの連携を行えません。' });
   }
@@ -1709,7 +1709,7 @@ router.post({
 	path: '/bot-tokens',
 	summary: 'Bot API トークンの新規発行',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const { name } = req.body;
   const userId = req.user?.id;
   const db = getDbAdapter(req);
@@ -1738,7 +1738,7 @@ router.get({
 	path: '/bot-tokens',
 	summary: '発行済み Bot API トークン一覧の取得',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const userId = req.user?.id;
   const db = getDbAdapter(req);
   if (!userId) return res.status(401).json({ error: '認証が必要です' });
@@ -1753,7 +1753,7 @@ router.delete({
 	path: '/bot-tokens/:tokenId',
 	summary: 'Bot API トークンの削除',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const userId = req.user?.id;
   const { tokenId } = req.params;
   const db = getDbAdapter(req);

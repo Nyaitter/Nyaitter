@@ -197,7 +197,8 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       success: true,
       identity: {
         authProvider: 'nyaitter',
-        externalId: String(userData.id),
+        // 認証先サーバーごとに利用者IDの名前空間が異なるため、サーバー名で修飾する。
+        externalId: `${serverDomain}:${String(userData.id)}`,
         name: userData.name,
         scid: userData.scid || null,
         handle: userData.handle || null,
@@ -220,27 +221,25 @@ class NyaitterAuthProvider extends BaseAuthProvider {
     const { identity, profile } = authResult;
     const providerName = identity.authProvider || this.name;
     const providerUserId = String(identity.externalId);
+    const providerDomain = identity.providerDomain || null;
 
     // 1. Check if user is linked by auth provider and ID
     if (typeof db.findUserByAuthProvider === 'function') {
       const existing = await db.findUserByAuthProvider(providerName, providerUserId);
       if (existing) return existing;
-    }
 
-    // 2. Check if there's a user by matching scratch ID
-    if (identity.scid) {
-      const existingScidUser = await db.getUserByScid(identity.scid);
-      if (existingScidUser) {
-        if (typeof db.linkAuthProvider === 'function') {
-          try {
-            await db.linkAuthProvider(existingScidUser.id, providerName, providerUserId, profile || {});
-          } catch (_) {}
-        }
-        return existingScidUser;
+      // 修飾前のIDで作られた記録は、認証先サーバーが一致する場合に限って照合する。
+      const separator = providerUserId.indexOf(':');
+      if (providerDomain && separator > 0) {
+        const legacy = await db.findUserByAuthProvider(providerName, providerUserId.slice(separator + 1));
+        if (legacy && legacy.provider_domain === providerDomain) return legacy;
       }
     }
 
-    // 3. Create new user account
+    // 認証先サーバーが申告するScratch名は検証できないため、既存アカウントへの
+    // 照合にも、新規アカウントのScratch名としての登録にも使わない。
+
+    // 2. Create new user account
     if (!this.isSignupAllowed(context.config || {}, context.req || null)) {
       const err = new Error(`この認証方式での新規アカウント作成は無効化されています。`);
       err.status = 403;
@@ -249,7 +248,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
     }
 
     const newUser = await db.createUser({
-      scid: identity.scid || null,
+      scid: null,
       name: identity.name,
       auth_provider: providerName,
       external_id: providerUserId,

@@ -1146,6 +1146,11 @@ class ModerationReportService {
     }, 'failure');
     if (!resolved) throw new Error('認証申請はすでに別の管理者により処理されています');
 
+    if (decision === 'approved') {
+      require('../utils/serialize').invalidateUserBriefCache(applicantId);
+      require('../utils/TimelineCacheManager').updatePostAuthor(applicantId, { verify: true });
+    }
+
     await modLog.operation(this.db, 'admin', adminId, 'verification_notice', 'user', applicantId, () => createNotificationIfAllowed(this.db, {
       userId: applicantId,
       type: decision === 'approved' ? 'verification_approved' : 'verification_rejected',

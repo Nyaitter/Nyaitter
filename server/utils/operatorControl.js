@@ -6,6 +6,8 @@ const os = require('os');
 const path = require('path');
 const { writeSnapshot, readSnapshot } = require('../services/DataMigrationService');
 const modLog = require('../services/ModLogService');
+const { invalidateUserBriefCache } = require('./serialize');
+const timelineCacheManager = require('./TimelineCacheManager');
 
 const MAX_COMMAND_BYTES = 8 * 1024;
 
@@ -93,6 +95,8 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
       }
       const updated = await modLog.operation(dbAdapter, 'operator', null, command.verify ? 'verify_user' : 'unverify_user', 'user', userId, () => dbAdapter.updateUserProfile(userId, { verify: command.verify }), 'failure');
       if (!updated) return { ok: false, error: `Unable to update user #${userId}` };
+      invalidateUserBriefCache(userId);
+      timelineCacheManager.updatePostAuthor(userId, { verify: updated.verify === true });
       return { ok: true, user: { id: Number(updated.id), verify: updated.verify === true } };
     }
 
@@ -149,6 +153,8 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
 
       const updated = await modLog.operation(dbAdapter, 'operator', null, command.admin ? 'grant_admin' : 'revoke_admin', 'user', userId, () => dbAdapter.updateUserProfile(userId, { admin: command.admin }), 'failure');
       if (!updated) return { ok: false, error: `Unable to update user #${userId}` };
+      invalidateUserBriefCache(userId);
+      timelineCacheManager.updatePostAuthor(userId, { admin: updated.admin === true });
       return {
         ok: true,
         user: {
