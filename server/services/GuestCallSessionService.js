@@ -7,7 +7,12 @@ const SESSION_TTL_MS = config.limits.guestCallSessionTtlMs;
 const sessions = new Map();
 
 function prune(now = Date.now()) {
-    for (const [tokenHash, session] of sessions) if (session.expiresAt <= now) sessions.delete(tokenHash);
+    // 有効期間は全セッション共通のため、期限は挿入順に並ぶ。
+    // 期限内のセッションに当たったら、それ以降は全て期限内として打ち切る。
+    for (const [tokenHash, session] of sessions) {
+        if (session.expiresAt > now) break;
+        sessions.delete(tokenHash);
+    }
 }
 
 function createGuestCallSession(stageId) {

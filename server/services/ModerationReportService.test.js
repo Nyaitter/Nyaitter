@@ -483,3 +483,49 @@ test('自分のポストは既存の報告へ相乗りしても報告できな�
     [reporter.id],
   );
 });
+
+test('グループモデレーターの取得は一括取得で済み、凍結中は除かれる', async () => {
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const db = {
+    async getGroupById() { return { id: 'g1' }; },
+    async getGroupMemberIdsWithPermission() { return [11, 12, 13]; },
+    async getUsersByIds(ids) {
+      batchCalls += 1;
+      return ids.map((id) => ({ id, freeze: id === 12 }));
+    },
+    async getUserById(id) { singleCalls += 1; return { id }; },
+  };
+  const service = new ModerationReportService({ dbAdapter: db });
+  assert.deepEqual(await service._groupModeratorIds('g1'), [11, 13]);
+  assert.equal(batchCalls, 1);
+  assert.equal(singleCalls, 0);
+});
+
+test('割当スイープは同一グループのモデレーターと負荷を繰り返し取得しない', async () => {
+  const counts = { group: 0, members: 0, users: 0, loads: 0 };
+  const reports = [1, 2, 3].map((id) => ({
+    id, status: 'pending', targetSnapshot: { post: { groupId: 'g1' } },
+  }));
+  const db = {
+    async getModerationAdminWorkloads() { return []; },
+    async getUnassignedModerationReports() { return reports; },
+    async getOverdueModerationReports() { return []; },
+    async getGroupById() { counts.group += 1; return { id: 'g1' }; },
+    async getGroupMemberIdsWithPermission() { counts.members += 1; return [11, 12]; },
+    async getUsersByIds(ids) { counts.users += 1; return ids.map((id) => ({ id })); },
+    async countModerationReportsForAdmin() { counts.loads += 1; return 0; },
+    async assignModerationReport(id, assignment) {
+      return { id, status: 'assigned', assignedAdminId: assignment.adminId };
+    },
+    async createNotification(data) { return data; },
+    async createModLog() { return null; },
+  };
+  const service = new ModerationReportService({ dbAdapter: db });
+  const assigned = await service.runAssignmentSweep();
+  assert.equal(assigned.length, 3);
+  // 負荷は割当のたびにローカル加算されるため、3件は2人に2対1で分散する。
+  const perAdmin = [11, 12].map((id) => assigned.filter((report) => report.assignedAdminId === id).length);
+  assert.deepEqual(perAdmin.sort(), [1, 2]);
+  assert.deepEqual(counts, { group: 1, members: 1, users: 1, loads: 2 });
+});

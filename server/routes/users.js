@@ -1697,6 +1697,14 @@ async function updateOwnProfile(req, res) {
 			if (current?.settings?.reject_unknown_login !== undefined) nextSettings.reject_unknown_login = current.settings.reject_unknown_login;
 			else delete nextSettings.reject_unknown_login;
 		}
+		// マージで未知キーを積み重ねて保存量を際限なく増やせないよう、
+		// 設定全体の大きさに上限を置く。上限を超えた保存済み設定は、
+		// 増やさない更新だけを通す。
+		const nextSettingsBytes = Buffer.byteLength(JSON.stringify(nextSettings));
+		const currentSettingsBytes = Buffer.byteLength(JSON.stringify(current?.settings || {}));
+		if (nextSettingsBytes > config.limits.userSettingsBytes && nextSettingsBytes > currentSettingsBytes) {
+			errors.push('設定が大きすぎます');
+		}
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
