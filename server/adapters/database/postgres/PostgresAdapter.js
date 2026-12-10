@@ -8814,6 +8814,217 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 	}
 
+	async getDmKeyMaterial(userId) {
+		const { rows } = await this.pool.query(
+			`SELECT user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, prev_verifier, rotation_expires_at
+			 FROM dm_e2e_keys WHERE user_id = $1`,
+			[Number(userId)],
+		);
+		if (!rows[0]) return null;
+		const row = rows[0];
+		return {
+			user_id: Number(row.user_id),
+			public_key: row.public_key ? String(row.public_key) : null,
+			wrapped_private_key: row.wrapped_private_key ? String(row.wrapped_private_key) : null,
+			salt: row.salt ? String(row.salt) : null,
+			version: Number(row.version || 0),
+			challenge: row.challenge ? String(row.challenge) : null,
+			verifier: row.verifier ? String(row.verifier) : null,
+			prev_verifier: row.prev_verifier ? String(row.prev_verifier) : null,
+			rotation_expires_at: row.rotation_expires_at ? new Date(row.rotation_expires_at).toISOString() : null,
+			kdf_params: row.kdf_params ? JSON.parse(row.kdf_params) : null,
+		};
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`INSERT INTO dm_e2e_keys (user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, created_at, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $8)
+			 ON CONFLICT (user_id)
+			 DO UPDATE SET
+				public_key = COALESCE(EXCLUDED.public_key, dm_e2e_keys.public_key),
+				wrapped_private_key = EXCLUDED.wrapped_private_key,
+				salt = EXCLUDED.salt,
+				kdf_params = EXCLUDED.kdf_params,
+				version = dm_e2e_keys.version + 1,
+				challenge = EXCLUDED.challenge,
+				verifier = EXCLUDED.verifier,
+				prev_verifier = NULL,
+				rotation_expires_at = NULL,
+				updated_at = EXCLUDED.updated_at
+			 RETURNING version`,
+			[
+				Number(userId),
+				material.publicKey == null ? null : String(material.publicKey),
+				String(material.wrappedPrivateKey),
+				String(material.salt),
+				JSON.stringify(material.kdfParams),
+				String(material.challenge),
+				String(material.verifier),
+				now,
+			],
+		);
+		return Number(rows[0].version);
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		const sets = [];
+		const values = [Number(userId)];
+		const columns = {
+			challenge: 'challenge',
+			verifier: 'verifier',
+			prevVerifier: 'prev_verifier',
+			rotationExpiresAt: 'rotation_expires_at',
+		};
+		for (const [key, column] of Object.entries(columns)) {
+			if (!(key in patch)) continue;
+			values.push(patch[key] == null ? null : String(patch[key]));
+			sets.push(`${column} = $${values.length}`);
+		}
+		if (sets.length === 0) return;
+		await this.pool.query(
+			`UPDATE dm_e2e_keys SET ${sets.join(', ')}, updated_at = NOW() WHERE user_id = $1`,
+			values,
+		);
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		const { rows } = await this.pool.query(
+			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version
+			 FROM dm_e2e_session_state WHERE user_id = $1 AND session_hash = $2`,
+			[Number(userId), String(sessionHash)],
+		);
+		if (!rows[0]) return null;
+		return {
+			failures: Number(rows[0].failures),
+			locked: rows[0].locked === true,
+			pending_verifier: rows[0].pending_verifier ? String(rows[0].pending_verifier) : null,
+			pending_expires_at: rows[0].pending_expires_at ? new Date(rows[0].pending_expires_at).toISOString() : null,
+			proved_version: Number(rows[0].proved_version || 0),
+		};
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		await this.pool.query(
+			`INSERT INTO dm_e2e_session_state (user_id, session_hash, pending_verifier, pending_expires_at)
+			 VALUES ($1, $2, $3, $4)
+			 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+				pending_verifier = EXCLUDED.pending_verifier,
+				pending_expires_at = EXCLUDED.pending_expires_at,
+				updated_at = NOW()`,
+			[Number(userId), String(sessionHash), pending_verifier == null ? null : String(pending_verifier), expiresAt],
+		);
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		const { rows } = await this.pool.query(
+			`INSERT INTO dm_e2e_session_state (user_id, session_hash, failures, locked)
+			 VALUES ($1, $2, 1, $3)
+			 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+				failures = dm_e2e_session_state.failures + 1,
+				locked = dm_e2e_session_state.locked
+					OR dm_e2e_session_state.failures + 1 >= $4,
+				updated_at = NOW()
+			 RETURNING failures, locked`,
+			[Number(userId), String(sessionHash), Number(maxFailures) <= 1, Number(maxFailures)],
+		);
+		return { failures: Number(rows[0].failures), locked: rows[0].locked === true };
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash = null) {
+		if (sessionHash == null) {
+			await this.pool.query(
+				'UPDATE dm_e2e_session_state SET failures = 0, locked = FALSE, updated_at = NOW() WHERE user_id = $1',
+				[Number(userId)],
+			);
+		} else {
+			await this.pool.query(
+				`UPDATE dm_e2e_session_state SET failures = 0, locked = FALSE, updated_at = NOW()
+				 WHERE user_id = $1 AND session_hash = $2`,
+				[Number(userId), String(sessionHash)],
+			);
+		}
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		await this.pool.query(
+			`INSERT INTO dm_e2e_session_state (user_id, session_hash, proved_version)
+			 VALUES ($1, $2, $3)
+			 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+				proved_version = EXCLUDED.proved_version,
+				updated_at = NOW()`,
+			[Number(userId), String(sessionHash), Number(version)],
+		);
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		const { rows } = await this.pool.query(
+			'SELECT version, user_id, recipient_public_key FROM dm_conversation_keys WHERE dm_id = $1 ORDER BY version, user_id',
+			[String(dmId)],
+		);
+		const versions = new Map();
+		for (const row of rows) {
+			const version = Number(row.version);
+			if (!versions.has(version)) versions.set(version, []);
+			versions.get(version).push({ user_id: Number(row.user_id), recipient_public_key: String(row.recipient_public_key) });
+		}
+		const versionList = [...versions.entries()].map(([version, members]) => ({ version, members }));
+		const currentVersion = versionList.length ? versionList[versionList.length - 1].version : 0;
+		const mine = currentVersion > 0
+			? await this.getDmConversationKey(dmId, currentVersion, userId)
+			: null;
+		return { current_version: currentVersion, versions: versionList, mine };
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		const { rows } = await this.pool.query(
+			`SELECT version, wrapped_key, wrapper_public_key FROM dm_conversation_keys
+			 WHERE dm_id = $1 AND version = $2 AND user_id = $3`,
+			[String(dmId), Number(version), Number(userId)],
+		);
+		if (!rows[0]) return null;
+		return {
+			version: Number(rows[0].version),
+			wrapped_key: String(rows[0].wrapped_key),
+			wrapper_public_key: String(rows[0].wrapper_public_key),
+		};
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options = {}) {
+		const id = String(dmId);
+		const ver = Number(version);
+		return this._withTransaction(async (client) => {
+			if (options.createVersion) {
+				const claimed = await client.query(
+					`INSERT INTO dm_conversation_key_versions (dm_id, version, created_by)
+					 SELECT $1, $2, $3
+					 WHERE NOT EXISTS (SELECT 1 FROM dm_conversation_keys WHERE dm_id = $1 AND version = $2)
+					 ON CONFLICT (dm_id, version) DO NOTHING
+					 RETURNING version`,
+					[id, ver, options.createdBy == null ? null : Number(options.createdBy)],
+				);
+				if (claimed.rows.length === 0) return false;
+			}
+			let created = false;
+			for (const entry of entries) {
+				const inserted = await client.query(
+					`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key)
+					 VALUES ($1, $2, $3, $4, $5, $6)
+					 ON CONFLICT (dm_id, version, user_id) DO NOTHING
+					 RETURNING user_id`,
+					[id, ver, Number(entry.userId), String(entry.wrappedKey), String(entry.wrapperPublicKey), String(entry.recipientPublicKey)],
+				);
+				if (inserted.rows.length > 0) created = true;
+			}
+			return created;
+		});
+	}
+
 	// ==================== Follows ====================
 
 	async toggleFollow(followerId, followingId) {
@@ -9698,7 +9909,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(
 			`INSERT INTO push_subscriptions
 				(user_id, endpoint, expiration_time, p256dh, auth, session_token, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+			 VALUES ($1, $2, $3, $4, $5, 1, $6, $6)
 			 ON CONFLICT (user_id, endpoint)
 			 DO UPDATE SET
 				expiration_time = EXCLUDED.expiration_time,

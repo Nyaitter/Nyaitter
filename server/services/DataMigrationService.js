@@ -448,8 +448,28 @@ function normalizeRow(table, input) {
     return {
       user_id: normalizeInteger(value.user_id ?? value.userId),
       public_key: value.public_key ?? value.publicKey ?? null,
+      wrapped_private_key: value.wrapped_private_key ?? value.wrappedPrivateKey ?? null,
+      salt: value.salt ?? null,
+      version: normalizeInteger(value.version ?? 0),
+      challenge: value.challenge ?? null,
+      verifier: value.verifier ?? null,
+      prev_verifier: value.prev_verifier ?? null,
+      rotation_expires_at: value.rotation_expires_at ? normalizeDate(value.rotation_expires_at) : null,
+      kdf_params: parseJson(value.kdf_params ?? value.kdfParams, null),
       created_at: normalizeDate(value.created_at ?? value.createdAt),
       updated_at: normalizeDate(value.updated_at ?? value.updatedAt),
+    };
+  }
+
+  if (table === 'dm_conversation_keys') {
+    return {
+      dm_id: String(value.dm_id ?? value.dmId),
+      version: normalizeInteger(value.version),
+      user_id: normalizeInteger(value.user_id ?? value.userId),
+      wrapped_key: value.wrapped_key ?? value.wrappedKey ?? null,
+      wrapper_public_key: value.wrapper_public_key ?? value.wrapperPublicKey ?? null,
+      recipient_public_key: value.recipient_public_key ?? value.recipientPublicKey ?? '',
+      created_at: normalizeDate(value.created_at ?? value.createdAt),
     };
   }
 
