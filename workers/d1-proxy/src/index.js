@@ -6260,17 +6260,15 @@ export default {
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
-						   COUNT(l.user_id) AS like_count
+						   COALESCE(SUM(p.like_count), 0) AS like_count
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
-						   LEFT JOIN likes l ON l.post_id = p.id
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
-						   COUNT(s.user_id) AS star_count
+						   COALESCE(SUM(p.star_count), 0) AS star_count
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
-						   LEFT JOIN stars s ON s.post_id = p.id
 						   GROUP BY u.id ORDER BY star_count DESC, u.id ASC LIMIT ?`;
 				} else {
 					return badRequest('Invalid ranking type');
@@ -6302,20 +6300,18 @@ export default {
 					) WHERE id = ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT rank, like_count FROM (
-						   SELECT u.id, COUNT(l.user_id) AS like_count,
-						     ROW_NUMBER() OVER (ORDER BY COUNT(l.user_id) DESC, u.id ASC) AS rank
+						   SELECT u.id, COALESCE(SUM(p.like_count), 0) AS like_count,
+						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.like_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
-						   LEFT JOIN likes l ON l.post_id = p.id
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'stars') {
 					sql = `SELECT rank, star_count FROM (
-						   SELECT u.id, COUNT(s.user_id) AS star_count,
-						     ROW_NUMBER() OVER (ORDER BY COUNT(s.user_id) DESC, u.id ASC) AS rank
+						   SELECT u.id, COALESCE(SUM(p.star_count), 0) AS star_count,
+						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.star_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
-						   LEFT JOIN stars s ON s.post_id = p.id
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else {
