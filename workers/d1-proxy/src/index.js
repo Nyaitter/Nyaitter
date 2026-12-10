@@ -1147,7 +1147,7 @@ export default {
 					try {
 				if (method === 'POST' && pathname === '/mod-logs') {
 					let row; try { row = modLogs.normalizeRecord(await request.json(), crypto.randomUUID()); } catch (_) { return badRequest('Invalid mod log'); }
-					const inserted = await db.prepare('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(row.id, row.createdAt, row.actorType, row.actorId, row.action, row.targetType, row.targetId, row.result).first();
+					const inserted = await db.prepare('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES (?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(row.id, row.createdAt, row.actorType, row.actorId, row.action, row.targetType, row.targetId, row.result).first();
 					if (!inserted) {
 						const existing = await db.prepare('SELECT * FROM mod_logs WHERE id = ?').bind(row.id).first();
 						if (!existing || !modLogs.sameRecord(modLogs.mapRow(existing), row)) throw new Error('Mod log ID conflict');
@@ -1281,7 +1281,7 @@ export default {
 
 				await db.prepare(
 					`INSERT INTO sessions (session_id, token, user_id, ip_hash, ip_masked, user_agent, expires_at, created_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+					 VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
 				).bind(sessionId, token, userId, ipHash, ipMasked, userAgent, expiresAt, createdAt).run();
 
 				return json({
@@ -3824,7 +3824,7 @@ export default {
 				const groupId = decodeURIComponent(pathname.split('/')[2]); const body = await request.json(); const id = String(body.id || '').trim(); const name = String(body.name || '').trim();
 				if (!id || !name || name.length > 50 || !Array.isArray(body.permissions)) return badRequest('Invalid role');
 				const now = body.createdAt || new Date().toISOString();
-				await db.prepare('INSERT INTO group_roles (id, group_id, name, permissions, is_system, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+				await db.prepare('INSERT INTO group_roles (id, group_id, name, permissions, is_system, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)')
 					.bind(id, groupId, name, JSON.stringify(body.permissions.map(String)), body.isSystem ? 1 : 0, Number(body.sortOrder) || 0, now, now).run();
 				return json(normalizeGroupRoleRow(await db.prepare('SELECT * FROM group_roles WHERE id = ?').bind(id).first()));
 			}
@@ -5540,7 +5540,7 @@ export default {
 				// 元投稿の本文/添付を複製するとクライアントに引用ポストとして扱われるため。
 				const res = await db.prepare(
 					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+					 VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
 				).bind(userId, '', null, original.mask, original.mask_reason ?? null, original.lock, postId, now).run();
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(res.meta.last_row_id).first();
@@ -6036,6 +6036,287 @@ export default {
 				return json({ success: true });
 			}
 
+			if (method === 'GET' && pathname === '/dm-e2e-keys/material') {
+				const userId = Number(url.searchParams.get('user_id'));
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('user_id is required');
+				if (url.searchParams.has('proof_session_hash')) {
+					const row = await db.prepare(
+						`SELECT k.wrapped_private_key IS NOT NULL AS configured,
+						        COALESCE(k.version, 0) AS version,
+						        COALESCE(s.proved_version, 0) AS proved_version
+						 FROM (SELECT ? AS user_id) u
+						 LEFT JOIN dm_e2e_keys k ON k.user_id = u.user_id
+						 LEFT JOIN dm_e2e_session_state s
+						   ON s.user_id = u.user_id AND s.session_hash = ?`,
+					).bind(userId, String(url.searchParams.get('proof_session_hash'))).first();
+					return json({
+						configured: Number(row?.configured || 0) === 1,
+						version: Number(row?.version || 0),
+						proved_version: Number(row?.proved_version || 0),
+					});
+				}
+				const row = await db.prepare(
+					'SELECT user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, prev_verifier, rotation_expires_at FROM dm_e2e_keys WHERE user_id = ?',
+				).bind(userId).first();
+				if (!row) return json(null);
+				return json({
+					user_id: Number(row.user_id),
+					public_key: row.public_key ? String(row.public_key) : null,
+					wrapped_private_key: row.wrapped_private_key ? String(row.wrapped_private_key) : null,
+					salt: row.salt ? String(row.salt) : null,
+					version: Number(row.version || 0),
+					challenge: row.challenge ? String(row.challenge) : null,
+					verifier: row.verifier ? String(row.verifier) : null,
+					prev_verifier: row.prev_verifier ? String(row.prev_verifier) : null,
+					rotation_expires_at: row.rotation_expires_at ? String(row.rotation_expires_at) : null,
+					kdf_params: row.kdf_params ? JSON.parse(row.kdf_params) : null,
+				});
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-keys/material') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.wrappedPrivateKey || !body.salt || !body.challenge || !body.verifier) {
+					return badRequest('userId and key material are required');
+				}
+				const now = new Date().toISOString();
+				const row = await db.prepare(
+					`INSERT INTO dm_e2e_keys (user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+					 ON CONFLICT (user_id) DO UPDATE SET
+						public_key = COALESCE(excluded.public_key, dm_e2e_keys.public_key),
+						wrapped_private_key = excluded.wrapped_private_key,
+						salt = excluded.salt,
+						kdf_params = excluded.kdf_params,
+						version = dm_e2e_keys.version + 1,
+						challenge = excluded.challenge,
+						verifier = excluded.verifier,
+						prev_verifier = NULL,
+						rotation_expires_at = NULL,
+						updated_at = excluded.updated_at
+					 RETURNING version`,
+				).bind(
+					userId,
+					body.publicKey == null ? null : String(body.publicKey),
+					String(body.wrappedPrivateKey),
+					String(body.salt),
+					body.kdfParams ? JSON.stringify(body.kdfParams) : null,
+					String(body.challenge),
+					String(body.verifier),
+					now,
+					now,
+				).first();
+				return json({ success: true, version: Number(row.version) });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-keys/challenge') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('userId is required');
+				const columns = {
+					challenge: 'challenge',
+					verifier: 'verifier',
+					prevVerifier: 'prev_verifier',
+					rotationExpiresAt: 'rotation_expires_at',
+				};
+				const sets = [];
+				const values = [];
+				for (const [key, column] of Object.entries(columns)) {
+					if (!(key in body)) continue;
+					sets.push(`${column} = ?`);
+					values.push(body[key] == null ? null : String(body[key]));
+				}
+				if (sets.length > 0) {
+					await db.prepare(
+						`UPDATE dm_e2e_keys SET ${sets.join(', ')}, updated_at = ? WHERE user_id = ?`,
+					).bind(...values, new Date().toISOString(), userId).run();
+				}
+				return json({ success: true });
+			}
+
+			if (method === 'GET' && pathname === '/dm-e2e-session-state') {
+				const userId = Number(url.searchParams.get('user_id'));
+				const sessionHash = String(url.searchParams.get('session_hash') || '');
+				if (!Number.isInteger(userId) || userId < 0 || !url.searchParams.has('session_hash')) {
+					return badRequest('user_id and session_hash are required');
+				}
+				const row = await db.prepare(
+					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
+				).bind(userId, sessionHash).first();
+				if (!row) return json(null);
+				return json({
+					failures: Number(row.failures),
+					locked: Number(row.locked) === 1,
+					pending_verifier: row.pending_verifier ? String(row.pending_verifier) : null,
+					pending_expires_at: row.pending_expires_at ? String(row.pending_expires_at) : null,
+					proved_version: Number(row.proved_version || 0),
+				});
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/pending-verifier') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash) {
+					return badRequest('userId, sessionHash and pending_verifier are required');
+				}
+				await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, pending_verifier, pending_expires_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						pending_verifier = excluded.pending_verifier,
+						pending_expires_at = excluded.pending_expires_at,
+						updated_at = excluded.updated_at`,
+				).bind(userId, String(body.sessionHash), body.pending_verifier == null ? null : String(body.pending_verifier), body.expiresAt || null, new Date().toISOString()).run();
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/failure') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const maxFailures = Number(body.maxFailures);
+				if (!Number.isInteger(userId) || userId < 0 || !Number.isInteger(maxFailures) || maxFailures < 1
+					|| typeof body.sessionHash !== 'string') {
+					return badRequest('userId, sessionHash and maxFailures are required');
+				}
+				const row = await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, failures, locked, updated_at)
+					 VALUES (?, ?, 1, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						failures = dm_e2e_session_state.failures + 1,
+						locked = CASE WHEN dm_e2e_session_state.locked = 1
+							OR dm_e2e_session_state.failures + 1 >= ? THEN 1 ELSE 0 END,
+						updated_at = excluded.updated_at
+					 RETURNING failures, locked`,
+				).bind(userId, String(body.sessionHash), maxFailures <= 1 ? 1 : 0, new Date().toISOString(), maxFailures).first();
+				return json({ failures: Number(row.failures), locked: Number(row.locked) === 1 });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/clear-failures') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('userId is required');
+				if (body.sessionHash == null) {
+					await db.prepare(
+						'UPDATE dm_e2e_session_state SET failures = 0, locked = 0, updated_at = ? WHERE user_id = ?',
+					).bind(new Date().toISOString(), userId).run();
+				} else {
+					await db.prepare(
+						'UPDATE dm_e2e_session_state SET failures = 0, locked = 0, updated_at = ? WHERE user_id = ? AND session_hash = ?',
+					).bind(new Date().toISOString(), userId, String(body.sessionHash)).run();
+				}
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/proved') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash || !Number.isInteger(Number(body.version))) {
+					return badRequest('userId, sessionHash and version are required');
+				}
+				await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, proved_version, updated_at)
+					 VALUES (?, ?, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						proved_version = excluded.proved_version,
+						updated_at = excluded.updated_at`,
+				).bind(userId, String(body.sessionHash), Number(body.version), new Date().toISOString()).run();
+				return json({ success: true });
+			}
+
+			if (method === 'GET' && pathname === '/dm-conversation-keys/state') {
+				const dmId = String(url.searchParams.get('dm_id') || '');
+				const userId = Number(url.searchParams.get('user_id'));
+				if (!dmId || !Number.isInteger(userId) || userId < 0) return badRequest('dm_id and user_id are required');
+				if (url.searchParams.get('current_only') === '1') {
+					const { results } = await db.prepare(
+						`SELECT version, user_id FROM dm_conversation_keys
+						 WHERE dm_id = ?
+						   AND version = (SELECT MAX(version) FROM dm_conversation_keys WHERE dm_id = ?)
+						 ORDER BY user_id`,
+					).bind(dmId, dmId).all();
+					return json({
+						current_version: results?.length ? Number(results[0].version) : 0,
+						member_ids: (results || []).map((row) => Number(row.user_id)),
+					});
+				}
+				const { results } = await db.prepare(
+					'SELECT version, user_id, recipient_public_key FROM dm_conversation_keys WHERE dm_id = ? ORDER BY version, user_id',
+				).bind(dmId).all();
+				const versions = new Map();
+				for (const row of results || []) {
+					const version = Number(row.version);
+					if (!versions.has(version)) versions.set(version, []);
+					versions.get(version).push({ user_id: Number(row.user_id), recipient_public_key: String(row.recipient_public_key) });
+				}
+				const versionList = [...versions.entries()].map(([version, members]) => ({ version, members }));
+				const currentVersion = versionList.length ? versionList[versionList.length - 1].version : 0;
+				let mine = null;
+				if (currentVersion > 0) {
+					const row = await db.prepare(
+						'SELECT version, wrapped_key, wrapper_public_key FROM dm_conversation_keys WHERE dm_id = ? AND version = ? AND user_id = ?',
+					).bind(dmId, currentVersion, userId).first();
+					if (row) {
+						mine = { version: Number(row.version), wrapped_key: String(row.wrapped_key), wrapper_public_key: String(row.wrapper_public_key) };
+					}
+				}
+				return json({ current_version: currentVersion, versions: versionList, mine });
+			}
+
+			if (method === 'GET' && pathname === '/dm-conversation-keys/one') {
+				const dmId = String(url.searchParams.get('dm_id') || '');
+				const version = Number(url.searchParams.get('version'));
+				const userId = Number(url.searchParams.get('user_id'));
+				if (!dmId || !Number.isInteger(version) || version < 1 || !Number.isInteger(userId) || userId < 0) {
+					return badRequest('dm_id, version and user_id are required');
+				}
+				const row = await db.prepare(
+					'SELECT version, wrapped_key, wrapper_public_key FROM dm_conversation_keys WHERE dm_id = ? AND version = ? AND user_id = ?',
+				).bind(dmId, version, userId).first();
+				if (!row) return json(null);
+				return json({ version: Number(row.version), wrapped_key: String(row.wrapped_key), wrapper_public_key: String(row.wrapper_public_key) });
+			}
+
+			if (method === 'POST' && pathname === '/dm-conversation-keys') {
+				const body = await request.json();
+				const dmId = String(body.dmId || '');
+				const version = Number(body.version);
+				const entries = Array.isArray(body.entries) ? body.entries : [];
+				if (!dmId || !Number.isInteger(version) || version < 1 || entries.length === 0) {
+					return badRequest('dmId, version and entries are required');
+				}
+				const now = new Date().toISOString();
+				const statements = [];
+				if (body.createVersion === true) {
+					const claim = crypto.randomUUID();
+					statements.push(db.prepare(
+						`INSERT INTO dm_conversation_key_versions (dm_id, version, created_by, claim, created_at)
+						 SELECT ?, ?, ?, ?, ?
+						 WHERE NOT EXISTS (SELECT 1 FROM dm_conversation_keys WHERE dm_id = ? AND version = ?)
+						 ON CONFLICT (dm_id, version) DO NOTHING`,
+					).bind(dmId, version, body.createdBy == null ? null : Number(body.createdBy), claim, now, dmId, version));
+					for (const entry of entries) {
+						statements.push(db.prepare(
+							`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key, created_at)
+							 SELECT ?, ?, ?, ?, ?, ?, ?
+							 WHERE EXISTS (SELECT 1 FROM dm_conversation_key_versions WHERE dm_id = ? AND version = ? AND claim = ?)
+							 ON CONFLICT (dm_id, version, user_id) DO NOTHING`,
+						).bind(dmId, version, Number(entry.userId), String(entry.wrappedKey), String(entry.wrapperPublicKey), String(entry.recipientPublicKey), now, dmId, version, claim));
+					}
+				} else {
+					for (const entry of entries) {
+						statements.push(db.prepare(
+							`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key, created_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)
+							 ON CONFLICT (dm_id, version, user_id) DO NOTHING`,
+						).bind(dmId, version, Number(entry.userId), String(entry.wrappedKey), String(entry.wrapperPublicKey), String(entry.recipientPublicKey), now));
+					}
+				}
+				const results = await db.batch(statements);
+				const created = results.slice(body.createVersion === true ? 1 : 0)
+					.some((result) => Number(result?.meta?.changes || 0) > 0);
+				return json({ created });
+			}
+
 			if (method === 'POST' && pathname === '/notifications') {
 				const body = await request.json();
 				const userId = Number(body.userId);
@@ -6231,7 +6512,7 @@ export default {
 
 				await db.prepare(
 					`INSERT INTO push_subscriptions (user_id, endpoint, expiration_time, p256dh, auth, session_token, created_at, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					 VALUES (?, ?, ?, ?, ?, 1, ?, ?)
 					 ON CONFLICT(user_id, endpoint) DO UPDATE SET
 					   expiration_time = excluded.expiration_time,
 					   p256dh = excluded.p256dh,

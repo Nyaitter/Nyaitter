@@ -183,7 +183,7 @@
     "storageListPageSize": 0
   },
   "dm": {
-    "e2eEnabled": false
+    "e2eEnabled": true
   },
   "imageUpload": {
     "maxWidth": 0,

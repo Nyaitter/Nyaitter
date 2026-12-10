@@ -657,6 +657,64 @@ class DatabaseAdapter {
 		throw new Error('setDmPublicKey() must be implemented');
 	}
 
+	async getDmKeyMaterial(userId) {
+		throw new Error('getDmKeyMaterial() must be implemented');
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		throw new Error('setDmKeyMaterial() must be implemented');
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		throw new Error('updateDmKeyChallenge() must be implemented');
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		throw new Error('getDmUnlockState() must be implemented');
+	}
+
+	// 証明済み判定に要る分だけを返す。{ configured, version, proved_version }
+	async getDmKeyProofState(userId, sessionHash) {
+		throw new Error('getDmKeyProofState() must be implemented');
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		throw new Error('setDmPendingVerifier() must be implemented');
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		throw new Error('recordDmUnlockFailure() must be implemented');
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash) {
+		throw new Error('clearDmUnlockFailures() must be implemented');
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		throw new Error('markDmProved() must be implemented');
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		throw new Error('getDmConversationKeyState() must be implemented');
+	}
+
+	// 現在の版と、その版の鍵を持つメンバーだけを返す。{ current_version, member_ids }
+	async getDmConversationKeyCurrent(dmId) {
+		throw new Error('getDmConversationKeyCurrent() must be implemented');
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		throw new Error('getDmConversationKey() must be implemented');
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options) {
+		throw new Error('setDmConversationKeys() must be implemented');
+	}
+
 	
 	async toggleFollow(followerId, followingId) {
 		throw new Error('toggleFollow() must be implemented');

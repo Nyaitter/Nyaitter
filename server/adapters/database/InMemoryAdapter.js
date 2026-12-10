@@ -257,7 +257,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.supportsGroupDmSendIdempotency = true;
 		this.groupDmIdsByMember = new Map(); // userId -> Set(dmId)
 		this.groupDmUnreadTotalByMember = new Map(); // userId -> unread total
-		this.dmE2EKeys = new Map(); // userId -> { public_key, created_at, updated_at }
+		this.dmE2EKeys = new Map(); // userId -> { public_key, wrapped_private_key, salt, kdf_params, version, created_at, updated_at }
+		this.dmE2ESessionState = new Map(); // `${userId}:${sessionHash}` -> { failures, locked, pending_verifier, pending_expires_at, proved_version }
+		this.dmConversationKeys = new Map(); // `${dmId}:${version}:${userId}` -> { dm_id, version, user_id, wrapped_key, wrapper_public_key, created_at }
+		this.dmConversationKeyVersions = new Set(); // `${dmId}:${version}`
 		this.polls = new Map(); // pollId -> poll
 		this.pollVotes = new Map(); // voteId -> vote
 		this.pollVoteIdsByPoll = new Map(); // pollId -> Set(voteId)
@@ -379,9 +382,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 							dm_e2e_keys: [...this.dmE2EKeys.entries()].map(([user_id, record]) => ({
 					user_id,
 					public_key: record.public_key,
+					wrapped_private_key: record.wrapped_private_key || null,
+					salt: record.salt || null,
+					version: Number(record.version || 0),
+					challenge: record.challenge || null,
+					verifier: record.verifier || null,
+					kdf_params: record.kdf_params || null,
 					created_at: record.created_at,
 					updated_at: record.updated_at,
 				})),
+				dm_conversation_keys: [...this.dmConversationKeys.values()],
 
 			notifications: [...this.notificationsById.values()],
 			push_subscriptions: [...this.pushSubscriptions.entries()].flatMap(([user_id, subscriptions]) => (
@@ -774,10 +784,29 @@ class InMemoryAdapter extends DatabaseAdapter {
 					for (const row of data.tables.dm_e2e_keys) {
 				this.dmE2EKeys.set(row.user_id, {
 					public_key: row.public_key,
+					wrapped_private_key: row.wrapped_private_key || null,
+					salt: row.salt || null,
+					version: Number(row.version || 0),
+					challenge: row.challenge || null,
+					verifier: row.verifier || null,
+					kdf_params: row.kdf_params || null,
 					created_at: row.created_at,
 					updated_at: row.updated_at,
 				});
 			}
+
+		for (const row of data.tables.dm_conversation_keys || []) {
+			this.dmConversationKeyVersions.add(`${String(row.dm_id)}:${Number(row.version)}`);
+			this.dmConversationKeys.set(`${String(row.dm_id)}:${Number(row.version)}:${Number(row.user_id)}`, {
+				dm_id: String(row.dm_id),
+				version: Number(row.version),
+				user_id: Number(row.user_id),
+				wrapped_key: row.wrapped_key,
+				wrapper_public_key: row.wrapper_public_key,
+					recipient_public_key: row.recipient_public_key || '',
+				created_at: row.created_at,
+			});
+		}
 
 		for (const row of data.tables.notifications) {
 			const notification = {
@@ -4642,10 +4671,188 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const existing = this.dmE2EKeys.get(id);
 		const now = new Date().toISOString();
 		this.dmE2EKeys.set(id, {
+			...existing,
 			public_key: String(publicKey),
 			created_at: existing?.created_at || now,
 			updated_at: now,
 		});
+	}
+
+	async getDmKeyMaterial(userId) {
+		const id = Number(userId);
+		const record = this.dmE2EKeys.get(id);
+		if (!record) return null;
+		return {
+			user_id: id,
+			public_key: record.public_key || null,
+			wrapped_private_key: record.wrapped_private_key || null,
+			salt: record.salt || null,
+			version: Number(record.version || 0),
+			challenge: record.challenge || null,
+			verifier: record.verifier || null,
+			prev_verifier: record.prev_verifier || null,
+			rotation_expires_at: record.rotation_expires_at || null,
+			kdf_params: record.kdf_params || null,
+		};
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		const id = Number(userId);
+		const existing = this.dmE2EKeys.get(id);
+		const now = new Date().toISOString();
+		this.dmE2EKeys.set(id, {
+			...existing,
+			public_key: material.publicKey == null ? (existing?.public_key || null) : String(material.publicKey),
+			wrapped_private_key: String(material.wrappedPrivateKey),
+			salt: String(material.salt),
+			version: Number(existing?.version || 0) + 1,
+			challenge: String(material.challenge),
+			verifier: String(material.verifier),
+			prev_verifier: null,
+			rotation_expires_at: null,
+			kdf_params: material.kdfParams || null,
+			created_at: existing?.created_at || now,
+			updated_at: now,
+		});
+		return Number(existing?.version || 0) + 1;
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		const record = this.dmE2EKeys.get(Number(userId));
+		if (!record) return;
+		if ('challenge' in patch) record.challenge = patch.challenge;
+		if ('verifier' in patch) record.verifier = patch.verifier;
+		if ('prevVerifier' in patch) record.prev_verifier = patch.prevVerifier;
+		if ('rotationExpiresAt' in patch) record.rotation_expires_at = patch.rotationExpiresAt;
+		record.updated_at = new Date().toISOString();
+	}
+
+	_dmUnlockStateRecord(userId, sessionHash) {
+		const key = `${Number(userId)}:${String(sessionHash)}`;
+		if (!this.dmE2ESessionState.has(key)) {
+			this.dmE2ESessionState.set(key, {
+				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0,
+			});
+		}
+		return this.dmE2ESessionState.get(key);
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		const record = this.dmE2ESessionState.get(`${Number(userId)}:${String(sessionHash)}`);
+		return record ? { ...record } : null;
+	}
+
+	async getDmKeyProofState(userId, sessionHash) {
+		const record = this.dmE2EKeys.get(Number(userId));
+		const state = this.dmE2ESessionState.get(`${Number(userId)}:${String(sessionHash)}`);
+		return {
+			configured: Boolean(record?.wrapped_private_key),
+			version: Number(record?.version || 0),
+			proved_version: Number(state?.proved_version || 0),
+		};
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.pending_verifier = pending_verifier == null ? null : String(pending_verifier);
+		record.pending_expires_at = expiresAt;
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.failures += 1;
+		if (record.failures >= Number(maxFailures)) record.locked = true;
+		return { failures: record.failures, locked: record.locked };
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash = null) {
+		for (const [key, record] of this.dmE2ESessionState.entries()) {
+			if (!key.startsWith(`${Number(userId)}:`)) continue;
+			if (sessionHash != null && key !== `${Number(userId)}:${String(sessionHash)}`) continue;
+			record.failures = 0;
+			record.locked = false;
+		}
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.proved_version = Number(version);
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		const id = String(dmId);
+		const versions = new Map();
+		for (const record of this.dmConversationKeys.values()) {
+			if (record.dm_id !== id) continue;
+			if (!versions.has(record.version)) versions.set(record.version, []);
+			versions.get(record.version).push({ user_id: record.user_id, recipient_public_key: record.recipient_public_key || '' });
+		}
+		const versionList = [...versions.entries()]
+			.sort((a, b) => a[0] - b[0])
+			.map(([version, members]) => ({ version, members }));
+		const currentVersion = versionList.length ? versionList[versionList.length - 1].version : 0;
+		let mine = null;
+		if (currentVersion > 0) {
+			const record = this.dmConversationKeys.get(`${id}:${currentVersion}:${Number(userId)}`);
+			if (record) {
+				mine = { version: record.version, wrapped_key: record.wrapped_key, wrapper_public_key: record.wrapper_public_key };
+			}
+		}
+		return { current_version: currentVersion, versions: versionList, mine };
+	}
+
+	async getDmConversationKeyCurrent(dmId) {
+		const id = String(dmId);
+		let currentVersion = 0;
+		let memberIds = [];
+		for (const record of this.dmConversationKeys.values()) {
+			if (record.dm_id !== id) continue;
+			if (record.version > currentVersion) {
+				currentVersion = record.version;
+				memberIds = [record.user_id];
+			} else if (record.version === currentVersion) {
+				memberIds.push(record.user_id);
+			}
+		}
+		memberIds.sort((a, b) => a - b);
+		return { current_version: currentVersion, member_ids: memberIds };
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		const record = this.dmConversationKeys.get(`${String(dmId)}:${Number(version)}:${Number(userId)}`);
+		if (!record) return null;
+		return { version: record.version, wrapped_key: record.wrapped_key, wrapper_public_key: record.wrapper_public_key };
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options = {}) {
+		const id = String(dmId);
+		const ver = Number(version);
+		const versionKey = `${id}:${ver}`;
+		if (options.createVersion) {
+			if (this.dmConversationKeyVersions.has(versionKey)) return false;
+			this.dmConversationKeyVersions.add(versionKey);
+		}
+		const now = new Date().toISOString();
+		let created = false;
+		for (const entry of entries) {
+			const key = `${id}:${ver}:${Number(entry.userId)}`;
+			if (this.dmConversationKeys.has(key)) continue;
+			this.dmConversationKeys.set(key, {
+				dm_id: id,
+				version: ver,
+				user_id: Number(entry.userId),
+				wrapped_key: String(entry.wrappedKey),
+				wrapper_public_key: String(entry.wrapperPublicKey),
+				recipient_public_key: String(entry.recipientPublicKey || ''),
+				created_at: now,
+			});
+			created = true;
+		}
+		return created;
 	}
 
 	async toggleFollow(followerId, followingId) {
@@ -6776,6 +6983,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.botTokens.forEach((token, id) => { if (Number(token.userId) === normalizedUserId) this.botTokens.delete(id); });
 		this.pushSubscriptions.delete(normalizedUserId);
 		this.dmE2EKeys.delete(normalizedUserId);
+		for (const key of [...this.dmE2ESessionState.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.dmE2ESessionState.delete(key);
+		for (const [key, record] of [...this.dmConversationKeys.entries()]) if (record.user_id === normalizedUserId) this.dmConversationKeys.delete(key);
 		this.likedPostIdsByUser.delete(normalizedUserId);
 		this.starredPostIdsByUser.delete(normalizedUserId);
 		this.postFeedbackByUser.delete(normalizedUserId);

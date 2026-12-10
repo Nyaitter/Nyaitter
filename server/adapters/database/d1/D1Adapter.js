@@ -2888,6 +2888,150 @@ class D1Adapter extends DatabaseAdapter {
 		});
 	}
 
+	async getDmKeyMaterial(userId) {
+		const result = await this._read(`/dm-e2e-keys/material?user_id=${requireId(userId, 'userId')}`, { cacheSeconds: 0 });
+		return result || null;
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		const result = await this._write('/dm-e2e-keys/material', {
+			userId: requireId(userId, 'userId'),
+			publicKey: material.publicKey == null ? null : String(material.publicKey),
+			wrappedPrivateKey: String(material.wrappedPrivateKey),
+			salt: String(material.salt),
+			challenge: String(material.challenge),
+			verifier: String(material.verifier),
+			kdfParams: material.kdfParams || null,
+		});
+		return Number(result?.version || 0);
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		await this._write('/dm-e2e-keys/challenge', {
+			userId: requireId(userId, 'userId'),
+			...patch,
+		});
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		const result = await this._read(
+			`/dm-e2e-session-state?user_id=${requireId(userId, 'userId')}&session_hash=${encodeURIComponent(String(sessionHash))}`,
+			{ cacheSeconds: 0 },
+		);
+		return result || null;
+	}
+
+	async getDmKeyProofState(userId, sessionHash) {
+		const result = await this._read(
+			`/dm-e2e-keys/material?user_id=${requireId(userId, 'userId')}&proof_session_hash=${encodeURIComponent(String(sessionHash))}`,
+			{ cacheSeconds: 0 },
+		);
+		if (result && typeof result.configured === 'boolean') {
+			return {
+				configured: result.configured,
+				version: Number(result.version || 0),
+				proved_version: Number(result.proved_version || 0),
+			};
+		}
+		// 証明状態を返さない Worker では素材の応答から組み立て、必要なときだけ解錠状態を引く。
+		const configured = Boolean(result?.wrapped_private_key);
+		if (!configured) return { configured: false, version: 0, proved_version: 0 };
+		const state = await this.getDmUnlockState(userId, sessionHash);
+		return {
+			configured: true,
+			version: Number(result.version || 0),
+			proved_version: Number(state?.proved_version || 0),
+		};
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		await this._write('/dm-e2e-session-state/pending-verifier', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			pending_verifier: pending_verifier == null ? null : String(pending_verifier),
+			expiresAt,
+		});
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		return this._write('/dm-e2e-session-state/failure', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			maxFailures: Number(maxFailures),
+		});
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash = null) {
+		await this._write('/dm-e2e-session-state/clear-failures', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: sessionHash == null ? null : String(sessionHash),
+		});
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		await this._write('/dm-e2e-session-state/proved', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			version: Number(version),
+		});
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		const result = await this._read(
+			`/dm-conversation-keys/state?dm_id=${encodeURIComponent(String(dmId))}&user_id=${requireId(userId, 'userId')}`,
+			{ cacheSeconds: 0 },
+		);
+		return result || { current_version: 0, versions: [], mine: null };
+	}
+
+	async getDmConversationKeyCurrent(dmId) {
+		const result = await this._read(
+			`/dm-conversation-keys/state?dm_id=${encodeURIComponent(String(dmId))}&user_id=0&current_only=1`,
+			{ cacheSeconds: 0 },
+		);
+		if (result && Array.isArray(result.member_ids)) {
+			return {
+				current_version: Number(result.current_version || 0),
+				member_ids: result.member_ids.map(Number),
+			};
+		}
+		// 現在の版だけを返さない Worker では全版の応答から取り出す。
+		const currentVersion = Number(result?.current_version || 0);
+		const current = (result?.versions || []).find((entry) => Number(entry.version) === currentVersion);
+		return {
+			current_version: currentVersion,
+			member_ids: (current?.members || []).map((member) => Number(member.user_id)),
+		};
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		const result = await this._read(
+			`/dm-conversation-keys/one?dm_id=${encodeURIComponent(String(dmId))}&version=${Number(version)}&user_id=${requireId(userId, 'userId')}`,
+			{ cacheSeconds: 0 },
+		);
+		return result || null;
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options = {}) {
+		const result = await this._write('/dm-conversation-keys', {
+			dmId: String(dmId),
+			version: Number(version),
+			entries: entries.map((entry) => ({
+				userId: Number(entry.userId),
+				wrappedKey: String(entry.wrappedKey),
+				wrapperPublicKey: String(entry.wrapperPublicKey),
+				recipientPublicKey: String(entry.recipientPublicKey || ''),
+			})),
+			createVersion: options.createVersion === true,
+			createdBy: options.createdBy == null ? null : Number(options.createdBy),
+		});
+		return result?.created === true;
+	}
+
 	async createNotification(notificationData) {
 		return this._write('/notifications', notificationData);
 	}

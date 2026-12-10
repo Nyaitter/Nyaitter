@@ -919,8 +919,7 @@ const config = {
   },
 
   dm: {
-    // 一時的に既定で無効。DM_E2E_ENABLED=true で明示的に再有効化できる。
-    e2eEnabled: envBoolean('DM_E2E_ENABLED', get('dm.e2eEnabled', false)),
+    e2eEnabled: envBoolean('DM_E2E_ENABLED', get('dm.e2eEnabled', true)),
   },
 
   imageUpload: get('imageUpload', {}),
