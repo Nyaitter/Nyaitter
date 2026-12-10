@@ -51,8 +51,11 @@ function encodeRecommendedCursor(state) {
   return RECOMMENDED_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
 }
 
+// 一覧モードをまたいでカーソルを引き継げるよう、状態の形が同じ
+// 可視ページング側のカーソルもここで読む。
 function decodeRecommendedCursor(rawCursor) {
-  if (typeof rawCursor !== 'string' || !rawCursor.startsWith(RECOMMENDED_CURSOR_PREFIX)) return null;
+  if (typeof rawCursor !== 'string'
+    || (!rawCursor.startsWith(RECOMMENDED_CURSOR_PREFIX) && !rawCursor.startsWith(VISIBLE_CURSOR_PREFIX))) return null;
   try {
     const parsed = JSON.parse(Buffer.from(rawCursor.slice(RECOMMENDED_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
     if (!parsed || typeof parsed !== 'object') return null;
@@ -138,6 +141,92 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
     skip = 0;
   }
   return { ids, has_more: hasMore, next_cursor: nextCursor };
+}
+
+const VISIBLE_CURSOR_PREFIX = 'gvis1.';
+const VISIBLE_MAX_WINDOWS = 10;
+
+function encodeVisibleCursor(state) {
+  return VISIBLE_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+}
+
+function decodeVisibleCursor(rawCursor) {
+  if (typeof rawCursor !== 'string'
+    || (!rawCursor.startsWith(VISIBLE_CURSOR_PREFIX) && !rawCursor.startsWith(RECOMMENDED_CURSOR_PREFIX))) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(rawCursor.slice(VISIBLE_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+      beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
+      offset: Math.max(0, Number(parsed.o) || 0),
+      returned: Math.max(0, Number(parsed.n) || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// 候補ページを辿り、閲覧者に表示できる投稿だけを数えてページを組み立てる。
+// 並びが latest 以外ではアダプタがカーソルを返さないため、窓の前進は候補の消費件数で管理する。
+async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId, rawCursor, viewerId, publicUrl, visibilityUser, order = 'latest' }) {
+  const windowSize = Math.min(limit * 4, 100);
+  const useOffsetAdvance = order !== 'latest';
+  const resumed = decodeVisibleCursor(rawCursor);
+  let windowCursor = resumed ? resumed.cursor : (useOffsetAdvance ? null : (rawCursor || null));
+  let windowBeforeId = resumed ? resumed.beforeId : (useOffsetAdvance ? null : beforeId);
+  let windowOffset = resumed ? resumed.offset : 0;
+  let skip = resumed ? resumed.returned : offset;
+  const posts = [];
+  let hasMore = false;
+  let nextCursor = null;
+
+  for (let windowIndex = 0; windowIndex < VISIBLE_MAX_WINDOWS; windowIndex += 1) {
+    const isLastWindow = windowIndex === VISIBLE_MAX_WINDOWS - 1;
+    const candidatePage = await fetchPage({ limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, cursor: windowCursor });
+    const candidateIds = candidatePage.ids || [];
+    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser);
+    const visibleById = new Map(serialized.map((post) => [Number(post.id), post]));
+    const visible = candidateIds.map((id) => visibleById.get(Number(id))).filter(Boolean);
+    const remaining = visible.slice(skip);
+    const rawNext = candidatePage.next_cursor;
+    const nextWindowCursor = !useOffsetAdvance && typeof rawNext === 'string' && rawNext ? rawNext : null;
+    const nextWindowBeforeId = !useOffsetAdvance && !nextWindowCursor && Number.isInteger(Number(rawNext)) && Number(rawNext) > 0 ? Number(rawNext) : null;
+    const nextWindowOffset = useOffsetAdvance ? windowOffset + candidateIds.length : 0;
+    const canAdvance = Boolean(candidatePage.has_more)
+      && (useOffsetAdvance ? candidateIds.length > 0 : (nextWindowCursor != null || nextWindowBeforeId != null));
+    const nextWindowState = { c: nextWindowCursor, b: nextWindowBeforeId, o: nextWindowOffset, n: 0 };
+
+    if (posts.length >= limit) {
+      if (remaining.length > 0) {
+        hasMore = true;
+        nextCursor = encodeVisibleCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip });
+      } else if (canAdvance && isLastWindow) {
+        hasMore = true;
+        nextCursor = encodeVisibleCursor(nextWindowState);
+      }
+      if (remaining.length > 0 || !canAdvance || isLastWindow) break;
+    } else {
+      const take = remaining.slice(0, limit - posts.length);
+      posts.push(...take);
+      if (posts.length >= limit && take.length < remaining.length) {
+        hasMore = true;
+        nextCursor = encodeVisibleCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip + take.length });
+        break;
+      }
+      if (!canAdvance) break;
+      if (isLastWindow) {
+        hasMore = true;
+        nextCursor = encodeVisibleCursor(nextWindowState);
+        break;
+      }
+    }
+    windowCursor = nextWindowCursor;
+    windowBeforeId = nextWindowBeforeId;
+    windowOffset = nextWindowOffset;
+    skip = Math.max(0, skip - visible.length);
+  }
+  return { posts, has_more: hasMore, next_cursor: nextCursor };
 }
 
 function errorResponse(res, error, contextMessage = 'server error') {
@@ -927,17 +1016,22 @@ router.get({
     const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
     const mode = String(req.query.mode || 'all');
     let page;
-    if (mode === 'announcements') {
-      page = await getDb(req).getGroupAnnouncementPostIds(group.id, { limit, offset, beforeId, cursor: rawCursor });
-    } else if (mode === 'recommended') {
+    if (mode === 'recommended') {
       page = await getRecommendedGroupPostPage(getDb(req), group.id, {
         limit, offset, beforeId, authorId, subType, rawCursor, viewerId: req.user.id, order,
       });
-    } else {
-      page = await getDb(req).getGroupPostIds(group.id, { limit, offset, beforeId, authorId, subType, cursor: rawCursor, order });
+      const posts = await serializePostsByIds(getDb(req), page.ids || [], req.user.id, getPublicUrl(req), req.user.visibilityUser || null);
+      return res.json({ posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
     }
-    const posts = await serializePostsByIds(getDb(req), page.ids || [], req.user.id, getPublicUrl(req), req.user.visibilityUser || null);
-    res.json({ posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
+    const fetchPage = mode === 'announcements'
+      ? (windowParams) => getDb(req).getGroupAnnouncementPostIds(group.id, windowParams)
+      : (windowParams) => getDb(req).getGroupPostIds(group.id, { ...windowParams, authorId, subType, order });
+    page = await getVisibleGroupPostPage(getDb(req), fetchPage, {
+      limit, offset, beforeId, rawCursor,
+      viewerId: req.user.id, publicUrl: getPublicUrl(req), visibilityUser: req.user.visibilityUser || null,
+      order: mode === 'announcements' ? 'latest' : order,
+    });
+    res.json({ posts: page.posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
   } catch (error) {
     errorResponse(res, error, 'post list error');
   }

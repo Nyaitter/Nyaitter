@@ -62,34 +62,81 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
             ? (await db(req).getUserGroupIds(req.user.id, { status: 'active' })).map(String).filter(Boolean)
             : (await db(req).getUserGroups(req.user.id, { status: 'active', limit: 100 })).map(group => String(group.id ?? group.groupId)).filter(Boolean))
         : [];
-    const [publicSpaces, mine, groupSpaces] = await Promise.all([
-        db(req).listSpaces({ query, limit: 101, offset }),
-        req.user ? db(req).listUserSpaces(req.user.id, { limit: 101, offset }) : Promise.resolve([]),
-        groupIds.length ? db(req).listSpaces({ query, groupIds, limit: 101, offset }) : Promise.resolve([]),
-    ]);
-    // 101件目は次ページの有無の判定専用で、表示には混ぜない。
-    const hasMore = publicSpaces.length > 100 || mine.length > 100 || groupSpaces.length > 100;
-    const spaces = [...new Map([...publicSpaces.slice(0, 100), ...mine.slice(0, 100), ...groupSpaces.slice(0, 100)].map(s => [s.id, s])).values()];
-    const spacesById = new Map(spaces.map(s => [String(s.id), s]));
-    // 所有者とのブロック関係は一覧分をまとめて1回で引く。
-    const blockedOwnerIds = req.user
-        ? await findBlockedTargetIds(db(req), req.user.id, spaces.map(s => s.ownerId ?? s.owner_id))
-        : null;
-    const joinedIds = new Set(mine.slice(0, 100).map(space => String(space.id)));
+    // offset は表示可能なステージを基準に数える。公開分・本人の分・所属グループ分を
+    // 窓ごとに辿り、表示可能なものだけを数えてページを組み立てる。
+    const database = db(req);
+    const PAGE_SIZE = 100;
+    const MAX_SCAN = 2000;
+    const sources = [
+        { fetch: (sourceOffset) => database.listSpaces({ query, limit: 101, offset: sourceOffset }), buffer: [], nextOffset: 0, done: false, mine: false },
+    ];
+    if (req.user) {
+        sources.push({ fetch: (sourceOffset) => database.listUserSpaces(req.user.id, { limit: 101, offset: sourceOffset }), buffer: [], nextOffset: 0, done: false, mine: true });
+    }
+    if (groupIds.length) {
+        sources.push({ fetch: (sourceOffset) => database.listSpaces({ query, groupIds, limit: 101, offset: sourceOffset }), buffer: [], nextOffset: 0, done: false, mine: false });
+    }
+    const seenIds = new Set();
+    const joinedIds = new Set();
     const stages = [];
-    for (const space of spaces) {
-        const stage = stagePayload(space);
-        if (!stage || stage.status === 'ended' || (query && !`${stage.name} ${stage.description}`.toLowerCase().includes(query))) continue;
+    let skipRemaining = offset;
+    let scanned = 0;
+    let hasMore = false;
+    let scanCapped = false;
+    outer:
+    while (true) {
+        for (const source of sources) {
+            if (source.buffer.length === 0 && !source.done) {
+                const fetched = await source.fetch(source.nextOffset);
+                const items = Array.isArray(fetched) ? fetched : [];
+                source.nextOffset += items.length;
+                if (items.length < 101) source.done = true;
+                source.buffer = items;
+                if (source.mine) {
+                    for (const space of items) joinedIds.add(String(space.id));
+                }
+            }
+        }
+        if (sources.every((source) => source.done && source.buffer.length === 0)) break;
+        for (const source of sources) {
+            const windowItems = source.buffer;
+            source.buffer = [];
+            const fresh = [];
+            for (const space of windowItems) {
+                const key = String(space.id);
+                if (seenIds.has(key)) continue;
+                seenIds.add(key);
+                fresh.push(space);
+            }
+            if (fresh.length === 0) continue;
+            // 所有者とのブロック関係は窓分をまとめて1回で引く。
+            const blockedOwnerIds = req.user
+                ? await findBlockedTargetIds(database, req.user.id, fresh.map(s => s.ownerId ?? s.owner_id))
+                : null;
+            for (const space of fresh) {
+                if (scanned >= MAX_SCAN) { scanCapped = true; break outer; }
+                scanned += 1;
+                const stage = stagePayload(space);
+                if (!stage || stage.status === 'ended' || (query && !`${stage.name} ${stage.description}`.toLowerCase().includes(query))) continue;
+                if (!req.user) {
+                    if (stage.visibility !== 'public') continue;
+                } else {
+                    try { await authorizeRoom(database, 'stage', stage.id, req.user.id, { prefetchedSpace: space, prefetchedBlockedIds: blockedOwnerIds }); }
+                    catch (error) { if (error.statusCode !== 403) throw error; continue; }
+                }
+                if (skipRemaining > 0) { skipRemaining -= 1; continue; }
+                stages.push(stage);
+                if (stages.length > PAGE_SIZE) break outer;
+            }
+        }
+    }
+    if (stages.length > PAGE_SIZE || scanCapped) hasMore = true;
+    const page = stages.slice(0, PAGE_SIZE);
+    for (const stage of page) {
         stage.joined = joinedIds.has(String(stage.id));
         stage.participant_count = req.app.locals.calls?.rooms.get(`stage:${stage.id}`)?.size || 0;
-        if (!req.user) {
-            if (stage.visibility === 'public') stages.push(stage);
-            continue;
-        }
-        try { await authorizeRoom(db(req), 'stage', stage.id, req.user.id, { prefetchedSpace: spacesById.get(String(stage.id)) || null, prefetchedBlockedIds: blockedOwnerIds }); stages.push(stage); }
-        catch (error) { if (error.statusCode !== 403) throw error; }
     }
-    res.json({ stages, has_more: hasMore });
+    res.json({ stages: page, has_more: hasMore });
 }));
 
 router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始・予約' }, requireAuth, wrap(async (req, res) => {
