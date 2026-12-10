@@ -35,10 +35,15 @@ function getAgeDisplayConfig() {
 }
 
 // 対象年齢と年齢制限の段階を閲覧者ごとに合成する（段階自体は外へ出さない）。投稿の保存値は変更しない。
-function ageFieldsForPost(post, authorId, viewerUser, viewerId) {
+function resolveAgeDisplay() {
 	const { autoMod, ageVerify } = getAgeDisplayConfig();
+	return { autoMod, ageVerify, active: isAgeFeaturesActive(autoMod) };
+}
+
+function ageFieldsForPost(post, authorId, viewerUser, viewerId, ageDisplay = null) {
+	const { autoMod, ageVerify, active } = ageDisplay || resolveAgeDisplay();
 	const rating = Number(post?.age_rating ?? post?.ageRating ?? 0) || 0;
-	if (!isAgeFeaturesActive(autoMod)) {
+	if (!active) {
 		return { age_rating: 0, age_penalty: 'none' };
 	}
 	const viewer = viewerUser
@@ -207,7 +212,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		...(notification.type === 'like'
 			? {
 				actors: (Array.isArray(notification.actors) ? notification.actors : [])
-					.slice(0, 10)
+					.slice(0, isLightPayload() ? 2 : 10)
 					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl))
 					.filter(Boolean),
 				actor_count: notification.actorCount,
@@ -826,6 +831,14 @@ async function serializePostsBatch(
 	if (initialPosts.length === 0) return [];
 
 	const postsById = new Map(initialPosts.map((post) => [Number(post.id), post]));
+	const embeddedPostIdByPostId = new Map();
+	function embeddedPostIdFor(post) {
+		const key = Number(post?.id);
+		if (!embeddedPostIdByPostId.has(key)) {
+			embeddedPostIdByPostId.set(key, extractPostIdFromText(post.content, post.id));
+		}
+		return embeddedPostIdByPostId.get(key);
+	}
 	let loadedReferences = false;
 
 	// ルート投稿は呼び出し元がすでに取得済みなので再取得しない。
@@ -838,7 +851,7 @@ async function serializePostsBatch(
 		if (replyTo != null && !postsById.has(Number(replyTo))) referenceIds.push(replyTo);
 		if (repostTo != null && !postsById.has(Number(repostTo))) referenceIds.push(repostTo);
 		if (repostTo == null && post.content) {
-			const embId = extractPostIdFromText(post.content, post.id);
+			const embId = embeddedPostIdFor(post);
 			if (embId && !postsById.has(embId)) referenceIds.push(embId);
 		}
 	}
@@ -870,7 +883,7 @@ async function serializePostsBatch(
 				if (replyTo != null && !postsById.has(Number(replyTo))) relationIds.push(replyTo);
 				if (repostTo != null && !postsById.has(Number(repostTo))) relationIds.push(repostTo);
 				if (post.content && repostTo == null) {
-					const embId = extractPostIdFromText(post.content, post.id);
+					const embId = embeddedPostIdFor(post);
 					if (embId && !postsById.has(embId)) relationIds.push(embId);
 				}
 			}
@@ -998,11 +1011,12 @@ async function serializePostsBatch(
 		usersById,
 		knownViewer,
 	);
+	const ageDisplay = resolveAgeDisplay();
 	let ageViewerUser = knownViewer || visibilityContext?.viewer || null;
 	// 閲覧者レコードに年齢推定が含まれない経路では、完全なレコードを取り直す
 	// （年齢不明として扱うと hide 判定が mask に化けてしまうため）。
 	if (normalizedViewerId != null
-		&& isAgeFeaturesActive(getAgeDisplayConfig().autoMod)
+		&& ageDisplay.active
 		&& (ageViewerUser == null || ageViewerUser.age_estimate === undefined)
 		&& typeof db.getUserById === 'function') {
 		try {
@@ -1142,7 +1156,7 @@ async function serializePostsBatch(
 				repostedPost = composeReference(effectiveRepostTo, depth);
 			} else if (post.content) {
 				// Auto-detect post URL from content
-				const embeddedPostId = extractPostIdFromText(post.content, post.id);
+				const embeddedPostId = embeddedPostIdFor(post);
 				if (embeddedPostId) {
 					repostedPost = composeReference(embeddedPostId, depth);
 					if (repostedPost) effectiveRepostTo = embeddedPostId;
@@ -1208,7 +1222,7 @@ async function serializePostsBatch(
 			}
 		}
 
-		const ageFields = ageFieldsForPost(post, authorId, ageViewerUser, normalizedViewerId);
+		const ageFields = ageFieldsForPost(post, authorId, ageViewerUser, normalizedViewerId, ageDisplay);
 		if (ageFields.age_penalty === 'hide') {
 			// 年齢制限で見せない投稿はサーバー側で除外し、存在自体を秘匿する。
 			visitingPostIds.delete(postId);
@@ -1275,6 +1289,14 @@ async function serializePostsBatch(
 		if (isLightPayload()) {
 			delete serialized.user;
 			delete serialized.view_content;
+			delete serialized.impression_view_count;
+			delete serialized.impression_reaction_count;
+			delete serialized.impression_detail_count;
+			if (serialized.author) {
+				const lightAuthor = { ...serialized.author };
+				delete lightAuthor.group_badges;
+				serialized.author = lightAuthor;
+			}
 		}
 		visitingPostIds.delete(postId);
 		return serialized;
