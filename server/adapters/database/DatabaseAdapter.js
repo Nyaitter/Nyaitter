@@ -724,6 +724,26 @@ class DatabaseAdapter {
 		throw new Error('toggleBlock() must be implemented');
 	}
 
+	// ミュート状態を切り替え、{ muted, mute } を返す。mute はミュート中IDの昇順一覧。
+	async toggleMute(userId, targetUserId) {
+		throw new Error('toggleMute() must be implemented');
+	}
+
+	// ミュート中ユーザーIDの昇順一覧を返す。
+	async getMuteIds(userId) {
+		throw new Error('getMuteIds() must be implemented');
+	}
+
+	// targetIds のうち userId がミュートしているIDだけを返す。
+	async findMutedTargetIds(userId, targetIds) {
+		throw new Error('findMutedTargetIds() must be implemented');
+	}
+
+	// candidateIds のうち targetId をミュートしているIDだけを返す。
+	async findMuterIds(targetId, candidateIds) {
+		throw new Error('findMuterIds() must be implemented');
+	}
+
 	async isFollowing(followerId, followingId) {
 		throw new Error('isFollowing() must be implemented');
 	}

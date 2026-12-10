@@ -2835,6 +2835,66 @@ export default {
 				});
 			}
 
+			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/mute$/)) {
+				const targetUserId = Number(pathname.split('/')[2]);
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!userId || !targetUserId) {
+					return json({ error: 'Invalid user id' }, 400);
+				}
+				if (userId === targetUserId) {
+					return json({ error: 'Cannot mute yourself' }, 400);
+				}
+				const user = await db.prepare('SELECT id FROM users WHERE id = ?').bind(userId).first();
+				if (!user) {
+					return json({ error: 'User not found' }, 404);
+				}
+				const deleted = await db.prepare('DELETE FROM user_mutes WHERE user_id = ? AND muted_user_id = ?').bind(userId, targetUserId).run();
+				const muted = Number(deleted?.meta?.changes || 0) === 0;
+				if (muted) {
+					await db.prepare('INSERT INTO user_mutes (user_id, muted_user_id) VALUES (?, ?) ON CONFLICT DO NOTHING').bind(userId, targetUserId).run();
+				}
+				const { results } = await db.prepare('SELECT muted_user_id FROM user_mutes WHERE user_id = ? ORDER BY muted_user_id').bind(userId).all();
+				return json({
+					muted,
+					mute: (results || []).map((row) => Number(row.muted_user_id)),
+				});
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutes$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const { results } = await db.prepare('SELECT muted_user_id FROM user_mutes WHERE user_id = ? ORDER BY muted_user_id').bind(userId).all();
+				return json({ mute: (results || []).map((row) => Number(row.muted_user_id)) });
+			}
+
+			if (method === 'POST' && pathname === '/users/mute-relationships') {
+				const body = await request.json();
+				const userId = Number(body?.userId);
+				const candidateIds = [...new Set((Array.isArray(body?.candidateIds) ? body.candidateIds : [])
+					.map(Number)
+					.filter((id) => Number.isSafeInteger(id) && id >= 0 && id !== userId))].slice(0, 500);
+				if (!Number.isSafeInteger(userId) || userId < 0 || candidateIds.length === 0) {
+					return json({ muted_ids: [], muter_ids: [] });
+				}
+				const placeholders = candidateIds.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT muted_user_id AS user_id, 'muted' AS direction
+					 FROM user_mutes
+					 WHERE user_id = ? AND muted_user_id IN (${placeholders})
+					 UNION ALL
+					 SELECT user_id AS user_id, 'muter' AS direction
+					 FROM user_mutes
+					 WHERE muted_user_id = ? AND user_id IN (${placeholders})`
+				).bind(userId, ...candidateIds, userId, ...candidateIds).all();
+				const muted_ids = [];
+				const muter_ids = [];
+				for (const row of results || []) {
+					if (row.direction === 'muted') muted_ids.push(Number(row.user_id));
+					if (row.direction === 'muter') muter_ids.push(Number(row.user_id));
+				}
+				return json({ muted_ids, muter_ids });
+			}
+
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/is-following$/)) {
 				const followingId = Number(pathname.split('/')[2]);
 				const followerId = Number(url.searchParams.get('followerId'));
@@ -3738,8 +3798,8 @@ export default {
 					db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC').bind(userId),
 					db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC').bind(userId),
 					db.prepare('SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(userId),
-					db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, notifLimit),
-					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0').bind(userId),
+					db.prepare('SELECT * FROM notifications WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id) ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, userId, notifLimit),
+					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId),
 					db.prepare(`SELECT g.id, g.name, g.icon_data
 						FROM group_memberships gm
 						JOIN groups g ON g.id = gm.group_id
@@ -3932,7 +3992,7 @@ export default {
 					// 単純検索は表示本文だけを対象にするため、候補を取り出してから絞る。
 					const simpleOffset = (decodedCursor || beforeId) ? 0 : offset;
 					const fetchLimit = Math.max(200, (simpleOffset + limit) * 3);
-					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, fetchLimit).all();
+					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id) ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, userId, fetchLimit).all();
 					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 					const matchedRows = [];
 					for (const row of results || []) {
@@ -3951,7 +4011,7 @@ export default {
 					const nextCursor = windowRows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null;
 					return json({ ids, has_more: windowRows.length > limit, next_cursor: nextCursor });
 				}
-				const values = [userId]; const clauses = ["gm.user_id = ?", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
+				const values = [userId, userId]; const clauses = ["gm.user_id = ?", "NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id)", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
 				if (decodedCursor) { clauses.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))'); values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id); } else if (beforeId) { clauses.push('p.id < ?'); values.push(beforeId); }
 				values.push(limit + 1); let offsetSql = ''; if (!beforeId && !decodedCursor) { values.push(offset); offsetSql = ' OFFSET ?'; }
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
@@ -4669,7 +4729,7 @@ export default {
 
 				if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/recommendation-profile$/)) {
 					const profileUserId = Number(pathname.split('/')[2]);
-					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
+					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow, muteRows] = await Promise.all([
 						db.prepare('SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all(),
 						db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all().catch(() => ({ results: [] })),
 						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC, following_id ASC').bind(profileUserId).all(),
@@ -4688,6 +4748,7 @@ export default {
 							FROM follows f1 JOIN follows f2 ON f2.follower_id = f1.following_id
 							WHERE f1.follower_id = ? AND f2.following_id <> ? LIMIT 1000`).bind(profileUserId, profileUserId).all(),
 						db.prepare('SELECT block FROM users WHERE id = ?').bind(profileUserId).first(),
+						db.prepare('SELECT muted_user_id FROM user_mutes WHERE user_id = ?').bind(profileUserId).all().catch(() => ({ results: [] })),
 					]);
 					const affinities = (affinityRows.results || []).map((row) => ({
 						keyword: row.keyword,
@@ -4720,6 +4781,7 @@ export default {
 					let blockedAuthors = [];
 					const parsedBlock = parseJsonSafe(userRow?.block, []);
 					if (Array.isArray(parsedBlock)) blockedAuthors = parsedBlock.map(Number).filter(Number.isSafeInteger);
+					const mutedAuthors = (muteRows.results || []).map((row) => Number(row.muted_user_id)).filter(Number.isSafeInteger);
 					return json({
 						affinities,
 						genreAffinities,
@@ -4731,6 +4793,7 @@ export default {
 						dislikedAuthorCounts,
 						negativeTagCounts,
 						blockedAuthors,
+						mutedAuthors,
 					});
 				}
 
@@ -6412,8 +6475,8 @@ export default {
 				const offset = Number(url.searchParams.get('offset') || 0);
 				const types = String(url.searchParams.get('types') || '').split(',').map((type) => type.trim()).filter(Boolean);
 				const fromUserIds = String(url.searchParams.get('from_user_ids') || '').split(',').map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
-				const conditions = ['user_id = ?'];
-				const binds = [userId];
+				const conditions = ['user_id = ?', 'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)'];
+				const binds = [userId, userId];
 				if (types.length) {
 					conditions.push(`type IN (${types.map(() => '?').join(', ')})`);
 					binds.push(...types);
@@ -6496,7 +6559,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/notifications\/unread-count$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const row = await db.prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND read = 0').bind(userId).first();
+				const row = await db.prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 

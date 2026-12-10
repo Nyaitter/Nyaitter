@@ -1509,6 +1509,45 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
+	async toggleMute(userId, targetUserId) {
+		const uid = requireId(userId, 'userId');
+		const tid = requireId(targetUserId, 'targetUserId');
+		if (uid === tid) {
+			throw Object.assign(new Error('Cannot mute yourself'), { statusCode: 400 });
+		}
+		const res = await this._write(`/users/${tid}/mute`, { userId: uid });
+		return {
+			muted: Boolean(res?.muted),
+			mute: (Array.isArray(res?.mute) ? res.mute : []).map(Number).filter(Number.isInteger),
+		};
+	}
+
+	async getMuteIds(userId) {
+		const res = await this._read(`/users/${requireId(userId, 'userId')}/mutes`, { cacheSeconds: 0 });
+		return (Array.isArray(res?.mute) ? res.mute : []).map(Number).filter(Number.isInteger);
+	}
+
+	async _muteRelationships(userId, candidateIds) {
+		const ids = [...new Set((candidateIds || []).map(Number).filter(Number.isInteger))];
+		if (ids.length === 0) return { muted_ids: [], muter_ids: [] };
+		const res = await this._write('/users/mute-relationships', {
+			userId: requireId(userId, 'userId'),
+			candidateIds: ids,
+		});
+		return {
+			muted_ids: (Array.isArray(res?.muted_ids) ? res.muted_ids : []).map(Number).filter(Number.isInteger),
+			muter_ids: (Array.isArray(res?.muter_ids) ? res.muter_ids : []).map(Number).filter(Number.isInteger),
+		};
+	}
+
+	async findMutedTargetIds(userId, targetIds) {
+		return (await this._muteRelationships(userId, targetIds)).muted_ids;
+	}
+
+	async findMuterIds(targetId, candidateIds) {
+		return (await this._muteRelationships(targetId, candidateIds)).muter_ids;
+	}
+
 	async isFollowing(followerId, followingId) {
 		const result = await this._read(this._query(`/users/${requireId(followingId, 'followingId')}/is-following`, {
 			followerId: requireId(followerId, 'followerId'),
@@ -2439,6 +2478,11 @@ class D1Adapter extends DatabaseAdapter {
 				}
 				negativeTagCounts = new Map(Object.entries(profile.negativeTagCounts || {}).map(([tag, count]) => [tag, Number(count) || 0]));
 				blockedAuthors = new Set((profile.blockedAuthors || []).map(Number).filter(Number.isSafeInteger));
+				// ミュート著者もおすすめ候補から除く。
+				for (const id of profile.mutedAuthors || []) {
+					const authorId = Number(id);
+					if (Number.isSafeInteger(authorId)) blockedAuthors.add(authorId);
+				}
 			}
 		}
 
@@ -2542,6 +2586,7 @@ class D1Adapter extends DatabaseAdapter {
 			dislikedAuthorCounts: profile?.dislikedAuthorCounts && typeof profile.dislikedAuthorCounts === 'object' ? profile.dislikedAuthorCounts : {},
 			negativeTagCounts: profile?.negativeTagCounts && typeof profile.negativeTagCounts === 'object' ? profile.negativeTagCounts : {},
 			blockedAuthors: Array.isArray(profile?.blockedAuthors) ? profile.blockedAuthors.map(Number).filter(Number.isInteger) : [],
+			mutedAuthors: Array.isArray(profile?.mutedAuthors) ? profile.mutedAuthors.map(Number).filter(Number.isInteger) : [],
 		};
 	}
 

@@ -185,6 +185,13 @@ const TABLE_SPECS = Object.freeze([
     fk: [{ table: 'users', column: 'follower_id' }, { table: 'users', column: 'following_id' }],
   },
   {
+    table: 'user_mutes',
+    columns: ['user_id', 'muted_user_id', 'created_at'],
+    integers: ['user_id', 'muted_user_id'],
+    dates: ['created_at'],
+    fk: [{ table: 'users', column: 'user_id' }, { table: 'users', column: 'muted_user_id' }],
+  },
+  {
     table: 'dm_channels',
     columns: ['id', 'participants', 'created_at'],
     arrays: ['participants'],
@@ -416,6 +423,7 @@ const INSERT_ORDER = Object.freeze([
   'bot_tokens',
   'authorized_apps',
   'follows',
+  'user_mutes',
   'likes',
   'stars',
   'reposts',

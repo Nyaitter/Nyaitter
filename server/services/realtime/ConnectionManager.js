@@ -3,6 +3,7 @@ const {
 } = require('../DmVisibilityService');
 const { buildAffinityProfile } = require('../../utils/recommendation');
 const { canViewPost, isPrivatePost } = require('../../utils/postVisibility');
+const { findMuterIds } = require('../../utils/muteRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
 
 const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
@@ -964,7 +965,7 @@ class ConnectionManager {
     }
   }
 
-  _deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent) {
+  _deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent, muterIds = new Set()) {
     const authorBlocks = getBlockedUserIds(usersById.get(authorId));
     const socketsByUserId = this._socketsByUserId(streamSockets);
     let deliveredCount = 0;
@@ -974,6 +975,8 @@ class ConnectionManager {
       if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
         continue;
       }
+      // 著者をミュートしている相手へは配信しない。
+      if (muterIds.has(recipientId)) continue;
       for (const socket of socketsByUserId.get(recipientId) || []) {
         if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
           deliveredCount += 1;
@@ -1097,7 +1100,8 @@ class ConnectionManager {
     });
     if (serializedEvent == null) return 0;
 
-    return this._deliverTimelinePost(streamSockets, targetIds, usersById, authorId, serializedEvent);
+    const muterIds = await findMuterIds(dbAdapter, authorId, targetIds).catch(() => new Set());
+    return this._deliverTimelinePost(streamSockets, targetIds, usersById, authorId, serializedEvent, muterIds);
   }
 
   /** 全体タイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
@@ -1133,7 +1137,8 @@ class ConnectionManager {
     });
     if (serializedEvent == null) return 0;
 
-    return this._deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent);
+    const muterIds = await findMuterIds(dbAdapter, authorId, recipientIds).catch(() => new Set());
+    return this._deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent, muterIds);
   }
 
   /**
@@ -1172,6 +1177,10 @@ class ConnectionManager {
     }
 
     const privatePost = await this._isPrivatePost(dbAdapter, post, authorId, usersById);
+    const muterIds = await findMuterIds(dbAdapter, authorId, [
+      ...(hasFollowing ? followingRecipientIds : []),
+      ...allRecipientIds,
+    ]).catch(() => new Set());
 
     let deliveredCount = 0;
     if (hasFollowing) {
@@ -1186,7 +1195,7 @@ class ConnectionManager {
           post_id: Number(postId),
         });
         if (serializedEvent != null) {
-          deliveredCount += this._deliverTimelinePost(followingSockets, targetIds, usersById, authorId, serializedEvent);
+          deliveredCount += this._deliverTimelinePost(followingSockets, targetIds, usersById, authorId, serializedEvent, muterIds);
         }
       }
     }
@@ -1198,7 +1207,7 @@ class ConnectionManager {
         post_id: Number(postId),
       });
       if (serializedEvent != null) {
-        deliveredCount += this._deliverTimelinePost(allSockets, allRecipientIds, usersById, authorId, serializedEvent);
+        deliveredCount += this._deliverTimelinePost(allSockets, allRecipientIds, usersById, authorId, serializedEvent, muterIds);
       }
     }
     return deliveredCount;

@@ -153,6 +153,10 @@ async function getDiscoverablePostPage({
 			for (const authorId of candidateVisibilityContext.followerIds) {
 				visibilityContext.followerIds.add(authorId);
 			}
+			if (!visibilityContext.viewerMutedIds) visibilityContext.viewerMutedIds = new Set();
+			for (const authorId of candidateVisibilityContext.viewerMutedIds || []) {
+				visibilityContext.viewerMutedIds.add(authorId);
+			}
 		}
 
 		const viewablePosts = await filterViewablePosts(

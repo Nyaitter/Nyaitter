@@ -47,6 +47,9 @@ const runHandleIdUpdateSerialized = createKeyedLock();
 // 確認から保存までをユーザー単位で直列化して同時更新で超えないようにする。
 const MAX_BLOCKED_USERS = 10000;
 const runBlockUpdateSerialized = createKeyedLock();
+// ミュート一覧も総量に上限を置き、確認から保存までをユーザー単位で直列化する。
+const MAX_MUTED_USERS = 10000;
+const runMuteUpdateSerialized = createKeyedLock();
 const accountOperationLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const adminActionLimiter = createRateLimiter(config.rateLimit.reportAction);
@@ -66,6 +69,27 @@ router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},r
 		return res.json({ ...status, estimated_age: user?.age_estimate ?? null, display_ranks: displayRanks(actual, user?.settings?.display_ranks), display_rank_options: displayOptions(actual), display_settings: ownDisplaySettings(user?.settings, actual) });
 	}
 	catch(error) { console.error('[users] status:',error.message); return res.status(503).json({error:'利用状態を取得できませんでした'}); }
+});
+
+router.get({
+	path: '/me/mutes',
+	summary: 'ミュート中ユーザーの一覧取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	try {
+		const muteIds = await db.getMuteIds(req.user.id);
+		const users = muteIds.length > 0 ? await db.getUsersByIds(muteIds) : [];
+		const usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
+		const slice = muteIds.map((id) => usersById.get(Number(id))).filter(Boolean);
+		await attachGroupBadgesToUsers(db, slice);
+		res.json({
+			mutes: slice.map((user) => serializeUserCard(user, getPublicUrl(req))),
+		});
+	} catch (err) {
+		console.error('[users] mutes error:', err);
+		res.status(500).json({ error: 'ミュート一覧の取得に失敗しました' });
+	}
 });
 
 router.post({path:'/:userId/trust-moderation',summary:'管理者による利用制限の指定・取消',auth:'admin'},requireAuth,adminActionLimiter,async(req,res)=>{
@@ -1243,6 +1267,52 @@ router.post({
 		console.error('[users] block error:', err);
 		res.status(500).json({
 			error: 'ブロック処理に失敗しました',
+		});
+	}
+});
+
+router.post({
+	path: '/:userId/mute',
+	summary: 'ユーザーのミュート/ミュート解除（切り替え）',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const userId = req.user.id;
+	const targetUserId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);
+
+	if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+		return res.status(400).json({ error: 'Invalid user id' });
+	}
+	if (userId === targetUserId) {
+		return res.status(400).json({ error: '自分自身をミュートすることはできません。' });
+	}
+	const targetUser = await db.getUserById(targetUserId).catch(() => null);
+	if (!targetUser) {
+		return res.status(404).json({ error: 'User not found' });
+	}
+
+	try {
+		await runMuteUpdateSerialized(String(userId), async () => {
+			const currentMute = await db.getMuteIds(userId);
+			if (!currentMute.includes(targetUserId) && currentMute.length >= MAX_MUTED_USERS) {
+				return res.status(400).json({ error: 'ミュートできる人数の上限に達しています。' });
+			}
+			const result = await db.toggleMute(userId, targetUserId);
+			timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
+			return res.json({
+				success: true,
+				muted: result.muted,
+				mute: result.mute,
+				user_id: targetUserId,
+			});
+		});
+	} catch (err) {
+		if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+			return res.status(err.statusCode).json({ error: err.message });
+		}
+		console.error('[users] mute error:', err);
+		res.status(500).json({
+			error: 'ミュート処理に失敗しました',
 		});
 	}
 });

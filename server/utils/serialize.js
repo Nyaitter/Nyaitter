@@ -15,6 +15,7 @@ const { getUserReactions, invalidateUserReactions } = require('./UserReactionCac
 const { extractViewContent } = require('./viewContent');
 const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
+const { isMuting } = require('./muteRelationship');
 const { publicSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges } = require('./groupBadgeDisplay');
@@ -347,6 +348,10 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 	const groupModeratorPromise = isSelf
 		? isAnyGroupAdmin(db, id).catch(() => false)
 		: Promise.resolve(false);
+	// ミュート一覧は本人の応答にだけ含める。
+	const mutePromise = isSelf && typeof db.getMuteIds === 'function'
+		? db.getMuteIds(id).catch(() => [])
+		: Promise.resolve([]);
 	let accountState;
 	let notifications;
 	let unreadCount;
@@ -414,6 +419,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		settings: { ...publicSettings(user.settings || {}), ...(isSelf ? ownDisplaySettingsForUser(user) : {}) },
 		display_ranks: publicDisplayRanks(user),
 		block: isSelf ? (Array.isArray(user.block) ? user.block : []) : [],
+		mute: isSelf ? await mutePromise : [],
 		notice: structuredNotifications,
 		notification_unread_count: isSelf ? unreadCount : 0,
 		dm_unread_count: isSelf ? dmUnreadCount : 0,
@@ -451,6 +457,9 @@ async function serializePublicProfile(
 		? getFollowRelationshipSnapshot(db, viewerId, [user.id])
 		: null;
 	followSnapshotPromise?.catch(() => {});
+	const isMutedPromise = viewerId != null && !isSelf
+		? isMuting(db, viewerId, user.id).catch(() => false)
+		: Promise.resolve(false);
 	const settings = user.settings || {};
 	const state = (enabled) => (isSelf || enabled ? 'public' : 'private');
 	const visibility = {
@@ -482,6 +491,7 @@ async function serializePublicProfile(
 			pinnedPostId,
 		}));
 	const [viewer, stats] = await Promise.all([viewerPromise, statsPromise]);
+	const isMuted = await isMutedPromise;
 	const viewerBlocksProfile = Boolean(viewer?.block?.map(Number).includes(Number(user.id)));
 	const profileBlocksViewer = Boolean(viewerId != null && user.block?.map(Number).includes(Number(viewerId)));
 	let followsViewer = null;
@@ -539,6 +549,7 @@ async function serializePublicProfile(
 		...(viewer?.admin ? { shadow: !!user.shadow } : {}),
 		visibility,
 		...(followsViewer !== null ? { follows_viewer: followsViewer } : {}),
+		is_muted: isMuted,
 		...(viewerId != null ? { relationship: { viewer_blocks_profile: viewerBlocksProfile, profile_blocks_viewer: profileBlocksViewer } } : {}),
 		following_count: Number(followingCount || 0),
 		follower_count: Number(followerCount || 0),

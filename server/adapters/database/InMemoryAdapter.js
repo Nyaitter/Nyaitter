@@ -280,6 +280,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.nextCommunityNoteId = 1;
 
 		this.follows = new Map(); // `${followerId}:${followingId}` -> true
+		this.userMutes = new Map(); // userId -> Set(mutedUserId)
 		this.followingIdsByUser = new Map(); // followerId -> Set(followingId)
 		this.followerIdsByUser = new Map(); // followingId -> Set(followerId)
 			this.notifications = new Map(); // userId -> [notification]
@@ -700,6 +701,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!this.followerIdsByUser.has(row.following_id)) this.followerIdsByUser.set(row.following_id, new Set());
 			this.followingIdsByUser.get(row.follower_id).add(row.following_id);
 			this.followerIdsByUser.get(row.following_id).add(row.follower_id);
+		}
+		for (const row of data.tables.user_mutes || []) {
+			const userId = Number(row.user_id);
+			const mutedUserId = Number(row.muted_user_id);
+			if (!Number.isInteger(userId) || !Number.isInteger(mutedUserId) || userId === mutedUserId) continue;
+			if (!this.userMutes.has(userId)) this.userMutes.set(userId, new Set());
+			this.userMutes.get(userId).add(mutedUserId);
 		}
 		for (const [table, target, countMap, userIndex] of [
 			['likes', this.likes, this.likeCountByPost, this.likedPostIdsByUser],
@@ -1238,6 +1246,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					dislikedAuthorCounts: feedback.authorCounts || new Map(),
 					negativeTagCounts: feedback.tagCounts || new Map(),
 					blockedAuthors: normalizeBlockList(user?.block, id),
+					mutedAuthors: [...(this.userMutes.get(id) || [])],
 				};
 			}
 
@@ -2948,7 +2957,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const q = String(query || '').trim().toLowerCase();
 		if (!q && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const activeGroupIds = new Set((this.groupIdsByUser.get(Number(userId)) || new Set()).values());
+		const mutedIds = this.userMutes.get(Number(userId));
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
+			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
 			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		// 他アダプタと同じく新しい順で窓を切る。
@@ -4934,6 +4945,45 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
+	async toggleMute(userId, targetUserId) {
+		const uid = Number(userId);
+		const tid = Number(targetUserId);
+		if (!Number.isInteger(uid) || !Number.isInteger(tid) || uid <= 0 || tid <= 0) {
+			throw Object.assign(new Error('Invalid user ID'), { statusCode: 400 });
+		}
+		if (uid === tid) {
+			throw Object.assign(new Error('Cannot mute yourself'), { statusCode: 400 });
+		}
+		if (!this.users.has(uid)) {
+			throw Object.assign(new Error('User not found'), { statusCode: 400 });
+		}
+		if (!this.userMutes.has(uid)) this.userMutes.set(uid, new Set());
+		const muted = this.userMutes.get(uid);
+		const isMuted = muted.has(tid);
+		if (isMuted) muted.delete(tid);
+		else muted.add(tid);
+		return {
+			muted: !isMuted,
+			mute: [...muted].sort((a, b) => a - b),
+		};
+	}
+
+	async getMuteIds(userId) {
+		return [...(this.userMutes.get(Number(userId)) || [])].sort((a, b) => a - b);
+	}
+
+	async findMutedTargetIds(userId, targetIds) {
+		const muted = this.userMutes.get(Number(userId));
+		if (!muted || muted.size === 0) return [];
+		return [...new Set((targetIds || []).map(Number).filter((id) => muted.has(id)))];
+	}
+
+	async findMuterIds(targetId, candidateIds) {
+		const tid = Number(targetId);
+		return [...new Set((candidateIds || []).map(Number))]
+			.filter((id) => this.userMutes.get(id)?.has(tid));
+	}
+
 	async isFollowing(followerId, followingId) {
 		return this.follows.has(`${followerId}:${followingId}`);
 	}
@@ -5435,6 +5485,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 			let notifications = this.notifications.get(Number(userId)) || [];
+			// ミュートした相手起因の通知は表示しない。
+			const mutedIds = this.userMutes.get(Number(userId));
+			if (mutedIds && mutedIds.size > 0) {
+				notifications = notifications.filter((notification) =>
+					!mutedIds.has(Number(notification.fromUserId ?? notification.from_user_id)));
+			}
 			const types = Array.isArray(filters?.types) && filters.types.length ? new Set(filters.types) : null;
 			const fromUserIds = Array.isArray(filters?.fromUserIds) && filters.fromUserIds.length
 				? new Set(filters.fromUserIds.map(Number))
@@ -5540,7 +5596,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async getUnreadNotificationCount(userId) {
-			return this.unreadNotificationCounts.get(Number(userId)) || 0;
+			const mutedIds = this.userMutes.get(Number(userId));
+			if (!mutedIds || mutedIds.size === 0) {
+				return this.unreadNotificationCounts.get(Number(userId)) || 0;
+			}
+			return (this.notifications.get(Number(userId)) || [])
+				.filter((notification) => !notification.read
+					&& !mutedIds.has(Number(notification.fromUserId ?? notification.from_user_id)))
+				.length;
 		}
 
 		_copyModerationReport(report) {
@@ -6523,6 +6586,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 						if (Number.isInteger(normalizedId)) blockedAuthors.add(normalizedId);
 					}
 				}
+				// ミュート著者もおすすめ候補から除く。
+				for (const id of this.userMutes.get(normalizedViewerId) || []) {
+					blockedAuthors.add(id);
+				}
 			}
 
 			const ageActive = isAgeFeaturesActive(config.autoMod);
@@ -6984,6 +7051,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		this.followingIdsByUser.delete(normalizedUserId);
 		this.followerIdsByUser.delete(normalizedUserId);
+		this.userMutes.delete(normalizedUserId);
+		for (const mutedIds of this.userMutes.values()) mutedIds.delete(normalizedUserId);
 		for (const candidate of this.users.values()) {
 			candidate.block = normalizeBlockList((candidate.block || []).filter((id) => Number(id) !== normalizedUserId), candidate.id);
 		}

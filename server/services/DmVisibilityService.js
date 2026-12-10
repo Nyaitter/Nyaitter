@@ -2,6 +2,7 @@
 
 const { normalizeBlockList } = require('../utils/blockList');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
+const { findMutedTargetIds } = require('../utils/muteRelationship');
 
 function getDmUnreadCount(dm, userId) {
 	return Number(
@@ -87,9 +88,10 @@ async function getVisibleDmUnreadCount(db, userId, { viewer: knownViewer = null 
 		}
 	}
 
-	const [viewer, membersById] = await Promise.all([
+	const [viewer, membersById, mutedMemberIds] = await Promise.all([
 		knownViewer || (typeof db.getUserById === 'function' ? db.getUserById(normalizedUserId) : null),
 		getUsersByIdsForDmVisibility(db, [...memberIds]),
+		findMutedTargetIds(db, normalizedUserId, [...memberIds]).catch(() => new Set()),
 	]);
 
 	const viewerBlockedIds = new Set(normalizeBlockList(viewer?.block, viewer?.id));
@@ -100,6 +102,8 @@ async function getVisibleDmUnreadCount(db, userId, { viewer: knownViewer = null 
 			const normalizedMemberId = Number(memberId);
 			if (!Number.isInteger(normalizedMemberId) || normalizedMemberId === normalizedUserId) return false;
 			if (viewerBlockedIds.has(normalizedMemberId)) return true;
+			// ミュートした相手を含む会話の未読も数えない。
+			if (mutedMemberIds.has(normalizedMemberId)) return true;
 
 			if (!memberBlocksViewer.has(normalizedMemberId)) {
 				const member = membersById.get(normalizedMemberId) || null;

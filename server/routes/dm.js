@@ -2,6 +2,7 @@ const api = require('../utils/ApiRegistry');
 const crypto = require('crypto');
 const { requireAuth } = require('../middleware/auth');
 const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
+const { findMutedTargetIds, findMuterIds } = require('../utils/muteRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
 const { buildMemberRanker } = require('../services/UserRecommendationService');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
@@ -202,8 +203,13 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 		}
 		blockedUserIds = await getBlockedDmMemberIds(db, senderId, [...recipientIds], usersById);
 	}
+	// 送信者をミュートしている相手へはリアルタイム配信も push も届けない。
+	let muterIds = new Set();
+	if (Number.isInteger(senderId) && senderId >= 0) {
+		muterIds = await findMuterIds(db, senderId, [...recipientIds]).catch(() => new Set());
+	}
 	const deliverableIds = [...new Set((userIds || []).map(Number))]
-		.filter((userId) => Number.isInteger(userId) && userId >= 0 && !blockedUserIds.has(userId));
+		.filter((userId) => Number.isInteger(userId) && userId >= 0 && !blockedUserIds.has(userId) && !muterIds.has(userId));
 	try {
 		await deliverDmEvent(db, realtime, deliverableIds, {
 			type: 'dm_message',
@@ -221,6 +227,7 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 			if (!Number.isInteger(userId) || userId < 0) continue;
 			if (userId === senderId) continue;
 			if (blockedUserIds.has(userId)) continue;
+			if (muterIds.has(userId)) continue;
 			if (realtime.hasActiveConnection?.(userId)) continue;
 			void pushService.sendDmMessageToUser(userId, { dmId, sender, message })
 				.catch((error) => console.warn('[dm] message push delivery failed:', error.message));
@@ -345,8 +352,17 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
 	const rankMembers = await rankMembersPromise;
+	const mutedMemberIds = includePosts
+		? new Set()
+		: await findMutedTargetIds(db, userId, memberIds).catch(() => new Set());
+	const visibleDms = includePosts
+		? (dms || [])
+		: (dms || []).filter((dm) => {
+			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
+			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
+		});
 	const records = await Promise.all(
-		(dms || []).map(async (dm) => {
+		visibleDms.map(async (dm) => {
 			let source = dm;
 			let blockedMemberIds = null;
 			if (!includePosts && typeof db.getGroupDm === 'function') {
@@ -770,6 +786,10 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 	const blockedMemberIds = providedBlockedMemberIds
 		? new Set([...providedBlockedMemberIds].map(Number))
 		: await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
+	// ミュートした相手のメッセージも表示しない。未読数と件数の扱いはブロックと同じ。
+	for (const mutedId of await findMutedTargetIds(db, userId, [...(dm.member || []), ...authorIds]).catch(() => new Set())) {
+		blockedMemberIds.add(mutedId);
+	}
 	const totalRawCount = rawMessages.length;
 	const rawMessageIds = new Set(rawMessages.map((message) => message?.id));
 
@@ -858,6 +878,14 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	const blockedMemberIds = new Set(
 		[...(await getBlockedDmMemberIds(db, userId, meta.member || [], usersById))].map(Number),
 	);
+	// ミュートした相手のメッセージも表示しない。メンバーでない著者は著者一覧と突き合わせる。
+	const mutedIds = new Set(
+		(typeof db.getMuteIds === 'function' ? await db.getMuteIds(userId).catch(() => []) : [])
+			.map(Number).filter(Number.isInteger),
+	);
+	for (const memberId of meta.member || []) {
+		if (mutedIds.has(Number(memberId))) blockedMemberIds.add(Number(memberId));
+	}
 	// メンバーでない著者とのブロック関係は、閲覧者とブロック関係にあるユーザー全体
 	// （閲覧者のブロック一覧と、閲覧者をブロックしているユーザー）との積集合で決まる。
 	const candidateIds = new Set();
@@ -888,9 +916,13 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	const fetchAllAuthorIds = async () => {
 		if (allAuthorIds === null) {
 			allAuthorIds = await db.getGroupDmAuthorIds(meta.id);
+			for (const authorId of allAuthorIds || []) {
+				if (mutedIds.has(Number(authorId))) blockedMemberIds.add(Number(authorId));
+			}
 		}
 		return allAuthorIds;
 	};
+	if (mutedIds.size > 0) await fetchAllAuthorIds();
 	if (candidateIds.size > 0) {
 		const authorIds = await fetchAllAuthorIds();
 		const authorSet = new Set((authorIds || []).map((value) => Number(value)).filter(Number.isInteger));
@@ -1114,6 +1146,9 @@ router.get({
 			// ブロック関係は閲覧者と相手の組で決まるため、全DM分をまとめて1回で判定する。
 			const allMemberIds = [...new Set(blockCheckEntries.flatMap((entry) => entry.memberIds))];
 			const blockedMemberIds = await getBlockedDmMemberIds(db, userId, allMemberIds).catch(() => new Set());
+			for (const mutedId of await findMutedTargetIds(db, userId, allMemberIds).catch(() => new Set())) {
+				blockedMemberIds.add(mutedId);
+			}
 			for (const entry of blockCheckEntries) {
 				if (entry.memberIds.some((memberId) => blockedMemberIds.has(Number(memberId)))) {
 					unreadTotal -= unreadByDm[entry.dmId];
@@ -2045,6 +2080,9 @@ router.patch({
 			return res.status(500).json({ error: 'メッセージ編集に失敗しました' });
 		}
 		const blocked = await getBlockedDmMemberIds(db, userId, result.member);
+		for (const muterId of await findMuterIds(db, userId, result.member).catch(() => new Set())) {
+			blocked.add(muterId);
+		}
 		const recipientIds = result.member.map(Number).filter((memberId) => !blocked.has(memberId));
 		try {
 			await deliverDmEvent(db, req.app.locals.realtime, recipientIds, {

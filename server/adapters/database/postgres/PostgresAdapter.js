@@ -1793,7 +1793,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 			};
 		}
-		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user] = await Promise.all([
+		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
 			this.pool.query(
 				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
@@ -1823,6 +1823,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			),
 			this.getPostFeedbackForUser(id).catch(() => ({ postIds: [], authorIds: [] })),
 			this.getUserById(id).catch(() => null),
+			this.getMuteIds(id).catch(() => []),
 		]);
 		const follows = (followResult.rows || []).map((row) => Number(row.following_id));
 		const directFollows = new Set(follows);
@@ -1850,6 +1851,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			dislikedAuthorCounts: feedback?.authorCounts || new Map(),
 			negativeTagCounts: feedback?.tagCounts || new Map(),
 			blockedAuthors: normalizeBlockList(user?.block, id),
+			mutedAuthors: muteIds || [],
 		};
 	}
 
@@ -3676,7 +3678,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!normalizedQuery && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const values = searchFilters ? [Number(userId)] : [Number(userId), `%${escapeLikePattern(normalizedQuery)}%`];
-		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ["LOWER(COALESCE(p.view_content, '')) LIKE $2"])];
+		const clauses = ['gm.user_id = $1', "gm.status = 'active'", 'p.group_id = gm.group_id', 'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = $1 AND m.muted_user_id = p.user_id)', ...(searchFilters ? buildPostSearchSql(searchFilters, { values, alias: 'p' }).clauses : ["LOWER(COALESCE(p.view_content, '')) LIKE $2"])];
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
 			: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
@@ -5683,6 +5685,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!this._feedbackCache) this._feedbackCache = new Map();
 		if (!this._extendedFollowCache) this._extendedFollowCache = new Map();
 		if (!this._blockCache) this._blockCache = new Map();
+		if (!this._muteCache) this._muteCache = new Map();
 		if (!this._candidatePostsCache) this._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
 		if (!this._popularPostsCache) this._popularPostsCache = { posts: [], expiresAt: 0 };
 		const now = Date.now();
@@ -5697,6 +5700,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		let dislikedAuthorCounts = new Map();
 		let negativeTagCounts = new Map();
 		let blockedAuthors = new Set();
+		let mutedAuthors = new Set();
 
 		if (validViewerId != null) {
 			const cachedAffinity = this._affinityCache.get(validViewerId);
@@ -5706,6 +5710,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const cachedFeedback = this._feedbackCache.get(validViewerId);
 			const cachedExtended = this._extendedFollowCache.get(validViewerId);
 			const cachedBlock = this._blockCache.get(validViewerId);
+			const cachedMute = this._muteCache.get(validViewerId);
 
 			if (cachedAffinity && cachedAffinity.expiresAt > now) keywordProfile = cachedAffinity.profile;
 			if (cachedGenreAffinity && cachedGenreAffinity.expiresAt > now) genreProfile = cachedGenreAffinity.profile;
@@ -5719,6 +5724,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			if (cachedExtended && cachedExtended.expiresAt > now) extendedFollows = cachedExtended.follows;
 			if (cachedBlock && cachedBlock.expiresAt > now) blockedAuthors = cachedBlock.blocks;
+			if (cachedMute && cachedMute.expiresAt > now) mutedAuthors = cachedMute.mutes;
 
 			const needsAffinity = !cachedAffinity || cachedAffinity.expiresAt <= now;
 			const needsGenreAffinity = !cachedGenreAffinity || cachedGenreAffinity.expiresAt <= now;
@@ -5727,8 +5733,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			const needsFeedback = !cachedFeedback || cachedFeedback.expiresAt <= now;
 			const needsExtended = !cachedExtended || cachedExtended.expiresAt <= now;
 			const needsBlock = !cachedBlock || cachedBlock.expiresAt <= now;
+			const needsMute = !cachedMute || cachedMute.expiresAt <= now;
 
-			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock) {
+			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock || needsMute) {
 				const [
 					affinityRows,
 					genreAffinityRows,
@@ -5737,6 +5744,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					feedbackRows,
 					extendedRows,
 					viewer,
+					muteIds,
 				] = await Promise.all([
 					needsAffinity
 						? this.pool.query(
@@ -5781,6 +5789,9 @@ class PostgresAdapter extends DatabaseAdapter {
 					needsBlock
 						? this.getUserById(validViewerId).catch(() => null)
 						: Promise.resolve(null),
+					needsMute
+						? this.getMuteIds(validViewerId).catch(() => [])
+						: Promise.resolve([]),
 				]);
 
 				if (needsAffinity) {
@@ -5832,9 +5843,16 @@ class PostgresAdapter extends DatabaseAdapter {
 					if (this._blockCache.size >= 2000) this._blockCache.clear();
 					this._blockCache.set(validViewerId, { blocks: blockedAuthors, expiresAt: Date.now() + 60000 });
 				}
+				if (needsMute) {
+					mutedAuthors = new Set((muteIds || []).map(Number).filter(Number.isInteger));
+					if (this._muteCache.size >= 2000) this._muteCache.clear();
+					this._muteCache.set(validViewerId, { mutes: mutedAuthors, expiresAt: Date.now() + 60000 });
+				}
 			}
 		}
 
+		// ミュート著者もブロック著者と同じく候補から除く。
+		if (mutedAuthors.size > 0) blockedAuthors = new Set([...blockedAuthors, ...mutedAuthors]);
 		// ブロック著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
 		// 「関連性が低いと評価」の著者は除外せず、採点側のペナルティで扱う。
 		// NOT IN はリテラル連結なので、フォロー補完チャネルと同じ300件上限でSQL自体を有界化する。
@@ -9318,6 +9336,71 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 	}
 
+	async toggleMute(userId, targetUserId) {
+		const u1 = Number(userId);
+		const u2 = Number(targetUserId);
+		if (!Number.isInteger(u1) || !Number.isInteger(u2) || u1 <= 0 || u2 <= 0) {
+			throw Object.assign(new Error('Invalid user ID'), { statusCode: 400 });
+		}
+		if (u1 === u2) {
+			throw Object.assign(new Error('Cannot mute yourself'), { statusCode: 400 });
+		}
+		return this._withTransaction(async (client) => {
+			const userRes = await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [u1]);
+			if (userRes.rows.length === 0) {
+				throw Object.assign(new Error('User not found'), { statusCode: 400 });
+			}
+			const deleted = await client.query(
+				'DELETE FROM user_mutes WHERE user_id = $1 AND muted_user_id = $2',
+				[u1, u2],
+			);
+			const muted = deleted.rowCount === 0;
+			if (muted) {
+				await client.query(
+					'INSERT INTO user_mutes (user_id, muted_user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+					[u1, u2],
+				);
+			}
+			const { rows } = await client.query(
+				'SELECT muted_user_id FROM user_mutes WHERE user_id = $1 ORDER BY muted_user_id',
+				[u1],
+			);
+			this._muteCache?.delete(u1);
+			return {
+				muted,
+				mute: rows.map((row) => Number(row.muted_user_id)),
+			};
+		});
+	}
+
+	async getMuteIds(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT muted_user_id FROM user_mutes WHERE user_id = $1 ORDER BY muted_user_id',
+			[Number(userId)],
+		);
+		return rows.map((row) => Number(row.muted_user_id));
+	}
+
+	async findMutedTargetIds(userId, targetIds) {
+		const ids = [...new Set((targetIds || []).map(Number).filter(Number.isInteger))];
+		if (ids.length === 0) return [];
+		const { rows } = await this.pool.query(
+			'SELECT muted_user_id FROM user_mutes WHERE user_id = $1 AND muted_user_id = ANY($2::int[])',
+			[Number(userId), ids],
+		);
+		return rows.map((row) => Number(row.muted_user_id));
+	}
+
+	async findMuterIds(targetId, candidateIds) {
+		const ids = [...new Set((candidateIds || []).map(Number).filter(Number.isInteger))];
+		if (ids.length === 0) return [];
+		const { rows } = await this.pool.query(
+			'SELECT user_id FROM user_mutes WHERE muted_user_id = $1 AND user_id = ANY($2::int[])',
+			[Number(targetId), ids],
+		);
+		return rows.map((row) => Number(row.user_id));
+	}
+
 	async isFollowing(followerId, followingId) {
 		const { rows } = await this.pool.query(
 			'SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2 LIMIT 1',
@@ -9678,7 +9761,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 200);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const values = [Number(userId)];
-		let where = 'n.user_id = $1';
+		// ミュートした相手起因の通知は表示しない。
+		let where = 'n.user_id = $1 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = $1 AND m.muted_user_id = n.from_user_id)';
 		const types = Array.isArray(filters?.types)
 			? [...new Set(filters.types.filter((type) => typeof type === 'string' && type))]
 			: [];
@@ -9830,7 +9914,9 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getUnreadNotificationCount(userId) {
 		const { rows } = await this.pool.query(
-			'SELECT COUNT(*)::int as count FROM notifications WHERE user_id = $1 AND read = false',
+			`SELECT COUNT(*)::int as count FROM notifications n
+			 WHERE n.user_id = $1 AND n.read = false
+			   AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = $1 AND m.muted_user_id = n.from_user_id)`,
 			[Number(userId)],
 		);
 		return Number(rows[0]?.count || 0);

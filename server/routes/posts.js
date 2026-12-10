@@ -361,7 +361,9 @@ async function collectVisibleReplyPage({
 			);
 			const orderedPosts = ids.map((id) => postsById.get(id)).filter(Boolean);
 			const chunkContext = await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
-			const viewable = await filterViewablePosts(db, orderedPosts, viewerId, chunkContext);
+			// 返信一覧ではミュートした相手の返信を出さない。
+			const viewable = (await filterViewablePosts(db, orderedPosts, viewerId, chunkContext))
+				.filter((post) => !chunkContext.viewerMutedIds?.has(Number(post.userId ?? post.user_id)));
 			const remaining = viewable.slice(skipInWindow);
 			if (fillResume) {
 				// ページは埋まっている。表示可能な続きが1件でもあれば継続あり。

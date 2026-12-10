@@ -68,7 +68,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		? new Set(dislikedCountEntries.filter(([, count]) => Number(count) >= 2).map(([id]) => Number(id)).filter((id) => Number.isSafeInteger(id) && id > 0))
 		: normalizeIds(profile.dislikedAuthors);
 	const negativeTagCounts = profile.negativeTagCounts || {};
-	const viewerBlocks = normalizeIds(profile.blockedAuthors);
+	const viewerBlocks = normalizeIds([...(profile.blockedAuthors || []), ...(profile.mutedAuthors || [])]);
 
 	const postsByAuthor = new Map();
 	for (const post of recentPosts || []) {
@@ -168,7 +168,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 	]);
 	const following = normalizeIds(profile.follows);
 	const dislikedAuthors = normalizeIds(profile.dislikedAuthors);
-	const viewerBlocks = normalizeIds(profile.blockedAuthors);
+	const viewerBlocks = normalizeIds([...(profile.blockedAuthors || []), ...(profile.mutedAuthors || [])]);
 	const postsByAuthor = new Map();
 	const idSet = new Set(ids);
 	for (const post of recentPosts || []) {

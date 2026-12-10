@@ -4,6 +4,7 @@ const {
 	normalizeUserId,
 } = require('../utils/blockRelationship');
 const { serializeNotification, serializeNotifications } = require('../utils/serialize');
+const { isMuting, findMuterIds } = require('../utils/muteRelationship');
 
 const BATCH_CONCURRENCY = 8;
 
@@ -62,8 +63,8 @@ async function publishNotification(db, userId, notification) {
 }
 
 /**
- * 送信者と通知先の間にブロック関係がなく、検索除外中の送信者を
- * 通知先がフォローしている場合に限り通知を作成し、そのまま配信する。
+ * 送信者と通知先の間にブロック関係がなく、通知先が送信者をミュートしておらず、
+ * 検索除外中の送信者を通知先がフォローしている場合に限り通知を作成し、そのまま配信する。
  * fromUserId を持たないシステム通知は従来どおり作成する。
  * bypassBlockCheck は運営からの通知など、ブロック関係に関わらず必ず届ける場合に使う。
  */
@@ -71,11 +72,12 @@ async function createNotificationIfAllowed(db, notificationData, { bypassBlockCh
 	const recipientId = normalizeUserId(notificationData?.userId);
 	const senderId = normalizeUserId(notificationData?.fromUserId);
 	if (!bypassBlockCheck && recipientId != null && senderId != null && recipientId !== senderId) {
-		const [blocked, sender] = await Promise.all([
+		const [blocked, muted, sender] = await Promise.all([
 			hasBlockRelationship(db, recipientId, senderId),
+			isMuting(db, recipientId, senderId).catch(() => false),
 			db.getUserById(senderId),
 		]);
-		if (blocked) {
+		if (blocked || muted) {
 			return null;
 		}
 
@@ -157,8 +159,9 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 		});
 		for (const [senderId, indexes] of indexesBySender) {
 			const recipientIds = indexes.map((index) => normalizeUserId(items[index]?.userId));
-			const [blockedIds, sender] = await Promise.all([
+			const [blockedIds, muterIds, sender] = await Promise.all([
 				findBlockedTargetIds(db, senderId, recipientIds),
+				findMuterIds(db, senderId, recipientIds).catch(() => new Set()),
 				getSender(senderId),
 			]);
 			const shadowBlocked = sender?.shadow
@@ -167,7 +170,8 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 				))
 				: [];
 			for (const index of indexes) {
-				if (blockedIds.has(normalizeUserId(items[index]?.userId))) eligibleIndexes.delete(index);
+				const recipientId = normalizeUserId(items[index]?.userId);
+				if (blockedIds.has(recipientId) || muterIds.has(recipientId)) eligibleIndexes.delete(index);
 			}
 			for (const index of shadowBlocked) {
 				if (index != null) eligibleIndexes.delete(index);
