@@ -79,6 +79,52 @@ function simpleSubstringCandidate(word) {
 	return word.slice(1);
 }
 
+// 2文字以下の語は trigram を作れず、候補確認が使えない。本文とタグの
+// 小文字化済みテキストの全文字の前に 0 を挟んだ形へ trigram 索引を張ると、
+// 1〜2文字の語も「0ね0こ0」のようなパターンで候補を引ける。一致する行は
+// この形にも必ず一致するため、厳密条件と組み合わせれば結果は変わらない。
+// 記号や絵文字は trigram の語を区切ってしまうため対象にしない。
+// 小文字化が ASCII の範囲で閉じる語だけに限る。
+function spacedSearchPattern(word) {
+	if (typeof word !== 'string') return null;
+	const chars = [...word];
+	if (chars.length < 1 || chars.length > 2) return null;
+	for (const ch of chars) {
+		if (!/^[\p{L}\p{N}]$/u.test(ch)) return null;
+		const lower = ch.toLowerCase();
+		if (lower !== ch && !/^[A-Z]$/.test(ch)) return null;
+	}
+	return `%${chars.map((ch) => `0${escapeLikePattern(ch.toLowerCase())}`).join('')}0%`;
+}
+
+function spacedSearchExpr(alias = '') {
+	return `regexp_replace(COALESCE(${alias}view_content_lower, '') || chr(1) || COALESCE(${alias}tags_search_text_lower, ''), '([\\s\\S])', '0\\1', 'g') || '0'`;
+}
+
+// 詳細検索の候補確認に足す、2文字以下の語の候補条件。OR を含む検索では
+// 語ごとの一致が必須でないため足さない。
+function spacedSearchClauses(searchFilters, alias, values) {
+	const tokens = searchFilters?.tokens || [];
+	if (tokens.some((token) => token.type === 'or')) return [];
+	const clauses = [];
+	for (const token of tokens) {
+		if (token.type !== 'text' || token.negative) continue;
+		const pattern = spacedSearchPattern(token.value);
+		if (!pattern) continue;
+		values.push(pattern);
+		clauses.push(`${spacedSearchExpr(alias)} LIKE $${values.length}`);
+	}
+	return clauses;
+}
+
+// 検索プランの勝敗は語と取得の深さで決まる。カーソルやオフセットの
+// 正確な値では変わらないため、深さの区分でプラン選択を再利用する。
+function searchDepthBucket(depth) {
+	if (depth <= 100) return 's';
+	if (depth <= 3000) return 'm';
+	return 'l';
+}
+
 function parseJsonSafe(value, fallback = null) {
 	if (value === null || value === undefined) return fallback;
 	if (typeof value === 'object') return value;
@@ -3804,6 +3850,17 @@ class PostgresAdapter extends DatabaseAdapter {
 				'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = $1 AND m.muted_user_id = p.user_id)',
 				...searchClauses,
 			];
+			if (textForm === 'pattern') {
+				if (searchFilters) {
+					clauses.push(...spacedSearchClauses(searchFilters, 'p.', values));
+				} else {
+					const pattern = spacedSearchPattern(normalizedQuery);
+					if (pattern) {
+						values.push(pattern);
+						clauses.push(`${spacedSearchExpr('p.')} LIKE $${values.length}`);
+					}
+				}
+			}
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				clauses.push(`(p.created_at < $${values.length - 1} OR (p.created_at = $${values.length - 1} AND p.id < $${values.length}))`);
@@ -3849,7 +3906,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 		const candidate = buildGroup('pattern');
 		const ordered = buildGroup('position');
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values);
+		const planKey = `group\n${Number(userId)}\n${searchFilters ? JSON.stringify(searchFilters.tokens) : normalizedQuery}\n${searchDepthBucket(effectiveOffset + safeLimit)}`;
+		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey);
 		const selectedRows = rows.slice(0, safeLimit);
 		const ids = selectedRows.map((row) => Number(row.id));
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
@@ -6890,11 +6948,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	// ことがある。位置判定の順序走査と候補確認型を競走させ、先に終わった
 	// 方を採用する。順序走査を先に始め、すぐ終わる場合は候補確認を
 	// 始めない。どちらも制限時間を超えたら従来の再実行に落とす。
-	// 採用結果は同じ条件でしばらく再利用し、繰り返しの競走を避ける。
-	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null) {
+	// 採用結果は条件と取得の深さの区分でしばらく再利用し、ページごとに
+	// 競走を繰り返さない。
+	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null) {
 		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
-		const key = `${sql}\n${values.join('\n')}`;
+		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const remember = (mode) => {
 			if (this._advancedSearchPlanCache.size >= 512) this._advancedSearchPlanCache.clear();
 			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
@@ -7065,17 +7124,17 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 候補を全件確認するため、新しい順の索引走査で必要件数だけ拾う方が
 	// 速い場合がある。順序走査側は部分文字列の位置判定で照合し、
 	// パターン照合より速く判定する。
-	// 通常プランが順序走査を選ぶ場合は順序走査だけを実行する。短い語では
-	// 候補確認が使えず通常プランが本文を毎行読むため、索引だけで判定する
-	// 順序走査が全件走査になっても速い。
+	// 通常プランが順序走査を選ぶ場合は順序走査だけを実行する。
 	// 候補確認型の場合は、希少語では通常プランが速く、候補が多い語では
 	// 順序走査が速いため、見積もりでは判別できない。順序走査を先に始め、
 	// 終わらなければ通常プランも始めて、先に終わった方を採用する。
 	// 先頭の trigram が重い語では、部分文字列で候補を絞るプランも競走に
-	// 加える。採用結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
-	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, substringSql = null, substringValues = null) {
+	// 加える。2文字以下の語は文字間に 0 を挟んだ形の候補確認と競走させる。
+	// 採用結果は語と取得の深さの区分でしばらく再利用し、ページごとに
+	// 競走を繰り返さない。
+	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
-		const key = `${sql}\n${values.join('\n')}`;
+		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
 		const remember = (mode, timeoutMs = 250) => {
 			if (this._simpleSearchPlanCache.size >= 512) this._simpleSearchPlanCache.clear();
@@ -7092,25 +7151,33 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await this.pool.query(sql, values);
 			return rows;
 		};
-		// 部分文字列プランは候補確認型でだけ意味を持つ。順序走査に化けない
-		// よう索引走査を止め、候補が膨らんだ場合は制限時間で打ち切る。
-		const runSubstring = substringSql ? () => this._withTransaction(async (client) => {
+		// 候補確認型のプランは順序走査に化けないよう索引走査を止め、
+		// 候補が膨らんだ場合は制限時間で打ち切る。
+		const runCandidate = candidate ? (timeoutMs) => this._withTransaction(async (client) => {
 			await client.query(
-				"SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '250ms'",
+				`SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${timeoutMs}ms'`,
 			);
-			const { rows } = await client.query(substringSql, substringValues);
+			const { rows } = await client.query(candidate.sql, candidate.values);
 			return rows;
 		}) : null;
 		if (cached && cached.expiresAt > Date.now()) {
 			if (cached.mode === 'plain') return runPlain();
-			const runCached = cached.mode === 'substring' && runSubstring ? runSubstring : () => runOrdered(cached.timeoutMs || 250);
+			const runCached = candidate && cached.mode === candidate.mode
+				? () => runCandidate(cached.timeoutMs || 250)
+				: () => runOrdered(cached.timeoutMs || 250);
 			try {
 				return await runCached();
 			} catch (error) {
 				if (error?.code !== '57014') throw error;
-				remember('plain');
-				return runPlain();
+				// 深さや密度が変わって採用プランが合わなくなった場合は、
+				// 次回に競走し直す。今回は残りの方式で結果を返す。
+				this._simpleSearchPlanCache.delete(key);
+				return candidate?.mode === 'spaced' ? runOrdered(10000) : runPlain();
 			}
+		}
+		if (candidate?.mode === 'spaced') {
+			// 短い語の通常プランは候補確認にならないため競走に加えない。
+			return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered);
 		}
 		let plan;
 		try {
@@ -7127,24 +7194,29 @@ class PostgresAdapter extends DatabaseAdapter {
 				remember('ordered', 10000);
 				return rows;
 			} catch (error) {
-				remember('plain');
+				this._simpleSearchPlanCache.delete(key);
 				return runPlain();
 			}
 		}
-		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, substringSql, substringValues, remember, runPlain);
+		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered);
 	}
 
-	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, substringSql, substringValues, remember, runPlain) {
+	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered) {
 		const specs = [
-			{ mode: 'plain', sql, values, settings: null, early: false },
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
 				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
 			},
 		];
-		if (substringSql) {
+		if (candidate?.mode !== 'spaced') {
+			specs.push({ mode: 'plain', sql, values, settings: null, early: false });
+		}
+		if (candidate) {
 			specs.push({
-				mode: 'substring', sql: substringSql, values: substringValues, early: true,
+				mode: candidate.mode, sql: candidate.sql, values: candidate.values,
+				// 部分文字列は順序走査と同時に始め、短い語の候補確認は
+				// 順序走査がすぐ終わる場合に始めない。
+				early: candidate.mode === 'substring',
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
 			});
 		}
@@ -7153,6 +7225,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			remember(winner.mode, winner.mode === 'plain' ? 250 : 1000);
 			return winner.rows;
 		} catch (error) {
+			if (candidate?.mode === 'spaced') {
+				// 候補確認が使えない環境でも順序走査で同じ結果を返す。
+				const rows = await runOrdered(10000);
+				remember('ordered', 10000);
+				return rows;
+			}
 			if (error?.connectFailed) return runPlain();
 			const failures = error?.failures || [];
 			const plainFailure = failures.find((failure) => failure.mode === 'plain');
@@ -7186,6 +7264,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const buildAdvanced = (textForm) => {
 			const values = [];
 			const clauses = ['group_id IS NULL', ...buildPostSearchSql(options.searchFilters, { values, textForm }).clauses];
+			if (textForm === 'pattern') clauses.push(...spacedSearchClauses(options.searchFilters, '', values));
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
@@ -7207,7 +7286,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 		const candidate = buildAdvanced('pattern');
 		const ordered = buildAdvanced('position');
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values);
+		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
+		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey);
 
 		const hasMore = rows.length > normalizedLimit;
 		const slice = rows.slice(0, normalizedLimit);
@@ -7279,29 +7359,34 @@ class PostgresAdapter extends DatabaseAdapter {
 				offsetSql = ` OFFSET $${values.length}`;
 			}
 			const orderedValues = [q, ...values.slice(1)];
-			// 部分文字列プラン。候補条件と厳密条件の2つで通常プランと等価。
+			// 候補確認プラン。候補条件と厳密条件の2つで通常プランと等価。
+			// 長い語は部分文字列、2文字以下の語は文字間に 0 を挟んだ形で引く。
 			const substring = simpleSubstringCandidate(q);
-			let substringSql = null;
-			let substringValues = null;
-			if (substring) {
-				const tagColumn = simpleTagMatchColumn(q);
-				const substringClauses = [
+			const spacedPattern = substring ? null : spacedSearchPattern(q);
+			let candidate = null;
+			if (substring || spacedPattern) {
+				const candidateClauses = [
 					'group_id IS NULL',
-					`(view_content ILIKE $1 OR ${tagColumn} ILIKE $1)`,
+					substring
+						? `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`
+						: `${spacedSearchExpr()} LIKE $1`,
 					`(COALESCE(position(lower($2) in view_content_lower), 0) > 0 OR position(lower($2) in ${simpleOrderedTagColumn(q)}) > 0)`,
 				];
-				if (decodedCursor) substringClauses.push('(created_at, id) < ($3, $4)');
-				else if (normalizedBeforeId != null) substringClauses.push('id < $3');
-				substringValues = [`%${escapeLikePattern(substring)}%`, q, ...values.slice(1)];
-				substringSql = `SELECT id, created_at FROM posts WHERE ${substringClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx + 1}${offsetSql ? ` OFFSET $${limitIdx + 2}` : ''}`;
+				if (decodedCursor) candidateClauses.push('(created_at, id) < ($3, $4)');
+				else if (normalizedBeforeId != null) candidateClauses.push('id < $3');
+				candidate = {
+					mode: substring ? 'substring' : 'spaced',
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx + 1}${offsetSql ? ` OFFSET $${limitIdx + 2}` : ''}`,
+					values: [substring ? `%${escapeLikePattern(substring)}%` : spacedPattern, q, ...values.slice(1)],
+				};
 			}
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
 				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				orderedValues,
-				substringSql,
-				substringValues,
+				candidate,
+				`simple\n${q}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`,
 			);
 			const hasMore = rows.length > normalizedLimit;
 			const slice = rows.slice(0, normalizedLimit);
@@ -7346,36 +7431,44 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			values.push(need);
 			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
-			// 部分文字列プラン。段の語が全て対象の場合だけ候補条件を足す。
-			// 候補は段の語の部分文字列のいずれか、厳密条件は段そのもの。
+			// 候補確認プラン。段の語が全て対象の場合だけ候補条件を足す。
+			// 候補は段の語の部分文字列か、2文字以下の語では文字間に 0 を
+			// 挟んだ形のいずれかで、厳密条件は段そのもの。
 			const tierWords = words.slice(0, wordCount);
 			const substrings = tierWords.map((word) => simpleSubstringCandidate(word));
-			let substringSql = null;
-			let substringValues = null;
-			if (substrings.every(Boolean)) {
+			const spacedPatterns = tierWords.map((word) => spacedSearchPattern(word));
+			let candidate = null;
+			if (substrings.every(Boolean) || spacedPatterns.every(Boolean)) {
+				const useSpaced = !substrings.every(Boolean);
 				const candidateWords = tier === 0 ? [1] : relatedWords.map((_, i) => i + 2);
-				const candidate = `(${candidateWords.map((i) => matchFor(i)).join(' OR ')})`;
+				const candidateClause = useSpaced
+					? `(${candidateWords.map((i) => `${spacedSearchExpr()} LIKE $${i}`).join(' OR ')})`
+					: `(${candidateWords.map((i) => matchFor(i)).join(' OR ')})`;
 				const exactMatchFor = (i) => orderedMatchFor(i + wordCount, i);
-				const substringWhere = ['group_id IS NULL', candidate, tierMatch(tier, exactMatchFor)];
+				const candidateWhere = ['group_id IS NULL', candidateClause, tierMatch(tier, exactMatchFor)];
 				if (decodedCursor && applyCursorDate) {
-					substringWhere.push(`(created_at, id) < ($${2 * wordCount + 1}, $${2 * wordCount + 2})`);
+					candidateWhere.push(`(created_at, id) < ($${2 * wordCount + 1}, $${2 * wordCount + 2})`);
 				} else if (!decodedCursor && normalizedBeforeId != null) {
-					substringWhere.push(`id < $${2 * wordCount + 1}`);
+					candidateWhere.push(`id < $${2 * wordCount + 1}`);
 				}
-				substringValues = [
-					...substrings.map((substring) => `%${escapeLikePattern(substring)}%`),
+				const candidateValues = [
+					...(useSpaced ? spacedPatterns : substrings.map((substring) => `%${escapeLikePattern(substring)}%`)),
 					...tierWords,
 					...values.slice(wordCount),
 				];
-				substringSql = `SELECT id, created_at FROM posts WHERE ${substringWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${substringValues.length}`;
+				candidate = {
+					mode: useSpaced ? 'spaced' : 'substring',
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateValues.length}`,
+					values: candidateValues,
+				};
 			}
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
 				values,
 				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
 				orderedValues,
-				substringSql,
-				substringValues,
+				candidate,
+				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(need)}`,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};
@@ -11561,7 +11654,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 票は集計値と、表示に必要な分だけを取得する。
-	async _fetchPollAggregates(pollRows, currentUserId = null) {
+	async _fetchPollAggregates(pollRows, currentUserId = null, queryable = this.pool) {
 		const parsedUserId = currentUserId != null ? String(currentUserId).trim() : null;
 		const validUserId = parsedUserId && /^[A-Za-z0-9_-]+$/.test(parsedUserId) ? parsedUserId : null;
 		const ids = pollRows.map((r) => String(r.id));
@@ -11572,20 +11665,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((r) => Boolean(r.expires_at && new Date(r.expires_at) <= new Date()) || Boolean(r.closed) || Boolean(r.show_results_before_voting))
 			.map((r) => String(r.id));
 		const [countRows, totalRows, detailRows] = await Promise.all([
-			this.pool.query(
+			queryable.query(
 				`SELECT poll_id::text AS poll_id, option_id, COUNT(*)::int AS count
 				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
 				 GROUP BY poll_id, option_id`,
 				[ids],
 			).then((r) => r.rows),
-			this.pool.query(
+			queryable.query(
 				`SELECT poll_id::text AS poll_id, COUNT(*)::int AS total_votes,
 				 COUNT(DISTINCT user_id)::int AS total_voters
 				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
 				 GROUP BY poll_id`,
 				[ids],
 			).then((r) => r.rows),
-			this.pool.query(
+			queryable.query(
 				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
 				 FROM poll_votes
 				 WHERE poll_id::text = ANY($1::text[])
@@ -11625,7 +11718,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			return !otherVisibleIds.includes(id) && agg.myVotes.length > 0 && (agg.voteCounts.get(-1) || 0) > 0;
 		});
 		if (missingOtherIds.length > 0) {
-			const { rows } = await this.pool.query(
+			const { rows } = await queryable.query(
 				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
 				 FROM poll_votes
 				 WHERE poll_id::text = ANY($1::text[])
@@ -11784,13 +11877,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 			}
 
-			// 更新後の全票を取得
-			const { rows: voteRows } = await client.query(
-				'SELECT * FROM poll_votes WHERE poll_id::text = $1',
-				[String(poll.id)],
-			);
-
-			return this._formatPoll(poll, voteRows, uId);
+			const aggregates = await this._fetchPollAggregates([poll], uId, client);
+			return this._formatPollWithAggregates(poll, aggregates.get(String(poll.id)));
 		});
 	}
 
@@ -12004,9 +12092,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		const ids = [...new Set((postIds || []).map((id) => Number(id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 		const byPost = new Map();
 		if (ids.length === 0) return byPost;
+		// 一覧表示は投稿ごとに先頭100件まで使うため、取得も投稿ごとに絞る。
 		const { rows: noteRows } = await this.pool.query(
-			'SELECT * FROM community_notes WHERE post_id = ANY($1::int[]) ORDER BY created_at DESC',
-			[ids],
+			`SELECT * FROM (
+				SELECT *, ROW_NUMBER() OVER (PARTITION BY post_id ORDER BY created_at DESC) AS rn
+				FROM community_notes WHERE post_id = ANY($1::int[])
+			) ranked WHERE rn <= $2 ORDER BY created_at DESC`,
+			[ids, 100],
 		);
 		if (noteRows.length === 0) return byPost;
 		const noteIds = noteRows.map((r) => Number(r.id));
