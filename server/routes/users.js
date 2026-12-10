@@ -17,6 +17,7 @@ const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitt
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
 	createPostVisibilityContext,
+	mergePostVisibilityContexts,
 	filterViewablePosts,
 	getFollowRelationshipSnapshot,
 } = require('../utils/postVisibility');
@@ -1441,6 +1442,7 @@ router.get({
 		// 走査量には上限を置き、上限では残りがあるものとして返す（前進保証）。
 		const MAX_SCAN = 5000;
 		const collected = [];
+		const chunkContexts = [];
 		let scanned = 0;
 		let exhausted = false;
 		let scanCapped = false;
@@ -1464,6 +1466,7 @@ router.get({
 				null,
 				knownViewer,
 			);
+			chunkContexts.push(chunkContext);
 			let viewable = await filterViewablePosts(db, chunk, currentUserId, chunkContext);
 			viewable = viewable.filter((post) => !(post.scheduledAt ?? post.scheduled_at));
 			if (mode === 'posts') {
@@ -1475,13 +1478,15 @@ router.get({
 		}
 		const slice = collected.slice(offset, offset + limit);
 		const has_more = collected.length > offset + limit || scanCapped;
-		const visibilityContext = await createPostVisibilityContext(
-			db,
-			slice,
-			currentUserId,
-			null,
-			knownViewer,
-		);
+		// 走査で作ったコンテキストは slice の投稿を全て含むため、寄せて使い回す。
+		const visibilityContext = mergePostVisibilityContexts(chunkContexts)
+			|| await createPostVisibilityContext(
+				db,
+				slice,
+				currentUserId,
+				null,
+				knownViewer,
+			);
 		res.json({
 			posts: await serializePostsBatch(
 				db,

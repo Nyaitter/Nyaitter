@@ -24,6 +24,18 @@ function getAuthManager(req) {
   });
 }
 
+// ステータスを持つエラーは利用者向けに用意されたものとして内容を返し、
+// それ以外の内部エラーは内容を出さず、サーバー側の記録だけに残す。
+function sendNyaitterAuthError(res, error, fallbackMessage, { includeCode = false } = {}) {
+  const hasStatus = Number.isInteger(error?.status);
+  if (!hasStatus) console.error('[nyaitter-auth] unexpected error:', error);
+  return res.status(hasStatus ? error.status : 500).json({
+    success: false,
+    error: hasStatus ? (error.message || fallbackMessage) : fallbackMessage,
+    ...(includeCode ? { code: hasStatus ? (error.code || undefined) : undefined } : {}),
+  });
+}
+
 // 1. Initiate authorization request (called by external app with its API credentials)
 router.post({
   path: '/initiate',
@@ -35,10 +47,7 @@ router.post({
     const result = await manager.createAuthorizationRequest(req.body, req);
     return res.json(result);
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '認証リクエストの作成に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '認証リクエストの作成に失敗しました。');
   }
 });
 
@@ -57,11 +66,7 @@ router.get({
       request: result,
     });
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '認証リクエストの取得に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendNyaitterAuthError(res, error, '認証リクエストの取得に失敗しました。', { includeCode: true });
   }
 });
 
@@ -89,10 +94,7 @@ router.post({
     );
     return res.json(result);
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '認証の承認に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '認証の承認に失敗しました。');
   }
 });
 
@@ -129,10 +131,7 @@ router.post({
     );
     return res.json(result);
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '自動パススルーに失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '自動パススルーに失敗しました。');
   }
 });
 
@@ -154,10 +153,7 @@ router.get({
 
     return res.json({ success: true, ...grant });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      error: error.message || '許可状態の取得に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '許可状態の取得に失敗しました。');
   }
 });
 
@@ -180,10 +176,7 @@ router.post({
     const result = await manager.denyAuthorization(request_id);
     return res.json(result);
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '認証の拒否処理に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '認証の拒否処理に失敗しました。');
   }
 });
 
@@ -198,11 +191,7 @@ router.post({
     const result = await manager.exchangeCodeForToken(req.body, req.app.locals.dbAdapter);
     return res.json(result);
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || 'トークンの検証・交換に失敗しました。',
-      code: error.code || undefined,
-    });
+    return sendNyaitterAuthError(res, error, 'トークンの検証・交換に失敗しました。', { includeCode: true });
   }
 });
 
@@ -234,10 +223,7 @@ router.get({
       app_id: req.user.appId || null,
     });
   } catch (error) {
-    return res.status(500).json({
-      success: false,
-      error: error.message || 'ユーザー情報の取得に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, 'ユーザー情報の取得に失敗しました。');
   }
 });
 
@@ -255,10 +241,7 @@ router.get({
       apps,
     });
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '連携アプリ一覧の取得に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '連携アプリ一覧の取得に失敗しました。');
   }
 });
 
@@ -288,10 +271,7 @@ router.patch({
       app: updated,
     });
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '連携アプリの権限更新に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '連携アプリの権限更新に失敗しました。');
   }
 });
 
@@ -310,10 +290,7 @@ router.delete({
     );
     return res.json(result);
   } catch (error) {
-    return res.status(error.status || 500).json({
-      success: false,
-      error: error.message || '連携アプリの解除に失敗しました。',
-    });
+    return sendNyaitterAuthError(res, error, '連携アプリの解除に失敗しました。');
   }
 });
 

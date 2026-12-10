@@ -110,7 +110,9 @@ function validateAttachmentReferences(attachments, userId) {
         continue;
       }
       const options = Array.isArray(attachment.options) ? attachment.options : [];
-      if (options.length < 2) {
+      // 保存側は空白だけの選択肢を取り除いてから数えるため、検証も同じ数え方にする。
+      const validOptions = options.filter((option) => String(option?.text ?? option ?? '').trim().length > 0);
+      if (validOptions.length < 2) {
         throw new Error('投票には最低2つの選択肢が必要です');
       }
       continue;

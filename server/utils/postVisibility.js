@@ -338,6 +338,47 @@ async function extendPostVisibilityContext(
 	};
 }
 
+/**
+ * 同じ閲覧者向けに作られた複数の可視性コンテキストを1つにまとめる。
+ * 関係・所属は和集合がそのまま等価になり、投稿者から閲覧者へのブロックは
+ * 寄せた投稿者一覧から作り直す。所属グループは閲覧者の全件が入った
+ * コンテキストが1つでもあれば和集合で全件になる。
+ */
+function mergePostVisibilityContexts(contexts) {
+	const values = (contexts || []).filter(Boolean);
+	if (values.length === 0) return null;
+	const [first] = values;
+	const authorsById = new Map();
+	const replyToAuthorIdsByReplyId = new Map();
+	const union = (key) => {
+		const set = new Set();
+		for (const context of values) {
+			for (const value of context[key] || []) set.add(value);
+		}
+		return set;
+	};
+	for (const context of values) {
+		for (const [authorId, author] of context.authorsById || []) {
+			authorsById.set(Number(authorId), author);
+		}
+		for (const [postId, authorId] of context.replyToAuthorIdsByReplyId || []) {
+			replyToAuthorIdsByReplyId.set(Number(postId), authorId);
+		}
+	}
+	return {
+		viewerId: first.viewerId,
+		viewer: values.find((context) => context.viewer)?.viewer || null,
+		authorsById,
+		viewerBlockedIds: union('viewerBlockedIds'),
+		authorBlockedViewerIds: buildAuthorBlockedViewerIds(authorsById, first.viewerId),
+		followingIds: union('followingIds'),
+		followerIds: union('followerIds'),
+		relationshipAuthorIds: union('relationshipAuthorIds'),
+		replyToAuthorIdsByReplyId,
+		activeGroupIds: union('activeGroupIds'),
+	};
+}
+
 function hasBlockRelationshipInContext(context, authorId) {
 	if (!context || context.viewerId == null || context.viewerId === authorId) return false;
 	if (context.viewerBlockedIds?.has(authorId)) return true;
@@ -517,6 +558,7 @@ module.exports = {
 	normalizeNgWords,
 	createPostVisibilityContext,
 	extendPostVisibilityContext,
+	mergePostVisibilityContexts,
 	getFollowRelationshipSnapshot,
 	getPostAuthorId,
 	getReplyToPostId,
