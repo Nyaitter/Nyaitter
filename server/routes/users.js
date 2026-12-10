@@ -49,6 +49,8 @@ const MAX_BLOCKED_USERS = 10000;
 const runBlockUpdateSerialized = createKeyedLock();
 // ミュート一覧も総量に上限を置き、確認から保存までをユーザー単位で直列化する。
 const MAX_MUTED_USERS = 10000;
+// 一括取得は他の一括系と同じく1回あたりの件数に上限を持つ。
+const MAX_BULK_USER_IDS = 1000;
 const runMuteUpdateSerialized = createKeyedLock();
 const accountOperationLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
@@ -809,10 +811,13 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const ids = (req.query.ids || '')
+	const ids = [...new Set((typeof req.query.ids === 'string' ? req.query.ids : '')
 		.split(',')
 		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id >= 0);
+		.filter((id) => Number.isInteger(id) && id >= 0))];
+	if (ids.length > MAX_BULK_USER_IDS) {
+		return res.status(400).json({ error: `ids は最大${MAX_BULK_USER_IDS}件までです` });
+	}
 
 	if (ids.length === 0) {
 		return res.json({ users: [] });
@@ -842,10 +847,14 @@ router.post({
 }, optionalAuth, async (req, res) => {
 	try {
 		const db = getDbAdapter(req);
+		const userIds = Array.isArray(req.body?.user_ids) ? req.body.user_ids : [];
+		if (userIds.length > MAX_BULK_USER_IDS) {
+			return res.status(400).json({ error: `user_ids は最大${MAX_BULK_USER_IDS}件までです` });
+		}
 		const presence = await getPresenceForUsers(
 			db,
 			req.app?.locals?.realtime || null,
-			Array.isArray(req.body?.user_ids) ? req.body.user_ids : [],
+			userIds,
 		);
 		res.json({ presence });
 	} catch (err) {

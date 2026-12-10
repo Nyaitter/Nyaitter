@@ -72,6 +72,20 @@ const TRENDING_FRESH_MS = 30 * 1000;
 const TRENDING_STALE_MS = 5 * 60 * 1000;
 const TRENDING_HASHTAGS_MAX_ENTRIES = 200;
 const TRENDING_POSTS_MAX_ENTRIES = 100;
+// 一括取得は他の一括系と同じく1回あたりの件数に上限を持つ。
+const MAX_BULK_POST_IDS = 1000;
+
+function parseBulkPostIds(req, res) {
+	const rawIds = Array.isArray(req.body?.post_ids) ? req.body.post_ids : [];
+	const postIds = [...new Set(rawIds
+		.map((id) => parseInt(id, 10))
+		.filter((id) => Number.isInteger(id) && id > 0))];
+	if (postIds.length > MAX_BULK_POST_IDS) {
+		res.status(400).json({ error: `post_ids は最大${MAX_BULK_POST_IDS}件までです` });
+		return null;
+	}
+	return postIds;
+}
 
 const trendingHashtagsCaches = new WeakMap();
 
@@ -1317,14 +1331,13 @@ router.post({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const postIds = [...new Set((req.body.post_ids || [])
-		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))];
+	const postIds = parseBulkPostIds(req, res);
+	if (!postIds) return;
 
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
+			// 上限内の ID は全件処理する。取得は区切って進める。
 			const chunks = [];
 			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
 				chunks.push(postIds.slice(offset, offset + config.limits.postBatchSize));
@@ -1358,14 +1371,13 @@ router.post({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const postIds = [...new Set((req.body.post_ids || [])
-		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))];
+	const postIds = parseBulkPostIds(req, res);
+	if (!postIds) return;
 
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
+			// 上限内の ID は全件処理する。取得は区切って進める。
 			const viewablePosts = [];
 			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
 				const chunkPosts = await getViewablePosts(
