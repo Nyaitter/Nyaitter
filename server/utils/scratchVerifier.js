@@ -6,7 +6,7 @@ const TARGET_PROJECT_ID = process.env.SCRATCH_PROJECT_ID || scratchConfig.verifi
 const PROJECT_OWNER_USERNAME = process.env.SCRATCH_PROJECT_OWNER || scratchConfig.verificationProjectOwner || '';
 
 // メモリ上に保存する一時的なコード
-// (username -> { code, expiresAt, issuedIpHash })
+// (code -> { code, expiresAt, issuedIpHash })
 const pendingCodes = new Map();
 const MAX_PENDING_CODES = Math.max(
   1,
@@ -14,17 +14,17 @@ const MAX_PENDING_CODES = Math.max(
 );
 
 function discardExpiredCodes(now = Date.now()) {
-  for (const [username, value] of pendingCodes) {
-    if (!value || value.expiresAt <= now) pendingCodes.delete(username);
+  for (const [code, value] of pendingCodes) {
+    if (!value || value.expiresAt <= now) pendingCodes.delete(code);
   }
 }
 
 function makeRoomForPendingCode() {
   discardExpiredCodes();
   while (pendingCodes.size >= MAX_PENDING_CODES) {
-    const oldestUsername = pendingCodes.keys().next().value;
-    if (oldestUsername === undefined) break;
-    pendingCodes.delete(oldestUsername);
+    const oldestCode = pendingCodes.keys().next().value;
+    if (oldestCode === undefined) break;
+    pendingCodes.delete(oldestCode);
   }
 }
 
@@ -39,21 +39,19 @@ function matchesSecret(expectedValue, actualValue) {
 }
 
 /**
- * 検証コードを生成する
- * @param {string} username - Scratchユーザー名
+ * 検証コードを生成する。コードは利用者ではなく発行要求に紐付ける。
  * @param {string} issuedIpHash - 発行要求のIPハッシュ
  * @returns {{ code: string, expiresAt: number }}
  */
-function generateVerificationCode(username, issuedIpHash) {
+function generateVerificationCode(issuedIpHash) {
   const code = crypto.randomBytes(config.auth?.verificationCodeBytes || 4).toString('hex').toUpperCase();
   const msPerMinute = 1000 * 60;
   const expiryMins = config.auth?.verificationCodeExpiryMinutes || 10;
   const expiresAt = Date.now() + msPerMinute * expiryMins;
 
-  const normalizedUsername = username.toLowerCase();
-  if (pendingCodes.has(normalizedUsername)) discardExpiredCodes();
+  if (pendingCodes.has(code)) discardExpiredCodes();
   else makeRoomForPendingCode();
-  pendingCodes.set(normalizedUsername, {
+  pendingCodes.set(code, {
     code,
     expiresAt,
     issuedIpHash: String(issuedIpHash || ''),
@@ -93,15 +91,13 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
 }
 
 /**
- * Scratchのコメントから検証コードを探す
- * @param {string} username Scratchユーザー名
+ * 認証用プロジェクトのコメントから検証コードを探し、投稿者を返す。
  * @param {string} code 検証コード
- * @returns {Promise<boolean>}
+ * @returns {Promise<string|null>} コメント投稿者の Scratch ユーザー名
  */
-async function verifyScratchComment(username, code) {
-  if (!username || !code) return false;
+async function findScratchCodeAuthor(code) {
+  if (!code || !TARGET_PROJECT_ID) return null;
 
-  const targetUser = username.trim().toLowerCase();
   const targetCode = code.trim().toUpperCase();
 
   try {
@@ -111,15 +107,13 @@ async function verifyScratchComment(username, code) {
     if (res.ok) {
       const comments = await res.json();
       if (Array.isArray(comments)) {
-        const found = comments.some(c => {
-          const author = (c.author?.username || '').trim().toLowerCase();
+        const found = comments.find(c => {
           const content = (c.content || '').trim().toUpperCase();
-          return author === targetUser && content.includes(targetCode);
+          return c.author?.username && content.includes(targetCode);
         });
-
         if (found) {
-          console.log(`[scratchVerifier] コード検証成功 (Project REST API): user=${username}`);
-          return true;
+          console.log(`[scratchVerifier] コード検証成功 (Project REST API): user=${found.author.username}`);
+          return String(found.author.username);
         }
       }
     }
@@ -128,46 +122,21 @@ async function verifyScratchComment(username, code) {
   }
 
   try {
-    const profileCommentsUrl = `https://scratch.mit.edu/site-api/comments/user/${encodeURIComponent(username)}/?cache=${Date.now()}`;
-    const res = await fetchWithTimeout(profileCommentsUrl);
-
-    if (res.ok) {
-      const html = await res.text();
-      const commentRegex = /<a[^>]*data-comment-user="([^\"]+)"[^>]*>[\s\S]*?<div class="content">([\s\S]*?)<\/div>/gmi;
-      let match;
-
-      while ((match = commentRegex.exec(html)) !== null) {
-        const commentUser = (match[1] || '').trim().toLowerCase();
-        const rawContent = match[2] || '';
-        const decodedContent = decodeHtmlEntities(rawContent).toUpperCase();
-
-        if (commentUser === targetUser && decodedContent.includes(targetCode)) {
-          console.log(`[scratchVerifier] コード検証成功 (Profile Site API): user=${username}`);
-          return true;
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[scratchVerifier] Profile Site API fetch warning:', err.message);
-  }
-
-  try {
     const siteProjectCommentsUrl = `https://scratch.mit.edu/site-api/comments/project/${TARGET_PROJECT_ID}/?cache=${Date.now()}`;
     const res = await fetchWithTimeout(siteProjectCommentsUrl);
 
     if (res.ok) {
       const html = await res.text();
-      const commentRegex = /<a[^>]*data-comment-user="([^\"]+)"[^>]*>[\s\S]*?<div class="content">([\s\S]*?)<\/div>/gmi;
+      const commentRegex = /<a[^>]*data-comment-user="([^"]+)"[^>]*>[\s\S]*?<div class="content">([\s\S]*?)<\/div>/gmi;
       let match;
 
       while ((match = commentRegex.exec(html)) !== null) {
-        const commentUser = (match[1] || '').trim().toLowerCase();
-        const rawContent = match[2] || '';
-        const decodedContent = decodeHtmlEntities(rawContent).toUpperCase();
+        const commentUser = (match[1] || '').trim();
+        const decodedContent = decodeHtmlEntities(match[2] || '').toUpperCase();
 
-        if (commentUser === targetUser && decodedContent.includes(targetCode)) {
-          console.log(`[scratchVerifier] コード検証成功 (Project Site API): user=${username}`);
-          return true;
+        if (commentUser && decodedContent.includes(targetCode)) {
+          console.log(`[scratchVerifier] コード検証成功 (Project Site API): user=${commentUser}`);
+          return commentUser;
         }
       }
     }
@@ -175,28 +144,27 @@ async function verifyScratchComment(username, code) {
     console.warn('[scratchVerifier] Project Site API fetch warning:', err.message);
   }
 
-  console.warn(`[scratchVerifier] コードが見つかりませんでした: user=${username}, code=${code}`);
-  return false;
+  console.warn(`[scratchVerifier] コードが見つかりませんでした: code=${code}`);
+  return null;
 }
 
 /**
  * 発行済みコードの有効期限と一致を確認する。ここではコードを消費しない。
  */
-function checkVerificationCode(username, code, requestIpHash) {
-  const normalizedUsername = String(username || '').trim().toLowerCase();
-  const record = pendingCodes.get(normalizedUsername);
+function checkVerificationCode(code, requestIpHash) {
+  const cleanInputCode = String(code || '').trim().toUpperCase();
+  const record = pendingCodes.get(cleanInputCode);
   if (!record) {
     return { success: false, reason: 'コードが見つかりません。再度「コードを取得」してください。' };
   }
   if (record.expiresAt < Date.now()) {
-    pendingCodes.delete(normalizedUsername);
+    pendingCodes.delete(cleanInputCode);
     return { success: false, reason: 'コードの有効期限が切れています。再度コードを取得してください。' };
   }
   if (!record.issuedIpHash || !matchesSecret(record.issuedIpHash, requestIpHash)) {
     return { success: false, reason: 'コードを発行したIPアドレスと同じ接続から認証してください。' };
   }
 
-  const cleanInputCode = String(code || '').trim().toUpperCase();
   if (!matchesSecret(record.code.toUpperCase(), cleanInputCode)) {
     return { success: false, reason: '入力されたコードが一致しません。' };
   }
@@ -205,42 +173,41 @@ function checkVerificationCode(username, code, requestIpHash) {
 }
 
 /**
- * Scratch上のコメントを確認する。確認失敗時も、コードは有効期限まで保持する。
+ * 認証用プロジェクトのコメントを確認し、投稿者を Scratch ユーザー名として返す。
+ * 確認失敗時も、コードは有効期限まで保持する。
  */
-async function verifyPendingCode(username, code, requestIpHash) {
-  const codeResult = checkVerificationCode(username, code, requestIpHash);
+async function verifyPendingCode(code, requestIpHash) {
+  const codeResult = checkVerificationCode(code, requestIpHash);
   if (!codeResult.success) return codeResult;
 
-  const isVerified = await verifyScratchComment(username, codeResult.code);
-  if (!isVerified) {
+  const username = await findScratchCodeAuthor(codeResult.code);
+  if (!username) {
     return {
       success: false,
-      reason: 'Scratchの指定プロジェクトまたはプロフィールコメントにコードが見つかりませんでした。コメントした直後の場合は数秒置いて再度お試しください。'
+      reason: 'Scratchの指定プロジェクトのコメントにコードが見つかりませんでした。コメントした直後の場合は数秒置いて再度お試しください。'
     };
   }
 
-  return { success: true };
+  return { success: true, username };
 }
 
 /**
  * 認証完了後にだけコードを消費する。別のリクエストで先に消費・更新された場合も防ぐ。
  */
-function consumeVerificationCode(username, code, requestIpHash) {
-  const codeResult = checkVerificationCode(username, code, requestIpHash);
+function consumeVerificationCode(code, requestIpHash) {
+  const codeResult = checkVerificationCode(code, requestIpHash);
   if (!codeResult.success) return codeResult;
 
-  pendingCodes.delete(String(username || '').trim().toLowerCase());
+  pendingCodes.delete(codeResult.code);
   return { success: true };
 }
 
-/**
- * 既存利用者向けの一括検証・消費関数。認証ルートでは後続のアカウント確認後に
- * consumeVerificationCode() を呼ぶため、失敗時のコード消費を防げる。
- */
-async function checkAndConsumeCode(username, code, requestIpHash) {
-  const verification = await verifyPendingCode(username, code, requestIpHash);
+async function checkAndConsumeCode(code, requestIpHash) {
+  const verification = await verifyPendingCode(code, requestIpHash);
   if (!verification.success) return verification;
-  return consumeVerificationCode(username, code, requestIpHash);
+  const consumption = consumeVerificationCode(code, requestIpHash);
+  if (!consumption.success) return consumption;
+  return { success: true, username: verification.username };
 }
 
 module.exports = {
@@ -249,5 +216,5 @@ module.exports = {
   verifyPendingCode,
   consumeVerificationCode,
   checkAndConsumeCode,
-  verifyScratchComment,
+  findScratchCodeAuthor,
 };

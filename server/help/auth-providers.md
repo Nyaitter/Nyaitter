@@ -11,6 +11,7 @@
 | GitHub | OAuth でログイン |
 | Telegram | Telegram アカウントでログイン |
 | WhatsApp | 届いた 6 桁コードを入力 |
+| Atten | DM に届いた 6 桁コードを入力 |
 | ログイン済デバイス | ログイン済みの端末で許可 |
 
 ## Scratch
@@ -151,6 +152,21 @@ WHATSAPP_AUTH_TEMPLATE_LANGUAGE=en_US
 
 初回登録時は公開ユーザー名の入力を求められます。
 
+## Atten
+
+```dotenv
+AUTH_METHOD_ATTEN_ENABLED=true
+AUTH_METHOD_ATTEN_ACCESS_TOKEN=<アクセストークン>
+```
+
+Atten の設定画面で Bot を作成し、発行されたアクセストークンを設定します。Atten の ID を入力すると、その ID 宛に DM で認証コードが届きます。初回登録時は公開ユーザー名の入力を求められます。
+
+アクセストークンの失効に備える場合は、リフレッシュトークンも設定します。
+
+```dotenv
+AUTH_METHOD_ATTEN_REFRESH_TOKEN=<リフレッシュトークン>
+```
+
 ## ログイン済デバイス
 
 ```dotenv
@@ -183,4 +199,5 @@ AUTH_METHOD_MICROSOFT_ALLOW_SIGNUP=true
 AUTH_METHOD_GITHUB_ALLOW_SIGNUP=true
 AUTH_METHOD_TELEGRAM_ALLOW_SIGNUP=true
 AUTH_METHOD_WHATSAPP_ALLOW_SIGNUP=true
+AUTH_METHOD_ATTEN_ALLOW_SIGNUP=true
 ```

@@ -501,7 +501,6 @@ router.post({
 }, async (req, res) => {
   try {
     const data = await authService.initiate('scratch', req, {
-      username: req.body?.username,
       turnstile_token: req.body?.turnstile_token,
     }, {
       config,
@@ -515,13 +514,12 @@ router.post({
 
 router.post({
 	path: '/scratch/verify',
-	summary: 'Scratch プロフィール認証コードの検証とログイン',
+	summary: 'Scratch 認証コードの検証とログイン',
 	auth: 'none',
 }, async (req, res) => {
   const db = getDbAdapter(req);
   try {
     const { user } = await authService.verifyAndResolveUser('scratch', req, {
-      username: req.body?.username,
       code: req.body?.code,
       turnstile_token: req.body?.turnstile_token,
     }, {

@@ -1156,6 +1156,39 @@ const config = {
 	          process.env.WHATSAPP_AUTH_TEMPLATE_LANGUAGE || get('auth.methods.whatsapp.templateLanguage', 'ja'),
 	        ).trim() || 'ja',
 	      },
+	      atten: {
+	        enabled: envBoolean(
+	          'AUTH_METHOD_ATTEN_ENABLED',
+	          envBoolean('AUTH_ATTEN_ENABLED', get('auth.methods.atten.enabled', false)),
+	        ),
+	        allowSignup: envBoolean(
+	          'AUTH_METHOD_ATTEN_ALLOW_SIGNUP',
+	          envBoolean('AUTH_ATTEN_ALLOW_SIGNUP', get('auth.methods.atten.allowSignup', true)),
+	        ),
+	        apiBaseUrl: String(
+	          process.env.AUTH_METHOD_ATTEN_API_BASE_URL || get('auth.methods.atten.apiBaseUrl', 'https://api.atten.win'),
+	        ).trim(),
+	        accessToken: String(
+	          process.env.AUTH_METHOD_ATTEN_ACCESS_TOKEN || get('auth.methods.atten.accessToken', ''),
+	        ).trim(),
+	        refreshToken: String(
+	          process.env.AUTH_METHOD_ATTEN_REFRESH_TOKEN || get('auth.methods.atten.refreshToken', ''),
+	        ).trim(),
+	        serviceUsername: String(
+	          process.env.AUTH_METHOD_ATTEN_SERVICE_USERNAME || get('auth.methods.atten.serviceUsername', ''),
+	        ).trim(),
+	        actingUserId: String(
+	          process.env.AUTH_METHOD_ATTEN_ACTING_USER_ID || get('auth.methods.atten.actingUserId', ''),
+	        ).trim(),
+	        codeExpiryMinutes: envNonNegativeInteger(
+	          'AUTH_METHOD_ATTEN_CODE_EXPIRY_MINUTES',
+	          get('auth.methods.atten.codeExpiryMinutes', 10),
+	        ),
+	        codeLength: envNonNegativeInteger(
+	          'AUTH_METHOD_ATTEN_CODE_LENGTH',
+	          get('auth.methods.atten.codeLength', 6),
+	        ),
+	      },
 	      device: {
 	        enabled: envBoolean(
 	          'AUTH_METHOD_DEVICE_ENABLED',

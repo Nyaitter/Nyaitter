@@ -259,6 +259,16 @@
         "templateName": "",
         "templateLanguage": "ja"
       },
+      "atten": {
+        "enabled": false,
+        "apiBaseUrl": "https://api.atten.win",
+        "accessToken": "",
+        "refreshToken": "",
+        "serviceUsername": "",
+        "actingUserId": "",
+        "codeExpiryMinutes": 10,
+        "codeLength": 6
+      },
       "device": {
         "enabled": false
       },

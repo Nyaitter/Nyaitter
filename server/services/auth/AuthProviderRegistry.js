@@ -9,6 +9,7 @@ const MicrosoftAuthProvider = require('./providers/MicrosoftAuthProvider');
 const GithubAuthProvider = require('./providers/GithubAuthProvider');
 const TelegramAuthProvider = require('./providers/TelegramAuthProvider');
 const WhatsAppAuthProvider = require('./providers/WhatsAppAuthProvider');
+const AttenAuthProvider = require('./providers/AttenAuthProvider');
 
 class AuthProviderRegistry {
   constructor() {
@@ -26,6 +27,7 @@ class AuthProviderRegistry {
     this.register(new GithubAuthProvider());
     this.register(new TelegramAuthProvider());
     this.register(new WhatsAppAuthProvider());
+    this.register(new AttenAuthProvider());
   }
 
   /**
