@@ -92,6 +92,28 @@ router.get({
 	}
 });
 
+router.get({
+	path: '/me/blocks',
+	summary: 'ブロック中ユーザーの一覧取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	try {
+		const current = await db.getUserById(req.user.id);
+		const blockIds = normalizeBlockList(current?.block, req.user.id);
+		const users = blockIds.length > 0 ? await db.getUsersByIds(blockIds) : [];
+		const usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
+		const slice = blockIds.map((id) => usersById.get(Number(id))).filter(Boolean);
+		await attachGroupBadgesToUsers(db, slice);
+		res.json({
+			blocks: slice.map((user) => serializeUserCard(user, getPublicUrl(req))),
+		});
+	} catch (err) {
+		console.error('[users] blocks error:', err);
+		res.status(500).json({ error: 'ブロック一覧の取得に失敗しました' });
+	}
+});
+
 router.post({path:'/:userId/trust-moderation',summary:'管理者による利用制限の指定・取消',auth:'admin'},requireAuth,adminActionLimiter,async(req,res)=>{
 	if (!req.user.admin) return res.status(403).json({error:'管理者権限が必要です'});
 	const id=await resolveUserIdValue(getDbAdapter(req), req.params.userId); const reason=String(req.body?.reason || '').trim();
