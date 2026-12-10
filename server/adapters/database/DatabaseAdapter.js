@@ -673,6 +673,11 @@ class DatabaseAdapter {
 		throw new Error('getDmUnlockState() must be implemented');
 	}
 
+	// 証明済み判定に要る分だけを返す。{ configured, version, proved_version }
+	async getDmKeyProofState(userId, sessionHash) {
+		throw new Error('getDmKeyProofState() must be implemented');
+	}
+
 	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
 		throw new Error('setDmPendingVerifier() must be implemented');
 	}
@@ -695,6 +700,11 @@ class DatabaseAdapter {
 
 	async getDmConversationKeyState(dmId, userId) {
 		throw new Error('getDmConversationKeyState() must be implemented');
+	}
+
+	// 現在の版と、その版の鍵を持つメンバーだけを返す。{ current_version, member_ids }
+	async getDmConversationKeyCurrent(dmId) {
+		throw new Error('getDmConversationKeyCurrent() must be implemented');
 	}
 
 	async getDmConversationKey(dmId, version, userId) {
