@@ -768,6 +768,11 @@ router.post({
       if (membership?.status === 'active') return { status: 409, error: 'このユーザーはすでに参加しています。' };
       const existing = await db.getGroupInvites({ groupId: group.id, inviteeId, status: 'pending', limit: 1 });
       if (existing.length > 0) return { status: 409, error: '保留中の招待がすでにあります。' };
+      const pendingCap = Number(config.limits?.groupMaxPendingInvites) || 1000;
+      const probe = await db.getGroupInvites({
+        groupId: group.id, status: 'pending', limit: 1, offset: pendingCap - 1,
+      });
+      if (probe.length > 0) return { status: 409, error: '保留中の招待の上限に達しました。' };
       const created = await db.createGroupInvite({ id: crypto.randomUUID(), groupId: group.id, inviterId: req.user.id, inviteeId, status: 'pending' });
       return { invite: created };
     });

@@ -96,34 +96,41 @@ function adapterWithSimplePlan({
   plan = 'Index Only Scan using idx_posts_search_ordered on posts',
   orderedDelayMs = 0,
   plainDelayMs = 0,
+  substringDelayMs = 0,
+  substringFailMode = 'ok',
 } = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
   const state = {
-    settings: [], orderedSelects: 0, plainSelects: 0, explains: 0,
-    orderedSql: [], plainSql: [], cancels: [], releases: 0,
+    settings: [], orderedSelects: 0, plainSelects: 0, substringSelects: 0, explains: 0,
+    orderedSql: [], plainSql: [], substringSql: [], substringValues: [], cancels: [], releases: 0,
   };
   const pendingByPid = new Map();
   let nextPid = 1000;
   const makeClient = () => {
     const client = {
       processID: nextPid++,
-      async query(sql) {
+      async query(sql, values) {
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
         if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
           state.settings.push(sql);
           return { rows: [] };
         }
         if (sql.startsWith('SELECT')) {
-          const ordered = sql.includes('position(lower(');
-          if (ordered) {
+          const substring = sql.includes('position(lower(') && sql.includes('ILIKE');
+          const ordered = sql.includes('position(lower(') && !substring;
+          if (substring) {
+            state.substringSelects += 1;
+            state.substringSql.push(sql);
+            state.substringValues.push(values);
+          } else if (ordered) {
             state.orderedSelects += 1;
             state.orderedSql.push(sql);
           } else {
             state.plainSelects += 1;
             state.plainSql.push(sql);
           }
-          const delayMs = ordered ? orderedDelayMs : plainDelayMs;
+          const delayMs = substring ? substringDelayMs : ordered ? orderedDelayMs : plainDelayMs;
           await new Promise((resolve, reject) => {
             const timer = setTimeout(resolve, delayMs);
             pendingByPid.set(client.processID, () => {
@@ -137,6 +144,11 @@ function adapterWithSimplePlan({
           if (ordered && failMode !== 'ok') {
             const error = new Error(failMode === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
             error.code = failMode === 'timeout' ? '57014' : 'XX000';
+            throw error;
+          }
+          if (substring && substringFailMode !== 'ok') {
+            const error = new Error('canceling statement due to statement timeout');
+            error.code = '57014';
             throw error;
           }
           return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
@@ -304,4 +316,60 @@ test('候補確認型プランでは遅れて終わる通常プランを打ち�
   assert.equal(state.plainSelects, 1);
   assert.equal(state.orderedSelects, 1);
   assert.equal(state.cancels.length, 1);
+});
+
+test('候補確認型プランでは部分文字列プランが先に終われば採用し次回も使う', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 80,
+    plainDelayMs: 80,
+    substringDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.substringSelects, 1);
+  // 候補条件は先頭1文字を落とした部分文字列、厳密条件は検索語そのもの。
+  assert.deepEqual(state.substringValues[0].slice(0, 2), ['%ag999%', 'tag999']);
+  assert.ok(state.substringSql[0].includes('view_content ILIKE $1'));
+  assert.ok(state.substringSql[0].includes('position(lower($2) in view_content_lower) > 0'));
+  assert.ok(state.settings.some((sql) => sql.includes('enable_indexscan = off')));
+  // 勝った方式を再利用し、次回は部分文字列プランだけを実行する。
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.substringSelects, 2);
+  assert.equal(state.plainSelects, 0);
+  assert.equal(state.orderedSelects, 1);
+});
+
+test('部分文字列プランが制限時間を超えたら通常プランの結果を返す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 20,
+    substringDelayMs: 0,
+    substringFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.substringSelects, 1);
+  assert.equal(state.plainSelects, 1);
+});
+
+test('短い語と ASCII でない語では部分文字列プランを使わない', async () => {
+  for (const word of ['tag9', 'テスト投稿です']) {
+    const { adapter, state } = adapterWithSimplePlan({
+      failMode: 'ok',
+      plan: 'Bitmap Heap Scan on posts',
+      orderedDelayMs: 80,
+      plainDelayMs: 0,
+      substringDelayMs: 0,
+    });
+    const result = await adapter.searchPostIds(word, 30, 0);
+    assert.deepEqual(result.ids, [7]);
+    assert.equal(state.substringSelects, 0, word);
+  }
 });

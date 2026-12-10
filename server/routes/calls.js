@@ -174,6 +174,10 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
             if (membership?.status !== 'active') fail(403, 'このグループのメンバーのみ作成できます。');
         }
         await assertUsersExist(db(req), [...inviteIds, ...speakers]);
+        const memberCap = Number(config.limits?.spaceMaxMembers) || 1000;
+        if ([...new Set([...inviteIds, ...speakers])].filter((uid) => uid !== req.user.id).length > memberCap) {
+            fail(409, '招待できる人数の上限に達しました。');
+        }
         const space = await createSpaceWithDefaults(db(req), { ownerId: req.user.id, name: v.name, description, visibility, groupId });
         await Promise.all([...new Set([...inviteIds, ...speakers])]
             .filter((uid) => uid !== req.user.id)
@@ -242,13 +246,26 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
         }
         const invited = ids(req.body.invite_ids || []);
         await assertUsersExist(db(req), [...(settings.speaker_ids || []), ...invited]);
-        const memberResults = await Promise.all([...new Set([...(settings.speaker_ids || []), ...invited])]
-            .filter((uid) => uid !== req.user.id)
-            .map(async (uid) => {
-                const isNewInvite = invited.includes(uid) && !await db(req).getSpaceMember(req.params.id, uid);
-                await db(req).createSpaceMember({ spaceId: req.params.id, userId: uid, role: 'member' });
-                return isNewInvite ? uid : null;
-            }));
+        const targetIds = [...new Set([...(settings.speaker_ids || []), ...invited])]
+            .filter((uid) => uid !== req.user.id);
+        const existingFlags = await Promise.all(targetIds.map(async (uid) => (
+            Boolean(await db(req).getSpaceMember(req.params.id, uid))
+        )));
+        const newIds = targetIds.filter((uid, index) => !existingFlags[index]);
+        if (newIds.length > 0) {
+            const memberCap = Number(config.limits?.spaceMaxMembers) || 1000;
+            if (newIds.length > memberCap) fail(409, '招待できる人数の上限に達しました。');
+            const probe = await db(req).listSpaceMembers(req.params.id, {
+                limit: 1,
+                offset: memberCap - newIds.length,
+            });
+            if (probe.length > 0) fail(409, '招待できる人数の上限に達しました。');
+        }
+        const memberResults = await Promise.all(targetIds.map(async (uid, index) => {
+            const isNewInvite = invited.includes(uid) && !existingFlags[index];
+            await db(req).createSpaceMember({ spaceId: req.params.id, userId: uid, role: 'member' });
+            return isNewInvite ? uid : null;
+        }));
         newInviteIds.push(...memberResults.filter((uid) => uid !== null));
         return settings;
     });
