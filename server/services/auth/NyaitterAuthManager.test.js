@@ -176,3 +176,26 @@ test('保留中の認可リクエストが上限に達したら新規作成を 4
     (err) => err.status === 429,
   );
 });
+
+test('連携アプリが200件に達したら新規の承認を拒否し、既存アプリの再承認は通す', async () => {
+  const capture = [];
+  const fullDb = {
+    ...fakeDb(capture),
+    async getUserAuthorizedApps() { return Array.from({ length: 200 }, (_, i) => ({ id: i + 1 })); },
+  };
+  const m = new NyaitterAuthManager({ dbAdapter: fullDb });
+  const created = await m.createAuthorizationRequest({ ...BASE_PARAMS, scopes: ['profile:read'] }, null);
+  await assert.rejects(
+    () => m.approveAuthorization(created.request_id, 42, ['profile:read'], fullDb),
+    (err) => err.status === 400,
+  );
+  assert.equal(capture.length, 0);
+
+  const existingDb = {
+    ...fullDb,
+    async getAuthorizedAppByUserAndAppToken() { return { id: 1, scopes: ['profile:read'] }; },
+  };
+  const createdAgain = await m.createAuthorizationRequest({ ...BASE_PARAMS, scopes: ['profile:read'] }, null);
+  await m.approveAuthorization(createdAgain.request_id, 42, ['profile:read'], existingDb);
+  assert.equal(capture.length, 1);
+});
