@@ -152,7 +152,7 @@ class BaseAuthProvider {
 
     // 3. Resolve username for new user account
     let finalUserName = '';
-    const isPublicHandleProvider = providerName === 'scratch' || providerName === 'nyaitter';
+    const isPublicHandleProvider = providerName === 'scratch' || providerName === 'nyaitter' || providerName === 'atten';
 
     if (isPublicHandleProvider) {
       finalUserName = String(identity.name || identity.scid || '').trim();

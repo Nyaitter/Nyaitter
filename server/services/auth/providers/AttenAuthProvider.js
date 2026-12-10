@@ -129,7 +129,7 @@ success: true,
 identity: {
 authProvider: 'atten',
 externalId: attenId,
-name: providedName,
+name: providedName || attenId,
 },
 profile: {
 attenId,
@@ -138,7 +138,28 @@ attenId,
 }
 
 async resolveUser(db, authResult, context = {}) {
-const user = await super.resolveUser(db, authResult, context);
+const providedName = String(context.payload?.name || context.payload?.username || '').trim();
+let user;
+try {
+user = await super.resolveUser(db, authResult, context);
+} catch (err) {
+const message = String(err?.message || '');
+const isNameConflict = err?.code === '23505' || /unique|duplicate/i.test(message);
+const isNameTooLong = err?.status === 400 && message.includes('ユーザー名は');
+if (!providedName && (isNameConflict || isNameTooLong)) {
+const fallback = new Error('ユーザー名を設定してください。');
+fallback.status = 400;
+fallback.code = 'username_required';
+throw fallback;
+}
+if (providedName && isNameConflict) {
+const conflict = new Error('そのユーザー名は既に使用されています。');
+conflict.status = 400;
+conflict.code = 'username_taken';
+throw conflict;
+}
+throw err;
+}
 if (authResult?.identity?.externalId) {
 this.codeService.consumeCode(authResult.identity.externalId);
 }
