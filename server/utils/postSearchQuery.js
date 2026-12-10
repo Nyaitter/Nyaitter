@@ -125,7 +125,7 @@ function matchesPostSearch(post, search) {
     return effectiveGroups.length === 0 || effectiveGroups.some((group) => group.every(matchesToken));
 }
 
-function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias = '' } = {}) {
+function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias = '', textForm = 'pattern' } = {}) {
     const bind = value => { values.push(value); return dialect === 'postgres' ? `$${values.length}` : '?'; };
     const groups = [[]];
     const text = column => `LOWER(COALESCE(CAST(${column} AS TEXT), ''))`;
@@ -142,8 +142,14 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
                 // 要素を区切り文字で連結した検索用テキストへの ILIKE で、要素単位の
                 // 部分一致と等価になる。区切り文字を含む語と空の語だけは従来形で判定する。
                 if (dialect === 'postgres' && value !== '' && !value.includes('\u0001')) {
-                    const bound = bind(needle);
-                    clause = `((view_content IS NOT NULL AND view_content ILIKE ${bound}) OR tags_search_text ILIKE ${bound})`;
+                    if (textForm === 'position') {
+                        // 順序走査用。索引に含めた小文字化済みの列だけで判定する。
+                        const bound = bind(value);
+                        clause = `(COALESCE(position(${bound} in view_content_lower), 0) > 0 OR position(${bound} in tags_search_text_lower) > 0)`;
+                    } else {
+                        const bound = bind(needle);
+                        clause = `((view_content IS NOT NULL AND view_content ILIKE ${bound}) OR tags_search_text ILIKE ${bound})`;
+                    }
                     break;
                 }
                 const fields = ['view_content'].map(column => `${text(column)} LIKE ${bind(needle)} ESCAPE '\\'`);
@@ -160,7 +166,9 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
             case 'until': clause = `${date} < ${dateValue(parseDate(value, 'until'))}`; break;
             case 'has': clause = value === 'media'
                 ? (dialect === 'postgres' ? "CASE WHEN jsonb_typeof(attachments::jsonb) = 'array' THEN jsonb_array_length(attachments::jsonb) > 0 ELSE FALSE END" : "COALESCE(json_array_length(attachments), 0) > 0")
-                : `(${text('content')} LIKE '%https://%' OR ${text('content')} LIKE '%http://%')`; break;
+                : dialect === 'postgres'
+                    ? "(content ILIKE '%http%' AND (content ILIKE '%https://%' OR content ILIKE '%http://%'))"
+                    : `(${text('content')} LIKE '%https://%' OR ${text('content')} LIKE '%http://%')`; break;
             case 'is': clause = value === 'reply' ? 'reply_to IS NOT NULL' : value === 'quote'
                 ? "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) <> '')"
                 : "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) = '')"; break;
@@ -171,7 +179,7 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
     const clauses = effectiveGroups.length > 1
         ? [`(${effectiveGroups.map((group) => `(${group.join(' AND ')})`).join(' OR ')})`]
         : (effectiveGroups[0] || []);
-    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content|tags_search_text|tags|attachments|reply_to|repost_to)\b/g, column => `${alias}.${column}`)) : clauses, values };
+    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content_lower|view_content|tags_search_text_lower|tags_search_text|tags|attachments|reply_to|repost_to)\b/g, column => `${alias}.${column}`)) : clauses, values };
 }
 
 module.exports = { parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql };
