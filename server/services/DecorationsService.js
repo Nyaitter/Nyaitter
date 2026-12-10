@@ -218,6 +218,11 @@ class DecorationsService {
     return Number.isInteger(value) && value > 0 ? value : 30_000;
   }
 
+  get maxQueueLength() {
+    const value = Number(this.config.maxQueueLength);
+    return Number.isInteger(value) && value > 0 ? value : 50;
+  }
+
   get maxTextLength() {
     const value = Number(this.config.maxTextLength);
     return Number.isInteger(value) && value > 0 ? value : 1000;
@@ -289,6 +294,10 @@ class DecorationsService {
       const entry = { job, resolve, reject, timer: null };
       if (this.activeCount < this.maxConcurrent) {
         this._start(entry);
+        return;
+      }
+      if (this.queue.length >= this.maxQueueLength) {
+        reject(serviceError(503, '今は混み合っています。少し待ってからお試しください'));
         return;
       }
       entry.timer = setTimeout(() => {

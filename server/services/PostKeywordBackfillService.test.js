@@ -56,3 +56,90 @@ test('失敗が続く投稿が窓を塞いでも、後続の投稿が sweep で�
   assert.deepEqual(updated, [101]);
   assert.equal(posts.get(101).extraction_version, EXTRACTION_VERSION);
 });
+
+function makeHarness({ count, failureRetryDelayMs }) {
+  const posts = new Map();
+  for (let id = 1; id <= count; id += 1) {
+    posts.set(id, { id, content: 'x', tags: [], genres: [], extraction_version: 0, alwaysFail: true });
+  }
+  const db = {
+    async getStaleExtractionPostIds(version, limit) {
+      return [...posts.values()]
+        .filter((post) => (post.extraction_version || 0) < version)
+        .sort((a, b) => a.id - b.id)
+        .slice(0, limit)
+        .map((post) => post.id);
+    },
+    async getPostById(id) { return posts.get(Number(id)) || null; },
+    async updatePost(id, fields) {
+      if (posts.get(Number(id))?.alwaysFail) throw new Error('always fails');
+      Object.assign(posts.get(Number(id)), fields);
+      if (fields.extractionVersion) posts.get(Number(id)).extraction_version = fields.extractionVersion;
+      return posts.get(Number(id));
+    },
+  };
+  const jobs = [];
+  const queue = { enqueue(name, job) { jobs.push(job); } };
+  const service = new PostKeywordBackfillService({ postActionQueue: queue, failureRetryDelayMs });
+  const drain = async () => {
+    while (jobs.length > 0) {
+      const job = jobs.shift();
+      try { await job(); } catch { /* キュー側で記録される失敗 */ }
+    }
+  };
+  return { posts, db, service, drain };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 削除された投稿の失敗記録が、遅延の期限切れ後に sweep で掃除されること。
+// 遅延が残っている間は消えない。
+test('削除された投稿の失敗記録は遅延の期限切れ後に sweep で掃除される', async () => {
+  const { posts, db, service, drain } = makeHarness({ count: 3, failureRetryDelayMs: 20 });
+  await service.sweep(db, { limit: 100 });
+  await drain();
+  await service.sweep(db, { limit: 100 });
+  await drain();
+  assert.equal(service.failuresByPostId.size, 3);
+
+  posts.clear();
+  await service.sweep(db, { limit: 100 });
+  await drain();
+  assert.equal(service.failuresByPostId.size, 3);
+
+  await sleep(40);
+  await service.sweep(db, { limit: 100 });
+  await drain();
+  assert.equal(service.failuresByPostId.size, 0);
+});
+
+// 窓の外にある投稿の期限切れ記録は掃除され、窓の中の記録は残ること。
+test('窓の外の期限切れ記録は掃除され、窓の中の記録は残る', async () => {
+  const { db, service, drain } = makeHarness({ count: 101, failureRetryDelayMs: 20 });
+  await service.sweep(db, { limit: 101 });
+  await drain();
+  await service.sweep(db, { limit: 101 });
+  await drain();
+  assert.equal(service.failuresByPostId.size, 101);
+
+  await sleep(40);
+  await service.sweep(db, { limit: 100 });
+  await drain();
+  assert.equal(service.failuresByPostId.has(101), false);
+  assert.equal(service.failuresByPostId.size, 100);
+});
+
+// 通常フローで付け直された投稿の失敗記録が、表示時の enqueue で掃除されること。
+test('付け直し済みの投稿の失敗記録は enqueue で掃除される', async () => {
+  const { posts, db, service, drain } = makeHarness({ count: 1, failureRetryDelayMs: 60 * 1000 });
+  await service.sweep(db, { limit: 100 });
+  await drain();
+  assert.equal(service.failuresByPostId.size, 1);
+
+  const post = posts.get(1);
+  post.extraction_version = EXTRACTION_VERSION;
+  post.tagsGeneratedAt = new Date().toISOString();
+  post.genres = ['日常'];
+  assert.equal(service.enqueue(db, post), false);
+  assert.equal(service.failuresByPostId.size, 0);
+});

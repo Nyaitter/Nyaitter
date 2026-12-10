@@ -30,6 +30,16 @@ function hashDeviceLoginCode(code) {
 class DeviceLoginLookupLimiter {
   constructor() {
     this.failures = new Map(); // userId -> { count, windowStartedAt }
+    this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
+    if (this.cleanupInterval.unref) this.cleanupInterval.unref();
+  }
+
+  cleanupExpired(now = Date.now()) {
+    for (const [userId, entry] of this.failures.entries()) {
+      if (!entry || now - entry.windowStartedAt > LOOKUP_WINDOW_MS) {
+        this.failures.delete(userId);
+      }
+    }
   }
 
   isLocked(userId) {
