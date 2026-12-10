@@ -58,6 +58,20 @@ function simpleTagMatchColumn(word) {
 	return 'tags_search_text';
 }
 
+// 候補絞り込み用の部分文字列。検索語の先頭1文字を落とすと最初の
+// trigram が外れ、その trigram の出現が多い語では候補確認が大幅に速くなる。
+// 一致する行は部分文字列にも必ず一致するため、厳密条件と組み合わせれば
+// 結果は変わらない。先頭文字が判別に効く語では逆に候補が膨らむため、
+// 単独では使わず他のプランと競走させる。大文字小文字の変換が文字単位で
+// 閉じる ASCII の語だけに限る。
+function simpleSubstringCandidate(word) {
+	if (typeof word !== 'string' || word.length < 5) return null;
+	for (let i = 0; i < word.length; i++) {
+		const cp = word.charCodeAt(i);
+		if (cp < 0x20 || cp > 0x7e) return null;
+	}
+	return word.slice(1);
+}
 
 function parseJsonSafe(value, fallback = null) {
 	if (value === null || value === undefined) return fallback;
@@ -6858,8 +6872,9 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 候補確認型の場合は、希少語では通常プランが速く、候補が多い語では
 	// 順序走査が速いため、見積もりでは判別できない。順序走査を先に始め、
 	// 終わらなければ通常プランも始めて、先に終わった方を採用する。
-	// 採用結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
-	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values) {
+	// 先頭の trigram が重い語では、部分文字列で候補を絞るプランも競走に
+	// 加える。採用結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
+	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, substringSql = null, substringValues = null) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
@@ -6878,10 +6893,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await this.pool.query(sql, values);
 			return rows;
 		};
+		// 部分文字列プランは候補確認型でだけ意味を持つ。順序走査に化けない
+		// よう索引走査を止め、候補が膨らんだ場合は制限時間で打ち切る。
+		const runSubstring = substringSql ? () => this._withTransaction(async (client) => {
+			await client.query(
+				"SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '250ms'",
+			);
+			const { rows } = await client.query(substringSql, substringValues);
+			return rows;
+		}) : null;
 		if (cached && cached.expiresAt > Date.now()) {
 			if (cached.mode === 'plain') return runPlain();
+			const runCached = cached.mode === 'substring' && runSubstring ? runSubstring : runOrdered;
 			try {
-				return await runOrdered();
+				return await runCached();
 			} catch (error) {
 				if (error?.code !== '57014') throw error;
 				remember('plain');
@@ -6906,37 +6931,43 @@ class PostgresAdapter extends DatabaseAdapter {
 				return runPlain();
 			}
 		}
-		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, remember, runPlain);
+		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, substringSql, substringValues, remember, runPlain);
 	}
 
 	// 候補確認型プランと順序走査を実行し、先に終わった結果を返す。
 	// 負けた方は接続を保持したまま打ち切りを送るため、打ち切りが
 	// 別のクエリに当たることはない。
-	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, remember, runPlain) {
-		let plainClient = null;
-		let orderedClient = null;
+	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, substringSql, substringValues, remember, runPlain) {
+		const specs = [
+			{ mode: 'plain', sql, values, settings: null },
+			{
+				mode: 'ordered', sql: orderedSql, values: orderedValues,
+				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '250ms'",
+			},
+		];
+		if (substringSql) {
+			specs.push({
+				mode: 'substring', sql: substringSql, values: substringValues,
+				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '250ms'",
+			});
+		}
 		try {
-			[plainClient, orderedClient] = await Promise.all([
-				this.pool.connect().then((client) => { plainClient = client; return client; }),
-				this.pool.connect().then((client) => { orderedClient = client; return client; }),
-			]);
+			await Promise.all(specs.map(async (spec) => {
+				spec.client = await this.pool.connect();
+			}));
 		} catch (_) {
-			plainClient?.release();
-			orderedClient?.release();
+			for (const spec of specs) spec.client?.release();
 			return runPlain();
 		}
-		const run = (mode, client, querySql, queryValues, transactional) => (async () => {
-			if (transactional) {
-				await client.query(
-					"BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '250ms'",
-				);
-			}
+		const run = (spec) => (async () => {
+			const { client, settings } = spec;
+			if (settings) await client.query(settings);
 			try {
-				const { rows } = await client.query(querySql, queryValues);
-				if (transactional) await client.query('COMMIT');
-				return { mode, rows };
+				const { rows } = await client.query(spec.sql, spec.values);
+				if (settings) await client.query('COMMIT');
+				return { mode: spec.mode, rows };
 			} catch (error) {
-				if (transactional) {
+				if (settings) {
 					try {
 						await client.query('ROLLBACK');
 					} catch (_) {
@@ -6946,70 +6977,80 @@ class PostgresAdapter extends DatabaseAdapter {
 				throw error;
 			}
 		})();
-		const attempts = [
-			{ mode: 'plain', client: plainClient, promise: null },
-			{ mode: 'ordered', client: orderedClient, promise: run('ordered', orderedClient, orderedSql, orderedValues, true) },
-		];
+		const attempts = specs.map((spec) => ({ ...spec, promise: null }));
 		const settle = (attempt) => {
 			attempt.settled = attempt.promise.then(
-				(result) => ({ ok: true, mode: attempt.mode, rows: result.rows }),
-				(error) => ({ ok: false, mode: attempt.mode, error }),
+				(result) => { attempt.done = true; return { ok: true, mode: attempt.mode, rows: result.rows }; },
+				(error) => { attempt.done = true; return { ok: false, mode: attempt.mode, error }; },
 			);
 			return attempt.settled;
 		};
 		const releaseAll = () => {
 			for (const attempt of attempts) attempt.client.release();
 		};
-		// 順序走査がすぐ終わる場合は通常プランを始めない。並行実行の
-		// 競合を避けるため、通常プランの開始を短時間だけ遅らせる。
-		const orderedAttempt = attempts[1];
+		// 順序走査と部分文字列プランを先に始める。すぐ終わる場合は通常
+		// プランを始めず、並行実行の競合を避けるため開始を短時間遅らせる。
+		const earlyAttempts = attempts.filter((attempt) => attempt.mode !== 'plain');
+		for (const attempt of earlyAttempts) {
+			attempt.promise = run(attempt);
+			settle(attempt);
+		}
+		let first = null;
+		const failures = [];
 		const early = await Promise.race([
-			settle(orderedAttempt),
+			...earlyAttempts.map((attempt) => attempt.settled),
 			new Promise((resolve) => setTimeout(() => resolve(null), 8)),
 		]);
 		if (early?.ok) {
-			remember('ordered');
-			releaseAll();
-			return early.rows;
-		}
-		const plainAttempt = attempts[0];
-		plainAttempt.promise = run('plain', plainClient, sql, values, false);
-		settle(plainAttempt);
-		if (early && !early.ok) {
-			const second = await plainAttempt.settled;
-			releaseAll();
-			if (second.ok) {
-				remember('plain');
-				return second.rows;
+			first = early;
+		} else {
+			if (early) failures.push(early);
+			for (const attempt of attempts) {
+				if (!attempt.promise) {
+					attempt.promise = run(attempt);
+					settle(attempt);
+				}
 			}
-			throw second.error;
-		}
-		const first = await Promise.race(attempts.map((attempt) => attempt.settled));
-		if (!first.ok) {
-			const other = attempts.find((attempt) => attempt.mode !== first.mode);
-			const second = await other.settled;
-			releaseAll();
-			if (second.ok) {
-				remember(second.mode);
-				return second.rows;
+			// 先に成功した結果を採用する。全て失敗した場合は通常プランの
+			// エラーを返す。打ち切りによる失敗は他のプランの成功で救われる。
+			const pending = new Map(
+				attempts
+					.filter((attempt) => !failures.some((failure) => failure.mode === attempt.mode))
+					.map((attempt) => [attempt.mode, attempt.settled]),
+			);
+			while (pending.size > 0 && !first) {
+				const settled = await Promise.race(pending.values());
+				pending.delete(settled.mode);
+				if (settled.ok) first = settled;
+				else failures.push(settled);
 			}
-			throw first.mode === 'plain' ? first.error : second.error;
+		}
+		if (!first) {
+			releaseAll();
+			const plainFailure = failures.find((failure) => failure.mode === 'plain');
+			throw (plainFailure || failures[0]).error;
 		}
 		remember(first.mode);
 		const winner = attempts.find((attempt) => attempt.mode === first.mode);
-		const loser = attempts.find((attempt) => attempt.mode !== first.mode);
 		winner.client.release();
 		// 打ち切りと接続の解放は背景で行い、結果を先に返す。負けた側の
 		// 接続は打ち切りが終わるまで保持するため、打ち切りが別の
 		// クエリに当たることはない。
-		(async () => {
-			if (loser.client.processID) {
-				await this.pool.query('SELECT pg_cancel_backend($1)', [loser.client.processID])
-					.catch(() => {});
+		for (const loser of attempts) {
+			if (loser.mode === first.mode) continue;
+			if (!loser.promise || loser.done) {
+				loser.client.release();
+				continue;
 			}
-			await loser.settled;
-			loser.client.release();
-		})().catch(() => {});
+			(async () => {
+				if (loser.client.processID) {
+					await this.pool.query('SELECT pg_cancel_backend($1)', [loser.client.processID])
+						.catch(() => {});
+				}
+				await loser.settled;
+				loser.client.release();
+			})().catch(() => {});
+		}
 		return first.rows;
 	}
 
@@ -7129,11 +7170,29 @@ class PostgresAdapter extends DatabaseAdapter {
 				offsetSql = ` OFFSET $${values.length}`;
 			}
 			const orderedValues = [q, ...values.slice(1)];
+			// 部分文字列プラン。候補条件と厳密条件の2つで通常プランと等価。
+			const substring = simpleSubstringCandidate(q);
+			let substringSql = null;
+			let substringValues = null;
+			if (substring) {
+				const tagColumn = simpleTagMatchColumn(q);
+				const substringClauses = [
+					'group_id IS NULL',
+					`(view_content ILIKE $1 OR ${tagColumn} ILIKE $1)`,
+					`(position(lower($2) in view_content_lower) > 0 OR position(lower($2) in lower(${tagColumn})) > 0)`,
+				];
+				if (decodedCursor) substringClauses.push('(created_at, id) < ($3, $4)');
+				else if (normalizedBeforeId != null) substringClauses.push('id < $3');
+				substringValues = [`%${escapeLikePattern(substring)}%`, q, ...values.slice(1)];
+				substringSql = `SELECT id, created_at FROM posts WHERE ${substringClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx + 1}${offsetSql ? ` OFFSET $${limitIdx + 2}` : ''}`;
+			}
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
 				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				orderedValues,
+				substringSql,
+				substringValues,
 			);
 			const hasMore = rows.length > normalizedLimit;
 			const slice = rows.slice(0, normalizedLimit);
@@ -7153,7 +7212,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const words = [q, ...relatedWords];
 		const baseValues = words.map((word) => `%${escapeLikePattern(word)}%`);
 		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
-		const orderedMatchFor = (i) => `(position(lower($${i}) in view_content_lower) > 0 OR position(lower($${i}) in lower(${simpleTagMatchColumn(words[i - 1])})) > 0)`;
+		const orderedMatchFor = (i, wordIndex = i) => `(position(lower($${i}) in view_content_lower) > 0 OR position(lower($${i}) in lower(${simpleTagMatchColumn(words[wordIndex - 1])})) > 0)`;
 		const tierMatch = (tier, match) => {
 			if (tier === 0) return match(1);
 			return relatedWords.length > 0
@@ -7178,11 +7237,36 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			values.push(need);
 			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
+			// 部分文字列プラン。段の語が全て対象の場合だけ候補条件を足す。
+			// 候補は段の語の部分文字列のいずれか、厳密条件は段そのもの。
+			const tierWords = words.slice(0, wordCount);
+			const substrings = tierWords.map((word) => simpleSubstringCandidate(word));
+			let substringSql = null;
+			let substringValues = null;
+			if (substrings.every(Boolean)) {
+				const candidateWords = tier === 0 ? [1] : relatedWords.map((_, i) => i + 2);
+				const candidate = `(${candidateWords.map((i) => matchFor(i)).join(' OR ')})`;
+				const exactMatchFor = (i) => orderedMatchFor(i + wordCount, i);
+				const substringWhere = ['group_id IS NULL', candidate, tierMatch(tier, exactMatchFor)];
+				if (decodedCursor && applyCursorDate) {
+					substringWhere.push(`(created_at, id) < ($${2 * wordCount + 1}, $${2 * wordCount + 2})`);
+				} else if (!decodedCursor && normalizedBeforeId != null) {
+					substringWhere.push(`id < $${2 * wordCount + 1}`);
+				}
+				substringValues = [
+					...substrings.map((substring) => `%${escapeLikePattern(substring)}%`),
+					...tierWords,
+					...values.slice(wordCount),
+				];
+				substringSql = `SELECT id, created_at FROM posts WHERE ${substringWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${substringValues.length}`;
+			}
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
 				values,
 				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
 				orderedValues,
+				substringSql,
+				substringValues,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};
