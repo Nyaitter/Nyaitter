@@ -1080,17 +1080,61 @@ class PostgresAdapter extends DatabaseAdapter {
 		return user;
 	}
 
+	// 投稿の著者表示に要る項目だけへ絞る。完全レコードから作っても
+	// 射影クエリの行から作っても同じ形になる。
+	_projectPostAuthor(user) {
+		if (!user) return null;
+		return normalizeUserRow({
+			id: user.id,
+			auth_provider: user.auth_provider,
+			external_id: user.external_id,
+			name: user.name,
+			scid: user.scid,
+			handle_id: user.handle_id,
+			icon_data: user.icon_data,
+			bio: user.bio,
+			header_image: user.header_image,
+			verify: user.verify,
+			admin: user.admin,
+			settings: user.settings,
+			block: user.block,
+			shadow: user.shadow,
+		});
+	}
+
+	_getAuthorCache() {
+		if (!this._authorCache) {
+			const cacheCfg = appConfig.cache || {};
+			if (cacheCfg.userCacheEnabled !== false) {
+				this._authorCache = new MemoryBoundedCache({
+					maxSize: cacheCfg.userCacheMaxSize || 3000,
+					ttlMs: cacheCfg.userCacheTtlMs || 300000,
+					maxHeapMb: cacheCfg.memoryCacheMaxHeapMb || 0,
+				});
+			}
+		}
+		return this._authorCache;
+	}
+
 	_setCachedUser(user) {
+		if (!user) return;
 		const cache = this._getUserCache();
-		if (!cache || !user) return;
-		cache.set(user.id, user);
+		if (cache) cache.set(user.id, user);
+		const authorCache = this._getAuthorCache();
+		if (authorCache) authorCache.set(user.id, this._projectPostAuthor(user));
 	}
 
 	_updateCachedUser(userId, patch) {
 		const cache = this._getUserCache();
 		const current = cache?.get(Number(userId));
-		if (!cache || !current) return;
-		cache.set(Number(userId), { ...current, ...patch, id: Number(userId) });
+		if (cache && current) {
+			cache.set(Number(userId), { ...current, ...patch, id: Number(userId) });
+		}
+		const authorCache = this._getAuthorCache();
+		const currentAuthor = authorCache?.get(Number(userId));
+		if (authorCache && currentAuthor) {
+			authorCache.set(Number(userId), this._projectPostAuthor({ ...currentAuthor, ...patch, id: Number(userId) }));
+		}
 	}
 
 	_getUserCache() {
@@ -1263,27 +1307,43 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (ids.length === 0) return [];
 
-		// The author shape is a fixed projection of the user row. Serve it
-		// from the shared user cache (through getUsersByIds) and re-run the
-		// projection through normalizeUserRow so the result matches what
-		// the direct query returned.
-		const users = await this.getUsersByIds(ids);
-		return users.map((user) => normalizeUserRow({
-			id: user.id,
-			auth_provider: user.auth_provider,
-			external_id: user.external_id,
-			name: user.name,
-			scid: user.scid,
-			handle_id: user.handle_id,
-			icon_data: user.icon_data,
-			bio: user.bio,
-			header_image: user.header_image,
-			verify: user.verify,
-			admin: user.admin,
-			settings: user.settings,
-			block: user.block,
-			shadow: user.shadow,
-		}));
+		// 著者表示に要る列だけを読む。完全レコード用キャッシュには
+		// 部分レコードを入れず、射影専用キャッシュで保持する。
+		const authorCache = this._getAuthorCache();
+		const userCache = this._getUserCache();
+		const authorById = new Map();
+		const missingIds = [];
+		for (const id of ids) {
+			const cachedAuthor = authorCache?.get(id);
+			if (cachedAuthor) {
+				authorById.set(id, cachedAuthor);
+				continue;
+			}
+			const cachedUser = userCache?.get(id);
+			if (cachedUser) {
+				const author = this._projectPostAuthor(cachedUser);
+				authorCache?.set(id, author);
+				authorById.set(id, author);
+				continue;
+			}
+			missingIds.push(id);
+		}
+		for (let offset = 0; offset < missingIds.length; offset += 500) {
+			const { rows } = await this.pool.query(
+				`SELECT id, auth_provider, external_id, name, scid, handle_id,
+				        icon_data, bio, header_image, verify, admin, settings, block, shadow
+				 FROM users WHERE id = ANY($1::int[])`,
+				[missingIds.slice(offset, offset + 500)],
+			);
+			for (const row of rows) {
+				const author = this._projectPostAuthor(row);
+				if (author) {
+					authorCache?.set(author.id, author);
+					authorById.set(author.id, author);
+				}
+			}
+		}
+		return ids.map((id) => authorById.get(id)).filter(Boolean);
 	}
 
 	_invalidateUserCache(userId) {
@@ -1292,6 +1352,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				this._userCache.delete(Number(userId));
 			} else {
 				this._userCache.clear();
+			}
+		}
+		if (this._authorCache) {
+			if (userId != null) {
+				this._authorCache.delete(Number(userId));
+			} else {
+				this._authorCache.clear();
 			}
 		}
 		if (this._affinityCache) {
@@ -5689,7 +5756,6 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!this._followCache) this._followCache = new Map();
 		if (!this._reactionCache) this._reactionCache = new Map();
 		if (!this._feedbackCache) this._feedbackCache = new Map();
-		if (!this._extendedFollowCache) this._extendedFollowCache = new Map();
 		if (!this._blockCache) this._blockCache = new Map();
 		if (!this._muteCache) this._muteCache = new Map();
 		if (!this._candidatePostsCache) this._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
@@ -5714,7 +5780,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			const cachedFollows = this._followCache.get(validViewerId);
 			const cachedReactions = this._reactionCache.get(validViewerId);
 			const cachedFeedback = this._feedbackCache.get(validViewerId);
-			const cachedExtended = this._extendedFollowCache.get(validViewerId);
 			const cachedBlock = this._blockCache.get(validViewerId);
 			const cachedMute = this._muteCache.get(validViewerId);
 
@@ -5728,7 +5793,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				dislikedAuthorCounts = cachedFeedback.authorCounts || new Map();
 				negativeTagCounts = cachedFeedback.tagCounts || new Map();
 			}
-			if (cachedExtended && cachedExtended.expiresAt > now) extendedFollows = cachedExtended.follows;
 			if (cachedBlock && cachedBlock.expiresAt > now) blockedAuthors = cachedBlock.blocks;
 			if (cachedMute && cachedMute.expiresAt > now) mutedAuthors = cachedMute.mutes;
 
@@ -5737,18 +5801,16 @@ class PostgresAdapter extends DatabaseAdapter {
 			const needsFollows = !cachedFollows || cachedFollows.expiresAt <= now;
 			const needsReactions = !cachedReactions || cachedReactions.expiresAt <= now;
 			const needsFeedback = !cachedFeedback || cachedFeedback.expiresAt <= now;
-			const needsExtended = !cachedExtended || cachedExtended.expiresAt <= now;
 			const needsBlock = !cachedBlock || cachedBlock.expiresAt <= now;
 			const needsMute = !cachedMute || cachedMute.expiresAt <= now;
 
-			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsExtended || needsBlock || needsMute) {
+			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsBlock || needsMute) {
 				const [
 					affinityRows,
 					genreAffinityRows,
 					followRows,
 					reactionRows,
 					feedbackRows,
-					extendedRows,
 					viewer,
 					muteIds,
 				] = await Promise.all([
@@ -5782,16 +5844,6 @@ class PostgresAdapter extends DatabaseAdapter {
 					(needsFeedback && typeof this.getPostFeedbackForUser === 'function')
 						? this.getPostFeedbackForUser(validViewerId).catch(() => ({ postIds: [], authorIds: [] }))
 						: Promise.resolve(null),
-					needsExtended
-						? this.pool.query(
-							`SELECT DISTINCT f2.following_id AS user_id
-							 FROM follows f1
-							 JOIN follows f2 ON f2.follower_id = f1.following_id
-							 WHERE f1.follower_id = $1 AND f2.following_id <> $1
-							 LIMIT 1000`,
-							[validViewerId],
-						)
-						: Promise.resolve({ rows: [] }),
 					needsBlock
 						? this.getUserById(validViewerId).catch(() => null)
 						: Promise.resolve(null),
@@ -5838,11 +5890,6 @@ class PostgresAdapter extends DatabaseAdapter {
 						tagCounts: negativeTagCounts,
 						expiresAt: Date.now() + 60000,
 					});
-				}
-				if (needsExtended) {
-					extendedFollows = new Set((extendedRows.rows || []).map((r) => Number(r.user_id)));
-					if (this._extendedFollowCache.size >= 2000) this._extendedFollowCache.clear();
-					this._extendedFollowCache.set(validViewerId, { follows: extendedFollows, expiresAt: Date.now() + 60000 });
 				}
 				if (needsBlock) {
 					blockedAuthors = new Set(Array.isArray(viewer?.block) ? viewer.block.map(Number).filter(Number.isInteger) : []);
@@ -6231,9 +6278,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。失敗した場合は
 		// 生カウントで採点する。
 		// 付けた人の90日いいね総数は恒常カウンタ（user_like_totals）から引く。
-		// カウンタの行が無い利用者だけ、その場で数えて10分保持する。
-		// 候補へのいいね自体は (post_id, user_id) の組を1回だけ引き、重み付けは
-		// 手元で合計する。組の件数は候補へのいいね総数で有界である。
+		// 重み付けと合計はデータベース側で行い、投稿ごとの合計だけを受け取る。
+		// カウンタの行が無い利用者は総数0として集計されるため、その分だけ
+		// その場で数えて10分保持し、差分を補正する。
 		const likeWeightsTask = (async () => {
 			let likeWeights = new Map();
 			if (candidateRows.length > 0) {
@@ -6246,23 +6293,40 @@ class PostgresAdapter extends DatabaseAdapter {
 							if (entry.expiresAt <= now) likerTotalCache.delete(id);
 						}
 					}
-					const { rows: likeRows } = await this.pool.query(
-						'SELECT post_id, user_id FROM likes WHERE post_id = ANY($1::int[])',
-						[postIds],
-					);
-					const likerIds = [...new Set((likeRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-					const totals = new Map();
-					let missingIds = likerIds;
-					if (likerIds.length > 0 && await this._likeTotalsReady(this.pool)) {
-						const { rows: totalRows } = await this.pool.query(
-							'SELECT user_id, total FROM user_like_totals WHERE user_id = ANY($1::int[])',
-							[likerIds],
+					let likeRows = null;
+					let missingByPost = null;
+					if (await this._likeTotalsReady(this.pool)) {
+						const { rows: aggRows } = await this.pool.query(
+							`SELECT l.post_id,
+							        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(t.total, 0)))) AS weight,
+							        ARRAY_AGG(l.user_id) FILTER (WHERE t.user_id IS NULL) AS missing
+							 FROM likes l
+							 LEFT JOIN user_like_totals t ON t.user_id = l.user_id
+							 WHERE l.post_id = ANY($1::int[])
+							 GROUP BY l.post_id`,
+							[postIds],
 						);
-						for (const row of totalRows || []) {
-							totals.set(Number(row.user_id), Number(row.total) || 0);
+						likeWeights = new Map();
+						missingByPost = new Map();
+						for (const row of aggRows || []) {
+							const postId = Number(row.post_id);
+							likeWeights.set(postId, Number(row.weight) || 0);
+							if (Array.isArray(row.missing) && row.missing.length > 0) {
+								missingByPost.set(postId, row.missing.map(Number));
+							}
 						}
-						missingIds = likerIds.filter((id) => !totals.has(id));
+					} else {
+						const { rows } = await this.pool.query(
+							'SELECT post_id, user_id FROM likes WHERE post_id = ANY($1::int[])',
+							[postIds],
+						);
+						likeRows = rows || [];
 					}
+					const likerIds = missingByPost
+						? [...new Set([...missingByPost.values()].flat())]
+						: [...new Set((likeRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					const totals = new Map();
+					const missingIds = likerIds;
 					const uncountedIds = [];
 					for (const id of missingIds) {
 						const entry = likerTotalCache.get(id);
@@ -6284,12 +6348,24 @@ class PostgresAdapter extends DatabaseAdapter {
 							totals.set(id, total);
 						}
 					}
-					likeWeights = new Map();
-					for (const row of likeRows || []) {
-						const postId = Number(row.post_id);
-						const total = totals.get(Number(row.user_id)) || 0;
-						const weight = 0.1 + 0.9 / (1 + Math.log(1 + total));
-						likeWeights.set(postId, (likeWeights.get(postId) || 0) + weight);
+					if (missingByPost) {
+						// 総数0で集計した分を、実際の総数の重みへ置き換える。
+						for (const [postId, userIds] of missingByPost) {
+							let adjust = 0;
+							for (const userId of userIds) {
+								const total = totals.get(userId) || 0;
+								adjust += (0.1 + 0.9 / (1 + Math.log(1 + total))) - 1;
+							}
+							likeWeights.set(postId, (likeWeights.get(postId) || 0) + adjust);
+						}
+					} else {
+						likeWeights = new Map();
+						for (const row of likeRows || []) {
+							const postId = Number(row.post_id);
+							const total = totals.get(Number(row.user_id)) || 0;
+							const weight = 0.1 + 0.9 / (1 + Math.log(1 + total));
+							likeWeights.set(postId, (likeWeights.get(postId) || 0) + weight);
+						}
 					}
 				} catch (err) {
 					console.warn('[recommendations] Postgres like weight lookup failed:', err?.message || err);
@@ -6321,8 +6397,10 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
 		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
-		// 集計は著者単位で60秒キャッシュし、未取得の著者だけを引く。露出数は
-		// 発見枠の割り引きにだけ使う近似値で、60秒の遅れは並びに影響しない。
+		// 集計は著者単位で60秒保持し、期限切れ分は古い値を返しながら
+		// 裏で引き直す。露出数は発見枠の割り引きにだけ使う近似値で、
+		// 引き直しが終わるまでの遅れは並びに影響しない。10分を超えて
+		// 古い分だけは、その場で引き直してから使う。
 			const exposureTask = (async () => {
 			let authorExposureCounts = new Map();
 			if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
@@ -6331,25 +6409,57 @@ class PostgresAdapter extends DatabaseAdapter {
 					const exposureCache = this._authorExposureCache;
 					if (exposureCache.size > 5000) {
 						for (const [id, entry] of exposureCache) {
-							if (entry.expiresAt <= now) exposureCache.delete(id);
+							if (entry.expiresAt + 600000 <= now) exposureCache.delete(id);
 						}
 					}
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					const missingIds = [];
+					const staleIds = [];
 					for (const id of authorIds) {
 						const entry = exposureCache.get(id);
-						if (entry && entry.expiresAt > now) authorExposureCounts.set(id, entry.views);
-						else missingIds.push(id);
+						if (entry && entry.expiresAt > now) {
+							authorExposureCounts.set(id, entry.views);
+						} else if (entry && entry.expiresAt + 600000 > now) {
+							authorExposureCounts.set(id, entry.views);
+							if (!entry.refreshing) staleIds.push(id);
+						} else {
+							missingIds.push(id);
+						}
 					}
-					if (missingIds.length > 0) {
+					const fetchExposure = async (ids) => {
 						const { rows: exposureRows } = await this.pool.query(
 							`SELECT user_id, COALESCE(SUM(impression_view_count), 0)::float AS views
 							 FROM posts
 							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
 							 GROUP BY user_id`,
-							[missingIds],
+							[ids],
 						);
-						const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+						return new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
+					};
+					if (staleIds.length > 0) {
+						for (const id of staleIds) {
+							const entry = exposureCache.get(id);
+							if (entry) entry.refreshing = true;
+						}
+						void fetchExposure(staleIds)
+							.then((fetched) => {
+								const fetchedAt = Date.now();
+								for (const id of staleIds) {
+									exposureCache.set(id, { views: fetched.get(id) || 0, expiresAt: fetchedAt + 60000 });
+								}
+							})
+							.catch(() => {
+								for (const id of staleIds) {
+									const entry = exposureCache.get(id);
+									if (entry) {
+										entry.refreshing = false;
+										entry.expiresAt = Date.now() + 5000;
+									}
+								}
+							});
+					}
+					if (missingIds.length > 0) {
+						const fetched = await fetchExposure(missingIds);
 						for (const id of missingIds) {
 							const views = fetched.get(id) || 0;
 							exposureCache.set(id, { views, expiresAt: now + 60000 });
@@ -6364,6 +6474,59 @@ class PostgresAdapter extends DatabaseAdapter {
 			return authorExposureCounts;
 		})();
 
+		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
+		// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
+		// 候補の著者が偶然外れる。著者単位の判定は候補数で有界である。
+		// 判定結果は閲覧者ごとに60秒保持し、繰り返しの取得では引かない。
+		const extendedTask = (async () => {
+			if (validViewerId == null || candidateRows.length === 0) return new Set();
+			const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id))
+				.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== validViewerId && !directFollows.has(id)))];
+			if (authorIds.length === 0) return new Set();
+			const result = new Set();
+			const nowMs = Date.now();
+			if (!this._extendedFollowCache) this._extendedFollowCache = new Map();
+			let entry = this._extendedFollowCache.get(validViewerId);
+			if (!entry || entry.expiresAt <= nowMs) {
+				entry = { expiresAt: nowMs + 60000, known: new Map() };
+				this._extendedFollowCache.set(validViewerId, entry);
+				if (this._extendedFollowCache.size > 1000) {
+					for (const [viewerId, cached] of this._extendedFollowCache) {
+						if (cached.expiresAt <= nowMs) this._extendedFollowCache.delete(viewerId);
+					}
+					while (this._extendedFollowCache.size > 1000) {
+						this._extendedFollowCache.delete(this._extendedFollowCache.keys().next().value);
+					}
+				}
+			}
+			const unknownIds = [];
+			for (const id of authorIds) {
+				const known = entry.known.get(id);
+				if (known === undefined) unknownIds.push(id);
+				else if (known) result.add(id);
+			}
+			if (unknownIds.length === 0) return result;
+			try {
+				const { rows } = await this.pool.query(
+					`SELECT DISTINCT f2.following_id AS user_id
+					 FROM follows f2
+					 JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
+					 WHERE f2.following_id = ANY($2::int[])`,
+					[validViewerId, unknownIds],
+				);
+				const found = new Set((rows || []).map((row) => Number(row.user_id)));
+				if (entry.known.size + unknownIds.length > 5000) entry.known.clear();
+				for (const id of unknownIds) {
+					entry.known.set(id, found.has(id));
+					if (found.has(id)) result.add(id);
+				}
+				return result;
+			} catch (err) {
+				console.warn('[recommendations] Postgres extended follow lookup failed:', err?.message || err);
+				return result;
+			}
+		})();
+
 			// 候補が揃った後の付随取得は互いに独立なので並行に進める。
 		const [
 			{ viewerAgeEstimate, authorAgeEstimates },
@@ -6371,7 +6534,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			likeWeights,
 			viewedPostIds,
 			authorExposureCounts,
-		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, exposureTask]);
+			extendedFollowIds,
+		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, exposureTask, extendedTask]);
+		extendedFollows = extendedFollowIds;
 
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
 		// 親和性は投稿の経過時間でも割り引く（半減期48時間）。一致だけで古い投稿が
@@ -7786,13 +7951,24 @@ class PostgresAdapter extends DatabaseAdapter {
 		return recorded;
 	}
 
-	async addRawImpressions(postIds) {
-		const ids = [...new Set((postIds || []).map(Number)
-			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+	async addRawImpressions(postIds, counts = null) {
+		const seen = new Set();
+		const ids = [];
+		const deltas = [];
+		(postIds || []).forEach((postId, index) => {
+			const id = Number(postId);
+			if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return;
+			seen.add(id);
+			ids.push(id);
+			const delta = counts ? Math.trunc(Number(counts[index])) : 1;
+			deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
+		});
 		if (ids.length === 0) return;
 		await this.pool.query(
-			'UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id = ANY($1::int[])',
-			[ids],
+			`UPDATE posts p SET impression_raw_count = impression_raw_count + d.delta
+			 FROM unnest($1::int[], $2::int[]) AS d(id, delta)
+			 WHERE p.id = d.id`,
+			[ids, deltas],
 		);
 	}
 

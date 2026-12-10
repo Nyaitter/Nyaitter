@@ -2307,11 +2307,24 @@ class D1Adapter extends DatabaseAdapter {
 		return recorded;
 	}
 
-	async addRawImpressions(postIds) {
-		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+	async addRawImpressions(postIds, counts = null) {
+		const seen = new Set();
+		const ids = [];
+		const deltas = [];
+		(postIds || []).forEach((postId, index) => {
+			const id = Number(postId);
+			if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return;
+			seen.add(id);
+			ids.push(id);
+			const delta = counts ? Math.trunc(Number(counts[index])) : 1;
+			deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
+		});
 		if (ids.length === 0) return;
 		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
-			await this._write('/posts/impressions/raw', { postIds: ids.slice(offset, offset + this.batchMaxItems) });
+			await this._write('/posts/impressions/raw', {
+				postIds: ids.slice(offset, offset + this.batchMaxItems),
+				counts: deltas.slice(offset, offset + this.batchMaxItems),
+			});
 		}
 	}
 

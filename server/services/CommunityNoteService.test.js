@@ -268,7 +268,7 @@ test('統合: 公開・却下の reputation イベントは trust ディメン�
   assert.deepEqual(rejEvents.map((e) => [e.key, e.dimension, e.amount]), [['writer', 'trust', -2], ['rejected', 'trust', -2]]);
 });
 
-test('distributeTimeline は同じページの繰り返しでノート取得を再実行せず、ノートは毎回処理される', async () => {
+test('distributeTimeline は同じページの繰り返しでノート取得と配布判定を再実行しない', async () => {
   const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'tl-author' });
@@ -290,7 +290,7 @@ test('distributeTimeline は同じページの繰り返しでノート取得を�
     await notesService.distributeTimeline(db, [post.id], viewer.id);
   }
   assert.equal(listCalls, 1, '未確認の投稿だけを問い合わせ、2回目以降は保持した結果を使うこと');
-  assert.equal(selectionKeyCalls, 3, '保持したノートも毎回配布処理の対象になること');
+  assert.equal(selectionKeyCalls, 1, '判定済みのノートは間引き期間中は再判定しないこと');
 
   // ノートの無いページでも、取得は最初の1回だけになる。
   const plain = await db.createPost({ userId: author.id, content: 'no notes here' });

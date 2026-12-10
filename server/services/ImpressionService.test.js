@@ -1,0 +1,46 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+	recordPostImpressions,
+	recordRawImpressions,
+	flushRawImpressions,
+} = require('./ImpressionService');
+
+test('同じ利用者・経路・投稿の記録は繰り返しても1回だけ問い合わせる', async () => {
+	const calls = [];
+	const db = {
+		recordImpressions: async (userId, ids, kind) => { calls.push([userId, ids, kind]); return ids; },
+	};
+	const targets = [{ id: 910001, userId: 2 }, { id: 910002, userId: 2 }];
+	await recordPostImpressions(db, 910100, 'view', targets);
+	await recordPostImpressions(db, 910100, 'view', targets);
+	assert.deepEqual(calls, [[910100, [910001, 910002], 'view']]);
+	// 経路が違えば別に数える。
+	await recordPostImpressions(db, 910100, 'detail', targets);
+	assert.equal(calls.length, 2);
+});
+
+test('記録に失敗した分は次回に再試行できる', async () => {
+	let attempts = 0;
+	const db = {
+		recordImpressions: async () => { attempts += 1; throw new Error('down'); },
+	};
+	const targets = [{ id: 910003, userId: 2 }];
+	await recordPostImpressions(db, 910101, 'view', targets);
+	await recordPostImpressions(db, 910101, 'view', targets);
+	assert.equal(attempts, 2);
+});
+
+test('生の表示回数は短時間分をまとめて件数付きで加算する', async () => {
+	const calls = [];
+	const db = {
+		addRawImpressions: async (ids, counts) => { calls.push([ids, counts]); },
+	};
+	await recordRawImpressions(db, [{ id: 910004 }, { id: 910005 }]);
+	await recordRawImpressions(db, [{ id: 910004 }]);
+	assert.equal(calls.length, 0);
+	await flushRawImpressions(db);
+	assert.deepEqual(calls, [[[910004, 910005], [2, 1]]]);
+});

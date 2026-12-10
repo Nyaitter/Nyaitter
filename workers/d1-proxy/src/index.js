@@ -4273,13 +4273,21 @@ export default {
 
 			if (method === 'POST' && pathname === '/posts/impressions/raw') {
 				const body = await request.json();
-				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
-					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const seen = new Set();
+				const ids = [];
+				const deltas = [];
+				(Array.isArray(body.postIds) ? body.postIds : []).forEach((postId, index) => {
+					const id = Number(postId);
+					if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return;
+					seen.add(id);
+					ids.push(id);
+					const delta = Array.isArray(body.counts) ? Math.trunc(Number(body.counts[index])) : 1;
+					deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
+				});
 				if (ids.length === 0) return json({ recorded: [] });
-				const placeholders = ids.map(() => '?').join(', ');
-				await db.prepare(
-					`UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id IN (${placeholders})`,
-				).bind(...ids).run();
+				await db.batch(ids.map((id, index) => db.prepare(
+					'UPDATE posts SET impression_raw_count = impression_raw_count + ? WHERE id = ?',
+				).bind(deltas[index], id)));
 				return json({ recorded: ids });
 			}
 

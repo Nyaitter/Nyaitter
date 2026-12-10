@@ -687,9 +687,13 @@ async function fetchUsersByIds(db, userIds, { attachBadges = true } = {}) {
 
 	let users = [];
 	let batchSucceeded = false;
-	if (typeof db.getUsersByIds === 'function') {
+	// 著者表示と可視性判定に要る項目は射影で足りるため、完全レコードは引かない。
+	const getAuthors = typeof db.getPostAuthorsByIds === 'function'
+		? db.getPostAuthorsByIds.bind(db)
+		: db.getUsersByIds?.bind(db);
+	if (getAuthors) {
 		try {
-			const batch = await db.getUsersByIds(ids);
+			const batch = await getAuthors(ids);
 			if (Array.isArray(batch)) {
 				users = batch.filter(Boolean);
 				batchSucceeded = true;

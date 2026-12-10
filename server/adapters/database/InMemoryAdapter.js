@@ -3964,13 +3964,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return recorded;
 		}
 
-		async addRawImpressions(postIds) {
-			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
-				const post = this.posts.get(postId);
-				if (!post) continue;
-				post.impression_raw_count = (Number(post.impression_raw_count) || 0) + 1;
+		async addRawImpressions(postIds, counts = null) {
+			const seen = new Set();
+			(postIds || []).forEach((postId, index) => {
+				const id = Number(postId);
+				if (!Number.isSafeInteger(id) || seen.has(id)) return;
+				seen.add(id);
+				const post = this.posts.get(id);
+				if (!post) return;
+				const delta = counts ? Math.trunc(Number(counts[index])) : 1;
+				post.impression_raw_count = (Number(post.impression_raw_count) || 0)
+					+ (Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
 				post.impressionRawCount = post.impression_raw_count;
-			}
+			});
 		}
 
 		async getImpressionCounts(postId) {

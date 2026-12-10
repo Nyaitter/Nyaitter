@@ -71,8 +71,9 @@ test('投稿一覧は走査分の取得だけで返り、非公開・予約・�
   assert.ok(contents.includes('locked post'));
   assert.ok(!contents.includes('scheduled post'));
   assert.equal(page.has_more, false);
-  // 1チャンクで済む走査では、著者と関係の取得は走査時の1回だけになる。
-  assert.equal(authors.calls, 1);
+  // 1チャンクで済む走査では、著者の取得は走査時の1回と、走査に
+  // 含まれない親投稿の著者分1回だけになる。関係の取得は1回だけ。
+  assert.equal(authors.calls, 2);
   assert.equal(snapshots.calls, 1);
 
   const replies = await get(server, `/users/${author.id}/posts?limit=10&mode=replies`, session.token);

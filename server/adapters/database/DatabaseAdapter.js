@@ -408,7 +408,7 @@ class DatabaseAdapter {
 		return [];
 	}
 
-	async addRawImpressions(postIds) {
+	async addRawImpressions(postIds, counts = null) {
 		return;
 	}
 

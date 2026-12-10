@@ -350,10 +350,22 @@ async function distributeEngaged(db,note) {
 const TIMELINE_NOTE_CACHE_TTL_MS=60*1000;
 const TIMELINE_NOTE_CACHE_MAX=5000;
 const timelineNoteCache=new Map();
+// 配布されなかったノートは、同じ閲覧者のタイムライン取得のたびに
+// 可視性・ブロック・関与・関連度を判定し直すことになる。判定材料は
+// 短時間では大きく変わらないため、同じ組み合わせの再判定を間引く。
+// ノートの作成・評価・削除では該当投稿分を捨てるため、遅れは
+// 判定材料が変わってから最大でこの時間に限られる。
+const DISTRIBUTION_RECHECK_TTL_MS=60*1000;
+const DISTRIBUTION_RECHECK_MAX=20000;
+const distributionRecheckUntil=new Map();
 
 function invalidateTimelineNoteCache(postId) {
   const id=Number(postId);
-  if (Number.isSafeInteger(id) && id>0) timelineNoteCache.delete(id);
+  if (!Number.isSafeInteger(id) || id<=0) return;
+  timelineNoteCache.delete(id);
+  for (const [key,entry] of distributionRecheckUntil) {
+    if (entry.postId===id) distributionRecheckUntil.delete(key);
+  }
 }
 
 async function listNotesForPostsCached(db,postIds) {
@@ -397,11 +409,6 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
   const postIds=hasProvidedPosts ? providedPosts.map(p=>Number(p.id)) : postIdsOrPosts;
   const notes=await listNotesForPostsCached(db,postIds.slice(0,100).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0));
   if (!notes.length) return;
-  const key=(await db.getNoteSelectionKeys([userId]))[userId];
-  const posts=hasProvidedPosts
-    ? new Map(providedPosts.map(p=>[Number(p.id),p]))
-    : new Map((await db.getPostsByIds(postIds)).map(p=>[Number(p.id),p]));
-  const engaged=new Map();
   const noteIdsForExisting=notes.map(n=>Number(n.id)).filter(Number.isSafeInteger);
   const bulkExisting=typeof db.listNoteDistributionsByUserForNotes==='function';
   const existing=new Set(bulkExisting
@@ -409,6 +416,27 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
     : (typeof db.listNoteDistributionsByUser==='function'
       ? (await db.listNoteDistributionsByUser(userId)).map(row=>Number(row.noteId??row.note_id))
       : []));
+  const recheckNow=Date.now();
+  const targetNotes=[];
+  for (const note of notes) {
+    if (!['limited','review'].includes(note.status) || Number(note.userId)===Number(userId)) continue;
+    if (existing.has(Number(note.id))) continue;
+    const recheckKey=`${Number(userId)}:${Number(note.id)}`;
+    const recheckEntry=distributionRecheckUntil.get(recheckKey);
+    if (recheckEntry && recheckEntry.until>recheckNow) continue;
+    if (distributionRecheckUntil.size>=DISTRIBUTION_RECHECK_MAX) {
+      const oldestKey=distributionRecheckUntil.keys().next().value;
+      if (oldestKey!==undefined) distributionRecheckUntil.delete(oldestKey);
+    }
+    distributionRecheckUntil.set(recheckKey,{until:recheckNow+DISTRIBUTION_RECHECK_TTL_MS,postId:Number(note.postId)});
+    targetNotes.push(note);
+  }
+  if (!targetNotes.length) return;
+  const key=(await db.getNoteSelectionKeys([userId]))[userId];
+  const posts=hasProvidedPosts
+    ? new Map(providedPosts.map(p=>[Number(p.id),p]))
+    : new Map((await db.getPostsByIds(postIds)).map(p=>[Number(p.id),p]));
+  const engaged=new Map();
   const relevanceCache={profiles:new Map(),follows:new Map(),shared:new Map()};
   const additions=[];
   const distribute=async()=>{
@@ -417,9 +445,7 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
   };
   const viewableByPostId=new Map();
   const blockedByAuthorId=new Map();
-  for (const note of notes) {
-    if (!['limited','review'].includes(note.status) || Number(note.userId)===Number(userId)) continue;
-    if (existing.has(Number(note.id))) continue;
+  for (const note of targetNotes) {
     const post=posts.get(Number(note.postId));
     if (!post) continue;
     if (!viewableByPostId.has(Number(note.postId))) viewableByPostId.set(Number(note.postId),await canViewPost(db,post,userId));
