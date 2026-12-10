@@ -91,6 +91,9 @@ router.post({
 			otherText,
 		});
 
+		// 集計はシリアライズ済みポストに埋め込まれるため、対象ポストを含むキャッシュを破棄する。
+		require('../utils/TimelineCacheManager').invalidatePostEntries(poll.post_id);
+
 		// リアルタイム接続へ投票更新を通知
 		if (req.app.locals.realtime?.broadcast) {
 			try {

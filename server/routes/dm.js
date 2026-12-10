@@ -27,6 +27,13 @@ function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
 }
 
+function requireInteractiveSession(req, res, next) {
+	if (req.user?.tokenType !== 'session') {
+		return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
+	}
+	return next();
+}
+
 function lengthError(label, range) {
 	return `${label} must be ${describeIntegerRange(range)} characters`;
 }
@@ -1035,7 +1042,7 @@ router.post({
 	path: '/keys',
 	summary: '自分のE2E暗号化公開鍵の登録・更新',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
 	if (!config.dm.e2eEnabled) {
 		return res.status(410).json({ error: 'DM E2E encryption is temporarily disabled' });
 	}

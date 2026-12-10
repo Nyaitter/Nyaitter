@@ -104,3 +104,26 @@ test('他人の保存先キーを id として送る投稿は従来どおり拒�
     /Invalid attachment id/,
   );
 });
+
+test('ハンドルメンションは重複して書いても宛先ごとに通知1件だけが作られる', async () => {
+  const { db, actor } = await setup();
+  const targetA = await db.createUser({ name: 'targetA' });
+  await db.updateUserProfile(targetA.id, { handle_id: 'target_a' });
+  const targetB = await db.createUser({ name: 'targetB' });
+  await db.updateUserProfile(targetB.id, { handle_id: 'target_b' });
+
+  const post = await processCreatePostAction(makeContext(db, actor.id), {
+    content: '@target_a @target_a @target_b @target_a',
+  });
+  assert.ok(post.id, '投稿が作られること');
+
+  const notificationsA = await settleNotifications(db, targetA.id, 1);
+  const mentionsA = notificationsA.filter((n) => n.type === 'mention');
+  assert.equal(mentionsA.length, 1, '同じハンドルを繰り返しても通知は1件だけ');
+  assert.equal(Number(mentionsA[0].fromUserId), Number(actor.id));
+
+  const notificationsB = await settleNotifications(db, targetB.id, 1);
+  const mentionsB = notificationsB.filter((n) => n.type === 'mention');
+  assert.equal(mentionsB.length, 1);
+  assert.equal(Number(mentionsB[0].fromUserId), Number(actor.id));
+});
