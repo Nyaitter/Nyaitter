@@ -2217,7 +2217,8 @@ router.put({
 	if (typeof content !== 'string' || content.trim().length === 0) {
 		return res.status(400).json({ error: 'content is required' });
 	}
-	if (!isWithinRange(countEffectiveCharacters(content), config.limits.postContentLength)) {
+	const expandedContent = expandAbbreviatedTags(content);
+	if (!isWithinRange(countEffectiveCharacters(expandedContent), config.limits.postContentLength)) {
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	if (attachments !== undefined) {
@@ -2245,7 +2246,7 @@ router.put({
 		const actionId = queue.enqueue('edit', () => processEditPostAction(context, {
 			postId,
 			userId,
-			content,
+			content: expandedContent,
 			attachments,
 			mask,
 			mask_reason,

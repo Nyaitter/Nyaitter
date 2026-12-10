@@ -695,7 +695,9 @@ class NyaitterAuthManager {
       throw err;
     }
 
-    const scopes = Array.isArray(newScopes) ? newScopes : [];
+    // 承認時と同じく、標準スコープとして定義されたものだけを保存する。
+    const scopes = [...new Set((Array.isArray(newScopes) ? newScopes : [])
+      .filter((scope) => typeof scope === 'string' && Object.hasOwn(STANDARD_SCOPES, scope)))];
     const hasContinuousAccess = scopes.includes('continuous_access') || scopes.includes('offline_access');
 
     let accessTokenId = existing.accessTokenId;

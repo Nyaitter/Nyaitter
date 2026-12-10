@@ -386,7 +386,7 @@ router.post({
   }
   const category = String(req.body?.category || '').trim() || null;
 
-  if (!name || name.length > config.limits.userNameLength.max) {
+  if (!name || name.length > config.limits.groupNameLength) {
     return res.status(400).json({ error: 'グループ名の長さが正しくありません。' });
   }
   if (description.length > config.limits.groupDescriptionLength) {
