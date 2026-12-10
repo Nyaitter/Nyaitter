@@ -60,6 +60,10 @@ const router = api.createRouter({
 });
 const { createRateLimiter } = require('../middleware/rateLimit');
 const postWriteLimiter = createRateLimiter(config.rateLimit.postWrite);
+const { createKeyedLock } = require('../utils/keyedLock');
+// 固定投稿は1件だけ表示されるため、ピン操作をユーザー単位で直列化し、
+// 同時操作で表示されないピンが積み上がらないようにする。
+const runPinUpdateSerialized = createKeyedLock();
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate ?? config.rateLimit.postWrite);
 // トレンド系の集計も重いため、fresh 30s の間はそのまま返し、
 // fresh 超過〜stale 5min は古い値を即返して裏で1回だけ再計算する。
@@ -2160,7 +2164,25 @@ router.post({
 	}
 
 	try {
-		const result = await db.togglePin(userId, postId);
+		const result = await runPinUpdateSerialized(String(userId), async () => {
+			const post = await db.getPostById(postId);
+			if (!post || Number(post.userId ?? post.user_id) !== Number(userId)) {
+				throw Object.assign(new Error('Cannot pin a post you do not own'), { statusCode: 400 });
+			}
+			// 表示中のピンを外し続けると、積み上がった旧ピンも順に現れる。
+			// 全て外してから付け直すことで、操作後は表示分だけが残る。
+			const visiblePinId = await db.getPinnedPostId(userId);
+			const wasVisible = Number(visiblePinId) === postId;
+			let currentPinId = visiblePinId;
+			const removedPinIds = new Set();
+			while (currentPinId != null && !removedPinIds.has(Number(currentPinId))) {
+				removedPinIds.add(Number(currentPinId));
+				await db.togglePin(userId, Number(currentPinId));
+				currentPinId = await db.getPinnedPostId(userId);
+			}
+			if (wasVisible) return { pinned: false };
+			return db.togglePin(userId, postId);
+		});
 		const pinId = result.pinned ? postId : null;
 		res.json({ success: true, pinned: result.pinned, pin_id: pinId });
 	} catch (err) {
