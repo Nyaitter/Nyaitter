@@ -108,6 +108,11 @@ class TranslationService {
     return Number.isInteger(value) && value > 0 ? value : 30_000;
   }
 
+  get maxQueueLength() {
+    const value = Number(this.config.maxQueueLength);
+    return Number.isInteger(value) && value > 0 ? value : 50;
+  }
+
   get maxTextLength() {
     const value = Number(this.config.maxTextLength);
     return Number.isInteger(value) && value > 0 ? value : 5000;
@@ -181,6 +186,13 @@ class TranslationService {
       }
       // 実行枠が空くまで待てるのは queueTimeoutMs まで。生成側が詰まっても
       // 待ち行列と未完了リクエストが際限なく滞留しないようにする。
+      // 待ち行列が上限に達していたら、待たせずに混雑を返す。
+      if (this.queue.length >= this.maxQueueLength) {
+        const error = new Error('今は混み合っています。少し待ってからお試しください');
+        error.statusCode = 503;
+        job.reject(error);
+        return;
+      }
       job.queueTimer = setTimeout(() => {
         const index = this.queue.indexOf(job);
         if (index === -1) return;

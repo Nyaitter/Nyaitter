@@ -296,6 +296,60 @@ test('キューの待機が制限時間を超えた翻訳は503で落ち、キ�
   assert.equal(firstResult.translatedText, '«やく Blocking sentence»');
 });
 
+test('待ち行列が上限に達したら、待たせずに混雑エラーを返す', async () => {
+  const { ai } = makeAi({ delayMs: 300 });
+  const { service } = makeService(ai, { maxConcurrent: 1, maxQueueLength: 1, queueTimeoutMs: 5000 });
+  const first = service.translate({ text: 'Blocking sentence', targetLanguage: 'ja' });
+  const queued = service.translate({ text: 'Waiting sentence', targetLanguage: 'ja' });
+  for (let i = 0; i < 100 && service.queue.length < 1; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(service.queue.length, 1);
+  const startedAt = Date.now();
+  await assert.rejects(
+    service.translate({ text: 'Overflow sentence', targetLanguage: 'ja' }),
+    (error) => error.statusCode === 503,
+  );
+  assert.ok(Date.now() - startedAt < 250, '上限超過はタイムアウトを待たずに返る');
+  assert.equal(service.queue.length, 1);
+  const firstResult = await first;
+  assert.equal(firstResult.translatedText, '«やく Blocking sentence»');
+  const queuedResult = await queued;
+  assert.equal(queuedResult.translatedText, '«やく Waiting sentence»');
+  assert.equal(service.queue.length, 0);
+});
+
+test('待ち行列の上限は既定値でも効く', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ai = {
+    generate: async (request) => {
+      await gate;
+      const code = request.text.includes('こんにちは') ? 'ja' : 'en';
+      return `${code}\n«やく ${request.text}»`;
+    },
+  };
+  const { service } = makeService(ai, { maxConcurrent: 1, queueTimeoutMs: 5000 });
+  assert.equal(service.maxQueueLength, 50);
+  const jobs = [];
+  for (let i = 0; i < 51; i += 1) {
+    const p = service.translate({ text: `Sentence number ${i}`, targetLanguage: 'ja' });
+    p.catch(() => {});
+    jobs.push(p);
+  }
+  for (let i = 0; i < 200 && service.queue.length < 50; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(service.queue.length, 50);
+  await assert.rejects(
+    service.translate({ text: 'Overflow sentence', targetLanguage: 'ja' }),
+    (error) => error.statusCode === 503,
+  );
+  release();
+  await Promise.allSettled(jobs);
+  assert.equal(service.queue.length, 0);
+});
+
 test('設定した reasoning effort が翻訳リクエストに渡り、未設定では渡らない', async () => {
   const configured = makeAi();
   const { service } = makeService(configured.ai, { reasoningEffort: 'none' });
