@@ -227,6 +227,7 @@ function getAccountRecoveryService(req) {
     db: getDbAdapter(req),
     config: config.auth,
     registry: authProviderRegistry,
+    realtime: req.app.locals.realtime || null,
   });
 }
 
@@ -1278,6 +1279,8 @@ router.delete({
     await db.invalidateSession(targetToken);
   }
 
+  req.app.locals.realtime?.closeUserSession?.(req.user.id, targetToken, 1012, 'Session revoked');
+
   const currentToken = getCookieValue(req, 'nyaitter_session');
   const remaining = readRememberedAccounts(req)
     .filter((account) => SessionManager.hashToken(account.token) !== targetToken);
@@ -1322,6 +1325,10 @@ router.post({
     revokedTrust = await db.revokeTrustedLoginIp(req.user.id, target.ipHash);
     invalidated = await db.invalidateSessionsByIp(req.user.id, target.ipHash);
   }
+  for (const affectedToken of affectedTokens) {
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, affectedToken, 1012, 'Session revoked');
+  }
+
   const currentToken = getCookieValue(req, 'nyaitter_session');
   const activeRemoved = Boolean(currentToken && affectedTokens.includes(SessionManager.hashToken(currentToken)));
   setRememberedAccountsCookie(res, readRememberedAccounts(req)
@@ -1547,6 +1554,7 @@ router.post({
   const imposterIds = new Set();
   if (token && req.user?.id) {
     await sessionManager.invalidateSession(req.user.id, token);
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, SessionManager.hashToken(token), 1012, 'Logged out');
 
     // 親アカウントがログアウトした場合、その親が所有するインポスターも同時にログアウトする
     try {

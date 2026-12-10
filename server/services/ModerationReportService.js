@@ -112,9 +112,10 @@ function safeCopyFileName(sourceKey, index) {
 }
 
 class ModerationReportService {
-  constructor({ dbAdapter, storageAdapter = null, now = () => new Date(), config: serviceConfig = null } = {}) {
+  constructor({ dbAdapter, storageAdapter = null, now = () => new Date(), config: serviceConfig = null, realtime = null } = {}) {
     this.db = dbAdapter;
     this.storage = storageAdapter;
+    this.realtime = realtime;
     this.now = now;
     this.descriptionMaxLength = serviceConfig?.descriptionMaxLength || config.moderation?.descriptionMaxLength || REPORT_DESCRIPTION_MAX_LENGTH;
     this.reassignAfterMs = serviceConfig?.reassignAfterMs || config.moderation?.reassignAfterMs || REPORT_REASSIGN_AFTER_MS;
@@ -1002,6 +1003,9 @@ class ModerationReportService {
       }
       applied.searchExclude = normalizedActions.searchExclude;
       applied.freeze = normalizedActions.freeze;
+      if (applied.freeze) {
+        this.realtime?.closeUser?.(normalizedActions.targetUserId, 1012, 'Account frozen');
+      }
       applied.removeHandleId = normalizedActions.removeHandleId && 'handleId' in profileReset;
       applied.resetDisplayName = normalizedActions.resetDisplayName && 'displayName' in profileReset;
       applied.resetBio = normalizedActions.resetBio && 'bio' in profileReset;

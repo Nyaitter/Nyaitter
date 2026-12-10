@@ -1315,6 +1315,25 @@ class ConnectionManager {
     return closed;
   }
 
+  closeUserSession(userId, sessionTokenHash, code = 1012, reason = 'Session revoked') {
+    const normalizedUserId = Number(userId);
+    if (typeof sessionTokenHash !== 'string' || !sessionTokenHash) return 0;
+    const sockets = this.connectionsByUser.get(normalizedUserId);
+    if (!sockets) return 0;
+    let closed = 0;
+    for (const socket of Array.from(sockets)) {
+      if (this.sessionHashBySocket.get(socket) !== sessionTokenHash) continue;
+      try {
+        socket.close(code, reason);
+        closed += 1;
+      } catch (_) {
+        // Socket may already be closed.
+      }
+      this.sessionHashBySocket.delete(socket);
+    }
+    return closed;
+  }
+
   startHeartbeat(intervalMs = 30000) {
     if (this._heartbeatTimer) return;
     this._heartbeatTimer = setInterval(() => {

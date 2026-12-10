@@ -1769,6 +1769,9 @@ router.put({
 		if (!updated) {
 			return res.status(404).json({ error: 'User not found' });
 		}
+		if (freeze) {
+			req.app.locals.realtime?.closeUser?.(userId, 1012, 'Account frozen');
+		}
 		invalidateUserBriefCache(userId);
 		updateUserBriefCache(updated, getPublicUrl(req));
 		timelineCacheManager.updatePostAuthor(userId, {

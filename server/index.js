@@ -361,6 +361,9 @@ async function handleRealtimeUpgrade(request, socket, head) {
         if (!guest) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
         principal = { id: guest.guestId, guestStageId: guest.stageId, guest: true };
     }
+    if (principal.frozen) {
+        return rejectRealtimeUpgrade(socket, 403, 'Account frozen');
+    }
     if (principal.accountOperation) {
         return rejectRealtimeUpgrade(socket, 423, 'Account maintenance in progress');
     }
@@ -1206,6 +1209,7 @@ const pushNotificationService = new PushNotificationService({
 const accountRecoveryService = new AccountRecoveryService({
     db: dbAdapter,
     config: config.auth,
+    realtime: realtimeConnections,
 });
 
 configureNotificationDelivery({
@@ -1216,6 +1220,7 @@ configureNotificationDelivery({
 const moderationReportService = new ModerationReportService({
     dbAdapter,
     storageAdapter,
+    realtime: realtimeConnections,
 });
 const autoModerationService = new AutoModerationService({
     dbAdapter,
