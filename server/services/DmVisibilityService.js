@@ -1,7 +1,7 @@
 'use strict';
 
 const { normalizeBlockList } = require('../utils/blockList');
-const { hasBlockRelationship } = require('../utils/blockRelationship');
+const { findBlockedTargetIds } = require('../utils/blockRelationship');
 
 function getDmUnreadCount(dm, userId) {
 	return Number(
@@ -25,11 +25,8 @@ function blocksUser(user, otherUserId) {
 }
 
 async function hasBlockedDmMember(db, userId, memberIds) {
-	for (const memberId of new Set((memberIds || []).map(Number))) {
-		if (memberId === Number(userId)) continue;
-		if (await hasBlockRelationship(db, userId, memberId)) return true;
-	}
-	return false;
+	const blocked = await findBlockedTargetIds(db, userId, memberIds);
+	return blocked.size > 0;
 }
 
 async function getUsersByIdsForDmVisibility(db, ids) {

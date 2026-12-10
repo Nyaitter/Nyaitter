@@ -761,11 +761,9 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	if (candidateIds.size > 0) {
 		const authorIds = await fetchAllAuthorIds();
 		const authorSet = new Set((authorIds || []).map((value) => Number(value)).filter(Number.isInteger));
-		for (const candidateId of candidateIds) {
-			if (!authorSet.has(candidateId)) continue;
-			if (await hasBlockRelationship(db, userId, candidateId)) {
-				blockedMemberIds.add(candidateId);
-			}
+		const targetIds = [...candidateIds].filter((id) => authorSet.has(id));
+		for (const candidateId of await findBlockedTargetIds(db, userId, targetIds)) {
+			blockedMemberIds.add(candidateId);
 		}
 	}
 	const blocked = blockedMemberIds;
@@ -1367,7 +1365,8 @@ router.put({
 				updates.member = memberIds;
 				updates.accepted = currentAccepted;
 			}
-			if (body.host_id !== undefined) {
+			// ホストの委譲は所有権の移転なので、対話セッション以外では書き換えない。
+			if (body.host_id !== undefined && req.user?.tokenType === 'session') {
 				if (!dm.member.includes(Number(body.host_id))) {
 					return res.status(400).json({ error: 'New host must be a member' });
 				}
@@ -1422,7 +1421,7 @@ router.delete({
 	path: '/:dmId',
 	summary: 'DMグループの削除',
 	auth: 'required',
-}, requireAuth, dmSendLimiter, async (req, res) => {
+}, requireAuth, requireInteractiveSession, dmSendLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;

@@ -630,7 +630,7 @@ router.delete({
   path: '/:groupId',
   summary: 'グループの削除',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;

@@ -415,11 +415,18 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
     const rows=additions.splice(0,additions.length);
     await writeDistributions(db,rows);
   };
+  const viewableByPostId=new Map();
+  const blockedByAuthorId=new Map();
   for (const note of notes) {
     if (!['limited','review'].includes(note.status) || Number(note.userId)===Number(userId)) continue;
+    if (existing.has(Number(note.id))) continue;
     const post=posts.get(Number(note.postId));
-    if (!post || !await canViewPost(db,post,userId) || await hasBlockRelationship(db,userId,note.userId)) continue;
-    if (existing.has(Number(note.id)) || (!bulkExisting && await db.getNoteDistribution(note.id,userId))) continue;
+    if (!post) continue;
+    if (!viewableByPostId.has(Number(note.postId))) viewableByPostId.set(Number(note.postId),await canViewPost(db,post,userId));
+    if (!viewableByPostId.get(Number(note.postId))) continue;
+    if (!blockedByAuthorId.has(Number(note.userId))) blockedByAuthorId.set(Number(note.userId),await hasBlockRelationship(db,userId,note.userId));
+    if (blockedByAuthorId.get(Number(note.userId))) continue;
+    if (!bulkExisting && await db.getNoteDistribution(note.id,userId)) continue;
     if (!engaged.has(note.postId)) engaged.set(note.postId,await isUserEngagedWithPost(db,note.postId,userId));
     const isEngaged=engaged.get(note.postId);
     if (Number(post.userId ?? post.user_id)===Number(userId)) continue;
