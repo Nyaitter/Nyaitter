@@ -264,6 +264,22 @@ class ConnectionManager {
     return this._sendSerializedToUser(userId, serialized);
   }
 
+  // 同一イベントを複数ユーザーへ送る。JSON化は一度だけ行う。
+  sendToUsers(userIds, event) {
+    let serialized;
+    try {
+      serialized = JSON.stringify(event);
+    } catch (error) {
+      console.warn('[realtime] Event serialization failed:', error.message);
+      return 0;
+    }
+    let delivered = 0;
+    for (const userId of userIds || []) {
+      if (this._sendSerializedToUser(userId, serialized)) delivered += 1;
+    }
+    return delivered;
+  }
+
   // ==================== Spaces ====================
   subscribeToSpace(userId, spaceId) {
     const normalizedUserId = Number(userId);
@@ -307,7 +323,7 @@ class ConnectionManager {
       return 0;
     }
     const connected = recipients.filter((userId) => this.hasActiveConnection(userId));
-    return connected.reduce((count, userId) => (this.sendToUser(userId, event) ? count + 1 : count), 0);
+    return this.sendToUsers(connected, event);
   }
 
   /** ボイスチャンネル在室リストのスナップショット。 */
@@ -349,8 +365,9 @@ class ConnectionManager {
     roster.delete(normalizedUserId);
     if (roster.size === 0) this.spaceVoiceRosters.delete(key);
     else {
-      this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: this.getSpaceVoiceRoster(spaceId, channelId), left_user_id: normalizedUserId });
-      return this.getSpaceVoiceRoster(spaceId, channelId);
+      const rosterSnapshot = this.getSpaceVoiceRoster(spaceId, channelId);
+      this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: rosterSnapshot, left_user_id: normalizedUserId });
+      return rosterSnapshot;
     }
     this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: [], left_user_id: normalizedUserId });
     return [];
@@ -446,9 +463,7 @@ class ConnectionManager {
     const roster = this.connectRosters.get(key);
     if (!roster) return;
     this.connectRosters.delete(key);
-    for (const userId of roster.keys()) {
-      this.sendToUser(userId, { type: 'connect_instance_ended', instance_id: key });
-    }
+    this.sendToUsers([...roster.keys()], { type: 'connect_instance_ended', instance_id: key });
   }
 
   /** P2Pシグナリング（offer/answer/ICE）を同じインスタンス内の特定ユーザーへ中継する。内容は保持しない。 */
@@ -473,9 +488,7 @@ class ConnectionManager {
       roster: [...roster.entries()].map(([userId, entry]) => ({ user_id: userId, joined_at: entry.joinedAt })),
       ...extra,
     };
-    for (const userId of roster.keys()) {
-      this.sendToUser(userId, event);
-    }
+    this.sendToUsers([...roster.keys()], event);
   }
 
   _publishSpaceVoiceRoster(spaceId, channelId, roster) {
@@ -490,13 +503,13 @@ class ConnectionManager {
   _publishToVoiceRoster(key, event) {
     const roster = this.spaceVoiceRosters.get(key);
     if (!roster) return;
-    for (const userId of roster.keys()) {
-      this.sendToUser(userId, event);
-    }
+    this.sendToUsers([...roster.keys()], event);
   }
 
-  async publishNotificationUnreadCount(userId, dbAdapter) {
-    const unreadCount = await dbAdapter.getUnreadNotificationCount(userId);
+  async publishNotificationUnreadCount(userId, dbAdapter, knownUnreadCount = null) {
+    const unreadCount = Number.isFinite(knownUnreadCount)
+      ? knownUnreadCount
+      : await dbAdapter.getUnreadNotificationCount(userId);
     this.sendToUser(userId, {
       type: 'notification_unread_count',
       unread_count: unreadCount,
@@ -791,24 +804,57 @@ class ConnectionManager {
     return byUserId;
   }
 
-  async publishPostToFollowers(authorUserId, dbAdapter, post) {
-    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
-      return 0;
-    }
-    const postId = Number(post && typeof post === 'object' ? post.id : post);
-    const authorId = Number(authorUserId);
-    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1 || !dbAdapter) {
-      return 0;
-    }
+  // ブロック判定に必要なユーザー情報を一括取得する。
+  async _loadBlockListUsersById(dbAdapter, userIds) {
+    const users = typeof dbAdapter.getUsersBlockListsByIds === 'function'
+      ? await dbAdapter.getUsersBlockListsByIds(userIds)
+      : (typeof dbAdapter.getUsersByIds === 'function'
+        ? await dbAdapter.getUsersByIds(userIds)
+        : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId))));
+    return new Map(
+      (users || [])
+        .filter(Boolean)
+        .map((user) => [Number(user.id), user]),
+    );
+  }
 
-    // フォローのタイムラインを開いている接続だけが配信対象。
-    const streamSockets = this._socketsSubscribedToStream('following');
+  _serializeTimelinePostEvent(fields) {
+    try {
+      // 同一イベントを全受信者へ送るため、JSON化は配信ごとに一度だけ行う。
+      return JSON.stringify({ type: 'timeline_post', ...fields });
+    } catch (error) {
+      console.warn('[realtime] Timeline event serialization failed:', error.message);
+      return null;
+    }
+  }
+
+  _deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent) {
+    const authorBlocks = getBlockedUserIds(usersById.get(authorId));
+    const socketsByUserId = this._socketsByUserId(streamSockets);
+    let deliveredCount = 0;
+    for (const recipientId of recipientIds) {
+      const recipient = usersById.get(recipientId);
+      if (!recipient) continue;
+      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
+        continue;
+      }
+      for (const socket of socketsByUserId.get(recipientId) || []) {
+        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
+          deliveredCount += 1;
+        }
+      }
+    }
+    return deliveredCount;
+  }
+
+  // 'following' ストリームの宛先。フォロー関係の取得に失敗したら null を返す。
+  async _followingStreamRecipients(authorId, dbAdapter, streamSockets) {
     const connectedUserIds = [...new Set(
       streamSockets
         .map((socket) => this.userIdBySocket.get(socket))
         .filter((userId) => Number.isInteger(userId) && userId !== authorId),
     )];
-    if (connectedUserIds.length === 0) return 0;
+    if (connectedUserIds.length === 0) return [];
 
     let recipientIds = [];
     try {
@@ -823,65 +869,54 @@ class ConnectionManager {
       }
     } catch (error) {
       console.warn('[realtime] Failed to determine post recipients:', error.message);
+      return null;
+    }
+
+    return [...new Set(recipientIds)].filter((recipientId) =>
+      this.connectionsByUser.has(recipientId),
+    );
+  }
+
+  _allStreamRecipients(authorId, streamSockets) {
+    return [...new Set(
+      streamSockets
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
+    )];
+  }
+
+  async publishPostToFollowers(authorUserId, dbAdapter, post) {
+    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
+      return 0;
+    }
+    const postId = Number(post && typeof post === 'object' ? post.id : post);
+    const authorId = Number(authorUserId);
+    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1 || !dbAdapter) {
       return 0;
     }
 
-    recipientIds = [...new Set(recipientIds)].filter((recipientId) =>
-      this.connectionsByUser.has(recipientId),
-    );
-    if (recipientIds.length === 0) return 0;
+    // フォローのタイムラインを開いている接続だけが配信対象。
+    const streamSockets = this._socketsSubscribedToStream('following');
+    const recipientIds = await this._followingStreamRecipients(authorId, dbAdapter, streamSockets);
+    if (!recipientIds || recipientIds.length === 0) return 0;
 
-    // フォロー関係と同じく、ブロック判定に必要なユーザー情報も一括取得する。
-    let usersById = new Map();
+    let usersById;
     try {
-      const userIds = [authorId, ...recipientIds];
-      const users = typeof dbAdapter.getUsersBlockListsByIds === 'function'
-        ? await dbAdapter.getUsersBlockListsByIds(userIds)
-        : (typeof dbAdapter.getUsersByIds === 'function'
-          ? await dbAdapter.getUsersByIds(userIds)
-          : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId))));
-      usersById = new Map(
-        (users || [])
-          .filter(Boolean)
-          .map((user) => [Number(user.id), user]),
-      );
+      usersById = await this._loadBlockListUsersById(dbAdapter, [authorId, ...recipientIds]);
     } catch (error) {
       console.warn('[realtime] Failed to load post recipient visibility:', error.message);
       return 0;
     }
 
-    const authorBlocks = getBlockedUserIds(usersById.get(authorId));
-    let serializedEvent;
-    try {
-      // 同一イベントを全受信者へ送るため、JSON化は配信ごとに一度だけ行う。
-      serializedEvent = JSON.stringify({
-        type: 'timeline_post',
-        timeline: 'following',
-        stream: 'following',
-        author_id: authorId,
-        post_id: Number(postId),
-      });
-    } catch (error) {
-      console.warn('[realtime] Timeline event serialization failed:', error.message);
-      return 0;
-    }
+    const serializedEvent = this._serializeTimelinePostEvent({
+      timeline: 'following',
+      stream: 'following',
+      author_id: authorId,
+      post_id: Number(postId),
+    });
+    if (serializedEvent == null) return 0;
 
-    const socketsByUserId = this._socketsByUserId(streamSockets);
-    let deliveredCount = 0;
-    for (const recipientId of recipientIds) {
-      const recipient = usersById.get(recipientId);
-      if (!recipient) continue;
-      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
-        continue;
-      }
-      for (const socket of socketsByUserId.get(recipientId) || []) {
-        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
-          deliveredCount += 1;
-        }
-      }
-    }
-
-    return deliveredCount;
+    return this._deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent);
   }
 
   /** 全体タイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
@@ -896,61 +931,86 @@ class ConnectionManager {
     }
 
     const streamSockets = this._socketsSubscribedToStream('all');
-    const recipientIds = [...new Set(
-      streamSockets
-        .map((socket) => this.userIdBySocket.get(socket))
-        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
-    )];
+    const recipientIds = this._allStreamRecipients(authorId, streamSockets);
     if (recipientIds.length === 0) return 0;
 
-    let usersById = new Map();
+    let usersById;
     try {
-      const userIds = [authorId, ...recipientIds];
-      const users = typeof dbAdapter.getUsersBlockListsByIds === 'function'
-        ? await dbAdapter.getUsersBlockListsByIds(userIds)
-        : (typeof dbAdapter.getUsersByIds === 'function'
-          ? await dbAdapter.getUsersByIds(userIds)
-          : await Promise.all(userIds.map((userId) => dbAdapter.getUserById(userId))));
-      usersById = new Map(
-        (users || [])
-          .filter(Boolean)
-          .map((user) => [Number(user.id), user]),
-      );
+      usersById = await this._loadBlockListUsersById(dbAdapter, [authorId, ...recipientIds]);
     } catch (error) {
       console.warn('[realtime] Failed to load post recipient visibility:', error.message);
       return 0;
     }
 
-    const authorBlocks = getBlockedUserIds(usersById.get(authorId));
-    let serializedEvent;
+    const serializedEvent = this._serializeTimelinePostEvent({
+      timeline: 'all',
+      stream: 'all',
+      author_id: authorId,
+      post_id: Number(postId),
+    });
+    if (serializedEvent == null) return 0;
+
+    return this._deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent);
+  }
+
+  /**
+   * 'following' と 'all' の両ストリームへまとめて配信する。
+   * ブロック判定のユーザー取得は両ストリームの宛先を合わせて一度だけ行う。
+   */
+  async publishPostToTimelineStreams(authorUserId, dbAdapter, post) {
+    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
+      return 0;
+    }
+    const postId = Number(post && typeof post === 'object' ? post.id : post);
+    const authorId = Number(authorUserId);
+    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1 || !dbAdapter) {
+      return 0;
+    }
+
+    const followingSockets = this._socketsSubscribedToStream('following');
+    const followingRecipientIds = await this._followingStreamRecipients(authorId, dbAdapter, followingSockets);
+    const allSockets = this._socketsSubscribedToStream('all');
+    const allRecipientIds = this._allStreamRecipients(authorId, allSockets);
+    const hasFollowing = Array.isArray(followingRecipientIds) && followingRecipientIds.length > 0;
+    const hasAll = allRecipientIds.length > 0;
+    if (!hasFollowing && !hasAll) return 0;
+
+    let usersById;
     try {
-      serializedEvent = JSON.stringify({
-        type: 'timeline_post',
+      const userIds = [...new Set([
+        authorId,
+        ...(hasFollowing ? followingRecipientIds : []),
+        ...allRecipientIds,
+      ])];
+      usersById = await this._loadBlockListUsersById(dbAdapter, userIds);
+    } catch (error) {
+      console.warn('[realtime] Failed to load post recipient visibility:', error.message);
+      return 0;
+    }
+
+    let deliveredCount = 0;
+    if (hasFollowing) {
+      const serializedEvent = this._serializeTimelinePostEvent({
+        timeline: 'following',
+        stream: 'following',
+        author_id: authorId,
+        post_id: Number(postId),
+      });
+      if (serializedEvent != null) {
+        deliveredCount += this._deliverTimelinePost(followingSockets, followingRecipientIds, usersById, authorId, serializedEvent);
+      }
+    }
+    if (hasAll) {
+      const serializedEvent = this._serializeTimelinePostEvent({
         timeline: 'all',
         stream: 'all',
         author_id: authorId,
         post_id: Number(postId),
       });
-    } catch (error) {
-      console.warn('[realtime] Timeline event serialization failed:', error.message);
-      return 0;
-    }
-
-    const socketsByUserId = this._socketsByUserId(streamSockets);
-    let deliveredCount = 0;
-    for (const recipientId of recipientIds) {
-      const recipient = usersById.get(recipientId);
-      if (!recipient) continue;
-      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
-        continue;
-      }
-      for (const socket of socketsByUserId.get(recipientId) || []) {
-        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
-          deliveredCount += 1;
-        }
+      if (serializedEvent != null) {
+        deliveredCount += this._deliverTimelinePost(allSockets, allRecipientIds, usersById, authorId, serializedEvent);
       }
     }
-
     return deliveredCount;
   }
 

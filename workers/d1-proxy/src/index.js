@@ -2053,7 +2053,7 @@ export default {
 				let query;
 				let bindings;
 				if (decodedCursor) {
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block
 						 FROM users
 						 WHERE id > ? AND (
 						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
@@ -2066,7 +2066,7 @@ export default {
 					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
 				} else {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block
 						 FROM users
 						 WHERE LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'

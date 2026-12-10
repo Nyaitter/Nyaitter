@@ -336,7 +336,12 @@ class CallService {
     }
 
     publish(key, event) {
-        for (const entry of this.rooms.get(key)?.values() || []) this.send(entry.socket, { ...event, room: key });
+        const room = this.rooms.get(key);
+        if (!room || room.size === 0) return;
+        const serialized = JSON.stringify({ ...event, room: key });
+        for (const entry of room.values()) {
+            if (entry.socket.readyState === 1 && entry.socket.bufferedAmount < 1024 * 1024) entry.socket.send(serialized);
+        }
     }
 
     async publishRoster(key) {

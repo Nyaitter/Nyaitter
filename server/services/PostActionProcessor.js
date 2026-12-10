@@ -192,11 +192,15 @@ async function publishNewTimelinePost(context, post) {
         context.realtime.publishPostToGroupStream(groupId, post.userId, post);
       }
     } else {
-      if (context.realtime.publishPostToFollowers) {
-        await context.realtime.publishPostToFollowers(post.userId, context.db, post);
-      }
-      if (context.realtime.publishPostToAllStream) {
-        await context.realtime.publishPostToAllStream(post.userId, context.db, post);
+      if (context.realtime.publishPostToTimelineStreams) {
+        await context.realtime.publishPostToTimelineStreams(post.userId, context.db, post);
+      } else {
+        if (context.realtime.publishPostToFollowers) {
+          await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+        }
+        if (context.realtime.publishPostToAllStream) {
+          await context.realtime.publishPostToAllStream(post.userId, context.db, post);
+        }
       }
       if (context.realtime.publishPostToForyouStream) {
         await context.realtime.publishPostToForyouStream(post.userId, context.db, post);

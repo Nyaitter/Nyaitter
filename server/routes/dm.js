@@ -1,7 +1,7 @@
 const api = require('../utils/ApiRegistry');
 const crypto = require('crypto');
 const { requireAuth } = require('../middleware/auth');
-const { hasBlockRelationship } = require('../utils/blockRelationship');
+const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
 const { buildMemberRanker } = require('../services/UserRecommendationService');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
@@ -58,15 +58,26 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 		}
 		blockedUserIds = await getBlockedDmMemberIds(db, senderId, [...recipientIds], usersById);
 	}
-	for (const userId of new Set((userIds || []).map(Number))) {
-		if (!Number.isInteger(userId) || userId < 0) continue;
-		if (blockedUserIds.has(userId)) {
-			continue;
-		}
+	const deliverableIds = [...new Set((userIds || []).map(Number))]
+		.filter((userId) => Number.isInteger(userId) && userId >= 0 && !blockedUserIds.has(userId));
+	if (typeof realtime.sendToUsers === 'function') {
 		try {
-			realtime.publishDmMessage(userId, dmId, message, sender);
+			realtime.sendToUsers(deliverableIds, {
+				type: 'dm_message',
+				dm_id: String(dmId),
+				message,
+				...(sender ? { sender } : {}),
+			});
 		} catch (error) {
 			console.warn('[dm] message realtime delivery failed:', error.message);
+		}
+	} else {
+		for (const userId of deliverableIds) {
+			try {
+				realtime.publishDmMessage(userId, dmId, message, sender);
+			} catch (error) {
+				console.warn('[dm] message realtime delivery failed:', error.message);
+			}
 		}
 	}
 
@@ -101,8 +112,21 @@ async function publishDmReadEvent(req, userIds, dmId, readerId) {
 	const realtime = req.app.locals.realtime;
 	if (!realtime) return;
 
-	for (const userId of new Set((userIds || []).map(Number))) {
-		if (!Number.isInteger(userId) || userId < 0) continue;
+	const recipientIds = [...new Set((userIds || []).map(Number))]
+		.filter((userId) => Number.isInteger(userId) && userId >= 0);
+	if (typeof realtime.sendToUsers === 'function') {
+		try {
+			realtime.sendToUsers(recipientIds, {
+				type: 'dm_read',
+				dm_id: String(dmId),
+				reader_id: Number(readerId),
+			});
+		} catch (error) {
+			console.warn('[dm] read realtime delivery failed:', error.message);
+		}
+		return;
+	}
+	for (const userId of recipientIds) {
 		try {
 			if (typeof realtime.publishDmRead === 'function') {
 				realtime.publishDmRead(userId, dmId, readerId);
@@ -519,6 +543,7 @@ async function findDirectDmBetweenUsers(db, userId, otherUserId) {
 async function getBlockedDmMemberIds(db, userId, memberIds, usersById = null) {
 	const blockedMemberIds = new Set();
 	const userCache = usersById instanceof Map ? usersById : null;
+	const uncachedIds = [];
 	for (const memberId of new Set((memberIds || []).map(Number))) {
 		if (memberId === Number(userId)) continue;
 		if (userCache && userCache.has(Number(userId)) && userCache.has(memberId)) {
@@ -527,8 +552,11 @@ async function getBlockedDmMemberIds(db, userId, memberIds, usersById = null) {
 			if (userBlocksMember || memberBlocksUser) blockedMemberIds.add(memberId);
 			continue;
 		}
-		// 一括取得が部分結果の場合は、欠けた相手をブロックなしとみなさず個別に確認する。
-		if (await hasBlockRelationship(db, userId, memberId)) {
+		// 一括取得が部分結果の場合は、欠けた相手をブロックなしとみなさず確認する。
+		uncachedIds.push(memberId);
+	}
+	if (uncachedIds.length > 0) {
+		for (const memberId of await findBlockedTargetIds(db, userId, uncachedIds)) {
 			blockedMemberIds.add(memberId);
 		}
 	}
@@ -1502,13 +1530,18 @@ router.patch({
 			return res.status(500).json({ error: 'メッセージ編集に失敗しました' });
 		}
 		const blocked = await getBlockedDmMemberIds(db, userId, result.member);
-		for (const memberId of result.member) {
-			if (blocked.has(Number(memberId))) continue;
-			try {
-				req.app.locals.realtime?.sendToUser(Number(memberId), { type: 'dm_message_edited', dm_id: String(dmId), message: result.message });
-			} catch (error) {
-				console.warn('[dm] edit realtime delivery failed:', error.message);
+		const recipientIds = result.member.map(Number).filter((memberId) => !blocked.has(memberId));
+		const realtime = req.app.locals.realtime;
+		try {
+			if (typeof realtime?.sendToUsers === 'function') {
+				realtime.sendToUsers(recipientIds, { type: 'dm_message_edited', dm_id: String(dmId), message: result.message });
+			} else {
+				for (const memberId of recipientIds) {
+					realtime?.sendToUser(memberId, { type: 'dm_message_edited', dm_id: String(dmId), message: result.message });
+				}
 			}
+		} catch (error) {
+			console.warn('[dm] edit realtime delivery failed:', error.message);
 		}
 		return res.json({ success: true, message: result.message });
 	} catch (error) {

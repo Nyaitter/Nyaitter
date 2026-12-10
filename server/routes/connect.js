@@ -121,13 +121,19 @@ async function listAllConnectParticipants(db, instanceId) {
 
 function notifyParticipants(req, instanceId, event, exceptUserId = null) {
   const realtime = req.app.locals.realtime;
-  if (!realtime?.sendToUser) return;
+  if (!realtime?.sendToUser && !realtime?.sendToUsers) return;
   listAllConnectParticipants(getDb(req), instanceId)
     .then((participants) => {
+      const userIds = [];
       for (const participant of participants || []) {
         const userId = Number(participant.userId ?? participant.user_id);
         if (!Number.isInteger(userId) || userId === Number(exceptUserId)) continue;
-        realtime.sendToUser(userId, event);
+        userIds.push(userId);
+      }
+      if (typeof realtime.sendToUsers === 'function') {
+        realtime.sendToUsers(userIds, event);
+      } else {
+        for (const userId of userIds) realtime.sendToUser(userId, event);
       }
     })
     .catch(() => {});

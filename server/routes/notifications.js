@@ -106,11 +106,11 @@ function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
 }
 
-async function publishNotificationUnreadCount(req, userId) {
+async function publishNotificationUnreadCount(req, userId, knownUnreadCount = null) {
 	const realtime = req.app.locals.realtime;
 	if (!realtime) return;
 	try {
-		await realtime.publishNotificationUnreadCount(userId, getDbAdapter(req));
+		await realtime.publishNotificationUnreadCount(userId, getDbAdapter(req), knownUnreadCount);
 	} catch (error) {
 		console.warn('[notifications] unread realtime delivery failed:', error.message);
 	}
@@ -250,7 +250,7 @@ router.put({
 		}
 		await db.markNotificationAsRead(notificationId);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
-		await publishNotificationUnreadCount(req, userId);
+		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, notification_unread_count: unreadCount });
 	} catch (err) {
 		console.error('[notifications] mark read error:', err);
@@ -284,7 +284,7 @@ router.put({
 		}
 		await db.markNotificationAsClicked(notificationId);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
-		await publishNotificationUnreadCount(req, userId);
+		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, read: true, clicked: true, notification_unread_count: unreadCount });
 	} catch (err) {
 		console.error('[notifications] mark clicked error:', err);
@@ -342,7 +342,7 @@ router.put({
 			await db.markNotificationsAsReadByPostId(userId, postId);
 		}
 		const unreadCount = await db.getUnreadNotificationCount(userId);
-		await publishNotificationUnreadCount(req, userId);
+		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, notification_unread_count: unreadCount });
 	} catch (err) {
 		console.error('[notifications] mark read by post error:', err);
@@ -361,7 +361,7 @@ router.put({
 	try {
 		await db.markAllNotificationsAsRead(userId);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
-		await publishNotificationUnreadCount(req, userId);
+		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, notification_unread_count: unreadCount });
 	} catch (err) {
 		console.error('[notifications] mark all read error:', err);
@@ -380,7 +380,7 @@ router.put({
 	try {
 		await db.markAllNotificationsAsClicked(userId);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
-		await publishNotificationUnreadCount(req, userId);
+		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, notification_unread_count: unreadCount });
 	} catch (err) {
 		console.error('[notifications] mark all clicked error:', err);
