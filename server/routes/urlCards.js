@@ -29,7 +29,12 @@ router.get({
     knownViewer,
     publicUrl,
   });
-  res.set('Cache-Control', 'public, max-age=60');
+  // 投稿カードは閲覧者ごとに内容が変わるため、共有キャッシュに載せない。
+  if (req.user || card?.type === 'nyaitter_post') {
+    res.set('Cache-Control', 'private, no-store');
+  } else {
+    res.set('Cache-Control', 'public, max-age=60');
+  }
   res.json({ card });
 });
 

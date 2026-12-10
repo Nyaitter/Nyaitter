@@ -19,3 +19,23 @@ test('ゲストセッションは作成・取得・失効が従来どおり動�
   assert.equal(getGuestCallSession('unknown-token'), null);
   revokeGuestCallSession(second.token);
 });
+
+test('ゲストセッションの保持総数には上限がある', () => {
+  const tokens = [];
+  try {
+    let rejected = false;
+    for (let i = 0; i < 10001; i += 1) {
+      try {
+        tokens.push(createGuestCallSession('stage-cap').token);
+      } catch (error) {
+        assert.equal(error.statusCode, 429);
+        rejected = true;
+        break;
+      }
+    }
+    assert.equal(rejected, true);
+    assert.ok(tokens.length <= 10000);
+  } finally {
+    for (const token of tokens) revokeGuestCallSession(token);
+  }
+});

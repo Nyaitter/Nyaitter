@@ -5,6 +5,7 @@ const config = require('../config');
 
 const SESSION_TTL_MS = config.limits.guestCallSessionTtlMs;
 const sessions = new Map();
+const MAX_GUEST_SESSIONS = 10000;
 
 function prune(now = Date.now()) {
     // 有効期間は全セッション共通のため、期限は挿入順に並ぶ。
@@ -17,6 +18,9 @@ function prune(now = Date.now()) {
 
 function createGuestCallSession(stageId) {
     prune();
+    if (sessions.size >= MAX_GUEST_SESSIONS) {
+        throw Object.assign(new Error('ゲスト参加が混み合っています。しばらく待ってから再度お試しください。'), { statusCode: 429 });
+    }
     const token = crypto.randomBytes(32).toString('base64url');
     const guestId = `guest:${crypto.randomUUID()}`;
     const expiresAt = Date.now() + SESSION_TTL_MS;
