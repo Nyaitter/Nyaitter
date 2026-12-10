@@ -23,7 +23,7 @@ const {
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
-const { listOwnedImposters } = require('../services/ImposterService');
+const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const {
 	createNotificationIfAllowed,
@@ -43,6 +43,10 @@ const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
+// ブロック一覧はユーザー行にまとめて保存されるため総量に上限を置き、
+// 確認から保存までをユーザー単位で直列化して同時更新で超えないようにする。
+const MAX_BLOCKED_USERS = 10000;
+const runBlockUpdateSerialized = createKeyedLock();
 const accountOperationLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const adminActionLimiter = createRateLimiter(config.rateLimit.reportAction);
@@ -232,6 +236,7 @@ const ICON_MAX_DIMENSION = config.limits.iconMaxDimension;
 const ICON_CACHE_LIMIT = 24 * 1024 * 1024;
 const STORED_ICON_CACHE_TTL_MS = 60 * 60 * 1000;
 const iconVariantCache = new Map();
+const pendingIconLoads = new Map();
 let iconVariantCacheBytes = 0;
 
 function iconCacheGet(key) {
@@ -299,13 +304,30 @@ async function sendStoredIcon(req, res, fileId) {
 	const cachedEntry = iconCacheGet(fileId);
 	if (cachedEntry && cachedEntry.expiresAt > Date.now()) return sendEntry(cachedEntry);
 
+	// 同じアイコンへの同時ミスはストレージ読み込みと縮小を1回に集約する。
+	const pending = pendingIconLoads.get(fileId);
+	if (pending) {
+		const entry = await pending;
+		return entry ? sendEntry(entry) : false;
+	}
+	const loadPromise = loadStoredIconEntry(req, fileId);
+	pendingIconLoads.set(fileId, loadPromise);
+	try {
+		const entry = await loadPromise;
+		return entry ? sendEntry(entry) : false;
+	} finally {
+		if (pendingIconLoads.get(fileId) === loadPromise) pendingIconLoads.delete(fileId);
+	}
+}
+
+async function loadStoredIconEntry(req, fileId) {
 	const storage = getStorageAdapter(req);
-	if (!storage || typeof storage.read !== 'function') return false;
+	if (!storage || typeof storage.read !== 'function') return null;
 	try {
 		const file = await storage.read(fileId);
 		const contentType = String(file?.contentType || '').split(';', 1)[0].trim().toLowerCase();
 		const buffer = Buffer.isBuffer(file?.buffer) ? file.buffer : Buffer.from(file?.buffer || '');
-		if (!contentType.startsWith('image/') || buffer.length === 0) return false;
+		if (!contentType.startsWith('image/') || buffer.length === 0) return null;
 		let outgoing = buffer;
 		if (contentType !== 'image/gif' && contentType !== 'image/svg+xml') {
 			try {
@@ -322,10 +344,10 @@ async function sendStoredIcon(req, res, fileId) {
 			expiresAt: Date.now() + STORED_ICON_CACHE_TTL_MS,
 		};
 		iconCacheSet(fileId, entry);
-		return sendEntry(entry);
+		return entry;
 	} catch (error) {
 		console.warn('[users/icon] stored icon read failed:', error.message);
-		return false;
+		return null;
 	}
 }
 
@@ -539,8 +561,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			users: slice.map((user) => serializeUserCard(user, getPublicUrl(req), {
 				includeSearchExclusion: Boolean(req.user?.admin),
@@ -609,20 +633,22 @@ router.get({
 	const db = getDbAdapter(req);
 	const rawParam = String(req.params.userId || '').trim();
 	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+	let userByHandle = null;
 
 	if (userId === null) {
 		if (!rawParam) {
 			return res.status(400).json({ error: 'Invalid user id' });
 		}
-		const byHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
-		if (!byHandle) {
+		// ハンドルで引いた行はそのままプロフィールの対象行なので、IDで引き直さない。
+		userByHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
+		if (!userByHandle) {
 			return res.status(404).json({ error: 'User not found' });
 		}
-		userId = byHandle.id;
+		userId = userByHandle.id;
 	}
 
 	try {
-		const user = await db.getUserById(userId);
+		const user = userByHandle || await db.getUserById(userId);
 		if (!user) {
 			return res.status(404).json({ error: 'User not found' });
 		}
@@ -656,29 +682,29 @@ router.get({
 		const viewerId = req.user ? req.user.id : null;
 		let groups = [];
 		let groupsTotal = 0;
-		let targetGroups = null;
 
+		// グループ一覧とプロフィール本体は独立しているため重ねる。
+		// 本人のバッジ取得も Promise のまま渡し、本体の統計取得と重ねる。
+		const profilePromise = (async () => {
+			const targetGroups = viewerId != null && viewerId === userId
+				? fetchSelfBadgeGroups(db, userId)
+				: null;
+			return serializePublicProfile(
+				db,
+				user,
+				viewerId,
+				getPublicUrl(req),
+				req.user?.visibilityUser || req.user || null,
+				targetGroups,
+			);
+		})();
+		profilePromise.catch(() => {});
 		if (viewerId != null) {
-			if (viewerId === userId) {
-				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
-				groups = page.groups;
-				groupsTotal = page.total;
-				targetGroups = await fetchSelfBadgeGroups(db, userId);
-			} else {
-				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
-				groups = page.groups;
-				groupsTotal = page.total;
-			}
+			const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+			groups = page.groups;
+			groupsTotal = page.total;
 		}
-
-		const profile = await serializePublicProfile(
-			db,
-			user,
-			viewerId,
-			getPublicUrl(req),
-			req.user?.visibilityUser || req.user || null,
-			targetGroups,
-		);
+		const profile = await profilePromise;
 		res.json({ user: { ...profile, groups, groups_total: groupsTotal, groups_has_more: groups.length < groupsTotal } });
 	} catch (err) {
 		console.error('[users] profile error:', err);
@@ -694,21 +720,23 @@ router.get({
 	const db = getDbAdapter(req);
 	const rawParam = String(req.params.userId || '').trim();
 	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+	let userExists = false;
 
 	if (userId === null) {
 		if (!rawParam) {
 			return res.status(400).json({ error: 'Invalid user id' });
 		}
+		// ハンドルで引けた時点で存在は確定するので、IDで引き直さない。
 		const byHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
 		if (!byHandle) {
 			return res.status(404).json({ error: 'User not found' });
 		}
 		userId = byHandle.id;
+		userExists = true;
 	}
 
 	try {
-		const user = await db.getUserById(userId);
-		if (!user) {
+		if (!userExists && !await db.getUserById(userId)) {
 			return res.status(404).json({ error: 'User not found' });
 		}
 		const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || PROFILE_GROUPS_PAGE_SIZE, 100));
@@ -745,8 +773,10 @@ router.get({
 
 	try {
 		const users = await db.getUsersByIds(ids);
-		await attachGroupBadgesToUsers(db, users);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, users);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, users),
+			viewerFollowerIdSet(db, req.user?.id ?? null, users),
+		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
 			includeSearchExclusion: Boolean(req.user?.admin),
 			followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
@@ -1187,16 +1217,23 @@ router.post({
 	}
 
 	try {
-		const result = await db.toggleBlock(userId, targetUserId);
-		invalidateUserBriefCache(userId);
-		invalidateUserBriefCache(targetUserId);
-		timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
-		revalidateAuthorPostSubscriptions(req, [userId, targetUserId]);
-		res.json({
-			success: true,
-			blocked: result.blocked,
-			block: result.block,
-			user_id: targetUserId,
+		await runBlockUpdateSerialized(String(userId), async () => {
+			const current = await db.getUserById(userId);
+			const currentBlock = normalizeBlockList(current?.block, userId);
+			if (!currentBlock.includes(targetUserId) && currentBlock.length >= MAX_BLOCKED_USERS) {
+				return res.status(400).json({ error: 'ブロックできる人数の上限に達しています。' });
+			}
+			const result = await db.toggleBlock(userId, targetUserId);
+			invalidateUserBriefCache(userId);
+			invalidateUserBriefCache(targetUserId);
+			timelineCacheManager.invalidateRelationshipEntries(userId, targetUserId);
+			revalidateAuthorPostSubscriptions(req, [userId, targetUserId]);
+			return res.json({
+				success: true,
+				blocked: result.blocked,
+				block: result.block,
+				user_id: targetUserId,
+			});
 		});
 	} catch (err) {
 		if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
@@ -1326,8 +1363,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			followers: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1365,8 +1404,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			following: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1407,8 +1448,10 @@ router.get({
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;
 		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		await attachGroupBadgesToUsers(db, slice);
-		const followerIds = await viewerFollowerIdSet(db, req.user?.id ?? null, slice);
+		const [, followerIds] = await Promise.all([
+			attachGroupBadgesToUsers(db, slice),
+			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
+		]);
 		res.json({
 			friends: slice.map((u) => serializeUserCard(u, null, {
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
@@ -1568,6 +1611,24 @@ router.delete({
 		if (!started) return res.status(409).json({ error: 'アカウント削除を開始できません。' });
 		req.app.locals.realtime?.closeUser?.(req.user.id, 1012, 'Account deletion');
 		await deleteOwnedImposterAccounts(req, db, storage, req.user.id);
+		// 共同運用メンバーとして参加しているインポスターからは外し、
+		// 切り替え済みセッションも残さない。
+		for (const imposter of await listAccessibleImposters(db, req.user.id)) {
+			const metadata = getImposterMetadata(imposter);
+			if (!metadata || metadata.parent_id === Number(req.user.id)) continue;
+			if (!metadata.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
+			await db.updateUserProfile(imposter.id, {
+				settings: {
+					...(imposter.settings || {}),
+					imposter: toImposterSettings(
+						metadata.parent_id,
+						metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
+					),
+				},
+			});
+			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member account deletion');
+			await db.invalidateAllSessions(imposter.id);
+		}
 		const attachmentKeys = await db.getAccountAttachmentKeys(req.user.id);
 		await db.invalidateAllSessions(req.user.id);
 		const deleted = await db.deleteAccount(req.user.id);
@@ -1590,11 +1651,14 @@ router.put({
 	summary: '自分のプロフィールの更新',
 	auth: 'required',
 }, requireAuth, profileUpdateLimiter, (req, res) => {
+	const run = () => (req.body?.block !== undefined
+		? runBlockUpdateSerialized(String(req.user.id), () => updateOwnProfile(req, res))
+		: updateOwnProfile(req, res));
 	const handleKey = req.body?.handle_id !== undefined ? normalizeHandleId(req.body.handle_id) : null;
 	if (handleKey !== null) {
-		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), () => updateOwnProfile(req, res));
+		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), run);
 	}
-	return updateOwnProfile(req, res);
+	return run();
 });
 
 async function updateOwnProfile(req, res) {
@@ -1666,6 +1730,30 @@ async function updateOwnProfile(req, res) {
 			if (current?.settings?.reject_unknown_login !== undefined) nextSettings.reject_unknown_login = current.settings.reject_unknown_login;
 			else delete nextSettings.reject_unknown_login;
 		}
+		// マージで未知キーを積み重ねて保存量を際限なく増やせないよう、
+		// 設定全体の大きさに上限を置く。上限を超えた保存済み設定は、
+		// 増やさない更新だけを通す。
+		const nextSettingsBytes = Buffer.byteLength(JSON.stringify(nextSettings));
+		const currentSettingsBytes = Buffer.byteLength(JSON.stringify(current?.settings || {}));
+		if (nextSettingsBytes > config.limits.userSettingsBytes && nextSettingsBytes > currentSettingsBytes) {
+			errors.push('設定が大きすぎます');
+		}
+	}
+	let nextBlock;
+	if (block !== undefined) {
+		if (!Array.isArray(block)) {
+			errors.push('ブロック一覧の指定が正しくありません');
+		} else {
+			nextBlock = normalizeBlockList(block, userId);
+			if (nextBlock.length > MAX_BLOCKED_USERS) {
+				const current = await db.getUserById(userId);
+				const currentLength = normalizeBlockList(current?.block, userId).length;
+				// 上限を超えた保存済み一覧は、増やさない更新だけを通す。
+				if (nextBlock.length > currentLength) {
+					errors.push('ブロックできる人数の上限に達しています。');
+				}
+			}
+		}
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
@@ -1684,7 +1772,7 @@ async function updateOwnProfile(req, res) {
 			icon_data,
 			handle_id: nextHandleId,
 			settings: nextSettings,
-			block,
+			block: nextBlock,
 		});
 		if (!updated) {
 			return res.status(404).json({ error: 'User not found' });
@@ -1768,6 +1856,9 @@ router.put({
 		for (const action of actions) await modLog.record(db, 'admin', req.user.id, action, 'user', userId, updated ? 'success' : 'failure');
 		if (!updated) {
 			return res.status(404).json({ error: 'User not found' });
+		}
+		if (freeze) {
+			req.app.locals.realtime?.closeUser?.(userId, 1012, 'Account frozen');
 		}
 		invalidateUserBriefCache(userId);
 		updateUserBriefCache(updated, getPublicUrl(req));

@@ -279,11 +279,11 @@ router.get({
   try {
     const db = getDb(req);
     const instance = await getInstanceOrError(req);
+    const participant = await db.getConnectParticipant(instance.id, req.user.id);
     // 参加できないインスタンスは、存在しないものとして扱う。
-    if (!await canJoinConnectInstance(db, instance, req.user.id)) {
+    if (!await canJoinConnectInstance(db, instance, req.user.id, participant)) {
       throw httpError(404, 'インスタンスが見つかりません。');
     }
-    const participant = await db.getConnectParticipant(instance.id, req.user.id);
     const participants = await listAllConnectParticipants(db, instance.id);
     const users = await db.getUsersByIds(participants.map((p) => p.userId ?? p.user_id));
     await attachDisplayRanks(db, users || []);
@@ -441,7 +441,7 @@ router.post({
       if (existing && existing.role !== 'invited') {
         return { kind: 'already', participant: existing };
       }
-      await assertCanJoinConnectInstance(db, instance, req.user.id);
+      await assertCanJoinConnectInstance(db, instance, req.user.id, existing);
       const serverCap = config.limits?.connectMaxParticipants ?? 100;
       const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
       const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
@@ -525,17 +525,17 @@ router.post({
     if (targetIds.some((userId) => !usersById.has(userId))) {
       return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
     }
-    const invited = [];
-    for (const userId of targetIds) {
+    const realtime = req.app.locals.realtime;
+    const inviteResults = await Promise.all(targetIds.map(async (userId) => {
       const existing = await db.getConnectParticipant(instance.id, userId);
-      if (existing) continue;
+      if (existing) return null;
       await db.createConnectParticipant({ instanceId: instance.id, userId, role: 'invited' });
-      invited.push(userId);
-      const realtime = req.app.locals.realtime;
       if (realtime?.sendToUser) {
         realtime.sendToUser(userId, { type: 'connect_invited', instance_id: instance.id, from_user_id: req.user.id });
       }
-    }
+      return userId;
+    }));
+    const invited = inviteResults.filter((userId) => userId !== null);
     res.status(201).json({ invited });
   } catch (error) {
     errorResponse(res, error, 'invite error');

@@ -60,6 +60,10 @@ const router = api.createRouter({
 });
 const { createRateLimiter } = require('../middleware/rateLimit');
 const postWriteLimiter = createRateLimiter(config.rateLimit.postWrite);
+const { createKeyedLock } = require('../utils/keyedLock');
+// 固定投稿は1件だけ表示されるため、ピン操作をユーザー単位で直列化し、
+// 同時操作で表示されないピンが積み上がらないようにする。
+const runPinUpdateSerialized = createKeyedLock();
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate ?? config.rateLimit.postWrite);
 // トレンド系の集計も重いため、fresh 30s の間はそのまま返し、
 // fresh 超過〜stale 5min は古い値を即返して裏で1回だけ再計算する。
@@ -1325,15 +1329,21 @@ router.post({
 		const metrics = db.getPostMetricsBatch
 			? await db.getPostMetricsBatch(viewableIds, currentUserId)
 			: await Promise.all(viewableIds.map(async (postId) => {
-				const impressions = typeof db.getImpressionCounts === 'function'
-					? await db.getImpressionCounts(postId)
-					: { view: 0, reaction: 0, detail: 0 };
+				const [impressions, likeCount, starCount, replyCount, repostCount] = await Promise.all([
+					typeof db.getImpressionCounts === 'function'
+						? db.getImpressionCounts(postId)
+						: { view: 0, reaction: 0, detail: 0 },
+					db.getLikeCount ? db.getLikeCount(postId) : 0,
+					db.getStarCount ? db.getStarCount(postId) : 0,
+					db.getReplyCount ? db.getReplyCount(postId) : 0,
+					db.getRepostCount ? db.getRepostCount(postId) : 0,
+				]);
 				return {
 					post_id: postId,
-					like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
-					star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
-					reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
-					repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
+					like_count: likeCount,
+					star_count: starCount,
+					reply_count: replyCount,
+					repost_count: repostCount,
 					impression_view_count: impressions.view,
 					impression_reaction_count: impressions.reaction,
 					impression_detail_count: impressions.detail,
@@ -1731,7 +1741,10 @@ router.post({
 		}
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.hasUserLikedPost === 'function') {
-			const currentlyLiked = await db.hasUserLikedPost(userId, postId);
+			const [currentlyLiked, count] = await Promise.all([
+				db.hasUserLikedPost(userId, postId),
+				typeof db.getLikeCount === 'function' ? db.getLikeCount(postId) : 0,
+			]);
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleLike(userId, postId);
@@ -1748,7 +1761,6 @@ router.post({
 					});
 				}
 			}, req.trustPolicy);
-			const count = typeof db.getLikeCount === 'function' ? await db.getLikeCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, liked: !currentlyLiked, count: Math.max(0, count + (currentlyLiked ? -1 : 1)), updated_likes: null });
 		}
 		const result = await postService.toggleLike(userId, postId);
@@ -1816,7 +1828,10 @@ router.post({
 		}
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.hasUserStarredPost === 'function') {
-			const currentlyStarred = await db.hasUserStarredPost(userId, postId);
+			const [currentlyStarred, count] = await Promise.all([
+				db.hasUserStarredPost(userId, postId),
+				typeof db.getStarCount === 'function' ? db.getStarCount(postId) : 0,
+			]);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleStar(userId, postId);
@@ -1826,7 +1841,6 @@ router.post({
 				}
 				return result;
 			}, req.trustPolicy);
-			const count = typeof db.getStarCount === 'function' ? await db.getStarCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
 		}
 		const result = await postService.toggleStar(userId, postId);
@@ -2156,7 +2170,25 @@ router.post({
 	}
 
 	try {
-		const result = await db.togglePin(userId, postId);
+		const result = await runPinUpdateSerialized(String(userId), async () => {
+			const post = await db.getPostById(postId);
+			if (!post || Number(post.userId ?? post.user_id) !== Number(userId)) {
+				throw Object.assign(new Error('Cannot pin a post you do not own'), { statusCode: 400 });
+			}
+			// 表示中のピンを外し続けると、積み上がった旧ピンも順に現れる。
+			// 全て外してから付け直すことで、操作後は表示分だけが残る。
+			const visiblePinId = await db.getPinnedPostId(userId);
+			const wasVisible = Number(visiblePinId) === postId;
+			let currentPinId = visiblePinId;
+			const removedPinIds = new Set();
+			while (currentPinId != null && !removedPinIds.has(Number(currentPinId))) {
+				removedPinIds.add(Number(currentPinId));
+				await db.togglePin(userId, Number(currentPinId));
+				currentPinId = await db.getPinnedPostId(userId);
+			}
+			if (wasVisible) return { pinned: false };
+			return db.togglePin(userId, postId);
+		});
 		const pinId = result.pinned ? postId : null;
 		res.json({ success: true, pinned: result.pinned, pin_id: pinId });
 	} catch (err) {

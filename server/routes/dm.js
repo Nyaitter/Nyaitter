@@ -328,6 +328,7 @@ function dmState(dm) {
 
 async function buildDmPayload(db, dms, userId, { includePosts = true, messageLimit = null, messageBefore = null } = {}) {
 	const memberIds = [...new Set((dms || []).flatMap((dm) => dm.member || []))];
+	const rankMembersPromise = buildMemberRanker(db, userId, memberIds).catch(() => null);
 	let users = [];
 	let usersFetchSucceeded = true;
 	if (memberIds.length > 0) {
@@ -344,10 +345,11 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 	const usersById = usersFetchSucceeded
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
-	const rankMembers = await buildMemberRanker(db, userId, memberIds).catch(() => null);
+	const rankMembers = await rankMembersPromise;
 	const records = await Promise.all(
 		(dms || []).map(async (dm) => {
 			let source = dm;
+			let blockedMemberIds = null;
 			if (!includePosts && typeof db.getGroupDm === 'function') {
 				// 一覧では post が最新1件に切り詰められる場合があるため、ブロック関係が
 				// ある会話だけ全履歴を取得し、表示可能な件数を正確に数える。
@@ -361,12 +363,15 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 						// 全履歴が取れない場合は切り詰められたまま返す。
 					}
 				}
+				// 全履歴へ差し替えた場合は著者が増えるため判定し直す。
+				if (source === dm) blockedMemberIds = blocked;
 			}
 			return serializeGroupDm(db, source, userId, {
 				includePosts,
 				messageLimit,
 				messageBefore,
 				usersById,
+				blockedMemberIds,
 				iconMemberIds: rankMembers
 					? rankMembers((source.member || []).filter((id) => Number(id) !== Number(userId)), 3)
 					: undefined,
@@ -764,7 +769,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 	const authorIds = rawMessages.map((message) => Number(message?.userid)).filter(Number.isInteger);
 	const blockedMemberIds = providedBlockedMemberIds
 		? new Set([...providedBlockedMemberIds].map(Number))
-		: await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById && authorIds.every((id) => usersById.has(id)) ? usersById : null);
+		: await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
 	const totalRawCount = rawMessages.length;
 	const rawMessageIds = new Set(rawMessages.map((message) => message?.id));
 
@@ -998,6 +1003,7 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 
 async function buildDmWindowPayload(db, meta, userId, { messageLimit = null, messageBefore = null } = {}) {
 	const memberIds = [...new Set(meta.member || [])];
+	const rankMembersPromise = buildMemberRanker(db, userId, memberIds).catch(() => null);
 	let users = [];
 	let usersFetchSucceeded = true;
 	if (memberIds.length > 0) {
@@ -1014,7 +1020,7 @@ async function buildDmWindowPayload(db, meta, userId, { messageLimit = null, mes
 	const usersById = usersFetchSucceeded
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
-	const rankMembers = await buildMemberRanker(db, userId, memberIds).catch(() => null);
+	const rankMembers = await rankMembersPromise;
 	const record = await serializeGroupDmWindow(db, meta, userId, {
 		messageLimit,
 		messageBefore,
@@ -1077,10 +1083,13 @@ router.get({
 
 	try {
 		if (typeof db.getGroupDmUnreadCounts !== 'function') throw new Error('getGroupDmUnreadCounts unavailable');
-		const counts = await db.getGroupDmUnreadCounts(userId);
-		const visibility = typeof db.getGroupDmVisibilityDataForUser === 'function'
-			? await db.getGroupDmVisibilityDataForUser(userId)
-			: [];
+		// 未読件数と可視性データは独立しているため重ねる。
+		const [counts, visibility] = await Promise.all([
+			db.getGroupDmUnreadCounts(userId),
+			typeof db.getGroupDmVisibilityDataForUser === 'function'
+				? db.getGroupDmVisibilityDataForUser(userId)
+				: [],
+		]);
 		const visibilityById = new Map((visibility || []).map((dm) => [String(dm.id), dm]));
 		const unreadByDm = {};
 		let unreadTotal = 0;

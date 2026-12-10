@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const config = require('../config');
 
 const SPACE_VISIBILITIES = new Set(['public', 'private', 'group']);
 const SPACE_CHANNEL_KINDS = new Set(['text', 'voice']);
@@ -159,7 +160,7 @@ async function createSpaceWithDefaults(db, { ownerId, name, description = '', vi
     throw error;
   }
   const trimmedName = String(name || '').trim();
-  if (!trimmedName || trimmedName.length > 50) {
+  if (!trimmedName || trimmedName.length > config.limits.spaceNameLength) {
     const error = new Error('スペース名の長さが正しくありません。');
     error.statusCode = 400;
     throw error;

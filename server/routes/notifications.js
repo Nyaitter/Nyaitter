@@ -282,10 +282,13 @@ router.put({
 		if (Number(notification.userId ?? notification.user_id) !== Number(userId)) {
 			return res.status(403).json({ error: 'Forbidden' });
 		}
-		if (typeof db.markNotificationAsRead === 'function') {
-			await db.markNotificationAsRead(notificationId);
-		}
-		await db.markNotificationAsClicked(notificationId);
+		// 既読化とクリック済み化は別々の列の更新で独立しているため重ねる。
+		await Promise.all([
+			typeof db.markNotificationAsRead === 'function'
+				? db.markNotificationAsRead(notificationId)
+				: null,
+			db.markNotificationAsClicked(notificationId),
+		]);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
 		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, read: true, clicked: true, notification_unread_count: unreadCount });

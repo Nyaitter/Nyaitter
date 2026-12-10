@@ -166,11 +166,19 @@ router.put({
 			file: req.body,
 			id: uploadId,
 			key: uploadId,
+			folder: `attachments/${uploadUser.id}`,
 			contentType: req.headers['content-type'],
 			fileName: uploadId.split('/').pop(),
 		});
 		return res.json(result);
 	} catch (error) {
+		if (error?.code === 'STORAGE_QUOTA_EXCEEDED') {
+			return res.status(413).json({
+				error: 'ストレージの保存上限を超えるため、アップロードできません。',
+				limit_bytes: error.limitBytes,
+				used_bytes: error.usedBytes,
+			});
+		}
 		if (!error.statusCode) console.error('[uploads] direct upload error:', error);
 		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
 	}

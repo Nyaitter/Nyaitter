@@ -3391,6 +3391,40 @@ class PostgresAdapter extends DatabaseAdapter {
 		return normalizeGroupMembershipRow(rows[0] || null);
 	}
 
+	// ページ内のグループごとにメンバーシップとロールを引く代わりに1クエリで返す。
+	async getGroupMembershipStatesForUser(userId, groupIds) {
+		const ids = [...new Set((groupIds || []).map(String).filter(Boolean))];
+		const states = new Map();
+		if (ids.length === 0) return states;
+		const { rows } = await this.pool.query(
+			`SELECT gm.*, gr.id AS role_pk, gr.group_id AS role_group_id, gr.name AS role_name,
+				gr.permissions AS role_permissions, gr.is_system AS role_is_system,
+				gr.sort_order AS role_sort_order, gr.created_at AS role_created_at,
+				gr.updated_at AS role_updated_at
+			 FROM group_memberships gm
+			 LEFT JOIN group_roles gr ON gr.id = gm.role_id AND gr.group_id = gm.group_id
+			 WHERE gm.user_id = $1 AND gm.group_id = ANY($2::uuid[])`,
+			[Number(userId), ids],
+		);
+		for (const row of rows) {
+			const membership = normalizeGroupMembershipRow(row);
+			states.set(membership.groupId, {
+				membership,
+				role: row.role_pk ? normalizeGroupRoleRow({
+					id: row.role_pk,
+					group_id: row.role_group_id,
+					name: row.role_name,
+					permissions: row.role_permissions,
+					is_system: row.role_is_system,
+					sort_order: row.role_sort_order,
+					created_at: row.role_created_at,
+					updated_at: row.role_updated_at,
+				}) : null,
+			});
+		}
+		return states;
+	}
+
 	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 200));
 		const safeOffset = Math.max(0, Number(offset) || 0);
@@ -3634,11 +3668,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!decodedCursor && !clauses.some((clause) => clause.startsWith('p.id <'))) {
 			values.push(Math.max(0, Number(offset) || 0)); offsetSql = ` OFFSET $${values.length}`;
 		}
-		const { rows } = await this.pool.query(
-			`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON ${clauses.join(' AND ')}
-			 ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitIndex}${offsetSql}`,
-			values,
-		);
+		const rows = searchFilters
+			? await this._runAdvancedSearchQuery(
+				`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON ${clauses.join(' AND ')}
+				 ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitIndex}${offsetSql}`,
+				values,
+			)
+			: (await this.pool.query(
+				`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON ${clauses.join(' AND ')}
+				 ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitIndex}${offsetSql}`,
+				values,
+			)).rows;
 		const selectedRows = rows.slice(0, safeLimit);
 		const ids = selectedRows.map((row) => Number(row.id));
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
@@ -6366,6 +6406,25 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 	}
 
+	// 詳細検索は条件の組み合わせで順序走査が全件走査に化けることがある。
+	// 制限時間を超えたら順序走査を使わないプランで同じクエリを再実行する。
+	async _runAdvancedSearchQuery(sql, values) {
+		try {
+			return await this._withTransaction(async (client) => {
+				await client.query("SET LOCAL statement_timeout = '3000ms'");
+				const { rows } = await client.query(sql, values);
+				return rows;
+			});
+		} catch (error) {
+			if (error?.code !== '57014') throw error;
+			return this._withTransaction(async (client) => {
+				await client.query('SET LOCAL enable_indexscan = off');
+				const { rows } = await client.query(sql, values);
+				return rows;
+			});
+		}
+	}
+
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
 		const q = String(query || '').trim();
 		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
@@ -6410,7 +6469,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		const sql = `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`;
-		const { rows } = await this.pool.query(sql, values);
+		const rows = await this._runAdvancedSearchQuery(sql, values);
 
 		const hasMore = rows.length > normalizedLimit;
 		const slice = rows.slice(0, normalizedLimit);
@@ -6991,12 +7050,23 @@ class PostgresAdapter extends DatabaseAdapter {
 				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
 
 			const clusters = [];
+			const clusterNormLens = [];
 			for (const [tag, users] of sorted) {
+				const tagNormLen = normalizeTagString(tag).length;
 				let merged = false;
-				for (const cluster of clusters) {
+				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
+					const cluster = clusters[clusterIndex];
 					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
 					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
 					if (isBothHashtags || isBothNonHashtags) {
+						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
+						const repNormLen = clusterNormLens[clusterIndex];
+						const minLen = Math.min(repNormLen, tagNormLen);
+						const maxLen = Math.max(repNormLen, tagNormLen);
+						if (minLen / maxLen <= threshold
+							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
+							continue;
+						}
 						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
 							for (const u of users) cluster.users.add(u);
 							merged = true;
@@ -7006,6 +7076,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 				if (!merged) {
 					clusters.push({ representative: tag, users: new Set(users) });
+					clusterNormLens.push(tagNormLen);
 				}
 			}
 

@@ -3,8 +3,9 @@
 const crypto = require('crypto');
 
 class AttenCodeService {
-  constructor({ config = {} } = {}) {
+  constructor({ config = {}, maxPendingCodes = 1000 } = {}) {
     this.config = config;
+    this.maxPendingCodes = Math.max(1, Number(maxPendingCodes) || 1000);
     this.pendingCodes = new Map(); // normalizedAttenId -> { codeHash, sessionTokenHash, expiresAt, attempts, lastSentAt }
     this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
     if (this.cleanupInterval.unref) this.cleanupInterval.unref();
@@ -38,6 +39,16 @@ class AttenCodeService {
     }
   }
 
+  makeRoomForPendingCode(key) {
+    this.cleanupExpired();
+    if (this.pendingCodes.delete(key)) return;
+    while (this.pendingCodes.size >= this.maxPendingCodes) {
+      const oldestKey = this.pendingCodes.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingCodes.delete(oldestKey);
+    }
+  }
+
   generateCode(attenId, { expiryMinutes = 10, codeLength = 6 } = {}) {
     const key = this._key(attenId);
     const now = Date.now();
@@ -60,6 +71,7 @@ class AttenCodeService {
 
     const expiresAt = now + expiryMinutes * 60 * 1000;
     const sessionToken = crypto.randomBytes(32).toString('base64url');
+    this.makeRoomForPendingCode(key);
     this.pendingCodes.set(key, {
       codeHash: this.hashCode(code, key),
       sessionTokenHash: this.hashSessionToken(sessionToken),

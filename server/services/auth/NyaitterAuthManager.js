@@ -5,9 +5,14 @@ const path = require('path');
 const crypto = require('crypto');
 const config = require('../../config');
 const { getPublicUrl } = require('../../utils/nyaitterAddress');
+const { createKeyedLock } = require('../../utils/keyedLock');
 
 const DATA_DIR = path.resolve(__dirname, '../../data');
 const PENDING_STORE_FILE = path.join(DATA_DIR, 'nyaitter-auth-pending.json');
+const MAX_PENDING_REQUESTS = 2000;
+// 一覧で返る件数に合わせる。これを超えると設定画面から見えず解除もできない。
+const MAX_AUTHORIZED_APPS_PER_USER = 200;
+const runApproveSerialized = createKeyedLock();
 
 const STANDARD_SCOPES = {
   'profile:read': {
@@ -308,12 +313,42 @@ class NyaitterAuthManager {
       throw err;
     }
 
+    // 保存される項目は長さを区切る。未認証で作れるリクエストが保存先を
+    // 膨らませ続けないようにする。
+    const fieldLimits = [
+      [appId, 128, 'アプリケーションID (app_id)'],
+      [apiToken, 512, 'アプリケーションのAPIトークン (api_token)'],
+      [name, 100, 'アプリケーション名 (name)'],
+      [iconUrl ? String(iconUrl) : '', 2048, 'アイコンURL (icon_url)'],
+      [redirectUri, 2048, 'リダイレクト先URL (redirect_uri)'],
+      [state || '', 512, 'state'],
+    ];
+    for (const [value, limit, label] of fieldLimits) {
+      if (value.length > limit) {
+        const err = new Error(`${label} が長すぎます。`);
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    let redirectUrl;
     try {
-      // Validate redirectUri format
-      new URL(redirectUri);
+      redirectUrl = new URL(redirectUri);
     } catch (_) {
       const err = new Error('リダイレクト先URL (redirect_uri) の形式が無効です。');
       err.status = 400;
+      throw err;
+    }
+    // 承認後にクライアントがこのURLへ遷移するため、http(s) 以外の
+    // スキームや認証情報付きURLは受け付けない。
+    if (!['http:', 'https:'].includes(redirectUrl.protocol) || redirectUrl.username || redirectUrl.password) {
+      const err = new Error('リダイレクト先URL (redirect_uri) の形式が無効です。');
+      err.status = 400;
+      throw err;
+    }
+    if (NyaitterAuthManager.pendingRequests.size >= MAX_PENDING_REQUESTS) {
+      const err = new Error('認証リクエストが多すぎます。しばらく待ってから再度お試しください。');
+      err.status = 429;
       throw err;
     }
 
@@ -425,6 +460,10 @@ class NyaitterAuthManager {
   }
 
   async approveAuthorization(requestId, userId, grantedScopes = [], db = this.db) {
+    return runApproveSerialized(String(userId), () => this._approveAuthorization(requestId, userId, grantedScopes, db));
+  }
+
+  async _approveAuthorization(requestId, userId, grantedScopes = [], db = this.db) {
     NyaitterAuthManager._sweepExpired();
 
     const requestData = NyaitterAuthManager.pendingRequests.get(String(requestId));
@@ -466,6 +505,21 @@ class NyaitterAuthManager {
       const rawAccessToken = crypto.randomBytes(32).toString('hex');
       accessTokenHash = crypto.createHash('sha256').update(rawAccessToken).digest('hex');
       fullAccessToken = `nyauth_${accessTokenId}_${rawAccessToken}`;
+    }
+
+    // 新規の連携だけ総量を確認する。既存アプリの再承認は件数を増やさない。
+    if (db && typeof db.createAuthorizedApp === 'function'
+      && typeof db.getAuthorizedAppByUserAndAppToken === 'function'
+      && typeof db.getUserAuthorizedApps === 'function') {
+      const existingApp = await db.getAuthorizedAppByUserAndAppToken(userId, requestData.appId, requestData.appTokenHash);
+      if (!existingApp) {
+        const authorizedApps = await db.getUserAuthorizedApps(userId);
+        if (Array.isArray(authorizedApps) && authorizedApps.length >= MAX_AUTHORIZED_APPS_PER_USER) {
+          const err = new Error(`連携アプリは最大${MAX_AUTHORIZED_APPS_PER_USER}件までです。不要な連携を解除してください。`);
+          err.status = 400;
+          throw err;
+        }
+      }
     }
 
     // Upsert into authorized_apps table

@@ -132,3 +132,21 @@ test('attachDisplayRanks は settings を持つ行では利用者を再取得せ
   const context = await originalContext([1, 5, 10, 99999]);
   assert.deepEqual(profiles, context.profiles);
 });
+
+test('通知一覧のランク取得は送信者全員分で1回だけになる', async () => {
+  const { db, notifications } = await notificationFixture();
+  let profileFetches = 0;
+  const original = db.getReputationProfiles.bind(db);
+  db.getReputationProfiles = async (...args) => { profileFetches += 1; return original(...args); };
+
+  clearUserBriefCache();
+  const full = await withSdkVersion('0.2.9', () => serializeNotifications(db, notifications));
+  assert.equal(profileFetches, 1);
+  assert.ok(full[0].from.display_ranks);
+
+  profileFetches = 0;
+  clearUserBriefCache();
+  const light = await withSdkVersion('0.3.0', () => serializeNotifications(db, notifications));
+  assert.equal(profileFetches, 1);
+  assert.deepEqual(light[0].from.display_ranks, full[0].from.display_ranks);
+});

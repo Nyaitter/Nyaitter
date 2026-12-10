@@ -227,6 +227,7 @@ function getAccountRecoveryService(req) {
     db: getDbAdapter(req),
     config: config.auth,
     registry: authProviderRegistry,
+    realtime: req.app.locals.realtime || null,
   });
 }
 
@@ -243,8 +244,10 @@ async function beginProtectedLogin(req, res, user, provider = null) {
   }
 
   const protectionEnabled = isUnknownLoginProtectionEnabled(user);
-  const trusted = await db.getTrustedLoginIp(user.id, metadata.ipHash);
-  const trustedIpCount = await db.countTrustedLoginIps(user.id);
+  const [trusted, trustedIpCount] = await Promise.all([
+    db.getTrustedLoginIp(user.id, metadata.ipHash),
+    db.countTrustedLoginIps(user.id),
+  ]);
   const existingSessions = trustedIpCount === 0 ? await db.getUserSessions(user.id) : [];
 
   // 初回ログインには通知を受け取る既存端末がないため、認証済みの初回ログインIPを信頼済みにする。
@@ -970,7 +973,18 @@ router.post({
     if (typeof db.decideLoginApproval === 'function') {
       const settled = await db.decideLoginApproval(user.id, approval.id, 'deny');
       if (settled?.status === 'approved' && typeof db.invalidateSessionsByIp === 'function') {
+        let tokenHashes = [];
+        if (req.app.locals.realtime && typeof db.getUserSessions === 'function') {
+          const sessions = await db.getUserSessions(user.id).catch(() => []);
+          tokenHashes = (sessions || [])
+            .filter((session) => session.ipHash === metadata.ipHash)
+            .map((session) => session.token)
+            .filter((token) => typeof token === 'string' && token);
+        }
         await db.invalidateSessionsByIp(user.id, metadata.ipHash);
+        for (const tokenHash of tokenHashes) {
+          req.app.locals.realtime?.closeUserSession?.(user.id, tokenHash, 1012, 'Session revoked');
+        }
       }
     }
 
@@ -1278,6 +1292,8 @@ router.delete({
     await db.invalidateSession(targetToken);
   }
 
+  req.app.locals.realtime?.closeUserSession?.(req.user.id, targetToken, 1012, 'Session revoked');
+
   const currentToken = getCookieValue(req, 'nyaitter_session');
   const remaining = readRememberedAccounts(req)
     .filter((account) => SessionManager.hashToken(account.token) !== targetToken);
@@ -1322,6 +1338,10 @@ router.post({
     revokedTrust = await db.revokeTrustedLoginIp(req.user.id, target.ipHash);
     invalidated = await db.invalidateSessionsByIp(req.user.id, target.ipHash);
   }
+  for (const affectedToken of affectedTokens) {
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, affectedToken, 1012, 'Session revoked');
+  }
+
   const currentToken = getCookieValue(req, 'nyaitter_session');
   const activeRemoved = Boolean(currentToken && affectedTokens.includes(SessionManager.hashToken(currentToken)));
   setRememberedAccountsCookie(res, readRememberedAccounts(req)
@@ -1482,6 +1502,7 @@ router.delete({
 
     const sessionManager = new SessionManager({ dbAdapter: db });
     await sessionManager.invalidateSession(selected.userId, selected.token);
+    req.app.locals.realtime?.closeUserSession?.(selected.userId, SessionManager.hashToken(selected.token), 1012, 'Logged out');
 
     // 親アカウントがログアウトした場合、その親が所有するインポスターも同時にログアウトする
     const imposterIds = new Set();
@@ -1547,6 +1568,7 @@ router.post({
   const imposterIds = new Set();
   if (token && req.user?.id) {
     await sessionManager.invalidateSession(req.user.id, token);
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, SessionManager.hashToken(token), 1012, 'Logged out');
 
     // 親アカウントがログアウトした場合、その親が所有するインポスターも同時にログアウトする
     try {
@@ -1571,6 +1593,7 @@ router.post({
     ) {
       if (account.token && account.token !== token) {
         await sessionManager.invalidateSession(account.userId, account.token).catch(() => {});
+        req.app.locals.realtime?.closeUserSession?.(account.userId, SessionManager.hashToken(account.token), 1012, 'Logged out');
       }
     } else {
       remainingAccounts.push(account);
@@ -1680,6 +1703,9 @@ router.post({
       name: result.name,
     });
   } catch (err) {
+    if (Number.isInteger(err.statusCode)) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
     console.error(err);
     res.status(500).json({ error: 'Botトークンの生成に失敗しました' });
   }
@@ -1715,6 +1741,7 @@ router.delete({
   const success = await botTokenManager.revokeBotToken(userId, tokenId);
 
   if (success) {
+    req.app.locals.realtime?.closeUserSession?.(userId, `bot:${tokenId}`, 1012, 'Bot token revoked');
     res.json({ message: 'Botトークンを無効化しました' });
   } else {
     res.status(404).json({ error: 'トークンが見つかりません' });

@@ -53,3 +53,46 @@ test('Pocket の一覧は Pocket の中だけを検索語で絞り込む', async
   const other = await hub.listPocketEmojiSets(db, 2, { sort: 'latest', limit: 100, offset: 0 });
   assert.deepEqual(other.items, []);
 });
+
+test('Pocket の総量にも上限があり、繰り返し追加しても超えない', async () => {
+  const db = new InMemoryAdapter();
+  const first = Array.from({ length: hub.MAX_POCKET_SETS }, (_, i) => `set${i}`);
+  assert.equal((await hub.addPocketSets(db, 1, first)).length, hub.MAX_POCKET_SETS);
+  assert.equal(await hub.addPocketSets(db, 1, ['one-more']), null);
+  assert.equal((await hub.getPocketSetIds(db, 1)).length, hub.MAX_POCKET_SETS);
+  // 上限到達後も既に入っているセットの再追加は通る。
+  assert.equal((await hub.addPocketSets(db, 1, ['set0'])).length, hub.MAX_POCKET_SETS);
+  // 削除すれば空き分だけ追加できる。
+  await hub.removePocketSet(db, 1, 'set0');
+  assert.equal((await hub.addPocketSets(db, 1, ['one-more'])).length, hub.MAX_POCKET_SETS);
+});
+
+function theme(id, ownerId = 7) {
+  return {
+    id,
+    name: id,
+    summary: '',
+    ownerId,
+    ownerName: 'owner',
+    creditSuffix: '',
+    createdAt: 1000,
+    likedBy: [],
+    colors: {},
+  };
+}
+
+test('テーマと絵文字セットの作成総量にはユーザーごとの上限がある', async () => {
+  const db = new InMemoryAdapter();
+  for (let i = 0; i < hub.MAX_HUB_ITEMS_PER_USER; i += 1) {
+    await db.createHubTheme(theme(`t${i}`));
+    await db.createHubEmojiSet(emojiSet(`s${i}`, `s${i}`, 7));
+  }
+  assert.equal(await hub.createTheme(db, theme('one-more')), null);
+  assert.equal(await hub.createEmojiSet(db, emojiSet('one-more', 'one-more', 7)), null);
+  // 別のユーザーの作成は妨げられない。
+  assert.ok(await hub.createTheme(db, theme('other-user', 8)));
+  assert.ok(await hub.createEmojiSet(db, emojiSet('other-user', 'other-user', 8)));
+  // 削除すれば空き分だけ作成できる。
+  await hub.deleteTheme(db, 't0');
+  assert.ok(await hub.createTheme(db, theme('after-delete')));
+});

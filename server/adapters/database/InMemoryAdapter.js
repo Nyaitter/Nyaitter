@@ -2763,6 +2763,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._cloneGroupMembership(this.groupMemberships.get(this._groupMemberKey(groupId, userId)) || null);
 	}
 
+	async getGroupMembershipStatesForUser(userId, groupIds) {
+		const states = new Map();
+		for (const groupId of [...new Set((groupIds || []).map(String).filter(Boolean))]) {
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, userId));
+			if (!membership) continue;
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			states.set(groupId, {
+				membership: this._cloneGroupMembership(membership),
+				role: role && role.groupId === groupId ? this._cloneGroupRole(role) : null,
+			});
+		}
+		return states;
+	}
+
 	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
 		const userIds = this.groupMemberIdsByGroup.get(String(groupId)) || new Set();
 		const start = Math.max(0, Number(offset) || 0);
@@ -6739,12 +6753,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
 
 			const clusters = [];
+			const clusterNormLens = [];
+			const normLenOf = (value) => String(value || '').trim().toLowerCase().replace(/^[#＃]/, '').length;
 			for (const [tag, users] of sorted) {
+				const tagNormLen = normLenOf(tag);
 				let merged = false;
-				for (const cluster of clusters) {
+				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
+					const cluster = clusters[clusterIndex];
 					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
 					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
 					if (isBothHashtags || isBothNonHashtags) {
+						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
+						const repNormLen = clusterNormLens[clusterIndex];
+						const minLen = Math.min(repNormLen, tagNormLen);
+						const maxLen = Math.max(repNormLen, tagNormLen);
+						if (minLen / maxLen <= threshold
+							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
+							continue;
+						}
 						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
 							for (const u of users) cluster.users.add(u);
 							merged = true;
@@ -6754,6 +6780,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				if (!merged) {
 					clusters.push({ representative: tag, users: new Set(users) });
+					clusterNormLens.push(tagNormLen);
 				}
 			}
 

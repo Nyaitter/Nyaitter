@@ -172,3 +172,52 @@ test('ステージ作成は存在しない招待先を従来どおり400で弾�
   const { status } = await postStage(ctx, { name: 'stage', invite_ids: [999999001], speaker_ids: [] });
   assert.equal(status, 400);
 });
+
+test('stages はグループ限定と参加済み非公開を表示し、所属確認をステージごとに繰り返さない', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const group = await db.createGroup({ id: 'group-a', ownerId: owner.id, name: 'g', visibility: 'open' });
+  await db.createGroupMembership({ groupId: group.id, userId: viewer.id, status: 'active' });
+  const otherGroup = await db.createGroup({ id: 'group-b', ownerId: owner.id, name: 'g2', visibility: 'open' });
+  let seq = 0;
+  const add = async (opts) => {
+    seq += 1;
+    return db.createSpace({
+      ownerId: owner.id, name: `stage${seq}`, visibility: 'public',
+      stage_settings: JSON.stringify({ version: 1, status: 'live', speaker_ids: [], allow_guest_join: false }),
+      createdAt: new Date(BASE_TIME + seq * 1000), ...opts,
+    });
+  };
+  for (let i = 0; i < 5; i += 1) await add({ visibility: 'group', groupId: group.id });
+  for (let i = 0; i < 3; i += 1) {
+    const space = await add({ visibility: 'private' });
+    await db.createSpaceMember({ spaceId: space.id, userId: viewer.id, role: 'member' });
+  }
+  await add({ visibility: 'group', groupId: otherGroup.id });
+  await add({ visibility: 'private' });
+  let membershipCalls = 0;
+  let spaceMemberCalls = 0;
+  const originalMembership = db.getGroupMembership.bind(db);
+  const originalSpaceMember = db.getSpaceMember.bind(db);
+  db.getGroupMembership = async (...args) => { membershipCalls += 1; return originalMembership(...args); };
+  db.getSpaceMember = async (...args) => { spaceMemberCalls += 1; return originalSpaceMember(...args); };
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.use('/calls', callsRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => server.close());
+  const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/calls/stages?offset=0`, {
+    headers: { authorization: `Bearer ${session.token}` },
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+  assert.equal(body.stages.length, 8);
+  assert.equal(body.stages.filter((stage) => stage.joined).length, 3);
+  assert.equal(membershipCalls, 0, '所属グループは取得済み集合で判定する');
+  assert.equal(spaceMemberCalls, 0, '参加済みスペースは取得済み集合で判定する');
+});

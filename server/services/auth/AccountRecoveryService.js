@@ -22,11 +22,12 @@ function toTime(value) {
  * 不明な場所からのアクセス復旧を管理する。
  */
 class AccountRecoveryService {
-  constructor({ db, config, registry = defaultRegistry, logger = console } = {}) {
+  constructor({ db, config, registry = defaultRegistry, logger = console, realtime = null } = {}) {
     this.db = db;
     this.config = config || {};
     this.registry = registry;
     this.logger = logger;
+    this.realtime = realtime;
   }
 
   get recoveryConfig() {
@@ -374,7 +375,18 @@ class AccountRecoveryService {
     }
     if (typeof db.invalidateSessionsByIp === 'function') {
       try {
+        let tokenHashes = [];
+        if (this.realtime && typeof db.getUserSessions === 'function') {
+          const sessions = await db.getUserSessions(request.userId).catch(() => []);
+          tokenHashes = (sessions || [])
+            .filter((session) => session.ipHash === request.ipHash)
+            .map((session) => session.token)
+            .filter((token) => typeof token === 'string' && token);
+        }
         await db.invalidateSessionsByIp(request.userId, request.ipHash);
+        for (const tokenHash of tokenHashes) {
+          this.realtime?.closeUserSession?.(request.userId, tokenHash, 1012, 'Session revoked');
+        }
       } catch (error) {
         this.logger?.warn?.(`[account-recovery] session invalidation failed: ${error.message}`);
       }
