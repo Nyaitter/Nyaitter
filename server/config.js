@@ -843,6 +843,13 @@ const config = {
       ['limits.guestCallSessionTtlMs'],
       '720min',
     ),
+    userSettingsBytes: exactIntegerSetting(
+      'user settings bytes',
+      ['NYAITTER_LIMIT_USER_SETTINGS_BYTES'],
+      ['limits.userSettingsBytes'],
+      262144,
+      1024,
+    ),
   },
 
   cache: {
