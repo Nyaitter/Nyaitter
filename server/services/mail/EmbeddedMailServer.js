@@ -13,13 +13,39 @@ const EventEmitter = require('events');
  * 2. Outbound Direct MX Delivery (resolves recipient domain MX records and sends via SMTP)
  * 3. Mail store / history buffer for viewing & testing
  */
+const DEFAULT_MAX_MESSAGE_BYTES = 20480000;
+const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_RECIPIENTS = 100;
+const DEFAULT_MAX_CONNECTIONS = 100;
+const DEFAULT_SOCKET_TIMEOUT_MS = 120000;
+
+function positiveInteger(value, fallback) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : fallback;
+}
+
 class EmbeddedMailServer extends EventEmitter {
-  constructor({ port = 2525, host = '0.0.0.0', hostname = 'localhost', maxHistory = 200 } = {}) {
+  constructor({
+    port = 2525,
+    host = '0.0.0.0',
+    hostname = 'localhost',
+    maxHistory = 200,
+    maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES,
+    maxLineBytes = DEFAULT_MAX_LINE_BYTES,
+    maxRecipients = DEFAULT_MAX_RECIPIENTS,
+    maxConnections = DEFAULT_MAX_CONNECTIONS,
+    socketTimeoutMs = DEFAULT_SOCKET_TIMEOUT_MS,
+  } = {}) {
     super();
-    this.port = Number(port) || 2525;
+    this.port = port == null ? 2525 : Number(port);
     this.host = host || '0.0.0.0';
     this.hostname = hostname || os.hostname() || 'localhost';
     this.maxHistory = maxHistory;
+    this.maxMessageBytes = positiveInteger(maxMessageBytes, DEFAULT_MAX_MESSAGE_BYTES);
+    this.maxLineBytes = positiveInteger(maxLineBytes, DEFAULT_MAX_LINE_BYTES);
+    this.maxRecipients = positiveInteger(maxRecipients, DEFAULT_MAX_RECIPIENTS);
+    this.maxConnections = positiveInteger(maxConnections, DEFAULT_MAX_CONNECTIONS);
+    this.socketTimeoutMs = positiveInteger(socketTimeoutMs, DEFAULT_SOCKET_TIMEOUT_MS);
     this.server = null;
     this.messages = [];
     this.activeSockets = new Set();
@@ -225,21 +251,35 @@ class EmbeddedMailServer extends EventEmitter {
   }
 
   _handleConnection(socket) {
+    if (this.activeSockets.size >= this.maxConnections) {
+      socket.end('421 4.7.0 Too many connections\r\n');
+      return;
+    }
     this.activeSockets.add(socket);
     socket.setEncoding('utf8');
+    socket.setTimeout(this.socketTimeoutMs, () => socket.destroy());
 
     let state = 'COMMAND'; // COMMAND | DATA | AUTH_USER | AUTH_PASS
     let mailFrom = '';
     const rcptTo = [];
     let dataBuffer = '';
+    let dataBytes = 0;
     let buffer = '';
+    let closed = false;
 
     socket.write(`220 ${this.hostname} Nyaitter Embedded ESMTP Server ready\r\n`);
 
     socket.on('data', (chunk) => {
+      if (closed) return;
       buffer += chunk;
       const lines = buffer.split('\r\n');
       buffer = lines.pop();
+      // 改行の来ない入力を際限なく溜めない。
+      if (Buffer.byteLength(buffer, 'utf8') > this.maxLineBytes) {
+        closed = true;
+        socket.end('500 5.5.2 Line too long\r\n');
+        return;
+      }
 
       for (const line of lines) {
         if (state === 'DATA') {
@@ -257,11 +297,18 @@ class EmbeddedMailServer extends EventEmitter {
             });
             console.log(`[mail-server] Received email for ${rcptTo.join(', ')}: ${parsed.subject}`);
             dataBuffer = '';
+            dataBytes = 0;
             mailFrom = '';
             rcptTo.length = 0;
             socket.write(`250 2.0.0 Ok: queued as ${recorded.id}\r\n`);
           } else {
             const unescaped = line.startsWith('..') ? line.slice(1) : line;
+            dataBytes += Buffer.byteLength(unescaped, 'utf8') + 1;
+            if (dataBytes > this.maxMessageBytes) {
+              closed = true;
+              socket.end('552 5.3.4 Message size exceeds fixed maximum message size\r\n');
+              return;
+            }
             dataBuffer += unescaped + '\n';
           }
           continue;
@@ -281,28 +328,34 @@ class EmbeddedMailServer extends EventEmitter {
 
         const cmd = line.trim().toUpperCase();
         if (cmd.startsWith('HELO') || cmd.startsWith('EHLO')) {
-          socket.write(`250-${this.hostname}\r\n250-SIZE 20480000\r\n250-8BITMIME\r\n250-AUTH LOGIN PLAIN\r\n250 OK\r\n`);
+          socket.write(`250-${this.hostname}\r\n250-SIZE ${this.maxMessageBytes}\r\n250-8BITMIME\r\n250-AUTH LOGIN PLAIN\r\n250 OK\r\n`);
         } else if (cmd.startsWith('MAIL FROM:')) {
           const match = /<([^>]+)>/.exec(line) || /MAIL FROM:\s*(\S+)/i.exec(line);
           mailFrom = match ? match[1].trim() : '';
           rcptTo.length = 0;
           socket.write('250 2.1.0 Ok\r\n');
         } else if (cmd.startsWith('RCPT TO:')) {
-          const match = /<([^>]+)>/.exec(line) || /RCPT TO:\s*(\S+)/i.exec(line);
-          if (match) rcptTo.push(match[1].trim());
-          socket.write('250 2.1.5 Ok\r\n');
+          if (rcptTo.length >= this.maxRecipients) {
+            socket.write('452 4.5.3 Too many recipients\r\n');
+          } else {
+            const match = /<([^>]+)>/.exec(line) || /RCPT TO:\s*(\S+)/i.exec(line);
+            if (match) rcptTo.push(match[1].trim());
+            socket.write('250 2.1.5 Ok\r\n');
+          }
         } else if (cmd === 'DATA') {
           if (rcptTo.length === 0) {
             socket.write('503 5.5.1 Error: need RCPT command\r\n');
           } else {
             state = 'DATA';
             dataBuffer = '';
+            dataBytes = 0;
             socket.write('354 End data with <CR><LF>.<CR><LF>\r\n');
           }
         } else if (cmd === 'RSET') {
           mailFrom = '';
           rcptTo.length = 0;
           dataBuffer = '';
+          dataBytes = 0;
           state = 'COMMAND';
           socket.write('250 2.0.0 Ok\r\n');
         } else if (cmd === 'NOOP') {
