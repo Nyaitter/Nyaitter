@@ -89,3 +89,36 @@ test('通知は取得範囲を絞ってから著者と対象ポストを結合�
   const joinAt = captured.indexOf('LEFT JOIN users');
   assert.ok(limitAt > 0 && joinAt > limitAt);
 });
+
+test('ID指定のポスト取得は著者を結合せず分けて引く', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql, values) {
+      queries.push(sql);
+      if (sql.includes('FROM posts')) {
+        return {
+          rows: [
+            { id: 11, user_id: 2, content: '本文', view_content: '本文', attachments: [], tags: [], genres: [], created_at: '2026-01-01T00:00:00.000Z' },
+            { id: 12, user_id: 3, content: '本文2', view_content: '本文2', attachments: [], tags: [], genres: [], created_at: '2026-01-01T00:00:00.000Z' },
+          ],
+        };
+      }
+      if (sql.includes('FROM users')) {
+        assert.deepEqual(values[0], [2, 3]);
+        return {
+          rows: [
+            { id: 2, name: '著者', handle: 'author', settings: {}, block: [] },
+          ],
+        };
+      }
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  const posts = await adapter.getPostsByIds([11, 12]);
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].author.name, '著者');
+  assert.ok(!posts[1].author);
+  assert.ok(queries.every((sql) => !sql.includes('LEFT JOIN users')));
+});

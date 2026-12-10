@@ -91,30 +91,74 @@ test('グループ内詳細検索も同じフォールバックを使う', async
   assert.equal(state.indexScanDisabled, true);
 });
 
-function adapterWithSimplePlan({ failMode = 'timeout', plan = 'Bitmap Heap Scan on posts' } = {}) {
+function adapterWithSimplePlan({
+  failMode = 'timeout',
+  plan = 'Index Only Scan using idx_posts_search_ordered on posts',
+  orderedDelayMs = 0,
+  plainDelayMs = 0,
+} = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
-  const state = { settings: [], orderedSelects: 0, plainSelects: 0, explains: 0, orderedSql: [], plainSql: [] };
-  const client = {
-    async query(sql) {
-      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
-      if (sql.startsWith('EXPLAIN')) { state.explains += 1; return { rows: [{ 'QUERY PLAN': plan }] }; }
-      if (sql.startsWith('SET LOCAL')) { state.settings.push(sql); return { rows: [] }; }
-      if (sql.startsWith('SELECT')) {
-        state.orderedSelects += 1;
-        state.orderedSql.push(sql);
-        if (failMode === 'ok') return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
-        const error = new Error(failMode === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
-        error.code = failMode === 'timeout' ? '57014' : 'XX000';
-        throw error;
-      }
-      return { rows: [] };
-    },
-    release() {},
+  const state = {
+    settings: [], orderedSelects: 0, plainSelects: 0, explains: 0,
+    orderedSql: [], plainSql: [], cancels: [], releases: 0,
+  };
+  const pendingByPid = new Map();
+  let nextPid = 1000;
+  const makeClient = () => {
+    const client = {
+      processID: nextPid++,
+      async query(sql) {
+        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+        if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
+          state.settings.push(sql);
+          return { rows: [] };
+        }
+        if (sql.startsWith('SELECT')) {
+          const ordered = sql.includes('position(lower(');
+          if (ordered) {
+            state.orderedSelects += 1;
+            state.orderedSql.push(sql);
+          } else {
+            state.plainSelects += 1;
+            state.plainSql.push(sql);
+          }
+          const delayMs = ordered ? orderedDelayMs : plainDelayMs;
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, delayMs);
+            pendingByPid.set(client.processID, () => {
+              clearTimeout(timer);
+              const error = new Error('canceling statement due to user request');
+              error.code = '57014';
+              reject(error);
+            });
+          });
+          pendingByPid.delete(client.processID);
+          if (ordered && failMode !== 'ok') {
+            const error = new Error(failMode === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
+            error.code = failMode === 'timeout' ? '57014' : 'XX000';
+            throw error;
+          }
+          return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
+        }
+        return { rows: [] };
+      },
+      release() { state.releases += 1; },
+    };
+    return client;
   };
   adapter.pool = {
-    async connect() { return client; },
-    async query(sql) {
+    async connect() { return makeClient(); },
+    async query(sql, values) {
+      if (sql.startsWith('EXPLAIN')) {
+        state.explains += 1;
+        return { rows: [{ 'QUERY PLAN': plan }] };
+      }
+      if (sql.includes('pg_cancel_backend')) {
+        state.cancels.push(values[0]);
+        pendingByPid.get(values[0])?.();
+        return { rows: [{ pg_cancel_backend: true }] };
+      }
       if (sql.startsWith('SELECT')) {
         state.plainSelects += 1;
         state.plainSql.push(sql);
@@ -160,12 +204,12 @@ test('単純検索は順序走査が制限時間内に終われば再実行さ�
 });
 
 test('単純検索の順序走査は部分文字列の位置判定で照合し、通常プランはパターン照合のまま', async () => {
-  const { adapter, state } = adapterWithSimplePlan({ failMode: 'ok', plan: 'Index Scan using idx_posts_timeline_covering on posts' });
+  const { adapter, state } = adapterWithSimplePlan({ failMode: 'ok' });
   const result = await adapter.searchPostIds('ねこ', 30, 0);
   assert.deepEqual(result.ids, [7]);
   assert.equal(state.orderedSelects, 1);
   assert.equal(state.plainSelects, 0);
-  assert.ok(state.orderedSql[0].includes('position(lower($1) in lower(view_content)) > 0'));
+  assert.ok(state.orderedSql[0].includes('position(lower($1) in view_content_lower) > 0'));
   assert.ok(!state.orderedSql[0].includes('ILIKE'));
 });
 
@@ -176,4 +220,88 @@ test('単純検索のタイムアウト以外のエラーはそのまま伝播�
     (error) => error.code === 'XX000',
   );
   assert.equal(state.plainSelects, 0);
+});
+
+test('候補確認型プランでは通常プランが先に終われば順序走査を打ち切る', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 50,
+    plainDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.plainSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.cancels.length, 1);
+  // 勝った方式を再利用し、次回は通常プランだけを実行する。
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.plainSelects, 2);
+});
+
+test('候補確認型プランでは順序走査がすぐ終われば通常プランを始めない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 50,
+  });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.plainSelects, 0);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.cancels.length, 0);
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('候補確認型プランで順序走査が制限時間を超えたら通常プランの結果を返す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 20,
+  });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.cancels.length, 0);
+});
+
+test('タグ共起は期限切れでも古い結果を返しながら背景で更新する', async () => {
+  const { TagRelationsCache } = require('../../utils/relatedWords');
+  const cache = new TagRelationsCache();
+  const first = await cache.get(async () => [['ねこ', 'いぬ']]);
+  assert.ok(first.frequency.has('ねこ'));
+  cache.cached.at = Date.now() - 120000;
+  let releaseLoad;
+  const stale = await cache.get(() => new Promise((resolve) => {
+    releaseLoad = () => resolve([['とり', 'さかな']]);
+  }));
+  assert.ok(stale.frequency.has('ねこ'));
+  releaseLoad();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const refreshed = await cache.get(async () => [['うま']]);
+  assert.ok(refreshed.frequency.has('とり'));
+});
+
+test('候補確認型プランでは遅れて終わる通常プランを打ち切る', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 20,
+    plainDelayMs: 80,
+  });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.plainSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.cancels.length, 1);
 });

@@ -3614,6 +3614,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(toIsoString(fields.respondedAt ?? fields.responded_at)); sets.push(`responded_at = $${values.length}`);
 		} else if (fields.status && fields.status !== 'pending') { sets.push('responded_at = NOW()'); }
 		if (sets.length === 0) return this.getGroupInvite(inviteId);
+		if (fields.status !== undefined) {
+			// 状態ごとの一意制約があるため、同じ状態の古い行を先に落とす。
+			await this.pool.query(
+				`DELETE FROM group_invites
+				  WHERE id <> $1 AND status = $2
+				    AND (group_id, invitee_id) = (SELECT group_id, invitee_id FROM group_invites WHERE id = $1)`,
+				[String(inviteId), String(fields.status)],
+			);
+		}
 		values.push(String(inviteId));
 		const { rows } = await this.pool.query(
 			`UPDATE group_invites SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values,
@@ -3663,6 +3672,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(toIsoString(fields.reviewedAt ?? fields.reviewed_at)); sets.push(`reviewed_at = $${values.length}`);
 		} else if (fields.status && fields.status !== 'pending') { sets.push('reviewed_at = NOW()'); }
 		if (sets.length === 0) return this.getGroupJoinRequest(requestId);
+		if (fields.status !== undefined) {
+			await this.pool.query(
+				`DELETE FROM group_join_requests
+				  WHERE id <> $1 AND status = $2
+				    AND (group_id, user_id) = (SELECT group_id, user_id FROM group_join_requests WHERE id = $1)`,
+				[String(requestId), String(fields.status)],
+			);
+		}
 		values.push(String(requestId));
 		const { rows } = await this.pool.query(
 			`UPDATE group_join_requests SET ${sets.join(', ')} WHERE id = $${values.length} RETURNING *`, values,
@@ -4224,7 +4241,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rowCount) || 0;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, groupHistoryBefore, batchSize = 1000 } = {}) {
 		const limit = Math.max(1, Math.min(Math.trunc(Number(batchSize)) || 1000, 10000));
 		// translations.created_at はエポックミリ秒のため、翻訳用語だけは数値の締め切りで比較する。
 		const targets = [
@@ -4242,6 +4259,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			['logs', 'logs', 'id', 'log_time < $1', logsBefore],
 			['sessions', 'sessions', 'token', 'expires_at < $1', expiredBefore],
 			['loginApprovals', 'login_approvals', 'id', 'expires_at < $1', expiredBefore],
+			['groupInvites', 'group_invites', 'id', `status <> 'pending' AND COALESCE(responded_at, created_at) < $1`, groupHistoryBefore],
+			['groupJoinRequests', 'group_join_requests', 'id', `status <> 'pending' AND COALESCE(reviewed_at, created_at) < $1`, groupHistoryBefore],
 		];
 		const counts = {};
 		for (const [key, table, keyColumn, condition, cutoff, transformCutoff] of targets) {
@@ -4309,6 +4328,28 @@ class PostgresAdapter extends DatabaseAdapter {
 				if (deleted < limit) break;
 			}
 			counts.dmE2eSessionStates = total;
+		}
+		// 却下通知の記録は、対象ノートが消えた分だけ残さない。
+		{
+			let total = 0;
+			for (;;) {
+				const { rowCount } = await this.pool.query(
+					`DELETE FROM reputation_notice_claims
+					  WHERE notice_key IN (
+					    SELECT notice_key FROM reputation_notice_claims
+					     WHERE notice_key ~ '^note-rejected:[0-9]+$'
+					       AND NOT EXISTS (
+					             SELECT 1 FROM community_notes n
+					              WHERE n.id::bigint = substring(notice_key from 15)::bigint)
+					     LIMIT $1
+					  )`,
+					[limit],
+				);
+				const deleted = Number(rowCount) || 0;
+				total += deleted;
+				if (deleted < limit) break;
+			}
+			counts.reputationNoticeClaims = total;
 		}
 		return counts;
 	}
@@ -4944,6 +4985,47 @@ class PostgresAdapter extends DatabaseAdapter {
 		return post;
 	}
 
+	// ID 指定でポスト本体と著者を引く。著者を結合すると、取得件数が多い場合に
+	// 利用者全体を走査する結合が選ばれるため、著者は ID で分けて引く。
+	// 返す行の形は結合した場合と同じ author_* 列を持つ。
+	async _fetchPostRowsWithAuthors(postIds) {
+		const { rows } = await this.pool.query(
+			'SELECT * FROM posts WHERE id = ANY($1::int[])',
+			[postIds],
+		);
+		if (rows.length === 0) return rows;
+		const authorIds = [...new Set(rows.map((row) => Number(row.user_id))
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const authorById = new Map();
+		for (let offset = 0; offset < authorIds.length; offset += 500) {
+			const { rows: authorRows } = await this.pool.query(
+				`SELECT id, name, scid, handle, handle_id, icon_data, bio, header_image,
+				        verify, admin, settings, block, created_at, shadow
+				 FROM users WHERE id = ANY($1::int[])`,
+				[authorIds.slice(offset, offset + 500)],
+			);
+			for (const author of authorRows) authorById.set(Number(author.id), author);
+		}
+		for (const row of rows) {
+			const author = authorById.get(Number(row.user_id)) || null;
+			row.author_id = author?.id ?? null;
+			row.author_name = author?.name ?? null;
+			row.author_scid = author?.scid ?? null;
+			row.author_handle = author?.handle ?? null;
+			row.author_handle_id = author?.handle_id ?? null;
+			row.author_icon_data = author?.icon_data ?? null;
+			row.author_bio = author?.bio ?? null;
+			row.author_header_image = author?.header_image ?? null;
+			row.author_verify = author?.verify ?? null;
+			row.author_admin = author?.admin ?? null;
+			row.author_settings = author?.settings ?? null;
+			row.author_block = author?.block ?? null;
+			row.author_created_at = author?.created_at ?? null;
+			row.author_shadow = author?.shadow ?? null;
+		}
+		return rows;
+	}
+
 	async getPostsByIds(postIds) {
 		const ids = [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))];
 		if (ids.length === 0) return [];
@@ -4962,13 +5044,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		for (let offset = 0; offset < missingIds.length; offset += 500) {
-			const { rows } = await this.pool.query(
-				`SELECT p.*, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
-				 FROM posts p
-				 LEFT JOIN users u ON u.id = p.user_id
-				 WHERE p.id = ANY($1::int[])`,
-				[missingIds.slice(offset, offset + 500)],
-			);
+			const rows = await this._fetchPostRowsWithAuthors(missingIds.slice(offset, offset + 500));
 			await this._applyPostBodyArchive(rows);
 			for (const row of rows) {
 				const post = normalizePostRow(row);
@@ -5054,13 +5130,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 
 			if (uncachedIds.length > 0) {
-				const { rows } = await this.pool.query(
-					`SELECT p.*, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
-					 FROM posts p
-					 LEFT JOIN users u ON u.id = p.user_id
-					 WHERE p.id = ANY($1::int[])`,
-					[uncachedIds],
-				);
+				const rows = await this._fetchPostRowsWithAuthors(uncachedIds);
 				await this._applyPostBodyArchive(rows);
 				for (const row of rows) {
 					const post = normalizePostRow(row);
@@ -6783,9 +6853,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 単純検索の実行。候補確認型のプランは一致件数の見積もりが外れると
 	// 候補を全件確認するため、新しい順の索引走査で必要件数だけ拾う方が
 	// 速い場合がある。順序走査側は部分文字列の位置判定で照合し、
-	// パターン照合より速く判定する。短い制限時間で順序走査を試して、
-	// 超えたら通常のプランで同じ条件のクエリを実行する。
-	// 試行結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
+	// パターン照合より速く判定する。
+	// 通常プランが順序走査を選ぶ場合は順序走査だけを短い制限時間で試す。
+	// 候補確認型の場合は、希少語では通常プランが速く、候補が多い語では
+	// 順序走査が速いため、見積もりでは判別できない。順序走査を先に始め、
+	// 終わらなければ通常プランも始めて、先に終わった方を採用する。
+	// 採用結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
 	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = `${sql}\n${values.join('\n')}`;
@@ -6795,9 +6868,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			this._simpleSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
 		};
 		const runOrdered = () => this._withTransaction(async (client) => {
-			await client.query('SET LOCAL enable_bitmapscan = off');
-			await client.query('SET LOCAL enable_seqscan = off');
-			await client.query("SET LOCAL statement_timeout = '60ms'");
+			await client.query(
+				"SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '60ms'",
+			);
 			const { rows } = await client.query(orderedSql, orderedValues);
 			return rows;
 		});
@@ -6817,22 +6890,127 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		let plan;
 		try {
-			plan = await this._withTransaction(async (client) => {
-				const { rows } = await client.query(`EXPLAIN ${sql}`, values);
-				return rows.map((row) => row['QUERY PLAN']).join('\n');
-			});
+			const { rows } = await this.pool.query(`EXPLAIN ${sql}`, values);
+			plan = rows.map((row) => row['QUERY PLAN']).join('\n');
 		} catch (_) {
 			return runPlain();
 		}
+		if (!plan.includes('Bitmap')) {
+			try {
+				const rows = await runOrdered();
+				remember('ordered');
+				return rows;
+			} catch (error) {
+				if (error?.code !== '57014') throw error;
+				remember('plain');
+				return runPlain();
+			}
+		}
+		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, remember, runPlain);
+	}
+
+	// 候補確認型プランと順序走査を実行し、先に終わった結果を返す。
+	// 負けた方は接続を保持したまま打ち切りを送るため、打ち切りが
+	// 別のクエリに当たることはない。
+	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, remember, runPlain) {
+		let plainClient = null;
+		let orderedClient = null;
 		try {
-			const rows = await runOrdered();
-			remember('ordered');
-			return rows;
-		} catch (error) {
-			if (error?.code !== '57014') throw error;
-			remember('plain');
+			[plainClient, orderedClient] = await Promise.all([
+				this.pool.connect().then((client) => { plainClient = client; return client; }),
+				this.pool.connect().then((client) => { orderedClient = client; return client; }),
+			]);
+		} catch (_) {
+			plainClient?.release();
+			orderedClient?.release();
 			return runPlain();
 		}
+		const run = (mode, client, querySql, queryValues, transactional) => (async () => {
+			if (transactional) {
+				await client.query(
+					"BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '250ms'",
+				);
+			}
+			try {
+				const { rows } = await client.query(querySql, queryValues);
+				if (transactional) await client.query('COMMIT');
+				return { mode, rows };
+			} catch (error) {
+				if (transactional) {
+					try {
+						await client.query('ROLLBACK');
+					} catch (_) {
+						// 元のエラーを優先する。
+					}
+				}
+				throw error;
+			}
+		})();
+		const attempts = [
+			{ mode: 'plain', client: plainClient, promise: null },
+			{ mode: 'ordered', client: orderedClient, promise: run('ordered', orderedClient, orderedSql, orderedValues, true) },
+		];
+		const settle = (attempt) => {
+			attempt.settled = attempt.promise.then(
+				(result) => ({ ok: true, mode: attempt.mode, rows: result.rows }),
+				(error) => ({ ok: false, mode: attempt.mode, error }),
+			);
+			return attempt.settled;
+		};
+		const releaseAll = () => {
+			for (const attempt of attempts) attempt.client.release();
+		};
+		// 順序走査がすぐ終わる場合は通常プランを始めない。並行実行の
+		// 競合を避けるため、通常プランの開始を短時間だけ遅らせる。
+		const orderedAttempt = attempts[1];
+		const early = await Promise.race([
+			settle(orderedAttempt),
+			new Promise((resolve) => setTimeout(() => resolve(null), 8)),
+		]);
+		if (early?.ok) {
+			remember('ordered');
+			releaseAll();
+			return early.rows;
+		}
+		const plainAttempt = attempts[0];
+		plainAttempt.promise = run('plain', plainClient, sql, values, false);
+		settle(plainAttempt);
+		if (early && !early.ok) {
+			const second = await plainAttempt.settled;
+			releaseAll();
+			if (second.ok) {
+				remember('plain');
+				return second.rows;
+			}
+			throw second.error;
+		}
+		const first = await Promise.race(attempts.map((attempt) => attempt.settled));
+		if (!first.ok) {
+			const other = attempts.find((attempt) => attempt.mode !== first.mode);
+			const second = await other.settled;
+			releaseAll();
+			if (second.ok) {
+				remember(second.mode);
+				return second.rows;
+			}
+			throw first.mode === 'plain' ? first.error : second.error;
+		}
+		remember(first.mode);
+		const winner = attempts.find((attempt) => attempt.mode === first.mode);
+		const loser = attempts.find((attempt) => attempt.mode !== first.mode);
+		winner.client.release();
+		// 打ち切りと接続の解放は背景で行い、結果を先に返す。負けた側の
+		// 接続は打ち切りが終わるまで保持するため、打ち切りが別の
+		// クエリに当たることはない。
+		(async () => {
+			if (loser.client.processID) {
+				await this.pool.query('SELECT pg_cancel_backend($1)', [loser.client.processID])
+					.catch(() => {});
+			}
+			await loser.settled;
+			loser.client.release();
+		})().catch(() => {});
+		return first.rows;
 	}
 
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
@@ -6933,7 +7111,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!tiered) {
 			const values = [`%${escapeLikePattern(q)}%`];
 			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
-			const orderedClauses = ['group_id IS NULL', `(position(lower($1) in lower(view_content)) > 0 OR position(lower($1) in lower(${simpleTagMatchColumn(q)})) > 0)`];
+			const orderedClauses = ['group_id IS NULL', `(position(lower($1) in view_content_lower) > 0 OR position(lower($1) in lower(${simpleTagMatchColumn(q)})) > 0)`];
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
@@ -6975,7 +7153,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const words = [q, ...relatedWords];
 		const baseValues = words.map((word) => `%${escapeLikePattern(word)}%`);
 		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
-		const orderedMatchFor = (i) => `(position(lower($${i}) in lower(view_content)) > 0 OR position(lower($${i}) in lower(${simpleTagMatchColumn(words[i - 1])})) > 0)`;
+		const orderedMatchFor = (i) => `(position(lower($${i}) in view_content_lower) > 0 OR position(lower($${i}) in lower(${simpleTagMatchColumn(words[i - 1])})) > 0)`;
 		const tierMatch = (tier, match) => {
 			if (tier === 0) return match(1);
 			return relatedWords.length > 0
@@ -7793,6 +7971,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			const post = rows[0];
 			if (!post) return false;
+			// 低評価の記録自体を一度だけの印にし、繰り返しで親和度を下げ続けない。
+			const claimed = await client.query(
+				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
+				 VALUES ($1, $2, 'not_interested', NOW())
+				 ON CONFLICT (user_id, post_id, kind) DO NOTHING
+				 RETURNING post_id`,
+				[uId, pId],
+			);
+			if (claimed.rows.length === 0) return true;
 			let tags = normalizePostTags(post.tags);
 			if (tags.length === 0) {
 				const keywords = await extractPostKeywords(post.view_content || post.content || '');
@@ -7802,13 +7989,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				await this._adjustUserKeywordAffinitiesForTags(client, uId, tags, -15);
 			}
 			await this._adjustUserGenreAffinitiesForGenres(client, uId, post.genres, -15);
-			// 「関連性が低いと評価」を推薦の負のシグナルとして永続化する。
-			await client.query(
-				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
-				 VALUES ($1, $2, 'not_interested', NOW())
-				 ON CONFLICT (user_id, post_id, kind) DO NOTHING`,
-				[uId, pId],
-			);
 			return true;
 		});
 	}

@@ -2145,7 +2145,7 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, batchSize = 1000 } = {}) {
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, groupHistoryBefore, batchSize = 1000 } = {}) {
 		const result = await this._write('/maintenance/retention-sweep', {
 			modLogRetryBefore: new Date(modLogRetryBefore).toISOString(),
 			modLogSuccessBefore: modLogSuccessBefore ? new Date(modLogSuccessBefore).toISOString() : null,
@@ -2157,6 +2157,7 @@ class D1Adapter extends DatabaseAdapter {
 			deviceLoginBefore: deviceLoginBefore ? new Date(deviceLoginBefore).toISOString() : null,
 			accountRecoveryBefore: accountRecoveryBefore ? new Date(accountRecoveryBefore).toISOString() : null,
 			groupDmSendRequestsBefore: groupDmSendRequestsBefore ? new Date(groupDmSendRequestsBefore).toISOString() : null,
+			groupHistoryBefore: groupHistoryBefore ? new Date(groupHistoryBefore).toISOString() : null,
 			logsBefore: logsBefore ? new Date(logsBefore).toISOString() : null,
 			expiredBefore: new Date(expiredBefore).toISOString(),
 			batchSize,
@@ -2176,6 +2177,9 @@ class D1Adapter extends DatabaseAdapter {
 			sessions: Number(result?.sessions) || 0,
 			loginApprovals: Number(result?.loginApprovals) || 0,
 			dmE2eSessionStates: Number(result?.dmE2eSessionStates) || 0,
+			groupInvites: Number(result?.groupInvites) || 0,
+			groupJoinRequests: Number(result?.groupJoinRequests) || 0,
+			reputationNoticeClaims: Number(result?.reputationNoticeClaims) || 0,
 		};
 	}
 
@@ -2761,8 +2765,15 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof res === 'boolean' ? res : !!res?.liked;
 	}
 
-	async getLikeIds(userId) {
-		const list = await this._read(`/users/${requireId(userId, 'userId')}/likes/ids`, { cacheSeconds: 0 });
+	async getLikeIds(userId, options = {}) {
+		const limit = Number(options?.limit);
+		const path = Number.isSafeInteger(limit) && limit > 0
+			? this._query(`/users/${requireId(userId, 'userId')}/likes/ids`, {
+				limit,
+				offset: Number.isSafeInteger(Number(options?.offset)) && Number(options.offset) > 0 ? Number(options.offset) : 0,
+			})
+			: `/users/${requireId(userId, 'userId')}/likes/ids`;
+		const list = await this._read(path, { cacheSeconds: 0 });
 		return Array.isArray(list) ? list.map(Number) : [];
 	}
 
@@ -2783,8 +2794,15 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof res === 'boolean' ? res : !!res?.starred;
 	}
 
-	async getStarIds(userId) {
-		const list = await this._read(`/users/${requireId(userId, 'userId')}/stars/ids`, { cacheSeconds: 0 });
+	async getStarIds(userId, options = {}) {
+		const limit = Number(options?.limit);
+		const path = Number.isSafeInteger(limit) && limit > 0
+			? this._query(`/users/${requireId(userId, 'userId')}/stars/ids`, {
+				limit,
+				offset: Number.isSafeInteger(Number(options?.offset)) && Number(options.offset) > 0 ? Number(options.offset) : 0,
+			})
+			: `/users/${requireId(userId, 'userId')}/stars/ids`;
+		const list = await this._read(path, { cacheSeconds: 0 });
 		return Array.isArray(list) ? list.map(Number) : [];
 	}
 

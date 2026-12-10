@@ -1150,9 +1150,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 			async dislikePost(userId, postId) {
 				const post = this.posts.get(Number(postId));
 				if (!post) return false;
+				// 低評価の記録自体を一度だけの印にし、繰り返しで親和度を下げ続けない。
+				if (this.postFeedbackByUser.get(Number(userId))?.get(Number(postId)) === 'not_interested') return true;
+				await this.recordPostFeedback(userId, postId, 'not_interested');
 				this._adjustUserKeywordAffinities(Number(userId), Number(postId), -15);
 				this._adjustUserGenreAffinities(Number(userId), Number(postId), -15);
-				await this.recordPostFeedback(userId, postId, 'not_interested');
 				return true;
 			}
 
@@ -2858,7 +2860,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async updateGroupInvite(inviteId, fields) {
 		const invite = this.groupInvites.get(String(inviteId));
 		if (!invite) return null;
-		if (fields.status !== undefined) invite.status = String(fields.status);
+		if (fields.status !== undefined) {
+			for (const [id, other] of [...this.groupInvites.entries()]) {
+				if (id !== invite.id && other.groupId === invite.groupId && other.inviteeId === invite.inviteeId && other.status === String(fields.status)) this.groupInvites.delete(id);
+			}
+			invite.status = String(fields.status);
+		}
 		if (fields.respondedAt !== undefined || fields.responded_at !== undefined) invite.respondedAt = fields.respondedAt ?? fields.responded_at ?? null;
 		else if (fields.status && fields.status !== 'pending') invite.respondedAt = new Date().toISOString();
 		return this._cloneGroupInvite(invite);
@@ -2885,7 +2892,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async updateGroupJoinRequest(requestId, fields) {
 		const request = this.groupJoinRequests.get(String(requestId));
 		if (!request) return null;
-		if (fields.status !== undefined) request.status = String(fields.status);
+		if (fields.status !== undefined) {
+			for (const [id, other] of [...this.groupJoinRequests.entries()]) {
+				if (id !== request.id && other.groupId === request.groupId && other.userId === request.userId && other.status === String(fields.status)) this.groupJoinRequests.delete(id);
+			}
+			request.status = String(fields.status);
+		}
 		if (fields.reviewedBy !== undefined || fields.reviewed_by !== undefined) request.reviewedBy = fields.reviewedBy ?? fields.reviewed_by ?? null;
 		if (fields.reviewedAt !== undefined || fields.reviewed_at !== undefined) request.reviewedAt = fields.reviewedAt ?? fields.reviewed_at ?? null;
 		else if (fields.status && fields.status !== 'pending') request.reviewedAt = new Date().toISOString();
@@ -3510,8 +3522,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return summary;
 	}
 
-	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore } = {}) {
-		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0, groupDmSendRequests: 0, dmE2eSessionStates: 0 };
+	async deleteExpiredRetentionRows({ modLogRetryBefore, modLogSuccessBefore, notificationsBefore, translationTermsBefore, translationsBefore, postEventsCompletedBefore, postEventsFailedBefore, deviceLoginBefore, accountRecoveryBefore, logsBefore, expiredBefore, groupDmSendRequestsBefore, groupHistoryBefore } = {}) {
+		const counts = { modLogs: 0, modLogSuccess: 0, notifications: 0, translationTerms: 0, translations: 0, postEventsCompleted: 0, postEventsFailed: 0, deviceLoginRequests: 0, accountRecoveryRequests: 0, logs: 0, sessions: 0, loginApprovals: 0, groupDmSendRequests: 0, dmE2eSessionStates: 0, groupInvites: 0, groupJoinRequests: 0, reputationNoticeClaims: 0 };
 		const isBefore = (value, cutoff) => {
 			const time = new Date(value).getTime();
 			const cutoffTime = new Date(cutoff).getTime();
@@ -3636,6 +3648,28 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!isBefore(record.createdAt, groupDmSendRequestsBefore)) continue;
 			this.groupDmSendRequests.delete(key);
 			counts.groupDmSendRequests += 1;
+		}
+
+		for (const [id, invite] of [...this.groupInvites.entries()]) {
+			if (invite.status === 'pending') continue;
+			if (!isBefore(invite.respondedAt || invite.createdAt, groupHistoryBefore)) continue;
+			this.groupInvites.delete(id);
+			counts.groupInvites += 1;
+		}
+
+		for (const [id, request] of [...this.groupJoinRequests.entries()]) {
+			if (request.status === 'pending') continue;
+			if (!isBefore(request.reviewedAt || request.createdAt, groupHistoryBefore)) continue;
+			this.groupJoinRequests.delete(id);
+			counts.groupJoinRequests += 1;
+		}
+
+		// 却下通知の記録は、対象ノートが消えた分だけ残さない。
+		for (const key of [...(this.reputationNoticeClaims || [])]) {
+			const match = /^note-rejected:(\d+)$/.exec(key);
+			if (!match || this.communityNotes.has(Number(match[1]))) continue;
+			this.reputationNoticeClaims.delete(key);
+			counts.reputationNoticeClaims += 1;
 		}
 
 		return counts;

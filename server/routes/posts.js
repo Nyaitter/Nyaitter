@@ -2287,6 +2287,10 @@ router.post({
 	}
 
 	try {
+		const post = await db.getPostById(postId);
+		if (!post || !(await canViewPost(db, post, userId, null, null, req.user?.visibilityUser || null))) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
 		if (typeof db.dislikePost === 'function') {
 			const queue = req.app.locals.postActionQueue;
 			if (queue) {

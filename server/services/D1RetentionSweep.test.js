@@ -53,6 +53,10 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
     CREATE TABLE account_recovery_requests (id INTEGER PRIMARY KEY, status TEXT, consumed_at TEXT, decided_at TEXT, started_at TEXT);
     CREATE TABLE logs (id INTEGER PRIMARY KEY, log_time TEXT);
     CREATE TABLE group_dm_send_requests (dm_id TEXT, sender_id INTEGER, request_id TEXT, created_at TEXT, PRIMARY KEY (dm_id, sender_id, request_id));
+    CREATE TABLE group_invites (id TEXT PRIMARY KEY, status TEXT, responded_at TEXT, created_at TEXT);
+    CREATE TABLE group_join_requests (id TEXT PRIMARY KEY, status TEXT, reviewed_at TEXT, created_at TEXT);
+    CREATE TABLE community_notes (id INTEGER PRIMARY KEY);
+    CREATE TABLE reputation_notice_claims (notice_key TEXT PRIMARY KEY, created_at TEXT);
   `);
   const now = Date.now();
   const iso = (ms) => new Date(ms).toISOString();
@@ -75,6 +79,17 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   // グループDM送信の冪等記録は作成から30日が締め切り。31日の行は消え、29日の行は残る。
   sqlite.prepare('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, created_at) VALUES (?, ?, ?, ?)').run('dm1', 1, 'r1', iso(now - 31 * DAY));
   sqlite.prepare('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, created_at) VALUES (?, ?, ?, ?)').run('dm1', 1, 'r2', iso(now - 29 * DAY));
+
+  // 応答済みグループ履歴は180日が締め切り。保留中は古くても残る。
+  sqlite.prepare('INSERT INTO group_invites (id, status, responded_at, created_at) VALUES (?, ?, ?, ?)').run('i1', 'declined', iso(now - 200 * DAY), iso(now - 200 * DAY));
+  sqlite.prepare('INSERT INTO group_invites (id, status, responded_at, created_at) VALUES (?, ?, ?, ?)').run('i2', 'pending', null, iso(now - 200 * DAY));
+  sqlite.prepare('INSERT INTO group_invites (id, status, responded_at, created_at) VALUES (?, ?, ?, ?)').run('i3', 'declined', iso(now), iso(now));
+  sqlite.prepare('INSERT INTO group_join_requests (id, status, reviewed_at, created_at) VALUES (?, ?, ?, ?)').run('j1', 'approved', iso(now - 200 * DAY), iso(now - 200 * DAY));
+  sqlite.prepare('INSERT INTO group_join_requests (id, status, reviewed_at, created_at) VALUES (?, ?, ?, ?)').run('j2', 'pending', null, iso(now - 200 * DAY));
+  // 却下通知の記録は、対象ノートが消えた分だけ消える。
+  sqlite.prepare('INSERT INTO community_notes (id) VALUES (?)').run(10);
+  sqlite.prepare('INSERT INTO reputation_notice_claims (notice_key, created_at) VALUES (?, ?)').run('note-rejected:10', iso(now - 200 * DAY));
+  sqlite.prepare('INSERT INTO reputation_notice_claims (notice_key, created_at) VALUES (?, ?)').run('note-rejected:999', iso(now - 200 * DAY));
 
   // キーコード証明は生きているセッションと利用者全体の行だけ残る。
   sqlite.prepare('INSERT INTO users (id) VALUES (?)').run(1);
@@ -101,6 +116,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
       accountRecoveryBefore: iso(now - 180 * DAY),
       logsBefore: iso(now - 90 * DAY),
       groupDmSendRequestsBefore: iso(now - 30 * DAY),
+      groupHistoryBefore: iso(now - 180 * DAY),
       expiredBefore: iso(now),
       batchSize: 1000,
     }),
@@ -117,6 +133,9 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(counts.deviceLoginRequests, 1);
   assert.equal(counts.groupDmSendRequests, 1);
   assert.equal(counts.dmE2eSessionStates, 2);
+  assert.equal(counts.groupInvites, 1);
+  assert.equal(counts.groupJoinRequests, 1);
+  assert.equal(counts.reputationNoticeClaims, 1);
 
   const remaining = (table) => sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
   assert.equal(remaining('translations'), 1);
@@ -126,4 +145,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(remaining('device_login_requests'), 1);
   assert.equal(remaining('group_dm_send_requests'), 1);
   assert.equal(remaining('dm_e2e_session_state'), 2);
+  assert.equal(remaining('group_invites'), 2);
+  assert.equal(remaining('group_join_requests'), 1);
+  assert.equal(remaining('reputation_notice_claims'), 1);
 });
