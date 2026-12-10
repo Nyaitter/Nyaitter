@@ -662,18 +662,23 @@ async function fetchNotificationUsersByIds(db, userIds) {
 	const ids = [...new Set((userIds || []).map(Number).filter(Number.isInteger))];
 	if (ids.length === 0) return [];
 	let users = [];
+	let batchSucceeded = false;
 	const getAuthors = typeof db.getPostAuthorsByIds === 'function'
 		? db.getPostAuthorsByIds.bind(db)
 		: db.getUsersByIds?.bind(db);
 	if (getAuthors) {
 		try {
 			const batch = await getAuthors(ids);
-			if (Array.isArray(batch)) users = batch.filter(Boolean);
+			if (Array.isArray(batch)) {
+				users = batch.filter(Boolean);
+				batchSucceeded = true;
+			}
 		} catch (_) {
 			// 一括取得に失敗したら、続く単件取得へ後退する。
 		}
 	}
-	if (users.length === 0 && typeof db.getUserById === 'function') {
+	// 一括取得が成功して空なら全員存在しないため、単件で取り直さない。
+	if (!batchSucceeded && users.length === 0 && typeof db.getUserById === 'function') {
 		users = (await Promise.all(ids.map((id) => db.getUserById(id)))).filter(Boolean);
 	}
 	// バッジとランクは呼び出し側が全送信者分をまとめて付与する。
@@ -685,17 +690,22 @@ async function fetchUsersByIds(db, userIds, { attachBadges = true } = {}) {
 	if (ids.length === 0) return [];
 
 	let users = [];
+	let batchSucceeded = false;
 	if (typeof db.getUsersByIds === 'function') {
 		try {
 			const batch = await db.getUsersByIds(ids);
-			if (Array.isArray(batch)) users = batch.filter(Boolean);
+			if (Array.isArray(batch)) {
+				users = batch.filter(Boolean);
+				batchSucceeded = true;
+			}
 		} catch (_) {
 			// 一括取得に失敗したら、続く単件取得へ後退する。
 		}
 	}
 
 	const usersById = new Map(users.map((user) => [Number(user.id), user]));
-	const missingIds = ids.filter((id) => !usersById.has(id));
+	// 一括取得が成功した場合、返らなかった ID は存在しないため取り直さない。
+	const missingIds = batchSucceeded ? [] : ids.filter((id) => !usersById.has(id));
 	if (missingIds.length > 0 && typeof db.getUserById === 'function') {
 		const fetched = await Promise.all(missingIds.map((id) => db.getUserById(id)));
 		for (const user of fetched.filter(Boolean)) usersById.set(Number(user.id), user);

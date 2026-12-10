@@ -8,6 +8,15 @@ const { createNotificationsIfAllowed } = require('../services/NotificationDelive
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
+const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
+
+// 未認証で作れるゲストセッションが保持枠を埋めないよう、接続元で区切る。
+const guestSessionLimiter = createRateLimiter({
+    category: 'authAttempt',
+    keyGenerator: (req) => `ip:${getClientIp(req)}`,
+    windowMs: config.rateLimit?.authAttempt?.windowMs,
+    max: config.rateLimit?.authAttempt?.max || 10,
+});
 const { publicDisplayRanks } = require('../utils/rankDisplay');
 
 const { createKeyedLock } = require('../utils/keyedLock');
@@ -191,7 +200,7 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
     res.json({ stage: info.stage, role: info.role, guest: !req.user, host: { id: info.stage.owner_id, name: host?.name || 'ホスト', display_ranks: publicDisplayRanks(host) }, participants, ...rtcPolicy(), ice_servers: ice() });
 }));
 
-router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲスト通話セッションを作成' }, optionalAuth, wrap(async (req, res) => {
+router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲスト通話セッションを作成' }, optionalAuth, guestSessionLimiter, wrap(async (req, res) => {
     if (req.user) fail(400, 'ログイン中のユーザーはゲスト参加を使えません。');
     if (!require('../utils/featureAccess').hasFeatureAccess(config.reputation, 'Neutral', ['write', 'call'])) fail(403, '現在のアカウント状態ではこの機能を利用できません');
     if (!normalizeSpaceId(req.params.id)) fail(404, 'ステージが見つかりません。');
