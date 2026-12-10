@@ -34,6 +34,19 @@ class AttenDmService {
     return this._client;
   }
 
+  async getDisplayName(attenId) {
+    if (!this.isConfigured()) return null;
+    const username = String(attenId || '').trim().replace(/^@+/, '');
+    try {
+      const user = await this._getClient().getUser(username);
+      const displayName = String(user?.display_name || user?.user?.display_name || '').trim();
+      return displayName || null;
+    } catch (err) {
+      console.error('[auth:atten] 表示名の取得エラー:', err.status || '', err.code || err.message);
+      return null;
+    }
+  }
+
   async sendDirectMessage(attenId, text) {
     return this.sendDirectMessages(attenId, [text]);
   }

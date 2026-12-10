@@ -8,7 +8,6 @@ const {
 } = require('../../../utils/scratchVerifier');
 const { verifyScratchAccount } = require('../../../utils/scratchAccountVerifier');
 const { isWithinRange } = require('../../../utils/settingFormats');
-const { getRequestLoginMetadata } = require('../LoginSecurityService');
 
 function isValidScratchUsername(username, lengthConfig) {
   return (
@@ -54,11 +53,11 @@ class ScratchAuthProvider extends BaseAuthProvider {
     const scratchConfig = config?.auth?.methods?.scratch || {};
     const projectId = scratchConfig.verificationProjectId || config?.scratch?.verificationProjectId || '';
 
-    const { ipHash } = getRequestLoginMetadata(req);
-    const { code, expiresAt } = generateVerificationCode(ipHash);
+    const { code, sessionToken, expiresAt } = generateVerificationCode();
 
     return {
       code,
+      session_token: sessionToken,
       expiresAt,
       projectUrl: projectId ? `https://scratch.mit.edu/projects/${encodeURIComponent(projectId)}/` : '',
     };
@@ -68,7 +67,6 @@ class ScratchAuthProvider extends BaseAuthProvider {
     const { code, turnstile_token } = payload;
     const { config, verifyTurnstile } = context;
     const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
-    const { ipHash } = getRequestLoginMetadata(req);
 
     if (!code || typeof code !== 'string') {
       const err = new Error('認証コードが必要です。');
@@ -86,7 +84,7 @@ class ScratchAuthProvider extends BaseAuthProvider {
       }
     }
 
-    const codeResult = await verifyPendingCode(code.toUpperCase(), ipHash);
+    const codeResult = await verifyPendingCode(code.toUpperCase(), payload.session_token);
     if (!codeResult.success) {
       const err = new Error(codeResult.reason);
       err.status = 400;
@@ -107,7 +105,7 @@ class ScratchAuthProvider extends BaseAuthProvider {
       throw err;
     }
 
-    const consumption = consumeVerificationCode(code, ipHash);
+    const consumption = consumeVerificationCode(code, payload.session_token);
     if (!consumption.success) {
       const err = new Error(consumption.reason);
       err.status = 400;

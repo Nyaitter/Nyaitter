@@ -65,7 +65,7 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     }
 
     this.codeService.config = config;
-    const { code, expiresAt, expiresIn } = this.codeService.generateCode(phone, {
+    const { code, sessionToken, expiresAt, expiresIn } = this.codeService.generateCode(phone, {
       expiryMinutes: 10,
       codeLength: 6,
     });
@@ -75,6 +75,7 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     return {
       success: true,
       phone: this.codeService.normalizePhone(phone),
+      session_token: sessionToken,
       expiresAt,
       expiresIn,
       message: '認証コードを WhatsApp に送信しました。',
@@ -90,7 +91,7 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     }
 
     const normalizedPhone = this.codeService.normalizePhone(phone);
-    const result = this.codeService.verifyCode(normalizedPhone, code, { consume: false });
+    const result = this.codeService.verifyCode(normalizedPhone, code, { consume: false, sessionToken: payload.session_token });
     if (!result.success) {
       const err = new Error(result.reason || '認証コードの検証に失敗しました。');
       err.status = 400;

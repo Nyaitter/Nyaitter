@@ -5,7 +5,7 @@ const crypto = require('crypto');
 class AttenCodeService {
   constructor({ config = {} } = {}) {
     this.config = config;
-    this.pendingCodes = new Map(); // normalizedAttenId -> { codeHash, expiresAt, attempts, lastSentAt, issuedIpHash }
+    this.pendingCodes = new Map(); // normalizedAttenId -> { codeHash, sessionTokenHash, expiresAt, attempts, lastSentAt }
     this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
     if (this.cleanupInterval.unref) this.cleanupInterval.unref();
   }
@@ -38,7 +38,7 @@ class AttenCodeService {
     }
   }
 
-  generateCode(attenId, { expiryMinutes = 10, codeLength = 6, ipHash = '' } = {}) {
+  generateCode(attenId, { expiryMinutes = 10, codeLength = 6 } = {}) {
     const key = this._key(attenId);
     const now = Date.now();
 
@@ -59,18 +59,23 @@ class AttenCodeService {
     }
 
     const expiresAt = now + expiryMinutes * 60 * 1000;
+    const sessionToken = crypto.randomBytes(32).toString('base64url');
     this.pendingCodes.set(key, {
       codeHash: this.hashCode(code, key),
+      sessionTokenHash: this.hashSessionToken(sessionToken),
       expiresAt,
       attempts: 0,
       lastSentAt: now,
-      issuedIpHash: String(ipHash || ''),
     });
 
-    return { code, expiresAt, expiresIn: expiryMinutes * 60 };
+    return { code, sessionToken, expiresAt, expiresIn: expiryMinutes * 60 };
   }
 
-  verifyCode(attenId, inputCode, { consume = true, ipHash = '' } = {}) {
+  hashSessionToken(sessionToken) {
+    return crypto.createHash('sha256').update(String(sessionToken || '')).digest('hex');
+  }
+
+  verifyCode(attenId, inputCode, { consume = true, sessionToken = '' } = {}) {
     const key = this._key(attenId);
     const record = this.pendingCodes.get(key);
 
@@ -83,8 +88,10 @@ class AttenCodeService {
       return { success: false, reason: '認証コードの有効期限が切れました。再発行してください。' };
     }
 
-    if (record.issuedIpHash && String(ipHash || '') !== record.issuedIpHash) {
-      return { success: false, reason: 'コードを発行したIPアドレスと同じ接続から認証してください。' };
+    const sessionHash = Buffer.from(this.hashSessionToken(sessionToken));
+    const expectedHash = Buffer.from(String(record.sessionTokenHash || ''));
+    if (!sessionToken || sessionHash.length !== expectedHash.length || !crypto.timingSafeEqual(sessionHash, expectedHash)) {
+      return { success: false, reason: '認証セッションが無効です。最初からやり直してください。' };
     }
 
     record.attempts += 1;
