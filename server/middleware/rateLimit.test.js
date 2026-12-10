@@ -13,11 +13,11 @@ function mockReq({ remoteAddress, headers = {}, ip = null }) {
 
 test('公開アドレスからの直接接続では cf-connecting-ip を採用しない', () => {
   const req = mockReq({
-    remoteAddress: '203.0.113.77',
+    remoteAddress: '1.2.3.4',
     headers: { 'cf-connecting-ip': '198.51.100.9' },
-    ip: '203.0.113.77',
+    ip: '1.2.3.4',
   });
-  assert.equal(getClientIp(req), '203.0.113.77');
+  assert.equal(getClientIp(req), '1.2.3.4');
 });
 
 test('Cloudflare レンジからの接続では cf-connecting-ip を採用する', () => {
