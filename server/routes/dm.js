@@ -32,6 +32,12 @@ function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
 }
 
+// 鍵素材と一覧プレビューは証明状態で内容が変わるため、HTTPキャッシュに残さない
+function dmNoStore(req, res, next) {
+	res.set('Cache-Control', 'no-store, private');
+	return next();
+}
+
 function requireInteractiveSession(req, res, next) {
 	if (req.user?.tokenType !== 'session') {
 		return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
@@ -1051,7 +1057,7 @@ router.get({
 	path: '/',
 	summary: 'DMグループ一覧の取得',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, dmNoStore, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
@@ -1171,7 +1177,7 @@ router.get({
 	path: '/keys',
 	summary: 'DMメンバーのE2E公開鍵一覧取得',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, dmNoStore, async (req, res) => {
 	if (!config.dm.e2eEnabled) {
 		return res.status(410).json({ error: 'DM E2E encryption is temporarily disabled' });
 	}
@@ -1204,7 +1210,7 @@ router.post({
 	path: '/keys',
 	summary: '自分のE2E暗号化公開鍵の登録・更新',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
 	if (!config.dm.e2eEnabled) {
 		return res.status(410).json({ error: 'DM E2E encryption is temporarily disabled' });
 	}
@@ -1228,7 +1234,7 @@ router.get({
 	path: '/keys/material',
 	summary: '自分の包んだ秘密鍵の取得',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	try {
@@ -1256,7 +1262,7 @@ router.post({
 	path: '/keys/challenge/answer',
 	summary: 'キーコード設定用チャレンジの正解の発行',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	try {
@@ -1278,7 +1284,7 @@ router.get({
 	path: '/keys/challenge',
 	summary: 'キーコード証明用チャレンジの取得',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	try {
@@ -1362,7 +1368,7 @@ router.post({
 	path: '/keys/prove',
 	summary: 'キーコードの証明',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, async (req, res) => {
 	// 失敗回数と正解の差し替えが競合しないよう、証明はユーザー単位で直列化する。
 	await runDmKeyProveSerialized(String(req.user.id), () => handleDmKeyProve(req, res));
 });
@@ -1371,7 +1377,7 @@ router.post({
 	path: '/keys/challenge',
 	summary: 'キーコード証明用チャレンジの差し替え',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	const challenge = req.body?.challenge;
@@ -1400,7 +1406,7 @@ router.post({
 	path: '/keys/setup',
 	summary: 'キーコードの初回設定',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	const material = parseDmKeyMaterial(req.body, { requirePublicKey: true });
@@ -1426,7 +1432,7 @@ router.post({
 	path: '/keys/change',
 	summary: 'キーコードの変更',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	const material = parseDmKeyMaterial(req.body);
@@ -1452,7 +1458,7 @@ router.post({
 	path: '/keys/reset',
 	summary: 'キーコードと鍵のリセット',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, dmNoStore, requireInteractiveSession, async (req, res) => {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	const material = parseDmKeyMaterial(req.body, { requirePublicKey: true });
