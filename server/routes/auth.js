@@ -96,6 +96,20 @@ function isImposterRequest(req) {
   return isImposter(req.user?.visibilityUser || req.user);
 }
 
+// 親アカウントのログアウトに合わせて、所有するインポスターも同時にログアウトする。
+// インポスター同士は独立しているため並行に無効化し、1件の失敗で残りを止めない。
+async function logoutOwnedImposters(req, db, parentUserId, warnLabel) {
+  const ownedImposters = await listOwnedImposters(db, parentUserId);
+  const imposterIds = new Set(ownedImposters.map((imposter) => imposter.id));
+  const results = await Promise.allSettled(ownedImposters.map(async (imposter) => {
+    req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account logout');
+    await db.invalidateAllSessions(imposter.id);
+  }));
+  const failed = results.find((result) => result.status === 'rejected');
+  if (failed) console.warn(warnLabel, failed.reason?.message);
+  return imposterIds;
+}
+
 async function verifyTurnstileToken(token) {
   const secret = config.turnstile?.secret;
   if (!secret) return { success: false, code: 'not_configured' };
@@ -1504,15 +1518,9 @@ router.delete({
     await sessionManager.invalidateSession(selected.userId, selected.token);
     req.app.locals.realtime?.closeUserSession?.(selected.userId, SessionManager.hashToken(selected.token), 1012, 'Logged out');
 
-    // 親アカウントがログアウトした場合、その親が所有するインポスターも同時にログアウトする
-    const imposterIds = new Set();
+    let imposterIds = new Set();
     try {
-      const ownedImposters = await listOwnedImposters(db, selected.userId);
-      for (const imposter of ownedImposters) {
-        imposterIds.add(imposter.id);
-        req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account logout');
-        await db.invalidateAllSessions(imposter.id);
-      }
+      imposterIds = await logoutOwnedImposters(req, db, selected.userId, '[auth] Failed to log out owned imposters on account removal:');
     } catch (err) {
       console.warn('[auth] Failed to log out owned imposters on account removal:', err.message);
     }
@@ -1520,12 +1528,11 @@ router.delete({
     const removedTokens = new Set([selected.token]);
     const removedUserIds = new Set([selected.userId, ...imposterIds]);
 
-    for (const account of accounts) {
-      if (imposterIds.has(account.userId)) {
-        removedTokens.add(account.token);
-        await sessionManager.invalidateSession(account.userId, account.token).catch(() => {});
-      }
-    }
+    const imposterAccounts = accounts.filter((account) => imposterIds.has(account.userId));
+    for (const account of imposterAccounts) removedTokens.add(account.token);
+    await Promise.all(imposterAccounts.map((account) => (
+      sessionManager.invalidateSession(account.userId, account.token).catch(() => {})
+    )));
 
     const remaining = accounts
       .filter((account) => !removedUserIds.has(account.userId) && !removedTokens.has(account.token))
@@ -1565,19 +1572,13 @@ router.post({
 
   const sessionManager = new SessionManager({ dbAdapter: db });
 
-  const imposterIds = new Set();
+  let imposterIds = new Set();
   if (token && req.user?.id) {
     await sessionManager.invalidateSession(req.user.id, token);
     req.app.locals.realtime?.closeUserSession?.(req.user.id, SessionManager.hashToken(token), 1012, 'Logged out');
 
-    // 親アカウントがログアウトした場合、その親が所有するインポスターも同時にログアウトする
     try {
-      const ownedImposters = await listOwnedImposters(db, req.user.id);
-      for (const imposter of ownedImposters) {
-        imposterIds.add(imposter.id);
-        req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account logout');
-        await db.invalidateAllSessions(imposter.id);
-      }
+      imposterIds = await logoutOwnedImposters(req, db, req.user.id, '[auth] Failed to log out owned imposters on logout:');
     } catch (err) {
       console.warn('[auth] Failed to log out owned imposters on logout:', err.message);
     }
@@ -1585,20 +1586,22 @@ router.post({
 
   const currentRemembered = readRememberedAccounts(req);
   const remainingAccounts = [];
+  const accountsToInvalidate = [];
   for (const account of currentRemembered) {
     if (
       account.token === cookieToken ||
       (req.user?.id && account.userId === req.user.id) ||
       imposterIds.has(account.userId)
     ) {
-      if (account.token && account.token !== token) {
-        await sessionManager.invalidateSession(account.userId, account.token).catch(() => {});
-        req.app.locals.realtime?.closeUserSession?.(account.userId, SessionManager.hashToken(account.token), 1012, 'Logged out');
-      }
+      if (account.token && account.token !== token) accountsToInvalidate.push(account);
     } else {
       remainingAccounts.push(account);
     }
   }
+  await Promise.all(accountsToInvalidate.map(async (account) => {
+    await sessionManager.invalidateSession(account.userId, account.token).catch(() => {});
+    req.app.locals.realtime?.closeUserSession?.(account.userId, SessionManager.hashToken(account.token), 1012, 'Logged out');
+  }));
 
   setRememberedAccountsCookie(res, remainingAccounts);
   clearSessionCookie(res);
