@@ -120,6 +120,8 @@ async function deleteTheme(db, themeId) {
 }
 
 const MAX_POCKET_ADD_IDS = 1000;
+const MAX_POCKET_SETS = 1000;
+const runPocketAddSerialized = createKeyedLock();
 
 function normalizePocketSetIds(ids) {
 	return [...new Set((Array.isArray(ids) ? ids : [])
@@ -133,7 +135,14 @@ async function getPocketSetIds(db, userId) {
 async function addPocketSets(db, userId, ids) {
 	const setIds = normalizePocketSetIds(ids);
 	if (setIds.length > MAX_POCKET_ADD_IDS) return null;
-	return db.addHubPocketSets(userId, setIds);
+	// 1回分の上限だけでは繰り返し追加で総量が際限なく増えるため、
+	// ユーザー単位で直列化して総量の上限も確認する。
+	return runPocketAddSerialized(String(userId), async () => {
+		const current = await db.getHubPocketSetIds(userId);
+		const union = new Set([...current, ...setIds]);
+		if (union.size > MAX_POCKET_SETS) return null;
+		return db.addHubPocketSets(userId, setIds);
+	});
 }
 
 async function removePocketSet(db, userId, setId) {
@@ -147,6 +156,7 @@ async function listPocketEmojiSets(db, userId, { sort, query, limit, offset } = 
 
 module.exports = {
 	MAX_POCKET_ADD_IDS,
+	MAX_POCKET_SETS,
 	getPocketSetIds,
 	addPocketSets,
 	removePocketSet,

@@ -184,7 +184,7 @@ router.post({
 }, requireAuth, async (req, res) => {
 	const setIds = await hub.addPocketSets(req.app.locals.dbAdapter, req.user.id, req.body?.set_ids);
 	if (!setIds) {
-		return res.status(400).json({ error: `set_ids は最大${hub.MAX_POCKET_ADD_IDS}件までです` });
+		return res.status(400).json({ error: `Pocket は最大${hub.MAX_POCKET_SETS}件までです` });
 	}
 	res.json({ set_ids: setIds });
 });
