@@ -7,6 +7,7 @@ const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRe
 const { normalizeBlockList } = require('../utils/blockList');
 const { normalizeSpaceId, isActiveGroupMember } = require('./SpaceService');
 const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
+const { deliverDmEvent } = require('../utils/dmDelivery');
 
 const STAGE_RECOVERY_RETRY_MS = 30000;
 const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
@@ -391,7 +392,12 @@ class CallService {
                     content: '不在着信がありました。', created_at: new Date().toISOString() };
                 const appended = await db.appendToGroupDm(session.dmId, msg, session.callerId);
                 const members = (appended?.member?.length ? appended.member : [...session.notified, session.callerId]).map(Number);
-                for (const uid of members) this.realtime.publishDmMessage(uid, session.dmId, msg, session.sender);
+                await deliverDmEvent(db, this.realtime, members, {
+                    type: 'dm_message',
+                    dm_id: String(session.dmId),
+                    message: msg,
+                    ...(session.sender ? { sender: session.sender } : {}),
+                }, msg);
                 await Promise.all(members.map((uid) => this.realtime.publishDmUnreadCount(uid, db)));
             } catch (error) {
                 console.warn('[calls] missed call record failed:', error.message);
@@ -652,7 +658,12 @@ class CallService {
                 await attachDisplayRanks(db, [user]);
                 const sender = { id: userId, name: user?.name || '', display_ranks: publicDisplayRanks(user) };
                 const acceptedIds = accepted.map(Number);
-                for (const uid of acceptedIds) this.realtime.publishDmMessage(uid, id, msg, sender);
+                await deliverDmEvent(db, this.realtime, acceptedIds, {
+                    type: 'dm_message',
+                    dm_id: String(id),
+                    message: msg,
+                    sender,
+                }, msg);
                 await Promise.all(acceptedIds.map((uid) => this.realtime.publishDmUnreadCount(uid, db)));
                 try {
                     await createNotificationsIfAllowed(db, acceptedIds

@@ -284,6 +284,46 @@ class ConnectionManager {
     return delivered;
   }
 
+  // 接続中のセッションキー。対話セッションはトークンのハッシュ、
+  // Bot・アプリ認証は種別付きのキー、記録が無い接続は null。
+  getSessionKeys(userId) {
+    const normalizedUserId = Number(userId);
+    const sockets = this.connectionsByUser.get(normalizedUserId);
+    if (!sockets || sockets.size === 0) return [];
+    const keys = new Set();
+    for (const socket of Array.from(sockets)) {
+      if (!socket || socket.readyState !== 1) {
+        this.unregister(normalizedUserId, socket);
+        continue;
+      }
+      keys.add(this.sessionHashBySocket.get(socket) || null);
+    }
+    return [...keys];
+  }
+
+  // 指定したセッションキーの接続にだけ送る。
+  sendToUserSessions(userId, sessionKeys, event) {
+    const normalizedUserId = Number(userId);
+    const sockets = this.connectionsByUser.get(normalizedUserId);
+    if (!sockets || sockets.size === 0) return false;
+    let serialized;
+    try {
+      serialized = JSON.stringify(event);
+    } catch (error) {
+      console.warn('[realtime] Event serialization failed:', error.message);
+      return false;
+    }
+    let delivered = false;
+    for (const socket of Array.from(sockets)) {
+      const sessionKey = this.sessionHashBySocket.get(socket) || null;
+      if (!sessionKeys.has(sessionKey)) continue;
+      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized)) {
+        delivered = true;
+      }
+    }
+    return delivered;
+  }
+
   // ==================== Spaces ====================
   subscribeToSpace(userId, spaceId) {
     const normalizedUserId = Number(userId);

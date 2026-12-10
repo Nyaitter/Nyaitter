@@ -3,6 +3,7 @@ const config = require('../config');
 const { isAllowedPushEndpoint, resolvePushEndpointAgent } = require('../utils/pushEndpoint');
 const { getApiPublicUrl } = require('../utils/nyaitterAddress');
 const { getNotificationText, getNotificationActionText, getNotificationBodyText, getNotificationTargetHash } = require('../utils/notification');
+const { isDmKeyProved } = require('../utils/dmKeyProof');
 
 function getPushNotificationUrl(notification) {
   const isCall = notification?.type === 'dm_call' || notification?.type === 'group_call';
@@ -91,10 +92,9 @@ class PushNotificationService {
     const plainText = !message?.e2e && typeof message?.content === 'string'
       ? message.content.replace(/\s+/g, ' ').trim()
       : '';
-    const body = (plainText || '新しいメッセージが届きました').slice(0, 200);
-    const payload = JSON.stringify({
+    const buildPayload = (body) => JSON.stringify({
       title,
-      body,
+      body: body.slice(0, 200),
       tag: `dm-${dmId}`,
       url: `#dm/${encodeURIComponent(String(dmId))}`,
       user_id: userId,
@@ -103,10 +103,26 @@ class PushNotificationService {
       target_post: null,
     });
     const topic = `nyaitter-dm-${dmId}`.slice(0, 32);
-    return this._deliverPayload(userId, payload, topic);
+    if (!plainText || !config.dm.e2eEnabled) {
+      return this._deliverPayload(userId, buildPayload(plainText || '新しいメッセージが届きました'), topic);
+    }
+    // 購読はセッションに紐付く。証明済みセッションの購読にだけ本文を入れ、
+    // 未設定・未確認の購読には暗号化時と同じ到着通知だけを送る。
+    const provedPayload = buildPayload(plainText);
+    const unprovedPayload = buildPayload('新しいメッセージが届きました');
+    return this._deliverPayload(userId, unprovedPayload, topic, async (subscription) => {
+      try {
+        return await isDmKeyProved(this.dbAdapter, userId, subscription.sessionToken)
+          ? provedPayload
+          : unprovedPayload;
+      } catch (error) {
+        console.warn('[push] Key proof check failed:', error.message);
+        return unprovedPayload;
+      }
+    });
   }
 
-  async _deliverPayload(userId, payload, topic) {
+  async _deliverPayload(userId, payload, topic, payloadForSubscription = null) {
     let subscriptions;
     try {
       subscriptions = await this.dbAdapter.getPushSubscriptions(userId);
@@ -155,7 +171,10 @@ class PushNotificationService {
       }
 
       try {
-        await webpush.sendNotification(subscription, payload, {
+        const subscriptionPayload = payloadForSubscription
+          ? await payloadForSubscription(subscription)
+          : payload;
+        await webpush.sendNotification(subscription, subscriptionPayload, {
           TTL: 300,
           urgency: 'normal',
           timeout: 10000,
