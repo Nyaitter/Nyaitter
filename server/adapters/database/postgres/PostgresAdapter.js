@@ -9980,7 +9980,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(
 			`INSERT INTO push_subscriptions
 				(user_id, endpoint, expiration_time, p256dh, auth, session_token, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, $5, 1, $6, $6)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 			 ON CONFLICT (user_id, endpoint)
 			 DO UPDATE SET
 				expiration_time = EXCLUDED.expiration_time,
