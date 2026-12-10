@@ -41,7 +41,6 @@ function startPollExpirationScheduler(
         const pollId = Number(poll.id);
         const postId = Number(poll.post_id);
         const authorId = Number(poll.user_id);
-        const title = String(poll.title || '投票');
 
         // 1件の失敗で残りの投票を止めない。投票者取得まではフラグを立てないため、
         // そこで失敗した投票は次回のスイープで再び対象になる。
@@ -73,6 +72,7 @@ function startPollExpirationScheduler(
             : null,
         ]);
 
+        // 通知文は保存されるため、投票タイトルは埋め込まない。
         const recipientVoters = voters.filter((vId) => Number(vId) !== authorId);
         const notifications = [
           {
@@ -80,14 +80,14 @@ function startPollExpirationScheduler(
             type: 'poll_ended',
             fromUserId: authorId,
             target: { kind: 'post', id: postId },
-            message: `投票「${title}」が終了しました。結果を確認しましょう！`,
+            message: '投票が終了しました。結果を確認しましょう！',
           },
           ...recipientVoters.map((voterId) => ({
             userId: voterId,
             type: 'poll_ended',
             fromUserId: authorId,
             target: { kind: 'post', id: postId },
-            message: `あなたが投票した「${title}」の投票が終了しました。結果を確認しましょう！`,
+            message: 'あなたが投票した投票が終了しました。結果を確認しましょう！',
           })),
         ];
         try {

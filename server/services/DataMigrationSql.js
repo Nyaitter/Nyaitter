@@ -141,6 +141,26 @@ async function recomputeDerivedColumns(client, clientColumns) {
     if (postsColumns.has('reply_count')) assignments.push('reply_count = (SELECT COUNT(*)::int FROM posts replies WHERE replies.reply_to = posts.id)');
     if (assignments.length) await client.query(`UPDATE posts SET ${assignments.join(', ')}`);
   }
+  if (clientColumns.has('user_like_totals') && clientColumns.has('user_like_daily_counts') && clientColumns.has('user_like_totals_state')) {
+    await client.query('DELETE FROM user_like_daily_counts');
+    await client.query('DELETE FROM user_like_totals');
+    await client.query(
+      `INSERT INTO user_like_totals_state (id, swept_through_day)
+       VALUES (1, (NOW() AT TIME ZONE 'UTC')::date - 90)
+       ON CONFLICT (id) DO UPDATE SET swept_through_day = EXCLUDED.swept_through_day`,
+    );
+    await client.query(
+      `INSERT INTO user_like_daily_counts (user_id, day, count)
+       SELECT user_id, (created_at AT TIME ZONE 'UTC')::date, COUNT(*)::int
+       FROM likes
+       WHERE (created_at AT TIME ZONE 'UTC')::date > (NOW() AT TIME ZONE 'UTC')::date - 90
+       GROUP BY user_id, (created_at AT TIME ZONE 'UTC')::date`,
+    );
+    await client.query(
+      `INSERT INTO user_like_totals (user_id, total)
+       SELECT user_id, SUM(count)::int FROM user_like_daily_counts GROUP BY user_id`,
+    );
+  }
   const groupDmColumns = clientColumns.get('group_dms');
   // メッセージ別テーブルがある移行先では、集約カラムはテーブルの実件数から導く。
   const groupDmFromTable = clientColumns.has('group_dm_messages');
