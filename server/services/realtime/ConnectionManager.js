@@ -681,6 +681,29 @@ class ConnectionManager {
     return removed;
   }
 
+  /** グループの参加状態が変わったときに、そのグループのタイムライン購読を見直す。 */
+  async revalidateGroupStreamSubscriptions(groupId, dbAdapter) {
+    if (!dbAdapter || typeof dbAdapter.getGroupMembership !== 'function') return 0;
+    const stream = `group:${String(groupId)}`;
+    const sockets = this.socketsByTimelineStream.get(stream);
+    if (!sockets || sockets.size === 0) return 0;
+    const targets = Array.from(sockets)
+      .map((socket) => ({ socket, userId: this.userIdBySocket.get(socket) }))
+      .filter(({ userId }) => userId !== undefined);
+    const active = await Promise.all(targets.map(({ userId }) =>
+      dbAdapter.getGroupMembership(groupId, userId)
+        .then((membership) => membership?.status === 'active')
+        .catch(() => false),
+    ));
+    let removed = 0;
+    targets.forEach(({ socket }, index) => {
+      if (active[index]) return;
+      this.unsubscribeTimeline(socket, stream);
+      removed += 1;
+    });
+    return removed;
+  }
+
   /** 投稿者の公開範囲が変わったときに、その投稿者のポストの購読を見直す。 */
   async revalidateAuthorPostSubscriptions(authorId, dbAdapter) {
     const normalizedAuthorId = Number(authorId);

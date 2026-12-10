@@ -6733,7 +6733,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
 		const { rows } = await this.pool.query(
 			`WITH recent_posts AS (
-				SELECT id, user_id, content, view_content, attachments, mask, mask_reason, lock, age_rating, announcement, group_id, group_announcement, reply_to, repost_to, tags, genres, tags_generated_at, extraction_version, reply_control, language, like_count, star_count, repost_count, reply_count, created_at, scheduled_at
+				SELECT id, user_id, content, view_content, attachments, mask, mask_reason, lock, age_rating, announcement, group_id, group_announcement, reply_to, repost_to, tags, genres, tags_generated_at, extraction_version, reply_control, language, like_count, star_count, repost_count, reply_count, impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count, recommendation_penalty, created_at, scheduled_at
 				FROM posts
 				WHERE group_id IS NULL
 				  AND reply_to IS NULL

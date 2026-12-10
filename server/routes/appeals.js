@@ -66,9 +66,12 @@ router.post({
     });
     return res.status(201).json({ appeal: serializeAppeal(appeal) });
   } catch (error) {
-    const message = error.message || '異議申し立てを送信できませんでした';
-    const status = /すでに確認中|説明を入力|characters or less|凍結中のアカウント/.test(message) ? 400 : 500;
-    return res.status(status).json({ error: message });
+    const message = error.message || '';
+    const isClientError = /すでに確認中|説明を入力|characters or less|凍結中のアカウント/.test(message);
+    if (!isClientError) console.error('[appeals] create error:', error);
+    return res.status(isClientError ? 400 : 500).json({
+      error: isClientError ? message : '異議申し立てを送信できませんでした',
+    });
   }
 });
 
