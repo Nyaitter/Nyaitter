@@ -6611,7 +6611,35 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
 	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
-	async _searchSimplePostIds(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
+	// 一致件数が多い語は索引の候補を全件確認するため、同じ条件の結果を
+	// 30秒だけ保持して繰り返しの検索で引き直さない。
+	async _searchSimplePostIds(q, options) {
+		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
+		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier } = options;
+		const key = [
+			q, normalizedLimit, normalizedOffset, normalizedBeforeId ?? '',
+			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
+			cursorTier ?? '',
+		].join('\n');
+		const cached = this._simpleSearchCache.get(key);
+		if (cached && cached.expiresAt > Date.now()) {
+			return {
+				...cached.result,
+				ids: [...cached.result.ids],
+				...(cached.result.tiers ? { tiers: { ...cached.result.tiers } } : {}),
+			};
+		}
+		const result = await this._searchSimplePostIdsUncached(q, options);
+		if (this._simpleSearchCache.size >= 512) this._simpleSearchCache.clear();
+		this._simpleSearchCache.set(key, { result, expiresAt: Date.now() + 30000 });
+		return {
+			...result,
+			ids: [...result.ids],
+			...(result.tiers ? { tiers: { ...result.tiers } } : {}),
+		};
+	}
+
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;

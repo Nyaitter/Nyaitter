@@ -101,3 +101,22 @@ test('保持期間の定期掃除がいいね総数の期限切れ差し引き�
   sweeper.stop();
   assert.equal(expired, 1);
 });
+
+test('単純検索の同じ条件は30秒保持され、条件が違えば引き直す', async () => {
+  const adapter = new PostgresAdapter({});
+  let calls = 0;
+  adapter._searchSimplePostIdsUncached = async () => {
+    calls += 1;
+    return { ids: [3, 2, 1], tiers: { 3: 0 }, has_more: false, next_cursor: null };
+  };
+  const options = { normalizedLimit: 30, normalizedOffset: 0, normalizedBeforeId: null, decodedCursor: null, cursorTier: null };
+  const first = await adapter._searchSimplePostIds('ねこ', options);
+  first.ids.push(99);
+  const second = await adapter._searchSimplePostIds('ねこ', options);
+  assert.equal(calls, 1);
+  assert.deepEqual(second.ids, [3, 2, 1], '返した配列を書き換えても保持分は変わらない');
+  await adapter._searchSimplePostIds('いぬ', options);
+  assert.equal(calls, 2);
+  await adapter._searchSimplePostIds('ねこ', { ...options, normalizedOffset: 30 });
+  assert.equal(calls, 3);
+});
