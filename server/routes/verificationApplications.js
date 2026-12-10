@@ -55,7 +55,7 @@ router.post({
     const message = error.message || '認証申請を送信できませんでした';
     const status = /すでに|認証済み|見つかりません/.test(message) ? 400 : 500;
     if (status === 500) console.error('[verification-applications] create error:', error);
-    return res.status(status).json({ error: message });
+    return res.status(status).json({ error: status === 500 ? '認証申請を送信できませんでした' : message });
   }
 });
 

@@ -172,6 +172,8 @@ async function buildPg() {
   await db.pool.query(`INSERT INTO posts (id,user_id,content,group_id) VALUES (101,1,'a1',NULL),(102,1,'a2',NULL),(103,1,'a-group','g1'),(201,2,'b1',NULL),(202,2,'b2',NULL),(301,3,'c1',NULL)`);
   await db.pool.query('INSERT INTO likes (user_id,post_id) VALUES (2,101),(3,103),(1,201),(3,201)');
   await db.pool.query('INSERT INTO stars (user_id,post_id) VALUES (3,201)');
+  // 実運用では反応の付け外しと同時に投稿のカウンタ列も更新されるため、同じ状態にする。
+  await db.pool.query(`UPDATE posts SET like_count = (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id), star_count = (SELECT COUNT(*) FROM stars WHERE stars.post_id = posts.id)`);
   return db;
 }
 

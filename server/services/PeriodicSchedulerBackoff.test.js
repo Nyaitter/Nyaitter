@@ -9,6 +9,8 @@ const { test } = require('node:test');
 const { startAccountRecoveryScheduler } = require('./AccountRecoveryScheduler');
 const { startConnectInstanceSweeper } = require('./ConnectInstanceSweeper');
 const { startPostExtractionSweep } = require('./PostKeywordBackfillService');
+const { startPollExpirationScheduler } = require('./PollExpirationScheduler');
+const { startModerationAssignmentScheduler } = require('./ModerationAssignmentScheduler');
 
 const logger = { log() {}, error() {} };
 
@@ -108,6 +110,45 @@ test('抽出スイープは対象なしで間隔を伸ばし、投入で戻す',
   enqueued = 5;
   assert.equal(await fireNext(timers), 1000, '投入したら基本間隔に戻る');
   sweep.stop();
+  assert.equal(timers.length, 0);
+});
+
+test('投票期限スケジューラは期限切れなしで間隔を伸ばし、処理で戻す', async () => {
+  const { timers, setTimer, clearTimer } = fakeTimers();
+  let polls = [];
+  const db = {
+    async getExpiredUnnotifiedPolls() { return polls; },
+    async getPollVoters() { return []; },
+    async markPollClosedNotified() {},
+    async getUserById(id) { return { id }; },
+    async getPostById() { return null; },
+  };
+  const scheduler = startPollExpirationScheduler(db, {
+    intervalMs: 1000, maxIntervalMs: 4000, logger, setTimer, clearTimer,
+  });
+  await flush();
+  assert.equal(scheduledDelay(timers), 2000);
+  assert.equal(await fireNext(timers), 4000);
+  assert.equal(await fireNext(timers), 4000, '上限を超えて伸び続けない');
+  polls = [{ id: 1, post_id: 10, user_id: 100, title: '投票' }];
+  assert.equal(await fireNext(timers), 1000, '処理したら基本間隔に戻る');
+  scheduler.stop();
+  assert.equal(timers.length, 0);
+});
+
+test('モデレーション割当スケジューラは割当なしで間隔を伸ばし、割当で戻す', async () => {
+  const { timers, setTimer, clearTimer } = fakeTimers();
+  let assigned = [];
+  const service = { async runAssignmentSweep() { return assigned; } };
+  const scheduler = startModerationAssignmentScheduler(service, {
+    intervalMs: 1000, maxIntervalMs: 4000, logger, setTimer, clearTimer,
+  });
+  await flush();
+  assert.equal(scheduledDelay(timers), 2000);
+  assert.equal(await fireNext(timers), 4000);
+  assigned = [{ id: 1 }];
+  assert.equal(await fireNext(timers), 1000, '割り当てたら基本間隔に戻る');
+  scheduler.stop();
   assert.equal(timers.length, 0);
 });
 
