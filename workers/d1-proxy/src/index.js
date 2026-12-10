@@ -4538,7 +4538,9 @@ export default {
 					const query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 							COALESCE(p.like_count, 0) AS like_count,
 							COALESCE(p.star_count, 0) AS star_count,
-							COALESCE(p.repost_count, 0) AS repost_count
+							COALESCE(p.repost_count, 0) AS repost_count,
+							COALESCE(p.reply_count, 0) AS reply_count,
+							COALESCE(p.recommendation_penalty, 0) AS recommendation_penalty
 						FROM posts p
 						WHERE ${candidateWhere}
 						ORDER BY p.created_at DESC, p.id DESC
@@ -4555,6 +4557,8 @@ export default {
 						like_count: Number(row.like_count) || 0,
 						star_count: Number(row.star_count) || 0,
 						repost_count: Number(row.repost_count) || 0,
+						reply_count: Number(row.reply_count) || 0,
+						recommendation_penalty: Number(row.recommendation_penalty) || 0,
 					}));
 					const last = posts.length > 0 ? posts[posts.length - 1] : null;
 					return json({

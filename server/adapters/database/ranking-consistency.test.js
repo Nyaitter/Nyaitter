@@ -162,7 +162,7 @@ async function buildPg() {
     DROP TABLE IF EXISTS likes, stars, reposts, follows, posts, users;
     CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT);
     CREATE TABLE follows (follower_id INT, following_id INT);
-    CREATE TABLE posts (id INT PRIMARY KEY, user_id INT, content TEXT, view_content TEXT, attachments JSONB DEFAULT '[]', mask BOOLEAN DEFAULT false, mask_reason TEXT, language TEXT, lock BOOLEAN DEFAULT false, age_rating INT DEFAULT 0, announcement BOOLEAN DEFAULT false, group_id TEXT, group_announcement BOOLEAN DEFAULT false, reply_to INT, repost_to INT, tags JSONB DEFAULT '[]', genres JSONB DEFAULT '[]', tags_generated_at TIMESTAMPTZ, extraction_version INT DEFAULT 0, reply_control TEXT DEFAULT 'everyone', like_count INT DEFAULT 0, star_count INT DEFAULT 0, repost_count INT DEFAULT 0, reply_count INT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), scheduled_at TIMESTAMPTZ);
+    CREATE TABLE posts (id INT PRIMARY KEY, user_id INT, content TEXT, view_content TEXT, attachments JSONB DEFAULT '[]', mask BOOLEAN DEFAULT false, mask_reason TEXT, language TEXT, lock BOOLEAN DEFAULT false, age_rating INT DEFAULT 0, announcement BOOLEAN DEFAULT false, group_id TEXT, group_announcement BOOLEAN DEFAULT false, reply_to INT, repost_to INT, tags JSONB DEFAULT '[]', genres JSONB DEFAULT '[]', tags_generated_at TIMESTAMPTZ, extraction_version INT DEFAULT 0, reply_control TEXT DEFAULT 'everyone', like_count INT DEFAULT 0, star_count INT DEFAULT 0, repost_count INT DEFAULT 0, reply_count INT DEFAULT 0, impression_view_count INT DEFAULT 0, impression_reaction_count INT DEFAULT 0, impression_detail_count INT DEFAULT 0, impression_raw_count INT DEFAULT 0, recommendation_penalty FLOAT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), scheduled_at TIMESTAMPTZ);
     CREATE TABLE likes (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
     CREATE TABLE stars (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
     CREATE TABLE reposts (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
@@ -201,6 +201,23 @@ test('トレンド: Postgres でも年齢と予約投稿の情報が残る', { s
     const scheduled = trending.find((p) => p.id === 902);
     assert.equal(adult.age_rating, 18);
     assert.ok(scheduled.scheduledAt, '予約投稿は scheduledAt を保持し、表示側で隠せる');
+  } finally {
+    await db.pool.end();
+  }
+});
+
+test('トレンド: Postgres でもインプレッションと推薦ペナルティが残る', { skip: !PG_URL }, async () => {
+  const db = await buildPg();
+  try {
+    await db.pool.query(`INSERT INTO posts (id,user_id,content,impression_view_count,impression_reaction_count,impression_detail_count,impression_raw_count,recommendation_penalty) VALUES (903,1,'counted',10,4,2,7,0.5)`);
+    const trending = await db.getTrendingPosts(20);
+    const counted = trending.find((p) => p.id === 903);
+    assert.ok(counted, '対象ポストがトレンドに載る');
+    assert.equal(counted.impression_view_count, 10);
+    assert.equal(counted.impression_reaction_count, 4);
+    assert.equal(counted.impression_detail_count, 2);
+    assert.equal(counted.impression_raw_count, 7);
+    assert.equal(counted.recommendation_penalty, 0.5);
   } finally {
     await db.pool.end();
   }

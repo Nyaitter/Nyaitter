@@ -300,11 +300,16 @@ async function cancelPendingGroupJoinRequests(db, groupId, userId) {
   await Promise.all(requests.map((request) => db.updateGroupJoinRequest(request.id, { status: 'cancelled' })));
 }
 
-// 参加状態の変更で、見られなくなったグループポストの購読を外す。
+// 参加状態の変更で、見られなくなったグループポストとタイムラインの購読を外す。
 function revalidateGroupPostSubscriptions(req, groupId, knownPostIds = null) {
   const realtime = req.app?.locals?.realtime;
-  if (!realtime || typeof realtime.revalidateGroupPostSubscriptions !== 'function') return;
-  Promise.resolve(realtime.revalidateGroupPostSubscriptions(groupId, getDb(req), knownPostIds)).catch(() => {});
+  if (!realtime) return;
+  if (typeof realtime.revalidateGroupPostSubscriptions === 'function') {
+    Promise.resolve(realtime.revalidateGroupPostSubscriptions(groupId, getDb(req), knownPostIds)).catch(() => {});
+  }
+  if (typeof realtime.revalidateGroupStreamSubscriptions === 'function') {
+    Promise.resolve(realtime.revalidateGroupStreamSubscriptions(groupId, getDb(req))).catch(() => {});
+  }
 }
 
 async function getDefaultMemberRoleOrThrow(db, groupId) {
