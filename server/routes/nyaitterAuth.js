@@ -213,7 +213,10 @@ router.get({
 }, requireAuth, async (req, res) => {
   try {
     const db = req.app.locals.dbAdapter;
-    const user = await db.getUserById(req.user.id);
+    const knownUser = req.user?.visibilityUser;
+    const user = knownUser && Number(knownUser.id) === Number(req.user.id)
+      ? knownUser
+      : await db.getUserById(req.user.id);
     if (!user) {
       return res.status(404).json({ success: false, error: 'ユーザーが見つかりません。' });
     }

@@ -105,7 +105,10 @@ router.post({
   auth: 'session',
 }, requireAuth, requireInteractiveSession, async (req, res) => {
   const db = getDbAdapter(req);
-  const parent = await db.getUserById(req.user.id);
+  const knownParent = req.user?.visibilityUser;
+  const parent = knownParent && Number(knownParent.id) === Number(req.user.id)
+    ? knownParent
+    : await db.getUserById(req.user.id);
   if (!parent || isImposter(parent)) {
     return res.status(403).json({ error: 'インポスターから新しいインポスターを作成することはできません。' });
   }

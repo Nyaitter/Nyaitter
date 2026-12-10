@@ -401,6 +401,50 @@ test('暗号化添付は .nye 参照と鍵の版だけを保存し、平文添�
   assert.equal(withoutE2eBody.status, 400);
 });
 
+test('全メンバーが公開鍵を持つ会話では平文送信を受け付けない', async () => {
+  // Alice と Bob は設定済み。会話鍵の配布前でも平文は通らない
+  const dm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, bobId],
+    accepted: [aliceId, bobId],
+    title: 'no-plaintext',
+  });
+  const plain = await call('POST', `/dm/${dm.id}/messages`, aliceToken, {
+    message: { type: 'user', content: 'hello' },
+  });
+  assert.equal(plain.status, 400);
+  assert.equal(plain.data.error, 'dm-e2e-required');
+
+  // Botトークンは対象外で平文を送れる
+  const botPlain = await call('POST', `/dm/${dm.id}/messages`, botToken, {
+    message: { type: 'user', content: 'bot hello' },
+  });
+  assert.equal(botPlain.status, 201);
+
+  // 未設定のメンバーがいる会話では平文を送れる
+  const mixedDm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, carolId],
+    accepted: [aliceId, carolId],
+    title: 'mixed-plaintext',
+  });
+  const mixedPlain = await call('POST', `/dm/${mixedDm.id}/messages`, aliceToken, {
+    message: { type: 'user', content: 'hello carol' },
+  });
+  assert.equal(mixedPlain.status, 201);
+
+  // 無効時は従来どおり通る
+  config.dm.e2eEnabled = false;
+  try {
+    const disabledPlain = await call('POST', `/dm/${dm.id}/messages`, aliceToken, {
+      message: { type: 'user', content: 'hello while disabled' },
+    });
+    assert.equal(disabledPlain.status, 201);
+  } finally {
+    config.dm.e2eEnabled = true;
+  }
+});
+
 test('証明していないセッションは履歴の取得と会話の操作を使えず、一覧の最新本文も見えない', async () => {
   const secret = 'plain-secret-for-gate-test';
   const dm = await db.createGroupDm({
@@ -516,12 +560,14 @@ test('キーコード未設定のセッションはメッセージAPIを使え�
   const detail = await call('GET', `/dm/${dm.id}`, daveToken);
   assert.equal(detail.status, 200);
   assert.ok(JSON.stringify(detail.data).includes(secret));
+  // ゲートは解放される。両者とも設定済みなので平文送信は暗号化必須で弾かれる
   const sent = await call('POST', `/dm/${dm.id}/messages`, daveToken, {
     message: { type: 'user', content: 'hello after setup' },
   });
-  assert.equal(sent.status, 201);
+  assert.equal(sent.status, 400);
+  assert.equal(sent.data.error, 'dm-e2e-required');
   const provedList = await call('GET', '/dm', daveToken);
-  assert.ok(JSON.stringify(provedList.data).includes('hello after setup'));
+  assert.ok(JSON.stringify(provedList.data).includes(secret));
 
   // 別セッションは未確認の間ブロックされ、証明で解放される
   const daveSecondToken = (await sessions.createSession(dave.id, {})).token;

@@ -66,7 +66,7 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 				.some((match) => match[1].toLowerCase() === String(recipientForHandle.handle_id).toLowerCase());
 			if (hasHandleMention) return null;
 			const hasHashtagMention = !hasAtMention && extractNumericHashtagUserIds(post.content).includes(Number(recipientId))
-				&& await db.getUserById(recipientId);
+				&& recipientForHandle;
 			if (!hasAtMention && !hasHashtagMention) {
 				return { error: '投稿本文にメンションが含まれていません。' };
 			}

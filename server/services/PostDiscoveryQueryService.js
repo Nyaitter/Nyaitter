@@ -33,6 +33,7 @@ async function getDiscoverablePostPage({
 	ngWords = null,
 	includeJoinedGroups = false,
 	order = 'latest',
+	candidateSlack = null,
 	fetchCandidatePage,
 }) {
 	if (typeof fetchCandidatePage !== 'function') {
@@ -45,9 +46,12 @@ async function getDiscoverablePostPage({
 		? Number(beforeId)
 		: null;
 	const normalizedOffset = (normalizedBeforeId == null && !decodedCursor) ? Math.max(Number(offset) || 0, 0) : 0;
-	// 通常は表示件数の2倍+番兵だけ取得し、非公開・ブロック等で
-	// 足りない場合だけ次のチャンクを追加取得する。
-	const candidateLimit = Math.min(100, normalizedLimit * 2 + 1);
+	// 候補は表示件数に余裕分と番兵を足した分だけ取得し、非公開・ブロック等で
+	// 足りない場合だけ次のチャンクを追加取得する。余裕分が指定されない経路と
+	// 深いオフセットでは、チャンク上限の中で届くよう従来の2倍を保つ。
+	const candidateLimit = candidateSlack != null && normalizedOffset <= normalizedLimit * 4
+		? Math.min(100, normalizedLimit + 1 + Math.max(0, Number(candidateSlack) || 0))
+		: Math.min(100, normalizedLimit * 2 + 1);
 	let candidateOffset = 0;
 	let candidateBeforeId = decodedCursor ? null : normalizedBeforeId;
 	let candidateCursor = decodedCursor;

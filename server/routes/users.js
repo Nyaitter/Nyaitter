@@ -59,7 +59,8 @@ const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
 	try {
 		const db = getDbAdapter(req);
-		const [status, user] = await Promise.all([reputation.getStatus(db, req.user.id), db.getUserById(req.user.id)]);
+		const knownUser = req.user?.visibilityUser;
+		const [status, user] = await Promise.all([reputation.getStatus(db, req.user.id), knownUser && Number(knownUser.id) === Number(req.user.id) ? knownUser : db.getUserById(req.user.id)]);
 		const actual = { trust: status.trust.rank };
 		res.set('Cache-Control','no-store');
 		return res.json({ ...status, estimated_age: user?.age_estimate ?? null, display_ranks: displayRanks(actual, user?.settings?.display_ranks), display_rank_options: displayOptions(actual), display_settings: ownDisplaySettings(user?.settings, actual) });

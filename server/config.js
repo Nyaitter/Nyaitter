@@ -571,6 +571,13 @@ const config = {
       0,
       0,
     ),
+    groupMaxRolesPerGroup: exactIntegerSetting(
+      'group roles per group',
+      ['NYAITTER_GROUP_MAX_ROLES_PER_GROUP'],
+      ['limits.groupMaxRolesPerGroup'],
+      100,
+      2,
+    ),
     userSearchPageSize: rangeSetting(
       'user search page size',
       ['NYAITTER_LIMIT_USER_SEARCH_PAGE_SIZE'],
@@ -702,6 +709,13 @@ const config = {
       ['NYAITTER_LIMIT_CONNECT_MAX_PARTICIPANTS'],
       ['limits.connectMaxParticipants'],
       100,
+      2,
+    ),
+    connectMaxParticipantsTotal: exactIntegerSetting(
+      'connect instance max participant records including invitees',
+      ['NYAITTER_LIMIT_CONNECT_MAX_PARTICIPANTS_TOTAL'],
+      ['limits.connectMaxParticipantsTotal'],
+      1000,
       2,
     ),
     connectTagLength: exactIntegerSetting(
