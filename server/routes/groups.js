@@ -245,7 +245,7 @@ function errorResponse(res, error, contextMessage = 'server error') {
   console.error(`[groups] ${contextMessage}:`, error);
   const status = error.statusCode || error.status || (error.message?.includes('見つかりません') ? 404 : 500);
   return res.status(status).json({
-    error: error.message || '内部エラーが発生しました。',
+    error: status >= 500 ? '内部エラーが発生しました。' : (error.message || '内部エラーが発生しました。'),
   });
 }
 

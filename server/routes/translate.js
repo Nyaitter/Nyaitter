@@ -47,7 +47,17 @@ router.post({
     const result = await service.translate({ text: body.text, targetLanguage, sourceLanguage });
     return res.json(toResponse(result));
   } catch (error) {
-    return res.status(error.statusCode || 400).json({ error: error.message || '翻訳に失敗しました' });
+    // 混雑（503）はサービスが利用者向けに付けた文言をそのまま返す。
+    // それ以外のステータス付きエラーは AI プロバイダ側の応答に由来するため、
+    // ステータスも文言もクライアントへそのまま返さない。
+    if (error.statusCode === 503) {
+      return res.status(503).json({ error: error.message || '翻訳に失敗しました' });
+    }
+    if (error.statusCode) {
+      console.error('[translate] provider error:', error);
+      return res.status(503).json({ error: '翻訳に失敗しました' });
+    }
+    return res.status(400).json({ error: error.message || '翻訳に失敗しました' });
   }
 });
 
