@@ -24,18 +24,29 @@ const BRACKET_TAG_NAMES = [
 ];
 const STANDALONE_TAG_NAMES = ['attach'];
 
+const bracketTagNameCache = new Map();
+const standaloneTagNameCache = new Map();
+
 function resolveBracketTagName(abbreviation) {
   const prefix = String(abbreviation || '').toLowerCase();
   if (!prefix) return null;
+  const cached = bracketTagNameCache.get(prefix);
+  if (cached !== undefined) return cached;
   const matches = BRACKET_TAG_NAMES.filter((name) => name.startsWith(prefix));
-  return matches.length === 1 ? matches[0] : null;
+  const resolved = matches.length === 1 ? matches[0] : null;
+  if (bracketTagNameCache.size < 2048) bracketTagNameCache.set(prefix, resolved);
+  return resolved;
 }
 
 function resolveStandaloneTagName(abbreviation) {
   const prefix = String(abbreviation || '').toLowerCase();
   if (!prefix) return null;
+  const cached = standaloneTagNameCache.get(prefix);
+  if (cached !== undefined) return cached;
   const matches = STANDALONE_TAG_NAMES.filter((name) => name.startsWith(prefix));
-  return matches.length === 1 ? matches[0] : null;
+  const resolved = matches.length === 1 ? matches[0] : null;
+  if (standaloneTagNameCache.size < 2048) standaloneTagNameCache.set(prefix, resolved);
+  return resolved;
 }
 
 function isCloseTagFor(closeName, tagName) {
@@ -53,6 +64,29 @@ const RUBY_PATTERN = /^\[([a-z]{1,6})=([^\]\r\n]{1,100})\]([^\[\r\n]{1,200})\[\/
 const TAG_OPEN_PATTERN = /^\[([a-z]{1,8})(?:=([^\]\r\n]{1,200}))?\]/i;
 const TAG_CLOSE_PATTERN = /^\[\/([a-z]{0,8})\]/i;
 const EMOJI_PATTERN = /^_([A-Za-z0-9_-]{1,80}(?::[A-Za-z0-9_-]{1,80})?)_/;
+
+// 先頭アンカーの代わりに sticky で現在位置へ固定し、残り文字列のコピーを作らない。
+function stickyPattern(pattern) {
+  return new RegExp(pattern.source.slice(1), pattern.flags.includes('y') ? pattern.flags : `${pattern.flags}y`);
+}
+const FOOTNOTE_PATTERN_AT = stickyPattern(FOOTNOTE_PATTERN);
+const ALERT_PATTERN_AT = stickyPattern(ALERT_PATTERN);
+const LINK_PATTERN_AT = stickyPattern(LINK_PATTERN);
+const ATTACH_PATTERN_AT = stickyPattern(ATTACH_PATTERN);
+const OBJECT_PLACEMENT_PATTERN_AT = stickyPattern(OBJECT_PLACEMENT_PATTERN);
+const RUBY_PATTERN_AT = stickyPattern(RUBY_PATTERN);
+const TAG_OPEN_PATTERN_AT = stickyPattern(TAG_OPEN_PATTERN);
+const TAG_CLOSE_PATTERN_AT = stickyPattern(TAG_CLOSE_PATTERN);
+const EMOJI_PATTERN_AT = stickyPattern(EMOJI_PATTERN);
+
+function matchAt(pattern, source, index) {
+  pattern.lastIndex = index;
+  return pattern.exec(source);
+}
+
+const TIP_CLOSE_SEARCH_PATTERN = /\[\/([a-z]{0,6})\]/gi;
+const CLOSE_TAG_SEARCH_PATTERN = /\[\/([a-z]{0,8})\]/gi;
+const ANIMATE_TAG_SEARCH_PATTERN = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/gi;
 const ESCAPABLE_CHARS = new Set(['\\', '`', '*', '_', '[', ']', '{', '}', '(', ')', '#', '+', '-', '.', '!', '~', '^', '=', '|', '>', '/']);
 const SPOILER_MAX_LENGTH = 1000;
 
@@ -64,7 +98,7 @@ function isEscapedStart(source, index) {
 
 // 戻り値は { innerEnd, end }。対象にならなければ null。
 function findTipEnd(source, innerStart) {
-  const pattern = /\[\/([a-z]{0,6})\]/gi;
+  const pattern = TIP_CLOSE_SEARCH_PATTERN;
   pattern.lastIndex = innerStart;
   let candidate;
   while ((candidate = pattern.exec(source)) !== null) {
@@ -81,7 +115,7 @@ function findTipEnd(source, innerStart) {
 }
 
 function findCloseTagEnd(source, from, tagName, limit) {
-  const pattern = /\[\/([a-z]{0,8})\]/gi;
+  const pattern = CLOSE_TAG_SEARCH_PATTERN;
   pattern.lastIndex = from;
   let candidate;
   while ((candidate = pattern.exec(source)) !== null) {
@@ -94,7 +128,7 @@ function findCloseTagEnd(source, from, tagName, limit) {
 }
 
 function findAnimateEnd(source, from) {
-  const pattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/gi;
+  const pattern = ANIMATE_TAG_SEARCH_PATTERN;
   pattern.lastIndex = from;
   let depth = 1;
   let candidate;
@@ -218,41 +252,40 @@ function scanDisplayText(source, footnoteRefs) {
     }
 
     if (char === '[' && !isEscapedStart(source, index)) {
-      const rest = source.slice(index);
-      let match = FOOTNOTE_PATTERN.exec(rest);
+      let match = matchAt(FOOTNOTE_PATTERN_AT, source, index);
       if (match) {
         footnoteRefs.push(match[1]);
         index += match[0].length;
         continue;
       }
-      match = ALERT_PATTERN.exec(rest);
+      match = matchAt(ALERT_PATTERN_AT, source, index);
       if (match) {
         index += match[0].length;
         continue;
       }
-      match = LINK_PATTERN.exec(rest);
+      match = matchAt(LINK_PATTERN_AT, source, index);
       if (match) {
         output += match[1];
         index += match[0].length;
         continue;
       }
-      match = ATTACH_PATTERN.exec(rest);
+      match = matchAt(ATTACH_PATTERN_AT, source, index);
       if (match && resolveStandaloneTagName(match[1]) === 'attach') {
         index += match[0].length;
         continue;
       }
-      match = OBJECT_PLACEMENT_PATTERN.exec(rest);
+      match = matchAt(OBJECT_PLACEMENT_PATTERN_AT, source, index);
       if (match && resolveBracketTagName(match[1]) === 'object') {
         index += match[0].length;
         continue;
       }
-      match = RUBY_PATTERN.exec(rest);
+      match = matchAt(RUBY_PATTERN_AT, source, index);
       if (match && resolveBracketTagName(match[1]) === 'ruby' && isCloseTagFor(match[4], 'ruby')) {
         output += scanDisplayText(match[3], footnoteRefs);
         index += match[0].length;
         continue;
       }
-      match = TAG_OPEN_PATTERN.exec(rest);
+      match = matchAt(TAG_OPEN_PATTERN_AT, source, index);
       if (match) {
         const resolved = resolveBracketTagName(match[1]);
         if (resolved === 'math' && match[2] === undefined) {
@@ -289,7 +322,7 @@ function scanDisplayText(source, footnoteRefs) {
           continue;
         }
       }
-      match = TAG_CLOSE_PATTERN.exec(rest);
+      match = matchAt(TAG_CLOSE_PATTERN_AT, source, index);
       if (match && (!match[1] || resolveBracketTagName(match[1]))) {
         index += match[0].length;
         continue;
@@ -302,7 +335,7 @@ function scanDisplayText(source, footnoteRefs) {
     if (char === '_') {
       const prev = index === 0 ? '' : source[index - 1];
       if (!/[A-Za-z0-9_]/.test(prev)) {
-        const match = EMOJI_PATTERN.exec(source.slice(index));
+        const match = matchAt(EMOJI_PATTERN_AT, source, index);
         if (match) {
           index += match[0].length;
           continue;

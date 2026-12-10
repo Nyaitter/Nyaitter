@@ -381,10 +381,16 @@ router.post({
   const name = String(req.body?.name || '').trim();
   const description = String(req.body?.description || '').trim();
   const visibility = normalizeVisibility(req.body?.visibility);
+  if (String(req.body?.visibility || '').trim() && visibility === null) {
+    return res.status(400).json({ error: 'グループの公開範囲が正しくありません。' });
+  }
   const category = String(req.body?.category || '').trim() || null;
 
   if (!name || name.length > config.limits.userNameLength.max) {
     return res.status(400).json({ error: 'グループ名の長さが正しくありません。' });
+  }
+  if (description.length > config.limits.groupDescriptionLength) {
+    return res.status(400).json({ error: 'グループの説明の長さが正しくありません。' });
   }
 
   const iconData = req.body?.icon_data ?? req.body?.iconData ?? null;
@@ -895,9 +901,18 @@ router.patch({
     if (fields.name !== undefined && fields.name.toLowerCase() === 'owner') return res.status(400).json({ error: 'そのロール名は使用できません。' });
     if (req.body?.permissions !== undefined) fields.permissions = normalizePermissionList(req.body.permissions);
     if (req.body?.sort_order !== undefined) fields.sortOrder = Number(req.body.sort_order) || 0;
-    if (!fields.name && fields.name !== undefined || fields.permissions === null) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
-    const updated = await db.updateGroupRole(role.id, fields);
-    res.json({ role: rolePayload(updated) });
+    if (!fields.name && fields.name !== undefined || fields.permissions === null
+      || (fields.name !== undefined && fields.name.length > config.limits.groupRoleNameLength)) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
+    // 同名チェックと更新を作成と同じ直列化の中で行い、同時改名で重複名ができないようにする。
+    const updateOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      if (fields.name !== undefined) {
+        const roles = await db.getGroupRoles(group.id);
+        if (roles.some((other) => other.id !== role.id && other.name.toLowerCase() === fields.name.toLowerCase())) return { conflict: true };
+      }
+      return { updated: await db.updateGroupRole(role.id, fields) };
+    });
+    if (updateOutcome.conflict) return res.status(409).json({ error: '同名のロールがすでにあります。' });
+    res.json({ role: rolePayload(updateOutcome.updated) });
   } catch (error) {
     errorResponse(res, error, 'role update error');
   }

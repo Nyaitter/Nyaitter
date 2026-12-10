@@ -136,7 +136,10 @@ router.patch({
       if (!name || name.length > config.limits.spaceNameLength) return res.status(400).json({ error: 'スペース名の長さが正しくありません。' });
       fields.name = name;
     }
-    if (req.body?.description !== undefined) fields.description = String(req.body.description || '');
+    if (req.body?.description !== undefined) {
+      fields.description = String(req.body.description || '');
+      if (fields.description.length > config.limits.callDescriptionLength) return res.status(400).json({ error: 'スペースの説明の長さが正しくありません。' });
+    }
     // 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
     if (req.body?.iconData !== undefined) {
       if (normalizeDesignatedImageValue(req.body.iconData) !== normalizeDesignatedImageValue(space.iconData ?? space.icon_data ?? null)

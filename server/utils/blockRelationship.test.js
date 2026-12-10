@@ -6,7 +6,8 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { hasBlockRelationship, findBlockedTargetIds } = require('./blockRelationship');
+const { hasBlockRelationship, findBlockedTargetIds, blocksUser } = require('./blockRelationship');
+const { normalizeBlockList } = require('./blockList');
 const { authorizeRoom } = require('../services/CallService');
 
 function fakeDb(users, { batchThrows = false, noBatch = false } = {}) {
@@ -43,6 +44,24 @@ test('findBlockedTargetIds は hasBlockRelationship の個別判定と一致す�
       }
     }
   }
+});
+
+test('blocksUser は normalizeBlockList 経由の判定と一致する', () => {
+  const users = [
+    { id: 1, block: [99, 2, 2, 7] },
+    { id: 2, block: [] },
+    { id: 3, block: [3] },
+    { id: 4, block: 'not-an-array' },
+    { id: 5, block: ['6', 1.5, -1, null] },
+    { id: 6 },
+  ];
+  for (const user of users) {
+    for (const target of [1, 2, 3, 5, 6, 7, 99, 0, -1, null, undefined, '2']) {
+      const expected = normalizeBlockList(user.block, user.id).includes(Number(target));
+      assert.equal(blocksUser(user, target), expected, `user=${user.id} target=${target}`);
+    }
+  }
+  assert.equal(blocksUser(null, 1), false);
 });
 
 test('findBlockedTargetIds は空・不正な入力で空集合を返す', async () => {
