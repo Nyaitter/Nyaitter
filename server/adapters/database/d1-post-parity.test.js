@@ -1,0 +1,163 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { DatabaseSync } = require('node:sqlite');
+const { test } = require('node:test');
+
+// D1 プロキシの投稿作成・予約投稿・返信制限・ユーザー検索が
+// Postgres 実装と同じ形を返すことを、実物の Worker を SQLite スタブで実行して固定する。
+function d1Binding(sqlite) {
+  return {
+    prepare(sql) {
+      let args = [];
+      return {
+        bind(...values) { args = values; return this; },
+        async run() {
+          const info = sqlite.prepare(sql).run(...args);
+          return { meta: { changes: info.changes, last_row_id: Number(info.lastInsertRowid) } };
+        },
+        async all() { return { results: sqlite.prepare(sql).all(...args) }; },
+        async first() { return sqlite.prepare(sql).get(...args) || null; },
+      };
+    },
+    async batch(statements) {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
+  };
+}
+
+async function setup() {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY, scid TEXT, name TEXT, handle TEXT, handle_id TEXT, nyaitter_address TEXT,
+      auth_provider TEXT DEFAULT 'local', provider_domain TEXT, external_id TEXT, external_profile TEXT,
+      uuid TEXT, settings TEXT DEFAULT '{}', bio TEXT DEFAULT '', header_image TEXT, icon_data TEXT,
+      verify INTEGER DEFAULT 0, admin INTEGER DEFAULT 0, admin_request_excluded INTEGER DEFAULT 0,
+      freeze TEXT, shadow INTEGER DEFAULT 0, block TEXT DEFAULT '[]', account_operation TEXT,
+      age_estimate INTEGER, age_source TEXT, age_estimated_at TEXT, age_samples INTEGER DEFAULT 0,
+      created_at TEXT
+    );
+    CREATE TABLE posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, content TEXT, attachments TEXT,
+      mask INTEGER DEFAULT 0, mask_reason TEXT, lock INTEGER DEFAULT 0, announcement INTEGER DEFAULT 0,
+      reply_to INTEGER, repost_to INTEGER, tags TEXT, tags_generated_at TEXT, group_id TEXT,
+      group_announcement INTEGER DEFAULT 0, created_at TEXT, scheduled_at TEXT, language TEXT,
+      genres TEXT, extraction_version INTEGER DEFAULT 0, age_rating INTEGER DEFAULT 0
+    );
+    CREATE TABLE user_keyword_affinities (user_id INTEGER, keyword TEXT, score REAL, updated_at TEXT, PRIMARY KEY (user_id, keyword));
+    CREATE TABLE user_genre_affinities (user_id INTEGER, genre TEXT, score REAL, updated_at TEXT, PRIMARY KEY (user_id, genre));
+  `);
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
+
+  const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
+  const worker = (await import(workerUrl)).default;
+  const env = { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' };
+  async function call(method, requestPath, body) {
+    const response = await worker.fetch(new Request(`https://d1-proxy.test${requestPath}`, {
+      method,
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    }), env, {});
+    return { status: response.status, body: await response.json() };
+  }
+  return { sqlite, call };
+}
+
+test('ID なしの投稿作成が成功し、返信制限の既定値が返る', async () => {
+  const { call } = await setup();
+  const created = await call('POST', '/posts', { userId: 1, content: 'hello' });
+  assert.equal(created.status, 200);
+  assert.ok(Number.isSafeInteger(created.body.id) && created.body.id > 0);
+  assert.equal(created.body.content, 'hello');
+  assert.equal(created.body.replyControl, 'everyone');
+  assert.equal(created.body.reply_control, 'everyone');
+  assert.equal(created.body.scheduledAt, null);
+  assert.equal(created.body.scheduled_at, null);
+
+  const explicit = await call('POST', '/posts', { id: 500, userId: 1, content: 'with id' });
+  assert.equal(explicit.status, 200);
+  assert.equal(explicit.body.id, 500);
+});
+
+test('予約投稿の応答と取得に scheduledAt が入る', async () => {
+  const { call } = await setup();
+  const scheduledAt = '2030-01-01T00:00:00.000Z';
+  const created = await call('POST', '/posts', { userId: 1, content: 'future', scheduledAt });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.scheduledAt, scheduledAt);
+  assert.equal(created.body.scheduled_at, scheduledAt);
+
+  const fetched = await call('GET', `/posts/${created.body.id}`);
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.body.scheduledAt, scheduledAt);
+  assert.equal(fetched.body.scheduled_at, scheduledAt);
+});
+
+test('reply_control が作成・取得・更新を往復し、返信へ伝播する値が取得できる', async () => {
+  const { call } = await setup();
+  const root = await call('POST', '/posts', { userId: 1, content: 'root', replyControl: 'following' });
+  assert.equal(root.status, 200);
+  assert.equal(root.body.replyControl, 'following');
+  assert.equal(root.body.reply_control, 'following');
+
+  // 伝播はサーバー側がルート投稿の replyControl を読んで返信の作成に渡す形で行われる。
+  const fetchedRoot = await call('GET', `/posts/${root.body.id}`);
+  assert.equal(fetchedRoot.body.replyControl, 'following');
+  const reply = await call('POST', '/posts', {
+    userId: 2,
+    content: 'reply',
+    replyTo: root.body.id,
+    replyControl: fetchedRoot.body.replyControl,
+  });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.body.replyControl, 'following');
+
+  const updated = await call('POST', `/posts/${root.body.id}`, { replyControl: 'mentioned' });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.replyControl, 'mentioned');
+  const fetchedUpdated = await call('GET', `/posts/${root.body.id}`);
+  assert.equal(fetchedUpdated.body.replyControl, 'mentioned');
+  assert.equal(fetchedUpdated.body.reply_control, 'mentioned');
+});
+
+test('/users/search で追加列の値が通常・カーソル両経路で流れる', async () => {
+  const { sqlite, call } = await setup();
+  const insertUser = sqlite.prepare(`INSERT INTO users
+    (id, name, handle, handle_id, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  insertUser.run(1, 'Alice', 'alice', 'alice_h', 'op-1', '{"site":"one"}', 'uuid-1', '2030-01-01', 25, 'automod', '2026-01-01T00:00:00.000Z', 3, '2026-01-01T00:00:00.000Z');
+  insertUser.run(2, 'Alicia', 'alicia', 'alicia_h', 'op-2', '{"site":"two"}', 'uuid-2', null, 31, 'manual', '2026-02-01T00:00:00.000Z', 5, '2026-01-02T00:00:00.000Z');
+
+  const firstPage = await call('GET', '/users/search?q=ali&limit=1&withNextCursor=true');
+  assert.equal(firstPage.status, 200);
+  assert.equal(firstPage.body.users.length, 1);
+  const first = firstPage.body.users[0];
+  assert.equal(first.account_operation, 'op-1');
+  assert.deepEqual(first.external_profile, { site: 'one' });
+  assert.equal(first.uuid, 'uuid-1');
+  assert.equal(first.freeze, '2030-01-01');
+  assert.equal(first.age_estimate, 25);
+  assert.equal(first.age_source, 'automod');
+  assert.equal(first.age_estimated_at, '2026-01-01T00:00:00.000Z');
+  assert.equal(first.age_samples, 3);
+  assert.ok(firstPage.body.next_cursor);
+
+  const secondPage = await call('GET', `/users/search?q=ali&limit=1&withNextCursor=true&cursor=${encodeURIComponent(firstPage.body.next_cursor)}`);
+  assert.equal(secondPage.status, 200);
+  assert.equal(secondPage.body.users.length, 1);
+  const second = secondPage.body.users[0];
+  assert.equal(second.id, 2);
+  assert.equal(second.account_operation, 'op-2');
+  assert.deepEqual(second.external_profile, { site: 'two' });
+  assert.equal(second.uuid, 'uuid-2');
+  assert.equal(second.age_estimate, 31);
+  assert.equal(second.age_source, 'manual');
+  assert.equal(second.age_estimated_at, '2026-02-01T00:00:00.000Z');
+  assert.equal(second.age_samples, 5);
+});

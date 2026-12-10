@@ -5715,6 +5715,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			rows.push({
 				user_id: uid,
 				name: user.name,
+				scid: user.scid || null,
 				handle_id: user.handle_id || null,
 				icon_data: user.icon_data,
 				[metricField]: value,
