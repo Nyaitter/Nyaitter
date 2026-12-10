@@ -1438,7 +1438,7 @@ router.post({
 		}
 		const verifier = await consumeDmKeyAnswer(db, req);
 		if (!verifier) return res.status(400).json({ error: 'challenge answer is required' });
-		const version = await db.setDmKeyMaterial(req.user.id, { ...material, publicKey: null, verifier });
+		const version = await db.setDmKeyMaterial(req.user.id, { ...material, publicKey: existing.public_key, verifier });
 		await db.clearDmUnlockFailures(req.user.id);
 		await db.markDmProved(req.user.id, req.user.sessionTokenHash, version);
 		res.json({ success: true, version });
@@ -2150,6 +2150,21 @@ router.post({
 			msg = normalizeClientMessage(message, userId);
 		} catch (error) {
 			return res.status(400).json({ error: error.message || 'Invalid message' });
+		}
+
+		if (!msg.e2e && config.dm.e2eEnabled && req.user?.tokenType === 'session') {
+			// 全メンバーが公開鍵を持つ会話では平文を受け付けない。
+			// 会話鍵の配布が済んでいない間も平文へ倒れないようにする
+			const memberIds = [...new Set((dm.member || []).map(Number))];
+			const keyRows = await db.getDmPublicKeys(memberIds);
+			const keyedIds = new Set((keyRows || [])
+				.filter((row) => row.public_key)
+				.map((row) => Number(row.user_id)));
+			if (memberIds.length > 0 && memberIds.every((memberId) => keyedIds.has(memberId))) {
+				return res
+					.status(400)
+					.json({ error: 'dm-e2e-required' });
+			}
 		}
 
 		if (msg.e2e) {
