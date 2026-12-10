@@ -6732,6 +6732,64 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 	}
 
+	// 単純検索の実行。候補確認型のプランは一致件数の見積もりが外れると
+	// 候補を全件確認するため、新しい順の索引走査で必要件数だけ拾う方が
+	// 速い場合がある。プランを確認し、候補確認型の場合だけ短い制限時間で
+	// 順序走査を試して、超えたら通常のプランで同じクエリを実行する。
+	// 試行結果は同じ条件でしばらく再利用し、繰り返しの試行を避ける。
+	async _runSimpleSearchQuery(sql, values) {
+		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
+		const key = `${sql}\n${values.join('\n')}`;
+		const cached = this._simpleSearchPlanCache.get(key);
+		const remember = (mode) => {
+			if (this._simpleSearchPlanCache.size >= 512) this._simpleSearchPlanCache.clear();
+			this._simpleSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
+		};
+		const runOrdered = () => this._withTransaction(async (client) => {
+			await client.query('SET LOCAL enable_bitmapscan = off');
+			await client.query('SET LOCAL enable_seqscan = off');
+			await client.query("SET LOCAL statement_timeout = '60ms'");
+			const { rows } = await client.query(sql, values);
+			return rows;
+		});
+		const runPlain = async () => {
+			const { rows } = await this.pool.query(sql, values);
+			return rows;
+		};
+		if (cached && cached.expiresAt > Date.now()) {
+			if (cached.mode === 'plain') return runPlain();
+			try {
+				return await runOrdered();
+			} catch (error) {
+				if (error?.code !== '57014') throw error;
+				remember('plain');
+				return runPlain();
+			}
+		}
+		let plan;
+		try {
+			plan = await this._withTransaction(async (client) => {
+				const { rows } = await client.query(`EXPLAIN ${sql}`, values);
+				return rows.map((row) => row['QUERY PLAN']).join('\n');
+			});
+		} catch (_) {
+			return runPlain();
+		}
+		if (plan.includes('Index Scan') && !plan.includes('Bitmap')) {
+			remember('plain');
+			return runPlain();
+		}
+		try {
+			const rows = await runOrdered();
+			remember('ordered');
+			return rows;
+		} catch (error) {
+			if (error?.code !== '57014') throw error;
+			remember('plain');
+			return runPlain();
+		}
+	}
+
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
 		const q = String(query || '').trim();
 		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
@@ -6844,7 +6902,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				values.push(normalizedOffset);
 				offsetSql = ` OFFSET $${values.length}`;
 			}
-			const { rows } = await this.pool.query(
+			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
 			);
@@ -6883,7 +6941,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				where.push(`id < $${values.length}`);
 			}
 			values.push(need);
-			const { rows } = await this.pool.query(
+			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
 				values,
 			);
