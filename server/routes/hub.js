@@ -63,6 +63,8 @@ function parsePage(req) {
 }
 
 async function ownerName(req) {
+	const known = req.user?.visibilityUser;
+	if (known && Number(known.id) === Number(req.user.id)) return known.name || '';
 	const user = await req.app.locals.dbAdapter.getUserById(req.user.id);
 	return user?.name || '';
 }

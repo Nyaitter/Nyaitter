@@ -73,6 +73,7 @@ const ReadOnlyRequestQueue = require('./services/ReadOnlyRequestQueue');
 const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
+const { warmUpTokenizer } = require('./services/PostKeywordService');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
@@ -1279,7 +1280,9 @@ async function startServer() {
             initialDelayMs: 15 * 60 * 1000,
         });
     }
-    postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter);
+    postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter, {
+        initialDelayMs: 60 * 1000,
+    });
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     operatorControl = await startOperatorControlServer({
@@ -1305,6 +1308,8 @@ async function startServer() {
     console.log(`[operator-control] Listening on ${operatorControl.socketPath}`);
 
     httpServer.listen(PORT, LISTEN_HOST, async () => {
+        // キーワード抽出の辞書構築を背景で済ませ、最初の投稿を待たせない。
+        void warmUpTokenizer();
         console.log(`
 ╔══════════════════════════════════════════════════════════════
 ║  Nyaitter Server                                           

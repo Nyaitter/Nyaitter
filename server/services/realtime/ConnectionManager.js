@@ -881,6 +881,17 @@ class ConnectionManager {
     });
   }
 
+  /** 投票の更新を、そのポストを表示している接続にだけ知らせる。集計は閲覧者ごとに異なるため送らない。 */
+  publishPollUpdated(postId, pollId) {
+    const normalizedPostId = Number(postId);
+    if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || pollId == null || String(pollId) === '') return 0;
+    return this._sendToPostSubscribers(normalizedPostId, {
+      type: 'poll_updated',
+      poll_id: String(pollId),
+      post_id: normalizedPostId,
+    });
+  }
+
   /** 返信の発生を、親ポストを表示している接続にだけ知らせる。 */
   publishPostReply(parentPostId, replyPost) {
     const normalizedParentId = Number(parentPostId);

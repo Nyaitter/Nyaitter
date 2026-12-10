@@ -49,6 +49,8 @@ const GENERIC_PHRASE_HEADS = new Set([
 const NON_CONTENT_NOUN_DETAILS = new Set(['非自立', '代名詞', '数', '接尾', '副詞可能']);
 
 let tokenizerPromise = null;
+let tokenizerReady = false;
+let tokenizerFailed = false;
 
 function buildTokenizer() {
   if (!tokenizerPromise) {
@@ -58,12 +60,21 @@ function buildTokenizer() {
           if (error) reject(error);
           else resolve(tokenizer);
         });
+    }).then((tokenizer) => {
+      tokenizerReady = true;
+      return tokenizer;
     }).catch((error) => {
+      tokenizerFailed = true;
       console.error('[post-keywords] tokenizer initialization failed:', error.message);
       return null;
     });
   }
   return tokenizerPromise;
+}
+
+// 辞書構築は数秒かかるため、投稿を待たせず背景で先に済ませる。
+function warmUpTokenizer() {
+  return buildTokenizer();
 }
 
 function normalizeKeyword(value) {
@@ -325,10 +336,14 @@ function pickPhrases(phraseScores, limit, noPhraseCap) {
   return picked;
 }
 
-async function tokenizePost(content) {
+async function tokenizePost(content, { deferIfTokenizerNotReady = false } = {}) {
   const viewContent = extractViewContent(content);
   const sanitized = stripNonContentSegments(viewContent);
   if (!sanitized.trim()) return null;
+  if (deferIfTokenizerNotReady && !tokenizerReady && !tokenizerFailed) {
+    void buildTokenizer();
+    return { deferred: true };
+  }
   const tokenizer = await buildTokenizer();
   if (!tokenizer) return { fallback: sanitized };
   return { tokens: tokenizer.tokenize(sanitized), sanitized };
@@ -350,9 +365,10 @@ async function extractPostTags(content) {
   return pickPhrases(phraseScores, MAX_POST_TAGS, 3).map((entry) => entry.keyword);
 }
 
-async function extractPostTagsAndWords(content) {
-  const analyzed = await tokenizePost(content);
+async function extractPostTagsAndWords(content, options) {
+  const analyzed = await tokenizePost(content, options);
   if (!analyzed) return { words: [], tags: [], combined: [] };
+  if (analyzed.deferred) return null;
   if (analyzed.fallback) {
     const words = fallbackKeywords(analyzed.fallback);
     const tags = fallbackTags(analyzed.fallback);
@@ -409,14 +425,16 @@ async function extractPostTagsAndWords(content) {
   return { words, tags, combined };
 }
 
-// 投稿に保存するキーワード
-async function extractPostKeywords(content) {
-  const { combined } = await extractPostTagsAndWords(content);
-  return combined;
+// 投稿に保存するキーワード。辞書が未構築で defer 指定時は null を返し、
+// 呼び出し側が後追いの補完へ回す。
+async function extractPostKeywords(content, options) {
+  const result = await extractPostTagsAndWords(content, options);
+  return result ? result.combined : null;
 }
 
 module.exports = {
   extractPostKeywords,
+  warmUpTokenizer,
   extractPostWords,
   extractPostTags,
   extractPostTagsAndWords,

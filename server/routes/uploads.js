@@ -31,6 +31,7 @@ const PREVIEW_CACHE_MAX_ENTRIES = 100;
 const PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const previewCache = new Map();
 const pendingPreviews = new Map();
+const previewGenerations = new Map();
 let previewCacheBytes = 0;
 
 function getCachedPreview(fileId) {
@@ -67,6 +68,27 @@ function clearPreviewCache() {
 	previewCache.clear();
 	pendingPreviews.clear();
 	previewCacheBytes = 0;
+}
+
+// 同じIDへの置き換えと削除で、古いプレビューが残らないようにする。
+// 生成中のものが後から古い内容を書き戻さないよう世代も進める。
+function invalidatePreview(fileId) {
+	let key = fileId;
+	try {
+		key = normalizeStorageKey(fileId);
+	} catch (_) {}
+	previewGenerations.set(key, (previewGenerations.get(key) || 0) + 1);
+	while (previewGenerations.size > 4096) {
+		const oldest = previewGenerations.keys().next().value;
+		if (oldest === key || pendingPreviews.has(oldest)) break;
+		previewGenerations.delete(oldest);
+	}
+	const entry = previewCache.get(key);
+	if (entry) {
+		previewCache.delete(key);
+		previewCacheBytes -= entry.buffer.length;
+	}
+	pendingPreviews.delete(key);
 }
 
 const { createRateLimiter } = require('../middleware/rateLimit');
@@ -170,6 +192,7 @@ router.put({
 			contentType: req.headers['content-type'],
 			fileName: uploadId.split('/').pop(),
 		});
+		invalidatePreview(uploadId);
 		return res.json(result);
 	} catch (error) {
 		if (error?.code === 'STORAGE_QUOTA_EXCEEDED') {
@@ -208,6 +231,7 @@ router.get({
 		let preview = getCachedPreview(fileId);
 		if (!preview) {
 			if (!pendingPreviews.has(fileId)) {
+				const generation = previewGenerations.get(fileId) || 0;
 				const task = (async () => {
 					const file = await storage.read(fileId);
 					const contentType = normalizeContentType(file?.contentType);
@@ -225,7 +249,9 @@ router.get({
 						.resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
 						.webp({ quality: 38, effort: 3, smartSubsample: true })
 						.toBuffer();
-					setCachedPreview(fileId, generated);
+					if ((previewGenerations.get(fileId) || 0) === generation) {
+						setCachedPreview(fileId, generated);
+					}
 					return generated;
 				})();
 				pendingPreviews.set(fileId, task);
@@ -237,7 +263,8 @@ router.get({
 		}
 		res.set({
 			'Content-Type': 'image/webp',
-			'Cache-Control': 'public, max-age=604800, immutable',
+			// 同じIDのファイルは置き換えと削除ができるため、長く固定しない。
+			'Cache-Control': 'public, max-age=300',
 			'X-Content-Type-Options': 'nosniff',
 		});
 		res.send(preview);
@@ -438,6 +465,7 @@ router.delete({
 		} else {
 			await Promise.all(uniqueFileIds.map((fileId) => storage.delete(fileId)));
 		}
+		for (const fileId of uniqueFileIds) invalidatePreview(fileId);
 		res.json({ success: true, deleted_count: uniqueFileIds.length });
 	} catch (err) {
 		console.error('[uploads] delete error:', err);
