@@ -35,6 +35,10 @@ class AttenDmService {
   }
 
   async sendDirectMessage(attenId, text) {
+    return this.sendDirectMessages(attenId, [text]);
+  }
+
+  async sendDirectMessages(attenId, texts) {
     if (!this.isConfigured()) {
       const err = new Error('Attenへの認証コード送信が設定されていません。');
       err.status = 503;
@@ -44,7 +48,15 @@ class AttenDmService {
 
     const username = String(attenId || '').trim().replace(/^@+/, '');
     try {
-      await this._getClient().sendDirectMessage(username, String(text));
+      const client = this._getClient();
+      const chat = await client.getOrCreateDirectChat(username);
+      const channelId = chat && chat.id;
+      if (channelId == null) {
+        throw new Error('direct chat response did not include a channel id');
+      }
+      for (const text of texts) {
+        await client.sendMessage(channelId, String(text));
+      }
     } catch (err) {
       console.error('[auth:atten] 送信エラー:', err.status || '', err.code || err.message);
       if (err.status === 404) {
