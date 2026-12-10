@@ -13,6 +13,8 @@ const { countEffectiveCharacters } = require('../utils/nyarkdown');
 const { decodeBase64File } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
+const { isDmKeyProved } = require('../utils/dmKeyProof');
+const { deliverDmEvent } = require('../utils/dmDelivery');
 
 const router = api.createRouter({
 	tag: 'dm',
@@ -93,23 +95,15 @@ async function dmKeyLockState(db, userId, sessionHash) {
 	};
 }
 
-// 証明済みかどうか。未設定と、対話セッション以外は対象外として通す
+// 証明済みかどうか。未設定・未確認は通さない。対話セッション以外は対象外として通す
 async function dmKeyProved(db, req, knownMaterial = null) {
 	if (!config.dm.e2eEnabled || req.user?.tokenType !== 'session') return true;
 	if (knownMaterial) {
-		if (!knownMaterial.wrapped_private_key) return true;
+		if (!knownMaterial.wrapped_private_key) return false;
 		const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
 		return Number(state?.proved_version || 0) === Number(knownMaterial.version || 0);
 	}
-	if (typeof db.getDmKeyProofState === 'function') {
-		const proof = await db.getDmKeyProofState(req.user.id, req.user.sessionTokenHash);
-		return !proof?.configured
-			|| Number(proof.proved_version || 0) === Number(proof.version || 0);
-	}
-	const material = await db.getDmKeyMaterial(req.user.id);
-	if (!material?.wrapped_private_key) return true;
-	const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
-	return Number(state?.proved_version || 0) === Number(material.version || 0);
+	return isDmKeyProved(db, req.user.id, req.user.sessionTokenHash);
 }
 
 // 現在の会話鍵の版と、その鍵を持つメンバーだけを取る
@@ -221,25 +215,15 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 	}
 	const deliverableIds = [...new Set((userIds || []).map(Number))]
 		.filter((userId) => Number.isInteger(userId) && userId >= 0 && !blockedUserIds.has(userId));
-	if (typeof realtime.sendToUsers === 'function') {
-		try {
-			realtime.sendToUsers(deliverableIds, {
-				type: 'dm_message',
-				dm_id: String(dmId),
-				message,
-				...(sender ? { sender } : {}),
-			});
-		} catch (error) {
-			console.warn('[dm] message realtime delivery failed:', error.message);
-		}
-	} else {
-		for (const userId of deliverableIds) {
-			try {
-				realtime.publishDmMessage(userId, dmId, message, sender);
-			} catch (error) {
-				console.warn('[dm] message realtime delivery failed:', error.message);
-			}
-		}
+	try {
+		await deliverDmEvent(db, realtime, deliverableIds, {
+			type: 'dm_message',
+			dm_id: String(dmId),
+			message,
+			...(sender ? { sender } : {}),
+		}, message);
+	} catch (error) {
+		console.warn('[dm] message realtime delivery failed:', error.message);
 	}
 
 	const pushService = req.app.locals.pushNotificationService;
@@ -1611,6 +1595,12 @@ router.post({
 		if (!Array.isArray(member) || member.length === 0) {
 			return res.status(400).json({ error: 'member is required' });
 		}
+		if (member.length > config.limits.dmMaxMembers + 1) {
+			return res.status(400).json({ error: `DMのメンバーは${config.limits.dmMaxMembers}人までです` });
+		}
+		if (typeof title === 'string' && title.trim().length > config.limits.dmTitleLength) {
+			return res.status(400).json({ error: `DMの名前は${config.limits.dmTitleLength}文字までです` });
+		}
 
 		const memberIds = await Promise.all(Array.from(new Set(member)).map((value) => resolveUserIdValue(db, value)));
 		if (memberIds.some((id) => !Number.isInteger(id) || id < 0)) {
@@ -1618,6 +1608,9 @@ router.post({
 		}
 		if (!memberIds.includes(userId)) {
 			memberIds.unshift(userId);
+		}
+		if (memberIds.length > config.limits.dmMaxMembers) {
+			return res.status(400).json({ error: `DMのメンバーは${config.limits.dmMaxMembers}人までです` });
 		}
 
 		const membersToValidate = memberIds.filter((id) => id !== userId);
@@ -1837,6 +1830,9 @@ router.put({
 			if (body.title !== undefined) {
 				updates.title =
 					typeof body.title === 'string' ? body.title.trim() : '';
+				if (updates.title.length > config.limits.dmTitleLength && updates.title !== previousTitle) {
+					return res.status(400).json({ error: `DMの名前は${config.limits.dmTitleLength}文字までです` });
+				}
 			}
 			if (body.icon_data !== undefined) {
 				if (body.icon_data !== null && typeof body.icon_data !== 'string') {
@@ -1851,11 +1847,17 @@ router.put({
 				updates.icon_data = nextIconData;
 			}
 			if (body.member !== undefined) {
+				if (!Array.isArray(body.member)) {
+					return res.status(400).json({ error: 'Invalid member ids' });
+				}
 				const memberIds = Array.from(new Set(body.member)).map(Number);
 				if (
 					memberIds.some((id) => !Number.isInteger(id) || id < 0)
 				) {
 					return res.status(400).json({ error: 'Invalid member ids' });
+				}
+				if (memberIds.length > config.limits.dmMaxMembers && memberIds.length > previousMemberIds.length) {
+					return res.status(400).json({ error: `DMのメンバーは${config.limits.dmMaxMembers}人までです` });
 				}
 				if (!memberIds.includes(userId)) {
 					return res.status(400).json({ error: 'Host must stay a member' });
@@ -2090,15 +2092,12 @@ router.patch({
 		}
 		const blocked = await getBlockedDmMemberIds(db, userId, result.member);
 		const recipientIds = result.member.map(Number).filter((memberId) => !blocked.has(memberId));
-		const realtime = req.app.locals.realtime;
 		try {
-			if (typeof realtime?.sendToUsers === 'function') {
-				realtime.sendToUsers(recipientIds, { type: 'dm_message_edited', dm_id: String(dmId), message: result.message });
-			} else {
-				for (const memberId of recipientIds) {
-					realtime?.sendToUser(memberId, { type: 'dm_message_edited', dm_id: String(dmId), message: result.message });
-				}
-			}
+			await deliverDmEvent(db, req.app.locals.realtime, recipientIds, {
+				type: 'dm_message_edited',
+				dm_id: String(dmId),
+				message: result.message,
+			}, result.message);
 		} catch (error) {
 			console.warn('[dm] edit realtime delivery failed:', error.message);
 		}

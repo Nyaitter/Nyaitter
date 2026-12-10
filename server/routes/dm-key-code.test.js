@@ -244,6 +244,12 @@ test('会話鍵は版ごとに保存され、加入者への過去版の追加�
   assert.equal(created.data.created, true);
   assert.equal(created.data.current_version, 1);
 
+  // Bob もキーコードを設定してから会話鍵を扱う
+  const answerBeforeBob = currentAnswer;
+  const bobSetup = await saveMaterial(bobToken, '/dm/keys/setup', 'B');
+  assert.equal(bobSetup.status, 200);
+  currentAnswer = answerBeforeBob;
+
   // 同じ版を別の鍵で作り直そうとしても確保できない
   const race = await call('POST', `/dm/${dm.id}/keys`, bobToken, {
     version: 2,
@@ -307,6 +313,10 @@ test('会話鍵は版ごとに保存され、加入者への過去版の追加�
   // メンバーでないユーザーは会話鍵に触れない
   const outsider = await db.createUser({ scid: 'outsider_user', name: 'Out', auth_provider: 'scratch' });
   const outsiderToken = (await new SessionManager({ dbAdapter: db }).createSession(outsider.id, {})).token;
+  const answerBeforeOutsider = currentAnswer;
+  const outsiderSetup = await saveMaterial(outsiderToken, '/dm/keys/setup', 'O');
+  assert.equal(outsiderSetup.status, 200);
+  currentAnswer = answerBeforeOutsider;
   const denied = await call('GET', `/dm/${dm.id}/keys`, outsiderToken);
   assert.equal(denied.status, 404);
 });
@@ -454,9 +464,102 @@ test('証明していないセッションは履歴の取得と会話の操作�
   const botCreate = await call('POST', '/dm', botToken, { member: [aliceId, bobId] });
   assert.equal(botCreate.status, 200);
 
-  // キーコード未設定のユーザーは従来どおり公開鍵を登録できる
+  // 設定済みで証明済みのセッションは公開鍵を登録できる
   const bobKeys = await call('POST', '/dm/keys', bobToken, { public_key: b64('B', 100) });
   assert.equal(bobKeys.status, 200);
+});
+
+test('キーコード未設定のセッションはメッセージAPIを使えず、設定すると解放される', async () => {
+  const dave = await db.createUser({ scid: 'dave_user', name: 'Dave', auth_provider: 'scratch' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const daveToken = (await sessions.createSession(dave.id, {})).token;
+  const secret = 'plain-secret-for-unconfigured-test';
+  const dm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, dave.id],
+    accepted: [aliceId, dave.id],
+    title: 'unconfigured',
+  });
+  await db.appendToGroupDm(dm.id, {
+    id: 'unconfigured-m1', type: 'user', userid: aliceId, content: secret, created_at: new Date().toISOString(),
+  }, aliceId);
+
+  for (const [method, path, body] of [
+    ['GET', `/dm/${dm.id}`, undefined],
+    ['POST', `/dm/${dm.id}/messages`, { message: { type: 'user', content: 'hello' } }],
+    ['POST', '/dm', { member: [dave.id, aliceId] }],
+    ['GET', `/dm/find?user_id=${aliceId}`, undefined],
+    ['POST', `/dm/${dm.id}/read`, {}],
+    ['GET', `/dm/${dm.id}/keys`, undefined],
+    ['POST', '/dm/keys', { public_key: b64('X', 100) }],
+  ]) {
+    const res = await call(method, path, daveToken, body);
+    assert.equal(res.status, 403, `${method} ${path}`);
+    assert.equal(res.data.code, 'dm-key-proof-required', `${method} ${path}`);
+    assert.ok(!JSON.stringify(res.data).includes(secret), `${method} ${path}`);
+  }
+
+  // 一覧はメタデータだけ返り、最新本文は見えない
+  const list = await call('GET', '/dm', daveToken);
+  assert.equal(list.status, 200);
+  assert.ok(!JSON.stringify(list.data).includes(secret));
+  const listed = list.data.dm.find((entry) => String(entry.id) === String(dm.id));
+  assert.equal(listed.latest_message.content, '');
+
+  // 設定の受け口は通る。設定したセッションはそのまま解放される
+  const answerBeforeDave = currentAnswer;
+  const setup = await saveMaterial(daveToken, '/dm/keys/setup', 'D');
+  assert.equal(setup.status, 200);
+  const daveAnswer = currentAnswer;
+  currentAnswer = answerBeforeDave;
+
+  const detail = await call('GET', `/dm/${dm.id}`, daveToken);
+  assert.equal(detail.status, 200);
+  assert.ok(JSON.stringify(detail.data).includes(secret));
+  const sent = await call('POST', `/dm/${dm.id}/messages`, daveToken, {
+    message: { type: 'user', content: 'hello after setup' },
+  });
+  assert.equal(sent.status, 201);
+  const provedList = await call('GET', '/dm', daveToken);
+  assert.ok(JSON.stringify(provedList.data).includes('hello after setup'));
+
+  // 別セッションは未確認の間ブロックされ、証明で解放される
+  const daveSecondToken = (await sessions.createSession(dave.id, {})).token;
+  const gated = await call('GET', `/dm/${dm.id}`, daveSecondToken);
+  assert.equal(gated.status, 403);
+  assert.equal(gated.data.code, 'dm-key-proof-required');
+  const proved = await prove(daveSecondToken, daveAnswer);
+  assert.equal(proved.status, 200);
+  currentAnswer = answerBeforeDave;
+  const afterProve = await call('GET', `/dm/${dm.id}`, daveSecondToken);
+  assert.equal(afterProve.status, 200);
+
+  // Botトークンは未設定・未確認でも免除される
+  const botDetail = await call('GET', `/dm/${dm.id}`, botToken);
+  assert.equal(botDetail.status, 200);
+
+  // 無効化中は未設定でも従来どおり通る
+  const erin = await db.createUser({ scid: 'erin_user', name: 'Erin', auth_provider: 'scratch' });
+  const erinToken = (await sessions.createSession(erin.id, {})).token;
+  const erinDm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, erin.id],
+    accepted: [aliceId, erin.id],
+    title: 'disabled',
+  });
+  config.dm.e2eEnabled = false;
+  try {
+    const disabledDetail = await call('GET', `/dm/${erinDm.id}`, erinToken);
+    assert.equal(disabledDetail.status, 200);
+    const disabledSend = await call('POST', `/dm/${erinDm.id}/messages`, erinToken, {
+      message: { type: 'user', content: 'hello while disabled' },
+    });
+    assert.equal(disabledSend.status, 201);
+  } finally {
+    config.dm.e2eEnabled = true;
+  }
+  const gatedAgain = await call('GET', `/dm/${erinDm.id}`, erinToken);
+  assert.equal(gatedAgain.status, 403);
 });
 
 test('公開鍵一覧は重複を除き、件数に上限がある', async () => {

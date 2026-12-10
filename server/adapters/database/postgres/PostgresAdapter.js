@@ -10105,6 +10105,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rows[0]?.count || 0);
 	}
 
+	async hasPushSubscription(userId, endpoint) {
+		const { rows } = await this.pool.query(
+			'SELECT EXISTS(SELECT 1 FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2) AS exists',
+			[Number(userId), String(endpoint)],
+		);
+		return Boolean(rows[0]?.exists);
+	}
+
 	async deletePushSubscription(userId, endpoint) {
 		const result = await this.pool.query(
 			'DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2',

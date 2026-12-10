@@ -7,6 +7,9 @@ const {
   isSameOriginRequest,
 } = require('../middleware/auth');
 const SessionManager = require('../services/auth/SessionManager');
+const { createKeyedLock } = require('../utils/keyedLock');
+
+const runPushSubscriptionSerialized = createKeyedLock();
 
 const router = api.createRouter({
   tag: 'push',
@@ -117,11 +120,25 @@ router.post({
   }
 
   try {
-    const stored = await req.app.locals.dbAdapter.upsertPushSubscription(req.user.id, {
-      ...subscription,
-      sessionToken: SessionManager.hashToken(sessionToken),
+    const db = req.app.locals.dbAdapter;
+    const result = await runPushSubscriptionSerialized(String(req.user.id), async () => {
+      const count = await db.countPushSubscriptions(req.user.id);
+      if (count >= config.limits.pushSubscriptionsPerUser) {
+        const exists = typeof db.hasPushSubscription === 'function'
+          ? await db.hasPushSubscription(req.user.id, subscription.endpoint)
+          : false;
+        if (!exists) return { limitReached: true };
+      }
+      const stored = await db.upsertPushSubscription(req.user.id, {
+        ...subscription,
+        sessionToken: SessionManager.hashToken(sessionToken),
+      });
+      return { stored };
     });
-    if (!stored) return res.status(404).json({ error: 'User not found' });
+    if (result.limitReached) {
+      return res.status(409).json({ error: '通知を受け取る端末の上限に達しました' });
+    }
+    if (!result.stored) return res.status(404).json({ error: 'User not found' });
     return res.status(201).json({ success: true });
   } catch (error) {
     console.error('[push] Subscription save error:', error);

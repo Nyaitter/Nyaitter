@@ -8,7 +8,11 @@ const { test, before, after } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
+const config = require('../config');
 const dmRouter = require('./dm');
+
+// 窓取得の検証のため、キーコードのゲートは切っておく
+config.dm.e2eEnabled = false;
 
 let server;
 let base;

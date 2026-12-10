@@ -8,6 +8,7 @@ const {
 	serializeNotifications,
 } = require('../utils/serialize');
 const { extractNumericHashtagUserIds } = require('../utils/mentionText');
+const { canViewPost } = require('../utils/postVisibility');
 const {
 	createNotificationIfAllowed,
 } = require('../services/NotificationDeliveryService');
@@ -37,6 +38,9 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 		}
 		const post = await db.getPostById(target.id);
 		if (!post || Number(post.userId) !== Number(senderId)) {
+			return { error: '対象の投稿が見つからないか、自分の投稿ではありません。' };
+		}
+		if (!await canViewPost(db, post, recipientId)) {
 			return { error: '対象の投稿が見つからないか、自分の投稿ではありません。' };
 		}
 		if (type === 'repost') {
@@ -199,7 +203,7 @@ router.get({
 		}
 
 		const [serializedNotifications, unreadCount] = await Promise.all([
-			serializeNotifications(db, notifications),
+			serializeNotifications(db, notifications, null, { viewerId: userId }),
 			db.getUnreadNotificationCount(userId),
 		]);
 

@@ -5798,6 +5798,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this.pushSubscriptions.get(Number(userId))?.size || 0;
 	}
 
+	async hasPushSubscription(userId, endpoint) {
+		return this.pushSubscriptions.get(Number(userId))?.has(String(endpoint)) || false;
+	}
+
 	async deletePushSubscription(userId, endpoint) {
 		const normalizedUserId = Number(userId);
 		const subscriptions = this.pushSubscriptions.get(normalizedUserId);
