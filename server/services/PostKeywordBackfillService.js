@@ -3,6 +3,7 @@
 const { extractPostKeywords } = require('./PostKeywordService');
 const { classifyPostGenres, normalizePostGenres } = require('./PostGenreService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
+const timelineCacheManager = require('../utils/TimelineCacheManager');
 
 function extractionVersionOf(post) {
   const version = Number(post?.extractionVersion ?? post?.extraction_version);
@@ -84,20 +85,24 @@ class PostKeywordBackfillService {
               return;
             }
             const existingTags = Array.isArray(currentPost.tags) ? currentPost.tags : [];
-            await db.updatePost(normalizedId, { genres: classifyPostGenres(existingTags) });
+            const genres = classifyPostGenres(existingTags);
+            const updated = await db.updatePost(normalizedId, { genres });
+            timelineCacheManager.updatePost(updated || { ...currentPost, genres });
             this.failuresByPostId.delete(normalizedId);
             return;
           }
           const viewContent = extractViewContent(currentPost.content || '');
           const tags = await extractPostKeywords(viewContent);
-          await db.updatePost(normalizedId, {
+          const updateFields = {
             viewContent,
             view_content: viewContent,
             tags,
             genres: classifyPostGenres(tags),
             tagsGeneratedAt: new Date().toISOString(),
             extractionVersion: EXTRACTION_VERSION,
-          });
+          };
+          const updated = await db.updatePost(normalizedId, updateFields);
+          timelineCacheManager.updatePost(updated || { ...currentPost, ...updateFields });
           this.failuresByPostId.delete(normalizedId);
         } catch (error) {
           const count = (this.failuresByPostId.get(normalizedId)?.count || 0) + 1;

@@ -143,3 +143,40 @@ test('付け直し済みの投稿の失敗記録は enqueue で掃除される',
   assert.equal(service.enqueue(db, post), false);
   assert.equal(service.failuresByPostId.size, 0);
 });
+
+// 補完で tags/genres が変わったら、タイムラインキャッシュの古い複製も
+// 編集フローと同じく失効・更新されること。補完前にキャッシュへ載った
+// 投稿が、補完後も古い genres のまま返り続けないことへの回帰テスト。
+test('補完後はタイムラインキャッシュに古い genres が残らない', async () => {
+  const timelineCacheManager = require('../utils/TimelineCacheManager');
+  const post = {
+    id: 42, userId: 5, content: 'ゲームの話',
+    tags: ['ゲーム'], genres: [],
+    tagsGeneratedAt: new Date().toISOString(), extractionVersion: EXTRACTION_VERSION,
+  };
+  const db = {
+    async getPostById(id) { return Number(id) === 42 ? post : null; },
+    async updatePost(id, fields) { Object.assign(post, fields); return post; },
+  };
+  const jobs = [];
+  const queue = { enqueue(name, job) { jobs.push(job); } };
+  const service = new PostKeywordBackfillService({ postActionQueue: queue });
+
+  timelineCacheManager.clear();
+  timelineCacheManager.setPayload('tl:payload',
+    { posts: [{ id: 42, userId: 5, tags: ['ゲーム'], genres: [] }], has_more: false, next_cursor: null },
+    null, { mode: 'timeline', tab: 'all', viewerId: 7 });
+  timelineCacheManager.setIds('tl:ids',
+    { ids: [42], posts: [{ id: 42, userId: 5, tags: ['ゲーム'], genres: [] }], has_more: false, next_cursor: null },
+    null, { mode: 'timeline', tab: 'all', viewerId: 7 });
+
+  assert.equal(service.enqueue(db, post), true);
+  while (jobs.length > 0) await jobs.shift()();
+  assert.ok(post.genres.length > 0);
+
+  // ペイロード型は丸ごと落とされ、ID型は新しい genres で上書きされる。
+  assert.equal(timelineCacheManager.getPayload('tl:payload'), null);
+  const idsEntry = timelineCacheManager.getIds('tl:ids');
+  assert.deepEqual(idsEntry.posts[0].genres, post.genres);
+  timelineCacheManager.clear();
+});

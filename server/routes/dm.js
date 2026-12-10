@@ -22,6 +22,8 @@ const router = api.createRouter({
 
 const { createRateLimiter } = require('../middleware/rateLimit');
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
+const { createKeyedLock } = require('../utils/keyedLock');
+const runDmCreateSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
@@ -160,7 +162,7 @@ function serializeDmMember(user) {
 	};
 }
 
-async function appendSystemEvent(req, dmId, actorId, content) {
+async function appendSystemEvent(req, dmId, actorId, content, { full = true } = {}) {
 	const db = getDbAdapter(req);
 	const message = { id: crypto.randomUUID(), type: 'system', userid: Number(actorId), content, created_at: new Date().toISOString() };
 	const appended = await db.appendToGroupDm(dmId, message, Number(actorId));
@@ -169,9 +171,10 @@ async function appendSystemEvent(req, dmId, actorId, content) {
 	await attachDisplayRanks(db, [actor]);
 	await publishDmMessage(req, appended.member || [], dmId, message, actor ? serializeDmMember(actor) : null);
 	await publishDmUnreadCounts(req, appended.member || [], dmId);
-	// 呼び出し側は応答の組み立てに全履歴を使うため、追記結果ではなく最新の全件を返す。
-	const full = await db.getGroupDm(dmId).catch(() => null);
-	return full || appended;
+	if (!full) return appended;
+	// 応答の組み立てに全履歴を使う呼び出し側向けに、最新の全件を返す。
+	const fullDm = await db.getGroupDm(dmId).catch(() => null);
+	return fullDm || appended;
 }
 
 function invitationEvent(actorId, invitedIds) {
@@ -1109,14 +1112,6 @@ router.post({
 			});
 		}
 
-		const existing = await db.findGroupDmByMembers(memberIds);
-		if (existing) {
-			return res.json({
-				dm: await serializeGroupDm(db, existing, userId),
-				created: false,
-			});
-		}
-
 		const acceptedMembers = [userId];
 		const followResults = await Promise.all(targetUsers.map(async (targetUser) => {
 			const invitationPolicy = targetUser.settings?.dm_invitation || targetUser.settings?.dm_permission || 'require_approval';
@@ -1129,12 +1124,25 @@ router.post({
 			if (followResults[index]) acceptedMembers.push(targetUser.id);
 		});
 
-		let dm = await db.createGroupDm({
-			hostId: userId,
-			member: memberIds,
-			accepted: acceptedMembers,
-			title: typeof title === 'string' ? title.trim() : '',
+		// 同じメンバー集合の同時作成で会話が二重にできないよう、既存確認と作成を直列化する。
+		const found = await runDmCreateSerialized([...memberIds].sort((a, b) => a - b).join(','), async () => {
+			const existing = await db.findGroupDmByMembers(memberIds);
+			if (existing) return { dm: existing, created: false };
+			const createdDm = await db.createGroupDm({
+				hostId: userId,
+				member: memberIds,
+				accepted: acceptedMembers,
+				title: typeof title === 'string' ? title.trim() : '',
+			});
+			return { dm: createdDm, created: true };
 		});
+		if (!found.created) {
+			return res.json({
+				dm: await serializeGroupDm(db, found.dm, userId),
+				created: false,
+			});
+		}
+		let dm = found.dm;
 		dm = await appendSystemEvent(req, dm.id, userId, `@${userId}が参加しました`);
 		const invitedIds = memberIds.filter(id => Number(id) !== Number(userId));
 		if (invitedIds.length) dm = await appendSystemEvent(req, dm.id, userId, invitationEvent(userId, invitedIds));
@@ -1385,24 +1393,34 @@ router.put({
 			if (!updated) return res.status(409).json({ error: 'DM changed; reload and retry' });
             await req.app.locals.calls?.refreshDm(dmId);
 			const newlyInvited = (updates.member || []).filter(id => !previousMemberIds.includes(id));
-			if (newlyInvited.length) updated = await appendSystemEvent(req, dmId, userId, invitationEvent(userId, newlyInvited));
+			// システムイベントの追記ごとに全履歴は読まず、応答用に最後に1回だけ読み直す。
+			let appendedEvent = false;
+			const appendEvent = async (actorId, content) => {
+				updated = await appendSystemEvent(req, dmId, actorId, content, { full: false });
+				appendedEvent = true;
+			};
+			if (newlyInvited.length) await appendEvent(userId, invitationEvent(userId, newlyInvited));
 			for (const id of newlyInvited.filter(id => getAcceptedDmMemberIds(updated).includes(id))) {
-				updated = await appendSystemEvent(req, dmId, id, `@${id}が参加しました`);
+				await appendEvent(id, `@${id}が参加しました`);
 			}
 			if (updates.host_id !== undefined && Number(updates.host_id) !== Number(previousHostId)) {
-				updated = await appendSystemEvent(req, dmId, userId, `@${userId}がホスト権限を@${updates.host_id}に委譲しました`);
+				await appendEvent(userId, `@${userId}がホスト権限を@${updates.host_id}に委譲しました`);
 			}
 			if (updates.title !== undefined && updates.title !== previousTitle) {
-				updated = await appendSystemEvent(req, dmId, userId, `@${userId}がグループ名を「${updates.title}」に変更しました`);
+				await appendEvent(userId, `@${userId}がグループ名を「${updates.title}」に変更しました`);
 			}
 			if (updates.icon_data !== undefined && updates.icon_data !== previousIconData) {
-				updated = await appendSystemEvent(req, dmId, userId, `@${userId}がアイコンを${updates.icon_data ? '変更' : '削除'}しました`);
+				await appendEvent(userId, `@${userId}がアイコンを${updates.icon_data ? '変更' : '削除'}しました`);
 			}
 			if (updates.member) {
 				const removedMemberIds = previousMemberIds.filter((id) => !updates.member.map(Number).includes(Number(id)));
 				for (const removedId of removedMemberIds) {
-					updated = await appendSystemEvent(req, dmId, userId, `@${userId}が@${removedId}を退出させました`);
+					await appendEvent(userId, `@${userId}が@${removedId}を退出させました`);
 				}
+			}
+			if (appendedEvent) {
+				const full = await db.getGroupDm(dmId).catch(() => null);
+				if (full) updated = full;
 			}
 			if (updates.member) {
 				await publishDmUnreadCounts(req, [...previousMemberIds, ...updated.member], dmId);
@@ -1787,7 +1805,7 @@ router.post({
         await req.app.locals.calls?.refreshDm(dmId);
 		// 最後の参加者の退出ではルーム自体が消えるため、退出イベントは残りにいる場合だけ追記する。
 		if (dm.member.length > 1) {
-			await appendSystemEvent(req, dmId, userId, `@${userId}が退出しました`);
+			await appendSystemEvent(req, dmId, userId, `@${userId}が退出しました`, { full: false });
 		}
 		await publishDmUnreadCounts(req, [userId], dmId);
 		res.json({ success: true });

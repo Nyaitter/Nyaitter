@@ -73,7 +73,10 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 	if (target.kind !== 'dm') {
 		return { error: 'この通知タイプにはDMの対象が必要です。' };
 	}
-	const dm = await db.getGroupDm(target.id);
+	// 検証に要るのはメンバーとホストだけなので、窓メタが使える場合は全履歴を読まない。
+	const dm = typeof db.getGroupDmWindowMeta === 'function'
+		? (await db.getGroupDmWindowMeta(target.id)) || await db.getGroupDm(target.id)
+		: await db.getGroupDm(target.id);
 	if (!dm) {
 		return { error: 'DMが見つかりません。' };
 	}

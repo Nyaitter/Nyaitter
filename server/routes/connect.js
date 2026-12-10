@@ -49,6 +49,9 @@ function requireConnectScope(req, res, next) {
 
 const auth = [requireAuth, requireConnectScope];
 
+const { createKeyedLock } = require('../utils/keyedLock');
+const runConnectJoinSerialized = createKeyedLock();
+
 function errorResponse(res, error, contextMessage = 'server error') {
   if (error?.statusCode && error.statusCode < 500) {
     return res.status(error.statusCode).json({ error: error.message });
@@ -420,30 +423,42 @@ router.post({
 }, ...auth, async (req, res) => {
   try {
     const db = getDb(req);
-    const instance = await getInstanceOrError(req);
-    const existing = await db.getConnectParticipant(instance.id, req.user.id);
-    if (existing && existing.role !== 'invited') {
-      return res.json({ participant: participantPayload(existing), already: true });
+    // 参加可否と上限の確認から登録までをインスタンス単位で直列化し、
+    // 同時参加で上限を超えないようにする。判定は直列化の中で最新の状態で読む。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    const outcome = await runConnectJoinSerialized(lockKey, async () => {
+      const instance = await getInstanceOrError(req);
+      const existing = await db.getConnectParticipant(instance.id, req.user.id);
+      if (existing && existing.role !== 'invited') {
+        return { kind: 'already', participant: existing };
+      }
+      await assertCanJoinConnectInstance(db, instance, req.user.id);
+      const serverCap = config.limits?.connectMaxParticipants ?? 100;
+      const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
+      const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
+      if (currentCount >= cap) {
+        return { kind: 'full' };
+      }
+      const participant = await db.createConnectParticipant({
+        instanceId: instance.id,
+        userId: req.user.id,
+        role: isConnectHost(instance, req.user.id) ? 'host' : 'member',
+      });
+      await db.updateConnectInstanceParticipantCount(instance.id);
+      return { kind: 'joined', participant, instanceId: instance.id };
+    });
+    if (outcome.kind === 'already') {
+      return res.json({ participant: participantPayload(outcome.participant), already: true });
     }
-    await assertCanJoinConnectInstance(db, instance, req.user.id);
-    const serverCap = config.limits?.connectMaxParticipants ?? 100;
-    const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
-    const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
-    if (currentCount >= cap) {
+    if (outcome.kind === 'full') {
       return res.status(409).json({ error: 'このインスタンスは満員です。' });
     }
-    const participant = await db.createConnectParticipant({
-      instanceId: instance.id,
-      userId: req.user.id,
-      role: isConnectHost(instance, req.user.id) ? 'host' : 'member',
-    });
-    await db.updateConnectInstanceParticipantCount(instance.id);
-    notifyParticipants(req, instance.id, {
+    notifyParticipants(req, outcome.instanceId, {
       type: 'connect_participant_joined',
-      instance_id: instance.id,
+      instance_id: outcome.instanceId,
       user_id: req.user.id,
     }, req.user.id);
-    res.json({ participant: participantPayload(participant), already: false });
+    res.json({ participant: participantPayload(outcome.participant), already: false });
   } catch (error) {
     errorResponse(res, error, 'join error');
   }

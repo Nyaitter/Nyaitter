@@ -25,7 +25,23 @@ function isAllowedPushEndpoint(endpoint) {
 }
 
 const PUSH_AGENT_CACHE_TTL_MS = 60 * 1000;
+const PUSH_AGENT_CACHE_MAX_ENTRIES = 256;
 const pushAgentCache = new Map();
+
+// 購読先ホストの種類だけ増える。使われなくなったホストの Agent が
+// プロセスに残り続けないよう、件数に上限を設ける。
+function prunePushAgentCache(now) {
+  if (pushAgentCache.size <= PUSH_AGENT_CACHE_MAX_ENTRIES) return;
+  for (const [hostname, entry] of pushAgentCache) {
+    if (pushAgentCache.size <= PUSH_AGENT_CACHE_MAX_ENTRIES) break;
+    if (entry.expiresAt <= now) pushAgentCache.delete(hostname);
+  }
+  while (pushAgentCache.size > PUSH_AGENT_CACHE_MAX_ENTRIES) {
+    const oldest = pushAgentCache.keys().next().value;
+    if (oldest === undefined) break;
+    pushAgentCache.delete(oldest);
+  }
+}
 
 // 送信先ホストの解決結果がすべて公開アドレスのときだけ、そのアドレスへ
 // 接続先を固定した Agent を返す。解決できない場合と内部アドレスを含む
@@ -41,6 +57,7 @@ async function resolvePushEndpointAgent(endpoint) {
 
   const cached = pushAgentCache.get(hostname);
   if (cached && cached.expiresAt > Date.now()) return cached.agent;
+  if (cached) pushAgentCache.delete(hostname);
 
   let records;
   try {
@@ -62,6 +79,7 @@ async function resolvePushEndpointAgent(endpoint) {
     },
   });
   pushAgentCache.set(hostname, { agent, expiresAt: Date.now() + PUSH_AGENT_CACHE_TTL_MS });
+  prunePushAgentCache(Date.now());
   return agent;
 }
 
