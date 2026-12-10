@@ -101,3 +101,37 @@ test('発行スイープで公開された投稿も作成日時が予約日時�
   assert.equal(stored.scheduledAt, null);
   assert.equal(stored.createdAt, scheduledAt);
 });
+
+test('期限到来の取得に検証項目が含まれる場合は投稿を取り直さない', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'scheduler7' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'due no refetch', scheduledAt });
+  let getPostByIdCalls = 0;
+  const original = db.getPostById.bind(db);
+  db.getPostById = async (...args) => { getPostByIdCalls += 1; return original(...args); };
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  publisher.stop();
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+  assert.equal(getPostByIdCalls, 0);
+});
+
+test('期限到来の取得がIDだけの場合は従来どおり投稿を取り直して検証する', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'scheduler8' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'due id only', scheduledAt });
+  db.users.get(Number(author.id)).freeze = '2030-01-01T00:00:00.000Z';
+  const originalDue = db.getDueScheduledPosts.bind(db);
+  db.getDueScheduledPosts = async (...args) => (await originalDue(...args)).map((due) => ({ id: due.id }));
+  let getPostByIdCalls = 0;
+  const original = db.getPostById.bind(db);
+  db.getPostById = async (...args) => { getPostByIdCalls += 1; return original(...args); };
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  publisher.stop();
+  // 凍結中の著者の投稿は公開されず、検証のために取り直しが行われる。
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+  assert.equal(getPostByIdCalls, 1);
+});

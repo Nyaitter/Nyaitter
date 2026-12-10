@@ -171,6 +171,7 @@
     "scratchUsernameLength": "",
     "timelinePageSize": 0,
     "impostersPerParent": 0,
+    "imposterMembersPerImposter": 0,
     "userSearchPageSize": "",
     "userSearchDefaultLimit": 0,
     "dmMessagesPageSize": "",

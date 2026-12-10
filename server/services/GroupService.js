@@ -118,7 +118,10 @@ async function forEachActiveGroupMemberPage(db, groupId, handler, pageSize = 200
 }
 
 async function isAnyGroupAdmin(db, userId) {
-  if (!db || userId == null || typeof db.getUserGroups !== 'function') return false;
+  if (!db || userId == null) return false;
+  // 判定だけが要る場面で所属グループ全件と付随集計を引かない。
+  if (typeof db.hasAnyGroupAdmin === 'function') return Boolean(await db.hasAnyGroupAdmin(userId));
+  if (typeof db.getUserGroups !== 'function') return false;
   const pageSize = 200;
   for (let offset = 0; ; offset += pageSize) {
     const groups = await db.getUserGroups(userId, { status: 'active', limit: pageSize, offset });

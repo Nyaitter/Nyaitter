@@ -126,13 +126,14 @@ async function listAllConnectParticipants(db, instanceId) {
   return all;
 }
 
-function notifyParticipants(req, instanceId, event, exceptUserId = null) {
+function notifyParticipants(req, instanceId, event, exceptUserId = null, { excludeInvited = false } = {}) {
   const realtime = req.app.locals.realtime;
   if (!realtime?.sendToUser && !realtime?.sendToUsers) return;
   listAllConnectParticipants(getDb(req), instanceId)
     .then((participants) => {
       const userIds = [];
       for (const participant of participants || []) {
+        if (excludeInvited && participant.role === 'invited') continue;
         const userId = Number(participant.userId ?? participant.user_id);
         if (!Number.isInteger(userId) || userId === Number(exceptUserId)) continue;
         userIds.push(userId);
@@ -394,11 +395,12 @@ router.put({
       return res.status(400).json({ error: 'Memoryが長すぎます。' });
     }
     await db.updateConnectInstance(instance.id, { memory });
+    // Memory は参加済みメンバーだけが読めるため、更新通知も同じ範囲に限る。
     notifyParticipants(req, instance.id, {
       type: 'connect_memory_updated',
       instance_id: instance.id,
       memory,
-    }, req.user.id);
+    }, req.user.id, { excludeInvited: true });
     res.json({ memory });
   } catch (error) {
     errorResponse(res, error, 'memory put error');
