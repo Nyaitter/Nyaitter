@@ -2,7 +2,6 @@
 
 const {
     normalizeBlockUserId,
-    normalizeBlockList,
 } = require('./blockList');
 
 function normalizeUserId(value) {
@@ -12,7 +11,12 @@ function normalizeUserId(value) {
 function blocksUser(user, targetUserId) {
     const targetId = normalizeUserId(targetUserId);
     if (targetId == null) return false;
-    return normalizeBlockList(user?.block, user?.id).includes(targetId);
+    if (targetId === normalizeUserId(user?.id)) return false;
+    if (!Array.isArray(user?.block)) return false;
+    for (const value of user.block) {
+        if (normalizeBlockUserId(value) === targetId) return true;
+    }
+    return false;
 }
 
 /**

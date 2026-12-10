@@ -30,6 +30,17 @@ function normalizeUserId(value) {
 	return Number.isInteger(id) ? id : null;
 }
 
+function buildAuthorBlockedViewerIds(authorsById, viewerId) {
+	const blocked = new Set();
+	if (viewerId == null || !(authorsById instanceof Map)) return blocked;
+	for (const [authorId, author] of authorsById) {
+		if (normalizeBlockList(author?.block, author?.id).includes(viewerId)) {
+			blocked.add(Number(authorId));
+		}
+	}
+	return blocked;
+}
+
 /**
  * 投稿の非公開状態を返す。
  * 投稿自身の lock または投稿者設定 settings.lock のいずれかが有効なら非公開である。
@@ -217,6 +228,7 @@ async function createPostVisibilityContext(
 		viewer,
 		authorsById: resolvedAuthorsById,
 		viewerBlockedIds: new Set(normalizeBlockList(viewer?.block, viewer?.id)),
+		authorBlockedViewerIds: buildAuthorBlockedViewerIds(resolvedAuthorsById, normalizedViewerId),
 		followingIds: followSnapshot.followingIds,
 		followerIds: followSnapshot.followerIds,
 		relationshipAuthorIds: new Set(authorIds.filter((id) => id !== normalizedViewerId)),
@@ -311,6 +323,7 @@ async function extendPostVisibilityContext(
 		viewerBlockedIds: new Set(
 			visibilityContext.viewerBlockedIds || normalizeBlockList(viewer?.block, viewer?.id),
 		),
+		authorBlockedViewerIds: buildAuthorBlockedViewerIds(mergedAuthorsById, normalizedViewerId),
 		followingIds: new Set([
 			...(visibilityContext.followingIds || []),
 			...additionalRelationships.followingIds,
@@ -328,6 +341,9 @@ async function extendPostVisibilityContext(
 function hasBlockRelationshipInContext(context, authorId) {
 	if (!context || context.viewerId == null || context.viewerId === authorId) return false;
 	if (context.viewerBlockedIds?.has(authorId)) return true;
+	if (context.authorBlockedViewerIds instanceof Set) {
+		return context.authorBlockedViewerIds.has(authorId);
+	}
 	const author = context.authorsById?.get(authorId) || null;
 	return normalizeBlockList(author?.block, author?.id).includes(context.viewerId);
 }
