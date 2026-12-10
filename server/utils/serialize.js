@@ -1249,17 +1249,18 @@ async function serializePostsBatch(
 				}
 			}
 		}
+		const lightPayload = isLightPayload();
 		const cachedBase = depth === 0 ? immutablePostCache.get(postId) : null;
 		const postUpdatedAt = post.updated_at || post.updatedAt || post.createdAt;
 		let base;
-		if (cachedBase && cachedBase.updatedAt === postUpdatedAt) {
+		if (cachedBase && cachedBase.updatedAt === postUpdatedAt && (lightPayload || cachedBase.view_content !== undefined)) {
 			base = cachedBase;
 		} else {
 			base = {
 				id: post.id,
 				userid: post.userId,
 				content: post.content,
-				view_content: post.view_content ?? post.viewContent ?? extractViewContent(post.content || ''),
+				view_content: post.view_content ?? post.viewContent ?? (lightPayload ? undefined : extractViewContent(post.content || '')),
 				tags: Array.isArray(post.tags) ? post.tags : [],
 				genres: Array.isArray(post.genres) ? post.genres : [],
 				mask: !!post.mask,
@@ -1272,7 +1273,7 @@ async function serializePostsBatch(
 				created_at: post.createdAt,
 				updatedAt: postUpdatedAt,
 			};
-			if (depth === 0 && Number.isSafeInteger(postId) && postId > 0) {
+			if (depth === 0 && base.view_content !== undefined && Number.isSafeInteger(postId) && postId > 0) {
 				if (immutablePostCache.size >= IMMUTABLE_POST_CACHE_LIMIT) {
 					const oldestKey = immutablePostCache.keys().next().value;
 					if (oldestKey !== undefined) immutablePostCache.delete(oldestKey);
@@ -1372,7 +1373,7 @@ async function serializePostsBatch(
 			community_notes: noteSummariesByPostId.get(postId)?.notes || [],
 			community_notes_eligible: noteSummariesByPostId.get(postId)?.eligible || false,
 		};
-		if (isLightPayload()) {
+		if (lightPayload) {
 			delete serialized.user;
 			delete serialized.view_content;
 			delete serialized.impression_view_count;

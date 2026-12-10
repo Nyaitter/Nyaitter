@@ -10675,6 +10675,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!pollRow) return null;
 		const parsedUserId = currentUserId != null ? String(currentUserId).trim() : null;
 		const validUserId = parsedUserId && /^[A-Za-z0-9_-]+$/.test(parsedUserId) ? parsedUserId : null;
+		const voteCounts = new Map();
+		const otherVotes = [];
+		const myVotes = [];
+		let myOtherText = null;
+		const uniqueVoters = new Set();
+		for (const vote of voteRows) {
+			const vUserId = String(vote.user_id);
+			uniqueVoters.add(vUserId);
+			const optId = Number(vote.option_id);
+			voteCounts.set(optId, (voteCounts.get(optId) || 0) + 1);
+			if (optId === -1 && vote.other_text) {
+				otherVotes.push({ text: String(vote.other_text), userId: vUserId });
+			}
+			if (validUserId && vUserId === validUserId) {
+				myVotes.push(optId);
+				if (optId === -1 && vote.other_text) myOtherText = String(vote.other_text);
+			}
+		}
+		return this._formatPollWithAggregates(pollRow, {
+			voteCounts,
+			otherVotes,
+			myVotes,
+			myOtherText,
+			totalVotes: voteRows.length,
+			totalVoters: uniqueVoters.size,
+		});
+	}
+
+	_formatPollWithAggregates(pollRow, aggregates) {
+		if (!pollRow) return null;
 		let rawOptions = [];
 		if (Array.isArray(pollRow.options)) {
 			rawOptions = pollRow.options;
@@ -10685,38 +10715,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				rawOptions = [];
 			}
 		}
-		
-		// 票の集計
-		const voteCounts = new Map();
-		const otherVotes = [];
-		const myVotes = [];
-		let myOtherText = null;
-		const uniqueVoters = new Set();
-
-		for (const vote of voteRows) {
-			const vUserId = String(vote.user_id);
-			uniqueVoters.add(vUserId);
-			const optId = Number(vote.option_id);
-			voteCounts.set(optId, (voteCounts.get(optId) || 0) + 1);
-
-			if (optId === -1 && vote.other_text) {
-				otherVotes.push({
-					text: String(vote.other_text),
-					userId: vUserId,
-				});
-			}
-
-			if (validUserId && vUserId === validUserId) {
-				myVotes.push(optId);
-				if (optId === -1 && vote.other_text) {
-					myOtherText = String(vote.other_text);
-				}
-			}
-		}
-
-		const totalVotesCount = voteRows.length;
-		const totalVotersCount = uniqueVoters.size;
-
+		const { voteCounts, otherVotes, myVotes, myOtherText, totalVotes, totalVoters } = aggregates;
 		const options = rawOptions.map((opt) => {
 			const id = Number(opt.id);
 			const count = voteCounts.get(id) || 0;
@@ -10724,15 +10723,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				id,
 				text: String(opt.text || ''),
 				votes_count: count,
-				percentage: totalVotesCount > 0 ? Math.round((count / totalVotesCount) * 100) : 0,
+				percentage: totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0,
 			};
 		});
-
 		const otherCount = voteCounts.get(-1) || 0;
 		const isExpired = Boolean(pollRow.expires_at && new Date(pollRow.expires_at) <= new Date()) || Boolean(pollRow.closed);
 		const hasVoted = myVotes.length > 0;
 		const showResultsBeforeVoting = Boolean(pollRow.show_results_before_voting);
-
 		return {
 			id: String(pollRow.id),
 			post_id: String(pollRow.post_id),
@@ -10743,10 +10740,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			allow_other: Boolean(pollRow.allow_other),
 			show_results_before_voting: showResultsBeforeVoting,
 			other_count: otherCount,
-			other_percentage: totalVotesCount > 0 ? Math.round((otherCount / totalVotesCount) * 100) : 0,
+			other_percentage: totalVotes > 0 ? Math.round((otherCount / totalVotes) * 100) : 0,
 			other_votes: isExpired || hasVoted || showResultsBeforeVoting ? otherVotes : [],
-			total_votes: totalVotesCount,
-			total_voters: totalVotersCount,
+			total_votes: totalVotes,
+			total_voters: totalVoters,
 			my_votes: myVotes,
 			my_other_text: myOtherText,
 			has_voted: hasVoted,
@@ -10755,6 +10752,88 @@ class PostgresAdapter extends DatabaseAdapter {
 			closed: Boolean(pollRow.closed),
 			created_at: toIsoString(pollRow.created_at),
 		};
+	}
+
+	// 票は集計値と、表示に必要な分だけを取得する。
+	async _fetchPollAggregates(pollRows, currentUserId = null) {
+		const parsedUserId = currentUserId != null ? String(currentUserId).trim() : null;
+		const validUserId = parsedUserId && /^[A-Za-z0-9_-]+$/.test(parsedUserId) ? parsedUserId : null;
+		const ids = pollRows.map((r) => String(r.id));
+		const aggregates = new Map(ids.map((id) => [id, {
+			voteCounts: new Map(), otherVotes: [], myVotes: [], myOtherText: null, totalVotes: 0, totalVoters: 0,
+		}]));
+		const otherVisibleIds = pollRows
+			.filter((r) => Boolean(r.expires_at && new Date(r.expires_at) <= new Date()) || Boolean(r.closed) || Boolean(r.show_results_before_voting))
+			.map((r) => String(r.id));
+		const [countRows, totalRows, detailRows] = await Promise.all([
+			this.pool.query(
+				`SELECT poll_id::text AS poll_id, option_id, COUNT(*)::int AS count
+				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
+				 GROUP BY poll_id, option_id`,
+				[ids],
+			).then((r) => r.rows),
+			this.pool.query(
+				`SELECT poll_id::text AS poll_id, COUNT(*)::int AS total_votes,
+				 COUNT(DISTINCT user_id)::int AS total_voters
+				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
+				 GROUP BY poll_id`,
+				[ids],
+			).then((r) => r.rows),
+			this.pool.query(
+				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
+				 FROM poll_votes
+				 WHERE poll_id::text = ANY($1::text[])
+				 AND ((poll_id::text = ANY($3::text[]) AND option_id = -1 AND other_text IS NOT NULL AND other_text <> '')
+				   OR ($2::text IS NOT NULL AND user_id::text = $2::text))
+				 ORDER BY ctid`,
+				[ids, validUserId, otherVisibleIds],
+			).then((r) => r.rows),
+		]);
+		for (const row of countRows) {
+			const agg = aggregates.get(String(row.poll_id));
+			if (agg) agg.voteCounts.set(Number(row.option_id), Number(row.count) || 0);
+		}
+		for (const row of totalRows) {
+			const agg = aggregates.get(String(row.poll_id));
+			if (!agg) continue;
+			agg.totalVotes = Number(row.total_votes) || 0;
+			agg.totalVoters = Number(row.total_voters) || 0;
+		}
+		const applyDetail = (row) => {
+			const agg = aggregates.get(String(row.poll_id));
+			if (!agg) return;
+			const vUserId = String(row.user_id);
+			const optId = Number(row.option_id);
+			if (optId === -1 && row.other_text) {
+				agg.otherVotes.push({ text: String(row.other_text), userId: vUserId });
+			}
+			if (validUserId && vUserId === validUserId) {
+				agg.myVotes.push(optId);
+				if (optId === -1 && row.other_text) agg.myOtherText = String(row.other_text);
+			}
+		};
+		for (const row of detailRows) applyDetail(row);
+		// 投票済みで結果が見える分は、その他の票を後から補う。
+		const missingOtherIds = ids.filter((id) => {
+			const agg = aggregates.get(id);
+			return !otherVisibleIds.includes(id) && agg.myVotes.length > 0 && (agg.voteCounts.get(-1) || 0) > 0;
+		});
+		if (missingOtherIds.length > 0) {
+			const { rows } = await this.pool.query(
+				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
+				 FROM poll_votes
+				 WHERE poll_id::text = ANY($1::text[])
+				 AND option_id = -1 AND other_text IS NOT NULL AND other_text <> ''
+				 ORDER BY ctid`,
+				[missingOtherIds],
+			);
+			for (const id of missingOtherIds) aggregates.get(id).otherVotes = [];
+			for (const row of rows) {
+				const agg = aggregates.get(String(row.poll_id));
+				if (agg) agg.otherVotes.push({ text: String(row.other_text), userId: String(row.user_id) });
+			}
+		}
+		return aggregates;
 	}
 
 	async createPoll({
@@ -10812,12 +10891,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		if (!pollRows[0]) return null;
 
-		const { rows: voteRows } = await this.pool.query(
-			'SELECT * FROM poll_votes WHERE poll_id::text = $1',
-			[String(pollRows[0].id)],
-		);
-
-		return this._formatPoll(pollRows[0], voteRows, currentUserId);
+		const aggregates = await this._fetchPollAggregates(pollRows, currentUserId);
+		return this._formatPollWithAggregates(pollRows[0], aggregates.get(String(pollRows[0].id)));
 	}
 
 	async getPollsByIds(pollIds, currentUserId = null) {
@@ -10830,22 +10905,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		if (pollRows.length === 0) return new Map();
 
-		const foundIds = pollRows.map((r) => String(r.id));
-		const { rows: voteRows } = await this.pool.query(
-			'SELECT * FROM poll_votes WHERE poll_id::text = ANY($1::text[])',
-			[foundIds],
-		);
-
-		const votesByPollId = new Map();
-		for (const v of voteRows) {
-			const pId = String(v.poll_id);
-			if (!votesByPollId.has(pId)) votesByPollId.set(pId, []);
-			votesByPollId.get(pId).push(v);
-		}
+		const aggregates = await this._fetchPollAggregates(pollRows, currentUserId);
 
 		const map = new Map();
 		for (const pollRow of pollRows) {
-			const formatted = this._formatPoll(pollRow, votesByPollId.get(String(pollRow.id)) || [], currentUserId);
+			const formatted = this._formatPollWithAggregates(pollRow, aggregates.get(String(pollRow.id)));
 			if (formatted) map.set(String(pollRow.id), formatted);
 		}
 		return map;

@@ -150,3 +150,29 @@ test('通知一覧のランク取得は送信者全員分で1回だけになる'
   assert.equal(profileFetches, 1);
   assert.deepEqual(light[0].from.display_ranks, full[0].from.display_ranks);
 });
+
+test('軽量形では表示用本文を持たず、通常形の取得を汚染しない', async () => {
+  const { serializePostsBatch, clearImmutablePostCache } = require('./serialize');
+  const db = new InMemoryAdapter();
+  db.users.set(2, { id: 2, name: 'author', handle_id: 'author' });
+  const post = {
+    id: 901, userId: 2, user_id: 2,
+    content: '本文 [spoiler]秘密[/spoiler] 続き',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updated_at: '2026-12-01T00:00:00.000Z',
+  };
+  db.posts.set(901, post);
+  clearImmutablePostCache();
+  clearUserBriefCache();
+  const light = await withSdkVersion('0.3.0', () => serializePostsBatch(db, [post], null));
+  assert.equal(light.length, 1);
+  assert.ok(!('view_content' in light[0]));
+  assert.ok(!('user' in light[0]));
+  const full = await withSdkVersion('0.2.9', () => serializePostsBatch(db, [post], null));
+  assert.equal(full.length, 1);
+  assert.equal(typeof full[0].view_content, 'string');
+  assert.ok(full[0].view_content.length > 0);
+  const lightAgain = await withSdkVersion('0.3.0', () => serializePostsBatch(db, [post], null));
+  assert.ok(!('view_content' in lightAgain[0]));
+  assert.equal(lightAgain[0].content, full[0].content);
+});
