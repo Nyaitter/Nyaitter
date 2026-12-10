@@ -444,16 +444,22 @@ async function evaluate(noteId,db,audit=null) {
       const note=await db.getNote(noteId); if (!note) return null;
       const post=await db.getPostById(note.postId); if (!post) return null;
       const postAuthor=Number(post.userId ?? post.user_id);
-      const {data,summary,snapshot,empty=false}=await summarizeNoteEvidence(db,note,post);
+      // 証跡集計・配布集計・信頼プロフィールは互いに独立しているため並行に読む。
+      // 失敗した場合は従来の順序で投げ直し、エラーが変わらないようにする。
+      const reads=await Promise.allSettled([
+        summarizeNoteEvidence(db,note,post),
+        typeof db.getNoteDistributionSummaryByNote==='function'
+          ? db.getNoteDistributionSummaryByNote(noteId)
+          : db.listNoteDistributionsByNote(noteId).then(rows=>({ count:rows.length, userIds:[] })),
+        db.getReputationProfile(note.userId,{excludeScope:`note:${note.id}`}),
+        db.getTrustBasisProfile(note.userId,{excludeScope:`note:${note.id}`}),
+      ]);
+      for (const read of reads) if (read.status==='rejected') throw read.reason;
+      const [{data,summary,snapshot,empty=false},distSummary,profile,basis]=reads.map(read=>read.value);
       const count=summary.count,helpful=summary.helpfulCount,ratio=summary.ratio,weighted=summary.weightedRatio;
       const votes=snapshot.votes.filter(vote=>summary.selectedUserIds.includes(vote.userId));
-      const distSummary=typeof db.getNoteDistributionSummaryByNote==='function'
-        ? await db.getNoteDistributionSummaryByNote(noteId)
-        : { count:(await db.listNoteDistributionsByNote(noteId)).length, userIds:[] };
       const distCount=Number(distSummary.count ?? (distSummary.userIds||[]).length ?? 0);
       const quorum=Math.max(policy.notes.minReviewVotes,Math.ceil(distCount*policy.notes.quorumRate));
-      const profile=await db.getReputationProfile(note.userId,{excludeScope:`note:${note.id}`});
-      const basis=await db.getTrustBasisProfile(note.userId,{excludeScope:`note:${note.id}`});
       const basisRank=trustRank({...profile,trust:basis.trust},policy);
       const publicRatio=policy.notes.publicRatio-policy.trust[basisRank].publicRatioReduction;
       let status='limited';
