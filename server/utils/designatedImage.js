@@ -25,6 +25,10 @@ function isAllowedDesignatedImageUrl(value) {
   }
 }
 
+// 指定画像の値は一覧や投稿の応答にそのまま載るため、長さに上限を置く。
+const MAX_DESIGNATED_IMAGE_DATA_URL_LENGTH = 512 * 1024;
+const MAX_DESIGNATED_IMAGE_REFERENCE_LENGTH = 2048;
+
 function isOwnedImageKey(key, userId) {
   try {
     return isOwnedAttachmentKey(key, userId);
@@ -39,7 +43,8 @@ function isAcceptableDesignatedImageValue(value, userId) {
   if (value == null) return true;
   const text = String(value).trim();
   if (text === '') return true;
-  if (text.startsWith('data:image/')) return true;
+  if (text.startsWith('data:image/')) return text.length <= MAX_DESIGNATED_IMAGE_DATA_URL_LENGTH;
+  if (text.length > MAX_DESIGNATED_IMAGE_REFERENCE_LENGTH) return false;
   if (/^(?:https?:)?\/\//i.test(text)) return isAllowedDesignatedImageUrl(text);
   if (text.startsWith('/')) return false;
   return isOwnedImageKey(text, userId);
@@ -52,6 +57,8 @@ function normalizeDesignatedImageValue(value) {
 }
 
 module.exports = {
+  MAX_DESIGNATED_IMAGE_DATA_URL_LENGTH,
+  MAX_DESIGNATED_IMAGE_REFERENCE_LENGTH,
   ALLOWED_DESIGNATED_IMAGE_HOSTS,
   isAllowedDesignatedImageUrl,
   isAcceptableDesignatedImageValue,

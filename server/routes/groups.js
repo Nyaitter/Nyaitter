@@ -45,10 +45,15 @@ function getDb(req) {
 }
 
 const { createKeyedLock } = require('../utils/keyedLock');
-// 参加・招待・申請応答・ロール作成は、確認と作成の間に割り込まれると
-// 上限超過や重複ができるため、グループ単位で直列化する。
+// 参加状態・所有権・公開範囲の変更は、確認と更新の間に割り込まれると
+// 上限超過や不整合ができるため、グループ単位で直列化する。
 const runGroupWriteSerialized = createKeyedLock();
 const runGroupCreateSerialized = createKeyedLock();
+
+function withGroupWrite(req, action) {
+  const key = normalizeGroupId(req.params.groupId) || String(req.params.groupId || '');
+  return runGroupWriteSerialized(key, action);
+}
 
 function requireInteractiveSession(req, res, next) {
   if (req.user?.tokenType !== 'session') {
@@ -593,6 +598,7 @@ router.patch({
   auth: 'required',
 }, requireAuth, async (req, res) => {
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     await requireGroupPermission(getDb(req), group, req.user.id, 'profile');
@@ -621,6 +627,7 @@ router.patch({
     const updated = await getDb(req).updateGroup(group.id, fields);
     clearUserBriefCache();
     res.json({ group: groupPayload(updated) });
+    });
   } catch (error) {
     errorResponse(res, error, 'update error');
   }
@@ -634,6 +641,7 @@ router.post({
   const newOwnerId = normalizeUserId(await resolveUserIdValue(getDb(req), req.body?.user_id));
   if (newOwnerId == null) return res.status(400).json({ error: '新しいオーナーのユーザーIDが正しくありません。' });
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     if (!isOwner(group, req.user.id)) return res.status(403).json({ error: 'オーナー権限を移譲できるのは現在のオーナーのみです。' });
@@ -651,6 +659,7 @@ router.post({
     invalidateUserBriefCache(req.user.id);
     invalidateUserBriefCache(newOwnerId);
     res.json({ group: groupPayload(changed) });
+    });
   } catch (error) {
     errorResponse(res, error, 'transfer owner error');
   }
@@ -662,6 +671,7 @@ router.delete({
   auth: 'required',
 }, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     if (!isOwner(group, req.user.id)) return res.status(403).json({ error: 'グループを削除できるのはオーナーのみです。' });
@@ -673,6 +683,7 @@ router.delete({
     if (deleted) revalidateGroupPostSubscriptions(req, group.id, subscribedGroupPostIds);
     clearUserBriefCache();
     res.json({ success: Boolean(deleted) });
+    });
   } catch (error) {
     errorResponse(res, error, 'delete error');
   }
@@ -734,6 +745,7 @@ router.post({
   auth: 'required',
 }, requireAuth, async (req, res) => {
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     if (isOwner(group, req.user.id)) return res.status(409).json({ error: 'オーナーはオーナー権限を移譲してから退出してください。' });
@@ -743,6 +755,7 @@ router.post({
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(req.user.id);
     res.json({ success: true, membership: membershipPayload(updated) });
+    });
   } catch (error) {
     errorResponse(res, error, 'leave error');
   }
@@ -996,6 +1009,7 @@ router.patch({
   const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
@@ -1012,6 +1026,7 @@ router.patch({
     if (!updated) return res.status(404).json({ error: 'メンバーが見つかりません。' });
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
+    });
   } catch (error) {
     errorResponse(res, error, 'member update error');
   }
@@ -1025,6 +1040,7 @@ router.post({
   const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
@@ -1046,6 +1062,7 @@ router.post({
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
+    });
   } catch (error) {
     errorResponse(res, error, 'member ban error');
   }
@@ -1059,6 +1076,7 @@ router.post({
   const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
@@ -1069,6 +1087,7 @@ router.post({
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
+    });
   } catch (error) {
     errorResponse(res, error, 'member unban error');
   }

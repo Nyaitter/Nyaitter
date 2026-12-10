@@ -2,6 +2,7 @@ const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
 const hub = require('../services/HubService');
+const crypto = require('crypto');
 
 const router = api.createRouter({
 	tag: 'hub',
@@ -307,6 +308,7 @@ router.put({
 		creditSuffix: cleanText(body.creditSuffix, 100),
 		emojis: parsed.emojis,
 	});
+	if (!record) return res.status(404).json({ error: 'セットが見つかりません' });
 	res.json({ set: hub.publicEmojiSet(record, req.user.id) });
 });
 
@@ -431,7 +433,7 @@ router.post({
 	const parsed = parseThemeFields(body);
 	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
 	const record = await hub.createTheme(req.app.locals.dbAdapter, {
-		id: `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+		id: `t${crypto.randomBytes(12).toString('base64url')}`,
 		name: parsed.name,
 		summary: cleanText(body.summary, 200),
 		ownerId: req.user.id,
@@ -468,6 +470,7 @@ router.put({
 		creditSuffix: cleanText(body.creditSuffix, 100),
 		colors: parsed.colors,
 	});
+	if (!record) return res.status(404).json({ error: 'テーマが見つかりません' });
 	res.json({ theme: hub.publicTheme(record, req.user.id) });
 });
 
