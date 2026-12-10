@@ -6,6 +6,7 @@ const { normalizeNotificationRecord } = require('./notification');
 const {
 	canViewPost,
 	canViewPostWithContext,
+	createPostVisibilityContext,
 	extendPostVisibilityContext,
 	getFollowRelationshipSnapshot,
 	isPrivatePost,
@@ -208,6 +209,52 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
 
+	// 対象ポストの本文は、宛先が今も閲覧できる場合だけ出す。
+	// グループ脱退・鍵設定・ブロック・予約投稿などで閲覧できなくなった
+	// ポストの本文が通知経由で残らないよう、宛先ごとに判定する。
+	const targetPostFor = new Map();
+	{
+		const postsByRecipient = new Map();
+		for (const notification of normalizedNotifications) {
+			if (notification.target?.kind !== 'post') continue;
+			const post = targetPostsById.get(Number(notification.target.id));
+			if (!post) continue;
+			const recipientId = notification.userId ?? options.viewerId ?? null;
+			const key = recipientId == null ? 'guest' : Number(recipientId);
+			if (!postsByRecipient.has(key)) postsByRecipient.set(key, { recipientId, posts: new Map() });
+			postsByRecipient.get(key).posts.set(Number(post.id), post);
+		}
+		const ageDisplay = resolveAgeDisplay();
+		await Promise.all([...postsByRecipient.values()].map(async ({ recipientId, posts }) => {
+			const postList = [...posts.values()];
+			const authorIds = [...new Set(postList.map((post) => Number(post.userId ?? post.user_id)).filter(Number.isInteger))];
+			const knownAuthors = authorIds.every((id) => fromUsersById.has(id))
+				? new Map(authorIds.map((id) => [id, fromUsersById.get(id)]))
+				: null;
+			let context = null;
+			try {
+				context = await createPostVisibilityContext(db, postList, recipientId, knownAuthors);
+			} catch (error) {
+				console.warn('[serialize] notification visibility check failed:', error.message);
+			}
+			for (const post of postList) {
+				const authorId = Number(post.userId ?? post.user_id);
+				let value = null;
+				if (context && canViewPostWithContext(post, context)) {
+					const ageFields = ageFieldsForPost(post, authorId, context.viewer, recipientId, ageDisplay);
+					if (ageFields.age_penalty === 'hide') {
+						value = null;
+					} else if (post.mask || ageFields.age_penalty === 'mask') {
+						value = { id: Number(post.id), content: '' };
+					} else {
+						value = { id: Number(post.id), content: String(post.content || '') };
+					}
+				}
+				targetPostFor.set(`${recipientId == null ? 'guest' : Number(recipientId)}:${Number(post.id)}`, value);
+			}
+		}));
+	}
+
 	return normalizedNotifications.map((notification) => ({
 		id: notification.id,
 		type: notification.type,
@@ -229,10 +276,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 			: {}),
 		target: notification.target,
 		target_post: notification.target?.kind === 'post'
-			? (() => {
-				const post = targetPostsById.get(Number(notification.target.id));
-				return post ? { id: Number(post.id), content: String(post.content || '') } : null;
-			})()
+			? (targetPostFor.get(`${(notification.userId ?? options.viewerId) == null ? 'guest' : Number(notification.userId ?? options.viewerId)}:${Number(notification.target.id)}`) ?? null)
 			: null,
 		read: notification.read,
 		clicked: notification.clicked,
@@ -297,6 +341,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		? await serializeNotifications(db, notifications, publicUrl, {
 			fromUsers: notificationUsers,
 			targetPosts: notificationPosts,
+			viewerId: id,
 		})
 		: [];
 

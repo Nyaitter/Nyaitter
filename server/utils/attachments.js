@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const config = require('../config');
 const {
   isOwnedAttachmentKey,
   normalizeContentType,
@@ -87,6 +88,9 @@ function validateAttachmentReferences(attachments, userId) {
   if (!Array.isArray(attachments)) {
     throw new Error('attachments must be an array');
   }
+  if (attachments.length > config.limits.postAttachmentsPerPost) {
+    throw new Error(`添付は${config.limits.postAttachmentsPerPost}件までです`);
+  }
 
   const seenIds = new Set();
   for (const attachment of attachments) {
@@ -114,6 +118,9 @@ function validateAttachmentReferences(attachments, userId) {
       const validOptions = options.filter((option) => String(option?.text ?? option ?? '').trim().length > 0);
       if (validOptions.length < 2) {
         throw new Error('投票には最低2つの選択肢が必要です');
+      }
+      if (validOptions.length > config.limits.pollMaxOptions) {
+        throw new Error(`投票の選択肢は${config.limits.pollMaxOptions}件までです`);
       }
       continue;
     }

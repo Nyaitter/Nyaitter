@@ -1595,6 +1595,12 @@ router.post({
 		if (!Array.isArray(member) || member.length === 0) {
 			return res.status(400).json({ error: 'member is required' });
 		}
+		if (member.length > config.limits.dmMaxMembers + 1) {
+			return res.status(400).json({ error: `DMのメンバーは${config.limits.dmMaxMembers}人までです` });
+		}
+		if (typeof title === 'string' && title.trim().length > config.limits.dmTitleLength) {
+			return res.status(400).json({ error: `DMの名前は${config.limits.dmTitleLength}文字までです` });
+		}
 
 		const memberIds = await Promise.all(Array.from(new Set(member)).map((value) => resolveUserIdValue(db, value)));
 		if (memberIds.some((id) => !Number.isInteger(id) || id < 0)) {
@@ -1602,6 +1608,9 @@ router.post({
 		}
 		if (!memberIds.includes(userId)) {
 			memberIds.unshift(userId);
+		}
+		if (memberIds.length > config.limits.dmMaxMembers) {
+			return res.status(400).json({ error: `DMのメンバーは${config.limits.dmMaxMembers}人までです` });
 		}
 
 		const membersToValidate = memberIds.filter((id) => id !== userId);
@@ -1821,6 +1830,9 @@ router.put({
 			if (body.title !== undefined) {
 				updates.title =
 					typeof body.title === 'string' ? body.title.trim() : '';
+				if (updates.title.length > config.limits.dmTitleLength && updates.title !== previousTitle) {
+					return res.status(400).json({ error: `DMの名前は${config.limits.dmTitleLength}文字までです` });
+				}
 			}
 			if (body.icon_data !== undefined) {
 				if (body.icon_data !== null && typeof body.icon_data !== 'string') {
@@ -1835,11 +1847,17 @@ router.put({
 				updates.icon_data = nextIconData;
 			}
 			if (body.member !== undefined) {
+				if (!Array.isArray(body.member)) {
+					return res.status(400).json({ error: 'Invalid member ids' });
+				}
 				const memberIds = Array.from(new Set(body.member)).map(Number);
 				if (
 					memberIds.some((id) => !Number.isInteger(id) || id < 0)
 				) {
 					return res.status(400).json({ error: 'Invalid member ids' });
+				}
+				if (memberIds.length > config.limits.dmMaxMembers && memberIds.length > previousMemberIds.length) {
+					return res.status(400).json({ error: `DMのメンバーは${config.limits.dmMaxMembers}人までです` });
 				}
 				if (!memberIds.includes(userId)) {
 					return res.status(400).json({ error: 'Host must stay a member' });

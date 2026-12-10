@@ -3240,6 +3240,13 @@ class D1Adapter extends DatabaseAdapter {
 		return Number(res?.count || 0);
 	}
 
+	async hasPushSubscription(userId, endpoint) {
+		const res = await this._write(`/users/${requireId(userId, 'userId')}/push-subscriptions/exists`, {
+			endpoint: String(endpoint),
+		});
+		return Boolean(res?.exists);
+	}
+
 	async deletePushSubscription(userId, endpoint) {
 		const result = await this._write(`/users/${requireId(userId, 'userId')}/push-subscriptions/delete`, {
 			endpoint: String(endpoint),
