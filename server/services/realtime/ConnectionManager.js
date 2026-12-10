@@ -1018,20 +1018,26 @@ class ConnectionManager {
 
   // 非公開ポストかどうか。投稿自体の lock は投稿オブジェクトで判定し、
   // 著者設定の lock は usersById に settings が無ければ著者を取得して判定する。
-  async _isPrivatePost(dbAdapter, post, authorId, usersById = null) {
-    if (!post || typeof post !== 'object') return false;
-    if (post.lock) return true;
+  async _authorVisibility(dbAdapter, post, authorId, usersById = null) {
+    if (!post || typeof post !== 'object') return { privatePost: false, shadow: false };
+    if (post.lock) return { privatePost: true, shadow: true };
     let author = usersById?.get(authorId) || null;
     if (!author || !Object.prototype.hasOwnProperty.call(author, 'settings')) {
-      if (typeof dbAdapter?.getUserById !== 'function') return false;
+      if (typeof dbAdapter?.getUserById !== 'function') {
+        return { privatePost: false, shadow: false };
+      }
       try {
         author = await dbAdapter.getUserById(authorId);
       } catch (error) {
         console.warn('[realtime] Failed to load post author visibility:', error.message);
-        return true;
+        return { privatePost: true, shadow: true };
       }
     }
-    return isPrivatePost(post, author);
+    return { privatePost: isPrivatePost(post, author), shadow: Boolean(author?.shadow) };
+  }
+
+  async _isPrivatePost(dbAdapter, post, authorId, usersById = null) {
+    return (await this._authorVisibility(dbAdapter, post, authorId, usersById)).privatePost;
   }
 
   // 候補のうち著者と相互フォローの関係にあるユーザーだけを返す。
@@ -1127,7 +1133,8 @@ class ConnectionManager {
       return 0;
     }
 
-    if (await this._isPrivatePost(dbAdapter, post, authorId, usersById)) return 0;
+    const visibility = await this._authorVisibility(dbAdapter, post, authorId, usersById);
+    if (visibility.privatePost || visibility.shadow) return 0;
 
     const serializedEvent = this._serializeTimelinePostEvent({
       timeline: 'all',
@@ -1176,7 +1183,7 @@ class ConnectionManager {
       return 0;
     }
 
-    const privatePost = await this._isPrivatePost(dbAdapter, post, authorId, usersById);
+    const { privatePost, shadow } = await this._authorVisibility(dbAdapter, post, authorId, usersById);
     const muterIds = await findMuterIds(dbAdapter, authorId, [
       ...(hasFollowing ? followingRecipientIds : []),
       ...allRecipientIds,
@@ -1199,7 +1206,7 @@ class ConnectionManager {
         }
       }
     }
-    if (hasAll && !privatePost) {
+    if (hasAll && !privatePost && !shadow) {
       const serializedEvent = this._serializeTimelinePostEvent({
         timeline: 'all',
         stream: 'all',
@@ -1286,7 +1293,8 @@ class ConnectionManager {
         .filter((userId) => Number.isInteger(userId) && userId !== authorId),
     )];
     if (candidateIds.length === 0) return 0;
-    if (await this._isPrivatePost(dbAdapter, post, authorId)) return 0;
+    const visibility = await this._authorVisibility(dbAdapter, post, authorId);
+    if (visibility.privatePost || visibility.shadow) return 0;
 
     const postKeys = new Set([`author:${authorId}`]);
     for (const tag of Array.isArray(post?.tags) ? post.tags : []) {

@@ -1529,9 +1529,15 @@ router.get({
 			null,
 			{ impressionSkipPostId: postId },
 		);
-		const serializedAncestors = serializedPosts.slice(0, ancestorPosts.length);
-		const mainPost = serializedPosts[ancestorPosts.length] || null;
-		const serializedReplies = serializedPosts.slice(ancestorPosts.length + 1);
+		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
+		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
+		const serializedAncestors = ancestorPosts
+			.map((post) => serializedById.get(Number(post.id)))
+			.filter(Boolean);
+		const mainPost = serializedById.get(Number(root.id)) || null;
+		const serializedReplies = orderedReplyPosts
+			.map((post) => serializedById.get(Number(post.id)))
+			.filter(Boolean);
 
 		if (!mainPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -1698,11 +1704,15 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 		);
-		if (!serializedPosts[0]) {
+		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
+		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
+		if (!serializedById.has(Number(root.id))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		res.json({
-			replies: serializedPosts.slice(1),
+			replies: orderedReplyPosts
+				.map((post) => serializedById.get(Number(post.id)))
+				.filter(Boolean),
 			has_more: page.has_more,
 			next_cursor: page.has_more && page.resume
 				? encodeReplyPageCursor(REPLY_PAGE_CURSOR_PREFIX, {

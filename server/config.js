@@ -529,6 +529,13 @@ const config = {
       20,
       0,
     ),
+    spaceMaxMembers: exactIntegerSetting(
+      'space members per space',
+      ['NYAITTER_SPACE_MAX_MEMBERS'],
+      ['limits.spaceMaxMembers'],
+      1000,
+      1,
+    ),
     connectMaxInstancesPerHost: exactIntegerSetting(
       'connect instances created per user',
       ['NYAITTER_CONNECT_MAX_INSTANCES_PER_HOST'],
@@ -577,6 +584,13 @@ const config = {
       ['limits.groupMaxRolesPerGroup'],
       100,
       2,
+    ),
+    groupMaxPendingInvites: exactIntegerSetting(
+      'group pending invites per group',
+      ['NYAITTER_GROUP_MAX_PENDING_INVITES'],
+      ['limits.groupMaxPendingInvites'],
+      1000,
+      1,
     ),
     userSearchPageSize: rangeSetting(
       'user search page size',
