@@ -244,8 +244,10 @@ async function beginProtectedLogin(req, res, user, provider = null) {
   }
 
   const protectionEnabled = isUnknownLoginProtectionEnabled(user);
-  const trusted = await db.getTrustedLoginIp(user.id, metadata.ipHash);
-  const trustedIpCount = await db.countTrustedLoginIps(user.id);
+  const [trusted, trustedIpCount] = await Promise.all([
+    db.getTrustedLoginIp(user.id, metadata.ipHash),
+    db.countTrustedLoginIps(user.id),
+  ]);
   const existingSessions = trustedIpCount === 0 ? await db.getUserSessions(user.id) : [];
 
   // 初回ログインには通知を受け取る既存端末がないため、認証済みの初回ログインIPを信頼済みにする。

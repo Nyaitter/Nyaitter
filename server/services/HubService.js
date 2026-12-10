@@ -64,9 +64,26 @@ async function getEmojiSet(db, setId) {
 	return db.getHubEmojiSet(setId);
 }
 
+// 作成総量の上限。確認は上限位置の1件だけを引いて行い、
+// 確認から作成までを所有者単位で直列化して同時作成で超えないようにする。
+const MAX_HUB_ITEMS_PER_USER = 200;
+const runHubCreateSerialized = createKeyedLock();
+
+async function hasReachedOwnerLimit(db, list, ownerId) {
+	const { items } = await list(db, {
+		ownerId,
+		limit: 1,
+		offset: MAX_HUB_ITEMS_PER_USER - 1,
+	});
+	return items.length > 0;
+}
+
 async function createEmojiSet(db, record) {
-	await db.createHubEmojiSet(record);
-	return record;
+	return runHubCreateSerialized(`emoji-set:${record.ownerId}`, async () => {
+		if (await hasReachedOwnerLimit(db, listEmojiSets, record.ownerId)) return null;
+		await db.createHubEmojiSet(record);
+		return record;
+	});
 }
 
 async function updateEmojiSet(db, record) {
@@ -106,8 +123,11 @@ async function getTheme(db, themeId) {
 }
 
 async function createTheme(db, record) {
-	await db.createHubTheme(record);
-	return record;
+	return runHubCreateSerialized(`theme:${record.ownerId}`, async () => {
+		if (await hasReachedOwnerLimit(db, listThemes, record.ownerId)) return null;
+		await db.createHubTheme(record);
+		return record;
+	});
 }
 
 async function updateTheme(db, record) {
@@ -157,6 +177,7 @@ async function listPocketEmojiSets(db, userId, { sort, query, limit, offset } = 
 module.exports = {
 	MAX_POCKET_ADD_IDS,
 	MAX_POCKET_SETS,
+	MAX_HUB_ITEMS_PER_USER,
 	getPocketSetIds,
 	addPocketSets,
 	removePocketSet,

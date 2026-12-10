@@ -435,13 +435,19 @@ async function serializePublicProfile(
 	const mediaCount = stats?.mediaCount || 0;
 	const pinnedPostId = stats?.pinnedPostId || null;
 
+	// バッジ用グループは取得中の Promise でも受け、統計などの取得と重ねる。
+	// 先に他の取得で失敗しても未処理の拒否にならないよう受け皿を付ける。
+	if (knownGroups && typeof knownGroups.catch === 'function') knownGroups.catch(() => {});
+	const resolvedKnownGroups = knownGroups && typeof knownGroups.then === 'function'
+		? await knownGroups
+		: knownGroups;
 	let groupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
 		: (Array.isArray(stats?.group_badges || stats?.groupBadges) ? (stats.group_badges || stats.groupBadges) : null);
 	let badgesFromKnownGroups = false;
-	if (Array.isArray(knownGroups)) {
+	if (Array.isArray(resolvedKnownGroups)) {
 		badgesFromKnownGroups = true;
-		groupBadges = knownGroups
+		groupBadges = resolvedKnownGroups
 			.filter((g) => isSelf || ((g.visibility === 'open' || g.visibility === 'open_invite') && Boolean(g.icon_data || g.iconData)))
 			.map((g) => ({
 				id: String(g.id),

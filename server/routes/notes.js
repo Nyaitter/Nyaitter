@@ -75,7 +75,8 @@ function publicErrorMessage(error, fallback) {
 
 function isHttpsSourceUrl(value) {
   try {
-    return new URL(value).protocol === 'https:';
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password;
   } catch (_) {
     return false;
   }
