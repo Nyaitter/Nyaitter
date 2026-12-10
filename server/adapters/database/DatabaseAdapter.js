@@ -861,6 +861,10 @@ class DatabaseAdapter {
 		throw new Error('countPushSubscriptions() must be implemented');
 	}
 
+	async hasPushSubscription(userId, endpoint) {
+		throw new Error('hasPushSubscription() must be implemented');
+	}
+
 	
 	async deletePushSubscription(userId, endpoint) {
 		throw new Error('deletePushSubscription() must be implemented');

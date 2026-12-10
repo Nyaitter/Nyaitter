@@ -6541,6 +6541,13 @@ export default {
 				})));
 			}
 
+			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/push-subscriptions\/exists$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const body = await request.json();
+				const row = await db.prepare('SELECT 1 AS found FROM push_subscriptions WHERE user_id = ? AND endpoint = ? LIMIT 1').bind(userId, String(body.endpoint)).first();
+				return json({ exists: Boolean(row) });
+			}
+
 			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/push-subscriptions\/delete$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const body = await request.json();
