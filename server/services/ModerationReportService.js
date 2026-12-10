@@ -41,6 +41,7 @@ function snapshotUser(user) {
     handle_id: user.handle_id || null,
     icon_data: user.icon_data || null,
     verify: Boolean(user.verify),
+    admin: Boolean(user.admin || user.role === 'admin'),
     freeze: user.freeze || null,
     shadow: Boolean(user.shadow),
   };
@@ -83,14 +84,31 @@ function reportEntriesOf(report) {
   }];
 }
 
-function attachmentKeys(attachments) {
+function parseAttachments(attachments) {
   const parsed = typeof attachments === 'string'
     ? (() => { try { return JSON.parse(attachments); } catch (_) { return []; } })()
     : attachments;
-  if (!Array.isArray(parsed)) return [];
-  return [...new Set(parsed
-    .map((attachment) => attachment && (attachment.key || null))
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function attachmentSourceKey(attachment) {
+  if (!attachment || typeof attachment !== 'object') return null;
+  if (typeof attachment.key === 'string' && attachment.key.length > 0) return attachment.key;
+  // key を持たない旧形式では、アタッチメントId自体が保存キーになっている。
+  if (typeof attachment.id === 'string' && attachment.id.includes('/')) return attachment.id;
+  return null;
+}
+
+function attachmentKeys(attachments) {
+  return [...new Set(parseAttachments(attachments)
+    .map((attachment) => attachmentSourceKey(attachment))
     .filter((key) => typeof key === 'string' && key.length > 0))];
+}
+
+function safeCopyFileName(sourceKey, index) {
+  const base = String(sourceKey || '').split('/').pop() || 'file';
+  const safe = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 100) || 'file';
+  return `${index}-${safe}`;
 }
 
 class ModerationReportService {
@@ -145,21 +163,22 @@ class ModerationReportService {
       ? await this.db.getOpenModerationReportByTarget(kind, id)
       : null;
     if (existing) {
-      const entries = reportEntriesOf(existing);
-      if (entries.some((entry) => entry.reporter_id === reporterId)) return existing;
+      const preserved = await this._preserveReportAttachments(existing);
+      const entries = reportEntriesOf(preserved);
+      if (entries.some((entry) => entry.reporter_id === reporterId)) return preserved;
       entries.push({
         reporter_id: reporterId,
         description: normalizedDescription,
         created_at: this.now().toISOString(),
       });
       if (typeof this.db.updateModerationReportSnapshot === 'function') {
-        const updated = await this.db.updateModerationReportSnapshot(existing.id, {
-          ...(existing.targetSnapshot || {}),
+        const updated = await this.db.updateModerationReportSnapshot(preserved.id, {
+          ...(preserved.targetSnapshot || {}),
           reports: entries,
         });
         if (updated) return updated;
       }
-      return existing;
+      return preserved;
     }
 
     const createdAt = this.now().toISOString();
@@ -181,7 +200,8 @@ class ModerationReportService {
       targetSnapshot: snapshot,
       createdAt,
     });
-    return (await this._assignReport(report)) || report;
+    const preserved = await this._preserveReportAttachments(report);
+    return (await this._assignReport(preserved)) || preserved;
   }
 
   async createAutomodReport({ postId, description = '' }) {
@@ -193,7 +213,7 @@ class ModerationReportService {
     }
     if (typeof this.db.getOpenModerationReportByTarget === 'function') {
       const existing = await this.db.getOpenModerationReportByTarget('post', id, { reporterUserId: 0 });
-      if (existing) return existing;
+      if (existing) return this._preserveReportAttachments(existing);
     }
     const snapshot = await this._captureTargetSnapshot({ reporterUserId: 0, targetKind: 'post', targetId: id });
     snapshot.automod = true;
@@ -205,7 +225,8 @@ class ModerationReportService {
       targetSnapshot: snapshot,
       createdAt: this.now().toISOString(),
     });
-    return (await this._assignReport(report)) || report;
+    const preserved = await this._preserveReportAttachments(report);
+    return (await this._assignReport(preserved)) || preserved;
   }
 
   async createFreezeAppeal({ userId, description = '' }) {
@@ -347,6 +368,149 @@ class ModerationReportService {
     return this.getReportById(id);
   }
 
+  // 報告画面でも通常のポスト描画で表示できる形で保持する。
+  async _snapshotPost(post, author, depth = 0) {
+    const authorId = Number(post.userId ?? post.user_id ?? post.userid);
+    const attachments = cloneJson(parseAttachments(post.attachments), []);
+    for (const attachment of attachments) {
+      if (!attachment || typeof attachment !== 'object') continue;
+      const sourceKey = attachmentSourceKey(attachment);
+      if (sourceKey && !attachment.key) attachment.key = sourceKey;
+    }
+    const pollIds = [...new Set(attachments
+      .filter((attachment) => attachment?.type === 'poll' && attachment.poll_id !== undefined)
+      .map((attachment) => String(attachment.poll_id)))];
+    if (pollIds.length > 0 && typeof this.db.getPollsByIds === 'function') {
+      const polls = await this.db.getPollsByIds(pollIds, null).catch(() => null);
+      for (const attachment of attachments) {
+        if (attachment?.type === 'poll' && attachment.poll_id !== undefined) {
+          attachment.poll = cloneJson(polls?.get?.(String(attachment.poll_id)) || null, null);
+        }
+      }
+    }
+
+    const groupId = post.groupId ?? post.group_id ?? null;
+    let group = null;
+    if (groupId && typeof this.db.getGroupById === 'function') {
+      const found = await this.db.getGroupById(groupId).catch(() => null);
+      if (found) {
+        group = {
+          id: String(found.id ?? groupId),
+          name: found.name || '',
+          icon_data: found.iconData ?? found.icon_data ?? null,
+        };
+      }
+    }
+
+    const replyTo = post.replyTo ?? post.reply_to ?? post.reply_id ?? null;
+    let replyToPost = null;
+    if (depth === 0 && replyTo != null) {
+      const parent = await this.db.getPostById(replyTo).catch(() => null);
+      if (parent) {
+        const parentAuthor = await this.db.getUserById(Number(parent.userId ?? parent.user_id)).catch(() => null);
+        replyToPost = { id: Number(parent.id), author: snapshotUser(parentAuthor) };
+      }
+    }
+
+    const repostTo = post.repostTo ?? post.repost_to ?? null;
+    let repostedPost = null;
+    if (depth === 0 && repostTo != null) {
+      const original = await this.db.getPostById(repostTo).catch(() => null);
+      if (original) {
+        const originalAuthor = await this.db.getUserById(Number(original.userId ?? original.user_id)).catch(() => null);
+        repostedPost = await this._snapshotPost(original, originalAuthor, depth + 1);
+      }
+    }
+
+    const createdAt = post.createdAt ?? post.created_at ?? null;
+    const authorSnapshot = snapshotUser(author);
+    return {
+      id: Number(post.id),
+      userId: authorId,
+      userid: authorId,
+      content: String(post.content || ''),
+      attachments,
+      mask: Boolean(post.mask),
+      mask_reason: post.mask_reason ?? post.maskReason ?? null,
+      language: post.language ?? null,
+      lock: Boolean(post.lock),
+      private: Boolean(post.lock),
+      announcement: Boolean(post.announcement),
+      groupId,
+      group_id: groupId,
+      group,
+      group_announcement: Boolean(post.groupAnnouncement ?? post.group_announcement),
+      scheduled_at: post.scheduledAt ?? post.scheduled_at ?? null,
+      reply_id: replyTo == null ? null : Number(replyTo),
+      reply_to_post: replyToPost,
+      repost_to: repostTo == null ? null : Number(repostTo),
+      reposted_post: repostedPost,
+      reply_control: post.reply_control ?? post.replyControl ?? 'everyone',
+      like_count: Number(post.like_count ?? post.likeCount) || 0,
+      star_count: Number(post.star_count ?? post.starCount) || 0,
+      reply_count: Number(post.reply_count ?? post.replyCount) || 0,
+      repost_count: Number(post.repost_count ?? post.repostCount) || 0,
+      impression_count: Number(post.impression_count ?? post.impression_view_count ?? post.impressionViewCount) || 0,
+      author: authorSnapshot,
+      user: authorSnapshot,
+      createdAt,
+      created_at: createdAt,
+    };
+  }
+
+  // 元ファイルが編集・削除で消えても報告側で見えるよう、実ファイルを複製する。
+  async _preserveReportAttachments(report) {
+    if (!report?.targetSnapshot?.post || !this.storage || typeof this.storage.copy !== 'function') {
+      return report;
+    }
+    const snapshot = cloneJson(report.targetSnapshot, {});
+    const posts = [snapshot.post, snapshot.post?.reposted_post].filter(Boolean);
+    const targets = [];
+    for (const post of posts) {
+      for (const attachment of parseAttachments(post.attachments)) {
+        const sourceKey = attachmentSourceKey(attachment);
+        if (!sourceKey || sourceKey.startsWith('moderation-reports/')) continue;
+        targets.push({ attachment, sourceKey });
+      }
+    }
+    if (targets.length === 0) return report;
+
+    const folder = `moderation-reports/${Number(report.id)}-${crypto.randomBytes(16).toString('hex')}`;
+    const copiedBySource = new Map();
+    let changed = false;
+    for (const [index, { attachment, sourceKey }] of targets.entries()) {
+      let copied = copiedBySource.get(sourceKey);
+      if (!copied) {
+        const destinationKey = `${folder}/${safeCopyFileName(sourceKey, index)}`;
+        try {
+          const result = await this.storage.copy(sourceKey, destinationKey);
+          copied = { key: result?.key || result?.id || destinationKey, url: result?.url || null };
+        } catch (error) {
+          if (error?.code === 'EEXIST') {
+            copied = { key: destinationKey, url: null };
+          } else {
+            console.warn('[moderation] report attachment copy failed:', error.message);
+            continue;
+          }
+        }
+        copiedBySource.set(sourceKey, copied);
+      }
+      attachment.key = copied.key;
+      if (copied.url) attachment.url = copied.url;
+      else delete attachment.url;
+      changed = true;
+    }
+    if (!changed) return report;
+    if (typeof this.db.updateModerationReportSnapshot === 'function') {
+      const updated = await this.db.updateModerationReportSnapshot(report.id, snapshot).catch((error) => {
+        console.warn('[moderation] report snapshot update failed:', error.message);
+        return null;
+      });
+      if (updated) return updated;
+    }
+    return { ...report, targetSnapshot: snapshot };
+  }
+
   async _captureTargetSnapshot({ reporterUserId, targetKind, targetId }) {
     if (targetKind === 'user') {
       if (Number(reporterUserId) === Number(targetId)) throw new Error('自分自身は報告できません');
@@ -363,16 +527,7 @@ class ModerationReportService {
       const author = await this.db.getUserById(authorId);
       return {
         subjectUser: snapshotUser(author),
-        post: {
-          id: Number(post.id),
-          userId: authorId,
-          content: String(post.content || ''),
-          attachments: cloneJson(post.attachments, []),
-          mask: Boolean(post.mask),
-          lock: Boolean(post.lock),
-          groupId: post.groupId ?? post.group_id ?? null,
-          createdAt: post.createdAt ?? post.created_at ?? null,
-        },
+        post: await this._snapshotPost(post, author),
       };
     }
 
@@ -967,6 +1122,7 @@ class ModerationReportService {
       createdAt,
     });
     if (!report) throw new Error('モデレートを開始できませんでした');
+    await this._preserveReportAttachments(report);
     const assigned = await this.db.assignModerationReport(report.id, {
       adminId: Number(adminId),
       assignedAt: createdAt,

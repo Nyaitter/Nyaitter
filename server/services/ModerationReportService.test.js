@@ -418,3 +418,43 @@ test('割当スイープは1件の失敗で止まらず、後続の報告が割�
   assert.equal(assigned.length, 1);
   assert.equal(Number(assigned[0].id), 2);
 });
+
+test('報告時点のアタッチメントを複製し、元ポストの編集・削除後も保持する', async () => {
+  const { db, author, reporter } = await setup();
+  const files = new Map([[`attachments/${author.id}/photo.png`, Buffer.from('image-bytes')]]);
+  const storage = {
+    async copy(sourceKey, destinationKey) {
+      if (!files.has(sourceKey)) throw new Error('missing');
+      files.set(destinationKey, Buffer.from(files.get(sourceKey)));
+      return { key: destinationKey, url: `/uploads/${destinationKey}` };
+    },
+    async delete(key) { files.delete(key); },
+    async deleteMany(keys) { for (const key of keys) files.delete(key); },
+  };
+  const service = new ModerationReportService({ dbAdapter: db, storageAdapter: storage });
+  const post = await db.createPost({
+    userId: author.id,
+    content: '画像付きポスト',
+    attachments: [{ id: 'att1', key: `attachments/${author.id}/photo.png`, type: 'image', name: 'photo.png', width: 10, height: 10 }],
+  });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '画像を確認してください',
+  });
+  const copied = report.targetSnapshot.post.attachments[0];
+  assert.match(copied.key, /^moderation-reports\//);
+  assert.equal(report.targetSnapshot.post.userid, author.id);
+  assert.equal(report.targetSnapshot.post.created_at, report.targetSnapshot.post.createdAt);
+  assert.equal(report.targetSnapshot.post.author.id, author.id);
+
+  await db.updatePost(post.id, { content: '編集後', attachments: [] });
+  files.delete(`attachments/${author.id}/photo.png`);
+  await db.adminDeletePost(post.id);
+
+  const stored = await service.getReportById(report.id);
+  assert.equal(stored.targetSnapshot.post.content, '画像付きポスト');
+  assert.equal(stored.targetSnapshot.post.attachments[0].key, copied.key);
+  assert.equal(files.get(copied.key).toString(), 'image-bytes');
+});
