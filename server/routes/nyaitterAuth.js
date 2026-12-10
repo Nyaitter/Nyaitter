@@ -10,6 +10,14 @@ const router = api.createRouter({
   description: 'NyaitterAuth 外部連携・認可 API',
 });
 
+// 認可の承認と連携アプリの管理は、Botトークンや連携アプリのトークンでは行えない。
+function requireInteractiveSession(req, res, next) {
+  if (req.user?.tokenType !== 'session') {
+    return res.status(403).json({ success: false, error: 'この操作にはログイン済み端末のセッションが必要です。' });
+  }
+  return next();
+}
+
 function getAuthManager(req) {
   return new NyaitterAuthManager({
     dbAdapter: req.app.locals.dbAdapter,
@@ -62,7 +70,7 @@ router.post({
   path: '/approve',
   summary: 'ユーザーによるアプリ連携リクエストの承認',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
     const { request_id, granted_scopes } = req.body;
     if (!request_id) {
@@ -93,7 +101,7 @@ router.post({
   path: '/auto-pass',
   summary: '許可済みアプリの自動パススルー承認',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
     const { request_id } = req.body;
     if (!request_id) {
@@ -238,7 +246,7 @@ router.get({
   path: '/authorized-apps',
   summary: '連携中アプリケーション一覧の取得',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const apps = await manager.getUserAuthorizedApps(req.user.id, req.app.locals.dbAdapter);
@@ -259,7 +267,7 @@ router.patch({
   path: '/authorized-apps/:id',
   summary: '連携アプリケーションのスコープ更新',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const { scopes } = req.body;
@@ -292,7 +300,7 @@ router.delete({
   path: '/authorized-apps/:id',
   summary: '連携アプリケーションの連携解除',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const result = await manager.revokeAuthorizedApp(

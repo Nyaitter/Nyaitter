@@ -1552,6 +1552,7 @@ router.delete({
 		const deleted = await db.deleteAccount(req.user.id);
 		if (!deleted) throw new Error('Account deletion did not complete');
 		invalidateUserBriefCache(req.user.id);
+		timelineCacheManager.clear();
 		await deleteStoredAccountAttachments(storage, attachmentKeys);
 		res.clearCookie('nyaitter_session');
 		res.clearCookie('nyaitter_accounts');
