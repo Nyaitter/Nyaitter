@@ -248,9 +248,14 @@ async function serializeNotification(db, notification, publicUrl = null) {
 
 async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 	if (!user) return null;
-	await attachDisplayRanks(db, [user]);
+	// ランクとグループ管理者判定は bootstrap 取得と独立しているため、先に始めて重ねる。
+	const ranksPromise = attachDisplayRanks(db, [user]);
+	ranksPromise.catch(() => {});
 	const id = user.id;
 	const isSelf = viewerId != null && Number(viewerId) === Number(id);
+	const groupModeratorPromise = isSelf
+		? isAnyGroupAdmin(db, id).catch(() => false)
+		: Promise.resolve(false);
 	let accountState;
 	let notifications;
 	let unreadCount;
@@ -295,14 +300,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		})
 		: [];
 
-	let groupModerator = false;
-	if (isSelf) {
-		try {
-			groupModerator = await isAnyGroupAdmin(db, id);
-		} catch (_) {
-			groupModerator = false;
-		}
-	}
+	const groupModerator = await groupModeratorPromise;
 
 	let groupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
@@ -340,6 +338,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		userGroupBadgesCache.set(Number(id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
 		pruneUserGroupBadgesCache();
 	}
+	await ranksPromise;
 
 	return {
 		id: user.id,
@@ -384,8 +383,14 @@ async function serializePublicProfile(
 	knownGroups = null,
 ) {
 	if (!user) return null;
-	await attachDisplayRanks(db, [user]);
+	// ランクとフォロー関係は閲覧者・統計の取得と独立しているため、先に始めて重ねる。
+	const ranksPromise = attachDisplayRanks(db, [user]);
+	ranksPromise.catch(() => {});
 	const isSelf = viewerId != null && Number(viewerId) === Number(user.id);
+	const followSnapshotPromise = viewerId != null && !isSelf
+		? getFollowRelationshipSnapshot(db, viewerId, [user.id])
+		: null;
+	followSnapshotPromise?.catch(() => {});
 	const settings = user.settings || {};
 	const state = (enabled) => (isSelf || enabled ? 'public' : 'private');
 	const visibility = {
@@ -420,8 +425,8 @@ async function serializePublicProfile(
 	const viewerBlocksProfile = Boolean(viewer?.block?.map(Number).includes(Number(user.id)));
 	const profileBlocksViewer = Boolean(viewerId != null && user.block?.map(Number).includes(Number(viewerId)));
 	let followsViewer = null;
-	if (viewerId != null && !isSelf) {
-		const { followerIds } = await getFollowRelationshipSnapshot(db, viewerId, [user.id]);
+	if (followSnapshotPromise) {
+		const { followerIds } = await followSnapshotPromise;
 		followsViewer = followerIds.has(Number(user.id));
 	}
 	const followingCount = stats?.followingCount || 0;
@@ -478,6 +483,7 @@ async function serializePublicProfile(
 		userGroupBadgesCache.set(Number(user.id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
 		pruneUserGroupBadgesCache();
 	}
+	await ranksPromise;
 
 	return {
 		id: user.id,
@@ -533,10 +539,15 @@ function pruneUserGroupBadgesCache(now = Date.now()) {
 
 async function attachGroupBadgesToUsers(db, users) {
 	if (!Array.isArray(users) || users.length === 0) return users;
-	await attachDisplayRanks(db, users);
+	// ランク取得とバッジ取得は独立しているため、直列に待たず重ねる。
+	const ranksPromise = attachDisplayRanks(db, users);
+	ranksPromise.catch(() => {});
 	const now = Date.now();
 	const ids = [...new Set(users.map((u) => Number(u?.id)).filter(Number.isInteger))];
-	if (ids.length === 0) return users;
+	if (ids.length === 0) {
+		await ranksPromise;
+		return users;
+	}
 
 	const missingIds = [];
 	const badgesMap = new Map();
@@ -584,6 +595,7 @@ async function attachGroupBadgesToUsers(db, users) {
 		pruneUserGroupBadgesCache(now);
 	}
 
+	await ranksPromise;
 	for (const user of users) {
 		if (!user) continue;
 		const uid = Number(user.id);
@@ -1009,17 +1021,20 @@ async function serializePostsBatch(
 
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	// バッジとランクは著者全員分を1回に束ねて付与する。
-	await attachGroupBadgesToUsers(db, Array.from(usersById.values()));
 	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
-	const visibilityContext = await extendPostVisibilityContext(
-		db,
-		knownVisibilityContext,
-		allPosts,
-		currentUserId,
-		usersById,
-		knownViewer,
-	);
+	// バッジ・ランク付与と可視性コンテキストの拡張は独立しているため重ねる。
+	// バッジとランクは著者全員分を1回に束ねて付与する。
+	const [, visibilityContext] = await Promise.all([
+		attachGroupBadgesToUsers(db, Array.from(usersById.values())),
+		extendPostVisibilityContext(
+			db,
+			knownVisibilityContext,
+			allPosts,
+			currentUserId,
+			usersById,
+			knownViewer,
+		),
+	]);
 	const ageDisplay = resolveAgeDisplay();
 	let ageViewerUser = knownViewer || visibilityContext?.viewer || null;
 	// 閲覧者レコードに年齢推定が含まれない経路では、完全なレコードを取り直す
@@ -1066,6 +1081,11 @@ async function serializePostsBatch(
 	const postKeywordBackfillService = db?.postKeywordBackfillService;
 	const groupIds = [...new Set(allPosts.filter(post => visibleByPostId.get(Number(post.id)))
 		.map(post => post.groupId ?? post.group_id).filter(Boolean).map(String))];
+	// モデレーター判定のメンバー状態はグループ本体の取得と独立しているため先に始める。
+	const membershipStatesPromise = normalizedViewerId != null && groupIds.length > 0
+		&& typeof db.getGroupMembershipStatesForUser === 'function'
+		? db.getGroupMembershipStatesForUser(normalizedViewerId, groupIds).catch(() => null)
+		: null;
 	const groupsById = new Map();
 	if (groupIds.length > 0) {
 		// グループはページ内の出現数だけ取得する。バッチ対応アダプターでは1クエリに集約する。
@@ -1094,14 +1114,8 @@ async function serializePostsBatch(
 	// 画面の文脈に依らず、同じ投稿には同じ判定を付けるためのもの。
 	const groupModeratorById = new Map();
 	if (normalizedViewerId != null && groupIds.length > 0) {
-		let membershipStates = null;
-		if (typeof db.getGroupMembershipStatesForUser === 'function') {
-			try {
-				membershipStates = await db.getGroupMembershipStatesForUser(normalizedViewerId, groupIds);
-			} catch (_) {
-				// 一括取得に失敗したら個別判定へ後退する。
-			}
-		}
+		// 一括取得に失敗したら個別判定へ後退する。
+		const membershipStates = membershipStatesPromise ? await membershipStatesPromise : null;
 		if (membershipStates instanceof Map) {
 			for (const groupId of groupIds) {
 				const group = groupsById.get(String(groupId));

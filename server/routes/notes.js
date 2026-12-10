@@ -120,23 +120,27 @@ router.post({
   const sources = normalizeSources(body.sources);
 
   // 作成理由は note_reason_tag_defs の side='create' のコードのみ許可する
-  // (コード側に許可リストを持たない)。
-  let reasons = [];
+  // (コード側に許可リストを持たない)。定義・投稿・プロフィールは独立しているため重ねる。
+  const rawReasons = Array.isArray(body.reasons) ? body.reasons : [];
+  const defsPromise = rawReasons.length > 0
+    ? db.listNoteReasonTagDefs({ side: 'create' }).catch((error) => {
+      console.error('[notes] create reason validation error:', error.message);
+      return null;
+    })
+    : Promise.resolve(null);
+
   try {
-    const rawReasons = Array.isArray(body.reasons) ? body.reasons : [];
-    if (rawReasons.length > 0) {
-      const defs = await db.listNoteReasonTagDefs({ side: 'create' });
+    const [defs, post, profile] = await Promise.all([
+      defsPromise,
+      db.getPostById(postId),
+      db.getReputationProfile(req.user.id),
+    ]);
+    let reasons = [];
+    if (defs) {
       const allowed = new Set((Array.isArray(defs) ? defs : []).map((def) => String(def.code)));
       reasons = normalizeReasonCodes(rawReasons, allowed);
     }
-  } catch (error) {
-    console.error('[notes] create reason validation error:', error.message);
-  }
-
-  try {
-    const post = await db.getPostById(postId);
     if (!post || !await canViewPost(db,post,req.user.id)) return res.status(404).json({error:'投稿が見つかりません'});
-    const profile = await db.getReputationProfile(req.user.id);
     const authorRank = trustRank(profile,policy);
 
     // アダプタ間で reasons の受け取り形が異なるため、コード文字列に正規化して渡す
@@ -258,13 +262,15 @@ router.post({
   try {
     // 投稿とノートは一括取得し、閲覧判定は投稿単位で並行に進める。
     // 応答の並びと missing の順序は従来どおり postIds の指定順を保つ。
-    const posts = typeof db.getPostsByIds === 'function'
-      ? await db.getPostsByIds(postIds)
-      : await Promise.all(postIds.map((postId) => db.getPostById(postId)));
+    const [posts, notesMap] = await Promise.all([
+      typeof db.getPostsByIds === 'function'
+        ? db.getPostsByIds(postIds)
+        : Promise.all(postIds.map((postId) => db.getPostById(postId))),
+      typeof db.listNotesByPostIds === 'function'
+        ? db.listNotesByPostIds(postIds, req.user.id)
+        : null,
+    ]);
     const postsById = new Map((Array.isArray(posts) ? posts : []).filter(Boolean).map((post) => [Number(post.id), post]));
-    const notesMap = typeof db.listNotesByPostIds === 'function'
-      ? await db.listNotesByPostIds(postIds, req.user.id)
-      : null;
     const readCache = notesService.createReadCache();
     const results = await Promise.all(postIds.map(async (postId) => {
       const post = postsById.get(Number(postId));
@@ -361,18 +367,22 @@ router.post({
 
     const requestedReasons = Array.isArray(body.reasons) ? body.reasons : [];
     const side = helpful ? 'positive' : 'negative';
+    // 理由定義・プロフィール・配布有無は独立しているため重ねる。
+    const [defs, profile, distribution] = await Promise.all([
+      db.listNoteReasonTagDefs({ side }).catch((error) => {
+        console.error('[notes] reason tag validation error:', error.message);
+        return null;
+      }),
+      db.getReputationProfile(req.user.id),
+      note.status==='public' ? db.getNoteDistribution(note.id,req.user.id) : null,
+    ]);
     let savedReasons = [];
-    try {
-      const defs = await db.listNoteReasonTagDefs({ side });
+    if (defs) {
       const allowed = new Set((Array.isArray(defs) ? defs : []).map((def) => String(def.code)));
       savedReasons = normalizeReasonCodes(requestedReasons, allowed);
-    } catch (error) {
-      console.error('[notes] reason tag validation error:', error.message);
     }
-
-    const profile=await db.getReputationProfile(req.user.id);
     const raterRank=trustRank(profile,policy);
-    if (note.status==='public' && !await db.getNoteDistribution(note.id,req.user.id)) await db.upsertNoteDistribution({noteId:note.id,userId:req.user.id,tier:0,notified:false});
+    if (note.status==='public' && !distribution) await db.upsertNoteDistribution({noteId:note.id,userId:req.user.id,tier:0,notified:false});
     let summary;
     for (let attempt=0;attempt<3;attempt++) {
       const admission=await notesService.captureVoteRelations(db,note,req.user.id,post);

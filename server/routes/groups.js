@@ -544,8 +544,13 @@ router.get({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    const owner = await db.getUserById(group.ownerId ?? group.owner_id);
-    await attachDisplayRanks(db, [owner]);
+    // 所有者取得と自分の参加状態の取得は独立しているため重ねる。
+    const ownerPromise = (async () => {
+      const owner = await db.getUserById(group.ownerId ?? group.owner_id);
+      await attachDisplayRanks(db, [owner]);
+      return owner;
+    })();
+    ownerPromise.catch(() => {});
     let membershipState = { membership: null };
     let groupRoles = [];
     let pendingJoinRequest = null;
@@ -560,6 +565,7 @@ router.get({
         groupRoles = await db.getGroupRoles(group.id);
       }
     }
+    const owner = await ownerPromise;
     res.json({
       group: groupPayload(group, {
         owner: owner ? { id: owner.id, name: owner.name || '', nyaitter_id: owner.handle || null, icon_data: owner.icon_data || null, display_ranks: publicDisplayRanks(owner) } : null,
