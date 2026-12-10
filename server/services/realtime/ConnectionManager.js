@@ -370,16 +370,18 @@ class ConnectionManager {
     const roster = this.spaceVoiceRosters.get(key);
     if (!roster) return [];
     const leaving = roster.get(normalizedUserId);
-    if (leaving) this._unindexRosterSocket(this.voiceRosterKeysBySocket, leaving.socket, key);
+    // 在室していないユーザーの退出は配信しない。退出の連投や未参加の退出で
+    // 在室者全員への名簿配信が繰り返されるのを防ぐ。
+    if (!leaving) return this.getSpaceVoiceRoster(spaceId, channelId);
+    this._unindexRosterSocket(this.voiceRosterKeysBySocket, leaving.socket, key);
     roster.delete(normalizedUserId);
-    if (roster.size === 0) this.spaceVoiceRosters.delete(key);
-    else {
-      const rosterSnapshot = this.getSpaceVoiceRoster(spaceId, channelId);
-      this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: rosterSnapshot, left_user_id: normalizedUserId });
+    const rosterSnapshot = this.getSpaceVoiceRoster(spaceId, channelId);
+    if (roster.size === 0) {
+      this.spaceVoiceRosters.delete(key);
       return rosterSnapshot;
     }
-    this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: [], left_user_id: normalizedUserId });
-    return [];
+    this._publishToVoiceRoster(key, { type: 'space_voice_roster', space_id: String(spaceId), channel_id: String(channelId), roster: rosterSnapshot, left_user_id: normalizedUserId });
+    return rosterSnapshot;
   }
 
   /** スペースの全ボイスチャンネルから対象ユーザーを退出させる。 */
@@ -450,6 +452,9 @@ class ConnectionManager {
     const key = String(instanceId);
     if (!this.connectRosters.has(key)) this.connectRosters.set(key, new Map());
     const roster = this.connectRosters.get(key);
+    const existing = roster.get(normalizedUserId);
+    // 同じ接続からの再参加は、在室者への再配信をしない。
+    if (existing && existing.socket === socket) return this.getConnectRoster(key);
     roster.set(normalizedUserId, { socket, joinedAt: new Date().toISOString() });
     this._indexRosterSocket(this.connectRosterKeysBySocket, socket, key);
     const snapshot = this.getConnectRoster(key);

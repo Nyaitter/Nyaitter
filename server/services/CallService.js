@@ -541,7 +541,8 @@ class CallService {
             }
             this.rooms.set(key, room);
             this.send(socket, { type: 'call:watching', room: key });
-            await this.publishRoster(key);
+            // 待機済みの接続からの再送は名簿を再配信しない。
+            if (!existing || !existing.watching) await this.publishRoster(key);
             return;
         }
         if (message.type === 'call:join') {
@@ -549,21 +550,27 @@ class CallService {
             const existing = currentRoom?.get(userId);
             if (existing?.socket === socket) {
                 const user = info.guest ? null : await db.getUserById(userId);
-                existing.role = info.role;
-                existing.muted = info.role === 'audience' || existing.forceMuted || message.muted !== false;
-                existing.camera = info.role !== 'audience' && !existing.forceCameraOff && Boolean(message.camera);
-                existing.watching = false;
-                existing.name = user?.name || existing.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`);
-                existing.handle = user?.scid || user?.username || existing.handle || (info.guest ? 'ゲスト' : `ユーザー ${userId}`);
-                existing.nyaitterId = user?.nyaitter_id || user?.nyaitterId || existing.nyaitterId || user?.id || null;
-                existing.handleId = user?.handle_id || existing.handleId || null;
-                if (kind === 'stage') await this.syncStagePresence(id, await db.getSpaceById(id));
+                const next = {
+                    role: info.role,
+                    muted: info.role === 'audience' || existing.forceMuted || message.muted !== false,
+                    camera: info.role !== 'audience' && !existing.forceCameraOff && Boolean(message.camera),
+                    watching: false,
+                    name: user?.name || existing.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`),
+                    handle: user?.scid || user?.username || existing.handle || (info.guest ? 'ゲスト' : `ユーザー ${userId}`),
+                    nyaitterId: user?.nyaitter_id || user?.nyaitterId || existing.nyaitterId || user?.id || null,
+                    handleId: user?.handle_id || existing.handleId || null,
+                };
+                // 状態が変わらない再参加は、参加者全員への名簿配信とステージの
+                // 状態同期を繰り返さない。本人への参加応答は従来どおり返す。
+                const changed = Object.keys(next).some((field) => (field === 'watching' ? Boolean(existing[field]) : existing[field]) !== next[field]);
+                Object.assign(existing, next);
+                if (kind === 'stage' && changed) await this.syncStagePresence(id, await db.getSpaceById(id));
                 if (socket.readyState !== 1) return;
                 const roster = await this.roster(currentRoom);
                 if (this.rooms.get(key) !== currentRoom || currentRoom.get(userId) !== existing) return;
                 this.dmCallSessions.get(key)?.joined.add(Number(userId));
                 this.send(socket, { type: 'call:joined', room: key, role: existing.role, owner_id: info.owner_id, roster, request_id: message.request_id });
-                await this.publishRoster(key);
+                if (changed) await this.publishRoster(key);
                 return;
             }
             if (existing) fail(409, '別のタブでこの通話に参加しています。');
@@ -704,18 +711,24 @@ class CallService {
             await this.publishRoster(key);
         } else if (message.type === 'call:screen') {
             if (info.role === 'audience') fail(403, '画面共有には発言権が必要です。');
+            let nextScreen;
             if (message.active) {
                 const streamId = String(message.stream_id || '');
                 const trackId = String(message.track_id || '');
                 if (!streamId || streamId.length > 200 || !trackId || trackId.length > 200) fail(400, '画面共有を確認できません。');
-                entry.screenStreamId = streamId;
-                entry.screenTrackId = trackId;
-                entry.screenLabel = `@${String(entry.handle).replace(/^@/, '')}のスクリーン`;
+                nextScreen = {
+                    screenStreamId: streamId,
+                    screenTrackId: trackId,
+                    screenLabel: `@${String(entry.handle).replace(/^@/, '')}のスクリーン`,
+                };
             } else {
-                entry.screenStreamId = null;
-                entry.screenTrackId = null;
-                entry.screenLabel = null;
+                nextScreen = { screenStreamId: null, screenTrackId: null, screenLabel: null };
             }
+            // 共有状態が変わらない再送は参加者全員へ再配信しない。
+            if (entry.screenStreamId === nextScreen.screenStreamId
+                && entry.screenTrackId === nextScreen.screenTrackId
+                && entry.screenLabel === nextScreen.screenLabel) return;
+            Object.assign(entry, nextScreen);
             this.publish(key, { type: 'call:screen', user_id: userId, active: Boolean(message.active), stream_id: entry.screenStreamId, track_id: entry.screenTrackId, label: entry.screenLabel });
         } else if (message.type === 'call:chat' || message.type === 'call:transcript') {
             if (entry.guest) fail(403, 'ゲストはコメントできません。');

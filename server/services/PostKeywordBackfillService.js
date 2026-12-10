@@ -168,29 +168,57 @@ class PostKeywordBackfillService {
 function startPostExtractionSweep(
   postKeywordBackfillService,
   dbAdapter,
-  { intervalMs = 60 * 1000, batchSize = 100, logger = console, autoStart = true } = {},
+  {
+    intervalMs = 60 * 1000,
+    maxIntervalMs = 10 * 60 * 1000,
+    batchSize = 100,
+    logger = console,
+    autoStart = true,
+    setTimer = setTimeout,
+    clearTimer = clearTimeout,
+  } = {},
 ) {
+  const baseIntervalMs = Math.max(1, Number(intervalMs) || 60 * 1000);
+  const maxMs = Math.max(baseIntervalMs, Number(maxIntervalMs) || 10 * 60 * 1000);
+  let currentIntervalMs = baseIntervalMs;
   let running = false;
+  let stopped = false;
+  let timer = null;
+
+  const schedule = () => {
+    if (stopped || !autoStart) return;
+    if (timer) clearTimer(timer);
+    timer = setTimer(() => void run(), currentIntervalMs);
+    timer.unref?.();
+  };
 
   const run = async () => {
     if (running || !postKeywordBackfillService || !dbAdapter) return;
     running = true;
+    let active = false;
     try {
-      await postKeywordBackfillService.sweep(dbAdapter, { limit: batchSize });
+      const enqueued = await postKeywordBackfillService.sweep(dbAdapter, { limit: batchSize });
+      active = Number(enqueued) > 0;
     } catch (error) {
       logger.error?.('[post-keywords] extraction sweep failed:', error.message);
     } finally {
       running = false;
     }
+    currentIntervalMs = active
+      ? baseIntervalMs
+      : Math.min(maxMs, currentIntervalMs * 2);
+    schedule();
   };
 
   if (autoStart) void run();
-  const timer = setInterval(() => void run(), intervalMs);
-  timer.unref?.();
 
   return {
     run,
-    stop: () => clearInterval(timer),
+    stop: () => {
+      stopped = true;
+      if (timer) clearTimer(timer);
+      timer = null;
+    },
   };
 }
 
