@@ -96,6 +96,31 @@ function mapAccountRecovery(request) {
 	};
 }
 
+// PostgresAdapter の _mapAuthorizedApp と同じ形にそろえる。
+function mapAuthorizedApp(row) {
+	if (!row) return null;
+	let parsedScopes = [];
+	if (Array.isArray(row.scopes)) {
+		parsedScopes = row.scopes;
+	} else if (typeof row.scopes === 'string') {
+		try { parsedScopes = JSON.parse(row.scopes); } catch (_) { parsedScopes = []; }
+	}
+	return {
+		id: row.id,
+		userId: Number(row.user_id),
+		appId: row.app_id,
+		appTokenHash: row.app_token_hash,
+		appName: row.app_name,
+		appIconUrl: row.app_icon_url || null,
+		scopes: Array.isArray(parsedScopes) ? parsedScopes : [],
+		accessTokenId: row.access_token_id || null,
+		accessTokenHash: row.access_token_hash || null,
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+		lastUsedAt: row.last_used_at || null,
+	};
+}
+
 function normalizeUser(user) {
 	if (!user) return null;
 	return {
@@ -973,7 +998,7 @@ class D1Adapter extends DatabaseAdapter {
 	// ==================== Authorized Apps (NyaitterAuth) ====================
 
 	async createAuthorizedApp(userId, appId, appTokenHash, appName, appIconUrl, scopes, accessTokenId = null, accessTokenHash = null) {
-		return this._write(`/users/${requireId(userId, 'userId')}/authorized-apps`, {
+		return mapAuthorizedApp(await this._write(`/users/${requireId(userId, 'userId')}/authorized-apps`, {
 			appId: String(appId),
 			appTokenHash: String(appTokenHash),
 			appName: String(appName),
@@ -981,35 +1006,35 @@ class D1Adapter extends DatabaseAdapter {
 			scopes: Array.isArray(scopes) ? scopes : [],
 			accessTokenId: accessTokenId ? String(accessTokenId) : null,
 			accessTokenHash: accessTokenHash ? String(accessTokenHash) : null,
-		});
+		}));
 	}
 
 	async getAuthorizedAppByUserAndAppToken(userId, appId, appTokenHash) {
-		return this._read(`/users/${requireId(userId, 'userId')}/authorized-apps/lookup?appId=${encodeURIComponent(String(appId))}&appTokenHash=${encodeURIComponent(String(appTokenHash))}`, { cacheSeconds: 0 });
+		return mapAuthorizedApp(await this._read(`/users/${requireId(userId, 'userId')}/authorized-apps/lookup?appId=${encodeURIComponent(String(appId))}&appTokenHash=${encodeURIComponent(String(appTokenHash))}`, { cacheSeconds: 0 }));
 	}
 
 	async getAuthorizedAppByAccessTokenId(accessTokenId) {
 		if (!accessTokenId) return null;
-		return this._read(`/authorized-apps/by-token/${encodeURIComponent(String(accessTokenId))}`, { cacheSeconds: 0 });
+		return mapAuthorizedApp(await this._read(`/authorized-apps/by-token/${encodeURIComponent(String(accessTokenId))}`, { cacheSeconds: 0 }));
 	}
 
 	async getUserAuthorizedApps(userId) {
 		const apps = await this._read(`/users/${requireId(userId, 'userId')}/authorized-apps`, { cacheSeconds: 0 });
-		return Array.isArray(apps) ? apps : [];
+		return Array.isArray(apps) ? apps.map((app) => mapAuthorizedApp(app)) : [];
 	}
 
 	async getAuthorizedAppById(id, userId = null) {
 		const query = userId !== null ? `?userId=${encodeURIComponent(String(userId))}` : '';
-		return this._read(`/authorized-apps/${encodeURIComponent(String(id))}${query}`, { cacheSeconds: 0 });
+		return mapAuthorizedApp(await this._read(`/authorized-apps/${encodeURIComponent(String(id))}${query}`, { cacheSeconds: 0 }));
 	}
 
 	async updateAuthorizedAppScopes(id, userId, scopes, accessTokenId = null, accessTokenHash = null) {
-		return this._write(`/authorized-apps/${encodeURIComponent(String(id))}/scopes`, {
+		return mapAuthorizedApp(await this._write(`/authorized-apps/${encodeURIComponent(String(id))}/scopes`, {
 			userId: userId !== null ? Number(userId) : undefined,
 			scopes: Array.isArray(scopes) ? scopes : [],
 			accessTokenId: accessTokenId ? String(accessTokenId) : null,
 			accessTokenHash: accessTokenHash ? String(accessTokenHash) : null,
-		});
+		}));
 	}
 
 	async updateAuthorizedAppLastUsed(id) {
@@ -1089,6 +1114,67 @@ class D1Adapter extends DatabaseAdapter {
 		}
 
 		return records;
+	}
+
+	async _findLinkedAuthProvider(userId, normProvider, normUserId) {
+		const raw = await this._read(`/users/${requireId(userId, 'userId')}/auth-providers`, { cacheSeconds: 0 });
+		if (!Array.isArray(raw)) return null;
+		return raw.find((r) => String(r.provider).toLowerCase() === normProvider
+			&& String(r.providerUserId ?? r.provider_user_id).toLowerCase() === normUserId.toLowerCase()) || null;
+	}
+
+	// 認証プロバイダの紐づけ行そのものを返す（保存済みプロファイルが必要な
+	// 検証フロー用）。紐づけ行が無い場合は users 側の主方式としての保存分も見る。
+	async getAuthProviderRecord(provider, providerUserId) {
+		if (!provider || providerUserId == null) return null;
+		const normProvider = String(provider).toLowerCase();
+		const normUserId = String(providerUserId).trim();
+		if (!normProvider || !normUserId) return null;
+
+		const user = await this.findUserByAuthProvider(normProvider, normUserId);
+		if (!user) return null;
+
+		const linked = await this._findLinkedAuthProvider(user.id, normProvider, normUserId);
+		if (linked) {
+			let profile = linked.providerProfile ?? linked.provider_profile;
+			if (typeof profile === 'string') {
+				try { profile = JSON.parse(profile); } catch (_) { profile = {}; }
+			}
+			return {
+				userId: Number(linked.userId ?? linked.user_id ?? user.id),
+				providerProfile: profile || {},
+			};
+		}
+
+		if (String(user.auth_provider || '').toLowerCase() === normProvider && String(user.external_id) === normUserId) {
+			return { userId: Number(user.id), providerProfile: user.external_profile || {} };
+		}
+		return null;
+	}
+
+	async updateAuthProviderProfile(provider, providerUserId, providerProfile) {
+		if (!provider || providerUserId == null) return;
+		const normProvider = String(provider).toLowerCase();
+		const normUserId = String(providerUserId).trim();
+		if (!normProvider || !normUserId) return;
+
+		const user = await this.findUserByAuthProvider(normProvider, normUserId);
+		if (!user) return;
+		const targetId = requireId(user.id, 'userId');
+
+		const linked = await this._findLinkedAuthProvider(targetId, normProvider, normUserId);
+		if (linked) {
+			await this._write(`/users/${targetId}/auth-providers`, {
+				provider: normProvider,
+				providerUserId: normUserId,
+				providerProfile: providerProfile || {},
+			});
+			return;
+		}
+
+		if (String(user.auth_provider || '').toLowerCase() === normProvider && String(user.external_id) === normUserId) {
+			await this._write(`/users/${targetId}/auth-identity`, { external_profile: providerProfile || {} });
+		}
 	}
 
 	async findUserByAuthProvider(provider, providerUserId) {

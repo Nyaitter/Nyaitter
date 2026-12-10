@@ -6733,7 +6733,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
 		const { rows } = await this.pool.query(
 			`WITH recent_posts AS (
-				SELECT id, user_id, content, attachments, mask, mask_reason, lock, announcement, group_id, group_announcement, reply_to, repost_to, tags, tags_generated_at, extraction_version, created_at
+				SELECT id, user_id, content, view_content, attachments, mask, mask_reason, lock, age_rating, announcement, group_id, group_announcement, reply_to, repost_to, tags, genres, tags_generated_at, extraction_version, reply_control, language, like_count, star_count, repost_count, reply_count, created_at, scheduled_at
 				FROM posts
 				WHERE group_id IS NULL
 				  AND reply_to IS NULL
@@ -9888,117 +9888,66 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getRanking(type, limit = 50) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
-		let query;
-		if (type === 'followers') {
-			query = `WITH top_users AS (
-				SELECT following_id AS user_id, COUNT(*)::int AS follower_count
-				FROM follows
-				GROUP BY following_id
-				ORDER BY follower_count DESC, following_id ASC
-				LIMIT $1
-			)
-			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.follower_count
-			FROM top_users tu
-			JOIN users u ON u.id = tu.user_id
-			ORDER BY tu.follower_count DESC, tu.user_id ASC`;
-		} else if (type === 'posts') {
-			query = `WITH top_users AS (
-				SELECT user_id, COUNT(*)::int AS post_count
-				FROM posts
-				WHERE group_id IS NULL
-				GROUP BY user_id
-				ORDER BY post_count DESC, user_id ASC
-				LIMIT $1
-			)
-			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.post_count
-			FROM top_users tu
-			JOIN users u ON u.id = tu.user_id
-			ORDER BY tu.post_count DESC, tu.user_id ASC`;
-		} else if (type === 'likes') {
-			query = `WITH top_users AS (
-				SELECT p.user_id, COUNT(*)::int AS like_count
-				FROM likes l
-				JOIN posts p ON p.id = l.post_id
-				GROUP BY p.user_id
-				ORDER BY like_count DESC, p.user_id ASC
-				LIMIT $1
-			)
-			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.like_count
-			FROM top_users tu
-			JOIN users u ON u.id = tu.user_id
-			ORDER BY tu.like_count DESC, tu.user_id ASC`;
-		} else if (type === 'stars') {
-			query = `WITH top_users AS (
-				SELECT p.user_id, COUNT(*)::int AS star_count
-				FROM stars s
-				JOIN posts p ON p.id = s.post_id
-				GROUP BY p.user_id
-				ORDER BY star_count DESC, p.user_id ASC
-				LIMIT $1
-			)
-			SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data, tu.star_count
-			FROM top_users tu
-			JOIN users u ON u.id = tu.user_id
-			ORDER BY tu.star_count DESC, tu.user_id ASC`;
-		} else {
-			throw new Error('Invalid ranking type');
-		}
-		const { rows } = await this.pool.query(query, [safeLimit]);
+		const countByType = {
+			followers: 'COUNT(f.follower_id)',
+			posts: 'COUNT(p.id)',
+			likes: 'COUNT(l.user_id)',
+			stars: 'COUNT(s.user_id)',
+		};
+		const joinsByType = {
+			followers: 'LEFT JOIN follows f ON f.following_id = u.id',
+			posts: 'LEFT JOIN posts p ON p.user_id = u.id',
+			likes: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN likes l ON l.post_id = p.id',
+			stars: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN stars s ON s.post_id = p.id',
+		};
+		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
+		if (!metricField) throw new Error('Invalid ranking type');
+		const { rows } = await this.pool.query(
+			`SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data, ${countByType[type]}::int AS ${metricField}
+			 FROM users u ${joinsByType[type]}
+			 GROUP BY u.id
+			 ORDER BY ${metricField} DESC, u.id ASC
+			 LIMIT $1`,
+			[safeLimit],
+		);
 		return rows.map((r) => ({
 			user_id: Number(r.user_id),
 			name: r.name,
 			scid: r.scid || null,
+			handle_id: r.handle_id || null,
 			icon_data: r.icon_data || null,
-			...(r.follower_count !== undefined ? { follower_count: Number(r.follower_count) } : {}),
-			...(r.post_count !== undefined ? { post_count: Number(r.post_count) } : {}),
-			...(r.like_count !== undefined ? { like_count: Number(r.like_count) } : {}),
-			...(r.star_count !== undefined ? { star_count: Number(r.star_count) } : {}),
+			[metricField]: Number(r[metricField]),
 		}));
 	}
 
-	// 順位の分布は種別ごとに全ユーザー共通なので、60秒キャッシュして共有する。
-	async _getRankingDistribution(type) {
-		if (!this._rankingDistributionCache) this._rankingDistributionCache = new Map();
-		const cached = this._rankingDistributionCache.get(type);
-		if (cached && cached.expiresAt > Date.now()) return cached.counts;
-		const distributionSql = {
-			followers: 'SELECT COUNT(*)::int AS c FROM follows GROUP BY following_id',
-			posts: 'SELECT COUNT(*)::int AS c FROM posts WHERE group_id IS NULL GROUP BY user_id',
-			likes: 'SELECT COALESCE(SUM(like_count), 0)::int AS c FROM posts GROUP BY user_id',
-			stars: 'SELECT COALESCE(SUM(star_count), 0)::int AS c FROM posts GROUP BY user_id',
-		}[type];
-		const { rows } = await this.pool.query(distributionSql);
-		const counts = rows.map((row) => Number(row.c) || 0).sort((a, b) => b - a);
-		this._rankingDistributionCache.set(type, { counts, expiresAt: Date.now() + 60000 });
-		return counts;
-	}
-
 	async getUserRanking(type, userId) {
-		const targetId = Number(userId);
-		const myCountSql = {
-			followers: 'SELECT COUNT(*)::int AS cnt FROM follows WHERE following_id = $1',
-			posts: 'SELECT COUNT(*)::int AS cnt FROM posts WHERE user_id = $1 AND group_id IS NULL',
-			likes: 'SELECT COALESCE(SUM(like_count), 0)::int AS cnt FROM posts WHERE user_id = $1',
-			stars: 'SELECT COALESCE(SUM(star_count), 0)::int AS cnt FROM posts WHERE user_id = $1',
-		}[type];
-		if (!myCountSql) throw new Error('Invalid ranking type');
-		const [{ rows }, counts] = await Promise.all([
-			this.pool.query(myCountSql, [targetId]),
-			this._getRankingDistribution(type),
-		]);
-		const myCount = Number(rows[0]?.cnt || 0);
-		let lo = 0;
-		let hi = counts.length;
-		while (lo < hi) {
-			const mid = (lo + hi) >> 1;
-			if (counts[mid] > myCount) lo = mid + 1;
-			else hi = mid;
-		}
-		const metricField = type === 'followers' ? 'follower_count' : (type === 'posts' ? 'post_count' : (type === 'likes' ? 'like_count' : 'star_count'));
-		return {
-			rank: lo + 1,
-			[metricField]: myCount,
+		const countByType = {
+			followers: 'COUNT(f.follower_id)',
+			posts: 'COUNT(p.id)',
+			likes: 'COUNT(l.user_id)',
+			stars: 'COUNT(s.user_id)',
 		};
+		const joinsByType = {
+			followers: 'LEFT JOIN follows f ON f.following_id = u.id',
+			posts: 'LEFT JOIN posts p ON p.user_id = u.id',
+			likes: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN likes l ON l.post_id = p.id',
+			stars: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN stars s ON s.post_id = p.id',
+		};
+		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
+		if (!metricField) throw new Error('Invalid ranking type');
+		const { rows } = await this.pool.query(
+			`WITH per_user AS (
+				SELECT u.id, ${countByType[type]}::int AS cnt
+				FROM users u ${joinsByType[type]}
+				GROUP BY u.id
+			), ranked AS (
+				SELECT id, cnt, ROW_NUMBER() OVER (ORDER BY cnt DESC, id ASC) AS rank FROM per_user
+			)
+			SELECT rank, cnt FROM ranked WHERE id = $1`,
+			[Number(userId)],
+		);
+		if (!rows[0]) return { rank: null, [metricField]: 0 };
+		return { rank: Number(rows[0].rank), [metricField]: Number(rows[0].cnt) };
 	}
 
 	// ==================== Logs ====================

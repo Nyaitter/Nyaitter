@@ -439,7 +439,7 @@ function formatD1PollRow(poll, voteRows = [], currentUserId = null) {
 		allow_multiple: Boolean(poll.allow_multiple),
 		allow_other: Boolean(poll.allow_other),
 		show_results_before_voting: showResultsBeforeVoting,
-		other_votes_count: otherCount,
+		other_count: otherCount,
 		other_percentage: totalVotesCount > 0 ? Math.round((otherCount / totalVotesCount) * 100) : 0,
 		other_votes: isExpired || hasVoted || showResultsBeforeVoting ? otherVotes : [],
 		total_votes: totalVotesCount,
@@ -960,6 +960,10 @@ function normalizePostRow(row) {
 		group_id: row.group_id ?? null,
 		groupAnnouncement: Boolean(row.group_announcement),
 		group_announcement: Boolean(row.group_announcement),
+		scheduledAt: row.scheduled_at ?? row.scheduledAt ?? null,
+		scheduled_at: row.scheduled_at ?? row.scheduledAt ?? null,
+		replyControl: row.reply_control ?? row.replyControl ?? 'everyone',
+		reply_control: row.reply_control ?? row.replyControl ?? 'everyone',
 		replyTo: row.reply_to || null,
 		reply_to: row.reply_to || null,
 		repostTo: row.repost_to || null,
@@ -2053,7 +2057,7 @@ export default {
 				let query;
 				let bindings;
 				if (decodedCursor) {
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE id > ? AND (
 						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
@@ -2066,7 +2070,7 @@ export default {
 					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
 				} else {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
@@ -3962,6 +3966,7 @@ export default {
 				)) || 0);
 				const groupId = postData.groupId ?? postData.group_id ?? null;
 				const groupAnnouncement = postData.groupAnnouncement ?? postData.group_announcement ? 1 : 0;
+				const replyControl = String(postData.replyControl ?? postData.reply_control ?? 'everyone');
 				const scheduledAt = postData.scheduledAt ?? null;
 				const now = postData.createdAt ? new Date(postData.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
@@ -3970,14 +3975,14 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres, extraction_version)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres, extractionVersion).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, created_at, scheduled_at, language, genres, extraction_version)
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version)
 						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, now, scheduledAt, language, genres, extractionVersion).run();
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion).run();
 					createdId = res.meta.last_row_id;
 				}
 
@@ -4237,6 +4242,7 @@ export default {
 				if (fields.language !== undefined) { sets.push('language = ?'); values.push(fields.language ? String(fields.language) : null); }
 				if (fields.lock !== undefined) { sets.push('lock = ?'); values.push(fields.lock ? 1 : 0); }
 				if (fields.age_rating !== undefined || fields.ageRating !== undefined) { sets.push('age_rating = ?'); values.push(Number(fields.ageRating ?? fields.age_rating ?? 0) || 0); }
+				if (fields.reply_control !== undefined || fields.replyControl !== undefined) { sets.push('reply_control = ?'); values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone')); }
 
 				if (sets.length > 0) {
 					values.push(postId);
@@ -6228,24 +6234,24 @@ export default {
 
 				let sql = '';
 				if (type === 'followers') {
-					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(f.follower_id) AS follower_count
 						   FROM users u LEFT JOIN follows f ON f.following_id = u.id
 						   GROUP BY u.id ORDER BY follower_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'posts') {
-					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(p.id) AS post_count
 						   FROM users u LEFT JOIN posts p ON p.user_id = u.id
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
-					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(l.user_id) AS like_count
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
 						   LEFT JOIN likes l ON l.post_id = p.id
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
-					sql = `SELECT u.id AS user_id, u.name, u.handle_id, u.icon_data,
+					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(s.user_id) AS star_count
 						   FROM users u
 						   LEFT JOIN posts p ON p.user_id = u.id
