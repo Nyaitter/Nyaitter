@@ -1315,6 +1315,13 @@ const config = {
         30000,
         1,
       ),
+      maxQueueLength: exactIntegerSetting(
+        'Translation max queue length',
+        ['TRANSLATION_MAX_QUEUE_LENGTH'],
+        ['translation.maxQueueLength'],
+        50,
+        1,
+      ),
       similarityThreshold: Number.isFinite(similarityRaw) && similarityRaw >= 0 && similarityRaw <= 1 ? similarityRaw : 0.9,
     };
   })(),
