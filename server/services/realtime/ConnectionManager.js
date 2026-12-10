@@ -57,6 +57,7 @@ class ConnectionManager {
 
     // おすすめ合図の宛先絞り込みに使う、ユーザーの関心キーの短期キャッシュ。
     this.foryouRelevanceCache = new Map(); // userId -> { keys, blockedAuthorIds, expiresAt }
+    this.foryouRelevancePending = new Map(); // userId -> Promise<entry>
   }
 
   register(userId, socket, sessionTokenHash = null) {
@@ -1156,6 +1157,21 @@ class ConnectionManager {
     const now = Date.now();
     const cached = this.foryouRelevanceCache.get(userId);
     if (cached && cached.expiresAt > now) return cached;
+    // 同じユーザーへの同時ミスはプロフィール取得を1回に集約する。
+    const pending = this.foryouRelevancePending.get(userId);
+    if (pending) return pending;
+    const loadPromise = this._loadForyouRelevanceEntry(userId, dbAdapter, now);
+    this.foryouRelevancePending.set(userId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      if (this.foryouRelevancePending.get(userId) === loadPromise) {
+        this.foryouRelevancePending.delete(userId);
+      }
+    }
+  }
+
+  async _loadForyouRelevanceEntry(userId, dbAdapter, now) {
     const entry = {
       keys: new Set(),
       blockedAuthorIds: new Set(),

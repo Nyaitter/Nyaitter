@@ -1329,15 +1329,21 @@ router.post({
 		const metrics = db.getPostMetricsBatch
 			? await db.getPostMetricsBatch(viewableIds, currentUserId)
 			: await Promise.all(viewableIds.map(async (postId) => {
-				const impressions = typeof db.getImpressionCounts === 'function'
-					? await db.getImpressionCounts(postId)
-					: { view: 0, reaction: 0, detail: 0 };
+				const [impressions, likeCount, starCount, replyCount, repostCount] = await Promise.all([
+					typeof db.getImpressionCounts === 'function'
+						? db.getImpressionCounts(postId)
+						: { view: 0, reaction: 0, detail: 0 },
+					db.getLikeCount ? db.getLikeCount(postId) : 0,
+					db.getStarCount ? db.getStarCount(postId) : 0,
+					db.getReplyCount ? db.getReplyCount(postId) : 0,
+					db.getRepostCount ? db.getRepostCount(postId) : 0,
+				]);
 				return {
 					post_id: postId,
-					like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
-					star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
-					reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
-					repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
+					like_count: likeCount,
+					star_count: starCount,
+					reply_count: replyCount,
+					repost_count: repostCount,
 					impression_view_count: impressions.view,
 					impression_reaction_count: impressions.reaction,
 					impression_detail_count: impressions.detail,

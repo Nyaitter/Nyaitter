@@ -156,20 +156,21 @@ async function fetchExistingUserIds(db, ids) {
 async function syncParentPostMetrics(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
-  try {
-    if (replyTo && typeof context.db.getReplyCount === 'function') {
-      const replyCount = await context.db.getReplyCount(replyTo);
-      timelineCacheManager.updatePostMetrics(replyTo, { reply_count: replyCount, replyCount });
-      context.realtime?.publishPostMetrics?.(replyTo, { reply_count: replyCount });
+  // 返信先とリポスト先の集計は独立しているため重ねる。
+  const syncOne = async (targetId, countFn, key) => {
+    if (!targetId || typeof countFn !== 'function') return;
+    try {
+      const count = await countFn(targetId);
+      timelineCacheManager.updatePostMetrics(targetId, { [key]: count, [key === 'reply_count' ? 'replyCount' : 'repostCount']: count });
+      context.realtime?.publishPostMetrics?.(targetId, { [key]: count });
+    } catch (error) {
+      console.warn('[post-actions] parent metrics sync failed:', error.message);
     }
-    if (repostTo && typeof context.db.getRepostCount === 'function') {
-      const repostCount = await context.db.getRepostCount(repostTo);
-      timelineCacheManager.updatePostMetrics(repostTo, { repost_count: repostCount, repostCount });
-      context.realtime?.publishPostMetrics?.(repostTo, { repost_count: repostCount });
-    }
-  } catch (error) {
-    console.warn('[post-actions] parent metrics sync failed:', error.message);
-  }
+  };
+  await Promise.all([
+    syncOne(replyTo, context.db.getReplyCount?.bind(context.db), 'reply_count'),
+    syncOne(repostTo, context.db.getRepostCount?.bind(context.db), 'repost_count'),
+  ]);
 }
 
 function publishNewPostReply(context, post) {
@@ -192,19 +193,22 @@ async function publishNewTimelinePost(context, post) {
         context.realtime.publishPostToGroupStream(groupId, post.userId, post);
       }
     } else {
+      // タイムライン配信とおすすめ合図は独立しているため重ねる。
+      const deliveries = [];
       if (context.realtime.publishPostToTimelineStreams) {
-        await context.realtime.publishPostToTimelineStreams(post.userId, context.db, post);
+        deliveries.push(context.realtime.publishPostToTimelineStreams(post.userId, context.db, post));
       } else {
         if (context.realtime.publishPostToFollowers) {
-          await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+          deliveries.push(context.realtime.publishPostToFollowers(post.userId, context.db, post));
         }
         if (context.realtime.publishPostToAllStream) {
-          await context.realtime.publishPostToAllStream(post.userId, context.db, post);
+          deliveries.push(context.realtime.publishPostToAllStream(post.userId, context.db, post));
         }
       }
       if (context.realtime.publishPostToForyouStream) {
-        await context.realtime.publishPostToForyouStream(post.userId, context.db, post);
+        deliveries.push(context.realtime.publishPostToForyouStream(post.userId, context.db, post));
       }
+      await Promise.all(deliveries);
     }
   } catch (error) {
     console.warn('[post-actions] timeline realtime delivery failed:', error.message);

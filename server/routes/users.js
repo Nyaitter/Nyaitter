@@ -236,6 +236,7 @@ const ICON_MAX_DIMENSION = config.limits.iconMaxDimension;
 const ICON_CACHE_LIMIT = 24 * 1024 * 1024;
 const STORED_ICON_CACHE_TTL_MS = 60 * 60 * 1000;
 const iconVariantCache = new Map();
+const pendingIconLoads = new Map();
 let iconVariantCacheBytes = 0;
 
 function iconCacheGet(key) {
@@ -303,13 +304,30 @@ async function sendStoredIcon(req, res, fileId) {
 	const cachedEntry = iconCacheGet(fileId);
 	if (cachedEntry && cachedEntry.expiresAt > Date.now()) return sendEntry(cachedEntry);
 
+	// 同じアイコンへの同時ミスはストレージ読み込みと縮小を1回に集約する。
+	const pending = pendingIconLoads.get(fileId);
+	if (pending) {
+		const entry = await pending;
+		return entry ? sendEntry(entry) : false;
+	}
+	const loadPromise = loadStoredIconEntry(req, fileId);
+	pendingIconLoads.set(fileId, loadPromise);
+	try {
+		const entry = await loadPromise;
+		return entry ? sendEntry(entry) : false;
+	} finally {
+		if (pendingIconLoads.get(fileId) === loadPromise) pendingIconLoads.delete(fileId);
+	}
+}
+
+async function loadStoredIconEntry(req, fileId) {
 	const storage = getStorageAdapter(req);
-	if (!storage || typeof storage.read !== 'function') return false;
+	if (!storage || typeof storage.read !== 'function') return null;
 	try {
 		const file = await storage.read(fileId);
 		const contentType = String(file?.contentType || '').split(';', 1)[0].trim().toLowerCase();
 		const buffer = Buffer.isBuffer(file?.buffer) ? file.buffer : Buffer.from(file?.buffer || '');
-		if (!contentType.startsWith('image/') || buffer.length === 0) return false;
+		if (!contentType.startsWith('image/') || buffer.length === 0) return null;
 		let outgoing = buffer;
 		if (contentType !== 'image/gif' && contentType !== 'image/svg+xml') {
 			try {
@@ -326,10 +344,10 @@ async function sendStoredIcon(req, res, fileId) {
 			expiresAt: Date.now() + STORED_ICON_CACHE_TTL_MS,
 		};
 		iconCacheSet(fileId, entry);
-		return sendEntry(entry);
+		return entry;
 	} catch (error) {
 		console.warn('[users/icon] stored icon read failed:', error.message);
-		return false;
+		return null;
 	}
 }
 
@@ -615,20 +633,22 @@ router.get({
 	const db = getDbAdapter(req);
 	const rawParam = String(req.params.userId || '').trim();
 	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+	let userByHandle = null;
 
 	if (userId === null) {
 		if (!rawParam) {
 			return res.status(400).json({ error: 'Invalid user id' });
 		}
-		const byHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
-		if (!byHandle) {
+		// ハンドルで引いた行はそのままプロフィールの対象行なので、IDで引き直さない。
+		userByHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
+		if (!userByHandle) {
 			return res.status(404).json({ error: 'User not found' });
 		}
-		userId = byHandle.id;
+		userId = userByHandle.id;
 	}
 
 	try {
-		const user = await db.getUserById(userId);
+		const user = userByHandle || await db.getUserById(userId);
 		if (!user) {
 			return res.status(404).json({ error: 'User not found' });
 		}
@@ -662,32 +682,29 @@ router.get({
 		const viewerId = req.user ? req.user.id : null;
 		let groups = [];
 		let groupsTotal = 0;
-		let targetGroups = null;
 
+		// グループ一覧とプロフィール本体は独立しているため重ねる。
+		// 本人のバッジ取得も Promise のまま渡し、本体の統計取得と重ねる。
+		const profilePromise = (async () => {
+			const targetGroups = viewerId != null && viewerId === userId
+				? fetchSelfBadgeGroups(db, userId)
+				: null;
+			return serializePublicProfile(
+				db,
+				user,
+				viewerId,
+				getPublicUrl(req),
+				req.user?.visibilityUser || req.user || null,
+				targetGroups,
+			);
+		})();
+		profilePromise.catch(() => {});
 		if (viewerId != null) {
-			if (viewerId === userId) {
-				const [page, badgeGroups] = await Promise.all([
-					fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 }),
-					fetchSelfBadgeGroups(db, userId),
-				]);
-				groups = page.groups;
-				groupsTotal = page.total;
-				targetGroups = badgeGroups;
-			} else {
-				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
-				groups = page.groups;
-				groupsTotal = page.total;
-			}
+			const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+			groups = page.groups;
+			groupsTotal = page.total;
 		}
-
-		const profile = await serializePublicProfile(
-			db,
-			user,
-			viewerId,
-			getPublicUrl(req),
-			req.user?.visibilityUser || req.user || null,
-			targetGroups,
-		);
+		const profile = await profilePromise;
 		res.json({ user: { ...profile, groups, groups_total: groupsTotal, groups_has_more: groups.length < groupsTotal } });
 	} catch (err) {
 		console.error('[users] profile error:', err);
@@ -703,21 +720,23 @@ router.get({
 	const db = getDbAdapter(req);
 	const rawParam = String(req.params.userId || '').trim();
 	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+	let userExists = false;
 
 	if (userId === null) {
 		if (!rawParam) {
 			return res.status(400).json({ error: 'Invalid user id' });
 		}
+		// ハンドルで引けた時点で存在は確定するので、IDで引き直さない。
 		const byHandle = await db.getUserByHandleId(rawParam.replace(/^@/, ''));
 		if (!byHandle) {
 			return res.status(404).json({ error: 'User not found' });
 		}
 		userId = byHandle.id;
+		userExists = true;
 	}
 
 	try {
-		const user = await db.getUserById(userId);
-		if (!user) {
+		if (!userExists && !await db.getUserById(userId)) {
 			return res.status(404).json({ error: 'User not found' });
 		}
 		const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || PROFILE_GROUPS_PAGE_SIZE, 100));

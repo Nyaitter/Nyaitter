@@ -958,10 +958,13 @@ router.get({
 
 	try {
 		if (typeof db.getGroupDmUnreadCounts !== 'function') throw new Error('getGroupDmUnreadCounts unavailable');
-		const counts = await db.getGroupDmUnreadCounts(userId);
-		const visibility = typeof db.getGroupDmVisibilityDataForUser === 'function'
-			? await db.getGroupDmVisibilityDataForUser(userId)
-			: [];
+		// 未読件数と可視性データは独立しているため重ねる。
+		const [counts, visibility] = await Promise.all([
+			db.getGroupDmUnreadCounts(userId),
+			typeof db.getGroupDmVisibilityDataForUser === 'function'
+				? db.getGroupDmVisibilityDataForUser(userId)
+				: [],
+		]);
 		const visibilityById = new Map((visibility || []).map((dm) => [String(dm.id), dm]));
 		const unreadByDm = {};
 		let unreadTotal = 0;
