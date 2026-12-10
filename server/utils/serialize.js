@@ -100,7 +100,7 @@ function clearImmutablePostCache() {
 	immutablePostCache.clear();
 }
 
-function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = false } = {}) {
+function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = false, includeGroupBadges = true } = {}) {
 	if (!user) return null;
 	const id = Number(user.id);
 	const userBadges = Array.isArray(user.group_badges) && user.group_badges.length > 0
@@ -108,7 +108,7 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 		: (Array.isArray(user.groupBadges) && user.groupBadges.length > 0 ? user.groupBadges : null);
 
 	const cacheKey = `${id}:${includeSearchExclusion ? 'admin' : 'public'}`;
-	const cached = Number.isSafeInteger(id) && id > 0 ? userBriefCache.get(cacheKey) : null;
+	const cached = includeGroupBadges && Number.isSafeInteger(id) && id > 0 ? userBriefCache.get(cacheKey) : null;
 	const groupCacheEntry = Number.isSafeInteger(id) && id > 0 ? userGroupBadgesCache.get(id) : null;
 	const groupCacheBadges = groupCacheEntry && groupCacheEntry.expiresAt > Date.now() ? groupCacheEntry.badges : null;
 
@@ -133,13 +133,15 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 		admin: Boolean(user.admin),
 		verify: Boolean(user.verify),
 		is_imposter: Boolean(user.settings?.imposter?.parent_id),
-		group_badges: effectiveBadges,
-		post_group_badges: postGroupBadges({ group_badges: effectiveBadges, settings: user.settings }),
+		...(includeGroupBadges ? {
+			group_badges: effectiveBadges,
+			post_group_badges: postGroupBadges({ group_badges: effectiveBadges, settings: user.settings }),
+		} : {}),
 		display_ranks: publicDisplayRanks(user),
 		...(includeSearchExclusion ? { shadow: !!user.shadow } : {}),
 	};
 
-	if (Number.isSafeInteger(id) && id > 0) {
+	if (includeGroupBadges && Number.isSafeInteger(id) && id > 0) {
 		if (userBriefCache.size >= USER_BRIEF_CACHE_LIMIT) {
 			const oldestKey = userBriefCache.keys().next().value;
 			if (oldestKey !== undefined) userBriefCache.delete(oldestKey);
@@ -196,7 +198,13 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	const fromUsersById = new Map(preloadedUsersById);
 	for (const user of optionFromUsers || []) fromUsersById.set(Number(user.id), user);
 	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
-	await attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
+	// 軽量形の通知 brief はグループバッジを持たないため、バッジ取得を省きランクだけを付ける。
+	const light = isLightPayload();
+	if (light) {
+		await attachDisplayRanks(db, Array.from(fromUsersById.values()));
+	} else {
+		await attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
+	}
 	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
 
@@ -208,12 +216,13 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				? fromUsersById.get(Number(notification.fromUserId)) || null
 				: null,
 			publicUrl,
+			{ includeGroupBadges: !light },
 		),
 		...(notification.type === 'like'
 			? {
 				actors: (Array.isArray(notification.actors) ? notification.actors : [])
-					.slice(0, isLightPayload() ? 2 : 10)
-					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl))
+					.slice(0, light ? 2 : 10)
+					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl, { includeGroupBadges: !light }))
 					.filter(Boolean),
 				actor_count: notification.actorCount,
 			}
@@ -604,7 +613,11 @@ async function fetchNotificationUsersByIds(db, userIds) {
 	if (users.length === 0 && typeof db.getUserById === 'function') {
 		users = (await Promise.all(ids.map((id) => db.getUserById(id)))).filter(Boolean);
 	}
-	await attachGroupBadgesToUsers(db, users);
+	if (isLightPayload()) {
+		await attachDisplayRanks(db, users);
+	} else {
+		await attachGroupBadgesToUsers(db, users);
+	}
 	return users;
 }
 

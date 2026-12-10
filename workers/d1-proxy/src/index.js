@@ -6509,6 +6509,12 @@ export default {
 				if (!ids.length) return json({users:[],profiles:{},edges:[]});
 				const slots='SELECT value FROM json_each(?)'; const encoded=JSON.stringify(ids);
 				if (body.displayOnly === true) {
+					if (body.profilesOnly === true) {
+						const profiles = await db.prepare('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id IN (' + slots + ')').bind(encoded).all();
+						const byUser = {};
+						for (const row of profiles.results) { byUser[row.user_id] ||= {}; Object.assign(byUser[row.user_id], reputationStorage.profileFromRows([row])); }
+						return json({ users: [], profiles: byUser });
+					}
 					const [users, profiles] = await db.batch([
 						db.prepare('SELECT id,settings FROM users WHERE id IN (' + slots + ')').bind(encoded),
 						db.prepare('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id IN (' + slots + ')').bind(encoded),

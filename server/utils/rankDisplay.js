@@ -47,6 +47,15 @@ async function attachDisplayRanks(db, users) {
   const records = (users || []).filter(user => user && Number.isSafeInteger(Number(user.id)) && Number(user.id) > 0);
   const ids = [...new Set(records.map(user => Number(user.id)))];
   if (!ids.length) return users;
+  // 呼び出し側が DB から取得した行は settings を持つ。その場合は利用者の再取得を省き、プロフィールだけを取得する。
+  if (typeof db.getReputationProfiles === 'function' && records.every(user => Object.hasOwn(user, 'settings'))) {
+    const profiles = await db.getReputationProfiles(ids);
+    for (const user of records) {
+      const actual = actualRanks(profiles[Number(user.id)] || {});
+      attachedRanks.set(user, { actual, display: displayRanks(actual, user.settings?.display_ranks) });
+    }
+    return users;
+  }
   const context = await db.getReputationDisplayContext(ids);
   const currentUsers = new Map(context.users.filter(Boolean).map(user => [Number(user.id), user]));
   for (const user of records) {

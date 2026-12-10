@@ -2319,7 +2319,7 @@ class D1Adapter extends DatabaseAdapter {
 		if (candidates.length > 0) {
 			try {
 				const authorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const { profiles } = await this.getReputationDisplayContext(authorIds);
+				const profiles = await this.getReputationProfiles(authorIds);
 				for (const [id, profile] of Object.entries(profiles || {})) {
 					const score = Number(profile?.trust?.score);
 					if (Number.isFinite(score) && score < 0) authorTrustScores.set(Number(id), Math.max(-50, score));
