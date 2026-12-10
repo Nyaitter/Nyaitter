@@ -48,6 +48,8 @@ class PostKeywordBackfillService {
       && normalizePostGenres(post.genres).length === 0
       && classifyPostGenres(Array.isArray(post.tags) ? post.tags : []).length > 0;
     if (!needsExtraction(post) && !needsGenres) {
+      // 補完済みの投稿に失敗記録は要らない。通常フローで付け直された場合の掃除。
+      this.failuresByPostId.delete(Number(post.id));
       return false;
     }
     return this.enqueueById(db, post.id);
@@ -134,6 +136,14 @@ class PostKeywordBackfillService {
     const fetchLimit = Math.min(MAX_SWEEP_LIMIT, limit + deferredCount);
     const postIds = await db.getStaleExtractionPostIds(EXTRACTION_VERSION, fetchLimit);
     if (!Array.isArray(postIds)) return 0;
+    // 窓に入らなかった投稿の記録は、遅延が切れていれば残す意味がない。
+    // 削除された投稿や付け直し済みの投稿の記録が溜まり続けないようにする。
+    const fetchedIds = new Set(postIds.map((postId) => Number(postId)));
+    for (const [postId, entry] of this.failuresByPostId) {
+      if (!fetchedIds.has(postId) && entry.retryAfter <= nowMs) {
+        this.failuresByPostId.delete(postId);
+      }
+    }
     let enqueued = 0;
     for (const postId of postIds) {
       const failure = this.failuresByPostId.get(Number(postId));
