@@ -3,6 +3,10 @@
     {
       "name": "nyaitter/nyarkdown",
       "version": "ff842cf9a5bd41c36a1796ac2521ea44ba8b14f5bc273c39fc322c9d6dd86057"
+    },
+    {
+      "name": "nyaxlab/atten.js",
+      "version": "7302818ecc3d27eef790c3d04c7e9086bf26948de369d2f269ffae8b0b60ddc9"
     }
   ],
   "include": [
