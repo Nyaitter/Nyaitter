@@ -1,4 +1,3 @@
-const { verifyScratchComment } = require('./scratchVerifier');
 const config = require('../config');
 
 const IphubAPIKey = process.env.IPHUB_KEY;
@@ -153,7 +152,7 @@ async function countQualifiedFollowers(username, minimum = scratchVerificationPo
 /**
  * 総合的なScratchアカウント検証
  */
-async function verifyScratchAccount(username, code, ip) {
+async function verifyScratchAccount(username, ip) {
   if (TrustedUsers.has(String(username).toLowerCase())) {
     return { ok: true, skipped: true };
   }
@@ -177,11 +176,6 @@ async function verifyScratchAccount(username, code, ip) {
         reason: `信頼できるフォロワー数の条件を満たしていません(${followerCount}/${minimumFollowers})。`
       };
     }
-  }
-
-  const isVerified = await verifyScratchComment(username, code);
-  if (!isVerified) {
-    return { ok: false, reason: "指定されたコードがScratchのコメントに見つかりませんでした。" };
   }
 
   return { ok: true };

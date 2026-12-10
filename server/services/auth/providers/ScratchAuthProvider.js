@@ -50,44 +50,28 @@ class ScratchAuthProvider extends BaseAuthProvider {
   }
 
   async initiate(req, payload = {}, context = {}) {
-    const { username } = payload;
     const { config } = context;
-
-    if (!username || typeof username !== 'string') {
-      const err = new Error('Scratchユーザー名を入力してください。');
-      err.status = 400;
-      throw err;
-    }
-
-    if (!isValidScratchUsername(username, config?.limits?.scratchUsernameLength)) {
-      const err = new Error('Scratchユーザー名の形式が無効です。');
-      err.status = 400;
-      throw err;
-    }
+    const scratchConfig = config?.auth?.methods?.scratch || {};
+    const projectId = scratchConfig.verificationProjectId || config?.scratch?.verificationProjectId || '';
 
     const { ipHash } = getRequestLoginMetadata(req);
-    const { code, expiresAt } = generateVerificationCode(username, ipHash);
+    const { code, expiresAt } = generateVerificationCode(ipHash);
 
     return {
       code,
       expiresAt,
-      profileUrl: `https://scratch.mit.edu/users/${encodeURIComponent(username)}/`,
+      projectUrl: projectId ? `https://scratch.mit.edu/projects/${encodeURIComponent(projectId)}/` : '',
     };
   }
 
   async verify(req, payload = {}, context = {}) {
-    const { username, code, turnstile_token } = payload;
+    const { code, turnstile_token } = payload;
     const { config, verifyTurnstile } = context;
     const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
     const { ipHash } = getRequestLoginMetadata(req);
 
-    if (!username || !code) {
-      const err = new Error('ユーザー名と認証コードが必要です。');
-      err.status = 400;
-      throw err;
-    }
-    if (!isValidScratchUsername(username, config?.limits?.scratchUsernameLength)) {
-      const err = new Error('Scratchユーザー名の形式が無効です。');
+    if (!code || typeof code !== 'string') {
+      const err = new Error('認証コードが必要です。');
       err.status = 400;
       throw err;
     }
@@ -102,38 +86,32 @@ class ScratchAuthProvider extends BaseAuthProvider {
       }
     }
 
-    const bypassAuth = process.env.DEV_BYPASS_AUTH === 'true';
-    const isProd = (process.env.NODE_ENV || 'development') === 'production';
-
-    if (bypassAuth && isProd) {
-      const err = new Error('DEV_BYPASS_AUTH is disabled in production');
-      err.status = 403;
+    const codeResult = await verifyPendingCode(code.toUpperCase(), ipHash);
+    if (!codeResult.success) {
+      const err = new Error(codeResult.reason);
+      err.status = 400;
       throw err;
     }
 
-    if (!bypassAuth) {
-      const codeResult = await verifyPendingCode(username, code.toUpperCase(), ipHash);
-      if (!codeResult.success) {
-        const err = new Error(codeResult.reason);
-        err.status = 400;
-        throw err;
-      }
+    const username = codeResult.username;
+    if (!isValidScratchUsername(username, config?.limits?.scratchUsernameLength)) {
+      const err = new Error('Scratchユーザー名の形式が無効です。');
+      err.status = 400;
+      throw err;
+    }
 
-      const accountCheck = await verifyScratchAccount(username, code, ip);
-      if (!accountCheck.ok) {
-        const err = new Error(accountCheck.reason || 'Scratchアカウントの検証に失敗しました。');
-        err.status = 400;
-        throw err;
-      }
+    const accountCheck = await verifyScratchAccount(username, ip);
+    if (!accountCheck.ok) {
+      const err = new Error(accountCheck.reason || 'Scratchアカウントの検証に失敗しました。');
+      err.status = 400;
+      throw err;
+    }
 
-      const consumption = consumeVerificationCode(username, code, ipHash);
-      if (!consumption.success) {
-        const err = new Error(consumption.reason);
-        err.status = 400;
-        throw err;
-      }
-    } else {
-      console.warn('[auth] DEV_BYPASS_AUTH が有効です。すべての検証をスキップしています。');
+    const consumption = consumeVerificationCode(code, ipHash);
+    if (!consumption.success) {
+      const err = new Error(consumption.reason);
+      err.status = 400;
+      throw err;
     }
 
     return {
