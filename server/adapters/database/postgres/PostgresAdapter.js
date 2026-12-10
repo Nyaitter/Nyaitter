@@ -9888,17 +9888,19 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getRanking(type, limit = 50) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+		// いいね・スターは投稿のカウンタ列の合計で集計する。反応テーブルとの
+		// 結合は投稿数でなく反応数に比例して重くなるため使わない。
 		const countByType = {
 			followers: 'COUNT(f.follower_id)',
 			posts: 'COUNT(p.id)',
-			likes: 'COUNT(l.user_id)',
-			stars: 'COUNT(s.user_id)',
+			likes: 'COALESCE(SUM(p.like_count), 0)',
+			stars: 'COALESCE(SUM(p.star_count), 0)',
 		};
 		const joinsByType = {
 			followers: 'LEFT JOIN follows f ON f.following_id = u.id',
 			posts: 'LEFT JOIN posts p ON p.user_id = u.id',
-			likes: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN likes l ON l.post_id = p.id',
-			stars: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN stars s ON s.post_id = p.id',
+			likes: 'LEFT JOIN posts p ON p.user_id = u.id',
+			stars: 'LEFT JOIN posts p ON p.user_id = u.id',
 		};
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
 		if (!metricField) throw new Error('Invalid ranking type');
@@ -9924,14 +9926,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		const countByType = {
 			followers: 'COUNT(f.follower_id)',
 			posts: 'COUNT(p.id)',
-			likes: 'COUNT(l.user_id)',
-			stars: 'COUNT(s.user_id)',
+			likes: 'COALESCE(SUM(p.like_count), 0)',
+			stars: 'COALESCE(SUM(p.star_count), 0)',
 		};
 		const joinsByType = {
 			followers: 'LEFT JOIN follows f ON f.following_id = u.id',
 			posts: 'LEFT JOIN posts p ON p.user_id = u.id',
-			likes: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN likes l ON l.post_id = p.id',
-			stars: 'LEFT JOIN posts p ON p.user_id = u.id LEFT JOIN stars s ON s.post_id = p.id',
+			likes: 'LEFT JOIN posts p ON p.user_id = u.id',
+			stars: 'LEFT JOIN posts p ON p.user_id = u.id',
 		};
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
 		if (!metricField) throw new Error('Invalid ranking type');
