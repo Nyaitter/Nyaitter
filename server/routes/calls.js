@@ -10,6 +10,10 @@ const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = requi
 const config = require('../config');
 const { publicDisplayRanks } = require('../utils/rankDisplay');
 
+const { createKeyedLock } = require('../utils/keyedLock');
+// 作成数確認から作成までをオーナー単位で直列化し、同時作成で上限を超えないようにする。
+const runStageCreateSerialized = createKeyedLock();
+
 const router = api.createRouter({ tag: 'calls', basePath: '/calls', description: 'ステージとDM通話' });
 const db = req => req.app.locals.dbAdapter;
 const wrap = fn => async (req, res) => {
@@ -141,30 +145,33 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
 
 router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始・予約' }, requireAuth, wrap(async (req, res) => {
     const v = req.body || {};
-    if (await countNonEndedStagesByOwner(db(req), req.user.id) >= (config.limits?.spaceMaxCreatedPerUser ?? 20)) fail(403, '作成できるステージ数の上限に達しました。');
-    const scheduled = v.scheduled_at ? new Date(v.scheduled_at) : null;
-    if (scheduled && (Number.isNaN(scheduled.getTime()) || scheduled.getTime() <= Date.now())) fail(400, '予約日時は未来の日時にしてください。');
-    const inviteIds = ids(v.invite_ids || []);
-    const speakers = ids(v.speaker_ids || []);
-    const description = String(v.description || '').trim();
-    if (description.length > config.limits.callDescriptionLength) fail(400, `説明は${config.limits.callDescriptionLength}文字以内にしてください。`);
-    const visibility = String(v.visibility || 'public').trim().toLowerCase();
-    let groupId = null;
-    if (visibility === 'group') {
-        groupId = String(v.group_id ?? v.groupId ?? '').trim();
-        const group = groupId ? await db(req).getGroupById(groupId) : null;
-        if (!group) fail(400, '対象のグループが見つかりません。');
-        const membership = await db(req).getGroupMembership(group.id ?? group.groupId ?? groupId, req.user.id);
-        if (membership?.status !== 'active') fail(403, 'このグループのメンバーのみ作成できます。');
-    }
-    await assertUsersExist(db(req), [...inviteIds, ...speakers]);
-    const space = await createSpaceWithDefaults(db(req), { ownerId: req.user.id, name: v.name, description, visibility, groupId });
-    for (const uid of [...new Set([...inviteIds, ...speakers])]) {
-        if (uid !== req.user.id) await db(req).createSpaceMember({ spaceId: space.id, userId: uid, role: 'member' });
-    }
-    const settings = { version: 1, scheduled_at: scheduled?.toISOString() || null, status: scheduled ? 'scheduled' : 'live', speaker_ids: speakers, allow_guest_join: v.allow_guest_join === true };
-    const updated = await db(req).updateSpace(space.id, { stage_settings: JSON.stringify(settings) });
-    await notifyStageInvites(db(req), [...inviteIds, ...speakers], req.user.id, space.id);
+    const updated = await runStageCreateSerialized(String(req.user.id), async () => {
+        if (await countNonEndedStagesByOwner(db(req), req.user.id) >= (config.limits?.spaceMaxCreatedPerUser ?? 20)) fail(403, '作成できるステージ数の上限に達しました。');
+        const scheduled = v.scheduled_at ? new Date(v.scheduled_at) : null;
+        if (scheduled && (Number.isNaN(scheduled.getTime()) || scheduled.getTime() <= Date.now())) fail(400, '予約日時は未来の日時にしてください。');
+        const inviteIds = ids(v.invite_ids || []);
+        const speakers = ids(v.speaker_ids || []);
+        const description = String(v.description || '').trim();
+        if (description.length > config.limits.callDescriptionLength) fail(400, `説明は${config.limits.callDescriptionLength}文字以内にしてください。`);
+        const visibility = String(v.visibility || 'public').trim().toLowerCase();
+        let groupId = null;
+        if (visibility === 'group') {
+            groupId = String(v.group_id ?? v.groupId ?? '').trim();
+            const group = groupId ? await db(req).getGroupById(groupId) : null;
+            if (!group) fail(400, '対象のグループが見つかりません。');
+            const membership = await db(req).getGroupMembership(group.id ?? group.groupId ?? groupId, req.user.id);
+            if (membership?.status !== 'active') fail(403, 'このグループのメンバーのみ作成できます。');
+        }
+        await assertUsersExist(db(req), [...inviteIds, ...speakers]);
+        const space = await createSpaceWithDefaults(db(req), { ownerId: req.user.id, name: v.name, description, visibility, groupId });
+        for (const uid of [...new Set([...inviteIds, ...speakers])]) {
+            if (uid !== req.user.id) await db(req).createSpaceMember({ spaceId: space.id, userId: uid, role: 'member' });
+        }
+        const settings = { version: 1, scheduled_at: scheduled?.toISOString() || null, status: scheduled ? 'scheduled' : 'live', speaker_ids: speakers, allow_guest_join: v.allow_guest_join === true };
+        const stage = await db(req).updateSpace(space.id, { stage_settings: JSON.stringify(settings) });
+        await notifyStageInvites(db(req), [...inviteIds, ...speakers], req.user.id, space.id);
+        return stage;
+    });
     res.status(201).json({ stage: stagePayload(updated) });
 }));
 

@@ -51,6 +51,9 @@ class ConnectionManager {
     this.socketsByTimelineStream = new Map(); // stream -> Set<socket>
     this.postSubscriptionsBySocket = new WeakMap(); // socket -> Set<postId>
     this.socketsByPostId = new Map(); // postId -> Set<socket>
+    // 購読見直しの対象を絞るための、ポストの投稿者とグループの索引。
+    // 取得済みのポストだけを持ち、購読が無くなったら一緒に消す。
+    this.postMetaById = new Map(); // postId -> { authorId, groupId }
 
     // おすすめ合図の宛先絞り込みに使う、ユーザーの関心キーの短期キャッシュ。
     this.foryouRelevanceCache = new Map(); // userId -> { keys, blockedAuthorIds, expiresAt }
@@ -608,7 +611,10 @@ class ConnectionManager {
       const sockets = this.socketsByPostId.get(postId);
       if (sockets) {
         sockets.delete(socket);
-        if (sockets.size === 0) this.socketsByPostId.delete(postId);
+        if (sockets.size === 0) {
+          this.socketsByPostId.delete(postId);
+          this.postMetaById.delete(postId);
+        }
       }
     }
     for (const postId of next) {
@@ -624,13 +630,40 @@ class ConnectionManager {
     const sockets = this.socketsByPostId.get(postId);
     if (sockets) {
       sockets.delete(socket);
-      if (sockets.size === 0) this.socketsByPostId.delete(postId);
+      if (sockets.size === 0) {
+        this.socketsByPostId.delete(postId);
+        this.postMetaById.delete(postId);
+      }
     }
     const postIds = this.postSubscriptionsBySocket.get(socket);
     if (postIds) {
       postIds.delete(postId);
       if (postIds.size === 0) this.postSubscriptionsBySocket.delete(socket);
     }
+  }
+
+  // 取得したポストの投稿者とグループを索引に残す。購読が無いポストは残さない。
+  _recordPostMeta(post) {
+    const postId = Number(post?.id);
+    if (!Number.isInteger(postId) || postId < 1) return;
+    if (!this.socketsByPostId.has(postId)) return;
+    const authorId = Number(post?.userId ?? post?.user_id ?? post?.userid);
+    const rawGroupId = post?.groupId ?? post?.group_id;
+    this.postMetaById.set(postId, {
+      authorId: Number.isInteger(authorId) ? authorId : null,
+      groupId: rawGroupId == null || rawGroupId === '' ? null : String(rawGroupId),
+    });
+  }
+
+  // 索引で対象と分かった購読ポストと、索引が無い購読ポストだけを候補にする。
+  // 最終判定は取得したポスト側で行うため、結果は全件取得のときと変わらない。
+  _subscribedPostIdsMatching(predicate) {
+    const postIds = [];
+    for (const postId of this.socketsByPostId.keys()) {
+      const meta = this.postMetaById.get(postId);
+      if (!meta || predicate(meta)) postIds.push(postId);
+    }
+    return postIds;
   }
 
   /** ポストの公開範囲が変わったときに、そのポストの購読を見直す。 */
@@ -641,6 +674,7 @@ class ConnectionManager {
     if (!sockets || sockets.size === 0) return 0;
     const posts = await dbAdapter.getPostsByIds([normalizedPostId]).catch(() => []);
     const post = Array.isArray(posts) ? posts[0] : null;
+    if (post) this._recordPostMeta(post);
     const targets = Array.from(sockets)
       .map((socket) => ({ socket, userId: this.userIdBySocket.get(socket) }))
       .filter(({ userId }) => userId !== undefined);
@@ -660,9 +694,12 @@ class ConnectionManager {
   async getSubscribedGroupPostIds(groupId, dbAdapter) {
     const normalizedGroupId = String(groupId ?? '').trim();
     if (!normalizedGroupId || !dbAdapter) return [];
-    const subscribedPostIds = Array.from(this.socketsByPostId.keys());
+    const subscribedPostIds = this._subscribedPostIdsMatching(
+      (meta) => meta.groupId === normalizedGroupId,
+    );
     if (subscribedPostIds.length === 0) return [];
     const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
+    for (const post of Array.isArray(posts) ? posts : []) this._recordPostMeta(post);
     return (Array.isArray(posts) ? posts : [])
       .filter((post) => String(post?.groupId ?? post?.group_id ?? '') === normalizedGroupId)
       .map((post) => Number(post.id))
@@ -708,9 +745,12 @@ class ConnectionManager {
   async revalidateAuthorPostSubscriptions(authorId, dbAdapter) {
     const normalizedAuthorId = Number(authorId);
     if (!Number.isInteger(normalizedAuthorId) || normalizedAuthorId < 1 || !dbAdapter) return 0;
-    const subscribedPostIds = Array.from(this.socketsByPostId.keys());
+    const subscribedPostIds = this._subscribedPostIdsMatching(
+      (meta) => meta.authorId == null || meta.authorId === normalizedAuthorId,
+    );
     if (subscribedPostIds.length === 0) return 0;
     const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
+    for (const post of Array.isArray(posts) ? posts : []) this._recordPostMeta(post);
     let removed = 0;
     for (const post of Array.isArray(posts) ? posts : []) {
       const postAuthorId = Number(post?.userId ?? post?.user_id ?? post?.userid);
@@ -729,7 +769,10 @@ class ConnectionManager {
         const sockets = this.socketsByPostId.get(postId);
         if (sockets) {
           sockets.delete(socket);
-          if (sockets.size === 0) this.socketsByPostId.delete(postId);
+          if (sockets.size === 0) {
+            this.socketsByPostId.delete(postId);
+            this.postMetaById.delete(postId);
+          }
         }
       }
       this.postSubscriptionsBySocket.delete(socket);

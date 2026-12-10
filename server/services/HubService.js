@@ -1,3 +1,9 @@
+const { createKeyedLock } = require('../utils/keyedLock');
+
+// いいねは記録全体の読み替えで更新するため、同じ対象への同時切り替えで
+// 片方の変更が消えないよう対象単位で直列化する。
+const runHubLikeSerialized = createKeyedLock();
+
 const SET_ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
 const EMOJI_FORMAT_CONTENT_TYPES = {
 	svg: 'image/svg+xml',
@@ -128,18 +134,18 @@ module.exports = {
 	createTheme,
 	updateTheme,
 	deleteTheme,
-	toggleEmojiSetLike: (db, setId, userId) => toggleLike(
+	toggleEmojiSetLike: (db, setId, userId) => runHubLikeSerialized(`emoji-set:${setId}`, () => toggleLike(
 		(id) => db.getHubEmojiSet(id),
 		(record) => db.updateHubEmojiSet(record),
 		setId,
 		userId,
-	),
-	toggleThemeLike: (db, themeId, userId) => toggleLike(
+	)),
+	toggleThemeLike: (db, themeId, userId) => runHubLikeSerialized(`theme:${themeId}`, () => toggleLike(
 		(id) => db.getHubTheme(id),
 		(record) => db.updateHubTheme(record),
 		themeId,
 		userId,
-	),
+	)),
 	publicEmojiSet,
 	publicTheme,
 };

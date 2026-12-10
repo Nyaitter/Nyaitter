@@ -9,6 +9,10 @@ const router = api.createRouter({
 	description: 'NyaitterHub API',
 });
 
+const { createKeyedLock } = require('../utils/keyedLock');
+// 同一IDの同時作成で片方が競合エラーにならないよう、ID単位で直列化する。
+const runEmojiSetCreateSerialized = createKeyedLock();
+
 const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 const THEME_COLOR_KEYS = [
 	'primary_color',
@@ -204,23 +208,30 @@ router.post({
 	if (!hub.SET_ID_PATTERN.test(id)) {
 		return res.status(400).json({ error: 'セットIDは半角英数字とハイフン、アンダースコアで40文字以内にしてください' });
 	}
-	if (await hub.getEmojiSet(db, id)) {
+	const outcome = await runEmojiSetCreateSerialized(id, async () => {
+		if (await hub.getEmojiSet(db, id)) {
+			return { conflict: true };
+		}
+		const parsed = parseSetFields(req, body, null);
+		if (parsed.error) return { status: parsed.status, error: parsed.error };
+		const record = await hub.createEmojiSet(db, {
+			id,
+			name: parsed.name,
+			summary: cleanText(body.summary, 200),
+			ownerId: req.user.id,
+			ownerName: await ownerName(req),
+			creditSuffix: cleanText(body.creditSuffix, 100),
+			createdAt: Date.now(),
+			likedBy: [],
+			emojis: parsed.emojis,
+		});
+		return { record };
+	});
+	if (outcome.conflict) {
 		return res.status(409).json({ error: 'このセットIDは既に使われています' });
 	}
-	const parsed = parseSetFields(req, body, null);
-	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
-	const record = await hub.createEmojiSet(db, {
-		id,
-		name: parsed.name,
-		summary: cleanText(body.summary, 200),
-		ownerId: req.user.id,
-		ownerName: await ownerName(req),
-		creditSuffix: cleanText(body.creditSuffix, 100),
-		createdAt: Date.now(),
-		likedBy: [],
-		emojis: parsed.emojis,
-	});
-	res.status(201).json({ set: hub.publicEmojiSet(record, req.user.id) });
+	if (outcome.error) return res.status(outcome.status).json({ error: outcome.error });
+	res.status(201).json({ set: hub.publicEmojiSet(outcome.record, req.user.id) });
 });
 
 router.put({

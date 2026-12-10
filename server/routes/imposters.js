@@ -25,6 +25,9 @@ const router = api.createRouter({
   description: 'インポスターAPI',
 });
 
+const { createKeyedLock } = require('../utils/keyedLock');
+const runImposterCreateSerialized = createKeyedLock();
+
 function getDbAdapter(req) {
   return req.app.locals.dbAdapter;
 }
@@ -107,18 +110,25 @@ router.post({
   }
 
   try {
-    const owned = await listOwnedImposters(db, parent.id);
-    if (owned.length >= config.limits.impostersPerParent) {
+    // 件数確認から作成までを親単位で直列化し、同時作成で上限を超えないようにする。
+    const outcome = await runImposterCreateSerialized(String(parent.id), async () => {
+      const owned = await listOwnedImposters(db, parent.id);
+      if (owned.length >= config.limits.impostersPerParent) {
+        return { limited: true };
+      }
+      const created = await db.createUser({
+        name,
+        auth_provider: 'imposter',
+        settings: {
+          imposter: toImposterSettings(parent.id),
+        },
+      });
+      return { imposter: created };
+    });
+    if (outcome.limited) {
       return res.status(409).json({ error: `インポスターは最大${config.limits.impostersPerParent}件まで作成できます。` });
     }
-
-    const imposter = await db.createUser({
-      name,
-      auth_provider: 'imposter',
-      settings: {
-        imposter: toImposterSettings(parent.id),
-      },
-    });
+    const imposter = outcome.imposter;
     await attachDisplayRanks(db, [imposter]);
     res.status(201).json({
       imposter: serializeImposter(imposter, parent.id, getPublicUrl(req)),

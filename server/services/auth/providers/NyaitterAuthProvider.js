@@ -218,6 +218,12 @@ class NyaitterAuthProvider extends BaseAuthProvider {
   }
 
   async resolveUser(db, authResult, context = {}) {
+    const { identity } = authResult;
+    const lockKey = `${String(identity.authProvider || this.name).toLowerCase()}:${String(identity.externalId ?? '').toLowerCase()}`;
+    return BaseAuthProvider.runResolveUserSerialized(lockKey, () => this._resolveUser(db, authResult, context));
+  }
+
+  async _resolveUser(db, authResult, context = {}) {
     const { identity, profile } = authResult;
     const providerName = identity.authProvider || this.name;
     const providerUserId = String(identity.externalId);

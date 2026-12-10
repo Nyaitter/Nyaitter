@@ -39,6 +39,9 @@ const router = api.createRouter({
 });
 const { createRateLimiter } = require('../middleware/rateLimit');
 const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const { createKeyedLock } = require('../utils/keyedLock');
+// HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
+const runHandleIdUpdateSerialized = createKeyedLock();
 const accountOperationLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const adminActionLimiter = createRateLimiter(config.rateLimit.reportAction);
@@ -1568,7 +1571,15 @@ router.put({
 	path: '/me',
 	summary: '自分のプロフィールの更新',
 	auth: 'required',
-}, requireAuth, profileUpdateLimiter, async (req, res) => {
+}, requireAuth, profileUpdateLimiter, (req, res) => {
+	const handleKey = req.body?.handle_id !== undefined ? normalizeHandleId(req.body.handle_id) : null;
+	if (handleKey !== null) {
+		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), () => updateOwnProfile(req, res));
+	}
+	return updateOwnProfile(req, res);
+});
+
+async function updateOwnProfile(req, res) {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const { name, me, bio, header_image, icon_data, handle_id, settings, block } =
@@ -1692,7 +1703,7 @@ router.put({
 		console.error('[users] update profile error:', err);
 		res.status(500).json({ error: 'プロフィール更新に失敗しました' });
 	}
-});
+}
 
 router.put({
 	path: '/:userId',
