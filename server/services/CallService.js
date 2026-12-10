@@ -636,9 +636,17 @@ class CallService {
             } else if (!data.candidate || typeof data.candidate.candidate !== 'string' || data.candidate.candidate.length > 4000) fail(400, 'ICEが正しくありません。');
             this.send(target.socket, { type: 'call:signal', room: key, from: userId, data });
         } else if (message.type === 'call:state') {
-            entry.muted = info.role === 'audience' || entry.forceMuted || Boolean(message.muted);
-            entry.camera = info.role !== 'audience' && !entry.forceCameraOff && Boolean(message.camera);
-            if (message.transcription_enabled !== undefined) entry.transcriptionEnabled = Boolean(message.transcription_enabled);
+            const muted = info.role === 'audience' || entry.forceMuted || Boolean(message.muted);
+            const camera = info.role !== 'audience' && !entry.forceCameraOff && Boolean(message.camera);
+            const transcriptionEnabled = message.transcription_enabled !== undefined
+                ? Boolean(message.transcription_enabled)
+                : entry.transcriptionEnabled;
+            // 状態が変わらない通知は配信しない。同じ内容の連投で参加者全員への
+            // 名簿配信と DB 参照が繰り返されるのを防ぐ。
+            if (muted === entry.muted && camera === entry.camera && transcriptionEnabled === entry.transcriptionEnabled) return;
+            entry.muted = muted;
+            entry.camera = camera;
+            entry.transcriptionEnabled = transcriptionEnabled;
             await this.publishRoster(key);
         } else if (message.type === 'call:moderate') {
             if (kind !== 'stage' || info.role !== 'host') fail(403, 'ホストのみ操作できます。');

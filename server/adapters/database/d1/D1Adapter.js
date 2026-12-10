@@ -1603,6 +1603,13 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizeGroup(await this._read(`/groups/${this._groupPath(groupId)}`, { cacheSeconds: 0 }));
 	}
 
+	async getGroupsByIds(groupIds) {
+		const ids = [...new Set((groupIds || []).map(String).filter(Boolean))];
+		if (ids.length === 0) return [];
+		const groups = await this._fetchBatched(ids, (chunk) => this._read('/groups/batch', { body: { ids: chunk }, cacheSeconds: 0 }));
+		return groups.map(normalizeGroup).filter(Boolean);
+	}
+
 	async updateGroup(groupId, fields) {
 		return normalizeGroup(await this._write(`/groups/${this._groupPath(groupId)}`, fields, 'PATCH'));
 	}
