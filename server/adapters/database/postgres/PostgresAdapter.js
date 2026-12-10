@@ -2054,6 +2054,9 @@ class PostgresAdapter extends DatabaseAdapter {
 					[userId],
 				);
 				await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = ANY($1::int[])', [postIds]);
+				// 本人のポストへの他人のいいねはポストごと消えるため、
+				// 付けた人のいいね総数から先に差し引く。本人の分は行ごと消える。
+				await this._decrementLikeTotalsForPosts(client, postIds, Number(userId));
 			}
 
 			// Decrement like counters for posts liked by this user
@@ -3051,6 +3054,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const postIds = postRows.map((post) => Number(post.id));
 			if (postIds.length > 0) {
 				await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = ANY($1::int[])', [postIds]);
+				await this._decrementLikeTotalsForPosts(client, postIds);
 				await client.query('DELETE FROM likes WHERE post_id = ANY($1::int[])', [postIds]);
 				await client.query('DELETE FROM stars WHERE post_id = ANY($1::int[])', [postIds]);
 				await client.query('DELETE FROM reposts WHERE post_id = ANY($1::int[])', [postIds]);
@@ -5379,6 +5383,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 			}
 			await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = $1', [targetId]);
+			await this._decrementLikeTotalsForPosts(client, [targetId]);
 			await client.query('DELETE FROM likes WHERE post_id = $1', [targetId]);
 			await client.query('DELETE FROM stars WHERE post_id = $1', [targetId]);
 			await client.query('DELETE FROM reposts WHERE post_id = $1', [targetId]);
@@ -5436,6 +5441,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 			}
 			await client.query('UPDATE posts SET repost_to = NULL WHERE repost_to = $1', [Number(postId)]);
+			await this._decrementLikeTotalsForPosts(client, [Number(postId)]);
 			await client.query('DELETE FROM likes WHERE post_id = $1', [Number(postId)]);
 			await client.query('DELETE FROM stars WHERE post_id = $1', [Number(postId)]);
 			await client.query('DELETE FROM reposts WHERE post_id = $1', [Number(postId)]);
@@ -5955,10 +5961,33 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		})();
 
+		// フォロー補完と親和性の2チャネルは閲覧者ごとに30秒保持する。
+		// 入力（フォロー先・キーワード・ジャンル・ブロック・候補上限）が
+		// 変われば署名が変わって引き直す。主窓と人気チャネルは従来どおり
+		// 毎回引くため、新着の反映は主窓側で保たれる。
+		const channelsApplicable = validViewerId != null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0;
+		const channelFollowIds = channelsApplicable
+			? [...directFollows].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 300)
+			: [];
+		const channelKeywords = channelsApplicable
+			? [...keywordProfile.keys()].filter((key) => typeof key === 'string' && key.length > 0).slice(0, 25)
+			: [];
+		const channelGenreIds = channelsApplicable
+			? [...new Set([...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean))].slice(0, 40)
+			: [];
+		if (!this._channelRowsCache) this._channelRowsCache = new Map();
+		const channelSignature = channelsApplicable
+			? [candidateLimit, channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
+			: null;
+		const cachedChannels = channelsApplicable ? this._channelRowsCache.get(validViewerId) : null;
+		const channelCacheHit = Boolean(cachedChannels && cachedChannels.expiresAt > now && cachedChannels.signature === channelSignature);
+		let channelFetchOk = true;
+
 		const followChannelTask = (async () => {
 			// 直近窓だけでは取りこぼす「フォロー中ユーザーの投稿」を補完チャネルとして合流する。
-			if (validViewerId == null || decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
-			const followIds = [...directFollows].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 300);
+			if (!channelsApplicable) return [];
+			if (channelCacheHit) return cachedChannels.followedRows;
+			const followIds = channelFollowIds;
 			if (followIds.length === 0) return [];
 			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
@@ -5979,6 +6008,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				return rows;
 			} catch (_) {
+				channelFetchOk = false;
 				return [];
 			}
 		})();
@@ -5988,13 +6018,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
 			// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
 			// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
-			if (validViewerId == null || decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
-			const keywords = [...keywordProfile.keys()]
-				.filter((key) => typeof key === 'string' && key.length > 0)
-				.slice(0, 25);
-			const genreIds = [...new Set(
-				[...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean),
-			)].slice(0, 40);
+			if (!channelsApplicable) return [];
+			if (channelCacheHit) return cachedChannels.affinityRows;
+			const keywords = channelKeywords;
+			const genreIds = channelGenreIds;
 			if (keywords.length === 0 && genreIds.length === 0) return [];
 			const channelParams = [validViewerId];
 			const matchClauses = [];
@@ -6029,6 +6056,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				return rows;
 			} catch (_) {
+				channelFetchOk = false;
 				return [];
 			}
 		})();
@@ -6091,6 +6119,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		const [, followedRows, affinityRows, popularRows] = await Promise.all([
 			candidateTask, followChannelTask, affinityChannelTask, popularityChannelTask,
 		]);
+		if (channelsApplicable && !channelCacheHit && channelFetchOk) {
+			if (this._channelRowsCache.size >= 256) this._channelRowsCache.clear();
+			this._channelRowsCache.set(validViewerId, {
+				signature: channelSignature,
+				followedRows,
+				affinityRows,
+				expiresAt: now + 30000,
+			});
+		}
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
@@ -6173,10 +6210,10 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// いいねの評価価値: 候補へのいいねを、付けた人の選択性で重み付けして合計する。
 		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
-		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。集計は候補の投稿に
-		// 対してだけ SQL 側で行う。失敗した場合は生カウントで採点する。
-			// 付けた人の90日いいね総数は利用者単位で10分キャッシュし、未取得の分だけを
-		// 数える。総数は重みの近似にだけ使うため、10分の遅れは並びに影響しない。
+		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。失敗した場合は
+		// 生カウントで採点する。
+		// 付けた人の90日いいね総数は恒常カウンタ（user_like_totals）から引く。
+		// カウンタの行が無い利用者だけ、その場で数えて10分保持する。
 		// 候補へのいいね自体は (post_id, user_id) の組を1回だけ引き、重み付けは
 		// 手元で合計する。組の件数は候補へのいいね総数で有界である。
 		const likeWeightsTask = (async () => {
@@ -6197,22 +6234,33 @@ class PostgresAdapter extends DatabaseAdapter {
 					);
 					const likerIds = [...new Set((likeRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					const totals = new Map();
-					const missingIds = [];
-					for (const id of likerIds) {
+					let missingIds = likerIds;
+					if (likerIds.length > 0 && await this._likeTotalsReady(this.pool)) {
+						const { rows: totalRows } = await this.pool.query(
+							'SELECT user_id, total FROM user_like_totals WHERE user_id = ANY($1::int[])',
+							[likerIds],
+						);
+						for (const row of totalRows || []) {
+							totals.set(Number(row.user_id), Number(row.total) || 0);
+						}
+						missingIds = likerIds.filter((id) => !totals.has(id));
+					}
+					const uncountedIds = [];
+					for (const id of missingIds) {
 						const entry = likerTotalCache.get(id);
 						if (entry && entry.expiresAt > now) totals.set(id, entry.total);
-						else missingIds.push(id);
+						else uncountedIds.push(id);
 					}
-					if (missingIds.length > 0) {
+					if (uncountedIds.length > 0) {
 						const { rows: countRows } = await this.pool.query(
 							`SELECT user_id, COUNT(*)::float AS total
 							 FROM likes
 							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '90 days'
 							 GROUP BY user_id`,
-							[missingIds],
+							[uncountedIds],
 					);
 						const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
-						for (const id of missingIds) {
+						for (const id of uncountedIds) {
 							const total = fetched.get(id) || 0;
 							likerTotalCache.set(id, { total, expiresAt: now + 600000 });
 							totals.set(id, total);
@@ -6563,7 +6611,35 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
 	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
-	async _searchSimplePostIds(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
+	// 一致件数が多い語は索引の候補を全件確認するため、同じ条件の結果を
+	// 30秒だけ保持して繰り返しの検索で引き直さない。
+	async _searchSimplePostIds(q, options) {
+		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
+		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier } = options;
+		const key = [
+			q, normalizedLimit, normalizedOffset, normalizedBeforeId ?? '',
+			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
+			cursorTier ?? '',
+		].join('\n');
+		const cached = this._simpleSearchCache.get(key);
+		if (cached && cached.expiresAt > Date.now()) {
+			return {
+				...cached.result,
+				ids: [...cached.result.ids],
+				...(cached.result.tiers ? { tiers: { ...cached.result.tiers } } : {}),
+			};
+		}
+		const result = await this._searchSimplePostIdsUncached(q, options);
+		if (this._simpleSearchCache.size >= 512) this._simpleSearchCache.clear();
+		this._simpleSearchCache.set(key, { result, expiresAt: Date.now() + 30000 });
+		return {
+			...result,
+			ids: [...result.ids],
+			...(result.tiers ? { tiers: { ...result.tiers } } : {}),
+		};
+	}
+
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
@@ -7479,6 +7555,113 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
 	}
 
+	// 直近90日のいいね総数カウンタ（user_like_totals）の有無。
+	// マイグレーション前の DB では従来の数え直しに落とす。
+	async _likeTotalsReady(client) {
+		const cached = this._likeTotalsTableState;
+		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
+		let ready = false;
+		try {
+			const { rows } = await client.query(
+				"SELECT 1 FROM information_schema.tables WHERE table_name = 'user_like_totals' LIMIT 1",
+			);
+			ready = rows.length > 0;
+		} catch (_) {
+			ready = false;
+		}
+		this._likeTotalsTableState = { ready, checkedAt: Date.now() };
+		return ready;
+	}
+
+	// いいね1件分の増減をカウンタと日次内訳へ反映する。
+	// 期限切れの差し引き済みの日（swept_through_day 以前）の分は
+	// カウンタに含まれていないため、減らすときも触らない。
+	async _adjustLikeTotal(client, userId, delta, likeCreatedAt) {
+		if (!(await this._likeTotalsReady(client))) return;
+		await client.query(
+			`WITH bounds AS (
+				SELECT swept_through_day FROM user_like_totals_state WHERE id = 1
+			), adjusted AS (
+				INSERT INTO user_like_daily_counts (user_id, day, count)
+				SELECT $1, ($3::timestamptz AT TIME ZONE 'UTC')::date, GREATEST(0, $2)
+				FROM bounds
+				WHERE ($3::timestamptz AT TIME ZONE 'UTC')::date > bounds.swept_through_day
+				ON CONFLICT (user_id, day)
+				DO UPDATE SET count = GREATEST(0, user_like_daily_counts.count + $2)
+				RETURNING user_id
+			)
+			INSERT INTO user_like_totals (user_id, total)
+			SELECT user_id, GREATEST(0, $2) FROM adjusted
+			ON CONFLICT (user_id)
+			DO UPDATE SET total = GREATEST(0, user_like_totals.total + $2)`,
+			[userId, delta, likeCreatedAt],
+		);
+	}
+
+	// ポスト削除で消えるいいねの分を、付けた人ごとにまとめて差し引く。
+	// likes の削除より前に呼ぶこと。
+	async _decrementLikeTotalsForPosts(client, postIds, excludeUserId = null) {
+		if (!postIds.length || !(await this._likeTotalsReady(client))) return;
+		await client.query(
+			`WITH removed AS (
+				SELECT user_id, (created_at AT TIME ZONE 'UTC')::date AS day, COUNT(*)::int AS n
+				FROM likes
+				WHERE post_id = ANY($1::int[]) AND ($2::int IS NULL OR user_id <> $2)
+				GROUP BY user_id, (created_at AT TIME ZONE 'UTC')::date
+			), bucketed AS (
+				UPDATE user_like_daily_counts b
+				SET count = GREATEST(0, b.count - r.n)
+				FROM removed r
+				WHERE b.user_id = r.user_id AND b.day = r.day
+				RETURNING b.user_id
+			)
+			UPDATE user_like_totals t
+			SET total = GREATEST(0, t.total - c.n)
+			FROM (
+				SELECT user_id, SUM(n)::int AS n FROM removed
+				WHERE day > (SELECT swept_through_day FROM user_like_totals_state WHERE id = 1)
+				GROUP BY user_id
+			) c
+			WHERE t.user_id = c.user_id`,
+			[postIds, excludeUserId],
+		);
+	}
+
+	// 90日を過ぎた日の内訳をカウンタから差し引いて消す。
+	// 保持期間の定期掃除から1日1回呼ばれる想定で、遅れても
+	// 次回にまとめて追いつく。
+	async expireLikeTotals() {
+		if (!(await this._likeTotalsReady(this.pool))) return 0;
+		return this._withTransaction(async (client) => {
+			const { rows } = await client.query(
+				`SELECT swept_through_day,
+				        (NOW() AT TIME ZONE 'UTC')::date - 90 AS target_day
+				 FROM user_like_totals_state WHERE id = 1 FOR UPDATE`,
+			);
+			if (!rows[0]) return 0;
+			const swept = new Date(rows[0].swept_through_day).getTime();
+			const target = new Date(rows[0].target_day).getTime();
+			if (!(target > swept)) return 0;
+			const expired = await client.query(
+				`WITH expired AS (
+					DELETE FROM user_like_daily_counts
+					WHERE day <= $1::date
+					RETURNING user_id, count
+				)
+				UPDATE user_like_totals t
+				SET total = GREATEST(0, t.total - c.n)
+				FROM (SELECT user_id, SUM(count)::int AS n FROM expired GROUP BY user_id) c
+				WHERE t.user_id = c.user_id`,
+				[rows[0].target_day],
+			);
+			await client.query(
+				'UPDATE user_like_totals_state SET swept_through_day = $1::date WHERE id = 1',
+				[rows[0].target_day],
+			);
+			return expired.rowCount || 0;
+		});
+	}
+
 	async toggleLike(userId, postId) {
 		const uId = Number(userId);
 		const pId = Number(postId);
@@ -7486,7 +7669,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const { liked, unliked, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
-				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING 1',
+				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING created_at',
 				[uId, pId],
 			);
 			let added = false;
@@ -7498,6 +7681,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				added = inserted.rowCount > 0;
 			}
 			const delta = removed.rowCount > 0 ? -1 : (added ? 1 : 0);
+			if (delta !== 0) {
+				await this._adjustLikeTotal(client, uId, delta, removed.rows[0]?.created_at || now);
+			}
 			const updated = await client.query(
 				`UPDATE posts
 				 SET like_count = GREATEST(0, like_count + $1)
@@ -10489,6 +10675,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!pollRow) return null;
 		const parsedUserId = currentUserId != null ? String(currentUserId).trim() : null;
 		const validUserId = parsedUserId && /^[A-Za-z0-9_-]+$/.test(parsedUserId) ? parsedUserId : null;
+		const voteCounts = new Map();
+		const otherVotes = [];
+		const myVotes = [];
+		let myOtherText = null;
+		const uniqueVoters = new Set();
+		for (const vote of voteRows) {
+			const vUserId = String(vote.user_id);
+			uniqueVoters.add(vUserId);
+			const optId = Number(vote.option_id);
+			voteCounts.set(optId, (voteCounts.get(optId) || 0) + 1);
+			if (optId === -1 && vote.other_text) {
+				otherVotes.push({ text: String(vote.other_text), userId: vUserId });
+			}
+			if (validUserId && vUserId === validUserId) {
+				myVotes.push(optId);
+				if (optId === -1 && vote.other_text) myOtherText = String(vote.other_text);
+			}
+		}
+		return this._formatPollWithAggregates(pollRow, {
+			voteCounts,
+			otherVotes,
+			myVotes,
+			myOtherText,
+			totalVotes: voteRows.length,
+			totalVoters: uniqueVoters.size,
+		});
+	}
+
+	_formatPollWithAggregates(pollRow, aggregates) {
+		if (!pollRow) return null;
 		let rawOptions = [];
 		if (Array.isArray(pollRow.options)) {
 			rawOptions = pollRow.options;
@@ -10499,38 +10715,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				rawOptions = [];
 			}
 		}
-		
-		// 票の集計
-		const voteCounts = new Map();
-		const otherVotes = [];
-		const myVotes = [];
-		let myOtherText = null;
-		const uniqueVoters = new Set();
-
-		for (const vote of voteRows) {
-			const vUserId = String(vote.user_id);
-			uniqueVoters.add(vUserId);
-			const optId = Number(vote.option_id);
-			voteCounts.set(optId, (voteCounts.get(optId) || 0) + 1);
-
-			if (optId === -1 && vote.other_text) {
-				otherVotes.push({
-					text: String(vote.other_text),
-					userId: vUserId,
-				});
-			}
-
-			if (validUserId && vUserId === validUserId) {
-				myVotes.push(optId);
-				if (optId === -1 && vote.other_text) {
-					myOtherText = String(vote.other_text);
-				}
-			}
-		}
-
-		const totalVotesCount = voteRows.length;
-		const totalVotersCount = uniqueVoters.size;
-
+		const { voteCounts, otherVotes, myVotes, myOtherText, totalVotes, totalVoters } = aggregates;
 		const options = rawOptions.map((opt) => {
 			const id = Number(opt.id);
 			const count = voteCounts.get(id) || 0;
@@ -10538,15 +10723,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				id,
 				text: String(opt.text || ''),
 				votes_count: count,
-				percentage: totalVotesCount > 0 ? Math.round((count / totalVotesCount) * 100) : 0,
+				percentage: totalVotes > 0 ? Math.round((count / totalVotes) * 100) : 0,
 			};
 		});
-
 		const otherCount = voteCounts.get(-1) || 0;
 		const isExpired = Boolean(pollRow.expires_at && new Date(pollRow.expires_at) <= new Date()) || Boolean(pollRow.closed);
 		const hasVoted = myVotes.length > 0;
 		const showResultsBeforeVoting = Boolean(pollRow.show_results_before_voting);
-
 		return {
 			id: String(pollRow.id),
 			post_id: String(pollRow.post_id),
@@ -10557,10 +10740,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			allow_other: Boolean(pollRow.allow_other),
 			show_results_before_voting: showResultsBeforeVoting,
 			other_count: otherCount,
-			other_percentage: totalVotesCount > 0 ? Math.round((otherCount / totalVotesCount) * 100) : 0,
+			other_percentage: totalVotes > 0 ? Math.round((otherCount / totalVotes) * 100) : 0,
 			other_votes: isExpired || hasVoted || showResultsBeforeVoting ? otherVotes : [],
-			total_votes: totalVotesCount,
-			total_voters: totalVotersCount,
+			total_votes: totalVotes,
+			total_voters: totalVoters,
 			my_votes: myVotes,
 			my_other_text: myOtherText,
 			has_voted: hasVoted,
@@ -10569,6 +10752,88 @@ class PostgresAdapter extends DatabaseAdapter {
 			closed: Boolean(pollRow.closed),
 			created_at: toIsoString(pollRow.created_at),
 		};
+	}
+
+	// 票は集計値と、表示に必要な分だけを取得する。
+	async _fetchPollAggregates(pollRows, currentUserId = null) {
+		const parsedUserId = currentUserId != null ? String(currentUserId).trim() : null;
+		const validUserId = parsedUserId && /^[A-Za-z0-9_-]+$/.test(parsedUserId) ? parsedUserId : null;
+		const ids = pollRows.map((r) => String(r.id));
+		const aggregates = new Map(ids.map((id) => [id, {
+			voteCounts: new Map(), otherVotes: [], myVotes: [], myOtherText: null, totalVotes: 0, totalVoters: 0,
+		}]));
+		const otherVisibleIds = pollRows
+			.filter((r) => Boolean(r.expires_at && new Date(r.expires_at) <= new Date()) || Boolean(r.closed) || Boolean(r.show_results_before_voting))
+			.map((r) => String(r.id));
+		const [countRows, totalRows, detailRows] = await Promise.all([
+			this.pool.query(
+				`SELECT poll_id::text AS poll_id, option_id, COUNT(*)::int AS count
+				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
+				 GROUP BY poll_id, option_id`,
+				[ids],
+			).then((r) => r.rows),
+			this.pool.query(
+				`SELECT poll_id::text AS poll_id, COUNT(*)::int AS total_votes,
+				 COUNT(DISTINCT user_id)::int AS total_voters
+				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
+				 GROUP BY poll_id`,
+				[ids],
+			).then((r) => r.rows),
+			this.pool.query(
+				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
+				 FROM poll_votes
+				 WHERE poll_id::text = ANY($1::text[])
+				 AND ((poll_id::text = ANY($3::text[]) AND option_id = -1 AND other_text IS NOT NULL AND other_text <> '')
+				   OR ($2::text IS NOT NULL AND user_id::text = $2::text))
+				 ORDER BY ctid`,
+				[ids, validUserId, otherVisibleIds],
+			).then((r) => r.rows),
+		]);
+		for (const row of countRows) {
+			const agg = aggregates.get(String(row.poll_id));
+			if (agg) agg.voteCounts.set(Number(row.option_id), Number(row.count) || 0);
+		}
+		for (const row of totalRows) {
+			const agg = aggregates.get(String(row.poll_id));
+			if (!agg) continue;
+			agg.totalVotes = Number(row.total_votes) || 0;
+			agg.totalVoters = Number(row.total_voters) || 0;
+		}
+		const applyDetail = (row) => {
+			const agg = aggregates.get(String(row.poll_id));
+			if (!agg) return;
+			const vUserId = String(row.user_id);
+			const optId = Number(row.option_id);
+			if (optId === -1 && row.other_text) {
+				agg.otherVotes.push({ text: String(row.other_text), userId: vUserId });
+			}
+			if (validUserId && vUserId === validUserId) {
+				agg.myVotes.push(optId);
+				if (optId === -1 && row.other_text) agg.myOtherText = String(row.other_text);
+			}
+		};
+		for (const row of detailRows) applyDetail(row);
+		// 投票済みで結果が見える分は、その他の票を後から補う。
+		const missingOtherIds = ids.filter((id) => {
+			const agg = aggregates.get(id);
+			return !otherVisibleIds.includes(id) && agg.myVotes.length > 0 && (agg.voteCounts.get(-1) || 0) > 0;
+		});
+		if (missingOtherIds.length > 0) {
+			const { rows } = await this.pool.query(
+				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
+				 FROM poll_votes
+				 WHERE poll_id::text = ANY($1::text[])
+				 AND option_id = -1 AND other_text IS NOT NULL AND other_text <> ''
+				 ORDER BY ctid`,
+				[missingOtherIds],
+			);
+			for (const id of missingOtherIds) aggregates.get(id).otherVotes = [];
+			for (const row of rows) {
+				const agg = aggregates.get(String(row.poll_id));
+				if (agg) agg.otherVotes.push({ text: String(row.other_text), userId: String(row.user_id) });
+			}
+		}
+		return aggregates;
 	}
 
 	async createPoll({
@@ -10626,12 +10891,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		if (!pollRows[0]) return null;
 
-		const { rows: voteRows } = await this.pool.query(
-			'SELECT * FROM poll_votes WHERE poll_id::text = $1',
-			[String(pollRows[0].id)],
-		);
-
-		return this._formatPoll(pollRows[0], voteRows, currentUserId);
+		const aggregates = await this._fetchPollAggregates(pollRows, currentUserId);
+		return this._formatPollWithAggregates(pollRows[0], aggregates.get(String(pollRows[0].id)));
 	}
 
 	async getPollsByIds(pollIds, currentUserId = null) {
@@ -10644,22 +10905,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		if (pollRows.length === 0) return new Map();
 
-		const foundIds = pollRows.map((r) => String(r.id));
-		const { rows: voteRows } = await this.pool.query(
-			'SELECT * FROM poll_votes WHERE poll_id::text = ANY($1::text[])',
-			[foundIds],
-		);
-
-		const votesByPollId = new Map();
-		for (const v of voteRows) {
-			const pId = String(v.poll_id);
-			if (!votesByPollId.has(pId)) votesByPollId.set(pId, []);
-			votesByPollId.get(pId).push(v);
-		}
+		const aggregates = await this._fetchPollAggregates(pollRows, currentUserId);
 
 		const map = new Map();
 		for (const pollRow of pollRows) {
-			const formatted = this._formatPoll(pollRow, votesByPollId.get(String(pollRow.id)) || [], currentUserId);
+			const formatted = this._formatPollWithAggregates(pollRow, aggregates.get(String(pollRow.id)));
 			if (formatted) map.set(String(pollRow.id), formatted);
 		}
 		return map;

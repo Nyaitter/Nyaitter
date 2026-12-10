@@ -460,6 +460,9 @@ const EXCLUDED_TABLES = Object.freeze([
   { table: 'reputation_notice_claims', reason: '未対応: reputation 系' },
   { table: 'reviewer_outcome_claims', reason: '未対応: reputation 系' },
   { table: 'reviewer_outcome_candidates', reason: '未対応: reputation 系' },
+  { table: 'user_like_totals', reason: '直近90日のいいね総数の派生カウンタ。移行先で likes から再計算する' },
+  { table: 'user_like_daily_counts', reason: 'いいね総数カウンタの日次内訳。移行先で likes から再計算する' },
+  { table: 'user_like_totals_state', reason: 'いいね総数カウンタの期限切れ差し引き位置。再計算時に初期化する' },
 ]);
 
 const TABLE_COLUMNS = Object.freeze(Object.fromEntries(TABLE_SPECS.map((spec) => [spec.table, spec.columns])));

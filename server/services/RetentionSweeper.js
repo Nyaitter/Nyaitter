@@ -49,6 +49,10 @@ function startRetentionSweeper(
       if (total > 0) {
         logger.log?.(`[retention] deleted ${total} expired row(s)`);
       }
+      // 直近90日のいいね総数カウンタから、期限を過ぎた日分を差し引く。
+      if (typeof dbAdapter.expireLikeTotals === 'function') {
+        await dbAdapter.expireLikeTotals();
+      }
     } catch (error) {
       logger.error?.('[retention] sweep failed:', error.message);
     } finally {

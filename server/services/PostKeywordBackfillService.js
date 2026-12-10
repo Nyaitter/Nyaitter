@@ -5,6 +5,10 @@ const { classifyPostGenres, normalizePostGenres } = require('./PostGenreService'
 const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 
+function invalidateSerializedPost(postId) {
+  require('../utils/serialize').invalidateImmutablePostCache(postId);
+}
+
 function extractionVersionOf(post) {
   const version = Number(post?.extractionVersion ?? post?.extraction_version);
   return Number.isFinite(version) && version > 0 ? Math.trunc(version) : 0;
@@ -88,6 +92,7 @@ class PostKeywordBackfillService {
             const genres = classifyPostGenres(existingTags);
             const updated = await db.updatePost(normalizedId, { genres });
             timelineCacheManager.updatePost(updated || { ...currentPost, genres });
+            invalidateSerializedPost(normalizedId);
             this.failuresByPostId.delete(normalizedId);
             return;
           }
@@ -103,6 +108,7 @@ class PostKeywordBackfillService {
           };
           const updated = await db.updatePost(normalizedId, updateFields);
           timelineCacheManager.updatePost(updated || { ...currentPost, ...updateFields });
+          invalidateSerializedPost(normalizedId);
           this.failuresByPostId.delete(normalizedId);
         } catch (error) {
           const count = (this.failuresByPostId.get(normalizedId)?.count || 0) + 1;
