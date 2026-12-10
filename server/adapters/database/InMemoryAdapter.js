@@ -122,6 +122,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.hubThemes.splice(index, 1);
 		return true;
 	}
+	async getHubPocketSetIds(userId) {
+		return [...(this.hubPocketSets?.get(userId) || [])];
+	}
+	async addHubPocketSets(userId, setIds) {
+		this.hubPocketSets ||= new Map();
+		const current = this.hubPocketSets.get(userId) || [];
+		for (const setId of setIds || []) {
+			if (!current.includes(setId)) current.push(setId);
+		}
+		this.hubPocketSets.set(userId, current);
+		return [...current];
+	}
+	async removeHubPocketSet(userId, setId) {
+		const current = (this.hubPocketSets?.get(userId) || []).filter((id) => id !== setId);
+		this.hubPocketSets ||= new Map();
+		this.hubPocketSets.set(userId, current);
+		return [...current];
+	}
+	async getHubPocketEmojiSets(userId, filters = {}) {
+		const pocketIds = new Set(this.hubPocketSets?.get(userId) || []);
+		const records = (this.hubEmojiSets || []).filter((record) => pocketIds.has(record.id));
+		const { items, hasMore } = pageHubRecords(filterHubRecords(records, { query: filters.query }), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const row = (this.translations || new Map()).get(`${sourceHash}|${targetLanguage}`);
 		return row ? { ...row } : null;
@@ -233,7 +257,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.supportsGroupDmSendIdempotency = true;
 		this.groupDmIdsByMember = new Map(); // userId -> Set(dmId)
 		this.groupDmUnreadTotalByMember = new Map(); // userId -> unread total
-		this.dmE2EKeys = new Map(); // userId -> { public_key, created_at, updated_at }
+		this.dmE2EKeys = new Map(); // userId -> { public_key, wrapped_private_key, salt, kdf_params, version, created_at, updated_at }
+		this.dmE2ESessionState = new Map(); // `${userId}:${sessionHash}` -> { failures, locked, pending_verifier, pending_expires_at, proved_version }
+		this.dmConversationKeys = new Map(); // `${dmId}:${version}:${userId}` -> { dm_id, version, user_id, wrapped_key, wrapper_public_key, created_at }
+		this.dmConversationKeyVersions = new Set(); // `${dmId}:${version}`
 		this.polls = new Map(); // pollId -> poll
 		this.pollVotes = new Map(); // voteId -> vote
 		this.pollVoteIdsByPoll = new Map(); // pollId -> Set(voteId)
@@ -253,6 +280,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.nextCommunityNoteId = 1;
 
 		this.follows = new Map(); // `${followerId}:${followingId}` -> true
+		this.userMutes = new Map(); // userId -> Set(mutedUserId)
 		this.followingIdsByUser = new Map(); // followerId -> Set(followingId)
 		this.followerIdsByUser = new Map(); // followingId -> Set(followerId)
 			this.notifications = new Map(); // userId -> [notification]
@@ -355,9 +383,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 							dm_e2e_keys: [...this.dmE2EKeys.entries()].map(([user_id, record]) => ({
 					user_id,
 					public_key: record.public_key,
+					wrapped_private_key: record.wrapped_private_key || null,
+					salt: record.salt || null,
+					version: Number(record.version || 0),
+					challenge: record.challenge || null,
+					verifier: record.verifier || null,
+					kdf_params: record.kdf_params || null,
 					created_at: record.created_at,
 					updated_at: record.updated_at,
 				})),
+				dm_conversation_keys: [...this.dmConversationKeys.values()],
 
 			notifications: [...this.notificationsById.values()],
 			push_subscriptions: [...this.pushSubscriptions.entries()].flatMap(([user_id, subscriptions]) => (
@@ -667,6 +702,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 			this.followingIdsByUser.get(row.follower_id).add(row.following_id);
 			this.followerIdsByUser.get(row.following_id).add(row.follower_id);
 		}
+		for (const row of data.tables.user_mutes || []) {
+			const userId = Number(row.user_id);
+			const mutedUserId = Number(row.muted_user_id);
+			if (!Number.isInteger(userId) || !Number.isInteger(mutedUserId) || userId === mutedUserId) continue;
+			if (!this.userMutes.has(userId)) this.userMutes.set(userId, new Set());
+			this.userMutes.get(userId).add(mutedUserId);
+		}
 		for (const [table, target, countMap, userIndex] of [
 			['likes', this.likes, this.likeCountByPost, this.likedPostIdsByUser],
 			['stars', this.stars, this.starCountByPost, this.starredPostIdsByUser],
@@ -750,10 +792,29 @@ class InMemoryAdapter extends DatabaseAdapter {
 					for (const row of data.tables.dm_e2e_keys) {
 				this.dmE2EKeys.set(row.user_id, {
 					public_key: row.public_key,
+					wrapped_private_key: row.wrapped_private_key || null,
+					salt: row.salt || null,
+					version: Number(row.version || 0),
+					challenge: row.challenge || null,
+					verifier: row.verifier || null,
+					kdf_params: row.kdf_params || null,
 					created_at: row.created_at,
 					updated_at: row.updated_at,
 				});
 			}
+
+		for (const row of data.tables.dm_conversation_keys || []) {
+			this.dmConversationKeyVersions.add(`${String(row.dm_id)}:${Number(row.version)}`);
+			this.dmConversationKeys.set(`${String(row.dm_id)}:${Number(row.version)}:${Number(row.user_id)}`, {
+				dm_id: String(row.dm_id),
+				version: Number(row.version),
+				user_id: Number(row.user_id),
+				wrapped_key: row.wrapped_key,
+				wrapper_public_key: row.wrapper_public_key,
+					recipient_public_key: row.recipient_public_key || '',
+				created_at: row.created_at,
+			});
+		}
 
 		for (const row of data.tables.notifications) {
 			const notification = {
@@ -1185,6 +1246,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					dislikedAuthorCounts: feedback.authorCounts || new Map(),
 					negativeTagCounts: feedback.tagCounts || new Map(),
 					blockedAuthors: normalizeBlockList(user?.block, id),
+					mutedAuthors: [...(this.userMutes.get(id) || [])],
 				};
 			}
 
@@ -2681,6 +2743,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
+	// GroupService.isAdmin と同じ判定を、所属グループの複製なしに行う。
+	async hasAnyGroupAdmin(userId) {
+		const uid = Number(userId);
+		if (!Number.isSafeInteger(uid) || uid < 0) return false;
+		const ids = this.groupIdsByUser.get(uid) || new Set();
+		for (const groupId of ids) {
+			const group = this.groups.get(groupId);
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, uid));
+			if (!group || group.deletedAt || membership?.status !== 'active') continue;
+			if (Number(group.ownerId ?? group.owner_id) === uid) return true;
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			if (!role || role.groupId !== String(groupId)) continue;
+			if (role.isSystem && role.name === 'owner') continue;
+			if (Array.isArray(role.permissions) && role.permissions.includes('admin')) return true;
+		}
+		return false;
+	}
+
 	async countGroupsByOwner(userId) {
 		return [...this.groups.values()]
 			.filter((group) => !group.deletedAt && Number(group.ownerId ?? group.owner_id) === Number(userId))
@@ -2708,6 +2788,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async getGroupMembership(groupId, userId) {
 		return this._cloneGroupMembership(this.groupMemberships.get(this._groupMemberKey(groupId, userId)) || null);
+	}
+
+	async getGroupMembershipStatesForUser(userId, groupIds) {
+		const states = new Map();
+		for (const groupId of [...new Set((groupIds || []).map(String).filter(Boolean))]) {
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, userId));
+			if (!membership) continue;
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			states.set(groupId, {
+				membership: this._cloneGroupMembership(membership),
+				role: role && role.groupId === groupId ? this._cloneGroupRole(role) : null,
+			});
+		}
+		return states;
 	}
 
 	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
@@ -2863,7 +2957,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const q = String(query || '').trim().toLowerCase();
 		if (!q && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const activeGroupIds = new Set((this.groupIdsByUser.get(Number(userId)) || new Set()).values());
+		const mutedIds = this.userMutes.get(Number(userId));
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
+			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
 			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		// 他アダプタと同じく新しい順で窓を切る。
@@ -3868,13 +3964,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return recorded;
 		}
 
-		async addRawImpressions(postIds) {
-			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
-				const post = this.posts.get(postId);
-				if (!post) continue;
-				post.impression_raw_count = (Number(post.impression_raw_count) || 0) + 1;
+		async addRawImpressions(postIds, counts = null) {
+			const seen = new Set();
+			(postIds || []).forEach((postId, index) => {
+				const id = Number(postId);
+				if (!Number.isSafeInteger(id) || seen.has(id)) return;
+				seen.add(id);
+				const post = this.posts.get(id);
+				if (!post) return;
+				const delta = counts ? Math.trunc(Number(counts[index])) : 1;
+				post.impression_raw_count = (Number(post.impression_raw_count) || 0)
+					+ (Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
 				post.impressionRawCount = post.impression_raw_count;
-			}
+			});
 		}
 
 		async getImpressionCounts(postId) {
@@ -4604,10 +4706,188 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const existing = this.dmE2EKeys.get(id);
 		const now = new Date().toISOString();
 		this.dmE2EKeys.set(id, {
+			...existing,
 			public_key: String(publicKey),
 			created_at: existing?.created_at || now,
 			updated_at: now,
 		});
+	}
+
+	async getDmKeyMaterial(userId) {
+		const id = Number(userId);
+		const record = this.dmE2EKeys.get(id);
+		if (!record) return null;
+		return {
+			user_id: id,
+			public_key: record.public_key || null,
+			wrapped_private_key: record.wrapped_private_key || null,
+			salt: record.salt || null,
+			version: Number(record.version || 0),
+			challenge: record.challenge || null,
+			verifier: record.verifier || null,
+			prev_verifier: record.prev_verifier || null,
+			rotation_expires_at: record.rotation_expires_at || null,
+			kdf_params: record.kdf_params || null,
+		};
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		const id = Number(userId);
+		const existing = this.dmE2EKeys.get(id);
+		const now = new Date().toISOString();
+		this.dmE2EKeys.set(id, {
+			...existing,
+			public_key: material.publicKey == null ? (existing?.public_key || null) : String(material.publicKey),
+			wrapped_private_key: String(material.wrappedPrivateKey),
+			salt: String(material.salt),
+			version: Number(existing?.version || 0) + 1,
+			challenge: String(material.challenge),
+			verifier: String(material.verifier),
+			prev_verifier: null,
+			rotation_expires_at: null,
+			kdf_params: material.kdfParams || null,
+			created_at: existing?.created_at || now,
+			updated_at: now,
+		});
+		return Number(existing?.version || 0) + 1;
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		const record = this.dmE2EKeys.get(Number(userId));
+		if (!record) return;
+		if ('challenge' in patch) record.challenge = patch.challenge;
+		if ('verifier' in patch) record.verifier = patch.verifier;
+		if ('prevVerifier' in patch) record.prev_verifier = patch.prevVerifier;
+		if ('rotationExpiresAt' in patch) record.rotation_expires_at = patch.rotationExpiresAt;
+		record.updated_at = new Date().toISOString();
+	}
+
+	_dmUnlockStateRecord(userId, sessionHash) {
+		const key = `${Number(userId)}:${String(sessionHash)}`;
+		if (!this.dmE2ESessionState.has(key)) {
+			this.dmE2ESessionState.set(key, {
+				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0,
+			});
+		}
+		return this.dmE2ESessionState.get(key);
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		const record = this.dmE2ESessionState.get(`${Number(userId)}:${String(sessionHash)}`);
+		return record ? { ...record } : null;
+	}
+
+	async getDmKeyProofState(userId, sessionHash) {
+		const record = this.dmE2EKeys.get(Number(userId));
+		const state = this.dmE2ESessionState.get(`${Number(userId)}:${String(sessionHash)}`);
+		return {
+			configured: Boolean(record?.wrapped_private_key),
+			version: Number(record?.version || 0),
+			proved_version: Number(state?.proved_version || 0),
+		};
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.pending_verifier = pending_verifier == null ? null : String(pending_verifier);
+		record.pending_expires_at = expiresAt;
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.failures += 1;
+		if (record.failures >= Number(maxFailures)) record.locked = true;
+		return { failures: record.failures, locked: record.locked };
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash = null) {
+		for (const [key, record] of this.dmE2ESessionState.entries()) {
+			if (!key.startsWith(`${Number(userId)}:`)) continue;
+			if (sessionHash != null && key !== `${Number(userId)}:${String(sessionHash)}`) continue;
+			record.failures = 0;
+			record.locked = false;
+		}
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.proved_version = Number(version);
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		const id = String(dmId);
+		const versions = new Map();
+		for (const record of this.dmConversationKeys.values()) {
+			if (record.dm_id !== id) continue;
+			if (!versions.has(record.version)) versions.set(record.version, []);
+			versions.get(record.version).push({ user_id: record.user_id, recipient_public_key: record.recipient_public_key || '' });
+		}
+		const versionList = [...versions.entries()]
+			.sort((a, b) => a[0] - b[0])
+			.map(([version, members]) => ({ version, members }));
+		const currentVersion = versionList.length ? versionList[versionList.length - 1].version : 0;
+		let mine = null;
+		if (currentVersion > 0) {
+			const record = this.dmConversationKeys.get(`${id}:${currentVersion}:${Number(userId)}`);
+			if (record) {
+				mine = { version: record.version, wrapped_key: record.wrapped_key, wrapper_public_key: record.wrapper_public_key };
+			}
+		}
+		return { current_version: currentVersion, versions: versionList, mine };
+	}
+
+	async getDmConversationKeyCurrent(dmId) {
+		const id = String(dmId);
+		let currentVersion = 0;
+		let memberIds = [];
+		for (const record of this.dmConversationKeys.values()) {
+			if (record.dm_id !== id) continue;
+			if (record.version > currentVersion) {
+				currentVersion = record.version;
+				memberIds = [record.user_id];
+			} else if (record.version === currentVersion) {
+				memberIds.push(record.user_id);
+			}
+		}
+		memberIds.sort((a, b) => a - b);
+		return { current_version: currentVersion, member_ids: memberIds };
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		const record = this.dmConversationKeys.get(`${String(dmId)}:${Number(version)}:${Number(userId)}`);
+		if (!record) return null;
+		return { version: record.version, wrapped_key: record.wrapped_key, wrapper_public_key: record.wrapper_public_key };
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options = {}) {
+		const id = String(dmId);
+		const ver = Number(version);
+		const versionKey = `${id}:${ver}`;
+		if (options.createVersion) {
+			if (this.dmConversationKeyVersions.has(versionKey)) return false;
+			this.dmConversationKeyVersions.add(versionKey);
+		}
+		const now = new Date().toISOString();
+		let created = false;
+		for (const entry of entries) {
+			const key = `${id}:${ver}:${Number(entry.userId)}`;
+			if (this.dmConversationKeys.has(key)) continue;
+			this.dmConversationKeys.set(key, {
+				dm_id: id,
+				version: ver,
+				user_id: Number(entry.userId),
+				wrapped_key: String(entry.wrappedKey),
+				wrapper_public_key: String(entry.wrapperPublicKey),
+				recipient_public_key: String(entry.recipientPublicKey || ''),
+				created_at: now,
+			});
+			created = true;
+		}
+		return created;
 	}
 
 	async toggleFollow(followerId, followingId) {
@@ -4669,6 +4949,45 @@ class InMemoryAdapter extends DatabaseAdapter {
 			blocked: !isBlocked,
 			block: user.block,
 		};
+	}
+
+	async toggleMute(userId, targetUserId) {
+		const uid = Number(userId);
+		const tid = Number(targetUserId);
+		if (!Number.isInteger(uid) || !Number.isInteger(tid) || uid <= 0 || tid <= 0) {
+			throw Object.assign(new Error('Invalid user ID'), { statusCode: 400 });
+		}
+		if (uid === tid) {
+			throw Object.assign(new Error('Cannot mute yourself'), { statusCode: 400 });
+		}
+		if (!this.users.has(uid)) {
+			throw Object.assign(new Error('User not found'), { statusCode: 400 });
+		}
+		if (!this.userMutes.has(uid)) this.userMutes.set(uid, new Set());
+		const muted = this.userMutes.get(uid);
+		const isMuted = muted.has(tid);
+		if (isMuted) muted.delete(tid);
+		else muted.add(tid);
+		return {
+			muted: !isMuted,
+			mute: [...muted].sort((a, b) => a - b),
+		};
+	}
+
+	async getMuteIds(userId) {
+		return [...(this.userMutes.get(Number(userId)) || [])].sort((a, b) => a - b);
+	}
+
+	async findMutedTargetIds(userId, targetIds) {
+		const muted = this.userMutes.get(Number(userId));
+		if (!muted || muted.size === 0) return [];
+		return [...new Set((targetIds || []).map(Number).filter((id) => muted.has(id)))];
+	}
+
+	async findMuterIds(targetId, candidateIds) {
+		const tid = Number(targetId);
+		return [...new Set((candidateIds || []).map(Number))]
+			.filter((id) => this.userMutes.get(id)?.has(tid));
 	}
 
 	async isFollowing(followerId, followingId) {
@@ -5172,6 +5491,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 			let notifications = this.notifications.get(Number(userId)) || [];
+			// ミュートした相手起因の通知は表示しない。
+			const mutedIds = this.userMutes.get(Number(userId));
+			if (mutedIds && mutedIds.size > 0) {
+				notifications = notifications.filter((notification) =>
+					!mutedIds.has(Number(notification.fromUserId ?? notification.from_user_id)));
+			}
 			const types = Array.isArray(filters?.types) && filters.types.length ? new Set(filters.types) : null;
 			const fromUserIds = Array.isArray(filters?.fromUserIds) && filters.fromUserIds.length
 				? new Set(filters.fromUserIds.map(Number))
@@ -5277,7 +5602,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async getUnreadNotificationCount(userId) {
-			return this.unreadNotificationCounts.get(Number(userId)) || 0;
+			const mutedIds = this.userMutes.get(Number(userId));
+			if (!mutedIds || mutedIds.size === 0) {
+				return this.unreadNotificationCounts.get(Number(userId)) || 0;
+			}
+			return (this.notifications.get(Number(userId)) || [])
+				.filter((notification) => !notification.read
+					&& !mutedIds.has(Number(notification.fromUserId ?? notification.from_user_id)))
+				.length;
 		}
 
 		_copyModerationReport(report) {
@@ -5533,6 +5865,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async countPushSubscriptions(userId) {
 		return this.pushSubscriptions.get(Number(userId))?.size || 0;
+	}
+
+	async hasPushSubscription(userId, endpoint) {
+		return this.pushSubscriptions.get(Number(userId))?.has(String(endpoint)) || false;
 	}
 
 	async deletePushSubscription(userId, endpoint) {
@@ -6256,6 +6592,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 						if (Number.isInteger(normalizedId)) blockedAuthors.add(normalizedId);
 					}
 				}
+				// ミュート著者もおすすめ候補から除く。
+				for (const id of this.userMutes.get(normalizedViewerId) || []) {
+					blockedAuthors.add(id);
+				}
 			}
 
 			const ageActive = isAgeFeaturesActive(config.autoMod);
@@ -6535,12 +6875,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
 
 			const clusters = [];
+			const clusterNormLens = [];
+			const normLenOf = (value) => String(value || '').trim().toLowerCase().replace(/^[#＃]/, '').length;
 			for (const [tag, users] of sorted) {
+				const tagNormLen = normLenOf(tag);
 				let merged = false;
-				for (const cluster of clusters) {
+				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
+					const cluster = clusters[clusterIndex];
 					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
 					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
 					if (isBothHashtags || isBothNonHashtags) {
+						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
+						const repNormLen = clusterNormLens[clusterIndex];
+						const minLen = Math.min(repNormLen, tagNormLen);
+						const maxLen = Math.max(repNormLen, tagNormLen);
+						if (minLen / maxLen <= threshold
+							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
+							continue;
+						}
 						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
 							for (const u of users) cluster.users.add(u);
 							merged = true;
@@ -6550,6 +6902,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				if (!merged) {
 					clusters.push({ representative: tag, users: new Set(users) });
+					clusterNormLens.push(tagNormLen);
 				}
 			}
 
@@ -6704,6 +7057,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		this.followingIdsByUser.delete(normalizedUserId);
 		this.followerIdsByUser.delete(normalizedUserId);
+		this.userMutes.delete(normalizedUserId);
+		for (const mutedIds of this.userMutes.values()) mutedIds.delete(normalizedUserId);
 		for (const candidate of this.users.values()) {
 			candidate.block = normalizeBlockList((candidate.block || []).filter((id) => Number(id) !== normalizedUserId), candidate.id);
 		}
@@ -6725,6 +7080,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.botTokens.forEach((token, id) => { if (Number(token.userId) === normalizedUserId) this.botTokens.delete(id); });
 		this.pushSubscriptions.delete(normalizedUserId);
 		this.dmE2EKeys.delete(normalizedUserId);
+		for (const key of [...this.dmE2ESessionState.keys()]) if (key.startsWith(`${normalizedUserId}:`)) this.dmE2ESessionState.delete(key);
+		for (const [key, record] of [...this.dmConversationKeys.entries()]) if (record.user_id === normalizedUserId) this.dmConversationKeys.delete(key);
 		this.likedPostIdsByUser.delete(normalizedUserId);
 		this.starredPostIdsByUser.delete(normalizedUserId);
 		this.postFeedbackByUser.delete(normalizedUserId);

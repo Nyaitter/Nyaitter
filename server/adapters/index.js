@@ -1,7 +1,6 @@
 const config = require('../config');
 const DatabaseAdapter = require('./database/DatabaseAdapter');
 const StorageAdapter = require('./storage/StorageAdapter');
-const InMemoryAdapter = require('./database/InMemoryAdapter');
 
 const LocalStorageAdapter = require('./storage/local/LocalStorageAdapter');
 const ImageNormalizingStorageAdapter = require('./storage/ImageNormalizingStorageAdapter');
@@ -14,6 +13,7 @@ function createDatabaseAdapter() {
 
 	if (type === 'memory' || type === 'inmemory') {
 		console.log('[adapters] Using InMemoryAdapter (開発用)');
+		const InMemoryAdapter = require('./database/InMemoryAdapter');
 		return new InMemoryAdapter();
 	}
 
@@ -33,6 +33,7 @@ function createDatabaseAdapter() {
 	console.warn(
 		`[adapters] Unknown database adapter "${type}". Falling back to InMemoryAdapter.`,
 	);
+	const InMemoryAdapter = require('./database/InMemoryAdapter');
 	return new InMemoryAdapter();
 }
 

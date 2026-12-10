@@ -418,3 +418,114 @@ test('割当スイープは1件の失敗で止まらず、後続の報告が割�
   assert.equal(assigned.length, 1);
   assert.equal(Number(assigned[0].id), 2);
 });
+
+test('報告時点のアタッチメントを複製し、元ポストの編集・削除後も保持する', async () => {
+  const { db, author, reporter } = await setup();
+  const files = new Map([[`attachments/${author.id}/photo.png`, Buffer.from('image-bytes')]]);
+  const storage = {
+    async copy(sourceKey, destinationKey) {
+      if (!files.has(sourceKey)) throw new Error('missing');
+      files.set(destinationKey, Buffer.from(files.get(sourceKey)));
+      return { key: destinationKey, url: `/uploads/${destinationKey}` };
+    },
+    async delete(key) { files.delete(key); },
+    async deleteMany(keys) { for (const key of keys) files.delete(key); },
+  };
+  const service = new ModerationReportService({ dbAdapter: db, storageAdapter: storage });
+  const post = await db.createPost({
+    userId: author.id,
+    content: '画像付きポスト',
+    attachments: [{ id: 'att1', key: `attachments/${author.id}/photo.png`, type: 'image', name: 'photo.png', width: 10, height: 10 }],
+  });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '画像を確認してください',
+  });
+  const copied = report.targetSnapshot.post.attachments[0];
+  assert.match(copied.key, /^moderation-reports\//);
+  assert.equal(report.targetSnapshot.post.userid, author.id);
+  assert.equal(report.targetSnapshot.post.created_at, report.targetSnapshot.post.createdAt);
+  assert.equal(report.targetSnapshot.post.author.id, author.id);
+
+  await db.updatePost(post.id, { content: '編集後', attachments: [] });
+  files.delete(`attachments/${author.id}/photo.png`);
+  await db.adminDeletePost(post.id);
+
+  const stored = await service.getReportById(report.id);
+  assert.equal(stored.targetSnapshot.post.content, '画像付きポスト');
+  assert.equal(stored.targetSnapshot.post.attachments[0].key, copied.key);
+  assert.equal(files.get(copied.key).toString(), 'image-bytes');
+});
+
+test('自分のポストは既存の報告へ相乗りしても報告できない', async () => {
+  const { db, service, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  await assert.rejects(
+    service.createReport({
+      reporterUserId: author.id,
+      targetKind: 'post',
+      targetId: post.id,
+      description: '自分のポストです',
+    }),
+    /自分のポストは報告できません/,
+  );
+  const stored = await service.getReportById(report.id);
+  assert.deepEqual(
+    (stored.targetSnapshot.reports || []).map((entry) => entry.reporter_id),
+    [reporter.id],
+  );
+});
+
+test('グループモデレーターの取得は一括取得で済み、凍結中は除かれる', async () => {
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const db = {
+    async getGroupById() { return { id: 'g1' }; },
+    async getGroupMemberIdsWithPermission() { return [11, 12, 13]; },
+    async getUsersByIds(ids) {
+      batchCalls += 1;
+      return ids.map((id) => ({ id, freeze: id === 12 }));
+    },
+    async getUserById(id) { singleCalls += 1; return { id }; },
+  };
+  const service = new ModerationReportService({ dbAdapter: db });
+  assert.deepEqual(await service._groupModeratorIds('g1'), [11, 13]);
+  assert.equal(batchCalls, 1);
+  assert.equal(singleCalls, 0);
+});
+
+test('割当スイープは同一グループのモデレーターと負荷を繰り返し取得しない', async () => {
+  const counts = { group: 0, members: 0, users: 0, loads: 0 };
+  const reports = [1, 2, 3].map((id) => ({
+    id, status: 'pending', targetSnapshot: { post: { groupId: 'g1' } },
+  }));
+  const db = {
+    async getModerationAdminWorkloads() { return []; },
+    async getUnassignedModerationReports() { return reports; },
+    async getOverdueModerationReports() { return []; },
+    async getGroupById() { counts.group += 1; return { id: 'g1' }; },
+    async getGroupMemberIdsWithPermission() { counts.members += 1; return [11, 12]; },
+    async getUsersByIds(ids) { counts.users += 1; return ids.map((id) => ({ id })); },
+    async countModerationReportsForAdmin() { counts.loads += 1; return 0; },
+    async assignModerationReport(id, assignment) {
+      return { id, status: 'assigned', assignedAdminId: assignment.adminId };
+    },
+    async createNotification(data) { return data; },
+    async createModLog() { return null; },
+  };
+  const service = new ModerationReportService({ dbAdapter: db });
+  const assigned = await service.runAssignmentSweep();
+  assert.equal(assigned.length, 3);
+  // 負荷は割当のたびにローカル加算されるため、3件は2人に2対1で分散する。
+  const perAdmin = [11, 12].map((id) => assigned.filter((report) => report.assignedAdminId === id).length);
+  assert.deepEqual(perAdmin.sort(), [1, 2]);
+  assert.deepEqual(counts, { group: 1, members: 1, users: 1, loads: 2 });
+});

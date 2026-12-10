@@ -28,8 +28,14 @@ router.get({
 
 	try {
 		const parsed = new URL(rawUrl);
+		// 埋め込みHTMLのリンク先は要求URLをそのまま使わず、このインスタンスの
+		// 正規URLで組み立てる。受け付けるURLも http(s) で認証情報のないものだけにする。
+		if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+			return res.status(400).json({ error: 'Invalid url' });
+		}
 		const db = req.app.locals.dbAdapter;
 		const publicUrl = getPublicUrl(req);
+		const baseUrl = publicUrl.replace(/\/+$/, '');
 		const entity = parseEmbedTarget(rawUrl);
 		if (entity) {
 			if (entity.kind === 'group') {
@@ -38,7 +44,7 @@ router.get({
 				return res.json(generateGroupOembedJson({
 					group,
 					publicUrl,
-					groupUrl: rawUrl,
+					groupUrl: `${baseUrl}/#group/${encodeURIComponent(String(group.id ?? entity.id))}`,
 				}));
 			}
 			const result = await getPublicStage(db, entity.id);
@@ -47,7 +53,7 @@ router.get({
 				stage: result.stage,
 				host: result.host,
 				publicUrl,
-				stageUrl: rawUrl,
+				stageUrl: `${baseUrl}/#stage/${encodeURIComponent(String(result.stage.id ?? entity.id))}`,
 			}));
 		}
 
@@ -78,7 +84,7 @@ router.get({
 			post,
 			author,
 			publicUrl,
-			postUrl: rawUrl,
+			postUrl: `${baseUrl}/posts/${post.id}`,
 		});
 
 		res.json(oembedData);

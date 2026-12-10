@@ -13,11 +13,11 @@ function mockReq({ remoteAddress, headers = {}, ip = null }) {
 
 test('公開アドレスからの直接接続では cf-connecting-ip を採用しない', () => {
   const req = mockReq({
-    remoteAddress: '203.0.113.77',
+    remoteAddress: '1.2.3.4',
     headers: { 'cf-connecting-ip': '198.51.100.9' },
-    ip: '203.0.113.77',
+    ip: '1.2.3.4',
   });
-  assert.equal(getClientIp(req), '203.0.113.77');
+  assert.equal(getClientIp(req), '1.2.3.4');
 });
 
 test('Cloudflare レンジからの接続では cf-connecting-ip を採用する', () => {
@@ -120,4 +120,32 @@ test('ストアが上限を超えて溜まっても、新規キーの処理は�
     elapsedMs < 30,
     `新規キー ${trials} 件の処理に ${elapsedMs.toFixed(1)}ms かかった (ストア走査が残っている可能性)`,
   );
+});
+
+test('同じ IPv6 アドレスの表記ゆれは同じキーに正規化される', () => {
+  const variants = [
+    '2001:db8::5',
+    '2001:0DB8:0000:0000:0000:0000:0000:0005',
+    '2001:db8:0:0:0:0:0:5',
+  ];
+  const results = variants.map((value) => getClientIp(mockReq({
+    remoteAddress: '127.0.0.1',
+    headers: { 'cf-connecting-ip': value },
+    ip: '127.0.0.1',
+  })));
+  assert.deepEqual([...new Set(results)], ['2001:db8::5']);
+});
+
+test('IP でない cf-connecting-ip は採用せず接続元を使う', () => {
+  const req = mockReq({
+    remoteAddress: '127.0.0.1',
+    headers: { 'cf-connecting-ip': 'not-an-ip-1' },
+    ip: '127.0.0.1',
+  });
+  assert.equal(getClientIp(req), '127.0.0.1');
+});
+
+test('IPv4-mapped IPv6 の接続元は IPv4 表記に正規化される', () => {
+  const req = mockReq({ remoteAddress: '::ffff:203.0.113.77', headers: {}, ip: '::ffff:203.0.113.77' });
+  assert.equal(getClientIp(req), '203.0.113.77');
 });

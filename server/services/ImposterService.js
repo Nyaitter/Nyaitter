@@ -184,7 +184,7 @@ async function listAccessibleImpostersForOperators(db, operatorIds) {
   }
 
   for (const operatorId of normalizedOperatorIds) {
-    const operatorUser = operatorMap.get(operatorId) || await db.getUserById(operatorId);
+    const operatorUser = operatorMap.get(operatorId);
     const operatorMetadata = getImposterMetadata(operatorUser);
     const effectiveParentId = operatorMetadata?.parent_id || operatorId;
     const accessible = [];

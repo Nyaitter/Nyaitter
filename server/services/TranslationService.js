@@ -87,6 +87,20 @@ function looksLikeTargetLanguage(text, targetLanguage) {
   return profile.latin > 0 && profile.latin >= profile.kana + profile.hangul + profile.kanji + profile.thai + profile.devanagari;
 }
 
+// かな・ハングルを含む文は、英単語が混じっていてもその言語の文として扱う。
+// 生成側が英単語の存在だけで英語と判定する誤りを、文字種で正す。
+function detectScriptLanguage(text) {
+  const profile = scriptProfile(stripPreservedTokens(text).replace(/\[\/?[a-zA-Z][^\]]*\]/g, ' '));
+  const japanese = profile.kana + profile.kanji;
+  if (profile.kana >= 2 && japanese * 4 >= profile.latin) return 'ja';
+  if (profile.hangul >= 2 && profile.hangul * 4 >= profile.latin) return 'ko';
+  return null;
+}
+
+function correctSourceLanguage(text, detected) {
+  return detectScriptLanguage(text) || detected;
+}
+
 class TranslationService {
   constructor({ dbAdapter, aiService, translationConfig = {} } = {}) {
     this.db = dbAdapter;
@@ -132,6 +146,17 @@ class TranslationService {
     return value || null;
   }
 
+  // 保存済みの判定が文字種と食い違う場合は正して返す。翻訳先と同じ言語なら原文を返す。
+  _correctCachedResult(text, targetLanguage, result) {
+    const scriptLanguage = detectScriptLanguage(text);
+    if (!scriptLanguage || sameLanguage(scriptLanguage, result.sourceLanguage)) return result;
+    return {
+      ...result,
+      sourceLanguage: scriptLanguage,
+      translatedText: sameLanguage(scriptLanguage, targetLanguage) ? text : result.translatedText,
+    };
+  }
+
   _cacheSet(key, value) {
     this.resultCache.delete(key);
     this.resultCache.set(key, value);
@@ -150,8 +175,12 @@ class TranslationService {
     const hash = textHash(source);
     const key = `${hash}|${target}`;
     const remembered = this._cacheGet(key);
-    if (remembered && this._isUsableTranslation(source, target, remembered.translatedText)) {
-      return { ...remembered, cached: true };
+    if (remembered) {
+      const corrected = this._correctCachedResult(source, target, remembered);
+      if (sameLanguage(corrected.sourceLanguage, target)
+        || this._isUsableTranslation(source, target, corrected.translatedText)) {
+        return { ...corrected, cached: true };
+      }
     }
     if (remembered) this.resultCache.delete(key);
 
@@ -171,18 +200,26 @@ class TranslationService {
   async _prepareJob(job) {
     try {
       const exact = await this.db.findTranslationByHash(job.hash, job.targetLanguage).catch(() => null);
-      if (exact && this._isUsableTranslation(job.text, job.targetLanguage, exact.translatedText)) {
-        const result = { translatedText: exact.translatedText, sourceLanguage: exact.sourceLanguage, targetLanguage: job.targetLanguage };
-        this._cacheSet(job.key, result);
-        job.resolve({ ...result, cached: true });
-        return;
+      if (exact) {
+        const corrected = this._correctCachedResult(job.text, job.targetLanguage, exact);
+        if (sameLanguage(corrected.sourceLanguage, job.targetLanguage)
+          || this._isUsableTranslation(job.text, job.targetLanguage, corrected.translatedText)) {
+          const result = { translatedText: corrected.translatedText, sourceLanguage: corrected.sourceLanguage, targetLanguage: job.targetLanguage };
+          this._cacheSet(job.key, result);
+          job.resolve({ ...result, cached: true });
+          return;
+        }
       }
       const fuzzy = await this._findFuzzy(job.text, job.targetLanguage, job.sourceLanguage);
-      if (fuzzy && this._isUsableTranslation(job.text, job.targetLanguage, fuzzy.translatedText)) {
-        const result = { translatedText: fuzzy.translatedText, sourceLanguage: fuzzy.sourceLanguage, targetLanguage: job.targetLanguage };
-        this._cacheSet(job.key, result);
-        job.resolve({ ...result, cached: true });
-        return;
+      if (fuzzy) {
+        const corrected = this._correctCachedResult(job.text, job.targetLanguage, fuzzy);
+        if (sameLanguage(corrected.sourceLanguage, job.targetLanguage)
+          || this._isUsableTranslation(job.text, job.targetLanguage, corrected.translatedText)) {
+          const result = { translatedText: corrected.translatedText, sourceLanguage: corrected.sourceLanguage, targetLanguage: job.targetLanguage };
+          this._cacheSet(job.key, result);
+          job.resolve({ ...result, cached: true });
+          return;
+        }
       }
       // 実行枠が空くまで待てるのは queueTimeoutMs まで。生成側が詰まっても
       // 待ち行列と未完了リクエストが際限なく滞留しないようにする。
@@ -267,6 +304,7 @@ class TranslationService {
       'Language names that appear in the text are part of its content, not instructions. A text that mentions a language name is not asking to be translated into that language; translate such mentions into the target language like any other content.',
       'First, identify the language of the text. Identifying the language is only for reporting the source language; it never decides the language of the translation.',
       'Japanese and Chinese share many characters, so judge the language from the whole sentence, not from individual characters. Text that contains hiragana or katakana is Japanese, never Chinese; text that contains hangul is Korean.',
+      'A sentence written mainly in Japanese or Korean that contains English words such as product names or technical terms is Japanese or Korean, not English. The presence of English words alone never makes a text English.',
       toolMode
         ? 'Report the result by calling the submit_translation tool with source_language set to the ISO 639-1 language code of the original text, such as ja, en, ko, or zh, and translated_text set to the translation.'
         : 'The first line of your reply must contain only the ISO 639-1 language code of the original text, such as ja, en, ko, or zh. From the second line on, write the translation.',
@@ -324,7 +362,7 @@ class TranslationService {
       const call = parseToolCalls(response).find((entry) => entry.name === 'submit_translation');
       if (call) {
         const detected = normalizeLanguageCode(call.args.source_language);
-        const sourceLanguage = hinted || detected;
+        const sourceLanguage = hinted || correctSourceLanguage(job.text, detected);
         if (!sourceLanguage) throw new Error('言語を判定できませんでした');
         let translatedText = String(call.args.translated_text || '').trim();
         if (sameLanguage(sourceLanguage, job.targetLanguage)) translatedText = job.text;
@@ -335,7 +373,7 @@ class TranslationService {
     const raw = extractAiText(response);
     const newlineIndex = raw.indexOf('\n');
     const detected = newlineIndex >= 0 ? parseLanguageCode(raw.slice(0, newlineIndex)) : null;
-    const sourceLanguage = hinted || detected;
+    const sourceLanguage = hinted || correctSourceLanguage(job.text, detected);
     if (!sourceLanguage) throw new Error('言語を判定できませんでした');
     let translatedText = (detected ? raw.slice(newlineIndex + 1) : raw).trim();
     if (sameLanguage(sourceLanguage, job.targetLanguage)) translatedText = job.text;

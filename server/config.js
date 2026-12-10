@@ -508,6 +508,13 @@ const config = {
       5,
       0,
     ),
+    imposterMembersPerImposter: exactIntegerSetting(
+      'imposter members per imposter',
+      ['NYAITTER_LIMIT_IMPOSTER_MEMBERS_PER_IMPOSTER'],
+      ['limits.imposterMembersPerImposter'],
+      100,
+      0,
+    ),
     groupMaxCreatedPerUser: exactIntegerSetting(
       'groups created per user',
       ['NYAITTER_GROUP_MAX_CREATED_PER_USER'],
@@ -563,6 +570,13 @@ const config = {
       ['limits.groupMaxMembersPerGroup'],
       0,
       0,
+    ),
+    groupMaxRolesPerGroup: exactIntegerSetting(
+      'group roles per group',
+      ['NYAITTER_GROUP_MAX_ROLES_PER_GROUP'],
+      ['limits.groupMaxRolesPerGroup'],
+      100,
+      2,
     ),
     userSearchPageSize: rangeSetting(
       'user search page size',
@@ -697,6 +711,13 @@ const config = {
       100,
       2,
     ),
+    connectMaxParticipantsTotal: exactIntegerSetting(
+      'connect instance max participant records including invitees',
+      ['NYAITTER_LIMIT_CONNECT_MAX_PARTICIPANTS_TOTAL'],
+      ['limits.connectMaxParticipantsTotal'],
+      1000,
+      2,
+    ),
     connectTagLength: exactIntegerSetting(
       'connect instance tag length',
       ['NYAITTER_LIMIT_CONNECT_TAG_LENGTH'],
@@ -744,6 +765,41 @@ const config = {
       ['NYAITTER_LIMIT_DM_REPLY_TO_LENGTH'],
       ['limits.dmReplyToLength'],
       256,
+      1,
+    ),
+    dmTitleLength: exactIntegerSetting(
+      'DM title length',
+      ['NYAITTER_LIMIT_DM_TITLE_LENGTH'],
+      ['limits.dmTitleLength'],
+      100,
+      1,
+    ),
+    dmMaxMembers: exactIntegerSetting(
+      'DM max members',
+      ['NYAITTER_LIMIT_DM_MAX_MEMBERS'],
+      ['limits.dmMaxMembers'],
+      100,
+      2,
+    ),
+    postAttachmentsPerPost: exactIntegerSetting(
+      'post attachments per post',
+      ['NYAITTER_LIMIT_POST_ATTACHMENTS_PER_POST'],
+      ['limits.postAttachmentsPerPost'],
+      50,
+      1,
+    ),
+    pollMaxOptions: exactIntegerSetting(
+      'poll max options',
+      ['NYAITTER_LIMIT_POLL_MAX_OPTIONS'],
+      ['limits.pollMaxOptions'],
+      50,
+      2,
+    ),
+    pushSubscriptionsPerUser: exactIntegerSetting(
+      'push subscriptions per user',
+      ['NYAITTER_LIMIT_PUSH_SUBSCRIPTIONS_PER_USER'],
+      ['limits.pushSubscriptionsPerUser'],
+      20,
       1,
     ),
     dmE2ePublicKeyLength: rangeSetting(
@@ -843,6 +899,13 @@ const config = {
       ['limits.guestCallSessionTtlMs'],
       '720min',
     ),
+    userSettingsBytes: exactIntegerSetting(
+      'user settings bytes',
+      ['NYAITTER_LIMIT_USER_SETTINGS_BYTES'],
+      ['limits.userSettingsBytes'],
+      262144,
+      1024,
+    ),
   },
 
   cache: {
@@ -912,8 +975,7 @@ const config = {
   },
 
   dm: {
-    // 一時的に既定で無効。DM_E2E_ENABLED=true で明示的に再有効化できる。
-    e2eEnabled: envBoolean('DM_E2E_ENABLED', get('dm.e2eEnabled', false)),
+    e2eEnabled: envBoolean('DM_E2E_ENABLED', get('dm.e2eEnabled', true)),
   },
 
   imageUpload: get('imageUpload', {}),

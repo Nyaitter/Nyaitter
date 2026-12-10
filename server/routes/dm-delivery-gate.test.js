@@ -1,0 +1,192 @@
+'use strict';
+
+// DMのリアルタイム配信が、キーコード未設定・未確認のセッションへ
+// 平文の本文を届けないことのテスト。
+
+const assert = require('node:assert/strict');
+const { test, before, after } = require('node:test');
+const express = require('express');
+const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const SessionManager = require('../services/auth/SessionManager');
+const ConnectionManager = require('../services/realtime/ConnectionManager');
+const config = require('../config');
+const dmRouter = require('./dm');
+
+const b64 = (char, length) => char.repeat(length);
+const material = (seed) => ({
+  public_key: b64(seed, 100),
+  wrapped_private_key: b64(seed.toLowerCase(), 120),
+  salt: b64('s', 22),
+  challenge: b64(seed.toLowerCase(), 80),
+  kdf_params: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 1200000 },
+});
+
+let server;
+let base;
+let db;
+let realtime;
+let aliceId;
+let bobId;
+let carolId;
+let aliceToken;
+let bobToken;
+let bobSecondToken;
+let carolToken;
+
+function fakeSocket() {
+  const received = [];
+  return {
+    readyState: 1,
+    bufferedAmount: 0,
+    received,
+    on() {},
+    send(data) { received.push(JSON.parse(data)); },
+    close() {},
+    terminate() {},
+  };
+}
+
+const dmMessages = (socket) => socket.received.filter((event) => event.type === 'dm_message');
+
+before(async () => {
+  config.dm.e2eEnabled = true;
+  db = new InMemoryAdapter();
+  const alice = await db.createUser({ scid: 'alice_user', name: 'Alice', auth_provider: 'scratch' });
+  const bob = await db.createUser({ scid: 'bob_user', name: 'Bob', auth_provider: 'scratch' });
+  const carol = await db.createUser({ scid: 'carol_user', name: 'Carol', auth_provider: 'scratch' });
+  aliceId = alice.id;
+  bobId = bob.id;
+  carolId = carol.id;
+  const sessions = new SessionManager({ dbAdapter: db });
+  aliceToken = (await sessions.createSession(aliceId, {})).token;
+  bobToken = (await sessions.createSession(bobId, {})).token;
+  bobSecondToken = (await sessions.createSession(bobId, {})).token;
+  carolToken = (await sessions.createSession(carolId, {})).token;
+
+  realtime = new ConnectionManager();
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.locals.realtime = realtime;
+  app.use('/dm', dmRouter);
+  server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  base = `http://127.0.0.1:${server.address().port}`;
+
+  // Alice と Bob はキーコードを設定済み。設定したセッションだけが証明済みになる。
+  for (const [token, seed] of [[aliceToken, 'A'], [bobToken, 'B']]) {
+    const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
+    assert.equal(issued.status, 200);
+    const setup = await call('POST', '/dm/keys/setup', token, material(seed));
+    assert.equal(setup.status, 200);
+  }
+});
+
+after(() => server.close());
+
+async function call(method, path, token, body) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, data };
+}
+
+test('平文メッセージは証明済みセッションとBot接続にだけ届く', async () => {
+  const dm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, bobId, carolId],
+    accepted: [aliceId, bobId, carolId],
+    title: 'delivery-gate',
+  });
+  const bobProvedSocket = fakeSocket();
+  const bobUnprovedSocket = fakeSocket();
+  const bobBotSocket = fakeSocket();
+  const carolSocket = fakeSocket();
+  realtime.register(bobId, bobProvedSocket, SessionManager.hashToken(bobToken));
+  realtime.register(bobId, bobUnprovedSocket, SessionManager.hashToken(bobSecondToken));
+  realtime.register(bobId, bobBotSocket, 'bot:1');
+  realtime.register(carolId, carolSocket, SessionManager.hashToken(carolToken));
+
+  const sent = await call('POST', `/dm/${dm.id}/messages`, aliceToken, {
+    message: { type: 'user', content: '平文の秘密' },
+  });
+  assert.equal(sent.status, 201);
+
+  assert.equal(dmMessages(bobProvedSocket).length, 1);
+  assert.equal(dmMessages(bobProvedSocket)[0].message.content, '平文の秘密');
+  assert.equal(dmMessages(bobUnprovedSocket).length, 0);
+  assert.equal(dmMessages(carolSocket).length, 0);
+  assert.equal(dmMessages(bobBotSocket).length, 1);
+
+  // 編集の配信も同じ判定を通る
+  const edited = await call('PATCH', `/dm/${dm.id}/messages/${sent.data.message.id}`, aliceToken, {
+    content: '編集後の秘密',
+  });
+  assert.equal(edited.status, 200);
+  const edits = (socket) => socket.received.filter((event) => event.type === 'dm_message_edited');
+  assert.equal(edits(bobProvedSocket).length, 1);
+  assert.equal(edits(bobUnprovedSocket).length, 0);
+  assert.equal(edits(carolSocket).length, 0);
+});
+
+test('暗号化メッセージは未確認セッションにもそのまま届く', async () => {
+  const dm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, bobId],
+    accepted: [aliceId, bobId],
+    title: 'delivery-gate-e2e',
+  });
+  const entry = (userId) => ({
+    user_id: userId,
+    wrapped_key: b64('w', 80),
+    wrapper_public_key: b64('W', 100),
+    recipient_public_key: b64('R', 100),
+  });
+  const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
+    version: 1,
+    entries: [entry(aliceId), entry(bobId)],
+  });
+  assert.equal(created.status, 200);
+
+  const bobUnprovedSocket = fakeSocket();
+  realtime.register(bobId, bobUnprovedSocket, SessionManager.hashToken(bobSecondToken));
+
+  const sent = await call('POST', `/dm/${dm.id}/messages`, aliceToken, {
+    message: {
+      type: 'user',
+      content: '',
+      e2e: { v: 2, kv: 1, iv: b64('i', 16), data: b64('d', 100) },
+    },
+  });
+  assert.equal(sent.status, 201);
+  assert.equal(dmMessages(bobUnprovedSocket).length, 1);
+  assert.equal(dmMessages(bobUnprovedSocket)[0].message.content, '');
+  assert.ok(dmMessages(bobUnprovedSocket)[0].message.e2e);
+});
+
+test('暗号化が無効な間は平文も全セッションに届く', async () => {
+  const dm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, carolId],
+    accepted: [aliceId, carolId],
+    title: 'delivery-gate-disabled',
+  });
+  const carolSocket = fakeSocket();
+  realtime.register(carolId, carolSocket, SessionManager.hashToken(carolToken));
+
+  config.dm.e2eEnabled = false;
+  try {
+    const sent = await call('POST', `/dm/${dm.id}/messages`, aliceToken, {
+      message: { type: 'user', content: '無効時の平文' },
+    });
+    assert.equal(sent.status, 201);
+  } finally {
+    config.dm.e2eEnabled = true;
+  }
+  assert.equal(dmMessages(carolSocket).length, 1);
+  assert.equal(dmMessages(carolSocket)[0].message.content, '無効時の平文');
+});

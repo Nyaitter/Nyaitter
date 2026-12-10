@@ -20,6 +20,10 @@ class DatabaseAdapter {
 	async createHubTheme() { throw new Error('createHubTheme not implemented'); }
 	async updateHubTheme() { throw new Error('updateHubTheme not implemented'); }
 	async deleteHubTheme() { throw new Error('deleteHubTheme not implemented'); }
+	async getHubPocketSetIds() { throw new Error('getHubPocketSetIds not implemented'); }
+	async addHubPocketSets() { throw new Error('addHubPocketSets not implemented'); }
+	async removeHubPocketSet() { throw new Error('removeHubPocketSet not implemented'); }
+	async getHubPocketEmojiSets() { throw new Error('getHubPocketEmojiSets not implemented'); }
 	async getReputationProfile(userId, {excludeScope=null}={}) { throw new Error('getReputationProfile() must be implemented'); }
 	async getTrustBasisProfile(userId, {excludeScope=null}={}) { throw new Error('getTrustBasisProfile() must be implemented'); }
 	async getNoteSelectionKeys(userIds) { throw new Error('getNoteSelectionKeys() must be implemented'); }
@@ -404,7 +408,7 @@ class DatabaseAdapter {
 		return [];
 	}
 
-	async addRawImpressions(postIds) {
+	async addRawImpressions(postIds, counts = null) {
 		return;
 	}
 
@@ -653,6 +657,64 @@ class DatabaseAdapter {
 		throw new Error('setDmPublicKey() must be implemented');
 	}
 
+	async getDmKeyMaterial(userId) {
+		throw new Error('getDmKeyMaterial() must be implemented');
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		throw new Error('setDmKeyMaterial() must be implemented');
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		throw new Error('updateDmKeyChallenge() must be implemented');
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		throw new Error('getDmUnlockState() must be implemented');
+	}
+
+	// 証明済み判定に要る分だけを返す。{ configured, version, proved_version }
+	async getDmKeyProofState(userId, sessionHash) {
+		throw new Error('getDmKeyProofState() must be implemented');
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		throw new Error('setDmPendingVerifier() must be implemented');
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		throw new Error('recordDmUnlockFailure() must be implemented');
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash) {
+		throw new Error('clearDmUnlockFailures() must be implemented');
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		throw new Error('markDmProved() must be implemented');
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		throw new Error('getDmConversationKeyState() must be implemented');
+	}
+
+	// 現在の版と、その版の鍵を持つメンバーだけを返す。{ current_version, member_ids }
+	async getDmConversationKeyCurrent(dmId) {
+		throw new Error('getDmConversationKeyCurrent() must be implemented');
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		throw new Error('getDmConversationKey() must be implemented');
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options) {
+		throw new Error('setDmConversationKeys() must be implemented');
+	}
+
 	
 	async toggleFollow(followerId, followingId) {
 		throw new Error('toggleFollow() must be implemented');
@@ -660,6 +722,26 @@ class DatabaseAdapter {
 
 	async toggleBlock(userId, targetUserId) {
 		throw new Error('toggleBlock() must be implemented');
+	}
+
+	// ミュート状態を切り替え、{ muted, mute } を返す。mute はミュート中IDの昇順一覧。
+	async toggleMute(userId, targetUserId) {
+		throw new Error('toggleMute() must be implemented');
+	}
+
+	// ミュート中ユーザーIDの昇順一覧を返す。
+	async getMuteIds(userId) {
+		throw new Error('getMuteIds() must be implemented');
+	}
+
+	// targetIds のうち userId がミュートしているIDだけを返す。
+	async findMutedTargetIds(userId, targetIds) {
+		throw new Error('findMutedTargetIds() must be implemented');
+	}
+
+	// candidateIds のうち targetId をミュートしているIDだけを返す。
+	async findMuterIds(targetId, candidateIds) {
+		throw new Error('findMuterIds() must be implemented');
 	}
 
 	async isFollowing(followerId, followingId) {
@@ -797,6 +879,10 @@ class DatabaseAdapter {
 
 	async countPushSubscriptions(userId) {
 		throw new Error('countPushSubscriptions() must be implemented');
+	}
+
+	async hasPushSubscription(userId, endpoint) {
+		throw new Error('hasPushSubscription() must be implemented');
 	}
 
 	

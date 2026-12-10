@@ -206,8 +206,10 @@ function normalizeNotificationRecord(notification) {
   } else {
     actorCount = actors.length;
   }
+  const userId = notification.userId ?? notification.user_id ?? null;
   return {
     id: Number(notification.id),
+    userId: Number.isInteger(Number(userId)) && userId != null ? Number(userId) : null,
     type,
     fromUserId: normalizedFromUserId,
     actors,

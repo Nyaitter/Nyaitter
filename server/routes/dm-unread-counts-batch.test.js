@@ -48,8 +48,8 @@ test('unread-counts はブロック判定を一括で行い結果が従来と一
   });
 
   let batchCalls = 0;
-  const origBatch = db.getUsersByIds.bind(db);
-  db.getUsersByIds = async (...args) => { batchCalls += 1; return origBatch(...args); };
+  const origBatch = db.getUsersBlockListsByIds.bind(db);
+  db.getUsersBlockListsByIds = async (...args) => { batchCalls += 1; return origBatch(...args); };
 
   const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
   const server = await startApp(db);

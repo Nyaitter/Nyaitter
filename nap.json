@@ -1,0 +1,16 @@
+{
+  "composition": [
+    {
+      "name": "nyaitter/nyarkdown",
+      "version": "ff842cf9a5bd41c36a1796ac2521ea44ba8b14f5bc273c39fc322c9d6dd86057"
+    },
+    {
+      "name": "nyaxlab/atten.js",
+      "version": "f4242863e1110187b1a5777a74a7f54c115d3b7a11a6b27d297f359855a40e83"
+    }
+  ],
+  "include": [
+    "**"
+  ],
+  "name": "nyaitter-server"
+}

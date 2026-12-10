@@ -15,8 +15,13 @@ require.cache[webpushPath] = {
 };
 
 const PushNotificationService = require('./PushNotificationService');
+const config = require('../config');
 
-function makeService({ activeSession = false, resolveEndpointAgent = async () => ({}) } = {}) {
+function makeService({
+  activeSession = false,
+  resolveEndpointAgent = async () => ({}),
+  proofState = { configured: true, version: 1, proved_version: 1 },
+} = {}) {
   const dbAdapter = {
     async getPushSubscriptions(userId) {
       return [{
@@ -30,6 +35,9 @@ function makeService({ activeSession = false, resolveEndpointAgent = async () =>
       return Number.isInteger(userId) ? { userId } : null;
     },
     async deletePushSubscription() {},
+    async getDmKeyProofState() {
+      return proofState;
+    },
   };
   return new PushNotificationService({
     dbAdapter,
@@ -78,6 +86,32 @@ test('DM push never includes encrypted or empty content', async () => {
     message: { userid: 20, type: 'user', content: '', attachments: [{ id: 'a1' }] },
   });
   assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+});
+
+test('DM push sends the envelope only to a proved session', async () => {
+  const envelope = { v: 2, kv: 3, iv: 'aXY', data: 'Y2lwaGVy' };
+  sent.length = 0;
+  const provedService = makeService();
+  await provedService.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '', e2e: envelope },
+  });
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+  assert.deepEqual(sent[0].payload.dm_e2e, { dm_id: '42', ...envelope });
+
+  sent.length = 0;
+  const unprovedService = makeService({
+    proofState: { configured: true, version: 1, proved_version: 0 },
+  });
+  await unprovedService.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '', e2e: envelope },
+  });
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+  assert.equal(sent[0].payload.dm_e2e, undefined);
+  assert.ok(!JSON.stringify(sent[0].payload).includes(envelope.data));
 });
 
 test('push is skipped for the session that is connected', async () => {
@@ -151,4 +185,52 @@ test('disabled push service sends nothing', async () => {
   });
   assert.equal(result.attempted, 0);
   assert.equal(sent.length, 0);
+});
+
+test('DM push hides the preview from an unproved session', async () => {
+  sent.length = 0;
+  const service = makeService({
+    proofState: { configured: true, version: 1, proved_version: 0 },
+  });
+  const result = await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '秘密の本文' },
+  });
+  assert.equal(result.delivered, 1);
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+});
+
+test('DM push hides the preview when the key code is not set up', async () => {
+  sent.length = 0;
+  const service = makeService({
+    proofState: { configured: false, version: 0, proved_version: 0 },
+  });
+  const result = await service.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '秘密の本文' },
+  });
+  assert.equal(result.delivered, 1);
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+});
+
+test('DM push keeps the preview while E2E is disabled', async () => {
+  sent.length = 0;
+  const service = makeService({
+    proofState: { configured: false, version: 0, proved_version: 0 },
+  });
+  const previous = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = false;
+  try {
+    const result = await service.sendDmMessageToUser(10, {
+      dmId: '42',
+      sender: { id: 20, name: '送信者' },
+      message: { userid: 20, type: 'user', content: 'こんにちは' },
+    });
+    assert.equal(result.delivered, 1);
+    assert.equal(sent[0].payload.body, 'こんにちは');
+  } finally {
+    config.dm.e2eEnabled = previous;
+  }
 });

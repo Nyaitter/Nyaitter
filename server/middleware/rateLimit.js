@@ -76,22 +76,62 @@ function isTrustedProxyPeer(remoteAddress) {
  * 堅牢なIPアドレス抽出ヘルパー
  * プロキシ背後および直接接続から安全にIPを取得
  */
+// 同じアドレスの表記ゆれで制限キーが分かれないよう、IP は正規形に揃える。
+// IP でない値は null を返し、転送ヘッダーとしては採用しない。
+function normalizeIpAddress(value) {
+  if (typeof value !== 'string') return null;
+  let address = value.trim().toLowerCase();
+  if (address.startsWith('::ffff:') && net.isIP(address.slice('::ffff:'.length)) === 4) {
+    address = address.slice('::ffff:'.length);
+  }
+  const family = net.isIP(address);
+  if (family === 4) return address;
+  if (family !== 6) return null;
+  const value128 = ipv6ToBigInt(address);
+  if (value128 === null) return null;
+  const groups = [];
+  for (let shift = 112n; shift >= 0n; shift -= 16n) {
+    groups.push(Number((value128 >> shift) & 0xffffn));
+  }
+  // 最も長い 0 の並び（2つ以上）を :: に圧縮する。
+  let bestStart = -1;
+  let bestLength = 0;
+  for (let i = 0; i < groups.length;) {
+    if (groups[i] !== 0) { i += 1; continue; }
+    let j = i;
+    while (j < groups.length && groups[j] === 0) j += 1;
+    if (j - i > bestLength) { bestStart = i; bestLength = j - i; }
+    i = j;
+  }
+  const hex = groups.map((group) => group.toString(16));
+  if (bestLength < 2) return hex.join(':');
+  const head = hex.slice(0, bestStart).join(':');
+  const tail = hex.slice(bestStart + bestLength).join(':');
+  return `${head}::${tail}`;
+}
+
 function getClientIp(req) {
   if (config.server?.trustProxy) {
     const peerTrusted = isTrustedProxyPeer(req.socket?.remoteAddress);
     if (peerTrusted) {
-      const cfIp = req.headers['cf-connecting-ip'];
-      if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim();
+      const cfIp = normalizeIpAddress(req.headers['cf-connecting-ip']);
+      if (cfIp) return cfIp;
     }
 
+    const reqIp = normalizeIpAddress(req.ip);
+    if (reqIp) return reqIp;
     if (req.ip) return req.ip;
 
     if (peerTrusted) {
-      const xRealIp = req.headers['x-real-ip'];
-      if (typeof xRealIp === 'string' && xRealIp.trim()) return xRealIp.trim();
+      const xRealIp = normalizeIpAddress(req.headers['x-real-ip']);
+      if (xRealIp) return xRealIp;
     }
   }
-  return req.ip || req.socket?.remoteAddress || 'unknown';
+  return normalizeIpAddress(req.ip)
+    || normalizeIpAddress(req.socket?.remoteAddress)
+    || req.ip
+    || req.socket?.remoteAddress
+    || 'unknown';
 }
 
 function createRateLimiter(options = {}) {

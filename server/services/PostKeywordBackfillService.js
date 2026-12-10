@@ -5,6 +5,10 @@ const { classifyPostGenres, normalizePostGenres } = require('./PostGenreService'
 const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 
+function invalidateSerializedPost(postId) {
+  require('../utils/serialize').invalidateImmutablePostCache(postId);
+}
+
 function extractionVersionOf(post) {
   const version = Number(post?.extractionVersion ?? post?.extraction_version);
   return Number.isFinite(version) && version > 0 ? Math.trunc(version) : 0;
@@ -88,6 +92,7 @@ class PostKeywordBackfillService {
             const genres = classifyPostGenres(existingTags);
             const updated = await db.updatePost(normalizedId, { genres });
             timelineCacheManager.updatePost(updated || { ...currentPost, genres });
+            invalidateSerializedPost(normalizedId);
             this.failuresByPostId.delete(normalizedId);
             return;
           }
@@ -103,6 +108,7 @@ class PostKeywordBackfillService {
           };
           const updated = await db.updatePost(normalizedId, updateFields);
           timelineCacheManager.updatePost(updated || { ...currentPost, ...updateFields });
+          invalidateSerializedPost(normalizedId);
           this.failuresByPostId.delete(normalizedId);
         } catch (error) {
           const count = (this.failuresByPostId.get(normalizedId)?.count || 0) + 1;
@@ -174,6 +180,7 @@ function startPostExtractionSweep(
     batchSize = 100,
     logger = console,
     autoStart = true,
+    initialDelayMs = 0,
     setTimer = setTimeout,
     clearTimer = clearTimeout,
   } = {},
@@ -210,7 +217,15 @@ function startPostExtractionSweep(
     schedule();
   };
 
-  if (autoStart) void run();
+  if (autoStart) {
+    const delayMs = Math.max(0, Number(initialDelayMs) || 0);
+    if (delayMs > 0) {
+      timer = setTimer(() => void run(), delayMs);
+      timer.unref?.();
+    } else {
+      void run();
+    }
+  }
 
   return {
     run,

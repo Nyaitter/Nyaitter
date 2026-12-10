@@ -60,6 +60,10 @@ const router = api.createRouter({
 });
 const { createRateLimiter } = require('../middleware/rateLimit');
 const postWriteLimiter = createRateLimiter(config.rateLimit.postWrite);
+const { createKeyedLock } = require('../utils/keyedLock');
+// 固定投稿は1件だけ表示されるため、ピン操作をユーザー単位で直列化し、
+// 同時操作で表示されないピンが積み上がらないようにする。
+const runPinUpdateSerialized = createKeyedLock();
 const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate ?? config.rateLimit.postWrite);
 // トレンド系の集計も重いため、fresh 30s の間はそのまま返し、
 // fresh 超過〜stale 5min は古い値を即返して裏で1回だけ再計算する。
@@ -68,6 +72,20 @@ const TRENDING_FRESH_MS = 30 * 1000;
 const TRENDING_STALE_MS = 5 * 60 * 1000;
 const TRENDING_HASHTAGS_MAX_ENTRIES = 200;
 const TRENDING_POSTS_MAX_ENTRIES = 100;
+// 一括取得は他の一括系と同じく1回あたりの件数に上限を持つ。
+const MAX_BULK_POST_IDS = 1000;
+
+function parseBulkPostIds(req, res) {
+	const rawIds = Array.isArray(req.body?.post_ids) ? req.body.post_ids : [];
+	const postIds = [...new Set(rawIds
+		.map((id) => parseInt(id, 10))
+		.filter((id) => Number.isInteger(id) && id > 0))];
+	if (postIds.length > MAX_BULK_POST_IDS) {
+		res.status(400).json({ error: `post_ids は最大${MAX_BULK_POST_IDS}件までです` });
+		return null;
+	}
+	return postIds;
+}
 
 const trendingHashtagsCaches = new WeakMap();
 
@@ -159,7 +177,7 @@ function getViewerNgWords(req) {
 }
 
 // 軽量なメトリクスAPIは投稿本体を返さないため、可視性検証だけを行う。
-async function getViewablePostIds(db, postIds, viewerId = null, knownViewer = null) {
+async function getViewablePosts(db, postIds, viewerId = null, knownViewer = null) {
 	const uniqueIds = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
 	if (uniqueIds.length === 0) return [];
 	const posts = await db.getPostsByIds(uniqueIds);
@@ -171,8 +189,39 @@ async function getViewablePostIds(db, postIds, viewerId = null, knownViewer = nu
 		knownViewer,
 	);
 	const viewable = await filterViewablePosts(db, posts, viewerId, visibilityContext);
-	const visibleIds = new Set(viewable.map((post) => Number(post.id)));
-	return uniqueIds.filter((id) => visibleIds.has(id));
+	const viewableById = new Map(viewable.map((post) => [Number(post.id), post]));
+	return uniqueIds.map((id) => viewableById.get(id)).filter(Boolean);
+}
+
+// 可視性判定で取得済みの投稿が持つカウンタを使い、集計の再取得をしない。
+// 本人の反応だけを別に引く。取得済み投稿にカウンタが無いアダプタでは
+// 従来の一括取得へ戻る。
+async function buildPostMetrics(db, viewablePosts, currentUserId) {
+	const hasCounters = viewablePosts.every((post) => post
+		&& (post.like_count != null || post.likeCount != null)
+		&& (post.impression_view_count != null || post.impressionViewCount != null));
+	if (!hasCounters) {
+		return db.getPostMetricsBatch(viewablePosts.map((post) => Number(post.id)), currentUserId);
+	}
+	const reactions = currentUserId != null && typeof db.getViewerPostReactions === 'function'
+		? await db.getViewerPostReactions(viewablePosts.map((post) => Number(post.id)), currentUserId)
+		: new Map();
+	return viewablePosts.map((post) => {
+		const reaction = reactions instanceof Map ? reactions.get(Number(post.id)) : null;
+		return {
+			post_id: Number(post.id),
+			like_count: Number(post.like_count ?? post.likeCount) || 0,
+			star_count: Number(post.star_count ?? post.starCount) || 0,
+			reply_count: Number(post.reply_count ?? post.replyCount) || 0,
+			repost_count: Number(post.repost_count ?? post.repostCount) || 0,
+			impression_view_count: Number(post.impression_view_count ?? post.impressionViewCount) || 0,
+			impression_reaction_count: Number(post.impression_reaction_count ?? post.impressionReactionCount) || 0,
+			impression_detail_count: Number(post.impression_detail_count ?? post.impressionDetailCount) || 0,
+			liked_by_me: Boolean(reaction?.liked_by_me ?? reaction?.likedByMe),
+			starred_by_me: Boolean(reaction?.starred_by_me ?? reaction?.starredByMe),
+			reposted_by_me: Boolean(reaction?.reposted_by_me ?? reaction?.repostedByMe),
+		};
+	});
 }
 
 async function getDiscoverableModePage(
@@ -206,6 +255,8 @@ async function getDiscoverableModePage(
 		ngWords,
 		includeJoinedGroups: mode === 'timeline' && tab === 'all',
 		order,
+		// おすすめは候補窓の広さ自体が採点に効くため従来の取得量を保つ。
+		candidateSlack: mode === 'recommended' ? null : Math.ceil((Number(limit) || 30) / 4),
 		fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset, beforeId: candidateBeforeId, cursor: candidateCursor, cursorCreatedAt, cursorId }) => {
 			if (mode === 'timeline') {
 				return db.getTimelinePostIds({
@@ -290,7 +341,9 @@ async function collectVisibleReplyPage({
 	startSkipInWindow = 0,
 	skipRemaining: initialSkipRemaining = 0,
 }) {
-	const chunkSize = Math.min(100, Math.max(limit * 2 + 1, 1));
+	const chunkSize = initialSkipRemaining > limit
+		? Math.min(100, Math.max(limit * 2 + 1, 1))
+		: Math.min(100, Math.max(limit + 1 + Math.ceil(limit / 4), 1));
 	let windowCursor = startCursor;
 	let windowOffset = startOffset;
 	let skipInWindow = startSkipInWindow;
@@ -322,7 +375,9 @@ async function collectVisibleReplyPage({
 			);
 			const orderedPosts = ids.map((id) => postsById.get(id)).filter(Boolean);
 			const chunkContext = await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
-			const viewable = await filterViewablePosts(db, orderedPosts, viewerId, chunkContext);
+			// 返信一覧ではミュートした相手の返信を出さない。
+			const viewable = (await filterViewablePosts(db, orderedPosts, viewerId, chunkContext))
+				.filter((post) => !chunkContext.viewerMutedIds?.has(Number(post.userId ?? post.user_id)));
 			const remaining = viewable.slice(skipInWindow);
 			if (fillResume) {
 				// ページは埋まっている。表示可能な続きが1件でもあれば継続あり。
@@ -1056,7 +1111,11 @@ router.get({
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
 				if (Array.isArray(result.ids) && result.ids.length > 0 && typeof db.getPostsByIds === 'function') {
-					const idPosts = await db.getPostsByIds(result.ids);
+					const knownPosts = new Map((Array.isArray(result.posts) ? result.posts : [])
+						.map((post) => [Number(post.id), post]));
+					const missingIds = result.ids.filter((id) => !knownPosts.has(Number(id)));
+					const fetchedPosts = missingIds.length > 0 ? await db.getPostsByIds(missingIds) : [];
+					const idPosts = [...knownPosts.values(), ...(fetchedPosts || [])];
 					const scheduledIds = new Set((idPosts || [])
 						.filter((post) => post && (post.scheduledAt ?? post.scheduled_at))
 						.map((post) => Number(post.id)));
@@ -1272,25 +1331,33 @@ router.post({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const postIds = [...new Set((req.body.post_ids || [])
-		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))];
+	const postIds = parseBulkPostIds(req, res);
+	if (!postIds) return;
 
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
-			const posts = [];
+			// 上限内の ID は全件処理する。取得は区切って進める。
+			const chunks = [];
 			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
-				const chunk = await serializePostsByIds(
-					db,
-					postIds.slice(offset, offset + config.limits.postBatchSize),
-					currentUserId,
-					getPublicUrl(req),
-					knownViewer,
-				);
-				posts.push(...chunk);
+				chunks.push(postIds.slice(offset, offset + config.limits.postBatchSize));
 			}
+			const chunkResults = new Array(chunks.length);
+			let nextChunk = 0;
+			await Promise.all(Array.from({ length: Math.min(4, chunks.length) }, async () => {
+				while (nextChunk < chunks.length) {
+					const index = nextChunk;
+					nextChunk += 1;
+					chunkResults[index] = await serializePostsByIds(
+						db,
+						chunks[index],
+						currentUserId,
+						getPublicUrl(req),
+						knownViewer,
+					);
+				}
+			}));
+			const posts = chunkResults.flat();
 		res.json({ posts });
 	} catch (err) {
 		console.error('[posts] hydrate error:', err);
@@ -1304,36 +1371,42 @@ router.post({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const postIds = [...new Set((req.body.post_ids || [])
-		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))];
+	const postIds = parseBulkPostIds(req, res);
+	if (!postIds) return;
 
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
-			const viewableIds = [];
+			// 上限内の ID は全件処理する。取得は区切って進める。
+			const viewablePosts = [];
 			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
-				const chunkIds = await getViewablePostIds(
+				const chunkPosts = await getViewablePosts(
 					db,
 					postIds.slice(offset, offset + config.limits.postBatchSize),
 					currentUserId,
 					knownViewer,
 				);
-				viewableIds.push(...chunkIds);
+				viewablePosts.push(...chunkPosts);
 			}
+			const viewableIds = viewablePosts.map((post) => Number(post.id));
 		const metrics = db.getPostMetricsBatch
-			? await db.getPostMetricsBatch(viewableIds, currentUserId)
+			? await buildPostMetrics(db, viewablePosts, currentUserId)
 			: await Promise.all(viewableIds.map(async (postId) => {
-				const impressions = typeof db.getImpressionCounts === 'function'
-					? await db.getImpressionCounts(postId)
-					: { view: 0, reaction: 0, detail: 0 };
+				const [impressions, likeCount, starCount, replyCount, repostCount] = await Promise.all([
+					typeof db.getImpressionCounts === 'function'
+						? db.getImpressionCounts(postId)
+						: { view: 0, reaction: 0, detail: 0 },
+					db.getLikeCount ? db.getLikeCount(postId) : 0,
+					db.getStarCount ? db.getStarCount(postId) : 0,
+					db.getReplyCount ? db.getReplyCount(postId) : 0,
+					db.getRepostCount ? db.getRepostCount(postId) : 0,
+				]);
 				return {
 					post_id: postId,
-					like_count: db.getLikeCount ? await db.getLikeCount(postId) : 0,
-					star_count: db.getStarCount ? await db.getStarCount(postId) : 0,
-					reply_count: db.getReplyCount ? await db.getReplyCount(postId) : 0,
-					repost_count: db.getRepostCount ? await db.getRepostCount(postId) : 0,
+					like_count: likeCount,
+					star_count: starCount,
+					reply_count: replyCount,
+					repost_count: repostCount,
 					impression_view_count: impressions.view,
 					impression_reaction_count: impressions.reaction,
 					impression_detail_count: impressions.detail,
@@ -1362,7 +1435,10 @@ router.get({
 			const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 			const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 			const resumed = rawCursor ? decodeReplyPageCursor(THREAD_PAGE_CURSOR_PREFIX, rawCursor) : null;
-			const root = await db.getPostById(postId);
+			const rootPromise = db.getPostById(postId);
+			const ancestorsPromise = typeof db.getPostAncestors === 'function'
+				? db.getPostAncestors(postId, 50).catch(() => null)
+				: Promise.resolve(null);
 			const replyPage = await collectVisibleReplyPage({
 				db,
 				viewerId: currentUserId,
@@ -1376,6 +1452,7 @@ router.get({
 					return { ids: windowPage?.ids || [], has_more: Boolean(windowPage?.has_more) };
 				},
 			});
+			const root = await rootPromise;
 			const orderedReplyPosts = replyPage.posts;
 			const replyNextCursor = replyPage.has_more && replyPage.resume
 				? encodeReplyPageCursor(THREAD_PAGE_CURSOR_PREFIX, {
@@ -1415,8 +1492,9 @@ router.get({
 
 		// 先祖の解決
 		let ancestorPosts;
-		if (typeof db.getPostAncestors === 'function') {
-			const walked = await db.getPostAncestors(postId, 50);
+		const walkedAncestors = await ancestorsPromise;
+		if (Array.isArray(walkedAncestors)) {
+			const walked = walkedAncestors;
 			const seenParentIds = new Set([postId]);
 			ancestorPosts = walked.filter((post) => {
 				const id = Number(post?.id);
@@ -1583,10 +1661,7 @@ router.get({
 	}
 
 	try {
-		const root = await db.getPostById(postId);
-		if (!root) {
-			return res.status(404).json({ error: 'Post not found' });
-		}
+		const rootPromise = db.getPostById(postId);
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
 		const order = ['popular', 'related'].includes(req.query.order) ? req.query.order : 'latest';
 		const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
@@ -1611,6 +1686,10 @@ router.get({
 			fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
 				db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order }),
 		});
+		const root = await rootPromise;
+		if (!root) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
 		const orderedReplyPosts = page.posts;
 		const serializedPosts = await serializePostsBatch(
 			db,
@@ -1731,7 +1810,12 @@ router.post({
 		}
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.hasUserLikedPost === 'function') {
-			const currentlyLiked = await db.hasUserLikedPost(userId, postId);
+			const [currentlyLiked, count] = await Promise.all([
+				db.hasUserLikedPost(userId, postId),
+				post.like_count != null || post.likeCount != null
+					? Math.max(0, Number(post.like_count ?? post.likeCount) || 0)
+					: (typeof db.getLikeCount === 'function' ? db.getLikeCount(postId) : 0),
+			]);
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleLike(userId, postId);
@@ -1748,7 +1832,6 @@ router.post({
 					});
 				}
 			}, req.trustPolicy);
-			const count = typeof db.getLikeCount === 'function' ? await db.getLikeCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, liked: !currentlyLiked, count: Math.max(0, count + (currentlyLiked ? -1 : 1)), updated_likes: null });
 		}
 		const result = await postService.toggleLike(userId, postId);
@@ -1816,7 +1899,12 @@ router.post({
 		}
 		const queue = req.app.locals.postActionQueue;
 		if (queue && typeof db.hasUserStarredPost === 'function') {
-			const currentlyStarred = await db.hasUserStarredPost(userId, postId);
+			const [currentlyStarred, count] = await Promise.all([
+				db.hasUserStarredPost(userId, postId),
+				post.star_count != null || post.starCount != null
+					? Math.max(0, Number(post.star_count ?? post.starCount) || 0)
+					: (typeof db.getStarCount === 'function' ? db.getStarCount(postId) : 0),
+			]);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
 				const result = await postService.toggleStar(userId, postId);
@@ -1826,7 +1914,6 @@ router.post({
 				}
 				return result;
 			}, req.trustPolicy);
-			const count = typeof db.getStarCount === 'function' ? await db.getStarCount(postId) : 0;
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
 		}
 		const result = await postService.toggleStar(userId, postId);
@@ -2156,7 +2243,25 @@ router.post({
 	}
 
 	try {
-		const result = await db.togglePin(userId, postId);
+		const result = await runPinUpdateSerialized(String(userId), async () => {
+			const post = await db.getPostById(postId);
+			if (!post || Number(post.userId ?? post.user_id) !== Number(userId)) {
+				throw Object.assign(new Error('Cannot pin a post you do not own'), { statusCode: 400 });
+			}
+			// 表示中のピンを外し続けると、積み上がった旧ピンも順に現れる。
+			// 全て外してから付け直すことで、操作後は表示分だけが残る。
+			const visiblePinId = await db.getPinnedPostId(userId);
+			const wasVisible = Number(visiblePinId) === postId;
+			let currentPinId = visiblePinId;
+			const removedPinIds = new Set();
+			while (currentPinId != null && !removedPinIds.has(Number(currentPinId))) {
+				removedPinIds.add(Number(currentPinId));
+				await db.togglePin(userId, Number(currentPinId));
+				currentPinId = await db.getPinnedPostId(userId);
+			}
+			if (wasVisible) return { pinned: false };
+			return db.togglePin(userId, postId);
+		});
 		const pinId = result.pinned ? postId : null;
 		res.json({ success: true, pinned: result.pinned, pin_id: pinId });
 	} catch (err) {

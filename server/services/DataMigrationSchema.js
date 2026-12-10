@@ -185,6 +185,13 @@ const TABLE_SPECS = Object.freeze([
     fk: [{ table: 'users', column: 'follower_id' }, { table: 'users', column: 'following_id' }],
   },
   {
+    table: 'user_mutes',
+    columns: ['user_id', 'muted_user_id', 'created_at'],
+    integers: ['user_id', 'muted_user_id'],
+    dates: ['created_at'],
+    fk: [{ table: 'users', column: 'user_id' }, { table: 'users', column: 'muted_user_id' }],
+  },
+  {
     table: 'dm_channels',
     columns: ['id', 'participants', 'created_at'],
     arrays: ['participants'],
@@ -221,9 +228,18 @@ const TABLE_SPECS = Object.freeze([
   },
   {
     table: 'dm_e2e_keys',
-    columns: ['user_id', 'public_key', 'created_at', 'updated_at'],
-    integers: ['user_id'],
-    dates: ['created_at', 'updated_at'],
+    columns: ['user_id', 'public_key', 'wrapped_private_key', 'salt', 'kdf_params', 'version', 'challenge', 'verifier', 'prev_verifier', 'rotation_expires_at', 'created_at', 'updated_at'],
+    integers: ['user_id', 'version'],
+    json: ['kdf_params'],
+    dates: ['created_at', 'updated_at', 'rotation_expires_at'],
+    optionalColumns: ['wrapped_private_key', 'salt', 'kdf_params', 'version', 'challenge', 'verifier', 'prev_verifier', 'rotation_expires_at'],
+    fk: [{ table: 'users', column: 'user_id' }],
+  },
+  {
+    table: 'dm_conversation_keys',
+    columns: ['dm_id', 'version', 'user_id', 'wrapped_key', 'wrapper_public_key', 'recipient_public_key', 'created_at'],
+    integers: ['version', 'user_id'],
+    dates: ['created_at'],
     fk: [{ table: 'users', column: 'user_id' }],
   },
   {
@@ -397,6 +413,7 @@ const INSERT_ORDER = Object.freeze([
   'group_dms',
   'group_dm_send_requests',
   'dm_e2e_keys',
+  'dm_conversation_keys',
   'sessions',
   'trusted_login_ips',
   'login_approvals',
@@ -406,6 +423,7 @@ const INSERT_ORDER = Object.freeze([
   'bot_tokens',
   'authorized_apps',
   'follows',
+  'user_mutes',
   'likes',
   'stars',
   'reposts',
@@ -445,9 +463,14 @@ const EXCLUDED_TABLES = Object.freeze([
   { table: 'reputation_daily', reason: '未対応: トリガーで reputation_profiles を再計算するため単純コピー不可' },
   { table: 'reputation_profiles', reason: '未対応: 上記の導出結果' },
   { table: 'reputation_scopes', reason: '未対応: reputation 系' },
+  { table: 'dm_e2e_session_state', reason: '解錠の証明と失敗回数はセッション単位の一時的な記録のため運搬しない' },
+  { table: 'dm_conversation_key_versions', reason: '会話鍵の版を確保するための一時的な記録。鍵の行から判断できるため運搬しない' },
   { table: 'reputation_notice_claims', reason: '未対応: reputation 系' },
   { table: 'reviewer_outcome_claims', reason: '未対応: reputation 系' },
   { table: 'reviewer_outcome_candidates', reason: '未対応: reputation 系' },
+  { table: 'user_like_totals', reason: '直近90日のいいね総数の派生カウンタ。移行先で likes から再計算する' },
+  { table: 'user_like_daily_counts', reason: 'いいね総数カウンタの日次内訳。移行先で likes から再計算する' },
+  { table: 'user_like_totals_state', reason: 'いいね総数カウンタの期限切れ差し引き位置。再計算時に初期化する' },
 ]);
 
 const TABLE_COLUMNS = Object.freeze(Object.fromEntries(TABLE_SPECS.map((spec) => [spec.table, spec.columns])));

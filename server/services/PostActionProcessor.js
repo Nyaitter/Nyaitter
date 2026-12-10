@@ -52,16 +52,23 @@ const recentUserPostSignatures = new Map();
 const inFlightEditActions = new Map();
 
 /**
- * キーワード抽出は投稿保存を妨げてはならない。抽出器の失敗 (辞書構築失敗・
- * 予期しないトークナイズエラー) 時はタグ無しで保存を継続する。
- * 成功時の結果は従来と完全に同一。
+ * キーワード抽出は投稿保存を妨げてはならない。辞書が未構築の間は null を返し、
+ * 保存後に後追いの補完へ回す。抽出器の失敗時はタグ無しで保存を継続する。
  */
 async function extractPostKeywordsSafely(viewContent) {
   try {
-    return await extractPostKeywords(viewContent);
+    return await extractPostKeywords(viewContent, { deferIfTokenizerNotReady: true });
   } catch (error) {
     console.warn('[post-actions] keyword extraction failed; saving without tags:', error.message);
     return [];
+  }
+}
+
+function enqueueKeywordBackfill(context, postId) {
+  try {
+    context.db?.postKeywordBackfillService?.enqueueById(context.db, postId);
+  } catch (error) {
+    console.warn('[post-actions] keyword backfill enqueue failed:', error.message);
   }
 }
 
@@ -156,17 +163,26 @@ async function fetchExistingUserIds(db, ids) {
 async function syncParentPostMetrics(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
+  const targets = [];
+  if (replyTo) targets.push({ targetId: replyTo, key: 'reply_count', camelKey: 'replyCount' });
+  if (repostTo) targets.push({ targetId: repostTo, key: 'repost_count', camelKey: 'repostCount' });
+  if (targets.length === 0) return;
+  // カウンタ列の現在値をまとめて読み、全件数え直しをしない。
+  // 返信数とリポスト数は投稿本体の表示と同じカウンタに揃える。
   try {
-    if (replyTo && typeof context.db.getReplyCount === 'function') {
-      const replyCount = await context.db.getReplyCount(replyTo);
-      timelineCacheManager.updatePostMetrics(replyTo, { reply_count: replyCount, replyCount });
-      context.realtime?.publishPostMetrics?.(replyTo, { reply_count: replyCount });
+    if (typeof context.db.getPostMetricsBatch === 'function') {
+      const metrics = await context.db.getPostMetricsBatch([...new Set(targets.map((t) => t.targetId))]);
+      const byId = new Map((metrics || []).map((metric) => [Number(metric?.post_id ?? metric?.postId), metric]));
+      for (const { targetId, key, camelKey } of targets) {
+        const metric = byId.get(targetId);
+        if (!metric || metric[key] == null) continue;
+        const count = Math.max(0, Number(metric[key]) || 0);
+        timelineCacheManager.updatePostMetrics(targetId, { [key]: count, [camelKey]: count });
+        context.realtime?.publishPostMetrics?.(targetId, { [key]: count });
+      }
+      return;
     }
-    if (repostTo && typeof context.db.getRepostCount === 'function') {
-      const repostCount = await context.db.getRepostCount(repostTo);
-      timelineCacheManager.updatePostMetrics(repostTo, { repost_count: repostCount, repostCount });
-      context.realtime?.publishPostMetrics?.(repostTo, { repost_count: repostCount });
-    }
+    throw new Error('getPostMetricsBatch is unavailable');
   } catch (error) {
     console.warn('[post-actions] parent metrics sync failed:', error.message);
   }
@@ -192,19 +208,22 @@ async function publishNewTimelinePost(context, post) {
         context.realtime.publishPostToGroupStream(groupId, post.userId, post);
       }
     } else {
+      // タイムライン配信とおすすめ合図は独立しているため重ねる。
+      const deliveries = [];
       if (context.realtime.publishPostToTimelineStreams) {
-        await context.realtime.publishPostToTimelineStreams(post.userId, context.db, post);
+        deliveries.push(context.realtime.publishPostToTimelineStreams(post.userId, context.db, post));
       } else {
         if (context.realtime.publishPostToFollowers) {
-          await context.realtime.publishPostToFollowers(post.userId, context.db, post);
+          deliveries.push(context.realtime.publishPostToFollowers(post.userId, context.db, post));
         }
         if (context.realtime.publishPostToAllStream) {
-          await context.realtime.publishPostToAllStream(post.userId, context.db, post);
+          deliveries.push(context.realtime.publishPostToAllStream(post.userId, context.db, post));
         }
       }
       if (context.realtime.publishPostToForyouStream) {
-        await context.realtime.publishPostToForyouStream(post.userId, context.db, post);
+        deliveries.push(context.realtime.publishPostToForyouStream(post.userId, context.db, post));
       }
+      await Promise.all(deliveries);
     }
   } catch (error) {
     console.warn('[post-actions] timeline realtime delivery failed:', error.message);
@@ -478,8 +497,10 @@ async function processCreatePostAction(context, payload) {
   });
 
   const viewContent = isSimpleRepost ? '' : extractViewContent(content);
-  const tags = isSimpleRepost ? [] : await extractPostKeywordsSafely(viewContent);
-  const genres = isSimpleRepost ? [] : classifyPostGenresSafely(tags);
+  const extractedTags = isSimpleRepost ? [] : await extractPostKeywordsSafely(viewContent);
+  const keywordsDeferred = extractedTags === null;
+  const tags = keywordsDeferred ? [] : extractedTags;
+  const genres = isSimpleRepost || keywordsDeferred ? [] : classifyPostGenresSafely(tags);
   const postService = new PostService({
     dbAdapter: context.db,
     storageAdapter: context.storage,
@@ -491,8 +512,8 @@ async function processCreatePostAction(context, payload) {
     view_content: viewContent,
     tags,
     genres,
-    tagsGeneratedAt: new Date().toISOString(),
-    extractionVersion: EXTRACTION_VERSION,
+    tagsGeneratedAt: keywordsDeferred ? null : new Date().toISOString(),
+    extractionVersion: keywordsDeferred ? 0 : EXTRACTION_VERSION,
     attachments: processedAttachments,
     mask: Boolean(payload.mask),
     maskReason: Boolean(payload.mask) ? normalizeMaskReason(payload.mask_reason ?? payload.maskReason) : null,
@@ -506,6 +527,8 @@ async function processCreatePostAction(context, payload) {
     replyTo,
     repostTo,
   });
+
+  if (keywordsDeferred) enqueueKeywordBackfill(context, post.id);
 
   if (pollAttachments.length > 0 && typeof context.db.createPoll === 'function') {
     const createdPollIds = [];
@@ -789,15 +812,19 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     }
   }
 
-  const editedTags = await extractPostKeywordsSafely(viewContent);
+  const extractedTags = await extractPostKeywordsSafely(viewContent);
+  const keywordsDeferred = extractedTags === null;
+  const editedTags = keywordsDeferred ? (Array.isArray(post.tags) ? post.tags : []) : extractedTags;
   const updatePayload = {
     content: normalizedContent,
     viewContent,
     view_content: viewContent,
     tags: editedTags,
-    genres: classifyPostGenresSafely(editedTags),
-    tagsGeneratedAt: new Date().toISOString(),
-    extractionVersion: EXTRACTION_VERSION,
+    genres: keywordsDeferred
+      ? (Array.isArray(post.genres) ? post.genres : [])
+      : classifyPostGenresSafely(editedTags),
+    tagsGeneratedAt: keywordsDeferred ? null : new Date().toISOString(),
+    extractionVersion: keywordsDeferred ? 0 : EXTRACTION_VERSION,
     attachments: finalAttachments,
     mask: !!mask,
     mask_reason: mask ? normalizeMaskReason(mask_reason ?? maskReason) : null,
@@ -812,6 +839,7 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   }
 
   const updated = await context.db.updatePost(postId, updatePayload);
+  if (keywordsDeferred) enqueueKeywordBackfill(context, postId);
   await require('./ReputationService').syncPostTrust(context.db,postId);
   invalidateImmutablePostCache(postId);
 

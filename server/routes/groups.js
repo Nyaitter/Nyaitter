@@ -48,6 +48,7 @@ const { createKeyedLock } = require('../utils/keyedLock');
 // 参加・招待・申請応答・ロール作成は、確認と作成の間に割り込まれると
 // 上限超過や重複ができるため、グループ単位で直列化する。
 const runGroupWriteSerialized = createKeyedLock();
+const runGroupCreateSerialized = createKeyedLock();
 
 function requireInteractiveSession(req, res, next) {
   if (req.user?.tokenType !== 'session') {
@@ -403,20 +404,27 @@ router.post({
   }
 
   try {
-    const createdCount = await countCreatedGroups(db, req.user.id);
-    if (createdCount >= config.limits.groupsPerUser) {
-      return res.status(409).json({ error: `グループは最大${config.limits.groupsPerUser}件まで作成できます。` });
-    }
-
-    const group = await createGroupWithDefaultRoles(db, {
-      name,
-      description,
-      visibility,
-      category,
-      ownerId: req.user.id,
-      iconData,
-      headerImage,
+    // 件数確認から作成までを作成者単位で直列化し、同時作成で上限を超えないようにする。
+    const createLimit = Number(config.limits.groupMaxCreatedPerUser) || 0;
+    const outcome = await runGroupCreateSerialized(String(req.user.id), async () => {
+      if (createLimit > 0 && await countCreatedGroups(db, req.user.id) >= createLimit) {
+        return { limited: true };
+      }
+      const group = await createGroupWithDefaultRoles(db, {
+        name,
+        description,
+        visibility,
+        category,
+        ownerId: req.user.id,
+        iconData,
+        headerImage,
+      });
+      return { group };
     });
+    if (outcome.limited) {
+      return res.status(409).json({ error: `グループは最大${createLimit}件まで作成できます。` });
+    }
+    const group = outcome.group;
     invalidateUserBriefCache(req.user.id);
 
     res.status(201).json({ group: groupPayload(group) });
@@ -544,8 +552,13 @@ router.get({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    const owner = await db.getUserById(group.ownerId ?? group.owner_id);
-    await attachDisplayRanks(db, [owner]);
+    // 所有者取得と自分の参加状態の取得は独立しているため重ねる。
+    const ownerPromise = (async () => {
+      const owner = await db.getUserById(group.ownerId ?? group.owner_id);
+      await attachDisplayRanks(db, [owner]);
+      return owner;
+    })();
+    ownerPromise.catch(() => {});
     let membershipState = { membership: null };
     let groupRoles = [];
     let pendingJoinRequest = null;
@@ -560,6 +573,7 @@ router.get({
         groupRoles = await db.getGroupRoles(group.id);
       }
     }
+    const owner = await ownerPromise;
     res.json({
       group: groupPayload(group, {
         owner: owner ? { id: owner.id, name: owner.name || '', nyaitter_id: owner.handle || null, icon_data: owner.icon_data || null, display_ranks: publicDisplayRanks(owner) } : null,
@@ -865,12 +879,15 @@ router.post({
     if (!group) return;
     const state = await requireActiveMembership(getDb(req), group, req.user.id);
     if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
+    const roleLimit = Number(config.limits.groupMaxRolesPerGroup) || 100;
     const roleOutcome = await runGroupWriteSerialized(String(group.id), async () => {
       const roles = await getDb(req).getGroupRoles(group.id);
+      if (roles.length >= roleLimit) return { limited: true };
       if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return { conflict: true };
       const created = await getDb(req).createGroupRole({ id: crypto.randomUUID(), groupId: group.id, name, permissions, isSystem: false, sortOrder: Number(req.body?.sort_order) || roles.length + 10 });
       return { role: created };
     });
+    if (roleOutcome.limited) return res.status(409).json({ error: `ロールは最大${roleLimit}件まで作成できます。` });
     if (roleOutcome.conflict) return res.status(409).json({ error: '同名のロールがすでにあります。' });
     const role = roleOutcome.role;
     res.status(201).json({ role: rolePayload(role) });

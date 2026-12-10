@@ -8,6 +8,7 @@ const {
 	serializeNotifications,
 } = require('../utils/serialize');
 const { extractNumericHashtagUserIds } = require('../utils/mentionText');
+const { canViewPost } = require('../utils/postVisibility');
 const {
 	createNotificationIfAllowed,
 } = require('../services/NotificationDeliveryService');
@@ -39,6 +40,9 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 		if (!post || Number(post.userId) !== Number(senderId)) {
 			return { error: '対象の投稿が見つからないか、自分の投稿ではありません。' };
 		}
+		if (!await canViewPost(db, post, recipientId)) {
+			return { error: '対象の投稿が見つからないか、自分の投稿ではありません。' };
+		}
 		if (type === 'repost') {
 			const reposted = typeof db.hasRepostedPost === 'function'
 				? await db.hasRepostedPost(senderId, target.id)
@@ -62,7 +66,7 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 				.some((match) => match[1].toLowerCase() === String(recipientForHandle.handle_id).toLowerCase());
 			if (hasHandleMention) return null;
 			const hasHashtagMention = !hasAtMention && extractNumericHashtagUserIds(post.content).includes(Number(recipientId))
-				&& await db.getUserById(recipientId);
+				&& recipientForHandle;
 			if (!hasAtMention && !hasHashtagMention) {
 				return { error: '投稿本文にメンションが含まれていません。' };
 			}
@@ -199,7 +203,7 @@ router.get({
 		}
 
 		const [serializedNotifications, unreadCount] = await Promise.all([
-			serializeNotifications(db, notifications),
+			serializeNotifications(db, notifications, null, { viewerId: userId }),
 			db.getUnreadNotificationCount(userId),
 		]);
 
@@ -282,10 +286,13 @@ router.put({
 		if (Number(notification.userId ?? notification.user_id) !== Number(userId)) {
 			return res.status(403).json({ error: 'Forbidden' });
 		}
-		if (typeof db.markNotificationAsRead === 'function') {
-			await db.markNotificationAsRead(notificationId);
-		}
-		await db.markNotificationAsClicked(notificationId);
+		// 既読化とクリック済み化は別々の列の更新で独立しているため重ねる。
+		await Promise.all([
+			typeof db.markNotificationAsRead === 'function'
+				? db.markNotificationAsRead(notificationId)
+				: null,
+			db.markNotificationAsClicked(notificationId),
+		]);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
 		await publishNotificationUnreadCount(req, userId, unreadCount);
 		res.json({ success: true, read: true, clicked: true, notification_unread_count: unreadCount });

@@ -23,6 +23,22 @@ function getRulesFilePath() {
   return cwdPath;
 }
 
+// 規約はリクエストごとに読み直さず、更新時刻と大きさが変わったときだけ読む。
+let cachedRules = null;
+
+function readRulesFile(filePath) {
+  const stats = fs.statSync(filePath, { bigint: true });
+  const key = `${filePath}:${stats.ino}:${stats.mtimeNs}:${stats.size}`;
+  if (cachedRules?.key === key) return cachedRules;
+  const content = fs.readFileSync(filePath, 'utf8');
+  cachedRules = {
+    key,
+    content,
+    updatedAt: new Date(Number(stats.mtimeNs / 1000000n + (stats.mtimeNs % 1000000n >= 500000n ? 1n : 0n))).toISOString(),
+  };
+  return cachedRules;
+}
+
 router.get({
   path: '/',
   summary: 'コミュニティルール・利用規約テキストの取得',
@@ -31,12 +47,11 @@ router.get({
   try {
     const filePath = getRulesFilePath();
     if (fs.existsSync(filePath)) {
-      const content = fs.readFileSync(filePath, 'utf8');
-      const stats = fs.statSync(filePath);
+      const { content, updatedAt } = readRulesFile(filePath);
       return res.json({
         success: true,
         rules: content,
-        updated_at: stats.mtime.toISOString(),
+        updated_at: updatedAt,
       });
     }
     return res.json({
@@ -54,3 +69,4 @@ router.get({
 });
 
 module.exports = router;
+module.exports.readRulesFile = readRulesFile;

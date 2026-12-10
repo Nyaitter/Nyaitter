@@ -398,6 +398,25 @@ class D1Adapter extends DatabaseAdapter {
 		const filters = require('../modLogs').normalizeFilters(input);
 		return this._request('/mod-logs/search', { method: 'POST', body: filters, retry: true });
 	}
+	async getHubPocketSetIds(userId) {
+		const result = await this._read(`/users/${requireId(userId, 'userId')}/hub-pocket`, { cacheSeconds: 0 });
+		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
+	async addHubPocketSets(userId, setIds) {
+		const result = await this._write(`/users/${requireId(userId, 'userId')}/hub-pocket`, {
+			setIds: [...new Set((setIds || []).map(String))],
+			createdAt: Date.now(),
+		});
+		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
+	async removeHubPocketSet(userId, setId) {
+		const result = await this._write(
+			`/users/${requireId(userId, 'userId')}/hub-pocket/${encodeURIComponent(String(setId))}`,
+			null,
+			'DELETE',
+		);
+		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		return this._request('/translations/exact', { method: 'POST', body: { sourceHash: String(sourceHash), targetLanguage: String(targetLanguage) }, retry: true });
 	}
@@ -643,11 +662,27 @@ class D1Adapter extends DatabaseAdapter {
 		return [...new Set(ids.map((id) => requireId(id, fieldName, minimum)))];
 	}
 
-	// Worker へのバッチ取得は batchMaxItems 件ずつに分け、全件を順に集める。
+	// Worker へのバッチ取得は batchMaxItems 件ずつに分け、同時実行数を
+	// 抑えながら重ねて集める。結果の順序は入力順のまま保つ。
 	async _fetchBatched(ids, fetchChunk) {
-		const results = [];
+		const chunks = [];
 		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
-			const chunk = await fetchChunk(ids.slice(offset, offset + this.batchMaxItems));
+			chunks.push(ids.slice(offset, offset + this.batchMaxItems));
+		}
+		const fetched = new Array(chunks.length);
+		let nextIndex = 0;
+		const worker = async () => {
+			while (nextIndex < chunks.length) {
+				const index = nextIndex;
+				nextIndex += 1;
+				fetched[index] = await fetchChunk(chunks[index]);
+			}
+		};
+		await Promise.all(
+			Array.from({ length: Math.min(4, chunks.length) }, () => worker()),
+		);
+		const results = [];
+		for (const chunk of fetched) {
 			if (Array.isArray(chunk)) results.push(...chunk);
 		}
 		return results;
@@ -1474,6 +1509,45 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
+	async toggleMute(userId, targetUserId) {
+		const uid = requireId(userId, 'userId');
+		const tid = requireId(targetUserId, 'targetUserId');
+		if (uid === tid) {
+			throw Object.assign(new Error('Cannot mute yourself'), { statusCode: 400 });
+		}
+		const res = await this._write(`/users/${tid}/mute`, { userId: uid });
+		return {
+			muted: Boolean(res?.muted),
+			mute: (Array.isArray(res?.mute) ? res.mute : []).map(Number).filter(Number.isInteger),
+		};
+	}
+
+	async getMuteIds(userId) {
+		const res = await this._read(`/users/${requireId(userId, 'userId')}/mutes`, { cacheSeconds: 0 });
+		return (Array.isArray(res?.mute) ? res.mute : []).map(Number).filter(Number.isInteger);
+	}
+
+	async _muteRelationships(userId, candidateIds) {
+		const ids = [...new Set((candidateIds || []).map(Number).filter(Number.isInteger))];
+		if (ids.length === 0) return { muted_ids: [], muter_ids: [] };
+		const res = await this._write('/users/mute-relationships', {
+			userId: requireId(userId, 'userId'),
+			candidateIds: ids,
+		});
+		return {
+			muted_ids: (Array.isArray(res?.muted_ids) ? res.muted_ids : []).map(Number).filter(Number.isInteger),
+			muter_ids: (Array.isArray(res?.muter_ids) ? res.muter_ids : []).map(Number).filter(Number.isInteger),
+		};
+	}
+
+	async findMutedTargetIds(userId, targetIds) {
+		return (await this._muteRelationships(userId, targetIds)).muted_ids;
+	}
+
+	async findMuterIds(targetId, candidateIds) {
+		return (await this._muteRelationships(targetId, candidateIds)).muter_ids;
+	}
+
 	async isFollowing(followerId, followingId) {
 		const result = await this._read(this._query(`/users/${requireId(followingId, 'followingId')}/is-following`, {
 			followerId: requireId(followerId, 'followerId'),
@@ -2233,11 +2307,24 @@ class D1Adapter extends DatabaseAdapter {
 		return recorded;
 	}
 
-	async addRawImpressions(postIds) {
-		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+	async addRawImpressions(postIds, counts = null) {
+		const seen = new Set();
+		const ids = [];
+		const deltas = [];
+		(postIds || []).forEach((postId, index) => {
+			const id = Number(postId);
+			if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return;
+			seen.add(id);
+			ids.push(id);
+			const delta = counts ? Math.trunc(Number(counts[index])) : 1;
+			deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
+		});
 		if (ids.length === 0) return;
 		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
-			await this._write('/posts/impressions/raw', { postIds: ids.slice(offset, offset + this.batchMaxItems) });
+			await this._write('/posts/impressions/raw', {
+				postIds: ids.slice(offset, offset + this.batchMaxItems),
+				counts: deltas.slice(offset, offset + this.batchMaxItems),
+			});
 		}
 	}
 
@@ -2357,13 +2444,18 @@ class D1Adapter extends DatabaseAdapter {
 			: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
 		// 直近窓を広めに取得し、採点は Node.js 側の共通ユーティリティへ一本化する。
 		const windowSize = Math.min(800, Math.max(240, normalizedLimit * 8));
-		const candidatePage = await this._read(this._query('/posts/recommended/candidates', {
+		// 候補取得と閲覧者プロファイルは独立しているため重ねる。
+		const candidatePromise = this._read(this._query('/posts/recommended/candidates', {
 			viewerId: viewerId == null ? null : requireId(viewerId, 'viewerId'),
 			limit: windowSize,
 			offset: (decodedCursor || (beforeId != null && Number(beforeId) > 0)) ? 0 : this._offset(offset),
 			beforeId: beforeId == null ? null : requireId(beforeId, 'beforeId', 1),
 			cursor: decodedCursor ? encodePostCursor(decodedCursor) : (cursor || null),
 		}), { cacheSeconds: 0 });
+		const profilePromise = viewerId != null
+			? this._read(`/users/${requireId(viewerId, 'viewerId')}/recommendation-profile`, { cacheSeconds: 30 }).catch(() => null)
+			: Promise.resolve(null);
+		const [candidatePage, profile] = await Promise.all([candidatePromise, profilePromise]);
 
 		const candidates = Array.isArray(candidatePage?.posts) ? candidatePage.posts : [];
 		let keywordProfile = new Map();
@@ -2379,10 +2471,6 @@ class D1Adapter extends DatabaseAdapter {
 		let authorAgeEstimates = new Map();
 
 		if (viewerId != null) {
-			const profile = await this._read(
-				`/users/${requireId(viewerId, 'viewerId')}/recommendation-profile`,
-				{ cacheSeconds: 30 },
-			).catch(() => null);
 			if (profile) {
 				keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
 				genreProfile = buildAffinityProfile(
@@ -2403,13 +2491,20 @@ class D1Adapter extends DatabaseAdapter {
 				}
 				negativeTagCounts = new Map(Object.entries(profile.negativeTagCounts || {}).map(([tag, count]) => [tag, Number(count) || 0]));
 				blockedAuthors = new Set((profile.blockedAuthors || []).map(Number).filter(Number.isSafeInteger));
+				// ミュート著者もおすすめ候補から除く。
+				for (const id of profile.mutedAuthors || []) {
+					const authorId = Number(id);
+					if (Number.isSafeInteger(authorId)) blockedAuthors.add(authorId);
+				}
 			}
 		}
 
-		if (isAgeFeaturesActive(appConfig.autoMod) && viewerId != null && candidates.length > 0) {
+		// 年齢と信頼スコアの取得は互いに独立しているため重ねる。
+		const candidateAuthorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const ageTask = (async () => {
+			if (!isAgeFeaturesActive(appConfig.autoMod) || viewerId == null || candidates.length === 0) return;
 			try {
-				const authorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				authorAgeEstimates = await this.getUserAgeEstimatesByIds([Number(viewerId), ...authorIds]);
+				authorAgeEstimates = await this.getUserAgeEstimatesByIds([Number(viewerId), ...candidateAuthorIds]);
 				viewerAgeEstimate = authorAgeEstimates.get(Number(viewerId)) ?? null;
 				authorAgeEstimates.delete(Number(viewerId));
 			} catch (err) {
@@ -2417,13 +2512,12 @@ class D1Adapter extends DatabaseAdapter {
 				viewerAgeEstimate = null;
 				authorAgeEstimates = new Map();
 			}
-		}
-
+		})();
 		let authorTrustScores = new Map();
-		if (candidates.length > 0) {
+		const trustTask = (async () => {
+			if (candidates.length === 0) return;
 			try {
-				const authorIds = [...new Set(candidates.map((post) => Number(post.user_id ?? post.userId)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-				const profiles = await this.getReputationProfiles(authorIds);
+				const profiles = await this.getReputationProfiles(candidateAuthorIds);
 				for (const [id, profile] of Object.entries(profiles || {})) {
 					const score = Number(profile?.trust?.score);
 					if (Number.isFinite(score) && score < 0) authorTrustScores.set(Number(id), Math.max(-50, score));
@@ -2432,7 +2526,8 @@ class D1Adapter extends DatabaseAdapter {
 				console.warn('[recommendations] D1 trust lookup failed:', err?.message || err);
 				authorTrustScores = new Map();
 			}
-		}
+		})();
+		await Promise.all([ageTask, trustTask]);
 
 		const scored = scoreRecommendedPosts(candidates, {
 			viewerId: viewerId == null ? null : Number(viewerId),
@@ -2504,6 +2599,7 @@ class D1Adapter extends DatabaseAdapter {
 			dislikedAuthorCounts: profile?.dislikedAuthorCounts && typeof profile.dislikedAuthorCounts === 'object' ? profile.dislikedAuthorCounts : {},
 			negativeTagCounts: profile?.negativeTagCounts && typeof profile.negativeTagCounts === 'object' ? profile.negativeTagCounts : {},
 			blockedAuthors: Array.isArray(profile?.blockedAuthors) ? profile.blockedAuthors.map(Number).filter(Number.isInteger) : [],
+			mutedAuthors: Array.isArray(profile?.mutedAuthors) ? profile.mutedAuthors.map(Number).filter(Number.isInteger) : [],
 		};
 	}
 
@@ -2869,6 +2965,150 @@ class D1Adapter extends DatabaseAdapter {
 		});
 	}
 
+	async getDmKeyMaterial(userId) {
+		const result = await this._read(`/dm-e2e-keys/material?user_id=${requireId(userId, 'userId')}`, { cacheSeconds: 0 });
+		return result || null;
+	}
+
+	async setDmKeyMaterial(userId, material) {
+		const result = await this._write('/dm-e2e-keys/material', {
+			userId: requireId(userId, 'userId'),
+			publicKey: material.publicKey == null ? null : String(material.publicKey),
+			wrappedPrivateKey: String(material.wrappedPrivateKey),
+			salt: String(material.salt),
+			challenge: String(material.challenge),
+			verifier: String(material.verifier),
+			kdfParams: material.kdfParams || null,
+		});
+		return Number(result?.version || 0);
+	}
+
+	async updateDmKeyChallenge(userId, patch) {
+		await this._write('/dm-e2e-keys/challenge', {
+			userId: requireId(userId, 'userId'),
+			...patch,
+		});
+	}
+
+	async getDmUnlockState(userId, sessionHash) {
+		const result = await this._read(
+			`/dm-e2e-session-state?user_id=${requireId(userId, 'userId')}&session_hash=${encodeURIComponent(String(sessionHash))}`,
+			{ cacheSeconds: 0 },
+		);
+		return result || null;
+	}
+
+	async getDmKeyProofState(userId, sessionHash) {
+		const result = await this._read(
+			`/dm-e2e-keys/material?user_id=${requireId(userId, 'userId')}&proof_session_hash=${encodeURIComponent(String(sessionHash))}`,
+			{ cacheSeconds: 0 },
+		);
+		if (result && typeof result.configured === 'boolean') {
+			return {
+				configured: result.configured,
+				version: Number(result.version || 0),
+				proved_version: Number(result.proved_version || 0),
+			};
+		}
+		// 証明状態を返さない Worker では素材の応答から組み立て、必要なときだけ解錠状態を引く。
+		const configured = Boolean(result?.wrapped_private_key);
+		if (!configured) return { configured: false, version: 0, proved_version: 0 };
+		const state = await this.getDmUnlockState(userId, sessionHash);
+		return {
+			configured: true,
+			version: Number(result.version || 0),
+			proved_version: Number(state?.proved_version || 0),
+		};
+	}
+
+	async setDmPendingVerifier(userId, sessionHash, pending_verifier, expiresAt) {
+		await this._write('/dm-e2e-session-state/pending-verifier', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			pending_verifier: pending_verifier == null ? null : String(pending_verifier),
+			expiresAt,
+		});
+	}
+
+	async recordDmUnlockFailure(userId, sessionHash, maxFailures) {
+		return this._write('/dm-e2e-session-state/failure', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			maxFailures: Number(maxFailures),
+		});
+	}
+
+	async clearDmUnlockFailures(userId, sessionHash = null) {
+		await this._write('/dm-e2e-session-state/clear-failures', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: sessionHash == null ? null : String(sessionHash),
+		});
+	}
+
+	async markDmProved(userId, sessionHash, version) {
+		await this._write('/dm-e2e-session-state/proved', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			version: Number(version),
+		});
+	}
+
+
+
+
+
+	async getDmConversationKeyState(dmId, userId) {
+		const result = await this._read(
+			`/dm-conversation-keys/state?dm_id=${encodeURIComponent(String(dmId))}&user_id=${requireId(userId, 'userId')}`,
+			{ cacheSeconds: 0 },
+		);
+		return result || { current_version: 0, versions: [], mine: null };
+	}
+
+	async getDmConversationKeyCurrent(dmId) {
+		const result = await this._read(
+			`/dm-conversation-keys/state?dm_id=${encodeURIComponent(String(dmId))}&user_id=0&current_only=1`,
+			{ cacheSeconds: 0 },
+		);
+		if (result && Array.isArray(result.member_ids)) {
+			return {
+				current_version: Number(result.current_version || 0),
+				member_ids: result.member_ids.map(Number),
+			};
+		}
+		// 現在の版だけを返さない Worker では全版の応答から取り出す。
+		const currentVersion = Number(result?.current_version || 0);
+		const current = (result?.versions || []).find((entry) => Number(entry.version) === currentVersion);
+		return {
+			current_version: currentVersion,
+			member_ids: (current?.members || []).map((member) => Number(member.user_id)),
+		};
+	}
+
+	async getDmConversationKey(dmId, version, userId) {
+		const result = await this._read(
+			`/dm-conversation-keys/one?dm_id=${encodeURIComponent(String(dmId))}&version=${Number(version)}&user_id=${requireId(userId, 'userId')}`,
+			{ cacheSeconds: 0 },
+		);
+		return result || null;
+	}
+
+	async setDmConversationKeys(dmId, version, entries, options = {}) {
+		const result = await this._write('/dm-conversation-keys', {
+			dmId: String(dmId),
+			version: Number(version),
+			entries: entries.map((entry) => ({
+				userId: Number(entry.userId),
+				wrappedKey: String(entry.wrappedKey),
+				wrapperPublicKey: String(entry.wrapperPublicKey),
+				recipientPublicKey: String(entry.recipientPublicKey || ''),
+			})),
+			createVersion: options.createVersion === true,
+			createdBy: options.createdBy == null ? null : Number(options.createdBy),
+		});
+		return result?.created === true;
+	}
+
 	async createNotification(notificationData) {
 		return this._write('/notifications', notificationData);
 	}
@@ -3075,6 +3315,13 @@ class D1Adapter extends DatabaseAdapter {
 	async countPushSubscriptions(userId) {
 		const res = await this._read(`/users/${requireId(userId, 'userId')}/push-subscriptions/count`, { cacheSeconds: 0 });
 		return Number(res?.count || 0);
+	}
+
+	async hasPushSubscription(userId, endpoint) {
+		const res = await this._write(`/users/${requireId(userId, 'userId')}/push-subscriptions/exists`, {
+			endpoint: String(endpoint),
+		});
+		return Boolean(res?.exists);
 	}
 
 	async deletePushSubscription(userId, endpoint) {

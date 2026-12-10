@@ -1,6 +1,47 @@
 'use strict';
 
 const { normalizeBlockList } = require('./blockList');
+const { findMutedTargetIds } = require('./muteRelationship');
+const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
+
+let cachedConfig = null;
+function ageDisplayConfig() {
+	if (!cachedConfig) {
+		try {
+			cachedConfig = require('../config');
+		} catch (_) {
+			cachedConfig = {};
+		}
+	}
+	return cachedConfig;
+}
+
+function ageFeaturesActive() {
+	return isAgeFeaturesActive(ageDisplayConfig().autoMod || {});
+}
+
+function hasAgeRating(post) {
+	return Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
+}
+
+// 年齢制限で非表示になる投稿は、表示経路によらず閲覧不可として扱う。
+function isAgeHiddenPost(post, authorId, context) {
+	if (!hasAgeRating(post) || !ageFeaturesActive()) return false;
+	const viewer = context.viewer
+		? {
+			id: context.viewer.id,
+			ageEstimate: context.viewer.age_estimate ?? context.viewer.ageEstimate,
+			ageSource: context.viewer.age_source ?? context.viewer.ageSource,
+		}
+		: (context.viewerId != null ? { id: context.viewerId } : null);
+	return computeAgePenalty({
+		rating: Number(post.age_rating ?? post.ageRating ?? 0),
+		authorId,
+		viewer,
+		margin: ageDisplayConfig().ageVerify?.margin,
+		unknown: ageDisplayConfig().ageVerify?.unknown,
+	}) === 'hide';
+}
 
 function getPostAuthorId(post) {
 	const value = post?.userId ?? post?.user_id ?? post?.userid;
@@ -173,10 +214,15 @@ async function createPostVisibilityContext(
 	const authorIds = [...new Set(values
 		.map(getPostAuthorId)
 		.filter((id) => id != null))];
+	// 年齢制限のある投稿では、推定年齢を持つ閲覧者レコードで判定する。
+	const needsAgeViewer = normalizedViewerId != null
+		&& ageFeaturesActive()
+		&& values.some(hasAgeRating);
 	const canReuseKnownViewer = normalizedViewerId != null
 		&& Number(knownViewer?.id) === normalizedViewerId
 		&& Object.prototype.hasOwnProperty.call(knownViewer, 'settings')
-		&& Object.prototype.hasOwnProperty.call(knownViewer, 'block');
+		&& Object.prototype.hasOwnProperty.call(knownViewer, 'block')
+		&& (!needsAgeViewer || knownViewer.age_estimate !== undefined);
 
 	// 返信先ポストの作者情報を解決
 	const replyToPostIds = [...new Set(values
@@ -186,12 +232,12 @@ async function createPostVisibilityContext(
 	const missingParentIds = replyToPostIds.filter((id) => !existingPostsById.has(id));
 
 	const hasGroupPosts = values.some((post) => Boolean(getPostGroupId(post)));
-	const [viewer, followSnapshot, fetchedParents, activeGroupIds] = await Promise.all([
+	const [viewer, followSnapshot, fetchedParents, activeGroupIds, viewerMutedIds] = await Promise.all([
 		canReuseKnownViewer
 			? knownViewer
 			: normalizedViewerId != null && typeof db.getUserById === 'function'
-				? db.getUserById(normalizedViewerId)
-				: null,
+				? db.getUserById(normalizedViewerId).then((user) => user || knownViewer || null)
+				: knownViewer || null,
 		getFollowRelationshipSnapshot(db, normalizedViewerId, authorIds),
 		missingParentIds.length > 0 && typeof db.getPostsByIds === 'function'
 			? db.getPostsByIds(missingParentIds).catch((err) => {
@@ -206,6 +252,10 @@ async function createPostVisibilityContext(
 					console.warn('[postVisibility] group membership fallback:', err.message);
 					return new Set();
 				})
+			: new Set(),
+		// ミュート判定は候補著者に限定してアダプタ側で絞る。
+		normalizedViewerId != null
+			? findMutedTargetIds(db, normalizedViewerId, authorIds).catch(() => new Set())
 			: new Set(),
 	]);
 
@@ -228,6 +278,7 @@ async function createPostVisibilityContext(
 		viewer,
 		authorsById: resolvedAuthorsById,
 		viewerBlockedIds: new Set(normalizeBlockList(viewer?.block, viewer?.id)),
+		viewerMutedIds,
 		authorBlockedViewerIds: buildAuthorBlockedViewerIds(resolvedAuthorsById, normalizedViewerId),
 		followingIds: followSnapshot.followingIds,
 		followerIds: followSnapshot.followerIds,
@@ -286,7 +337,7 @@ async function extendPostVisibilityContext(
 	}
 	const missingParentIds = replyToPostIds.filter((id) => !mergedReplyToAuthorIds.has(id));
 
-	const [additionalRelationships, fetchedParents] = await Promise.all([
+	const [additionalRelationships, fetchedParents, additionalMutedIds] = await Promise.all([
 		getFollowRelationshipSnapshot(
 			db,
 			normalizedViewerId,
@@ -298,6 +349,9 @@ async function extendPostVisibilityContext(
 				return [];
 			})
 			: [],
+		normalizedViewerId != null
+			? findMutedTargetIds(db, normalizedViewerId, missingRelationshipAuthorIds).catch(() => new Set())
+			: new Set(),
 	]);
 
 	for (const authorId of missingRelationshipAuthorIds) knownRelationshipAuthorIds.add(authorId);
@@ -308,11 +362,16 @@ async function extendPostVisibilityContext(
 		}
 	}
 
-	const viewer = visibilityContext.viewer || (
+	let viewer = visibilityContext.viewer || (
 		normalizedViewerId != null && Number(knownViewer?.id) === normalizedViewerId
 			? knownViewer
 			: null
 	);
+	if (viewer && viewer.age_estimate === undefined
+		&& normalizedViewerId != null && ageFeaturesActive() && values.some(hasAgeRating)
+		&& typeof db.getUserById === 'function') {
+		viewer = await db.getUserById(normalizedViewerId).catch(() => null) || viewer;
+	}
 	if (normalizedViewerId != null && !viewer) {
 		return createPostVisibilityContext(db, posts, viewerId, mergedAuthorsById, knownViewer);
 	}
@@ -323,6 +382,10 @@ async function extendPostVisibilityContext(
 		viewerBlockedIds: new Set(
 			visibilityContext.viewerBlockedIds || normalizeBlockList(viewer?.block, viewer?.id),
 		),
+		viewerMutedIds: new Set([
+			...(visibilityContext.viewerMutedIds || []),
+			...additionalMutedIds,
+		]),
 		authorBlockedViewerIds: buildAuthorBlockedViewerIds(mergedAuthorsById, normalizedViewerId),
 		followingIds: new Set([
 			...(visibilityContext.followingIds || []),
@@ -367,9 +430,11 @@ function mergePostVisibilityContexts(contexts) {
 	}
 	return {
 		viewerId: first.viewerId,
-		viewer: values.find((context) => context.viewer)?.viewer || null,
+		viewer: values.find((context) => context.viewer?.age_estimate !== undefined)?.viewer
+			|| values.find((context) => context.viewer)?.viewer || null,
 		authorsById,
 		viewerBlockedIds: union('viewerBlockedIds'),
+		viewerMutedIds: union('viewerMutedIds'),
 		authorBlockedViewerIds: buildAuthorBlockedViewerIds(authorsById, first.viewerId),
 		followingIds: union('followingIds'),
 		followerIds: union('followerIds'),
@@ -396,6 +461,7 @@ function canViewPostWithContext(post, context) {
 	const author = context.authorsById?.get(authorId) || null;
 	const groupId = getPostGroupId(post);
 	if (post.scheduledAt ?? post.scheduled_at) return context.viewerId != null && Number(context.viewerId) === Number(authorId);
+	if (isAgeHiddenPost(post, authorId, context)) return false;
 
 	// グループ投稿は投稿者自身を含め、現在も参加状態がactiveのメンバーだけが閲覧できる。
 	// 退出後は過去投稿も閲覧できないというグループ境界を最初に適用する。
@@ -500,6 +566,7 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 	// リポスト・引用は、元投稿の著者が検索除外なら同じ規則で一覧から外す。
 	// 元投稿を確認できない場合は判定できないため、リポスト・引用は載せない。
 	const repostAuthorByPostId = new Map();
+	let repostMutedAuthorIds = new Set();
 	let repostFollowingIds = new Set();
 	let repostCheckAvailable = false;
 	const repostTargetIds = [...new Set(values.map((post) => getRepostToPostId(post)).filter((id) => id != null))];
@@ -514,6 +581,10 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 					.filter((id) => id != null))];
 				const snapshot = await getFollowRelationshipSnapshot(db, context.viewerId, originalAuthorIds);
 				repostFollowingIds = snapshot.followingIds;
+				if (context.viewerId != null) {
+					repostMutedAuthorIds = await findMutedTargetIds(db, context.viewerId, originalAuthorIds)
+						.catch(() => new Set());
+				}
 				for (const original of originals) {
 					repostAuthorByPostId.set(Number(original.id), originalAuthors.get(getPostAuthorId(original)) || null);
 				}
@@ -529,6 +600,8 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 		// allでは現在の参加者だけにグループ投稿を公開する。
 		if (getPostGroupId(post) && (!includeJoinedGroups || !canViewPostWithContext(post, context))) return false;
 		const authorId = getPostAuthorId(post);
+		// ミュートした相手の投稿は発見系の一覧に出さない。詳細を直接開いた場合は見える。
+		if (authorId != null && context.viewerMutedIds?.has(authorId)) return false;
 		const author = context.authorsById?.get(authorId) || null;
 		if (isExcludedAuthor(author, authorId, context.followingIds)) return false;
 		const repostTargetId = getRepostToPostId(post);
@@ -538,6 +611,7 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 			// 元投稿はあるのに著者を解決できない場合も、判定不能として載せない。
 			if (!originalAuthor) return false;
 			const originalAuthorId = Number(originalAuthor.id);
+			if (repostMutedAuthorIds.has(originalAuthorId)) return false;
 			if (isExcludedAuthor(originalAuthor, originalAuthorId, new Set([...context.followingIds, ...repostFollowingIds]))) return false;
 		}
 		if (activeNgWords.size > 0) {

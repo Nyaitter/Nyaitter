@@ -118,7 +118,10 @@ async function forEachActiveGroupMemberPage(db, groupId, handler, pageSize = 200
 }
 
 async function isAnyGroupAdmin(db, userId) {
-  if (!db || userId == null || typeof db.getUserGroups !== 'function') return false;
+  if (!db || userId == null) return false;
+  // 判定だけが要る場面で所属グループ全件と付随集計を引かない。
+  if (typeof db.hasAnyGroupAdmin === 'function') return Boolean(await db.hasAnyGroupAdmin(userId));
+  if (typeof db.getUserGroups !== 'function') return false;
   const pageSize = 200;
   for (let offset = 0; ; offset += pageSize) {
     const groups = await db.getUserGroups(userId, { status: 'active', limit: pageSize, offset });
@@ -162,22 +165,28 @@ async function createGroupWithDefaultRoles(db, {
     visibility,
   });
   try {
-    await db.createGroupRole({
-      id: roles.admin,
-      groupId,
-      name: 'admin',
-      permissions: ADMIN_PERMISSIONS,
-      isSystem: true,
-      sortOrder: 1,
-    });
-    await db.createGroupRole({
-      id: roles.member,
-      groupId,
-      name: 'member',
-      permissions: MEMBER_PERMISSIONS,
-      isSystem: true,
-      sortOrder: 2,
-    });
+    // 2つの初期ロールは互いに独立しているため並行に作る。失敗時は
+    // 全て終わってから後片付けへ進み、削除後に作成が残らないようにする。
+    const createdRoles = await Promise.allSettled([
+      db.createGroupRole({
+        id: roles.admin,
+        groupId,
+        name: 'admin',
+        permissions: ADMIN_PERMISSIONS,
+        isSystem: true,
+        sortOrder: 1,
+      }),
+      db.createGroupRole({
+        id: roles.member,
+        groupId,
+        name: 'member',
+        permissions: MEMBER_PERMISSIONS,
+        isSystem: true,
+        sortOrder: 2,
+      }),
+    ]);
+    const failedRole = createdRoles.find((result) => result.status === 'rejected');
+    if (failedRole) throw failedRole.reason;
     await db.createGroupMembership({
       groupId,
       userId: ownerId,

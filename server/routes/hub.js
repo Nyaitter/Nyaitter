@@ -63,6 +63,8 @@ function parsePage(req) {
 }
 
 async function ownerName(req) {
+	const known = req.user?.visibilityUser;
+	if (known && Number(known.id) === Number(req.user.id)) return known.name || '';
 	const user = await req.app.locals.dbAdapter.getUserById(req.user.id);
 	return user?.name || '';
 }
@@ -168,6 +170,52 @@ router.get({
 	res.json({ sets: items, has_more: hasMore });
 });
 
+router.get({
+	path: '/me/pocket',
+	summary: 'Pocketの絵文字セットID一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const setIds = await hub.getPocketSetIds(req.app.locals.dbAdapter, req.user.id);
+	res.json({ set_ids: setIds });
+});
+
+router.post({
+	path: '/me/pocket',
+	summary: 'Pocketへの絵文字セットの追加',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const setIds = await hub.addPocketSets(req.app.locals.dbAdapter, req.user.id, req.body?.set_ids);
+	if (!setIds) {
+		return res.status(400).json({ error: `Pocket は最大${hub.MAX_POCKET_SETS}件までです` });
+	}
+	res.json({ set_ids: setIds });
+});
+
+router.delete({
+	path: '/me/pocket/:setId',
+	summary: 'Pocketからの絵文字セットの削除',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	if (!hub.SET_ID_PATTERN.test(req.params.setId)) {
+		return res.status(400).json({ error: 'セットIDの指定が正しくありません' });
+	}
+	const setIds = await hub.removePocketSet(req.app.locals.dbAdapter, req.user.id, req.params.setId);
+	res.json({ set_ids: setIds });
+});
+
+router.get({
+	path: '/me/pocket/emoji',
+	summary: 'Pocketの絵文字セット一覧の取得',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const { items, hasMore } = await hub.listPocketEmojiSets(req.app.locals.dbAdapter, req.user.id, {
+		sort: req.query.sort,
+		query: cleanText(req.query.q, 100),
+		...parsePage(req),
+	});
+	res.json({ sets: items, has_more: hasMore });
+});
+
 router.post({
 	path: '/emoji-sets/lookup',
 	summary: 'CustomEmojiセットのID指定取得',
@@ -179,12 +227,13 @@ router.post({
 		return res.status(400).json({ error: `ids は最大${MAX_LOOKUP_IDS}件までです` });
 	}
 	// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
-	const sets = [];
-	for (let offset = 0; offset < ids.length; offset += 200) {
-		const chunk = await hub.getEmojiSetsByIds(req.app.locals.dbAdapter, ids.slice(offset, offset + 200), req.user?.id);
-		sets.push(...chunk);
-	}
-	res.json({ sets });
+	// 区切りごとの取得は独立しているため並行に進め、応答の並びは指定順に保つ。
+	const offsets = [];
+	for (let offset = 0; offset < ids.length; offset += 200) offsets.push(offset);
+	const chunks = await Promise.all(offsets.map((offset) => hub.getEmojiSetsByIds(
+		req.app.locals.dbAdapter, ids.slice(offset, offset + 200), req.user?.id,
+	)));
+	res.json({ sets: chunks.flat() });
 });
 
 router.get({
@@ -231,6 +280,9 @@ router.post({
 		return res.status(409).json({ error: 'このセットIDは既に使われています' });
 	}
 	if (outcome.error) return res.status(outcome.status).json({ error: outcome.error });
+	if (!outcome.record) {
+		return res.status(409).json({ error: `絵文字セットは最大${hub.MAX_HUB_ITEMS_PER_USER}件まで作成できます` });
+	}
 	res.status(201).json({ set: hub.publicEmojiSet(outcome.record, req.user.id) });
 });
 
@@ -389,6 +441,9 @@ router.post({
 		likedBy: [],
 		colors: parsed.colors,
 	});
+	if (!record) {
+		return res.status(409).json({ error: `テーマは最大${hub.MAX_HUB_ITEMS_PER_USER}件まで作成できます` });
+	}
 	res.status(201).json({ theme: hub.publicTheme(record, req.user.id) });
 });
 

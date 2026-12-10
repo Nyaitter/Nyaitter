@@ -37,3 +37,31 @@ test('投票者取得の失敗が後続の投票を止めず、失敗した投�
   assert.ok(notified.some((n) => Number(n.userId) === 200));
   assert.ok(!notified.some((n) => n.message?.includes('壊れる投票')));
 });
+
+test('期限切れ投票は同時実行数を絞って並行に処理される', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const marked = [];
+  const polls = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, post_id: 100 + i, user_id: 1000 + i, title: `投票${i}` }));
+  const db = {
+    async getExpiredUnnotifiedPolls() { return polls.filter((poll) => !marked.includes(poll.id)); },
+    async getPollVoters() {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      inFlight -= 1;
+      return [];
+    },
+    async markPollClosedNotified(pollId) { marked.push(pollId); },
+    async getUserById(id) { return { id }; },
+    async getPostById() { return null; },
+    async isFollowing() { return false; },
+    async createNotification(data) { return data; },
+  };
+  const logger = { warn: () => {}, error: () => {}, log: () => {} };
+  const scheduler = startPollExpirationScheduler(db, { autoStart: false, logger });
+  await scheduler.run();
+  scheduler.stop();
+  assert.equal(marked.length, 12);
+  assert.ok(maxInFlight > 1 && maxInFlight <= 5, `maxInFlight=${maxInFlight}`);
+});

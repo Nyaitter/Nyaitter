@@ -23,6 +23,8 @@ const SAFE_FILENAME_EXTENSIONS = new Set([
   '.jpg', '.jpeg', '.png', '.gif', '.webp',
   '.mp4', '.webm', '.mp3', '.ogg', '.wav',
   '.pdf', '.txt', '.csv', '.zip',
+  // DM の暗号化添付コンテナ
+  '.nye',
 ]);
 
 function normalizeContentType(contentType) {

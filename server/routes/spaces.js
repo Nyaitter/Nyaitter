@@ -109,11 +109,17 @@ router.get({
     const space = await getStageOr404(req, res);
     if (!space) return;
     const viewerId = req.user ? req.user.id : null;
+    // 公開スペースはアクセス可否が確定しているため、参加状態とチャンネル一覧を重ねる。
+    // 非公開では権限確認を通るまでチャンネルを取得しない。
+    const channelsPromise = String(space.visibility || 'public') === 'public'
+      ? getDb(req).listSpaceChannels(space.id)
+      : null;
+    channelsPromise?.catch(() => {});
     const membership = viewerId != null ? await getDb(req).getSpaceMember(space.id, viewerId) : null;
     if (!await canAccessSpace(getDb(req), space, viewerId, membership)) {
       return res.status(403).json({ error: 'このスペースにアクセスする権限がありません。' });
     }
-    const channels = await getDb(req).listSpaceChannels(space.id);
+    const channels = channelsPromise ? await channelsPromise : await getDb(req).listSpaceChannels(space.id);
     res.json({ space: spacePayload(space, { membership: membershipPayload(membership) }), channels: channels.map(channelPayload) });
   } catch (error) {
     errorResponse(res, error, 'detail error');

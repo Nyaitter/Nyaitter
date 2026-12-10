@@ -31,6 +31,7 @@ const PREVIEW_CACHE_MAX_ENTRIES = 100;
 const PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const previewCache = new Map();
 const pendingPreviews = new Map();
+const previewGenerations = new Map();
 let previewCacheBytes = 0;
 
 function getCachedPreview(fileId) {
@@ -69,10 +70,40 @@ function clearPreviewCache() {
 	previewCacheBytes = 0;
 }
 
+// 同じIDへの置き換えと削除で、古いプレビューが残らないようにする。
+// 生成中のものが後から古い内容を書き戻さないよう世代も進める。
+function invalidatePreview(fileId) {
+	let key = fileId;
+	try {
+		key = normalizeStorageKey(fileId);
+	} catch (_) {}
+	previewGenerations.set(key, (previewGenerations.get(key) || 0) + 1);
+	while (previewGenerations.size > 4096) {
+		const oldest = previewGenerations.keys().next().value;
+		if (oldest === key || pendingPreviews.has(oldest)) break;
+		previewGenerations.delete(oldest);
+	}
+	const entry = previewCache.get(key);
+	if (entry) {
+		previewCache.delete(key);
+		previewCacheBytes -= entry.buffer.length;
+	}
+	pendingPreviews.delete(key);
+}
+
 const { createRateLimiter } = require('../middleware/rateLimit');
 const uploadLimiter = createRateLimiter(config.rateLimit.upload);
 const maxFileUploadSizeMB = config.limits.maxFileUploadSizeMB;
 const maxFileUploadSizeBytes = maxFileUploadSizeMB * 1024 * 1024;
+// 暗号化添付 (.nye) は元のファイルに上限判定を合わせるため、
+// コンテナの膨らみ分だけ受け付け上限を広げる。
+const ENCRYPTED_CONTAINER_OVERHEAD_BYTES = 64 * 1024;
+
+function uploadSizeLimitBytes(fileName) {
+	return String(fileName || '').toLowerCase().endsWith('.nye')
+		? maxFileUploadSizeBytes + ENCRYPTED_CONTAINER_OVERHEAD_BYTES
+		: maxFileUploadSizeBytes;
+}
 
 function getStorageAdapter(req) {
 	return req.app.locals.storageAdapter;
@@ -137,7 +168,7 @@ router.put({
 	auth: 'required',
 }, requireAuth, uploadLimiter, express.raw({
 	type: '*/*',
-	limit: `${maxFileUploadSizeMB}mb`,
+	limit: maxFileUploadSizeBytes + ENCRYPTED_CONTAINER_OVERHEAD_BYTES,
 }), async (req, res) => {
 	const storage = getStorageAdapter(req);
 	if (!storage || typeof storage.uploadToId !== 'function') {
@@ -152,16 +183,25 @@ router.put({
 		if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
 			return res.status(400).json({ error: 'File body is required' });
 		}
-		if (req.body.length > maxFileUploadSizeBytes) return res.status(413).json({ error: `File too large (max ${maxFileUploadSizeMB}MB)` });
+		if (req.body.length > uploadSizeLimitBytes(uploadId)) return res.status(413).json({ error: `File too large (max ${maxFileUploadSizeMB}MB)` });
 		const result = await storage.uploadToId({
 			file: req.body,
 			id: uploadId,
 			key: uploadId,
+			folder: `attachments/${uploadUser.id}`,
 			contentType: req.headers['content-type'],
 			fileName: uploadId.split('/').pop(),
 		});
+		invalidatePreview(uploadId);
 		return res.json(result);
 	} catch (error) {
+		if (error?.code === 'STORAGE_QUOTA_EXCEEDED') {
+			return res.status(413).json({
+				error: 'ストレージの保存上限を超えるため、アップロードできません。',
+				limit_bytes: error.limitBytes,
+				used_bytes: error.usedBytes,
+			});
+		}
 		if (!error.statusCode) console.error('[uploads] direct upload error:', error);
 		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
 	}
@@ -191,6 +231,7 @@ router.get({
 		let preview = getCachedPreview(fileId);
 		if (!preview) {
 			if (!pendingPreviews.has(fileId)) {
+				const generation = previewGenerations.get(fileId) || 0;
 				const task = (async () => {
 					const file = await storage.read(fileId);
 					const contentType = normalizeContentType(file?.contentType);
@@ -208,7 +249,9 @@ router.get({
 						.resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
 						.webp({ quality: 38, effort: 3, smartSubsample: true })
 						.toBuffer();
-					setCachedPreview(fileId, generated);
+					if ((previewGenerations.get(fileId) || 0) === generation) {
+						setCachedPreview(fileId, generated);
+					}
 					return generated;
 				})();
 				pendingPreviews.set(fileId, task);
@@ -220,7 +263,8 @@ router.get({
 		}
 		res.set({
 			'Content-Type': 'image/webp',
-			'Cache-Control': 'public, max-age=604800, immutable',
+			// 同じIDのファイルは置き換えと削除ができるため、長く固定しない。
+			'Cache-Control': 'public, max-age=300',
 			'X-Content-Type-Options': 'nosniff',
 		});
 		res.send(preview);
@@ -311,7 +355,7 @@ router.post({
 		return res.status(400).json({ error: 'Invalid base64 file data' });
 	}
 
-	const maxSize = maxFileUploadSizeBytes;
+	const maxSize = uploadSizeLimitBytes(fileName);
 	if (buffer.length === 0) {
 		return res.status(400).json({ error: 'File must not be empty' });
 	}
@@ -421,6 +465,7 @@ router.delete({
 		} else {
 			await Promise.all(uniqueFileIds.map((fileId) => storage.delete(fileId)));
 		}
+		for (const fileId of uniqueFileIds) invalidatePreview(fileId);
 		res.json({ success: true, deleted_count: uniqueFileIds.length });
 	} catch (err) {
 		console.error('[uploads] delete error:', err);
@@ -430,3 +475,5 @@ router.delete({
 
 module.exports = router;
 module.exports.clearPreviewCache = clearPreviewCache;
+module.exports.uploadSizeLimitBytes = uploadSizeLimitBytes;
+module.exports.maxFileUploadSizeBytes = maxFileUploadSizeBytes;

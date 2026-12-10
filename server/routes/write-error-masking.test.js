@@ -11,7 +11,11 @@ const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const pollsRouter = require('./polls');
 const usersRouter = require('./users');
+const config = require('../config');
 const dmRouter = require('./dm');
+
+// エラー文言の検証のため、キーコードのゲートは切っておく
+config.dm.e2eEnabled = false;
 const postsRouter = require('./posts');
 
 const DB_ERROR_MESSAGE = 'violates unique constraint "fake_idx" on column fake_col (host=db.internal:5432)';
@@ -123,6 +127,7 @@ test('DM履歴更新: 内部エラーは汎用文で返し、検証エラーと�
   assert.equal(ok.status, 200);
 
   db.getUsersByIds = async () => { throw new Error(DB_ERROR_MESSAGE); };
+  db.getUsersBlockListsByIds = async () => { throw new Error(DB_ERROR_MESSAGE); };
   const origGetUserById = db.getUserById.bind(db);
   db.getUserById = async (id) => {
     if (Number(id) === other.id) throw new Error(DB_ERROR_MESSAGE);

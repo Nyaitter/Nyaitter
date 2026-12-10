@@ -1,6 +1,16 @@
 const express = require('express');
 const { authenticateKey } = require('../services/ExtensionKeyService');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
+const config = require('../config');
+
+// 未認証で作れる保留リクエストが全体の枠を埋めないよう、接続元で区切る。
+const initiateLimiter = createRateLimiter({
+  category: 'auth',
+  keyGenerator: (req) => `ip:${getClientIp(req)}`,
+  windowMs: config.rateLimit?.auth?.windowMs,
+  max: config.rateLimit?.auth?.max || 60,
+});
 
 const router = express.Router();
 
@@ -26,7 +36,7 @@ function sendError(res, error) {
   return res.status(error.status || 500).json({ error: error.status ? error.message : '拡張認証の処理に失敗しました。', code: error.code || undefined });
 }
 
-router.post('/nyaitter-auth/initiate', async (req, res) => {
+router.post('/nyaitter-auth/initiate', initiateLimiter, async (req, res) => {
   try {
     const body = req.body || {};
     let redirect;

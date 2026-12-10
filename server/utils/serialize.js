@@ -6,6 +6,7 @@ const { normalizeNotificationRecord } = require('./notification');
 const {
 	canViewPost,
 	canViewPostWithContext,
+	createPostVisibilityContext,
 	extendPostVisibilityContext,
 	getFollowRelationshipSnapshot,
 	isPrivatePost,
@@ -14,6 +15,7 @@ const { getUserReactions, invalidateUserReactions } = require('./UserReactionCac
 const { extractViewContent } = require('./viewContent');
 const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
+const { isMuting } = require('./muteRelationship');
 const { publicSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges } = require('./groupBadgeDisplay');
@@ -152,6 +154,52 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 	return brief;
 }
 
+// バッジの一括取得は「バッジ無し」も確定結果として返すため、空でも
+// 所属グループの再取得へは進まない。再取得は一括取得が使えない場合だけ。
+async function resolveUserGroupBadges(db, userId, initialBadges, { cacheInitial = false } = {}) {
+	const id = Number(userId);
+	if (Array.isArray(initialBadges)) {
+		if (cacheInitial && initialBadges.length > 0 && Number.isSafeInteger(id)) {
+			userGroupBadgesCache.set(id, { badges: initialBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
+			pruneUserGroupBadgesCache();
+		}
+		return initialBadges;
+	}
+	const cached = userGroupBadgesCache.get(id);
+	if (cached && cached.expiresAt > Date.now()) return cached.badges;
+
+	let badges = null;
+	let authoritative = false;
+	if (typeof db.getUsersGroupBadgesBatch === 'function') {
+		try {
+			const badgeMap = await db.getUsersGroupBadgesBatch([id]);
+			badges = badgeMap.get(id) || [];
+			authoritative = true;
+		} catch (_) {
+			// 一括取得に失敗したら所属グループ取得へ進む。
+		}
+	}
+	if (badges === null && typeof db.getUserGroups === 'function') {
+		try {
+			const groups = await db.getUserGroups(id, { status: 'active', limit: 100 });
+			badges = (groups || [])
+				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
+				.map((g) => ({
+					id: String(g.id),
+					name: String(g.name || ''),
+					icon_data: g.icon_data || g.iconData,
+				}));
+		} catch (_) {
+			badges = [];
+		}
+	}
+	if (badges && (authoritative || badges.length > 0)) {
+		userGroupBadgesCache.set(id, { badges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
+		pruneUserGroupBadgesCache();
+	}
+	return badges || [];
+}
+
 async function serializeNotifications(db, notifications, publicUrl = null, options = {}) {
 	const normalizedNotifications = (notifications || [])
 		.map(normalizeNotificationRecord)
@@ -199,14 +247,61 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	for (const user of optionFromUsers || []) fromUsersById.set(Number(user.id), user);
 	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
 	// 軽量形の通知 brief はグループバッジを持たないため、バッジ取得を省きランクだけを付ける。
+	// バッジとランクの付与は対象ポストの可視性判定と独立しているため重ねる。
 	const light = isLightPayload();
-	if (light) {
-		await attachDisplayRanks(db, Array.from(fromUsersById.values()));
-	} else {
-		await attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
-	}
+	const badgesPromise = light
+		? attachDisplayRanks(db, Array.from(fromUsersById.values()))
+		: attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
+	badgesPromise.catch(() => {});
 	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
+
+	// 対象ポストの本文は、宛先が今も閲覧できる場合だけ出す。
+	// グループ脱退・鍵設定・ブロック・予約投稿などで閲覧できなくなった
+	// ポストの本文が通知経由で残らないよう、宛先ごとに判定する。
+	const targetPostFor = new Map();
+	{
+		const postsByRecipient = new Map();
+		for (const notification of normalizedNotifications) {
+			if (notification.target?.kind !== 'post') continue;
+			const post = targetPostsById.get(Number(notification.target.id));
+			if (!post) continue;
+			const recipientId = notification.userId ?? options.viewerId ?? null;
+			const key = recipientId == null ? 'guest' : Number(recipientId);
+			if (!postsByRecipient.has(key)) postsByRecipient.set(key, { recipientId, posts: new Map() });
+			postsByRecipient.get(key).posts.set(Number(post.id), post);
+		}
+		const ageDisplay = resolveAgeDisplay();
+		await Promise.all([...postsByRecipient.values()].map(async ({ recipientId, posts }) => {
+			const postList = [...posts.values()];
+			const authorIds = [...new Set(postList.map((post) => Number(post.userId ?? post.user_id)).filter(Number.isInteger))];
+			const knownAuthors = authorIds.every((id) => fromUsersById.has(id))
+				? new Map(authorIds.map((id) => [id, fromUsersById.get(id)]))
+				: null;
+			let context = null;
+			try {
+				context = await createPostVisibilityContext(db, postList, recipientId, knownAuthors);
+			} catch (error) {
+				console.warn('[serialize] notification visibility check failed:', error.message);
+			}
+			for (const post of postList) {
+				const authorId = Number(post.userId ?? post.user_id);
+				let value = null;
+				if (context && canViewPostWithContext(post, context)) {
+					const ageFields = ageFieldsForPost(post, authorId, context.viewer, recipientId, ageDisplay);
+					if (ageFields.age_penalty === 'hide') {
+						value = null;
+					} else if (post.mask || ageFields.age_penalty === 'mask') {
+						value = { id: Number(post.id), content: '' };
+					} else {
+						value = { id: Number(post.id), content: String(post.content || '') };
+					}
+				}
+				targetPostFor.set(`${recipientId == null ? 'guest' : Number(recipientId)}:${Number(post.id)}`, value);
+			}
+		}));
+	}
+	await badgesPromise;
 
 	return normalizedNotifications.map((notification) => ({
 		id: notification.id,
@@ -229,10 +324,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 			: {}),
 		target: notification.target,
 		target_post: notification.target?.kind === 'post'
-			? (() => {
-				const post = targetPostsById.get(Number(notification.target.id));
-				return post ? { id: Number(post.id), content: String(post.content || '') } : null;
-			})()
+			? (targetPostFor.get(`${(notification.userId ?? options.viewerId) == null ? 'guest' : Number(notification.userId ?? options.viewerId)}:${Number(notification.target.id)}`) ?? null)
 			: null,
 		read: notification.read,
 		clicked: notification.clicked,
@@ -248,9 +340,18 @@ async function serializeNotification(db, notification, publicUrl = null) {
 
 async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 	if (!user) return null;
-	await attachDisplayRanks(db, [user]);
+	// ランクとグループ管理者判定は bootstrap 取得と独立しているため、先に始めて重ねる。
+	const ranksPromise = attachDisplayRanks(db, [user]);
+	ranksPromise.catch(() => {});
 	const id = user.id;
 	const isSelf = viewerId != null && Number(viewerId) === Number(id);
+	const groupModeratorPromise = isSelf
+		? isAnyGroupAdmin(db, id).catch(() => false)
+		: Promise.resolve(false);
+	// ミュート一覧は本人の応答にだけ含める。
+	const mutePromise = isSelf && typeof db.getMuteIds === 'function'
+		? db.getMuteIds(id).catch(() => [])
+		: Promise.resolve([]);
 	let accountState;
 	let notifications;
 	let unreadCount;
@@ -292,54 +393,17 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		? await serializeNotifications(db, notifications, publicUrl, {
 			fromUsers: notificationUsers,
 			targetPosts: notificationPosts,
+			viewerId: id,
 		})
 		: [];
 
-	let groupModerator = false;
-	if (isSelf) {
-		try {
-			groupModerator = await isAnyGroupAdmin(db, id);
-		} catch (_) {
-			groupModerator = false;
-		}
-	}
+	const groupModerator = await groupModeratorPromise;
 
-	let groupBadges = Array.isArray(user.group_badges)
+	const initialGroupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
 		: (Array.isArray(accountState?.group_badges) ? accountState.group_badges : null);
-	if (groupBadges === null) {
-		const cached = userGroupBadgesCache.get(Number(id));
-		if (cached && cached.expiresAt > Date.now()) {
-			groupBadges = cached.badges;
-		}
-	}
-	if (groupBadges === null && typeof db.getUsersGroupBadgesBatch === 'function') {
-		try {
-			const badgeMap = await db.getUsersGroupBadgesBatch([id]);
-			const fetched = (badgeMap.get(Number(id)) || []);
-			if (fetched.length > 0) groupBadges = fetched;
-		} catch (_) {
-			// バッジの一括取得に失敗したら、未取得のまま次段の取得へ進む。
-		}
-	}
-	if (groupBadges === null && typeof db.getUserGroups === 'function') {
-		try {
-			const groups = await db.getUserGroups(id, { status: 'active', limit: 100 });
-			groupBadges = (groups || [])
-				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
-				.map((g) => ({
-					id: String(g.id),
-					name: String(g.name || ''),
-					icon_data: g.icon_data || g.iconData,
-				}));
-		} catch (_) {
-			groupBadges = [];
-		}
-	}
-	if (groupBadges && groupBadges.length > 0) {
-		userGroupBadgesCache.set(Number(id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
-		pruneUserGroupBadgesCache();
-	}
+	const groupBadges = await resolveUserGroupBadges(db, id, initialGroupBadges, { cacheInitial: true });
+	await ranksPromise;
 
 	return {
 		id: user.id,
@@ -355,6 +419,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		settings: { ...publicSettings(user.settings || {}), ...(isSelf ? ownDisplaySettingsForUser(user) : {}) },
 		display_ranks: publicDisplayRanks(user),
 		block: isSelf ? (Array.isArray(user.block) ? user.block : []) : [],
+		mute: isSelf ? await mutePromise : [],
 		notice: structuredNotifications,
 		notification_unread_count: isSelf ? unreadCount : 0,
 		dm_unread_count: isSelf ? dmUnreadCount : 0,
@@ -384,8 +449,17 @@ async function serializePublicProfile(
 	knownGroups = null,
 ) {
 	if (!user) return null;
-	await attachDisplayRanks(db, [user]);
+	// ランクとフォロー関係は閲覧者・統計の取得と独立しているため、先に始めて重ねる。
+	const ranksPromise = attachDisplayRanks(db, [user]);
+	ranksPromise.catch(() => {});
 	const isSelf = viewerId != null && Number(viewerId) === Number(user.id);
+	const followSnapshotPromise = viewerId != null && !isSelf
+		? getFollowRelationshipSnapshot(db, viewerId, [user.id])
+		: null;
+	followSnapshotPromise?.catch(() => {});
+	const isMutedPromise = viewerId != null && !isSelf
+		? isMuting(db, viewerId, user.id).catch(() => false)
+		: Promise.resolve(false);
 	const settings = user.settings || {};
 	const state = (enabled) => (isSelf || enabled ? 'public' : 'private');
 	const visibility = {
@@ -417,11 +491,12 @@ async function serializePublicProfile(
 			pinnedPostId,
 		}));
 	const [viewer, stats] = await Promise.all([viewerPromise, statsPromise]);
+	const isMuted = await isMutedPromise;
 	const viewerBlocksProfile = Boolean(viewer?.block?.map(Number).includes(Number(user.id)));
 	const profileBlocksViewer = Boolean(viewerId != null && user.block?.map(Number).includes(Number(viewerId)));
 	let followsViewer = null;
-	if (viewerId != null && !isSelf) {
-		const { followerIds } = await getFollowRelationshipSnapshot(db, viewerId, [user.id]);
+	if (followSnapshotPromise) {
+		const { followerIds } = await followSnapshotPromise;
 		followsViewer = followerIds.has(Number(user.id));
 	}
 	const followingCount = stats?.followingCount || 0;
@@ -430,13 +505,19 @@ async function serializePublicProfile(
 	const mediaCount = stats?.mediaCount || 0;
 	const pinnedPostId = stats?.pinnedPostId || null;
 
+	// バッジ用グループは取得中の Promise でも受け、統計などの取得と重ねる。
+	// 先に他の取得で失敗しても未処理の拒否にならないよう受け皿を付ける。
+	if (knownGroups && typeof knownGroups.catch === 'function') knownGroups.catch(() => {});
+	const resolvedKnownGroups = knownGroups && typeof knownGroups.then === 'function'
+		? await knownGroups
+		: knownGroups;
 	let groupBadges = Array.isArray(user.group_badges)
 		? user.group_badges
 		: (Array.isArray(stats?.group_badges || stats?.groupBadges) ? (stats.group_badges || stats.groupBadges) : null);
 	let badgesFromKnownGroups = false;
-	if (Array.isArray(knownGroups)) {
+	if (Array.isArray(resolvedKnownGroups)) {
 		badgesFromKnownGroups = true;
-		groupBadges = knownGroups
+		groupBadges = resolvedKnownGroups
 			.filter((g) => isSelf || ((g.visibility === 'open' || g.visibility === 'open_invite') && Boolean(g.icon_data || g.iconData)))
 			.map((g) => ({
 				id: String(g.id),
@@ -444,40 +525,11 @@ async function serializePublicProfile(
 				icon_data: g.icon_data || g.iconData,
 			}));
 	}
-	if (groupBadges === null) {
-		const cached = userGroupBadgesCache.get(Number(user.id));
-		if (cached && cached.expiresAt > Date.now()) {
-			groupBadges = cached.badges;
-		}
-	}
-	if (groupBadges === null && typeof db.getUsersGroupBadgesBatch === 'function') {
-		try {
-			const badgeMap = await db.getUsersGroupBadgesBatch([user.id]);
-			const fetched = badgeMap.get(Number(user.id)) || [];
-			if (fetched.length > 0) groupBadges = fetched;
-		} catch (_) {
-			// バッジの一括取得に失敗したら、未取得のまま次段の取得へ進む。
-		}
-	}
-	if (groupBadges === null && typeof db.getUserGroups === 'function') {
-		try {
-			const groups = await db.getUserGroups(user.id, { status: 'active', limit: 100 });
-			groupBadges = (groups || [])
-				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
-				.map((g) => ({
-					id: String(g.id),
-					name: String(g.name || ''),
-					icon_data: g.icon_data || g.iconData,
-				}));
-		} catch (_) {
-			groupBadges = [];
-		}
-	}
 	// 本人向けの未選別バッジは共有キャッシュへ入れない（他人向けの応答に混ざるため）。
-	if (groupBadges && groupBadges.length > 0 && !(badgesFromKnownGroups && isSelf)) {
-		userGroupBadgesCache.set(Number(user.id), { badges: groupBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
-		pruneUserGroupBadgesCache();
-	}
+	groupBadges = await resolveUserGroupBadges(db, user.id, groupBadges, {
+		cacheInitial: !(badgesFromKnownGroups && isSelf),
+	});
+	await ranksPromise;
 
 	return {
 		id: user.id,
@@ -497,6 +549,7 @@ async function serializePublicProfile(
 		...(viewer?.admin ? { shadow: !!user.shadow } : {}),
 		visibility,
 		...(followsViewer !== null ? { follows_viewer: followsViewer } : {}),
+		is_muted: isMuted,
 		...(viewerId != null ? { relationship: { viewer_blocks_profile: viewerBlocksProfile, profile_blocks_viewer: profileBlocksViewer } } : {}),
 		following_count: Number(followingCount || 0),
 		follower_count: Number(followerCount || 0),
@@ -533,10 +586,15 @@ function pruneUserGroupBadgesCache(now = Date.now()) {
 
 async function attachGroupBadgesToUsers(db, users) {
 	if (!Array.isArray(users) || users.length === 0) return users;
-	await attachDisplayRanks(db, users);
+	// ランク取得とバッジ取得は独立しているため、直列に待たず重ねる。
+	const ranksPromise = attachDisplayRanks(db, users);
+	ranksPromise.catch(() => {});
 	const now = Date.now();
 	const ids = [...new Set(users.map((u) => Number(u?.id)).filter(Number.isInteger))];
-	if (ids.length === 0) return users;
+	if (ids.length === 0) {
+		await ranksPromise;
+		return users;
+	}
 
 	const missingIds = [];
 	const badgesMap = new Map();
@@ -584,6 +642,7 @@ async function attachGroupBadgesToUsers(db, users) {
 		pruneUserGroupBadgesCache(now);
 	}
 
+	await ranksPromise;
 	for (const user of users) {
 		if (!user) continue;
 		const uid = Number(user.id);
@@ -599,25 +658,26 @@ async function fetchNotificationUsersByIds(db, userIds) {
 	const ids = [...new Set((userIds || []).map(Number).filter(Number.isInteger))];
 	if (ids.length === 0) return [];
 	let users = [];
+	let batchSucceeded = false;
 	const getAuthors = typeof db.getPostAuthorsByIds === 'function'
 		? db.getPostAuthorsByIds.bind(db)
 		: db.getUsersByIds?.bind(db);
 	if (getAuthors) {
 		try {
 			const batch = await getAuthors(ids);
-			if (Array.isArray(batch)) users = batch.filter(Boolean);
+			if (Array.isArray(batch)) {
+				users = batch.filter(Boolean);
+				batchSucceeded = true;
+			}
 		} catch (_) {
 			// 一括取得に失敗したら、続く単件取得へ後退する。
 		}
 	}
-	if (users.length === 0 && typeof db.getUserById === 'function') {
+	// 一括取得が成功して空なら全員存在しないため、単件で取り直さない。
+	if (!batchSucceeded && users.length === 0 && typeof db.getUserById === 'function') {
 		users = (await Promise.all(ids.map((id) => db.getUserById(id)))).filter(Boolean);
 	}
-	if (isLightPayload()) {
-		await attachDisplayRanks(db, users);
-	} else {
-		await attachGroupBadgesToUsers(db, users);
-	}
+	// バッジとランクは呼び出し側が全送信者分をまとめて付与する。
 	return users;
 }
 
@@ -626,17 +686,26 @@ async function fetchUsersByIds(db, userIds, { attachBadges = true } = {}) {
 	if (ids.length === 0) return [];
 
 	let users = [];
-	if (typeof db.getUsersByIds === 'function') {
+	let batchSucceeded = false;
+	// 著者表示と可視性判定に要る項目は射影で足りるため、完全レコードは引かない。
+	const getAuthors = typeof db.getPostAuthorsByIds === 'function'
+		? db.getPostAuthorsByIds.bind(db)
+		: db.getUsersByIds?.bind(db);
+	if (getAuthors) {
 		try {
-			const batch = await db.getUsersByIds(ids);
-			if (Array.isArray(batch)) users = batch.filter(Boolean);
+			const batch = await getAuthors(ids);
+			if (Array.isArray(batch)) {
+				users = batch.filter(Boolean);
+				batchSucceeded = true;
+			}
 		} catch (_) {
 			// 一括取得に失敗したら、続く単件取得へ後退する。
 		}
 	}
 
 	const usersById = new Map(users.map((user) => [Number(user.id), user]));
-	const missingIds = ids.filter((id) => !usersById.has(id));
+	// 一括取得が成功した場合、返らなかった ID は存在しないため取り直さない。
+	const missingIds = batchSucceeded ? [] : ids.filter((id) => !usersById.has(id));
 	if (missingIds.length > 0 && typeof db.getUserById === 'function') {
 		const fetched = await Promise.all(missingIds.map((id) => db.getUserById(id)));
 		for (const user of fetched.filter(Boolean)) usersById.set(Number(user.id), user);
@@ -1013,17 +1082,20 @@ async function serializePostsBatch(
 
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	// バッジとランクは著者全員分を1回に束ねて付与する。
-	await attachGroupBadgesToUsers(db, Array.from(usersById.values()));
 	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
-	const visibilityContext = await extendPostVisibilityContext(
-		db,
-		knownVisibilityContext,
-		allPosts,
-		currentUserId,
-		usersById,
-		knownViewer,
-	);
+	// バッジ・ランク付与と可視性コンテキストの拡張は独立しているため重ねる。
+	// バッジとランクは著者全員分を1回に束ねて付与する。
+	const [, visibilityContext] = await Promise.all([
+		attachGroupBadgesToUsers(db, Array.from(usersById.values())),
+		extendPostVisibilityContext(
+			db,
+			knownVisibilityContext,
+			allPosts,
+			currentUserId,
+			usersById,
+			knownViewer,
+		),
+	]);
 	const ageDisplay = resolveAgeDisplay();
 	let ageViewerUser = knownViewer || visibilityContext?.viewer || null;
 	// 閲覧者レコードに年齢推定が含まれない経路では、完全なレコードを取り直す
@@ -1070,6 +1142,11 @@ async function serializePostsBatch(
 	const postKeywordBackfillService = db?.postKeywordBackfillService;
 	const groupIds = [...new Set(allPosts.filter(post => visibleByPostId.get(Number(post.id)))
 		.map(post => post.groupId ?? post.group_id).filter(Boolean).map(String))];
+	// モデレーター判定のメンバー状態はグループ本体の取得と独立しているため先に始める。
+	const membershipStatesPromise = normalizedViewerId != null && groupIds.length > 0
+		&& typeof db.getGroupMembershipStatesForUser === 'function'
+		? db.getGroupMembershipStatesForUser(normalizedViewerId, groupIds).catch(() => null)
+		: null;
 	const groupsById = new Map();
 	if (groupIds.length > 0) {
 		// グループはページ内の出現数だけ取得する。バッチ対応アダプターでは1クエリに集約する。
@@ -1098,16 +1175,27 @@ async function serializePostsBatch(
 	// 画面の文脈に依らず、同じ投稿には同じ判定を付けるためのもの。
 	const groupModeratorById = new Map();
 	if (normalizedViewerId != null && groupIds.length > 0) {
-		await Promise.all(groupIds.map(async (groupId) => {
-			try {
+		// 一括取得に失敗したら個別判定へ後退する。
+		const membershipStates = membershipStatesPromise ? await membershipStatesPromise : null;
+		if (membershipStates instanceof Map) {
+			for (const groupId of groupIds) {
 				const group = groupsById.get(String(groupId));
-				if (!group) return;
-				const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
-				groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
-			} catch (_) {
-				// 判定に失敗したらモデレート不可として扱う。
+				if (!group) continue;
+				const state = membershipStates.get(String(groupId)) || {};
+				groupModeratorById.set(String(groupId), isAdmin(group, state.membership || null, state.role || null));
 			}
-		}));
+		} else {
+			await Promise.all(groupIds.map(async (groupId) => {
+				try {
+					const group = groupsById.get(String(groupId));
+					if (!group) return;
+					const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
+					groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
+				} catch (_) {
+					// 判定に失敗したらモデレート不可として扱う。
+				}
+			}));
+		}
 	}
 	if (postKeywordBackfillService) {
 		for (const post of allPosts) {
@@ -1176,17 +1264,18 @@ async function serializePostsBatch(
 				}
 			}
 		}
+		const lightPayload = isLightPayload();
 		const cachedBase = depth === 0 ? immutablePostCache.get(postId) : null;
 		const postUpdatedAt = post.updated_at || post.updatedAt || post.createdAt;
 		let base;
-		if (cachedBase && cachedBase.updatedAt === postUpdatedAt) {
+		if (cachedBase && cachedBase.updatedAt === postUpdatedAt && (lightPayload || cachedBase.view_content !== undefined)) {
 			base = cachedBase;
 		} else {
 			base = {
 				id: post.id,
 				userid: post.userId,
 				content: post.content,
-				view_content: post.view_content ?? post.viewContent ?? extractViewContent(post.content || ''),
+				view_content: post.view_content ?? post.viewContent ?? (lightPayload ? undefined : extractViewContent(post.content || '')),
 				tags: Array.isArray(post.tags) ? post.tags : [],
 				genres: Array.isArray(post.genres) ? post.genres : [],
 				mask: !!post.mask,
@@ -1199,7 +1288,7 @@ async function serializePostsBatch(
 				created_at: post.createdAt,
 				updatedAt: postUpdatedAt,
 			};
-			if (depth === 0 && Number.isSafeInteger(postId) && postId > 0) {
+			if (depth === 0 && base.view_content !== undefined && Number.isSafeInteger(postId) && postId > 0) {
 				if (immutablePostCache.size >= IMMUTABLE_POST_CACHE_LIMIT) {
 					const oldestKey = immutablePostCache.keys().next().value;
 					if (oldestKey !== undefined) immutablePostCache.delete(oldestKey);
@@ -1299,7 +1388,7 @@ async function serializePostsBatch(
 			community_notes: noteSummariesByPostId.get(postId)?.notes || [],
 			community_notes_eligible: noteSummariesByPostId.get(postId)?.eligible || false,
 		};
-		if (isLightPayload()) {
+		if (lightPayload) {
 			delete serialized.user;
 			delete serialized.view_content;
 			delete serialized.impression_view_count;

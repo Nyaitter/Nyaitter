@@ -3,6 +3,16 @@
 const api = require('../utils/ApiRegistry');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const { requireAuth } = require('../middleware/auth');
+const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
+const config = require('../config');
+
+// 未認証で作れる保留リクエストが全体の枠を埋めないよう、接続元で区切る。
+const initiateLimiter = createRateLimiter({
+  category: 'auth',
+  keyGenerator: (req) => `ip:${getClientIp(req)}`,
+  windowMs: config.rateLimit?.auth?.windowMs,
+  max: config.rateLimit?.auth?.max || 60,
+});
 
 const router = api.createRouter({
   tag: 'nyaitter-auth',
@@ -41,7 +51,7 @@ router.post({
   path: '/initiate',
   summary: '外部アプリによる認証リクエストの開始',
   auth: 'none',
-}, async (req, res) => {
+}, initiateLimiter, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const result = await manager.createAuthorizationRequest(req.body, req);
@@ -203,7 +213,10 @@ router.get({
 }, requireAuth, async (req, res) => {
   try {
     const db = req.app.locals.dbAdapter;
-    const user = await db.getUserById(req.user.id);
+    const knownUser = req.user?.visibilityUser;
+    const user = knownUser && Number(knownUser.id) === Number(req.user.id)
+      ? knownUser
+      : await db.getUserById(req.user.id);
     if (!user) {
       return res.status(404).json({ success: false, error: 'ユーザーが見つかりません。' });
     }
@@ -266,6 +279,7 @@ router.patch({
       scopes,
       req.app.locals.dbAdapter,
     );
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, `app-auth:${req.params.id}`, 1012, 'Authorized app updated');
     return res.json({
       success: true,
       app: updated,
@@ -288,6 +302,7 @@ router.delete({
       req.user.id,
       req.app.locals.dbAdapter,
     );
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, `app-auth:${req.params.id}`, 1012, 'Authorized app revoked');
     return res.json(result);
   } catch (error) {
     return sendNyaitterAuthError(res, error, '連携アプリの解除に失敗しました。');

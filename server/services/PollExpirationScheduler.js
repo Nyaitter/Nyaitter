@@ -37,11 +37,10 @@ function startPollExpirationScheduler(
       if (!Array.isArray(expiredPolls) || expiredPolls.length === 0) return;
       active = true;
 
-      for (const poll of expiredPolls) {
+      const processPoll = async (poll) => {
         const pollId = Number(poll.id);
         const postId = Number(poll.post_id);
         const authorId = Number(poll.user_id);
-        const title = String(poll.title || '投票');
 
         // 1件の失敗で残りの投票を止めない。投票者取得まではフラグを立てないため、
         // そこで失敗した投票は次回のスイープで再び対象になる。
@@ -52,7 +51,7 @@ function startPollExpirationScheduler(
             : [];
         } catch (votersErr) {
           logger.warn?.(`[polls] getPollVoters failed for poll #${pollId}, will retry next sweep:`, votersErr.message);
-          continue;
+          return;
         }
 
         // 通知送信より先にフラグをセット。失敗した場合はこの投票をスキップして再送を防ぐ
@@ -60,7 +59,7 @@ function startPollExpirationScheduler(
           await dbAdapter.markPollClosedNotified(pollId);
         } catch (markErr) {
           logger.warn?.(`[polls] markPollClosedNotified failed for poll #${pollId}, skipping:`, markErr.message);
-          continue;
+          return;
         }
 
         // 投稿者と対象ポストは投票ごとに1回だけ読み、通知作成と配信をまとめる。
@@ -73,6 +72,7 @@ function startPollExpirationScheduler(
             : null,
         ]);
 
+        // 通知文は保存されるため、投票タイトルは埋め込まない。
         const recipientVoters = voters.filter((vId) => Number(vId) !== authorId);
         const notifications = [
           {
@@ -80,14 +80,14 @@ function startPollExpirationScheduler(
             type: 'poll_ended',
             fromUserId: authorId,
             target: { kind: 'post', id: postId },
-            message: `投票「${title}」が終了しました。結果を確認しましょう！`,
+            message: '投票が終了しました。結果を確認しましょう！',
           },
           ...recipientVoters.map((voterId) => ({
             userId: voterId,
             type: 'poll_ended',
             fromUserId: authorId,
             target: { kind: 'post', id: postId },
-            message: `あなたが投票した「${title}」の投票が終了しました。結果を確認しましょう！`,
+            message: 'あなたが投票した投票が終了しました。結果を確認しましょう！',
           })),
         ];
         try {
@@ -98,7 +98,21 @@ function startPollExpirationScheduler(
         } catch (err) {
           logger.warn?.('[polls] failed to notify poll recipients:', err.message);
         }
-      }
+      };
+      // 投票同士は独立しているため、同時実行数を絞って並行に処理する。
+      // 1件の中の順序（投票者取得→フラグ→通知）は従来どおり保つ。
+      let nextIndex = 0;
+      const workers = Array.from(
+        { length: Math.min(5, expiredPolls.length) },
+        async () => {
+          while (nextIndex < expiredPolls.length) {
+            const poll = expiredPolls[nextIndex];
+            nextIndex += 1;
+            await processPoll(poll);
+          }
+        },
+      );
+      await Promise.all(workers);
     } catch (error) {
       logger.error?.('[polls] Poll expiration sweep failed:', error.message);
     } finally {

@@ -8,6 +8,15 @@ const { createNotificationsIfAllowed } = require('../services/NotificationDelive
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
+const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
+
+// 未認証で作れるゲストセッションが保持枠を埋めないよう、接続元で区切る。
+const guestSessionLimiter = createRateLimiter({
+    category: 'authAttempt',
+    keyGenerator: (req) => `ip:${getClientIp(req)}`,
+    windowMs: config.rateLimit?.authAttempt?.windowMs,
+    max: config.rateLimit?.authAttempt?.max || 10,
+});
 const { publicDisplayRanks } = require('../utils/rankDisplay');
 
 const { createKeyedLock } = require('../utils/keyedLock');
@@ -87,9 +96,11 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
     let scanned = 0;
     let hasMore = false;
     let scanCapped = false;
+    const prefetchedGroupIds = new Set(groupIds);
     outer:
     while (true) {
-        for (const source of sources) {
+        // 取得元同士は独立しているため、窓の取得は並行に行う。
+        await Promise.all(sources.map(async (source) => {
             if (source.buffer.length === 0 && !source.done) {
                 const fetched = await source.fetch(source.nextOffset);
                 const items = Array.isArray(fetched) ? fetched : [];
@@ -100,7 +111,7 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
                     for (const space of items) joinedIds.add(String(space.id));
                 }
             }
-        }
+        }));
         if (sources.every((source) => source.done && source.buffer.length === 0)) break;
         for (const source of sources) {
             const windowItems = source.buffer;
@@ -125,7 +136,7 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
                 if (!req.user) {
                     if (stage.visibility !== 'public') continue;
                 } else {
-                    try { await authorizeRoom(database, 'stage', stage.id, req.user.id, { prefetchedSpace: space, prefetchedBlockedIds: blockedOwnerIds }); }
+                    try { await authorizeRoom(database, 'stage', stage.id, req.user.id, { prefetchedSpace: space, prefetchedBlockedIds: blockedOwnerIds, prefetchedGroupIds, prefetchedJoinedSpaceIds: joinedIds }); }
                     catch (error) { if (error.statusCode !== 403) throw error; continue; }
                 }
                 if (skipRemaining > 0) { skipRemaining -= 1; continue; }
@@ -164,9 +175,9 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
         }
         await assertUsersExist(db(req), [...inviteIds, ...speakers]);
         const space = await createSpaceWithDefaults(db(req), { ownerId: req.user.id, name: v.name, description, visibility, groupId });
-        for (const uid of [...new Set([...inviteIds, ...speakers])]) {
-            if (uid !== req.user.id) await db(req).createSpaceMember({ spaceId: space.id, userId: uid, role: 'member' });
-        }
+        await Promise.all([...new Set([...inviteIds, ...speakers])]
+            .filter((uid) => uid !== req.user.id)
+            .map((uid) => db(req).createSpaceMember({ spaceId: space.id, userId: uid, role: 'member' })));
         const settings = { version: 1, scheduled_at: scheduled?.toISOString() || null, status: scheduled ? 'scheduled' : 'live', speaker_ids: speakers, allow_guest_join: v.allow_guest_join === true };
         const stage = await db(req).updateSpace(space.id, { stage_settings: JSON.stringify(settings) });
         await notifyStageInvites(db(req), [...inviteIds, ...speakers], req.user.id, space.id);
@@ -189,7 +200,7 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
     res.json({ stage: info.stage, role: info.role, guest: !req.user, host: { id: info.stage.owner_id, name: host?.name || 'ホスト', display_ranks: publicDisplayRanks(host) }, participants, ...rtcPolicy(), ice_servers: ice() });
 }));
 
-router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲスト通話セッションを作成' }, optionalAuth, wrap(async (req, res) => {
+router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲスト通話セッションを作成' }, optionalAuth, guestSessionLimiter, wrap(async (req, res) => {
     if (req.user) fail(400, 'ログイン中のユーザーはゲスト参加を使えません。');
     if (!require('../utils/featureAccess').hasFeatureAccess(config.reputation, 'Neutral', ['write', 'call'])) fail(403, '現在のアカウント状態ではこの機能を利用できません');
     if (!normalizeSpaceId(req.params.id)) fail(404, 'ステージが見つかりません。');
@@ -231,13 +242,14 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
         }
         const invited = ids(req.body.invite_ids || []);
         await assertUsersExist(db(req), [...(settings.speaker_ids || []), ...invited]);
-        for (const uid of [...new Set([...(settings.speaker_ids || []), ...invited])]) {
-            if (uid !== req.user.id) {
+        const memberResults = await Promise.all([...new Set([...(settings.speaker_ids || []), ...invited])]
+            .filter((uid) => uid !== req.user.id)
+            .map(async (uid) => {
                 const isNewInvite = invited.includes(uid) && !await db(req).getSpaceMember(req.params.id, uid);
                 await db(req).createSpaceMember({ spaceId: req.params.id, userId: uid, role: 'member' });
-                if (isNewInvite) newInviteIds.push(uid);
-            }
-        }
+                return isNewInvite ? uid : null;
+            }));
+        newInviteIds.push(...memberResults.filter((uid) => uid !== null));
         return settings;
     });
     await notifyStageInvites(db(req), newInviteIds, req.user.id, req.params.id);

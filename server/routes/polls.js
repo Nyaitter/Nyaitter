@@ -94,18 +94,11 @@ router.post({
 		// 集計はシリアライズ済みポストに埋め込まれるため、対象ポストを含むキャッシュを破棄する。
 		require('../utils/TimelineCacheManager').invalidatePostEntries(poll.post_id);
 
-		// リアルタイム接続へ投票更新を通知
-		if (req.app.locals.realtime?.broadcast) {
-			try {
-				req.app.locals.realtime.broadcast({
-					type: 'poll_updated',
-					poll_id: poll.id,
-					post_id: poll.post_id,
-					poll,
-				});
-			} catch (_) {
-				// リアルタイム通知に失敗しても投票結果は返す。
-			}
+		// 集計は閲覧者ごとに異なるため、表示中の接続へ更新の発生だけを知らせる。
+		try {
+			req.app.locals.realtime?.publishPollUpdated?.(poll.post_id, poll.id);
+		} catch (_) {
+			// リアルタイム通知に失敗しても投票結果は返す。
 		}
 
 		return res.json({ poll });

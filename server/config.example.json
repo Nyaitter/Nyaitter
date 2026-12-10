@@ -171,6 +171,7 @@
     "scratchUsernameLength": "",
     "timelinePageSize": 0,
     "impostersPerParent": 0,
+    "imposterMembersPerImposter": 0,
     "userSearchPageSize": "",
     "userSearchDefaultLimit": 0,
     "dmMessagesPageSize": "",
@@ -183,7 +184,7 @@
     "storageListPageSize": 0
   },
   "dm": {
-    "e2eEnabled": false
+    "e2eEnabled": true
   },
   "imageUpload": {
     "maxWidth": 0,

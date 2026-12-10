@@ -13,7 +13,11 @@ const { test } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
+const config = require('../config');
 const dmRouter = require('./dm');
+
+// 書き込み経路の検証のため、キーコードのゲートは切っておく
+config.dm.e2eEnabled = false;
 const connectRouter = require('./connect');
 const { CallService } = require('../services/CallService');
 const { ModerationReportService } = require('../services/ModerationReportService');

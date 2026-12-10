@@ -168,6 +168,11 @@ function normalizeProfile(keywordProfile) {
 function toCountMap(source, { numericKeys = false } = {}) {
 	if (source instanceof Map) {
 		if (!numericKeys) return source;
+		let numeric = true;
+		for (const [key, value] of source) {
+			if (typeof key !== 'number' || typeof value !== 'number') { numeric = false; break; }
+		}
+		if (numeric) return source;
 		return new Map([...source.entries()].map(([key, value]) => [Number(key), Number(value) || 0]));
 	}
 	if (source && typeof source === 'object') {
@@ -296,13 +301,18 @@ function scoreRecommendedPosts(candidatePosts, {
 	const prepared = new Array(posts.length);
 	const preparedGenres = new Array(posts.length);
 	const tagDocumentFrequency = new Map();
+	const normalizedTagCache = new Map();
 	for (let i = 0; i < posts.length; i += 1) {
 		const post = posts[i];
 		const seen = new Set();
 		const tags = [];
 		if (post) {
 			for (const rawTag of parseTags(post.tags)) {
-				const normalizedTag = normalizeTag(rawTag);
+				let normalizedTag = normalizedTagCache.get(rawTag);
+				if (normalizedTag === undefined) {
+					normalizedTag = normalizeTag(rawTag);
+					normalizedTagCache.set(rawTag, normalizedTag);
+				}
 				if (!normalizedTag || seen.has(normalizedTag)) continue;
 				seen.add(normalizedTag);
 				tags.push(normalizedTag);
@@ -338,7 +348,8 @@ function scoreRecommendedPosts(candidatePosts, {
 		if (dislikedAuthors?.has(authorId)) continue;
 		const dislikeCount = dislikedCounts.get(authorId) || 0;
 
-		const rawCreatedAtMs = new Date(post.createdAt || post.created_at || now).getTime();
+		const rawCreatedAt = post.createdAt || post.created_at || now;
+		const rawCreatedAtMs = rawCreatedAt instanceof Date ? rawCreatedAt.getTime() : new Date(rawCreatedAt).getTime();
 		const createdAtMs = Number.isFinite(rawCreatedAtMs) ? rawCreatedAtMs : now;
 		const ageHours = Math.max(0, (now - createdAtMs) / (1000 * 3600));
 		const recencyScore = RECENCY_MAX * Math.pow(2, -ageHours / RECENCY_HALF_LIFE_HOURS);
@@ -499,10 +510,14 @@ function selectWithAuthorDecay(scored, normalizedLimit, decayPerExtra, decayFloo
 	const selected = [];
 	const authorCounts = new Map();
 	const topicCounts = new Map();
+	const decayFactors = [Math.max(decayFloor, 1)];
 	const factorOf = (item) => {
 		if (item.authorId == null) return 1;
 		const count = authorCounts.get(item.authorId) || 0;
-		return Math.max(decayFloor, Math.pow(decayPerExtra, count));
+		while (decayFactors.length <= count) {
+			decayFactors.push(Math.max(decayFloor, Math.pow(decayPerExtra, decayFactors.length)));
+		}
+		return decayFactors[count];
 	};
 	while (selected.length < normalizedLimit && remaining.length > 0) {
 		let bestIndex = -1;

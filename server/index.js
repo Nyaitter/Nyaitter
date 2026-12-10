@@ -73,6 +73,7 @@ const ReadOnlyRequestQueue = require('./services/ReadOnlyRequestQueue');
 const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
+const { warmUpTokenizer } = require('./services/PostKeywordService');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
@@ -361,6 +362,9 @@ async function handleRealtimeUpgrade(request, socket, head) {
         if (!guest) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
         principal = { id: guest.guestId, guestStageId: guest.stageId, guest: true };
     }
+    if (principal.frozen) {
+        return rejectRealtimeUpgrade(socket, 403, 'Account frozen');
+    }
     if (principal.accountOperation) {
         return rejectRealtimeUpgrade(socket, 423, 'Account maintenance in progress');
     }
@@ -378,25 +382,15 @@ httpServer.on('upgrade', (request, socket, head) => {
 // 接続確立時に集中し、毎回 DB を引くとメッセージ数だけ往復が増えるため。
 // 参加の取消や削除は該当する経路で即時に無効化する。それ以外の変更の
 // 反映は最大でこの TTL 分遅れる。
-const REALTIME_MEMBERSHIP_CACHE_TTL_MS = 10000;
-const realtimeMembershipCache = new Map();
-async function cachedRealtimeLookup(key, loader) {
-    const now = Date.now();
-    const entry = realtimeMembershipCache.get(key);
-    if (entry && entry.expiresAt > now) return entry.value;
-    const value = await loader();
-    if (realtimeMembershipCache.size > 5000) realtimeMembershipCache.clear();
-    realtimeMembershipCache.set(key, { value, expiresAt: now + (value ? REALTIME_MEMBERSHIP_CACHE_TTL_MS : 2000) });
-    return value;
-}
+const RealtimeMembershipCache = require('./utils/RealtimeMembershipCache');
+const realtimeMembershipCache = new RealtimeMembershipCache();
+const cachedRealtimeLookup = (key, loader) => realtimeMembershipCache.lookup(key, loader);
 
 app.locals.invalidateRealtimeMembership = (key) => {
-    realtimeMembershipCache.delete(key);
+    realtimeMembershipCache.invalidate(key);
 };
 app.locals.invalidateRealtimeMembershipByPrefix = (prefix) => {
-    for (const key of realtimeMembershipCache.keys()) {
-        if (key.startsWith(prefix)) realtimeMembershipCache.delete(key);
-    }
+    realtimeMembershipCache.invalidateByPrefix(prefix);
 };
 
 // スペースのテキスト購読とボイス通話のシグナリングを WebSocket 上で処理する。
@@ -411,8 +405,10 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     const sendSpaceError = (errorMessage) => {
         if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'space:error', message: errorMessage }));
     };
-    const membership = await cachedRealtimeLookup(`space-member:${spaceId}:${userId}`, () => db.getSpaceMember(spaceId, userId).catch(() => null));
-    const space = await cachedRealtimeLookup(`space:${spaceId}`, () => db.getSpaceById(spaceId).catch(() => null));
+    const [membership, space] = await Promise.all([
+        cachedRealtimeLookup(`space-member:${spaceId}:${userId}`, () => db.getSpaceMember(spaceId, userId).catch(() => null)),
+        cachedRealtimeLookup(`space:${spaceId}`, () => db.getSpaceById(spaceId).catch(() => null)),
+    ]);
     if (!space) return sendSpaceError('スペースが見つかりません。');
     if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return sendSpaceError('このスペースに参加している必要があります。');
 
@@ -486,9 +482,11 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     const { normalizeConnectInstanceId } = require('./services/ConnectService');
     const instanceId = normalizeConnectInstanceId(message.instanceId);
     if (!instanceId) return sendConnectError('インスタンスIDが正しくありません。');
-    const instance = await cachedRealtimeLookup(`connect-instance:${instanceId}`, () => db.getConnectInstanceById(instanceId).catch(() => null));
+    const [instance, participant] = await Promise.all([
+        cachedRealtimeLookup(`connect-instance:${instanceId}`, () => db.getConnectInstanceById(instanceId).catch(() => null)),
+        cachedRealtimeLookup(`connect-participant:${instanceId}:${userId}`, () => db.getConnectParticipant(instanceId, userId).catch(() => null)),
+    ]);
     if (!instance) return sendConnectError('インスタンスが見つかりません。');
-    const participant = await cachedRealtimeLookup(`connect-participant:${instanceId}:${userId}`, () => db.getConnectParticipant(instanceId, userId).catch(() => null));
     if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
 
     if (message.type === 'connect:join') {
@@ -563,7 +561,7 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
 
 realtimeServer.on('connection', (webSocket, _request, principal) => {
     const userId = principal.id;
-    if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash);
+    if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash || principal.realtimeCredentialKey);
 
     // DB-backed realtime handlers must be serialized and bounded per socket.
     const MAX_REALTIME_MESSAGES_PER_WINDOW = 1000;
@@ -1206,6 +1204,7 @@ const pushNotificationService = new PushNotificationService({
 const accountRecoveryService = new AccountRecoveryService({
     db: dbAdapter,
     config: config.auth,
+    realtime: realtimeConnections,
 });
 
 configureNotificationDelivery({
@@ -1216,6 +1215,7 @@ configureNotificationDelivery({
 const moderationReportService = new ModerationReportService({
     dbAdapter,
     storageAdapter,
+    realtime: realtimeConnections,
 });
 const autoModerationService = new AutoModerationService({
     dbAdapter,
@@ -1280,7 +1280,9 @@ async function startServer() {
             initialDelayMs: 15 * 60 * 1000,
         });
     }
-    postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter);
+    postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter, {
+        initialDelayMs: 60 * 1000,
+    });
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     operatorControl = await startOperatorControlServer({
@@ -1306,6 +1308,8 @@ async function startServer() {
     console.log(`[operator-control] Listening on ${operatorControl.socketPath}`);
 
     httpServer.listen(PORT, LISTEN_HOST, async () => {
+        // キーワード抽出の辞書構築を背景で済ませ、最初の投稿を待たせない。
+        void warmUpTokenizer();
         console.log(`
 ╔══════════════════════════════════════════════════════════════
 ║  Nyaitter Server                                           

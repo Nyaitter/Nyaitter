@@ -99,3 +99,27 @@ test('authorizeRoom は prefetchedBlockedIds がある場合その集合で判�
   const info = await authorizeRoom(db, 'stage', STAGE_SPACE.id, 1, { prefetchedBlockedIds: new Set() });
   assert.equal(info.kind, 'stage');
 });
+
+test('ブロック判定は射影取得を優先し、存在しないIDを単件で取り直さない', async () => {
+  const calls = [];
+  const db = {
+    async getUsersBlockListsByIds(ids) {
+      calls.push(['blockLists', ids]);
+      return ids.filter((id) => id === 1).map((id) => ({ id, block: [2] }));
+    },
+    async getUsersByIds() { calls.push(['users']); throw new Error('使われないはず'); },
+    async getUserById(id) { calls.push(['single', id]); return { id, block: [] }; },
+  };
+  assert.equal(await hasBlockRelationship(db, 1, 99), false);
+  assert.deepEqual([...await findBlockedTargetIds(db, 1, [2, 99])], [2]);
+  assert.deepEqual(calls.map(([kind]) => kind), ['blockLists', 'blockLists']);
+});
+
+test('射影取得が失敗したら全項目の一括取得へ後退する', async () => {
+  const db = {
+    async getUsersBlockListsByIds() { throw new Error('unavailable'); },
+    async getUsersByIds(ids) { return ids.map((id) => ({ id, block: id === 2 ? [1] : [] })); },
+    async getUserById() { throw new Error('使われないはず'); },
+  };
+  assert.equal(await hasBlockRelationship(db, 1, 2), true);
+});

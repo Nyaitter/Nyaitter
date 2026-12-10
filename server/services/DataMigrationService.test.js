@@ -309,7 +309,7 @@ test('D1 worker rejects snapshots that exceed one atomic batch before deletion',
   sqlite.prepare('INSERT INTO users (id, name) VALUES (?, ?)').run(1, 'existing-user');
   const db = sqliteWorkerDb(sqlite);
   // 1 バッチ上限（1,000 ステートメント）を超える件数。DELETE も含めて数える。
-  const tooManyStatements = { version: 1, tables: { dm_e2e_keys: Array.from({ length: 1100 }, (_, id) => ({ user_id: id + 2 })) } };
+  const tooManyStatements = { version: 1, tables: { retired_user_ids: Array.from({ length: 1100 }, (_, id) => ({ id: id + 2 })) } };
   await assert.rejects(importMigrationSnapshot(db, tooManyStatements), /atomic-import statement limit/);
   assert.equal(sqlite.prepare('SELECT id, name FROM users').get().name, 'existing-user');
   sqlite.close();

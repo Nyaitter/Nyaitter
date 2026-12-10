@@ -126,13 +126,14 @@ async function listAllConnectParticipants(db, instanceId) {
   return all;
 }
 
-function notifyParticipants(req, instanceId, event, exceptUserId = null) {
+function notifyParticipants(req, instanceId, event, exceptUserId = null, { excludeInvited = false } = {}) {
   const realtime = req.app.locals.realtime;
   if (!realtime?.sendToUser && !realtime?.sendToUsers) return;
   listAllConnectParticipants(getDb(req), instanceId)
     .then((participants) => {
       const userIds = [];
       for (const participant of participants || []) {
+        if (excludeInvited && participant.role === 'invited') continue;
         const userId = Number(participant.userId ?? participant.user_id);
         if (!Number.isInteger(userId) || userId === Number(exceptUserId)) continue;
         userIds.push(userId);
@@ -279,11 +280,11 @@ router.get({
   try {
     const db = getDb(req);
     const instance = await getInstanceOrError(req);
+    const participant = await db.getConnectParticipant(instance.id, req.user.id);
     // 参加できないインスタンスは、存在しないものとして扱う。
-    if (!await canJoinConnectInstance(db, instance, req.user.id)) {
+    if (!await canJoinConnectInstance(db, instance, req.user.id, participant)) {
       throw httpError(404, 'インスタンスが見つかりません。');
     }
-    const participant = await db.getConnectParticipant(instance.id, req.user.id);
     const participants = await listAllConnectParticipants(db, instance.id);
     const users = await db.getUsersByIds(participants.map((p) => p.userId ?? p.user_id));
     await attachDisplayRanks(db, users || []);
@@ -394,11 +395,12 @@ router.put({
       return res.status(400).json({ error: 'Memoryが長すぎます。' });
     }
     await db.updateConnectInstance(instance.id, { memory });
+    // Memory は参加済みメンバーだけが読めるため、更新通知も同じ範囲に限る。
     notifyParticipants(req, instance.id, {
       type: 'connect_memory_updated',
       instance_id: instance.id,
       memory,
-    }, req.user.id);
+    }, req.user.id, { excludeInvited: true });
     res.json({ memory });
   } catch (error) {
     errorResponse(res, error, 'memory put error');
@@ -441,12 +443,18 @@ router.post({
       if (existing && existing.role !== 'invited') {
         return { kind: 'already', participant: existing };
       }
-      await assertCanJoinConnectInstance(db, instance, req.user.id);
+      await assertCanJoinConnectInstance(db, instance, req.user.id, existing);
       const serverCap = config.limits?.connectMaxParticipants ?? 100;
       const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
       const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
       if (currentCount >= cap) {
         return { kind: 'full' };
+      }
+      // 招待中を含めた記録の総量も上限に収める。招待中の参加は記録が増えない。
+      if (!existing) {
+        const totalCap = Number(config.limits?.connectMaxParticipantsTotal) || 1000;
+        const atTotalCap = await db.listConnectParticipants(instance.id, { limit: 1, offset: totalCap - 1 });
+        if (atTotalCap.length > 0) return { kind: 'full' };
       }
       const participant = await db.createConnectParticipant({
         instanceId: instance.id,
@@ -525,18 +533,36 @@ router.post({
     if (targetIds.some((userId) => !usersById.has(userId))) {
       return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
     }
-    const invited = [];
-    for (const userId of targetIds) {
-      const existing = await db.getConnectParticipant(instance.id, userId);
-      if (existing) continue;
-      await db.createConnectParticipant({ instanceId: instance.id, userId, role: 'invited' });
-      invited.push(userId);
-      const realtime = req.app.locals.realtime;
-      if (realtime?.sendToUser) {
+    const realtime = req.app.locals.realtime;
+    // 招待中を含めた記録の総量を確認してから作る。参加と同じ直列化で競合を防ぐ。
+    const totalCap = Number(config.limits?.connectMaxParticipantsTotal) || 1000;
+    const outcome = await runConnectJoinSerialized(String(instance.id), async () => {
+      const existingFlags = await Promise.all(targetIds.map(async (userId) => (
+        Boolean(await db.getConnectParticipant(instance.id, userId))
+      )));
+      const newIds = targetIds.filter((userId, index) => !existingFlags[index]);
+      if (newIds.length > 0) {
+        if (newIds.length > totalCap) return { limited: true };
+        const probe = await db.listConnectParticipants(instance.id, {
+          limit: 1,
+          offset: totalCap - newIds.length,
+        });
+        if (probe.length > 0) return { limited: true };
+      }
+      await Promise.all(newIds.map((userId) => (
+        db.createConnectParticipant({ instanceId: instance.id, userId, role: 'invited' })
+      )));
+      return { invited: newIds };
+    });
+    if (outcome.limited) {
+      return res.status(409).json({ error: '招待できる人数の上限に達しました。' });
+    }
+    if (realtime?.sendToUser) {
+      for (const userId of outcome.invited) {
         realtime.sendToUser(userId, { type: 'connect_invited', instance_id: instance.id, from_user_id: req.user.id });
       }
     }
-    res.status(201).json({ invited });
+    res.status(201).json({ invited: outcome.invited });
   } catch (error) {
     errorResponse(res, error, 'invite error');
   }

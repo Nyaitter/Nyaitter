@@ -1159,6 +1159,31 @@ export default {
 					const rows = await db.prepare(q.sql).bind(...q.args).all();
 					return json(modLogs.page(rows.results.map(modLogs.mapRow), q.limit));
 				}
+				const hubPocketMatch = /^\/users\/(\d+)\/hub-pocket(?:\/([A-Za-z0-9_-]{1,40}))?$/.exec(pathname);
+				if (hubPocketMatch && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
+					const pocketUserId = Number(hubPocketMatch[1]);
+					const listPocket = async () => {
+						const rows = await db.prepare('SELECT set_id FROM hub_pocket_sets WHERE user_id = ? ORDER BY created_at ASC, set_id ASC').bind(pocketUserId).all();
+						return (rows.results || []).map((row) => row.set_id);
+					};
+					if (method === 'POST') {
+						let body; try { body = await request.json(); } catch (_) { return badRequest('Invalid pocket'); }
+						const setIds = [...new Set((Array.isArray(body.setIds) ? body.setIds : [])
+							.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(id)))];
+						if (setIds.length > 1000) return badRequest('Too many setIds');
+						const createdAt = Number(body.createdAt) || Date.now();
+						if (setIds.length > 0) {
+							await db.batch(setIds.map((setId, index) => db.prepare(
+								'INSERT INTO hub_pocket_sets (user_id, set_id, created_at) VALUES (?, ?, ?) ON CONFLICT(user_id, set_id) DO NOTHING',
+							).bind(pocketUserId, setId, createdAt + index)));
+						}
+					} else if (method === 'DELETE') {
+						if (!hubPocketMatch[2]) return badRequest('Invalid pocket');
+						await db.prepare('DELETE FROM hub_pocket_sets WHERE user_id = ? AND set_id = ?')
+							.bind(pocketUserId, hubPocketMatch[2]).run();
+					}
+					return json({ setIds: await listPocket() });
+				}
 				if (method === 'POST' && pathname === '/translations') {
 					let body; try { body = await request.json(); } catch (_) { return badRequest('Invalid translation'); }
 					const row = {
@@ -2810,6 +2835,66 @@ export default {
 				});
 			}
 
+			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/mute$/)) {
+				const targetUserId = Number(pathname.split('/')[2]);
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!userId || !targetUserId) {
+					return json({ error: 'Invalid user id' }, 400);
+				}
+				if (userId === targetUserId) {
+					return json({ error: 'Cannot mute yourself' }, 400);
+				}
+				const user = await db.prepare('SELECT id FROM users WHERE id = ?').bind(userId).first();
+				if (!user) {
+					return json({ error: 'User not found' }, 404);
+				}
+				const deleted = await db.prepare('DELETE FROM user_mutes WHERE user_id = ? AND muted_user_id = ?').bind(userId, targetUserId).run();
+				const muted = Number(deleted?.meta?.changes || 0) === 0;
+				if (muted) {
+					await db.prepare('INSERT INTO user_mutes (user_id, muted_user_id) VALUES (?, ?) ON CONFLICT DO NOTHING').bind(userId, targetUserId).run();
+				}
+				const { results } = await db.prepare('SELECT muted_user_id FROM user_mutes WHERE user_id = ? ORDER BY muted_user_id').bind(userId).all();
+				return json({
+					muted,
+					mute: (results || []).map((row) => Number(row.muted_user_id)),
+				});
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutes$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const { results } = await db.prepare('SELECT muted_user_id FROM user_mutes WHERE user_id = ? ORDER BY muted_user_id').bind(userId).all();
+				return json({ mute: (results || []).map((row) => Number(row.muted_user_id)) });
+			}
+
+			if (method === 'POST' && pathname === '/users/mute-relationships') {
+				const body = await request.json();
+				const userId = Number(body?.userId);
+				const candidateIds = [...new Set((Array.isArray(body?.candidateIds) ? body.candidateIds : [])
+					.map(Number)
+					.filter((id) => Number.isSafeInteger(id) && id >= 0 && id !== userId))].slice(0, 500);
+				if (!Number.isSafeInteger(userId) || userId < 0 || candidateIds.length === 0) {
+					return json({ muted_ids: [], muter_ids: [] });
+				}
+				const placeholders = candidateIds.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT muted_user_id AS user_id, 'muted' AS direction
+					 FROM user_mutes
+					 WHERE user_id = ? AND muted_user_id IN (${placeholders})
+					 UNION ALL
+					 SELECT user_id AS user_id, 'muter' AS direction
+					 FROM user_mutes
+					 WHERE muted_user_id = ? AND user_id IN (${placeholders})`
+				).bind(userId, ...candidateIds, userId, ...candidateIds).all();
+				const muted_ids = [];
+				const muter_ids = [];
+				for (const row of results || []) {
+					if (row.direction === 'muted') muted_ids.push(Number(row.user_id));
+					if (row.direction === 'muter') muter_ids.push(Number(row.user_id));
+				}
+				return json({ muted_ids, muter_ids });
+			}
+
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/is-following$/)) {
 				const followingId = Number(pathname.split('/')[2]);
 				const followerId = Number(url.searchParams.get('followerId'));
@@ -3713,8 +3798,8 @@ export default {
 					db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC').bind(userId),
 					db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC').bind(userId),
 					db.prepare('SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(userId),
-					db.prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, notifLimit),
-					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0').bind(userId),
+					db.prepare('SELECT * FROM notifications WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id) ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, userId, notifLimit),
+					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId),
 					db.prepare(`SELECT g.id, g.name, g.icon_data
 						FROM group_memberships gm
 						JOIN groups g ON g.id = gm.group_id
@@ -3907,7 +3992,7 @@ export default {
 					// 単純検索は表示本文だけを対象にするため、候補を取り出してから絞る。
 					const simpleOffset = (decodedCursor || beforeId) ? 0 : offset;
 					const fetchLimit = Math.max(200, (simpleOffset + limit) * 3);
-					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, fetchLimit).all();
+					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id) ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, userId, fetchLimit).all();
 					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 					const matchedRows = [];
 					for (const row of results || []) {
@@ -3926,7 +4011,7 @@ export default {
 					const nextCursor = windowRows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null;
 					return json({ ids, has_more: windowRows.length > limit, next_cursor: nextCursor });
 				}
-				const values = [userId]; const clauses = ["gm.user_id = ?", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
+				const values = [userId, userId]; const clauses = ["gm.user_id = ?", "NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id)", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
 				if (decodedCursor) { clauses.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))'); values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id); } else if (beforeId) { clauses.push('p.id < ?'); values.push(beforeId); }
 				values.push(limit + 1); let offsetSql = ''; if (!beforeId && !decodedCursor) { values.push(offset); offsetSql = ' OFFSET ?'; }
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
@@ -4188,13 +4273,21 @@ export default {
 
 			if (method === 'POST' && pathname === '/posts/impressions/raw') {
 				const body = await request.json();
-				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
-					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				const seen = new Set();
+				const ids = [];
+				const deltas = [];
+				(Array.isArray(body.postIds) ? body.postIds : []).forEach((postId, index) => {
+					const id = Number(postId);
+					if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return;
+					seen.add(id);
+					ids.push(id);
+					const delta = Array.isArray(body.counts) ? Math.trunc(Number(body.counts[index])) : 1;
+					deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
+				});
 				if (ids.length === 0) return json({ recorded: [] });
-				const placeholders = ids.map(() => '?').join(', ');
-				await db.prepare(
-					`UPDATE posts SET impression_raw_count = impression_raw_count + 1 WHERE id IN (${placeholders})`,
-				).bind(...ids).run();
+				await db.batch(ids.map((id, index) => db.prepare(
+					'UPDATE posts SET impression_raw_count = impression_raw_count + ? WHERE id = ?',
+				).bind(deltas[index], id)));
 				return json({ recorded: ids });
 			}
 
@@ -4644,7 +4737,7 @@ export default {
 
 				if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/recommendation-profile$/)) {
 					const profileUserId = Number(pathname.split('/')[2]);
-					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow] = await Promise.all([
+					const [affinityRows, genreAffinityRows, followRows, reactedRows, feedbackRows, extendedRows, userRow, muteRows] = await Promise.all([
 						db.prepare('SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all(),
 						db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all().catch(() => ({ results: [] })),
 						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC, following_id ASC').bind(profileUserId).all(),
@@ -4663,6 +4756,7 @@ export default {
 							FROM follows f1 JOIN follows f2 ON f2.follower_id = f1.following_id
 							WHERE f1.follower_id = ? AND f2.following_id <> ? LIMIT 1000`).bind(profileUserId, profileUserId).all(),
 						db.prepare('SELECT block FROM users WHERE id = ?').bind(profileUserId).first(),
+						db.prepare('SELECT muted_user_id FROM user_mutes WHERE user_id = ?').bind(profileUserId).all().catch(() => ({ results: [] })),
 					]);
 					const affinities = (affinityRows.results || []).map((row) => ({
 						keyword: row.keyword,
@@ -4695,6 +4789,7 @@ export default {
 					let blockedAuthors = [];
 					const parsedBlock = parseJsonSafe(userRow?.block, []);
 					if (Array.isArray(parsedBlock)) blockedAuthors = parsedBlock.map(Number).filter(Number.isSafeInteger);
+					const mutedAuthors = (muteRows.results || []).map((row) => Number(row.muted_user_id)).filter(Number.isSafeInteger);
 					return json({
 						affinities,
 						genreAffinities,
@@ -4706,6 +4801,7 @@ export default {
 						dislikedAuthorCounts,
 						negativeTagCounts,
 						blockedAuthors,
+						mutedAuthors,
 					});
 				}
 
@@ -6011,6 +6107,287 @@ export default {
 				return json({ success: true });
 			}
 
+			if (method === 'GET' && pathname === '/dm-e2e-keys/material') {
+				const userId = Number(url.searchParams.get('user_id'));
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('user_id is required');
+				if (url.searchParams.has('proof_session_hash')) {
+					const row = await db.prepare(
+						`SELECT k.wrapped_private_key IS NOT NULL AS configured,
+						        COALESCE(k.version, 0) AS version,
+						        COALESCE(s.proved_version, 0) AS proved_version
+						 FROM (SELECT ? AS user_id) u
+						 LEFT JOIN dm_e2e_keys k ON k.user_id = u.user_id
+						 LEFT JOIN dm_e2e_session_state s
+						   ON s.user_id = u.user_id AND s.session_hash = ?`,
+					).bind(userId, String(url.searchParams.get('proof_session_hash'))).first();
+					return json({
+						configured: Number(row?.configured || 0) === 1,
+						version: Number(row?.version || 0),
+						proved_version: Number(row?.proved_version || 0),
+					});
+				}
+				const row = await db.prepare(
+					'SELECT user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, prev_verifier, rotation_expires_at FROM dm_e2e_keys WHERE user_id = ?',
+				).bind(userId).first();
+				if (!row) return json(null);
+				return json({
+					user_id: Number(row.user_id),
+					public_key: row.public_key ? String(row.public_key) : null,
+					wrapped_private_key: row.wrapped_private_key ? String(row.wrapped_private_key) : null,
+					salt: row.salt ? String(row.salt) : null,
+					version: Number(row.version || 0),
+					challenge: row.challenge ? String(row.challenge) : null,
+					verifier: row.verifier ? String(row.verifier) : null,
+					prev_verifier: row.prev_verifier ? String(row.prev_verifier) : null,
+					rotation_expires_at: row.rotation_expires_at ? String(row.rotation_expires_at) : null,
+					kdf_params: row.kdf_params ? JSON.parse(row.kdf_params) : null,
+				});
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-keys/material') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.wrappedPrivateKey || !body.salt || !body.challenge || !body.verifier) {
+					return badRequest('userId and key material are required');
+				}
+				const now = new Date().toISOString();
+				const row = await db.prepare(
+					`INSERT INTO dm_e2e_keys (user_id, public_key, wrapped_private_key, salt, kdf_params, version, challenge, verifier, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+					 ON CONFLICT (user_id) DO UPDATE SET
+						public_key = COALESCE(excluded.public_key, dm_e2e_keys.public_key),
+						wrapped_private_key = excluded.wrapped_private_key,
+						salt = excluded.salt,
+						kdf_params = excluded.kdf_params,
+						version = dm_e2e_keys.version + 1,
+						challenge = excluded.challenge,
+						verifier = excluded.verifier,
+						prev_verifier = NULL,
+						rotation_expires_at = NULL,
+						updated_at = excluded.updated_at
+					 RETURNING version`,
+				).bind(
+					userId,
+					body.publicKey == null ? null : String(body.publicKey),
+					String(body.wrappedPrivateKey),
+					String(body.salt),
+					body.kdfParams ? JSON.stringify(body.kdfParams) : null,
+					String(body.challenge),
+					String(body.verifier),
+					now,
+					now,
+				).first();
+				return json({ success: true, version: Number(row.version) });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-keys/challenge') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('userId is required');
+				const columns = {
+					challenge: 'challenge',
+					verifier: 'verifier',
+					prevVerifier: 'prev_verifier',
+					rotationExpiresAt: 'rotation_expires_at',
+				};
+				const sets = [];
+				const values = [];
+				for (const [key, column] of Object.entries(columns)) {
+					if (!(key in body)) continue;
+					sets.push(`${column} = ?`);
+					values.push(body[key] == null ? null : String(body[key]));
+				}
+				if (sets.length > 0) {
+					await db.prepare(
+						`UPDATE dm_e2e_keys SET ${sets.join(', ')}, updated_at = ? WHERE user_id = ?`,
+					).bind(...values, new Date().toISOString(), userId).run();
+				}
+				return json({ success: true });
+			}
+
+			if (method === 'GET' && pathname === '/dm-e2e-session-state') {
+				const userId = Number(url.searchParams.get('user_id'));
+				const sessionHash = String(url.searchParams.get('session_hash') || '');
+				if (!Number.isInteger(userId) || userId < 0 || !url.searchParams.has('session_hash')) {
+					return badRequest('user_id and session_hash are required');
+				}
+				const row = await db.prepare(
+					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
+				).bind(userId, sessionHash).first();
+				if (!row) return json(null);
+				return json({
+					failures: Number(row.failures),
+					locked: Number(row.locked) === 1,
+					pending_verifier: row.pending_verifier ? String(row.pending_verifier) : null,
+					pending_expires_at: row.pending_expires_at ? String(row.pending_expires_at) : null,
+					proved_version: Number(row.proved_version || 0),
+				});
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/pending-verifier') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash) {
+					return badRequest('userId, sessionHash and pending_verifier are required');
+				}
+				await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, pending_verifier, pending_expires_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						pending_verifier = excluded.pending_verifier,
+						pending_expires_at = excluded.pending_expires_at,
+						updated_at = excluded.updated_at`,
+				).bind(userId, String(body.sessionHash), body.pending_verifier == null ? null : String(body.pending_verifier), body.expiresAt || null, new Date().toISOString()).run();
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/failure') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const maxFailures = Number(body.maxFailures);
+				if (!Number.isInteger(userId) || userId < 0 || !Number.isInteger(maxFailures) || maxFailures < 1
+					|| typeof body.sessionHash !== 'string') {
+					return badRequest('userId, sessionHash and maxFailures are required');
+				}
+				const row = await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, failures, locked, updated_at)
+					 VALUES (?, ?, 1, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						failures = dm_e2e_session_state.failures + 1,
+						locked = CASE WHEN dm_e2e_session_state.locked = 1
+							OR dm_e2e_session_state.failures + 1 >= ? THEN 1 ELSE 0 END,
+						updated_at = excluded.updated_at
+					 RETURNING failures, locked`,
+				).bind(userId, String(body.sessionHash), maxFailures <= 1 ? 1 : 0, new Date().toISOString(), maxFailures).first();
+				return json({ failures: Number(row.failures), locked: Number(row.locked) === 1 });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/clear-failures') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0) return badRequest('userId is required');
+				if (body.sessionHash == null) {
+					await db.prepare(
+						'UPDATE dm_e2e_session_state SET failures = 0, locked = 0, updated_at = ? WHERE user_id = ?',
+					).bind(new Date().toISOString(), userId).run();
+				} else {
+					await db.prepare(
+						'UPDATE dm_e2e_session_state SET failures = 0, locked = 0, updated_at = ? WHERE user_id = ? AND session_hash = ?',
+					).bind(new Date().toISOString(), userId, String(body.sessionHash)).run();
+				}
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/proved') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash || !Number.isInteger(Number(body.version))) {
+					return badRequest('userId, sessionHash and version are required');
+				}
+				await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, proved_version, updated_at)
+					 VALUES (?, ?, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						proved_version = excluded.proved_version,
+						updated_at = excluded.updated_at`,
+				).bind(userId, String(body.sessionHash), Number(body.version), new Date().toISOString()).run();
+				return json({ success: true });
+			}
+
+			if (method === 'GET' && pathname === '/dm-conversation-keys/state') {
+				const dmId = String(url.searchParams.get('dm_id') || '');
+				const userId = Number(url.searchParams.get('user_id'));
+				if (!dmId || !Number.isInteger(userId) || userId < 0) return badRequest('dm_id and user_id are required');
+				if (url.searchParams.get('current_only') === '1') {
+					const { results } = await db.prepare(
+						`SELECT version, user_id FROM dm_conversation_keys
+						 WHERE dm_id = ?
+						   AND version = (SELECT MAX(version) FROM dm_conversation_keys WHERE dm_id = ?)
+						 ORDER BY user_id`,
+					).bind(dmId, dmId).all();
+					return json({
+						current_version: results?.length ? Number(results[0].version) : 0,
+						member_ids: (results || []).map((row) => Number(row.user_id)),
+					});
+				}
+				const { results } = await db.prepare(
+					'SELECT version, user_id, recipient_public_key FROM dm_conversation_keys WHERE dm_id = ? ORDER BY version, user_id',
+				).bind(dmId).all();
+				const versions = new Map();
+				for (const row of results || []) {
+					const version = Number(row.version);
+					if (!versions.has(version)) versions.set(version, []);
+					versions.get(version).push({ user_id: Number(row.user_id), recipient_public_key: String(row.recipient_public_key) });
+				}
+				const versionList = [...versions.entries()].map(([version, members]) => ({ version, members }));
+				const currentVersion = versionList.length ? versionList[versionList.length - 1].version : 0;
+				let mine = null;
+				if (currentVersion > 0) {
+					const row = await db.prepare(
+						'SELECT version, wrapped_key, wrapper_public_key FROM dm_conversation_keys WHERE dm_id = ? AND version = ? AND user_id = ?',
+					).bind(dmId, currentVersion, userId).first();
+					if (row) {
+						mine = { version: Number(row.version), wrapped_key: String(row.wrapped_key), wrapper_public_key: String(row.wrapper_public_key) };
+					}
+				}
+				return json({ current_version: currentVersion, versions: versionList, mine });
+			}
+
+			if (method === 'GET' && pathname === '/dm-conversation-keys/one') {
+				const dmId = String(url.searchParams.get('dm_id') || '');
+				const version = Number(url.searchParams.get('version'));
+				const userId = Number(url.searchParams.get('user_id'));
+				if (!dmId || !Number.isInteger(version) || version < 1 || !Number.isInteger(userId) || userId < 0) {
+					return badRequest('dm_id, version and user_id are required');
+				}
+				const row = await db.prepare(
+					'SELECT version, wrapped_key, wrapper_public_key FROM dm_conversation_keys WHERE dm_id = ? AND version = ? AND user_id = ?',
+				).bind(dmId, version, userId).first();
+				if (!row) return json(null);
+				return json({ version: Number(row.version), wrapped_key: String(row.wrapped_key), wrapper_public_key: String(row.wrapper_public_key) });
+			}
+
+			if (method === 'POST' && pathname === '/dm-conversation-keys') {
+				const body = await request.json();
+				const dmId = String(body.dmId || '');
+				const version = Number(body.version);
+				const entries = Array.isArray(body.entries) ? body.entries : [];
+				if (!dmId || !Number.isInteger(version) || version < 1 || entries.length === 0) {
+					return badRequest('dmId, version and entries are required');
+				}
+				const now = new Date().toISOString();
+				const statements = [];
+				if (body.createVersion === true) {
+					const claim = crypto.randomUUID();
+					statements.push(db.prepare(
+						`INSERT INTO dm_conversation_key_versions (dm_id, version, created_by, claim, created_at)
+						 SELECT ?, ?, ?, ?, ?
+						 WHERE NOT EXISTS (SELECT 1 FROM dm_conversation_keys WHERE dm_id = ? AND version = ?)
+						 ON CONFLICT (dm_id, version) DO NOTHING`,
+					).bind(dmId, version, body.createdBy == null ? null : Number(body.createdBy), claim, now, dmId, version));
+					for (const entry of entries) {
+						statements.push(db.prepare(
+							`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key, created_at)
+							 SELECT ?, ?, ?, ?, ?, ?, ?
+							 WHERE EXISTS (SELECT 1 FROM dm_conversation_key_versions WHERE dm_id = ? AND version = ? AND claim = ?)
+							 ON CONFLICT (dm_id, version, user_id) DO NOTHING`,
+						).bind(dmId, version, Number(entry.userId), String(entry.wrappedKey), String(entry.wrapperPublicKey), String(entry.recipientPublicKey), now, dmId, version, claim));
+					}
+				} else {
+					for (const entry of entries) {
+						statements.push(db.prepare(
+							`INSERT INTO dm_conversation_keys (dm_id, version, user_id, wrapped_key, wrapper_public_key, recipient_public_key, created_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)
+							 ON CONFLICT (dm_id, version, user_id) DO NOTHING`,
+						).bind(dmId, version, Number(entry.userId), String(entry.wrappedKey), String(entry.wrapperPublicKey), String(entry.recipientPublicKey), now));
+					}
+				}
+				const results = await db.batch(statements);
+				const created = results.slice(body.createVersion === true ? 1 : 0)
+					.some((result) => Number(result?.meta?.changes || 0) > 0);
+				return json({ created });
+			}
+
 			if (method === 'POST' && pathname === '/notifications') {
 				const body = await request.json();
 				const userId = Number(body.userId);
@@ -6106,8 +6483,8 @@ export default {
 				const offset = Number(url.searchParams.get('offset') || 0);
 				const types = String(url.searchParams.get('types') || '').split(',').map((type) => type.trim()).filter(Boolean);
 				const fromUserIds = String(url.searchParams.get('from_user_ids') || '').split(',').map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
-				const conditions = ['user_id = ?'];
-				const binds = [userId];
+				const conditions = ['user_id = ?', 'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)'];
+				const binds = [userId, userId];
 				if (types.length) {
 					conditions.push(`type IN (${types.map(() => '?').join(', ')})`);
 					binds.push(...types);
@@ -6190,7 +6567,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/notifications\/unread-count$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const row = await db.prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND read = 0').bind(userId).first();
+				const row = await db.prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 
@@ -6233,6 +6610,13 @@ export default {
 					keys: { p256dh: r.p256dh, auth: r.auth },
 					sessionToken: r.session_token || null,
 				})));
+			}
+
+			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/push-subscriptions\/exists$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const body = await request.json();
+				const row = await db.prepare('SELECT 1 AS found FROM push_subscriptions WHERE user_id = ? AND endpoint = ? LIMIT 1').bind(userId, String(body.endpoint)).first();
+				return json({ exists: Boolean(row) });
 			}
 
 			if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/push-subscriptions\/delete$/)) {

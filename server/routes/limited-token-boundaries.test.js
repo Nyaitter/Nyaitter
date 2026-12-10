@@ -73,6 +73,18 @@ before(async () => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
   base = `http://127.0.0.1:${server.address().port}`;
+
+  // 所有者のセッションはキーコードを設定して証明済みにしておく
+  const issued = await call('POST', '/dm/keys/challenge/answer', sessionToken, {});
+  assert.equal(issued.status, 200);
+  const setup = await call('POST', '/dm/keys/setup', sessionToken, {
+    public_key: PUBLIC_KEY,
+    wrapped_private_key: 'a'.repeat(120),
+    salt: 's'.repeat(22),
+    challenge: 'a'.repeat(80),
+    kdf_params: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 1200000 },
+  });
+  assert.equal(setup.status, 200);
 });
 
 after(() => server.close());
@@ -93,7 +105,8 @@ test('Botトークンと連携アプリのトークンではDM暗号化の公開
     assert.equal(res.status, 403);
   }
   const rows = await db.getDmPublicKeys([ownerId]);
-  assert.equal(rows.length, 0);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].public_key, PUBLIC_KEY);
 
   const bySession = await call('POST', '/dm/keys', sessionToken, { public_key: PUBLIC_KEY });
   assert.equal(bySession.status, 200);

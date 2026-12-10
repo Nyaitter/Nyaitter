@@ -20,6 +20,13 @@ function getUserStorageFolder(folder) {
   return /^attachments\/\d+$/.test(normalizedFolder) ? normalizedFolder : null;
 }
 
+// 保存先キーが所有者フォルダ配下なら、そのフォルダを容量判定の対象にする。
+// フォルダ指定のない直接アップロードでも上限を素通りできないようにする。
+function getUserStorageFolderFromKey(key) {
+  const match = /^attachments\/(\d+)\//.exec(String(key || ''));
+  return match ? `attachments/${match[1]}` : null;
+}
+
 class StorageQuotaExceededError extends Error {
   constructor(limitBytes, usedBytes, requestedBytes) {
     super('Storage quota exceeded');
@@ -55,11 +62,10 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
   }
 
   async _sumUsageBytes(folders) {
-    let total = 0;
-    for (const folder of folders) {
-      total += Math.max(0, Number(await this.storageAdapter.getUsage(folder)) || 0);
-    }
-    return total;
+    const usages = await Promise.all(
+      folders.map((folder) => this.storageAdapter.getUsage(folder)),
+    );
+    return usages.reduce((total, usage) => total + Math.max(0, Number(usage) || 0), 0);
   }
 
   async _withFolderUploadLock(folder, operation) {
@@ -102,7 +108,8 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
 
   async uploadToId(params) {
     const normalizedParams = await normalizeImageUpload(params, this.imageOptions);
-    const userFolder = getUserStorageFolder(normalizedParams.folder);
+    const userFolder = getUserStorageFolder(normalizedParams.folder)
+      || getUserStorageFolderFromKey(normalizedParams.key || normalizedParams.id);
     const fileSize = getFileSize(normalizedParams.file);
     if (!userFolder || fileSize == null || typeof this.storageAdapter.getUsage !== 'function') {
       return withImageDimensions(await this.storageAdapter.uploadToId(normalizedParams), normalizedParams);

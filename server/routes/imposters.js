@@ -27,6 +27,7 @@ const router = api.createRouter({
 
 const { createKeyedLock } = require('../utils/keyedLock');
 const runImposterCreateSerialized = createKeyedLock();
+const runImposterMemberSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
   return req.app.locals.dbAdapter;
@@ -66,6 +67,10 @@ async function getManageableImposter(req, imposterId) {
   const db = getDbAdapter(req);
   const imposter = await db.getUserById(imposterId);
   if (!imposter || !isImposter(imposter)) return { db, imposter: null };
+  // インポスターとして切り替えたセッションは操作者のロールを持たないため、
+  // メンバー管理は操作者自身のアカウントからだけ行える。
+  const operator = req.user?.visibilityUser || await db.getUserById(req.user.id).catch(() => null);
+  if (!operator || isImposter(operator)) return { db, imposter: null };
   if (!canManageImposter(imposter, req.user.id)) return { db, imposter: null };
   return { db, imposter };
 }
@@ -86,6 +91,7 @@ router.get({
         getPublicUrl(req),
       )),
       limit: config.limits.impostersPerParent,
+      member_limit: config.limits.imposterMembersPerImposter,
     });
   } catch (error) {
     console.error('[imposters] list error:', error);
@@ -99,7 +105,10 @@ router.post({
   auth: 'session',
 }, requireAuth, requireInteractiveSession, async (req, res) => {
   const db = getDbAdapter(req);
-  const parent = await db.getUserById(req.user.id);
+  const knownParent = req.user?.visibilityUser;
+  const parent = knownParent && Number(knownParent.id) === Number(req.user.id)
+    ? knownParent
+    : await db.getUserById(req.user.id);
   if (!parent || isImposter(parent)) {
     return res.status(403).json({ error: 'インポスターから新しいインポスターを作成することはできません。' });
   }
@@ -151,25 +160,33 @@ router.post({
   }
 
   try {
-    const { db, imposter } = await getManageableImposter(req, imposterId);
-    if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
-    const metadata = getImposterMetadata(imposter);
-    if (memberId === metadata.parent_id || memberId === imposter.id) {
-      return res.status(400).json({ error: '親IDまたはインポスター自身を共同運用者に追加することはできません。' });
-    }
-    const member = await db.getUserById(memberId);
-    if (!member) return res.status(404).json({ error: '共同運用者が見つかりません。' });
+    // 読み取りから書き戻しまでをインポスター単位で直列化し、同時更新で
+    // 削除済みメンバーが復活したり上限を超えたりしないようにする。
+    await runImposterMemberSerialized(String(imposterId), async () => {
+      const { db, imposter } = await getManageableImposter(req, imposterId);
+      if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
+      const metadata = getImposterMetadata(imposter);
+      if (memberId === metadata.parent_id || memberId === imposter.id) {
+        return res.status(400).json({ error: '親IDまたはインポスター自身を共同運用者に追加することはできません。' });
+      }
+      const alreadyMember = metadata.members.some((entry) => entry.user_id === memberId);
+      if (!alreadyMember && metadata.members.length >= config.limits.imposterMembersPerImposter) {
+        return res.status(409).json({ error: `共同運用者は最大${config.limits.imposterMembersPerImposter}人まで追加できます。` });
+      }
+      const member = await db.getUserById(memberId);
+      if (!member) return res.status(404).json({ error: '共同運用者が見つかりません。' });
 
-    const members = metadata.members.filter((entry) => entry.user_id !== memberId);
-    members.push({ user_id: memberId, role: normalizeRole(req.body?.role) });
-    const updated = await db.updateUserProfile(imposter.id, {
-      settings: {
-        ...(imposter.settings || {}),
-        imposter: toImposterSettings(metadata.parent_id, members),
-      },
+      const members = metadata.members.filter((entry) => entry.user_id !== memberId);
+      members.push({ user_id: memberId, role: normalizeRole(req.body?.role) });
+      const updated = await db.updateUserProfile(imposter.id, {
+        settings: {
+          ...(imposter.settings || {}),
+          imposter: toImposterSettings(metadata.parent_id, members),
+        },
+      });
+      await attachDisplayRanks(db, [updated]);
+      res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
     });
-    await attachDisplayRanks(db, [updated]);
-    res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
   } catch (error) {
     console.error('[imposters] add member error:', error);
     res.status(500).json({ error: '共同運用者の追加に失敗しました。' });
@@ -188,24 +205,26 @@ router.patch({
   }
 
   try {
-    const { db, imposter } = await getManageableImposter(req, imposterId);
-    if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
-    const metadata = getImposterMetadata(imposter);
-    const target = metadata.members.find((entry) => entry.user_id === memberId);
-    if (!target) return res.status(404).json({ error: '共同運用者が見つかりません。' });
+    await runImposterMemberSerialized(String(imposterId), async () => {
+      const { db, imposter } = await getManageableImposter(req, imposterId);
+      if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
+      const metadata = getImposterMetadata(imposter);
+      const target = metadata.members.find((entry) => entry.user_id === memberId);
+      if (!target) return res.status(404).json({ error: '共同運用者が見つかりません。' });
 
-    const members = metadata.members.map((entry) => {
-      if (entry.user_id !== memberId) return entry;
-      return { ...entry, role: normalizeRole(req.body?.role) };
+      const members = metadata.members.map((entry) => {
+        if (entry.user_id !== memberId) return entry;
+        return { ...entry, role: normalizeRole(req.body?.role) };
+      });
+      const updated = await db.updateUserProfile(imposter.id, {
+        settings: {
+          ...(imposter.settings || {}),
+          imposter: toImposterSettings(metadata.parent_id, members),
+        },
+      });
+      await attachDisplayRanks(db, [updated]);
+      res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
     });
-    const updated = await db.updateUserProfile(imposter.id, {
-      settings: {
-        ...(imposter.settings || {}),
-        imposter: toImposterSettings(metadata.parent_id, members),
-      },
-    });
-    await attachDisplayRanks(db, [updated]);
-    res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
   } catch (error) {
     console.error('[imposters] update member role error:', error);
     res.status(500).json({ error: '共同運用者のロール変更に失敗しました。' });
@@ -224,18 +243,27 @@ router.delete({
   }
 
   try {
-    const { db, imposter } = await getManageableImposter(req, imposterId);
-    if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
-    const metadata = getImposterMetadata(imposter);
-    const members = metadata.members.filter((entry) => entry.user_id !== memberId);
-    const updated = await db.updateUserProfile(imposter.id, {
-      settings: {
-        ...(imposter.settings || {}),
-        imposter: toImposterSettings(metadata.parent_id, members),
-      },
+    await runImposterMemberSerialized(String(imposterId), async () => {
+      const { db, imposter } = await getManageableImposter(req, imposterId);
+      if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
+      const metadata = getImposterMetadata(imposter);
+      const wasMember = metadata.members.some((entry) => entry.user_id === memberId);
+      const members = metadata.members.filter((entry) => entry.user_id !== memberId);
+      const updated = await db.updateUserProfile(imposter.id, {
+        settings: {
+          ...(imposter.settings || {}),
+          imposter: toImposterSettings(metadata.parent_id, members),
+        },
+      });
+      if (wasMember) {
+        // 切り替え済みセッションはインポスター自身のものなので、メンバーを
+        // 外しただけでは残る。残りの操作者は切り替え直せば戻れる。
+        req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member removed');
+        await db.invalidateAllSessions(imposter.id);
+      }
+      await attachDisplayRanks(db, [updated]);
+      res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
     });
-    await attachDisplayRanks(db, [updated]);
-    res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
   } catch (error) {
     console.error('[imposters] delete member error:', error);
     res.status(500).json({ error: '共同運用者の削除に失敗しました。' });
@@ -253,25 +281,27 @@ router.delete({
   const db = getDbAdapter(req);
   let deletionStarted = false;
   try {
-    const { imposter } = await getManageableImposter(req, imposterId);
-    if (!imposter) return res.status(403).json({ error: 'インポスターの削除権限がありません。' });
+    await runImposterMemberSerialized(String(imposterId), async () => {
+      const { imposter } = await getManageableImposter(req, imposterId);
+      if (!imposter) return res.status(403).json({ error: 'インポスターの削除権限がありません。' });
 
-    const metadata = getImposterMetadata(imposter);
-    if (metadata.parent_id !== normalizeUserId(req.user.id)) {
-      return res.status(403).json({ error: 'インポスターの削除は親アカウントのみ実行できます。' });
-    }
+      const metadata = getImposterMetadata(imposter);
+      if (metadata.parent_id !== normalizeUserId(req.user.id)) {
+        return res.status(403).json({ error: 'インポスターの削除は親アカウントのみ実行できます。' });
+      }
 
-    deletionStarted = Boolean(await db.beginAccountOperation(imposter.id, 'deleting'));
-    if (!deletionStarted) return res.status(409).json({ error: 'インポスターは別のアカウント操作中です。しばらく待って再試行してください。' });
-    const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
-    req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter account deletion');
-    await db.invalidateAllSessions(imposter.id);
-    const deleted = await db.deleteAccount(imposter.id);
-    if (!deleted) throw new Error('Imposter account deletion did not complete');
-    invalidateUserBriefCache(imposter.id);
-    timelineCacheManager.clear();
-    await deleteStoredAttachments(req.app.locals.storageAdapter, attachmentKeys);
-    res.json({ success: true });
+      deletionStarted = Boolean(await db.beginAccountOperation(imposter.id, 'deleting'));
+      if (!deletionStarted) return res.status(409).json({ error: 'インポスターは別のアカウント操作中です。しばらく待って再試行してください。' });
+      const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
+      req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter account deletion');
+      await db.invalidateAllSessions(imposter.id);
+      const deleted = await db.deleteAccount(imposter.id);
+      if (!deleted) throw new Error('Imposter account deletion did not complete');
+      invalidateUserBriefCache(imposter.id);
+      timelineCacheManager.clear();
+      await deleteStoredAttachments(req.app.locals.storageAdapter, attachmentKeys);
+      res.json({ success: true });
+    });
   } catch (error) {
     console.error('[imposters] delete error:', error);
     if (deletionStarted) {
