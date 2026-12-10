@@ -1,7 +1,8 @@
 'use strict';
 
 // 限定的なトークン（Bot／連携アプリ）では、DM暗号化鍵の差し替え・
-// ログイン安全設定の変更・グループ所有権の譲渡ができないことの回帰テスト。
+// ログイン安全設定の変更・グループ所有権の譲渡・グループとDMグループの
+// 削除・DMホストの委譲・連携済み認証プロバイダー一覧の取得ができないことの回帰テスト。
 
 const assert = require('node:assert/strict');
 const { test, before, after } = require('node:test');
@@ -14,8 +15,10 @@ const config = require('../config');
 const dmRouter = require('./dm');
 const usersRouter = require('./users');
 const groupsRouter = require('./groups');
+const authRouter = require('./auth');
 
 const GROUP_ID = '123e4567-e89b-42d3-a456-426614174002';
+const GROUP2_ID = '123e4567-e89b-42d3-a456-426614174005';
 const PUBLIC_KEY = 'A'.repeat(100);
 
 let server;
@@ -65,6 +68,7 @@ before(async () => {
   app.use('/dm', dmRouter);
   app.use('/users', usersRouter);
   app.use('/groups', groupsRouter);
+  app.use('/auth', authRouter);
   server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -114,6 +118,57 @@ test('Botトークンでは不明なログインの拒否を解除できない�
   assert.equal(bySession.status, 200);
   const afterSession = await db.getUserById(ownerId);
   assert.equal(afterSession.settings?.reject_unknown_login, false);
+});
+
+test('BotトークンではDMグループのホストを委譲できないが、タイトルの変更はできる', async () => {
+  const dm = await db.createGroupDm({ hostId: ownerId, member: [ownerId, otherId], title: 'orig' });
+  const res = await call('PUT', `/dm/${dm.id}`, botToken, { host_id: otherId, title: 'renamed by bot' });
+  assert.equal(res.status, 200);
+  const stored = await db.getGroupDm(dm.id);
+  assert.equal(Number(stored.host_id), ownerId);
+  assert.equal(stored.title, 'renamed by bot');
+
+  const bySession = await call('PUT', `/dm/${dm.id}`, sessionToken, { host_id: otherId });
+  assert.equal(bySession.status, 200);
+  const transferred = await db.getGroupDm(dm.id);
+  assert.equal(Number(transferred.host_id), otherId);
+});
+
+test('BotトークンではDMグループを解散できない', async () => {
+  const dm = await db.createGroupDm({ hostId: ownerId, member: [ownerId, otherId], title: 'to delete' });
+  const res = await call('DELETE', `/dm/${dm.id}`, botToken);
+  assert.equal(res.status, 403);
+  assert.ok(await db.getGroupDm(dm.id));
+
+  const bySession = await call('DELETE', `/dm/${dm.id}`, sessionToken);
+  assert.equal(bySession.status, 200);
+  assert.equal(await db.getGroupDm(dm.id), null);
+});
+
+test('Botトークンではグループを削除できない', async () => {
+  const group = await db.createGroup({ id: GROUP2_ID, ownerId, name: 'g2', visibility: 'open' });
+  await db.createGroupMembership({ groupId: group.id, userId: ownerId, status: 'active' });
+
+  const res = await call('DELETE', `/groups/${GROUP2_ID}`, botToken);
+  assert.equal(res.status, 403);
+  assert.ok(await db.getGroupById(GROUP2_ID));
+
+  const bySession = await call('DELETE', `/groups/${GROUP2_ID}`, sessionToken);
+  assert.equal(bySession.status, 200);
+  assert.equal(await db.getGroupById(GROUP2_ID), null);
+});
+
+test('限定的なトークンでは連携済み認証プロバイダーの一覧を取得できない', async () => {
+  await db.linkAuthProvider(ownerId, 'email', 'owner-private@example.test', {});
+  for (const token of [botToken, appToken]) {
+    const res = await call('GET', '/auth/linked-providers', token);
+    assert.equal(res.status, 403);
+    assert.equal(res.data.linked_providers, undefined);
+  }
+  const bySession = await call('GET', '/auth/linked-providers', sessionToken);
+  assert.equal(bySession.status, 200);
+  const email = (bySession.data.linked_providers || []).find((p) => p.provider === 'email');
+  assert.ok(email);
 });
 
 test('Botトークンではグループのオーナー権限を譲渡できない', async () => {

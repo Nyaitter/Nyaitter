@@ -110,6 +110,87 @@ test('同じキーの上書きで古い投稿への索引が残らない', () =>
   timelineCacheManager.clear();
 });
 
+function idsEntry(key, posts, meta = null) {
+  timelineCacheManager.setIds(key, {
+    ids: posts.map((p) => p.id),
+    posts,
+    has_more: false,
+    next_cursor: null,
+  }, null, meta);
+}
+
+test('updatePostMetrics は対象投稿を含む ID エントリだけを書き換える', () => {
+  timelineCacheManager.clear();
+  idsEntry('ids:hit', [post(11, 1)]);
+  idsEntry('ids:miss', [post(22, 2)]);
+  timelineCacheManager.updatePostMetrics(11, { like_count: 9 });
+  assert.equal(timelineCacheManager.getIds('ids:hit').posts[0].like_count, 9);
+  assert.equal(timelineCacheManager.getIds('ids:miss').posts[0].like_count, undefined);
+  timelineCacheManager.clear();
+});
+
+test('updatePost と onPostDeleted と invalidatePostEntries は ID エントリにも対象単位で効く', () => {
+  timelineCacheManager.clear();
+  idsEntry('ids:hit', [post(11, 1), post(12, 1)]);
+  idsEntry('ids:miss', [post(22, 2)]);
+  timelineCacheManager.updatePost({ id: 11, content: 'edited' });
+  assert.equal(timelineCacheManager.getIds('ids:hit').posts.find((p) => p.id === 11).content, 'edited');
+  timelineCacheManager.onPostDeleted(12);
+  assert.deepEqual(timelineCacheManager.getIds('ids:hit').ids, [11]);
+  assert.deepEqual(timelineCacheManager.getIds('ids:miss').ids, [22]);
+  timelineCacheManager.invalidatePostEntries(22);
+  assert.equal(timelineCacheManager.getIds('ids:miss'), null);
+  assert.ok(timelineCacheManager.getIds('ids:hit'));
+  timelineCacheManager.clear();
+});
+
+test('updatePostAuthor は著者の投稿を含む ID エントリだけを書き換える', () => {
+  timelineCacheManager.clear();
+  idsEntry('ids:hit', [post(11, 7)]);
+  idsEntry('ids:miss', [post(22, 8)]);
+  timelineCacheManager.updatePostAuthor(7, { name: 'renamed' });
+  assert.equal(timelineCacheManager.getIds('ids:hit').posts[0].author.name, 'renamed');
+  assert.notEqual(timelineCacheManager.getIds('ids:miss').posts[0].author.name, 'renamed');
+  timelineCacheManager.clear();
+});
+
+test('invalidateAuthorEntries は著者の投稿を含む ID エントリとペイロードだけを落とす', () => {
+  timelineCacheManager.clear();
+  idsEntry('ids:hit', [post(11, 7)]);
+  idsEntry('ids:miss', [post(22, 8)]);
+  timelineCacheManager.setPayload('ids:payload-hit', payloadWith([post(33, 7)]), null, null);
+  timelineCacheManager.setPayload('ids:payload-nested', payloadWith([post(44, 9, { reposted_post: post(55, 7) })]), null, null);
+  timelineCacheManager.invalidateAuthorEntries(7);
+  assert.equal(timelineCacheManager.getIds('ids:hit'), null);
+  assert.ok(timelineCacheManager.getIds('ids:miss'));
+  assert.equal(timelineCacheManager.getPayload('ids:payload-hit'), null);
+  assert.equal(timelineCacheManager.getPayload('ids:payload-nested'), null);
+  timelineCacheManager.clear();
+});
+
+test('ID エントリの索引は上書きと削除と追加で残らない', () => {
+  timelineCacheManager.clear();
+  idsEntry('k', [post(11, 1)]);
+  idsEntry('k', [post(22, 2)]);
+  timelineCacheManager.updatePostMetrics(11, { like_count: 5 });
+  assert.equal(timelineCacheManager.getIds('k').posts[0].like_count, undefined, '上書き前の投稿は書き換えない');
+  timelineCacheManager.onPostDeleted(22);
+  assert.equal(timelineCacheManager.idsPostIndex.size, 0);
+  assert.equal(timelineCacheManager.idsAuthorIndex.size, 0);
+  timelineCacheManager.clear();
+});
+
+test('onPostCreated で追加された投稿にも索引が付く', () => {
+  timelineCacheManager.clear();
+  idsEntry('profile:7', [post(11, 7)], { mode: 'profile', profileUserId: 7, subType: 'posts_only', viewerId: 0 });
+  timelineCacheManager.onPostCreated({ ...post(12, 7), user_id: 7 });
+  timelineCacheManager.updatePostMetrics(12, { like_count: 4 });
+  assert.equal(timelineCacheManager.getIds('profile:7').posts.find((p) => p.id === 12).like_count, 4);
+  timelineCacheManager.clear();
+  assert.equal(timelineCacheManager.idsPostIndex.size, 0);
+  assert.equal(timelineCacheManager.idsAuthorIndex.size, 0);
+});
+
 test('索引は clear と有効期限切れの削除でも残らない', () => {
   timelineCacheManager.clear();
   timelineCacheManager.setPayload('x', payloadWith([post(11, 1)]), 1, null);

@@ -395,7 +395,7 @@ router.get({
 	path: '/linked-providers',
 	summary: '連携済み外部アカウント一覧の取得',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   res.set('Cache-Control', 'no-store');
   if (isImposterRequest(req)) {
     return res.json({ linked_providers: [] });
