@@ -7,6 +7,9 @@ const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeSpaceId, isActiveGroupMember } = require('./SpaceService');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
 
+const STAGE_RECOVERY_RETRY_MS = 30000;
+const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
+
 function fail(statusCode, message) {
     throw Object.assign(new Error(message), { statusCode });
 }
@@ -87,6 +90,7 @@ class CallService {
         this.stageQueues = new Map();
         this.stageAbsenceTimers = new Map();
         this.stageHostAbsentSince = new Map();
+        this.stageRecoveryFailures = new Map();
         this.now = now;
         this.setTimer = setTimer;
         this.clearTimer = clearTimer;
@@ -232,20 +236,45 @@ class CallService {
             if (this.disposed) return;
             const db = this.getDb();
             if (!db) { this.scheduleStageRecovery(1000); return; }
+            let retrySoon = false;
+            let nextDeferredAt = Infinity;
             try {
                 for (let offset = 0; !this.disposed; offset += 100) {
                     const spaces = await db.listSpaces({ includePrivate: true, limit: 100, offset });
                     for (const space of spaces) {
                         if (!stageSettings(space)?.host_joined_at) continue;
-                        await this.withStageLock(space.id, async () => {
-                            await this.syncStagePresence(space.id, await db.getSpaceById(space.id));
-                        });
+                        // 1件の失敗で残りのステージの復旧を止めない。繰り返し失敗する
+                        // ステージは間隔を空けて再試行し、その間も後続は処理する。
+                        const failure = this.stageRecoveryFailures.get(String(space.id));
+                        if (failure && failure.retryAfter > this.now()) {
+                            nextDeferredAt = Math.min(nextDeferredAt, failure.retryAfter);
+                            continue;
+                        }
+                        try {
+                            await this.withStageLock(space.id, async () => {
+                                await this.syncStagePresence(space.id, await db.getSpaceById(space.id));
+                            });
+                            this.stageRecoveryFailures.delete(String(space.id));
+                        } catch (error) {
+                            console.error(`[calls] stage presence recovery failed for space ${space.id}:`, error);
+                            const count = (failure?.count || 0) + 1;
+                            const retryAfter = count >= 2 ? this.now() + STAGE_RECOVERY_DEFER_MS : 0;
+                            this.stageRecoveryFailures.set(String(space.id), { count, retryAfter });
+                            if (retryAfter) nextDeferredAt = Math.min(nextDeferredAt, retryAfter);
+                            else retrySoon = true;
+                        }
                     }
                     if (spaces.length < 100) break;
                 }
             } catch (error) {
                 console.error('[calls] stage presence recovery failed:', error);
-                if (!this.disposed) this.scheduleStageRecovery(30000);
+                if (!this.disposed) this.scheduleStageRecovery(STAGE_RECOVERY_RETRY_MS);
+                return;
+            }
+            if (this.disposed) return;
+            if (retrySoon) this.scheduleStageRecovery(STAGE_RECOVERY_RETRY_MS);
+            else if (Number.isFinite(nextDeferredAt)) {
+                this.scheduleStageRecovery(Math.max(0, nextDeferredAt - this.now()));
             }
         }, delay);
         this.stageRecoveryTimer?.unref?.();
@@ -256,6 +285,7 @@ class CallService {
         this.clearTimer(this.stageRecoveryTimer);
         for (const id of this.stageAbsenceTimers.keys()) this.clearStageAbsence(id);
         this.stageHostAbsentSince.clear();
+        this.stageRecoveryFailures.clear();
     }
 
     async updateStage(id, update) {

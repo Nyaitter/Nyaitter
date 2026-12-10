@@ -16,6 +16,8 @@ const ACCOUNT_RECOVERY_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const LOGS_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 // 翻訳本体は再生成できるキャッシュで、用語が30日で切れる以上は本体も有限にする。
 const TRANSLATIONS_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
+// グループDM送信の冪等記録は再送の重複判定だけに使うため、30日で十分。
+const GROUP_DM_SEND_REQUESTS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 function startRetentionSweeper(
   dbAdapter,
@@ -39,6 +41,7 @@ function startRetentionSweeper(
         accountRecoveryBefore: new Date(now - ACCOUNT_RECOVERY_RETENTION_MS).toISOString(),
         logsBefore: new Date(now - LOGS_RETENTION_MS).toISOString(),
         translationsBefore: new Date(now - TRANSLATIONS_RETENTION_MS).toISOString(),
+        groupDmSendRequestsBefore: new Date(now - GROUP_DM_SEND_REQUESTS_RETENTION_MS).toISOString(),
         expiredBefore: new Date(now).toISOString(),
         batchSize,
       });
