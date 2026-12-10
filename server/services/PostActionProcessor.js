@@ -721,6 +721,11 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
 
   timelineCacheManager.onPostDeleted(postId);
   invalidateImmutablePostCache(postId);
+  try {
+    await context.realtime?.revalidatePostSubscriptions?.(postId, context.db);
+  } catch (error) {
+    console.warn('[post-actions] post subscription revalidation failed:', error.message);
+  }
   await syncParentPostMetrics(context, postToDelete);
   await deleteStoredAttachments(
     context.storage,
