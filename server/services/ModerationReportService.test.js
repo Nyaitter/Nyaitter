@@ -458,3 +458,28 @@ test('報告時点のアタッチメントを複製し、元ポストの編集�
   assert.equal(stored.targetSnapshot.post.attachments[0].key, copied.key);
   assert.equal(files.get(copied.key).toString(), 'image-bytes');
 });
+
+test('自分のポストは既存の報告へ相乗りしても報告できない', async () => {
+  const { db, service, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  await assert.rejects(
+    service.createReport({
+      reporterUserId: author.id,
+      targetKind: 'post',
+      targetId: post.id,
+      description: '自分のポストです',
+    }),
+    /自分のポストは報告できません/,
+  );
+  const stored = await service.getReportById(report.id);
+  assert.deepEqual(
+    (stored.targetSnapshot.reports || []).map((entry) => entry.reporter_id),
+    [reporter.id],
+  );
+});

@@ -164,6 +164,10 @@ class ModerationReportService {
       ? await this.db.getOpenModerationReportByTarget(kind, id)
       : null;
     if (existing) {
+      // 既存の報告へ相乗る場合も、自分の対象は報告できない。
+      if (Number(existing.targetSnapshot?.subjectUser?.id) === reporterId) {
+        throw new Error(kind === 'post' ? '自分のポストは報告できません' : '自分の対象は報告できません');
+      }
       const preserved = await this._preserveReportAttachments(existing);
       const entries = reportEntriesOf(preserved);
       if (entries.some((entry) => entry.reporter_id === reporterId)) return preserved;
