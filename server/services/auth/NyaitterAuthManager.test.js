@@ -126,3 +126,53 @@ test('拒否した認可リクエストは再読み込みしても復活しな�
     (err) => err.status === 404,
   );
 });
+
+test('戻り先が http(s) でない認可リクエストは 400 で拒否される', async () => {
+  const m = manager([]);
+  for (const redirect_uri of [
+    'javascript:alert(document.domain)//',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'https://user:pass@example.com/callback',
+  ]) {
+    await assert.rejects(
+      () => m.createAuthorizationRequest({ ...BASE_PARAMS, redirect_uri }, null),
+      (err) => err.status === 400,
+      redirect_uri,
+    );
+  }
+  const created = await m.createAuthorizationRequest({ ...BASE_PARAMS, redirect_uri: 'http://localhost:8080/callback' }, null);
+  assert.ok(created.request_id);
+});
+
+test('長すぎる入力項目を含む認可リクエストは 400 で拒否され保存されない', async () => {
+  const m = manager([]);
+  for (const patch of [
+    { app_id: 'a'.repeat(129) },
+    { name: 'n'.repeat(101) },
+    { icon_url: `https://example.com/${'i'.repeat(2048)}` },
+    { redirect_uri: `https://example.com/${'r'.repeat(2048)}` },
+    { state: 's'.repeat(513) },
+  ]) {
+    await assert.rejects(
+      () => m.createAuthorizationRequest({ ...BASE_PARAMS, ...patch }, null),
+      (err) => err.status === 400,
+      Object.keys(patch)[0],
+    );
+  }
+  assert.equal(NyaitterAuthManager.pendingRequests.size, 0);
+});
+
+test('保留中の認可リクエストが上限に達したら新規作成を 429 で拒否する', async () => {
+  const m = manager([]);
+  for (let i = 0; i < 2000; i += 1) {
+    NyaitterAuthManager.pendingRequests.set(`req_fill_${i}`, {
+      requestId: `req_fill_${i}`,
+      expiresAt: Date.now() + 60_000,
+    });
+  }
+  await assert.rejects(
+    () => m.createAuthorizationRequest({ ...BASE_PARAMS }, null),
+    (err) => err.status === 429,
+  );
+});
