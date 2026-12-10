@@ -574,7 +574,8 @@ async function collectMergedSearchPage({
 	}
 	const groupEmitted = emitted.filter((c) => c.source === 'g');
 	if (groupEmitted.length > 0) {
-		const serialized = await serializePostsByIds(db, groupEmitted.map((c) => Number(c.post.id)), viewerId, publicUrl, knownViewer);
+		// 候補収集時に取得済みの本体をそのまま直列化し、再取得の往復を避ける。
+		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer);
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const posts = [];
