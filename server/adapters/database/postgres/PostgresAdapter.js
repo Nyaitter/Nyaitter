@@ -5961,10 +5961,33 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		})();
 
+		// フォロー補完と親和性の2チャネルは閲覧者ごとに30秒保持する。
+		// 入力（フォロー先・キーワード・ジャンル・ブロック・候補上限）が
+		// 変われば署名が変わって引き直す。主窓と人気チャネルは従来どおり
+		// 毎回引くため、新着の反映は主窓側で保たれる。
+		const channelsApplicable = validViewerId != null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0;
+		const channelFollowIds = channelsApplicable
+			? [...directFollows].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 300)
+			: [];
+		const channelKeywords = channelsApplicable
+			? [...keywordProfile.keys()].filter((key) => typeof key === 'string' && key.length > 0).slice(0, 25)
+			: [];
+		const channelGenreIds = channelsApplicable
+			? [...new Set([...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean))].slice(0, 40)
+			: [];
+		if (!this._channelRowsCache) this._channelRowsCache = new Map();
+		const channelSignature = channelsApplicable
+			? [candidateLimit, channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
+			: null;
+		const cachedChannels = channelsApplicable ? this._channelRowsCache.get(validViewerId) : null;
+		const channelCacheHit = Boolean(cachedChannels && cachedChannels.expiresAt > now && cachedChannels.signature === channelSignature);
+		let channelFetchOk = true;
+
 		const followChannelTask = (async () => {
 			// 直近窓だけでは取りこぼす「フォロー中ユーザーの投稿」を補完チャネルとして合流する。
-			if (validViewerId == null || decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
-			const followIds = [...directFollows].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 300);
+			if (!channelsApplicable) return [];
+			if (channelCacheHit) return cachedChannels.followedRows;
+			const followIds = channelFollowIds;
 			if (followIds.length === 0) return [];
 			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
@@ -5985,6 +6008,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				return rows;
 			} catch (_) {
+				channelFetchOk = false;
 				return [];
 			}
 		})();
@@ -5994,13 +6018,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
 			// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
 			// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
-			if (validViewerId == null || decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
-			const keywords = [...keywordProfile.keys()]
-				.filter((key) => typeof key === 'string' && key.length > 0)
-				.slice(0, 25);
-			const genreIds = [...new Set(
-				[...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean),
-			)].slice(0, 40);
+			if (!channelsApplicable) return [];
+			if (channelCacheHit) return cachedChannels.affinityRows;
+			const keywords = channelKeywords;
+			const genreIds = channelGenreIds;
 			if (keywords.length === 0 && genreIds.length === 0) return [];
 			const channelParams = [validViewerId];
 			const matchClauses = [];
@@ -6035,6 +6056,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				return rows;
 			} catch (_) {
+				channelFetchOk = false;
 				return [];
 			}
 		})();
@@ -6097,6 +6119,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		const [, followedRows, affinityRows, popularRows] = await Promise.all([
 			candidateTask, followChannelTask, affinityChannelTask, popularityChannelTask,
 		]);
+		if (channelsApplicable && !channelCacheHit && channelFetchOk) {
+			if (this._channelRowsCache.size >= 256) this._channelRowsCache.clear();
+			this._channelRowsCache.set(validViewerId, {
+				signature: channelSignature,
+				followedRows,
+				affinityRows,
+				expiresAt: now + 30000,
+			});
+		}
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
