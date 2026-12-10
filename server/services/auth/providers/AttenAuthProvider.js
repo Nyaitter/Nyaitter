@@ -77,9 +77,8 @@ ipHash,
 });
 
 this.dmService.config = config;
-const siteName = config?.siteName || 'Nyaitter';
 try {
-await this.dmService.sendDirectMessage(attenId, `ログイン認証コードは ${code} です。`);
+await this.dmService.sendDirectMessages(attenId, ['ログイン認証コード:', code]);
 } catch (err) {
 this.codeService.consumeCode(attenId);
 throw err;
