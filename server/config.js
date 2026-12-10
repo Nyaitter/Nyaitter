@@ -508,6 +508,13 @@ const config = {
       5,
       0,
     ),
+    imposterMembersPerImposter: exactIntegerSetting(
+      'imposter members per imposter',
+      ['NYAITTER_LIMIT_IMPOSTER_MEMBERS_PER_IMPOSTER'],
+      ['limits.imposterMembersPerImposter'],
+      100,
+      0,
+    ),
     groupMaxCreatedPerUser: exactIntegerSetting(
       'groups created per user',
       ['NYAITTER_GROUP_MAX_CREATED_PER_USER'],

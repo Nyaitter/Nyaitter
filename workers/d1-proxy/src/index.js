@@ -1147,7 +1147,7 @@ export default {
 					try {
 				if (method === 'POST' && pathname === '/mod-logs') {
 					let row; try { row = modLogs.normalizeRecord(await request.json(), crypto.randomUUID()); } catch (_) { return badRequest('Invalid mod log'); }
-					const inserted = await db.prepare('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES (?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(row.id, row.createdAt, row.actorType, row.actorId, row.action, row.targetType, row.targetId, row.result).first();
+					const inserted = await db.prepare('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(row.id, row.createdAt, row.actorType, row.actorId, row.action, row.targetType, row.targetId, row.result).first();
 					if (!inserted) {
 						const existing = await db.prepare('SELECT * FROM mod_logs WHERE id = ?').bind(row.id).first();
 						if (!existing || !modLogs.sameRecord(modLogs.mapRow(existing), row)) throw new Error('Mod log ID conflict');
@@ -1281,7 +1281,7 @@ export default {
 
 				await db.prepare(
 					`INSERT INTO sessions (session_id, token, user_id, ip_hash, ip_masked, user_agent, expires_at, created_at)
-					 VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 				).bind(sessionId, token, userId, ipHash, ipMasked, userAgent, expiresAt, createdAt).run();
 
 				return json({
@@ -3824,7 +3824,7 @@ export default {
 				const groupId = decodeURIComponent(pathname.split('/')[2]); const body = await request.json(); const id = String(body.id || '').trim(); const name = String(body.name || '').trim();
 				if (!id || !name || name.length > 50 || !Array.isArray(body.permissions)) return badRequest('Invalid role');
 				const now = body.createdAt || new Date().toISOString();
-				await db.prepare('INSERT INTO group_roles (id, group_id, name, permissions, is_system, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)')
+				await db.prepare('INSERT INTO group_roles (id, group_id, name, permissions, is_system, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
 					.bind(id, groupId, name, JSON.stringify(body.permissions.map(String)), body.isSystem ? 1 : 0, Number(body.sortOrder) || 0, now, now).run();
 				return json(normalizeGroupRoleRow(await db.prepare('SELECT * FROM group_roles WHERE id = ?').bind(id).first()));
 			}
@@ -5540,7 +5540,7 @@ export default {
 				// 元投稿の本文/添付を複製するとクライアントに引用ポストとして扱われるため。
 				const res = await db.prepare(
 					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at)
-					 VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 				).bind(userId, '', null, original.mask, original.mask_reason ?? null, original.lock, postId, now).run();
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(res.meta.last_row_id).first();
@@ -6512,7 +6512,7 @@ export default {
 
 				await db.prepare(
 					`INSERT INTO push_subscriptions (user_id, endpoint, expiration_time, p256dh, auth, session_token, created_at, updated_at)
-					 VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 					 ON CONFLICT(user_id, endpoint) DO UPDATE SET
 					   expiration_time = excluded.expiration_time,
 					   p256dh = excluded.p256dh,

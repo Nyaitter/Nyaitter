@@ -2734,6 +2734,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
+	// GroupService.isAdmin と同じ判定を、所属グループの複製なしに行う。
+	async hasAnyGroupAdmin(userId) {
+		const uid = Number(userId);
+		if (!Number.isSafeInteger(uid) || uid < 0) return false;
+		const ids = this.groupIdsByUser.get(uid) || new Set();
+		for (const groupId of ids) {
+			const group = this.groups.get(groupId);
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, uid));
+			if (!group || group.deletedAt || membership?.status !== 'active') continue;
+			if (Number(group.ownerId ?? group.owner_id) === uid) return true;
+			const role = membership.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			if (!role || role.groupId !== String(groupId)) continue;
+			if (role.isSystem && role.name === 'owner') continue;
+			if (Array.isArray(role.permissions) && role.permissions.includes('admin')) return true;
+		}
+		return false;
+	}
+
 	async countGroupsByOwner(userId) {
 		return [...this.groups.values()]
 			.filter((group) => !group.deletedAt && Number(group.ownerId ?? group.owner_id) === Number(userId))

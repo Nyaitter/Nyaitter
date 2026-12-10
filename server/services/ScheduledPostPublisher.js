@@ -87,9 +87,14 @@ function startScheduledPostPublisher(
 
         let publishedPost = null;
         try {
-          const scheduledPost = typeof dbAdapter.getPostById === 'function'
-            ? await dbAdapter.getPostById(postId)
-            : duePost;
+          // 期限到来の取得が検証に要る項目まで含む場合は、同じ投稿を取り直さない。
+          const hasValidationFields = (duePost.userId ?? duePost.user_id) != null
+            && Object.prototype.hasOwnProperty.call(duePost, 'attachments');
+          const scheduledPost = hasValidationFields
+            ? duePost
+            : (typeof dbAdapter.getPostById === 'function'
+              ? await dbAdapter.getPostById(postId)
+              : duePost);
           if (scheduledPost) await assertScheduledPostPublishable(dbAdapter, scheduledPost);
 
           const published = await dbAdapter.publishScheduledPost(postId, now);

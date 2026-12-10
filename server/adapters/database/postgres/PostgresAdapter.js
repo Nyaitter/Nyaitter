@@ -3356,6 +3356,31 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map((row) => Number(row.user_id)).filter(Number.isInteger);
 	}
 
+	// GroupService.isAdmin と同じ判定を、所属グループの取得なしに1行で返す。
+	async hasAnyGroupAdmin(userId) {
+		const uid = Number(userId);
+		if (!Number.isSafeInteger(uid) || uid < 0) return false;
+		const { rows } = await this.pool.query(
+			`SELECT EXISTS (
+			   SELECT 1
+			   FROM group_memberships gm
+			   JOIN groups g ON g.id = gm.group_id
+			   LEFT JOIN group_roles r ON r.id = gm.role_id AND r.group_id = gm.group_id
+			   WHERE gm.user_id = $1 AND gm.status = 'active' AND g.deleted_at IS NULL
+			     AND (
+			       g.owner_id = gm.user_id
+			       OR (
+			         NOT (COALESCE(r.is_system, FALSE) AND r.name = 'owner')
+			         AND r.permissions IS NOT NULL
+			         AND r.permissions ? 'admin'
+			       )
+			     )
+			 ) AS is_admin`,
+			[uid],
+		);
+		return rows[0]?.is_admin === true;
+	}
+
 	async updateGroupRole(roleId, fields) {
 		const fieldMap = { name: 'name', permissions: 'permissions', sortOrder: 'sort_order', sort_order: 'sort_order' };
 		const sets = [];
@@ -5152,8 +5177,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
-		const { rows } = await this.pool.query('SELECT id FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2', [now, limit]);
-		return rows;
+		// 発行前検証に要る項目まで返し、投稿ごとの取り直しを省く。
+		const { rows } = await this.pool.query(
+			'SELECT id, user_id, attachments, group_id, announcement, group_announcement FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
+			[now, limit],
+		);
+		return rows.map((row) => normalizePostRow(row));
 	}
 
 	async getStaleExtractionPostIds(currentVersion, limit = 100) {
@@ -10022,7 +10051,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await this.pool.query(
 			`INSERT INTO push_subscriptions
 				(user_id, endpoint, expiration_time, p256dh, auth, session_token, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, $5, 1, $6, $6)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
 			 ON CONFLICT (user_id, endpoint)
 			 DO UPDATE SET
 				expiration_time = EXCLUDED.expiration_time,
