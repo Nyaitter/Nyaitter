@@ -11654,7 +11654,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 票は集計値と、表示に必要な分だけを取得する。
-	async _fetchPollAggregates(pollRows, currentUserId = null) {
+	async _fetchPollAggregates(pollRows, currentUserId = null, queryable = this.pool) {
 		const parsedUserId = currentUserId != null ? String(currentUserId).trim() : null;
 		const validUserId = parsedUserId && /^[A-Za-z0-9_-]+$/.test(parsedUserId) ? parsedUserId : null;
 		const ids = pollRows.map((r) => String(r.id));
@@ -11665,20 +11665,20 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((r) => Boolean(r.expires_at && new Date(r.expires_at) <= new Date()) || Boolean(r.closed) || Boolean(r.show_results_before_voting))
 			.map((r) => String(r.id));
 		const [countRows, totalRows, detailRows] = await Promise.all([
-			this.pool.query(
+			queryable.query(
 				`SELECT poll_id::text AS poll_id, option_id, COUNT(*)::int AS count
 				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
 				 GROUP BY poll_id, option_id`,
 				[ids],
 			).then((r) => r.rows),
-			this.pool.query(
+			queryable.query(
 				`SELECT poll_id::text AS poll_id, COUNT(*)::int AS total_votes,
 				 COUNT(DISTINCT user_id)::int AS total_voters
 				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
 				 GROUP BY poll_id`,
 				[ids],
 			).then((r) => r.rows),
-			this.pool.query(
+			queryable.query(
 				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
 				 FROM poll_votes
 				 WHERE poll_id::text = ANY($1::text[])
@@ -11718,7 +11718,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			return !otherVisibleIds.includes(id) && agg.myVotes.length > 0 && (agg.voteCounts.get(-1) || 0) > 0;
 		});
 		if (missingOtherIds.length > 0) {
-			const { rows } = await this.pool.query(
+			const { rows } = await queryable.query(
 				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
 				 FROM poll_votes
 				 WHERE poll_id::text = ANY($1::text[])
@@ -11877,13 +11877,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 			}
 
-			// 更新後の全票を取得
-			const { rows: voteRows } = await client.query(
-				'SELECT * FROM poll_votes WHERE poll_id::text = $1',
-				[String(poll.id)],
-			);
-
-			return this._formatPoll(poll, voteRows, uId);
+			const aggregates = await this._fetchPollAggregates([poll], uId, client);
+			return this._formatPollWithAggregates(poll, aggregates.get(String(poll.id)));
 		});
 	}
 
@@ -12097,9 +12092,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		const ids = [...new Set((postIds || []).map((id) => Number(id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 		const byPost = new Map();
 		if (ids.length === 0) return byPost;
+		// 一覧表示は投稿ごとに先頭100件まで使うため、取得も投稿ごとに絞る。
 		const { rows: noteRows } = await this.pool.query(
-			'SELECT * FROM community_notes WHERE post_id = ANY($1::int[]) ORDER BY created_at DESC',
-			[ids],
+			`SELECT * FROM (
+				SELECT *, ROW_NUMBER() OVER (PARTITION BY post_id ORDER BY created_at DESC) AS rn
+				FROM community_notes WHERE post_id = ANY($1::int[])
+			) ranked WHERE rn <= $2 ORDER BY created_at DESC`,
+			[ids, 100],
 		);
 		if (noteRows.length === 0) return byPost;
 		const noteIds = noteRows.map((r) => Number(r.id));

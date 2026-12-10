@@ -31,6 +31,24 @@ const PREVIEW_CACHE_MAX_ENTRIES = 100;
 const PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const previewCache = new Map();
 const pendingPreviews = new Map();
+// 生成は画像の読み込みと変換を伴うため、異なるファイルへの同時生成を絞る。
+const MAX_CONCURRENT_PREVIEWS = 8;
+let activePreviews = 0;
+const previewWaiters = [];
+async function runPreviewGeneration(fn) {
+	if (activePreviews >= MAX_CONCURRENT_PREVIEWS) {
+		await new Promise((resolve) => previewWaiters.push(resolve));
+	} else {
+		activePreviews += 1;
+	}
+	try {
+		return await fn();
+	} finally {
+		const next = previewWaiters.shift();
+		if (next) next();
+		else activePreviews -= 1;
+	}
+}
 const previewGenerations = new Map();
 let previewCacheBytes = 0;
 
@@ -232,7 +250,7 @@ router.get({
 		if (!preview) {
 			if (!pendingPreviews.has(fileId)) {
 				const generation = previewGenerations.get(fileId) || 0;
-				const task = (async () => {
+				const task = runPreviewGeneration(async () => {
 					const file = await storage.read(fileId);
 					const contentType = normalizeContentType(file?.contentType);
 					if (!contentType.startsWith('image/')) {
@@ -253,7 +271,7 @@ router.get({
 						setCachedPreview(fileId, generated);
 					}
 					return generated;
-				})();
+				});
 				pendingPreviews.set(fileId, task);
 				task.catch(() => {}).finally(() => {
 					if (pendingPreviews.get(fileId) === task) pendingPreviews.delete(fileId);

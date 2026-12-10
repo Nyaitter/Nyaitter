@@ -940,12 +940,16 @@ router.patch({
       || (fields.name !== undefined && fields.name.length > config.limits.groupRoleNameLength)) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
     // 同名チェックと更新を作成と同じ直列化の中で行い、同時改名で重複名ができないようにする。
     const updateOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      const current = await db.getGroupRoleById(group.id, role.id);
+      if (!current) return { missing: true };
       if (fields.name !== undefined) {
         const roles = await db.getGroupRoles(group.id);
         if (roles.some((other) => other.id !== role.id && other.name.toLowerCase() === fields.name.toLowerCase())) return { conflict: true };
       }
-      return { updated: await db.updateGroupRole(role.id, fields) };
+      const updated = await db.updateGroupRole(role.id, fields);
+      return updated ? { updated } : { missing: true };
     });
+    if (updateOutcome.missing) return res.status(404).json({ error: 'ロールが見つかりません。' });
     if (updateOutcome.conflict) return res.status(409).json({ error: '同名のロールがすでにあります。' });
     res.json({ role: rolePayload(updateOutcome.updated) });
   } catch (error) {
@@ -959,6 +963,7 @@ router.delete({
   auth: 'required',
 }, requireAuth, async (req, res) => {
   try {
+    return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
@@ -969,6 +974,7 @@ router.delete({
     if (role.isSystem ?? role.is_system) return res.status(403).json({ error: 'システムロールは削除できません。' });
     await db.deleteGroupRole(role.id);
     res.json({ success: true });
+    });
   } catch (error) {
     errorResponse(res, error, 'role delete error');
   }
