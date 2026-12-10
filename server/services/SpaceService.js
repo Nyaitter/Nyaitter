@@ -184,17 +184,20 @@ async function createSpaceWithDefaults(db, { ownerId, name, description = '', vi
     headerImage: headerImage || null,
   });
 
-  for (const [index, channel] of DEFAULT_CHANNEL_NAMES.entries()) {
-    await db.createSpaceChannel({
+  // 初期チャンネルとオーナー参加は互いに独立しているため並行に作る。
+  // 失敗時は全て終わってから投げ、途中で処理が残らないようにする。
+  const created = await Promise.allSettled([
+    ...DEFAULT_CHANNEL_NAMES.map((channel, index) => db.createSpaceChannel({
       id: newSpaceId(),
       spaceId,
       name: channel.name,
       kind: channel.kind,
       sortOrder: index,
-    });
-  }
-
-  await db.createSpaceMember({ spaceId, userId: normalizedOwnerId, role: 'owner' });
+    })),
+    db.createSpaceMember({ spaceId, userId: normalizedOwnerId, role: 'owner' }),
+  ]);
+  const failed = created.find((result) => result.status === 'rejected');
+  if (failed) throw failed.reason;
   await db.updateSpaceMemberCount(spaceId);
 
   return db.getSpaceById(spaceId);
