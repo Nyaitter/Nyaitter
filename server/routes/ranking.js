@@ -81,7 +81,7 @@ router.get({
   auth: 'none',
 }, async (req, res) => {
   const db = getDbAdapter(req);
-  const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
   const type = req.params.type;
 
   if (!VALID_RANKING_TYPES.has(type)) {

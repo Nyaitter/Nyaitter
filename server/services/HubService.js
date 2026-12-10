@@ -1,8 +1,8 @@
 const { createKeyedLock } = require('../utils/keyedLock');
 
-// いいねは記録全体の読み替えで更新するため、同じ対象への同時切り替えで
-// 片方の変更が消えないよう対象単位で直列化する。
-const runHubLikeSerialized = createKeyedLock();
+// 記録全体の読み替えで更新するため、いいね・編集・削除を対象単位で
+// 直列化し、同時操作で片方の変更が消えないようにする。
+const runHubItemSerialized = createKeyedLock();
 
 const SET_ID_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
 const EMOJI_FORMAT_CONTENT_TYPES = {
@@ -86,13 +86,33 @@ async function createEmojiSet(db, record) {
 	});
 }
 
+async function updateHubItem(db, kind, record) {
+	return runHubItemSerialized(`${kind}:${record.id}`, async () => {
+		const current = kind === 'emoji-set'
+			? await db.getHubEmojiSet(record.id)
+			: await db.getHubTheme(record.id);
+		if (!current) return null;
+		// いいねと所有情報は編集対象ではないため、読み直した現在の値を保つ。
+		const merged = {
+			...record,
+			ownerId: current.ownerId,
+			ownerName: current.ownerName,
+			createdAt: current.createdAt,
+			likedBy: current.likedBy,
+		};
+		const updated = kind === 'emoji-set'
+			? await db.updateHubEmojiSet(merged)
+			: await db.updateHubTheme(merged);
+		return updated ? merged : null;
+	});
+}
+
 async function updateEmojiSet(db, record) {
-	await db.updateHubEmojiSet(record);
-	return record;
+	return updateHubItem(db, 'emoji-set', record);
 }
 
 async function deleteEmojiSet(db, setId) {
-	await db.deleteHubEmojiSet(setId);
+	return runHubItemSerialized(`emoji-set:${setId}`, () => db.deleteHubEmojiSet(setId));
 }
 
 async function findEmoji(db, setId, emojiId) {
@@ -131,12 +151,11 @@ async function createTheme(db, record) {
 }
 
 async function updateTheme(db, record) {
-	await db.updateHubTheme(record);
-	return record;
+	return updateHubItem(db, 'theme', record);
 }
 
 async function deleteTheme(db, themeId) {
-	await db.deleteHubTheme(themeId);
+	return runHubItemSerialized(`theme:${themeId}`, () => db.deleteHubTheme(themeId));
 }
 
 const MAX_POCKET_ADD_IDS = 1000;
@@ -166,7 +185,7 @@ async function addPocketSets(db, userId, ids) {
 }
 
 async function removePocketSet(db, userId, setId) {
-	return db.removeHubPocketSet(userId, setId);
+	return runPocketAddSerialized(String(userId), () => db.removeHubPocketSet(userId, setId));
 }
 
 async function listPocketEmojiSets(db, userId, { sort, query, limit, offset } = {}) {
@@ -196,13 +215,13 @@ module.exports = {
 	createTheme,
 	updateTheme,
 	deleteTheme,
-	toggleEmojiSetLike: (db, setId, userId) => runHubLikeSerialized(`emoji-set:${setId}`, () => toggleLike(
+	toggleEmojiSetLike: (db, setId, userId) => runHubItemSerialized(`emoji-set:${setId}`, () => toggleLike(
 		(id) => db.getHubEmojiSet(id),
 		(record) => db.updateHubEmojiSet(record),
 		setId,
 		userId,
 	)),
-	toggleThemeLike: (db, themeId, userId) => runHubLikeSerialized(`theme:${themeId}`, () => toggleLike(
+	toggleThemeLike: (db, themeId, userId) => runHubItemSerialized(`theme:${themeId}`, () => toggleLike(
 		(id) => db.getHubTheme(id),
 		(record) => db.updateHubTheme(record),
 		themeId,
