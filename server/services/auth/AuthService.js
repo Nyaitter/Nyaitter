@@ -130,6 +130,7 @@ class AuthService {
         id: p.id,
         provider: p.provider,
         providerDisplayName: providerInstance?.displayName || p.provider,
+        canCreateAccount: Boolean(providerInstance?.canCreateAccount),
         providerUserId: p.providerUserId,
         isPrimary: Boolean(p.isPrimary),
         linkedAt: p.createdAt || p.created_at,
@@ -212,6 +213,24 @@ class AuthService {
   async unlinkProvider(providerName, userId, db, providerUserId = null) {
     if (!db || typeof db.unlinkAuthProvider !== 'function') {
       throw new Error('Database adapter does not support unlinking auth providers');
+    }
+
+    // アカウントを作成できる認証方法は最低1つ残す。
+    // 作成できる方法のアイデンティティが外れると、同じアイデンティティで
+    // アカウントを作り直せてしまうため。
+    const linked = await this.getLinkedProviders(userId, db);
+    const targetName = String(providerName).toLowerCase();
+    const isTarget = (p) => String(p.provider).toLowerCase() === targetName
+      && (providerUserId == null
+        || String(p.providerUserId).toLowerCase() === String(providerUserId).toLowerCase());
+    const removed = linked.filter(isTarget);
+    const remaining = linked.filter((p) => !isTarget(p));
+    if (removed.some((p) => p.canCreateAccount)
+      && !remaining.some((p) => p.canCreateAccount)) {
+      const err = new Error('アカウントを作成できる認証方法を最低1つ残してください。');
+      err.status = 400;
+      err.code = 'cannot_unlink_last_signup_provider';
+      throw err;
     }
 
     return await db.unlinkAuthProvider(userId, providerName, providerUserId);
