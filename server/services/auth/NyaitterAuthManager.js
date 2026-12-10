@@ -204,7 +204,8 @@ class NyaitterAuthManager {
         requests: Array.from(NyaitterAuthManager.pendingRequests.values()),
         codes: Array.from(NyaitterAuthManager.pendingCodes.values()),
       };
-      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data, null, 2), 'utf8');
+      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(PENDING_STORE_FILE, 0o600);
     } catch (_) {
       // ストアを保存できない環境でもリクエスト処理は継続する。
     }
@@ -248,32 +249,27 @@ class NyaitterAuthManager {
 
     for (const item of scopes) {
       let scopeId = '';
-      let scopeName = '';
-      let scopeDesc = '';
-      let required = false;
-
       if (typeof item === 'string') {
         scopeId = item.trim();
-        const std = STANDARD_SCOPES[scopeId];
-        scopeName = std?.name || scopeId;
-        scopeDesc = std?.description || '';
-        required = std?.defaultRequired || false;
       } else if (item && typeof item === 'object') {
         scopeId = String(item.scope || item.id || '').trim();
-        const std = STANDARD_SCOPES[scopeId];
-        scopeName = String(item.name || std?.name || scopeId);
-        scopeDesc = String(item.description || std?.description || '');
-        required = item.required !== undefined ? Boolean(item.required) : Boolean(std?.defaultRequired);
       }
 
       if (!scopeId || seen.has(scopeId)) continue;
+      // 名前・説明・必須かどうかはサーバー側の定義だけを使い、定義にないスコープは受け付けない。
+      const std = Object.hasOwn(STANDARD_SCOPES, scopeId) ? STANDARD_SCOPES[scopeId] : null;
+      if (!std) {
+        const err = new Error('利用できないスコープが含まれています。');
+        err.status = 400;
+        throw err;
+      }
       seen.add(scopeId);
 
       normalized.push({
         scope: scopeId,
-        name: scopeName,
-        description: scopeDesc,
-        required,
+        name: std.name,
+        description: std.description || '',
+        required: Boolean(std.defaultRequired),
       });
     }
 
@@ -444,12 +440,16 @@ class NyaitterAuthManager {
       throw err;
     }
 
-    const requestedScopes = requestData.scopes || [];
-    const grantedSet = new Set(Array.isArray(grantedScopes) ? grantedScopes : []);
+    const requestedScopes = (requestData.scopes || [])
+      .filter((s) => s && Object.hasOwn(STANDARD_SCOPES, s.scope));
+    const requestedScopeIds = new Set(requestedScopes.map((s) => s.scope));
+    const grantedSet = new Set(
+      (Array.isArray(grantedScopes) ? grantedScopes : []).filter((s) => requestedScopeIds.has(s)),
+    );
 
     // Ensure all required scopes are granted
     for (const s of requestedScopes) {
-      if (s.required && !grantedSet.has(s.scope)) {
+      if (STANDARD_SCOPES[s.scope].defaultRequired && !grantedSet.has(s.scope)) {
         grantedSet.add(s.scope); // Auto-include required scope
       }
     }
@@ -549,6 +549,7 @@ class NyaitterAuthManager {
     }
 
     NyaitterAuthManager.pendingRequests.delete(requestId);
+    NyaitterAuthManager._savePendingStore();
 
     const targetUrl = new URL(requestData.redirectUri);
     targetUrl.searchParams.set('error', 'access_denied');
@@ -599,6 +600,7 @@ class NyaitterAuthManager {
 
     // Consume code (single-use)
     NyaitterAuthManager.pendingCodes.delete(code);
+    NyaitterAuthManager._savePendingStore();
 
     let user = null;
     if (db && typeof db.getUserById === 'function') {

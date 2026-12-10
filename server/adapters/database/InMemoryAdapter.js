@@ -2584,6 +2584,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result;
 	}
 
+	async getSelfGroupBadges(userId) {
+		const groupIds = this.groupIdsByUser.get(Number(userId)) || new Set();
+		return [...groupIds]
+			.map((id) => ({ group: this.groups.get(id), membership: this.groupMemberships.get(this._groupMemberKey(id, userId)) }))
+			.filter(({ group, membership }) => group && !group.deletedAt && membership?.status === 'active')
+			.sort((a, b) => String(b.membership.joinedAt || '').localeCompare(String(a.membership.joinedAt || '')))
+			.map(({ group }) => ({
+				id: group.id,
+				name: group.name || '',
+				icon_data: group.iconData ?? group.icon_data ?? null,
+				iconData: group.iconData ?? group.icon_data ?? null,
+				visibility: group.visibility,
+			}));
+	}
+
 	async getUserBootstrapData(userId, notificationLimit = 200) {
 		const targetId = Number(userId);
 		const [follow, like, star, pin, notifs, unreadCount, groupBadgesMap] = await Promise.all([

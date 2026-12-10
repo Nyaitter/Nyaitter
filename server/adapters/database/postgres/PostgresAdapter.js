@@ -3237,6 +3237,25 @@ class PostgresAdapter extends DatabaseAdapter {
 		return result;
 	}
 
+	// 本人向けバッジ用に、所属グループのバッジ項目だけを返す。公開範囲とアイコンの選別はしない。
+	async getSelfGroupBadges(userId) {
+		const { rows } = await this.pool.query(
+			`SELECT g.id, g.name, g.icon_data, g.visibility
+			FROM group_memberships gm
+			JOIN groups g ON g.id = gm.group_id
+			WHERE gm.user_id = $1 AND gm.status = 'active' AND g.deleted_at IS NULL
+			ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC`,
+			[Number(userId)],
+		);
+		return rows.map((row) => ({
+			id: row.id,
+			name: row.name || '',
+			icon_data: row.icon_data,
+			iconData: row.icon_data,
+			visibility: row.visibility,
+		}));
+	}
+
 	async createGroupRole(roleData) {
 		const now = roleData.createdAt ? toIsoString(roleData.createdAt) : new Date().toISOString();
 		const { rows } = await this.pool.query(

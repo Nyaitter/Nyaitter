@@ -444,6 +444,18 @@ async function getAllActiveUserGroups(db, userId) {
 	}
 }
 
+// 本人向けバッジは選別なしの全所属が前提のため、バッジ項目だけの専用取得を使う。
+async function fetchSelfBadgeGroups(db, userId) {
+	if (typeof db.getSelfGroupBadges === 'function') {
+		try {
+			return await db.getSelfGroupBadges(userId);
+		} catch (_) {
+			// バッジ専用取得が使えない場合は、所属グループの全件取得へ後退する。
+		}
+	}
+	return getAllActiveUserGroups(db, userId);
+}
+
 async function getAllMutualUserGroups(db, userId, viewerId) {
 	const groups = [];
 	const limit = 200;
@@ -644,9 +656,10 @@ router.get({
 
 		if (viewerId != null) {
 			if (viewerId === userId) {
-				targetGroups = await getAllActiveUserGroups(db, userId);
-				groupsTotal = targetGroups.length;
-				groups = targetGroups.slice(0, PROFILE_GROUPS_PAGE_SIZE).map(mapProfileGroup);
+				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+				groups = page.groups;
+				groupsTotal = page.total;
+				targetGroups = await fetchSelfBadgeGroups(db, userId);
 			} else {
 				const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
 				groups = page.groups;

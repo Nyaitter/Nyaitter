@@ -20,6 +20,9 @@ const {
   canJoinConnectInstance,
 } = require('../services/ConnectService');
 const { isActiveGroupMember } = require('../services/SpaceService');
+const { serializeUserBrief } = require('../utils/serialize');
+const { attachDisplayRanks } = require('../utils/rankDisplay');
+const { getPublicUrl } = require('../utils/nyaitterAddress');
 
 const api = require('../utils/ApiRegistry');
 
@@ -271,7 +274,8 @@ router.get({
     const participant = await db.getConnectParticipant(instance.id, req.user.id);
     const participants = await listAllConnectParticipants(db, instance.id);
     const users = await db.getUsersByIds(participants.map((p) => p.userId ?? p.user_id));
-    const usersById = new Map((users || []).map((user) => [Number(user.id), user]));
+    await attachDisplayRanks(db, users || []);
+    const usersById = new Map((users || []).map((user) => [Number(user.id), serializeUserBrief(user, getPublicUrl(req))]));
     const connectedIds = new Set((req.app.locals.realtime?.getConnectRoster?.(instance.id) || []).map((entry) => Number(entry.user_id)));
     res.json({
       instance: instancePayload(instance, { participant }),

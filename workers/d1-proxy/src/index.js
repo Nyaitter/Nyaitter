@@ -3119,6 +3119,14 @@ export default {
 				return json((results || []).map((row) => String(row.group_id)));
 			}
 
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-badges-self$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const { results } = await db.prepare(`SELECT g.id AS id, g.name AS name, g.icon_data AS icon_data, g.visibility AS visibility
+					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND g.deleted_at IS NULL
+					ORDER BY gm.joined_at DESC, g.created_at DESC`).bind(userId).all();
+				return json((results || []).map((row) => ({ id: row.id, name: row.name || '', icon_data: row.icon_data, iconData: row.icon_data, visibility: row.visibility })));
+			}
+
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const status = String(url.searchParams.get('status') || 'active');

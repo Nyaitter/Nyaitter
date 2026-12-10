@@ -1553,6 +1553,17 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(ids) ? ids.map((id) => String(id)) : [];
 	}
 
+	async getSelfGroupBadges(userId) {
+		const rows = await this._read(`/users/${requireId(userId, 'userId')}/group-badges-self`, { cacheSeconds: 0 });
+		return Array.isArray(rows) ? rows.map((row) => ({
+			id: row.id,
+			name: row.name || '',
+			icon_data: row.icon_data ?? row.iconData ?? null,
+			iconData: row.icon_data ?? row.iconData ?? null,
+			visibility: row.visibility,
+		})) : [];
+	}
+
 	async countUserGroups(userId, { status = 'active' } = {}) {
 		const result = await this._read(this._query(`/users/${requireId(userId, 'userId')}/groups/count`, {
 			status,
