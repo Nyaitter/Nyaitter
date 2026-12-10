@@ -19,9 +19,10 @@ function fail(message, status = 400, code = null) {
 }
 
 class PasskeyAuthProvider extends BaseAuthProvider {
-  constructor() {
+  constructor({ maxPendingChallenges = 1000 } = {}) {
     super();
     this.pendingChallenges = new Map();
+    this.maxPendingChallenges = Math.max(1, Number(maxPendingChallenges) || 1000);
   }
 
   get name() {
@@ -57,6 +58,11 @@ class PasskeyAuthProvider extends BaseAuthProvider {
 
   generateChallenge(rpId, ttlMs = 5 * 60 * 1000) {
     this._sweepExpiredChallenges();
+    while (this.pendingChallenges.size >= this.maxPendingChallenges) {
+      const oldestKey = this.pendingChallenges.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingChallenges.delete(oldestKey);
+    }
     const challenge = crypto.randomBytes(32).toString('base64url');
     this.pendingChallenges.set(challenge, {
       challenge,

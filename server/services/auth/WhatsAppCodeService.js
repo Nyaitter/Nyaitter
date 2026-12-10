@@ -5,8 +5,9 @@ const crypto = require('crypto');
 const GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
 
 class WhatsAppCodeService {
-  constructor({ config = {} } = {}) {
+  constructor({ config = {}, maxPendingCodes = 1000 } = {}) {
     this.config = config;
+    this.maxPendingCodes = Math.max(1, Number(maxPendingCodes) || 1000);
     this.pendingCodes = new Map(); // normalizedPhone -> { codeHash, sessionTokenHash, expiresAt, attempts, lastSentAt }
     this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
     if (this.cleanupInterval.unref) this.cleanupInterval.unref();
@@ -36,6 +37,16 @@ class WhatsAppCodeService {
     }
   }
 
+  makeRoomForPendingCode(key) {
+    this.cleanupExpired();
+    if (this.pendingCodes.delete(key)) return;
+    while (this.pendingCodes.size >= this.maxPendingCodes) {
+      const oldestKey = this.pendingCodes.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingCodes.delete(oldestKey);
+    }
+  }
+
   generateCode(phone, { expiryMinutes = 10, codeLength = 6 } = {}) {
     const normalized = this.normalizePhone(phone);
     const now = Date.now();
@@ -58,6 +69,7 @@ class WhatsAppCodeService {
 
     const expiresAt = now + expiryMinutes * 60 * 1000;
     const sessionToken = crypto.randomBytes(32).toString('base64url');
+    this.makeRoomForPendingCode(normalized);
     this.pendingCodes.set(normalized, {
       codeHash: this.hashCode(code, normalized),
       sessionTokenHash: crypto.createHash('sha256').update(sessionToken).digest('hex'),
