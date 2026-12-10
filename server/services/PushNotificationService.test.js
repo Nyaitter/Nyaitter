@@ -88,6 +88,32 @@ test('DM push never includes encrypted or empty content', async () => {
   assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
 });
 
+test('DM push sends the envelope only to a proved session', async () => {
+  const envelope = { v: 2, kv: 3, iv: 'aXY', data: 'Y2lwaGVy' };
+  sent.length = 0;
+  const provedService = makeService();
+  await provedService.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '', e2e: envelope },
+  });
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+  assert.deepEqual(sent[0].payload.dm_e2e, { dm_id: '42', ...envelope });
+
+  sent.length = 0;
+  const unprovedService = makeService({
+    proofState: { configured: true, version: 1, proved_version: 0 },
+  });
+  await unprovedService.sendDmMessageToUser(10, {
+    dmId: '42',
+    sender: { id: 20, name: '送信者' },
+    message: { userid: 20, type: 'user', content: '', e2e: envelope },
+  });
+  assert.equal(sent[0].payload.body, '新しいメッセージが届きました');
+  assert.equal(sent[0].payload.dm_e2e, undefined);
+  assert.ok(!JSON.stringify(sent[0].payload).includes(envelope.data));
+});
+
 test('push is skipped for the session that is connected', async () => {
   sent.length = 0;
   const service = makeService({ activeSession: true });

@@ -1265,9 +1265,14 @@ router.get({
 		const proved = configured
 			? await dmKeyProved(db, req, material)
 			: false;
+		const locked = configured
+			? (await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash)).locked
+			: false;
 		res.json({
+			user_id: req.user.id,
 			configured,
 			proved,
+			locked,
 			public_key: configured ? material.public_key : null,
 			wrapped_private_key: proved ? material.wrapped_private_key : null,
 			salt: proved ? material.salt : null,

@@ -92,7 +92,21 @@ class PushNotificationService {
     const plainText = !message?.e2e && typeof message?.content === 'string'
       ? message.content.replace(/\s+/g, ' ').trim()
       : '';
-    const buildPayload = (body) => JSON.stringify({
+    // 暗号化メッセージは封筒を端末へ渡し、Service Worker が復号して本文を出す。
+    const envelope = message?.e2e && typeof message.e2e === 'object'
+      && message.e2e.v === 2
+      && Number.isInteger(message.e2e.kv)
+      && typeof message.e2e.iv === 'string' && message.e2e.iv.length <= 64
+      && typeof message.e2e.data === 'string' && message.e2e.data.length <= 8192
+      ? {
+        dm_id: String(dmId),
+        v: message.e2e.v,
+        kv: message.e2e.kv,
+        iv: message.e2e.iv,
+        data: message.e2e.data,
+      }
+      : null;
+    const buildPayload = (body, dmE2e = null) => JSON.stringify({
       title,
       body: body.slice(0, 200),
       tag: `dm-${dmId}`,
@@ -101,14 +115,18 @@ class PushNotificationService {
       notification_id: null,
       icon: Number.isInteger(senderId) && senderId > 0 ? getPushIconUrl({ from: { id: senderId } }) : null,
       target_post: null,
+      ...(dmE2e ? { dm_e2e: dmE2e } : {}),
     });
     const topic = `nyaitter-dm-${dmId}`.slice(0, 32);
-    if (!plainText || !config.dm.e2eEnabled) {
+    if (!config.dm.e2eEnabled) {
       return this._deliverPayload(userId, buildPayload(plainText || '新しいメッセージが届きました'), topic);
     }
-    // 購読はセッションに紐付く。証明済みセッションの購読にだけ本文を入れ、
-    // 未設定・未確認の購読には暗号化時と同じ到着通知だけを送る。
-    const provedPayload = buildPayload(plainText);
+    if (!plainText && !envelope) {
+      return this._deliverPayload(userId, buildPayload('新しいメッセージが届きました'), topic);
+    }
+    // 購読はセッションに紐付く。証明済みセッションの購読にだけ本文と封筒を入れ、
+    // 未設定・未確認の購読には到着通知だけを送る。
+    const provedPayload = buildPayload(plainText || '新しいメッセージが届きました', envelope);
     const unprovedPayload = buildPayload('新しいメッセージが届きました');
     return this._deliverPayload(userId, unprovedPayload, topic, async (subscription) => {
       try {
