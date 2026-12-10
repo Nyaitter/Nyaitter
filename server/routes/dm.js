@@ -24,6 +24,7 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
 const { createKeyedLock } = require('../utils/keyedLock');
 const runDmCreateSerialized = createKeyedLock();
+const runDmKeyProveSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
@@ -69,7 +70,7 @@ function parseDmKeyMaterial(body, { requirePublicKey = false } = {}) {
 	if (!material.kdfParams || typeof material.kdfParams !== 'object'
 		|| material.kdfParams.algorithm !== 'PBKDF2-HMAC-SHA256'
 		|| !Number.isInteger(material.kdfParams.iterations)
-		|| material.kdfParams.iterations < 100000
+		|| material.kdfParams.iterations < 1200000
 		|| material.kdfParams.iterations > 8000000) {
 		return null;
 	}
@@ -326,7 +327,7 @@ function dmState(dm) {
 	};
 }
 
-async function buildDmPayload(db, dms, userId, { includePosts = true, messageLimit = null, messageBefore = null } = {}) {
+async function buildDmPayload(db, dms, userId, { includePosts = true, messageLimit = null, messageBefore = null, hideLatestContent = false } = {}) {
 	const memberIds = [...new Set((dms || []).flatMap((dm) => dm.member || []))];
 	const rankMembersPromise = buildMemberRanker(db, userId, memberIds).catch(() => null);
 	let users = [];
@@ -368,6 +369,7 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			}
 			return serializeGroupDm(db, source, userId, {
 				includePosts,
+				hideLatestContent,
 				messageLimit,
 				messageBefore,
 				usersById,
@@ -763,7 +765,7 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
 	const authorIds = rawMessages.map((message) => Number(message?.userid)).filter(Number.isInteger);
@@ -842,7 +844,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 			e2e: Boolean(latestMessage.e2e),
 			content: latestMessage.e2e
 				? '🔒 暗号化されたメッセージ'
-				: String(latestMessage.content || '').slice(0, 200),
+				: hideLatestContent ? '' : String(latestMessage.content || '').slice(0, 200),
 		} : null),
 		// ブロックした相手の未読数から、メッセージの存在を推測できないようにする。
 		unread_count: blockedMemberIds.size > 0 || isPending ? 0 : unreadCount,
@@ -1048,7 +1050,8 @@ router.get({
 
 	try {
 		const dms = await db.getGroupDmsForUser(userId, { limit, offset });
-		const payload = await buildDmPayload(db, dms, userId, { includePosts: false });
+		const proved = await dmKeyProved(db, req);
+		const payload = await buildDmPayload(db, dms, userId, { includePosts: false, hideLatestContent: !proved });
 		res.json(payload);
 	} catch (err) {
 		console.error('[dm] list error:', err);
@@ -1134,7 +1137,7 @@ router.get({
 	path: '/find',
 	summary: '指定ユーザーとの1対1 DMグループの検索',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const currentUserId = Number(req.user.id);
 	const otherUserId = Number(req.query.user_id);
@@ -1166,10 +1169,13 @@ router.get({
 	const db = getDbAdapter(req);
 
 	try {
-		const rawIds = String(req.query.user_ids || '')
+		const rawIds = [...new Set(String(req.query.user_ids || '')
 			.split(',')
 			.map((s) => parseInt(s.trim(), 10))
-			.filter((n) => Number.isInteger(n) && n >= 0);
+			.filter((n) => Number.isInteger(n) && n >= 0))];
+		if (rawIds.length > 1000) {
+			return res.status(400).json({ error: 'user_ids is too many' });
+		}
 		if (rawIds.length === 0) {
 			return res.json({ keys: {} });
 		}
@@ -1189,7 +1195,7 @@ router.post({
 	path: '/keys',
 	summary: '自分のE2E暗号化公開鍵の登録・更新',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, requireDmKeyProof, async (req, res) => {
 	if (!config.dm.e2eEnabled) {
 		return res.status(410).json({ error: 'DM E2E encryption is temporarily disabled' });
 	}
@@ -1290,11 +1296,7 @@ router.get({
 	}
 });
 
-router.post({
-	path: '/keys/prove',
-	summary: 'キーコードの証明',
-	auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+async function handleDmKeyProve(req, res) {
 	if (!config.dm.e2eEnabled) return dmE2eDisabled(res);
 	const db = getDbAdapter(req);
 	const answer = req.body?.answer;
@@ -1345,6 +1347,15 @@ router.post({
 		console.error('[dm] key prove error:', err);
 		res.status(500).json({ error: 'キーコードを確認できませんでした' });
 	}
+}
+
+router.post({
+	path: '/keys/prove',
+	summary: 'キーコードの証明',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+	// 失敗回数と正解の差し替えが競合しないよう、証明はユーザー単位で直列化する。
+	await runDmKeyProveSerialized(String(req.user.id), () => handleDmKeyProve(req, res));
 });
 
 router.post({
@@ -1565,7 +1576,7 @@ router.post({
 	path: '/',
 	summary: '新規DMグループの作成',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const { member, title } = req.body || {};
@@ -1718,7 +1729,7 @@ router.put({
 	path: '/:dmId',
 	summary: 'DMグループの設定・メンバー更新',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;
@@ -1937,7 +1948,7 @@ router.delete({
 	path: '/:dmId',
 	summary: 'DMグループの削除',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, dmSendLimiter, async (req, res) => {
+}, requireAuth, requireInteractiveSession, requireDmKeyProof, dmSendLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;
@@ -2191,7 +2202,7 @@ router.post({
 	path: '/:dmId/accept',
 	summary: 'DMグループ招待の受諾',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const { dmId } = req.params;
 	const userId = req.user.id;
@@ -2249,7 +2260,7 @@ router.post({
 	path: '/:dmId/read',
 	summary: 'DMメッセージの既読マーク',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const { dmId } = req.params;
 	const userId = req.user.id;
@@ -2286,7 +2297,7 @@ router.post({
 	path: '/:dmId/leave',
 	summary: 'DMグループからの脱退',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;

@@ -390,3 +390,135 @@ test('暗号化添付は .nye 参照と鍵の版だけを保存し、平文添�
   });
   assert.equal(withoutE2eBody.status, 400);
 });
+
+test('証明していないセッションは履歴の取得と会話の操作を使えず、一覧の最新本文も見えない', async () => {
+  const secret = 'plain-secret-for-gate-test';
+  const dm = await db.createGroupDm({
+    hostId: bobId,
+    member: [bobId, aliceId],
+    accepted: [bobId, aliceId],
+    title: 'gate',
+  });
+  await db.appendToGroupDm(dm.id, {
+    id: 'gate-m1', type: 'user', userid: bobId, content: secret, created_at: new Date().toISOString(),
+  }, bobId);
+  const pending = await db.createGroupDm({
+    hostId: bobId,
+    member: [bobId, aliceId],
+    accepted: [bobId],
+    title: 'gate-pending',
+  });
+  await db.appendToGroupDm(pending.id, {
+    id: 'gate-m2', type: 'user', userid: bobId, content: secret, created_at: new Date().toISOString(),
+  }, bobId);
+  const hosted = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, bobId],
+    accepted: [aliceId, bobId],
+    title: 'gate-hosted',
+  });
+
+  const sessions = new SessionManager({ dbAdapter: db });
+  const unprovedToken = (await sessions.createSession(aliceId, {})).token;
+  for (const [method, path, body] of [
+    ['GET', `/dm/find?user_id=${bobId}`, undefined],
+    ['PUT', `/dm/${dm.id}`, {}],
+    ['POST', '/dm', { member: [aliceId, bobId] }],
+    ['POST', `/dm/${pending.id}/accept`, {}],
+    ['POST', `/dm/${dm.id}/read`, {}],
+    ['POST', `/dm/${dm.id}/leave`, {}],
+    ['DELETE', `/dm/${hosted.id}`, undefined],
+    ['POST', '/dm/keys', { public_key: b64('X', 100) }],
+  ]) {
+    const res = await call(method, path, unprovedToken, body);
+    assert.equal(res.status, 403, `${method} ${path}`);
+    assert.equal(res.data.code, 'dm-key-proof-required', `${method} ${path}`);
+    assert.ok(!JSON.stringify(res.data).includes(secret), `${method} ${path}`);
+  }
+  // 公開鍵は上書きされていない
+  const keysAfter = await call('GET', `/dm/keys?user_ids=${aliceId}`, bobToken);
+  assert.equal(keysAfter.data.keys[String(aliceId)], b64('E', 100));
+
+  const list = await call('GET', '/dm', unprovedToken);
+  assert.equal(list.status, 200);
+  assert.ok(!JSON.stringify(list.data).includes(secret));
+  const listed = list.data.dm.find((entry) => String(entry.id) === String(dm.id));
+  assert.equal(listed.latest_message.content, '');
+
+  // 証明済みセッションと Bot トークンは従来どおり使える
+  const provedList = await call('GET', '/dm', aliceToken);
+  assert.ok(JSON.stringify(provedList.data).includes(secret));
+  const botList = await call('GET', '/dm', botToken);
+  assert.equal(botList.status, 200);
+  assert.ok(JSON.stringify(botList.data).includes(secret));
+  const botCreate = await call('POST', '/dm', botToken, { member: [aliceId, bobId] });
+  assert.equal(botCreate.status, 200);
+
+  // キーコード未設定のユーザーは従来どおり公開鍵を登録できる
+  const bobKeys = await call('POST', '/dm/keys', bobToken, { public_key: b64('B', 100) });
+  assert.equal(bobKeys.status, 200);
+});
+
+test('公開鍵一覧は重複を除き、件数に上限がある', async () => {
+  const deduped = await call('GET', `/dm/keys?user_ids=${aliceId},${aliceId},${bobId}`, aliceToken);
+  assert.equal(deduped.status, 200);
+  assert.deepEqual(Object.keys(deduped.data.keys).sort(), [String(aliceId), String(bobId)].sort());
+
+  const many = Array.from({ length: 1001 }, (_, i) => i).join(',');
+  const tooMany = await call('GET', `/dm/keys?user_ids=${many}`, aliceToken);
+  assert.equal(tooMany.status, 400);
+});
+
+test('キーコード設定は反復数の下限未満を受け付けず、保存済みの低い反復数でも証明できる', async () => {
+  const dave = await db.createUser({ scid: 'dave_user', name: 'Dave', auth_provider: 'scratch' });
+  const daveToken = (await new SessionManager({ dbAdapter: db }).createSession(dave.id, {})).token;
+  await call('POST', '/dm/keys/challenge/answer', daveToken, {});
+  const low = await call('POST', '/dm/keys/setup', daveToken, {
+    ...material('F'),
+    kdf_params: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 100000 },
+  });
+  assert.equal(low.status, 400);
+  const setup = await call('POST', '/dm/keys/setup', daveToken, material('F'));
+  assert.equal(setup.status, 200);
+
+  const erin = await db.createUser({ scid: 'erin_user', name: 'Erin', auth_provider: 'scratch' });
+  const erinToken = (await new SessionManager({ dbAdapter: db }).createSession(erin.id, {})).token;
+  const answer = crypto.randomBytes(32).toString('base64url');
+  await db.setDmKeyMaterial(erin.id, {
+    publicKey: b64('G', 100),
+    wrappedPrivateKey: b64('g', 120),
+    salt: b64('s', 22),
+    challenge: b64('g', 80),
+    verifier: crypto.createHash('sha256').update(Buffer.from(answer, 'base64url')).digest('base64url'),
+    kdfParams: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 100000 },
+  });
+  const proved = await call('POST', '/dm/keys/prove', erinToken, { answer });
+  assert.equal(proved.status, 200);
+});
+
+test('同じ正解の証明を並行に送っても成功するのは1つだけ', async () => {
+  const sessions = new SessionManager({ dbAdapter: db });
+  const tokenA = (await sessions.createSession(aliceId, {})).token;
+  const tokenB = (await sessions.createSession(aliceId, {})).token;
+  // 正解の差し替えに遅延を入れ、並行実行の競合を確実に起こす
+  const originalUpdate = db.updateDmKeyChallenge.bind(db);
+  db.updateDmKeyChallenge = async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return originalUpdate(...args);
+  };
+  let results;
+  try {
+    results = await Promise.all([
+      call('POST', '/dm/keys/prove', tokenA, { answer: currentAnswer }),
+      call('POST', '/dm/keys/prove', tokenB, { answer: currentAnswer }),
+    ]);
+  } finally {
+    db.updateDmKeyChallenge = originalUpdate;
+  }
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 409]);
+  const winnerIndex = results.findIndex((r) => r.status === 200);
+  const winnerToken = winnerIndex === 0 ? tokenA : tokenB;
+  currentAnswer = results[winnerIndex].data.answer;
+  const rotated = await call('POST', '/dm/keys/challenge', winnerToken, { challenge: b64('r', 80) });
+  assert.equal(rotated.status, 200);
+});

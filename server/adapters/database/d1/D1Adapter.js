@@ -2981,6 +2981,7 @@ class D1Adapter extends DatabaseAdapter {
 				userId: Number(entry.userId),
 				wrappedKey: String(entry.wrappedKey),
 				wrapperPublicKey: String(entry.wrapperPublicKey),
+				recipientPublicKey: String(entry.recipientPublicKey || ''),
 			})),
 			createVersion: options.createVersion === true,
 			createdBy: options.createdBy == null ? null : Number(options.createdBy),
