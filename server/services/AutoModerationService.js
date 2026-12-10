@@ -175,6 +175,7 @@ class AutoModerationService {
     this.pendingJobsByPostId = new Map();
     this.activeCount = 0;
     this.stopped = false;
+    this._systemPromptCache = null;
   }
 
   get maxConcurrent() {
@@ -902,7 +903,39 @@ class AutoModerationService {
     }
   }
 
+  _rulesFileCandidates() {
+    const configured = this.config.rulesFilePath || (require('../config').rules?.filePath) || 'rule.nd';
+    if (!configured) return [];
+    return path.isAbsolute(configured)
+      ? [configured]
+      : [
+          path.resolve(process.cwd(), configured),
+          path.resolve(__dirname, '..', configured),
+          path.resolve(__dirname, '..', '..', configured),
+        ];
+  }
+
+  // プロンプトの材料はプロセス起動中は設定値とルールファイルだけなので、
+  // ファイルの更新時刻とサイズが変わらなければ前回の組み立て結果を返す。
+  _systemPromptCacheKey() {
+    let fileKey = '';
+    for (const filePath of this._rulesFileCandidates()) {
+      try {
+        const stat = fs.statSync(filePath);
+        if (stat.isFile()) {
+          fileKey = `${filePath}:${stat.mtimeMs}:${stat.size}`;
+          break;
+        }
+      } catch (_) {}
+    }
+    return [fileKey, this.config.prompt || '', this.mode, this.config.authorAge === false ? 'noage' : 'age'].join('|');
+  }
+
   _buildSystemPrompt() {
+    const cacheKey = this._systemPromptCacheKey();
+    if (this._systemPromptCache && this._systemPromptCache.key === cacheKey) {
+      return this._systemPromptCache.prompt;
+    }
     const promptSections = [];
     if (this.config.prompt) {
       promptSections.push(`【基本モデレーション基準】\n${this.config.prompt}`);
@@ -956,7 +989,9 @@ class AutoModerationService {
         : `3. 判定結果は必ず応答本文の最初のラベルとして、<safe>、<low>、<middle>、<high> のいずれか1つのみを出力してください。`)
     );
 
-    return promptSections.join('\n\n');
+    const prompt = promptSections.join('\n\n');
+    this._systemPromptCache = { key: cacheKey, prompt };
+    return prompt;
   }
 
   async _getGeminiImageParts(attachments) {

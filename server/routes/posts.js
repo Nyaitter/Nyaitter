@@ -1026,8 +1026,10 @@ router.get({
 					ngWords,
 					order,
 				});
-				if (result?.ids) {
-					timelineCacheManager.setIds(cacheKey, result, null, cacheMeta);
+				if (result?.ids && mode === 'timeline' && (tab === 'all' || tab === 'foryou')) {
+					// この直後に同じキーへ setPayload するため、ID 形式の保存は
+					// 上書きされて残らない。残る効果は公開リングバッファへの投入だけ。
+					timelineCacheManager.seedPublicRingBuffer(result.ids);
 				}
 			} else if (mode === 'profile') {
 				const userId = safeParsePostId(req.query.user_id);
@@ -1246,13 +1248,12 @@ router.get({
 		if (Array.isArray(result)) {
 			const hashtags = result.filter((item) => String(item.tag_name || '').startsWith('#'));
 			const words = result.filter((item) => !String(item.tag_name || '').startsWith('#'));
-			res.json({ trends: result, hashtags, tags: words, words });
+			res.json({ trends: result, hashtags, tags: words });
 		} else {
 			res.json({
 				trends: result.trends || [],
 				hashtags: result.hashtags || [],
 				tags: result.tags || result.words || [],
-				words: result.words || result.tags || [],
 			});
 		}
 	} catch (err) {

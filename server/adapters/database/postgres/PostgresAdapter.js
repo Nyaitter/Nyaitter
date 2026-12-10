@@ -4495,10 +4495,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const cache = this._getPostMetricsCache();
 		const normalizedPostId = Number(postId);
 		if (!Number.isSafeInteger(normalizedPostId) || !cache) return;
-		cache.updateWhere(
-			(_value, key) => Number(key) === normalizedPostId,
-			(value) => ({ ...value, ...metrics, post_id: normalizedPostId }),
-		);
+		const cached = cache.get(normalizedPostId);
+		if (!cached) return;
+		cache.set(normalizedPostId, { ...cached, ...metrics, post_id: normalizedPostId });
 	}
 
 	_updateCachedPostReaction(postId, userId, type, active) {

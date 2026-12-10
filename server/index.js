@@ -182,7 +182,10 @@ async function resizedIconUpload(req, res, next) {
             else if (contentType === 'image/avif') pipeline = pipeline.avif({ quality: 70 });
             const variant = await pipeline.toBuffer();
             if (!variant || variant.length >= buffer.length) return next();
-            entry = { buffer: variant };
+            entry = {
+                buffer: variant,
+                etag: `"iconup-${require('crypto').createHash('sha256').update(variant).digest('hex').slice(0, 24)}"`,
+            };
             iconUploadVariantCache.set(cacheKey, entry);
             iconUploadVariantBytes += variant.length;
             while (iconUploadVariantBytes > ICON_UPLOAD_CACHE_LIMIT && iconUploadVariantCache.size > 1) {
@@ -192,7 +195,7 @@ async function resizedIconUpload(req, res, next) {
                 if (oldest) iconUploadVariantBytes -= oldest.buffer.length;
             }
         }
-        const etag = `"iconup-${require('crypto').createHash('sha256').update(entry.buffer).digest('hex').slice(0, 24)}"`;
+        const etag = entry.etag;
         res.setHeader('Cache-Control', 'public, max-age=86400');
         res.setHeader('Content-Type', contentType);
         res.setHeader('ETag', etag);

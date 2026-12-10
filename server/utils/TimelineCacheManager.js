@@ -153,7 +153,7 @@ class TimelineCacheManager {
 
 	getIds(key) {
 		const entry = this.cache.get(key);
-		if (!entry) return null;
+		if (!entry || !Array.isArray(entry.idsAsc)) return null;
 
 		if (entry.expiresAt <= Date.now()) {
 			this._deleteTracked(key);
@@ -545,14 +545,6 @@ class TimelineCacheManager {
 				entry.idsSet.delete(pId);
 			}
 			entry.postsById?.delete(pId);
-		}
-	}
-
-	invalidatePost(postId) {
-		const pId = Number(postId);
-		if (!Number.isInteger(pId) || pId <= 0) return;
-		for (const [key, entry] of this.cache) {
-			if (entry.idsAsc?.includes(pId)) this._deleteTracked(key);
 		}
 	}
 
