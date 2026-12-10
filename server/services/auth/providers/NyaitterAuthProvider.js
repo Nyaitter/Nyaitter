@@ -27,6 +27,11 @@ class NyaitterAuthProvider extends BaseAuthProvider {
     return 'NyaitterAuth';
   }
 
+  // 他サーバーのアカウントに依存するため、新規作成の起点にはならない。
+  get canCreateAccount() {
+    return false;
+  }
+
   isEnabled(config, req = null) {
     if (config?.auth?.methods?.nyaitter?.enabled !== undefined) {
       return Boolean(config.auth.methods.nyaitter.enabled);

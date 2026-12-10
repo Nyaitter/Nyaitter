@@ -102,7 +102,10 @@ class AuthProviderRegistry {
    * @returns {object[]}
    */
   getPublicProvidersConfig(config, req = null) {
-    return this.listEnabledProviders(config, req).map((p) => p.getPublicConfig(config, req));
+    return this.listEnabledProviders(config, req).map((p) => ({
+      ...p.getPublicConfig(config, req),
+      canCreateAccount: p.canCreateAccount,
+    }));
   }
 }
 

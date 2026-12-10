@@ -333,6 +333,7 @@ router.get({
       displayName: 'ログイン済デバイス',
       enabled: true,
       allowSignup: false,
+      canCreateAccount: false,
       type: 'device',
     });
   }
