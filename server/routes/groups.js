@@ -44,6 +44,13 @@ function getDb(req) {
   return req.app.locals.dbAdapter;
 }
 
+function requireInteractiveSession(req, res, next) {
+  if (req.user?.tokenType !== 'session') {
+    return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
+  }
+  return next();
+}
+
 const RECOMMENDED_CURSOR_PREFIX = 'grec1.';
 const RECOMMENDED_MAX_WINDOWS = 10;
 
@@ -593,7 +600,7 @@ router.post({
   path: '/:groupId/transfer-owner',
   summary: 'グループオーナー権限の譲渡',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireInteractiveSession, async (req, res) => {
   const newOwnerId = normalizeUserId(await resolveUserIdValue(getDb(req), req.body?.user_id));
   if (newOwnerId == null) return res.status(400).json({ error: '新しいオーナーのユーザーIDが正しくありません。' });
   try {

@@ -342,6 +342,47 @@ async function distributeEngaged(db,note) {
   }
 }
 
+// タイムライン表示のたびに呼ばれる配布では、対象投稿のノート有無を毎回
+// DBへ問い合わせると表示回数に比例した往復になる。投稿単位で短時間だけ
+// 結果を保持し、未確認の投稿だけを問い合わせる。ノートの作成・評価・
+// 削除では該当投稿分を即座に捨てるため、保持が配布を遅らせるのは
+// 他経路で変わった場合の TTL 内に限られる。
+const TIMELINE_NOTE_CACHE_TTL_MS=60*1000;
+const TIMELINE_NOTE_CACHE_MAX=5000;
+const timelineNoteCache=new Map();
+
+function invalidateTimelineNoteCache(postId) {
+  const id=Number(postId);
+  if (Number.isSafeInteger(id) && id>0) timelineNoteCache.delete(id);
+}
+
+async function listNotesForPostsCached(db,postIds) {
+  const now=Date.now();
+  const notes=[];
+  const uncachedIds=[];
+  for (const postId of [...new Set(postIds)]) {
+    const entry=timelineNoteCache.get(postId);
+    if (entry && entry.expiresAt>now) notes.push(...entry.notes);
+    else uncachedIds.push(postId);
+  }
+  if (uncachedIds.length===0) return notes;
+  const fetched=await db.listNotesForPosts(uncachedIds);
+  const byPostId=new Map(uncachedIds.map(postId=>[postId,[]]));
+  for (const note of fetched||[]) {
+    const postId=Number(note?.postId ?? note?.post_id);
+    if (byPostId.has(postId)) byPostId.get(postId).push(note);
+  }
+  for (const [postId,postNotes] of byPostId) {
+    if (timelineNoteCache.size>=TIMELINE_NOTE_CACHE_MAX) {
+      const oldestKey=timelineNoteCache.keys().next().value;
+      if (oldestKey!==undefined) timelineNoteCache.delete(oldestKey);
+    }
+    timelineNoteCache.set(postId,{notes:postNotes,expiresAt:now+TIMELINE_NOTE_CACHE_TTL_MS});
+    notes.push(...postNotes);
+  }
+  return notes;
+}
+
 // 配布はタイムライン応答の内容に影響しない副作用だけを持つため、応答を待たせず裏で進める。
 function distributeTimelineInBackground(db,postIds,userId) {
   void distributeTimeline(db,postIds,userId).catch((error) => {
@@ -354,7 +395,7 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
   const providedPosts=(postIdsOrPosts || []).filter(p=>p && typeof p==='object');
   const hasProvidedPosts=providedPosts.length>0 && providedPosts.length===postIdsOrPosts.length;
   const postIds=hasProvidedPosts ? providedPosts.map(p=>Number(p.id)) : postIdsOrPosts;
-  const notes=await db.listNotesForPosts(postIds.slice(0,100));
+  const notes=await listNotesForPostsCached(db,postIds.slice(0,100).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0));
   if (!notes.length) return;
   const key=(await db.getNoteSelectionKeys([userId]))[userId];
   const posts=hasProvidedPosts
@@ -472,6 +513,7 @@ async function evaluate(noteId,db,audit=null) {
         }
       }
       await reputation.syncPostTrust(db,note.postId);
+      invalidateTimelineNoteCache(note.postId);
       require('../utils/serialize').invalidateImmutablePostCache(note.postId);
       require('../utils/TimelineCacheManager').clear();
       return await db.getNote(noteId);
@@ -505,6 +547,7 @@ async function deleteNote(db,note,{retract=false,adminId=null}={}) {
   if (adminId != null) await require('./ModLogService').record(db,'admin',adminId,'delete_note','note',note.id,'success');
   await db.deleteNoteDistribution(note.id);
   await reputation.syncPostTrust(db,note.postId);
+  invalidateTimelineNoteCache(note.postId);
   require('../utils/serialize').invalidateImmutablePostCache(note.postId);
   require('../utils/TimelineCacheManager').clear();
   return true;
@@ -516,4 +559,4 @@ function publicNote(note) {
   return value;
 }
 
-module.exports={sample,relevance,canRead,createReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,evaluate,deleteNote,publicNote};
+module.exports={sample,relevance,canRead,createReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,invalidateTimelineNoteCache,evaluate,deleteNote,publicNote};

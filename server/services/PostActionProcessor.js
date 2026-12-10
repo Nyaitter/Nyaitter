@@ -565,9 +565,16 @@ async function processCreatePostAction(context, payload) {
     mentionUserIds.add(mentionedUserId);
   }
   if (typeof context.db.getUserByHandleId === 'function') {
-    for (const match of content.matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)) {
-      if (/^\d+$/.test(match[1])) continue;
-      const handleUser = await context.db.getUserByHandleId(match[1]);
+    // ハンドルの解決は互いに独立しているため、重複を除いて並列に取得する。
+    const handles = [...new Set(
+      [...content.matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)]
+        .map((match) => match[1])
+        .filter((handle) => !/^\d+$/.test(handle)),
+    )];
+    const handleUsers = await Promise.all(
+      handles.map((handle) => context.db.getUserByHandleId(handle)),
+    );
+    for (const handleUser of handleUsers) {
       if (handleUser && Number.isInteger(Number(handleUser.id)) && Number(handleUser.id) > 0) {
         mentionUserIds.add(Number(handleUser.id));
       }

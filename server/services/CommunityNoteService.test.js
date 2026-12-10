@@ -267,3 +267,37 @@ test('統合: 公開・却下の reputation イベントは trust ディメン�
   const rejEvents = rej.state.events.get('note:1') || [];
   assert.deepEqual(rejEvents.map((e) => [e.key, e.dimension, e.amount]), [['writer', 'trust', -2], ['rejected', 'trust', -2]]);
 });
+
+test('distributeTimeline は同じページの繰り返しでノート取得を再実行せず、ノートは毎回処理される', async () => {
+  const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'tl-author' });
+  const noteAuthor = await db.createUser({ name: 'tl-note-author' });
+  const viewer = await db.createUser({ name: 'tl-viewer' });
+  const post = await db.createPost({ userId: author.id, content: 'timeline target' });
+  const note = await db.createNote({ postId: post.id, userId: noteAuthor.id, content: 'note', status: 'limited' });
+  assert.ok(note?.id);
+
+  let listCalls = 0;
+  const origList = db.listNotesForPosts.bind(db);
+  db.listNotesForPosts = async (...args) => { listCalls += 1; return origList(...args); };
+  let selectionKeyCalls = 0;
+  const origKeys = db.getNoteSelectionKeys.bind(db);
+  db.getNoteSelectionKeys = async (...args) => { selectionKeyCalls += 1; return origKeys(...args); };
+
+  notesService.invalidateTimelineNoteCache(post.id);
+  for (let i = 0; i < 3; i += 1) {
+    await notesService.distributeTimeline(db, [post.id], viewer.id);
+  }
+  assert.equal(listCalls, 1, '未確認の投稿だけを問い合わせ、2回目以降は保持した結果を使うこと');
+  assert.equal(selectionKeyCalls, 3, '保持したノートも毎回配布処理の対象になること');
+
+  // ノートの無いページでも、取得は最初の1回だけになる。
+  const plain = await db.createPost({ userId: author.id, content: 'no notes here' });
+  notesService.invalidateTimelineNoteCache(plain.id);
+  listCalls = 0;
+  for (let i = 0; i < 3; i += 1) {
+    await notesService.distributeTimeline(db, [plain.id], viewer.id);
+  }
+  assert.equal(listCalls, 1);
+});

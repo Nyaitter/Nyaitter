@@ -28,9 +28,72 @@ class TimelineCacheManager {
 		this.totalBytes = 0;
 		// Map<string, { idsAsc: number[], idsSet: Set<number>, postsById: Map, has_more: boolean, next_cursor: string|null, expiresAt: number, meta: EntryMeta|null }>
 		this.cache = new Map();
+		// Reverse indexes for payload entries: postId/authorId -> cache keys.
+		// Metric updates and post/author updates run per reaction, so they must
+		// reach only the entries that actually contain the post or author
+		// instead of walking every post of every cached payload.
+		this.payloadPostIndex = new Map();
+		this.payloadAuthorIndex = new Map();
 		// In-Memory Ring Buffer for Zero-Latency Public Timeline
 		this.publicRingBuffer = []; // array of { id: number, created_at: string }
 		this.publicRingSet = new Set();
+	}
+
+	_collectPayloadRefs(payload) {
+		const postIds = new Set();
+		const authorIds = new Set();
+		const visited = new Set();
+		const visit = (post) => {
+			if (!post || typeof post !== 'object') return;
+			const id = Number(post.id);
+			if (!Number.isInteger(id) || visited.has(id)) return;
+			visited.add(id);
+			postIds.add(id);
+			const authorId = Number(post.author?.id ?? post.user?.id ?? post.userid ?? post.userId ?? post.user_id);
+			if (Number.isInteger(authorId) && authorId > 0) authorIds.add(authorId);
+			visit(post.reply_to_post);
+			visit(post.reposted_post);
+		};
+		for (const post of payload?.posts || []) visit(post);
+		return { postIds, authorIds };
+	}
+
+	_indexPayloadEntry(key, entry) {
+		if (!entry?.payloadRefs) return;
+		for (const postId of entry.payloadRefs.postIds) {
+			let keys = this.payloadPostIndex.get(postId);
+			if (!keys) { keys = new Set(); this.payloadPostIndex.set(postId, keys); }
+			keys.add(key);
+		}
+		for (const authorId of entry.payloadRefs.authorIds) {
+			let keys = this.payloadAuthorIndex.get(authorId);
+			if (!keys) { keys = new Set(); this.payloadAuthorIndex.set(authorId, keys); }
+			keys.add(key);
+		}
+	}
+
+	_deindexPayloadEntry(key, entry) {
+		if (!entry?.payloadRefs) return;
+		for (const postId of entry.payloadRefs.postIds) {
+			const keys = this.payloadPostIndex.get(postId);
+			if (keys) {
+				keys.delete(key);
+				if (keys.size === 0) this.payloadPostIndex.delete(postId);
+			}
+		}
+		for (const authorId of entry.payloadRefs.authorIds) {
+			const keys = this.payloadAuthorIndex.get(authorId);
+			if (keys) {
+				keys.delete(key);
+				if (keys.size === 0) this.payloadAuthorIndex.delete(authorId);
+			}
+		}
+	}
+
+	_deletePayloadEntriesIndexedAt(index, id) {
+		const keys = index.get(id);
+		if (!keys) return;
+		for (const key of [...keys]) this._deleteTracked(key);
 	}
 
 	seedPublicRingBuffer(postsOrIds) {
@@ -122,6 +185,7 @@ class TimelineCacheManager {
 	_deleteTracked(key) {
 		const existing = this.cache.get(key);
 		if (existing?.bytes) this.totalBytes -= existing.bytes;
+		if (existing) this._deindexPayloadEntry(key, existing);
 		this.cache.delete(key);
 	}
 
@@ -133,21 +197,30 @@ class TimelineCacheManager {
 		}
 	}
 
-	setPayload(key, payload, customTtlMs = null, meta = null) {
+	setPayload(key, payload, customTtlMs = null, meta = null, knownBytes = null) {
 		if (!payload) return;
 		if (this.cache.size >= this.maxEntries && !this.cache.has(key)) {
 			const oldestKey = this.cache.keys().next().value;
 			if (oldestKey) this._deleteTracked(oldestKey);
 		}
 		const ttl = customTtlMs ?? this.ttlMs;
-		const bytes = this._estimateBytes(payload);
+		// 呼び出し側が応答本文を既に文字列化している場合は、そのバイト数を
+		// 再利用し、見積もりのための二重の文字列化を避ける。
+		const bytes = Number.isSafeInteger(knownBytes) && knownBytes >= 0
+			? knownBytes
+			: this._estimateBytes(payload);
 		this._trackReplace(key, bytes);
-		this.cache.set(key, {
+		const previous = this.cache.get(key);
+		if (previous) this._deindexPayloadEntry(key, previous);
+		const entry = {
 			payload,
 			bytes,
 			expiresAt: Date.now() + ttl,
 			meta: this._normalizeMeta(meta),
-		});
+			payloadRefs: this._collectPayloadRefs(payload),
+		};
+		this.cache.set(key, entry);
+		this._indexPayloadEntry(key, entry);
 		this._evictToByteCap(key);
 	}
 
@@ -250,47 +323,43 @@ class TimelineCacheManager {
 		if (!post || post.id == null) return;
 		const postId = Number(post.id);
 		if (!Number.isInteger(postId) || postId <= 0) return;
+		// Payload entries cannot be patched reliably because their shape varies by
+		// endpoint/viewer. Drop only the entries that contain the post, including
+		// nested reply/repost targets, so the next read is rebuilt from the DB.
+		this._deletePayloadEntriesIndexedAt(this.payloadPostIndex, postId);
 		for (const [key, entry] of this.cache.entries()) {
-			// Payload entries cannot be patched reliably because their shape varies by
-			// endpoint/viewer. Drop them so the next read is rebuilt from the DB.
-			if (entry.payload) {
-				this._deleteTracked(key);
-				continue;
-			}
+			if (entry.payload) continue;
 			const cached = entry.postsById?.get(postId);
 			if (cached) entry.postsById.set(postId, { ...cached, ...post });
 		}
 	}
 
-	_payloadContainsPost(payload, postId) {
-		const visited = new Set();
-		const visit = (post) => {
-			if (!post || typeof post !== 'object') return false;
-			const id = Number(post.id);
-			if (!Number.isInteger(id) || visited.has(id)) return false;
-			visited.add(id);
-			if (id === postId) return true;
-			return visit(post.reply_to_post) || visit(post.reposted_post);
-		};
-		for (const post of payload?.posts || []) {
-			if (visit(post)) return true;
-		}
-		return false;
-	}
-
 	updatePostMetrics(postId, metrics = {}) {
 		const normalizedId = Number(postId);
 		if (!Number.isInteger(normalizedId) || normalizedId <= 0) return;
+		// Payload entries hold fully serialized posts, so their metrics
+		// cannot be patched in place. Drop only entries that contain
+		// the post, including nested reply/repost targets.
+		this._deletePayloadEntriesIndexedAt(this.payloadPostIndex, normalizedId);
 		for (const [key, entry] of this.cache.entries()) {
-			if (entry.payload) {
-				// Payload entries hold fully serialized posts, so their metrics
-				// cannot be patched in place. Drop only entries that contain
-				// the post, including nested reply/repost targets.
-				if (this._payloadContainsPost(entry.payload, normalizedId)) this._deleteTracked(key);
-				continue;
-			}
+			if (entry.payload) continue;
 			const cached = entry.postsById?.get(normalizedId);
 			if (cached) entry.postsById.set(normalizedId, { ...cached, ...metrics });
+		}
+	}
+
+	/**
+	 * Drops cached entries that contain the given post, for changes to
+	 * data embedded in the serialized post (e.g. poll tallies, community
+	 * notes) that the post row itself does not carry.
+	 */
+	invalidatePostEntries(postId) {
+		const targetPostId = Number(postId);
+		if (!Number.isInteger(targetPostId) || targetPostId <= 0) return;
+		this._deletePayloadEntriesIndexedAt(this.payloadPostIndex, targetPostId);
+		for (const [key, entry] of this.cache.entries()) {
+			if (entry.payload) continue;
+			if (entry.postsById?.has(targetPostId)) this._deleteTracked(key);
 		}
 	}
 
@@ -378,11 +447,12 @@ class TimelineCacheManager {
 	updatePostAuthor(userId, authorPatch = {}) {
 		const targetUserId = Number(userId);
 		if (!Number.isInteger(targetUserId) || targetUserId <= 0 || !authorPatch) return;
+		// Payload entries embed the author's brief, so they cannot be patched
+		// in place. Drop only entries that contain the author's posts,
+		// including nested reply/repost targets.
+		this._deletePayloadEntriesIndexedAt(this.payloadAuthorIndex, targetUserId);
 		for (const [key, entry] of this.cache.entries()) {
-			if (entry.payload) {
-				this._deleteTracked(key);
-				continue;
-			}
+			if (entry.payload) continue;
 			if (entry.postsById) {
 				for (const [postId, post] of entry.postsById) {
 					const authorId = Number(post.userId ?? post.user_id ?? post.author?.id ?? post.user?.id);
@@ -530,15 +600,15 @@ class TimelineCacheManager {
 		const pId = Number(postId);
 		const now = Date.now();
 
+		// Payload entries that contain the deleted post (including nested
+		// reply/repost targets) cannot be patched; drop just those.
+		this._deletePayloadEntriesIndexedAt(this.payloadPostIndex, pId);
 		for (const [key, entry] of this.cache.entries()) {
 			if (entry.expiresAt <= now) {
 				this._deleteTracked(key);
 				continue;
 			}
-			if (entry.payload) {
-				this._deleteTracked(key);
-				continue;
-			}
+			if (entry.payload) continue;
 			const idx = entry.idsAsc.indexOf(pId);
 			if (idx !== -1) {
 				entry.idsAsc.splice(idx, 1);
@@ -553,6 +623,8 @@ class TimelineCacheManager {
 	 */
 	clear() {
 		this.cache.clear();
+		this.payloadPostIndex.clear();
+		this.payloadAuthorIndex.clear();
 		this.totalBytes = 0;
 	}
 }

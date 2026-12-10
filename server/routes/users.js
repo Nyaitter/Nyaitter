@@ -1632,6 +1632,11 @@ router.put({
 		// 自己申告も消去もできないよう、保存済みの値を常に引き継ぐ。
 		if (current?.settings?.imposter !== undefined) nextSettings.imposter = current.settings.imposter;
 		else delete nextSettings.imposter;
+		// 不明なログインの拒否はログイン安全の設定なので、対話セッション以外では書き換えない。
+		if (req.user?.tokenType !== 'session') {
+			if (current?.settings?.reject_unknown_login !== undefined) nextSettings.reject_unknown_login = current.settings.reject_unknown_login;
+			else delete nextSettings.reject_unknown_login;
+		}
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 

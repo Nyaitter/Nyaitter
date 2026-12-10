@@ -1179,10 +1179,9 @@ router.get({
 			},
 		};
 
-		timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
-
 		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || req.query.stream === '1';
 		if (isNdjson) {
+			timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
 				'Content-Type': 'application/x-ndjson; charset=utf-8',
 				'Transfer-Encoding': 'chunked',
@@ -1195,7 +1194,11 @@ router.get({
 			return res.end();
 		}
 
-		res.json(payload);
+		// 応答本文は一度だけ文字列化し、キャッシュのバイト数としても再利用する。
+		const body = JSON.stringify(payload);
+		timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
+		res.set('Content-Type', 'application/json; charset=utf-8');
+		return res.send(body);
 	} catch (err) {
 		console.error('[posts] page error:', err);
 		res.status(err.statusCode === 400 ? 400 : 500).json({ error: err.statusCode === 400 ? err.message : '投稿ページの取得に失敗しました' });

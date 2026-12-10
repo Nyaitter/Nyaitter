@@ -152,6 +152,11 @@ router.post({
       postLimit: policy.notes.maxNotesPerPost,
     });
 
+    notesService.invalidateTimelineNoteCache(postId);
+
+    // ノートはシリアライズ済みポストに埋め込まれるため、対象ポストを含むキャッシュを破棄する。
+    require('../utils/TimelineCacheManager').invalidatePostEntries(postId);
+
     // 作成の成否と配布の成否は分離する。配布の失敗で作成済みノートを失敗扱いにしない。
     try {
       await notesService.distributeEngaged(db,note);
