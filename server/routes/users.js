@@ -23,7 +23,7 @@ const {
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
-const { listOwnedImposters } = require('../services/ImposterService');
+const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const {
 	createNotificationIfAllowed,
@@ -1568,6 +1568,24 @@ router.delete({
 		if (!started) return res.status(409).json({ error: 'アカウント削除を開始できません。' });
 		req.app.locals.realtime?.closeUser?.(req.user.id, 1012, 'Account deletion');
 		await deleteOwnedImposterAccounts(req, db, storage, req.user.id);
+		// 共同運用メンバーとして参加しているインポスターからは外し、
+		// 切り替え済みセッションも残さない。
+		for (const imposter of await listAccessibleImposters(db, req.user.id)) {
+			const metadata = getImposterMetadata(imposter);
+			if (!metadata || metadata.parent_id === Number(req.user.id)) continue;
+			if (!metadata.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
+			await db.updateUserProfile(imposter.id, {
+				settings: {
+					...(imposter.settings || {}),
+					imposter: toImposterSettings(
+						metadata.parent_id,
+						metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
+					),
+				},
+			});
+			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member account deletion');
+			await db.invalidateAllSessions(imposter.id);
+		}
 		const attachmentKeys = await db.getAccountAttachmentKeys(req.user.id);
 		await db.invalidateAllSessions(req.user.id);
 		const deleted = await db.deleteAccount(req.user.id);

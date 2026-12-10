@@ -66,6 +66,10 @@ async function getManageableImposter(req, imposterId) {
   const db = getDbAdapter(req);
   const imposter = await db.getUserById(imposterId);
   if (!imposter || !isImposter(imposter)) return { db, imposter: null };
+  // インポスターとして切り替えたセッションは操作者のロールを持たないため、
+  // メンバー管理は操作者自身のアカウントからだけ行える。
+  const operator = req.user?.visibilityUser || await db.getUserById(req.user.id).catch(() => null);
+  if (!operator || isImposter(operator)) return { db, imposter: null };
   if (!canManageImposter(imposter, req.user.id)) return { db, imposter: null };
   return { db, imposter };
 }
@@ -227,6 +231,7 @@ router.delete({
     const { db, imposter } = await getManageableImposter(req, imposterId);
     if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
     const metadata = getImposterMetadata(imposter);
+    const wasMember = metadata.members.some((entry) => entry.user_id === memberId);
     const members = metadata.members.filter((entry) => entry.user_id !== memberId);
     const updated = await db.updateUserProfile(imposter.id, {
       settings: {
@@ -234,6 +239,12 @@ router.delete({
         imposter: toImposterSettings(metadata.parent_id, members),
       },
     });
+    if (wasMember) {
+      // 切り替え済みセッションはインポスター自身のものなので、メンバーを
+      // 外しただけでは残る。残りの操作者は切り替え直せば戻れる。
+      req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member removed');
+      await db.invalidateAllSessions(imposter.id);
+    }
     await attachDisplayRanks(db, [updated]);
     res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
   } catch (error) {
