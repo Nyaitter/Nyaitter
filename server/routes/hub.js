@@ -278,6 +278,9 @@ router.post({
 		return res.status(409).json({ error: 'このセットIDは既に使われています' });
 	}
 	if (outcome.error) return res.status(outcome.status).json({ error: outcome.error });
+	if (!outcome.record) {
+		return res.status(409).json({ error: `絵文字セットは最大${hub.MAX_HUB_ITEMS_PER_USER}件まで作成できます` });
+	}
 	res.status(201).json({ set: hub.publicEmojiSet(outcome.record, req.user.id) });
 });
 
@@ -436,6 +439,9 @@ router.post({
 		likedBy: [],
 		colors: parsed.colors,
 	});
+	if (!record) {
+		return res.status(409).json({ error: `テーマは最大${hub.MAX_HUB_ITEMS_PER_USER}件まで作成できます` });
+	}
 	res.status(201).json({ theme: hub.publicTheme(record, req.user.id) });
 });
 
