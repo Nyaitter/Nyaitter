@@ -37,7 +37,7 @@ function startPollExpirationScheduler(
       if (!Array.isArray(expiredPolls) || expiredPolls.length === 0) return;
       active = true;
 
-      for (const poll of expiredPolls) {
+      const processPoll = async (poll) => {
         const pollId = Number(poll.id);
         const postId = Number(poll.post_id);
         const authorId = Number(poll.user_id);
@@ -52,7 +52,7 @@ function startPollExpirationScheduler(
             : [];
         } catch (votersErr) {
           logger.warn?.(`[polls] getPollVoters failed for poll #${pollId}, will retry next sweep:`, votersErr.message);
-          continue;
+          return;
         }
 
         // 通知送信より先にフラグをセット。失敗した場合はこの投票をスキップして再送を防ぐ
@@ -60,7 +60,7 @@ function startPollExpirationScheduler(
           await dbAdapter.markPollClosedNotified(pollId);
         } catch (markErr) {
           logger.warn?.(`[polls] markPollClosedNotified failed for poll #${pollId}, skipping:`, markErr.message);
-          continue;
+          return;
         }
 
         // 投稿者と対象ポストは投票ごとに1回だけ読み、通知作成と配信をまとめる。
@@ -98,7 +98,21 @@ function startPollExpirationScheduler(
         } catch (err) {
           logger.warn?.('[polls] failed to notify poll recipients:', err.message);
         }
-      }
+      };
+      // 投票同士は独立しているため、同時実行数を絞って並行に処理する。
+      // 1件の中の順序（投票者取得→フラグ→通知）は従来どおり保つ。
+      let nextIndex = 0;
+      const workers = Array.from(
+        { length: Math.min(5, expiredPolls.length) },
+        async () => {
+          while (nextIndex < expiredPolls.length) {
+            const poll = expiredPolls[nextIndex];
+            nextIndex += 1;
+            await processPoll(poll);
+          }
+        },
+      );
+      await Promise.all(workers);
     } catch (error) {
       logger.error?.('[polls] Poll expiration sweep failed:', error.message);
     } finally {
