@@ -647,3 +647,45 @@ test('日本語から英語への翻訳はそのまま通る', async () => {
   const saved = await db.findTranslationByHash(textHash(text), 'en');
   assert.equal(saved.translatedText, 'A perfectly normal English translation.');
 });
+
+test('英単語が混じった日本語は英語と判定しない', async () => {
+  // 生成側が常に英語と判定してしまう場合でも、文字種で正す。
+  const ai = { generate: async () => 'en\nこれは翻訳された文です。' };
+  const cases = [
+    ['今日は良い天気ですね', 'ja'],
+    ['NyaitterのAPIを直したので、iPhoneでもAndroidでも動くはずです', 'ja'],
+    ['WindowsとmacOSとLinuxとAndroidとiOSで確認したよ', 'ja'],
+    ['API直した', 'ja'],
+    ['Hello world, this is a test', 'en'],
+    ['She said こんにちは to everyone in the office this morning and then left', 'en'],
+    ['API', 'en'],
+    ['오늘 API를 고쳤어요', 'ko'],
+  ];
+  for (const [text, expected] of cases) {
+    const { service } = makeService(ai);
+    const result = await service.translate({ text, targetLanguage: 'ja' });
+    assert.equal(result.sourceLanguage, expected, text);
+    if (expected === 'ja') assert.equal(result.translatedText, text, text);
+  }
+});
+
+test('保存済みの誤判定も読み出し時に正す', async () => {
+  let calls = 0;
+  const ai = { generate: async () => { calls += 1; return 'en\nこれは翻訳された文です。'; } };
+  const { db, service } = makeService(ai);
+  const text = 'NyaitterのAPIを直しました';
+  await db.saveTranslation({
+    sourceHash: textHash(text),
+    sourceText: text,
+    sourceNormalized: normalizeText(text),
+    bigramCount: 0,
+    terms: [],
+    sourceLanguage: 'en',
+    targetLanguage: 'ja',
+    translatedText: 'これは翻訳された文です。',
+  });
+  const result = await service.translate({ text, targetLanguage: 'ja' });
+  assert.equal(result.sourceLanguage, 'ja');
+  assert.equal(result.translatedText, text);
+  assert.equal(calls, 0);
+});
