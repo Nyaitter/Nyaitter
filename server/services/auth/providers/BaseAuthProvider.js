@@ -28,6 +28,11 @@ class BaseAuthProvider {
     return this.name;
   }
 
+  // この認証方法だけで新規アカウントを作成できるかどうか。
+  get canCreateAccount() {
+    return true;
+  }
+
   /**
    * Check if this auth provider is enabled in server configuration.
    * @param {object} config - Server config
@@ -64,6 +69,7 @@ class BaseAuthProvider {
       displayName: this.displayName,
       enabled: this.isEnabled(config, req),
       allowSignup: this.isSignupAllowed(config, req),
+      canCreateAccount: this.canCreateAccount,
     };
   }
 

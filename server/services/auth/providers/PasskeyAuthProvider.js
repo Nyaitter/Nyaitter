@@ -32,6 +32,11 @@ class PasskeyAuthProvider extends BaseAuthProvider {
     return 'パスキー';
   }
 
+  // パスキーは既存アカウントへの連携専用で、新規作成はできない。
+  get canCreateAccount() {
+    return false;
+  }
+
   isEnabled(config) {
     return Boolean(config?.auth?.methods?.passkey?.enabled);
   }
