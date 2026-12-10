@@ -859,10 +859,21 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 			created_at: latestMessage.created_at,
 			type: latestMessage.type,
 			userid: latestMessage.userid || null,
-			e2e: Boolean(latestMessage.e2e),
-			content: latestMessage.e2e
-				? '🔒 暗号化されたメッセージ'
-				: hideLatestContent ? '' : String(latestMessage.content || '').slice(0, 200),
+			// 証明済みセッションには封筒を渡し、クライアントが復号してプレビューに出す。
+			// 未証明セッションには封筒も本文も出さない。
+			e2e: latestMessage.e2e
+				? (hideLatestContent || typeof latestMessage.e2e !== 'object'
+					? true
+					: {
+						v: latestMessage.e2e.v,
+						kv: latestMessage.e2e.kv,
+						iv: latestMessage.e2e.iv,
+						data: latestMessage.e2e.data,
+					})
+				: false,
+			content: latestMessage.e2e || hideLatestContent
+				? ''
+				: String(latestMessage.content || '').slice(0, 200),
 		} : null),
 		// ブロックした相手の未読数から、メッセージの存在を推測できないようにする。
 		unread_count: blockedMemberIds.size > 0 || isPending ? 0 : unreadCount,

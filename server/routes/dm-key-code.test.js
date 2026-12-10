@@ -749,3 +749,30 @@ test('D1 経路でも受信者の公開鍵が落ちず、軽量取得は旧応�
     current_version: 2, member_ids: [1, 3],
   });
 });
+
+test('一覧の最新メッセージは証明済みセッションにだけ暗号化の封筒を渡す', async () => {
+  const dm = await db.createGroupDm({
+    hostId: aliceId,
+    member: [aliceId, bobId],
+    accepted: [aliceId, bobId],
+    title: 'preview-envelope',
+  });
+  const envelope = { v: 2, kv: 1, iv: b64('i', 16), data: b64('c', 64) };
+  await db.appendToGroupDm(dm.id, {
+    id: 'preview-m1', type: 'user', userid: bobId, content: '', e2e: envelope,
+    created_at: new Date().toISOString(),
+  }, bobId);
+
+  const provedList = await call('GET', '/dm', aliceToken);
+  const provedEntry = provedList.data.dm.find((entry) => String(entry.id) === String(dm.id));
+  assert.deepEqual(provedEntry.latest_message.e2e, envelope);
+  assert.equal(provedEntry.latest_message.content, '');
+
+  const sessions = new SessionManager({ dbAdapter: db });
+  const unprovedToken = (await sessions.createSession(aliceId, {})).token;
+  const unprovedList = await call('GET', '/dm', unprovedToken);
+  const unprovedEntry = unprovedList.data.dm.find((entry) => String(entry.id) === String(dm.id));
+  assert.equal(unprovedEntry.latest_message.e2e, true);
+  assert.equal(unprovedEntry.latest_message.content, '');
+  assert.ok(!JSON.stringify(unprovedList.data).includes(envelope.data));
+});
