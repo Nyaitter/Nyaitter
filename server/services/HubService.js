@@ -119,7 +119,38 @@ async function deleteTheme(db, themeId) {
 	await db.deleteHubTheme(themeId);
 }
 
+const MAX_POCKET_ADD_IDS = 1000;
+
+function normalizePocketSetIds(ids) {
+	return [...new Set((Array.isArray(ids) ? ids : [])
+		.filter((id) => typeof id === 'string' && SET_ID_PATTERN.test(id)))];
+}
+
+async function getPocketSetIds(db, userId) {
+	return db.getHubPocketSetIds(userId);
+}
+
+async function addPocketSets(db, userId, ids) {
+	const setIds = normalizePocketSetIds(ids);
+	if (setIds.length > MAX_POCKET_ADD_IDS) return null;
+	return db.addHubPocketSets(userId, setIds);
+}
+
+async function removePocketSet(db, userId, setId) {
+	return db.removeHubPocketSet(userId, setId);
+}
+
+async function listPocketEmojiSets(db, userId, { sort, query, limit, offset } = {}) {
+	const { items, hasMore } = await db.getHubPocketEmojiSets(userId, { sort, query, limit, offset });
+	return { items: items.map((set) => publicEmojiSet(set, userId)), hasMore };
+}
+
 module.exports = {
+	MAX_POCKET_ADD_IDS,
+	getPocketSetIds,
+	addPocketSets,
+	removePocketSet,
+	listPocketEmojiSets,
 	SET_ID_PATTERN,
 	EMOJI_FORMAT_CONTENT_TYPES,
 	listEmojiSets,

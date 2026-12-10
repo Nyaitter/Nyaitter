@@ -122,6 +122,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.hubThemes.splice(index, 1);
 		return true;
 	}
+	async getHubPocketSetIds(userId) {
+		return [...(this.hubPocketSets?.get(userId) || [])];
+	}
+	async addHubPocketSets(userId, setIds) {
+		this.hubPocketSets ||= new Map();
+		const current = this.hubPocketSets.get(userId) || [];
+		for (const setId of setIds || []) {
+			if (!current.includes(setId)) current.push(setId);
+		}
+		this.hubPocketSets.set(userId, current);
+		return [...current];
+	}
+	async removeHubPocketSet(userId, setId) {
+		const current = (this.hubPocketSets?.get(userId) || []).filter((id) => id !== setId);
+		this.hubPocketSets ||= new Map();
+		this.hubPocketSets.set(userId, current);
+		return [...current];
+	}
+	async getHubPocketEmojiSets(userId, filters = {}) {
+		const pocketIds = new Set(this.hubPocketSets?.get(userId) || []);
+		const records = (this.hubEmojiSets || []).filter((record) => pocketIds.has(record.id));
+		const { items, hasMore } = pageHubRecords(filterHubRecords(records, { query: filters.query }), filters);
+		return { items: items.map((record) => structuredClone(record)), hasMore };
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const row = (this.translations || new Map()).get(`${sourceHash}|${targetLanguage}`);
 		return row ? { ...row } : null;

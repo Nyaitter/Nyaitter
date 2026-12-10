@@ -729,6 +729,52 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return result.rowCount > 0;
 	}
+	async getHubPocketSetIds(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT set_id FROM hub_pocket_sets WHERE user_id = $1 ORDER BY created_at ASC, set_id ASC',
+			[userId],
+		);
+		return rows.map((row) => row.set_id);
+	}
+	async addHubPocketSets(userId, setIds) {
+		const ids = [...new Set((setIds || []).map(String))];
+		if (ids.length > 0) {
+			const now = Date.now();
+			const values = [];
+			const tuples = ids.map((setId, index) => {
+				values.push(userId, setId, now + index);
+				return `($${values.length - 2}, $${values.length - 1}, $${values.length})`;
+			});
+			await this.pool.query(
+				`INSERT INTO hub_pocket_sets (user_id, set_id, created_at) VALUES ${tuples.join(', ')} ON CONFLICT (user_id, set_id) DO NOTHING`,
+				values,
+			);
+		}
+		return this.getHubPocketSetIds(userId);
+	}
+	async removeHubPocketSet(userId, setId) {
+		await this.pool.query(
+			'DELETE FROM hub_pocket_sets WHERE user_id = $1 AND set_id = $2',
+			[userId, String(setId)],
+		);
+		return this.getHubPocketSetIds(userId);
+	}
+	async getHubPocketEmojiSets(userId, filters = {}) {
+		const { where, values } = hubListFilter({ query: filters.query });
+		const { limit, offset } = hubListPage(filters);
+		const order = hubListOrder(filters.sort, values)
+			.replaceAll('created_at', 'hub_emoji_sets.created_at')
+			.replaceAll(' id DESC', ' hub_emoji_sets.id DESC');
+		values.push(userId, limit + 1, offset);
+		const { rows } = await this.pool.query(
+			`SELECT hub_emoji_sets.data FROM hub_emoji_sets
+			 JOIN hub_pocket_sets ON hub_pocket_sets.set_id = hub_emoji_sets.id
+			 WHERE hub_pocket_sets.user_id = $${values.length - 2}${where ? ` AND ${where.slice(' WHERE '.length)}` : ''}${order}
+			 LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			values,
+		);
+		return { items: rows.slice(0, limit).map((row) => row.data), hasMore: rows.length > limit };
+	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		const { rows } = await this.pool.query(
 			'SELECT source_text AS "sourceText", source_normalized AS "sourceNormalized", source_language AS "sourceLanguage", target_language AS "targetLanguage", translated_text AS "translatedText" FROM translations WHERE source_hash = $1 AND target_language = $2 LIMIT 1',
