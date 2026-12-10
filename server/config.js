@@ -1339,6 +1339,13 @@ const config = {
         30000,
         1,
       ),
+      maxQueueLength: exactIntegerSetting(
+        'Decorations max queue length',
+        ['NYAITTER_LIMIT_DECORATIONS_QUEUE_LENGTH'],
+        ['decorations.maxQueueLength'],
+        50,
+        1,
+      ),
     };
   })(),
 

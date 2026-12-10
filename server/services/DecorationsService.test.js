@@ -142,6 +142,44 @@ test('待ちが長すぎる場合は打ち切る', async () => {
   await first;
 });
 
+test('待ち行列が上限に達したら、待たせずに混雑エラーを返す', async () => {
+  const { ai } = makeAi({ delayMs: 300 });
+  const service = makeService(ai, { maxConcurrent: 1, maxQueueLength: 1, queueTimeoutMs: 5000 });
+  const first = service.decorate({ text: '文1', direction: '読みやすく', decorations: LIST });
+  const second = service.decorate({ text: '文2', direction: '読みやすく', decorations: LIST });
+  const startedAt = Date.now();
+  await assert.rejects(
+    service.decorate({ text: '文3', direction: '読みやすく', decorations: LIST }),
+    (e) => e.status === 503,
+  );
+  assert.ok(Date.now() - startedAt < 250, '上限超過はタイムアウトを待たずに返る');
+  assert.equal(service.queue.length, 1);
+  await first;
+  await second;
+  assert.equal(service.queue.length, 0);
+});
+
+test('待ち行列の上限は既定値でも効く', async () => {
+  const { ai } = makeAi({ delayMs: 50 });
+  const service = new DecorationsService({
+    aiService: ai,
+    decorationsConfig: { maxConcurrent: 1, queueTimeoutMs: 5000, maxTextLength: 100, maxListLength: 5 },
+  });
+  assert.equal(service.maxQueueLength, 50);
+  const jobs = [];
+  for (let i = 0; i < 51; i += 1) {
+    const p = service.decorate({ text: `文${i}`, direction: '読みやすく', decorations: LIST });
+    p.catch(() => {});
+    jobs.push(p);
+  }
+  assert.equal(service.queue.length, 50);
+  await assert.rejects(
+    service.decorate({ text: 'あふれた文', direction: '読みやすく', decorations: LIST }),
+    (e) => e.status === 503,
+  );
+  await Promise.allSettled(jobs);
+});
+
 test('同じ入力はキャッシュから返し、生成は1回だけ', async () => {
   const { ai, state } = makeAi();
   const service = makeService(ai);
