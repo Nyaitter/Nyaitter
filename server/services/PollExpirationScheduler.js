@@ -75,8 +75,13 @@ function startPollExpirationScheduler(
         // 通知文は保存されるため、投票タイトルは埋め込まない。
         let offset = 0;
         let firstPage = true;
+        let previousFirstVoter;
         for (;;) {
           const page = Array.isArray(voters) ? voters : [];
+          // 取得先がページ指定を受け付けないと、同じ投票者が繰り返し返る。
+          // 先頭が前ページと重なったら通知済みとして打ち切る。
+          if (page.length > 0 && page[0] === previousFirstVoter) break;
+          previousFirstVoter = page[0];
           const notifications = [
             ...(firstPage ? [{
               userId: authorId,
@@ -104,7 +109,9 @@ function startPollExpirationScheduler(
             logger.warn?.('[polls] failed to notify poll recipients:', err.message);
           }
           firstPage = false;
-          if (page.length < PAGE_SIZE) break;
+          // ページ指定どおりの件数で返ったときだけ次ページがある。
+          // 多く返った場合は全件取得として扱い、繰り返し取得しない。
+          if (page.length !== PAGE_SIZE) break;
           offset += page.length;
           try {
             voters = await dbAdapter.getPollVoters(pollId, { limit: PAGE_SIZE, offset });

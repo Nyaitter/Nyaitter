@@ -96,3 +96,32 @@ test('投票者はページ単位で取得して全員へ通知する', async ()
   ]);
   assert.equal(notified.length, 1201);
 });
+
+test('ページ指定を受け付けない取得先でも通知は1回で終わる', async () => {
+  for (const voterCount of [500, 1200]) {
+    const marked = [];
+    const notified = [];
+    let requests = 0;
+    const allVoters = Array.from({ length: voterCount }, (_, i) => i + 1);
+    const db = {
+      async getExpiredUnnotifiedPolls() {
+        return marked.length ? [] : [{ id: 1, post_id: 10, user_id: 9999 }];
+      },
+      async getPollVoters() {
+        requests += 1;
+        return allVoters;
+      },
+      async markPollClosedNotified(pollId) { marked.push(pollId); },
+      async getUserById(id) { return { id }; },
+      async getPostById() { return null; },
+      async isFollowing() { return false; },
+      async createNotification(data) { notified.push(data); return data; },
+    };
+    const logger = { warn: () => {}, error: () => {}, log: () => {} };
+    const scheduler = startPollExpirationScheduler(db, { autoStart: false, logger });
+    await scheduler.run();
+    scheduler.stop();
+    assert.equal(notified.length, voterCount + 1);
+    assert.ok(requests <= 2, `requests=${requests}`);
+  }
+});
