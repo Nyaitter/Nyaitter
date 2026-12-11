@@ -43,10 +43,10 @@ test('unregister は残っている接続のスペース購読を消さず、最
   const socketB = fakeSocket();
   manager.register(7, socketA);
   manager.register(7, socketB);
-  manager.subscribeToSpace(7, 'space-1');
+  manager.subscribeToSpace(7, '123e4567-e89b-42d3-a456-426614174000');
 
   manager.unregister(7, socketA);
-  assert.deepEqual([...(manager.spaceSubscriptionsByUser.get(7) || [])], ['space-1']);
+  assert.deepEqual([...(manager.spaceSubscriptionsByUser.get(7) || [])], ['123e4567-e89b-42d3-a456-426614174000']);
 
   manager.unregister(7, socketB);
   assert.equal(manager.spaceSubscriptionsByUser.has(7), false);
@@ -60,22 +60,22 @@ test('revalidateGroupStreamSubscriptions は参加状態を失った接続のグ
   manager.register(11, activeSocket);
   manager.register(12, bannedSocket);
   manager.register(13, leftSocket);
-  manager.subscribeTimeline(11, activeSocket, 'group:g1');
-  manager.subscribeTimeline(12, bannedSocket, 'group:g1');
-  manager.subscribeTimeline(13, leftSocket, 'group:g1');
+  manager.subscribeTimeline(11, activeSocket, 'group:123e4567-e89b-42d3-a456-426614174002');
+  manager.subscribeTimeline(12, bannedSocket, 'group:123e4567-e89b-42d3-a456-426614174002');
+  manager.subscribeTimeline(13, leftSocket, 'group:123e4567-e89b-42d3-a456-426614174002');
   const statuses = new Map([[11, 'active'], [12, 'banned'], [13, 'pending']]);
   const dbAdapter = {
     async getGroupMembership(groupId, userId) {
-      assert.equal(groupId, 'g1');
+      assert.equal(groupId, '123e4567-e89b-42d3-a456-426614174002');
       const status = statuses.get(userId);
       return status ? { status } : null;
     },
   };
 
-  const removed = await manager.revalidateGroupStreamSubscriptions('g1', dbAdapter);
+  const removed = await manager.revalidateGroupStreamSubscriptions('123e4567-e89b-42d3-a456-426614174002', dbAdapter);
   assert.equal(removed, 2);
 
-  const delivered = manager.publishPostToGroupStream('g1', 99, { id: 42 });
+  const delivered = manager.publishPostToGroupStream('123e4567-e89b-42d3-a456-426614174002', 99, { id: 42 });
   assert.equal(delivered, 1);
   assert.equal(activeSocket.sent.length, 1);
   assert.equal(bannedSocket.sent.length, 0);
@@ -86,12 +86,12 @@ test('revalidateGroupStreamSubscriptions はグループが消えた場合に全
   const manager = new ConnectionManager();
   const socket = fakeSocket();
   manager.register(11, socket);
-  manager.subscribeTimeline(11, socket, 'group:g1');
+  manager.subscribeTimeline(11, socket, 'group:123e4567-e89b-42d3-a456-426614174002');
   const dbAdapter = { async getGroupMembership() { return null; } };
 
-  const removed = await manager.revalidateGroupStreamSubscriptions('g1', dbAdapter);
+  const removed = await manager.revalidateGroupStreamSubscriptions('123e4567-e89b-42d3-a456-426614174002', dbAdapter);
   assert.equal(removed, 1);
-  assert.equal(manager.publishPostToGroupStream('g1', 99, { id: 42 }), 0);
+  assert.equal(manager.publishPostToGroupStream('123e4567-e89b-42d3-a456-426614174002', 99, { id: 42 }), 0);
   assert.equal(socket.sent.length, 0);
 });
 
@@ -164,10 +164,10 @@ test('unregister で空になったボイスロスターはエントリごと消
   const manager = new ConnectionManager();
   const socket = fakeSocket();
   manager.register(7, socket);
-  manager.joinSpaceVoice(7, 'space-1', 'ch-1', socket);
-  assert.equal(manager.spaceVoiceRosters.has('space-1:ch-1'), true);
+  manager.joinSpaceVoice(7, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', socket);
+  assert.equal(manager.spaceVoiceRosters.has('123e4567-e89b-42d3-a456-426614174000:123e4567-e89b-42d3-a456-426614174001'), true);
   manager.unregister(7, socket);
-  assert.equal(manager.spaceVoiceRosters.has('space-1:ch-1'), false);
+  assert.equal(manager.spaceVoiceRosters.has('123e4567-e89b-42d3-a456-426614174000:123e4567-e89b-42d3-a456-426614174001'), false);
 });
 
 test('購読見直しは索引済みの無関係なポストを DB へ要求せず、判定結果は従来どおり', async () => {

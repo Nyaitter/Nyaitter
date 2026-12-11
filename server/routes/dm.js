@@ -8,6 +8,7 @@ const { buildMemberRanker } = require('../services/UserRecommendationService');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const config = require('../config');
+const { MAX_SCAN } = require('../utils/boundedUniqueList');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters } = require('../utils/nyarkdown');
@@ -1933,7 +1934,7 @@ router.put({
 				updates.icon_data = nextIconData;
 			}
 			if (body.member !== undefined) {
-				if (!Array.isArray(body.member)) {
+				if (!Array.isArray(body.member) || body.member.length > MAX_SCAN) {
 					return res.status(400).json({ error: 'Invalid member ids' });
 				}
 				const memberIds = Array.from(new Set(body.member)).map(Number);

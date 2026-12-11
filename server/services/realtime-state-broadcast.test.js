@@ -62,21 +62,21 @@ test('space:voice_state は状態が変わらない連投で名簿配信を繰�
   const orig = cm.sendToUsers.bind(cm);
   cm.sendToUsers = (ids, event) => { publishes += 1; return orig(ids, event); };
   const s1 = fakeSocket(); const s2 = fakeSocket();
-  cm.joinSpaceVoice(1, 'sp1', 'ch1', s1, { muted: true, deafened: false });
-  cm.joinSpaceVoice(2, 'sp1', 'ch1', s2, { muted: false, deafened: false });
+  cm.joinSpaceVoice(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', s1, { muted: true, deafened: false });
+  cm.joinSpaceVoice(2, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', s2, { muted: false, deafened: false });
   publishes = 0;
 
-  for (let i = 0; i < 20; i++) cm.updateSpaceVoiceState(1, 'sp1', 'ch1', { muted: true });
+  for (let i = 0; i < 20; i++) cm.updateSpaceVoiceState(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', { muted: true });
   assert.equal(publishes, 0);
 
   // 実際に変化したら1回だけ配信される。
-  cm.updateSpaceVoiceState(1, 'sp1', 'ch1', { muted: false });
+  cm.updateSpaceVoiceState(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', { muted: false });
   assert.equal(publishes, 1);
-  cm.updateSpaceVoiceState(1, 'sp1', 'ch1', { muted: false });
+  cm.updateSpaceVoiceState(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', { muted: false });
   assert.equal(publishes, 1);
 
   // 同じ接続・同じ状態での再参加も再配信しないが、名簿は返る。
-  const roster = cm.joinSpaceVoice(1, 'sp1', 'ch1', s1, { muted: false, deafened: false });
+  const roster = cm.joinSpaceVoice(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', s1, { muted: false, deafened: false });
   assert.equal(publishes, 1);
   assert.equal(roster.length, 2);
 });
@@ -88,20 +88,20 @@ test('space:leave_voice は在室していないユーザーの退出で名簿�
   cm.sendToUsers = (ids, event) => { publishes += 1; return orig(ids, event); };
   const s1 = fakeSocket(); const s2 = fakeSocket();
   cm.register(1, s1); cm.register(2, s2);
-  cm.joinSpaceVoice(1, 'sp1', 'ch1', s1, {});
-  cm.joinSpaceVoice(2, 'sp1', 'ch1', s2, {});
+  cm.joinSpaceVoice(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', s1, {});
+  cm.joinSpaceVoice(2, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001', s2, {});
   publishes = 0;
 
   // 未参加ユーザーの退出と、退出済みユーザーの退出の連投は配信しない。
-  for (let i = 0; i < 10; i++) cm.leaveSpaceVoice(3, 'sp1', 'ch1');
+  for (let i = 0; i < 10; i++) cm.leaveSpaceVoice(3, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001');
   assert.equal(publishes, 0);
-  const roster = cm.leaveSpaceVoice(1, 'sp1', 'ch1');
+  const roster = cm.leaveSpaceVoice(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001');
   assert.equal(publishes, 1);
   assert.equal(roster.length, 1);
-  for (let i = 0; i < 10; i++) cm.leaveSpaceVoice(1, 'sp1', 'ch1');
+  for (let i = 0; i < 10; i++) cm.leaveSpaceVoice(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001');
   assert.equal(publishes, 1);
   // 退出した本人には名簿が返る。
-  assert.equal(cm.leaveSpaceVoice(1, 'sp1', 'ch1').length, 1);
+  assert.equal(cm.leaveSpaceVoice(1, '123e4567-e89b-42d3-a456-426614174000', '123e4567-e89b-42d3-a456-426614174001').length, 1);
 });
 
 test('connect:join は同じ接続からの再参加で名簿配信を繰り返さない', async () => {

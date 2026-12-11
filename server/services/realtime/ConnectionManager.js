@@ -5,6 +5,8 @@ const { buildAffinityProfile } = require('../../utils/recommendation');
 const { canViewPost, isPrivatePost } = require('../../utils/postVisibility');
 const { findMuterIds } = require('../../utils/muteRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
+const { normalizeSpaceId } = require('../SpaceService');
+const { normalizeGroupId } = require('../GroupService');
 
 const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
 // 購読集合の上限。表示中ポストの購読（500件）と同じ水準で、
@@ -332,13 +334,14 @@ class ConnectionManager {
   // ==================== Spaces ====================
   subscribeToSpace(userId, spaceId) {
     const normalizedUserId = Number(userId);
-    if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) return;
+    spaceId = normalizeSpaceId(spaceId);
+    if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0 || !spaceId) return;
     if (!this.spaceSubscriptionsByUser.has(normalizedUserId)) {
       this.spaceSubscriptionsByUser.set(normalizedUserId, new Set());
     }
     const subscribed = this.spaceSubscriptionsByUser.get(normalizedUserId);
-    if (!subscribed.has(String(spaceId)) && subscribed.size >= MAX_SPACE_SUBSCRIPTIONS_PER_USER) return;
-    subscribed.add(String(spaceId));
+    if (!subscribed.has(spaceId) && subscribed.size >= MAX_SPACE_SUBSCRIPTIONS_PER_USER) return;
+    subscribed.add(spaceId);
   }
 
   unsubscribeFromSpace(userId, spaceId) {
@@ -392,6 +395,9 @@ class ConnectionManager {
   /** ボイスチャンネルに参加し、在室者リストを配信して既存在室者に知らせる。 */
   joinSpaceVoice(userId, spaceId, channelId, socket, { muted = false, deafened = false } = {}) {
     const normalizedUserId = Number(userId);
+    spaceId = normalizeSpaceId(spaceId);
+    channelId = normalizeSpaceId(channelId);
+    if (!spaceId || !channelId) return [];
     const key = `${spaceId}:${channelId}`;
     if (!this.spaceVoiceRosters.has(key)) this.spaceVoiceRosters.set(key, new Map());
     const roster = this.spaceVoiceRosters.get(key);
@@ -632,6 +638,13 @@ class ConnectionManager {
   subscribeTimeline(userId, socket, stream) {
     const normalizedUserId = Number(userId);
     if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0 || !socket || !stream) return;
+    if (stream !== 'following' && stream !== 'all' && stream !== 'foryou') {
+      const groupId = typeof stream === 'string' && stream.startsWith('group:')
+        ? normalizeGroupId(stream.slice('group:'.length))
+        : null;
+      if (!groupId) return;
+      stream = `group:${groupId}`;
+    }
     this.userIdBySocket.set(socket, normalizedUserId);
     if (!this.timelineStreamsBySocket.has(socket)) {
       this.timelineStreamsBySocket.set(socket, new Set());

@@ -146,8 +146,19 @@ const authAttemptLimiter = createRateLimiter({
   max: config.rateLimit?.authAttempt?.max || 10,
 });
 
+const AUTH_ATTEMPT_PATH = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login|nyaitter-auth\/token)$/;
+const TOKEN_EXCHANGE_PATH = /^\/(?:nyaitter-auth\/)?token$/;
+
+// 同じルーターが複数の経路に載るため、制限はマウント位置ではなく
+// 認証試行の種類で判定する。tokenExchangeOnly は認可ルーター自身の
+// マウント配下で、トークン交換だけを数える。
+function isAuthAttemptPath(path, { tokenExchangeOnly = false } = {}) {
+  return tokenExchangeOnly ? TOKEN_EXCHANGE_PATH.test(path) : AUTH_ATTEMPT_PATH.test(path);
+}
+
 module.exports = {
   createRateLimiter,
+  isAuthAttemptPath,
   generalLimiter,
   authLimiter,
   authAttemptLimiter,

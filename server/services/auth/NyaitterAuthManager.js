@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const config = require('../../config');
 const { getPublicUrl } = require('../../utils/nyaitterAddress');
 const { createKeyedLock } = require('../../utils/keyedLock');
+const { MAX_SCAN } = require('../../utils/boundedUniqueList');
 
 const DATA_DIR = path.resolve(__dirname, '../../data');
 const PENDING_STORE_FILE = path.join(DATA_DIR, 'nyaitter-auth-pending.json');
@@ -183,21 +184,39 @@ class NyaitterAuthManager {
   static pendingRequests = new Map(); // requestId -> requestData
   static pendingCodes = new Map(); // code -> approvedData
 
+  static _pendingStoreKey = null;
+
+  static _pendingStoreFileKey() {
+    try {
+      const stat = fs.statSync(PENDING_STORE_FILE, { bigint: true });
+      return `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static _loadPendingStore() {
     try {
-      if (fs.existsSync(PENDING_STORE_FILE)) {
-        const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          if (Array.isArray(parsed.requests)) {
-            for (const r of parsed.requests) {
-              if (r && r.requestId) NyaitterAuthManager.pendingRequests.set(r.requestId, r);
-            }
+      // 未認証で届く経路からも呼ばれるため、ファイルが変わっていない間は
+      // 同期読み込みと解析を繰り返さない。別プロセスの保存は鍵の変化で取り込む。
+      const fileKey = NyaitterAuthManager._pendingStoreFileKey();
+      if (!fileKey) {
+        NyaitterAuthManager._pendingStoreKey = null;
+        return;
+      }
+      if (fileKey === NyaitterAuthManager._pendingStoreKey) return;
+      const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
+      NyaitterAuthManager._pendingStoreKey = fileKey;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.requests)) {
+          for (const r of parsed.requests) {
+            if (r && r.requestId) NyaitterAuthManager.pendingRequests.set(r.requestId, r);
           }
-          if (Array.isArray(parsed.codes)) {
-            for (const c of parsed.codes) {
-              if (c && c.code) NyaitterAuthManager.pendingCodes.set(c.code, c);
-            }
+        }
+        if (Array.isArray(parsed.codes)) {
+          for (const c of parsed.codes) {
+            if (c && c.code) NyaitterAuthManager.pendingCodes.set(c.code, c);
           }
         }
       }
@@ -215,6 +234,7 @@ class NyaitterAuthManager {
       };
       fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
       fs.chmodSync(PENDING_STORE_FILE, 0o600);
+      NyaitterAuthManager._pendingStoreKey = NyaitterAuthManager._pendingStoreFileKey();
     } catch (_) {
       // ストアを保存できない環境でもリクエスト処理は継続する。
     }
@@ -244,6 +264,11 @@ class NyaitterAuthManager {
   }
 
   normalizeRequestedScopes(scopes) {
+    if (Array.isArray(scopes) && scopes.length > MAX_SCAN) {
+      const err = new Error('スコープが多すぎます。');
+      err.status = 400;
+      throw err;
+    }
     if (!Array.isArray(scopes) || scopes.length === 0) {
       return [
         { ...STANDARD_SCOPES['profile:read'], required: true },
@@ -492,6 +517,11 @@ class NyaitterAuthManager {
     const requestedScopes = (requestData.scopes || [])
       .filter((s) => s && Object.hasOwn(STANDARD_SCOPES, s.scope));
     const requestedScopeIds = new Set(requestedScopes.map((s) => s.scope));
+    if (Array.isArray(grantedScopes) && grantedScopes.length > MAX_SCAN) {
+      const err = new Error('スコープが多すぎます。');
+      err.status = 400;
+      throw err;
+    }
     const grantedSet = new Set(
       (Array.isArray(grantedScopes) ? grantedScopes : []).filter((s) => requestedScopeIds.has(s)),
     );
@@ -761,6 +791,12 @@ class NyaitterAuthManager {
   async updateAuthorizedAppScopes(id, userId, newScopes, db = this.db) {
     if (!db || typeof db.getAuthorizedAppById !== 'function' || typeof db.updateAuthorizedAppScopes !== 'function') {
       throw new Error('データベースが連携アプリ更新に対応していません');
+    }
+
+    if (Array.isArray(newScopes) && newScopes.length > MAX_SCAN) {
+      const err = new Error('スコープが多すぎます。');
+      err.status = 400;
+      throw err;
     }
 
     const existing = await db.getAuthorizedAppById(id, userId);

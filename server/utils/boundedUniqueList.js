@@ -19,4 +19,4 @@ function collectUnique(values, transform, max) {
   return out;
 }
 
-module.exports = { collectUnique };
+module.exports = { collectUnique, MAX_SCAN };

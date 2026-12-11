@@ -199,3 +199,41 @@ test('連携アプリが200件に達したら新規の承認を拒否し、既�
   await m.approveAuthorization(createdAgain.request_id, 42, ['profile:read'], existingDb);
   assert.equal(capture.length, 1);
 });
+
+test('保留ストアは変わらない間は読み直さず、外部の変更は取り込む', async () => {
+  const m = manager([]);
+  const created = await m.createAuthorizationRequest({ ...BASE_PARAMS, scopes: ['profile:read'] }, null);
+
+  const originalRead = fs.readFileSync;
+  let storeReads = 0;
+  fs.readFileSync = function patchedRead(file, ...args) {
+    if (String(file) === STORE_FILE) storeReads += 1;
+    return originalRead.call(this, file, ...args);
+  };
+  try {
+    await m.getAuthorizationRequest(created.request_id, null, fakeDb());
+    await m.getAuthorizationRequest(created.request_id, null, fakeDb());
+    await m.getAuthorizationRequest(created.request_id, null, fakeDb());
+  } finally {
+    fs.readFileSync = originalRead;
+  }
+  assert.equal(storeReads, 0);
+
+  // 別プロセスが書いた分は、ファイルが変われば取り込まれる。
+  const data = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+  data.requests.push({
+    requestId: 'req_external',
+    appId: 'app-2',
+    appTokenHash: 'hash',
+    name: '外部アプリ',
+    iconUrl: null,
+    redirectUri: 'https://example.com/callback',
+    scopes: [],
+    state: null,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
+  });
+  fs.writeFileSync(STORE_FILE, JSON.stringify(data, null, 2), 'utf8');
+  const external = await m.getAuthorizationRequest('req_external', null, fakeDb());
+  assert.equal(external.app_id, 'app-2');
+});
