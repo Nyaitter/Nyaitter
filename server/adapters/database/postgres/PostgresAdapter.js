@@ -7044,7 +7044,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
 
 		const { rows: targetRows } = await this.pool.query(
-			'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
+			'SELECT tags, genres, reply_to FROM posts WHERE id = $1 LIMIT 1',
 			[normalizedPostId],
 		);
 		if (targetRows.length === 0) return emptyPage;
@@ -7056,11 +7056,133 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 候補はルート投稿だけなので、スレッド内の返信そのものは候補にならない。
 		// 除外が要るのは対象と祖先、およびそれらとスレッド内返信へのリポストだけであり、
 		// スレッド全体は列挙しない。リポスト先がスレッド内かどうかは、リポスト先から
-		// 親を辿って対象へ届くかで判定する。候補は GIN インデックスで先に絞る。
+		// 親を辿って対象へ届くかで判定する。
 		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
-		const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
-		const scoreSql = relatedScoreSql('c', targetTags, targetGenreIds, values);
-		const { rows } = await this.pool.query(
+
+		// スコアは共通タグ数×4＋共通ジャンル数×2＋関与数の合計÷3で、共通分には
+		// 上限がある。関与数の合計を100単位の段に分けた降順でルート投稿を
+		// 辿れば、残りの候補が取得範囲へ入り得なくなった時点で止められ、
+		// 候補全体を読まずに済む。段が0の候補は共通分の上限に100÷3を足した
+		// 値を超えないため、その値より高い取得範囲が確定すれば辿らなくてよい。
+		// 証明できない場合は候補を GIN インデックスで絞る従来の取得へ戻る。
+		let rows = null;
+		const want = normalizedOffset + normalizedLimit + 1;
+		if (want <= 16384 && await this._relatedScanReady()) {
+			const maxBonus = targetTags.length * 4 + targetGenreIds.length * 2;
+			const sumSql = '((COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)))';
+			const bucketSql = `(${sumSql} / 100)`;
+			const ancestorIds = new Set();
+			if (targetRows[0].reply_to != null) {
+				const { rows: ancestorRows } = await this.pool.query(
+					`WITH RECURSIVE ancestor_ids AS (
+						SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
+						UNION
+						SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+					)
+					SELECT id FROM ancestor_ids`,
+					[normalizedPostId],
+				);
+				for (const row of ancestorRows) ancestorIds.add(Number(row.id));
+			}
+			const scanCap = Math.min(want + 8192, 16384);
+			const candidates = [];
+			let scanned = 0;
+			let cursor = null;
+			let proven = false;
+			let exhausted = false;
+			while (scanned < scanCap) {
+				const batchSize = Math.min(8192, scanCap - scanned, Math.max(256, want - candidates.length));
+				const batchValues = [targetTags.length > 0 ? targetTags : genreProbes];
+				const candidateSql = targetTags.length > 0
+					? '(p.tags ?| $1::text[])'
+					: '(p.genres @> ANY($1::jsonb[]))';
+				const batchScoreSql = relatedScoreSql('p', targetTags, targetGenreIds, batchValues);
+				batchValues.push(batchSize);
+				const limitIdx = batchValues.length;
+				let cursorSql = '';
+				if (cursor) {
+					batchValues.push(cursor.bucket, cursor.createdAt, cursor.id);
+					cursorSql = ` AND (${bucketSql}, p.created_at, p.id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
+				}
+				const { rows: batch } = await this.pool.query(
+					`SELECT p.id, p.created_at, p.repost_to,
+						${sumSql} AS impression_sum,
+						${candidateSql} AS is_candidate,
+						CASE WHEN ${candidateSql} THEN ${batchScoreSql} ELSE 0 END AS related_score
+					FROM posts p
+					WHERE p.reply_to IS NULL AND ${bucketSql} > 0${cursorSql}
+					ORDER BY ${bucketSql} DESC, p.created_at DESC, p.id DESC
+					LIMIT $${limitIdx}`,
+					batchValues,
+				);
+				if (batch.length === 0) { exhausted = true; break; }
+				scanned += batch.length;
+				const last = batch[batch.length - 1];
+				cursor = {
+					bucket: Math.trunc((Number(last.impression_sum) || 0) / 100),
+					createdAt: last.created_at,
+					id: Number(last.id),
+				};
+
+				const fresh = [];
+				for (const row of batch) {
+					const id = Number(row.id);
+					if (!row.is_candidate || id === normalizedPostId || ancestorIds.has(id)) continue;
+					const repostTo = row.repost_to == null ? null : Number(row.repost_to);
+					if (repostTo != null && (repostTo === normalizedPostId || ancestorIds.has(repostTo))) continue;
+					row.related_score = Number(row.related_score);
+					row.related_time = new Date(row.created_at).getTime();
+					fresh.push(row);
+				}
+				// リポスト先がスレッド内の返信である候補を除く。判定は
+				// リポスト先から親を辿って対象へ届くかで、候補分だけ行う。
+				const repostTargets = [...new Set(fresh
+					.map((row) => (row.repost_to == null ? null : Number(row.repost_to)))
+					.filter((id) => id != null))];
+				if (repostTargets.length > 0) {
+					const { rows: threadRows } = await this.pool.query(
+						`WITH RECURSIVE up(root_id, id) AS (
+							SELECT p.id, p.reply_to FROM posts p
+							WHERE p.id = ANY($1::int[]) AND p.reply_to IS NOT NULL
+							UNION
+							SELECT up.root_id, p.reply_to FROM posts p
+							JOIN up ON p.id = up.id WHERE p.reply_to IS NOT NULL
+						)
+						SELECT DISTINCT root_id FROM up WHERE id = $2`,
+						[repostTargets, normalizedPostId],
+					);
+					const threadIds = new Set(threadRows.map((row) => Number(row.root_id)));
+					for (const row of fresh) {
+						if (row.repost_to == null || !threadIds.has(Number(row.repost_to))) candidates.push(row);
+					}
+				} else {
+					candidates.push(...fresh);
+				}
+
+				if (batch.length < batchSize) { exhausted = true; break; }
+				if (candidates.length >= want) {
+					const scores = candidates.map((row) => row.related_score).sort((x, y) => y - x);
+					if (((cursor.bucket + 1) * 100) / 3 + maxBonus < scores[want - 1] - 1e-9) { proven = true; break; }
+				} else if (candidates.length === 0
+					|| scanned + Math.ceil(((want - candidates.length) * scanned) / candidates.length) > scanCap) {
+					// この密度では上限まで辿っても取得範囲に届かないため、
+					// 早めに従来の取得へ戻る。
+					break;
+				}
+			}
+			if (!proven && exhausted && candidates.length >= want) {
+				const scores = candidates.map((row) => row.related_score).sort((x, y) => y - x);
+				if (scores[want - 1] > maxBonus + 100 / 3 + 1e-9) proven = true;
+			}
+			if (proven) {
+				rows = [...candidates].sort(compareRelatedRows)
+					.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+			}
+		}
+		if (!rows) {
+			const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
+			const scoreSql = relatedScoreSql('c', targetTags, targetGenreIds, values);
+			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
 				UNION
@@ -7104,8 +7226,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			) scored
 			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
 			LIMIT $3 OFFSET $4`,
-			values,
-		);
+				values,
+			));
+		}
 		const pageRows = rows.slice(0, normalizedLimit);
 		return {
 			ids: pageRows.map((row) => Number(row.id)),
@@ -8624,6 +8747,24 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 		return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
+	}
+
+	// 関連ポストの順序走査に使う索引の有無。マイグレーション前の DB では
+	// 候補を絞る従来の取得に落とす。
+	async _relatedScanReady() {
+		const cached = this._relatedScanIndexState;
+		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
+		let ready = false;
+		try {
+			const { rows } = await this.pool.query(
+				"SELECT 1 FROM pg_indexes WHERE indexname = 'idx_posts_root_impression_related' LIMIT 1",
+			);
+			ready = rows.length > 0;
+		} catch (_) {
+			ready = false;
+		}
+		this._relatedScanIndexState = { ready, checkedAt: Date.now() };
+		return ready;
 	}
 
 	// 直近90日のいいね総数カウンタ（user_like_totals）の有無。

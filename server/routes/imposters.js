@@ -176,6 +176,9 @@ router.post({
       }
       const member = await db.getUserById(memberId);
       if (!member) return res.status(404).json({ error: '共同運用者が見つかりません。' });
+      if (isImposter(member)) {
+        return res.status(400).json({ error: 'インポスターアカウントを共同運用者に追加することはできません。' });
+      }
 
       const members = metadata.members.filter((entry) => entry.user_id !== memberId);
       members.push({ user_id: memberId, role: normalizeRole(req.body?.role) });

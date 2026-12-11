@@ -76,7 +76,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -1063,7 +1063,7 @@ if (hasStaticPage) {
         if (cleanPath.endsWith('.html')) {
             const targetPath = cleanPath.slice(0, -5);
             const query = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
-            return res.redirect(301, (targetPath || '/') + query);
+            return res.redirect(301, toLocalRedirectPath(targetPath) + query);
         }
 
         if (!path.extname(cleanPath) && cleanPath !== '/') {

@@ -25,7 +25,7 @@ const {
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
 const { MAX_SCAN } = require('../utils/boundedUniqueList');
-const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings } = require('../services/ImposterService');
+const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings, isImposterRequest } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const SessionManager = require('../services/auth/SessionManager');
 const {
@@ -1685,6 +1685,9 @@ router.post({
 	summary: 'アカウント削除の確認トークン発行',
 	auth: 'session',
 }, requireAuthAllowFrozen, requireInteractiveSession, accountOperationLimiter, (req, res) => {
+	// インポスターの削除は親アカウントだけが行える。切替済みセッションは
+	// 共同運用者と区別できないため、ここからは削除させない。
+	if (isImposterRequest(req)) return res.status(403).json({ error: 'インポスターアカウントは親アカウントから削除してください。' });
 	if (req.user.accountOperation) return res.status(409).json({ error: '別のアカウント処理が進行中です。' });
 	discardExpiredAccountConfirmations();
 	const confirmationToken = crypto.randomBytes(32).toString('base64url');
@@ -1701,6 +1704,7 @@ router.delete({
 	summary: 'アカウントの完全削除',
 	auth: 'session',
 }, requireAuthAllowFrozen, requireInteractiveSession, accountOperationLimiter, async (req, res) => {
+	if (isImposterRequest(req)) return res.status(403).json({ error: 'インポスターアカウントは親アカウントから削除してください。' });
 	const confirmationToken = String(req.body?.confirmation_token || '');
 	const key = getAccountConfirmationKey(confirmationToken);
 	const confirmation = accountDeletionConfirmations.get(key);
