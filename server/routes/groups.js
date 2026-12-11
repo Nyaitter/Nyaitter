@@ -308,6 +308,11 @@ async function cancelPendingGroupJoinRequests(db, groupId, userId) {
   await Promise.all(requests.map((request) => db.updateGroupJoinRequest(request.id, { status: 'cancelled' })));
 }
 
+async function cancelPendingGroupInvites(db, groupId, userId) {
+  const invites = await db.getGroupInvites({ groupId, inviteeId: userId, status: 'pending', limit: 100 });
+  await Promise.all(invites.map((invite) => db.updateGroupInvite(invite.id, { status: 'cancelled' })));
+}
+
 // 参加状態の変更で、見られなくなったグループポストとタイムラインの購読を外す。
 function revalidateGroupPostSubscriptions(req, groupId, knownPostIds = null) {
   const realtime = req.app?.locals?.realtime;
@@ -567,6 +572,19 @@ router.get({
       if (membershipState.membership?.status === 'active') {
         groupRoles = await db.getGroupRoles(group.id);
       }
+      // 非公開グループの詳細は、参加中のメンバーと招待中の人だけが見る。
+      if (group.visibility === 'private'
+        && membershipState.membership?.status !== 'active'
+        && !isOwner(group, postingUser.id)) {
+        const invites = membershipState.membership?.status === 'banned'
+          ? []
+          : await db.getGroupInvites({
+            groupId: group.id, inviteeId: postingUser.id, status: 'pending', limit: 1,
+          });
+        if (invites.length === 0) return res.status(404).json({ error: 'グループが見つかりません。' });
+      }
+    } else if (group.visibility === 'private') {
+      return res.status(404).json({ error: 'グループが見つかりません。' });
     }
     const owner = await ownerPromise;
     res.json({
@@ -695,6 +713,10 @@ router.post({
     const existing = await db.getGroupMembership(group.id, req.user.id);
     if (existing?.status === 'banned') return res.status(403).json({ error: 'このグループへの参加は禁止されています。' });
     if (existing?.status === 'active') return res.json({ membership: membershipPayload(existing), joined: true });
+    // 非公開グループへの参加は招待の受諾でのみ成立する。
+    if (!['open', 'invite', 'open_invite'].includes(freshGroup.visibility)) {
+      return res.status(403).json({ error: 'このグループは招待された人のみ参加できます。' });
+    }
     if (freshGroup.visibility === 'invite' || freshGroup.visibility === 'open_invite') {
       const requests = await db.getGroupJoinRequests({ groupId: group.id, userId: req.user.id, status: 'pending', limit: 1 });
       if (requests.length > 0) return res.status(409).json({ error: '参加申請はすでに送信されています。' });
@@ -1064,6 +1086,7 @@ router.post({
       ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
       : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
     await cancelPendingGroupJoinRequests(db, group.id, memberId);
+    await cancelPendingGroupInvites(db, group.id, memberId);
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
