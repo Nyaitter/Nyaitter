@@ -530,6 +530,24 @@ test('記号や絵文字だけの短い語は符号化した候補確認で引�
   assert.deepEqual(fullwidth.state.spacedValues[0].slice(0, 2), ['%0zff01z0zff1fz0%', '！？']);
 });
 
+test('丸囲み文字や中点、全角大文字の短い語は符号化した候補確認で引く', async () => {
+  const cases = [
+    ['ⓐ', '%0z24d0z0%'],
+    ['Ⓐ', '%0z24d0z0%'],
+    ['ねⓐ', '%0ね0z24d0z0%'],
+    ['・', '%0z30fbz0%'],
+    ['ＡＢ', '%0ａ0ｂ0%'],
+    ['ⅠⅡⅢ', '%0z2170z0z2171z0z2172z0%'],
+  ];
+  for (const [word, pattern] of cases) {
+    const { adapter, state } = adapterWithSimplePlan();
+    const result = await adapter.searchPostIds(word, 30, 0);
+    assert.deepEqual(result.ids, [7], word);
+    assert.equal(state.spacedSelects, 1, word);
+    assert.deepEqual(state.spacedValues[0].slice(0, 2), [pattern, word], word);
+  }
+});
+
 test('3文字以上の絵文字列と空白を含む語は符号化した候補確認で引く', async () => {
   const emoji = adapterWithSimplePlan();
   const emojiResult = await emoji.adapter.searchPostIds('🦄🦄🦄', 30, 0);
@@ -655,4 +673,30 @@ test('深い取得で候補確認も失敗したら順序走査を単独でや�
   const result = await adapter.searchPostIds('tag123', 30, 3000);
   assert.deepEqual(result.ids, [7]);
   assert.equal(state.orderedSelects, 2);
+});
+
+test('詳細検索の深い取得で予算で止めた順序走査は候補確認の失敗後に単独でやり直す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedDelayMs: 300,
+    candidateFail: 'timeout',
+  });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 3000, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.candidateSelects, 1);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.fallbackSelects, 0);
+});
+
+test('詳細検索の深い取得では文字間に 0 を挟んだ候補確認でも順序走査を予算で止めない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedDelayMs: 250,
+    candidateDelayMs: 800,
+  });
+  const shortFilters = parsePostSearchQuery('です');
+  const startedAt = Date.now();
+  const result = await adapter.searchPostIds('です', 30, 3000, null, null, { searchFilters: shortFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 1);
+  assert.ok(Date.now() - startedAt < 600);
 });
