@@ -143,7 +143,12 @@ router.post({
 	try {
 		const uploadUser = await resolveUploadUser(req, as_user_id);
 		if (replaceId) {
-			const normalizedReplaceId = normalizeStorageKey(replaceId);
+			let normalizedReplaceId;
+			try {
+				normalizedReplaceId = normalizeStorageKey(replaceId);
+			} catch (_) {
+				return res.status(400).json({ error: 'Invalid replaceId' });
+			}
 			if (!isOwnedAttachmentKey(normalizedReplaceId, uploadUser.id)) {
 				return res.status(403).json({ error: 'You can only replace your own attachments' });
 			}
