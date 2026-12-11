@@ -21,6 +21,7 @@
 | `dm:read` | DM を見る | いいえ |
 | `dm:write` | DM を送る | いいえ |
 | `notifications:read` | 通知を見る | いいえ |
+| `notifications:write` | 通知を送る | いいえ |
 | `storage:access` | ファイルを保存・閲覧・更新・削除する | いいえ |
 | `continuous_access` | バックグラウンド用の専用アクセストークンを発行する | いいえ |
 

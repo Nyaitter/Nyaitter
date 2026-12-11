@@ -9406,6 +9406,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					mask: knownOriginal.mask,
 					lock: knownOriginal.lock,
 					mask_reason: knownOriginal.mask_reason ?? knownOriginal.maskReason ?? null,
+					group_id: knownOriginal.groupId ?? knownOriginal.group_id ?? null,
 				};
 			} else {
 				const original = await client.query('SELECT * FROM posts WHERE id = $1', [Number(postId)]);
@@ -9438,8 +9439,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 元投稿の本文/添付をコピーすると、クライアントが content の有無で
 			// リポストを引用ポストと誤判定してしまうため。
 			const { rows: created } = await client.query(
-				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason)
-				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8)
+				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason, group_id)
+				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9)
 				 RETURNING *`,
 				[
 					Number(userId),
@@ -9450,6 +9451,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					Number(postId),
 					now,
 					origRow.mask_reason ?? null,
+					origRow.group_id ?? origRow.groupId ?? null,
 				],
 			);
 			const post = normalizePostRow(created[0]);

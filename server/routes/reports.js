@@ -44,13 +44,13 @@ function requireAdmin(req, res, next) {
   return next();
 }
 
-function serializeReportBrief(report) {
+function serializeReportBrief(report, reporterId = null) {
   if (!report) return null;
   return {
     id: Number(report.id),
     status: report.status,
     assignment_type: report.assignmentType,
-    reporter_id: report.reporterUserId ?? report.reporterId ?? null,
+    reporter_id: reporterId ?? report.reporterUserId ?? report.reporterId ?? null,
     target_kind: report.targetKind ?? null,
     target_id: report.targetId ?? null,
     group_id: report.targetSnapshot?.post?.groupId ?? null,
@@ -144,7 +144,10 @@ router.post({
       description: typeof description === 'string' ? description.trim() : '',
       postAsUserId: post_as_user_id,
     });
-    return res.status(201).json({ success: true, report: serializeReportBrief(report) });
+    return res.status(201).json({
+      success: true,
+      report: serializeReportBrief(report, req.user.id),
+    });
   } catch (error) {
     console.error('[reports] create error:', error);
     return res.status(500).json({ error: '通報を送信できませんでした' });

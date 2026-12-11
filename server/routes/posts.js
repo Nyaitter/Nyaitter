@@ -26,6 +26,7 @@ const {
 	filterViewablePosts,
 	filterDiscoverablePosts,
 	getFollowRelationshipSnapshot,
+	isPrivatePost,
 	normalizeNgWords,
 	ngWordsCacheKey,
 } = require('../utils/postVisibility');
@@ -2217,7 +2218,13 @@ router.post({
 		if (!original || !(await canViewPost(db, original, userId, null, visibilityContext, knownViewer))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const repost = await db.repostPost(userId, postId, original);
+		const originalAuthor = visibilityContext?.authorsById?.get(
+			Number(original.userId ?? original.user_id),
+		) || null;
+		const repost = await db.repostPost(userId, postId, {
+			...original,
+			lock: isPrivatePost(original, originalAuthor),
+		});
 		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost);
 		const newRepostCount = (Number(original.repost_count ?? original.repostCount) || 0) + 1;

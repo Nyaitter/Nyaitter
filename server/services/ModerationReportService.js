@@ -4,6 +4,7 @@ const config = require('../config');
 const modLog = require('./ModLogService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 const { createKeyedLock } = require('../utils/keyedLock');
+const { canViewPost } = require('../utils/postVisibility');
 
 const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
 const STRING_TARGET_KINDS = new Set(['dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
@@ -166,6 +167,17 @@ class ModerationReportService {
     const existing = typeof this.db.getOpenModerationReportByTarget === 'function'
       ? await this.db.getOpenModerationReportByTarget(kind, id)
       : null;
+    if (kind === 'post') {
+      // 見られないポストは、存在しないポストと同じ扱いにする。
+      // 公開ポストは作者にブロックされていても報告できる。
+      const post = await this.db.getPostById(id);
+      if (!post && !existing) throw new Error('報告対象のポストが見つかりません');
+      if (post
+        && !await canViewPost(this.db, post, reporterId)
+        && !await canViewPost(this.db, post, null)) {
+        throw new Error('報告対象のポストが見つかりません');
+      }
+    }
     if (existing) {
       // 既存の報告へ相乗る場合も、自分の対象は報告できない。
       if (Number(existing.targetSnapshot?.subjectUser?.id) === reporterId) {

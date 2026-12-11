@@ -2822,9 +2822,11 @@ class D1Adapter extends DatabaseAdapter {
 		return res.postId != null ? Number(res.postId) : (res.id != null ? Number(res.id) : null);
 	}
 
-	// 第3引数 knownOriginal は Worker 側で元投稿を読み直すため使わない。
 	async repostPost(userId, postId, knownOriginal = null) {
-		const post = await this._write(`/posts/${requireId(postId, 'postId', 1)}/repost`, { userId: requireId(userId, 'userId') });
+		const post = await this._write(`/posts/${requireId(postId, 'postId', 1)}/repost`, {
+			userId: requireId(userId, 'userId'),
+			...(knownOriginal ? { lock: Boolean(knownOriginal.lock) } : {}),
+		});
 		return normalizePost(post);
 	}
 

@@ -57,6 +57,10 @@ function requiredScopesFor(resourcePath, method, requestPath) {
     && /^\/[^/]+\/(posts|media|likes|stars|pin|scheduled)$/.test(requestPath)) {
     return APP_RESOURCE_SCOPES.posts.read;
   }
+  // 他のユーザーへの通知作成は、自分の通知の既読操作とは分けて判定する。
+  if (resourcePath === 'notifications' && method === 'POST' && requestPath === '/') {
+    return ['notifications:write', 'write:notifications'];
+  }
   // 読み取り専用の POST は読み取りスコープで判定する。
   if (method === 'POST') {
     if (resourcePath === 'posts' && (requestPath === '/ids' || requestPath === '/hydrate')) {
