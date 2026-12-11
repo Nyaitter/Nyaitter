@@ -25,6 +25,8 @@ const router = api.createRouter({
 });
 
 const { createRateLimiter } = require('../middleware/rateLimit');
+// 送信だけでなく、会話の作成と会話鍵の保存も同じ枠で数える。
+// どちらも繰り返すと相手の画面と保存量を際限なく増やせるため。
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
 const { createKeyedLock } = require('../utils/keyedLock');
 const runDmCreateSerialized = createKeyedLock();
@@ -1618,7 +1620,7 @@ router.post({
 	path: '/:dmId/keys',
 	summary: '会話鍵の保存',
 	auth: 'required',
-}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, dmSendLimiter, async (req, res) => {
 	const version = Number(req.body?.version);
 	const entries = req.body?.entries;
 	if (!Number.isInteger(version) || version < 1
@@ -1673,7 +1675,7 @@ router.post({
 	path: '/',
 	summary: '新規DMグループの作成',
 	auth: 'required',
-}, requireAuth, requireDmKeyProof, async (req, res) => {
+}, requireAuth, requireDmKeyProof, dmSendLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const { member, title } = req.body || {};

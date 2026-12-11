@@ -110,7 +110,28 @@ class DatabaseAdapter {
 		throw new Error('getUserByHandleId() must be implemented');
 	}
 
-	
+	// ハンドルの一括解決。既定は同時実行を絞って単件取得を繰り返す。
+	// 本文中のメンション数だけ並列に引くと接続プールを埋めてしまうため、
+	// 一括取得を持つアダプタはそちらで上書きする。
+	async getUsersByHandleIds(handleIds) {
+		const handles = [...new Set((Array.isArray(handleIds) ? handleIds : [])
+			.map((handle) => String(handle || '').trim())
+			.filter(Boolean))];
+		const users = [];
+		let nextIndex = 0;
+		const workers = Array.from({ length: Math.min(8, handles.length) }, async () => {
+			while (nextIndex < handles.length) {
+				const handle = handles[nextIndex];
+				nextIndex += 1;
+				const user = await this.getUserByHandleId(handle).catch(() => null);
+				if (user) users.push(user);
+			}
+		});
+		await Promise.all(workers);
+		return users;
+	}
+
+
 	async getUserById(id) {
 		throw new Error('getUserById() must be implemented');
 	}

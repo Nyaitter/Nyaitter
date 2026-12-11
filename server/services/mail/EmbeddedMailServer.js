@@ -6,6 +6,7 @@ const dns = require('dns').promises;
 const os = require('os');
 const EventEmitter = require('events');
 const { resolvePublicAddresses } = require('../../utils/publicAddress');
+const { buildSmtpMessage, sanitizeSmtpAddress, sanitizeSmtpHeaderValue } = require('../../utils/smtpMessage');
 
 /**
  * Embedded SMTP Mail Server for NyaitterServer.
@@ -260,29 +261,19 @@ class EmbeddedMailServer extends EventEmitter {
 
             if (step === 0 && code === 220) {
               step++;
-              socket.write(`EHLO ${this.hostname}\r\n`);
+              socket.write(`EHLO ${sanitizeSmtpHeaderValue(this.hostname).replace(/\s/g, '')}\r\n`);
             } else if (step === 1 && (code === 250 || code === 220)) {
               step++;
-              socket.write(`MAIL FROM:<${from}>\r\n`);
+              socket.write(`MAIL FROM:<${sanitizeSmtpAddress(from)}>\r\n`);
             } else if (step === 2 && code === 250) {
               step++;
-              socket.write(`RCPT TO:<${to}>\r\n`);
+              socket.write(`RCPT TO:<${sanitizeSmtpAddress(to)}>\r\n`);
             } else if (step === 3 && code === 250) {
               step++;
               socket.write('DATA\r\n');
             } else if (step === 4 && code === 354) {
               step++;
-              const msg = [
-                `From: ${from}`,
-                `To: ${to}`,
-                `Subject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`,
-                `Date: ${new Date().toUTCString()}`,
-                'MIME-Version: 1.0',
-                'Content-Type: text/plain; charset=UTF-8',
-                '',
-                text || '',
-                '.',
-              ].join('\r\n');
+              const msg = buildSmtpMessage({ from, to, subject, text: text || '', date: new Date().toUTCString() });
               socket.write(`${msg}\r\n`);
             } else if (step === 5 && code === 250) {
               step++;

@@ -1299,6 +1299,22 @@ class PostgresAdapter extends DatabaseAdapter {
 		return user;
 	}
 
+	async getUsersByHandleIds(handleIds) {
+		const handles = [...new Set((Array.isArray(handleIds) ? handleIds : [])
+			.map((handle) => String(handle || '').trim().toLowerCase())
+			.filter(Boolean))];
+		if (handles.length === 0) return [];
+		const { rows } = await this.pool.query(
+			'SELECT * FROM users WHERE LOWER(handle_id) = ANY($1::text[])',
+			[handles],
+		);
+		return rows.map((row) => {
+			const user = normalizeUserRow(row);
+			if (user) this._setCachedUser(user);
+			return user;
+		}).filter(Boolean);
+	}
+
 	// 投稿の著者表示に要る項目だけへ絞る。完全レコードから作っても
 	// 射影クエリの行から作っても同じ形になる。
 	_projectPostAuthor(user) {

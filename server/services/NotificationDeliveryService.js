@@ -8,6 +8,40 @@ const { isMuting, findMuterIds } = require('../utils/muteRelationship');
 
 const BATCH_CONCURRENCY = 8;
 
+// 切替や招待の繰り返しで同じ知らせを量産できる種類は、同じ相手からの
+// 同じ内容を短い間隔では一度だけ届ける。操作自体は従来どおり行われる。
+const REPEAT_SUPPRESSED_TYPES = new Set(['follow', 'group_invite', 'group_join_request']);
+const REPEAT_SUPPRESSION_WINDOW_MS = 10 * 60 * 1000;
+const MAX_REPEAT_SUPPRESSION_KEYS = 10000;
+const recentRepeatNotifications = new Map();
+
+function claimRepeatNotification(notificationData) {
+	const type = String(notificationData?.type || '');
+	if (!REPEAT_SUPPRESSED_TYPES.has(type)) return true;
+	const recipientId = normalizeUserId(notificationData?.userId);
+	const senderId = normalizeUserId(notificationData?.fromUserId);
+	if (recipientId == null || senderId == null || recipientId === senderId) return true;
+	const target = notificationData?.target
+		? `${notificationData.target.kind || ''}:${notificationData.target.id ?? notificationData.target.value ?? ''}`
+		: '';
+	const key = `${recipientId}|${type}|${senderId}|${target}|${notificationData?.message || ''}`;
+	const now = Date.now();
+	const previous = recentRepeatNotifications.get(key);
+	if (previous != null && now - previous < REPEAT_SUPPRESSION_WINDOW_MS) return false;
+	recentRepeatNotifications.delete(key);
+	recentRepeatNotifications.set(key, now);
+	if (recentRepeatNotifications.size > MAX_REPEAT_SUPPRESSION_KEYS) {
+		for (const [candidate, at] of recentRepeatNotifications) {
+			if (recentRepeatNotifications.size <= MAX_REPEAT_SUPPRESSION_KEYS) break;
+			if (now - at >= REPEAT_SUPPRESSION_WINDOW_MS) recentRepeatNotifications.delete(candidate);
+		}
+		while (recentRepeatNotifications.size > MAX_REPEAT_SUPPRESSION_KEYS) {
+			recentRepeatNotifications.delete(recentRepeatNotifications.keys().next().value);
+		}
+	}
+	return true;
+}
+
 async function mapWithConcurrency(items, limit, fn) {
 	const results = new Array(items.length);
 	let nextIndex = 0;
@@ -69,6 +103,7 @@ async function publishNotification(db, userId, notification) {
  * bypassBlockCheck は運営からの通知など、ブロック関係に関わらず必ず届ける場合に使う。
  */
 async function createNotificationIfAllowed(db, notificationData, { bypassBlockCheck = false } = {}) {
+	if (!claimRepeatNotification(notificationData)) return null;
 	const recipientId = normalizeUserId(notificationData?.userId);
 	const senderId = normalizeUserId(notificationData?.fromUserId);
 	if (!bypassBlockCheck && recipientId != null && senderId != null && recipientId !== senderId) {
@@ -147,7 +182,9 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 	};
 
 	// ブロック判定は送信者ごとにまとめ、対象ユーザー群を1回で取得する。
-	const eligibleIndexes = new Set(items.map((_, index) => index));
+	const eligibleIndexes = new Set(items
+		.map((item, index) => (claimRepeatNotification(item) ? index : null))
+		.filter((index) => index != null));
 	if (!bypassBlockCheck) {
 		const indexesBySender = new Map();
 		items.forEach((notificationData, index) => {
