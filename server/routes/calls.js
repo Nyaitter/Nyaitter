@@ -174,6 +174,9 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
             if (membership?.status !== 'active') fail(403, 'このグループのメンバーのみ作成できます。');
         }
         await assertUsersExist(db(req), [...inviteIds, ...speakers]);
+        if ((await findBlockedTargetIds(db(req), req.user.id, [...inviteIds, ...speakers])).size > 0) {
+            fail(403, 'ブロック関係のあるユーザーは招待できません。');
+        }
         const memberCap = Number(config.limits?.spaceMaxMembers) || 1000;
         if ([...new Set([...inviteIds, ...speakers])].filter((uid) => uid !== req.user.id).length > memberCap) {
             fail(409, '招待できる人数の上限に達しました。');
@@ -239,6 +242,7 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
             }
             settings.status = req.body.status;
         }
+        const previousSpeakerIds = new Set((settings.speaker_ids || []).map(Number));
         if (req.body.speaker_ids !== undefined) settings.speaker_ids = ids(req.body.speaker_ids);
         if (req.body.allow_guest_join !== undefined) {
             if (typeof req.body.allow_guest_join !== 'boolean') fail(400, 'ゲスト参加の設定が正しくありません。');
@@ -246,6 +250,10 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
         }
         const invited = ids(req.body.invite_ids || []);
         await assertUsersExist(db(req), [...(settings.speaker_ids || []), ...invited]);
+        const newTargetIds = [...invited, ...(settings.speaker_ids || []).filter((uid) => !previousSpeakerIds.has(Number(uid)))];
+        if ((await findBlockedTargetIds(db(req), req.user.id, newTargetIds)).size > 0) {
+            fail(403, 'ブロック関係のあるユーザーは招待できません。');
+        }
         const targetIds = [...new Set([...(settings.speaker_ids || []), ...invited])]
             .filter((uid) => uid !== req.user.id);
         const existingFlags = await Promise.all(targetIds.map(async (uid) => (

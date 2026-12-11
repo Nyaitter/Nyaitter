@@ -13,6 +13,7 @@ const {
   stageSettingsOf,
 } = require('../services/SpaceService');
 const { invalidateUserBriefCache } = require('../utils/serialize');
+const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
 
 const api = require('../utils/ApiRegistry');
@@ -116,6 +117,10 @@ router.get({
       : null;
     channelsPromise?.catch(() => {});
     const membership = viewerId != null ? await getDb(req).getSpaceMember(space.id, viewerId) : null;
+    if (viewerId != null && !isSpaceOwner(space, viewerId)
+      && await hasBlockRelationship(getDb(req), viewerId, space.ownerId ?? space.owner_id)) {
+      return res.status(403).json({ error: 'このスペースにアクセスする権限がありません。' });
+    }
     if (!await canAccessSpace(getDb(req), space, viewerId, membership)) {
       return res.status(403).json({ error: 'このスペースにアクセスする権限がありません。' });
     }
