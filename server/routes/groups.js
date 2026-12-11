@@ -45,6 +45,7 @@ function getDb(req) {
 }
 
 const { createKeyedLock } = require('../utils/keyedLock');
+const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // 参加状態・所有権・公開範囲の変更は、確認と更新の間に割り込まれると
 // 上限超過や不整合ができるため、グループ単位で直列化する。
 const runGroupWriteSerialized = createKeyedLock();
@@ -66,26 +67,20 @@ const RECOMMENDED_CURSOR_PREFIX = 'grec1.';
 const RECOMMENDED_MAX_WINDOWS = 10;
 
 function encodeRecommendedCursor(state) {
-  return RECOMMENDED_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+  return encodeSignedCursor(RECOMMENDED_CURSOR_PREFIX, state);
 }
 
 // 一覧モードをまたいでカーソルを引き継げるよう、状態の形が同じ
 // 可視ページング側のカーソルもここで読む。
 function decodeRecommendedCursor(rawCursor) {
-  if (typeof rawCursor !== 'string'
-    || (!rawCursor.startsWith(RECOMMENDED_CURSOR_PREFIX) && !rawCursor.startsWith(VISIBLE_CURSOR_PREFIX))) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(rawCursor.slice(RECOMMENDED_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed !== 'object') return null;
-    return {
-      cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
-      beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
-      offset: Math.max(0, Number(parsed.o) || 0),
-      returned: Math.max(0, Number(parsed.n) || 0),
-    };
-  } catch {
-    return null;
-  }
+  const parsed = decodeSignedCursor([RECOMMENDED_CURSOR_PREFIX, VISIBLE_CURSOR_PREFIX], rawCursor);
+  if (!parsed) return null;
+  return {
+    cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+    beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
+    offset: Math.max(0, Number(parsed.o) || 0),
+    returned: Math.max(0, Number(parsed.n) || 0),
+  };
 }
 
 function recommendedScore(post) {
@@ -165,24 +160,18 @@ const VISIBLE_CURSOR_PREFIX = 'gvis1.';
 const VISIBLE_MAX_WINDOWS = 10;
 
 function encodeVisibleCursor(state) {
-  return VISIBLE_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+  return encodeSignedCursor(VISIBLE_CURSOR_PREFIX, state);
 }
 
 function decodeVisibleCursor(rawCursor) {
-  if (typeof rawCursor !== 'string'
-    || (!rawCursor.startsWith(VISIBLE_CURSOR_PREFIX) && !rawCursor.startsWith(RECOMMENDED_CURSOR_PREFIX))) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(rawCursor.slice(VISIBLE_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed !== 'object') return null;
-    return {
-      cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
-      beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
-      offset: Math.max(0, Number(parsed.o) || 0),
-      returned: Math.max(0, Number(parsed.n) || 0),
-    };
-  } catch {
-    return null;
-  }
+  const parsed = decodeSignedCursor([VISIBLE_CURSOR_PREFIX, RECOMMENDED_CURSOR_PREFIX], rawCursor);
+  if (!parsed) return null;
+  return {
+    cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+    beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
+    offset: Math.max(0, Number(parsed.o) || 0),
+    returned: Math.max(0, Number(parsed.n) || 0),
+  };
 }
 
 // 候補ページを辿り、閲覧者に表示できる投稿だけを数えてページを組み立てる。

@@ -61,6 +61,7 @@ const router = api.createRouter({
 const { createRateLimiter } = require('../middleware/rateLimit');
 const postWriteLimiter = createRateLimiter(config.rateLimit.postWrite);
 const { createKeyedLock } = require('../utils/keyedLock');
+const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // 固定投稿は1件だけ表示されるため、ピン操作をユーザー単位で直列化し、
 // 同時操作で表示されないピンが積み上がらないようにする。
 const runPinUpdateSerialized = createKeyedLock();
@@ -310,24 +311,19 @@ const THREAD_PAGE_CURSOR_PREFIX = 'pthr1.';
 const REPLY_PAGE_MAX_WINDOWS = 20;
 
 function encodeReplyPageCursor(prefix, state) {
-	return prefix + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+	return encodeSignedCursor(prefix, state);
 }
 
 function decodeReplyPageCursor(prefix, rawCursor) {
-	if (typeof rawCursor !== 'string' || !rawCursor.startsWith(prefix)) return null;
-	try {
-		const parsed = JSON.parse(Buffer.from(rawCursor.slice(prefix.length), 'base64url').toString('utf8'));
-		if (!parsed || typeof parsed !== 'object') return null;
-		return {
-			cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
-			offset: Math.max(0, Number(parsed.o) || 0),
-			skipInWindow: Math.max(0, Number(parsed.n) || 0),
-			skipRemaining: Math.max(0, Number(parsed.s) || 0),
-			order: typeof parsed.r === 'string' && parsed.r ? parsed.r : null,
-		};
-	} catch {
-		return null;
-	}
+	const parsed = decodeSignedCursor(prefix, rawCursor);
+	if (!parsed) return null;
+	return {
+		cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+		offset: Math.max(0, Number(parsed.o) || 0),
+		skipInWindow: Math.max(0, Number(parsed.n) || 0),
+		skipRemaining: Math.max(0, Number(parsed.s) || 0),
+		order: typeof parsed.r === 'string' && parsed.r ? parsed.r : null,
+	};
 }
 
 // 返信一覧は表示可能な返信を基準にページングする。取得窓を順に辿り、
@@ -445,21 +441,16 @@ const SEARCH_MERGE_CURSOR_PREFIX = 'srch1.';
 const SEARCH_MERGE_MAX_ROUNDS = 50;
 
 function encodeSearchMergeCursor(state) {
-	return SEARCH_MERGE_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+	return encodeSignedCursor(SEARCH_MERGE_CURSOR_PREFIX, state);
 }
 
 function decodeSearchMergeCursor(rawCursor) {
-	if (typeof rawCursor !== 'string' || !rawCursor.startsWith(SEARCH_MERGE_CURSOR_PREFIX)) return null;
-	try {
-		const parsed = JSON.parse(Buffer.from(rawCursor.slice(SEARCH_MERGE_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
-		if (!parsed || typeof parsed !== 'object') return null;
-		return {
-			p: typeof parsed.p === 'string' && parsed.p ? parsed.p : null,
-			g: typeof parsed.g === 'string' && parsed.g ? parsed.g : null,
-		};
-	} catch {
-		return null;
-	}
+	const parsed = decodeSignedCursor(SEARCH_MERGE_CURSOR_PREFIX, rawCursor);
+	if (!parsed) return null;
+	return {
+		p: typeof parsed.p === 'string' && parsed.p ? parsed.p : null,
+		g: typeof parsed.g === 'string' && parsed.g ? parsed.g : null,
+	};
 }
 
 // 全体検索とグループ検索は独立したカーソルで進む2つの流れで、片方の

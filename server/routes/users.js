@@ -41,6 +41,7 @@ const router = api.createRouter({
 const { createRateLimiter } = require('../middleware/rateLimit');
 const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
+const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
 // ブロック一覧はユーザー行にまとめて保存されるため総量に上限を置き、
@@ -922,22 +923,17 @@ const MEDIA_CURSOR_PREFIX = 'umed1.';
 const MEDIA_MAX_WINDOWS = 20;
 
 function encodeMediaCursor(state) {
-	return MEDIA_CURSOR_PREFIX + Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+	return encodeSignedCursor(MEDIA_CURSOR_PREFIX, state);
 }
 
 function decodeMediaCursor(rawCursor) {
-	if (typeof rawCursor !== 'string' || !rawCursor.startsWith(MEDIA_CURSOR_PREFIX)) return null;
-	try {
-		const parsed = JSON.parse(Buffer.from(rawCursor.slice(MEDIA_CURSOR_PREFIX.length), 'base64url').toString('utf8'));
-		if (!parsed || typeof parsed !== 'object') return null;
-		return {
-			cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
-			offset: Math.max(0, Number(parsed.o) || 0),
-			returned: Math.max(0, Number(parsed.n) || 0),
-		};
-	} catch {
-		return null;
-	}
+	const parsed = decodeSignedCursor(MEDIA_CURSOR_PREFIX, rawCursor);
+	if (!parsed) return null;
+	return {
+		cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
+		offset: Math.max(0, Number(parsed.o) || 0),
+		returned: Math.max(0, Number(parsed.n) || 0),
+	};
 }
 
 async function visibleMediaItems(db, mediaItems, viewerId) {
@@ -1815,18 +1811,19 @@ async function updateOwnProfile(req, res) {
 		previousLock = Boolean(current?.settings?.lock);
 		const displayError = validateDisplaySettings(settings, actualRanks(profile));
 		if (displayError) errors.push(displayError);
-		if (settings.presence_text !== undefined) {
-			errors.push(...collectProfileTextErrors(settings.presence_text, 'ステータステキスト', config.limits.presenceTextLength));
+		const settingsObject = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
+		if (settingsObject.presence_text !== undefined) {
+			errors.push(...collectProfileTextErrors(settingsObject.presence_text, 'ステータステキスト', config.limits.presenceTextLength));
 		}
-		if (settings.presence_status !== undefined && normalizePresenceStatus(settings.presence_status) !== settings.presence_status) {
+		if (settingsObject.presence_status !== undefined && normalizePresenceStatus(settingsObject.presence_status) !== settingsObject.presence_status) {
 			errors.push('アクティブステータスの設定が不正です');
 		}
-		if (settings.display_group_badges !== undefined) {
-			const badgeError = validateDisplayGroupBadges(settings.display_group_badges);
+		if (settingsObject.display_group_badges !== undefined) {
+			const badgeError = validateDisplayGroupBadges(settingsObject.display_group_badges);
 			if (badgeError) errors.push(badgeError);
 		}
-		nextSettings = { ...current?.settings, ...settings };
-		if (settings.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settings.display_ranks };
+		nextSettings = { ...current?.settings, ...settingsObject };
+		if (settingsObject.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settingsObject.display_ranks };
 		// imposter はインポスター管理経路だけで書き換える。プロフィール更新では
 		// 自己申告も消去もできないよう、保存済みの値を常に引き継ぐ。
 		if (current?.settings?.imposter !== undefined) nextSettings.imposter = current.settings.imposter;

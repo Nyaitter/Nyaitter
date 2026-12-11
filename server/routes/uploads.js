@@ -176,7 +176,12 @@ router.put({
 	if (!storage || typeof storage.uploadToId !== 'function') {
 		return res.status(501).json({ error: 'Direct upload is not available' });
 	}
-	const uploadId = decodeURIComponent(String(req.params[0] || '')).replace(/^\/+/, '');
+	let uploadId;
+	try {
+		uploadId = decodeURIComponent(String(req.params[0] || '')).replace(/^\/+/, '');
+	} catch (_) {
+		return res.status(400).json({ error: 'Invalid upload id' });
+	}
 	try {
 		const uploadUser = await resolveUploadUser(req, req.headers['x-as-user-id']);
 		if (!isOwnedAttachmentKey(uploadId, uploadUser.id)) {
