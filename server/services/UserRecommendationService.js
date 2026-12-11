@@ -50,10 +50,15 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		return getFallbackUsers(db, normalizedLimit);
 	}
 
-	const [profile, recentPosts] = await Promise.all([
-		db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile()),
-		fetchRecentScoringPosts(db, 100),
-	]);
+	// 拡張フォローの判定は候補の著者についてだけ行う。候補は直近の
+	// 投稿の著者に限られるため、先にそちらを引いてから渡す。
+	const recentPosts = await fetchRecentScoringPosts(db, 100);
+	const candidateAuthorIds = [...new Set((recentPosts || [])
+		.map((post) => Number(post?.userId ?? post?.user_id))
+		.filter((id) => Number.isSafeInteger(id) && id > 0))];
+	const profile = await db.getUserRecommendationProfile(parsedViewerId, {
+		extendedCandidateIds: candidateAuthorIds,
+	}).catch(() => emptyProfile());
 	const following = normalizeIds(profile.follows);
 	// 「興味なし」は2回以上で初めて著者ごと除外し、1回は採点側のペナルティに留める。
 	// 回数情報が無い旧プロファイルでは従来どおり著者リストを除外に使う。
@@ -161,7 +166,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 	}
 
 	const [profile, recentPosts, snapshot] = await Promise.all([
-		db.getUserRecommendationProfile(parsedViewerId).catch(() => emptyProfile()),
+		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids }).catch(() => emptyProfile()),
 		fetchRecentScoringPosts(db, 100).catch(() => []),
 		db.getFollowRelationshipSnapshot(parsedViewerId, ids)
 			.catch(() => ({ followingIds: [], followerIds: [] })),

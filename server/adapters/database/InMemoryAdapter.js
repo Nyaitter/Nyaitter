@@ -1199,7 +1199,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
 			}
 
-			async getUserRecommendationProfile(userId) {
+			async getUserRecommendationProfile(userId, options = {}) {
 				const id = Number(userId);
 				if (!Number.isInteger(id)) {
 					return {
@@ -1222,9 +1222,22 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const follows = [...(this.followingIdsByUser.get(id) || [])];
 				const directFollows = new Set(follows);
 				const extendedFollows = new Set();
-				for (const followedId of follows) {
-					for (const secondHopId of this.followingIdsByUser.get(followedId) || []) {
-						if (secondHopId !== id && !directFollows.has(secondHopId)) extendedFollows.add(secondHopId);
+				if (Array.isArray(options?.extendedCandidateIds)) {
+					for (const candidateId of options.extendedCandidateIds) {
+						const normalized = Number(candidateId);
+						if (!Number.isSafeInteger(normalized) || normalized === id || directFollows.has(normalized)) continue;
+						for (const followedId of follows) {
+							if ((this.followingIdsByUser.get(followedId) || new Set()).has(normalized)) {
+								extendedFollows.add(normalized);
+								break;
+							}
+						}
+					}
+				} else {
+					for (const followedId of follows) {
+						for (const secondHopId of this.followingIdsByUser.get(followedId) || []) {
+							if (secondHopId !== id && !directFollows.has(secondHopId)) extendedFollows.add(secondHopId);
+						}
 					}
 				}
 				const [likeIds, starIds, feedback] = await Promise.all([
@@ -3375,6 +3388,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const viewer = Number(viewerId);
 		if (!Number.isInteger(viewer) || viewer < 0) return false;
 		if (instance.hostId === viewer) return true;
+		const host = this.users.get(instance.hostId);
+		const viewerUser = this.users.get(viewer);
+		if (normalizeBlockList(host?.block, instance.hostId).includes(viewer)
+			|| normalizeBlockList(viewerUser?.block, viewer).includes(instance.hostId)) return false;
 		if (this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer))) return true;
 		const hostId = instance.hostId;
 		if (instance.type === 'public') return true;
@@ -6134,6 +6151,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const rows = [];
 		for (const user of this.users.values()) {
+			if (user.shadow || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			let value = 0;
 			if (type === 'followers') value = (this.followerIdsByUser.get(uid) || new Set()).size;
@@ -6177,8 +6195,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		else if (type === 'posts') myValue = (this.postIdsByUser.get(targetId) || []).length;
 		else myValue = reactionMap.get(targetId) || 0;
 
+		const target = this.users.get(targetId);
+		if (target.shadow || target.auth_provider === 'imposter') {
+			return { rank: null, [metricField]: myValue };
+		}
 		let higherCount = 0;
 		for (const user of this.users.values()) {
+			if (user.shadow || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			if (uid === targetId) continue;
 			let userValue = 0;

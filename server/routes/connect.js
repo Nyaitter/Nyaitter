@@ -24,6 +24,7 @@ const { isActiveGroupMember } = require('../services/SpaceService');
 const { serializeUserBrief } = require('../utils/serialize');
 const { attachDisplayRanks } = require('../utils/rankDisplay');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
+const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
 
 const api = require('../utils/ApiRegistry');
 
@@ -363,6 +364,10 @@ async function requireMemoryParticipant(req, instance) {
   if (!participant || participant.role === 'invited') {
     throw httpError(403, 'このインスタンスに参加している必要があります。');
   }
+  if (!isConnectHost(instance, req.user.id)
+    && await hasBlockRelationship(getDb(req), req.user.id, instance.hostId ?? instance.host_id)) {
+    throw httpError(403, 'このインスタンスに参加している必要があります。');
+  }
   return participant;
 }
 
@@ -441,10 +446,10 @@ router.post({
     const outcome = await runConnectJoinSerialized(lockKey, async () => {
       const instance = await getInstanceOrError(req);
       const existing = await db.getConnectParticipant(instance.id, req.user.id);
+      await assertCanJoinConnectInstance(db, instance, req.user.id, existing);
       if (existing && existing.role !== 'invited') {
         return { kind: 'already', participant: existing };
       }
-      await assertCanJoinConnectInstance(db, instance, req.user.id, existing);
       const serverCap = config.limits?.connectMaxParticipants ?? 100;
       const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
       const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
@@ -536,6 +541,9 @@ router.post({
     const usersById = new Map((fetchedUsers || []).filter(Boolean).map((user) => [Number(user.id), user]));
     if (targetIds.some((userId) => !usersById.has(userId))) {
       return res.status(400).json({ error: '招待先のユーザーが見つかりません。' });
+    }
+    if ((await findBlockedTargetIds(db, req.user.id, targetIds)).size > 0) {
+      return res.status(403).json({ error: '招待できないユーザーが含まれています。' });
     }
     const realtime = req.app.locals.realtime;
     // 招待中を含めた記録の総量を確認してから作る。参加と同じ直列化で競合を防ぐ。

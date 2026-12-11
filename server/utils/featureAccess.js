@@ -50,9 +50,10 @@ function requestFeatures(req, apiEndpoint = '/') {
 
 function realtimeFeatures(message) {
   const type = message?.type;
-  if (typeof type !== 'string' || ['call:leave', 'space:leave_voice', 'space:subscribe', 'space:unsubscribe'].includes(type)) return [];
+  if (typeof type !== 'string' || ['call:leave', 'space:leave_voice', 'space:subscribe', 'space:unsubscribe', 'connect:leave'].includes(type)) return [];
   if (type.startsWith('call:')) return ['write', 'call', ...(message.kind === 'dm' ? ['dm'] : [])];
   if (['space:join_voice', 'space:voice_state', 'space:signal'].includes(type)) return ['write', 'spaces', 'call'];
+  if (['connect:join', 'connect:signal'].includes(type)) return ['write'];
   return [];
 }
 
