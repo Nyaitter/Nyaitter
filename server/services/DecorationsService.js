@@ -18,6 +18,7 @@ const MAX_NAME_LENGTH = 64;
 const MAX_FORMAT_LENGTH = 300;
 const MAX_RESUBMISSIONS = 2;
 const MAX_PROBLEM_LINES = 10;
+const MAX_VALIDATED_LENGTH = 12000;
 const OBJ_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 function serviceError(status, message) {
@@ -89,6 +90,9 @@ function hasObjectClose(text, from) {
 // 装飾文に含まれる無効な ND を、モデルへの指摘文の形で返す。
 // 名前の解決はライブラリに従い、名前の長さには上限を置かない。
 function findDecorationProblems(source) {
+  // 閉じていないコードが大量にある本文では検証が本文長の二乗に膨らむため、
+  // 長すぎる結果は検証対象にしない。
+  if (String(source || '').length > MAX_VALIDATED_LENGTH) return [];
   const text = stripCodeSpans(source);
   const problems = [];
   const seen = new Set();
@@ -395,10 +399,13 @@ class DecorationsService {
   }
 
   async _run(job) {
+    // 装飾で本文が際限なく膨らんだ結果は、保存も返却もしない。
+    const maxDecoratedLength = Math.min(100000, Math.max(4000, job.text.length * 10));
+    const acceptable = (text) => (text && text.length <= maxDecoratedLength ? text : '');
     let decorated;
     try {
-      decorated = await this._generateDecoration(job);
-      if (!decorated) decorated = await this._generateDecoration(job);
+      decorated = acceptable(await this._generateDecoration(job));
+      if (!decorated) decorated = acceptable(await this._generateDecoration(job));
     } catch (error) {
       throw serviceError(502, '装飾に失敗しました');
     }
@@ -406,6 +413,7 @@ class DecorationsService {
     // 無効な ND や、装飾が増えていない本文は、問題点を伝えて再提出させる。
     // 直らなければ、最後の本文をそのまま返す。
     for (let attempt = 0; attempt < MAX_RESUBMISSIONS; attempt += 1) {
+      if (decorated.length > MAX_VALIDATED_LENGTH) break;
       const problems = findDecorationProblems(decorated);
       if (!problems.length && countDecorations(decorated) <= countDecorations(job.text)) {
         problems.push(NO_DECORATION_PROBLEM);
@@ -413,7 +421,7 @@ class DecorationsService {
       if (!problems.length) break;
       let revised = '';
       try {
-        revised = await this._generateDecoration(job, { previous: decorated, problems });
+        revised = acceptable(await this._generateDecoration(job, { previous: decorated, problems }));
       } catch (_) {
         break;
       }
