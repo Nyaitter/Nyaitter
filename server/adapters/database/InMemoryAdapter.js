@@ -1312,6 +1312,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 			: null;
 	}
 
+	async getUsersByHandleIds(handleIds) {
+		const users = [];
+		const seen = new Set();
+		for (const handle of Array.isArray(handleIds) ? handleIds : []) {
+			const key = String(handle || '').trim().toLowerCase();
+			if (!key || seen.has(key)) continue;
+			seen.add(key);
+			const id = this.handleToId.get(key);
+			if (id !== undefined) users.push(this._normalizeUserBlockList(this.users.get(id)));
+		}
+		return users;
+	}
+
 	async getUserById(id) {
 		return this._normalizeUserBlockList(this.users.get(id));
 	}

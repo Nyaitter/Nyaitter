@@ -25,6 +25,7 @@ const {
 } = require('../utils/postVisibility');
 const {
   createNotificationIfAllowed,
+  createNotificationsIfAllowed,
 } = require('./NotificationDeliveryService');
 const {
   recordPostImpressionsInBackground,
@@ -140,22 +141,30 @@ async function fetchExistingUserIds(db, ids) {
   const unique = [...new Set((ids || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
   if (unique.length === 0) return new Set();
   let users = [];
-  if (typeof db.getUsersByIds === 'function') {
+  let batchFailed = typeof db.getUsersByIds !== 'function';
+  if (!batchFailed) {
     try {
       users = (await db.getUsersByIds(unique)) || [];
     } catch (_) {
       users = [];
+      batchFailed = true;
     }
   }
   const found = new Set((users || [])
     .map((user) => Number(user?.id))
     .filter((id) => Number.isSafeInteger(id) && id > 0));
   const missing = unique.filter((id) => !found.has(id));
-  if (missing.length > 0 && typeof db.getUserById === 'function') {
-    const fetched = await Promise.all(missing.map((id) => db.getUserById(id).catch(() => null)));
-    for (const user of fetched) {
-      if (user && Number.isSafeInteger(Number(user.id))) found.add(Number(user.id));
-    }
+  if (missing.length > 0 && batchFailed && typeof db.getUserById === 'function') {
+    let nextIndex = 0;
+    const workers = Array.from({ length: Math.min(8, missing.length) }, async () => {
+      while (nextIndex < missing.length) {
+        const id = missing[nextIndex];
+        nextIndex += 1;
+        const user = await db.getUserById(id).catch(() => null);
+        if (user && Number.isSafeInteger(Number(user.id))) found.add(Number(user.id));
+      }
+    });
+    await Promise.all(workers);
   }
   return found;
 }
@@ -247,17 +256,15 @@ function normalizeTargetPostId(value) {
 
 async function notifyGroupAnnouncement(context, group, post, knownMemberIds = null) {
   const notifyPage = async (memberIds) => {
-    await Promise.all(memberIds
+    await createNotificationsIfAllowed(context.db, memberIds
       .filter((memberId) => Number(memberId) !== Number(post.userId))
-      .map(async (memberId) => {
-        await createNotificationIfAllowed(context.db, {
-          userId: memberId,
-          type: 'group_announcement',
-          fromUserId: post.userId,
-          target: { kind: 'post', id: Number(post.id) },
-          message: `「${group.name}」のグループアナウンスが投稿されました。`,
-        });
-      }));
+      .map((memberId) => ({
+        userId: memberId,
+        type: 'group_announcement',
+        fromUserId: post.userId,
+        target: { kind: 'post', id: Number(post.id) },
+        message: `「${group.name}」のグループアナウンスが投稿されました。`,
+      })));
   };
   if (knownMemberIds) {
     await notifyPage(knownMemberIds);
@@ -581,23 +588,24 @@ async function processCreatePostAction(context, payload) {
   recordPostImpressionsInBackground(context.db, userId, 'reaction', [replyTarget, repostTarget].filter(Boolean));
 
   // @メンションと、実在ユーザーに一致する純粋数値ハッシュタグを同一の宛先集合として扱う。
-  const mentionUserIds = new Set();
+  // 実在しない宛先へは通知を作れないため、数値IDは実在確認を通った分だけを残す。
+  const numericMentionIds = new Set();
   for (const match of content.matchAll(/@(\d+)/g)) {
     const mentionedUserId = Number(match[1]);
-    if (!Number.isInteger(mentionedUserId) || mentionedUserId <= 0) continue;
-    mentionUserIds.add(mentionedUserId);
+    if (!Number.isSafeInteger(mentionedUserId) || mentionedUserId <= 0) continue;
+    numericMentionIds.add(mentionedUserId);
   }
-  if (typeof context.db.getUserByHandleId === 'function') {
-    // ハンドルの解決は互いに独立しているため、重複を除いて並列に取得する。
-    const handles = [...new Set(
-      [...content.matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)]
-        .map((match) => match[1])
-        .filter((handle) => !/^\d+$/.test(handle)),
-    )];
-    const handleUsers = await Promise.all(
-      handles.map((handle) => context.db.getUserByHandleId(handle)),
-    );
-    for (const handleUser of handleUsers) {
+  const mentionUserIds = numericMentionIds.size > 0
+    ? await fetchExistingUserIds(context.db, [...numericMentionIds])
+    : new Set();
+  const handles = [...new Set(
+    [...content.matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)]
+      .map((match) => match[1])
+      .filter((handle) => !/^\d+$/.test(handle)),
+  )];
+  if (handles.length > 0 && typeof context.db.getUsersByHandleIds === 'function') {
+    const handleUsers = await context.db.getUsersByHandleIds(handles).catch(() => []);
+    for (const handleUser of handleUsers || []) {
       if (handleUser && Number.isInteger(Number(handleUser.id)) && Number(handleUser.id) > 0) {
         mentionUserIds.add(Number(handleUser.id));
       }
@@ -622,8 +630,19 @@ async function processCreatePostAction(context, payload) {
     !activeGroupMemberIds || activeGroupMemberIds.has(Number(recipientId))
   );
 
-  // 通知タスクを収集して並列実行
+  // 通知は宛先を集めてから一括で作る。宛先ごとに作ると、メンションや
+  // 購読者の数だけ判定と作成が同時に走ってしまう。
   const notificationTasks = [];
+  const notificationDataList = [];
+  const queuePostNotification = ({ userId: recipientId, type }) => {
+    if (Number(recipientId) === userId) return;
+    notificationDataList.push({
+      userId: Number(recipientId),
+      type,
+      fromUserId: userId,
+      target: { kind: 'post', id: Number(post.id) },
+    });
+  };
   const excludedNotificationIds = new Set([
     userId,
     replyTarget ? Number(replyTarget.userId) : null,
@@ -631,20 +650,10 @@ async function processCreatePostAction(context, payload) {
   ].filter((id) => id != null && Number.isInteger(id)));
 
   if (replyTarget && canNotifyPostRecipient(replyTarget.userId)) {
-    notificationTasks.push(notifyPostAction(context, {
-      userId: replyTarget.userId,
-      type: 'reply',
-      fromUserId: userId,
-      postId: post.id,
-    }));
+    queuePostNotification({ userId: replyTarget.userId, type: 'reply' });
   }
   if (isSimpleRepost && repostTarget && canNotifyPostRecipient(repostTarget.userId)) {
-    notificationTasks.push(notifyPostAction(context, {
-      userId: repostTarget.userId,
-      type: 'repost',
-      fromUserId: userId,
-      postId: post.id,
-    }));
+    queuePostNotification({ userId: repostTarget.userId, type: 'repost' });
   }
 
   // メンション通知
@@ -652,12 +661,7 @@ async function processCreatePostAction(context, payload) {
     if (excludedNotificationIds.has(mentionedUserId)) continue;
     excludedNotificationIds.add(mentionedUserId);
     if (!canNotifyPostRecipient(mentionedUserId)) continue;
-    notificationTasks.push(notifyPostAction(context, {
-      userId: mentionedUserId,
-      type: 'mention',
-      fromUserId: userId,
-      postId: post.id,
-    }));
+    queuePostNotification({ userId: mentionedUserId, type: 'mention' });
   }
 
   if (groupAnnouncement && group) {
@@ -691,18 +695,17 @@ async function processCreatePostAction(context, payload) {
 
           if (shouldNotify) {
             excludedNotificationIds.add(subId);
-            notificationTasks.push(notifyPostAction(context, {
-              userId: subId,
-              type: 'post',
-              fromUserId: userId,
-              postId: post.id,
-            }));
+            queuePostNotification({ userId: subId, type: 'post' });
           }
         }
       }
     } catch (err) {
       console.warn('[post-actions] failed to notify post subscribers:', err.message);
     }
+  }
+
+  if (notificationDataList.length > 0) {
+    notificationTasks.push(createNotificationsIfAllowed(context.db, notificationDataList));
   }
 
   timelineCacheManager.onPostCreated(post);

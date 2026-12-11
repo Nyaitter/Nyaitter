@@ -5,6 +5,7 @@ const net = require('net');
 const tls = require('tls');
 
 const { getEmbeddedMailServer } = require('../mail/EmbeddedMailServer');
+const { buildSmtpMessage, sanitizeSmtpAddress, sanitizeSmtpHeaderValue } = require('../../utils/smtpMessage');
 
 class EmailService {
   constructor({ config = {}, maxPendingCodes = 1000 } = {}) {
@@ -198,8 +199,18 @@ class EmailService {
     return true;
   }
 
-  _sendViaSmtp(smtp, { to, from, subject, text }) {
-    return new Promise((resolve, reject) => {
+  _sendViaSmtp(smtp, { to, from, subject, text }, { deadlineMs = 30000 } = {}) {
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const resolve = (value) => { if (!settled) { settled = true; clearTimeout(deadlineTimer); resolvePromise(value); } };
+      const reject = (error) => { if (!settled) { settled = true; clearTimeout(deadlineTimer); rejectPromise(error); } };
+      // 期限は接続から完了までを通して数える。少しずつ送り続ける相手でも
+      // 無通信の検出だけでは送信処理を保持され続けてしまう。
+      const deadlineTimer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('SMTP connection timeout'));
+      }, deadlineMs);
+      deadlineTimer.unref?.();
       const port = Number(smtp.port) || (smtp.secure ? 465 : 587);
       const isTls = Boolean(smtp.secure || port === 465);
 
@@ -224,7 +235,7 @@ class EmailService {
 
             if (step === 0 && code === 220) {
               step++;
-              socket.write(`EHLO ${smtp.host}\r\n`);
+              socket.write(`EHLO ${sanitizeSmtpHeaderValue(smtp.host).replace(/\s/g, '')}\r\n`);
             } else if (step === 1 && code === 250) {
               step++;
               socket.write('AUTH LOGIN\r\n');
@@ -236,25 +247,16 @@ class EmailService {
               socket.write(`${Buffer.from(smtp.pass || '').toString('base64')}\r\n`);
             } else if (step === 4 && code === 235) {
               step++;
-              socket.write(`MAIL FROM:<${from}>\r\n`);
+              socket.write(`MAIL FROM:<${sanitizeSmtpAddress(from)}>\r\n`);
             } else if (step === 5 && code === 250) {
               step++;
-              socket.write(`RCPT TO:<${to}>\r\n`);
+              socket.write(`RCPT TO:<${sanitizeSmtpAddress(to)}>\r\n`);
             } else if (step === 6 && code === 250) {
               step++;
               socket.write('DATA\r\n');
             } else if (step === 7 && code === 354) {
               step++;
-              const msg = [
-                `From: ${from}`,
-                `To: ${to}`,
-                `Subject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`,
-                'MIME-Version: 1.0',
-                'Content-Type: text/plain; charset=UTF-8',
-                '',
-                text,
-                '.',
-              ].join('\r\n');
+              const msg = buildSmtpMessage({ from, to, subject, text });
               socket.write(`${msg}\r\n`);
             } else if (step === 8 && code === 250) {
               step++;
