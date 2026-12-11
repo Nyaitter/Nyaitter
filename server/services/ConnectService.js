@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const { normalizeSpaceId, normalizeUserId, normalizeLimit, normalizeOffset, isActiveGroupMember } = require('./SpaceService');
+const { hasBlockRelationship } = require('../utils/blockRelationship');
 
 // 参加条件の種類。参加できないインスタンスは、一覧にも詳細にも出ない。
 const CONNECT_TYPES = new Set(['public', 'follower', 'friend', 'invite', 'group']);
@@ -93,6 +94,10 @@ function joinDeniedError(message) {
  */
 async function connectJoinDenial(db, instance, userId, existingParticipant = undefined) {
   if (isConnectHost(instance, userId)) return null;
+  // ブロック関係がある場合は、参加済みでも使えない。ステージと同じ扱いにする。
+  if (await hasBlockRelationship(db, userId, instance.hostId ?? instance.host_id)) {
+    return 'このインスタンスには参加できません。';
+  }
   // 呼び出し側が既に取得した参加者行がある場合は再取得しない。
   const existing = existingParticipant === undefined
     ? await db.getConnectParticipant(instance.id, userId)

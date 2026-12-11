@@ -510,6 +510,16 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     ]);
     if (!instance) return sendConnectError('インスタンスが見つかりません。');
     if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
+    const { hasBlockRelationship } = require('./utils/blockRelationship');
+    const blockedWith = (otherId) => {
+        const a = Math.min(Number(userId), Number(otherId));
+        const b = Math.max(Number(userId), Number(otherId));
+        return cachedRealtimeLookup(`connect-block:${a}:${b}`, () => hasBlockRelationship(db, userId, otherId).catch(() => false));
+    };
+    if (Number(instance.hostId ?? instance.host_id) !== Number(userId)
+        && await blockedWith(instance.hostId ?? instance.host_id)) {
+        return sendConnectError('このインスタンスに参加している必要があります。');
+    }
 
     if (message.type === 'connect:join') {
         const roster = realtimeConnections.joinConnect(userId, instanceId, webSocket);
@@ -526,6 +536,7 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     if (message.type === 'connect:signal') {
         const toUserId = Number(message.toUserId);
         if (!Number.isInteger(toUserId) || !message.data) return;
+        if (await blockedWith(toUserId)) return sendConnectError('接続先の参加者が見つかりません。');
         const delivered = realtimeConnections.relayConnectSignal(userId, instanceId, toUserId, message.data);
         if (!delivered) sendConnectError('接続先の参加者が見つかりません。');
         return;
@@ -656,7 +667,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                 const { enforceRealtimeAccess } = require('./utils/featureAccess');
                 if (!await enforceRealtimeAccess(app.locals.dbAdapter, principal, message, config.reputation)) {
                     calls.disconnect(webSocket);
-                    webSocket.send(JSON.stringify({ type: message.type?.startsWith('call:') ? 'call:error' : 'space:error', request_id: message.request_id, message: '現在のアカウント状態ではこの機能を利用できません' }));
+                    webSocket.send(JSON.stringify({ type: message.type?.startsWith('call:') ? 'call:error' : message.type?.startsWith('connect:') ? 'connect:error' : 'space:error', request_id: message.request_id, message: '現在のアカウント状態ではこの機能を利用できません' }));
                     return;
                 }
                 // アプリトークンのスペース・通話メッセージは spaces:use の承認が要る。

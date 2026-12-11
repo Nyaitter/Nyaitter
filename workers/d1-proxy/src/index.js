@@ -3502,6 +3502,10 @@ export default {
 				if (ref != null) { clauses.push('i.ref = ?'); parameters.push(ref); }
 				if (tag != null) { clauses.push('EXISTS (SELECT 1 FROM json_each(i.tags) WHERE value = ?)'); parameters.push(tag); }
 				if (query) { clauses.push('LOWER(i.name) LIKE ?'); parameters.push(`%${query}%`); }
+				clauses.push(`(i.host_id = ?
+					OR (NOT EXISTS (SELECT 1 FROM users hu, json_each(hu.block) WHERE hu.id = i.host_id AND json_each.value = ?)
+						AND NOT EXISTS (SELECT 1 FROM users vu, json_each(vu.block) WHERE vu.id = ? AND json_each.value = i.host_id)))`);
+				parameters.push(viewerId, viewerId, viewerId);
 				clauses.push(`(
 					i.host_id = ?
 					OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ?)
@@ -6903,24 +6907,24 @@ export default {
 				if (type === 'followers') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(f.follower_id) AS follower_count
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY follower_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(p.id) AS post_count
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.like_count), 0) AS like_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.star_count), 0) AS star_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY star_count DESC, u.id ASC LIMIT ?`;
 				} else {
 					return badRequest('Invalid ranking type');
@@ -6942,20 +6946,20 @@ export default {
 					sql = `SELECT rank, follower_count FROM (
 						   SELECT u.id, COUNT(f.follower_id) AS follower_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(f.follower_id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id GROUP BY u.id
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT rank, post_count FROM (
 						   SELECT u.id, COUNT(p.id) AS post_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(p.id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id GROUP BY u.id
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT rank, like_count FROM (
 						   SELECT u.id, COALESCE(SUM(p.like_count), 0) AS like_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.like_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'stars') {
@@ -6963,7 +6967,7 @@ export default {
 						   SELECT u.id, COALESCE(SUM(p.star_count), 0) AS star_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.star_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else {
@@ -6971,7 +6975,16 @@ export default {
 				}
 
 				const row = await db.prepare(sql).bind(userId).first();
-				return json(row || { rank: null, [metricField]: 0 });
+				if (row) return json(row);
+				// ランキング対象外のユーザーでも、自分の件数だけは返す。
+				const ownSql = {
+					followers: 'SELECT COUNT(f.follower_id) AS cnt FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE u.id = ? GROUP BY u.id',
+					posts: 'SELECT COUNT(p.id) AS cnt FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id = ? GROUP BY u.id',
+					likes: 'SELECT COALESCE(SUM(p.like_count), 0) AS cnt FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id = ? GROUP BY u.id',
+					stars: 'SELECT COALESCE(SUM(p.star_count), 0) AS cnt FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id = ? GROUP BY u.id',
+				}[type];
+				const own = ownSql ? await db.prepare(ownSql).bind(userId).first() : null;
+				return json({ rank: null, [metricField]: Number(own?.cnt || 0) });
 			}
 
 			if (method === 'POST' && pathname === '/logs') {

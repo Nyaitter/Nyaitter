@@ -73,7 +73,7 @@ function d1Binding(sqlite) {
 async function buildWorker() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
-    CREATE TABLE users (id INTEGER PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow INTEGER DEFAULT 0, auth_provider TEXT);
     CREATE TABLE follows (follower_id INTEGER, following_id INTEGER);
     CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, group_id TEXT, like_count INTEGER NOT NULL DEFAULT 0, star_count INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE likes (user_id INTEGER, post_id INTEGER);
@@ -81,7 +81,7 @@ async function buildWorker() {
     CREATE TABLE polls (id INTEGER PRIMARY KEY, post_id INTEGER, user_id INTEGER, title TEXT, options TEXT, allow_multiple INTEGER, allow_other INTEGER, show_results_before_voting INTEGER, expires_at TEXT, closed INTEGER, created_at TEXT);
     CREATE TABLE poll_votes (id INTEGER PRIMARY KEY, poll_id INTEGER, user_id INTEGER, option_id INTEGER, other_text TEXT, created_at TEXT);
   `);
-  const insUser = sqlite.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?)');
+  const insUser = sqlite.prepare('INSERT INTO users (id, scid, name, handle_id, icon_data) VALUES (?, ?, ?, ?, ?)');
   insUser.run(1, 'alice_s', 'alice', 'alice_h', 'icon1');
   insUser.run(2, 'bob_s', 'bob', 'bob_h', null);
   insUser.run(3, null, 'carol', 'carol_h', null);
@@ -162,14 +162,14 @@ async function buildPg() {
   await db.connect();
   await db.pool.query(`
     DROP TABLE IF EXISTS likes, stars, reposts, follows, posts, users;
-    CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT);
+    CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow BOOLEAN DEFAULT false, auth_provider TEXT);
     CREATE TABLE follows (follower_id INT, following_id INT);
     CREATE TABLE posts (id INT PRIMARY KEY, user_id INT, content TEXT, view_content TEXT, attachments JSONB DEFAULT '[]', mask BOOLEAN DEFAULT false, mask_reason TEXT, language TEXT, lock BOOLEAN DEFAULT false, age_rating INT DEFAULT 0, announcement BOOLEAN DEFAULT false, group_id TEXT, group_announcement BOOLEAN DEFAULT false, reply_to INT, repost_to INT, tags JSONB DEFAULT '[]', genres JSONB DEFAULT '[]', tags_generated_at TIMESTAMPTZ, extraction_version INT DEFAULT 0, reply_control TEXT DEFAULT 'everyone', like_count INT DEFAULT 0, star_count INT DEFAULT 0, repost_count INT DEFAULT 0, reply_count INT DEFAULT 0, impression_view_count INT DEFAULT 0, impression_reaction_count INT DEFAULT 0, impression_detail_count INT DEFAULT 0, impression_raw_count INT DEFAULT 0, recommendation_penalty FLOAT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), scheduled_at TIMESTAMPTZ);
     CREATE TABLE likes (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
     CREATE TABLE stars (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
     CREATE TABLE reposts (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
   `);
-  await db.pool.query(`INSERT INTO users VALUES (1,'alice_s','alice','alice_h','icon1'),(2,'bob_s','bob','bob_h',NULL),(3,NULL,'carol','carol_h',NULL),(4,NULL,'dave','dave_h',NULL)`);
+  await db.pool.query(`INSERT INTO users (id,scid,name,handle_id,icon_data) VALUES (1,'alice_s','alice','alice_h','icon1'),(2,'bob_s','bob','bob_h',NULL),(3,NULL,'carol','carol_h',NULL),(4,NULL,'dave','dave_h',NULL)`);
   await db.pool.query('INSERT INTO follows VALUES (2,1),(3,1),(1,2)');
   await db.pool.query(`INSERT INTO posts (id,user_id,content,group_id) VALUES (101,1,'a1',NULL),(102,1,'a2',NULL),(103,1,'a-group','g1'),(201,2,'b1',NULL),(202,2,'b2',NULL),(301,3,'c1',NULL)`);
   await db.pool.query('INSERT INTO likes (user_id,post_id) VALUES (2,101),(3,103),(1,201),(3,201)');

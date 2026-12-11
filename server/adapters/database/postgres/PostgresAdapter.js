@@ -4446,6 +4446,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		values.push(Number(viewerId));
 		const v = `$${values.length}`;
+		clauses.push(`(i.host_id = ${v}
+			OR (NOT EXISTS (SELECT 1 FROM users hu WHERE hu.id = i.host_id AND hu.block @> to_jsonb(${v}::int))
+				AND NOT EXISTS (SELECT 1 FROM users vu WHERE vu.id = ${v} AND vu.block @> to_jsonb(i.host_id))))`);
 		clauses.push(`(
 			i.host_id = ${v}
 			OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ${v})
@@ -12109,6 +12112,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT u.id AS user_id, COALESCE(pu.cnt, 0) AS cnt
 				FROM users u
 				LEFT JOIN per_user pu ON pu.user_id = u.id
+				WHERE (u.shadow IS NULL OR u.shadow = false)
+					AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 				ORDER BY cnt DESC, u.id ASC
 				LIMIT $1
 			)
@@ -12137,6 +12142,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT u.id, COALESCE(pu.cnt, 0) AS cnt
 				FROM users u
 				LEFT JOIN per_user pu ON pu.user_id = u.id
+				WHERE (u.shadow IS NULL OR u.shadow = false)
+					AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 			)
 			SELECT cnt,
 				(SELECT COUNT(*)::int FROM scored s
@@ -12144,7 +12151,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			FROM scored WHERE id = $1`,
 			[Number(userId)],
 		);
-		if (!rows[0]) return { rank: null, [metricField]: 0 };
+		if (!rows[0]) {
+			// ランキング対象外のユーザーでも、自分の件数だけは返す。
+			const own = await this.pool.query(
+				`SELECT cnt FROM (${this._rankingPerUserSql(type)}) pu WHERE pu.user_id = $1`,
+				[Number(userId)],
+			);
+			return { rank: null, [metricField]: Number(own.rows[0]?.cnt || 0) };
+		}
 		return { rank: Number(rows[0].rank), [metricField]: Number(rows[0].cnt) };
 	}
 
