@@ -1967,7 +1967,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		throw new Error('Could not allocate a unique Nyaitter ID');
 	}
 
-	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false } = {}) {
+	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false, excludeSearchExcluded = false } = {}) {
 		const q = String(query || '').trim();
 		if (!q) return withNextCursor ? { users: [], has_more: false, next_cursor: null } : [];
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
@@ -1984,6 +1984,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
 		}
 		sql += `)`;
+		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false)`;
 
 		if (targetId != null) {
 			values.push(targetId);
@@ -6912,11 +6913,32 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 重み付けと合計はデータベース側で行い、投稿ごとの合計だけを受け取る。
 		// カウンタの行が無い利用者は総数0として集計されるため、その分だけ
 		// その場で数えて10分保持し、差分を補正する。
+		// 投稿ごとの合計は候補の保持と同じ30秒だけ使い回す。いいねの
+		// 付け外しがあった投稿はその時点で捨てる。
 		const likeWeightsTask = (async () => {
 			let likeWeights = new Map();
 			if (candidateRows.length > 0) {
 				try {
 					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					if (!this._likeWeightCache) this._likeWeightCache = new Map();
+					const likeWeightCache = this._likeWeightCache;
+					if (likeWeightCache.size > 20000) {
+						for (const [id, entry] of likeWeightCache) {
+							if (entry.expiresAt <= now) likeWeightCache.delete(id);
+						}
+						if (likeWeightCache.size > 20000) likeWeightCache.clear();
+					}
+					const cachedWeights = new Map();
+					const fetchIds = [];
+					for (const postId of postIds) {
+						const entry = likeWeightCache.get(postId);
+						if (entry && entry.expiresAt > now) {
+							if (entry.weight != null) cachedWeights.set(postId, entry.weight);
+						} else {
+							fetchIds.push(postId);
+						}
+					}
+					if (fetchIds.length === 0) return cachedWeights;
 					if (!this._likerTotalCache) this._likerTotalCache = new Map();
 					const likerTotalCache = this._likerTotalCache;
 					if (likerTotalCache.size > 20000) {
@@ -6935,7 +6957,7 @@ class PostgresAdapter extends DatabaseAdapter {
 							 LEFT JOIN user_like_totals t ON t.user_id = l.user_id
 							 WHERE l.post_id = ANY($1::int[])
 							 GROUP BY l.post_id`,
-							[postIds],
+							[fetchIds],
 						);
 						likeWeights = new Map();
 						missingByPost = new Map();
@@ -6949,7 +6971,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					} else {
 						const { rows } = await this.pool.query(
 							'SELECT post_id, user_id FROM likes WHERE post_id = ANY($1::int[])',
-							[postIds],
+							[fetchIds],
 						);
 						likeRows = rows || [];
 					}
@@ -6998,6 +7020,15 @@ class PostgresAdapter extends DatabaseAdapter {
 							likeWeights.set(postId, (likeWeights.get(postId) || 0) + weight);
 						}
 					}
+					// いいねが無い投稿は合計なしとして保持する。生カウントへの
+					// 戻しは採点側の扱いのままにするため、0とは区別する。
+					for (const postId of fetchIds) {
+						likeWeightCache.set(postId, {
+							weight: likeWeights.has(postId) ? likeWeights.get(postId) : null,
+							expiresAt: now + 30000,
+						});
+					}
+					for (const [postId, weight] of cachedWeights) likeWeights.set(postId, weight);
 				} catch (err) {
 					console.warn('[recommendations] Postgres like weight lookup failed:', err?.message || err);
 					likeWeights = new Map();
@@ -9129,6 +9160,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				.catch(() => {});
 		}
 		this._reactionCache?.delete(uId);
+		this._likeWeightCache?.delete(pId);
 
 		const result = { liked, count };
 		const cachedPost = this._getPostCache()?.get(pId);
@@ -12124,17 +12156,17 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// ==================== Rankings ====================
 
-	// ランキングの集計は、まず対象テーブルだけを利用者ごとに集計し、
-	// 利用者一覧との結合は集計後にする。先に結合すると投稿・フォロー
-	// 全件に利用者行の照合が付いて集計が重くなる。
-	_rankingPerUserSql(type) {
-		const perUserByType = {
-			followers: 'SELECT following_id AS user_id, COUNT(*)::int AS cnt FROM follows GROUP BY following_id',
-			posts: 'SELECT user_id, COUNT(*)::int AS cnt FROM posts GROUP BY user_id',
-			likes: 'SELECT user_id, COALESCE(SUM(like_count), 0)::int AS cnt FROM posts GROUP BY user_id',
-			stars: 'SELECT user_id, COALESCE(SUM(star_count), 0)::int AS cnt FROM posts GROUP BY user_id',
+	// ランキングの集計は対象利用者ごとに索引の範囲だけを数える。
+	// 全件を集計してから利用者一覧と結合する形より、集計の並行化と
+	// 結合の分だけ軽く、対象外の利用者は数えずに済む。
+	_rankingCountSql(type, userIdSql) {
+		const countByType = {
+			followers: `SELECT COUNT(*)::int AS cnt FROM follows WHERE following_id = ${userIdSql}`,
+			posts: `SELECT COUNT(*)::int AS cnt FROM posts WHERE user_id = ${userIdSql}`,
+			likes: `SELECT COALESCE(SUM(like_count), 0)::int AS cnt FROM posts WHERE user_id = ${userIdSql}`,
+			stars: `SELECT COALESCE(SUM(star_count), 0)::int AS cnt FROM posts WHERE user_id = ${userIdSql}`,
 		};
-		return perUserByType[type] || null;
+		return countByType[type] || null;
 	}
 
 	async getRanking(type, limit = 50) {
@@ -12142,11 +12174,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
 		if (!metricField) throw new Error('Invalid ranking type');
 		const { rows } = await this.pool.query(
-			`WITH per_user AS (${this._rankingPerUserSql(type)}),
-			top AS (
-				SELECT u.id AS user_id, COALESCE(pu.cnt, 0) AS cnt
+			`WITH top AS (
+				SELECT u.id AS user_id, pu.cnt AS cnt
 				FROM users u
-				LEFT JOIN per_user pu ON pu.user_id = u.id
+				JOIN LATERAL (${this._rankingCountSql(type, 'u.id')}) pu ON TRUE
 				WHERE (u.shadow IS NULL OR u.shadow = false)
 					AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 				ORDER BY cnt DESC, u.id ASC
@@ -12172,11 +12203,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
 		if (!metricField) throw new Error('Invalid ranking type');
 		const { rows } = await this.pool.query(
-			`WITH per_user AS (${this._rankingPerUserSql(type)}),
-			scored AS (
-				SELECT u.id, COALESCE(pu.cnt, 0) AS cnt
+			`WITH scored AS (
+				SELECT u.id, pu.cnt AS cnt
 				FROM users u
-				LEFT JOIN per_user pu ON pu.user_id = u.id
+				JOIN LATERAL (${this._rankingCountSql(type, 'u.id')}) pu ON TRUE
 				WHERE (u.shadow IS NULL OR u.shadow = false)
 					AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 			)
@@ -12189,7 +12219,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!rows[0]) {
 			// ランキング対象外のユーザーでも、自分の件数だけは返す。
 			const own = await this.pool.query(
-				`SELECT cnt FROM (${this._rankingPerUserSql(type)}) pu WHERE pu.user_id = $1`,
+				this._rankingCountSql(type, '$1'),
 				[Number(userId)],
 			);
 			return { rank: null, [metricField]: Number(own.rows[0]?.cnt || 0) };

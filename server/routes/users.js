@@ -614,7 +614,11 @@ router.get({
 	}
 
 	try {
-		const result = await db.searchUsers(query, limit, offset, { cursor: rawCursor, withNextCursor: true });
+		const result = await db.searchUsers(query, limit, offset, {
+			cursor: rawCursor,
+			withNextCursor: true,
+			excludeSearchExcluded: !req.user?.admin,
+		});
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 		const nextCursor = result?.next_cursor || null;

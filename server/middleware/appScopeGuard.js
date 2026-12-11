@@ -32,7 +32,7 @@ const APP_RESOURCE_SCOPES = {
 };
 
 // リソース単位の原則では足りない経路だけ、必要なスコープを個別に決める。
-// null はスコープによらず通す経路。
+// null はスコープによらず通し、空配列は連携アプリでは使えない経路を表す。
 function requiredScopesFor(resourcePath, method, requestPath) {
   const policy = APP_RESOURCE_SCOPES[resourcePath];
   if (!policy) return null;
@@ -46,6 +46,12 @@ function requiredScopesFor(resourcePath, method, requestPath) {
   // 投稿配下のノートは投稿ではなくノートのスコープで判定する。
   if (resourcePath === 'posts' && /^\/\d+\/notes$/.test(requestPath)) {
     return isReadMethod ? APP_RESOURCE_SCOPES.notes.read : APP_RESOURCE_SCOPES.notes.write;
+  }
+  // フォロー・ブロックの変更に、プロフィール・設定・ミュートの変更は含めない。
+  if (resourcePath === 'users'
+    && ((method === 'PUT' && requestPath === '/me')
+      || (method === 'POST' && /^\/[^/]+\/mute$/.test(requestPath)))) {
+    return [];
   }
   // 本人のブロック・ミュート・利用状態はプロフィール閲覧の範囲に含めない。
   if (resourcePath === 'users' && isReadMethod
