@@ -1024,8 +1024,13 @@ router.get({
 	const pinIdParam = req.query.pin_id || req.query.pinId || '';
 	const idsParam = req.query.ids || '';
 	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
-	const cacheKey = `${mode}:${tab}:${order}:${req.query.q || ''}:${userIdParam}:${subTypeParam}:${pinIdParam}:${idsParam}:${currentUserId || 0}:${ngWordsKey}:${limit}:${offset}:${beforeId || 0}:${rawSinceId || 0}:${rawCursor || ''}:${isLightPayload() ? 'light' : 'full'}`;
-	// 無効化の判定材料はキーから復元せず添えて渡す。q にコロンが含まれるとキーのフィールド境界がずれるため。
+	// 検索語などに区切り文字が含まれても境界がずれないよう、キー全体を構造化する。
+	const cacheKey = JSON.stringify([
+		mode, tab, order, String(req.query.q || ''), String(userIdParam), String(subTypeParam),
+		String(pinIdParam), String(idsParam), currentUserId || 0, ngWordsKey, limit, offset,
+		beforeId || 0, rawSinceId || 0, rawCursor || '', isLightPayload() ? 'light' : 'full',
+	]);
+	// 無効化の判定材料はキーから復元せず添えて渡す。
 	const cacheMeta = {
 		mode,
 		tab,

@@ -14,6 +14,25 @@ const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
 const MAX_TIMELINE_STREAMS_PER_SOCKET = 500;
 const MAX_SPACE_SUBSCRIPTIONS_PER_USER = 500;
 
+// 連携アプリの接続へ届けるイベントは、REST と同じスコープで区切る。
+// 対応が分からないイベントはアプリ接続へ届けない。
+const EVENT_SCOPES = [
+  [/^dm_/, ['dm:read', 'read:dm']],
+  [/^notification_/, ['notifications:read', 'read:notifications']],
+  [/^connect[_:]/, ['connect:use']],
+  [/^(space[_:]|call:)/, ['spaces:read', 'read:spaces', 'spaces:use', 'spaces:write', 'write:spaces']],
+  [/^(timeline_|post_|poll_)/, ['posts:read', 'read:posts']],
+];
+const GROUP_STREAM_SCOPES = ['groups:read', 'read:groups'];
+
+function requiredScopesForEvent(eventType) {
+  if (typeof eventType !== 'string') return null;
+  for (const [pattern, scopes] of EVENT_SCOPES) {
+    if (pattern.test(eventType)) return scopes;
+  }
+  return null;
+}
+
 function getBlockedUserIds(user) {
   return new Set(
     (Array.isArray(user?.block) ? user.block : [])
@@ -34,7 +53,8 @@ class ConnectionManager {
     this.connectionsByUser = new Map();
     // 生のセッショントークンを保持せず、Push購読に保存されている値と同じハッシュだけを紐付ける。
     this.sessionHashBySocket = new WeakMap();
-    this.maxConnectionsPerUser = 20; // 1ユーザーあたりの最大WebSocket接続数
+    this.principalBySocket = new WeakMap(); // socket -> { tokenType, scopes, group }
+    this.maxConnectionsPerUser = 20; // 認証単位あたりの最大WebSocket接続数
     this.maxSocketBufferSize = 1024 * 1024; // 1MB 送信バッファ上限
     this._heartbeatTimer = null;
 
@@ -67,7 +87,7 @@ class ConnectionManager {
     this.foryouRelevancePending = new Map(); // userId -> Promise<entry>
   }
 
-  register(userId, socket, sessionTokenHash = null) {
+  register(userId, socket, sessionTokenHash = null, principal = null) {
     const normalizedUserId = Number(userId);
     if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0 || !socket) {
       return;
@@ -80,37 +100,68 @@ class ConnectionManager {
       });
     }
 
+    const tokenType = ['session', 'bot', 'app'].includes(principal?.tokenType)
+      ? principal.tokenType
+      : 'session';
+    const credentialKey = typeof sessionTokenHash === 'string' && sessionTokenHash
+      ? sessionTokenHash
+      : '';
+    // 接続数の上限は認証の単位ごとに数える。連携アプリや Bot の接続で
+    // 本人のセッション接続を追い出さない。
+    const group = tokenType === 'session' ? 'session' : `${tokenType}:${credentialKey}`;
+    this.principalBySocket.set(socket, {
+      tokenType,
+      scopes: new Set(Array.isArray(principal?.scopes) ? principal.scopes.filter((scope) => typeof scope === 'string') : []),
+      group,
+    });
+
     if (!this.connectionsByUser.has(normalizedUserId)) {
       this.connectionsByUser.set(normalizedUserId, new Set());
     }
     const userSockets = this.connectionsByUser.get(normalizedUserId);
 
-    // 接続数制限を超えた場合、最も古い接続を切断して新規接続を受け入れる
-    if (userSockets.size >= this.maxConnectionsPerUser) {
-      const oldestSocket = userSockets.values().next().value;
-      if (oldestSocket) {
-        userSockets.delete(oldestSocket);
-        this.sessionHashBySocket.delete(oldestSocket);
-        try {
-          oldestSocket.close(1008, 'Max concurrent connections exceeded');
-        } catch (_) {
-          // 既に切断済みのソケットは閉じられなくても問題ない。
-        }
+    const groupSockets = [...userSockets].filter(
+      (entry) => this.principalBySocket.get(entry)?.group === group,
+    );
+    if (groupSockets.length >= this.maxConnectionsPerUser) {
+      const oldestSocket = groupSockets[0];
+      userSockets.delete(oldestSocket);
+      this.sessionHashBySocket.delete(oldestSocket);
+      this.principalBySocket.delete(oldestSocket);
+      try {
+        oldestSocket.close(1008, 'Max concurrent connections exceeded');
+      } catch (_) {
+        // 既に切断済みのソケットは閉じられなくても問題ない。
       }
     }
 
     userSockets.add(socket);
     this.userIdBySocket.set(socket, normalizedUserId);
-    if (typeof sessionTokenHash === 'string' && sessionTokenHash) {
-      this.sessionHashBySocket.set(socket, sessionTokenHash);
+    if (credentialKey) {
+      this.sessionHashBySocket.set(socket, credentialKey);
     }
-    this.lastActivityByUser.set(normalizedUserId, Date.now());
+    if (tokenType !== 'app') {
+      this.lastActivityByUser.set(normalizedUserId, Date.now());
+    }
   }
 
-  recordActivity(userId) {
+  // 連携アプリの接続は、承認されたスコープに対応するイベントだけ受け取る。
+  _canReceiveEvent(socket, eventType, requiredScopes = undefined) {
+    const principal = this.principalBySocket.get(socket);
+    if (!principal || principal.tokenType !== 'app') return true;
+    if (principal.scopes.has('*')) return true;
+    const required = requiredScopes === undefined
+      ? requiredScopesForEvent(eventType)
+      : requiredScopes;
+    return Array.isArray(required) && required.some((scope) => principal.scopes.has(scope));
+  }
+
+  recordActivity(userId, socket = null) {
     const normalizedUserId = Number(userId);
     if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) return;
     if (!this.connectionsByUser.has(normalizedUserId)) return;
+    // 連携アプリの活動は本人のオンライン状態ではない。
+    if (socket && this.principalBySocket.get(socket)?.tokenType === 'app') return;
     this.lastActivityByUser.set(normalizedUserId, Date.now());
   }
 
@@ -125,8 +176,11 @@ class ConnectionManager {
       let connected = false;
       if (sockets) {
         for (const socket of Array.from(sockets)) {
-          if (socket && socket.readyState === 1) { connected = true; break; }
-          this.unregister(normalizedUserId, socket);
+          if (!socket || socket.readyState !== 1) {
+            this.unregister(normalizedUserId, socket);
+            continue;
+          }
+          if (this.principalBySocket.get(socket)?.tokenType !== 'app') connected = true;
         }
       }
       if (!connected) {
@@ -147,6 +201,7 @@ class ConnectionManager {
 
     sockets.delete(socket);
     this.sessionHashBySocket.delete(socket);
+    this.principalBySocket.delete(socket);
     if (sockets.size === 0) {
       this.connectionsByUser.delete(normalizedUserId);
       this.lastActivityByUser.delete(normalizedUserId);
@@ -216,12 +271,29 @@ class ConnectionManager {
     return false;
   }
 
-  _sendSerializedToSocket(userId, socket, serialized) {
+  // 本人の端末が接続中かどうか。連携アプリや Bot の接続は含めない。
+  hasActiveSessionConnection(userId) {
+    const normalizedUserId = Number(userId);
+    if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) return false;
+    const sockets = this.connectionsByUser.get(normalizedUserId);
+    if (!sockets || sockets.size === 0) return false;
+    for (const socket of Array.from(sockets)) {
+      if (!socket || socket.readyState !== 1) {
+        this.unregister(normalizedUserId, socket);
+        continue;
+      }
+      if (this.principalBySocket.get(socket)?.tokenType === 'session') return true;
+    }
+    return false;
+  }
+
+  _sendSerializedToSocket(userId, socket, serialized, eventType = null, requiredScopes = undefined) {
     const normalizedUserId = Number(userId);
     if (!socket || socket.readyState !== 1) {
       this.unregister(normalizedUserId, socket);
       return false;
     }
+    if (!this._canReceiveEvent(socket, eventType, requiredScopes)) return false;
 
     if (socket.bufferedAmount > this.maxSocketBufferSize) {
       console.warn(`[realtime] Client buffer exceeded (${socket.bufferedAmount} bytes), terminating stalled socket for user ${normalizedUserId}`);
@@ -249,14 +321,14 @@ class ConnectionManager {
     }
   }
 
-  _sendSerializedToUser(userId, serialized) {
+  _sendSerializedToUser(userId, serialized, eventType = null, requiredScopes = undefined) {
     const normalizedUserId = Number(userId);
     const sockets = this.connectionsByUser.get(normalizedUserId);
     if (!sockets || sockets.size === 0) return false;
 
     let delivered = false;
     for (const socket of Array.from(sockets)) {
-      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized)) {
+      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized, eventType, requiredScopes)) {
         delivered = true;
       }
     }
@@ -272,7 +344,7 @@ class ConnectionManager {
       console.warn('[realtime] Event serialization failed:', error.message);
       return false;
     }
-    return this._sendSerializedToUser(userId, serialized);
+    return this._sendSerializedToUser(userId, serialized, event?.type);
   }
 
   // 同一イベントを複数ユーザーへ送る。JSON化は一度だけ行う。
@@ -286,7 +358,7 @@ class ConnectionManager {
     }
     let delivered = 0;
     for (const userId of userIds || []) {
-      if (this._sendSerializedToUser(userId, serialized)) delivered += 1;
+      if (this._sendSerializedToUser(userId, serialized, event?.type)) delivered += 1;
     }
     return delivered;
   }
@@ -324,7 +396,7 @@ class ConnectionManager {
     for (const socket of Array.from(sockets)) {
       const sessionKey = this.sessionHashBySocket.get(socket) || null;
       if (!sessionKeys.has(sessionKey)) continue;
-      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized)) {
+      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized, event?.type)) {
         delivered = true;
       }
     }
@@ -874,7 +946,7 @@ class ConnectionManager {
     for (const socket of Array.from(sockets)) {
       const userId = this.userIdBySocket.get(socket);
       if (userId === undefined) continue;
-      if (this._sendSerializedToSocket(userId, socket, serialized)) delivered += 1;
+      if (this._sendSerializedToSocket(userId, socket, serialized, event?.type)) delivered += 1;
     }
     return delivered;
   }
@@ -998,7 +1070,7 @@ class ConnectionManager {
       // 著者をミュートしている相手へは配信しない。
       if (muterIds.has(recipientId)) continue;
       for (const socket of socketsByUserId.get(recipientId) || []) {
-        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent)) {
+        if (this._sendSerializedToSocket(recipientId, socket, serializedEvent, 'timeline_post')) {
           deliveredCount += 1;
         }
       }
@@ -1354,7 +1426,7 @@ class ConnectionManager {
     for (const socket of streamSockets) {
       const userId = this.userIdBySocket.get(socket);
       if (!relevantIds.has(userId)) continue;
-      if (this._sendSerializedToSocket(userId, socket, serializedEvent)) {
+      if (this._sendSerializedToSocket(userId, socket, serializedEvent, 'timeline_new')) {
         deliveredCount += 1;
       }
     }
@@ -1394,7 +1466,7 @@ class ConnectionManager {
     for (const socket of streamSockets) {
       const userId = this.userIdBySocket.get(socket);
       if (!Number.isInteger(userId) || userId === authorId) continue;
-      if (this._sendSerializedToSocket(userId, socket, serializedEvent)) {
+      if (this._sendSerializedToSocket(userId, socket, serializedEvent, 'timeline_post', GROUP_STREAM_SCOPES)) {
         deliveredCount += 1;
       }
     }
@@ -1414,6 +1486,7 @@ class ConnectionManager {
         // Socket may already be closed.
       }
       this.sessionHashBySocket.delete(socket);
+      this.principalBySocket.delete(socket);
     }
     this.connectionsByUser.delete(normalizedUserId);
     return closed;

@@ -266,7 +266,10 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 			if (userId === senderId) continue;
 			if (blockedUserIds.has(userId)) continue;
 			if (muterIds.has(userId)) continue;
-			if (realtime.hasActiveConnection?.(userId)) continue;
+			// 本人の端末が接続中のときだけプッシュを省く。連携アプリや Bot の接続では省かない。
+			if (typeof realtime.hasActiveSessionConnection === 'function'
+				? realtime.hasActiveSessionConnection(userId)
+				: realtime.hasActiveConnection?.(userId)) continue;
 			void pushService.sendDmMessageToUser(userId, { dmId, sender, message })
 				.catch((error) => console.warn('[dm] message push delivery failed:', error.message));
 		}
