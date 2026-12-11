@@ -9591,15 +9591,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		return normalizeGroupDmRow(rows[0]);
 	}
 
-	async editGroupDmMessage(dmId, messageId, userId, content) {
+	async editGroupDmMessage(dmId, messageId, userId, content, e2e = null) {
 		if (await this._groupDmMessagesTableReady(this.pool)) {
-			return this._editGroupDmMessageFromTable(dmId, messageId, userId, content);
+			return this._editGroupDmMessageFromTable(dmId, messageId, userId, content, e2e);
 		}
-		return this._editGroupDmMessageLegacy(dmId, messageId, userId, content);
+		return this._editGroupDmMessageLegacy(dmId, messageId, userId, content, e2e);
 	}
 
 	// メッセージ別テーブルを正とする編集経路。全履歴は読まず、対象の行だけを書き換える。
-	async _editGroupDmMessageFromTable(dmId, messageId, userId, content) {
+	async _editGroupDmMessageFromTable(dmId, messageId, userId, content, e2e = null) {
 		const result = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT member, unread FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
 			const row = rows[0];
@@ -9614,8 +9614,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			if (!msgRows[0]) return { error: 'not_found' };
 			const message = msgRows[0].body;
-			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
-			const edited = { ...message, content, edited_at: new Date().toISOString() };
+			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.deleted || message.deleted_at) return { error: 'forbidden' };
+			if (Boolean(message.e2e) !== Boolean(e2e)) return { error: 'forbidden' };
+			const edited = e2e
+				? { ...message, content: '', e2e, edited_at: new Date().toISOString() }
+				: { ...message, content, edited_at: new Date().toISOString() };
 			await client.query(
 				'UPDATE group_dm_messages SET body = $3::jsonb WHERE dm_id = $1 AND seq = $2',
 				[String(dmId), msgRows[0].seq, JSON.stringify(edited)],
@@ -9636,7 +9639,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async _editGroupDmMessageLegacy(dmId, messageId, userId, content) {
+	async _editGroupDmMessageLegacy(dmId, messageId, userId, content, e2e = null) {
 		const result = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT * FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
 			const row = rows[0];
@@ -9649,8 +9652,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			const index = posts.findIndex((item) => String(item.id) === String(messageId));
 			if (index < 0) return { error: 'not_found' };
 			const message = posts[index];
-			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
-			posts[index] = { ...message, content, edited_at: new Date().toISOString() };
+			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.deleted || message.deleted_at) return { error: 'forbidden' };
+			if (Boolean(message.e2e) !== Boolean(e2e)) return { error: 'forbidden' };
+			posts[index] = e2e
+				? { ...message, content: '', e2e, edited_at: new Date().toISOString() }
+				: { ...message, content, edited_at: new Date().toISOString() };
 			await client.query('UPDATE group_dms SET post = $2::jsonb, latest_message = $2::jsonb -> -1 WHERE id = $1', [String(dmId), JSON.stringify(posts)]);
 			if (await this._groupDmMessagesTableReady(client)) {
 				await client.query(

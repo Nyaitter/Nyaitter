@@ -4601,7 +4601,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._serializeGroupDm(dm, dm.host_id);
 	}
 
-	async editGroupDmMessage(dmId, messageId, userId, content) {
+	async editGroupDmMessage(dmId, messageId, userId, content, e2e = null) {
 		const dm = this.groupDms.get(Number(dmId));
 		if (!dm) return { error: 'not_found' };
 		if (!dm.member.map(Number).includes(Number(userId))) return { error: 'forbidden' };
@@ -4610,8 +4610,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const index = (dm.post || []).findIndex((item) => String(item.id) === String(messageId));
 		if (index < 0) return { error: 'not_found' };
 		const message = dm.post[index];
-		if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
-		dm.post[index] = { ...message, content, edited_at: new Date().toISOString() };
+		if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.deleted || message.deleted_at) return { error: 'forbidden' };
+		// 暗号化メッセージは封筒の差し替えだけ、平文は本文の差し替えだけ認める。
+		if (Boolean(message.e2e) !== Boolean(e2e)) return { error: 'forbidden' };
+		dm.post[index] = e2e
+			? { ...message, content: '', e2e, edited_at: new Date().toISOString() }
+			: { ...message, content, edited_at: new Date().toISOString() };
 		dm.state_version = (dm.state_version ?? 0) + 1;
 		return { message: dm.post[index], member: dm.member.filter((id) => accepted.map(Number).includes(Number(id))) };
 	}

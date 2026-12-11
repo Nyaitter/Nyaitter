@@ -2913,9 +2913,9 @@ class D1Adapter extends DatabaseAdapter {
 		return serializeGroupDm(dm, dm?.host_id ?? dm?.hostId);
 	}
 
-	async editGroupDmMessage(dmId, messageId, userId, content) {
+	async editGroupDmMessage(dmId, messageId, userId, content, e2e = null) {
 		return this._write(`/group-dms/${encodeURIComponent(String(dmId))}/edit-message`, {
-			messageId: String(messageId), userId: requireId(userId, 'userId'), content,
+			messageId: String(messageId), userId: requireId(userId, 'userId'), content, ...(e2e ? { e2e } : {}),
 		});
 	}
 

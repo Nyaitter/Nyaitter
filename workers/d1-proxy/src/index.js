@@ -6122,7 +6122,7 @@ export default {
 
 			if (method === 'POST' && pathname.match(/^\/group-dms\/([^/]+)\/edit-message$/)) {
 				const dmId = decodeURIComponent(pathname.split('/')[2]);
-				const { messageId, userId, content } = await request.json();
+				const { messageId, userId, content, e2e } = await request.json();
 				for (let attempt = 0; attempt < 20; attempt++) {
 					const row = await db.prepare('SELECT * FROM group_dms WHERE id = ?').bind(dmId).first();
 					if (!row) return json({ error: 'not_found' });
@@ -6135,8 +6135,11 @@ export default {
 					const index = posts.findIndex((item) => String(item.id) === String(messageId));
 					if (index < 0) return json({ error: 'not_found' });
 					const message = posts[index];
-					if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return json({ error: 'forbidden' });
-					posts[index] = { ...message, content, edited_at: new Date().toISOString() };
+					if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.deleted || message.deleted_at) return json({ error: 'forbidden' });
+					if (Boolean(message.e2e) !== Boolean(e2e)) return json({ error: 'forbidden' });
+					posts[index] = e2e
+						? { ...message, content: '', e2e, edited_at: new Date().toISOString() }
+						: { ...message, content, edited_at: new Date().toISOString() };
 					const result = await db.prepare('UPDATE group_dms SET post = ? WHERE id = ? AND post = ? AND member = ? AND unread IS ?').bind(JSON.stringify(posts), dmId, row.post, row.member, row.unread).run();
 					if (result.meta.changes) return json({ message: posts[index], member: member.filter((id) => accepted.map(Number).includes(Number(id))) });
 				}

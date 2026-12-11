@@ -490,6 +490,26 @@ function validatedDmAttachments(message, userId) {
 	return normalized;
 }
 
+function validatedDmE2eEnvelope(e2e) {
+	if (!config.dm.e2eEnabled) {
+		throw new Error('DM E2E encryption is temporarily disabled');
+	}
+	if (!e2e || typeof e2e !== 'object' || Array.isArray(e2e) || e2e.v !== 2) {
+		throw new Error('Unsupported E2E format');
+	}
+	if (!Number.isInteger(e2e.kv) || e2e.kv < 1) {
+		throw new Error('Invalid E2E key version');
+	}
+	if (!isBase64UrlValue(e2e.iv, 8, 64)) {
+		throw new Error('Invalid E2E iv');
+	}
+	if (typeof e2e.data !== 'string' || e2e.data.length === 0
+		|| !isWithinRange(e2e.data.length, config.limits.dmE2eCiphertextLength)) {
+		throw new Error(lengthError('E2E ciphertext', config.limits.dmE2eCiphertextLength));
+	}
+	return { v: 2, kv: e2e.kv, iv: e2e.iv, data: e2e.data };
+}
+
 function normalizeClientMessage(message, userId) {
 	if (!message || typeof message !== 'object') {
 		throw new Error('message is required');
@@ -506,26 +526,10 @@ function normalizeClientMessage(message, userId) {
 
 	// E2E暗号化メッセージ
 	if (message.e2e && typeof message.e2e === 'object') {
-		if (!config.dm.e2eEnabled) {
-			throw new Error('DM E2E encryption is temporarily disabled');
-		}
 		if (content) {
 			throw new Error('E2E messages must not contain plaintext content');
 		}
-		const e2e = message.e2e;
-		if (e2e.v !== 2) {
-			throw new Error('Unsupported E2E format');
-		}
-		if (!Number.isInteger(e2e.kv) || e2e.kv < 1) {
-			throw new Error('Invalid E2E key version');
-		}
-		if (!isBase64UrlValue(e2e.iv, 8, 64)) {
-			throw new Error('Invalid E2E iv');
-		}
-		if (typeof e2e.data !== 'string' || e2e.data.length === 0
-			|| !isWithinRange(e2e.data.length, config.limits.dmE2eCiphertextLength)) {
-			throw new Error(lengthError('E2E ciphertext', config.limits.dmE2eCiphertextLength));
-		}
+		const e2e = validatedDmE2eEnvelope(message.e2e);
 		// 暗号化メッセージの添付も同じ会話鍵で暗号化されたものだけを受け付ける。
 		for (const attachment of attachments || []) {
 			if (!attachment.e2e || attachment.e2e.kv !== e2e.kv) {
@@ -538,7 +542,7 @@ function normalizeClientMessage(message, userId) {
 			type: 'user',
 			userid: userId,
 			content: '',
-			e2e: { v: 2, kv: e2e.kv, iv: e2e.iv, data: e2e.data },
+			e2e,
 			...(message.reply_to !== undefined ? { reply_to: message.reply_to } : {}),
 			...(attachments !== undefined ? { attachments } : {}),
 		};
@@ -681,7 +685,7 @@ function validateMessageHistoryUpdate(existingMessages, requestedMessages, userI
 		if (message.type !== 'user') {
 			throw new Error('You can only edit your own messages');
 		}
-		// 暗号化メッセージは単一編集（PATCH）でも変更できないため、履歴更新でも暗号文の差し替えを認めない。
+		// 暗号化メッセージの編集は単一編集（PATCH）だけ認める。履歴更新での暗号文の差し替えは認めない。
 		if ((original.e2e !== undefined || message.e2e !== undefined)
 			&& JSON.stringify(canonicalDmValue(message.e2e ?? null)) !== JSON.stringify(canonicalDmValue(original.e2e ?? null))) {
 			throw new Error('E2E messages cannot be edited');
@@ -2147,23 +2151,46 @@ router.patch({
 	const { dmId, messageId } = req.params;
 	const userId = Number(req.user.id);
 	const content = req.body?.content;
-	if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
+	// 暗号化メッセージの編集は新しい封筒で受け付ける。平文への格下げはしない。
+	let e2e = null;
+	if (req.body?.e2e !== undefined) {
+		if (content !== undefined && content !== '') {
+			return res.status(400).json({ error: 'E2E messages must not contain plaintext content' });
+		}
+		try {
+			e2e = validatedDmE2eEnvelope(req.body.e2e);
+		} catch (error) {
+			return res.status(400).json({ error: error.message || 'Invalid E2E message' });
+		}
+	} else if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		return res.status(400).json({ error: lengthError('DM content', config.limits.dmContentLength) });
 	}
 	try {
+		let dmForCheck = null;
 		// 世代が渡された場合は履歴PUTと同様に照合する（アダプタ側の行ロック/CASと併せて競合を防ぐ）。
 		if (req.body?.state_version !== undefined) {
 			if (typeof req.body.state_version !== 'string' || !/^(0|[1-9]\d{0,14})$/.test(req.body.state_version)) {
 				return res.status(400).json({ error: 'Invalid state_version' });
 			}
-			const dmForCheck = await getDmMeta(db, dmId);
+			dmForCheck = await getDmMeta(db, dmId);
 			if (!dmForCheck) return res.status(404).json({ error: 'Message or DM not found' });
 			if (dmForCheck.state_version == null) return res.status(503).json({ error: 'DM version checking is unavailable' });
 			if (String(dmForCheck.state_version) !== req.body.state_version) {
 				return res.status(409).json({ error: 'DM changed; reload and retry' });
 			}
 		}
-		const result = await db.editGroupDmMessage(dmId, messageId, userId, content.trim());
+		if (e2e) {
+			// 送信と同じく、現在の会話鍵で全メンバー宛てに暗号化されたものだけ受け付ける。
+			dmForCheck = dmForCheck || await getDmMeta(db, dmId);
+			if (!dmForCheck) return res.status(404).json({ error: 'Message or DM not found' });
+			const keyState = await db.getDmConversationKeyCurrent(dmId);
+			const keyMemberIds = new Set((keyState.member_ids || []).map(Number));
+			if (e2e.kv !== keyState.current_version
+				|| (dmForCheck.member || []).some((memberId) => !keyMemberIds.has(Number(memberId)))) {
+				return res.status(400).json({ error: 'E2E message must use the current conversation key' });
+			}
+		}
+		const result = await db.editGroupDmMessage(dmId, messageId, userId, e2e ? '' : content.trim(), e2e);
 		if (!result || result.error) {
 			if (result?.error === 'not_found') return res.status(404).json({ error: 'Message or DM not found' });
 			if (result?.error === 'forbidden') return res.status(403).json({ error: 'Forbidden' });

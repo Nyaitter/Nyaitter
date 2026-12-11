@@ -613,7 +613,7 @@ class DatabaseAdapter {
 		throw new Error('appendToGroupDm() must be implemented');
 	}
 
-	async editGroupDmMessage(dmId, messageId, userId, content) {
+	async editGroupDmMessage(dmId, messageId, userId, content, e2e = null) {
 		throw new Error('editGroupDmMessage() must be implemented');
 	}
 
