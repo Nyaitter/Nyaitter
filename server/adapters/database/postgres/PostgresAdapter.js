@@ -6101,46 +6101,124 @@ class PostgresAdapter extends DatabaseAdapter {
 				)
 				${outerFromTopIds}
 			`;
-			// 深い位置では、著者ごとに必要な分だけを集める。集めた分で
-			// 足りるかは、境界より新しい投稿が著者ごとの上限を超える
-			// 著者がいないことで確かめ、超える著者がいれば上限を広げる。
-			if (!pagingCondition && authorIds.length >= 50 && rangeLimit >= 2048 && rangeLimit <= 65536) {
-				let perAuthor = Math.ceil((rangeLimit / authorIds.length) * 1.5) + 8;
+			// 深い位置と著者が多い場合は、著者ごとに必要な分だけを集める。
+			// 集めた分で足りるかは、境界より新しい投稿が著者ごとの上限を
+			// 超える著者がいないことで確かめる。超える著者がいれば、その
+			// 著者の境界より新しい分だけを追加で集めて合わせる。集めた分と
+			// 追加分以外は境界より新しくならないため、取得範囲は変わらない。
+			const tryBounded = async (hotExtra) => {
+				let perAuthor = hotExtra
+					? Math.max(1, Math.ceil((rangeLimit / authorIds.length) * 1.5))
+					: Math.ceil((rangeLimit / authorIds.length) * 1.5) + 8;
 				while (perAuthor < rangeLimit
 					&& authorIds.length * perAuthor <= rangeLimit * 4 + 50000) {
+					const boundedSelect = `
+						SELECT p.id, p.created_at
+						FROM unnest($1::int[]) AS a(author_id)
+						JOIN LATERAL (
+							SELECT id, created_at FROM posts
+							WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+							  ${pagingCondition}
+							ORDER BY created_at DESC, id DESC LIMIT ${perAuthor}
+						) p ON TRUE`;
 					const boundedQuery = `
 						WITH top_ids AS (
-							SELECT p.id, p.created_at
-							FROM unnest($1::int[]) AS a(author_id)
-							JOIN LATERAL (
-								SELECT id, created_at FROM posts
-								WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
-								ORDER BY created_at DESC, id DESC LIMIT ${perAuthor}
-							) p ON TRUE
+							${boundedSelect}
 							ORDER BY p.created_at DESC, p.id DESC LIMIT ${pageLimit}${offsetClause}
 						)
 						${outerFromTopIds}
 					`;
 					const bounded = await this.pool.query(boundedQuery, values);
-					if (bounded.rows.length < pageLimit) break;
+					if (bounded.rows.length < pageLimit) return null;
 					const cutoff = bounded.rows[bounded.rows.length - 1];
+					// 先頭から引く場合は、境界より新しい分に現れる著者だけが
+					// 上限を超え得るため、確認はその著者に限る。
+					const hotCandidateIds = (!offsetClause || normalizedOffset === 0)
+						? [...new Set(bounded.rows.slice(0, -1).map((row) => Number(row.user_id)))]
+						: authorIds;
+					const hotValues = pagingCondition
+						? [hotCandidateIds, ...values.slice(1), cutoff.created_at, cutoff.id]
+						: [hotCandidateIds, cutoff.created_at, cutoff.id];
+					const cutoffIdx = hotValues.length - 1;
 					const { rows: hotRows } = await this.pool.query(
-						`SELECT a.author_id
+						`SELECT a.author_id, x.n
 						 FROM unnest($1::int[]) AS a(author_id)
 						 JOIN LATERAL (
 							SELECT count(*)::int AS n FROM posts
 							WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
-							  AND (created_at, id) > ($2, $3)
-						 ) x ON x.n > ${perAuthor}
-						 LIMIT 1`,
-						[authorIds, cutoff.created_at, cutoff.id],
+							  ${pagingCondition}
+							  AND (created_at, id) > ($${cutoffIdx}, $${cutoffIdx + 1})
+						 ) x ON x.n > ${perAuthor}${hotExtra ? '' : ' LIMIT 1'}`,
+						hotValues,
 					);
-					if (hotRows.length === 0) {
-						rows = bounded.rows;
-						break;
+					if (hotRows.length === 0) return bounded.rows;
+					if (!hotExtra) {
+						perAuthor *= 2;
+						continue;
 					}
-					perAuthor *= 2;
+					const extraTotal = hotRows.reduce((sum, row) => sum + (Number(row.n) - perAuthor), 0);
+					if (extraTotal > rangeLimit * 2 + 10000) {
+						perAuthor *= 2;
+						continue;
+					}
+					const hotIds = hotRows.map((row) => Number(row.author_id));
+					const maxExtra = Math.max(...hotRows.map((row) => Number(row.n)));
+					if (!offsetClause || normalizedOffset === 0) {
+						// 取得範囲は集めた先頭分と追加分のどちらかに入るため、
+						// 追加分だけを引いて合わせれば足りる。
+						const extraValues = pagingCondition
+							? [hotIds, ...values.slice(1), cutoff.created_at, cutoff.id]
+							: [hotIds, cutoff.created_at, cutoff.id];
+						const extraCutoffIdx = extraValues.length - 1;
+						const { rows: extraRows } = await this.pool.query(
+							`WITH top_ids AS (
+								SELECT p.id, p.created_at
+								FROM unnest($1::int[]) AS a(author_id)
+								JOIN LATERAL (
+									SELECT id, created_at FROM posts
+									WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+									  ${pagingCondition}
+									  AND (created_at, id) > ($${extraCutoffIdx}, $${extraCutoffIdx + 1})
+									ORDER BY created_at DESC, id DESC LIMIT ${maxExtra} OFFSET ${perAuthor}
+								) p ON TRUE
+							)
+							${outerFromTopIds}`,
+							extraValues,
+						);
+						return [...bounded.rows, ...extraRows]
+							.sort((a, b) => (new Date(b.created_at) - new Date(a.created_at)) || (Number(b.id) - Number(a.id)))
+							.slice(0, pageLimit);
+					}
+					const combinedValues = [...values, hotIds, cutoff.created_at, cutoff.id];
+					const hotIdx = combinedValues.length - 2;
+					const combinedCutoffIdx = combinedValues.length - 1;
+					const combinedQuery = `
+						WITH top_ids AS (
+							SELECT id, created_at FROM (
+								${boundedSelect}
+								UNION ALL
+								SELECT p.id, p.created_at
+								FROM unnest($${hotIdx}::int[]) AS a(author_id)
+								JOIN LATERAL (
+									SELECT id, created_at FROM posts
+									WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+									  ${pagingCondition}
+									  AND (created_at, id) > ($${combinedCutoffIdx}, $${combinedCutoffIdx + 1})
+									ORDER BY created_at DESC, id DESC LIMIT ${maxExtra} OFFSET ${perAuthor}
+								) p ON TRUE
+							) merged
+							ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+						)
+						${outerFromTopIds}
+					`;
+					const combined = await this.pool.query(combinedQuery, combinedValues);
+					return combined.rows;
 				}
+				return null;
+			};
+			const manyAuthors = authorIds.length >= 50;
+			if (!pagingCondition && authorIds.length >= 50 && rangeLimit >= 2048 && rangeLimit <= 65536) {
+				rows = await tryBounded(false);
 			}
 			if (rows) {
 				// 上の取得で確定している。
@@ -6157,7 +6235,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				const depthBucket = rangeLimit <= 64 ? 0 : rangeLimit <= 512 ? 1 : 2;
 				const remembered = this._followingScanPlanCache.get(scanPlanKey);
 				if (remembered && remembered.expiresAt > Date.now() && depthBucket >= remembered.minBucket) {
-					({ rows } = await this.pool.query(lateralQuery, values));
+					rows = manyAuthors ? await tryBounded(true) : null;
+					if (!rows) ({ rows } = await this.pool.query(lateralQuery, values));
 				} else {
 					const scanQuery = `
 						WITH top_ids AS (
@@ -6170,7 +6249,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					`;
 					try {
 						rows = await this._withTransaction(async (client) => {
-							await client.query(`SET LOCAL statement_timeout = '${Math.min(500, 30 + rangeLimit)}ms'`);
+							await client.query(`SET LOCAL statement_timeout = '${Math.min(500, 30 + rangeLimit + Math.floor(authorIds.length / 20))}ms'`);
 							const result = await client.query(scanQuery, values);
 							return result.rows;
 						});
@@ -6187,7 +6266,8 @@ class PostgresAdapter extends DatabaseAdapter {
 							minBucket,
 							expiresAt: Date.now() + 600000,
 						});
-						({ rows } = await this.pool.query(lateralQuery, values));
+						rows = manyAuthors ? await tryBounded(true) : null;
+						if (!rows) ({ rows } = await this.pool.query(lateralQuery, values));
 					}
 				}
 			}
@@ -8162,11 +8242,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				let cursor = null;
 				let proven = false;
 				let maxScore = -Infinity;
+				let batchStep = 256;
 				while (scored.length < scanCap) {
 					// 取得範囲までは必ず辿るため、深い取得では1回の取得を
-					// 大きくして往復を減らす。範囲を超えた分は小刻みに辿り、
+					// 大きくして往復を減らす。範囲を超えた分は少しずつ広げ、
 					// 証明で止まれる位置を大きく行き過ぎない。
-					const batchSize = Math.min(8192, Math.max(256, want - scored.length));
+					const batchSize = Math.min(8192, Math.max(batchStep, want - scored.length));
+					batchStep = Math.min(8192, batchStep * 2);
 					const values = [parentId, batchSize];
 					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
 					let cursorSql = '';
@@ -8193,9 +8275,29 @@ class PostgresAdapter extends DatabaseAdapter {
 					const last = batch[batch.length - 1];
 					cursor = { sum: Number(last.impression_sum) || 0, createdAt: last.created_at, id: Number(last.id) };
 					if (batch.length < batchSize) { proven = true; break; }
-					if (scored.length >= want && cursor.sum / 3 + maxBonus < maxScore) {
+					const bound = cursor.sum / 3 + maxBonus;
+					if (scored.length >= want && bound <= maxScore + 1e-9) {
 						const scores = scored.map((row) => row.related_score).sort((x, y) => y - x);
-						if (cursor.sum / 3 + maxBonus < scores[want - 1] - 1e-9) { proven = true; break; }
+						const threshold = scores[want - 1];
+						if (bound < threshold - 1e-9) { proven = true; break; }
+						if (bound <= threshold + 1e-9) {
+							// 残りが上限と同点になるのは、共通分が最大で関与数が
+							// 現在位置と同じ場合だけである。その場合、残りは
+							// 現在位置より新しくならないため、同点で現在位置より
+							// 新しい分と上限を超える分で取得範囲が埋まれば止められる。
+							const cursorTime = new Date(cursor.createdAt).getTime();
+							let preceding = 0;
+							for (const row of scored) {
+								if (row.related_score > threshold + 1e-9
+									|| (row.related_score >= threshold - 1e-9
+										&& (row.related_time > cursorTime
+											|| (row.related_time === cursorTime && Number(row.id) > cursor.id)))) {
+									preceding += 1;
+									if (preceding >= want) break;
+								}
+							}
+							if (preceding >= want) { proven = true; break; }
+						}
 					}
 				}
 				if (proven) {
@@ -11984,30 +12086,36 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// ==================== Rankings ====================
 
+	// ランキングの集計は、まず対象テーブルだけを利用者ごとに集計し、
+	// 利用者一覧との結合は集計後にする。先に結合すると投稿・フォロー
+	// 全件に利用者行の照合が付いて集計が重くなる。
+	_rankingPerUserSql(type) {
+		const perUserByType = {
+			followers: 'SELECT following_id AS user_id, COUNT(*)::int AS cnt FROM follows GROUP BY following_id',
+			posts: 'SELECT user_id, COUNT(*)::int AS cnt FROM posts GROUP BY user_id',
+			likes: 'SELECT user_id, COALESCE(SUM(like_count), 0)::int AS cnt FROM posts GROUP BY user_id',
+			stars: 'SELECT user_id, COALESCE(SUM(star_count), 0)::int AS cnt FROM posts GROUP BY user_id',
+		};
+		return perUserByType[type] || null;
+	}
+
 	async getRanking(type, limit = 50) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
-		// いいね・スターは投稿のカウンタ列の合計で集計する。反応テーブルとの
-		// 結合は投稿数でなく反応数に比例して重くなるため使わない。
-		const countByType = {
-			followers: 'COUNT(f.follower_id)',
-			posts: 'COUNT(p.id)',
-			likes: 'COALESCE(SUM(p.like_count), 0)',
-			stars: 'COALESCE(SUM(p.star_count), 0)',
-		};
-		const joinsByType = {
-			followers: 'LEFT JOIN follows f ON f.following_id = u.id',
-			posts: 'LEFT JOIN posts p ON p.user_id = u.id',
-			likes: 'LEFT JOIN posts p ON p.user_id = u.id',
-			stars: 'LEFT JOIN posts p ON p.user_id = u.id',
-		};
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
 		if (!metricField) throw new Error('Invalid ranking type');
 		const { rows } = await this.pool.query(
-			`SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data, ${countByType[type]}::int AS ${metricField}
-			 FROM users u ${joinsByType[type]}
-			 GROUP BY u.id
-			 ORDER BY ${metricField} DESC, u.id ASC
-			 LIMIT $1`,
+			`WITH per_user AS (${this._rankingPerUserSql(type)}),
+			top AS (
+				SELECT u.id AS user_id, COALESCE(pu.cnt, 0) AS cnt
+				FROM users u
+				LEFT JOIN per_user pu ON pu.user_id = u.id
+				ORDER BY cnt DESC, u.id ASC
+				LIMIT $1
+			)
+			SELECT t.user_id, u.name, u.scid, u.handle_id, u.icon_data, t.cnt AS ${metricField}
+			FROM top t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.cnt DESC, t.user_id ASC`,
 			[safeLimit],
 		);
 		return rows.map((r) => ({
@@ -12021,29 +12129,19 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getUserRanking(type, userId) {
-		const countByType = {
-			followers: 'COUNT(f.follower_id)',
-			posts: 'COUNT(p.id)',
-			likes: 'COALESCE(SUM(p.like_count), 0)',
-			stars: 'COALESCE(SUM(p.star_count), 0)',
-		};
-		const joinsByType = {
-			followers: 'LEFT JOIN follows f ON f.following_id = u.id',
-			posts: 'LEFT JOIN posts p ON p.user_id = u.id',
-			likes: 'LEFT JOIN posts p ON p.user_id = u.id',
-			stars: 'LEFT JOIN posts p ON p.user_id = u.id',
-		};
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];
 		if (!metricField) throw new Error('Invalid ranking type');
 		const { rows } = await this.pool.query(
-			`WITH per_user AS (
-				SELECT u.id, ${countByType[type]}::int AS cnt
-				FROM users u ${joinsByType[type]}
-				GROUP BY u.id
-			), ranked AS (
-				SELECT id, cnt, ROW_NUMBER() OVER (ORDER BY cnt DESC, id ASC) AS rank FROM per_user
+			`WITH per_user AS (${this._rankingPerUserSql(type)}),
+			scored AS (
+				SELECT u.id, COALESCE(pu.cnt, 0) AS cnt
+				FROM users u
+				LEFT JOIN per_user pu ON pu.user_id = u.id
 			)
-			SELECT rank, cnt FROM ranked WHERE id = $1`,
+			SELECT cnt,
+				(SELECT COUNT(*)::int FROM scored s
+				 WHERE s.cnt > scored.cnt OR (s.cnt = scored.cnt AND s.id < scored.id)) + 1 AS rank
+			FROM scored WHERE id = $1`,
 			[Number(userId)],
 		);
 		if (!rows[0]) return { rank: null, [metricField]: 0 };

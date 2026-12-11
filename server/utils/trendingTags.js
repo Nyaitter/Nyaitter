@@ -258,6 +258,8 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		// bigram の出現頻度。候補を引くときは珍しい bigram から引く。
 		const bigramFreq = [new Map(), new Map()];
 		const infos = sorted.map(([tag]) => buildTagInfo(tag, tagInfoCache));
+		// 候補を引く順序は出現頻度で決まるため、一覧の最初に並べておく。
+		const probeOrders = new Array(infos.length);
 		if (useIndex) {
 			for (const info of infos) {
 				const freq = bigramFreq[info.isHashtag ? 1 : 0];
@@ -265,7 +267,15 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 					freq.set(bigram, (freq.get(bigram) || 0) + 1);
 				}
 			}
+			for (let i = 0; i < infos.length; i++) {
+				const info = infos[i];
+				const freq = bigramFreq[info.isHashtag ? 1 : 0];
+				probeOrders[i] = info.distinctBigrams.slice()
+					.sort((a, b) => (freq.get(a) || 0) - (freq.get(b) || 0));
+			}
 		}
+		const clusterInfos = [];
+		const clusterLens = [];
 		const addToIndex = (clusterIndex, info) => {
 			const side = info.isHashtag ? 1 : 0;
 			if (info.bigrams.length === 0) {
@@ -282,7 +292,8 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		const boundMinByLen = new Map();
 		const minSharedByPair = new Map();
 		const minShared = (len1, len2) => {
-			const key = len1 * 1048576 + len2;
+			if (len1 >= 256 || len2 >= 256) return minSharedBigrams(len1, len2, threshold);
+			const key = len1 * 256 + len2;
 			let value = minSharedByPair.get(key);
 			if (value === undefined) {
 				value = minSharedBigrams(len1, len2, threshold);
@@ -312,11 +323,7 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				}
 				const need = boundMin - (info.bigrams.length - distinct.length);
 				const probeCount = need <= 1 ? distinct.length : Math.max(1, distinct.length - need + 1);
-				let probes = distinct;
-				if (probeCount < distinct.length) {
-					const freq = bigramFreq[side];
-					probes = distinct.slice().sort((a, b) => (freq.get(a) || 0) - (freq.get(b) || 0));
-				}
+				const probes = probeOrders[entryIndex];
 				const mark = entryIndex + 1;
 				candidateIndexes = [];
 				for (let i = 0; i < probeCount; i++) {
@@ -325,9 +332,18 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 					for (const clusterIndex of entries) {
 						if (seenStamp[clusterIndex] === mark) continue;
 						seenStamp[clusterIndex] = mark;
-						const repInfo = clusters[clusterIndex].info;
+						// 長さの上限で類似度が閾値を超えない組は、共通部分を
+						// 数える前に除く。
+						const repLen = clusterLens[clusterIndex];
+						const minLen = repLen < info.len ? repLen : info.len;
+						const maxLen = repLen < info.len ? info.len : repLen;
+						if (minLen / maxLen <= threshold
+							&& (minLen < 2 || (2 * (minLen - 1)) / ((repLen - 1) + (info.len - 1)) <= threshold)) {
+							continue;
+						}
+						const repInfo = clusterInfos[clusterIndex];
 						if (sortedBigramIntersectionAtLeast(repInfo.bigrams, info.bigrams,
-							minShared(repInfo.len, info.len))) {
+							minShared(repLen, info.len))) {
 							candidateIndexes.push(clusterIndex);
 						}
 					}
@@ -354,6 +370,8 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 			}
 			if (!merged) {
 				clusters.push({ representative: tag, info, users: new Set(users) });
+				clusterInfos.push(info);
+				clusterLens.push(info.len);
 				if (useIndex) addToIndex(clusters.length - 1, info);
 			}
 		}

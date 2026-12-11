@@ -10,7 +10,7 @@ const PostgresAdapter = require('./postgres/PostgresAdapter');
 
 function timelineAdapter({ authorCount, scanFails = false }) {
   const adapter = new PostgresAdapter({});
-  const state = { scanSelects: 0, lateralSelects: 0, timeouts: [] };
+  const state = { scanSelects: 0, lateralSelects: 0, boundedSelects: 0, timeouts: [] };
   const postRow = {
     id: 11, user_id: 2, content: '本文', view_content: '本文', attachments: [],
     tags: [], genres: [], created_at: '2026-01-01T00:00:00.000Z',
@@ -39,7 +39,20 @@ function timelineAdapter({ authorCount, scanFails = false }) {
       if (sql.includes('FROM follows')) {
         return { rows: Array.from({ length: authorCount }, (_, i) => ({ author_id: i + 2 })) };
       }
+      if (sql.includes('count(*)::int AS n')) return { rows: [] };
       if (sql.includes('JOIN LATERAL')) {
+        // 著者ごとの上限が取得範囲より小さいものが上限付き取得。
+        if (/LIMIT (?:[1-9]|\d{2})\n/.test(sql) && !sql.includes('LIMIT 31\n')) {
+          state.boundedSelects += 1;
+          return {
+            rows: Array.from({ length: 31 }, (_, i) => ({
+              ...postRow,
+              id: 100 - i,
+              user_id: i + 2,
+              created_at: new Date(Date.UTC(2026, 0, 1) - i * 60000).toISOString(),
+            })),
+          };
+        }
         state.lateralSelects += 1;
         return { rows: [postRow] };
       }
@@ -59,12 +72,13 @@ test('フォロー中タイムラインは著者が多い場合に走査で取�
   assert.equal(state.timeouts.length, 1);
 });
 
-test('フォロー中タイムラインの走査が制限時間を超えたら著者ごとの取得へ切り替える', async () => {
+test('フォロー中タイムラインの走査が制限時間を超えたら著者ごとの上限付き取得へ切り替える', async () => {
   const { adapter, state } = timelineAdapter({ authorCount: 300, scanFails: true });
   const result = await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30 });
-  assert.deepEqual(result.ids, [11]);
+  assert.equal(result.ids.length, 30);
   assert.equal(state.scanSelects, 1);
-  assert.equal(state.lateralSelects, 1);
+  assert.equal(state.boundedSelects, 1);
+  assert.equal(state.lateralSelects, 0);
 });
 
 test('フォロー中タイムラインは著者が少ない場合に著者ごとに取得する', async () => {
@@ -214,9 +228,10 @@ test('フォロー中タイムラインは走査が制限時間を超えた閲�
   const { adapter, state } = timelineAdapter({ authorCount: 300, scanFails: true });
   await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30 });
   const second = await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30, offset: 1000 });
-  assert.deepEqual(second.ids, [11]);
+  assert.equal(second.ids.length, 30);
   assert.equal(state.scanSelects, 1);
-  assert.equal(state.lateralSelects, 2);
+  assert.equal(state.boundedSelects, 2);
+  assert.equal(state.lateralSelects, 0);
   // 別の閲覧者は走査から試す
   await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1001, limit: 30 });
   assert.equal(state.scanSelects, 2);
@@ -370,7 +385,7 @@ test('関連順の返信は関与数の降順に辿り、残りが入り得な�
   assert.equal(state.fullQueries, 0);
 });
 
-test('関連順の返信は絞り切れない場合に全返信の採点へ戻る', async () => {
+test('関連順の返信は同点が多くても現在位置より新しい分で止める', async () => {
   const replies = Array.from({ length: 9000 }, (_, i) => ({
     id: i + 1,
     created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
@@ -381,7 +396,8 @@ test('関連順の返信は絞り切れない場合に全返信の採点へ戻�
   const result = await adapter.getReplyPostIds(42, 50, 0, { order: 'related' });
   assert.deepEqual(result.ids, byScore.slice(0, 50).map((row) => row.id));
   assert.equal(result.has_more, true);
-  assert.equal(state.fullQueries, 1);
+  assert.equal(state.batchQueries, 1);
+  assert.equal(state.fullQueries, 0);
 });
 
 test('関連順の返信は共通タグとジャンルが無ければ関与数の降順で引く', async () => {
