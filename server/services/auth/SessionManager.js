@@ -63,6 +63,12 @@ class SessionManager {
     }
   }
 
+  // アダプタを直接呼んでセッションを失効させた経路も、失効を保持している
+  // 側へ知らせる。知らせないと失効済みセッションがしばらく使える形で残る。
+  static notifySessionsInvalidated() {
+    SessionManager._notifyInvalidate(null);
+  }
+
   async invalidateSession(_userId, token) {
     if (!this.db || !this.db.invalidateSession || !token) return false;
     const tokenHash = hashSessionToken(token);

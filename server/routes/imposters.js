@@ -7,6 +7,7 @@ const { requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
 const { serializeUserBrief, invalidateUserBriefCache } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
+const SessionManager = require('../services/auth/SessionManager');
 const {
   normalizeUserId,
   normalizeRole,
@@ -260,6 +261,7 @@ router.delete({
         // 外しただけでは残る。残りの操作者は切り替え直せば戻れる。
         req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member removed');
         await db.invalidateAllSessions(imposter.id);
+        SessionManager.notifySessionsInvalidated();
       }
       await attachDisplayRanks(db, [updated]);
       res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
@@ -295,6 +297,7 @@ router.delete({
       const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
       req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter account deletion');
       await db.invalidateAllSessions(imposter.id);
+      SessionManager.notifySessionsInvalidated();
       const deleted = await db.deleteAccount(imposter.id);
       if (!deleted) throw new Error('Imposter account deletion did not complete');
       invalidateUserBriefCache(imposter.id);

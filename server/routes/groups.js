@@ -697,6 +697,12 @@ router.post({
     if (freshGroup.visibility === 'invite' || freshGroup.visibility === 'open_invite') {
       const requests = await db.getGroupJoinRequests({ groupId: group.id, userId: req.user.id, status: 'pending', limit: 1 });
       if (requests.length > 0) return res.status(409).json({ error: '参加申請はすでに送信されています。' });
+      // 招待と同じく、保留中の申請の総量にも上限を置く。上限位置の1件だけを引く。
+      const pendingCap = Number(config.limits?.groupMaxPendingJoinRequests) || 1000;
+      const probe = await db.getGroupJoinRequests({
+        groupId: group.id, status: 'pending', limit: 1, offset: pendingCap - 1,
+      });
+      if (probe.length > 0) return res.status(409).json({ error: '保留中の参加申請の上限に達しました。' });
       const request = await db.createGroupJoinRequest({ id: crypto.randomUUID(), groupId: group.id, userId: req.user.id, status: 'pending' });
       const recipientIds = (await listGroupInvitePermissionUserIds(db, group))
         .filter((userId) => userId !== Number(req.user.id));

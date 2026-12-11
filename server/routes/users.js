@@ -26,6 +26,7 @@ const { normalizeBlockList } = require('../utils/blockList');
 const { MAX_SCAN } = require('../utils/boundedUniqueList');
 const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
+const SessionManager = require('../services/auth/SessionManager');
 const {
 	createNotificationIfAllowed,
 } = require('../services/NotificationDeliveryService');
@@ -197,6 +198,7 @@ async function deleteOwnedImposterAccounts(req, db, storage, parentId) {
 			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account deletion');
 			const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
 			await db.invalidateAllSessions(imposter.id);
+			SessionManager.notifySessionsInvalidated();
 			const deleted = await db.deleteAccount(imposter.id);
 			if (!deleted) throw new Error(`Imposter account deletion did not complete: ${imposter.id}`);
 			invalidateUserBriefCache(imposter.id);
@@ -1731,9 +1733,11 @@ router.delete({
 			});
 			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member account deletion');
 			await db.invalidateAllSessions(imposter.id);
+			SessionManager.notifySessionsInvalidated();
 		}
 		const attachmentKeys = await db.getAccountAttachmentKeys(req.user.id);
 		await db.invalidateAllSessions(req.user.id);
+		SessionManager.notifySessionsInvalidated();
 		const deleted = await db.deleteAccount(req.user.id);
 		if (!deleted) throw new Error('Account deletion did not complete');
 		invalidateUserBriefCache(req.user.id);

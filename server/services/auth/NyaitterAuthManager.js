@@ -7,6 +7,7 @@ const config = require('../../config');
 const { getPublicUrl } = require('../../utils/nyaitterAddress');
 const { createKeyedLock } = require('../../utils/keyedLock');
 const { MAX_SCAN } = require('../../utils/boundedUniqueList');
+const { claimLastUsedWrite } = require('../../utils/lastUsedWriteThrottle');
 
 const DATA_DIR = path.resolve(__dirname, '../../data');
 const PENDING_STORE_FILE = path.join(DATA_DIR, 'nyaitter-auth-pending.json');
@@ -759,7 +760,8 @@ class NyaitterAuthManager {
     const record = await db.getAuthorizedAppByAccessTokenId(accessTokenId);
     if (!record || record.accessTokenHash !== tokenHash) return null;
 
-    if (typeof db.updateAuthorizedAppLastUsed === 'function') {
+    if (typeof db.updateAuthorizedAppLastUsed === 'function'
+      && claimLastUsedWrite(`authorized-app:${record.id}`, record.lastUsedAt)) {
       void db.updateAuthorizedAppLastUsed(record.id).catch(() => {});
     }
 

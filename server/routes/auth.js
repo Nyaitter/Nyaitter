@@ -107,6 +107,7 @@ async function logoutOwnedImposters(req, db, parentUserId, warnLabel) {
   const results = await Promise.allSettled(ownedImposters.map(async (imposter) => {
     req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account logout');
     await db.invalidateAllSessions(imposter.id);
+    SessionManager.notifySessionsInvalidated();
   }));
   const failed = results.find((result) => result.status === 'rejected');
   if (failed) console.warn(warnLabel, failed.reason?.message);
@@ -228,6 +229,7 @@ async function createAuthenticatedSession(req, res, user, metadata) {
     const blocked = await db.getBlockedLoginIp(user.id, metadata.ipHash);
     if (blocked) {
       await db.invalidateSession(SessionManager.hashToken(session.token)).catch(() => {});
+      SessionManager.notifySessionsInvalidated();
       const error = new Error('この場所からのログインは恒久的にブロックされています。');
       error.status = 403;
       error.code = 'login_ip_blocked';
@@ -1003,6 +1005,7 @@ router.post({
             .filter((token) => typeof token === 'string' && token);
         }
         await db.invalidateSessionsByIp(user.id, metadata.ipHash);
+        SessionManager.notifySessionsInvalidated();
         for (const tokenHash of tokenHashes) {
           req.app.locals.realtime?.closeUserSession?.(user.id, tokenHash, 1012, 'Session revoked');
         }
@@ -1305,12 +1308,14 @@ router.delete({
   if (typeof db.invalidateUserSessionById === 'function') {
     targetToken = await db.invalidateUserSessionById(req.user.id, req.params.sessionId);
     if (!targetToken) return res.status(404).json({ error: 'セッションが見つかりません。' });
+    SessionManager.notifySessionsInvalidated();
   } else {
     const sessions = await db.getUserSessions(req.user.id);
     const target = sessions.find((session) => session.id === req.params.sessionId);
     if (!target) return res.status(404).json({ error: 'セッションが見つかりません。' });
     targetToken = target.token;
     await db.invalidateSession(targetToken);
+    SessionManager.notifySessionsInvalidated();
   }
 
   req.app.locals.realtime?.closeUserSession?.(req.user.id, targetToken, 1012, 'Session revoked');
@@ -1343,6 +1348,7 @@ router.post({
   let invalidated;
   if (typeof db.revokeUserSessionsBySessionId === 'function') {
     const result = await db.revokeUserSessionsBySessionId(req.user.id, req.params.sessionId);
+    SessionManager.notifySessionsInvalidated();
     if (!result.found) return res.status(404).json({ error: 'セッションが見つかりません。' });
     if (!result.ipHash) return res.status(409).json({ error: '旧セッションのため、このIPの信頼を取り消せません。' });
     affectedTokens = result.tokens;
@@ -1358,6 +1364,7 @@ router.post({
       .map((session) => session.token);
     revokedTrust = await db.revokeTrustedLoginIp(req.user.id, target.ipHash);
     invalidated = await db.invalidateSessionsByIp(req.user.id, target.ipHash);
+    SessionManager.notifySessionsInvalidated();
   }
   for (const affectedToken of affectedTokens) {
     req.app.locals.realtime?.closeUserSession?.(req.user.id, affectedToken, 1012, 'Session revoked');

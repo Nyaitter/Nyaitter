@@ -7,6 +7,7 @@ const {
 } = require('./LoginSecurityService');
 const { defaultRegistry } = require('./AuthProviderRegistry');
 const { createNotificationIfAllowed } = require('../NotificationDeliveryService');
+const SessionManager = require('./SessionManager');
 
 const RECOVERY_NOTIFICATION_MESSAGE = '不明な場所からアカウントアクセスの復旧依頼が届いています。心当たりがあれば承認し、心当たりがなければブロックしてください。';
 const RECOVERY_BLOCK_REASON = 'account_recovery_blocked';
@@ -384,6 +385,7 @@ class AccountRecoveryService {
             .filter((token) => typeof token === 'string' && token);
         }
         await db.invalidateSessionsByIp(request.userId, request.ipHash);
+        SessionManager.notifySessionsInvalidated();
         for (const tokenHash of tokenHashes) {
           this.realtime?.closeUserSession?.(request.userId, tokenHash, 1012, 'Session revoked');
         }
