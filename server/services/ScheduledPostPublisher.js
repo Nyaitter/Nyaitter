@@ -6,6 +6,8 @@ const { assertPostingUserWritable } = require('./auth/PostAsUserService');
 const { requireGroupPermission, hasPermission } = require('./GroupService');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
 const { publishNewTimelinePost, publishNewPostReply } = require('./PostActionProcessor');
+const { canViewPost } = require('../utils/postVisibility');
+const { isMentionedInText } = require('../utils/mentionText');
 
 // 予約作成後に権限が失効していることがあるため、発行直前に作成時と同等の
 // 投稿可否を再検証する。失効していたら公開せず、予約はそのまま残す
@@ -31,6 +33,61 @@ async function assertScheduledPostPublishable(db, post) {
   }
   if (post.announcement === true && author.admin !== true) {
     throw new Error('Only administrators can create announcements');
+  }
+
+  // 返信先と引用先も発行時点の状態で判定する。見られなくなった投稿への
+  // 返信や引用を、予約作成時の判定のまま公開しない。
+  const replyTo = Number(post.replyTo ?? post.reply_to ?? post.reply_id) || null;
+  const repostTo = Number(post.repostTo ?? post.repost_to ?? post.repost_id) || null;
+  const targetIds = [...new Set([replyTo, repostTo].filter(Boolean))];
+  if (targetIds.length > 0) {
+    const targets = typeof db.getPostsByIds === 'function'
+      ? await db.getPostsByIds(targetIds)
+      : await Promise.all(targetIds.map((id) => db.getPostById(id)));
+    const targetsById = new Map((targets || []).filter(Boolean).map((target) => [Number(target.id), target]));
+    for (const targetId of targetIds) {
+      const target = targetsById.get(targetId);
+      if (!target || target.scheduledAt || target.scheduled_at
+        || !(await canViewPost(db, target, userId, null, null, author))) {
+        throw new Error('Post not found');
+      }
+    }
+    if (replyTo) {
+      const replyTarget = targetsById.get(replyTo);
+      let rootPost = replyTarget;
+      if (typeof db.getPostAncestors === 'function') {
+        const ancestors = await db.getPostAncestors(replyTo);
+        for (const ancestor of ancestors || []) rootPost = ancestor;
+      } else {
+        const visited = new Set([Number(replyTarget.id)]);
+        let current = replyTarget;
+        while (current && (current.replyTo || current.reply_to)) {
+          const parentId = Number(current.replyTo || current.reply_to);
+          if (!Number.isInteger(parentId) || visited.has(parentId)) break;
+          visited.add(parentId);
+          const parent = await db.getPostById(parentId);
+          if (!parent) break;
+          rootPost = parent;
+          current = parent;
+        }
+      }
+      const rootReplyControl = rootPost.replyControl || rootPost.reply_control || 'everyone';
+      if (rootReplyControl !== 'everyone'
+        && Number(rootPost.userId ?? rootPost.user_id) !== userId
+        && Number(replyTarget.userId ?? replyTarget.user_id) !== userId) {
+        const isMentioned = isMentionedInText(rootPost.content, userId)
+          || isMentionedInText(replyTarget.content, userId);
+        let permitted = isMentioned;
+        if (!permitted && (rootReplyControl === 'following' || rootReplyControl === 'following_or_mentioned')
+          && typeof db.isFollowing === 'function') {
+          permitted = await db.isFollowing(Number(rootPost.userId ?? rootPost.user_id), userId)
+            || await db.isFollowing(Number(replyTarget.userId ?? replyTarget.user_id), userId);
+        }
+        if (!permitted) {
+          throw new Error('このポストに返信できるユーザーが制限されています');
+        }
+      }
+    }
   }
 
   const groupId = post.groupId ?? post.group_id ?? null;

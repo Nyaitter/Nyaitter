@@ -1,6 +1,7 @@
 'use strict';
 
 const OAuth2ProviderBase = require('./OAuth2ProviderBase');
+const { readResponseJson } = require('../../../utils/boundedResponse');
 
 class GithubAuthProvider extends OAuth2ProviderBase {
   constructor() {
@@ -28,7 +29,7 @@ class GithubAuthProvider extends OAuth2ProviderBase {
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(10000),
       });
-      if (response.ok) user = await response.json().catch(() => null);
+      if (response.ok) user = await readResponseJson(response, 1024 * 1024).catch(() => null);
     } catch (_) {
       user = null;
     }
@@ -49,7 +50,7 @@ class GithubAuthProvider extends OAuth2ProviderBase {
         signal: AbortSignal.timeout(10000),
       });
       if (response.ok) {
-        const list = await response.json().catch(() => null);
+        const list = await readResponseJson(response, 1024 * 1024).catch(() => null);
         if (Array.isArray(list)) emails = list;
       }
     } catch (_) {

@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const config = require('../config');
+const { readResponseJson, readResponseText } = require('./boundedResponse');
 
 const scratchConfig = config.auth?.methods?.scratch || {};
 const TARGET_PROJECT_ID = process.env.SCRATCH_PROJECT_ID || scratchConfig.verificationProjectId || '';
@@ -102,7 +103,7 @@ async function findScratchCodeAuthor(code) {
     const res = await fetchWithTimeout(projectCommentsUrl);
 
     if (res.ok) {
-      const comments = await res.json();
+      const comments = await readResponseJson(res, 1024 * 1024);
       if (Array.isArray(comments)) {
         const found = comments.find(c => {
           const content = (c.content || '').trim().toUpperCase();
@@ -123,7 +124,7 @@ async function findScratchCodeAuthor(code) {
     const res = await fetchWithTimeout(siteProjectCommentsUrl);
 
     if (res.ok) {
-      const html = await res.text();
+      const html = await readResponseText(res, 2 * 1024 * 1024);
       const commentRegex = /<a[^>]*data-comment-user="([^"]+)"[^>]*>[\s\S]*?<div class="content">([\s\S]*?)<\/div>/gmi;
       let match;
 

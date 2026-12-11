@@ -7430,7 +7430,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 	}
 
-	async getPollVoters(pollId) {
+	async getPollVoters(pollId, { limit = 500, offset = 0 } = {}) {
 		const pId = Number(pollId);
 		const voteIds = this.pollVoteIdsByPoll.get(pId) || new Set();
 		const voters = new Set();
@@ -7438,7 +7438,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const v = this.pollVotes.get(vId);
 			if (v) voters.add(Number(v.user_id));
 		}
-		return Array.from(voters);
+		const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit)) || 500, 1000));
+		const safeOffset = Math.max(0, Math.trunc(Number(offset)) || 0);
+		return Array.from(voters).sort((a, b) => a - b).slice(safeOffset, safeOffset + safeLimit);
 	}
 	// ==================== Community Notes ====================
 

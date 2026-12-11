@@ -42,12 +42,12 @@ function startPollExpirationScheduler(
         const postId = Number(poll.post_id);
         const authorId = Number(poll.user_id);
 
-        // 1件の失敗で残りの投票を止めない。投票者取得まではフラグを立てないため、
-        // そこで失敗した投票は次回のスイープで再び対象になる。
+        // 投票者はページ単位で取得し、全員分を一度に抱えない。
+        const PAGE_SIZE = 500;
         let voters;
         try {
           voters = typeof dbAdapter.getPollVoters === 'function'
-            ? await dbAdapter.getPollVoters(pollId)
+            ? await dbAdapter.getPollVoters(pollId, { limit: PAGE_SIZE, offset: 0 })
             : [];
         } catch (votersErr) {
           logger.warn?.(`[polls] getPollVoters failed for poll #${pollId}, will retry next sweep:`, votersErr.message);
@@ -73,30 +73,45 @@ function startPollExpirationScheduler(
         ]);
 
         // 通知文は保存されるため、投票タイトルは埋め込まない。
-        const recipientVoters = voters.filter((vId) => Number(vId) !== authorId);
-        const notifications = [
-          {
-            userId: authorId,
-            type: 'poll_ended',
-            fromUserId: authorId,
-            target: { kind: 'post', id: postId },
-            message: '投票が終了しました。結果を確認しましょう！',
-          },
-          ...recipientVoters.map((voterId) => ({
-            userId: voterId,
-            type: 'poll_ended',
-            fromUserId: authorId,
-            target: { kind: 'post', id: postId },
-            message: 'あなたが投票した投票が終了しました。結果を確認しましょう！',
-          })),
-        ];
-        try {
-          await createNotificationsIfAllowed(dbAdapter, notifications, {
-            fromUsers: authorUser ? [authorUser] : [],
-            targetPosts: targetPost ? [targetPost] : [],
-          });
-        } catch (err) {
-          logger.warn?.('[polls] failed to notify poll recipients:', err.message);
+        let offset = 0;
+        let firstPage = true;
+        for (;;) {
+          const page = Array.isArray(voters) ? voters : [];
+          const notifications = [
+            ...(firstPage ? [{
+              userId: authorId,
+              type: 'poll_ended',
+              fromUserId: authorId,
+              target: { kind: 'post', id: postId },
+              message: '投票が終了しました。結果を確認しましょう！',
+            }] : []),
+            ...page
+              .filter((vId) => Number(vId) !== authorId)
+              .map((voterId) => ({
+                userId: voterId,
+                type: 'poll_ended',
+                fromUserId: authorId,
+                target: { kind: 'post', id: postId },
+                message: 'あなたが投票した投票が終了しました。結果を確認しましょう！',
+              })),
+          ];
+          try {
+            await createNotificationsIfAllowed(dbAdapter, notifications, {
+              fromUsers: authorUser ? [authorUser] : [],
+              targetPosts: targetPost ? [targetPost] : [],
+            });
+          } catch (err) {
+            logger.warn?.('[polls] failed to notify poll recipients:', err.message);
+          }
+          firstPage = false;
+          if (page.length < PAGE_SIZE) break;
+          offset += page.length;
+          try {
+            voters = await dbAdapter.getPollVoters(pollId, { limit: PAGE_SIZE, offset });
+          } catch (votersErr) {
+            logger.warn?.(`[polls] getPollVoters failed for poll #${pollId}:`, votersErr.message);
+            break;
+          }
         }
       };
       // 投票同士は独立しているため、同時実行数を絞って並行に処理する。

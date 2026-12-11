@@ -12,15 +12,14 @@ function captureFetch(response) {
   const original = global.fetch;
   global.fetch = async (url, options = {}) => {
     calls.push({ url, options });
-    return response;
+    return typeof response === 'function' ? response() : response;
   };
   return { calls, restore: () => { global.fetch = original; } };
 }
 
-const jsonResponse = (body) => ({
-  ok: true,
+const jsonResponse = (body) => new Response(JSON.stringify(body), {
   status: 200,
-  json: async () => body,
+  headers: { 'content-type': 'application/json' },
 });
 
 test('OAuthのトークン交換とユーザー情報取得に打ち切りがある', async () => {
@@ -33,7 +32,7 @@ test('OAuthのトークン交換とユーザー情報取得に打ち切りがあ
   });
   Object.defineProperty(provider, 'name', { value: 'example' });
   const config = { auth: { methods: { example: { clientId: 'id', clientSecret: 'secret' } } } };
-  const { calls, restore } = captureFetch(jsonResponse({ access_token: 'token', sub: '1', email: 'a@example.com' }));
+  const { calls, restore } = captureFetch(() => jsonResponse({ access_token: 'token', sub: '1', email: 'a@example.com' }));
   try {
     await provider._exchangeCode('code', 'https://example.com/cb', { v: 'verifier' }, config);
     await provider._fetchUserInfo('token', null, { n: 'nonce' }, config);
@@ -48,7 +47,7 @@ test('WhatsAppのコード送信に打ち切りがある', async () => {
   const service = new WhatsAppCodeService({
     config: { auth: { methods: { whatsapp: { phoneNumberId: '1', accessToken: 'token', templateName: 'code' } } } },
   });
-  const { calls, restore } = captureFetch(jsonResponse({}));
+  const { calls, restore } = captureFetch(() => jsonResponse({}));
   try {
     await service.sendVerificationCode('+819000000000', '123456');
   } finally {

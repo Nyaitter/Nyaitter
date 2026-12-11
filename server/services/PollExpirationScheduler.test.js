@@ -65,3 +65,34 @@ test('期限切れ投票は同時実行数を絞って並行に処理される',
   assert.equal(marked.length, 12);
   assert.ok(maxInFlight > 1 && maxInFlight <= 5, `maxInFlight=${maxInFlight}`);
 });
+
+test('投票者はページ単位で取得して全員へ通知する', async () => {
+  const marked = [];
+  const notified = [];
+  const requests = [];
+  const allVoters = Array.from({ length: 1200 }, (_, i) => i + 1);
+  const db = {
+    async getExpiredUnnotifiedPolls() {
+      return marked.length ? [] : [{ id: 1, post_id: 10, user_id: 9999 }];
+    },
+    async getPollVoters(pollId, { limit, offset }) {
+      requests.push({ limit, offset });
+      return allVoters.slice(offset, offset + limit);
+    },
+    async markPollClosedNotified(pollId) { marked.push(pollId); },
+    async getUserById(id) { return { id }; },
+    async getPostById() { return null; },
+    async isFollowing() { return false; },
+    async createNotification(data) { notified.push(data); return data; },
+  };
+  const logger = { warn: () => {}, error: () => {}, log: () => {} };
+  const scheduler = startPollExpirationScheduler(db, { autoStart: false, logger });
+  await scheduler.run();
+  scheduler.stop();
+  assert.deepEqual(requests, [
+    { limit: 500, offset: 0 },
+    { limit: 500, offset: 500 },
+    { limit: 500, offset: 1000 },
+  ]);
+  assert.equal(notified.length, 1201);
+});

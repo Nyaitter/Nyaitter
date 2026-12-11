@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const BaseAuthProvider = require('./BaseAuthProvider');
 const { getPublicUrl } = require('../../../utils/nyaitterAddress');
+const { readResponseJson } = require('../../../utils/boundedResponse');
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const PENDING_TTL_MS = 10 * 60 * 1000;
@@ -173,7 +174,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       body,
       signal: AbortSignal.timeout(10000),
     });
-    const data = await response.json().catch(() => ({}));
+    const data = await readResponseJson(response, 1024 * 1024).catch(() => ({}));
     if (!response.ok || !data.access_token) {
       const providerError = String(data.error || '').slice(0, 80);
       const err = new Error('認証プロバイダーでのトークン交換に失敗しました。');
@@ -203,7 +204,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(10000),
       });
-      if (response.ok) info = await response.json().catch(() => null);
+      if (response.ok) info = await readResponseJson(response, 1024 * 1024).catch(() => null);
     } catch (_) {
       info = null;
     }

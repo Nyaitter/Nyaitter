@@ -16,25 +16,24 @@ async function fixture(content) {
   return { db, post, count: () => getPostCalls };
 }
 
-test('投稿カードは同じ閲覧者の再取得で投稿を読み直さない', async () => {
+test('投稿カードは再取得のたびに投稿を読み直す', async () => {
   const { db, post, count } = await fixture('card cache target');
   const url = `https://example.invalid/#post/${post.id}`;
   const first = await getUrlCard(url, { db, currentUserId: null, publicUrl: 'http://localhost' });
   const second = await getUrlCard(url, { db, currentUserId: null, publicUrl: 'http://localhost' });
   assert.equal(first.type, 'nyaitter_post');
   assert.equal(second.post.content, 'card cache target');
-  assert.equal(count(), 1);
+  assert.equal(count(), 2);
 });
 
-test('投稿カードのキャッシュは閲覧者ごとに分かれる', async () => {
-  const { db, post, count } = await fixture('card per viewer');
-  const viewer = await db.createUser({ name: 'viewer' });
+test('見られなくなった投稿のカードは再取得で返らない', async () => {
+  const { db, post } = await fixture('card hidden later');
   const url = `https://example.invalid/#post/${post.id}`;
-  await getUrlCard(url, { db, currentUserId: null, publicUrl: 'http://localhost' });
-  await getUrlCard(url, { db, currentUserId: viewer.id, publicUrl: 'http://localhost' });
-  assert.equal(count(), 2);
-  await getUrlCard(url, { db, currentUserId: viewer.id, publicUrl: 'http://localhost' });
-  assert.equal(count(), 2);
+  const first = await getUrlCard(url, { db, currentUserId: null, publicUrl: 'http://localhost' });
+  assert.equal(first.post.content, 'card hidden later');
+  db.posts.get(Number(post.id)).lock = true;
+  const second = await getUrlCard(url, { db, currentUserId: null, publicUrl: 'http://localhost' });
+  assert.notEqual(second?.type, 'nyaitter_post');
 });
 
 test('投稿カードの同時リクエストは取得を1回にまとめる', async () => {

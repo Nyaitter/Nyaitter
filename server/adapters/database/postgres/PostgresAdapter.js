@@ -5566,7 +5566,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
 		// 発行前検証に要る項目まで返し、投稿ごとの取り直しを省く。
 		const { rows } = await this.pool.query(
-			'SELECT id, user_id, attachments, group_id, announcement, group_announcement FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
+			'SELECT id, user_id, attachments, group_id, announcement, group_announcement, reply_to, repost_to FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
 			[now, limit],
 		);
 		return rows.map((row) => normalizePostRow(row));
@@ -12030,13 +12030,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 	}
 
-	async getPollVoters(pollId) {
+	async getPollVoters(pollId, { limit = 500, offset = 0 } = {}) {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		if (!/^[A-Za-z0-9_-]+$/.test(pId)) return [];
+		const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit)) || 500, 1000));
+		const safeOffset = Math.max(0, Math.trunc(Number(offset)) || 0);
 
 		const { rows } = await this.pool.query(
-			'SELECT DISTINCT user_id FROM poll_votes WHERE poll_id::text = $1',
-			[pId],
+			'SELECT DISTINCT user_id FROM poll_votes WHERE poll_id::text = $1 ORDER BY user_id LIMIT $2 OFFSET $3',
+			[pId, safeLimit, safeOffset],
 		);
 		return rows.map((r) => String(r.user_id)).filter((id) => /^[A-Za-z0-9_-]+$/.test(id));
 	}

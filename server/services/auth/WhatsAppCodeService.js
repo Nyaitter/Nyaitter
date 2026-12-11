@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { readResponseJson } = require('../../utils/boundedResponse');
 
 const GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
 
@@ -156,7 +157,7 @@ class WhatsAppCodeService {
     });
 
     if (!response.ok) {
-      const data = await response.json().catch(() => ({}));
+      const data = await readResponseJson(response, 64 * 1024).catch(() => ({}));
       console.error('[auth:whatsapp] 送信エラー:', data?.error?.message || response.status);
       throw new Error('認証コードの送信に失敗しました。しばらく待ってから再度お試しください。');
     }

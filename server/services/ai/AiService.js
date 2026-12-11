@@ -2,6 +2,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { cliModels, cliGenerate } = require('./cli');
+const { readResponseJson } = require('../../utils/boundedResponse');
+
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 function baseUrl(provider) {
   return (provider.url || (provider.type === 'gemini' ? 'https://generativelanguage.googleapis.com/v1beta' : 'https://api.openai.com/v1'))
@@ -28,7 +31,7 @@ async function requestJson(url, options, timeoutMs = 15000) {
       let param = '';
       let detailMessage = '';
       try {
-        const body = await response.json();
+        const body = await readResponseJson(response, MAX_RESPONSE_BYTES);
         const detail = body?.error;
         code = (typeof detail === 'object' && detail !== null ? detail.code : '') || body?.code || '';
         param = (typeof detail === 'object' && detail !== null ? detail.param : '') || body?.param || '';
@@ -45,7 +48,7 @@ async function requestJson(url, options, timeoutMs = 15000) {
       if (retryAfterMs !== null) error.retryAfterMs = retryAfterMs;
       throw error;
     }
-    return await response.json();
+    return await readResponseJson(response, MAX_RESPONSE_BYTES);
   } catch (error) {
     if (error.name === 'AbortError') throw Object.assign(new Error('AI API timed out'), { code: 'AI_TIMEOUT' });
     if (error.statusCode) throw error;

@@ -135,3 +135,33 @@ test('期限到来の取得がIDだけの場合は従来どおり投稿を取り
   assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
   assert.equal(getPostByIdCalls, 1);
 });
+
+test('発行前に返信先が見られなくなった予約返信は公開されない', async () => {
+  const db = new InMemoryAdapter();
+  const targetAuthor = await db.createUser({ name: 'sched-target-author' });
+  const author = await db.createUser({ name: 'sched-reply-author' });
+  const target = await db.createPost({ userId: targetAuthor.id, content: 'target' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'reply', replyTo: target.id, scheduledAt });
+  db.posts.get(Number(target.id)).lock = true;
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  publisher.stop();
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+});
+
+test('発行前に返信制限が強まった予約返信は公開されない', async () => {
+  const db = new InMemoryAdapter();
+  const targetAuthor = await db.createUser({ name: 'sched-control-author' });
+  const author = await db.createUser({ name: 'sched-control-replier' });
+  const target = await db.createPost({ userId: targetAuthor.id, content: 'target' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'reply', replyTo: target.id, scheduledAt });
+  const storedTarget = db.posts.get(Number(target.id));
+  storedTarget.replyControl = 'mentioned';
+  storedTarget.reply_control = 'mentioned';
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  publisher.stop();
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+});
