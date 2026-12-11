@@ -8621,42 +8621,48 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getTrendingPosts(limit = 20) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
+		// 順位は ID と作成日時だけで決め、本文は取得分だけを引く。
 		const { rows } = await this.pool.query(
 			`WITH recent_posts AS (
-				SELECT id, user_id, content, view_content, attachments, mask, mask_reason, lock, age_rating, announcement, group_id, group_announcement, reply_to, repost_to, tags, genres, tags_generated_at, extraction_version, reply_control, language, like_count, star_count, repost_count, reply_count, impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count, recommendation_penalty, created_at, scheduled_at
+				SELECT id, created_at
 				FROM posts
 				WHERE group_id IS NULL
 				  AND reply_to IS NULL
 				  AND created_at >= NOW() - INTERVAL '3 days'
 				ORDER BY created_at DESC, id DESC
 				LIMIT 500
-			), like_agg AS (
-				SELECT l.post_id, COUNT(*)::int AS cnt
-				FROM likes l
-				JOIN recent_posts rp ON rp.id = l.post_id
-				WHERE l.created_at >= NOW() - INTERVAL '3 days'
-				GROUP BY l.post_id
-			), star_agg AS (
-				SELECT s.post_id, COUNT(*)::int AS cnt
-				FROM stars s
-				JOIN recent_posts rp ON rp.id = s.post_id
-				WHERE s.created_at >= NOW() - INTERVAL '3 days'
-				GROUP BY s.post_id
-			), repost_agg AS (
-				SELECT r.post_id, COUNT(*)::int AS cnt
-				FROM reposts r
-				JOIN recent_posts rp ON rp.id = r.post_id
-				WHERE r.created_at >= NOW() - INTERVAL '3 days'
-				GROUP BY r.post_id
+			), recent_ids AS (
+				SELECT array_agg(id) AS ids FROM recent_posts
+			), reaction_agg AS (
+				SELECT post_id, SUM(weight)::int AS score
+				FROM (
+					SELECT l.post_id, 1 AS weight
+					FROM likes l, recent_ids
+					WHERE l.post_id = ANY(recent_ids.ids)
+					  AND l.created_at >= NOW() - INTERVAL '3 days'
+					UNION ALL
+					SELECT s.post_id, 2 AS weight
+					FROM stars s, recent_ids
+					WHERE s.post_id = ANY(recent_ids.ids)
+					  AND s.created_at >= NOW() - INTERVAL '3 days'
+					UNION ALL
+					SELECT r.post_id, 3 AS weight
+					FROM reposts r, recent_ids
+					WHERE r.post_id = ANY(recent_ids.ids)
+					  AND r.created_at >= NOW() - INTERVAL '3 days'
+				) reactions
+				GROUP BY post_id
+			), top_posts AS (
+				SELECT rp.id, rp.created_at, COALESCE(ra.score, 0) AS score
+				FROM recent_posts rp
+				LEFT JOIN reaction_agg ra ON ra.post_id = rp.id
+				ORDER BY score DESC, rp.created_at DESC, rp.id DESC
+				LIMIT $1
 			)
-			SELECT rp.*,
-				(COALESCE(la.cnt, 0) + COALESCE(sa.cnt, 0) * 2 + COALESCE(ra.cnt, 0) * 3) AS score
-			FROM recent_posts rp
-			LEFT JOIN like_agg la ON la.post_id = rp.id
-			LEFT JOIN star_agg sa ON sa.post_id = rp.id
-			LEFT JOIN repost_agg ra ON ra.post_id = rp.id
-			ORDER BY score DESC, rp.created_at DESC, rp.id DESC
-			LIMIT $1`,
+			SELECT ${postRowColumns('p')}, t.score
+			FROM top_posts t
+			JOIN posts p ON p.id = t.id
+			ORDER BY t.score DESC, t.created_at DESC, t.id DESC`,
 			[safeLimit],
 		);
 		await this._applyPostBodyArchive(rows);
