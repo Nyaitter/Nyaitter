@@ -164,12 +164,20 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
             case 'at': clause = `(${date} >= ${dateValue(parseDate(value, 'at'))} AND ${date} < ${dateValue(parseDate(value, 'at') + 86400000)})`; break;
             case 'since': clause = `${date} >= ${dateValue(parseDate(value, 'since'))}`; break;
             case 'until': clause = `${date} < ${dateValue(parseDate(value, 'until'))}`; break;
-            case 'has': clause = value === 'media'
+            case 'has': clause = dialect === 'postgres' && textForm === 'position'
+                // 順序走査用。判定済みの列だけで判定し、投稿本体を読まない。
+                ? (value === 'media' ? '(search_flags & 1) <> 0' : '(search_flags & 2) <> 0')
+                : value === 'media'
                 ? (dialect === 'postgres' ? "CASE WHEN jsonb_typeof(attachments::jsonb) = 'array' THEN jsonb_array_length(attachments::jsonb) > 0 ELSE FALSE END" : "COALESCE(json_array_length(attachments), 0) > 0")
                 : dialect === 'postgres'
                     ? "(content ILIKE '%http%' AND (content ILIKE '%https://%' OR content ILIKE '%http://%'))"
                     : `(${text('content')} LIKE '%https://%' OR ${text('content')} LIKE '%http://%')`; break;
-            case 'is': clause = value === 'reply' ? 'reply_to IS NOT NULL' : value === 'quote'
+            case 'is': clause = value === 'reply' ? 'reply_to IS NOT NULL'
+                : dialect === 'postgres' && textForm === 'position'
+                ? (value === 'quote'
+                    ? '(repost_to IS NOT NULL AND (search_flags & 4) <> 0)'
+                    : '(repost_to IS NOT NULL AND (search_flags & 4) = 0)')
+                : value === 'quote'
                 ? "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) <> '')"
                 : "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) = '')"; break;
         }
@@ -179,7 +187,7 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
     const clauses = effectiveGroups.length > 1
         ? [`(${effectiveGroups.map((group) => `(${group.join(' AND ')})`).join(' OR ')})`]
         : (effectiveGroups[0] || []);
-    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content_lower|view_content|tags_search_text_lower|tags_search_text|tags|attachments|reply_to|repost_to)\b/g, column => `${alias}.${column}`)) : clauses, values };
+    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content_lower|view_content|tags_search_text_lower|tags_search_text|tags|attachments|reply_to|repost_to|search_flags)\b/g, column => `${alias}.${column}`)) : clauses, values };
 }
 
 module.exports = { parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql };

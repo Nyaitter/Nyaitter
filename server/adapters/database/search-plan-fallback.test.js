@@ -15,10 +15,11 @@ function adapterWithAdvancedPlan({
   orderedFail = null,
   orderedFailTimes = Infinity,
   candidateFail = null,
+  candidatePlan = 'Bitmap Heap Scan on posts',
 } = {}) {
   const adapter = new PostgresAdapter({});
   const state = {
-    orderedSelects: 0, candidateSelects: 0, fallbackSelects: 0,
+    orderedSelects: 0, candidateSelects: 0, fallbackSelects: 0, candidateExplains: 0,
     orderedSql: [], candidateSql: [], candidateValues: [], cancels: [], settings: [],
   };
   const pendingByPid = new Map();
@@ -34,11 +35,15 @@ function adapterWithAdvancedPlan({
           state.settings.push(sql);
           return { rows: [] };
         }
+        if (sql.startsWith('EXPLAIN')) {
+          state.candidateExplains += 1;
+          return { rows: [{ 'QUERY PLAN': candidatePlan }] };
+        }
         if (sql.startsWith('SELECT')) {
           const settings = client.settings.join(';');
-          const mode = sql.includes('position(')
+          const mode = settings.includes('enable_bitmapscan')
             ? 'ordered'
-            : (settings.includes('enable_seqscan') ? 'candidate' : 'fallback');
+            : (settings.includes("statement_timeout = '5000ms'") ? 'candidate' : 'fallback');
           state[`${mode}Selects`] += 1;
           if (mode !== 'fallback') state[`${mode}Sql`].push(sql);
           if (mode === 'candidate') state.candidateValues.push(values);
@@ -147,6 +152,46 @@ test('グループ内単純検索は候補確認に ILIKE、順序走査に位�
   assert.ok(state.orderedSql[0].includes('CROSS JOIN LATERAL'));
 });
 
+test('詳細検索は候補確認が索引を使えない形なら実行せず順序走査だけを使う', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    candidatePlan: 'Seq Scan on posts',
+    orderedDelayMs: 30,
+    candidateDelayMs: 50,
+  });
+  const mediaFilters = parsePostSearchQuery('has:media');
+  const result = await adapter.searchPostIds('has:media', 30, 0, null, null, { searchFilters: mediaFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 0);
+  assert.ok(state.orderedSql[0].includes('(search_flags & 1) <> 0'));
+  // 次回は順序走査だけを再利用し、候補確認の計画も見ない。
+  const again = await adapter.searchPostIds('has:media', 30, 0, null, null, { searchFilters: mediaFilters });
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.candidateExplains, 1);
+});
+
+test('位置判定の形は添付とリンクと引用も判定済みの列だけで判定する', () => {
+  const cases = [
+    ['has:media', '(search_flags & 1) <> 0'],
+    ['-has:media', 'NOT ((search_flags & 1) <> 0)'],
+    ['has:links', '(search_flags & 2) <> 0'],
+    ['is:quote', '(repost_to IS NOT NULL AND (search_flags & 4) <> 0)'],
+    ['is:repost', '(repost_to IS NOT NULL AND (search_flags & 4) = 0)'],
+  ];
+  for (const [query, expected] of cases) {
+    const values = [];
+    const { clauses } = buildPostSearchSql(parsePostSearchQuery(query), { values, alias: 'p', textForm: 'position' });
+    assert.ok(clauses[0].includes(expected.replaceAll('search_flags', 'p.search_flags').replaceAll('repost_to', 'p.repost_to')), query);
+    assert.ok(!clauses[0].includes('attachments'), query);
+    assert.ok(!clauses[0].includes('content'), query);
+  }
+  // 候補確認の形は部分索引の条件と一致する従来の判定のままにする。
+  const values = [];
+  const { clauses } = buildPostSearchSql(parsePostSearchQuery('has:media'), { values });
+  assert.ok(clauses[0].includes('jsonb_array_length'));
+});
+
 test('位置判定の形は小文字化済みの列だけを使い、否定でも真偽が変わらない形になる', () => {
   const values = [];
   const { clauses } = buildPostSearchSql(parsePostSearchQuery('ねこ -is:reply'), { values, alias: 'p', textForm: 'position' });
@@ -165,11 +210,12 @@ function adapterWithSimplePlan({
   spacedDelayMs = 0,
   spacedFailMode = 'ok',
   plainFailMode = 'ok',
+  candidatePlan = 'Bitmap Heap Scan on posts',
 } = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
   const state = {
-    settings: [], orderedSelects: 0, plainSelects: 0, substringSelects: 0, spacedSelects: 0, explains: 0,
+    settings: [], orderedSelects: 0, plainSelects: 0, substringSelects: 0, spacedSelects: 0, explains: 0, candidateExplains: 0,
     orderedSql: [], plainSql: [], substringSql: [], substringValues: [], spacedSql: [], spacedValues: [], cancels: [], releases: 0,
   };
   const pendingByPid = new Map();
@@ -182,6 +228,10 @@ function adapterWithSimplePlan({
         if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
           state.settings.push(sql);
           return { rows: [] };
+        }
+        if (sql.startsWith('EXPLAIN')) {
+          state.candidateExplains += 1;
+          return { rows: [{ 'QUERY PLAN': candidatePlan }] };
         }
         if (sql.startsWith('SELECT')) {
           const spaced = sql.includes('nyaitter_search_spaced');
@@ -548,8 +598,23 @@ test('丸囲み文字や中点、全角大文字の短い語は符号化した�
     const result = await adapter.searchPostIds(word, 30, 0);
     assert.deepEqual(result.ids, [7], word);
     assert.equal(state.spacedSelects, 1, word);
-    assert.deepEqual(state.spacedValues[0].slice(0, 2), [pattern, word], word);
+    assert.equal(state.spacedValues[0][0], pattern, word);
+    assert.ok(state.spacedValues[0].includes(word), word);
   }
+  // 丸囲み大文字は小文字化されずに残る形も候補に含める。
+  const circled = adapterWithSimplePlan();
+  await circled.adapter.searchPostIds('Ⓐ', 30, 0);
+  assert.deepEqual(circled.state.spacedValues[0].slice(0, 3), ['%0z24d0z0%', '%0z24b6z0%', 'Ⓐ']);
+});
+
+test('新しい文字体系の大文字の短い語は小文字化した形と元の形の両方で候補確認する', async () => {
+  const { adapter, state } = adapterWithSimplePlan();
+  const result = await adapter.searchPostIds('𐕰𐕱', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.spacedSelects, 1);
+  assert.deepEqual(state.spacedValues[0].slice(0, 5), [
+    '%0𐖗0𐖘0%', '%0𐖗0𐕱0%', '%0𐕰0𐖘0%', '%0𐕰0𐕱0%', '𐕰𐕱',
+  ]);
 });
 
 test('3文字以上の絵文字列と空白を含む語は符号化した候補確認で引く', async () => {
