@@ -405,17 +405,29 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		return tagsList.length > 0 ? tagsList : mapToMergedSortedList(wordUsers);
 	}
 
+	// 一覧同士で重なる語だけ利用者の集合を合わせる。重ならない語は
+	// 元の集合をそのまま使い、集計側は写しを作ってから足すため元は変わらない。
 	const mergedUsers = new Map();
+	const borrowedKeys = new Set();
 	for (const userMap of [hashtagUsers, wordUsers, tagUsers]) {
 		for (const [k, set] of userMap) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
+			const existing = mergedUsers.get(k);
+			if (!existing) {
+				mergedUsers.set(k, set);
+				borrowedKeys.add(k);
+			} else if (borrowedKeys.has(k)) {
+				mergedUsers.set(k, new Set([...existing, ...set]));
+				borrowedKeys.delete(k);
+			} else {
+				for (const u of set) existing.add(u);
+			}
 		}
 	}
-	const trendsList = mapToMergedSortedList(mergedUsers, 0.75, hashtagDisplayNames());
+	const displayNames = hashtagDisplayNames();
+	const trendsList = mapToMergedSortedList(mergedUsers, 0.75, displayNames);
 
 	if (options?.summary || options?.detailed) {
-		const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, hashtagDisplayNames());
+		const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, displayNames);
 		const wordsList = mapToMergedSortedList(wordUsers);
 		const tagsList = mapToMergedSortedList(tagUsers);
 		return {
