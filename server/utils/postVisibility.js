@@ -527,16 +527,103 @@ async function filterViewablePosts(db, posts, viewerId = null, visibilityContext
 	return values.filter((post) => canViewPostWithContext(post, context));
 }
 
+// NGワードは一覧取得のたびに全投稿へ照合するため、総量に上限を置く。
+const MAX_NG_WORDS = 1000;
+
 /**
  * NGワード一覧を正規化する。改行またはカンマ区切りの文字列またはstring[]を受け取り、
- * 空でない小文字のトリム済みワードのSetを返す。
+ * 空でない小文字のトリム済みワードのSetを返す。上限を超えた分は取り込まない。
  */
 function normalizeNgWords(value) {
 	if (!value) return new Set();
 	const raw = Array.isArray(value) ? value : String(value).split(/[\n,]+/);
-	return new Set(
-		raw.map((w) => String(w).trim().toLowerCase()).filter((w) => w.length > 0),
-	);
+	const words = new Set();
+	for (const entry of raw) {
+		const word = String(entry).trim().toLowerCase();
+		if (!word) continue;
+		words.add(word);
+		if (words.size >= MAX_NG_WORDS) break;
+	}
+	return words;
+}
+
+// ワード数が多いときは、投稿ごとに全ワードを走査せず一括照合する。
+// 照合器はワード集合ごとに作り直さないよう、直近の集合だけを保持する。
+const NG_WORD_MATCHER_CACHE_LIMIT = 32;
+const ngWordMatcherCache = new Map();
+
+function buildNgWordMatcher(words) {
+	const next = [new Map()];
+	const fail = [0];
+	const output = [false];
+	for (const word of words) {
+		let node = 0;
+		for (const char of word) {
+			let child = next[node].get(char);
+			if (child === undefined) {
+				child = next.length;
+				next[node].set(char, child);
+				next.push(new Map());
+				fail.push(0);
+				output.push(false);
+			}
+			node = child;
+		}
+		output[node] = true;
+	}
+	const queue = [];
+	for (const child of next[0].values()) queue.push(child);
+	for (let index = 0; index < queue.length; index += 1) {
+		const node = queue[index];
+		for (const [char, child] of next[node]) {
+			let fallback = fail[node];
+			while (fallback && !next[fallback].has(char)) fallback = fail[fallback];
+			fail[child] = next[fallback].get(char) || 0;
+			output[child] = output[child] || output[fail[child]];
+			queue.push(child);
+		}
+	}
+	return (text) => {
+		let node = 0;
+		for (const char of text) {
+			while (node && !next[node].has(char)) node = fail[node];
+			node = next[node].get(char) || 0;
+			if (output[node]) return true;
+		}
+		return false;
+	};
+}
+
+function ngWordMatcher(words) {
+	if (words.size <= 16) {
+		return (text) => {
+			for (const word of words) {
+				if (text.includes(word)) return true;
+			}
+			return false;
+		};
+	}
+	const key = JSON.stringify([...words]);
+	let matcher = ngWordMatcherCache.get(key);
+	if (matcher) {
+		ngWordMatcherCache.delete(key);
+		ngWordMatcherCache.set(key, matcher);
+		return matcher;
+	}
+	matcher = buildNgWordMatcher(words);
+	ngWordMatcherCache.set(key, matcher);
+	while (ngWordMatcherCache.size > NG_WORD_MATCHER_CACHE_LIMIT) {
+		ngWordMatcherCache.delete(ngWordMatcherCache.keys().next().value);
+	}
+	return matcher;
+}
+
+// キャッシュキーにワード一覧そのものを載せないための短い識別子。
+function ngWordsCacheKey(words) {
+	if (!words || words.size === 0) return '';
+	return require('crypto').createHash('sha256')
+		.update(JSON.stringify([...words].sort()))
+		.digest('hex');
 }
 
 /**
@@ -558,6 +645,7 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 	const values = (posts || []).filter(Boolean);
 	const context = visibilityContext || await createPostVisibilityContext(db, values, viewerId);
 	const activeNgWords = ngWords instanceof Set ? ngWords : normalizeNgWords(ngWords);
+	const matchesNgWord = activeNgWords.size > 0 ? ngWordMatcher(activeNgWords) : null;
 	const isExcludedAuthor = (author, authorId, followingIds) => {
 		if (!author?.shadow) return false;
 		if (context.viewerId == null) return true;
@@ -614,12 +702,7 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 			if (repostMutedAuthorIds.has(originalAuthorId)) return false;
 			if (isExcludedAuthor(originalAuthor, originalAuthorId, new Set([...context.followingIds, ...repostFollowingIds]))) return false;
 		}
-		if (activeNgWords.size > 0) {
-			const text = getPostSearchText(post);
-			for (const word of activeNgWords) {
-				if (text.includes(word)) return false;
-			}
-		}
+		if (matchesNgWord && matchesNgWord(getPostSearchText(post))) return false;
 		return true;
 	});
 }
@@ -630,6 +713,8 @@ module.exports = {
 	filterViewablePosts,
 	filterDiscoverablePosts,
 	normalizeNgWords,
+	ngWordsCacheKey,
+	MAX_NG_WORDS,
 	createPostVisibilityContext,
 	extendPostVisibilityContext,
 	mergePostVisibilityContexts,

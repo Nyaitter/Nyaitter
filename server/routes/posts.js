@@ -27,6 +27,7 @@ const {
 	filterDiscoverablePosts,
 	getFollowRelationshipSnapshot,
 	normalizeNgWords,
+	ngWordsCacheKey,
 } = require('../utils/postVisibility');
 const {
 	getDiscoverablePostPage,
@@ -1017,7 +1018,7 @@ router.get({
 	const knownViewer = req.user?.visibilityUser || null;
 	const ngWords = getViewerNgWords(req);
 
-	const ngWordsKey = ngWords ? [...ngWords].sort().join(',') : '';
+	const ngWordsKey = ngWordsCacheKey(ngWords);
 	const userIdParam = req.query.user_id || req.query.userId || '';
 	const subTypeParam = req.query.sub_type || req.query.subType || '';
 	const pinIdParam = req.query.pin_id || req.query.pinId || '';

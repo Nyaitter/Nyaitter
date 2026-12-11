@@ -50,7 +50,7 @@ const {
 const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, isAuthAttemptPath, getClientIp } = require('./middleware/rateLimit');
 const { APP_RESOURCE_SCOPES, createAppScopeGuard, createAppDenyGuard } = require('./middleware/appScopeGuard');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
-const { rejectExcessiveOffset } = require('./middleware/pagination');
+const { normalizePaginationParams } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
 const ByteBoundedCache = require('./utils/byteBoundedCache');
 const { createWsUpgradeRateLimiter } = require('./utils/wsUpgradeRateLimit');
@@ -272,6 +272,12 @@ app.use(
 app.use(API_ENDPOINT, requestId);
 app.use(API_ENDPOINT, sdkVersionContext);
 app.use(securityHeaders);
+// API の応答はログイン状態で変わるため、共有キャッシュに区別させる。
+app.use(API_ENDPOINT, (req, res, next) => {
+    res.vary('Cookie');
+    res.vary('Authorization');
+    next();
+});
 app.use(API_ENDPOINT, csrfProtection);
 const healthPaths = new Set([apiPath('/health'), apiPath('/ready')]);
 app.use(API_ENDPOINT, (req, res, next) => {
@@ -283,7 +289,7 @@ app.use(API_ENDPOINT, (req, res, next) => {
     });
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
-app.use(API_ENDPOINT, rejectExcessiveOffset);
+app.use(API_ENDPOINT, normalizePaginationParams);
 const authAttemptGuard = (options) => (req, res, next) => {
     if (req.method === 'POST' && isAuthAttemptPath(req.path, options)) return authAttemptLimiter(req, res, next);
     return next();
