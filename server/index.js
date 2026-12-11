@@ -414,75 +414,12 @@ app.locals.invalidateRealtimeMembershipByPrefix = (prefix) => {
     realtimeMembershipCache.invalidateByPrefix(prefix);
 };
 
-// スペースのテキスト購読とボイス通話のシグナリングを WebSocket 上で処理する。
-// メンバー権限は DB で確認する（メモリ上の在室状態だけを信用しない）。
-async function handleRealtimeSpaceMessage(webSocket, userId, message) {
-    if (!message || typeof message.type !== 'string' || !message.type.startsWith('space:')) return;
-    const db = app.locals.dbAdapter;
-    if (!db) return;
-    const { normalizeSpaceId } = require('./services/SpaceService');
-    const spaceId = normalizeSpaceId(message.spaceId);
-    if (!spaceId) return;
-
-    const sendSpaceError = (errorMessage) => {
-        if (webSocket.readyState === 1) webSocket.send(JSON.stringify({ type: 'space:error', message: errorMessage }));
-    };
-    const [membership, space] = await Promise.all([
-        cachedRealtimeLookup(`space-member:${spaceId}:${userId}`, () => db.getSpaceMember(spaceId, userId).catch(() => null)),
-        cachedRealtimeLookup(`space:${spaceId}`, () => db.getSpaceById(spaceId).catch(() => null)),
-    ]);
-    if (!space) return sendSpaceError('スペースが見つかりません。');
-    if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return sendSpaceError('このスペースに参加している必要があります。');
-
-    if (message.type === 'space:subscribe') {
-        realtimeConnections.subscribeToSpace(userId, spaceId);
-        return;
-    }
-
-    if (message.type === 'space:unsubscribe') {
-        realtimeConnections.unsubscribeFromSpace(userId, spaceId);
-        return;
-    }
-
-    if (message.type === 'space:join_voice') {
-        const channelId = normalizeSpaceId(message.channelId);
-        if (!channelId) return;
-        const channel = await db.getSpaceChannel(channelId).catch(() => null);
-        if (!channel || String(channel.spaceId ?? channel.space_id) !== spaceId || (channel.kind || 'text') !== 'voice') return sendSpaceError('ボイスチャンネルが見つかりません。');
-        const roster = realtimeConnections.joinSpaceVoice(userId, spaceId, channelId, webSocket, {
-            muted: Boolean(message.muted),
-            deafened: Boolean(message.deafened),
-        });
-        webSocket.send(JSON.stringify({ type: 'space_voice_roster', space_id: spaceId, channel_id: channelId, roster }));
-        return;
-    }
-
-    if (message.type === 'space:leave_voice') {
-        const channelId = normalizeSpaceId(message.channelId);
-        if (!channelId) return;
-        const roster = realtimeConnections.leaveSpaceVoice(userId, spaceId, channelId);
-        webSocket.send(JSON.stringify({ type: 'space_voice_roster', space_id: spaceId, channel_id: channelId, roster }));
-        return;
-    }
-
-    if (message.type === 'space:voice_state') {
-        const channelId = normalizeSpaceId(message.channelId);
-        if (!channelId) return;
-        realtimeConnections.updateSpaceVoiceState(userId, spaceId, channelId, {
-            muted: message.muted === undefined ? undefined : Boolean(message.muted),
-            deafened: message.deafened === undefined ? undefined : Boolean(message.deafened),
-        });
-        return;
-    }
-
-    if (message.type === 'space:signal') {
-        const channelId = normalizeSpaceId(message.channelId);
-        const toUserId = Number(message.toUserId);
-        if (!channelId || !Number.isInteger(toUserId) || !message.data) return;
-        realtimeConnections.relaySpaceSignal(userId, spaceId, channelId, toUserId, message.data);
-        return;
-    }
-}
+const { createSpaceMessageHandler } = require('./services/realtime/spaceMessageHandler');
+const handleRealtimeSpaceMessage = createSpaceMessageHandler({
+    getDb: () => app.locals.dbAdapter,
+    realtimeConnections,
+    cachedLookup: cachedRealtimeLookup,
+});
 
 // NyaitterConnect の接続仲介を WebSocket 上で処理する。
 // 参加の記録は DB で確認する（メモリ上のロスターだけを信用しない）。

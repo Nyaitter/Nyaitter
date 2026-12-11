@@ -864,6 +864,7 @@ router.post({
 			db,
 			req.app?.locals?.realtime || null,
 			userIds,
+			req.user?.id ?? null,
 		);
 		res.json({ presence });
 	} catch (err) {

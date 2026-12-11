@@ -10,6 +10,7 @@ const { serializePostsByIds, serializeUserBrief, invalidateUserBriefCache, clear
 const { getPublicUrl , resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 const { resolvePostingUser } = require('../services/auth/PostAsUserService');
+const { hasBlockRelationship } = require('../utils/blockRelationship');
 const {
   GROUP_VISIBILITIES,
   normalizeGroupId,
@@ -770,6 +771,9 @@ router.post({
     await requireGroupPermission(db, group, req.user.id, 'invite');
     if (inviteeId === Number(req.user.id)) return res.status(400).json({ error: '自分自身を招待することはできません。' });
     if (!await db.getUserById(inviteeId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
+    if (await hasBlockRelationship(db, req.user.id, inviteeId)) {
+      return res.status(403).json({ error: 'ブロック関係のあるユーザーは招待できません。' });
+    }
     const inviteOutcome = await runGroupWriteSerialized(String(group.id), async () => {
       const membership = await db.getGroupMembership(group.id, inviteeId);
       if (membership?.status === 'banned') return { status: 403, error: 'このユーザーはグループへの参加を禁止されています。' };

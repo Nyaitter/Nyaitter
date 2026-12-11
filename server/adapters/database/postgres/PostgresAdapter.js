@@ -356,6 +356,24 @@ function compareRelatedRows(a, b) {
 	return Number(b.id) - Number(a.id);
 }
 
+// 投稿本体の取得で読む列。正規化と本文アーカイブが使う列だけに絞り、
+// 検索用の生成列は読まない。
+const POST_ROW_COLUMNS = [
+	'id', 'user_id', 'content', 'view_content', 'tags', 'genres',
+	'tags_generated_at', 'extraction_version', 'attachments', 'mask',
+	'mask_reason', 'language', 'lock', 'age_rating', 'announcement',
+	'group_id', 'group_announcement', 'scheduled_at', 'reply_control',
+	'reply_to', 'repost_to', 'like_count', 'star_count', 'repost_count',
+	'reply_count', 'impression_view_count', 'impression_reaction_count',
+	'impression_detail_count', 'impression_raw_count',
+	'recommendation_penalty', 'created_at',
+];
+function postRowColumns(alias = null) {
+	return alias
+		? POST_ROW_COLUMNS.map((column) => `${alias}.${column}`).join(', ')
+		: POST_ROW_COLUMNS.join(', ');
+}
+
 function normalizePostRow(row) {
 	if (!row) return null;
 	const id = Number(row.id);
@@ -5290,7 +5308,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (cached) return cached;
 
 		const { rows } = await this.pool.query(
-			`SELECT p.*, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
+			`SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
 			 FROM posts p
 			 LEFT JOIN users u ON u.id = p.user_id
 			 WHERE p.id = $1`,
@@ -5309,7 +5327,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 返す行の形は結合した場合と同じ author_* 列を持つ。
 	async _fetchPostRowsWithAuthors(postIds) {
 		const { rows } = await this.pool.query(
-			'SELECT * FROM posts WHERE id = ANY($1::int[])',
+			`SELECT ${postRowColumns()} FROM posts WHERE id = ANY($1::int[])`,
 			[postIds],
 		);
 		if (rows.length === 0) return rows;
@@ -5401,7 +5419,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   JOIN ancestors a ON p.id = a.post_id
 			   WHERE p.reply_to IS NOT NULL AND a.anc_depth < $2
 			 )
-			 SELECT p.*, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
+			 SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
 			 FROM posts p
 			 JOIN ancestors a ON p.id = a.post_id
 			 LEFT JOIN users u ON u.id = p.user_id
@@ -5951,7 +5969,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getRecentPosts(limit = 30) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
 		const { rows } = await this.pool.query(
-			`SELECT * FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
+			`SELECT ${postRowColumns()} FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
 			[safeLimit],
 		);
 		await this._applyPostBodyArchive(rows);
@@ -5978,7 +5996,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT id, created_at FROM posts WHERE user_id = $1 AND group_id IS NULL
 				ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3
 			)
-			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			SELECT ${postRowColumns('p')} FROM top_ids t JOIN posts p ON p.id = t.id
 			ORDER BY t.created_at DESC, t.id DESC`,
 			[Number(userId), safeLimit, safeOffset],
 		);
@@ -5994,7 +6012,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT id, scheduled_at FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NOT NULL AND scheduled_at > $2
 				ORDER BY scheduled_at ASC, id ASC LIMIT $3 OFFSET $4
 			)
-			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			SELECT ${postRowColumns('p')} FROM top_ids t JOIN posts p ON p.id = t.id
 			ORDER BY t.scheduled_at ASC, t.id ASC`,
 			[Number(userId), now, safeLimit, safeOffset],
 		);
@@ -6023,8 +6041,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
 		const authorSelect = `u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow`;
 		const outerSelect = validViewerId == null
-			? `p.*, ${authorSelect}`
-			: `p.*, ${authorSelect},
+			? `${postRowColumns('p')}, ${authorSelect}`
+			: `${postRowColumns('p')}, ${authorSelect},
 				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
 				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
 		const viewerReactionJoins = validViewerId == null
@@ -6109,8 +6127,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 超える著者がいないことで確かめる。超える著者がいれば、その
 			// 著者の境界より新しい分だけを追加で集めて合わせる。集めた分と
 			// 追加分以外は境界より新しくならないため、取得範囲は変わらない。
-			const tryBounded = async (hotExtra) => {
-				let perAuthor = hotExtra
+			const tryBounded = async (scanFallback) => {
+				let perAuthor = scanFallback
 					? Math.max(1, Math.ceil((rangeLimit / authorIds.length) * 1.5))
 					: Math.ceil((rangeLimit / authorIds.length) * 1.5) + 8;
 				while (perAuthor < rangeLimit
@@ -6143,22 +6161,23 @@ class PostgresAdapter extends DatabaseAdapter {
 						? [hotCandidateIds, ...values.slice(1), cutoff.created_at, cutoff.id]
 						: [hotCandidateIds, cutoff.created_at, cutoff.id];
 					const cutoffIdx = hotValues.length - 1;
+					// 件数は、追加分が多すぎて集め直す境目まで数えれば足りる。
+					const countCap = perAuthor + rangeLimit * 2 + 10001;
 					const { rows: hotRows } = await this.pool.query(
 						`SELECT a.author_id, x.n
 						 FROM unnest($1::int[]) AS a(author_id)
 						 JOIN LATERAL (
-							SELECT count(*)::int AS n FROM posts
-							WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
-							  ${pagingCondition}
-							  AND (created_at, id) > ($${cutoffIdx}, $${cutoffIdx + 1})
-						 ) x ON x.n > ${perAuthor}${hotExtra ? '' : ' LIMIT 1'}`,
+							SELECT count(*)::int AS n FROM (
+								SELECT 1 FROM posts
+								WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+								  ${pagingCondition}
+								  AND (created_at, id) > ($${cutoffIdx}, $${cutoffIdx + 1})
+								LIMIT ${countCap}
+							) counted
+						 ) x ON x.n > ${perAuthor}`,
 						hotValues,
 					);
 					if (hotRows.length === 0) return bounded.rows;
-					if (!hotExtra) {
-						perAuthor *= 2;
-						continue;
-					}
 					const extraTotal = hotRows.reduce((sum, row) => sum + (Number(row.n) - perAuthor), 0);
 					if (extraTotal > rangeLimit * 2 + 10000) {
 						perAuthor *= 2;
@@ -7428,7 +7447,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT id FROM posts WHERE ${clauses.join(' AND ')}
 				ORDER BY ${orderSql} LIMIT $${limitParam}${offsetSql}
 			)
-			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			SELECT ${postRowColumns('p')} FROM top_ids t JOIN posts p ON p.id = t.id
 			ORDER BY ${outerOrderSql}`,
 			values,
 		);
@@ -8205,7 +8224,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const result = await this.searchPostIds(query, limit, 0);
 		if (!result.ids.length) return [];
 		const { rows } = await this.pool.query(
-			'SELECT * FROM posts WHERE id = ANY($1::int[])',
+			`SELECT ${postRowColumns()} FROM posts WHERE id = ANY($1::int[])`,
 			[result.ids],
 		);
 		await this._applyPostBodyArchive(rows);
@@ -8551,7 +8570,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getPostDetail(id, currentUserId = null) {
 		const { rows } = await this.pool.query(
-			`SELECT p.*,
+			`SELECT ${postRowColumns('p')},
 				author.id AS author_id,
 				author.name AS author_name,
 				author.scid AS author_scid,
@@ -8645,8 +8664,13 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getTrendingHashtags(limit = 10, options = {}) {
+		// 表示本文がある投稿は元の本文を読まない。
 		const { rows } = await this.pool.query(
-			`SELECT user_id, content, view_content, tags
+			`SELECT user_id,
+				CASE WHEN view_content IS NOT NULL AND view_content <> ''
+					THEN view_content ELSE content END AS body,
+				(view_content IS NULL OR view_content = '') AS needs_extract,
+				tags
 			 FROM posts
 			 WHERE group_id IS NULL
 			   AND created_at >= NOW() - INTERVAL '3 days'
@@ -8655,7 +8679,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		return buildTrendingTags(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
-			content: row.view_content || extractViewContent(row.content || ''),
+			content: row.needs_extract ? extractViewContent(row.body || '') : row.body,
 			tags: Array.isArray(row.tags)
 				? row.tags
 				: (typeof row.tags === 'string' ? parseJsonSafe(row.tags, []) : []),
@@ -9341,7 +9365,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getPinnedPosts(userId) {
 		const { rows } = await this.pool.query(
-			`SELECT p.* FROM posts p
+			`SELECT ${postRowColumns('p')} FROM posts p
 			 JOIN pinned_posts pp ON pp.post_id = p.id
 			 WHERE pp.user_id = $1
 			 ORDER BY pp.created_at DESC`,
@@ -9443,7 +9467,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getReposts(userId) {
 		const { rows } = await this.pool.query(
-			`SELECT p.* FROM posts p
+			`SELECT ${postRowColumns('p')} FROM posts p
 			 JOIN reposts r ON r.post_id = p.repost_to
 			 WHERE r.user_id = $1
 			 ORDER BY r.created_at DESC`,
@@ -9557,7 +9581,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				ORDER BY created_at DESC, id DESC
 				LIMIT $2 OFFSET $3
 			)
-			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			SELECT ${postRowColumns('p')} FROM top_ids t JOIN posts p ON p.id = t.id
 			ORDER BY t.created_at DESC, t.id DESC`,
 			[Number(postId), safeLimit, safeOffset],
 		);
