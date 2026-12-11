@@ -10,6 +10,10 @@ const REPORT_DESCRIPTION_MAX_LENGTH = config.moderation?.descriptionMaxLength ||
 const REPORT_REASSIGN_AFTER_MS = config.moderation?.reassignAfterMs || (24 * 60 * 60 * 1000);
 // 破壊的処理前の lease(claimed_at) が「作業中」と見なされる猶予。この間だけ再割り当てスイープが行を飛ばす。
 const REPORT_CLAIM_STALE_AFTER_MS = config.moderation?.claimStaleAfterMs || (5 * 60 * 1000);
+// 1件のリクエストへ相乗りできる報告の上限。理由は1件ごとに長さ上限まで
+// スナップショットへ積まれるため、上限がないと1対象への報告だけで
+// 行と一覧応答が際限なく膨らみ、追加のたびに全体を書き直すことになる。
+const MAX_REPORT_ENTRIES = 100;
 
 function assignmentNotificationMessage() {
   return '新しいリクエストが割り当てられました。';
@@ -158,6 +162,15 @@ class ModerationReportService {
 
     if (kind === 'user' && reporterId === id) throw new Error('自分自身は報告できません');
 
+    // 存在確認から作成・相乗りまでを対象単位で直列化する。同時に届いた
+    // 報告がそれぞれ新規リクエストを作ったり、相乗り同士で理由を
+    // 上書きし合って消したりしないようにする。
+    return this._withOpenEntryLock(`report:${kind}:${id}`, () => this._createReport({
+      reporterId, kind, id, normalizedDescription,
+    }));
+  }
+
+  async _createReport({ reporterId, kind, id, normalizedDescription }) {
     // 同じ対象への対応中の報告があれば新しいリクエストを作らず、
     // 理由を追加して1件にまとめる。
     const existing = typeof this.db.getOpenModerationReportByTarget === 'function'
@@ -171,6 +184,19 @@ class ModerationReportService {
       const preserved = await this._preserveReportAttachments(existing);
       const entries = reportEntriesOf(preserved);
       if (entries.some((entry) => entry.reporter_id === reporterId)) return preserved;
+      if (entries.length >= MAX_REPORT_ENTRIES) {
+        // 上限を超えた分は理由を積まない。既存分が上限を超えて
+        // 残っている場合は、この機会に上限まで切り詰めて保存し直す。
+        if (entries.length > MAX_REPORT_ENTRIES
+          && typeof this.db.updateModerationReportSnapshot === 'function') {
+          const updated = await this.db.updateModerationReportSnapshot(preserved.id, {
+            ...(preserved.targetSnapshot || {}),
+            reports: entries.slice(0, MAX_REPORT_ENTRIES),
+          });
+          if (updated) return updated;
+        }
+        return preserved;
+      }
       entries.push({
         reporter_id: reporterId,
         description: normalizedDescription,
@@ -216,6 +242,11 @@ class ModerationReportService {
     if (normalizedDescription.length > this.descriptionMaxLength) {
       throw new Error(`description must be ${this.descriptionMaxLength} characters or less`);
     }
+    // 利用者の報告と同じ対象キーで直列化し、同時作成で重複させない。
+    return this._withOpenEntryLock(`report:post:${id}`, () => this._createAutomodReport(id, normalizedDescription));
+  }
+
+  async _createAutomodReport(id, normalizedDescription) {
     if (typeof this.db.getOpenModerationReportByTarget === 'function') {
       const existing = await this.db.getOpenModerationReportByTarget('post', id, { reporterUserId: 0 });
       if (existing) return this._preserveReportAttachments(existing);
