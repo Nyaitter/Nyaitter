@@ -379,3 +379,62 @@ test('関連ポストはスレッド全体を列挙せずリポスト先から�
   assert.ok(sql.includes('candidates AS MATERIALIZED'), sql);
   assert.ok(sql.includes('WITH RECURSIVE up(id)'), sql);
 });
+
+test('関連順の返信は深い取得でも少ない往復で辿る', async () => {
+  const replies = Array.from({ length: 30000 }, (_, i) => ({
+    id: i + 1,
+    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
+    impression_sum: 300000 - i * 10,
+    related_score: (i % 100 === 0 ? 4 : 0) + (300000 - i * 10) / 3,
+  }));
+  const { adapter, state, byScore } = relatedRepliesAdapter({ replies });
+  const result = await adapter.getReplyPostIds(42, 30, 10000, { order: 'related' });
+  assert.deepEqual(result.ids, byScore.slice(10000, 10030).map((row) => row.id));
+  assert.equal(result.has_more, true);
+  assert.ok(state.batchQueries <= 3, `batchQueries=${state.batchQueries}`);
+  assert.equal(state.fullQueries, 0);
+});
+
+test('メディア一覧は順序走査に固定して取得範囲で止める', async () => {
+  const adapter = new PostgresAdapter({});
+  const settings = [];
+  const client = {
+    async query(sql) {
+      if (sql.startsWith('SET LOCAL')) { settings.push(sql); return { rows: [] }; }
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+      return {
+        rows: [{
+          post_id: 11, created_at: '2026-01-01T00:00:00.000Z', position: 1,
+          file_id: 'attachments/k11', file_type: 'image',
+        }],
+      };
+    },
+    release() {},
+  };
+  adapter.pool = { async connect() { return client; } };
+  const result = await adapter.getMediaPosts(7, 30, 10000, null, { withNextCursor: true });
+  assert.equal(result.media_items.length, 1);
+  assert.equal(result.media_items[0].post_id, 11);
+  assert.ok(settings.some((sql) => sql.includes('enable_bitmapscan = off')));
+  assert.ok(settings.some((sql) => sql.includes('enable_seqscan = off')));
+});
+
+test('関連ポストのジャンルは包含判定で数える', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql, values) {
+      queries.push({ sql, values });
+      if (sql.includes('SELECT tags, genres FROM posts')) {
+        return { rows: [{ tags: ['tag1'], genres: [{ id: 'daily', score: 1, minis: [] }] }] };
+      }
+      return { rows: [{ id: 9 }] };
+    },
+  };
+  const result = await adapter.getRelatedPostIds({ postId: 42, limit: 30, offset: 0 });
+  assert.deepEqual(result.ids, [9]);
+  const { sql, values } = queries[1];
+  assert.ok(sql.includes('genres @>'), sql);
+  assert.ok(!sql.includes('jsonb_array_elements'), sql);
+  assert.ok(values.includes('[{"id":"daily"}]'));
+});

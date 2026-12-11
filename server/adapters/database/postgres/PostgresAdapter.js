@@ -325,9 +325,8 @@ function normalizePostTags(value) {
 }
 
 // 関連スコアの式。対象タグは重複を取り除いてあるため、タグごとの
-// 存在判定の合計が共通タグ数と一致する。ジャンルは候補側の重複を
-// 数えず、共通ジャンル数と一致させる。ジャンルが無い場合は
-// 候補ごとの展開自体を行わない。
+// 存在判定の合計が共通タグ数と一致する。ジャンルも対象ごとに
+// 包含判定で数え、候補側の重複を数えない。
 function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 	const tagScore = targetTags.length > 0
 		? targetTags.map((tag) => {
@@ -335,11 +334,14 @@ function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 			return `(${alias}.tags ? $${values.length})::int`;
 		}).join(' + ')
 		: '0';
-	let genreScore = '0';
-	if (targetGenreIds.length > 0) {
-		values.push(targetGenreIds);
-		genreScore = `(SELECT COUNT(DISTINCT g->>'id') FROM jsonb_array_elements(${alias}.genres) AS g WHERE g->>'id' = ANY($${values.length}::text[]))`;
-	}
+	// ジャンルは対象ごとに包含判定で数える。候補側に同じジャンルが
+	// 重複していても1件として数え、展開して数える形と一致する。
+	const genreScore = targetGenreIds.length > 0
+		? targetGenreIds.map((id) => {
+			values.push(JSON.stringify([{ id }]));
+			return `(${alias}.genres @> $${values.length}::jsonb)::int`;
+		}).join(' + ')
+		: '0';
 	return `(((${tagScore}) * 2 + ${genreScore}) * 2`
 		+ ` + (COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0)) / 3.0)`;
 }
@@ -7190,7 +7192,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 採用結果は条件と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
 	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null, depth = 0) {
-		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values);
+		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const remember = (mode, ttlMs = 600000) => {
@@ -7238,7 +7240,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			remember(winner.mode, winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000);
 			return winner.rows;
 		} catch (error) {
-			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values);
+			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 			const failures = error?.failures || [];
 			const orderedFailure = failures.find((failure) => failure.mode === 'ordered');
 			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
@@ -7259,18 +7261,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (candidateFailure?.skipped) {
 				// 候補確認を省いた場合は順序走査の結果だけが残る。
 				if (orderedFailure?.error?.code === '57014') {
-					return this._runAdvancedSearchQueryFallback(sql, values);
+					return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 				}
 				throw orderedFailure?.error || error;
 			}
 			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
-				return this._runAdvancedSearchQueryFallback(sql, values);
+				return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 			}
 			throw (candidateFailure || failures[0] || error).error || error;
 		}
 	}
 
-	async _runAdvancedSearchQueryFallback(sql, values) {
+	async _runAdvancedSearchQueryFallback(sql, values, orderedSql = null, orderedValues = null) {
 		try {
 			return await this._withTransaction(async (client) => {
 				await client.query("SET LOCAL statement_timeout = '3000ms'");
@@ -7281,11 +7283,22 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (error?.code !== '57014') throw error;
 			// 再実行にも上限を置く。制限なしに走らせると、病的な条件の
 			// 検索が接続を占有し続ける。
-			return this._withTransaction(async (client) => {
-				await client.query("SET LOCAL enable_indexscan = off; SET LOCAL statement_timeout = '10000ms'");
-				const { rows } = await client.query(sql, values);
-				return rows;
-			});
+			try {
+				return await this._withTransaction(async (client) => {
+					await client.query("SET LOCAL enable_indexscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(sql, values);
+					return rows;
+				});
+			} catch (retryError) {
+				if (retryError?.code !== '57014' || !orderedSql) throw retryError;
+				// 候補確認が制限時間を超えた場合は、競合のない状態で
+				// 順序走査を最後に試す。ここでも超えたらそのまま返す。
+				return this._withTransaction(async (client) => {
+					await client.query("SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(orderedSql, orderedValues);
+					return rows;
+				});
+			}
 		}
 	}
 
@@ -7471,8 +7484,29 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await client.query(candidate.sql, candidate.values);
 			return rows;
 		}) : null;
+		// 最終実行が制限時間を超えたら、もう一方の形で引き直す。
+		// 採用済みプランが冷態や密度の変化で合わなくなっても、
+		// 制限時間のエラーがそのまま利用者へ返らないようにする。
+		const runFinal = async (first, second) => {
+			try {
+				return await first();
+			} catch (error) {
+				if (error?.code !== '57014' || !second) throw error;
+				return second();
+			}
+		};
 		if (cached && cached.expiresAt > Date.now()) {
-			if (cached.mode === 'plain') return runPlain();
+			if (cached.mode === 'plain') {
+				try {
+					return await runPlain();
+				} catch (error) {
+					if (error?.code !== '57014') throw error;
+					this._simpleSearchPlanCache.delete(key);
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
 			const runCached = candidate && cached.mode === candidate.mode
 				? () => runCandidate(cached.timeoutMs || 250)
 				: () => runOrdered(cached.timeoutMs || 250);
@@ -7483,7 +7517,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 深さや密度が変わって採用プランが合わなくなった場合は、
 				// 次回に競走し直す。今回は残りの方式で結果を返す。
 				this._simpleSearchPlanCache.delete(key);
-				return candidate?.mode === 'spaced' ? runOrdered(10000) : runPlain();
+				return candidate?.mode === 'spaced'
+					? runOrdered(30000)
+					: runFinal(runPlain, () => runOrdered(10000));
 			}
 		}
 		if (candidate?.mode === 'spaced') {
@@ -7495,7 +7531,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await this.pool.query(`EXPLAIN ${sql}`, values);
 			plan = rows.map((row) => row['QUERY PLAN']).join('\n');
 		} catch (_) {
-			return runPlain();
+			return runFinal(runPlain, () => runOrdered(10000));
 		}
 		if (!plan.includes('Bitmap')) {
 			// 通常プランも順序走査で、本文を毎行読む分だけ遅い。競走させると
@@ -7564,12 +7600,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		} catch (error) {
 			if (candidate?.mode === 'spaced') {
 				// 候補確認が使えない環境でも順序走査で同じ結果を返す。
-				const rows = await runOrdered(10000);
+				// 冷態の順序走査は通常の上限を超えることがあるため、
+				// 最後の再実行だけ上限を広げる。
+				const rows = await runOrdered(30000);
 				remember('ordered', 10000);
 				return rows;
 			}
-			if (error?.connectFailed) return runPlain();
+			if (error?.connectFailed) {
+				try {
+					return await runPlain();
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					return runOrdered(10000);
+				}
+			}
 			const failures = error?.failures || [];
+			// 競走では通常プランと候補確認は短い予算しか与えられていない。
+			// 全て制限時間で終わった場合は、競合のない状態で通常プランを
+			// 本来の上限で引き直し、それでも超えたら順序走査を試す。
+			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
+				try {
+					const rows = await runPlain();
+					remember('plain', 250, 60000);
+					return rows;
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
 			const plainFailure = failures.find((failure) => failure.mode === 'plain');
 			throw (plainFailure || failures[0] || error).error || error;
 		}
@@ -7908,13 +7968,16 @@ class PostgresAdapter extends DatabaseAdapter {
 					[parentId, normalizedLimit + 1, normalizedOffset],
 				));
 			} else {
-				const batchSize = Math.min(1024, Math.max(256, want));
 				const scanCap = want + 8192;
 				const scored = [];
 				let cursor = null;
 				let proven = false;
 				let maxScore = -Infinity;
 				while (scored.length < scanCap) {
+					// 取得範囲までは必ず辿るため、深い取得では1回の取得を
+					// 大きくして往復を減らす。範囲を超えた分は小刻みに辿り、
+					// 証明で止まれる位置を大きく行き過ぎない。
+					const batchSize = Math.min(8192, Math.max(256, want - scored.length));
 					const values = [parentId, batchSize];
 					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
 					let cursorSql = '';
@@ -8377,7 +8440,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			params.push(normalizedLimit + 1, normalizedOffset);
 		}
 
-		const { rows } = await this.pool.query(query, params);
+		// メディアだけの部分索引を新しい順に辿り、取得範囲で止める。
+		// 見積もり次第では全メディア投稿を集めて並べ替える計画になり、
+		// 深い取得ほど無駄が増えるため、順序走査に固定する。
+		const rows = await this._withTransaction(async (client) => {
+			await client.query('SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off');
+			const result = await client.query(query, params);
+			return result.rows;
+		});
 		const selectedRows = rows.slice(0, normalizedLimit);
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
 		const nextCursor = rows.length > normalizedLimit && lastRow
