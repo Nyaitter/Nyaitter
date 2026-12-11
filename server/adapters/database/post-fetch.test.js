@@ -217,6 +217,39 @@ test('フォロー中タイムラインは走査が制限時間を超えた閲�
   assert.equal(state.scanSelects, 2);
 });
 
+test('フォロー中タイムラインの深い取得は著者ごとの上限で足りれば走査しない', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  const postRow = (id) => ({
+    id, user_id: 2, content: '本文', view_content: '本文', attachments: [],
+    tags: [], genres: [], created_at: '2026-01-01T00:00:00.000Z',
+    author_id: 2, author_name: '著者', author_handle: 'author',
+  });
+  adapter.pool = {
+    async query(sql) {
+      queries.push(sql);
+      if (sql.includes('FROM follows')) {
+        return { rows: Array.from({ length: 300 }, (_, i) => ({ author_id: i + 2 })) };
+      }
+      if (sql.includes('count(*)::int AS n')) return { rows: [] };
+      if (sql.includes('JOIN LATERAL')) {
+        return { rows: Array.from({ length: 31 }, (_, i) => postRow(100 - i)) };
+      }
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  const result = await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30, offset: 30000 });
+  assert.equal(result.ids.length, 30);
+  assert.equal(result.has_more, true);
+  assert.ok(!queries.some((sql) => sql.includes('user_id = ANY')));
+  const bounded = queries.find((sql) => sql.includes('JOIN LATERAL') && !sql.includes('count(*)::int AS n'));
+  // 著者ごとの上限は取得範囲を著者数で割った分に余裕を持たせた値で、
+  // 取得範囲そのものよりずっと小さい。
+  assert.ok(bounded.includes('LIMIT 159\n'), bounded);
+  assert.ok(queries.some((sql) => sql.includes('count(*)::int AS n')));
+});
+
 test('返信だけの反応順取得は返信だけの部分索引を証明に使わない条件形にする', async () => {
   const adapter = new PostgresAdapter({});
   const queries = [];

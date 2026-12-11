@@ -25,4 +25,28 @@ function publicSettings(value) {
   return Object.fromEntries(Object.entries(value).filter(([key]) => !protectedKey(key) && !['display_ranks', 'show_ranks'].includes(key)).map(([key, item]) => [key, publicSettings(item)]));
 }
 
-module.exports = { containsProtectedStatus, publicSettings };
+// 本人以外へ出す設定は、プロフィール表示に必要なものだけに絞る。
+// 設定は任意のキーを保存できるため、知らないキーは私的なものとして扱う。
+const PUBLIC_PROFILE_SETTING_KEYS = new Set([
+  'lock',
+  'presence_status',
+  'presence_text',
+  'dm_permission',
+  'dm_invitation',
+  'show_like',
+  'show_star',
+  'show_follow',
+  'show_follower',
+  'display_group_badges',
+]);
+
+function publicProfileSettings(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => PUBLIC_PROFILE_SETTING_KEYS.has(key))
+      .map(([key, item]) => [key, publicSettings(item)]),
+  );
+}
+
+module.exports = { containsProtectedStatus, publicSettings, publicProfileSettings };

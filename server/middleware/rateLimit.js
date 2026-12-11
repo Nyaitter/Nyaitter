@@ -1,7 +1,13 @@
 'use strict';
 
 const config = require('../config');
-const { getClientIp } = require('../utils/clientIp');
+const { getClientIp, rateLimitIpKey } = require('../utils/clientIp');
+
+// 接続元キーは IPv6 の /64 単位に揃える。キー生成側の書き方によらず効かせる。
+function normalizeRateLimitKey(key) {
+  const text = String(key);
+  return text.startsWith('ip:') ? `ip:${rateLimitIpKey(text.slice(3))}` : text;
+}
 
 function createRateLimiter(options = {}) {
   const windowMs = options.windowMs || config.rateLimit?.general?.windowMs || 60000;
@@ -66,7 +72,7 @@ function createRateLimiter(options = {}) {
       return res.status(503).json({error:'利用状態を確認できませんでした'});
     }
     const now = Date.now();
-    const ipKey=`ip:${getClientIp(req)}`;
+    const ipKey=normalizeRateLimitKey(`ip:${getClientIp(req)}`);
     // ユーザー単位の制限は、同じ接続元でアカウントを切り替えると素通りになる。
     // ユーザーキーで数える場合は接続元キーでも数え、両方に上限を効かせる。
     const consumeIpBudget = () => {
@@ -82,7 +88,7 @@ function createRateLimiter(options = {}) {
       if (consumeIpBudget()) return;
       ipCounted = true;
     }
-    const key = options.resolvePrincipal && (!req.user || rules?.exempt)?ipKey:keyGenerator(req);
+    const key = options.resolvePrincipal && (!req.user || rules?.exempt)?ipKey:normalizeRateLimitKey(keyGenerator(req));
     if (!ipCounted && key !== ipKey && key.startsWith('user:')) {
       if (consumeIpBudget()) return;
     }

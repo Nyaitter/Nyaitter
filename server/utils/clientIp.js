@@ -146,4 +146,20 @@ function getClientIp(req) {
     || 'unknown';
 }
 
-module.exports = { getClientIp, normalizeIpAddress };
+// 接続元制限のキー。IPv6 は一時アドレスが同じ /64 内で回転するため、
+// アドレス単位で数えると回転だけで制限を回避できる。/64 単位で数える。
+function rateLimitIpKey(value) {
+  const address = normalizeIpAddress(value);
+  if (!address) return String(value || 'unknown');
+  if (net.isIP(address) !== 6) return address;
+  const value128 = ipv6ToBigInt(address);
+  if (value128 === null) return address;
+  const prefix = value128 >> 64n;
+  const groups = [];
+  for (let shift = 48n; shift >= 0n; shift -= 16n) {
+    groups.push(Number((prefix >> shift) & 0xffffn).toString(16));
+  }
+  return `${groups.join(':')}::/64`;
+}
+
+module.exports = { getClientIp, normalizeIpAddress, rateLimitIpKey };
