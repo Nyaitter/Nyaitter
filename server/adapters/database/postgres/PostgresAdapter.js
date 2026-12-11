@@ -5511,9 +5511,11 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (reactionOnlyIds.length > 0) {
 			const reactionQuery = `SELECT p.id AS post_id,
-				(EXISTS (SELECT 1 FROM likes l_viewer WHERE l_viewer.post_id = p.id AND l_viewer.user_id = $2)) AS liked_by_me,
-				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = $2)) AS starred_by_me
+				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me
 				FROM posts p
+				LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = $2
+				LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = $2
 				WHERE p.id = ANY($1::int[])`;
 			for (let offset = 0; offset < reactionOnlyIds.length; offset += 500) {
 				const chunk = reactionOnlyIds.slice(offset, offset + 500);
@@ -5539,8 +5541,12 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const viewerReactionColumns = viewerId == null
 			? `FALSE AS liked_by_me, FALSE AS starred_by_me`
-			: `(EXISTS (SELECT 1 FROM likes l_viewer WHERE l_viewer.post_id = p.id AND l_viewer.user_id = $2)) AS liked_by_me,
-				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = $2)) AS starred_by_me`;
+			: `(l_viewer.post_id IS NOT NULL) AS liked_by_me,
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
+		const viewerReactionJoins = viewerId == null
+			? ''
+			: `LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = $2
+			   LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = $2`;
 		const query = `SELECT
 				p.id AS post_id,
 				COALESCE(p.like_count, 0)::int AS like_count,
@@ -5552,6 +5558,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
 				${viewerReactionColumns}
 			   FROM posts p
+			   ${viewerReactionJoins}
 			   WHERE p.id = ANY($1::int[])`;
 
 		for (let offset = 0; offset < missingIds.length; offset += 500) {
@@ -5950,17 +5957,29 @@ class PostgresAdapter extends DatabaseAdapter {
 		const outerSelect = validViewerId == null
 			? `p.*, ${authorSelect}`
 			: `p.*, ${authorSelect},
-				(EXISTS (SELECT 1 FROM likes l_viewer WHERE l_viewer.post_id = p.id AND l_viewer.user_id = ${validViewerId})) AS liked_by_me,
-				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = ${validViewerId})) AS starred_by_me`;
+				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
+		const viewerReactionJoins = validViewerId == null
+			? ''
+			: `LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = ${validViewerId}
+			LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = ${validViewerId}`;
 
-		const wrapCte = (innerQuery) => `
-			WITH top_posts AS (
+		// 対象の判定と並び替えは ID と作成日時だけで行い、本文と著者は
+		// 最終的な取得分だけを引く。深い位置の取得でも、飛ばす分の
+		// 投稿本体を読まない形にする。
+		const outerFromTopIds = `
+			SELECT ${outerSelect}
+			FROM top_ids t
+			JOIN posts p ON p.id = t.id
+			LEFT JOIN users u ON u.id = p.user_id
+			${viewerReactionJoins}
+			ORDER BY p.created_at DESC, p.id DESC
+		`;
+		const wrapTopIds = (innerQuery) => `
+			WITH top_ids AS (
 				${innerQuery}
 			)
-			SELECT ${outerSelect}
-			FROM top_posts p
-			LEFT JOIN users u ON u.id = p.user_id
-			ORDER BY p.created_at DESC, p.id DESC
+			${outerFromTopIds}
 		`;
 
 		let query;
@@ -6003,13 +6022,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				offsetClause = ' OFFSET $2';
 				values = [authorIds, normalizedOffset];
 			}
-			const outerFromTopIds = `
-				SELECT ${outerSelect}
-				FROM top_ids t
-				JOIN posts p ON p.id = t.id
-				LEFT JOIN users u ON u.id = p.user_id
-				ORDER BY p.created_at DESC, p.id DESC
-			`;
 			const lateralQuery = `
 				WITH top_ids AS (
 					SELECT p.id, p.created_at
@@ -6020,7 +6032,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						  ${pagingCondition}
 						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
 					) p ON TRUE
-					ORDER BY p.created_at DESC, p.id DESC LIMIT ${rangeLimit}${offsetClause}
+					ORDER BY p.created_at DESC, p.id DESC LIMIT ${pageLimit}${offsetClause}
 				)
 				${outerFromTopIds}
 			`;
@@ -6032,7 +6044,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						SELECT id, created_at FROM posts
 						WHERE user_id = ANY($1::int[]) AND group_id IS NULL AND reply_to IS NULL
 						  ${pagingCondition}
-						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}${offsetClause}
+						ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
 					)
 					${outerFromTopIds}
 				`;
@@ -6047,65 +6059,59 @@ class PostgresAdapter extends DatabaseAdapter {
 					({ rows } = await this.pool.query(lateralQuery, values));
 				}
 			}
-		} else if (tab === 'announce') {
-			if (decodedCursor) {
-				query = wrapCte(`SELECT p.* FROM posts p
-					WHERE p.group_id IS NULL AND p.announcement = TRUE AND p.reply_to IS NULL
-					AND (p.created_at, p.id) < ($1, $2) ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-				values = [decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-			} else if (normalizedBeforeId != null) {
-				query = wrapCte(`SELECT p.* FROM posts p
-					WHERE p.group_id IS NULL AND p.announcement = TRUE AND p.reply_to IS NULL
-					AND p.id < $1 ORDER BY p.created_at DESC, p.id DESC LIMIT $2`);
-				values = [normalizedBeforeId, normalizedLimit + 1];
-			} else {
-				query = wrapCte(`SELECT p.* FROM posts p
-					WHERE p.group_id IS NULL AND p.announcement = TRUE AND p.reply_to IS NULL
-					ORDER BY p.created_at DESC, p.id DESC LIMIT $1 OFFSET $2`);
-				values = [normalizedLimit + 1, normalizedOffset];
-			}
-		} else if (validViewerId != null && decodedCursor) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.reply_to IS NULL
-				  AND (p.group_id IS NULL OR EXISTS (
-					SELECT 1 FROM group_memberships gm
-					WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				  ))
-				  AND (p.created_at, p.id) < ($2, $3) ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
-			values = [validViewerId, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-		} else if (validViewerId != null && normalizedBeforeId != null) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.reply_to IS NULL
-				  AND (p.group_id IS NULL OR EXISTS (
-					SELECT 1 FROM group_memberships gm
-					WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				  ))
-				  AND p.id < $2 ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-			values = [validViewerId, normalizedBeforeId, normalizedLimit + 1];
-		} else if (validViewerId != null) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.reply_to IS NULL
-				  AND (p.group_id IS NULL OR EXISTS (
-					SELECT 1 FROM group_memberships gm
-					WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				  ))
-				ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
-			values = [validViewerId, normalizedLimit + 1, normalizedOffset];
-		} else if (decodedCursor) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.group_id IS NULL AND p.reply_to IS NULL
-				AND (p.created_at, p.id) < ($1, $2) ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-			values = [decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-		} else if (normalizedBeforeId != null) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1 ORDER BY p.created_at DESC, p.id DESC LIMIT $2`);
-			values = [normalizedBeforeId, normalizedLimit + 1];
 		} else {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.group_id IS NULL AND p.reply_to IS NULL ORDER BY p.created_at DESC, p.id DESC LIMIT $1 OFFSET $2`);
-			values = [normalizedLimit + 1, normalizedOffset];
+			const pageLimit = Math.trunc(normalizedLimit) + 1;
+			const pageOffset = Math.trunc(normalizedOffset);
+			let pagingCondition = '';
+			let rangeLimit = pageLimit;
+			let offsetClause = '';
+			const pagingValues = [];
+			if (decodedCursor) {
+				pagingCondition = 'AND (created_at, id) < ($P1, $P2)';
+				pagingValues.push(decodedCursor.createdAt, decodedCursor.id);
+			} else if (normalizedBeforeId != null) {
+				pagingCondition = 'AND id < $P1';
+				pagingValues.push(normalizedBeforeId);
+			} else {
+				rangeLimit = pageOffset + pageLimit;
+				offsetClause = ' OFFSET $POFFSET';
+			}
+			// 位置指定の値を、前に置く値の数だけずらして埋める。
+			const fillPaging = (sql, leadingCount) => sql
+				.replaceAll('$P1', `$${leadingCount + 1}`)
+				.replaceAll('$P2', `$${leadingCount + 2}`)
+				.replaceAll('$POFFSET', `$${leadingCount + pagingValues.length + 1}`);
+			if (tab === 'announce' || validViewerId == null) {
+				const condition = tab === 'announce'
+					? 'group_id IS NULL AND announcement = TRUE AND reply_to IS NULL'
+					: 'group_id IS NULL AND reply_to IS NULL';
+				query = wrapTopIds(fillPaging(`
+					SELECT id, created_at FROM posts
+					WHERE ${condition} ${pagingCondition}
+					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+				`, 0));
+				values = [...pagingValues, ...(offsetClause ? [pageOffset] : [])];
+			} else {
+				// 公開分と所属グループ分を分けて拾い、新しい順に混ぜる。
+				// どちらも必要な件数だけを索引で拾える形に閉じる。
+				query = wrapTopIds(fillPaging(`
+					(SELECT id, created_at FROM posts
+					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}
+					 ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit})
+					UNION ALL
+					(SELECT p.id, p.created_at
+					 FROM group_memberships gm
+					 JOIN LATERAL (
+						SELECT id, created_at FROM posts
+						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}
+						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
+					 ) p ON TRUE
+					 WHERE gm.user_id = $1 AND gm.status = 'active')
+					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+				`, 1));
+				values = [validViewerId, ...pagingValues, ...(offsetClause ? [pageOffset] : [])];
+			}
 		}
-
 		if (!rows) ({ rows } = await this.pool.query(query, values));
 		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow);
