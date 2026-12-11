@@ -1199,7 +1199,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
 			}
 
-			async getUserRecommendationProfile(userId) {
+			async getUserRecommendationProfile(userId, options = {}) {
 				const id = Number(userId);
 				if (!Number.isInteger(id)) {
 					return {
@@ -1222,9 +1222,22 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const follows = [...(this.followingIdsByUser.get(id) || [])];
 				const directFollows = new Set(follows);
 				const extendedFollows = new Set();
-				for (const followedId of follows) {
-					for (const secondHopId of this.followingIdsByUser.get(followedId) || []) {
-						if (secondHopId !== id && !directFollows.has(secondHopId)) extendedFollows.add(secondHopId);
+				if (Array.isArray(options?.extendedCandidateIds)) {
+					for (const candidateId of options.extendedCandidateIds) {
+						const normalized = Number(candidateId);
+						if (!Number.isSafeInteger(normalized) || normalized === id || directFollows.has(normalized)) continue;
+						for (const followedId of follows) {
+							if ((this.followingIdsByUser.get(followedId) || new Set()).has(normalized)) {
+								extendedFollows.add(normalized);
+								break;
+							}
+						}
+					}
+				} else {
+					for (const followedId of follows) {
+						for (const secondHopId of this.followingIdsByUser.get(followedId) || []) {
+							if (secondHopId !== id && !directFollows.has(secondHopId)) extendedFollows.add(secondHopId);
+						}
 					}
 				}
 				const [likeIds, starIds, feedback] = await Promise.all([

@@ -2100,7 +2100,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows;
 	}
 
-	async getUserRecommendationProfile(userId) {
+	async getUserRecommendationProfile(userId, options = {}) {
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return {
@@ -2118,14 +2118,34 @@ class PostgresAdapter extends DatabaseAdapter {
 				[id],
 			).catch(() => ({ rows: [] })),
 			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
-			this.pool.query(
-				`SELECT DISTINCT f2.following_id AS user_id
-				 FROM follows f1
-				 JOIN follows f2 ON f2.follower_id = f1.following_id
-				 WHERE f1.follower_id = $1 AND f2.following_id <> $1
-				 LIMIT 1000`,
-				[id],
-			),
+			// 拡張フォローは候補の著者についてだけ判定する。全二段先を
+			// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
+			// 候補の著者が偶然外れる。候補が渡されない呼び出しでは従来どおり
+			// 上限付きで列挙する。空の候補では判定自体を行わない。
+			Array.isArray(options?.extendedCandidateIds)
+				? (() => {
+					const candidateIds = [...new Set(options.extendedCandidateIds.map(Number)
+						.filter((candidateId) => Number.isSafeInteger(candidateId) && candidateId > 0 && candidateId !== id))];
+					if (candidateIds.length === 0) return Promise.resolve({ rows: [] });
+					return this.pool.query(
+						`SELECT cand.id AS user_id
+						 FROM unnest($2::int[]) AS cand(id)
+						 WHERE EXISTS (
+						   SELECT 1 FROM follows f2
+						   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
+						   WHERE f2.following_id = cand.id
+						 )`,
+						[id, candidateIds],
+					);
+				})()
+				: this.pool.query(
+					`SELECT DISTINCT f2.following_id AS user_id
+					 FROM follows f1
+					 JOIN follows f2 ON f2.follower_id = f1.following_id
+					 WHERE f1.follower_id = $1 AND f2.following_id <> $1
+					 LIMIT 1000`,
+					[id],
+				),
 			this.pool.query(
 				`SELECT post_id FROM (
 					(SELECT post_id, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
@@ -7005,10 +7025,13 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (unknownIds.length === 0) return result;
 			try {
 				const { rows } = await this.pool.query(
-					`SELECT DISTINCT f2.following_id AS user_id
-					 FROM follows f2
-					 JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
-					 WHERE f2.following_id = ANY($2::int[])`,
+					`SELECT cand.id AS user_id
+					 FROM unnest($2::int[]) AS cand(id)
+					 WHERE EXISTS (
+					   SELECT 1 FROM follows f2
+					   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
+					   WHERE f2.following_id = cand.id
+					 )`,
 					[validViewerId, unknownIds],
 				);
 				const found = new Set((rows || []).map((row) => Number(row.user_id)));
@@ -11312,23 +11335,31 @@ class PostgresAdapter extends DatabaseAdapter {
 				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(n.actors) AS a(v) WHERE a.v = ANY($${values.length})))`;
 		}
 		values.push(safeLimit, safeOffset);
-		// 取得範囲を先に絞ってから著者と対象ポストを結合する。
-		// 深い位置の取得で範囲外の行まで結合しないためで、結果は同じ。
-		const { rows } = await this.pool.query(
-			`SELECT n.*,
-			        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
-			        p.id AS target_post_id, p.content AS target_post_content, p.view_content AS target_post_view_content, p.created_at AS target_post_created_at
-			 FROM (
-				SELECT * FROM notifications n
-				WHERE ${where}
-				ORDER BY n.created_at DESC, n.id DESC
-				LIMIT $${values.length - 1} OFFSET $${values.length}
-			 ) n
-			 LEFT JOIN users u ON u.id = n.from_user_id
-			 LEFT JOIN posts p ON p.id = n.post_id
-			 ORDER BY n.created_at DESC, n.id DESC`,
-			values,
-		);
+		// 取得範囲の ID を新しい順の索引走査で先に絞ってから、本体と
+		// 著者と対象ポストを結合する。見積もり次第では対象ユーザーの
+		// 通知を全て集めて並べ替える計画になり、取得範囲が浅くても
+		// 全件に比例するため、順序走査に固定する。結果は同じ。
+		const rows = await this._withTransaction(async (client) => {
+			await client.query('SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off');
+			const result = await client.query(
+				`WITH top_ids AS (
+					SELECT n.id, n.created_at FROM notifications n
+					WHERE ${where}
+					ORDER BY n.created_at DESC, n.id DESC
+					LIMIT $${values.length - 1} OFFSET $${values.length}
+				 )
+				 SELECT n.*,
+				        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
+				        p.id AS target_post_id, p.content AS target_post_content, p.view_content AS target_post_view_content, p.created_at AS target_post_created_at
+				 FROM top_ids t
+				 JOIN notifications n ON n.id = t.id
+				 LEFT JOIN users u ON u.id = n.from_user_id
+				 LEFT JOIN posts p ON p.id = n.post_id
+				 ORDER BY t.created_at DESC, t.id DESC`,
+				values,
+			);
+			return result.rows;
+		});
 		return rows.map((r) => {
 			const fromUser = r.from_user_id != null ? {
 				id: Number(r.from_user_id),
@@ -11870,98 +11901,62 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getUserBootstrapData(userId, notificationLimit = 200) {
 		const normalizedLimit = Math.min(Math.max(Number(notificationLimit) || 200, 1), 200);
-		const { rows } = await this.pool.query(
-			`WITH notification_rows AS (
-				SELECT * FROM notifications
-				WHERE user_id = $1
-				ORDER BY created_at DESC, id DESC
-				LIMIT $2
-			), notification_users AS (
-				SELECT DISTINCT u.*
-				FROM users u
-				JOIN notification_rows n ON n.from_user_id = u.id
-			), notification_posts AS (
-				SELECT DISTINCT p.id, p.content
-				FROM posts p
-				JOIN notification_rows n ON n.post_id = p.id
-			)
-			SELECT
-				COALESCE((
-					SELECT array_agg(following_id ORDER BY created_at DESC, following_id ASC)
-					FROM (
-						SELECT following_id, created_at
-						FROM follows
-						WHERE follower_id = $1
-						ORDER BY created_at DESC, following_id ASC
-					) recent_follows
-				), ARRAY[]::INTEGER[]) AS follow_ids,
-				COALESCE((
-					SELECT array_agg(post_id ORDER BY created_at DESC)
-					FROM (
-						SELECT post_id, created_at
-						FROM likes
-						WHERE user_id = $1
-						ORDER BY created_at DESC
-					) recent_likes
-				), ARRAY[]::INTEGER[]) AS like_ids,
-				COALESCE((
-					SELECT array_agg(post_id ORDER BY created_at DESC)
-					FROM (
-						SELECT post_id, created_at
-						FROM stars
-						WHERE user_id = $1
-						ORDER BY created_at DESC
-					) recent_stars
-				), ARRAY[]::INTEGER[]) AS star_ids,
-				(
-					SELECT post_id FROM pinned_posts WHERE user_id = $1
-					ORDER BY created_at DESC LIMIT 1
-				) AS pinned_post_id,
-				(SELECT COUNT(*)::int FROM notifications WHERE user_id = $1 AND read = false)
-					AS unread_notification_count,
-				COALESCE((
-					SELECT jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data))
-					FROM (
-						SELECT g.id, g.name, g.icon_data
-						FROM group_memberships gm
-						JOIN groups g ON g.id = gm.group_id
-						WHERE gm.user_id = $1 AND gm.status = 'active'
-						  AND g.deleted_at IS NULL AND g.icon_data IS NOT NULL AND g.icon_data <> ''
-						  AND g.visibility IN ('open', 'open_invite')
-						ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC
-					) g
-				), '[]'::jsonb) AS group_badges,
-				COALESCE((SELECT jsonb_agg(to_jsonb(n) ORDER BY n.created_at DESC, n.id DESC) FROM notification_rows n), '[]'::jsonb)
-					AS notifications,
-				COALESCE((SELECT jsonb_agg(to_jsonb(u)) FROM notification_users u), '[]'::jsonb)
-					AS notification_users,
-				COALESCE((SELECT jsonb_agg(to_jsonb(p)) FROM notification_posts p), '[]'::jsonb)
-					AS notification_posts`,
-			[Number(userId), normalizedLimit],
-		);
-		const normalizeIds = (values) => (Array.isArray(values) ? values : [])
-			.map(Number)
-			.filter((id) => Number.isSafeInteger(id) && id > 0);
-		const result = rows[0] || {};
-		const rawNotifs = Array.isArray(result.notifications) ? result.notifications : parseJsonSafe(result.notifications, []);
-		const rawUsers = Array.isArray(result.notification_users) ? result.notification_users : parseJsonSafe(result.notification_users, []);
-		const rawPosts = Array.isArray(result.notification_posts) ? result.notification_posts : parseJsonSafe(result.notification_posts, []);
-		const rawBadges = Array.isArray(result.group_badges) ? result.group_badges : parseJsonSafe(result.group_badges, []);
-
+		const targetId = Number(userId);
+		// 各部は互いに独立しているため並行に引く。1つのクエリに束ねて
+		// JSON へ集約する形は、通知の著者まで含めた全行の変換が直列に
+		// 効いてしまう。返す形と並びは従来と同じにする。
+		const [accountState, notificationRows, unreadCount, badgeRows] = await Promise.all([
+			this.getUserAccountState(targetId),
+			this.pool.query(
+				`SELECT * FROM notifications
+				 WHERE user_id = $1
+				 ORDER BY created_at DESC, id DESC
+				 LIMIT $2`,
+				[targetId, normalizedLimit],
+			).then((result) => result.rows),
+			this.pool.query(
+				'SELECT COUNT(*)::int AS count FROM notifications WHERE user_id = $1 AND read = false',
+				[targetId],
+			).then((result) => Math.max(0, Number(result.rows[0]?.count) || 0)),
+			this.pool.query(
+				`SELECT g.id, g.name, g.icon_data
+				 FROM group_memberships gm
+				 JOIN groups g ON g.id = gm.group_id
+				 WHERE gm.user_id = $1 AND gm.status = 'active'
+				   AND g.deleted_at IS NULL AND g.icon_data IS NOT NULL AND g.icon_data <> ''
+				   AND g.visibility IN ('open', 'open_invite')
+				 ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC`,
+				[targetId],
+			).then((result) => result.rows),
+		]);
+		const fromUserIds = [...new Set(notificationRows
+			.map((row) => Number(row.from_user_id))
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const targetPostIds = [...new Set(notificationRows
+			.map((row) => Number(row.post_id))
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const [notificationUsers, notificationPostRows] = await Promise.all([
+			this.getUsersByIds(fromUserIds),
+			targetPostIds.length > 0
+				? this.pool.query(
+					'SELECT id, content FROM posts WHERE id = ANY($1::int[])',
+					[targetPostIds],
+				).then((result) => result.rows)
+				: Promise.resolve([]),
+		]);
+		const postById = new Map(notificationPostRows.map((row) => [Number(row.id), row]));
 		return {
-			follow: normalizeIds(result.follow_ids),
-			like: normalizeIds(result.like_ids),
-			star: normalizeIds(result.star_ids),
-			pin: result.pinned_post_id != null && Number.isSafeInteger(Number(result.pinned_post_id))
-				? Number(result.pinned_post_id)
-				: null,
-			unreadCount: Math.max(0, Number(result.unread_notification_count) || 0),
-			group_badges: rawBadges.map((gb) => ({
+			follow: accountState.follow,
+			like: accountState.like,
+			star: accountState.star,
+			pin: accountState.pin,
+			unreadCount,
+			group_badges: badgeRows.map((gb) => ({
 				id: String(gb.id),
 				name: String(gb.name || ''),
 				icon_data: gb.icon_data,
 			})),
-			notifications: rawNotifs.map((r) => ({
+			notifications: notificationRows.map((r) => ({
 				id: Number(r.id),
 				userId: Number(r.user_id),
 				user_id: Number(r.user_id),
@@ -11980,8 +11975,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				createdAt: toIsoString(r.created_at),
 				created_at: toIsoString(r.created_at),
 			})),
-			notificationUsers: rawUsers.map(normalizeUserRow).filter(Boolean),
-			notificationPosts: rawPosts.filter(Boolean),
+			notificationUsers,
+			notificationPosts: targetPostIds
+				.map((id) => postById.get(id))
+				.filter(Boolean),
 		};
 	}
 

@@ -78,16 +78,21 @@ test('フォロー中タイムラインは著者が少ない場合に著者ご�
 test('通知は取得範囲を絞ってから著者と対象ポストを結合する', async () => {
   const adapter = new PostgresAdapter({});
   let captured = '';
-  adapter.pool = {
+  const client = {
     async query(sql) {
-      captured = sql;
+      if (sql.includes('SELECT')) captured = sql;
       return { rows: [] };
     },
+    release() {},
+  };
+  adapter.pool = {
+    async connect() { return client; },
   };
   await adapter.getNotifications(1000, 50, 3000);
   const limitAt = captured.indexOf('LIMIT');
   const joinAt = captured.indexOf('LEFT JOIN users');
   assert.ok(limitAt > 0 && joinAt > limitAt);
+  assert.ok(captured.includes('WITH top_ids AS'));
 });
 
 test('ID指定のポスト取得は著者を結合せず分けて引く', async () => {

@@ -498,7 +498,7 @@ class DatabaseAdapter {
 		throw new Error('getPostFeedbackForUser() must be implemented');
 	}
 
-	async getUserRecommendationProfile(userId) {
+	async getUserRecommendationProfile(userId, _options = {}) {
 		return {
 			affinities: [],
 			follows: [],

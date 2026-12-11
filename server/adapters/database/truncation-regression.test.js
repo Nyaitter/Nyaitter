@@ -72,8 +72,11 @@ test('getUserBootstrapData / getUserAccountState のフォロー・いいね・�
     },
   };
   await adapter.getUserAccountState(1);
-  await adapter.getUserBootstrapData(1, 200);
-  assert.equal(sentSql.length, 2);
+  const bootstrap = await adapter.getUserBootstrapData(1, 200);
+  assert.deepEqual(bootstrap.follow, [2]);
+  assert.deepEqual(bootstrap.like, [3]);
+  assert.deepEqual(bootstrap.star, [4]);
+  assert.ok(sentSql.length >= 2);
   for (const sql of sentSql) {
     assert.ok(!sql.includes('LIMIT 1000'), 'recent_* サブクエリに LIMIT 1000 が残っている');
   }

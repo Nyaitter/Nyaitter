@@ -1337,7 +1337,8 @@ class ConnectionManager {
       expiresAt: now + FORYOU_RELEVANCE_TTL_MS,
     };
     try {
-      const profile = await dbAdapter.getUserRecommendationProfile(userId);
+      // 拡張フォローはここでは使わないため、判定自体を行わせない。
+      const profile = await dbAdapter.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
       for (const followedId of profile?.follows || []) {
         const normalized = Number(followedId);
         if (Number.isInteger(normalized) && normalized > 0) entry.keys.add(`author:${normalized}`);
