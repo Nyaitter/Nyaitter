@@ -13,12 +13,13 @@ function adapterWithAdvancedPlan({
   orderedDelayMs = 0,
   candidateDelayMs = 0,
   orderedFail = null,
+  orderedFailTimes = Infinity,
   candidateFail = null,
 } = {}) {
   const adapter = new PostgresAdapter({});
   const state = {
     orderedSelects: 0, candidateSelects: 0, fallbackSelects: 0,
-    orderedSql: [], candidateSql: [], candidateValues: [], cancels: [],
+    orderedSql: [], candidateSql: [], candidateValues: [], cancels: [], settings: [],
   };
   const pendingByPid = new Map();
   let nextPid = 2000;
@@ -30,6 +31,7 @@ function adapterWithAdvancedPlan({
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
         if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
           client.settings.push(sql);
+          state.settings.push(sql);
           return { rows: [] };
         }
         if (sql.startsWith('SELECT')) {
@@ -51,7 +53,9 @@ function adapterWithAdvancedPlan({
             });
           });
           pendingByPid.delete(client.processID);
-          const fail = mode === 'ordered' ? orderedFail : mode === 'candidate' ? candidateFail : null;
+          const fail = mode === 'ordered'
+            ? (state.orderedSelects <= orderedFailTimes ? orderedFail : null)
+            : mode === 'candidate' ? candidateFail : null;
           if (fail) {
             const error = new Error(fail === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
             error.code = fail === 'timeout' ? '57014' : 'XX000';
@@ -699,4 +703,63 @@ test('詳細検索の深い取得では文字間に 0 を挟んだ候補確認�
   assert.equal(state.orderedSelects, 1);
   assert.equal(state.candidateSelects, 1);
   assert.ok(Date.now() - startedAt < 600);
+});
+
+test('他言語の大文字と私用領域の短い語は符号化した候補確認で引く', async () => {
+  const cases = [
+    ['ÄÖ', '%0ä0ö0%'],
+    ['ΩЖ', '%0ω0ж0%'],
+    ['', '%0ze000z0ze001z0%'],
+  ];
+  for (const [word, pattern] of cases) {
+    const { adapter, state } = adapterWithSimplePlan();
+    const result = await adapter.searchPostIds(word, 30, 0);
+    assert.deepEqual(result.ids, [7], word);
+    assert.equal(state.spacedSelects, 1, word);
+    assert.deepEqual(state.spacedValues[0].slice(0, 2), [pattern, word], word);
+  }
+  // 小文字化が1文字に閉じない語は候補条件を作らない。
+  const dotted = adapterWithSimplePlan({ failMode: 'ok' });
+  const dottedResult = await dotted.adapter.searchPostIds('İİ', 30, 0);
+  assert.deepEqual(dottedResult.ids, [7]);
+  assert.equal(dotted.state.spacedSelects, 0);
+});
+
+test('深い取得では文字間に 0 を挟んだ候補確認を短時間の試行で打ち切る', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    orderedDelayMs: 300,
+    spacedDelayMs: 800,
+  });
+  const startedAt = Date.now();
+  const result = await adapter.searchPostIds('の', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.spacedSelects, 1);
+  assert.ok(state.cancels.length >= 1);
+  assert.ok(Date.now() - startedAt < 600);
+});
+
+test('詳細検索の浅い取得で候補確認の試行と競合した順序走査は単独でやり直す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedFail: 'timeout',
+    orderedFailTimes: 1,
+    candidateDelayMs: 3000,
+  });
+  const shortFilters = parsePostSearchQuery('の has:media');
+  const startedAt = Date.now();
+  const result = await adapter.searchPostIds('の has:media', 30, 0, null, null, { searchFilters: shortFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.candidateSelects, 1);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.fallbackSelects, 0);
+  assert.ok(Date.now() - startedAt < 2500);
+});
+
+test('詳細検索の再実行フォールバックにも制限時間を置く', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateFail: 'timeout' });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [5]);
+  assert.equal(state.fallbackSelects, 2);
+  assert.ok(state.settings.some((sql) => sql.includes('enable_indexscan = off') && sql.includes("statement_timeout = '10000ms'")));
 });
