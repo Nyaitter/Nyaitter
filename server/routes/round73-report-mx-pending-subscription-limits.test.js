@@ -160,12 +160,12 @@ test('リアルタイム購読集合は接続・ユーザー単位で上限に�
   const socket = { readyState: 1, bufferedAmount: 0, send() {}, terminate() {} };
   manager.register(7, socket);
   for (let i = 0; i < 600; i += 1) {
-    manager.subscribeTimeline(7, socket, `group:g${i}`);
-    manager.subscribeToSpace(7, `space-${i}`);
+    manager.subscribeTimeline(7, socket, `group:123e4567-e89b-42d3-a456-${String(i).padStart(12, '0')}`);
+    manager.subscribeToSpace(7, `123e4567-e89b-42d3-a456-${String(i).padStart(12, '0')}`);
   }
   assert.equal(manager.socketsByTimelineStream.size, 500);
   assert.equal(manager.spaceSubscriptionsByUser.get(7).size, 500);
   // 上限到達後も既存の購読はそのまま使える。
-  manager.subscribeTimeline(7, socket, 'group:g0');
-  assert.equal(manager.socketsByTimelineStream.get('group:g0').has(socket), true);
+  manager.subscribeTimeline(7, socket, 'group:123e4567-e89b-42d3-a456-000000000000');
+  assert.equal(manager.socketsByTimelineStream.get('group:123e4567-e89b-42d3-a456-000000000000').has(socket), true);
 });

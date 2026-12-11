@@ -3,6 +3,7 @@ const { authenticateKey } = require('../services/ExtensionKeyService');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
+const { MAX_SCAN } = require('../utils/boundedUniqueList');
 
 // 未認証で作れる保留リクエストが全体の枠を埋めないよう、接続元で区切る。
 const initiateLimiter = createRateLimiter({
@@ -45,7 +46,7 @@ router.post('/nyaitter-auth/initiate', initiateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'この拡張キーに許可されていない戻り先です。' });
     }
     const scopes = body.scopes || [{ scope: 'profile:read', required: true }, { scope: 'continuous_access', required: true }];
-    if (!Array.isArray(scopes) || scopes.some(scope => !['profile:read', 'storage:access', 'continuous_access'].includes(typeof scope === 'string' ? scope : scope?.scope))) {
+    if (!Array.isArray(scopes) || scopes.length > MAX_SCAN || scopes.some(scope => !['profile:read', 'storage:access', 'continuous_access'].includes(typeof scope === 'string' ? scope : scope?.scope))) {
       return res.status(400).json({ error: '許可されていない認証スコープです。' });
     }
     const manager = new NyaitterAuthManager({ dbAdapter: req.app.locals.dbAdapter });

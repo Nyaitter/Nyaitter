@@ -47,7 +47,7 @@ const {
     httpCompression,
     compressedStatic,
 } = require('./middleware/system');
-const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, getClientIp } = require('./middleware/rateLimit');
+const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, isAuthAttemptPath, getClientIp } = require('./middleware/rateLimit');
 const { APP_RESOURCE_SCOPES, createAppScopeGuard, createAppDenyGuard } = require('./middleware/appScopeGuard');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
@@ -284,15 +284,16 @@ app.use(API_ENDPOINT, (req, res, next) => {
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, rejectExcessiveOffset);
-const authAttemptPath = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login|nyaitter-auth\/token)$/;
-app.use(apiPath('/auth'), (req, res, next) => {
-    if (req.method === 'POST' && authAttemptPath.test(req.path)) return authAttemptLimiter(req, res, next);
+const authAttemptGuard = (options) => (req, res, next) => {
+    if (req.method === 'POST' && isAuthAttemptPath(req.path, options)) return authAttemptLimiter(req, res, next);
     return next();
-});
-app.use(apiPath('/internal/extensions'), (req, res, next) => {
-    if (req.method === 'POST' && req.path === '/nyaitter-auth/token') return authAttemptLimiter(req, res, next);
-    return next();
-});
+};
+app.use(apiPath('/auth'), authAttemptGuard());
+app.use(apiPath('/api/auth'), authAttemptGuard());
+app.use(apiPath('/nyaitter-auth'), authAttemptGuard({ tokenExchangeOnly: true }));
+app.use(apiPath('/api/nyaitter-auth'), authAttemptGuard({ tokenExchangeOnly: true }));
+app.use(apiPath('/internal/extensions'), authAttemptGuard({ tokenExchangeOnly: true }));
+app.use(apiPath('/api/internal/extensions'), authAttemptGuard({ tokenExchangeOnly: true }));
 app.use(apiPath('/auth'), authLimiter);
 app.use(API_ENDPOINT, requestLogger);
 
@@ -413,7 +414,8 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     if (!message || typeof message.type !== 'string' || !message.type.startsWith('space:')) return;
     const db = app.locals.dbAdapter;
     if (!db) return;
-    const spaceId = String(message.spaceId || '').trim();
+    const { normalizeSpaceId } = require('./services/SpaceService');
+    const spaceId = normalizeSpaceId(message.spaceId);
     if (!spaceId) return;
 
     const sendSpaceError = (errorMessage) => {
@@ -437,7 +439,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     }
 
     if (message.type === 'space:join_voice') {
-        const channelId = String(message.channelId || '').trim();
+        const channelId = normalizeSpaceId(message.channelId);
         if (!channelId) return;
         const channel = await db.getSpaceChannel(channelId).catch(() => null);
         if (!channel || String(channel.spaceId ?? channel.space_id) !== spaceId || (channel.kind || 'text') !== 'voice') return sendSpaceError('ボイスチャンネルが見つかりません。');
@@ -450,7 +452,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     }
 
     if (message.type === 'space:leave_voice') {
-        const channelId = String(message.channelId || '').trim();
+        const channelId = normalizeSpaceId(message.channelId);
         if (!channelId) return;
         const roster = realtimeConnections.leaveSpaceVoice(userId, spaceId, channelId);
         webSocket.send(JSON.stringify({ type: 'space_voice_roster', space_id: spaceId, channel_id: channelId, roster }));
@@ -458,7 +460,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     }
 
     if (message.type === 'space:voice_state') {
-        const channelId = String(message.channelId || '').trim();
+        const channelId = normalizeSpaceId(message.channelId);
         if (!channelId) return;
         realtimeConnections.updateSpaceVoiceState(userId, spaceId, channelId, {
             muted: message.muted === undefined ? undefined : Boolean(message.muted),
@@ -468,7 +470,7 @@ async function handleRealtimeSpaceMessage(webSocket, userId, message) {
     }
 
     if (message.type === 'space:signal') {
-        const channelId = String(message.channelId || '').trim();
+        const channelId = normalizeSpaceId(message.channelId);
         const toUserId = Number(message.toUserId);
         if (!channelId || !Number.isInteger(toUserId) || !message.data) return;
         realtimeConnections.relaySpaceSignal(userId, spaceId, channelId, toUserId, message.data);
@@ -557,9 +559,12 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
         }
         const groupMatch = /^group:(\S+)$/.exec(stream);
         if (groupMatch) {
+            const { normalizeGroupId } = require('./services/GroupService');
+            const groupId = normalizeGroupId(groupMatch[1]);
+            if (!groupId) return;
             const db = app.locals.dbAdapter;
             if (!db) return;
-            const group = await db.getGroupById(groupMatch[1]).catch(() => null);
+            const group = await db.getGroupById(groupId).catch(() => null);
             if (!group) return;
             const { requireActiveMembership } = require('./services/GroupService');
             try {
@@ -567,7 +572,7 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
             } catch (_) {
                 return;
             }
-            realtimeConnections.subscribeTimeline(userId, webSocket, stream);
+            realtimeConnections.subscribeTimeline(userId, webSocket, `group:${groupId}`);
         }
         return;
     }

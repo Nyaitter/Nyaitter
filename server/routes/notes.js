@@ -6,7 +6,7 @@ const notesService = require('../services/CommunityNoteService');
 const { policy } = require('../services/ReputationService');
 const { trustRank } = require('../utils/reputationPolicy');
 const { canViewPost } = require('../utils/postVisibility');
-const { collectUnique } = require('../utils/boundedUniqueList');
+const { collectUnique, MAX_SCAN } = require('../utils/boundedUniqueList');
 const config = require('../config');
 
 const router = api.createRouter({
@@ -36,7 +36,9 @@ function normalizeSources(input) {
   if (!Array.isArray(input)) return [];
   const seen = new Set();
   const out = [];
+  let scanned = 0;
   for (const item of input) {
+    if (++scanned > MAX_SCAN) break;
     const url = String(item?.url || item || '').trim();
     const title = item?.title != null ? String(item.title).trim().slice(0, MAX_SOURCE_TITLE_LENGTH) : '';
     if (!url || url.length > MAX_SOURCE_URL_LENGTH || !isHttpsSourceUrl(url)) continue;
@@ -57,7 +59,9 @@ function reasonCode(item) {
 
 function normalizeReasonCodes(input, allowed) {
   const codes = [];
+  let scanned = 0;
   for (const item of Array.isArray(input) ? input : []) {
+    if (++scanned > MAX_SCAN) break;
     const code = reasonCode(item);
     if (!code || !allowed.has(code) || codes.includes(code)) continue;
     codes.push(code);

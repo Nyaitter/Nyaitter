@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { MAX_SCAN } = require('../utils/boundedUniqueList');
 
 const GROUP_VISIBILITIES = new Set(['open', 'private', 'invite', 'open_invite']);
 const GROUP_PERMISSIONS = new Set(['invite', 'announce', 'delete', 'ban', 'post', 'profile', 'admin']);
@@ -25,7 +26,7 @@ function normalizeVisibility(value, fallback = null) {
 }
 
 function normalizePermissionList(value) {
-  if (!Array.isArray(value)) return null;
+  if (!Array.isArray(value) || value.length > MAX_SCAN) return null;
   const permissions = [...new Set(value.map((permission) => String(permission || '').trim()).filter(Boolean))];
   return permissions.every((permission) => GROUP_PERMISSIONS.has(permission)) ? permissions : null;
 }

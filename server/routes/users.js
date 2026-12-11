@@ -23,6 +23,7 @@ const {
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
+const { MAX_SCAN } = require('../utils/boundedUniqueList');
 const { listOwnedImposters, listAccessibleImposters, getImposterMetadata, toImposterSettings } = require('../services/ImposterService');
 const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserService');
 const {
@@ -1844,7 +1845,7 @@ async function updateOwnProfile(req, res) {
 	}
 	let nextBlock;
 	if (block !== undefined) {
-		if (!Array.isArray(block)) {
+		if (!Array.isArray(block) || block.length > MAX_SCAN) {
 			errors.push('ブロック一覧の指定が正しくありません');
 		} else {
 			nextBlock = normalizeBlockList(block, userId);

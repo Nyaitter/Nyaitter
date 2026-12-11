@@ -13,6 +13,8 @@ class RealtimeMembershipCache {
 	}
 
 	async lookup(key, loader) {
+		// 形式の違う長いキーを保持すると、件数上限の内側でもメモリを圧迫する。
+		if (typeof key !== 'string' || key.length > 256) return loader();
 		const startedAt = this.now();
 		const entry = this.entries.get(key);
 		if (entry && entry.expiresAt > startedAt) return entry.value;
