@@ -8,6 +8,7 @@ const { normalizeBlockList } = require('../utils/blockList');
 const { normalizeSpaceId, isActiveGroupMember } = require('./SpaceService');
 const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 const { deliverDmEvent } = require('../utils/dmDelivery');
+const { createKeyedLock } = require('../utils/keyedLock');
 
 const STAGE_RECOVERY_RETRY_MS = 30000;
 const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
@@ -94,9 +95,9 @@ class CallService {
         this.rateWindows = new WeakMap();
         this.rosterPublications = new WeakMap();
         this.queues = new WeakMap();
-        this.joinQueues = new Map();
+        this._runJoinSerialized = createKeyedLock({ maxWaitersPerKey: 512 });
         this.stageBans = new Map();
-        this.stageQueues = new Map();
+        this._runStageSerialized = createKeyedLock({ maxWaitersPerKey: 512 });
         this.stageAbsenceTimers = new Map();
         this.stageHostAbsentSince = new Map();
         this.stageRecoveryFailures = new Map();
@@ -112,14 +113,7 @@ class CallService {
     }
 
     withStageLock(id, action) {
-        id = String(id);
-        const previous = this.stageQueues.get(id) || Promise.resolve();
-        const next = previous.catch(() => {}).then(action);
-        this.stageQueues.set(id, next);
-        void next.finally(() => {
-            if (this.stageQueues.get(id) === next) this.stageQueues.delete(id);
-        }).catch(() => {});
-        return next;
+        return this._runStageSerialized(String(id), action);
     }
 
     clearStageAbsence(id) {
@@ -570,11 +564,7 @@ class CallService {
             }
             if (!['call:join', 'call:watch'].includes(message.type)) return this.process(socket, userId, message, guestStageId);
             const key = `${message.kind}:${message.id}`;
-            const earlier = this.joinQueues.get(key) || Promise.resolve();
-            const join = earlier.catch(() => {}).then(() => this.process(socket, userId, message, guestStageId));
-            this.joinQueues.set(key, join);
-            try { await join; }
-            finally { if (this.joinQueues.get(key) === join) this.joinQueues.delete(key); }
+            await this._runJoinSerialized(key, () => this.process(socket, userId, message, guestStageId));
         }).catch(error => {
             this.send(socket, { type: 'call:error', request_id: message.request_id, message: error.statusCode ? error.message : '通話の処理に失敗しました。' });
             if (!error.statusCode) console.error('[calls]', error);

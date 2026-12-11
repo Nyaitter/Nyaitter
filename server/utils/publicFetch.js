@@ -16,6 +16,10 @@ function invalidTarget(message) {
 }
 
 async function fetchPublicJson(rawUrl, { method = 'GET', body = null, headers = {}, timeoutMs = 10000, maxResponseBytes = 256 * 1024 } = {}) {
+  // 期限は接続から応答の読み終わりまでを通して数える。少しずつ送り続ける
+  // 相手でも、無通信の検出だけでは接続を保持され続けてしまう。
+  const budgetMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10000;
+  const deadlineAt = Date.now() + budgetMs;
   let target;
   try {
     target = new URL(rawUrl);
@@ -38,17 +42,30 @@ async function fetchPublicJson(rawUrl, { method = 'GET', body = null, headers = 
     }
     records = [{ address: hostname, family: ipFamily }];
   } else {
+    let dnsTimer;
     try {
-      records = await resolvePublicAddresses(hostname);
+      records = await Promise.race([
+        resolvePublicAddresses(hostname),
+        new Promise((_, reject) => {
+          dnsTimer = setTimeout(() => reject(new Error('dns timed out')), Math.max(1, deadlineAt - Date.now()));
+          dnsTimer.unref?.();
+        }),
+      ]);
     } catch (_) {
       throw invalidTarget('指定されたサーバーへは接続できません。');
+    } finally {
+      clearTimeout(dnsTimer);
     }
   }
 
   const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const agent = createPinnedHttpsAgent(records);
   try {
-    return await new Promise((resolve, reject) => {
+    return await new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let deadlineTimer = null;
+      const resolve = (value) => { if (!settled) { settled = true; clearTimeout(deadlineTimer); resolvePromise(value); } };
+      const reject = (error) => { if (!settled) { settled = true; clearTimeout(deadlineTimer); rejectPromise(error); } };
       const req = https.request({
         method,
         hostname,
@@ -56,7 +73,7 @@ async function fetchPublicJson(rawUrl, { method = 'GET', body = null, headers = 
         path: `${target.pathname}${target.search}`,
         agent,
         servername: hostname,
-        timeout: timeoutMs,
+        timeout: Math.max(1, deadlineAt - Date.now()),
         headers: {
           Accept: 'application/json',
           ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
@@ -83,6 +100,8 @@ async function fetchPublicJson(rawUrl, { method = 'GET', body = null, headers = 
           resolve({ status: res.statusCode || 0, ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, data });
         });
       });
+      deadlineTimer = setTimeout(() => req.destroy(new Error('request timed out')), Math.max(1, deadlineAt - Date.now()));
+      deadlineTimer.unref?.();
       req.on('timeout', () => req.destroy(new Error('request timed out')));
       req.on('error', (error) => {
         const err = new Error('リモートサーバーへの接続に失敗しました。');
