@@ -20,6 +20,7 @@ const {
 	mergePostVisibilityContexts,
 	filterViewablePosts,
 	getFollowRelationshipSnapshot,
+	MAX_NG_WORDS,
 } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
@@ -1822,6 +1823,18 @@ async function updateOwnProfile(req, res) {
 		}
 		if (settingsObject.presence_status !== undefined && normalizePresenceStatus(settingsObject.presence_status) !== settingsObject.presence_status) {
 			errors.push('アクティブステータスの設定が不正です');
+		}
+		if (settingsObject.ng_words !== undefined) {
+			const rawNgWords = Array.isArray(settingsObject.ng_words)
+				? settingsObject.ng_words
+				: (typeof settingsObject.ng_words === 'string'
+					? settingsObject.ng_words.split(/[\n,]+/)
+					: null);
+			if (!rawNgWords || rawNgWords.some((word) => typeof word !== 'string')) {
+				errors.push('NGワードの指定が正しくありません');
+			} else if (new Set(rawNgWords.map((word) => word.trim().toLowerCase()).filter(Boolean)).size > MAX_NG_WORDS) {
+				errors.push(`NGワードは最大${MAX_NG_WORDS}件までです`);
+			}
 		}
 		if (settingsObject.display_group_badges !== undefined) {
 			const badgeError = validateDisplayGroupBadges(settingsObject.display_group_badges);

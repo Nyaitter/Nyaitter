@@ -50,7 +50,7 @@ const {
 const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, isAuthAttemptPath, getClientIp } = require('./middleware/rateLimit');
 const { APP_RESOURCE_SCOPES, createAppScopeGuard, createAppDenyGuard } = require('./middleware/appScopeGuard');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
-const { rejectExcessiveOffset } = require('./middleware/pagination');
+const { normalizePaginationParams } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
 const ByteBoundedCache = require('./utils/byteBoundedCache');
 const { createWsUpgradeRateLimiter } = require('./utils/wsUpgradeRateLimit');
@@ -272,6 +272,12 @@ app.use(
 app.use(API_ENDPOINT, requestId);
 app.use(API_ENDPOINT, sdkVersionContext);
 app.use(securityHeaders);
+// API の応答はログイン状態で変わるため、共有キャッシュに区別させる。
+app.use(API_ENDPOINT, (req, res, next) => {
+    res.vary('Cookie');
+    res.vary('Authorization');
+    next();
+});
 app.use(API_ENDPOINT, csrfProtection);
 const healthPaths = new Set([apiPath('/health'), apiPath('/ready')]);
 app.use(API_ENDPOINT, (req, res, next) => {
@@ -283,7 +289,7 @@ app.use(API_ENDPOINT, (req, res, next) => {
     });
 });
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
-app.use(API_ENDPOINT, rejectExcessiveOffset);
+app.use(API_ENDPOINT, normalizePaginationParams);
 const authAttemptGuard = (options) => (req, res, next) => {
     if (req.method === 'POST' && isAuthAttemptPath(req.path, options)) return authAttemptLimiter(req, res, next);
     return next();
@@ -527,10 +533,19 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
 }
 
 // リアルタイム反映の購読登録。接続が切れると購読も消える。
-async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
+async function handleRealtimeSubscriptionMessage(webSocket, userId, message, principal = null) {
     if (!message || typeof message.type !== 'string') return;
 
+    // 連携アプリの購読は、対応する読み取りスコープがある場合だけ受け付ける。
+    const appScopes = principal?.tokenType === 'app' && Array.isArray(principal.scopes)
+        ? principal.scopes
+        : null;
+    const hasScope = (scopes) => !appScopes
+        || appScopes.includes('*')
+        || scopes.some((scope) => appScopes.includes(scope));
+
     if (message.type === 'posts:subscribe') {
+        if (!hasScope(['posts:read', 'read:posts'])) return;
         // 購読は接続者が表示できるポストだけに限る。
         const db = app.locals.dbAdapter;
         const requestedIds = (Array.isArray(message.post_ids) ? message.post_ids : [])
@@ -554,11 +569,13 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
             return;
         }
         if (stream === 'following' || stream === 'all' || stream === 'foryou') {
+            if (!hasScope(['posts:read', 'read:posts'])) return;
             realtimeConnections.subscribeTimeline(userId, webSocket, stream);
             return;
         }
         const groupMatch = /^group:(\S+)$/.exec(stream);
         if (groupMatch) {
+            if (!hasScope(['groups:read', 'read:groups'])) return;
             const { normalizeGroupId } = require('./services/GroupService');
             const groupId = normalizeGroupId(groupMatch[1]);
             if (!groupId) return;
@@ -580,7 +597,7 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message) {
 
 realtimeServer.on('connection', (webSocket, _request, principal) => {
     const userId = principal.id;
-    if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash || principal.realtimeCredentialKey);
+    if (!principal.guest) realtimeConnections.register(userId, webSocket, principal.sessionTokenHash || principal.realtimeCredentialKey, principal);
 
     // DB-backed realtime handlers must be serialized and bounded per socket.
     const MAX_REALTIME_MESSAGES_PER_WINDOW = 1000;
@@ -623,7 +640,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
         }
 
         if (message?.type === 'presence_activity') {
-            if (!principal.guest) realtimeConnections.recordActivity(userId);
+            if (!principal.guest) realtimeConnections.recordActivity(userId, webSocket);
             return;
         }
 
@@ -635,7 +652,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
         realtimeQueue = realtimeQueue.then(async () => {
             try {
                 if (webSocket.readyState !== 1) return;
-                if (!principal.guest) realtimeConnections.recordActivity(userId);
+                if (!principal.guest) realtimeConnections.recordActivity(userId, webSocket);
                 const { enforceRealtimeAccess } = require('./utils/featureAccess');
                 if (!await enforceRealtimeAccess(app.locals.dbAdapter, principal, message, config.reputation)) {
                     calls.disconnect(webSocket);
@@ -664,7 +681,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                     await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
                 }
                 if (!principal.guest && webSocket.readyState === 1) {
-                    await handleRealtimeSubscriptionMessage(webSocket, userId, message);
+                    await handleRealtimeSubscriptionMessage(webSocket, userId, message, principal);
                     if (voiceAllowed) await handleRealtimeSpaceMessage(webSocket, userId, message);
                     await handleRealtimeConnectMessage(webSocket, principal, message);
                 }

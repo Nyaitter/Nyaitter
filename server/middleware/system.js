@@ -63,6 +63,19 @@ function requestLogger(req, res, next) {
 
 const zlib = require('zlib');
 
+// Vary は既存の指定を消さずに足す。消すと共有キャッシュが
+// オリジンや認証の違う応答を取り違える。
+function appendVary(res, field) {
+  if (typeof res.vary === 'function') {
+    res.vary(field);
+    return;
+  }
+  const current = res.getHeader('Vary');
+  const fields = String(current || '').split(',').map((value) => value.trim()).filter(Boolean);
+  if (!fields.some((value) => value.toLowerCase() === field.toLowerCase())) fields.push(field);
+  res.setHeader('Vary', fields.join(', '));
+}
+
 /**
  * High-performance built-in response compression middleware (gzip / deflate)
  * Reduces large JSON timeline/post payloads by up to 90%
@@ -116,7 +129,7 @@ function httpCompression(req, res, next) {
       }
       res.setHeader('Content-Encoding', encoding);
       res.removeHeader('Content-Length');
-      res.setHeader('Vary', 'Accept-Encoding');
+      appendVary(res, 'Accept-Encoding');
       return originalSend.call(res, compressed);
     });
   };
@@ -207,7 +220,7 @@ function compressedStatic(rootDir, setHeaders) {
         res.setHeader('Content-Type', contentType);
         res.setHeader('ETag', etag);
         res.setHeader('Last-Modified', stat.mtime.toUTCString());
-        res.setHeader('Vary', 'Accept-Encoding');
+        appendVary(res, 'Accept-Encoding');
       };
 
       const ifNoneMatch = req.headers['if-none-match'];

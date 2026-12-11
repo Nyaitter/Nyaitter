@@ -279,3 +279,162 @@ test('鎖状スレッドは子の連なりをまとめて辿る', async () => {
   assert.deepEqual(tail.ids, [197, 198, 199, 200, 201, 202]);
   assert.equal(tail.has_more, false);
 });
+
+function relatedRepliesAdapter({ replies, targetTags = ['tag1'] }) {
+  const adapter = new PostgresAdapter({});
+  const state = { batchQueries: 0, fullQueries: 0, directQueries: 0 };
+  const bySum = [...replies].sort((a, b) =>
+    b.impression_sum - a.impression_sum
+    || new Date(b.created_at) - new Date(a.created_at)
+    || b.id - a.id);
+  const byScore = [...replies].sort((a, b) =>
+    b.related_score - a.related_score
+    || new Date(b.created_at) - new Date(a.created_at)
+    || b.id - a.id);
+  adapter.pool = {
+    async query(sql, values) {
+      if (sql.includes('SELECT tags, genres FROM posts')) {
+        return { rows: [{ tags: targetTags, genres: [] }] };
+      }
+      if (sql.includes('impression_sum')) {
+        state.batchQueries += 1;
+        const batchSize = values[1];
+        const start = state.batchQueries === 1 ? 0 : state.nextBatchStart;
+        const rows = bySum.slice(start, start + batchSize);
+        state.nextBatchStart = start + rows.length;
+        return { rows: rows.map((row) => ({ ...row })) };
+      }
+      if (sql.includes('scored')) {
+        state.fullQueries += 1;
+        const [, limit, offset] = values;
+        return { rows: byScore.slice(offset, offset + limit) };
+      }
+      state.directQueries += 1;
+      const [, limit, offset] = values;
+      return { rows: bySum.slice(offset, offset + limit) };
+    },
+  };
+  return { adapter, state, byScore };
+}
+
+test('関連順の返信は関与数の降順に辿り、残りが入り得なくなれば止める', async () => {
+  const replies = Array.from({ length: 1000 }, (_, i) => ({
+    id: i + 1,
+    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
+    impression_sum: 10000 - i * 10,
+    related_score: (i % 100 === 0 ? 4 : 0) + (10000 - i * 10) / 3,
+  }));
+  const { adapter, state, byScore } = relatedRepliesAdapter({ replies });
+  const result = await adapter.getReplyPostIds(42, 50, 0, { order: 'related' });
+  assert.deepEqual(result.ids, byScore.slice(0, 50).map((row) => row.id));
+  assert.equal(result.has_more, true);
+  assert.equal(state.batchQueries, 1);
+  assert.equal(state.fullQueries, 0);
+});
+
+test('関連順の返信は絞り切れない場合に全返信の採点へ戻る', async () => {
+  const replies = Array.from({ length: 9000 }, (_, i) => ({
+    id: i + 1,
+    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
+    impression_sum: 0,
+    related_score: i % 2 === 0 ? 4 : 0,
+  }));
+  const { adapter, state, byScore } = relatedRepliesAdapter({ replies });
+  const result = await adapter.getReplyPostIds(42, 50, 0, { order: 'related' });
+  assert.deepEqual(result.ids, byScore.slice(0, 50).map((row) => row.id));
+  assert.equal(result.has_more, true);
+  assert.equal(state.fullQueries, 1);
+});
+
+test('関連順の返信は共通タグとジャンルが無ければ関与数の降順で引く', async () => {
+  const replies = Array.from({ length: 100 }, (_, i) => ({
+    id: i + 1,
+    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
+    impression_sum: 1000 - i,
+    related_score: (1000 - i) / 3,
+  }));
+  const { adapter, state } = relatedRepliesAdapter({ replies, targetTags: [] });
+  const result = await adapter.getReplyPostIds(42, 50, 0, { order: 'related' });
+  assert.deepEqual(result.ids, replies.slice(0, 50).map((row) => row.id));
+  assert.equal(state.directQueries, 1);
+  assert.equal(state.batchQueries, 0);
+});
+
+test('関連ポストはスレッド全体を列挙せずリポスト先から親を辿る', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql) {
+      queries.push(sql);
+      if (sql.includes('SELECT tags, genres FROM posts')) {
+        return { rows: [{ tags: ['tag1'], genres: [] }] };
+      }
+      return { rows: [{ id: 9 }] };
+    },
+  };
+  const result = await adapter.getRelatedPostIds({ postId: 42, limit: 30, offset: 0 });
+  assert.deepEqual(result.ids, [9]);
+  const sql = queries[1];
+  assert.ok(!sql.includes('thread_ids'), sql);
+  assert.ok(sql.includes('candidates AS MATERIALIZED'), sql);
+  assert.ok(sql.includes('WITH RECURSIVE up(id)'), sql);
+});
+
+test('関連順の返信は深い取得でも少ない往復で辿る', async () => {
+  const replies = Array.from({ length: 30000 }, (_, i) => ({
+    id: i + 1,
+    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
+    impression_sum: 300000 - i * 10,
+    related_score: (i % 100 === 0 ? 4 : 0) + (300000 - i * 10) / 3,
+  }));
+  const { adapter, state, byScore } = relatedRepliesAdapter({ replies });
+  const result = await adapter.getReplyPostIds(42, 30, 10000, { order: 'related' });
+  assert.deepEqual(result.ids, byScore.slice(10000, 10030).map((row) => row.id));
+  assert.equal(result.has_more, true);
+  assert.ok(state.batchQueries <= 3, `batchQueries=${state.batchQueries}`);
+  assert.equal(state.fullQueries, 0);
+});
+
+test('メディア一覧は順序走査に固定して取得範囲で止める', async () => {
+  const adapter = new PostgresAdapter({});
+  const settings = [];
+  const client = {
+    async query(sql) {
+      if (sql.startsWith('SET LOCAL')) { settings.push(sql); return { rows: [] }; }
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+      return {
+        rows: [{
+          post_id: 11, created_at: '2026-01-01T00:00:00.000Z', position: 1,
+          file_id: 'attachments/k11', file_type: 'image',
+        }],
+      };
+    },
+    release() {},
+  };
+  adapter.pool = { async connect() { return client; } };
+  const result = await adapter.getMediaPosts(7, 30, 10000, null, { withNextCursor: true });
+  assert.equal(result.media_items.length, 1);
+  assert.equal(result.media_items[0].post_id, 11);
+  assert.ok(settings.some((sql) => sql.includes('enable_bitmapscan = off')));
+  assert.ok(settings.some((sql) => sql.includes('enable_seqscan = off')));
+});
+
+test('関連ポストのジャンルは包含判定で数える', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql, values) {
+      queries.push({ sql, values });
+      if (sql.includes('SELECT tags, genres FROM posts')) {
+        return { rows: [{ tags: ['tag1'], genres: [{ id: 'daily', score: 1, minis: [] }] }] };
+      }
+      return { rows: [{ id: 9 }] };
+    },
+  };
+  const result = await adapter.getRelatedPostIds({ postId: 42, limit: 30, offset: 0 });
+  assert.deepEqual(result.ids, [9]);
+  const { sql, values } = queries[1];
+  assert.ok(sql.includes('genres @>'), sql);
+  assert.ok(!sql.includes('jsonb_array_elements'), sql);
+  assert.ok(values.includes('[{"id":"daily"}]'));
+});

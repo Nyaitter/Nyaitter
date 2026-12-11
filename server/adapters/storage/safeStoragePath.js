@@ -102,8 +102,14 @@ function normalizeStorageKey(key) {
   return parts.join('/');
 }
 
+// 形式が不正なキーは自分のものではない。判定では例外を投げない。
 function isOwnedAttachmentKey(key, userId) {
-  const normalizedKey = normalizeStorageKey(key);
+  let normalizedKey;
+  try {
+    normalizedKey = normalizeStorageKey(key);
+  } catch (_) {
+    return false;
+  }
   const expectedPrefix = `attachments/${Number(userId)}/`;
   return normalizedKey.startsWith(expectedPrefix);
 }

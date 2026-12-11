@@ -16,6 +16,7 @@ function adapterWithAdvancedPlan({
   orderedFailTimes = Infinity,
   candidateFail = null,
   candidatePlan = 'Bitmap Heap Scan on posts',
+  fallbackFailTimes = 1,
 } = {}) {
   const adapter = new PostgresAdapter({});
   const state = {
@@ -66,7 +67,7 @@ function adapterWithAdvancedPlan({
             error.code = fail === 'timeout' ? '57014' : 'XX000';
             throw error;
           }
-          if (mode === 'fallback' && state.fallbackSelects === 1) {
+          if (mode === 'fallback' && state.fallbackSelects <= fallbackFailTimes) {
             const error = new Error('canceling statement due to statement timeout');
             error.code = '57014';
             throw error;
@@ -210,6 +211,8 @@ function adapterWithSimplePlan({
   spacedDelayMs = 0,
   spacedFailMode = 'ok',
   plainFailMode = 'ok',
+  plainFailTimes = Infinity,
+  orderedFailTimes = Infinity,
   candidatePlan = 'Bitmap Heap Scan on posts',
 } = {}) {
   const adapter = new PostgresAdapter({});
@@ -263,7 +266,7 @@ function adapterWithSimplePlan({
             });
           });
           pendingByPid.delete(client.processID);
-          if (ordered && failMode !== 'ok') {
+          if (ordered && failMode !== 'ok' && state.orderedSelects <= orderedFailTimes) {
             const error = new Error(failMode === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
             error.code = failMode === 'timeout' ? '57014' : 'XX000';
             throw error;
@@ -273,7 +276,7 @@ function adapterWithSimplePlan({
             error.code = '57014';
             throw error;
           }
-          if (!ordered && !substring && !spaced && plainFailMode !== 'ok') {
+          if (!ordered && !substring && !spaced && plainFailMode !== 'ok' && state.plainSelects <= plainFailTimes) {
             const error = new Error('canceling statement due to statement timeout');
             error.code = '57014';
             throw error;
@@ -827,4 +830,59 @@ test('詳細検索の再実行フォールバックにも制限時間を置く',
   assert.deepEqual(result.ids, [5]);
   assert.equal(state.fallbackSelects, 2);
   assert.ok(state.settings.some((sql) => sql.includes('enable_indexscan = off') && sql.includes("statement_timeout = '10000ms'")));
+});
+
+
+test('単純検索は競走が全て制限時間で終わったら通常プランを本来の上限で引き直す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout',
+    orderedFailTimes: 1,
+    plan: 'Bitmap Heap Scan on posts',
+    plainFailMode: 'timeout',
+    plainFailTimes: 1,
+    substringFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('tag123', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  // 競走の通常プラン1回と、引き直しの通常プラン1回。
+  assert.equal(state.plainSelects, 2);
+  assert.equal(state.orderedSelects, 1);
+});
+
+test('単純検索は採用済みの通常プランが制限時間を超えたら順序走査で引き直す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 50,
+    plainDelayMs: 0,
+  });
+  const first = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(first.ids, [7]);
+  assert.equal(state.plainSelects, 1);
+  // 次回は通常プランだけが制限時間を超える状態にする。
+  adapter._simpleSearchCache.clear();
+  const failing = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    plainFailMode: 'timeout',
+    plainFailTimes: 1,
+  });
+  failing.adapter._simpleSearchPlanCache = adapter._simpleSearchPlanCache;
+  const second = await failing.adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(second.ids, [7]);
+  assert.equal(failing.state.plainSelects, 1);
+  assert.equal(failing.state.orderedSelects, 1);
+});
+
+test('詳細検索は再実行も制限時間を超えたら順序走査で引き直す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedFail: 'timeout',
+    orderedFailTimes: 1,
+    candidateFail: 'timeout',
+    fallbackFailTimes: 2,
+  });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.fallbackSelects, 2);
+  assert.equal(state.orderedSelects, 2);
 });

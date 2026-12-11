@@ -325,8 +325,8 @@ function normalizePostTags(value) {
 }
 
 // 関連スコアの式。対象タグは重複を取り除いてあるため、タグごとの
-// 存在判定の合計が共通タグ数と一致する。ジャンルが無い場合は
-// 候補ごとの展開自体を行わない。
+// 存在判定の合計が共通タグ数と一致する。ジャンルも対象ごとに
+// 包含判定で数え、候補側の重複を数えない。
 function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 	const tagScore = targetTags.length > 0
 		? targetTags.map((tag) => {
@@ -334,13 +334,26 @@ function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 			return `(${alias}.tags ? $${values.length})::int`;
 		}).join(' + ')
 		: '0';
-	let genreScore = '0';
-	if (targetGenreIds.length > 0) {
-		values.push(targetGenreIds);
-		genreScore = `(SELECT COUNT(*) FROM jsonb_array_elements(${alias}.genres) AS g WHERE g->>'id' = ANY($${values.length}::text[]))`;
-	}
+	// ジャンルは対象ごとに包含判定で数える。候補側に同じジャンルが
+	// 重複していても1件として数え、展開して数える形と一致する。
+	const genreScore = targetGenreIds.length > 0
+		? targetGenreIds.map((id) => {
+			values.push(JSON.stringify([{ id }]));
+			return `(${alias}.genres @> $${values.length}::jsonb)::int`;
+		}).join(' + ')
+		: '0';
 	return `(((${tagScore}) * 2 + ${genreScore}) * 2`
 		+ ` + (COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0)) / 3.0)`;
+}
+
+// 関連順の並び。スコア降順、同点は新しい順、最後は ID 降順。
+function compareRelatedRows(a, b) {
+	const scoreDiff = Number(b.related_score) - Number(a.related_score);
+	if (scoreDiff !== 0) return scoreDiff;
+	const timeDiff = (b.related_time ?? new Date(b.created_at).getTime())
+		- (a.related_time ?? new Date(a.created_at).getTime());
+	if (timeDiff !== 0) return timeDiff;
+	return Number(b.id) - Number(a.id);
 }
 
 function normalizePostRow(row) {
@@ -7040,33 +7053,26 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (targetTags.length === 0 && targetGenreIds.length === 0) return emptyPage;
 
 		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
-		// 適格な候補は GIN インデックスで先に絞り、スコア計算は候補だけに行う。
+		// 候補はルート投稿だけなので、スレッド内の返信そのものは候補にならない。
+		// 除外が要るのは対象と祖先、およびそれらとスレッド内返信へのリポストだけであり、
+		// スレッド全体は列挙しない。リポスト先がスレッド内かどうかは、リポスト先から
+		// 親を辿って対象へ届くかで判定する。候補は GIN インデックスで先に絞る。
 		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
 		const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
 		const scoreSql = relatedScoreSql('c', targetTags, targetGenreIds, values);
 		const { rows } = await this.pool.query(
-			`WITH RECURSIVE thread_ids AS (
-				SELECT id FROM posts WHERE id = $1
-				UNION ALL
-				SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
-			),
-			ancestor_ids AS (
+			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
-				UNION ALL
+				UNION
 				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
 			),
-			excluded_ids AS (
-				SELECT id FROM thread_ids
-				UNION
-				SELECT id FROM ancestor_ids
-			),
-			candidates AS (
-				SELECT p.id, p.created_at, p.tags, p.genres,
+			candidates AS MATERIALIZED (
+				SELECT p.id, p.created_at, p.tags, p.genres, p.repost_to,
 					p.impression_view_count, p.impression_reaction_count, p.impression_detail_count
 				FROM posts p
 				WHERE p.reply_to IS NULL
-				  AND p.id NOT IN (SELECT id FROM excluded_ids)
-				  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+				  AND p.id <> $1
+				  AND p.id NOT IN (SELECT id FROM ancestor_ids)
 				  AND (
 					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
 					OR (
@@ -7080,6 +7086,21 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT c.id, c.created_at,
 					${scoreSql} AS related_score
 				FROM candidates c
+				WHERE c.repost_to IS NULL
+				   OR (
+					c.repost_to <> $1
+					AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
+					AND NOT EXISTS (
+						WITH RECURSIVE up(id) AS (
+							SELECT p.reply_to FROM posts p
+							WHERE p.id = c.repost_to AND p.reply_to IS NOT NULL
+							UNION
+							SELECT p.reply_to FROM posts p JOIN up ON p.id = up.id
+							WHERE p.reply_to IS NOT NULL
+						)
+						SELECT 1 FROM up WHERE up.id = $1
+					)
+				   )
 			) scored
 			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
 			LIMIT $3 OFFSET $4`,
@@ -7171,7 +7192,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 採用結果は条件と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
 	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null, depth = 0) {
-		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values);
+		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const remember = (mode, ttlMs = 600000) => {
@@ -7219,7 +7240,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			remember(winner.mode, winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000);
 			return winner.rows;
 		} catch (error) {
-			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values);
+			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 			const failures = error?.failures || [];
 			const orderedFailure = failures.find((failure) => failure.mode === 'ordered');
 			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
@@ -7240,18 +7261,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (candidateFailure?.skipped) {
 				// 候補確認を省いた場合は順序走査の結果だけが残る。
 				if (orderedFailure?.error?.code === '57014') {
-					return this._runAdvancedSearchQueryFallback(sql, values);
+					return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 				}
 				throw orderedFailure?.error || error;
 			}
 			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
-				return this._runAdvancedSearchQueryFallback(sql, values);
+				return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 			}
 			throw (candidateFailure || failures[0] || error).error || error;
 		}
 	}
 
-	async _runAdvancedSearchQueryFallback(sql, values) {
+	async _runAdvancedSearchQueryFallback(sql, values, orderedSql = null, orderedValues = null) {
 		try {
 			return await this._withTransaction(async (client) => {
 				await client.query("SET LOCAL statement_timeout = '3000ms'");
@@ -7262,11 +7283,22 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (error?.code !== '57014') throw error;
 			// 再実行にも上限を置く。制限なしに走らせると、病的な条件の
 			// 検索が接続を占有し続ける。
-			return this._withTransaction(async (client) => {
-				await client.query("SET LOCAL enable_indexscan = off; SET LOCAL statement_timeout = '10000ms'");
-				const { rows } = await client.query(sql, values);
-				return rows;
-			});
+			try {
+				return await this._withTransaction(async (client) => {
+					await client.query("SET LOCAL enable_indexscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(sql, values);
+					return rows;
+				});
+			} catch (retryError) {
+				if (retryError?.code !== '57014' || !orderedSql) throw retryError;
+				// 候補確認が制限時間を超えた場合は、競合のない状態で
+				// 順序走査を最後に試す。ここでも超えたらそのまま返す。
+				return this._withTransaction(async (client) => {
+					await client.query("SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(orderedSql, orderedValues);
+					return rows;
+				});
+			}
 		}
 	}
 
@@ -7452,8 +7484,29 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await client.query(candidate.sql, candidate.values);
 			return rows;
 		}) : null;
+		// 最終実行が制限時間を超えたら、もう一方の形で引き直す。
+		// 採用済みプランが冷態や密度の変化で合わなくなっても、
+		// 制限時間のエラーがそのまま利用者へ返らないようにする。
+		const runFinal = async (first, second) => {
+			try {
+				return await first();
+			} catch (error) {
+				if (error?.code !== '57014' || !second) throw error;
+				return second();
+			}
+		};
 		if (cached && cached.expiresAt > Date.now()) {
-			if (cached.mode === 'plain') return runPlain();
+			if (cached.mode === 'plain') {
+				try {
+					return await runPlain();
+				} catch (error) {
+					if (error?.code !== '57014') throw error;
+					this._simpleSearchPlanCache.delete(key);
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
 			const runCached = candidate && cached.mode === candidate.mode
 				? () => runCandidate(cached.timeoutMs || 250)
 				: () => runOrdered(cached.timeoutMs || 250);
@@ -7464,7 +7517,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 深さや密度が変わって採用プランが合わなくなった場合は、
 				// 次回に競走し直す。今回は残りの方式で結果を返す。
 				this._simpleSearchPlanCache.delete(key);
-				return candidate?.mode === 'spaced' ? runOrdered(10000) : runPlain();
+				return candidate?.mode === 'spaced'
+					? runOrdered(30000)
+					: runFinal(runPlain, () => runOrdered(10000));
 			}
 		}
 		if (candidate?.mode === 'spaced') {
@@ -7476,7 +7531,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await this.pool.query(`EXPLAIN ${sql}`, values);
 			plan = rows.map((row) => row['QUERY PLAN']).join('\n');
 		} catch (_) {
-			return runPlain();
+			return runFinal(runPlain, () => runOrdered(10000));
 		}
 		if (!plan.includes('Bitmap')) {
 			// 通常プランも順序走査で、本文を毎行読む分だけ遅い。競走させると
@@ -7545,12 +7600,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		} catch (error) {
 			if (candidate?.mode === 'spaced') {
 				// 候補確認が使えない環境でも順序走査で同じ結果を返す。
-				const rows = await runOrdered(10000);
+				// 冷態の順序走査は通常の上限を超えることがあるため、
+				// 最後の再実行だけ上限を広げる。
+				const rows = await runOrdered(30000);
 				remember('ordered', 10000);
 				return rows;
 			}
-			if (error?.connectFailed) return runPlain();
+			if (error?.connectFailed) {
+				try {
+					return await runPlain();
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					return runOrdered(10000);
+				}
+			}
 			const failures = error?.failures || [];
+			// 競走では通常プランと候補確認は短い予算しか与えられていない。
+			// 全て制限時間で終わった場合は、競合のない状態で通常プランを
+			// 本来の上限で引き直し、それでも超えたら順序走査を試す。
+			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
+				try {
+					const rows = await runPlain();
+					remember('plain', 250, 60000);
+					return rows;
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
 			const plainFailure = failures.find((failure) => failure.mode === 'plain');
 			throw (plainFailure || failures[0] || error).error || error;
 		}
@@ -7873,20 +7952,85 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			const targetTags = targetRows.length > 0 ? normalizePostTags(targetRows[0].tags) : [];
 			const targetGenreIds = targetRows.length > 0 ? normalizePostGenres(targetRows[0].genres).map((genre) => genre.id) : [];
-			const values = [Number(parentPostId), normalizedLimit + 1, normalizedOffset];
-			const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
-			const { rows } = await this.pool.query(
-				`SELECT scored.id, scored.created_at
-				FROM (
-					SELECT p.id, p.created_at,
-						${scoreSql} AS related_score
-					FROM posts p
-					WHERE p.reply_to = $1
-				) scored
-				ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
-				LIMIT $2 OFFSET $3`,
-				values,
-			);
+			const parentId = Number(parentPostId);
+			const want = normalizedOffset + normalizedLimit + 1;
+			const sumSql = '(COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0))';
+			// スコアは共通タグ数×4＋共通ジャンル数×2＋関与数の合計÷3。
+			// 共通分には上限があるため、関与数の合計の降順に辿れば、
+			// 残りが取得範囲へ入り得なくなった時点で止められる。
+			const maxBonus = targetTags.length * 4 + targetGenreIds.length * 2;
+			let rows = null;
+			if (maxBonus === 0) {
+				// 共通分が無い場合は関与数の合計の降順と一致する。
+				({ rows } = await this.pool.query(
+					`SELECT p.id, p.created_at FROM posts p WHERE p.reply_to = $1
+					 ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`,
+					[parentId, normalizedLimit + 1, normalizedOffset],
+				));
+			} else {
+				const scanCap = want + 8192;
+				const scored = [];
+				let cursor = null;
+				let proven = false;
+				let maxScore = -Infinity;
+				while (scored.length < scanCap) {
+					// 取得範囲までは必ず辿るため、深い取得では1回の取得を
+					// 大きくして往復を減らす。範囲を超えた分は小刻みに辿り、
+					// 証明で止まれる位置を大きく行き過ぎない。
+					const batchSize = Math.min(8192, Math.max(256, want - scored.length));
+					const values = [parentId, batchSize];
+					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
+					let cursorSql = '';
+					if (cursor) {
+						values.push(cursor.sum, cursor.createdAt, cursor.id);
+						cursorSql = ` AND (${sumSql}, p.created_at, p.id) < ($${values.length - 2}, $${values.length - 1}, $${values.length})`;
+					}
+					const { rows: batch } = await this.pool.query(
+						`SELECT p.id, p.created_at, ${sumSql} AS impression_sum,
+							${scoreSql} AS related_score
+						FROM posts p
+						WHERE p.reply_to = $1${cursorSql}
+						ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC
+						LIMIT $2`,
+						values,
+					);
+					if (batch.length === 0) { proven = true; break; }
+					for (const row of batch) {
+						row.related_score = Number(row.related_score);
+						row.related_time = new Date(row.created_at).getTime();
+						if (row.related_score > maxScore) maxScore = row.related_score;
+					}
+					scored.push(...batch);
+					const last = batch[batch.length - 1];
+					cursor = { sum: Number(last.impression_sum) || 0, createdAt: last.created_at, id: Number(last.id) };
+					if (batch.length < batchSize) { proven = true; break; }
+					if (scored.length >= want && cursor.sum / 3 + maxBonus < maxScore) {
+						const scores = scored.map((row) => row.related_score).sort((x, y) => y - x);
+						if (cursor.sum / 3 + maxBonus < scores[want - 1] - 1e-9) { proven = true; break; }
+					}
+				}
+				if (proven) {
+					rows = [...scored].sort(compareRelatedRows)
+						.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				}
+			}
+			if (!rows) {
+				// 上限まで辿っても絞り切れない場合は全返信を採点する。
+				const values = [parentId, normalizedLimit + 1, normalizedOffset];
+				const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
+				({ rows } = await this.pool.query(
+					`SELECT scored.id, scored.created_at
+					FROM (
+						SELECT p.id, p.created_at,
+							${scoreSql} AS related_score
+						FROM posts p
+						WHERE p.reply_to = $1
+					) scored
+					ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+					LIMIT $2 OFFSET $3`,
+					values,
+				));
+			}
 			const selectedRows = rows.slice(0, normalizedLimit);
 			return {
 				ids: selectedRows.map((row) => Number(row.id)),
@@ -8296,7 +8440,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			params.push(normalizedLimit + 1, normalizedOffset);
 		}
 
-		const { rows } = await this.pool.query(query, params);
+		// メディアだけの部分索引を新しい順に辿り、取得範囲で止める。
+		// 見積もり次第では全メディア投稿を集めて並べ替える計画になり、
+		// 深い取得ほど無駄が増えるため、順序走査に固定する。
+		const rows = await this._withTransaction(async (client) => {
+			await client.query('SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off');
+			const result = await client.query(query, params);
+			return result.rows;
+		});
 		const selectedRows = rows.slice(0, normalizedLimit);
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
 		const nextCursor = rows.length > normalizedLimit && lastRow
