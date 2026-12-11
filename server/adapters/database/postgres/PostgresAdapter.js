@@ -3931,7 +3931,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				? '(COALESCE(like_count,0)*2 + COALESCE(star_count,0)*3 + COALESCE(repost_count,0)*4 + COALESCE(reply_count,0)) DESC, created_at DESC, id DESC'
 				: 'created_at DESC, id DESC';
 		const values = [String(groupId)];
-		const clauses = ['group_id = $1', subType === 'replies_only' ? 'reply_to IS NOT NULL' : 'reply_to IS NULL'];
+		// 反応順の返信だけの取得は、返信だけの部分索引を条件の証明に使って
+		// 全返信のビットマップを作る計画に化けることがある。条件の形を
+		// 変えて、その索引を証明に使わせない。意味は同じ。
+		const replyClause = subType === 'replies_only'
+			? (order === 'recommended' ? '(reply_to + 0) IS NOT NULL' : 'reply_to IS NOT NULL')
+			: 'reply_to IS NULL';
+		const clauses = ['group_id = $1', replyClause];
 		if (authorId != null && authorId !== '' && Number.isInteger(Number(authorId)) && Number(authorId) >= 0) {
 			values.push(Number(authorId)); clauses.push(`user_id = $${values.length}`);
 		}
@@ -6065,24 +6071,48 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (authorIds.length < 50) {
 				({ rows } = await this.pool.query(lateralQuery, values));
 			} else {
-				const scanQuery = `
-					WITH top_ids AS (
-						SELECT id, created_at FROM posts
-						WHERE user_id = ANY($1::int[]) AND group_id IS NULL AND reply_to IS NULL
-						  ${pagingCondition}
-						ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
-					)
-					${outerFromTopIds}
-				`;
-				try {
-					rows = await this._withTransaction(async (client) => {
-						await client.query(`SET LOCAL statement_timeout = '${Math.min(500, 30 + rangeLimit)}ms'`);
-						const result = await client.query(scanQuery, values);
-						return result.rows;
-					});
-				} catch (error) {
-					if (error?.code !== '57014') throw error;
+				// 走査が制限時間を超えた閲覧者は、対象著者の投稿が薄い。
+				// 同じ深さ区分ではしばらく走査を試さず、著者ごとの形で引く。
+				// フォロー先が変わっても結果は同じで、選び直しは期限後になる。
+				if (!this._followingScanPlanCache) this._followingScanPlanCache = new Map();
+				const scanPlanKey = validViewerId != null
+					? `${tab}:${validViewerId}`
+					: `${tab}:guest:${authorIds.length}:${authorIds[0]}:${authorIds[authorIds.length - 1]}`;
+				const depthBucket = rangeLimit <= 64 ? 0 : rangeLimit <= 512 ? 1 : 2;
+				const remembered = this._followingScanPlanCache.get(scanPlanKey);
+				if (remembered && remembered.expiresAt > Date.now() && depthBucket >= remembered.minBucket) {
 					({ rows } = await this.pool.query(lateralQuery, values));
+				} else {
+					const scanQuery = `
+						WITH top_ids AS (
+							SELECT id, created_at FROM posts
+							WHERE user_id = ANY($1::int[]) AND group_id IS NULL AND reply_to IS NULL
+							  ${pagingCondition}
+							ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+						)
+						${outerFromTopIds}
+					`;
+					try {
+						rows = await this._withTransaction(async (client) => {
+							await client.query(`SET LOCAL statement_timeout = '${Math.min(500, 30 + rangeLimit)}ms'`);
+							const result = await client.query(scanQuery, values);
+							return result.rows;
+						});
+						if (remembered && depthBucket >= remembered.minBucket) {
+							this._followingScanPlanCache.delete(scanPlanKey);
+						}
+					} catch (error) {
+						if (error?.code !== '57014') throw error;
+						if (this._followingScanPlanCache.size >= 512) this._followingScanPlanCache.clear();
+						const minBucket = remembered && remembered.expiresAt > Date.now()
+							? Math.min(remembered.minBucket, depthBucket)
+							: depthBucket;
+						this._followingScanPlanCache.set(scanPlanKey, {
+							minBucket,
+							expiresAt: Date.now() + 600000,
+						});
+						({ rows } = await this.pool.query(lateralQuery, values));
+					}
 				}
 			}
 		} else {
@@ -7080,7 +7110,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		const outerOrderSql = order === 'oldest' ? 'p.created_at ASC, p.id ASC' : order === 'recommended' ? '(COALESCE(p.like_count,0)*2 + COALESCE(p.star_count,0)*3 + COALESCE(p.repost_count,0)*4 + COALESCE(p.reply_count,0)) DESC, p.created_at DESC, p.id DESC' : 'p.created_at DESC, p.id DESC';
 		const clauses = ['user_id = $1', 'group_id IS NULL'];
 		if (subType === 'posts_only') clauses.push('reply_to IS NULL');
-		if (subType === 'replies_only') clauses.push('reply_to IS NOT NULL');
+		// 反応順の返信だけの取得は、返信だけの部分索引を条件の証明に使って
+		// 全返信のビットマップを作る計画に化けることがある。条件の形を
+		// 変えて、その索引を証明に使わせない。意味は同じ。
+		if (subType === 'replies_only') clauses.push(order === 'recommended' ? '(reply_to + 0) IS NOT NULL' : 'reply_to IS NOT NULL');
 		if (decodedCursor) {
 			values.push(decodedCursor.createdAt, decodedCursor.id);
 			clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
@@ -8000,6 +8033,34 @@ class PostgresAdapter extends DatabaseAdapter {
 			entry.complete = rows.length < want;
 			return rows.length;
 		};
+		const spineCovered = new Set();
+		// 子が1件だけの鎖は、親ごとに問い合わせると鎖の長さだけ往復する。
+		// 鎖の続きをまとめて辿り、各親の子リストとして保持する。最後の
+		// 親の子リストは保持せず、実際に辿るときに取る。
+		const fetchSpine = async (startId) => {
+			fetchQueries += 1;
+			const cap = Math.min(4096, want - ids.length);
+			const { rows } = await this.pool.query(
+				`WITH RECURSIVE spine(id, depth) AS (
+					SELECT $1::int, 0
+					UNION ALL
+					SELECT nxt.id, s.depth + 1
+					FROM spine s
+					JOIN LATERAL (
+						SELECT (array_agg(id ORDER BY id))[1] AS id, count(*) AS n
+						FROM (SELECT id FROM posts WHERE reply_to = s.id ORDER BY id ASC LIMIT 2) t
+					) nxt ON nxt.n = 1
+					WHERE s.depth < $2
+				)
+				SELECT id FROM spine ORDER BY depth ASC`,
+				[startId, cap],
+			);
+			const spineIds = rows.map((row) => Number(row.id));
+			for (let i = 0; i + 1 < spineIds.length; i += 1) {
+				childCache.set(spineIds[i], { ids: [spineIds[i + 1]], complete: true, limitUsed: 1 });
+				spineCovered.add(spineIds[i]);
+			}
+		};
 		// 深さ優先の前順走査。子は id 順、祖先と重なる子は辿らない。
 		// 兄弟の子リストはまとめて先読みし、親ごとの件数を抑える。
 		// 実際に辿る親だけ続きを取り直す。問い合わせの割に進まない
@@ -8007,6 +8068,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		await fetchChildren([rootId]);
 		const path = new Set();
 		const stack = [{ id: rootId, i: 0 }];
+		let singleChildStreak = 0;
 		while (stack.length > 0 && ids.length < want) {
 			// 問い合わせの割に進まない形は深い鎖か細い木で、
 			// 木全体を列挙する再帰 CTE の方が速い。
@@ -8031,6 +8093,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			path.add(childId);
 			if (!childCache.has(childId)) {
 				await fetchChildren([childId]);
+			}
+			const childEntry = childCache.get(childId);
+			singleChildStreak = childEntry.complete && childEntry.ids.length === 1 && !spineCovered.has(childId)
+				? singleChildStreak + 1
+				: 0;
+			if (singleChildStreak >= 4 && want - ids.length > 16) {
+				singleChildStreak = 0;
+				await fetchSpine(childId);
 			}
 			stack.push({ id: childId, i: 0 });
 		}

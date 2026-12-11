@@ -204,3 +204,78 @@ test('プロフィール・引用・反応者・フォロー一覧は取得範�
     assert.ok(limitAt > 0 && joinAt > limitAt, sql);
   }
 });
+
+test('フォロー中タイムラインは走査が制限時間を超えた閲覧者を覚えて次回から著者ごとに取得する', async () => {
+  const { adapter, state } = timelineAdapter({ authorCount: 300, scanFails: true });
+  await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30 });
+  const second = await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30, offset: 1000 });
+  assert.deepEqual(second.ids, [11]);
+  assert.equal(state.scanSelects, 1);
+  assert.equal(state.lateralSelects, 2);
+  // 別の閲覧者は走査から試す
+  await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1001, limit: 30 });
+  assert.equal(state.scanSelects, 2);
+});
+
+test('返信だけの反応順取得は返信だけの部分索引を証明に使わない条件形にする', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql) {
+      queries.push(sql);
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  await adapter.getGroupPostIds('00000000-0000-4000-8000-000000000001', { limit: 30, order: 'recommended', subType: 'replies_only', offset: 10000 });
+  await adapter.getProfilePostIds({ userId: 7, order: 'recommended', subType: 'replies_only', limit: 30 });
+  await adapter.getGroupPostIds('00000000-0000-4000-8000-000000000001', { limit: 30, order: 'latest', subType: 'replies_only' });
+  assert.ok(queries[0].includes('(reply_to + 0) IS NOT NULL'), queries[0]);
+  assert.ok(queries[1].includes('(reply_to + 0) IS NOT NULL'), queries[1]);
+  assert.ok(queries[2].includes('reply_to IS NOT NULL'), queries[2]);
+  assert.ok(!queries[2].includes('(reply_to + 0)'), queries[2]);
+});
+
+test('鎖状スレッドは子の連なりをまとめて辿る', async () => {
+  const adapter = new PostgresAdapter({});
+  const children = new Map();
+  for (let i = 1; i < 200; i += 1) children.set(i, [i + 1]);
+  children.set(200, [201, 202]);
+  let spineQueries = 0;
+  let childQueries = 0;
+  adapter.pool = {
+    async query(sql, values) {
+      if (sql.includes('WITH RECURSIVE spine')) {
+        spineQueries += 1;
+        const [startId, cap] = values;
+        const rows = [{ id: startId }];
+        let current = startId;
+        while (rows.length <= cap && (children.get(current) || []).length === 1) {
+          current = children.get(current)[0];
+          rows.push({ id: current });
+        }
+        return { rows };
+      }
+      if (sql.includes('unnest')) {
+        childQueries += 1;
+        const [parentIds, perParentLimit] = values;
+        const rows = [];
+        for (const parentId of parentIds) {
+          for (const id of (children.get(parentId) || []).slice(0, perParentLimit)) {
+            rows.push({ reply_to: parentId, id });
+          }
+        }
+        return { rows };
+      }
+      return { rows: [] };
+    },
+  };
+  const result = await adapter.getThreadReplyPostIds(1, 50, 100);
+  assert.deepEqual(result.ids, Array.from({ length: 50 }, (_, i) => 102 + i));
+  assert.equal(result.has_more, true);
+  assert.equal(spineQueries, 1);
+  assert.ok(childQueries < 10, `childQueries=${childQueries}`);
+  const tail = await adapter.getThreadReplyPostIds(1, 50, 195);
+  assert.deepEqual(tail.ids, [197, 198, 199, 200, 201, 202]);
+  assert.equal(tail.has_more, false);
+});
