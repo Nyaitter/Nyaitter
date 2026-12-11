@@ -17,6 +17,11 @@ async function setup() {
   const author = await db.createUser({ name: 'author' });
   const reporter = await db.createUser({ name: 'reporter' });
   const group = await createGroupWithDefaultRoles(db, { ownerId: owner.id, name: 'test group' });
+  for (const user of [author, reporter]) {
+    await db.createGroupMembership({
+      groupId: group.id, userId: user.id, roleId: null, status: 'active',
+    });
+  }
   return { db, service, siteAdmin, owner, author, reporter, group };
 }
 

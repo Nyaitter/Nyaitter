@@ -46,6 +46,7 @@ function buildTagInfo(tag, cache) {
 		if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 122))) { sortKey = null; break; }
 	}
 	info = {
+		id: cache.size,
 		tag,
 		norm,
 		len: norm.length,
@@ -92,7 +93,7 @@ function sortedIntersectionAtLeast(a, b, need) {
 
 // 判定は「類似度が閾値を超えるか」だけを使う。各成分の上限が閾値以下の
 // ときは厳密な計算を省いても判定は変わらない。
-function isSimilarAboveThreshold(a, b, threshold) {
+function isSimilarAboveThresholdRaw(a, b, threshold) {
 	const s1 = a.norm;
 	const s2 = b.norm;
 	if (s1 === s2) return 1.0 > threshold;
@@ -168,6 +169,20 @@ function isSimilarAboveThreshold(a, b, threshold) {
 }
 
 function buildTrendingTags(rows, limit = 10, options = {}) {
+	// 詳細表示では同じタグの組を一覧ごとに判定し直すため、結果を使い回す。
+	const simCache = (options?.detailed || options?.summary) ? new Map() : null;
+	const isSimilarAboveThreshold = (a, b, threshold) => {
+		if (!simCache || threshold !== 0.75 || a.id >= 1048576 || b.id >= 1048576) {
+			return isSimilarAboveThresholdRaw(a, b, threshold);
+		}
+		const key = a.id < b.id ? a.id * 1048576 + b.id : b.id * 1048576 + a.id;
+		let value = simCache.get(key);
+		if (value === undefined) {
+			value = isSimilarAboveThresholdRaw(a, b, threshold);
+			simCache.set(key, value);
+		}
+		return value;
+	};
 	const normalizedLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
 	const type = typeof options === 'string' ? options : options?.type;
 	// 返す一覧に必要な集計だけを行う。
@@ -399,7 +414,7 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		const seenStamp = new Int32Array(items.length);
 		const probeHits = new Int32Array(items.length);
 		const touched = [];
-		const candidateScratch = [];
+		const candidateScratch = new Int32Array(items.length);
 		for (let entryIndex = 0; entryIndex < items.length; entryIndex++) {
 			const item = items[entryIndex];
 			const info = item.info;
@@ -429,8 +444,7 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				// 重なった数だけで必要量に達する代表は数え直さない。
 				const excess = info.bigrams.length - distinct.length;
 				const unprobed = distinct.length - item.probeCount;
-				candidateIndexes = candidateScratch;
-				candidateIndexes.length = 0;
+				let candidateCount = 0;
 				for (const clusterIndex of touched) {
 					const repLen = clusterLens[clusterIndex];
 					if (lengthBlocked(tables, info.len, repLen)) continue;
@@ -443,11 +457,14 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 					if (hits + unprobed < needPair - excess) continue;
 					if (hits >= needPair
 						|| sortedIntersectionAtLeast(clusterInfos[clusterIndex].bigrams, info.bigrams, needPair)) {
-						candidateIndexes.push(clusterIndex);
+						candidateScratch[candidateCount++] = clusterIndex;
 					}
 				}
-				for (const clusterIndex of unindexedClusters[side]) candidateIndexes.push(clusterIndex);
-				candidateIndexes.sort((a, b) => a - b);
+				for (const clusterIndex of unindexedClusters[side]) {
+					candidateScratch[candidateCount++] = clusterIndex;
+				}
+				candidateIndexes = candidateScratch.subarray(0, candidateCount);
+				candidateIndexes.sort();
 			}
 			for (let targetIndex = 0; targetIndex < (candidateIndexes ? candidateIndexes.length : clusters.length); targetIndex++) {
 				const cluster = candidateIndexes ? clusters[candidateIndexes[targetIndex]] : clusters[targetIndex];

@@ -6866,8 +6866,11 @@ class PostgresAdapter extends DatabaseAdapter {
 				try {
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					const { rows: ageRows } = await this.pool.query(
-						'SELECT id, age_estimate FROM users WHERE id = ANY($1::int[])',
-						[[validViewerId, ...authorIds]],
+						`SELECT id, age_estimate FROM users
+						 WHERE age_estimate IS NOT NULL AND id = ANY($1::int[])
+						   AND EXISTS (SELECT 1 FROM users viewer
+						     WHERE viewer.id = $2 AND viewer.age_estimate IS NOT NULL)`,
+						[[validViewerId, ...authorIds], validViewerId],
 					);
 					authorAgeEstimates = new Map((ageRows || []).filter((row) => row.age_estimate != null).map((row) => [Number(row.id), Number(row.age_estimate)]));
 					viewerAgeEstimate = authorAgeEstimates.get(validViewerId) ?? null;
@@ -6889,7 +6892,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				try {
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 						const { rows: trustRows } = await this.pool.query(
-						'SELECT user_id, score FROM reputation_profiles WHERE dimension = $1 AND user_id = ANY($2::int[])',
+						'SELECT user_id, score FROM reputation_profiles WHERE dimension = $1 AND score < 0 AND user_id = ANY($2::int[])',
 						['trust', authorIds],
 					);
 					authorTrustScores = new Map((trustRows || []).filter((row) => Number(row.score) < 0).map((row) => [Number(row.user_id), Math.max(-50, Number(row.score))]));
@@ -9403,6 +9406,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					mask: knownOriginal.mask,
 					lock: knownOriginal.lock,
 					mask_reason: knownOriginal.mask_reason ?? knownOriginal.maskReason ?? null,
+					group_id: knownOriginal.groupId ?? knownOriginal.group_id ?? null,
 				};
 			} else {
 				const original = await client.query('SELECT * FROM posts WHERE id = $1', [Number(postId)]);
@@ -9435,8 +9439,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 元投稿の本文/添付をコピーすると、クライアントが content の有無で
 			// リポストを引用ポストと誤判定してしまうため。
 			const { rows: created } = await client.query(
-				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason)
-				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8)
+				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason, group_id)
+				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9)
 				 RETURNING *`,
 				[
 					Number(userId),
@@ -9447,6 +9451,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					Number(postId),
 					now,
 					origRow.mask_reason ?? null,
+					origRow.group_id ?? origRow.groupId ?? null,
 				],
 			);
 			const post = normalizePostRow(created[0]);
@@ -12665,6 +12670,23 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	// 理由タグはノートごとに一度だけ振り分ける。ノートごとに全タグを
+	// 走査すると、ノート数とタグ数の積に比例して重くなる。
+	async _formatNotes(noteRows, byNote, reasonTagRows, currentUserId = null) {
+		const tagsByNote = new Map();
+		for (const tag of reasonTagRows || []) {
+			const noteId = Number(tag.note_id);
+			if (!tagsByNote.has(noteId)) tagsByNote.set(noteId, []);
+			tagsByNote.get(noteId).push(tag);
+		}
+		return Promise.all(noteRows.map((row) => this._formatNote(
+			row,
+			byNote.get(Number(row.id)),
+			tagsByNote.get(Number(row.id)) || [],
+			currentUserId,
+		)));
+	}
+
 	async _ensureReasonDef(code, side, label) {
 		try {
 			await this.pool.query(
@@ -12728,6 +12750,26 @@ class PostgresAdapter extends DatabaseAdapter {
 		return this._formatNote(rows[0], summary, tags, currentUserId);
 	}
 
+	// 評価の集計は対象ノートの索引走査で引く。全評価の走査に化けると
+	// ノート付き投稿の表示が評価総数に比例して重くなる。
+	async _noteRatingAggregates(noteIds) {
+		if (noteIds.length < 200) {
+			const { rows } = await this.pool.query(
+				'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
+				[noteIds],
+			);
+			return rows;
+		}
+		return this._withTransaction(async (client) => {
+			await client.query('SET LOCAL enable_seqscan = off');
+			const { rows } = await client.query(
+				'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
+				[noteIds],
+			);
+			return rows;
+		});
+	}
+
 	async listNotesByPost(postId, currentUserId = null, { limit = 100, offset = 0 } = {}) {
 		const pId = Number(postId);
 		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
@@ -12740,10 +12782,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const noteIds = noteRows.map((r) => Number(r.id));
 		const [tags, aggResult, myResult] = await Promise.all([
 			this._reasonTagsForNotes(noteIds),
-			this.pool.query(
-				'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
-				[noteIds],
-			),
+			this._noteRatingAggregates(noteIds).then((rows) => ({ rows })),
 			currentUserId != null
 				? this.pool.query(
 					'SELECT note_id, helpful FROM note_ratings WHERE note_id = ANY($1::int[]) AND user_id = $2',
@@ -12763,7 +12802,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const entry = byNote.get(Number(rr.note_id));
 			if (entry) entry.myRating = Boolean(rr.helpful);
 		}
-		return Promise.all(noteRows.map((r) => this._formatNote(r, byNote.get(Number(r.id)), tags, currentUserId)));
+		return this._formatNotes(noteRows, byNote, tags, currentUserId);
 	}
 
 	async listNotesByPostIds(postIds, currentUserId = null) {
@@ -12782,10 +12821,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const noteIds = noteRows.map((r) => Number(r.id));
 		const [tags, aggResult, myResult] = await Promise.all([
 			this._reasonTagsForNotes(noteIds),
-			this.pool.query(
-				'SELECT note_id, COUNT(*)::int AS total, COUNT(*) FILTER (WHERE helpful)::int AS helpful FROM note_ratings WHERE note_id = ANY($1::int[]) GROUP BY note_id',
-				[noteIds],
-			),
+			this._noteRatingAggregates(noteIds).then((rows) => ({ rows })),
 			currentUserId != null
 				? this.pool.query(
 					'SELECT note_id, helpful FROM note_ratings WHERE note_id = ANY($1::int[]) AND user_id = $2',
@@ -12806,7 +12842,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const entry = byNote.get(Number(rr.note_id));
 			if (entry) entry.myRating = Boolean(rr.helpful);
 		}
-		const formatted = await Promise.all(noteRows.map((r) => this._formatNote(r, byNote.get(Number(r.id)), tags, currentUserId)));
+		const formatted = await this._formatNotes(noteRows, byNote, tags, currentUserId);
 		for (let i = 0; i < noteRows.length; i += 1) {
 			const pid = Number(noteRows[i].post_id);
 			if (!byPost.has(pid)) byPost.set(pid, []);

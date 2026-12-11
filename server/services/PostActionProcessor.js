@@ -22,6 +22,7 @@ const {
 const {
   createPostVisibilityContext,
   canViewPostWithContext,
+  isPrivatePost,
 } = require('../utils/postVisibility');
 const {
   createNotificationIfAllowed,
@@ -340,7 +341,6 @@ async function processCreatePostAction(context, payload) {
   if (groupAnnouncement && replyTo) throw new Error('Group announcements cannot be replies');
 
   if (isSimpleRepost) {
-    groupId = null;
     groupAnnouncement = false;
   }
 
@@ -370,8 +370,9 @@ async function processCreatePostAction(context, payload) {
   if (resolvedTargets.some((target) => !target)) {
     throw new Error('Post not found');
   }
+  let targetVisibilityContext = null;
   if (resolvedTargets.length > 0) {
-    const targetVisibilityContext = await createPostVisibilityContext(
+    targetVisibilityContext = await createPostVisibilityContext(
       context.db,
       resolvedTargets,
       userId,
@@ -385,6 +386,18 @@ async function processCreatePostAction(context, payload) {
       }
       relatedPosts.set(targetIds[index], target);
     }
+  }
+
+  // リポストと引用は、元ポストの公開範囲を引き継ぐ。
+  let inheritedLock = false;
+  if (repostTo) {
+    const repostTarget = relatedPosts.get(repostTo);
+    const targetGroupId = normalizeGroupId(repostTarget?.groupId ?? repostTarget?.group_id);
+    if (targetGroupId) groupId = targetGroupId;
+    else if (isSimpleRepost) groupId = null;
+    const targetAuthorId = Number(repostTarget?.userId ?? repostTarget?.user_id);
+    const targetAuthor = targetVisibilityContext?.authorsById?.get(targetAuthorId) || null;
+    inheritedLock = isPrivatePost(repostTarget, targetAuthor);
   }
 
   const rawReplyControl = payload.replyControl ?? payload.reply_control ?? 'everyone';
@@ -524,7 +537,7 @@ async function processCreatePostAction(context, payload) {
     attachments: processedAttachments,
     mask: Boolean(payload.mask),
     maskReason: Boolean(payload.mask) ? normalizeMaskReason(payload.mask_reason ?? payload.maskReason) : null,
-    lock: Boolean(payload.lock),
+    lock: Boolean(payload.lock) || inheritedLock,
     announcement: isAnnouncement,
     groupId,
     groupAnnouncement,

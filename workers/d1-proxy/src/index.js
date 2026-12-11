@@ -5878,10 +5878,11 @@ export default {
 
 				// 純粋なリポスト行は content を空文字・attachments を NULL のまま保つ。
 				// 元投稿の本文/添付を複製するとクライアントに引用ポストとして扱われるため。
+				const lock = body.lock === true ? 1 : original.lock;
 				const res = await db.prepare(
-					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-				).bind(userId, '', null, original.mask, original.mask_reason ?? null, original.lock, postId, now).run();
+					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at, group_id)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null).run();
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(res.meta.last_row_id).first();
 				return json(normalizePostRow(created));

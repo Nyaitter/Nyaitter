@@ -57,6 +57,12 @@ const STANDARD_SCOPES = {
     description: '通知一覧を確認します。',
     defaultRequired: false,
   },
+  'notifications:write': {
+    id: 'notifications:write',
+    name: '通知の送信',
+    description: 'あなたのアカウントから通知を送信します。',
+    defaultRequired: false,
+  },
   'users:read': {
     id: 'users:read',
     name: 'ユーザーの閲覧',
@@ -163,6 +169,7 @@ STANDARD_SCOPES['write:posts'] = { ...STANDARD_SCOPES['posts:write'], id: 'write
 STANDARD_SCOPES['read:dm'] = { ...STANDARD_SCOPES['dm:read'], id: 'read:dm' };
 STANDARD_SCOPES['write:dm'] = { ...STANDARD_SCOPES['dm:write'], id: 'write:dm' };
 STANDARD_SCOPES['read:notifications'] = { ...STANDARD_SCOPES['notifications:read'], id: 'read:notifications' };
+STANDARD_SCOPES['write:notifications'] = { ...STANDARD_SCOPES['notifications:write'], id: 'write:notifications' };
 STANDARD_SCOPES['read:users'] = { ...STANDARD_SCOPES['users:read'], id: 'read:users' };
 STANDARD_SCOPES['write:users'] = { ...STANDARD_SCOPES['users:write'], id: 'write:users' };
 STANDARD_SCOPES['read:groups'] = { ...STANDARD_SCOPES['groups:read'], id: 'read:groups' };

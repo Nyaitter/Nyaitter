@@ -1,6 +1,7 @@
 const api = require('../utils/ApiRegistry');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { requireAuth } = require('../middleware/auth');
+const { requireAppScope } = require('../utils/appScope');
 
 const router = api.createRouter({
   tag: 'ranking',
@@ -50,7 +51,7 @@ router.get({
   path: '/me',
   summary: '自分のランキング順位の取得',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireAppScope('profile:read', 'read:profile'), async (req, res) => {
   const db = getDbAdapter(req);
   const userId = req.user.id;
 

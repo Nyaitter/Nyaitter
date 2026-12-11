@@ -5410,6 +5410,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			maskReason: originalPost.maskReason ?? originalPost.mask_reason ?? null,
 			mask_reason: originalPost.maskReason ?? originalPost.mask_reason ?? null,
 			lock: !!originalPost.lock,
+			groupId: originalPost.groupId ?? originalPost.group_id ?? null,
+			group_id: originalPost.groupId ?? originalPost.group_id ?? null,
 			repostTo: postId,
 			createdAt: new Date(),
 		};
