@@ -3,7 +3,7 @@
 const crypto = require('crypto');
 const BaseAuthProvider = require('./BaseAuthProvider');
 
-const AUTH_DATE_MAX_AGE_SECONDS = 60 * 60;
+const AUTH_DATE_MAX_AGE_SECONDS = 5 * 60;
 const AUTH_DATE_FUTURE_SKEW_SECONDS = 5 * 60;
 
 class TelegramAuthProvider extends BaseAuthProvider {
