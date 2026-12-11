@@ -122,3 +122,57 @@ test('ID指定のポスト取得は著者を結合せず分けて引く', async 
   assert.ok(!posts[1].author);
   assert.ok(queries.every((sql) => !sql.includes('LEFT JOIN users')));
 });
+
+test('フォロー中タイムラインの深い取得は取得分だけを返す形にする', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql) {
+      queries.push(sql);
+      if (sql.includes('FROM follows')) {
+        return { rows: Array.from({ length: 10 }, (_, i) => ({ author_id: i + 2 })) };
+      }
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  await adapter.getTimelinePostIds({ tab: 'following', viewerId: 1000, limit: 30, offset: 3000 });
+  const lateral = queries.find((sql) => sql.includes('JOIN LATERAL'));
+  assert.ok(lateral.includes('LIMIT 3031\n\t\t\t\t\t) p ON TRUE'));
+  assert.ok(lateral.includes('ORDER BY p.created_at DESC, p.id DESC LIMIT 31 OFFSET $2'));
+});
+
+test('全体タイムラインは公開分と所属グループ分を分けて拾う', async () => {
+  const adapter = new PostgresAdapter({});
+  let captured = '';
+  let capturedValues = null;
+  adapter.pool = {
+    async query(sql, values) {
+      captured = sql;
+      capturedValues = values;
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  await adapter.getTimelinePostIds({ tab: 'all', viewerId: 1000, limit: 30, offset: 3000 });
+  assert.ok(captured.includes('UNION ALL'));
+  assert.ok(captured.includes('gm.user_id = $1'));
+  assert.ok(captured.includes('LIMIT 3031'));
+  assert.ok(captured.includes('LIMIT 31 OFFSET $2'));
+  assert.deepEqual(capturedValues, [1000, 3000]);
+  assert.ok(!captured.includes('EXISTS (SELECT 1 FROM likes'));
+});
+
+test('メトリクス取得は閲覧者の反応を取得分だけ結合する', async () => {
+  const adapter = new PostgresAdapter({});
+  let captured = '';
+  adapter.pool = {
+    async query(sql) {
+      captured = sql;
+      return { rows: [] };
+    },
+  };
+  await adapter.getPostMetricsBatch([11, 12], 1000);
+  assert.ok(captured.includes('LEFT JOIN likes l_viewer'));
+  assert.ok(!captured.includes('EXISTS (SELECT 1 FROM likes'));
+});

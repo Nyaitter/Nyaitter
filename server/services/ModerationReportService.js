@@ -3,6 +3,7 @@ const { createNotificationIfAllowed } = require('./NotificationDeliveryService')
 const config = require('../config');
 const modLog = require('./ModLogService');
 const { normalizeMaskReason } = require('../utils/maskReason');
+const { createKeyedLock } = require('../utils/keyedLock');
 
 const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
 const STRING_TARGET_KINDS = new Set(['dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
@@ -124,24 +125,13 @@ class ModerationReportService {
     this.descriptionMaxLength = serviceConfig?.descriptionMaxLength || config.moderation?.descriptionMaxLength || REPORT_DESCRIPTION_MAX_LENGTH;
     this.reassignAfterMs = serviceConfig?.reassignAfterMs || config.moderation?.reassignAfterMs || REPORT_REASSIGN_AFTER_MS;
     this.claimStaleAfterMs = serviceConfig?.claimStaleAfterMs || config.moderation?.claimStaleAfterMs || REPORT_CLAIM_STALE_AFTER_MS;
-    this._openEntryLocks = new Map();
+    this._runOpenEntrySerialized = createKeyedLock();
   }
 
   // 同一ユーザーの未処理申立ては1件だけに保つため、存在確認と作成を
   // キー単位で直列化する（同時に投げられた申立てのすり抜け防止）。
-  async _withOpenEntryLock(key, fn) {
-    const prev = this._openEntryLocks.get(key) || Promise.resolve();
-    let release;
-    const gate = new Promise((resolve) => { release = resolve; });
-    const chain = prev.then(() => gate);
-    this._openEntryLocks.set(key, chain);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this._openEntryLocks.get(key) === chain) this._openEntryLocks.delete(key);
-    }
+  _withOpenEntryLock(key, fn) {
+    return this._runOpenEntrySerialized(key, fn);
   }
 
   async createReport({ reporterUserId, reporterId: altReporterId, targetKind, targetId, description = '' }) {

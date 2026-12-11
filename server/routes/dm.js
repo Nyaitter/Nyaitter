@@ -46,6 +46,24 @@ function requireInteractiveSession(req, res, next) {
 	return next();
 }
 
+// 証明状態・失敗回数・ロックを分ける主体キー。セッションはトークンの
+// ハッシュ、BotはトークンIDのハッシュで、生のトークンは使わない。
+function dmKeyProofSubject(req) {
+	if (req.user?.tokenType === 'session') return req.user.sessionTokenHash || null;
+	if (req.user?.tokenType === 'bot' && req.user.botTokenId) {
+		return `bot:${crypto.createHash('sha256').update(String(req.user.botTokenId)).digest('hex')}`;
+	}
+	return null;
+}
+
+// 鍵の取得と証明は対話セッションとBotトークンに限る。
+function requireSessionOrBot(req, res, next) {
+	if (!dmKeyProofSubject(req)) {
+		return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
+	}
+	return next();
+}
+
 const DM_KEY_CODE_MAX_FAILURES = 10;
 const DM_KEY_CODE_ACCOUNT_MAX_FAILURES = 30;
 const DM_KEY_CODE_ACCOUNT_LOCK_KEY = '';
@@ -102,10 +120,17 @@ async function dmKeyLockState(db, userId, sessionHash) {
 	};
 }
 
-// 対話セッション以外は証明の対象外として通す
+// 実際にキーコードを証明したかどうか。鍵素材と会話鍵はこちらで判定する。
+async function dmKeyActuallyProved(db, req, knownMaterial = null) {
+	const subject = dmKeyProofSubject(req);
+	if (!subject) return false;
+	return isDmKeyProved(db, req.user.id, subject, knownMaterial);
+}
+
+// メッセージAPIのゲートでは対話セッション以外は証明の対象外として通す
 async function dmKeyProved(db, req, knownMaterial = null) {
 	if (req.user?.tokenType !== 'session') return true;
-	return isDmKeyProved(db, req.user.id, req.user.sessionTokenHash, knownMaterial);
+	return dmKeyActuallyProved(db, req, knownMaterial);
 }
 
 function dmKeyAnswerHash(answer) {
@@ -142,28 +167,38 @@ async function dmKeyMaterialWithRotation(db, userId) {
 
 // 発行済みの正解を取り出す
 async function consumeDmKeyAnswer(db, req) {
-	const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
+	const subject = dmKeyProofSubject(req);
+	const state = await db.getDmUnlockState(req.user.id, subject);
 	if (!state?.pending_verifier || !state.pending_expires_at
 		|| new Date(state.pending_expires_at).getTime() <= Date.now()) {
 		return null;
 	}
-	await db.setDmPendingVerifier(req.user.id, req.user.sessionTokenHash, null, null);
+	await db.setDmPendingVerifier(req.user.id, subject, null, null);
 	return state.pending_verifier;
 }
 
-async function requireDmKeyProof(req, res, next) {
-	try {
-		const db = getDbAdapter(req);
-		if (await dmKeyProved(db, req)) return next();
-		return res.status(403).json({
-			error: 'キーコードの入力が必要です',
-			code: 'dm-key-proof-required',
-		});
-	} catch (err) {
-		console.error('[dm] key proof check error:', err);
-		return res.status(500).json({ error: 'キーコードの状態を取得できませんでした' });
-	}
+// actual が真のときは免除せず、実際の証明を必須にする。
+function dmKeyProofGate(actual) {
+	return async (req, res, next) => {
+		try {
+			const db = getDbAdapter(req);
+			const proved = actual
+				? await dmKeyActuallyProved(db, req)
+				: await dmKeyProved(db, req);
+			if (proved) return next();
+			return res.status(403).json({
+				error: 'キーコードの入力が必要です',
+				code: 'dm-key-proof-required',
+			});
+		} catch (err) {
+			console.error('[dm] key proof check error:', err);
+			return res.status(500).json({ error: 'キーコードの状態を取得できませんでした' });
+		}
+	};
 }
+
+const requireDmKeyProof = dmKeyProofGate(false);
+const requireDmKeyProofStrict = dmKeyProofGate(true);
 
 function requireDmE2e(req, res, next) {
 	if (!config.dm.e2eEnabled) {
@@ -455,6 +490,26 @@ function validatedDmAttachments(message, userId) {
 	return normalized;
 }
 
+function validatedDmE2eEnvelope(e2e) {
+	if (!config.dm.e2eEnabled) {
+		throw new Error('DM E2E encryption is temporarily disabled');
+	}
+	if (!e2e || typeof e2e !== 'object' || Array.isArray(e2e) || e2e.v !== 2) {
+		throw new Error('Unsupported E2E format');
+	}
+	if (!Number.isInteger(e2e.kv) || e2e.kv < 1) {
+		throw new Error('Invalid E2E key version');
+	}
+	if (!isBase64UrlValue(e2e.iv, 8, 64)) {
+		throw new Error('Invalid E2E iv');
+	}
+	if (typeof e2e.data !== 'string' || e2e.data.length === 0
+		|| !isWithinRange(e2e.data.length, config.limits.dmE2eCiphertextLength)) {
+		throw new Error(lengthError('E2E ciphertext', config.limits.dmE2eCiphertextLength));
+	}
+	return { v: 2, kv: e2e.kv, iv: e2e.iv, data: e2e.data };
+}
+
 function normalizeClientMessage(message, userId) {
 	if (!message || typeof message !== 'object') {
 		throw new Error('message is required');
@@ -471,26 +526,10 @@ function normalizeClientMessage(message, userId) {
 
 	// E2E暗号化メッセージ
 	if (message.e2e && typeof message.e2e === 'object') {
-		if (!config.dm.e2eEnabled) {
-			throw new Error('DM E2E encryption is temporarily disabled');
-		}
 		if (content) {
 			throw new Error('E2E messages must not contain plaintext content');
 		}
-		const e2e = message.e2e;
-		if (e2e.v !== 2) {
-			throw new Error('Unsupported E2E format');
-		}
-		if (!Number.isInteger(e2e.kv) || e2e.kv < 1) {
-			throw new Error('Invalid E2E key version');
-		}
-		if (!isBase64UrlValue(e2e.iv, 8, 64)) {
-			throw new Error('Invalid E2E iv');
-		}
-		if (typeof e2e.data !== 'string' || e2e.data.length === 0
-			|| !isWithinRange(e2e.data.length, config.limits.dmE2eCiphertextLength)) {
-			throw new Error(lengthError('E2E ciphertext', config.limits.dmE2eCiphertextLength));
-		}
+		const e2e = validatedDmE2eEnvelope(message.e2e);
 		// 暗号化メッセージの添付も同じ会話鍵で暗号化されたものだけを受け付ける。
 		for (const attachment of attachments || []) {
 			if (!attachment.e2e || attachment.e2e.kv !== e2e.kv) {
@@ -503,7 +542,7 @@ function normalizeClientMessage(message, userId) {
 			type: 'user',
 			userid: userId,
 			content: '',
-			e2e: { v: 2, kv: e2e.kv, iv: e2e.iv, data: e2e.data },
+			e2e,
 			...(message.reply_to !== undefined ? { reply_to: message.reply_to } : {}),
 			...(attachments !== undefined ? { attachments } : {}),
 		};
@@ -646,7 +685,7 @@ function validateMessageHistoryUpdate(existingMessages, requestedMessages, userI
 		if (message.type !== 'user') {
 			throw new Error('You can only edit your own messages');
 		}
-		// 暗号化メッセージは単一編集（PATCH）でも変更できないため、履歴更新でも暗号文の差し替えを認めない。
+		// 暗号化メッセージの編集は単一編集（PATCH）だけ認める。履歴更新での暗号文の差し替えは認めない。
 		if ((original.e2e !== undefined || message.e2e !== undefined)
 			&& JSON.stringify(canonicalDmValue(message.e2e ?? null)) !== JSON.stringify(canonicalDmValue(original.e2e ?? null))) {
 			throw new Error('E2E messages cannot be edited');
@@ -1298,16 +1337,16 @@ router.get({
 	path: '/keys/material',
 	summary: '自分の包んだ秘密鍵の取得',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmE2e, async (req, res) => {
 	const db = getDbAdapter(req);
 	try {
 		const material = await db.getDmKeyMaterial(req.user.id);
 		const configured = Boolean(material?.wrapped_private_key);
 		const proved = configured
-			? await dmKeyProved(db, req, material)
+			? await dmKeyActuallyProved(db, req, material)
 			: false;
 		const locked = configured
-			? (await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash)).locked
+			? (await dmKeyLockState(db, req.user.id, dmKeyProofSubject(req))).locked
 			: false;
 		res.json({
 			user_id: req.user.id,
@@ -1351,14 +1390,14 @@ router.get({
 	path: '/keys/challenge',
 	summary: 'キーコード証明用チャレンジの取得',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmE2e, async (req, res) => {
 	const db = getDbAdapter(req);
 	try {
 		const material = await dmKeyMaterialWithRotation(db, req.user.id);
 		if (!material?.wrapped_private_key) {
 			return res.status(404).json({ error: 'キーコードが設定されていません', configured: false });
 		}
-		const lock = await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash);
+		const lock = await dmKeyLockState(db, req.user.id, dmKeyProofSubject(req));
 		if (lock.locked) {
 			return res.status(403).json({ error: 'キーコードの入力がロックされています', locked: true });
 		}
@@ -1379,6 +1418,7 @@ router.get({
 
 async function handleDmKeyProve(req, res) {
 	const db = getDbAdapter(req);
+	const subject = dmKeyProofSubject(req);
 	const answer = req.body?.answer;
 	if (!isBase64UrlValue(answer, 32, 128)) {
 		return res.status(400).json({ error: 'answer is required' });
@@ -1388,7 +1428,7 @@ async function handleDmKeyProve(req, res) {
 		if (!material?.wrapped_private_key) {
 			return res.status(404).json({ error: 'キーコードが設定されていません', configured: false });
 		}
-		const lock = await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash);
+		const lock = await dmKeyLockState(db, req.user.id, subject);
 		if (lock.locked) {
 			return res.status(403).json({ error: 'キーコードの入力がロックされています', locked: true });
 		}
@@ -1398,7 +1438,7 @@ async function handleDmKeyProve(req, res) {
 		}
 		if (!dmKeyHashEquals(material.verifier, answerHash)) {
 			const [session, account] = await Promise.all([
-				db.recordDmUnlockFailure(req.user.id, req.user.sessionTokenHash, DM_KEY_CODE_MAX_FAILURES),
+				db.recordDmUnlockFailure(req.user.id, subject, DM_KEY_CODE_MAX_FAILURES),
 				db.recordDmUnlockFailure(req.user.id, DM_KEY_CODE_ACCOUNT_LOCK_KEY, DM_KEY_CODE_ACCOUNT_MAX_FAILURES),
 			]);
 			return res.status(403).json({
@@ -1415,12 +1455,12 @@ async function handleDmKeyProve(req, res) {
 		});
 		await db.setDmPendingVerifier(
 			req.user.id,
-			req.user.sessionTokenHash,
+			subject,
 			dmKeyAnswerHash(nextAnswer),
 			new Date(Date.now() + DM_KEY_CHALLENGE_TTL_MS).toISOString(),
 		);
-		await db.markDmProved(req.user.id, req.user.sessionTokenHash, Number(material.version || 0));
-		await db.clearDmUnlockFailures(req.user.id, req.user.sessionTokenHash);
+		await db.markDmProved(req.user.id, subject, Number(material.version || 0));
+		await db.clearDmUnlockFailures(req.user.id, subject);
 		await db.clearDmUnlockFailures(req.user.id, DM_KEY_CODE_ACCOUNT_LOCK_KEY);
 		res.json({ success: true, version: Number(material.version || 0), answer: nextAnswer });
 	} catch (err) {
@@ -1433,7 +1473,7 @@ router.post({
 	path: '/keys/prove',
 	summary: 'キーコードの証明',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmE2e, async (req, res) => {
 	// 失敗回数と正解の差し替えが競合しないよう、証明はユーザー単位で直列化する。
 	await runDmKeyProveSerialized(String(req.user.id), () => handleDmKeyProve(req, res));
 });
@@ -1442,7 +1482,7 @@ router.post({
 	path: '/keys/challenge',
 	summary: 'キーコード証明用チャレンジの差し替え',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	const db = getDbAdapter(req);
 	const challenge = req.body?.challenge;
 	if (!isBase64UrlValue(challenge, 40, 512)) {
@@ -1540,7 +1580,7 @@ router.get({
 	path: '/:dmId/keys',
 	summary: '会話鍵の状態取得',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	try {
 		const loaded = await loadDmForConversationKeys(req, res);
 		if (!loaded) return;
@@ -1556,7 +1596,7 @@ router.get({
 	path: '/:dmId/keys/:version',
 	summary: '指定した版の会話鍵の取得',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	const version = Number(req.params.version);
 	if (!Number.isInteger(version) || version < 1) {
 		return res.status(400).json({ error: 'version is required' });
@@ -1577,7 +1617,7 @@ router.post({
 	path: '/:dmId/keys',
 	summary: '会話鍵の保存',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	const version = Number(req.body?.version);
 	const entries = req.body?.entries;
 	if (!Number.isInteger(version) || version < 1
@@ -2111,23 +2151,46 @@ router.patch({
 	const { dmId, messageId } = req.params;
 	const userId = Number(req.user.id);
 	const content = req.body?.content;
-	if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
+	// 暗号化メッセージの編集は新しい封筒で受け付ける。平文への格下げはしない。
+	let e2e = null;
+	if (req.body?.e2e !== undefined) {
+		if (content !== undefined && content !== '') {
+			return res.status(400).json({ error: 'E2E messages must not contain plaintext content' });
+		}
+		try {
+			e2e = validatedDmE2eEnvelope(req.body.e2e);
+		} catch (error) {
+			return res.status(400).json({ error: error.message || 'Invalid E2E message' });
+		}
+	} else if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		return res.status(400).json({ error: lengthError('DM content', config.limits.dmContentLength) });
 	}
 	try {
+		let dmForCheck = null;
 		// 世代が渡された場合は履歴PUTと同様に照合する（アダプタ側の行ロック/CASと併せて競合を防ぐ）。
 		if (req.body?.state_version !== undefined) {
 			if (typeof req.body.state_version !== 'string' || !/^(0|[1-9]\d{0,14})$/.test(req.body.state_version)) {
 				return res.status(400).json({ error: 'Invalid state_version' });
 			}
-			const dmForCheck = await getDmMeta(db, dmId);
+			dmForCheck = await getDmMeta(db, dmId);
 			if (!dmForCheck) return res.status(404).json({ error: 'Message or DM not found' });
 			if (dmForCheck.state_version == null) return res.status(503).json({ error: 'DM version checking is unavailable' });
 			if (String(dmForCheck.state_version) !== req.body.state_version) {
 				return res.status(409).json({ error: 'DM changed; reload and retry' });
 			}
 		}
-		const result = await db.editGroupDmMessage(dmId, messageId, userId, content.trim());
+		if (e2e) {
+			// 送信と同じく、現在の会話鍵で全メンバー宛てに暗号化されたものだけ受け付ける。
+			dmForCheck = dmForCheck || await getDmMeta(db, dmId);
+			if (!dmForCheck) return res.status(404).json({ error: 'Message or DM not found' });
+			const keyState = await db.getDmConversationKeyCurrent(dmId);
+			const keyMemberIds = new Set((keyState.member_ids || []).map(Number));
+			if (e2e.kv !== keyState.current_version
+				|| (dmForCheck.member || []).some((memberId) => !keyMemberIds.has(Number(memberId)))) {
+				return res.status(400).json({ error: 'E2E message must use the current conversation key' });
+			}
+		}
+		const result = await db.editGroupDmMessage(dmId, messageId, userId, e2e ? '' : content.trim(), e2e);
 		if (!result || result.error) {
 			if (result?.error === 'not_found') return res.status(404).json({ error: 'Message or DM not found' });
 			if (result?.error === 'forbidden') return res.status(403).json({ error: 'Forbidden' });

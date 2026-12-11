@@ -8,9 +8,14 @@ const { normalizeBlockList } = require('../utils/blockList');
 const { normalizeSpaceId, isActiveGroupMember } = require('./SpaceService');
 const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 const { deliverDmEvent } = require('../utils/dmDelivery');
+const { createKeyedLock } = require('../utils/keyedLock');
 
 const STAGE_RECOVERY_RETRY_MS = 30000;
 const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
+const DM_CALL_ANNOUNCE_INTERVAL_MS = 60 * 1000;
+const DM_CALL_ANNOUNCE_USER_INTERVAL_MS = 10 * 1000;
+const STAGE_CHAT_MIN_INTERVAL_MS = 250;
+const ROSTER_PUBLISH_MIN_INTERVAL_MS = 200;
 
 function fail(statusCode, message) {
     throw Object.assign(new Error(message), { statusCode });
@@ -49,7 +54,7 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
         const isGuest = typeof userId === 'string' && userId.startsWith('guest:');
         const numericUserId = isGuest ? null : Number(userId);
         if (isGuest) {
-            if (!stage.allow_guest_join || guestStageId !== String(id)) fail(403, 'ゲスト参加は許可されていません。');
+            if (stage.visibility !== 'public' || !stage.allow_guest_join || guestStageId !== String(id)) fail(403, 'ゲスト参加は許可されていません。');
         } else {
             if (stage.owner_id !== numericUserId && stage.visibility !== 'public') {
                 const allowed = stage.visibility === 'group'
@@ -93,10 +98,11 @@ class CallService {
         this.rooms = new Map();
         this.rateWindows = new WeakMap();
         this.rosterPublications = new WeakMap();
+        this.rosterCoalesce = new WeakMap();
         this.queues = new WeakMap();
-        this.joinQueues = new Map();
+        this._runJoinSerialized = createKeyedLock({ maxWaitersPerKey: 512 });
         this.stageBans = new Map();
-        this.stageQueues = new Map();
+        this._runStageSerialized = createKeyedLock({ maxWaitersPerKey: 512 });
         this.stageAbsenceTimers = new Map();
         this.stageHostAbsentSince = new Map();
         this.stageRecoveryFailures = new Map();
@@ -106,20 +112,14 @@ class CallService {
         this.disposed = false;
         // DM 通話ごとの「通知した相手」と「参加した相手」。通話終了時の不在着信の判定に使う。
         this.dmCallSessions = new Map();
+        this.dmCallAnnouncements = new Map();
         if (recover) this.scheduleStageRecovery(0);
         // 直近のチャットメッセージID -> 送信者。削除権限の検証にだけ使う。
         this.chatMessages = new Map();
     }
 
     withStageLock(id, action) {
-        id = String(id);
-        const previous = this.stageQueues.get(id) || Promise.resolve();
-        const next = previous.catch(() => {}).then(action);
-        this.stageQueues.set(id, next);
-        void next.finally(() => {
-            if (this.stageQueues.get(id) === next) this.stageQueues.delete(id);
-        }).catch(() => {});
-        return next;
+        return this._runStageSerialized(String(id), action);
     }
 
     clearStageAbsence(id) {
@@ -353,15 +353,57 @@ class CallService {
         }
     }
 
-    async publishRoster(key) {
+    // 状態変更による名簿の再計算と全員への配信は、連打で繰り返されないよう
+    // 間隔を空けてまとめる。参加と退出の配信は従来どおり即時に行う。
+    async publishRoster(key, { coalesce = false } = {}) {
         const room = this.rooms.get(key);
         if (!room) return;
+        if (coalesce) {
+            const now = this.now();
+            let state = this.rosterCoalesce.get(room);
+            if (!state) this.rosterCoalesce.set(room, state = { at: 0, timer: null });
+            if (now - state.at < ROSTER_PUBLISH_MIN_INTERVAL_MS) {
+                if (!state.timer) {
+                    state.timer = setTimeout(() => {
+                        state.timer = null;
+                        state.at = this.now();
+                        void this.publishRoster(key).catch(error => console.error('[calls] roster update failed:', error));
+                    }, ROSTER_PUBLISH_MIN_INTERVAL_MS - (now - state.at));
+                    state.timer.unref?.();
+                }
+                return;
+            }
+            state.at = now;
+        }
         const publication = {};
         this.rosterPublications.set(room, publication);
         const roster = await this.roster(room);
         if (this.rooms.get(key) === room && this.rosterPublications.get(room) === publication) {
             this.publish(key, { type: 'call:roster', roster });
         }
+    }
+
+    // 通話開始の知らせは会話ごとと発信者ごとに間隔を空ける。参加と退出の
+    // 繰り返しで履歴と通知が量産されないようにする。
+    _shouldAnnounceDmCall(dmId, userId) {
+        const now = this.now();
+        const dmKey = `dm:${dmId}`;
+        const userKey = `user:${userId}`;
+        if (now - (this.dmCallAnnouncements.get(dmKey) || 0) < DM_CALL_ANNOUNCE_INTERVAL_MS) return false;
+        if (now - (this.dmCallAnnouncements.get(userKey) || 0) < DM_CALL_ANNOUNCE_USER_INTERVAL_MS) return false;
+        for (const key of [dmKey, userKey]) {
+            this.dmCallAnnouncements.delete(key);
+            this.dmCallAnnouncements.set(key, now);
+        }
+        if (this.dmCallAnnouncements.size > 10000) {
+            for (const [key, at] of this.dmCallAnnouncements) {
+                if (now - at >= DM_CALL_ANNOUNCE_INTERVAL_MS) this.dmCallAnnouncements.delete(key);
+            }
+            while (this.dmCallAnnouncements.size > 10000) {
+                this.dmCallAnnouncements.delete(this.dmCallAnnouncements.keys().next().value);
+            }
+        }
+        return true;
     }
 
     disconnect(socket) {
@@ -570,11 +612,7 @@ class CallService {
             }
             if (!['call:join', 'call:watch'].includes(message.type)) return this.process(socket, userId, message, guestStageId);
             const key = `${message.kind}:${message.id}`;
-            const earlier = this.joinQueues.get(key) || Promise.resolve();
-            const join = earlier.catch(() => {}).then(() => this.process(socket, userId, message, guestStageId));
-            this.joinQueues.set(key, join);
-            try { await join; }
-            finally { if (this.joinQueues.get(key) === join) this.joinQueues.delete(key); }
+            await this._runJoinSerialized(key, () => this.process(socket, userId, message, guestStageId));
         }).catch(error => {
             this.send(socket, { type: 'call:error', request_id: message.request_id, message: error.statusCode ? error.message : '通話の処理に失敗しました。' });
             if (!error.statusCode) console.error('[calls]', error);
@@ -641,7 +679,7 @@ class CallService {
                 if (this.rooms.get(key) !== currentRoom || currentRoom.get(userId) !== existing) return;
                 this.dmCallSessions.get(key)?.joined.add(Number(userId));
                 this.send(socket, { type: 'call:joined', room: key, role: existing.role, owner_id: info.owner_id, roster, request_id: message.request_id });
-                if (changed) await this.publishRoster(key);
+                if (changed) await this.publishRoster(key, { coalesce: true });
                 return;
             }
             if (existing) fail(409, '別のタブでこの通話に参加しています。');
@@ -649,7 +687,7 @@ class CallService {
             const user = info.guest ? null : await db.getUserById(userId);
             if (socket.readyState !== 1) return;
             const first = !this.rooms.get(key)?.size;
-            if (first && kind === 'dm') {
+            if (first && kind === 'dm' && this._shouldAnnounceDmCall(id, userId)) {
                 const msg = { id: crypto.randomUUID(), type: 'system', userid: userId,
                     content: '通話を開始しました。メッセージ右上の通話ボタンから参加できます。', created_at: new Date().toISOString() };
                 await db.appendToGroupDm(id, msg, userId);
@@ -714,7 +752,14 @@ class CallService {
                 if (!['offer', 'answer'].includes(type) || typeof sdp !== 'string' || sdp.length > 50000) fail(400, 'SDPが正しくありません。');
                 if (info.role === 'audience') {
                     const sections = sdp.split(/\r?\nm=/).slice(1);
-                    if (sections.some(section => /^(audio|video) /.test(section) && !/\r?\na=(recvonly|inactive)(?:\r?\n|$)/.test(section))) fail(403, '視聴者は音声・映像を送信できません。');
+                    const mediaSections = sections.filter(section => /^(audio|video) /.test(section));
+                    const sendsMedia = mediaSections.length === 0 || mediaSections.some((section) => {
+                        const directions = [...section.matchAll(/(?:^|\r?\n)a=(sendrecv|sendonly|recvonly|inactive)(?:\r?\n|$)/g)]
+                            .map(match => match[1]);
+                        return directions.length === 0
+                            || directions.some(direction => direction === 'sendrecv' || direction === 'sendonly');
+                    });
+                    if (sendsMedia) fail(403, '視聴者は音声・映像を送信できません。');
                 }
             } else if (!data.candidate || typeof data.candidate.candidate !== 'string' || data.candidate.candidate.length > 4000) fail(400, 'ICEが正しくありません。');
             this.send(target.socket, { type: 'call:signal', room: key, from: userId, data });
@@ -730,7 +775,7 @@ class CallService {
             entry.muted = muted;
             entry.camera = camera;
             entry.transcriptionEnabled = transcriptionEnabled;
-            await this.publishRoster(key);
+            await this.publishRoster(key, { coalesce: true });
         } else if (message.type === 'call:moderate') {
             if (kind !== 'stage' || info.role !== 'host') fail(403, 'ホストのみ操作できます。');
             const targetId = String(message.target || '');
@@ -809,6 +854,11 @@ class CallService {
         } else if (message.type === 'call:chat' || message.type === 'call:transcript') {
             if (entry.guest) fail(403, 'ゲストはコメントできません。');
             if (message.type === 'call:chat' && entry.chatDisabled) fail(403, 'ホストによりチャットが無効になっています。');
+            if (message.type === 'call:chat') {
+                const now = this.now();
+                if (now - (entry.lastChatAt || 0) < STAGE_CHAT_MIN_INTERVAL_MS) fail(429, '少し待ってから送信してください。');
+                entry.lastChatAt = now;
+            }
             if (message.type === 'call:transcript' && info.role === 'audience') fail(403, '発言権がありません。');
             if (message.type === 'call:transcript' && entry.muted) fail(403, 'マイクが無効なため文字起こしを受け付けません。');
             const text = String(message.text || '').trim();

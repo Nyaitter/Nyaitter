@@ -167,10 +167,14 @@ class TranslationService {
 
   async translate({ text, targetLanguage, sourceLanguage } = {}) {
     const source = String(text || '');
-    const target = normalizeLanguageCode(targetLanguage) || String(targetLanguage || '').trim();
     if (!source.trim()) throw new Error('翻訳するテキストがありません');
     if (source.length > this.maxTextLength) throw new Error('翻訳するテキストが長すぎます');
-    if (!target) throw new Error('翻訳先の言語が指定されていません');
+    const rawTarget = String(targetLanguage || '').trim();
+    if (!rawTarget) throw new Error('翻訳先の言語が指定されていません');
+    // 翻訳先は言語コードだけを受け付ける。自由文は生成への指示として混ざる。
+    const target = normalizeLanguageCode(rawTarget)
+      || (/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){1,2}$/.test(rawTarget) && rawTarget.length <= 35 ? rawTarget : null);
+    if (!target) throw new Error('翻訳先の言語が正しくありません');
 
     const hash = textHash(source);
     const key = `${hash}|${target}`;
@@ -294,6 +298,7 @@ class TranslationService {
   // 翻訳先の言語で書かれているかを文字種で判定する。同言語の結果は生成側で原文にそろえてあり、ここでも同じ判定を通る。
   _isUsableTranslation(sourceText, targetLanguage, translatedText) {
     if (!translatedText) return false;
+    if (translatedText.length > Math.max(10000, String(sourceText || '').length * 4)) return false;
     return looksLikeTargetLanguage(translatedText, targetLanguage);
   }
 

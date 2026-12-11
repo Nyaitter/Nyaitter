@@ -4562,8 +4562,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			counts.groupDmSendRequests = total;
 		}
-		// キーコード証明はセッション単位の記録。消えたセッションと
-		// 消えた利用者の分は残さない。利用者全体の行は残す。
+		// キーコード証明はセッションとBotトークン単位の記録。消えた
+		// セッションと消えた利用者の分は残さない。利用者全体とBotの行は残す。
 		if (expiredBefore == null) {
 			counts.dmE2eSessionStates = 0;
 		} else {
@@ -4575,7 +4575,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					  WHERE (user_id, session_hash) IN (
 					    SELECT s.user_id, s.session_hash FROM dm_e2e_session_state s
 					     WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
-					        OR (s.session_hash <> '' AND NOT EXISTS (
+					        OR (s.session_hash <> '' AND s.session_hash NOT LIKE 'bot:%' AND NOT EXISTS (
 					              SELECT 1 FROM sessions sess
 					               WHERE sess.user_id = s.user_id
 					                 AND sess.token = s.session_hash
@@ -5511,9 +5511,11 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		if (reactionOnlyIds.length > 0) {
 			const reactionQuery = `SELECT p.id AS post_id,
-				(EXISTS (SELECT 1 FROM likes l_viewer WHERE l_viewer.post_id = p.id AND l_viewer.user_id = $2)) AS liked_by_me,
-				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = $2)) AS starred_by_me
+				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me
 				FROM posts p
+				LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = $2
+				LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = $2
 				WHERE p.id = ANY($1::int[])`;
 			for (let offset = 0; offset < reactionOnlyIds.length; offset += 500) {
 				const chunk = reactionOnlyIds.slice(offset, offset + 500);
@@ -5539,8 +5541,12 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const viewerReactionColumns = viewerId == null
 			? `FALSE AS liked_by_me, FALSE AS starred_by_me`
-			: `(EXISTS (SELECT 1 FROM likes l_viewer WHERE l_viewer.post_id = p.id AND l_viewer.user_id = $2)) AS liked_by_me,
-				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = $2)) AS starred_by_me`;
+			: `(l_viewer.post_id IS NOT NULL) AS liked_by_me,
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
+		const viewerReactionJoins = viewerId == null
+			? ''
+			: `LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = $2
+			   LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = $2`;
 		const query = `SELECT
 				p.id AS post_id,
 				COALESCE(p.like_count, 0)::int AS like_count,
@@ -5552,6 +5558,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
 				${viewerReactionColumns}
 			   FROM posts p
+			   ${viewerReactionJoins}
 			   WHERE p.id = ANY($1::int[])`;
 
 		for (let offset = 0; offset < missingIds.length; offset += 500) {
@@ -5950,17 +5957,29 @@ class PostgresAdapter extends DatabaseAdapter {
 		const outerSelect = validViewerId == null
 			? `p.*, ${authorSelect}`
 			: `p.*, ${authorSelect},
-				(EXISTS (SELECT 1 FROM likes l_viewer WHERE l_viewer.post_id = p.id AND l_viewer.user_id = ${validViewerId})) AS liked_by_me,
-				(EXISTS (SELECT 1 FROM stars s_viewer WHERE s_viewer.post_id = p.id AND s_viewer.user_id = ${validViewerId})) AS starred_by_me`;
+				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
+		const viewerReactionJoins = validViewerId == null
+			? ''
+			: `LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = ${validViewerId}
+			LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = ${validViewerId}`;
 
-		const wrapCte = (innerQuery) => `
-			WITH top_posts AS (
+		// 対象の判定と並び替えは ID と作成日時だけで行い、本文と著者は
+		// 最終的な取得分だけを引く。深い位置の取得でも、飛ばす分の
+		// 投稿本体を読まない形にする。
+		const outerFromTopIds = `
+			SELECT ${outerSelect}
+			FROM top_ids t
+			JOIN posts p ON p.id = t.id
+			LEFT JOIN users u ON u.id = p.user_id
+			${viewerReactionJoins}
+			ORDER BY p.created_at DESC, p.id DESC
+		`;
+		const wrapTopIds = (innerQuery) => `
+			WITH top_ids AS (
 				${innerQuery}
 			)
-			SELECT ${outerSelect}
-			FROM top_posts p
-			LEFT JOIN users u ON u.id = p.user_id
-			ORDER BY p.created_at DESC, p.id DESC
+			${outerFromTopIds}
 		`;
 
 		let query;
@@ -6003,13 +6022,6 @@ class PostgresAdapter extends DatabaseAdapter {
 				offsetClause = ' OFFSET $2';
 				values = [authorIds, normalizedOffset];
 			}
-			const outerFromTopIds = `
-				SELECT ${outerSelect}
-				FROM top_ids t
-				JOIN posts p ON p.id = t.id
-				LEFT JOIN users u ON u.id = p.user_id
-				ORDER BY p.created_at DESC, p.id DESC
-			`;
 			const lateralQuery = `
 				WITH top_ids AS (
 					SELECT p.id, p.created_at
@@ -6020,7 +6032,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						  ${pagingCondition}
 						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
 					) p ON TRUE
-					ORDER BY p.created_at DESC, p.id DESC LIMIT ${rangeLimit}${offsetClause}
+					ORDER BY p.created_at DESC, p.id DESC LIMIT ${pageLimit}${offsetClause}
 				)
 				${outerFromTopIds}
 			`;
@@ -6032,7 +6044,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						SELECT id, created_at FROM posts
 						WHERE user_id = ANY($1::int[]) AND group_id IS NULL AND reply_to IS NULL
 						  ${pagingCondition}
-						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}${offsetClause}
+						ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
 					)
 					${outerFromTopIds}
 				`;
@@ -6047,65 +6059,59 @@ class PostgresAdapter extends DatabaseAdapter {
 					({ rows } = await this.pool.query(lateralQuery, values));
 				}
 			}
-		} else if (tab === 'announce') {
-			if (decodedCursor) {
-				query = wrapCte(`SELECT p.* FROM posts p
-					WHERE p.group_id IS NULL AND p.announcement = TRUE AND p.reply_to IS NULL
-					AND (p.created_at, p.id) < ($1, $2) ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-				values = [decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-			} else if (normalizedBeforeId != null) {
-				query = wrapCte(`SELECT p.* FROM posts p
-					WHERE p.group_id IS NULL AND p.announcement = TRUE AND p.reply_to IS NULL
-					AND p.id < $1 ORDER BY p.created_at DESC, p.id DESC LIMIT $2`);
-				values = [normalizedBeforeId, normalizedLimit + 1];
-			} else {
-				query = wrapCte(`SELECT p.* FROM posts p
-					WHERE p.group_id IS NULL AND p.announcement = TRUE AND p.reply_to IS NULL
-					ORDER BY p.created_at DESC, p.id DESC LIMIT $1 OFFSET $2`);
-				values = [normalizedLimit + 1, normalizedOffset];
-			}
-		} else if (validViewerId != null && decodedCursor) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.reply_to IS NULL
-				  AND (p.group_id IS NULL OR EXISTS (
-					SELECT 1 FROM group_memberships gm
-					WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				  ))
-				  AND (p.created_at, p.id) < ($2, $3) ORDER BY p.created_at DESC, p.id DESC LIMIT $4`);
-			values = [validViewerId, decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-		} else if (validViewerId != null && normalizedBeforeId != null) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.reply_to IS NULL
-				  AND (p.group_id IS NULL OR EXISTS (
-					SELECT 1 FROM group_memberships gm
-					WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				  ))
-				  AND p.id < $2 ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-			values = [validViewerId, normalizedBeforeId, normalizedLimit + 1];
-		} else if (validViewerId != null) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.reply_to IS NULL
-				  AND (p.group_id IS NULL OR EXISTS (
-					SELECT 1 FROM group_memberships gm
-					WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				  ))
-				ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`);
-			values = [validViewerId, normalizedLimit + 1, normalizedOffset];
-		} else if (decodedCursor) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.group_id IS NULL AND p.reply_to IS NULL
-				AND (p.created_at, p.id) < ($1, $2) ORDER BY p.created_at DESC, p.id DESC LIMIT $3`);
-			values = [decodedCursor.createdAt, decodedCursor.id, normalizedLimit + 1];
-		} else if (normalizedBeforeId != null) {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1 ORDER BY p.created_at DESC, p.id DESC LIMIT $2`);
-			values = [normalizedBeforeId, normalizedLimit + 1];
 		} else {
-			query = wrapCte(`SELECT p.* FROM posts p
-				WHERE p.group_id IS NULL AND p.reply_to IS NULL ORDER BY p.created_at DESC, p.id DESC LIMIT $1 OFFSET $2`);
-			values = [normalizedLimit + 1, normalizedOffset];
+			const pageLimit = Math.trunc(normalizedLimit) + 1;
+			const pageOffset = Math.trunc(normalizedOffset);
+			let pagingCondition = '';
+			let rangeLimit = pageLimit;
+			let offsetClause = '';
+			const pagingValues = [];
+			if (decodedCursor) {
+				pagingCondition = 'AND (created_at, id) < ($P1, $P2)';
+				pagingValues.push(decodedCursor.createdAt, decodedCursor.id);
+			} else if (normalizedBeforeId != null) {
+				pagingCondition = 'AND id < $P1';
+				pagingValues.push(normalizedBeforeId);
+			} else {
+				rangeLimit = pageOffset + pageLimit;
+				offsetClause = ' OFFSET $POFFSET';
+			}
+			// 位置指定の値を、前に置く値の数だけずらして埋める。
+			const fillPaging = (sql, leadingCount) => sql
+				.replaceAll('$P1', `$${leadingCount + 1}`)
+				.replaceAll('$P2', `$${leadingCount + 2}`)
+				.replaceAll('$POFFSET', `$${leadingCount + pagingValues.length + 1}`);
+			if (tab === 'announce' || validViewerId == null) {
+				const condition = tab === 'announce'
+					? 'group_id IS NULL AND announcement = TRUE AND reply_to IS NULL'
+					: 'group_id IS NULL AND reply_to IS NULL';
+				query = wrapTopIds(fillPaging(`
+					SELECT id, created_at FROM posts
+					WHERE ${condition} ${pagingCondition}
+					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+				`, 0));
+				values = [...pagingValues, ...(offsetClause ? [pageOffset] : [])];
+			} else {
+				// 公開分と所属グループ分を分けて拾い、新しい順に混ぜる。
+				// どちらも必要な件数だけを索引で拾える形に閉じる。
+				query = wrapTopIds(fillPaging(`
+					(SELECT id, created_at FROM posts
+					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}
+					 ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit})
+					UNION ALL
+					(SELECT p.id, p.created_at
+					 FROM group_memberships gm
+					 JOIN LATERAL (
+						SELECT id, created_at FROM posts
+						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}
+						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
+					 ) p ON TRUE
+					 WHERE gm.user_id = $1 AND gm.status = 'active')
+					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+				`, 1));
+				values = [validViewerId, ...pagingValues, ...(offsetClause ? [pageOffset] : [])];
+			}
 		}
-
 		if (!rows) ({ rows } = await this.pool.query(query, values));
 		await this._applyPostBodyArchive(rows);
 		const normalizedRows = rows.map(normalizePostRow);
@@ -7102,9 +7108,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
-		const remember = (mode) => {
+		const remember = (mode, ttlMs = 600000) => {
 			if (this._advancedSearchPlanCache.size >= 512) this._advancedSearchPlanCache.clear();
-			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
+			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + ttlMs });
 		};
 		// 候補確認は、一致が多い語では候補の確認自体が重く制限時間を
 		// 超えることがある。その場合に順序走査まで止めると候補確認の
@@ -7144,7 +7150,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
-			remember(winner.mode);
+			remember(winner.mode, winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000);
 			return winner.rows;
 		} catch (error) {
 			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values);
@@ -7311,6 +7317,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			throw error;
 		}
 		const winner = attempts.find((attempt) => attempt.mode === first.mode);
+		// 他のプランが予算で打ち切られたか、まだ終わっていない場合は、
+		// 勝敗が確定していない。候補確認が冷えていただけの可能性が
+		// あるため、採用結果の再利用は短時間に限る。
+		const inconclusive = attempts.some((attempt) => attempt.mode !== first.mode
+			&& (attempt.budgetCancelled || (attempt.started && !attempt.done)));
 		winner.client.release();
 		for (const loser of attempts) {
 			if (loser.mode === first.mode) continue;
@@ -7330,7 +7341,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				loser.client.release();
 			})().catch(() => {});
 		}
-		return first;
+		return { ...first, inconclusive };
 	}
 
 	// 単純検索の実行。候補確認型のプランは一致件数の見積もりが外れると
@@ -7349,9 +7360,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
-		const remember = (mode, timeoutMs = 250) => {
+		const remember = (mode, timeoutMs = 250, ttlMs = 600000) => {
 			if (this._simpleSearchPlanCache.size >= 512) this._simpleSearchPlanCache.clear();
-			this._simpleSearchPlanCache.set(key, { mode, timeoutMs, expiresAt: Date.now() + 600000 });
+			this._simpleSearchPlanCache.set(key, { mode, timeoutMs, expiresAt: Date.now() + ttlMs });
 		};
 		const runOrdered = (timeoutMs = 60) => this._withTransaction(async (client) => {
 			await client.query(
@@ -7446,11 +7457,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				requireBitmap: true,
 				// 部分文字列の候補が膨らむ語では、候補確認自体が他の
 				// プランを遅くするため、予算内に終わらなければ止める。
-				// 文字間に 0 を挟んだ候補確認も同じ理由で短時間の試行に
-				// 限る。終わらない候補確認は一致が多い語であり、その
-				// 場合は順序走査の方が速い。
+				// 深い取得では順序走査自体が長くなるため、部分文字列の
+				// 候補確認には深さに応じた予算を与える。文字間に 0 を
+				// 挟んだ候補確認は、一致が多い語では確認自体が桁違いに
+				// 重く、深い取得でも短時間の試行に限る。
 				cancelAfterMs: candidate.mode === 'substring'
-					? (depth > 100 ? 160 : 120)
+					? (depth > 3000 ? 700 : depth > 100 ? 160 : 120)
 					: (depth > 100 ? 160 : 120),
 				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
@@ -7458,7 +7470,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
-			remember(winner.mode, winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000);
+			remember(
+				winner.mode,
+				winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000,
+				winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000,
+			);
 			return winner.rows;
 		} catch (error) {
 			if (candidate?.mode === 'spaced') {
@@ -9581,15 +9597,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		return normalizeGroupDmRow(rows[0]);
 	}
 
-	async editGroupDmMessage(dmId, messageId, userId, content) {
+	async editGroupDmMessage(dmId, messageId, userId, content, e2e = null) {
 		if (await this._groupDmMessagesTableReady(this.pool)) {
-			return this._editGroupDmMessageFromTable(dmId, messageId, userId, content);
+			return this._editGroupDmMessageFromTable(dmId, messageId, userId, content, e2e);
 		}
-		return this._editGroupDmMessageLegacy(dmId, messageId, userId, content);
+		return this._editGroupDmMessageLegacy(dmId, messageId, userId, content, e2e);
 	}
 
 	// メッセージ別テーブルを正とする編集経路。全履歴は読まず、対象の行だけを書き換える。
-	async _editGroupDmMessageFromTable(dmId, messageId, userId, content) {
+	async _editGroupDmMessageFromTable(dmId, messageId, userId, content, e2e = null) {
 		const result = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT member, unread FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
 			const row = rows[0];
@@ -9604,8 +9620,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			if (!msgRows[0]) return { error: 'not_found' };
 			const message = msgRows[0].body;
-			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
-			const edited = { ...message, content, edited_at: new Date().toISOString() };
+			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.deleted || message.deleted_at) return { error: 'forbidden' };
+			if (Boolean(message.e2e) !== Boolean(e2e)) return { error: 'forbidden' };
+			const edited = e2e
+				? { ...message, content: '', e2e, edited_at: new Date().toISOString() }
+				: { ...message, content, edited_at: new Date().toISOString() };
 			await client.query(
 				'UPDATE group_dm_messages SET body = $3::jsonb WHERE dm_id = $1 AND seq = $2',
 				[String(dmId), msgRows[0].seq, JSON.stringify(edited)],
@@ -9626,7 +9645,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async _editGroupDmMessageLegacy(dmId, messageId, userId, content) {
+	async _editGroupDmMessageLegacy(dmId, messageId, userId, content, e2e = null) {
 		const result = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT * FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
 			const row = rows[0];
@@ -9639,8 +9658,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			const index = posts.findIndex((item) => String(item.id) === String(messageId));
 			if (index < 0) return { error: 'not_found' };
 			const message = posts[index];
-			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.e2e || message.deleted || message.deleted_at) return { error: 'forbidden' };
-			posts[index] = { ...message, content, edited_at: new Date().toISOString() };
+			if (Number(message.userid) !== Number(userId) || message.type !== 'user' || message.deleted || message.deleted_at) return { error: 'forbidden' };
+			if (Boolean(message.e2e) !== Boolean(e2e)) return { error: 'forbidden' };
+			posts[index] = e2e
+				? { ...message, content: '', e2e, edited_at: new Date().toISOString() }
+				: { ...message, content, edited_at: new Date().toISOString() };
 			await client.query('UPDATE group_dms SET post = $2::jsonb, latest_message = $2::jsonb -> -1 WHERE id = $1', [String(dmId), JSON.stringify(posts)]);
 			if (await this._groupDmMessagesTableReady(client)) {
 				await client.query(
