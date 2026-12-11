@@ -6081,7 +6081,50 @@ class PostgresAdapter extends DatabaseAdapter {
 				)
 				${outerFromTopIds}
 			`;
-			if (authorIds.length < 50) {
+			// 深い位置では、著者ごとに必要な分だけを集める。集めた分で
+			// 足りるかは、境界より新しい投稿が著者ごとの上限を超える
+			// 著者がいないことで確かめ、超える著者がいれば上限を広げる。
+			if (!pagingCondition && authorIds.length >= 50 && rangeLimit >= 2048 && rangeLimit <= 65536) {
+				let perAuthor = Math.ceil((rangeLimit / authorIds.length) * 1.5) + 8;
+				while (perAuthor < rangeLimit
+					&& authorIds.length * perAuthor <= rangeLimit * 4 + 50000) {
+					const boundedQuery = `
+						WITH top_ids AS (
+							SELECT p.id, p.created_at
+							FROM unnest($1::int[]) AS a(author_id)
+							JOIN LATERAL (
+								SELECT id, created_at FROM posts
+								WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+								ORDER BY created_at DESC, id DESC LIMIT ${perAuthor}
+							) p ON TRUE
+							ORDER BY p.created_at DESC, p.id DESC LIMIT ${pageLimit}${offsetClause}
+						)
+						${outerFromTopIds}
+					`;
+					const bounded = await this.pool.query(boundedQuery, values);
+					if (bounded.rows.length < pageLimit) break;
+					const cutoff = bounded.rows[bounded.rows.length - 1];
+					const { rows: hotRows } = await this.pool.query(
+						`SELECT a.author_id
+						 FROM unnest($1::int[]) AS a(author_id)
+						 JOIN LATERAL (
+							SELECT count(*)::int AS n FROM posts
+							WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+							  AND (created_at, id) > ($2, $3)
+						 ) x ON x.n > ${perAuthor}
+						 LIMIT 1`,
+						[authorIds, cutoff.created_at, cutoff.id],
+					);
+					if (hotRows.length === 0) {
+						rows = bounded.rows;
+						break;
+					}
+					perAuthor *= 2;
+				}
+			}
+			if (rows) {
+				// 上の取得で確定している。
+			} else if (authorIds.length < 50) {
 				({ rows } = await this.pool.query(lateralQuery, values));
 			} else {
 				// 走査が制限時間を超えた閲覧者は、対象著者の投稿が薄い。

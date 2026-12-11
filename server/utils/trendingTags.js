@@ -20,6 +20,10 @@ function buildTagInfo(tag, cache) {
 		bigrams.push(norm.charCodeAt(i) * 65536 + norm.charCodeAt(i + 1));
 	}
 	bigrams.sort((a, b) => a - b);
+	const distinctBigrams = [];
+	for (let i = 0; i < bigrams.length; i++) {
+		if (i === 0 || bigrams[i] !== bigrams[i - 1]) distinctBigrams.push(bigrams[i]);
+	}
 	const sortedChars = [];
 	for (let i = 0; i < norm.length; i++) sortedChars.push(norm.charCodeAt(i));
 	sortedChars.sort((a, b) => a - b);
@@ -30,6 +34,7 @@ function buildTagInfo(tag, cache) {
 		isHashtag: tag.startsWith('#'),
 		sortedChars,
 		bigrams,
+		distinctBigrams,
 	};
 	cache.set(tag, info);
 	return info;
@@ -59,6 +64,21 @@ function sortedBigramIntersectionSize(a, b) {
 		else j++;
 	}
 	return total;
+}
+
+// 共通部分が need 以上かどうかだけを判定し、確定した時点で打ち切る。
+function sortedBigramIntersectionAtLeast(a, b, need) {
+	if (need <= 0) return true;
+	let i = 0;
+	let j = 0;
+	let total = 0;
+	while (i < a.length && j < b.length) {
+		if (total + Math.min(a.length - i, b.length - j) < need) return false;
+		if (a[i] === b[j]) { total++; i++; j++; if (total >= need) return true; }
+		else if (a[i] < b[j]) i++;
+		else j++;
+	}
+	return total >= need;
 }
 
 // 判定は「類似度が閾値を超えるか」だけを使う。各成分の上限が閾値以下の
@@ -148,7 +168,9 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 	for (const row of rows) {
 		const userId = row.userId || 'anonymous';
 		const content = row.content || '';
-		const hashtagMatches = content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || [];
+		const hashtagMatches = (content.includes('#') || content.includes('＃'))
+			? content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || []
+			: [];
 		const postHashtagForms = new Map();
 		for (const match of hashtagMatches) {
 			const rawTag = match.replace(/^[#＃]/, '');
@@ -175,11 +197,10 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		let postWords = new Set();
 		if (needWords) {
 			const rawTags = Array.isArray(row.tags) ? row.tags : [];
-			postWords = new Set(
-				rawTags
-					.map((rawTag) => String(rawTag || '').trim().toLowerCase().replace(/^[#＃]/, ''))
-					.filter((tag) => tag.length > 2 && !postHashtags.has(tag))
-			);
+			for (const rawTag of rawTags) {
+				const tag = String(rawTag || '').trim().toLowerCase().replace(/^[#＃]/, '');
+				if (tag.length > 2 && !postHashtags.has(tag)) postWords.add(tag);
+			}
 
 			for (const word of postWords) {
 				if (!wordUsers.has(word)) wordUsers.set(word, new Set());
@@ -190,10 +211,12 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		if (!needPhrases) continue;
 
 		// tags: 「単語より1段階広い範囲」
-		const sanitizedContent = content
-			.replace(/https?:\/\/[^\s]+/giu, ' ')
-			.replace(/@[\p{L}\p{N}_-]+/giu, ' ')
-			.replace(/[#＃][\p{L}\p{N}_-]+/gu, ' ');
+		let sanitizedContent = content;
+		if (sanitizedContent.includes('://')) sanitizedContent = sanitizedContent.replace(/https?:\/\/[^\s]+/giu, ' ');
+		if (sanitizedContent.includes('@')) sanitizedContent = sanitizedContent.replace(/@[\p{L}\p{N}_-]+/giu, ' ');
+		if (sanitizedContent.includes('#') || sanitizedContent.includes('＃')) {
+			sanitizedContent = sanitizedContent.replace(/[#＃][\p{L}\p{N}_-]+/gu, ' ');
+		}
 		const phraseMatches = sanitizedContent.match(/([\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}(?:の[\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}|[\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}))/gu) || [];
 		const postCompoundTags = new Set(
 			phraseMatches
@@ -238,12 +261,8 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		if (useIndex) {
 			for (const info of infos) {
 				const freq = bigramFreq[info.isHashtag ? 1 : 0];
-				let runStart = 0;
-				for (let i = 1; i <= info.bigrams.length; i++) {
-					if (i < info.bigrams.length && info.bigrams[i] === info.bigrams[runStart]) continue;
-					const bigram = info.bigrams[runStart];
+				for (const bigram of info.distinctBigrams) {
 					freq.set(bigram, (freq.get(bigram) || 0) + 1);
-					runStart = i;
 				}
 			}
 		}
@@ -254,15 +273,24 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				return;
 			}
 			const bigramIndex = bigramIndexes[side];
-			let runStart = 0;
-			for (let i = 1; i <= info.bigrams.length; i++) {
-				if (i < info.bigrams.length && info.bigrams[i] === info.bigrams[runStart]) continue;
-				const bigram = info.bigrams[runStart];
+			for (const bigram of info.distinctBigrams) {
 				if (!bigramIndex.has(bigram)) bigramIndex.set(bigram, []);
 				bigramIndex.get(bigram).push(clusterIndex);
-				runStart = i;
 			}
 		};
+		// 長さの組だけで決まる下限は、一覧の間だけ使い回す。
+		const boundMinByLen = new Map();
+		const minSharedByPair = new Map();
+		const minShared = (len1, len2) => {
+			const key = len1 * 1048576 + len2;
+			let value = minSharedByPair.get(key);
+			if (value === undefined) {
+				value = minSharedBigrams(len1, len2, threshold);
+				minSharedByPair.set(key, value);
+			}
+			return value;
+		};
+		const seenStamp = new Int32Array(sorted.length);
 		for (let entryIndex = 0; entryIndex < sorted.length; entryIndex++) {
 			const [tag, users] = sorted[entryIndex];
 			const info = infos[entryIndex];
@@ -270,35 +298,36 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 			let candidateIndexes = null;
 			if (useIndex && info.bigrams.length > 0) {
 				const side = info.isHashtag ? 1 : 0;
-				const distinct = [];
-				let runStart = 0;
-				for (let i = 1; i <= info.bigrams.length; i++) {
-					if (i < info.bigrams.length && info.bigrams[i] === info.bigrams[runStart]) continue;
-					distinct.push(info.bigrams[runStart]);
-					runStart = i;
-				}
+				const distinct = info.distinctBigrams;
 				// 類似なら、重複を除いた bigram も一定数以上を共有する。
 				// その数から逆算すると、珍しい順に並べた先頭のいくつかは
 				// 必ず相手と重なるため、引くのはその分だけでよい。
-				let boundMin = Infinity;
-				for (let repLen = 2; repLen <= Math.max(2, info.len * 2); repLen++) {
-					boundMin = Math.min(boundMin, minSharedBigrams(repLen, info.len, threshold));
+				let boundMin = boundMinByLen.get(info.len);
+				if (boundMin === undefined) {
+					boundMin = Infinity;
+					for (let repLen = 2; repLen <= Math.max(2, info.len * 2); repLen++) {
+						boundMin = Math.min(boundMin, minShared(repLen, info.len));
+					}
+					boundMinByLen.set(info.len, boundMin);
 				}
 				const need = boundMin - (info.bigrams.length - distinct.length);
 				const probeCount = need <= 1 ? distinct.length : Math.max(1, distinct.length - need + 1);
-				const freq = bigramFreq[side];
-				distinct.sort((a, b) => (freq.get(a) || 0) - (freq.get(b) || 0));
-				const seen = new Set();
+				let probes = distinct;
+				if (probeCount < distinct.length) {
+					const freq = bigramFreq[side];
+					probes = distinct.slice().sort((a, b) => (freq.get(a) || 0) - (freq.get(b) || 0));
+				}
+				const mark = entryIndex + 1;
 				candidateIndexes = [];
 				for (let i = 0; i < probeCount; i++) {
-					const entries = bigramIndexes[side].get(distinct[i]);
+					const entries = bigramIndexes[side].get(probes[i]);
 					if (!entries) continue;
 					for (const clusterIndex of entries) {
-						if (seen.has(clusterIndex)) continue;
-						seen.add(clusterIndex);
+						if (seenStamp[clusterIndex] === mark) continue;
+						seenStamp[clusterIndex] = mark;
 						const repInfo = clusters[clusterIndex].info;
-						if (sortedBigramIntersectionSize(repInfo.bigrams, info.bigrams)
-							>= minSharedBigrams(repInfo.len, info.len, threshold)) {
+						if (sortedBigramIntersectionAtLeast(repInfo.bigrams, info.bigrams,
+							minShared(repInfo.len, info.len))) {
 							candidateIndexes.push(clusterIndex);
 						}
 					}
@@ -306,10 +335,8 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				for (const clusterIndex of unindexedClusters[side]) candidateIndexes.push(clusterIndex);
 				candidateIndexes.sort((a, b) => a - b);
 			}
-			const targets = candidateIndexes
-				? candidateIndexes.map((clusterIndex) => clusters[clusterIndex])
-				: clusters;
-			for (const cluster of targets) {
+			for (let targetIndex = 0; targetIndex < (candidateIndexes ? candidateIndexes.length : clusters.length); targetIndex++) {
+				const cluster = candidateIndexes ? clusters[candidateIndexes[targetIndex]] : clusters[targetIndex];
 				if (cluster.info.isHashtag !== info.isHashtag) continue;
 				// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
 				const repInfo = cluster.info;
