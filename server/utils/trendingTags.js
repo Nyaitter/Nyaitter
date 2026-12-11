@@ -13,22 +13,29 @@ function buildTagInfo(tag, cache) {
 	let info = cache.get(tag);
 	if (info) return info;
 	const norm = normalizeTagString(tag);
+	// 文字と bigram はコード単位の数値で持つ。並び順は文字列のときと
+	// 同じで、共通部分の数え上げが速くなる。
 	const bigrams = [];
-	for (let i = 0; i < norm.length - 1; i++) bigrams.push(norm.slice(i, i + 2));
-	bigrams.sort();
+	for (let i = 0; i < norm.length - 1; i++) {
+		bigrams.push(norm.charCodeAt(i) * 65536 + norm.charCodeAt(i + 1));
+	}
+	bigrams.sort((a, b) => a - b);
+	const sortedChars = [];
+	for (let i = 0; i < norm.length; i++) sortedChars.push(norm.charCodeAt(i));
+	sortedChars.sort((a, b) => a - b);
 	info = {
 		tag,
 		norm,
 		len: norm.length,
 		isHashtag: tag.startsWith('#'),
-		sortedChars: norm.split('').sort().join(''),
+		sortedChars,
 		bigrams,
 	};
 	cache.set(tag, info);
 	return info;
 }
 
-// 並び替えた文字列同士の文字の多重集合の共通部分の大きさ。
+// 並び替えた文字コード列同士の多重集合の共通部分の大きさ。
 function sortedCharIntersectionSize(a, b) {
 	let i = 0;
 	let j = 0;
@@ -41,7 +48,7 @@ function sortedCharIntersectionSize(a, b) {
 	return total;
 }
 
-// 並び替えた bigram 同士の多重集合の共通部分の大きさ。
+// 並び替えた bigram のコード列同士の多重集合の共通部分の大きさ。
 function sortedBigramIntersectionSize(a, b) {
 	let i = 0;
 	let j = 0;
@@ -201,15 +208,108 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 	}
 
 	const tagInfoCache = new Map();
+	const collator = new Intl.Collator('ja');
+	// 類似と判定されるペアでは、共通する bigram の数が各成分の必要量の
+	// 最小値以上になる。包含なら短い方の bigram 全部、bigram 類似度なら
+	// 閾値を超える分、編集距離なら距離で壊れる分を引いた残りである。
+	// 閾値 0.75 以上ではこの最小値は 1 以上になるため、bigram を1つも
+	// 共有しない代表は類似になり得ず、索引で候補を絞っても結果は変わらない。
+	const minSharedBigrams = (len1, len2, threshold) => {
+		const minLen = Math.min(len1, len2);
+		const maxLen = Math.max(len1, len2);
+		let bound = Math.floor((threshold / 2) * (len1 + len2 - 2)) + 1;
+		if (minLen / maxLen > threshold) {
+			const maxDist = Math.ceil((1 - threshold) * maxLen) - 1;
+			bound = Math.min(bound, minLen - 1, (minLen - 1) - 2 * maxDist);
+		}
+		return bound;
+	};
 	const mapToMergedSortedList = (userMap, threshold = 0.75, displayNames = null) => {
 		const sorted = Array.from(userMap.entries())
-			.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
+			.sort((a, b) => b[1].size - a[1].size || collator.compare(a[0], b[0]));
 
 		const clusters = [];
-		for (const [tag, users] of sorted) {
-			const info = buildTagInfo(tag, tagInfoCache);
+		const bigramIndexes = [new Map(), new Map()];
+		const unindexedClusters = [[], []];
+		const useIndex = threshold >= 0.75;
+		// bigram の出現頻度。候補を引くときは珍しい bigram から引く。
+		const bigramFreq = [new Map(), new Map()];
+		const infos = sorted.map(([tag]) => buildTagInfo(tag, tagInfoCache));
+		if (useIndex) {
+			for (const info of infos) {
+				const freq = bigramFreq[info.isHashtag ? 1 : 0];
+				let runStart = 0;
+				for (let i = 1; i <= info.bigrams.length; i++) {
+					if (i < info.bigrams.length && info.bigrams[i] === info.bigrams[runStart]) continue;
+					const bigram = info.bigrams[runStart];
+					freq.set(bigram, (freq.get(bigram) || 0) + 1);
+					runStart = i;
+				}
+			}
+		}
+		const addToIndex = (clusterIndex, info) => {
+			const side = info.isHashtag ? 1 : 0;
+			if (info.bigrams.length === 0) {
+				unindexedClusters[side].push(clusterIndex);
+				return;
+			}
+			const bigramIndex = bigramIndexes[side];
+			let runStart = 0;
+			for (let i = 1; i <= info.bigrams.length; i++) {
+				if (i < info.bigrams.length && info.bigrams[i] === info.bigrams[runStart]) continue;
+				const bigram = info.bigrams[runStart];
+				if (!bigramIndex.has(bigram)) bigramIndex.set(bigram, []);
+				bigramIndex.get(bigram).push(clusterIndex);
+				runStart = i;
+			}
+		};
+		for (let entryIndex = 0; entryIndex < sorted.length; entryIndex++) {
+			const [tag, users] = sorted[entryIndex];
+			const info = infos[entryIndex];
 			let merged = false;
-			for (const cluster of clusters) {
+			let candidateIndexes = null;
+			if (useIndex && info.bigrams.length > 0) {
+				const side = info.isHashtag ? 1 : 0;
+				const distinct = [];
+				let runStart = 0;
+				for (let i = 1; i <= info.bigrams.length; i++) {
+					if (i < info.bigrams.length && info.bigrams[i] === info.bigrams[runStart]) continue;
+					distinct.push(info.bigrams[runStart]);
+					runStart = i;
+				}
+				// 類似なら、重複を除いた bigram も一定数以上を共有する。
+				// その数から逆算すると、珍しい順に並べた先頭のいくつかは
+				// 必ず相手と重なるため、引くのはその分だけでよい。
+				let boundMin = Infinity;
+				for (let repLen = 2; repLen <= Math.max(2, info.len * 2); repLen++) {
+					boundMin = Math.min(boundMin, minSharedBigrams(repLen, info.len, threshold));
+				}
+				const need = boundMin - (info.bigrams.length - distinct.length);
+				const probeCount = need <= 1 ? distinct.length : Math.max(1, distinct.length - need + 1);
+				const freq = bigramFreq[side];
+				distinct.sort((a, b) => (freq.get(a) || 0) - (freq.get(b) || 0));
+				const seen = new Set();
+				candidateIndexes = [];
+				for (let i = 0; i < probeCount; i++) {
+					const entries = bigramIndexes[side].get(distinct[i]);
+					if (!entries) continue;
+					for (const clusterIndex of entries) {
+						if (seen.has(clusterIndex)) continue;
+						seen.add(clusterIndex);
+						const repInfo = clusters[clusterIndex].info;
+						if (sortedBigramIntersectionSize(repInfo.bigrams, info.bigrams)
+							>= minSharedBigrams(repInfo.len, info.len, threshold)) {
+							candidateIndexes.push(clusterIndex);
+						}
+					}
+				}
+				for (const clusterIndex of unindexedClusters[side]) candidateIndexes.push(clusterIndex);
+				candidateIndexes.sort((a, b) => a - b);
+			}
+			const targets = candidateIndexes
+				? candidateIndexes.map((clusterIndex) => clusters[clusterIndex])
+				: clusters;
+			for (const cluster of targets) {
 				if (cluster.info.isHashtag !== info.isHashtag) continue;
 				// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
 				const repInfo = cluster.info;
@@ -227,11 +327,12 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 			}
 			if (!merged) {
 				clusters.push({ representative: tag, info, users: new Set(users) });
+				if (useIndex) addToIndex(clusters.length - 1, info);
 			}
 		}
 
 		return clusters
-			.sort((a, b) => b.users.size - a.users.size || a.representative.localeCompare(b.representative, 'ja'))
+			.sort((a, b) => b.users.size - a.users.size || collator.compare(a.representative, b.representative))
 			.slice(0, normalizedLimit)
 			.map((c) => ({
 				tag_name: displayNames?.get(c.representative) || c.representative,
@@ -259,10 +360,6 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 		return tagsList.length > 0 ? tagsList : mapToMergedSortedList(wordUsers);
 	}
 
-	const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, hashtagDisplayNames());
-	const wordsList = mapToMergedSortedList(wordUsers);
-	const tagsList = mapToMergedSortedList(tagUsers);
-
 	const mergedUsers = new Map();
 	for (const userMap of [hashtagUsers, wordUsers, tagUsers]) {
 		for (const [k, set] of userMap) {
@@ -273,6 +370,9 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 	const trendsList = mapToMergedSortedList(mergedUsers, 0.75, hashtagDisplayNames());
 
 	if (options?.summary || options?.detailed) {
+		const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, hashtagDisplayNames());
+		const wordsList = mapToMergedSortedList(wordUsers);
+		const tagsList = mapToMergedSortedList(tagUsers);
 		return {
 			trends: trendsList,
 			hashtags: hashtagsList,

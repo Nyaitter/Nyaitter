@@ -2,6 +2,21 @@
 
 const express = require('express');
 
+// 非同期ハンドラの例外をエラーハンドラへ渡す。渡さないと応答が返らないまま
+// 接続が残るため、登録時に一律で包む。
+function wrapHandler(handler) {
+  if (Array.isArray(handler)) return handler.map(wrapHandler);
+  if (typeof handler !== 'function' || handler.length >= 4) return handler;
+  return function wrappedHandler(req, res, next) {
+    try {
+      const result = handler(req, res, next);
+      if (result && typeof result.catch === 'function') result.catch(next);
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
 const TAG_LABELS = {
   posts: '投稿・タイムライン',
   polls: '投票',
@@ -254,7 +269,7 @@ class ApiRegistry {
         spec.fullPath = `${cleanBasePath}${spec.path}`.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
 
         registry.registerEndpoint(spec);
-        return expressRouter[httpMethod.toLowerCase()](spec.path, ...handlers);
+        return expressRouter[httpMethod.toLowerCase()](spec.path, ...handlers.map(wrapHandler));
       };
     };
 

@@ -11,6 +11,7 @@ const REQUEST_TIMEOUT_MS = 8000;
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 1000;
+const MAX_PENDING_CARD_FETCHES = 256;
 const cardCache = new Map();
 const pendingCardFetches = new Map();
 
@@ -283,14 +284,28 @@ function isExpectedContentType(contentType, type) {
   return isJsonOEmbedType(normalized);
 }
 
-function fetchResource(targetUrl, { type, maxBytes, redirectCount = 0 }) {
-  return resolvePublicAddresses(targetUrl.hostname).then((addresses) => {
+function fetchResource(targetUrl, { type, maxBytes, redirectCount = 0, deadlineAt = Date.now() + REQUEST_TIMEOUT_MS }) {
+  // 期限はリダイレクトをまたいで通して数える。少しずつ送り続ける相手でも
+  // 無通信の検出だけでは接続と待ち行列を保持され続けてしまう。
+  const remainingMs = () => deadlineAt - Date.now();
+  if (remainingMs() <= 0) return Promise.reject(new Error('URL card request timed out'));
+  let dnsTimer;
+  const addressesPromise = Promise.race([
+    resolvePublicAddresses(targetUrl.hostname),
+    new Promise((_, reject) => {
+      dnsTimer = setTimeout(() => reject(new Error('URL card request timed out')), remainingMs());
+      dnsTimer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(dnsTimer));
+  return addressesPromise.then((addresses) => {
     const address = addresses[0];
     return new Promise((resolve, reject) => {
       let completed = false;
+      let deadlineTimer = null;
       const finish = (callback) => (value) => {
         if (completed) return;
         completed = true;
+        clearTimeout(deadlineTimer);
         callback(value);
       };
       const request = https.request(
@@ -323,7 +338,7 @@ function fetchResource(targetUrl, { type, maxBytes, redirectCount = 0 }) {
         (response) => {
           const status = Number(response.statusCode || 0);
           if (status >= 300 && status < 400 && response.headers.location) {
-            response.resume();
+            response.destroy();
             if (redirectCount >= MAX_REDIRECTS) {
               finish(reject)(new Error('Too many redirects'));
               return;
@@ -335,7 +350,7 @@ function fetchResource(targetUrl, { type, maxBytes, redirectCount = 0 }) {
               finish(reject)(new Error('Unsafe redirect target'));
               return;
             }
-            fetchResource(redirected, { type, maxBytes, redirectCount: redirectCount + 1 }).then(
+            fetchResource(redirected, { type, maxBytes, redirectCount: redirectCount + 1, deadlineAt }).then(
               finish(resolve),
               finish(reject),
             );
@@ -344,7 +359,7 @@ function fetchResource(targetUrl, { type, maxBytes, redirectCount = 0 }) {
 
           const contentType = response.headers['content-type'];
           if (status < 200 || status >= 300 || !isExpectedContentType(contentType, type)) {
-            response.resume();
+            response.destroy();
             finish(reject)(new Error('Unexpected target content type'));
             return;
           }
@@ -371,9 +386,13 @@ function fetchResource(targetUrl, { type, maxBytes, redirectCount = 0 }) {
           response.on('error', finish(reject));
         },
       );
-      request.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      request.setTimeout(Math.max(1, remainingMs()), () => {
         request.destroy(new Error('URL card request timed out'));
       });
+      deadlineTimer = setTimeout(() => {
+        request.destroy(new Error('URL card request timed out'));
+      }, Math.max(1, remainingMs()));
+      deadlineTimer.unref?.();
       request.on('error', finish(reject));
       request.end();
     });
@@ -436,6 +455,10 @@ function extractNyaitterPostIdFromRawString(raw) {
   return null;
 }
 
+function pendingCardFetchFull(key) {
+  return !pendingCardFetches.has(key) && pendingCardFetches.size >= MAX_PENDING_CARD_FETCHES;
+}
+
 async function getUrlCard(value, context = {}) {
   const now = Date.now();
   pruneCardCache(now);
@@ -447,6 +470,7 @@ async function getUrlCard(value, context = {}) {
     const postCacheKey = `nyaitter:${detectedPostId}:${context.currentUserId || 0}`;
     const pendingPost = pendingCardFetches.get(postCacheKey);
     if (pendingPost) return pendingPost;
+    if (pendingCardFetchFull(postCacheKey)) return null;
     const postTask = (async () => {
       try {
         const post = await context.db.getPostById(detectedPostId);
@@ -489,6 +513,7 @@ async function getUrlCard(value, context = {}) {
       // 公開範囲の変更を遅らせないため、結果自体は保持しない。
       const entityKey = `entity:${entity.kind}:${entity.id}`;
       let entityTask = pendingCardFetches.get(entityKey);
+      if (!entityTask && pendingCardFetchFull(entityKey)) return null;
       if (!entityTask) {
         entityTask = entity.kind === 'group'
           ? getPublicGroup(context.db, entity.id)
@@ -533,6 +558,7 @@ async function getUrlCard(value, context = {}) {
   // 同一URLへの同時リクエストは1回の取得に集約し、失敗は短時間だけ再試行を止める。
   const pending = pendingCardFetches.get(cacheKey);
   if (pending) return pending;
+  if (pendingCardFetchFull(cacheKey)) return null;
 
   const task = (async () => {
     // 2. Standard remote URL resolution (oEmbed / Open Graph)
@@ -577,6 +603,7 @@ function clearUrlCardCache() {
 
 module.exports = {
   getUrlCard,
+  fetchResource,
   extractNyaitterPostIdFromRawString,
   clearUrlCardCache,
 };

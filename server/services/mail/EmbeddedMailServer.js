@@ -24,6 +24,7 @@ const MAX_SMTP_REPLY_BYTES = 64 * 1024;
 // 宛先ドメインのMXは利用者が選べるため、試行先の数を区切る。
 // 1先ごとに接続待ちが最大15秒あり、上限がないと応答が際限なく遅れる。
 const MAX_MX_ATTEMPTS = 5;
+const DEFAULT_SMTP_TRANSACTION_TIMEOUT_MS = 60000;
 
 function positiveInteger(value, fallback) {
   const number = Number(value);
@@ -49,6 +50,7 @@ class EmbeddedMailServer extends EventEmitter {
     maxRecipients = DEFAULT_MAX_RECIPIENTS,
     maxConnections = DEFAULT_MAX_CONNECTIONS,
     socketTimeoutMs = DEFAULT_SOCKET_TIMEOUT_MS,
+    smtpTransactionTimeoutMs = DEFAULT_SMTP_TRANSACTION_TIMEOUT_MS,
     maxHistoryBytes = DEFAULT_MAX_HISTORY_BYTES,
   } = {}) {
     super();
@@ -63,6 +65,7 @@ class EmbeddedMailServer extends EventEmitter {
     this.maxRecipients = positiveInteger(maxRecipients, DEFAULT_MAX_RECIPIENTS);
     this.maxConnections = positiveInteger(maxConnections, DEFAULT_MAX_CONNECTIONS);
     this.socketTimeoutMs = positiveInteger(socketTimeoutMs, DEFAULT_SOCKET_TIMEOUT_MS);
+    this.smtpTransactionTimeoutMs = positiveInteger(smtpTransactionTimeoutMs, DEFAULT_SMTP_TRANSACTION_TIMEOUT_MS);
     this.server = null;
     this.messages = [];
     this.activeSockets = new Set();
@@ -226,7 +229,17 @@ class EmbeddedMailServer extends EventEmitter {
   }
 
   _sendSmtpTransaction(mxHost, port, { to, from, subject, text }) {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const resolve = (value) => { if (!settled) { settled = true; clearTimeout(deadlineTimer); resolvePromise(value); } };
+      const reject = (error) => { if (!settled) { settled = true; clearTimeout(deadlineTimer); rejectPromise(error); } };
+      // 期限は接続から完了までを通して数える。少しずつ送り続ける相手でも
+      // 無通信の検出だけでは送信処理を保持され続けてしまう。
+      const deadlineTimer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('Connection to MX server timed out'));
+      }, this.smtpTransactionTimeoutMs);
+      deadlineTimer.unref?.();
       const socket = net.connect({ host: mxHost, port: port || 25 }, () => {
         let step = 0;
         let buffer = '';

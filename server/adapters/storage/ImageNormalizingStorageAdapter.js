@@ -1,6 +1,7 @@
 const StorageAdapter = require('./StorageAdapter');
 const { normalizeImageUpload } = require('../../services/ImageUploadProcessor');
 const { normalizeFolder } = require('./safeStoragePath');
+const { createKeyedLock } = require('../../utils/keyedLock');
 
 function getFileSize(file) {
   if (Buffer.isBuffer(file) || file instanceof Uint8Array) return file.byteLength;
@@ -44,7 +45,7 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     this.storageAdapter = storageAdapter;
     this.imageOptions = imageOptions;
     this.userQuotaBytes = Math.max(1, Math.floor(Number(userQuotaMB) || 1024)) * 1024 * 1024;
-    this.uploadLocks = new Map();
+    this._runUploadSerialized = createKeyedLock();
     this.usagePoolFoldersResolver = null;
   }
 
@@ -68,18 +69,8 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     return usages.reduce((total, usage) => total + Math.max(0, Number(usage) || 0), 0);
   }
 
-  async _withFolderUploadLock(folder, operation) {
-    const previous = this.uploadLocks.get(folder) || Promise.resolve();
-    let release;
-    const current = new Promise((resolve) => { release = resolve; });
-    this.uploadLocks.set(folder, current);
-    await previous.catch(() => {});
-    try {
-      return await operation();
-    } finally {
-      release();
-      if (this.uploadLocks.get(folder) === current) this.uploadLocks.delete(folder);
-    }
+  _withFolderUploadLock(folder, operation) {
+    return this._runUploadSerialized(folder, operation);
   }
 
   async upload(params) {

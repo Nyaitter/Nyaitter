@@ -7102,9 +7102,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
-		const remember = (mode) => {
+		const remember = (mode, ttlMs = 600000) => {
 			if (this._advancedSearchPlanCache.size >= 512) this._advancedSearchPlanCache.clear();
-			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
+			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + ttlMs });
 		};
 		// 候補確認は、一致が多い語では候補の確認自体が重く制限時間を
 		// 超えることがある。その場合に順序走査まで止めると候補確認の
@@ -7144,7 +7144,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
-			remember(winner.mode);
+			remember(winner.mode, winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000);
 			return winner.rows;
 		} catch (error) {
 			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values);
@@ -7311,6 +7311,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			throw error;
 		}
 		const winner = attempts.find((attempt) => attempt.mode === first.mode);
+		// 他のプランが予算で打ち切られたか、まだ終わっていない場合は、
+		// 勝敗が確定していない。候補確認が冷えていただけの可能性が
+		// あるため、採用結果の再利用は短時間に限る。
+		const inconclusive = attempts.some((attempt) => attempt.mode !== first.mode
+			&& (attempt.budgetCancelled || (attempt.started && !attempt.done)));
 		winner.client.release();
 		for (const loser of attempts) {
 			if (loser.mode === first.mode) continue;
@@ -7330,7 +7335,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				loser.client.release();
 			})().catch(() => {});
 		}
-		return first;
+		return { ...first, inconclusive };
 	}
 
 	// 単純検索の実行。候補確認型のプランは一致件数の見積もりが外れると
@@ -7349,9 +7354,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
-		const remember = (mode, timeoutMs = 250) => {
+		const remember = (mode, timeoutMs = 250, ttlMs = 600000) => {
 			if (this._simpleSearchPlanCache.size >= 512) this._simpleSearchPlanCache.clear();
-			this._simpleSearchPlanCache.set(key, { mode, timeoutMs, expiresAt: Date.now() + 600000 });
+			this._simpleSearchPlanCache.set(key, { mode, timeoutMs, expiresAt: Date.now() + ttlMs });
 		};
 		const runOrdered = (timeoutMs = 60) => this._withTransaction(async (client) => {
 			await client.query(
@@ -7446,11 +7451,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				requireBitmap: true,
 				// 部分文字列の候補が膨らむ語では、候補確認自体が他の
 				// プランを遅くするため、予算内に終わらなければ止める。
-				// 文字間に 0 を挟んだ候補確認も同じ理由で短時間の試行に
-				// 限る。終わらない候補確認は一致が多い語であり、その
-				// 場合は順序走査の方が速い。
+				// 深い取得では順序走査自体が長くなるため、部分文字列の
+				// 候補確認には深さに応じた予算を与える。文字間に 0 を
+				// 挟んだ候補確認は、一致が多い語では確認自体が桁違いに
+				// 重く、深い取得でも短時間の試行に限る。
 				cancelAfterMs: candidate.mode === 'substring'
-					? (depth > 100 ? 160 : 120)
+					? (depth > 3000 ? 700 : depth > 100 ? 160 : 120)
 					: (depth > 100 ? 160 : 120),
 				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
@@ -7458,7 +7464,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
-			remember(winner.mode, winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000);
+			remember(
+				winner.mode,
+				winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000,
+				winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000,
+			);
 			return winner.rows;
 		} catch (error) {
 			if (candidate?.mode === 'spaced') {

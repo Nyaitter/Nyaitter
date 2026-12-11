@@ -1091,9 +1091,12 @@ let shareServer = null;
 
 // ── Error & 404 Handlers ───────────────────────────────────────────────────────
 app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
     console.error('[server] Unhandled error:', err);
 
-    const status = err.status || 500;
+    const status = Number.isInteger(err.status) ? err.status
+        : Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode
+        : 500;
     const isDev = process.env.NODE_ENV === 'development';
 
     res.status(status).json({
