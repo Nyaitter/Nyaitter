@@ -3,6 +3,7 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 const { optionalAuth } = require('../middleware/auth');
 const { getUrlCard } = require('../services/UrlCardService');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
+const { hasAppScope } = require('../utils/appScope');
 
 const router = api.createRouter({
   tag: 'url-cards',
@@ -19,8 +20,11 @@ router.get({
 }, optionalAuth, urlCardLimiter, async (req, res) => {
   const url = typeof req.query.url === 'string' ? req.query.url : '';
   const db = req.app.locals.dbAdapter;
-  const currentUserId = req.user ? req.user.id : null;
-  const knownViewer = req.user?.visibilityUser || null;
+  // 投稿の閲覧権限を持たない連携アプリでは、所有者として非公開投稿を
+  // 読ませない。外部URLのカードはゲストと同じ範囲で使える。
+  const asOwner = req.user && hasAppScope(req.user, ['posts:read', 'read:posts']);
+  const currentUserId = asOwner ? req.user.id : null;
+  const knownViewer = asOwner ? (req.user?.visibilityUser || null) : null;
   const publicUrl = getPublicUrl(req);
 
   const card = await getUrlCard(url, {

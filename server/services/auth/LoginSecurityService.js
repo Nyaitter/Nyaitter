@@ -3,6 +3,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { getClientIp } = require('../../utils/clientIp');
 
 function getOrPersistHmacSecret() {
   if (process.env.LOGIN_SECURITY_HMAC_SECRET) {
@@ -121,7 +122,7 @@ function normalizeUserAgent(userAgent) {
 }
 
 function getRequestLoginMetadata(req) {
-  const ip = req.ip || req.socket?.remoteAddress || '';
+  const ip = getClientIp(req);
   return {
     ipHash: hashIp(ip),
     ipMasked: maskIp(ip),

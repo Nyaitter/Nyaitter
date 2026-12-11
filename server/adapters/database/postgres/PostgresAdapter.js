@@ -86,7 +86,7 @@ function simpleSubstringCandidate(word) {
 // 記号や絵文字はそのままでは trigram の語を区切ってしまうため、
 // nyaitter_search_spaced が置き換える。ASCII の記号と空白は対応する
 // 1文字へ、それ以外の対象記号は z と16進数と z の並びへ置き換える。
-// 対象範囲と対応表はマイグレーション086の関数と一致させる。
+// 対象範囲と対応表はマイグレーション087の関数と一致させる。
 // 小文字化済みテキストには現れない大文字を対応先に使うため、
 // 対応先の文字そのものを含む投稿が候補に混ざることはない。
 const SPACED_ASCII_SYMBOLS = ' !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~\t\n\r\u00a0';
@@ -99,7 +99,19 @@ const SPACED_SYMBOL_RANGES = [
 	[0x3099, 0x309c], [0x30a0, 0x30a0], [0x30fb, 0x30fb], [0x3200, 0x33ff],
 	[0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfe30, 0xfe6f], [0xff01, 0xff0f],
 	[0xff1a, 0xff20], [0xff3b, 0xff40], [0xff5b, 0xff65], [0xffe0, 0xffef],
-	[0x1f000, 0x1faff],
+	[0xe000, 0xf8ff], [0x1f000, 0x1faff], [0xf0000, 0xffffd],
+	[0x100000, 0x10fffd],
+];
+
+// 小文字化が長く安定している文字の範囲。新しい文字はデータベース側の
+// 小文字化が追いつかず大文字のまま残ることがあり、その形で候補条件を
+// 作ると一致する行を取りこぼすため、範囲を限って対象にする。
+const STABLE_LOWERCASE_RANGES = [
+	[0x00c0, 0x024f], [0x0370, 0x03ff], [0x0400, 0x052f], [0x0530, 0x058f],
+	[0x10a0, 0x10ff], [0x13a0, 0x13ff], [0x1c90, 0x1cbf], [0x1e00, 0x1eff],
+	[0x1f00, 0x1fff], [0x10400, 0x1044f], [0x104b0, 0x104ff],
+	[0x10c80, 0x10cff], [0x118a0, 0x118ff], [0x16e40, 0x16e7f],
+	[0x1e900, 0x1e95f],
 ];
 
 function inSpacedSymbolRanges(cp) {
@@ -122,8 +134,10 @@ function spacedSearchToken(ch) {
 	}
 	if (/^[\p{L}\p{N}]$/u.test(ch)) {
 		const lower = ch.toLowerCase();
-		// 全角大文字は小文字化した形が一意に決まるため対象にする。
-		if (lower !== ch && !/^[A-Z]$/.test(ch) && !(cp >= 0xff21 && cp <= 0xff3a)) return null;
+		if ([...lower].length !== 1) return null;
+		// 全角大文字と、小文字化が安定している範囲の大文字は対象にする。
+		if (lower !== ch && !/^[A-Z]$/.test(ch) && !(cp >= 0xff21 && cp <= 0xff3a)
+			&& !STABLE_LOWERCASE_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi)) return null;
 		return `0${escapeLikePattern(lower)}`;
 	}
 	return null;
@@ -7067,6 +7081,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			},
 			{
 				mode: 'candidate', sql, values, early: false, startDelayMs: 8,
+				// 文字間に 0 を挟んだ候補確認は、短時間で終わらなければ
+				// 候補の確認自体が重い形になっている。順序走査を遅らせ
+				// 続けないよう、試行として打ち切る。
+				cancelAfterMs: spaced ? (depth > 100 ? 160 : 1000) : 0,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '5000ms'",
 			},
 		];
@@ -7095,8 +7113,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
 			// 予算で止めた順序走査は失敗ではない。候補確認も制限時間を
 			// 超えた場合は、候補確認の再実行ではなく順序走査を単独で
-			// やり直す。
-			if (orderedFailure?.budgetCancelled || candidateFailure?.error?.code === '42883') {
+			// やり直す。試行として打ち切った候補確認と競合して順序走査が
+			// 制限時間を超えた場合も同じで、単独でやり直す。
+			if (orderedFailure?.budgetCancelled || candidateFailure?.error?.code === '42883'
+				|| (candidateFailure?.budgetCancelled && orderedFailure?.error?.code === '57014')) {
 				const spec = specs[0];
 				const rows = await this._withTransaction(async (client) => {
 					await client.query(spec.settings.replace(/^BEGIN; /, '').replace("'5000ms'", "'10000ms'"));
@@ -7122,8 +7142,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			});
 		} catch (error) {
 			if (error?.code !== '57014') throw error;
+			// 再実行にも上限を置く。制限なしに走らせると、病的な条件の
+			// 検索が接続を占有し続ける。
 			return this._withTransaction(async (client) => {
-				await client.query('SET LOCAL enable_indexscan = off');
+				await client.query("SET LOCAL enable_indexscan = off; SET LOCAL statement_timeout = '10000ms'");
 				const { rows } = await client.query(sql, values);
 				return rows;
 			});
@@ -7282,10 +7304,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			const { rows } = await client.query(orderedSql, orderedValues);
 			return rows;
 		});
-		const runPlain = async () => {
-			const { rows } = await this.pool.query(sql, values);
+		// 通常プランの再実行にも上限を置く。
+		const runPlain = () => this._withTransaction(async (client) => {
+			await client.query("SET LOCAL statement_timeout = '10000ms'");
+			const { rows } = await client.query(sql, values);
 			return rows;
-		};
+		});
 		// 候補確認型のプランは順序走査に化けないよう索引走査を止め、
 		// 候補が膨らんだ場合は制限時間で打ち切る。
 		const runCandidate = candidate ? (timeoutMs) => this._withTransaction(async (client) => {
@@ -7363,7 +7387,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				early: false,
 				// 部分文字列の候補が膨らむ語では、候補確認自体が他の
 				// プランを遅くするため、予算内に終わらなければ止める。
-				cancelAfterMs: candidate.mode === 'substring' ? (depth > 100 ? 160 : 120) : 0,
+				// 文字間に 0 を挟んだ候補確認も、深い取得では同じ理由で
+				// 短時間の試行に限る。浅い取得では順序走査が遠くまで
+				// 進む場合の受け皿になるため、制限時間まで走らせる。
+				cancelAfterMs: candidate.mode === 'substring'
+					? (depth > 100 ? 160 : 120)
+					: (depth > 100 ? 160 : 0),
 				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
 			});

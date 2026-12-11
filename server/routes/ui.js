@@ -1,6 +1,7 @@
 const api = require('../utils/ApiRegistry');
 const { requireAuth } = require('../middleware/auth');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
+const { denyAppToken } = require('../utils/appScope');
 
 const router = api.createRouter({
   tag: 'ui',
@@ -16,7 +17,7 @@ router.get({
   path: '/summary',
   summary: 'ナビゲーション用の未読カウントサマリーの取得',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, denyAppToken, async (req, res) => {
   const db = getDbAdapter(req);
   const userId = req.user.id;
 

@@ -22,6 +22,8 @@ const { requireAuth, requireAuthAllowFrozen, optionalAuth } = require('../middle
 const config = require('../config');
 const { isWithinRange } = require('../utils/settingFormats');
 const { serializeUser } = require('../utils/serialize');
+const { getClientIp } = require('../utils/clientIp');
+const { requireAppScope } = require('../utils/appScope');
 const {
   isImposter,
   getImposterRole,
@@ -234,7 +236,7 @@ async function createAuthenticatedSession(req, res, user, metadata) {
   }
 
   setAuthenticatedSessionCookies(req, res, session);
-  await recordLoginLog(db, user.scid || user.handle || '', user.id, req.ip);
+  await recordLoginLog(db, user.scid || user.handle || '', user.id, getClientIp(req));
   return session;
 }
 
@@ -631,7 +633,7 @@ router.get({
 	path: '/me',
 	summary: 'ログイン中ユーザー情報・セッション情報の取得',
 	auth: 'required',
-}, requireAuthAllowFrozen, async (req, res) => {
+}, requireAuthAllowFrozen, requireAppScope('profile:read', 'read:profile'), async (req, res) => {
   const db = getDbAdapter(req);
   // 認証ミドルウェアが取得済みの完全なユーザー行を使う。principalは認可用の
   // 最小情報だけなので、そのままシリアライズするとプロフィールと設定が欠落する。
@@ -641,8 +643,11 @@ router.get({
   // 設定・リアクション・プロフィールを含む本人専用の状態は、ETagの304や
   // ブラウザキャッシュから古い値を再利用させない。
   res.set('Cache-Control', 'no-store, private');
+  // 連携アプリには公開プロフィールだけを返す。通知やブロック一覧などの
+  // 本人専用の状態は、対応するスコープを持つ経路から取得する。
+  const viewerId = req.user.tokenType === 'app' ? null : req.user.id;
   res.json({
-    user: await serializeUser(db, user, req.user.id, getPublicUrl(req)),
+    user: await serializeUser(db, user, viewerId, getPublicUrl(req)),
     isBot: req.user.isBot || false,
     tokenType: req.user.tokenType,
   });
@@ -1668,7 +1673,6 @@ router.post({
   }
 
   const db = getDbAdapter(req);
-  const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
 
   let user = await db.getUserByScid(username);
   if (!user) {

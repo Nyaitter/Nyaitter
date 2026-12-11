@@ -5,6 +5,7 @@ const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const { requireAuth } = require('../middleware/auth');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
+const { requireAppScope } = require('../utils/appScope');
 
 // 未認証で作れる保留リクエストが全体の枠を埋めないよう、接続元で区切る。
 const initiateLimiter = createRateLimiter({
@@ -210,7 +211,7 @@ router.get({
   path: '/userinfo',
   summary: 'アクセストークンに紐づくユーザー情報とスコープの取得',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireAppScope('profile:read', 'read:profile'), async (req, res) => {
   try {
     const db = req.app.locals.dbAdapter;
     const knownUser = req.user?.visibilityUser;
