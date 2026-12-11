@@ -34,7 +34,7 @@ function normalizeConnectMaxParticipants(value, serverCap) {
 // タグは検索に使う公開メタデータ。重複と空は落とし、長さと個数は上限で弾く（不正なら undefined）。
 function normalizeConnectTags(value, { maxTags = 10, tagLength = 30 } = {}) {
   if (value == null) return [];
-  if (!Array.isArray(value)) return undefined;
+  if (!Array.isArray(value) || value.length > 50000) return undefined;
   const tags = [];
   const seen = new Set();
   for (const raw of value) {
@@ -44,8 +44,8 @@ function normalizeConnectTags(value, { maxTags = 10, tagLength = 30 } = {}) {
     if (seen.has(tag)) continue;
     seen.add(tag);
     tags.push(tag);
+    if (tags.length > maxTags) return undefined;
   }
-  if (tags.length > maxTags) return undefined;
   return tags;
 }
 

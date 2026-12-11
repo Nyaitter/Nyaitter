@@ -1,6 +1,7 @@
 'use strict';
 
 const { requireAuth } = require('../middleware/auth');
+const { collectUnique } = require('../utils/boundedUniqueList');
 const config = require('../config');
 const {
   newConnectInstanceId,
@@ -520,11 +521,14 @@ router.post({
       return res.status(400).json({ error: '招待は招待制のインスタンスでのみ使えます。' });
     }
     const rawIds = Array.isArray(req.body?.user_ids) ? req.body.user_ids : (req.body?.user_id != null ? [req.body.user_id] : []);
-    const userIds = [...new Set(rawIds.map(Number).filter((id) => Number.isInteger(id) && id >= 0))];
-    if (userIds.length === 0) return res.status(400).json({ error: '招待するユーザーが正しくありません。' });
-    if (userIds.length > (config.limits?.callInviteMaxUsers ?? 50)) {
+    const userIds = collectUnique(rawIds, (value) => {
+      const id = Number(value);
+      return Number.isInteger(id) && id >= 0 ? id : null;
+    }, config.limits?.callInviteMaxUsers ?? 50);
+    if (!userIds) {
       return res.status(400).json({ error: '招待するユーザーが多すぎます。' });
     }
+    if (userIds.length === 0) return res.status(400).json({ error: '招待するユーザーが正しくありません。' });
     const targetIds = userIds.filter((userId) => userId !== Number(req.user.id));
     const fetchedUsers = typeof db.getUsersByIds === 'function'
       ? await db.getUsersByIds(targetIds)
