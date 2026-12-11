@@ -21,6 +21,9 @@ const DEFAULT_MAX_CONNECTIONS = 100;
 const DEFAULT_SOCKET_TIMEOUT_MS = 120000;
 const DEFAULT_MAX_HISTORY_BYTES = 32 * 1024 * 1024;
 const MAX_SMTP_REPLY_BYTES = 64 * 1024;
+// 宛先ドメインのMXは利用者が選べるため、試行先の数を区切る。
+// 1先ごとに接続待ちが最大15秒あり、上限がないと応答が際限なく遅れる。
+const MAX_MX_ATTEMPTS = 5;
 
 function positiveInteger(value, fallback) {
   const number = Number(value);
@@ -173,6 +176,13 @@ class EmbeddedMailServer extends EventEmitter {
     try {
       mxRecords = await dns.resolveMx(domain);
       mxRecords.sort((a, b) => a.priority - b.priority);
+      const seenExchanges = new Set();
+      mxRecords = mxRecords.filter((mx) => {
+        const exchange = String(mx?.exchange || '').toLowerCase();
+        if (!exchange || seenExchanges.has(exchange)) return false;
+        seenExchanges.add(exchange);
+        return true;
+      }).slice(0, MAX_MX_ATTEMPTS);
     } catch (dnsErr) {
       // Fallback to domain A record if no MX record
       mxRecords = [{ exchange: domain, priority: 0 }];

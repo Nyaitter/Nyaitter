@@ -11,6 +11,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/rec
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
+const { buildTrendingTags } = require('../../utils/trendingTags');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
@@ -6824,13 +6825,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 	async getTrendingHashtags(limit = 10, options = {}) {
-		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
-		const hashtagUsers = new Map(); // tag -> Set<userId>
-		const hashtagForms = new Map(); // tag -> Map<元の表記, 投稿数>
-		const tagUsers = new Map();     // tag -> Set<userId>
-		const wordUsers = new Map();    // word -> Set<userId>
 		const threeDaysAgo = Date.now() - 3 * 24 * 60 * 60 * 1000;
-
+		const rows = [];
 		let scanned = 0;
 		for (const postId of this.postIdsNewest) {
 			scanned += 1;
@@ -6839,204 +6835,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!post || post.groupId || post.group_id) continue;
 			const createdAtTime = new Date(post.createdAt || post.created_at || 0).getTime();
 			if (createdAtTime && createdAtTime < threeDaysAgo) continue;
-
-			const userId = post.userId || post.user_id || 'anonymous';
-			const content = post.viewContent || post.view_content || extractViewContent(post.content || '');
-			const hashtagMatches = content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || [];
-			const postHashtagForms = new Map();
-			for (const match of hashtagMatches) {
-				const rawTag = match.replace(/^[#＃]/, '');
-				if (rawTag.length <= 2) continue;
-				// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
-				if (/^\d+$/.test(rawTag)) continue;
-				const lowerTag = rawTag.toLowerCase();
-				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
-			}
-			const postHashtags = new Set(postHashtagForms.keys());
-
-			for (const tag of postHashtags) {
-				const fullTag = `#${tag}`;
-				if (!hashtagUsers.has(fullTag)) hashtagUsers.set(fullTag, new Set());
-				hashtagUsers.get(fullTag).add(userId);
-				if (!hashtagForms.has(fullTag)) hashtagForms.set(fullTag, new Map());
-				const forms = hashtagForms.get(fullTag);
-				const form = `#${postHashtagForms.get(tag)}`;
-				forms.set(form, (forms.get(form) || 0) + 1);
-			}
-
-			const rawTags = Array.isArray(post.tags) ? post.tags : [];
-			const postWords = new Set(
-				rawTags
-					.map((rawTag) => String(rawTag || '').trim().toLowerCase().replace(/^[#＃]/, ''))
-					.filter((tag) => tag.length > 2 && !postHashtags.has(tag))
-			);
-
-			for (const word of postWords) {
-				if (!wordUsers.has(word)) wordUsers.set(word, new Set());
-				wordUsers.get(word).add(userId);
-			}
-
-			// tags: 「単語より1段階広い範囲」
-			const sanitizedContent = content
-				.replace(/https?:\/\/[^\s]+/giu, ' ')
-				.replace(/@[\p{L}\p{N}_-]+/giu, ' ')
-				.replace(/[#＃][\p{L}\p{N}_-]+/gu, ' ');
-			const phraseMatches = sanitizedContent.match(/([\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}(?:の[\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}|[\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}))/gu) || [];
-			const postCompoundTags = new Set(
-				phraseMatches
-					.map((p) => p.trim().toLowerCase().replace(/^[#＃]/, ''))
-					.filter((tag) => tag.length >= 3 && tag.length <= 30 && !postHashtags.has(tag) && !postWords.has(tag))
-			);
-
-			for (const tag of postCompoundTags) {
-				if (!tagUsers.has(tag)) tagUsers.set(tag, new Set());
-				tagUsers.get(tag).add(userId);
-			}
+			rows.push({
+				userId: post.userId || post.user_id || 'anonymous',
+				content: post.viewContent || post.view_content || extractViewContent(post.content || ''),
+				tags: Array.isArray(post.tags) ? post.tags : [],
+			});
 		}
-
-		// 判定は「類似度が閾値を超えるか」だけを使う。各成分の上限が閾値以下の
-		// ときは厳密な計算を省いても判定は変わらない。
-		const isTagSimilarityAboveThreshold = (str1, str2, threshold) => {
-			const s1 = String(str1 || '').trim().toLowerCase().replace(/^[#＃]/, '');
-			const s2 = String(str2 || '').trim().toLowerCase().replace(/^[#＃]/, '');
-			if (s1 === s2) return 1.0 > threshold;
-			if (!s1 || !s2) return false;
-
-			const len1 = s1.length;
-			const len2 = s2.length;
-			const maxLen = Math.max(len1, len2);
-			const minLen = Math.min(len1, len2);
-
-			if ((s1.includes(s2) || s2.includes(s1)) && minLen / maxLen > threshold) return true;
-
-			if (len1 >= 2 && len2 >= 2
-				&& (2 * (minLen - 1)) / ((len1 - 1) + (len2 - 1)) > threshold) {
-				const bg1 = new Map();
-				for (let i = 0; i < len1 - 1; i++) {
-					const bg = s1.slice(i, i + 2);
-					bg1.set(bg, (bg1.get(bg) || 0) + 1);
-				}
-				const bg2 = new Map();
-				for (let i = 0; i < len2 - 1; i++) {
-					const bg = s2.slice(i, i + 2);
-					bg2.set(bg, (bg2.get(bg) || 0) + 1);
-				}
-				let intersection = 0;
-				for (const [bg, count1] of bg1.entries()) {
-					if (bg2.has(bg)) intersection += Math.min(count1, bg2.get(bg));
-				}
-				if ((2 * intersection) / ((len1 - 1) + (len2 - 1)) > threshold) return true;
-			}
-
-			if (1 - Math.abs(len1 - len2) / maxLen > threshold) {
-				const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
-				for (let i = 0; i <= len1; i++) d[i][0] = i;
-				for (let j = 0; j <= len2; j++) d[0][j] = j;
-				for (let i = 1; i <= len1; i++) {
-					for (let j = 1; j <= len2; j++) {
-						const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-						d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-					}
-				}
-				if (1 - d[len1][len2] / maxLen > threshold) return true;
-			}
-
-			return false;
-		};
-
-		const mapToMergedSortedList = (userMap, threshold = 0.75, displayNames = null) => {
-			const sorted = Array.from(userMap.entries())
-				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
-
-			const clusters = [];
-			const clusterNormLens = [];
-			const normLenOf = (value) => String(value || '').trim().toLowerCase().replace(/^[#＃]/, '').length;
-			for (const [tag, users] of sorted) {
-				const tagNormLen = normLenOf(tag);
-				let merged = false;
-				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
-					const cluster = clusters[clusterIndex];
-					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
-					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
-					if (isBothHashtags || isBothNonHashtags) {
-						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
-						const repNormLen = clusterNormLens[clusterIndex];
-						const minLen = Math.min(repNormLen, tagNormLen);
-						const maxLen = Math.max(repNormLen, tagNormLen);
-						if (minLen / maxLen <= threshold
-							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
-							continue;
-						}
-						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
-							for (const u of users) cluster.users.add(u);
-							merged = true;
-							break;
-						}
-					}
-				}
-				if (!merged) {
-					clusters.push({ representative: tag, users: new Set(users) });
-					clusterNormLens.push(tagNormLen);
-				}
-			}
-
-			return clusters
-				.sort((a, b) => b.users.size - a.users.size || a.representative.localeCompare(b.representative, 'ja'))
-				.slice(0, normalizedLimit)
-				.map((c) => ({
-					tag_name: displayNames?.get(c.representative) || c.representative,
-					occurrence_count: c.users.size,
-				}));
-		};
-
-		const hashtagDisplayNames = new Map();
-		for (const [fullTag, forms] of hashtagForms) {
-			let bestForm = null;
-			let bestCount = -1;
-			for (const [form, count] of forms) {
-				if (count > bestCount) { bestForm = form; bestCount = count; }
-			}
-			if (bestForm) hashtagDisplayNames.set(fullTag, bestForm);
-		}
-
-		const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, hashtagDisplayNames);
-		const wordsList = mapToMergedSortedList(wordUsers);
-		const tagsList = mapToMergedSortedList(tagUsers);
-
-		const type = typeof options === 'string' ? options : options?.type;
-		if (type === 'hashtags') return hashtagsList;
-		if (type === 'words') return wordsList;
-		if (type === 'tags') return tagsList.length > 0 ? tagsList : wordsList;
-
-		// 全体マージソート
-		const mergedUsers = new Map();
-		for (const [k, set] of hashtagUsers) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
-		}
-		for (const [k, set] of wordUsers) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
-		}
-		for (const [k, set] of tagUsers) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
-		}
-		const trendsList = mapToMergedSortedList(mergedUsers, 0.75, hashtagDisplayNames);
-
-		if (options?.summary || options?.detailed) {
-			return {
-				trends: trendsList,
-				hashtags: hashtagsList,
-				tags: tagsList.length > 0 ? tagsList : wordsList,
-				words: wordsList,
-			};
-		}
-
-		return trendsList;
+		return buildTrendingTags(rows, limit, options);
 	}
 
-	
 	async getUserStatus(userId) {
 		const user = this.users.get(userId);
 		if (!user) return null;

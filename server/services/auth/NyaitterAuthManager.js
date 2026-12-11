@@ -10,6 +10,10 @@ const { createKeyedLock } = require('../../utils/keyedLock');
 const DATA_DIR = path.resolve(__dirname, '../../data');
 const PENDING_STORE_FILE = path.join(DATA_DIR, 'nyaitter-auth-pending.json');
 const MAX_PENDING_REQUESTS = 2000;
+// 承認済みコードも保留リクエストと同じ総量で区切る。リクエストは
+// 承認のたびに補充できるため、コード側に上限がないと保存先が膨らむ。
+// 上限時は既存のコードやリクエストを消さず、新規の承認だけを断る。
+const MAX_PENDING_CODES = 2000;
 // 一覧で返る件数に合わせる。これを超えると設定画面から見えず解除もできない。
 const MAX_AUTHORIZED_APPS_PER_USER = 200;
 const runApproveSerialized = createKeyedLock();
@@ -371,6 +375,12 @@ class NyaitterAuthManager {
     };
 
     NyaitterAuthManager._loadPendingStore();
+    // 読み込みで他プロセス分が増えた場合も上限を超えて積まない。
+    if (NyaitterAuthManager.pendingRequests.size >= MAX_PENDING_REQUESTS) {
+      const err = new Error('認証リクエストが多すぎます。しばらく待ってから再度お試しください。');
+      err.status = 429;
+      throw err;
+    }
     NyaitterAuthManager.pendingRequests.set(requestId, requestData);
     NyaitterAuthManager._savePendingStore();
 
@@ -507,6 +517,12 @@ class NyaitterAuthManager {
       fullAccessToken = `nyauth_${accessTokenId}_${rawAccessToken}`;
     }
 
+    if (NyaitterAuthManager.pendingCodes.size >= MAX_PENDING_CODES) {
+      const err = new Error('認証リクエストが多すぎます。しばらく待ってから再度お試しください。');
+      err.status = 429;
+      throw err;
+    }
+
     // 新規の連携だけ総量を確認する。既存アプリの再承認は件数を増やさない。
     if (db && typeof db.createAuthorizedApp === 'function'
       && typeof db.getAuthorizedAppByUserAndAppToken === 'function'
@@ -560,6 +576,11 @@ class NyaitterAuthManager {
     const codeExpiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes TTL
 
     NyaitterAuthManager._loadPendingStore();
+    if (NyaitterAuthManager.pendingCodes.size >= MAX_PENDING_CODES) {
+      const err = new Error('認証リクエストが多すぎます。しばらく待ってから再度お試しください。');
+      err.status = 429;
+      throw err;
+    }
     NyaitterAuthManager.pendingCodes.set(code, {
       code,
       requestId: requestData.requestId,

@@ -27,6 +27,7 @@ const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzz
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
+const { buildTrendingTags } = require('../../../utils/trendingTags');
 
 // アーカイブに失敗したポストを再試行対象から外す時間。
 const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
@@ -321,6 +322,25 @@ function normalizePostTags(value) {
 		.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
 		.filter((tag) => tag.length > 0 && tag.length <= 48))]
 		.slice(0, 10);
+}
+
+// 関連スコアの式。対象タグは重複を取り除いてあるため、タグごとの
+// 存在判定の合計が共通タグ数と一致する。ジャンルが無い場合は
+// 候補ごとの展開自体を行わない。
+function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
+	const tagScore = targetTags.length > 0
+		? targetTags.map((tag) => {
+			values.push(tag);
+			return `(${alias}.tags ? $${values.length})::int`;
+		}).join(' + ')
+		: '0';
+	let genreScore = '0';
+	if (targetGenreIds.length > 0) {
+		values.push(targetGenreIds);
+		genreScore = `(SELECT COUNT(*) FROM jsonb_array_elements(${alias}.genres) AS g WHERE g->>'id' = ANY($${values.length}::text[]))`;
+	}
+	return `(((${tagScore}) * 2 + ${genreScore}) * 2`
+		+ ` + (COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0)) / 3.0)`;
 }
 
 function normalizePostRow(row) {
@@ -6960,6 +6980,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
 		// 適格な候補は GIN インデックスで先に絞り、スコア計算は候補だけに行う。
 		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
+		const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
+		const scoreSql = relatedScoreSql('c', targetTags, targetGenreIds, values);
 		const { rows } = await this.pool.query(
 			`WITH RECURSIVE thread_ids AS (
 				SELECT id FROM posts WHERE id = $1
@@ -6987,21 +7009,19 @@ class PostgresAdapter extends DatabaseAdapter {
 					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
 					OR (
 						COALESCE(array_length($2::text[], 1), 0) = 0
-						AND p.genres @> ANY($6::jsonb[])
+						AND p.genres @> ANY($5::jsonb[])
 					)
 				  )
 			)
 			SELECT scored.id
 			FROM (
 				SELECT c.id, c.created_at,
-					(((SELECT COUNT(*) FROM unnest($2::text[]) AS t WHERE c.tags ? t) * 2
-						+ (SELECT COUNT(*) FROM jsonb_array_elements(c.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
-						+ (COALESCE(c.impression_view_count, 0) + COALESCE(c.impression_reaction_count, 0) + COALESCE(c.impression_detail_count, 0)) / 3.0) AS related_score
+					${scoreSql} AS related_score
 				FROM candidates c
 			) scored
 			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
-			LIMIT $4 OFFSET $5`,
-			[normalizedPostId, targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset, genreProbes],
+			LIMIT $3 OFFSET $4`,
+			values,
 		);
 		const pageRows = rows.slice(0, normalizedLimit);
 		return {
@@ -7771,19 +7791,19 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			const targetTags = targetRows.length > 0 ? normalizePostTags(targetRows[0].tags) : [];
 			const targetGenreIds = targetRows.length > 0 ? normalizePostGenres(targetRows[0].genres).map((genre) => genre.id) : [];
+			const values = [Number(parentPostId), normalizedLimit + 1, normalizedOffset];
+			const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
 			const { rows } = await this.pool.query(
 				`SELECT scored.id, scored.created_at
 				FROM (
 					SELECT p.id, p.created_at,
-						(((SELECT COUNT(*) FROM unnest($2::text[]) AS t WHERE p.tags ? t) * 2
-							+ (SELECT COUNT(*) FROM jsonb_array_elements(p.genres) AS g WHERE g->>'id' = ANY($3::text[]))) * 2
-							+ (COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) / 3.0) AS related_score
+						${scoreSql} AS related_score
 					FROM posts p
 					WHERE p.reply_to = $1
 				) scored
 				ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
-				LIMIT $4 OFFSET $5`,
-				[Number(parentPostId), targetTags, targetGenreIds, normalizedLimit + 1, normalizedOffset],
+				LIMIT $2 OFFSET $3`,
+				values,
 			);
 			const selectedRows = rows.slice(0, normalizedLimit);
 			return {
@@ -8054,7 +8074,6 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getTrendingHashtags(limit = 10, options = {}) {
-		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 10, 50));
 		const { rows } = await this.pool.query(
 			`SELECT user_id, content, view_content, tags
 			 FROM posts
@@ -8063,251 +8082,13 @@ class PostgresAdapter extends DatabaseAdapter {
 			 ORDER BY created_at DESC
 			 LIMIT 500`,
 		);
-		const hashtagUsers = new Map(); // tag -> Set<userId>
-		const hashtagForms = new Map(); // tag -> Map<元の表記, 投稿数>
-		const tagUsers = new Map();     // tag -> Set<userId>
-		const wordUsers = new Map();    // word -> Set<userId>
-
-		for (const row of rows) {
-			const userId = row.user_id || 'anonymous';
-			const content = row.view_content || extractViewContent(row.content || '');
-			const hashtagMatches = content.match(/(?:#|＃)([\p{L}\p{N}_-]{1,48})/gu) || [];
-			const postHashtagForms = new Map();
-			for (const match of hashtagMatches) {
-				const rawTag = match.replace(/^[#＃]/, '');
-				if (rawTag.length <= 2) continue;
-				// 数字だけの # はユーザーIDへのメンションなので、ハッシュタグにしない。
-				if (/^\d+$/.test(rawTag)) continue;
-				const lowerTag = rawTag.toLowerCase();
-				if (!postHashtagForms.has(lowerTag)) postHashtagForms.set(lowerTag, rawTag);
-			}
-			const postHashtags = new Set(postHashtagForms.keys());
-
-			for (const tag of postHashtags) {
-				const fullTag = `#${tag}`;
-				if (!hashtagUsers.has(fullTag)) hashtagUsers.set(fullTag, new Set());
-				hashtagUsers.get(fullTag).add(userId);
-				if (!hashtagForms.has(fullTag)) hashtagForms.set(fullTag, new Map());
-				const forms = hashtagForms.get(fullTag);
-				const form = `#${postHashtagForms.get(tag)}`;
-				forms.set(form, (forms.get(form) || 0) + 1);
-			}
-
-			const rawTags = Array.isArray(row.tags)
+		return buildTrendingTags(rows.map((row) => ({
+			userId: row.user_id || 'anonymous',
+			content: row.view_content || extractViewContent(row.content || ''),
+			tags: Array.isArray(row.tags)
 				? row.tags
-				: (typeof row.tags === 'string' ? parseJsonSafe(row.tags, []) : []);
-			const postWords = new Set(
-				rawTags
-					.map((rawTag) => String(rawTag || '').trim().toLowerCase().replace(/^[#＃]/, ''))
-					.filter((tag) => tag.length > 2 && !postHashtags.has(tag))
-			);
-
-			for (const word of postWords) {
-				if (!wordUsers.has(word)) wordUsers.set(word, new Set());
-				wordUsers.get(word).add(userId);
-			}
-
-			// tags: 「単語より1段階広い範囲」
-			const sanitizedContent = content
-				.replace(/https?:\/\/[^\s]+/giu, ' ')
-				.replace(/@[\p{L}\p{N}_-]+/giu, ' ')
-				.replace(/[#＃][\p{L}\p{N}_-]+/gu, ' ');
-			const phraseMatches = sanitizedContent.match(/([\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}(?:の[\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}|[\p{Script=Han}\p{Script=Katakana}a-zA-Z0-9_-]{2,10}))/gu) || [];
-			const postCompoundTags = new Set(
-				phraseMatches
-					.map((p) => p.trim().toLowerCase().replace(/^[#＃]/, ''))
-					.filter((tag) => tag.length >= 3 && tag.length <= 30 && !postHashtags.has(tag) && !postWords.has(tag))
-			);
-
-			for (const tag of postCompoundTags) {
-				if (!tagUsers.has(tag)) tagUsers.set(tag, new Set());
-				tagUsers.get(tag).add(userId);
-			}
-		}
-
-		// 判定は「類似度が閾値を超えるか」だけを使う。各成分の上限が閾値以下の
-		// ときは厳密な計算を省いても判定は変わらない。
-		// bigram と判定結果は文字列・ペア単位で再利用する（同じ文字列が
-		// 複数の代表・一覧に繰り返し現れるため）。
-		const bigramCache = new Map();
-		const getBigrams = (s) => {
-			let bigrams = bigramCache.get(s);
-			if (!bigrams) {
-				bigrams = new Map();
-				for (let i = 0; i < s.length - 1; i++) {
-					const bg = s.slice(i, i + 2);
-					bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
-				}
-				bigramCache.set(s, bigrams);
-			}
-			return bigrams;
-		};
-		const similarityCache = new Map();
-		const normalizedTagCache = new Map();
-		const normalizeTagString = (value) => {
-			let normalized = normalizedTagCache.get(value);
-			if (normalized === undefined) {
-				normalized = String(value || '').trim().toLowerCase().replace(/^[#＃]/, '');
-				normalizedTagCache.set(value, normalized);
-			}
-			return normalized;
-		};
-		const isTagSimilarityAboveThreshold = (str1, str2, threshold) => {
-			const s1 = normalizeTagString(str1);
-			const s2 = normalizeTagString(str2);
-			if (s1 === s2) return 1.0 > threshold;
-			if (!s1 || !s2) return false;
-
-			const cacheKey = s1 < s2 ? `${threshold}:${s1}\0${s2}` : `${threshold}:${s2}\0${s1}`;
-			const cached = similarityCache.get(cacheKey);
-			if (cached !== undefined) return cached;
-			const result = computeTagSimilarityAboveThreshold(s1, s2, threshold);
-			similarityCache.set(cacheKey, result);
-			return result;
-		};
-		const computeTagSimilarityAboveThreshold = (s1, s2, threshold) => {
-			const len1 = s1.length;
-			const len2 = s2.length;
-			const maxLen = Math.max(len1, len2);
-			const minLen = Math.min(len1, len2);
-
-			// 長さ比と bigram 類似度の上限がどちらも閾値以下なら、包含・
-			// bigram・編集距離の全成分が閾値を超えないため不一致で確定する。
-			if (minLen / maxLen <= threshold
-				&& (minLen < 2 || (2 * (minLen - 1)) / ((len1 - 1) + (len2 - 1)) <= threshold)) {
-				return false;
-			}
-
-			if ((s1.includes(s2) || s2.includes(s1)) && minLen / maxLen > threshold) return true;
-
-			// 編集距離が閾値を超えるために許される上限。
-			const maxDist = Math.ceil((1 - threshold) * maxLen) - 1;
-
-			if (len1 >= 2 && len2 >= 2) {
-				const bg1 = getBigrams(s1);
-				const bg2 = getBigrams(s2);
-				let intersection = 0;
-				for (const [bg, count1] of bg1.entries()) {
-					if (bg2.has(bg)) intersection += Math.min(count1, bg2.get(bg));
-				}
-				if ((2 * intersection) / ((len1 - 1) + (len2 - 1)) > threshold) return true;
-				// 編集距離が maxDist 以下なら、短い方の bigram は少なくとも
-				// (minLen - 1) - 2 * maxDist 個が相手にも現れる。それ未満なら
-				// 編集距離でも閾値を超えないため、距離計算を省ける。
-				if (intersection < (minLen - 1) - 2 * maxDist) return false;
-			}
-
-			if (1 - Math.abs(len1 - len2) / maxLen > threshold) {
-				// 行の最小値が上限を超えた時点で、最終的な距離も超えるため打ち切る。
-				if (maxDist >= 0) {
-					const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
-					for (let i = 0; i <= len1; i++) d[i][0] = i;
-					for (let j = 0; j <= len2; j++) d[0][j] = j;
-					let withinBound = true;
-					for (let i = 1; i <= len1; i++) {
-						let rowMin = Infinity;
-						for (let j = 1; j <= len2; j++) {
-							const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-							d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-							if (d[i][j] < rowMin) rowMin = d[i][j];
-						}
-						if (rowMin > maxDist) { withinBound = false; break; }
-					}
-					if (withinBound && 1 - d[len1][len2] / maxLen > threshold) return true;
-				}
-			}
-
-			return false;
-		};
-
-		const mapToMergedSortedList = (userMap, threshold = 0.75, displayNames = null) => {
-			const sorted = Array.from(userMap.entries())
-				.sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0], 'ja'));
-
-			const clusters = [];
-			const clusterNormLens = [];
-			for (const [tag, users] of sorted) {
-				const tagNormLen = normalizeTagString(tag).length;
-				let merged = false;
-				for (let clusterIndex = 0; clusterIndex < clusters.length; clusterIndex++) {
-					const cluster = clusters[clusterIndex];
-					const isBothHashtags = cluster.representative.startsWith('#') && tag.startsWith('#');
-					const isBothNonHashtags = !cluster.representative.startsWith('#') && !tag.startsWith('#');
-					if (isBothHashtags || isBothNonHashtags) {
-						// 長さの上限で類似度が閾値を超えないペアは判定を省く（結果は変わらない）。
-						const repNormLen = clusterNormLens[clusterIndex];
-						const minLen = Math.min(repNormLen, tagNormLen);
-						const maxLen = Math.max(repNormLen, tagNormLen);
-						if (minLen / maxLen <= threshold
-							&& (minLen < 2 || (2 * (minLen - 1)) / ((repNormLen - 1) + (tagNormLen - 1)) <= threshold)) {
-							continue;
-						}
-						if (isTagSimilarityAboveThreshold(cluster.representative, tag, threshold)) {
-							for (const u of users) cluster.users.add(u);
-							merged = true;
-							break;
-						}
-					}
-				}
-				if (!merged) {
-					clusters.push({ representative: tag, users: new Set(users) });
-					clusterNormLens.push(tagNormLen);
-				}
-			}
-
-			return clusters
-				.sort((a, b) => b.users.size - a.users.size || a.representative.localeCompare(b.representative, 'ja'))
-				.slice(0, normalizedLimit)
-				.map((c) => ({
-					tag_name: displayNames?.get(c.representative) || c.representative,
-					occurrence_count: c.users.size,
-				}));
-		};
-
-		const hashtagDisplayNames = new Map();
-		for (const [fullTag, forms] of hashtagForms) {
-			let bestForm = null;
-			let bestCount = -1;
-			for (const [form, count] of forms) {
-				if (count > bestCount) { bestForm = form; bestCount = count; }
-			}
-			if (bestForm) hashtagDisplayNames.set(fullTag, bestForm);
-		}
-
-		const hashtagsList = mapToMergedSortedList(hashtagUsers, 0.75, hashtagDisplayNames);
-		const wordsList = mapToMergedSortedList(wordUsers);
-		const tagsList = mapToMergedSortedList(tagUsers);
-
-		const type = typeof options === 'string' ? options : options?.type;
-		if (type === 'hashtags') return hashtagsList;
-		if (type === 'words') return wordsList;
-		if (type === 'tags') return tagsList.length > 0 ? tagsList : wordsList;
-
-		const mergedUsers = new Map();
-		for (const [k, set] of hashtagUsers) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
-		}
-		for (const [k, set] of wordUsers) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
-		}
-		for (const [k, set] of tagUsers) {
-			if (!mergedUsers.has(k)) mergedUsers.set(k, new Set());
-			for (const u of set) mergedUsers.get(k).add(u);
-		}
-		const trendsList = mapToMergedSortedList(mergedUsers, 0.75, hashtagDisplayNames);
-
-		if (options?.summary || options?.detailed) {
-			return {
-				trends: trendsList,
-				hashtags: hashtagsList,
-				tags: tagsList.length > 0 ? tagsList : wordsList,
-				words: wordsList,
-			};
-		}
-
-		return trendsList;
+				: (typeof row.tags === 'string' ? parseJsonSafe(row.tags, []) : []),
+		})), limit, options);
 	}
 
 	async getPostCount(userId) {

@@ -7,6 +7,10 @@ const { findMuterIds } = require('../../utils/muteRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
 
 const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
+// 購読集合の上限。表示中ポストの購読（500件）と同じ水準で、
+// 1接続・1ユーザーが積める購読先を区切る。
+const MAX_TIMELINE_STREAMS_PER_SOCKET = 500;
+const MAX_SPACE_SUBSCRIPTIONS_PER_USER = 500;
 
 function getBlockedUserIds(user) {
   return new Set(
@@ -332,7 +336,9 @@ class ConnectionManager {
     if (!this.spaceSubscriptionsByUser.has(normalizedUserId)) {
       this.spaceSubscriptionsByUser.set(normalizedUserId, new Set());
     }
-    this.spaceSubscriptionsByUser.get(normalizedUserId).add(String(spaceId));
+    const subscribed = this.spaceSubscriptionsByUser.get(normalizedUserId);
+    if (!subscribed.has(String(spaceId)) && subscribed.size >= MAX_SPACE_SUBSCRIPTIONS_PER_USER) return;
+    subscribed.add(String(spaceId));
   }
 
   unsubscribeFromSpace(userId, spaceId) {
@@ -632,6 +638,7 @@ class ConnectionManager {
     }
     const streams = this.timelineStreamsBySocket.get(socket);
     if (streams.has(stream)) return;
+    if (streams.size >= MAX_TIMELINE_STREAMS_PER_SOCKET) return;
     streams.add(stream);
     if (!this.socketsByTimelineStream.has(stream)) {
       this.socketsByTimelineStream.set(stream, new Set());
