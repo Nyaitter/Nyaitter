@@ -309,7 +309,8 @@ function csrfProtection(req, res, next) {
     return next();
   }
   const cookies = parseCookies(req);
-  const hasBrowserSession = Boolean(cookies.nyaitter_session || cookies.nyaitter_accounts);
+  // extractToken が受け付ける Cookie はすべて対象にする。
+  const hasBrowserSession = Boolean(cookies.nyaitter_session || cookies.session || cookies.nyaitter_accounts);
   if (!hasBrowserSession) return next();
 
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();

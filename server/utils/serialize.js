@@ -16,7 +16,7 @@ const { extractViewContent } = require('./viewContent');
 const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { isMuting } = require('./muteRelationship');
-const { publicSettings } = require('./protectedStatus');
+const { publicSettings, publicProfileSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges } = require('./groupBadgeDisplay');
 const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
@@ -416,7 +416,9 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		icon_data: user.icon_data || null,
 		icon_available: Boolean(user.icon_data),
 		header_image: user.header_image || null,
-		settings: { ...publicSettings(user.settings || {}), ...(isSelf ? ownDisplaySettingsForUser(user) : {}) },
+		settings: isSelf
+			? { ...publicSettings(user.settings || {}), ...ownDisplaySettingsForUser(user) }
+			: publicProfileSettings(user.settings || {}),
 		display_ranks: publicDisplayRanks(user),
 		block: isSelf ? (Array.isArray(user.block) ? user.block : []) : [],
 		mute: isSelf ? await mutePromise : [],
@@ -430,9 +432,10 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		freeze: user.freeze || null,
 		shadow: !!user.shadow,
 		lock: !!(user.settings && user.settings.lock),
-		follow,
-		like,
-		star,
+		// 一覧の公開範囲はプロフィールの各項目と同じ設定で決める。
+		follow: isSelf || user.settings?.show_follow ? follow : [],
+		like: isSelf || user.settings?.show_like ? like : [],
+		star: isSelf || user.settings?.show_star ? star : [],
 		pin,
 		group_badges: groupBadges || [],
 		post_group_badges: postGroupBadges({ group_badges: groupBadges || [], settings: user.settings }),
