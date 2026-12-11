@@ -26,6 +26,7 @@ class GithubAuthProvider extends OAuth2ProviderBase {
     try {
       const response = await fetch(this.userinfoUrl, {
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
       });
       if (response.ok) user = await response.json().catch(() => null);
     } catch (_) {
@@ -45,6 +46,7 @@ class GithubAuthProvider extends OAuth2ProviderBase {
     try {
       const response = await fetch('https://api.github.com/user/emails', {
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
       });
       if (response.ok) {
         const list = await response.json().catch(() => null);

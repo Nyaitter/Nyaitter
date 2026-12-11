@@ -152,6 +152,7 @@ class WhatsAppCodeService {
           ],
         },
       }),
+      signal: AbortSignal.timeout(10000),
     });
 
     if (!response.ok) {

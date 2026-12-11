@@ -210,6 +210,11 @@ class EmailService {
 
         socket.on('data', (chunk) => {
           buffer += chunk.toString();
+          if (Buffer.byteLength(buffer, 'utf8') > 64 * 1024) {
+            socket.destroy();
+            reject(new Error('SMTP reply too large'));
+            return;
+          }
           const lines = buffer.split('\r\n');
           buffer = lines.pop(); // keep partial line
 

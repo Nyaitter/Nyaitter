@@ -81,13 +81,10 @@ function decodeHtmlEntities(str) {
  */
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
+  // 本文の読み取りまで含めて打ち切るため、タイマーは消さない。
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
-    return res;
-  } finally {
-    clearTimeout(timeoutId);
-  }
+  timeoutId.unref?.();
+  return fetch(url, { ...options, signal: controller.signal });
 }
 
 /**

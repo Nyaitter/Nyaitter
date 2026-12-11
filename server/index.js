@@ -51,6 +51,7 @@ const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, getC
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 const { rejectExcessiveOffset } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
+const ByteBoundedCache = require('./utils/byteBoundedCache');
 const { createWsUpgradeRateLimiter } = require('./utils/wsUpgradeRateLimit');
 const { filterViewablePosts, canViewPost } = require('./utils/postVisibility');
 const ConnectionManager = require('./services/realtime/ConnectionManager');
@@ -153,10 +154,28 @@ const userFilesStaticOptions = {
 // avatar-heavy pages do not download multi-megabyte originals. Anything
 // that is not a resizable still image (GIF/SVG/small/animated) falls
 // through to the static handler and is served exactly as before.
-const iconUploadVariantCache = new Map();
-let iconUploadVariantBytes = 0;
-const ICON_UPLOAD_CACHE_LIMIT = 24 * 1024 * 1024;
+const iconUploadVariantCache = new ByteBoundedCache({ maxBytes: 24 * 1024 * 1024 });
+const pendingIconUploadVariants = new Map();
 const ICON_UPLOAD_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif' };
+
+async function buildIconUploadVariant(filePath, contentType) {
+    const buffer = await fs.promises.readFile(filePath);
+    const sharp = require('sharp');
+    const metadata = await sharp(buffer).metadata();
+    if (!metadata.width || !metadata.height) return null;
+    if (metadata.width <= 512 && metadata.height <= 512) return null;
+    if ((metadata.pages || 1) > 1) return null;
+    let pipeline = sharp(buffer).resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true });
+    if (contentType === 'image/jpeg') pipeline = pipeline.jpeg({ quality: 85 });
+    else if (contentType === 'image/webp') pipeline = pipeline.webp({ quality: 85 });
+    else if (contentType === 'image/avif') pipeline = pipeline.avif({ quality: 70 });
+    const variant = await pipeline.toBuffer();
+    if (!variant || variant.length >= buffer.length) return null;
+    return {
+        buffer: variant,
+        etag: `"iconup-${require('crypto').createHash('sha256').update(variant).digest('hex').slice(0, 24)}"`,
+    };
+}
 
 async function resizedIconUpload(req, res, next) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
@@ -172,30 +191,20 @@ async function resizedIconUpload(req, res, next) {
         const cacheKey = `${rel}|${stat.size}|${Math.round(stat.mtimeMs)}`;
         let entry = iconUploadVariantCache.get(cacheKey);
         if (!entry) {
-            const buffer = await fs.promises.readFile(filePath);
-            const sharp = require('sharp');
-            const metadata = await sharp(buffer).metadata();
-            if (!metadata.width || !metadata.height) return next();
-            if (metadata.width <= 512 && metadata.height <= 512) return next();
-            if ((metadata.pages || 1) > 1) return next();
-            let pipeline = sharp(buffer).resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true });
-            if (contentType === 'image/jpeg') pipeline = pipeline.jpeg({ quality: 85 });
-            else if (contentType === 'image/webp') pipeline = pipeline.webp({ quality: 85 });
-            else if (contentType === 'image/avif') pipeline = pipeline.avif({ quality: 70 });
-            const variant = await pipeline.toBuffer();
-            if (!variant || variant.length >= buffer.length) return next();
-            entry = {
-                buffer: variant,
-                etag: `"iconup-${require('crypto').createHash('sha256').update(variant).digest('hex').slice(0, 24)}"`,
-            };
-            iconUploadVariantCache.set(cacheKey, entry);
-            iconUploadVariantBytes += variant.length;
-            while (iconUploadVariantBytes > ICON_UPLOAD_CACHE_LIMIT && iconUploadVariantCache.size > 1) {
-                const oldestKey = iconUploadVariantCache.keys().next().value;
-                const oldest = iconUploadVariantCache.get(oldestKey);
-                iconUploadVariantCache.delete(oldestKey);
-                if (oldest) iconUploadVariantBytes -= oldest.buffer.length;
+            // 同じアイコンへの同時要求で生成を重ねない。
+            let pending = pendingIconUploadVariants.get(cacheKey);
+            if (!pending) {
+                pending = buildIconUploadVariant(filePath, contentType);
+                pendingIconUploadVariants.set(cacheKey, pending);
+                pending.finally(() => {
+                    if (pendingIconUploadVariants.get(cacheKey) === pending) {
+                        pendingIconUploadVariants.delete(cacheKey);
+                    }
+                }).catch(() => {});
             }
+            entry = await pending;
+            if (!entry) return next();
+            iconUploadVariantCache.set(cacheKey, entry);
         }
         const etag = entry.etag;
         res.setHeader('Cache-Control', 'public, max-age=86400');

@@ -83,38 +83,90 @@ function simpleSubstringCandidate(word) {
 // 小文字化済みテキストの全文字の前に 0 を挟んだ形へ trigram 索引を張ると、
 // 1〜2文字の語も「0ね0こ0」のようなパターンで候補を引ける。一致する行は
 // この形にも必ず一致するため、厳密条件と組み合わせれば結果は変わらない。
-// 記号や絵文字は trigram の語を区切ってしまうため対象にしない。
-// 小文字化が ASCII の範囲で閉じる語だけに限る。
+// 記号や絵文字はそのままでは trigram の語を区切ってしまうため、
+// nyaitter_search_spaced が対象の記号を z と16進数と z の並びに置き換える。
+// 対象範囲はマイグレーション084の関数と一致させる。範囲内の文字と
+// 数字は置き換えの対象に含めない。小文字化が ASCII の範囲で閉じる
+// 文字だけに限る。
+const SPACED_SYMBOL_RANGES = [
+	[0x00a1, 0x00a9], [0x00ab, 0x00b1], [0x00b4, 0x00b4], [0x00b6, 0x00b8],
+	[0x00bb, 0x00bb], [0x00bf, 0x00bf], [0x00d7, 0x00d7], [0x00f7, 0x00f7], [0x0300, 0x036f],
+	[0x2000, 0x205f], [0x2190, 0x245f], [0x2500, 0x2775], [0x2794, 0x2bff],
+	[0x3000, 0x3004], [0x3008, 0x3020], [0x302e, 0x3030], [0x303d, 0x303f],
+	[0xfe00, 0xfe0f], [0xfe30, 0xfe6f], [0xff01, 0xff0f], [0xff1a, 0xff20],
+	[0xff3b, 0xff40], [0xff5b, 0xff65], [0x1f000, 0x1f0ff], [0x1f10d, 0x1faff],
+];
+
 function spacedSearchPattern(word) {
 	if (typeof word !== 'string') return null;
 	const chars = [...word];
 	if (chars.length < 1 || chars.length > 2) return null;
+	const tokens = [];
 	for (const ch of chars) {
-		if (!/^[\p{L}\p{N}]$/u.test(ch)) return null;
-		const lower = ch.toLowerCase();
-		if (lower !== ch && !/^[A-Z]$/.test(ch)) return null;
+		if (/^[\p{L}\p{N}]$/u.test(ch)) {
+			const lower = ch.toLowerCase();
+			if (lower !== ch && !/^[A-Z]$/.test(ch)) return null;
+			tokens.push(`0${escapeLikePattern(lower)}`);
+			continue;
+		}
+		const cp = ch.codePointAt(0);
+		if (ch.toLowerCase() !== ch) return null;
+		if (!SPACED_SYMBOL_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi)) return null;
+		tokens.push(`0z${cp.toString(16)}z`);
 	}
-	return `%${chars.map((ch) => `0${escapeLikePattern(ch.toLowerCase())}`).join('')}0%`;
+	return `%${tokens.join('')}0%`;
 }
 
 function spacedSearchExpr(alias = '') {
-	return `regexp_replace(COALESCE(${alias}view_content_lower, '') || chr(1) || COALESCE(${alias}tags_search_text_lower, ''), '([\\s\\S])', '0\\1', 'g') || '0'`;
+	return `nyaitter_search_spaced(COALESCE(${alias}view_content_lower, '') || chr(1) || COALESCE(${alias}tags_search_text_lower, ''))`;
 }
 
-// 詳細検索の候補確認に足す、2文字以下の語の候補条件。OR を含む検索では
-// 語ごとの一致が必須でないため足さない。
+// 詳細検索の候補確認に足す候補条件。OR のない検索では2文字以下の語ごとに
+// 足す。OR を含む検索では、まとまりごとに候補条件を作り OR でつなぐ。
+// まとまりの中に2文字以下の語があればその候補条件、なければ3文字以上の
+// 語のパターン照合が候補条件になる。どちらの形も、そのまとまりに一致する
+// 行では必ず成り立つため、全体の候補条件として足しても結果は変わらない。
+// 候補条件を作れないまとまりがある検索では足さない。
 function spacedSearchClauses(searchFilters, alias, values) {
 	const tokens = searchFilters?.tokens || [];
-	if (tokens.some((token) => token.type === 'or')) return [];
-	const clauses = [];
+	const groups = [[]];
 	for (const token of tokens) {
-		if (token.type !== 'text' || token.negative) continue;
-		const pattern = spacedSearchPattern(token.value);
-		if (!pattern) continue;
-		values.push(pattern);
-		clauses.push(`${spacedSearchExpr(alias)} LIKE $${values.length}`);
+		if (token.type === 'or') { groups.push([]); continue; }
+		groups[groups.length - 1].push(token);
 	}
-	return clauses;
+	const effectiveGroups = groups.filter((group) => group.length > 0);
+	if (effectiveGroups.length <= 1) {
+		const clauses = [];
+		for (const token of tokens) {
+			if (token.type !== 'text' || token.negative) continue;
+			const pattern = spacedSearchPattern(token.value);
+			if (!pattern) continue;
+			values.push(pattern);
+			clauses.push(`${spacedSearchExpr(alias)} LIKE $${values.length}`);
+		}
+		return clauses;
+	}
+	const groupClauses = [];
+	for (const group of effectiveGroups) {
+		const patterns = group
+			.filter((token) => token.type === 'text' && !token.negative)
+			.map((token) => spacedSearchPattern(token.value))
+			.filter(Boolean);
+		if (patterns.length > 0) {
+			const parts = patterns.map((pattern) => {
+				values.push(pattern);
+				return `${spacedSearchExpr(alias)} LIKE $${values.length}`;
+			});
+			groupClauses.push(parts.length === 1 ? parts[0] : `(${parts.join(' AND ')})`);
+			continue;
+		}
+		const longToken = group.find((token) => token.type === 'text' && !token.negative
+			&& /[\p{L}\p{N}]{3}/u.test(token.value) && !token.value.includes('\u0001'));
+		if (!longToken) return [];
+		values.push(`%${escapeLikePattern(longToken.value.toLowerCase())}%`);
+		groupClauses.push(`(${alias}view_content ILIKE $${values.length} OR ${alias}tags_search_text ILIKE $${values.length})`);
+	}
+	return [`(${groupClauses.join(' OR ')})`];
 }
 
 // 検索プランの勝敗は語と取得の深さで決まる。カーソルやオフセットの
@@ -123,6 +175,13 @@ function searchDepthBucket(depth) {
 	if (depth <= 100) return 's';
 	if (depth <= 3000) return 'm';
 	return 'l';
+}
+
+// 深い取得で順序走査がこの時間までに終わらなければ、候補確認の方が
+// 速い見込みが高い。順序走査を止めて候補確認との競合をなくす。
+// 候補確認も失敗した場合は順序走査を単独でやり直す。
+function searchOrderedBudgetMs(depth) {
+	return depth > 100 ? 120 : 0;
 }
 
 function parseJsonSafe(value, fallback = null) {
@@ -3907,7 +3966,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidate = buildGroup('pattern');
 		const ordered = buildGroup('position');
 		const planKey = `group\n${Number(userId)}\n${searchFilters ? JSON.stringify(searchFilters.tokens) : normalizedQuery}\n${searchDepthBucket(effectiveOffset + safeLimit)}`;
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey);
+		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, effectiveOffset + safeLimit);
 		const selectedRows = rows.slice(0, safeLimit);
 		const ids = selectedRows.map((row) => Number(row.id));
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
@@ -6950,7 +7009,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 始めない。どちらも制限時間を超えたら従来の再実行に落とす。
 	// 採用結果は条件と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
-	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null) {
+	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null, depth = 0) {
 		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
@@ -6961,10 +7020,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
+				cancelAfterMs: searchOrderedBudgetMs(depth),
 				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '5000ms'",
 			},
 			{
-				mode: 'candidate', sql, values, early: false,
+				mode: 'candidate', sql, values, early: false, startDelayMs: 8,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '5000ms'",
 			},
 		];
@@ -6992,7 +7052,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
 				return this._runAdvancedSearchQueryFallback(sql, values);
 			}
+			const orderedFailure = failures.find((failure) => failure.mode === 'ordered');
 			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
+			if (orderedFailure?.budgetCancelled || candidateFailure?.error?.code === '42883') {
+				const spec = specs[0];
+				const rows = await this._withTransaction(async (client) => {
+					await client.query(spec.settings.replace(/^BEGIN; /, '').replace("'5000ms'", "'10000ms'"));
+					const result = await client.query(spec.sql, spec.values);
+					return result.rows;
+				});
+				remember('ordered');
+				return rows;
+			}
 			throw (candidateFailure || failures[0] || error).error || error;
 		}
 	}
@@ -7015,8 +7086,9 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 複数のプランを実行し、先に終わった結果を返す。early のプランを先に
-	// 始め、短時間で終わらなければ残りも始める。負けた方は接続を保持した
-	// まま打ち切りを送るため、打ち切りが別のクエリに当たることはない。
+	// 始め、残りは startDelayMs だけ遅らせて始める。先に始めたプランが失敗したら
+	// 残りをすぐ始める。負けた方は接続を保持したまま打ち切りを送るため、
+	// 打ち切りが別のクエリに当たることはない。
 	async _raceSearchPlans(specs, earlyDelayMs = 8) {
 		try {
 			await Promise.all(specs.map(async (spec) => {
@@ -7046,52 +7118,67 @@ class PostgresAdapter extends DatabaseAdapter {
 				throw error;
 			}
 		})();
-		const attempts = specs.map((spec) => ({ ...spec, promise: null }));
-		const settle = (attempt) => {
+		const attempts = specs.map((spec) => ({
+			...spec,
+			promise: null,
+			started: false,
+			done: false,
+			timer: null,
+			startDelayMs: spec.startDelayMs ?? (spec.early ? 0 : earlyDelayMs),
+		}));
+		const startAttempt = (attempt) => {
+			if (attempt.started || attempt.done) return;
+			attempt.started = true;
+			if (attempt.timer) clearTimeout(attempt.timer);
+			if (attempt.cancelAfterMs > 0) {
+				attempt.cancelTimer = setTimeout(() => {
+					attempt.budgetCancelled = true;
+					if (attempt.client.processID) {
+						this.pool.query('SELECT pg_cancel_backend($1)', [attempt.client.processID])
+							.catch(() => {});
+					}
+				}, attempt.cancelAfterMs);
+			}
+			attempt.promise = run(attempt);
 			attempt.settled = attempt.promise.then(
-				(result) => { attempt.done = true; return { ok: true, mode: attempt.mode, rows: result.rows }; },
-				(error) => { attempt.done = true; return { ok: false, mode: attempt.mode, error }; },
+				(result) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: true, mode: attempt.mode, rows: result.rows }; },
+				(error) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: false, mode: attempt.mode, error, budgetCancelled: Boolean(attempt.budgetCancelled) }; },
 			);
-			return attempt.settled;
 		};
 		const releaseAll = () => {
-			for (const attempt of attempts) attempt.client.release();
+			for (const attempt of attempts) {
+				if (attempt.timer) clearTimeout(attempt.timer);
+				if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer);
+				attempt.client.release();
+			}
 		};
-		const earlyAttempts = attempts.filter((attempt) => attempt.early);
-		for (const attempt of earlyAttempts) {
-			attempt.promise = run(attempt);
-			settle(attempt);
+		const raceStartedAt = Date.now();
+		for (const attempt of attempts) {
+			if (attempt.startDelayMs <= 0) startAttempt(attempt);
+			else attempt.timer = setTimeout(() => startAttempt(attempt), attempt.startDelayMs);
 		}
 		let first = null;
 		const failures = [];
-		if (earlyAttempts.length < attempts.length) {
-			const early = await Promise.race([
-				...earlyAttempts.map((attempt) => attempt.settled),
-				new Promise((resolve) => setTimeout(() => resolve(null), earlyDelayMs)),
-			]);
-			if (early?.ok) {
-				first = early;
-			} else if (early) {
-				failures.push(early);
+		while (!first) {
+			const pending = attempts.filter((attempt) => attempt.started && !attempt.done);
+			const waiting = attempts.filter((attempt) => !attempt.started && !attempt.done);
+			if (pending.length === 0 && waiting.length === 0) break;
+			const racers = pending.map((attempt) => attempt.settled);
+			let timer = null;
+			if (waiting.length > 0) {
+				const nextDelay = Math.max(0, Math.min(...waiting.map((attempt) => attempt.startDelayMs)) - (Date.now() - raceStartedAt));
+				racers.push(new Promise((resolve) => {
+					timer = setTimeout(() => resolve(null), nextDelay);
+				}));
 			}
-		}
-		if (!first) {
-			for (const attempt of attempts) {
-				if (!attempt.promise) {
-					attempt.promise = run(attempt);
-					settle(attempt);
-				}
-			}
-			const pending = new Map(
-				attempts
-					.filter((attempt) => !failures.some((failure) => failure.mode === attempt.mode))
-					.map((attempt) => [attempt.mode, attempt.settled]),
-			);
-			while (pending.size > 0 && !first) {
-				const settled = await Promise.race(pending.values());
-				pending.delete(settled.mode);
-				if (settled.ok) first = settled;
-				else failures.push(settled);
+			const settled = await Promise.race(racers);
+			if (timer) clearTimeout(timer);
+			if (!settled) continue;
+			if (settled.ok) {
+				first = settled;
+			} else {
+				failures.push(settled);
+				for (const attempt of waiting) startAttempt(attempt);
 			}
 		}
 		if (!first) {
@@ -7104,7 +7191,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		winner.client.release();
 		for (const loser of attempts) {
 			if (loser.mode === first.mode) continue;
-			if (!loser.promise || loser.done) {
+			if (loser.timer) clearTimeout(loser.timer);
+			if (loser.cancelTimer) clearTimeout(loser.cancelTimer);
+			if (!loser.started || loser.done) {
+				loser.done = true;
 				loser.client.release();
 				continue;
 			}
@@ -7132,7 +7222,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 加える。2文字以下の語は文字間に 0 を挟んだ形の候補確認と競走させる。
 	// 採用結果は語と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
-	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null) {
+	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
@@ -7177,7 +7267,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		if (candidate?.mode === 'spaced') {
 			// 短い語の通常プランは候補確認にならないため競走に加えない。
-			return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered);
+			return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth);
 		}
 		let plan;
 		try {
@@ -7198,25 +7288,34 @@ class PostgresAdapter extends DatabaseAdapter {
 				return runPlain();
 			}
 		}
-		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered);
+		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth);
 	}
 
-	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered) {
+	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth = 0) {
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
+				cancelAfterMs: searchOrderedBudgetMs(depth),
 				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
 			},
 		];
 		if (candidate?.mode !== 'spaced') {
-			specs.push({ mode: 'plain', sql, values, settings: null, early: false });
+			specs.push({
+				mode: 'plain', sql, values, early: false,
+				settings: "BEGIN; SET LOCAL statement_timeout = '1000ms'",
+				// 部分文字列の候補確認がある場合は、そちらが終わらない
+				// ときだけ通常プランを始める。
+				startDelayMs: 8 + (candidate ? (depth > 100 ? 200 : 50) : 0),
+			});
 		}
 		if (candidate) {
 			specs.push({
 				mode: candidate.mode, sql: candidate.sql, values: candidate.values,
-				// 部分文字列は順序走査と同時に始め、短い語の候補確認は
-				// 順序走査がすぐ終わる場合に始めない。
-				early: candidate.mode === 'substring',
+				early: false,
+				// 部分文字列の候補が膨らむ語では、候補確認自体が他の
+				// プランを遅くするため、予算内に終わらなければ止める。
+				cancelAfterMs: candidate.mode === 'substring' ? (depth > 100 ? 160 : 120) : 0,
+				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
 			});
 		}
@@ -7233,6 +7332,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			if (error?.connectFailed) return runPlain();
 			const failures = error?.failures || [];
+			if (failures.some((failure) => failure.mode === 'ordered' && failure.budgetCancelled)) {
+				const rows = await runOrdered(10000);
+				remember('ordered', 10000);
+				return rows;
+			}
 			const plainFailure = failures.find((failure) => failure.mode === 'plain');
 			throw (plainFailure || failures[0] || error).error || error;
 		}
@@ -7287,7 +7391,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidate = buildAdvanced('pattern');
 		const ordered = buildAdvanced('position');
 		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey);
+		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
 
 		const hasMore = rows.length > normalizedLimit;
 		const slice = rows.slice(0, normalizedLimit);
@@ -7387,6 +7491,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				orderedValues,
 				candidate,
 				`simple\n${q}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`,
+				normalizedOffset + normalizedLimit,
 			);
 			const hasMore = rows.length > normalizedLimit;
 			const slice = rows.slice(0, normalizedLimit);
@@ -7469,6 +7574,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				orderedValues,
 				candidate,
 				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(need)}`,
+				need,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};
