@@ -7918,10 +7918,11 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 500));
 		const normalizedOffset = Math.max(0, Number(offset) || 0);
-		// 取得範囲が小さい場合は深さ優先の反復走査、大きい場合は再帰 CTE を使う。
-		if (normalizedOffset + normalizedLimit <= 1000) {
-			return this._getThreadReplyPostIdsWalk(parentPostId, normalizedLimit, normalizedOffset);
-		}
+		// 深さ優先の反復走査は取得範囲までの分だけを辿る。深い鎖の
+		// ように1件ずつ問い合わせが続く形では走査を打ち切り、木全体を
+		// 列挙する再帰 CTE に落とす。
+		const walked = await this._getThreadReplyPostIdsWalk(parentPostId, normalizedLimit, normalizedOffset);
+		if (walked) return walked;
 		const { rows } = await this.pool.query(
 			`WITH RECURSIVE reply_tree AS (
 				SELECT id, reply_to, 0 AS depth, ARRAY[id] AS path
@@ -7951,26 +7952,29 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 子リストは親ごとに、走査で要る上限までだけ id 順に取る。
 		// 上限に達した親は、実際に辿り切ったときだけ続きを取り直す。
 		const childCache = new Map();
-		const fetchChildren = async (parentIds) => {
+		let fetchQueries = 0;
+		const fetchChildren = async (parentIds, perParentLimit = want) => {
 			const targets = parentIds.filter((id) => !childCache.has(id));
 			if (targets.length === 0) return;
+			fetchQueries += 1;
 			const { rows } = await this.pool.query(
 				`SELECT a.reply_to, c.id
 				 FROM unnest($1::int[]) AS a(reply_to)
 				 JOIN LATERAL (
 					SELECT id FROM posts WHERE reply_to = a.reply_to ORDER BY id ASC LIMIT $2
 				 ) c ON TRUE`,
-				[targets, want],
+				[targets, perParentLimit],
 			);
-			for (const id of targets) childCache.set(id, { ids: [], complete: true });
+			for (const id of targets) childCache.set(id, { ids: [], complete: true, limitUsed: perParentLimit });
 			for (const row of rows) childCache.get(Number(row.reply_to)).ids.push(Number(row.id));
 			for (const id of targets) {
 				const entry = childCache.get(id);
 				entry.ids.sort((a, b) => a - b);
-				entry.complete = entry.ids.length < want;
+				entry.complete = entry.ids.length < entry.limitUsed;
 			}
 		};
 		const fetchMoreChildren = async (id) => {
+			fetchQueries += 1;
 			const entry = childCache.get(id);
 			const { rows } = await this.pool.query(
 				'SELECT id FROM posts WHERE reply_to = $1 ORDER BY id ASC LIMIT $2 OFFSET $3',
@@ -7981,29 +7985,39 @@ class PostgresAdapter extends DatabaseAdapter {
 			return rows.length;
 		};
 		// 深さ優先の前順走査。子は id 順、祖先と重なる子は辿らない。
-		const visit = async (id, depth, path) => {
-			if (ids.length >= want) return;
-			await fetchChildren([id]);
-			const entry = childCache.get(id);
-			let i = 0;
-			while (true) {
-				while (i < entry.ids.length) {
-					if (ids.length >= want) return;
-					// 辿る可能性のある範囲の兄弟だけ子リストを先読みする。
-					if (i % 64 === 0) await fetchChildren(entry.ids.slice(i, i + 64));
-					const childId = entry.ids[i];
-					i += 1;
-					if (path.has(childId)) continue;
-					ids.push(childId);
-					path.add(childId);
-					await visit(childId, depth + 1, path);
-					path.delete(childId);
-				}
-				if (entry.complete || ids.length >= want) return;
-				if (await fetchMoreChildren(id) === 0) return;
+		// 兄弟の子リストはまとめて先読みし、親ごとの件数を抑える。
+		// 実際に辿る親だけ続きを取り直す。問い合わせの割に進まない
+		// 形は走査を打ち切って呼び出し側の再帰 CTE に任せる。
+		await fetchChildren([rootId]);
+		const path = new Set();
+		const stack = [{ id: rootId, i: 0 }];
+		while (stack.length > 0 && ids.length < want) {
+			// 問い合わせの割に進まない形は深い鎖か細い木で、
+			// 木全体を列挙する再帰 CTE の方が速い。
+			if (fetchQueries > 48 && fetchQueries * 16 > ids.length + 128 && want - ids.length > 128) return null;
+			const frame = stack[stack.length - 1];
+			const entry = childCache.get(frame.id);
+			if (frame.i >= entry.ids.length) {
+				if (!entry.complete && ids.length < want && await fetchMoreChildren(frame.id) > 0) continue;
+				stack.pop();
+				if (frame.id !== rootId) path.delete(frame.id);
+				continue;
 			}
-		};
-		await visit(rootId, 0, new Set());
+			if (frame.i % 4096 === 0) {
+				const chunk = Math.min(4096, want - ids.length);
+				await fetchChildren(entry.ids.slice(frame.i, frame.i + chunk), Math.min(want, 64));
+			}
+			const childId = entry.ids[frame.i];
+			frame.i += 1;
+			if (path.has(childId)) continue;
+			ids.push(childId);
+			if (ids.length >= want) break;
+			path.add(childId);
+			if (!childCache.has(childId)) {
+				await fetchChildren([childId]);
+			}
+			stack.push({ id: childId, i: 0 });
+		}
 		const window = ids.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
 		return {
 			ids: window.slice(0, normalizedLimit),
@@ -8133,10 +8147,15 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getMediaCount(userId) {
+		// search_flags の添付ビットは添付配列が空でないことと等しい。
+		// 候補の ID を部分索引で先に絞り、添付の中身は候補だけを見る。
 		const { rows } = await this.pool.query(
-			`SELECT COUNT(*)::int AS count FROM posts p
-			 WHERE p.user_id = $1
-			   AND p.attachments IS NOT NULL
+			`WITH media_ids AS MATERIALIZED (
+				SELECT id FROM posts WHERE user_id = $1 AND (search_flags & 1) <> 0
+			 )
+			 SELECT COUNT(*)::int AS count FROM media_ids m
+			 JOIN posts p ON p.id = m.id
+			 WHERE p.attachments IS NOT NULL
 			   AND jsonb_typeof(p.attachments) = 'array'
 			   AND EXISTS (
 					SELECT 1 FROM jsonb_array_elements(p.attachments) AS attachment(file)
@@ -8164,6 +8183,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		 FROM posts p
 		 CROSS JOIN LATERAL jsonb_array_elements(p.attachments) WITH ORDINALITY AS attachment(file, position)
 		 WHERE p.user_id = $1
+		   AND (p.search_flags & 1) <> 0
 		   AND p.attachments IS NOT NULL
 		   AND jsonb_typeof(p.attachments) = 'array'
 		   AND jsonb_array_length(p.attachments) > 0`;
@@ -10489,8 +10509,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
 				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL) AS post_count,
-				(SELECT COUNT(*)::int FROM posts p
-					WHERE p.user_id = $1 AND p.group_id IS NULL
+				(WITH media_ids AS MATERIALIZED (
+					SELECT id FROM posts WHERE user_id = $1 AND (search_flags & 1) <> 0
+				 )
+				 SELECT COUNT(*)::int FROM media_ids m
+				 JOIN posts p ON p.id = m.id
+					WHERE p.group_id IS NULL
 						AND p.attachments IS NOT NULL
 						AND jsonb_typeof(p.attachments) = 'array'
 						AND EXISTS (
