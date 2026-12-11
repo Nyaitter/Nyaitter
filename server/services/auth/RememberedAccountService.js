@@ -12,7 +12,12 @@ const rememberedAccountsSecret = process.env.MULTI_ACCOUNT_COOKIE_SECRET
 function getCookieValue(req, name) {
   const escapedName = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const match = String(req.headers.cookie || '').match(new RegExp(`(?:^|;\\s*)${escapedName}=([^;]*)`));
-  return match ? decodeURIComponent(match[1]) : null;
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch (_) {
+    return match[1];
+  }
 }
 
 function signRememberedAccounts(payload) {

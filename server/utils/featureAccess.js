@@ -26,7 +26,13 @@ function hasFeatureAccess(policy, rank, features) {
 
 function requestFeatures(req, apiEndpoint = '/') {
   if (['GET', 'HEAD', 'OPTIONS'].includes(String(req.method).toUpperCase())) return [];
-  let path = decodeURIComponent(String(req.originalUrl || req.url || '').split('?')[0]).toLowerCase();
+  const rawPath = String(req.originalUrl || req.url || '').split('?')[0];
+  let path;
+  try {
+    path = decodeURIComponent(rawPath).toLowerCase();
+  } catch (_) {
+    path = rawPath.toLowerCase();
+  }
   const prefix = apiEndpoint.replace(/\/$/, '').toLowerCase();
   if (prefix && (path === prefix || path.startsWith(prefix + '/'))) path = path.slice(prefix.length);
   path = path.replace(/^\/api(?=\/|$)/, '');
