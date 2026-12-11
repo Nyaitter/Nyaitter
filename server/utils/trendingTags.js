@@ -351,35 +351,11 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 			return value;
 		};
 		if (useIndex) {
-			// bigram の出現頻度。候補を引くときは珍しい bigram から引く。
-			const bigramFreq = [new Map(), new Map()];
-			for (const item of items) {
-				const freq = bigramFreq[item.info.isHashtag ? 1 : 0];
-				for (const bigram of item.info.distinctBigrams) {
-					freq.set(bigram, (freq.get(bigram) || 0) + 1);
-				}
-			}
-			const freqs = [];
+			let needsProbeOrder = false;
 			for (const item of items) {
 				const info = item.info;
 				const distinct = info.distinctBigrams;
-				const freq = bigramFreq[info.isHashtag ? 1 : 0];
-				const probes = distinct.slice();
-				freqs.length = distinct.length;
-				for (let i = 0; i < distinct.length; i++) freqs[i] = freq.get(distinct[i]) || 0;
-				for (let i = 1; i < probes.length; i++) {
-					const bigram = probes[i];
-					const f = freqs[i];
-					let j = i - 1;
-					while (j >= 0 && (freqs[j] > f || (freqs[j] === f && probes[j] > bigram))) {
-						probes[j + 1] = probes[j];
-						freqs[j + 1] = freqs[j];
-						j--;
-					}
-					probes[j + 1] = bigram;
-					freqs[j + 1] = f;
-				}
-				item.probes = probes;
+				item.probes = distinct;
 				// 類似なら、重複を除いた bigram も一定数以上を共有する。
 				// その数から逆算すると、珍しい順に並べた先頭のいくつかは
 				// 必ず相手と重なるため、引くのはその分だけでよい。
@@ -393,6 +369,40 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				}
 				const need = boundMin - (info.bigrams.length - distinct.length);
 				item.probeCount = need <= 1 ? distinct.length : Math.max(1, distinct.length - need + 1);
+				if (item.probeCount < distinct.length) needsProbeOrder = true;
+			}
+			// 一部だけ引く項目がある場合だけ、珍しい bigram から引く順に並べる。
+			// 全部引く項目は順序によらない。
+			if (needsProbeOrder) {
+				const bigramFreq = [new Map(), new Map()];
+				for (const item of items) {
+					const freq = bigramFreq[item.info.isHashtag ? 1 : 0];
+					for (const bigram of item.info.distinctBigrams) {
+						freq.set(bigram, (freq.get(bigram) || 0) + 1);
+					}
+				}
+				const freqs = [];
+				for (const item of items) {
+					const distinct = item.info.distinctBigrams;
+					if (item.probeCount >= distinct.length) continue;
+					const freq = bigramFreq[item.info.isHashtag ? 1 : 0];
+					const probes = distinct.slice();
+					freqs.length = distinct.length;
+					for (let i = 0; i < distinct.length; i++) freqs[i] = freq.get(distinct[i]) || 0;
+					for (let i = 1; i < probes.length; i++) {
+						const bigram = probes[i];
+						const f = freqs[i];
+						let j = i - 1;
+						while (j >= 0 && (freqs[j] > f || (freqs[j] === f && probes[j] > bigram))) {
+							probes[j + 1] = probes[j];
+							freqs[j + 1] = freqs[j];
+							j--;
+						}
+						probes[j + 1] = bigram;
+						freqs[j + 1] = f;
+					}
+					item.probes = probes;
+				}
 			}
 		}
 		const clusterInfos = [];
@@ -429,7 +439,8 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				for (let i = 0; i < item.probeCount; i++) {
 					const entries = bigramIndexes[side].get(item.probes[i]);
 					if (!entries) continue;
-					for (const clusterIndex of entries) {
+					for (let e = 0; e < entries.length; e++) {
+						const clusterIndex = entries[e];
 						if (seenStamp[clusterIndex] !== mark) {
 							seenStamp[clusterIndex] = mark;
 							probeHits[clusterIndex] = 1;
@@ -445,9 +456,12 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				const excess = info.bigrams.length - distinct.length;
 				const unprobed = distinct.length - item.probeCount;
 				let candidateCount = 0;
-				for (const clusterIndex of touched) {
+				for (let t = 0; t < touched.length; t++) {
+					const clusterIndex = touched[t];
 					const repLen = clusterLens[clusterIndex];
-					if (lengthBlocked(tables, info.len, repLen)) continue;
+					let blocked = tables.blocked[repLen];
+					if (blocked === undefined) blocked = lengthBlocked(tables, info.len, repLen);
+					if (blocked) continue;
 					let needPair = tables.need[repLen];
 					if (needPair === undefined) {
 						needPair = minShared(repLen, info.len);
@@ -471,13 +485,18 @@ function buildTrendingTags(rows, limit = 10, options = {}) {
 				if (cluster.info.isHashtag !== info.isHashtag) continue;
 				if (lengthBlocked(tables, info.len, cluster.info.len)) continue;
 				if (isSimilarAboveThreshold(cluster.info, info, threshold)) {
+					if (cluster.borrowedUsers) {
+						cluster.users = new Set(cluster.users);
+						cluster.borrowedUsers = false;
+					}
 					for (const u of item.users) cluster.users.add(u);
 					merged = true;
 					break;
 				}
 			}
 			if (!merged) {
-				clusters.push({ representative: item.tag, info, users: new Set(item.users) });
+				// 利用者の集合は他の一覧と共有されるため、合流するまでは写さない。
+				clusters.push({ representative: item.tag, info, users: item.users, borrowedUsers: true });
 				clusterInfos.push(info);
 				clusterLens.push(info.len);
 				if (useIndex) addToIndex(clusters.length - 1, item);
