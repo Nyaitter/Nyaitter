@@ -454,17 +454,27 @@ router.delete({
 	}
 
 	try {
+		// 上限を超える入力は、全件を走査し終える前に打ち切る。
+		if (fileIds.length > 50000) {
+			return res.status(400).json({
+				error: `A maximum of ${config.limits.fileDeleteBatchSize} files can be deleted per request`,
+			});
+		}
+		const seenFileIds = new Set();
+		const uniqueFileIds = [];
 		for (const fileId of fileIds) {
-				if (typeof fileId !== 'string' || !isOwnedAttachmentKey(fileId, uploadUser.id)) {
+			if (typeof fileId === 'string' && seenFileIds.has(fileId)) continue;
+			if (typeof fileId !== 'string' || !isOwnedAttachmentKey(fileId, uploadUser.id)) {
 				return res.status(403).json({ error: 'You can only delete your own attachments' });
 			}
-		}
-		const uniqueFileIds = [...new Set(fileIds)];
+			seenFileIds.add(fileId);
+			uniqueFileIds.push(fileId);
 			if (uniqueFileIds.length > config.limits.fileDeleteBatchSize) {
 				return res.status(400).json({
 					error: `A maximum of ${config.limits.fileDeleteBatchSize} files can be deleted per request`,
 				});
 			}
+		}
 		if (typeof storage.deleteMany === 'function') {
 			await storage.deleteMany(uniqueFileIds);
 		} else {

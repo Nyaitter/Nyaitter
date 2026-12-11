@@ -6855,8 +6855,30 @@ export default {
 				const isExpired = Boolean(poll.expires_at && new Date(poll.expires_at) <= new Date()) || Boolean(poll.closed);
 				if (isExpired) return badRequest('この投票は既に終了しています');
 
-				const optionIds = Array.isArray(body.optionIds) ? body.optionIds.map(Number) : [];
-				const otherText = body.otherText ? String(body.otherText).trim().slice(0, 200) : null;
+				// 他のアダプタと同じく、実在する選択肢だけを重複なく受け付け、
+				// 単一選択では先頭の1件だけを残す。有効な選択がない投票で
+				// 既存の投票を消さない。
+				const rawOptionIds = Array.isArray(body.optionIds) ? body.optionIds : [];
+				if (rawOptionIds.length > 50000) return badRequest('投票の選択肢が多すぎます');
+				let pollOptions = [];
+				try { pollOptions = JSON.parse(poll.options || '[]'); } catch (_) { pollOptions = []; }
+				const validOptionIds = new Set(
+					(Array.isArray(pollOptions) ? pollOptions : []).map((option) => Number(option?.id)),
+				);
+				if (poll.allow_other) validOptionIds.add(-1);
+				const seenOptionIds = new Set();
+				let optionIds = [];
+				for (const rawOptionId of rawOptionIds) {
+					const optionId = Number(rawOptionId);
+					if (!Number.isInteger(optionId) || !validOptionIds.has(optionId) || seenOptionIds.has(optionId)) continue;
+					seenOptionIds.add(optionId);
+					optionIds.push(optionId);
+				}
+				if (!poll.allow_multiple) optionIds = optionIds.slice(0, 1);
+				if (optionIds.length === 0) return badRequest('有効な選択肢がありません');
+				const otherText = optionIds.includes(-1) && body.otherText
+					? String(body.otherText).trim().slice(0, 200)
+					: null;
 				const now = new Date().toISOString();
 
 				// 既存の投票を削除

@@ -3,6 +3,8 @@
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { canViewPost } = require('../utils/postVisibility');
+const { collectUnique } = require('../utils/boundedUniqueList');
+const config = require('../config');
 
 const router = api.createRouter({
 	tag: 'polls',
@@ -71,9 +73,18 @@ router.post({
 	const db = getDbAdapter(req);
 	const body = req.body || {};
 	const rawOptionIds = body.option_ids ?? body.optionIds;
+	// 選択肢は作成時の上限と「その他」の1件までしか存在しないため、
+	// それを超える指定は全件を走査する前に弾く。
 	const optionIds = Array.isArray(rawOptionIds)
-		? rawOptionIds.map(Number).filter(Number.isInteger)
+		? collectUnique(
+			rawOptionIds,
+			(value) => (Number.isInteger(Number(value)) ? Number(value) : null),
+			config.limits.pollMaxOptions + 1,
+		)
 		: (Number.isInteger(Number(rawOptionIds)) ? [Number(rawOptionIds)] : []);
+	if (!optionIds) {
+		return res.status(400).json({ error: '投票の選択肢が多すぎます' });
+	}
 
 	const otherText = typeof body.other_text === 'string'
 		? body.other_text

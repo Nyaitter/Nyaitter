@@ -8,6 +8,7 @@ const {
 } = require('../../../utils/scratchVerifier');
 const { verifyScratchAccount } = require('../../../utils/scratchAccountVerifier');
 const { isWithinRange } = require('../../../utils/settingFormats');
+const { getClientIp } = require('../../../utils/clientIp');
 
 function isValidScratchUsername(username, lengthConfig) {
   return (
@@ -66,7 +67,7 @@ class ScratchAuthProvider extends BaseAuthProvider {
   async verify(req, payload = {}, context = {}) {
     const { code, turnstile_token } = payload;
     const { config, verifyTurnstile } = context;
-    const ip = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const ip = getClientIp(req);
 
     if (!code || typeof code !== 'string') {
       const err = new Error('認証コードが必要です。');
