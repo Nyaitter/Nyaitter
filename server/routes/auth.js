@@ -125,6 +125,7 @@ async function verifyTurnstileToken(token) {
     const verifyRes = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       body: formData,
+      signal: AbortSignal.timeout(10000),
     });
 
     const data = await verifyRes.json();

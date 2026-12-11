@@ -5,6 +5,7 @@ const tls = require('tls');
 const dns = require('dns').promises;
 const os = require('os');
 const EventEmitter = require('events');
+const { resolvePublicAddresses } = require('../../utils/publicAddress');
 
 /**
  * Embedded SMTP Mail Server for NyaitterServer.
@@ -18,10 +19,20 @@ const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_RECIPIENTS = 100;
 const DEFAULT_MAX_CONNECTIONS = 100;
 const DEFAULT_SOCKET_TIMEOUT_MS = 120000;
+const DEFAULT_MAX_HISTORY_BYTES = 32 * 1024 * 1024;
+const MAX_SMTP_REPLY_BYTES = 64 * 1024;
 
 function positiveInteger(value, fallback) {
   const number = Number(value);
   return Number.isInteger(number) && number > 0 ? number : fallback;
+}
+
+function messageBytes(message) {
+  let bytes = 0;
+  for (const key of ['subject', 'text', 'html', 'raw']) {
+    if (typeof message[key] === 'string') bytes += Buffer.byteLength(message[key], 'utf8');
+  }
+  return bytes;
 }
 
 class EmbeddedMailServer extends EventEmitter {
@@ -35,12 +46,15 @@ class EmbeddedMailServer extends EventEmitter {
     maxRecipients = DEFAULT_MAX_RECIPIENTS,
     maxConnections = DEFAULT_MAX_CONNECTIONS,
     socketTimeoutMs = DEFAULT_SOCKET_TIMEOUT_MS,
+    maxHistoryBytes = DEFAULT_MAX_HISTORY_BYTES,
   } = {}) {
     super();
     this.port = port == null ? 2525 : Number(port);
     this.host = host || '0.0.0.0';
     this.hostname = hostname || os.hostname() || 'localhost';
-    this.maxHistory = maxHistory;
+    this.maxHistory = positiveInteger(maxHistory, 200);
+    this.maxHistoryBytes = positiveInteger(maxHistoryBytes, DEFAULT_MAX_HISTORY_BYTES);
+    this.historyBytes = 0;
     this.maxMessageBytes = positiveInteger(maxMessageBytes, DEFAULT_MAX_MESSAGE_BYTES);
     this.maxLineBytes = positiveInteger(maxLineBytes, DEFAULT_MAX_LINE_BYTES);
     this.maxRecipients = positiveInteger(maxRecipients, DEFAULT_MAX_RECIPIENTS);
@@ -110,6 +124,7 @@ class EmbeddedMailServer extends EventEmitter {
    */
   clearMessages() {
     this.messages = [];
+    this.historyBytes = 0;
   }
 
   /**
@@ -122,9 +137,20 @@ class EmbeddedMailServer extends EventEmitter {
       receivedAt: new Date().toISOString(),
       ...message,
     };
+    Object.defineProperty(record, '_bytes', { value: messageBytes(record), writable: true });
     this.messages.unshift(record);
-    if (this.messages.length > this.maxHistory) {
-      this.messages.length = this.maxHistory;
+    this.historyBytes += record._bytes;
+    while (this.messages.length > this.maxHistory || this.historyBytes > this.maxHistoryBytes) {
+      const removed = this.messages.pop();
+      if (!removed) break;
+      this.historyBytes -= removed._bytes || 0;
+      if (removed === record) break;
+    }
+    if (this.historyBytes > this.maxHistoryBytes && record.raw) {
+      // 1件で上限を超える場合は本文だけ残す。
+      this.historyBytes -= Buffer.byteLength(String(record.raw), 'utf8');
+      delete record.raw;
+      Object.defineProperty(record, '_bytes', { value: messageBytes(record), writable: true });
     }
     this.emit('mail', record);
     return record;
@@ -159,7 +185,9 @@ class EmbeddedMailServer extends EventEmitter {
     let lastError = null;
     for (const mx of mxRecords) {
       try {
-        const result = await this._sendSmtpTransaction(mx.exchange, 25, {
+        // 宛先ドメインは利用者が選べるため、内部アドレスのSMTPへは接続しない。
+        const [record] = await resolvePublicAddresses(mx.exchange);
+        const result = await this._sendSmtpTransaction(record.address, 25, {
           to: recipient,
           from: sender,
           subject,
@@ -195,6 +223,11 @@ class EmbeddedMailServer extends EventEmitter {
 
         socket.on('data', (chunk) => {
           buffer += chunk.toString();
+          if (Buffer.byteLength(buffer, 'utf8') > MAX_SMTP_REPLY_BYTES) {
+            socket.destroy();
+            reject(new Error('SMTP reply too large'));
+            return;
+          }
           const lines = buffer.split('\r\n');
           buffer = lines.pop();
 

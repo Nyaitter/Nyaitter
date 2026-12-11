@@ -6,12 +6,10 @@ const SCRATCH_REQUEST_TIMEOUT_MS = 8000;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = SCRATCH_REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
+  // 本文の読み取りまで含めて打ち切るため、タイマーは消さない。
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  timer.unref?.();
+  return fetch(url, { ...options, signal: controller.signal });
 }
 // Any operational exception must be explicit in environment configuration;
 // production code must not embed permanent authentication bypass accounts.

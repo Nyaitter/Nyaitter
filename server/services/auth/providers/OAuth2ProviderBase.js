@@ -171,6 +171,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
         Accept: 'application/json',
       },
       body,
+      signal: AbortSignal.timeout(10000),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.access_token) {
@@ -200,6 +201,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
     try {
       const response = await fetch(this.userinfoUrl, {
         headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
       });
       if (response.ok) info = await response.json().catch(() => null);
     } catch (_) {
