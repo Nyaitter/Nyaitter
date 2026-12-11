@@ -3608,8 +3608,8 @@ export default {
 					}
 					counts[key] = total;
 				}
-				// キーコード証明はセッション単位の記録。消えたセッションと
-				// 消えた利用者の分は残さない。利用者全体の行は残す。
+				// キーコード証明はセッションとBotトークン単位の記録。消えた
+				// セッションと消えた利用者の分は残さない。利用者全体とBotの行は残す。
 				{
 					let total = 0;
 					for (;;) {
@@ -3617,7 +3617,7 @@ export default {
 							`DELETE FROM dm_e2e_session_state WHERE rowid IN (
 								SELECT s.rowid FROM dm_e2e_session_state s
 								 WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
-								    OR (s.session_hash <> '' AND NOT EXISTS (
+								    OR (s.session_hash <> '' AND s.session_hash NOT LIKE 'bot:%' AND NOT EXISTS (
 								          SELECT 1 FROM sessions sess
 								           WHERE sess.user_id = s.user_id
 								             AND sess.token = s.session_hash

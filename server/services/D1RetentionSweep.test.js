@@ -91,13 +91,14 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   sqlite.prepare('INSERT INTO reputation_notice_claims (notice_key, created_at) VALUES (?, ?)').run('note-rejected:10', iso(now - 200 * DAY));
   sqlite.prepare('INSERT INTO reputation_notice_claims (notice_key, created_at) VALUES (?, ?)').run('note-rejected:999', iso(now - 200 * DAY));
 
-  // キーコード証明は生きているセッションと利用者全体の行だけ残る。
+  // キーコード証明は生きているセッションと利用者全体とBotの行だけ残る。
   sqlite.prepare('INSERT INTO users (id) VALUES (?)').run(1);
   sqlite.prepare('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)').run('live', 1, iso(now + DAY));
   sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, 'live');
   sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, 'dead');
   sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, '');
   sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(999, '');
+  sqlite.prepare('INSERT INTO dm_e2e_session_state (user_id, session_hash) VALUES (?, ?)').run(1, 'bot:0123456789abcdef');
 
   const workerUrl = pathToFileURL(path.join(__dirname, '../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
@@ -144,7 +145,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   assert.equal(remaining('logs'), 1);
   assert.equal(remaining('device_login_requests'), 1);
   assert.equal(remaining('group_dm_send_requests'), 1);
-  assert.equal(remaining('dm_e2e_session_state'), 2);
+  assert.equal(remaining('dm_e2e_session_state'), 3);
   assert.equal(remaining('group_invites'), 2);
   assert.equal(remaining('group_join_requests'), 1);
   assert.equal(remaining('reputation_notice_claims'), 1);

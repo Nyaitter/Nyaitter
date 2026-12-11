@@ -8,6 +8,7 @@ const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
+const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const config = require('../config');
 const crypto = require('node:crypto');
 const dmRouter = require('./dm');
@@ -32,6 +33,7 @@ let aliceToken;
 let aliceSecondToken;
 let bobToken;
 let botToken;
+let appToken;
 
 before(async () => {
   config.dm.e2eEnabled = true;
@@ -47,6 +49,19 @@ before(async () => {
   aliceSecondToken = (await sessions.createSession(aliceId, {})).token;
   bobToken = (await sessions.createSession(bobId, {})).token;
   botToken = (await new BotTokenManager({ dbAdapter: db }).createBotToken(aliceId, { name: 'bot' })).token;
+  const authManager = new NyaitterAuthManager({ dbAdapter: db });
+  const authRequest = await authManager.createAuthorizationRequest({
+    app_id: 'app-key-code',
+    api_token: 'app-token-key-code',
+    name: 'App Key Code',
+    redirect_uri: 'https://example.com/callback',
+    scopes: ['profile:read', 'continuous_access'],
+  }, null);
+  const approved = await authManager.approveAuthorization(authRequest.request_id, aliceId, ['profile:read', 'continuous_access']);
+  appToken = (await authManager.exchangeCodeForToken(
+    { app_id: 'app-key-code', api_token: 'app-token-key-code', code: approved.code }, db,
+  )).access_token;
+  assert.ok(appToken);
 
   const app = express();
   app.use(express.json());
@@ -196,20 +211,26 @@ test('アカウント全体でも失敗を数え、セッションを替えて�
   assert.equal(proved.status, 200);
 });
 
-test('Botトークンでは鍵素材に触れず、メッセージAPIは証明なしで使える', async () => {
+test('Botトークンでは設定系に触れず、未証明では包んだ秘密鍵を受け取れない', async () => {
   for (const [method, path, body] of [
-    ['GET', '/dm/keys/material', undefined],
-    ['GET', '/dm/keys/challenge', undefined],
     ['POST', '/dm/keys/challenge/answer', {}],
-    ['POST', '/dm/keys/prove', { answer: b64('r', 43) }],
-    ['POST', '/dm/keys/challenge', { challenge: b64('r', 80) }],
     ['POST', '/dm/keys/setup', material('Z')],
     ['POST', '/dm/keys/change', material('Z')],
     ['POST', '/dm/keys/reset', material('Z')],
+    ['POST', '/dm/keys', { public_key: b64('Z', 100) }],
   ]) {
     const res = await call(method, path, botToken, body);
     assert.equal(res.status, 403, `${method} ${path}`);
   }
+  const own = await call('GET', '/dm/keys/material', botToken);
+  assert.equal(own.status, 200);
+  assert.equal(own.data.configured, true);
+  assert.equal(own.data.proved, false);
+  assert.equal(own.data.wrapped_private_key, null);
+  assert.equal(own.data.salt, null);
+  const challenge = await call('GET', '/dm/keys/challenge', botToken);
+  assert.equal(challenge.status, 200);
+  assert.ok(challenge.data.challenge);
 });
 
 test('リセットで鍵が置き換わり、版が進む', async () => {
@@ -775,4 +796,173 @@ test('一覧の最新メッセージは証明済みセッションにだけ暗�
   assert.equal(unprovedEntry.latest_message.e2e, true);
   assert.equal(unprovedEntry.latest_message.content, '');
   assert.ok(!JSON.stringify(unprovedList.data).includes(envelope.data));
+});
+
+test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロックはトークンごとに効く', async () => {
+  const frank = await db.createUser({ scid: 'frank_user', name: 'Frank', auth_provider: 'scratch' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const frankToken = (await sessions.createSession(frank.id, {})).token;
+  const frankBot = (await new BotTokenManager({ dbAdapter: db }).createBotToken(frank.id, { name: 'frank-bot' })).token;
+  const frankBot2 = (await new BotTokenManager({ dbAdapter: db }).createBotToken(frank.id, { name: 'frank-bot-2' })).token;
+
+  const unconfigured = await call('GET', '/dm/keys/material', frankBot);
+  assert.equal(unconfigured.data.configured, false);
+  assert.equal(unconfigured.data.proved, false);
+  assert.equal(unconfigured.data.wrapped_private_key, null);
+  const unconfiguredChallenge = await call('GET', '/dm/keys/challenge', frankBot);
+  assert.equal(unconfiguredChallenge.status, 404);
+
+  const issued = await call('POST', '/dm/keys/challenge/answer', frankToken, {});
+  assert.equal(issued.status, 200);
+  const setup = await call('POST', '/dm/keys/setup', frankToken, material('F'));
+  assert.equal(setup.status, 200);
+  let answer = issued.data.answer;
+
+  const proveLocal = async (token, current) => {
+    const challenge = await call('GET', '/dm/keys/challenge', token);
+    assert.equal(challenge.status, 200);
+    const proved = await call('POST', '/dm/keys/prove', token, { answer: current });
+    assert.equal(proved.status, 200);
+    const rotated = await call('POST', '/dm/keys/challenge', token, { challenge: b64('r', 80) });
+    assert.equal(rotated.status, 200);
+    return proved.data.answer;
+  };
+  const entry = (userId, seed) => ({
+    user_id: userId,
+    wrapped_key: b64(seed.toLowerCase(), 80),
+    wrapper_public_key: b64(seed, 100),
+    recipient_public_key: b64('R', 100),
+  });
+
+  const dm = await db.createGroupDm({
+    hostId: frank.id,
+    member: [frank.id, aliceId],
+    accepted: [frank.id, aliceId],
+    title: 'bot-keys',
+  });
+  const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
+    version: 1,
+    entries: [entry(frank.id, 'A'), entry(aliceId, 'A')],
+  });
+  assert.equal(created.status, 200);
+
+  // 未証明のBotは鍵素材も会話鍵も受け取れない
+  const unprovedMaterial = await call('GET', '/dm/keys/material', frankBot);
+  assert.equal(unprovedMaterial.data.proved, false);
+  assert.equal(unprovedMaterial.data.wrapped_private_key, null);
+  for (const [method, path, body] of [
+    ['GET', `/dm/${dm.id}/keys`, undefined],
+    ['GET', `/dm/${dm.id}/keys/1`, undefined],
+    ['POST', `/dm/${dm.id}/keys`, { version: 1, entries: [entry(frank.id, 'F')] }],
+    ['POST', '/dm/keys/challenge', { challenge: b64('r', 80) }],
+  ]) {
+    const res = await call(method, path, frankBot, body);
+    assert.equal(res.status, 403, `${method} ${path}`);
+    assert.equal(res.data.code, 'dm-key-proof-required', `${method} ${path}`);
+  }
+  const dissolve = await call('DELETE', `/dm/${dm.id}`, frankBot);
+  assert.equal(dissolve.status, 403);
+
+  // アプリトークンは鍵の受け口すべてで従来どおり弾かれる
+  for (const [method, path, body] of [
+    ['GET', '/dm/keys/material', undefined],
+    ['GET', '/dm/keys/challenge', undefined],
+    ['POST', '/dm/keys/prove', { answer: b64('r', 43) }],
+    ['POST', '/dm/keys/challenge', { challenge: b64('r', 80) }],
+    ['POST', '/dm/keys/challenge/answer', {}],
+    ['POST', '/dm/keys/setup', material('Z')],
+    ['POST', '/dm/keys/change', material('Z')],
+    ['POST', '/dm/keys/reset', material('Z')],
+    ['POST', '/dm/keys', { public_key: b64('Z', 100) }],
+    ['GET', `/dm/${dm.id}/keys`, undefined],
+    ['GET', `/dm/${dm.id}/keys/1`, undefined],
+    ['POST', `/dm/${dm.id}/keys`, { version: 1, entries: [entry(aliceId, 'Z')] }],
+  ]) {
+    const res = await call(method, path, appToken, body);
+    assert.equal(res.status, 403, `${method} ${path}`);
+  }
+
+  // 間違えた証明は数えられ、正しい証明で鍵素材と会話鍵が使える
+  const wrong = await call('POST', '/dm/keys/prove', frankBot, { answer: wrongAnswer() });
+  assert.equal(wrong.status, 403);
+  assert.equal(wrong.data.locked, false);
+  answer = await proveLocal(frankBot, answer);
+  const provedMaterial = await call('GET', '/dm/keys/material', frankBot);
+  assert.equal(provedMaterial.data.proved, true);
+  assert.equal(provedMaterial.data.wrapped_private_key, b64('f', 120));
+  const state = await call('GET', `/dm/${dm.id}/keys`, frankBot);
+  assert.equal(state.status, 200);
+  assert.equal(state.data.current_version, 1);
+  const version1 = await call('GET', `/dm/${dm.id}/keys/1`, frankBot);
+  assert.equal(version1.status, 200);
+  const rotatedKeys = await call('POST', `/dm/${dm.id}/keys`, frankBot, {
+    version: 2,
+    entries: [entry(frank.id, 'F'), entry(aliceId, 'F')],
+  });
+  assert.equal(rotatedKeys.status, 200);
+  assert.equal(rotatedKeys.data.created, true);
+  assert.equal(rotatedKeys.data.current_version, 2);
+  await db.updateGroupDm(dm.id, {
+    member: [frank.id, aliceId, carolId],
+    accepted: [frank.id, aliceId, carolId],
+  });
+  const backfill = await call('POST', `/dm/${dm.id}/keys`, frankBot, {
+    version: 1,
+    entries: [entry(carolId, 'F')],
+  });
+  assert.equal(backfill.status, 200);
+  assert.equal(backfill.data.created, true);
+
+  // 別のBotトークンが10回間違えるとそのトークンだけロックされる
+  for (let i = 0; i < 10; i += 1) {
+    const res = await call('POST', '/dm/keys/prove', frankBot2, { answer: wrongAnswer() });
+    assert.equal(res.status, 403);
+    assert.equal(res.data.locked, i === 9);
+  }
+  const lockedChallenge = await call('GET', '/dm/keys/challenge', frankBot2);
+  assert.equal(lockedChallenge.status, 403);
+  assert.equal(lockedChallenge.data.locked, true);
+  const lockedProve = await call('POST', '/dm/keys/prove', frankBot2, { answer });
+  assert.equal(lockedProve.status, 403);
+  assert.equal(lockedProve.data.locked, true);
+  const stillProved = await call('GET', '/dm/keys/material', frankBot);
+  assert.equal(stillProved.data.proved, true);
+  assert.equal(stillProved.data.locked, false);
+  assert.equal(stillProved.data.wrapped_private_key, b64('f', 120));
+
+  // Botの失敗もアカウント全体に数えられ、30回で全体がロックされる
+  for (const name of ['frank-bot-3', 'frank-bot-4']) {
+    const extraBot = (await new BotTokenManager({ dbAdapter: db }).createBotToken(frank.id, { name })).token;
+    for (let i = 0; i < 10; i += 1) {
+      const res = await call('POST', '/dm/keys/prove', extraBot, { answer: wrongAnswer() });
+      assert.equal(res.status, 403);
+      assert.equal(res.data.locked, i === 9);
+    }
+  }
+  const accountLocked = await call('GET', '/dm/keys/challenge', frankToken);
+  assert.equal(accountLocked.status, 403);
+  assert.equal(accountLocked.data.locked, true);
+
+  // コード変更で版が進み、ロックが解け、証明済みBotも再証明が必要になる
+  const changeIssued = await call('POST', '/dm/keys/challenge/answer', frankToken, {});
+  assert.equal(changeIssued.status, 200);
+  const changed = await call('POST', '/dm/keys/change', frankToken, { ...material('G'), public_key: undefined });
+  assert.equal(changed.status, 200);
+  const afterChange = await call('GET', '/dm/keys/material', frankBot);
+  assert.equal(afterChange.data.proved, false);
+  assert.equal(afterChange.data.wrapped_private_key, null);
+  const gatedKeys = await call('GET', `/dm/${dm.id}/keys`, frankBot);
+  assert.equal(gatedKeys.status, 403);
+  assert.equal(gatedKeys.data.code, 'dm-key-proof-required');
+  const sessionMaterial = await call('GET', '/dm/keys/material', frankToken);
+  assert.equal(sessionMaterial.data.proved, true);
+  assert.equal(sessionMaterial.data.wrapped_private_key, b64('g', 120));
+
+  answer = await proveLocal(frankBot2, changeIssued.data.answer);
+  const bot2Material = await call('GET', '/dm/keys/material', frankBot2);
+  assert.equal(bot2Material.data.proved, true);
+  assert.equal(bot2Material.data.wrapped_private_key, b64('g', 120));
+  const bot2Keys = await call('GET', `/dm/${dm.id}/keys`, frankBot2);
+  assert.equal(bot2Keys.status, 200);
+  assert.equal(bot2Keys.data.current_version, 2);
 });

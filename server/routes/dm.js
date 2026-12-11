@@ -46,6 +46,24 @@ function requireInteractiveSession(req, res, next) {
 	return next();
 }
 
+// 証明状態・失敗回数・ロックを分ける主体キー。セッションはトークンの
+// ハッシュ、BotはトークンIDのハッシュで、生のトークンは使わない。
+function dmKeyProofSubject(req) {
+	if (req.user?.tokenType === 'session') return req.user.sessionTokenHash || null;
+	if (req.user?.tokenType === 'bot' && req.user.botTokenId) {
+		return `bot:${crypto.createHash('sha256').update(String(req.user.botTokenId)).digest('hex')}`;
+	}
+	return null;
+}
+
+// 鍵の取得と証明は対話セッションとBotトークンに限る。
+function requireSessionOrBot(req, res, next) {
+	if (!dmKeyProofSubject(req)) {
+		return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
+	}
+	return next();
+}
+
 const DM_KEY_CODE_MAX_FAILURES = 10;
 const DM_KEY_CODE_ACCOUNT_MAX_FAILURES = 30;
 const DM_KEY_CODE_ACCOUNT_LOCK_KEY = '';
@@ -102,10 +120,17 @@ async function dmKeyLockState(db, userId, sessionHash) {
 	};
 }
 
-// 対話セッション以外は証明の対象外として通す
+// 実際にキーコードを証明したかどうか。鍵素材と会話鍵はこちらで判定する。
+async function dmKeyActuallyProved(db, req, knownMaterial = null) {
+	const subject = dmKeyProofSubject(req);
+	if (!subject) return false;
+	return isDmKeyProved(db, req.user.id, subject, knownMaterial);
+}
+
+// メッセージAPIのゲートでは対話セッション以外は証明の対象外として通す
 async function dmKeyProved(db, req, knownMaterial = null) {
 	if (req.user?.tokenType !== 'session') return true;
-	return isDmKeyProved(db, req.user.id, req.user.sessionTokenHash, knownMaterial);
+	return dmKeyActuallyProved(db, req, knownMaterial);
 }
 
 function dmKeyAnswerHash(answer) {
@@ -142,28 +167,38 @@ async function dmKeyMaterialWithRotation(db, userId) {
 
 // 発行済みの正解を取り出す
 async function consumeDmKeyAnswer(db, req) {
-	const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
+	const subject = dmKeyProofSubject(req);
+	const state = await db.getDmUnlockState(req.user.id, subject);
 	if (!state?.pending_verifier || !state.pending_expires_at
 		|| new Date(state.pending_expires_at).getTime() <= Date.now()) {
 		return null;
 	}
-	await db.setDmPendingVerifier(req.user.id, req.user.sessionTokenHash, null, null);
+	await db.setDmPendingVerifier(req.user.id, subject, null, null);
 	return state.pending_verifier;
 }
 
-async function requireDmKeyProof(req, res, next) {
-	try {
-		const db = getDbAdapter(req);
-		if (await dmKeyProved(db, req)) return next();
-		return res.status(403).json({
-			error: 'キーコードの入力が必要です',
-			code: 'dm-key-proof-required',
-		});
-	} catch (err) {
-		console.error('[dm] key proof check error:', err);
-		return res.status(500).json({ error: 'キーコードの状態を取得できませんでした' });
-	}
+// actual が真のときは免除せず、実際の証明を必須にする。
+function dmKeyProofGate(actual) {
+	return async (req, res, next) => {
+		try {
+			const db = getDbAdapter(req);
+			const proved = actual
+				? await dmKeyActuallyProved(db, req)
+				: await dmKeyProved(db, req);
+			if (proved) return next();
+			return res.status(403).json({
+				error: 'キーコードの入力が必要です',
+				code: 'dm-key-proof-required',
+			});
+		} catch (err) {
+			console.error('[dm] key proof check error:', err);
+			return res.status(500).json({ error: 'キーコードの状態を取得できませんでした' });
+		}
+	};
 }
+
+const requireDmKeyProof = dmKeyProofGate(false);
+const requireDmKeyProofStrict = dmKeyProofGate(true);
 
 function requireDmE2e(req, res, next) {
 	if (!config.dm.e2eEnabled) {
@@ -1298,16 +1333,16 @@ router.get({
 	path: '/keys/material',
 	summary: '自分の包んだ秘密鍵の取得',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmE2e, async (req, res) => {
 	const db = getDbAdapter(req);
 	try {
 		const material = await db.getDmKeyMaterial(req.user.id);
 		const configured = Boolean(material?.wrapped_private_key);
 		const proved = configured
-			? await dmKeyProved(db, req, material)
+			? await dmKeyActuallyProved(db, req, material)
 			: false;
 		const locked = configured
-			? (await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash)).locked
+			? (await dmKeyLockState(db, req.user.id, dmKeyProofSubject(req))).locked
 			: false;
 		res.json({
 			user_id: req.user.id,
@@ -1351,14 +1386,14 @@ router.get({
 	path: '/keys/challenge',
 	summary: 'キーコード証明用チャレンジの取得',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmE2e, async (req, res) => {
 	const db = getDbAdapter(req);
 	try {
 		const material = await dmKeyMaterialWithRotation(db, req.user.id);
 		if (!material?.wrapped_private_key) {
 			return res.status(404).json({ error: 'キーコードが設定されていません', configured: false });
 		}
-		const lock = await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash);
+		const lock = await dmKeyLockState(db, req.user.id, dmKeyProofSubject(req));
 		if (lock.locked) {
 			return res.status(403).json({ error: 'キーコードの入力がロックされています', locked: true });
 		}
@@ -1379,6 +1414,7 @@ router.get({
 
 async function handleDmKeyProve(req, res) {
 	const db = getDbAdapter(req);
+	const subject = dmKeyProofSubject(req);
 	const answer = req.body?.answer;
 	if (!isBase64UrlValue(answer, 32, 128)) {
 		return res.status(400).json({ error: 'answer is required' });
@@ -1388,7 +1424,7 @@ async function handleDmKeyProve(req, res) {
 		if (!material?.wrapped_private_key) {
 			return res.status(404).json({ error: 'キーコードが設定されていません', configured: false });
 		}
-		const lock = await dmKeyLockState(db, req.user.id, req.user.sessionTokenHash);
+		const lock = await dmKeyLockState(db, req.user.id, subject);
 		if (lock.locked) {
 			return res.status(403).json({ error: 'キーコードの入力がロックされています', locked: true });
 		}
@@ -1398,7 +1434,7 @@ async function handleDmKeyProve(req, res) {
 		}
 		if (!dmKeyHashEquals(material.verifier, answerHash)) {
 			const [session, account] = await Promise.all([
-				db.recordDmUnlockFailure(req.user.id, req.user.sessionTokenHash, DM_KEY_CODE_MAX_FAILURES),
+				db.recordDmUnlockFailure(req.user.id, subject, DM_KEY_CODE_MAX_FAILURES),
 				db.recordDmUnlockFailure(req.user.id, DM_KEY_CODE_ACCOUNT_LOCK_KEY, DM_KEY_CODE_ACCOUNT_MAX_FAILURES),
 			]);
 			return res.status(403).json({
@@ -1415,12 +1451,12 @@ async function handleDmKeyProve(req, res) {
 		});
 		await db.setDmPendingVerifier(
 			req.user.id,
-			req.user.sessionTokenHash,
+			subject,
 			dmKeyAnswerHash(nextAnswer),
 			new Date(Date.now() + DM_KEY_CHALLENGE_TTL_MS).toISOString(),
 		);
-		await db.markDmProved(req.user.id, req.user.sessionTokenHash, Number(material.version || 0));
-		await db.clearDmUnlockFailures(req.user.id, req.user.sessionTokenHash);
+		await db.markDmProved(req.user.id, subject, Number(material.version || 0));
+		await db.clearDmUnlockFailures(req.user.id, subject);
 		await db.clearDmUnlockFailures(req.user.id, DM_KEY_CODE_ACCOUNT_LOCK_KEY);
 		res.json({ success: true, version: Number(material.version || 0), answer: nextAnswer });
 	} catch (err) {
@@ -1433,7 +1469,7 @@ router.post({
 	path: '/keys/prove',
 	summary: 'キーコードの証明',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmE2e, async (req, res) => {
 	// 失敗回数と正解の差し替えが競合しないよう、証明はユーザー単位で直列化する。
 	await runDmKeyProveSerialized(String(req.user.id), () => handleDmKeyProve(req, res));
 });
@@ -1442,7 +1478,7 @@ router.post({
 	path: '/keys/challenge',
 	summary: 'キーコード証明用チャレンジの差し替え',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, dmNoStore, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	const db = getDbAdapter(req);
 	const challenge = req.body?.challenge;
 	if (!isBase64UrlValue(challenge, 40, 512)) {
@@ -1540,7 +1576,7 @@ router.get({
 	path: '/:dmId/keys',
 	summary: '会話鍵の状態取得',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	try {
 		const loaded = await loadDmForConversationKeys(req, res);
 		if (!loaded) return;
@@ -1556,7 +1592,7 @@ router.get({
 	path: '/:dmId/keys/:version',
 	summary: '指定した版の会話鍵の取得',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	const version = Number(req.params.version);
 	if (!Number.isInteger(version) || version < 1) {
 		return res.status(400).json({ error: 'version is required' });
@@ -1577,7 +1613,7 @@ router.post({
 	path: '/:dmId/keys',
 	summary: '会話鍵の保存',
 	auth: 'required',
-}, requireAuth, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => {
+}, requireAuth, requireSessionOrBot, requireDmKeyProofStrict, requireDmE2e, async (req, res) => {
 	const version = Number(req.body?.version);
 	const entries = req.body?.entries;
 	if (!Number.isInteger(version) || version < 1

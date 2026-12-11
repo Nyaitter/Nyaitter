@@ -134,6 +134,7 @@ async function resolveAuthenticatedPrincipal(req) {
         id: botInfo.userId,
         tokenType: 'bot',
         realtimeCredentialKey: botInfo.tokenId ? `bot:${botInfo.tokenId}` : null,
+        botTokenId: botInfo.tokenId || null,
         isBot: true,
         name: botInfo.name,
         admin: false,
