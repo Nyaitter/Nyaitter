@@ -877,7 +877,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, searchLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
-	const q = req.query.q || '';
+	const q = typeof req.query.q === 'string' ? req.query.q : '';
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
 	const offset = beforeId == null && !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;

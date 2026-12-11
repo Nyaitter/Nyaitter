@@ -258,13 +258,6 @@ function searchDepthBucket(depth) {
 	return 'l';
 }
 
-// 深い取得で順序走査がこの時間までに終わらなければ、候補確認の方が
-// 速い見込みが高い。順序走査を止めて候補確認との競合をなくす。
-// 候補確認も失敗した場合は順序走査を単独でやり直す。
-function searchOrderedBudgetMs(depth) {
-	return depth > 100 ? 120 : 0;
-}
-
 function parseJsonSafe(value, fallback = null) {
 	if (value === null || value === undefined) return fallback;
 	if (typeof value === 'object') return value;
@@ -7093,15 +7086,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (this._advancedSearchPlanCache.size >= 512) this._advancedSearchPlanCache.clear();
 			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
 		};
-		// 文字間に 0 を挟んだ候補確認は、一致が多い語では候補の確認自体が
-		// 重く制限時間を超える。その場合に順序走査まで止めると候補確認の
+		// 候補確認は、一致が多い語では候補の確認自体が重く制限時間を
+		// 超えることがある。その場合に順序走査まで止めると候補確認の
 		// 失敗を待ってからやり直しになるため、順序走査は予算で止めない。
 		const spaced = sql.includes('nyaitter_search_spaced');
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
-				cancelAfterMs: spaced ? 0 : searchOrderedBudgetMs(depth),
-				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '5000ms'",
+				cancelAfterMs: 0,
+				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '10000ms'",
 			},
 			{
 				mode: 'candidate', sql, values, early: false, startDelayMs: 8,
@@ -7138,15 +7131,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			const failures = error?.failures || [];
 			const orderedFailure = failures.find((failure) => failure.mode === 'ordered');
 			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
-			// 予算で止めた順序走査は失敗ではない。候補確認も制限時間を
-			// 超えた場合は、候補確認の再実行ではなく順序走査を単独で
-			// やり直す。試行として打ち切った候補確認と競合して順序走査が
-			// 制限時間を超えた場合も同じで、単独でやり直す。
-			if (orderedFailure?.budgetCancelled || candidateFailure?.error?.code === '42883'
+			// 候補確認が使えない環境と、試行として打ち切った候補確認と
+			// 競合して順序走査が制限時間を超えた場合は、順序走査を
+			// 単独でやり直す。
+			if (candidateFailure?.error?.code === '42883'
 				|| (candidateFailure?.budgetCancelled && orderedFailure?.error?.code === '57014')) {
 				const spec = specs[0];
 				const rows = await this._withTransaction(async (client) => {
-					await client.query(spec.settings.replace(/^BEGIN; /, '').replace("'5000ms'", "'10000ms'"));
+					await client.query(spec.settings.replace(/^BEGIN; /, ''));
 					const result = await client.query(spec.sql, spec.values);
 					return result.rows;
 				});
@@ -7405,15 +7397,16 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth = 0) {
-		// 文字間に 0 を挟んだ候補確認は、候補が多い語では確認自体が重く
-		// 制限時間を超える。その場合に順序走査まで止めるとやり直しになる
-		// ため、順序走査は予算で止めず最後まで走らせる。
+		// 候補確認は、候補が多い語では確認自体が重く制限時間を超える。
+		// その場合に順序走査まで止めると、残りのプランが終わるのを
+		// 待つか順序走査をやり直すことになる。順序走査は予算で止めず
+		// 最後まで走らせ、試行として打ち切るのは候補確認だけにする。
 		const spaced = candidate?.mode === 'spaced';
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
-				cancelAfterMs: spaced ? 0 : searchOrderedBudgetMs(depth),
-				settings: `BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${spaced ? 10000 : 1000}ms'`,
+				cancelAfterMs: 0,
+				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'",
 			},
 		];
 		if (candidate?.mode !== 'spaced') {
@@ -7422,7 +7415,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				settings: "BEGIN; SET LOCAL statement_timeout = '1000ms'",
 				// 部分文字列の候補確認がある場合は、そちらが終わらない
 				// ときだけ通常プランを始める。
-				startDelayMs: 8 + (candidate ? (depth > 100 ? 200 : 50) : 0),
+				startDelayMs: 8 + (candidate ? (depth > 100 ? 112 : 50) : 0),
 			});
 		}
 		if (candidate) {
@@ -7445,7 +7438,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
-			remember(winner.mode, winner.mode === 'plain' ? 250 : spaced && winner.mode === 'ordered' ? 10000 : 1000);
+			remember(winner.mode, winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000);
 			return winner.rows;
 		} catch (error) {
 			if (candidate?.mode === 'spaced') {
@@ -7456,11 +7449,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			if (error?.connectFailed) return runPlain();
 			const failures = error?.failures || [];
-			if (failures.some((failure) => failure.mode === 'ordered' && failure.budgetCancelled)) {
-				const rows = await runOrdered(10000);
-				remember('ordered', 10000);
-				return rows;
-			}
 			const plainFailure = failures.find((failure) => failure.mode === 'plain');
 			throw (plainFailure || failures[0] || error).error || error;
 		}

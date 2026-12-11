@@ -259,9 +259,130 @@ function normalizePostEventRow(row) {
 	};
 }
 
-function calculateStringSimilarity(str1, str2) {
-	const s1 = String(str1 || '').trim().toLowerCase().replace(/^[#＃]/, '');
-	const s2 = String(str2 || '').trim().toLowerCase().replace(/^[#＃]/, '');
+const SPACE_LIKE = new Set(['\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\u1680',
+	'\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007',
+	'\u2008', '\u2009', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff']);
+
+function isSpaceLike(char) {
+	return SPACE_LIKE.has(char);
+}
+
+function bigramCounts(text) {
+	const counts = new Map();
+	for (let i = 0; i + 1 < text.length; i += 1) {
+		const gram = text.slice(i, i + 2);
+		counts.set(gram, (counts.get(gram) || 0) + 1);
+	}
+	return counts;
+}
+
+function bigramIntersection(counts, text) {
+	const remaining = new Map(counts);
+	let intersection = 0;
+	for (let i = 0; i + 1 < text.length; i += 1) {
+		const gram = text.slice(i, i + 2);
+		const left = remaining.get(gram) || 0;
+		if (left > 0) {
+			intersection += 1;
+			remaining.set(gram, left - 1);
+		}
+	}
+	return intersection;
+}
+
+// 距離が limit 以下ならその値を、超えるなら limit + 1 を返す。
+// 帯の外は距離が limit を超えることが確定しているため計算しない。
+function levenshteinWithin(a, b, limit, scratch) {
+	const lenA = a.length;
+	const lenB = b.length;
+	if (Math.abs(lenA - lenB) > limit) return limit + 1;
+	if (limit >= Math.max(lenA, lenB)) {
+		return levenshteinDistance(a, b);
+	}
+	let prev = scratch?.prev;
+	let cur = scratch?.cur;
+	if (!prev || prev.length < lenB + 1) {
+		prev = new Array(lenB + 1);
+		cur = new Array(lenB + 1);
+		if (scratch) {
+			scratch.prev = prev;
+			scratch.cur = cur;
+		}
+	}
+	const INF = limit + 1;
+	for (let j = 0; j <= lenB; j += 1) prev[j] = j <= limit ? j : INF;
+	for (let i = 1; i <= lenA; i += 1) {
+		const lo = Math.max(0, i - limit);
+		const hi = Math.min(lenB, i + limit);
+		for (let j = 0; j < lo; j += 1) cur[j] = INF;
+		if (lo === 0) cur[0] = i;
+		let rowMin = lo === 0 ? cur[0] : INF;
+		const charA = a[i - 1];
+		for (let j = Math.max(1, lo); j <= hi; j += 1) {
+			const cost = charA === b[j - 1] ? 0 : 1;
+			let value = prev[j] + 1;
+			const insert = cur[j - 1] + 1;
+			if (insert < value) value = insert;
+			const replace = prev[j - 1] + cost;
+			if (replace < value) value = replace;
+			cur[j] = value > INF ? INF : value;
+			if (cur[j] < rowMin) rowMin = cur[j];
+		}
+		for (let j = hi + 1; j <= lenB; j += 1) cur[j] = INF;
+		if (rowMin > limit) return limit + 1;
+		const swap = prev;
+		prev = cur;
+		cur = swap;
+		if (scratch) {
+			scratch.prev = prev;
+			scratch.cur = cur;
+		}
+	}
+	return prev[lenB];
+}
+
+// Myers のビット並列法による正確な Levenshtein 距離。
+function levenshteinDistance(a, b) {
+	let pattern = a;
+	let text = b;
+	if (pattern.length > text.length) {
+		pattern = b;
+		text = a;
+	}
+	const m = pattern.length;
+	if (m === 0) return text.length;
+	const masks = new Map();
+	for (let i = 0; i < m; i += 1) {
+		const char = pattern[i];
+		masks.set(char, (masks.get(char) || 0n) | (1n << BigInt(i)));
+	}
+	const all = (1n << BigInt(m)) - 1n;
+	const top = 1n << BigInt(m - 1);
+	let pv = all;
+	let mv = 0n;
+	let score = m;
+	for (let j = 0; j < text.length; j += 1) {
+		const eq = masks.get(text[j]) || 0n;
+		const xv = eq | mv;
+		const xh = (((eq & pv) + pv) ^ pv) | eq;
+		let ph = mv | ~(xh | pv);
+		let mh = pv & xh;
+		if (ph & top) score += 1;
+		if (mh & top) score -= 1;
+		ph = ((ph << 1n) | 1n) & all;
+		mh = (mh << 1n) & all;
+		pv = (mh | ~(xv | ph)) & all;
+		mv = ph & xv;
+	}
+	return score;
+}
+
+// threshold 以上の類似度は正確な値を返し、未満の場合は
+// threshold 未満であることだけが分かる値を返す。
+// 閾値との比較と、閾値以上同士の順位付けは従来と一致する。
+function boundedStringSimilarity(str1, str2, threshold) {
+	const s1 = normalizeForSimilarity(str1);
+	const s2 = normalizeForSimilarity(str2);
 	if (s1 === s2) return 1.0;
 	if (!s1 || !s2) return 0.0;
 
@@ -270,42 +391,41 @@ function calculateStringSimilarity(str1, str2) {
 	const maxLen = Math.max(len1, len2);
 	const minLen = Math.min(len1, len2);
 
-	const isSubstring = s1.includes(s2) || s2.includes(s1);
-	const substringSim = isSubstring ? minLen / maxLen : 0;
-
-	const d = Array.from({ length: len1 + 1 }, () => new Array(len2 + 1).fill(0));
-	for (let i = 0; i <= len1; i++) d[i][0] = i;
-	for (let j = 0; j <= len2; j++) d[0][j] = j;
-
-	for (let i = 1; i <= len1; i++) {
-		for (let j = 1; j <= len2; j++) {
-			const cost = s1[i - 1] === s2[j - 1] ? 0 : 1;
-			d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-		}
-	}
-	const levSim = 1 - d[len1][len2] / maxLen;
+	const substringSim = (s1.includes(s2) || s2.includes(s1)) ? minLen / maxLen : 0;
 
 	let diceSim = 0;
+	let intersection = 0;
 	if (len1 >= 2 && len2 >= 2) {
-		const bg1 = new Map();
-		for (let i = 0; i < len1 - 1; i++) {
-			const bg = s1.slice(i, i + 2);
-			bg1.set(bg, (bg1.get(bg) || 0) + 1);
-		}
-		let intersection = 0;
-		for (let i = 0; i < len2 - 1; i++) {
-			const bg = s2.slice(i, i + 2);
-			if (bg1.has(bg) && bg1.get(bg) > 0) {
-				intersection++;
-				bg1.set(bg, bg1.get(bg) - 1);
-			}
-		}
+		intersection = bigramIntersection(bigramCounts(s1), s2);
 		diceSim = (2 * intersection) / ((len1 - 1) + (len2 - 1));
 	}
 
-	return Math.max(substringSim, levSim, diceSim);
+	const best = Math.max(substringSim, diceSim);
+	const goal = Math.max(best, threshold);
+	if (goal >= 1) return best;
+	const limit = Math.floor((1 - goal) * maxLen + 1e-9);
+	// 共通バイグラムが少なすぎる文字列同士は距離が必ず limit を超える。
+	if (len1 >= 2 && len2 >= 2 && intersection < (maxLen - 1) - 2 * limit - 1) {
+		return best;
+	}
+	const distance = maxLen >= 128
+		? levenshteinDistance(s1, s2)
+		: levenshteinWithin(s1, s2, limit);
+	if (distance > limit) return best;
+	return Math.max(best, 1 - distance / maxLen);
 }
 
+function calculateStringSimilarity(str1, str2) {
+	return boundedStringSimilarity(str1, str2, 0);
+}
+
+/**
+ * テキスト中に対象クエリが80%以上の類似度であいまい一致するか判定する
+ * @param {string} text - 検索対象テキスト
+ * @param {string} query - 検索クエリ
+ * @param {number} threshold - 許容閾値
+ * @returns {boolean}
+ */
 function isFuzzyMatch(text, query, threshold = 0.8) {
 	const target = String(text || '').trim().toLowerCase();
 	const q = String(query || '').trim().toLowerCase().replace(/^[#＃]/, '');
@@ -314,13 +434,94 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 
 	const qLen = q.length;
 	if (qLen <= 1) return false;
+	if (threshold > 1) return false;
+
+	// 窓ごとの類似度計算では、クエリ側にもう一度先頭の # 除去が掛かる。
+	const qSim = normalizeForSimilarity(q);
+	if (!qSim) {
+		for (const windowLen of [qLen, qLen - 1, qLen + 1]) {
+			if (windowLen <= 0 || windowLen > target.length) continue;
+			for (let i = 0; i <= target.length - windowLen; i += 1) {
+				if (calculateStringSimilarity(target.slice(i, i + windowLen), q) >= threshold) return true;
+			}
+		}
+		return false;
+	}
+	const qBigrams = bigramCounts(qSim);
+	const scratch = {};
 
 	for (const windowLen of [qLen, qLen - 1, qLen + 1]) {
 		if (windowLen <= 0 || windowLen > target.length) continue;
-		for (let i = 0; i <= target.length - windowLen; i++) {
-			const sub = target.slice(i, i + windowLen);
-			const sim = calculateStringSimilarity(sub, q);
-			if (sim >= threshold) return true;
+		// 窓のバイグラム共通数は1文字ずらすごとに差分だけ更新する。
+		const windowCounts = new Map();
+		let windowIntersection = 0;
+		const addGram = (gram) => {
+			const qCount = qBigrams.get(gram) || 0;
+			if (!qCount) return;
+			const count = windowCounts.get(gram) || 0;
+			if (count < qCount) windowIntersection += 1;
+			windowCounts.set(gram, count + 1);
+		};
+		const removeGram = (gram) => {
+			const qCount = qBigrams.get(gram) || 0;
+			if (!qCount) return;
+			const count = windowCounts.get(gram) || 0;
+			if (count <= qCount) windowIntersection -= 1;
+			if (count <= 1) windowCounts.delete(gram);
+			else windowCounts.set(gram, count - 1);
+		};
+		for (let i = 0; i + 1 < windowLen; i += 1) addGram(target.slice(i, i + 2));
+
+		for (let i = 0; i <= target.length - windowLen; i += 1) {
+			if (i > 0) {
+				removeGram(target.slice(i - 1, i + 1));
+				if (windowLen >= 2) addGram(target.slice(i + windowLen - 2, i + windowLen));
+			}
+			// 端に空白や # が無い窓は、切り出さずにそのまま判定できる。
+			const first = target[i];
+			const last = target[i + windowLen - 1];
+			const plain = first !== '#' && first !== '＃'
+				&& !isSpaceLike(first) && !isSpaceLike(last);
+			const sub = plain ? null : target.slice(i, i + windowLen);
+			const s = plain ? null : sub.trim().replace(/^[#＃]/, '');
+			if (!plain && !s) continue;
+			const lenS = plain ? windowLen : s.length;
+			if (lenS === qSim.length
+				&& (plain ? target.startsWith(qSim, i) : s === qSim)) return true;
+			const maxLen = Math.max(lenS, qSim.length);
+			const minLen = Math.min(lenS, qSim.length);
+			if (minLen / maxLen >= threshold && lenS !== qSim.length) {
+				const contained = plain
+					? (lenS > qSim.length
+						? target.startsWith(qSim, i) || target.startsWith(qSim, i + lenS - qSim.length)
+						: qSim.startsWith(target.slice(i, i + lenS))
+							|| qSim.endsWith(target.slice(i, i + lenS)))
+					: (lenS > qSim.length ? s.includes(qSim) : qSim.includes(s));
+				// 長さの差が1を超える窓は上の端判定では足りないため切り出して確かめる。
+				const substring = Math.abs(lenS - qSim.length) <= 1
+					? contained
+					: (lenS > qSim.length
+						? (plain ? target.slice(i, i + lenS) : s).includes(qSim)
+						: qSim.includes(plain ? target.slice(i, i + lenS) : s));
+				if (substring) return true;
+			}
+			let intersection = 0;
+			if (lenS >= 2 && qSim.length >= 2) {
+				intersection = plain || s === sub
+					? windowIntersection
+					: bigramIntersection(qBigrams, s);
+				const diceSim = (2 * intersection) / ((lenS - 1) + (qSim.length - 1));
+				if (diceSim >= threshold) return true;
+			}
+			const limit = Math.floor((1 - threshold) * maxLen + 1e-9);
+			if (Math.abs(lenS - qSim.length) > limit) continue;
+			if (lenS >= 2 && qSim.length >= 2
+				&& intersection < (maxLen - 1) - 2 * limit - 1) continue;
+			const windowText = plain ? target.slice(i, i + windowLen) : s;
+			const distance = maxLen >= 128
+				? levenshteinDistance(windowText, qSim)
+				: levenshteinWithin(windowText, qSim, limit, scratch);
+			if (distance <= limit) return true;
 		}
 	}
 

@@ -703,7 +703,7 @@ test('深い取得では順序走査がすぐ終われば候補確認を始め�
   assert.equal(state.plainSelects, 0);
 });
 
-test('深い取得で順序走査が予算内に終わらなければ止めて候補確認を採用する', async () => {
+test('深い取得でも候補確認が先に終われば候補確認を採用する', async () => {
   const { adapter, state } = adapterWithSimplePlan({
     failMode: 'ok',
     plan: 'Bitmap Heap Scan on posts',
@@ -729,7 +729,7 @@ test('深い取得で文字間に 0 を挟んだ候補確認が失敗しても�
   assert.equal(state.orderedSelects, 1);
 });
 
-test('深い取得で候補確認も失敗したら順序走査を単独でやり直す', async () => {
+test('深い取得で候補確認が失敗しても順序走査はやり直さない', async () => {
   const { adapter, state } = adapterWithSimplePlan({
     failMode: 'ok',
     plan: 'Bitmap Heap Scan on posts',
@@ -741,10 +741,10 @@ test('深い取得で候補確認も失敗したら順序走査を単独でや�
   });
   const result = await adapter.searchPostIds('tag123', 30, 3000);
   assert.deepEqual(result.ids, [7]);
-  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.orderedSelects, 1);
 });
 
-test('詳細検索の深い取得で予算で止めた順序走査は候補確認の失敗後に単独でやり直す', async () => {
+test('詳細検索の深い取得で候補確認が失敗しても順序走査はやり直さない', async () => {
   const { adapter, state } = adapterWithAdvancedPlan({
     orderedDelayMs: 300,
     candidateFail: 'timeout',
@@ -752,7 +752,7 @@ test('詳細検索の深い取得で予算で止めた順序走査は候補確�
   const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 3000, null, null, { searchFilters: filters });
   assert.deepEqual(result.ids, [7]);
   assert.equal(state.candidateSelects, 1);
-  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.orderedSelects, 1);
   assert.equal(state.fallbackSelects, 0);
 });
 
