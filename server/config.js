@@ -592,6 +592,13 @@ const config = {
       1000,
       1,
     ),
+    groupMaxPendingJoinRequests: exactIntegerSetting(
+      'group pending join requests per group',
+      ['NYAITTER_GROUP_MAX_PENDING_JOIN_REQUESTS'],
+      ['limits.groupMaxPendingJoinRequests'],
+      1000,
+      1,
+    ),
     userSearchPageSize: rangeSetting(
       'user search page size',
       ['NYAITTER_LIMIT_USER_SEARCH_PAGE_SIZE'],

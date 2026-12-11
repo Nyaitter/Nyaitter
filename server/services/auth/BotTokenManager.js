@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const config = require('../../config');
 const { createKeyedLock } = require('../../utils/keyedLock');
+const { claimLastUsedWrite } = require('../../utils/lastUsedWriteThrottle');
 
 // 一覧で返る件数に合わせる。これを超えると管理画面から見えず削除もできない。
 const MAX_BOT_TOKENS_PER_USER = 200;
@@ -76,7 +77,8 @@ class BotTokenManager {
     const record = await this.db.getBotTokenById(tokenId);
     if (!record || record.tokenHash !== tokenHash) return null;
 
-		if (this.db.updateBotTokenLastUsed) {
+		if (this.db.updateBotTokenLastUsed
+			&& claimLastUsedWrite(`bot-token:${tokenId}`, record.lastUsedAt)) {
 			void this.db.updateBotTokenLastUsed(tokenId).catch(() => {});
 		}
 
