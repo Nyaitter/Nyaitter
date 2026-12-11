@@ -158,14 +158,17 @@ const iconUploadVariantCache = new ByteBoundedCache({ maxBytes: 24 * 1024 * 1024
 const pendingIconUploadVariants = new Map();
 const ICON_UPLOAD_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif' };
 
+const { runImageGeneration } = require('./utils/imageGenerationGate');
+
 async function buildIconUploadVariant(filePath, contentType) {
+  return runImageGeneration(async () => {
     const buffer = await fs.promises.readFile(filePath);
     const sharp = require('sharp');
-    const metadata = await sharp(buffer).metadata();
+    const metadata = await sharp(buffer, { limitInputPixels: 40_000_000 }).metadata();
     if (!metadata.width || !metadata.height) return null;
     if (metadata.width <= 512 && metadata.height <= 512) return null;
     if ((metadata.pages || 1) > 1) return null;
-    let pipeline = sharp(buffer).resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true });
+    let pipeline = sharp(buffer, { limitInputPixels: 40_000_000 }).resize({ width: 512, height: 512, fit: 'inside', withoutEnlargement: true });
     if (contentType === 'image/jpeg') pipeline = pipeline.jpeg({ quality: 85 });
     else if (contentType === 'image/webp') pipeline = pipeline.webp({ quality: 85 });
     else if (contentType === 'image/avif') pipeline = pipeline.avif({ quality: 70 });
@@ -175,6 +178,7 @@ async function buildIconUploadVariant(filePath, contentType) {
         buffer: variant,
         etag: `"iconup-${require('crypto').createHash('sha256').update(variant).digest('hex').slice(0, 24)}"`,
     };
+  });
 }
 
 async function resizedIconUpload(req, res, next) {

@@ -2,6 +2,7 @@ const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
 const hub = require('../services/HubService');
+const { collectUnique } = require('../utils/boundedUniqueList');
 const crypto = require('crypto');
 
 const router = api.createRouter({
@@ -223,8 +224,12 @@ router.post({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
-	const ids = [...new Set(rawIds.filter((id) => typeof id === 'string' && hub.SET_ID_PATTERN.test(id)))];
-	if (ids.length > MAX_LOOKUP_IDS) {
+	const ids = collectUnique(
+		rawIds,
+		(id) => (typeof id === 'string' && hub.SET_ID_PATTERN.test(id) ? id : null),
+		MAX_LOOKUP_IDS,
+	);
+	if (!ids) {
 		return res.status(400).json({ error: `ids は最大${MAX_LOOKUP_IDS}件までです` });
 	}
 	// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。

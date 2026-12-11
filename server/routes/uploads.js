@@ -31,24 +31,8 @@ const PREVIEW_CACHE_MAX_ENTRIES = 100;
 const PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const previewCache = new Map();
 const pendingPreviews = new Map();
-// 生成は画像の読み込みと変換を伴うため、異なるファイルへの同時生成を絞る。
-const MAX_CONCURRENT_PREVIEWS = 8;
-let activePreviews = 0;
-const previewWaiters = [];
-async function runPreviewGeneration(fn) {
-	if (activePreviews >= MAX_CONCURRENT_PREVIEWS) {
-		await new Promise((resolve) => previewWaiters.push(resolve));
-	} else {
-		activePreviews += 1;
-	}
-	try {
-		return await fn();
-	} finally {
-		const next = previewWaiters.shift();
-		if (next) next();
-		else activePreviews -= 1;
-	}
-}
+// 生成は画像の読み込みと変換を伴うため、アイコン縮小と共通の枠で絞る。
+const { runImageGeneration: runPreviewGeneration } = require('../utils/imageGenerationGate');
 const previewGenerations = new Map();
 let previewCacheBytes = 0;
 
@@ -289,6 +273,9 @@ router.get({
 	} catch (err) {
 		if (err?.statusCode === 415) {
 			return res.status(415).json({ error: 'Preview is only available for images' });
+		}
+		if (err?.code === 'IMAGE_GENERATION_BUSY') {
+			return res.status(503).json({ error: 'Preview generation is busy' });
 		}
 		if (err?.code === 'ENOENT' || err?.name === 'NoSuchKey') {
 			return res.status(404).json({ error: 'Preview not found' });

@@ -75,12 +75,15 @@ const TRENDING_POSTS_MAX_ENTRIES = 100;
 // 一括取得は他の一括系と同じく1回あたりの件数に上限を持つ。
 const MAX_BULK_POST_IDS = 1000;
 
+const { collectUnique } = require('../utils/boundedUniqueList');
+
 function parseBulkPostIds(req, res) {
 	const rawIds = Array.isArray(req.body?.post_ids) ? req.body.post_ids : [];
-	const postIds = [...new Set(rawIds
-		.map((id) => parseInt(id, 10))
-		.filter((id) => Number.isInteger(id) && id > 0))];
-	if (postIds.length > MAX_BULK_POST_IDS) {
+	const postIds = collectUnique(rawIds, (id) => {
+		const parsed = parseInt(id, 10);
+		return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+	}, MAX_BULK_POST_IDS);
+	if (!postIds) {
 		res.status(400).json({ error: `post_ids は最大${MAX_BULK_POST_IDS}件までです` });
 		return null;
 	}

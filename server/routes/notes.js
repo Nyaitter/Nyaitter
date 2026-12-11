@@ -6,6 +6,7 @@ const notesService = require('../services/CommunityNoteService');
 const { policy } = require('../services/ReputationService');
 const { trustRank } = require('../utils/reputationPolicy');
 const { canViewPost } = require('../utils/postVisibility');
+const { collectUnique } = require('../utils/boundedUniqueList');
 const config = require('../config');
 
 const router = api.createRouter({
@@ -251,12 +252,12 @@ router.post({
   if (!rawIds) {
     return res.status(400).json({ error: 'post_ids は配列で指定してください' });
   }
-  const postIds = [...new Set(rawIds.map((value) => safeParsePositiveInt(value)).filter((value) => value !== null))];
+  const postIds = collectUnique(rawIds, (value) => safeParsePositiveInt(value), MAX_BULK_POST_IDS);
+  if (!postIds) {
+    return res.status(400).json({ error: `post_ids は最大${MAX_BULK_POST_IDS}件までです` });
+  }
   if (postIds.length === 0) {
     return res.status(400).json({ error: 'post_ids に有効な投稿IDがありません' });
-  }
-  if (postIds.length > MAX_BULK_POST_IDS) {
-    return res.status(400).json({ error: `post_ids は最大${MAX_BULK_POST_IDS}件までです` });
   }
 
   const db = getDbAdapter(req);

@@ -162,9 +162,14 @@ const MAX_POCKET_ADD_IDS = 1000;
 const MAX_POCKET_SETS = 1000;
 const runPocketAddSerialized = createKeyedLock();
 
+const { collectUnique } = require('../utils/boundedUniqueList');
+
 function normalizePocketSetIds(ids) {
-	return [...new Set((Array.isArray(ids) ? ids : [])
-		.filter((id) => typeof id === 'string' && SET_ID_PATTERN.test(id)))];
+	return collectUnique(
+		Array.isArray(ids) ? ids : [],
+		(id) => (typeof id === 'string' && SET_ID_PATTERN.test(id) ? id : null),
+		MAX_POCKET_ADD_IDS,
+	);
 }
 
 async function getPocketSetIds(db, userId) {
@@ -173,7 +178,7 @@ async function getPocketSetIds(db, userId) {
 
 async function addPocketSets(db, userId, ids) {
 	const setIds = normalizePocketSetIds(ids);
-	if (setIds.length > MAX_POCKET_ADD_IDS) return null;
+	if (!setIds) return null;
 	// 1回分の上限だけでは繰り返し追加で総量が際限なく増えるため、
 	// ユーザー単位で直列化して総量の上限も確認する。
 	return runPocketAddSerialized(String(userId), async () => {

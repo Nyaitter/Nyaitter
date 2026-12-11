@@ -310,15 +310,18 @@ function iconCacheSet(key, entry) {
 	}
 }
 
+const { runImageGeneration } = require('../utils/imageGenerationGate');
+
 async function buildIconVariant(buffer, contentType) {
+	return runImageGeneration(async () => {
 	const sharp = require('sharp');
-	const metadata = await sharp(buffer).metadata();
+	const metadata = await sharp(buffer, { limitInputPixels: 40_000_000 }).metadata();
 	const width = metadata.width || 0;
 	const height = metadata.height || 0;
 	if (!width || !height) return null;
 	if (width <= ICON_MAX_DIMENSION && height <= ICON_MAX_DIMENSION) return null;
 	if ((metadata.pages || 1) > 1) return null; // animated: keep original
-	let pipeline = sharp(buffer).resize({
+	let pipeline = sharp(buffer, { limitInputPixels: 40_000_000 }).resize({
 		width: ICON_MAX_DIMENSION,
 		height: ICON_MAX_DIMENSION,
 		fit: 'inside',
@@ -331,6 +334,7 @@ async function buildIconVariant(buffer, contentType) {
 	else return null;
 	const resized = await pipeline.toBuffer();
 	return resized.length < buffer.length ? resized : null;
+	});
 }
 
 async function sendStoredIcon(req, res, fileId) {

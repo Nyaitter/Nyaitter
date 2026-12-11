@@ -86,31 +86,44 @@ function simpleSubstringCandidate(word) {
 // 記号や絵文字はそのままでは trigram の語を区切ってしまうため、
 // nyaitter_search_spaced が置き換える。ASCII の記号と空白は対応する
 // 1文字へ、それ以外の対象記号は z と16進数と z の並びへ置き換える。
-// 対象範囲と対応表はマイグレーション085の関数と一致させる。
+// 対象範囲と対応表はマイグレーション086の関数と一致させる。
 // 小文字化済みテキストには現れない大文字を対応先に使うため、
 // 対応先の文字そのものを含む投稿が候補に混ざることはない。
 const SPACED_ASCII_SYMBOLS = ' !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~\t\n\r\u00a0';
 const SPACED_SYMBOL_RANGES = [
-	[0x00a1, 0x00a9], [0x00ab, 0x00b1], [0x00ad, 0x00ad], [0x00b4, 0x00b4],
-	[0x00b6, 0x00b8], [0x00bb, 0x00bb], [0x00bf, 0x00bf], [0x00d7, 0x00d7],
-	[0x00f7, 0x00f7], [0x0300, 0x036f], [0x2000, 0x205f], [0x2190, 0x245f],
-	[0x2460, 0x24b5], [0x24ea, 0x24ea], [0x2500, 0x2775], [0x2794, 0x2bff],
-	[0x3000, 0x3004], [0x3008, 0x3020], [0x302e, 0x3030], [0x303d, 0x303f],
-	[0xfe00, 0xfe0f], [0xfe30, 0xfe6f], [0xff01, 0xff0f], [0xff1a, 0xff20],
-	[0xff3b, 0xff40], [0xff5b, 0xff65], [0x1f000, 0x1f0ff], [0x1f10d, 0x1faff],
+	[0x00a1, 0x00a9], [0x00ab, 0x00b3], [0x00b4, 0x00b4], [0x00b6, 0x00b9],
+	[0x00bb, 0x00be], [0x00bf, 0x00bf], [0x00d7, 0x00d7], [0x00f7, 0x00f7],
+	[0x0300, 0x036f], [0x2000, 0x205f], [0x20a0, 0x20bf], [0x20d0, 0x20f0],
+	[0x2100, 0x2125], [0x2127, 0x2129], [0x212c, 0x2131], [0x2133, 0x2188],
+	[0x2190, 0x24ea], [0x2500, 0x2bff], [0x3000, 0x3004], [0x3008, 0x303f],
+	[0x3099, 0x309c], [0x30a0, 0x30a0], [0x30fb, 0x30fb], [0x3200, 0x33ff],
+	[0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfe30, 0xfe6f], [0xff01, 0xff0f],
+	[0xff1a, 0xff20], [0xff3b, 0xff40], [0xff5b, 0xff65], [0xffe0, 0xffef],
+	[0x1f000, 0x1faff],
 ];
+
+function inSpacedSymbolRanges(cp) {
+	return SPACED_SYMBOL_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi);
+}
 
 function spacedSearchToken(ch) {
 	const asciiIndex = SPACED_ASCII_SYMBOLS.indexOf(ch);
 	if (asciiIndex >= 0) return `0${String.fromCodePoint(0x13a0 + asciiIndex)}`;
 	const cp = ch.codePointAt(0);
-	if (SPACED_SYMBOL_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi)) {
-		if (ch.toLowerCase() !== ch) return null;
-		return `0z${cp.toString(16)}z`;
+	if (inSpacedSymbolRanges(cp)) {
+		// 丸囲み大文字のように小文字化した形も対象範囲にある文字は、
+		// 小文字化済みテキストに現れる形で置き換える。
+		const lower = ch.toLowerCase();
+		if (lower === ch) return `0z${cp.toString(16)}z`;
+		if ([...lower].length === 1 && inSpacedSymbolRanges(lower.codePointAt(0))) {
+			return `0z${lower.codePointAt(0).toString(16)}z`;
+		}
+		return null;
 	}
 	if (/^[\p{L}\p{N}]$/u.test(ch)) {
 		const lower = ch.toLowerCase();
-		if (lower !== ch && !/^[A-Z]$/.test(ch)) return null;
+		// 全角大文字は小文字化した形が一意に決まるため対象にする。
+		if (lower !== ch && !/^[A-Z]$/.test(ch) && !(cp >= 0xff21 && cp <= 0xff3a)) return null;
 		return `0${escapeLikePattern(lower)}`;
 	}
 	return null;
@@ -125,7 +138,9 @@ function spacedSearchPattern(word) {
 	if (chars.length < 1) return null;
 	let letterRun = 0;
 	for (const ch of chars) {
-		letterRun = /^[\p{L}\p{N}]$/u.test(ch) ? letterRun + 1 : 0;
+		// 置き換え対象の文字は通常の trigram の語にならないため数えない。
+		const wordChar = /^[\p{L}\p{N}]$/u.test(ch) && !inSpacedSymbolRanges(ch.codePointAt(0));
+		letterRun = wordChar ? letterRun + 1 : 0;
 		if (letterRun >= 3) return null;
 	}
 	let best = [];
@@ -133,7 +148,12 @@ function spacedSearchPattern(word) {
 	for (const ch of chars) {
 		const token = spacedSearchToken(ch);
 		current = token ? [...current, token] : [];
-		if (current.length > best.length) best = current;
+		// 同じ長さなら置き換え後の並びが長い区間を優先する。記号の
+		// 置き換えは文字1つの区間でも候補を絞れるためである。
+		if (current.length > best.length
+			|| (current.length === best.length && current.join('').length > best.join('').length)) {
+			best = current;
+		}
 	}
 	if (best.length < 1) return null;
 	// 区間が文字1つだけの場合は候補が膨らむため、1文字の語だけに限る。
@@ -7035,10 +7055,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (this._advancedSearchPlanCache.size >= 512) this._advancedSearchPlanCache.clear();
 			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + 600000 });
 		};
+		// 文字間に 0 を挟んだ候補確認は、一致が多い語では候補の確認自体が
+		// 重く制限時間を超える。その場合に順序走査まで止めると候補確認の
+		// 失敗を待ってからやり直しになるため、順序走査は予算で止めない。
+		const spaced = sql.includes('nyaitter_search_spaced');
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
-				cancelAfterMs: searchOrderedBudgetMs(depth),
+				cancelAfterMs: spaced ? 0 : searchOrderedBudgetMs(depth),
 				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '5000ms'",
 			},
 			{
@@ -7067,11 +7091,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		} catch (error) {
 			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values);
 			const failures = error?.failures || [];
-			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
-				return this._runAdvancedSearchQueryFallback(sql, values);
-			}
 			const orderedFailure = failures.find((failure) => failure.mode === 'ordered');
 			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
+			// 予算で止めた順序走査は失敗ではない。候補確認も制限時間を
+			// 超えた場合は、候補確認の再実行ではなく順序走査を単独で
+			// やり直す。
 			if (orderedFailure?.budgetCancelled || candidateFailure?.error?.code === '42883') {
 				const spec = specs[0];
 				const rows = await this._withTransaction(async (client) => {
@@ -7081,6 +7105,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				});
 				remember('ordered');
 				return rows;
+			}
+			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
+				return this._runAdvancedSearchQueryFallback(sql, values);
 			}
 			throw (candidateFailure || failures[0] || error).error || error;
 		}
