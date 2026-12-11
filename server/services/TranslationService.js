@@ -1,7 +1,7 @@
 'use strict';
 
 const { getAiService, parseToolCalls } = require('./ai/AiService');
-const { calculateStringSimilarity } = require('../utils/fuzzySearch');
+const { boundedStringSimilarity } = require('../utils/fuzzySearch');
 const { protectTranslationMarkup } = require('../utils/translationMarkup');
 const {
   normalizeText,
@@ -267,7 +267,7 @@ class TranslationService {
     let best = null;
     let bestScore = 0;
     for (const candidate of candidates || []) {
-      const score = calculateStringSimilarity(normalized, candidate.sourceNormalized || normalizeText(candidate.sourceText));
+      const score = boundedStringSimilarity(normalized, candidate.sourceNormalized || normalizeText(candidate.sourceText), this.similarityThreshold);
       if (score > bestScore) {
         bestScore = score;
         best = candidate;

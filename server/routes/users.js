@@ -592,7 +592,7 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, searchLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
-	const query = req.query.q || '';
+	const query = typeof req.query.q === 'string' ? req.query.q : '';
 	const requestedLimit = parseInt(req.query.limit, 10);
 	const pageSize = config.limits.userSearchPageSize;
 	const minimum = pageSize.min === null ? 1 : pageSize.min;
