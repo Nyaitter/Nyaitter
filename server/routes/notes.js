@@ -432,6 +432,9 @@ router.delete({
       return res.status(404).json({ error: 'ノートが見つかりません' });
     }
     if (Number(note.userId) !== Number(req.user.id) && !req.user.admin) {
+      if (!await notesService.canRead(db, note, req.user.id)) {
+        return res.status(404).json({ error: 'ノートが見つかりません' });
+      }
       return res.status(403).json({ error: '削除権限がありません' });
     }
     if (req.user.admin===true) {

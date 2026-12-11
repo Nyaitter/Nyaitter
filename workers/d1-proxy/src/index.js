@@ -2276,6 +2276,8 @@ export default {
 				const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 				const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
+				const excludeSearchExcluded = url.searchParams.get('excludeSearchExcluded') === 'true';
+				const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0)' : '';
 				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 				const digits = q.replace(/^#/, '').replace(/\D/g, '');
 				const fetchLimit = limit + 1;
@@ -2285,7 +2287,7 @@ export default {
 				if (decodedCursor) {
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
-						 WHERE id > ? AND (
+						 WHERE id > ?${searchExcludedCondition} AND (
 						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
@@ -2298,11 +2300,11 @@ export default {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
-						 WHERE LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+						 WHERE (LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
-						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
+						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\')${searchExcludedCondition}
 						 ORDER BY id ASC LIMIT ? OFFSET ?`;
 					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
 				}

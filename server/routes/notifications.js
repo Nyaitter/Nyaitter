@@ -253,7 +253,7 @@ router.put({
 			: null;
 		if (!notification) return res.status(404).json({ error: 'Notification not found' });
 		if (Number(notification.userId ?? notification.user_id) !== Number(userId)) {
-			return res.status(403).json({ error: 'Forbidden' });
+			return res.status(404).json({ error: 'Notification not found' });
 		}
 		await db.markNotificationAsRead(notificationId);
 		const unreadCount = await db.getUnreadNotificationCount(userId);
@@ -284,7 +284,7 @@ router.put({
 			: null;
 		if (!notification) return res.status(404).json({ error: 'Notification not found' });
 		if (Number(notification.userId ?? notification.user_id) !== Number(userId)) {
-			return res.status(403).json({ error: 'Forbidden' });
+			return res.status(404).json({ error: 'Notification not found' });
 		}
 		// 既読化とクリック済み化は別々の列の更新で独立しているため重ねる。
 		await Promise.all([
@@ -323,7 +323,7 @@ router.delete({
 			return res.status(404).json({ error: 'Notification not found' });
 		}
 		if (Number(notification.userId ?? notification.user_id) !== Number(userId)) {
-			return res.status(403).json({ error: 'Forbidden' });
+			return res.status(404).json({ error: 'Notification not found' });
 		}
 		await db.deleteNotification(notificationId);
 		await publishNotificationUnreadCount(req, userId);

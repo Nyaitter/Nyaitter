@@ -1287,13 +1287,14 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizeUser(await this._write('/users', userData));
 	}
 
-	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false } = {}) {
+	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false, excludeSearchExcluded = false } = {}) {
 		const raw = await this._read(this._query('/users/search', {
 			q: String(query || ''),
 			limit: this._limit(limit),
 			offset: Math.max(Number(offset) || 0, 0),
 			cursor: cursor || undefined,
 			withNextCursor: withNextCursor ? 'true' : undefined,
+			excludeSearchExcluded: excludeSearchExcluded ? 'true' : undefined,
 		}));
 		if (withNextCursor && raw && typeof raw === 'object' && !Array.isArray(raw)) {
 			return {

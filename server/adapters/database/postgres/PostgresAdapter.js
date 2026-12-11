@@ -1967,7 +1967,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		throw new Error('Could not allocate a unique Nyaitter ID');
 	}
 
-	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false } = {}) {
+	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false, excludeSearchExcluded = false } = {}) {
 		const q = String(query || '').trim();
 		if (!q) return withNextCursor ? { users: [], has_more: false, next_cursor: null } : [];
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
@@ -1984,6 +1984,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
 		}
 		sql += `)`;
+		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false)`;
 
 		if (targetId != null) {
 			values.push(targetId);

@@ -1680,7 +1680,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
-	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false } = {}) {
+	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false, excludeSearchExcluded = false } = {}) {
 		if (!query || query.trim().length === 0) {
 			return withNextCursor ? { users: [], has_more: false, next_cursor: null } : [];
 		}
@@ -1692,6 +1692,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const results = [];
 
 		for (const user of this.users.values()) {
+			if (excludeSearchExcluded && user.shadow) continue;
 			const nyaitterId = formatNyaitterId(
 				user.auth_provider === 'nyaitter' && user.external_id != null
 					? user.external_id

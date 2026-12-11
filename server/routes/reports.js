@@ -37,6 +37,13 @@ function getModerationService(req) {
   return req.app.locals.moderationReportService || null;
 }
 
+function requireReportHandlerSession(req, res, next) {
+  if (req.user?.tokenType !== 'session') {
+    return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
+  }
+  return next();
+}
+
 function requireAdmin(req, res, next) {
   if (!req.user || req.user.role !== 'admin' && !req.user.admin) {
     return res.status(403).json({ error: '管理者権限が必要です。' });
@@ -179,7 +186,7 @@ router.get({
   path: '/assigned',
   summary: '自分に割り当てられた通報一覧の取得',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {
@@ -200,7 +207,7 @@ router.get({
   path: '/assigned/summary',
   summary: '自分に割り当てられた通報の種別・グループ別件数集計',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {
@@ -238,7 +245,7 @@ router.get({
   path: '/:id',
   summary: '通報詳細の取得',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;
@@ -258,7 +265,7 @@ router.patch({
   path: '/:id',
   summary: '通報の審査ステータス更新・処置実行',
   auth: 'required',
-}, requireAuth, reportActionLimiter, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, reportActionLimiter, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;
@@ -277,7 +284,7 @@ router.post({
   path: '/:id/resolve',
   summary: '通報・申請の対応完了',
   auth: 'required',
-}, requireAuth, reportActionLimiter, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, reportActionLimiter, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;
@@ -307,7 +314,7 @@ router.post({
   path: '/direct',
   summary: '直接モデレート',
   auth: 'required',
-}, requireAuth, reportActionLimiter, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, reportActionLimiter, async (req, res) => {
   try {
     const service = getModerationService(req);
     if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
@@ -340,7 +347,7 @@ router.post({
   path: '/:id/undo',
   summary: '対応済みリクエストの対応取り消し',
   auth: 'required',
-}, requireAuth, reportActionLimiter, async (req, res) => {
+}, requireAuth, requireReportHandlerSession, reportActionLimiter, async (req, res) => {
   try {
     const loaded = await loadReportForHandler(req, res);
     if (!loaded) return;
