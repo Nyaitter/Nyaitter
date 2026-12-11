@@ -325,7 +325,8 @@ function normalizePostTags(value) {
 }
 
 // 関連スコアの式。対象タグは重複を取り除いてあるため、タグごとの
-// 存在判定の合計が共通タグ数と一致する。ジャンルが無い場合は
+// 存在判定の合計が共通タグ数と一致する。ジャンルは候補側の重複を
+// 数えず、共通ジャンル数と一致させる。ジャンルが無い場合は
 // 候補ごとの展開自体を行わない。
 function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 	const tagScore = targetTags.length > 0
@@ -337,10 +338,20 @@ function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 	let genreScore = '0';
 	if (targetGenreIds.length > 0) {
 		values.push(targetGenreIds);
-		genreScore = `(SELECT COUNT(*) FROM jsonb_array_elements(${alias}.genres) AS g WHERE g->>'id' = ANY($${values.length}::text[]))`;
+		genreScore = `(SELECT COUNT(DISTINCT g->>'id') FROM jsonb_array_elements(${alias}.genres) AS g WHERE g->>'id' = ANY($${values.length}::text[]))`;
 	}
 	return `(((${tagScore}) * 2 + ${genreScore}) * 2`
 		+ ` + (COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0)) / 3.0)`;
+}
+
+// 関連順の並び。スコア降順、同点は新しい順、最後は ID 降順。
+function compareRelatedRows(a, b) {
+	const scoreDiff = Number(b.related_score) - Number(a.related_score);
+	if (scoreDiff !== 0) return scoreDiff;
+	const timeDiff = (b.related_time ?? new Date(b.created_at).getTime())
+		- (a.related_time ?? new Date(a.created_at).getTime());
+	if (timeDiff !== 0) return timeDiff;
+	return Number(b.id) - Number(a.id);
 }
 
 function normalizePostRow(row) {
@@ -7040,33 +7051,26 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (targetTags.length === 0 && targetGenreIds.length === 0) return emptyPage;
 
 		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
-		// 適格な候補は GIN インデックスで先に絞り、スコア計算は候補だけに行う。
+		// 候補はルート投稿だけなので、スレッド内の返信そのものは候補にならない。
+		// 除外が要るのは対象と祖先、およびそれらとスレッド内返信へのリポストだけであり、
+		// スレッド全体は列挙しない。リポスト先がスレッド内かどうかは、リポスト先から
+		// 親を辿って対象へ届くかで判定する。候補は GIN インデックスで先に絞る。
 		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
 		const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
 		const scoreSql = relatedScoreSql('c', targetTags, targetGenreIds, values);
 		const { rows } = await this.pool.query(
-			`WITH RECURSIVE thread_ids AS (
-				SELECT id FROM posts WHERE id = $1
-				UNION ALL
-				SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
-			),
-			ancestor_ids AS (
+			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
-				UNION ALL
+				UNION
 				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
 			),
-			excluded_ids AS (
-				SELECT id FROM thread_ids
-				UNION
-				SELECT id FROM ancestor_ids
-			),
-			candidates AS (
-				SELECT p.id, p.created_at, p.tags, p.genres,
+			candidates AS MATERIALIZED (
+				SELECT p.id, p.created_at, p.tags, p.genres, p.repost_to,
 					p.impression_view_count, p.impression_reaction_count, p.impression_detail_count
 				FROM posts p
 				WHERE p.reply_to IS NULL
-				  AND p.id NOT IN (SELECT id FROM excluded_ids)
-				  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+				  AND p.id <> $1
+				  AND p.id NOT IN (SELECT id FROM ancestor_ids)
 				  AND (
 					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
 					OR (
@@ -7080,6 +7084,21 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT c.id, c.created_at,
 					${scoreSql} AS related_score
 				FROM candidates c
+				WHERE c.repost_to IS NULL
+				   OR (
+					c.repost_to <> $1
+					AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
+					AND NOT EXISTS (
+						WITH RECURSIVE up(id) AS (
+							SELECT p.reply_to FROM posts p
+							WHERE p.id = c.repost_to AND p.reply_to IS NOT NULL
+							UNION
+							SELECT p.reply_to FROM posts p JOIN up ON p.id = up.id
+							WHERE p.reply_to IS NOT NULL
+						)
+						SELECT 1 FROM up WHERE up.id = $1
+					)
+				   )
 			) scored
 			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
 			LIMIT $3 OFFSET $4`,
@@ -7873,20 +7892,82 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			const targetTags = targetRows.length > 0 ? normalizePostTags(targetRows[0].tags) : [];
 			const targetGenreIds = targetRows.length > 0 ? normalizePostGenres(targetRows[0].genres).map((genre) => genre.id) : [];
-			const values = [Number(parentPostId), normalizedLimit + 1, normalizedOffset];
-			const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
-			const { rows } = await this.pool.query(
-				`SELECT scored.id, scored.created_at
-				FROM (
-					SELECT p.id, p.created_at,
-						${scoreSql} AS related_score
-					FROM posts p
-					WHERE p.reply_to = $1
-				) scored
-				ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
-				LIMIT $2 OFFSET $3`,
-				values,
-			);
+			const parentId = Number(parentPostId);
+			const want = normalizedOffset + normalizedLimit + 1;
+			const sumSql = '(COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0))';
+			// スコアは共通タグ数×4＋共通ジャンル数×2＋関与数の合計÷3。
+			// 共通分には上限があるため、関与数の合計の降順に辿れば、
+			// 残りが取得範囲へ入り得なくなった時点で止められる。
+			const maxBonus = targetTags.length * 4 + targetGenreIds.length * 2;
+			let rows = null;
+			if (maxBonus === 0) {
+				// 共通分が無い場合は関与数の合計の降順と一致する。
+				({ rows } = await this.pool.query(
+					`SELECT p.id, p.created_at FROM posts p WHERE p.reply_to = $1
+					 ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`,
+					[parentId, normalizedLimit + 1, normalizedOffset],
+				));
+			} else {
+				const batchSize = Math.min(1024, Math.max(256, want));
+				const scanCap = want + 8192;
+				const scored = [];
+				let cursor = null;
+				let proven = false;
+				let maxScore = -Infinity;
+				while (scored.length < scanCap) {
+					const values = [parentId, batchSize];
+					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
+					let cursorSql = '';
+					if (cursor) {
+						values.push(cursor.sum, cursor.createdAt, cursor.id);
+						cursorSql = ` AND (${sumSql}, p.created_at, p.id) < ($${values.length - 2}, $${values.length - 1}, $${values.length})`;
+					}
+					const { rows: batch } = await this.pool.query(
+						`SELECT p.id, p.created_at, ${sumSql} AS impression_sum,
+							${scoreSql} AS related_score
+						FROM posts p
+						WHERE p.reply_to = $1${cursorSql}
+						ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC
+						LIMIT $2`,
+						values,
+					);
+					if (batch.length === 0) { proven = true; break; }
+					for (const row of batch) {
+						row.related_score = Number(row.related_score);
+						row.related_time = new Date(row.created_at).getTime();
+						if (row.related_score > maxScore) maxScore = row.related_score;
+					}
+					scored.push(...batch);
+					const last = batch[batch.length - 1];
+					cursor = { sum: Number(last.impression_sum) || 0, createdAt: last.created_at, id: Number(last.id) };
+					if (batch.length < batchSize) { proven = true; break; }
+					if (scored.length >= want && cursor.sum / 3 + maxBonus < maxScore) {
+						const scores = scored.map((row) => row.related_score).sort((x, y) => y - x);
+						if (cursor.sum / 3 + maxBonus < scores[want - 1] - 1e-9) { proven = true; break; }
+					}
+				}
+				if (proven) {
+					rows = [...scored].sort(compareRelatedRows)
+						.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
+				}
+			}
+			if (!rows) {
+				// 上限まで辿っても絞り切れない場合は全返信を採点する。
+				const values = [parentId, normalizedLimit + 1, normalizedOffset];
+				const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
+				({ rows } = await this.pool.query(
+					`SELECT scored.id, scored.created_at
+					FROM (
+						SELECT p.id, p.created_at,
+							${scoreSql} AS related_score
+						FROM posts p
+						WHERE p.reply_to = $1
+					) scored
+					ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+					LIMIT $2 OFFSET $3`,
+					values,
+				));
+			}
 			const selectedRows = rows.slice(0, normalizedLimit);
 			return {
 				ids: selectedRows.map((row) => Number(row.id)),
