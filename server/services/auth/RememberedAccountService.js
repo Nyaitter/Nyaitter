@@ -101,7 +101,12 @@ async function getValidRememberedAccounts(req, db) {
   const now = Date.now();
   const cached = rememberedAccountCache.get(cacheKey);
   if (cached && cached.expiresAt > now) {
-    return cached.accounts;
+    // セッション自体の期限を過ぎた分は、キャッシュに残っていても返さない。
+    const alive = cached.accounts.filter(
+      (account) => new Date(account.session?.expiresAt).getTime() > now,
+    );
+    if (alive.length === cached.accounts.length) return alive;
+    rememberedAccountCache.delete(cacheKey);
   }
 
   const valid = [];
@@ -137,9 +142,15 @@ async function getValidRememberedAccounts(req, db) {
     }
   }
 
+  // キャッシュの寿命は、含まれるセッションのうち最も早い期限を超えない。
+  // 期限切れのセッションでアカウント切替やインポスター切替が通らないようにする。
+  const earliestSessionExpiry = valid.reduce((earliest, account) => {
+    const expiry = new Date(account.session?.expiresAt).getTime();
+    return Number.isFinite(expiry) ? Math.min(earliest, expiry) : earliest;
+  }, Number.POSITIVE_INFINITY);
   rememberedAccountCache.set(cacheKey, {
     accounts: valid,
-    expiresAt: now + REMEMBERED_CACHE_TTL_MS,
+    expiresAt: Math.min(now + REMEMBERED_CACHE_TTL_MS, earliestSessionExpiry),
   });
   while (rememberedAccountCache.size > MAX_REMEMBERED_CACHE_ENTRIES) {
     rememberedAccountCache.delete(rememberedAccountCache.keys().next().value);

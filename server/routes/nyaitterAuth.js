@@ -6,6 +6,7 @@ const { requireAuth } = require('../middleware/auth');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
 const { requireAppScope } = require('../utils/appScope');
+const { isImposterRequest } = require('../services/ImposterService');
 
 // 未認証で作れる保留リクエストが全体の枠を埋めないよう、接続元で区切る。
 const initiateLimiter = createRateLimiter({
@@ -25,6 +26,15 @@ const router = api.createRouter({
 function requireInteractiveSession(req, res, next) {
   if (req.user?.tokenType !== 'session') {
     return res.status(403).json({ success: false, error: 'この操作にはログイン済み端末のセッションが必要です。' });
+  }
+  return next();
+}
+
+// 切替済みセッションは共同運用者と区別できないため、メンバー削除後も
+// 残る連携の許可や、その範囲の変更は行わせない。
+function rejectImposterSession(req, res, next) {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ success: false, error: 'インポスターアカウントではアプリ連携を管理できません。' });
   }
   return next();
 }
@@ -86,7 +96,7 @@ router.post({
   path: '/approve',
   summary: 'ユーザーによるアプリ連携リクエストの承認',
   auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, rejectImposterSession, async (req, res) => {
   try {
     const { request_id, granted_scopes } = req.body;
     if (!request_id) {
@@ -114,7 +124,7 @@ router.post({
   path: '/auto-pass',
   summary: '許可済みアプリの自動パススルー承認',
   auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, rejectImposterSession, async (req, res) => {
   try {
     const { request_id } = req.body;
     if (!request_id) {
@@ -246,7 +256,7 @@ router.get({
   path: '/authorized-apps',
   summary: '連携中アプリケーション一覧の取得',
   auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, rejectImposterSession, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const apps = await manager.getUserAuthorizedApps(req.user.id, req.app.locals.dbAdapter);
@@ -264,7 +274,7 @@ router.patch({
   path: '/authorized-apps/:id',
   summary: '連携アプリケーションのスコープ更新',
   auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, rejectImposterSession, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const { scopes } = req.body;
@@ -295,7 +305,7 @@ router.delete({
   path: '/authorized-apps/:id',
   summary: '連携アプリケーションの連携解除',
   auth: 'required',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, rejectImposterSession, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const result = await manager.revokeAuthorizedApp(

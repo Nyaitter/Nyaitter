@@ -84,6 +84,11 @@ function canOperateImposter(user, operatorId) {
   return getImposterRole(user, operatorId) != null;
 }
 
+// req.user は認可用の最小情報なので、インポスター判定にはセッションの完全なユーザー行を使う。
+function isImposterRequest(req) {
+  return isImposter(req?.user?.visibilityUser || req?.user);
+}
+
 function canManageImposter(user, operatorId) {
   const role = getImposterRole(user, operatorId);
   return role === 'owner' || role === 'manager';
@@ -209,6 +214,7 @@ module.exports = {
   getImposterRole,
   canOperateImposter,
   canManageImposter,
+  isImposterRequest,
   toImposterSettings,
   listOwnedImposters,
   resolveStoragePoolUserIds,

@@ -144,6 +144,15 @@ function isShareRequest(req) {
   }
 }
 
+// リクエストパスから組み立てたリダイレクト先を同一オリジン内に閉じる。
+// 先頭のスラッシュやバックスラッシュが重なると、ブラウザは
+// プロトコル相対URLとして別オリジンへ遷移してしまう。
+function toLocalRedirectPath(value) {
+  const path = String(value || '').replace(/^[\\/]+/, '/');
+  if (!path.startsWith('/') || /[\u0000-\u001F\u007F]/.test(path)) return '/';
+  return path;
+}
+
 function getUserNyaitterId(user) {
 	if (!user) return null;
 	return formatNyaitterId(
@@ -192,6 +201,7 @@ module.exports = {
   getUserNyaitterId,
   normalizePublicUrl,
   isSafeHost,
+  toLocalRedirectPath,
   normalizeHandleId,
   validateHandleId,
   resolveUserIdValue,
