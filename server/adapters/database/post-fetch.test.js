@@ -176,3 +176,31 @@ test('メトリクス取得は閲覧者の反応を取得分だけ結合する',
   assert.ok(captured.includes('LEFT JOIN likes l_viewer'));
   assert.ok(!captured.includes('EXISTS (SELECT 1 FROM likes'));
 });
+
+test('プロフィール・引用・反応者・フォロー一覧は取得範囲を絞ってから本体を結合する', async () => {
+  const adapter = new PostgresAdapter({});
+  const queries = [];
+  adapter.pool = {
+    async query(sql) {
+      queries.push(sql);
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  await adapter.getProfilePostIds({ userId: 7, order: 'recommended', limit: 30, offset: 400 });
+  await adapter.getQuotesOfPost(42, 30, 3000);
+  await adapter.getLikesOfPost(42, 30, 3000);
+  await adapter.getRepostsOfPost(42, 30, 3000);
+  await adapter.getStarsOfPost(42, 30);
+  await adapter.getFollowers(7, 30, 3900, { withNextCursor: true });
+  await adapter.getFollowing(7, 30, 3900, { withNextCursor: true });
+  await adapter.getFriends(7, 30, 3900, { withNextCursor: true });
+  await adapter.getPostsByUserId(7, 30, null, 3900);
+  assert.equal(queries.length, 9);
+  for (const sql of queries) {
+    const limitAt = sql.indexOf('LIMIT');
+    const joinAt = Math.max(sql.indexOf('JOIN users'), sql.indexOf('JOIN posts p'));
+    assert.ok(sql.includes('WITH top_ids AS'), sql);
+    assert.ok(limitAt > 0 && joinAt > limitAt, sql);
+  }
+});

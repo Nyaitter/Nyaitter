@@ -5916,7 +5916,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(0, Number(offset) || 0);
 		const { rows } = await this.pool.query(
-			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`,
+			`WITH top_ids AS (
+				SELECT id, created_at FROM posts WHERE user_id = $1 AND group_id IS NULL
+				ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3
+			)
+			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			ORDER BY t.created_at DESC, t.id DESC`,
 			[Number(userId), safeLimit, safeOffset],
 		);
 		await this._applyPostBodyArchive(rows);
@@ -5927,7 +5932,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(0, Number(offset) || 0);
 		const { rows } = await this.pool.query(
-			`SELECT * FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NOT NULL AND scheduled_at > $2 ORDER BY scheduled_at ASC LIMIT $3 OFFSET $4`,
+			`WITH top_ids AS (
+				SELECT id, scheduled_at FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NOT NULL AND scheduled_at > $2
+				ORDER BY scheduled_at ASC, id ASC LIMIT $3 OFFSET $4
+			)
+			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			ORDER BY t.scheduled_at ASC, t.id ASC`,
 			[Number(userId), now, safeLimit, safeOffset],
 		);
 		await this._applyPostBodyArchive(rows);
@@ -7051,6 +7061,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			: null;
 		const values = [Number(userId)];
 		const orderSql = order === 'oldest' ? 'created_at ASC, id ASC' : order === 'recommended' ? '(COALESCE(like_count,0)*2 + COALESCE(star_count,0)*3 + COALESCE(repost_count,0)*4 + COALESCE(reply_count,0)) DESC, created_at DESC, id DESC' : 'created_at DESC, id DESC';
+		const outerOrderSql = order === 'oldest' ? 'p.created_at ASC, p.id ASC' : order === 'recommended' ? '(COALESCE(p.like_count,0)*2 + COALESCE(p.star_count,0)*3 + COALESCE(p.repost_count,0)*4 + COALESCE(p.reply_count,0)) DESC, p.created_at DESC, p.id DESC' : 'p.created_at DESC, p.id DESC';
 		const clauses = ['user_id = $1', 'group_id IS NULL'];
 		if (subType === 'posts_only') clauses.push('reply_to IS NULL');
 		if (subType === 'replies_only') clauses.push('reply_to IS NOT NULL');
@@ -7068,9 +7079,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(normalizedOffset);
 			offsetSql = ` OFFSET $${values.length}`;
 		}
+		// 並びと取得範囲は ID と並びに要る列だけで決め、本文は取得分だけを引く。
+		// 深い位置や反応順でも、飛ばす分の投稿本体を読まない。
 		const { rows } = await this.pool.query(
-			`SELECT * FROM posts WHERE ${clauses.join(' AND ')}
-			 ORDER BY ${orderSql} LIMIT $${limitParam}${offsetSql}`,
+			`WITH top_ids AS (
+				SELECT id FROM posts WHERE ${clauses.join(' AND ')}
+				ORDER BY ${orderSql} LIMIT $${limitParam}${offsetSql}
+			)
+			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			ORDER BY ${outerOrderSql}`,
 			values,
 		);
 		await this._applyPostBodyArchive(rows);
@@ -8879,12 +8896,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
-			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, r.created_at as reposted_at
-			 FROM reposts r
-			 JOIN users u ON u.id = r.user_id
-			 WHERE r.post_id = $1
-			 ORDER BY r.created_at DESC
-			 LIMIT $2 OFFSET $3`,
+			`WITH top_ids AS (
+				SELECT user_id, created_at FROM reposts
+				WHERE post_id = $1
+				ORDER BY created_at DESC, user_id DESC
+				LIMIT $2 OFFSET $3
+			)
+			SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, t.created_at as reposted_at
+			FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.created_at DESC, t.user_id DESC`,
 			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
@@ -8904,12 +8925,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
-			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, l.created_at as liked_at
-			 FROM likes l
-			 JOIN users u ON u.id = l.user_id
-			 WHERE l.post_id = $1
-			 ORDER BY l.created_at DESC
-			 LIMIT $2 OFFSET $3`,
+			`WITH top_ids AS (
+				SELECT user_id, created_at FROM likes
+				WHERE post_id = $1
+				ORDER BY created_at DESC, user_id DESC
+				LIMIT $2 OFFSET $3
+			)
+			SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, t.created_at as liked_at
+			FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.created_at DESC, t.user_id DESC`,
 			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
@@ -8928,12 +8953,16 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getStarsOfPost(postId, limit = 50) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const { rows } = await this.pool.query(
-			`SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, s.created_at as starred_at
-			 FROM stars s
-			 JOIN users u ON u.id = s.user_id
-			 WHERE s.post_id = $1
-			 ORDER BY s.created_at DESC
-			 LIMIT $2`,
+			`WITH top_ids AS (
+				SELECT user_id, created_at FROM stars
+				WHERE post_id = $1
+				ORDER BY created_at DESC, user_id DESC
+				LIMIT $2
+			)
+			SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, t.created_at as starred_at
+			FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.created_at DESC, t.user_id DESC`,
 			[Number(postId), safeLimit],
 		);
 		return rows.map((r) => ({
@@ -8953,10 +8982,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
 		const { rows } = await this.pool.query(
-			`SELECT * FROM posts
-			 WHERE repost_to = $1 AND content IS NOT NULL AND content != ''
-			 ORDER BY created_at DESC
-			 LIMIT $2 OFFSET $3`,
+			`WITH top_ids AS (
+				SELECT id, created_at FROM posts
+				WHERE repost_to = $1 AND content IS NOT NULL AND content != ''
+				ORDER BY created_at DESC, id DESC
+				LIMIT $2 OFFSET $3
+			)
+			SELECT p.* FROM top_ids t JOIN posts p ON p.id = t.id
+			ORDER BY t.created_at DESC, t.id DESC`,
 			[Number(postId), safeLimit, safeOffset],
 		);
 		await this._applyPostBodyArchive(rows);
@@ -10509,19 +10542,27 @@ class PostgresAdapter extends DatabaseAdapter {
 		let params;
 
 		if (decodedCursor) {
-			query = `SELECT u.*, f.created_at AS follow_created_at FROM follows f
-			 JOIN users u ON u.id = f.following_id
-			 WHERE f.follower_id = $1 AND (f.created_at < $2 OR (f.created_at = $2 AND f.following_id < $3))
-			 ORDER BY f.created_at DESC, f.following_id DESC
-			 LIMIT $4`;
+			query = `WITH top_ids AS (
+				SELECT following_id AS user_id, created_at AS follow_created_at FROM follows
+				WHERE follower_id = $1 AND (created_at < $2 OR (created_at = $2 AND following_id < $3))
+				ORDER BY created_at DESC, following_id DESC
+				LIMIT $4
+			)
+			SELECT u.*, t.follow_created_at FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
 			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
 		} else {
 			const safeOffset = Math.max(Number(offset) || 0, 0);
-			query = `SELECT u.*, f.created_at AS follow_created_at FROM follows f
-			 JOIN users u ON u.id = f.following_id
-			 WHERE f.follower_id = $1
-			 ORDER BY f.created_at DESC, f.following_id DESC
-			 LIMIT $2 OFFSET $3`;
+			query = `WITH top_ids AS (
+				SELECT following_id AS user_id, created_at AS follow_created_at FROM follows
+				WHERE follower_id = $1
+				ORDER BY created_at DESC, following_id DESC
+				LIMIT $2 OFFSET $3
+			)
+			SELECT u.*, t.follow_created_at FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
 			params = [Number(userId), fetchLimit, safeOffset];
 		}
 
@@ -10548,19 +10589,27 @@ class PostgresAdapter extends DatabaseAdapter {
 		let params;
 
 		if (decodedCursor) {
-			query = `SELECT u.*, f.created_at AS follow_created_at FROM follows f
-			 JOIN users u ON u.id = f.follower_id
-			 WHERE f.following_id = $1 AND (f.created_at < $2 OR (f.created_at = $2 AND f.follower_id < $3))
-			 ORDER BY f.created_at DESC, f.follower_id DESC
-			 LIMIT $4`;
+			query = `WITH top_ids AS (
+				SELECT follower_id AS user_id, created_at AS follow_created_at FROM follows
+				WHERE following_id = $1 AND (created_at < $2 OR (created_at = $2 AND follower_id < $3))
+				ORDER BY created_at DESC, follower_id DESC
+				LIMIT $4
+			)
+			SELECT u.*, t.follow_created_at FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
 			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
 		} else {
 			const safeOffset = Math.max(Number(offset) || 0, 0);
-			query = `SELECT u.*, f.created_at AS follow_created_at FROM follows f
-			 JOIN users u ON u.id = f.follower_id
-			 WHERE f.following_id = $1
-			 ORDER BY f.created_at DESC, f.follower_id DESC
-			 LIMIT $2 OFFSET $3`;
+			query = `WITH top_ids AS (
+				SELECT follower_id AS user_id, created_at AS follow_created_at FROM follows
+				WHERE following_id = $1
+				ORDER BY created_at DESC, follower_id DESC
+				LIMIT $2 OFFSET $3
+			)
+			SELECT u.*, t.follow_created_at FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
 			params = [Number(userId), fetchLimit, safeOffset];
 		}
 
@@ -10587,21 +10636,29 @@ class PostgresAdapter extends DatabaseAdapter {
 		let params;
 
 		if (decodedCursor) {
-			query = `SELECT u.*, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
-			 JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
-			 JOIN users u ON u.id = f1.following_id
-			 WHERE f1.follower_id = $1 AND (GREATEST(f1.created_at, f2.created_at) < $2 OR (GREATEST(f1.created_at, f2.created_at) = $2 AND f1.following_id < $3))
-			 ORDER BY follow_created_at DESC, f1.following_id DESC
-			 LIMIT $4`;
+			query = `WITH top_ids AS (
+				SELECT f1.following_id AS user_id, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
+				JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+				WHERE f1.follower_id = $1 AND (GREATEST(f1.created_at, f2.created_at) < $2 OR (GREATEST(f1.created_at, f2.created_at) = $2 AND f1.following_id < $3))
+				ORDER BY follow_created_at DESC, f1.following_id DESC
+				LIMIT $4
+			)
+			SELECT u.*, t.follow_created_at FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
 			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
 		} else {
 			const safeOffset = Math.max(Number(offset) || 0, 0);
-			query = `SELECT u.*, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
-			 JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
-			 JOIN users u ON u.id = f1.following_id
-			 WHERE f1.follower_id = $1
-			 ORDER BY follow_created_at DESC, f1.following_id DESC
-			 LIMIT $2 OFFSET $3`;
+			query = `WITH top_ids AS (
+				SELECT f1.following_id AS user_id, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
+				JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+				WHERE f1.follower_id = $1
+				ORDER BY follow_created_at DESC, f1.following_id DESC
+				LIMIT $2 OFFSET $3
+			)
+			SELECT u.*, t.follow_created_at FROM top_ids t
+			JOIN users u ON u.id = t.user_id
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
 			params = [Number(userId), fetchLimit, safeOffset];
 		}
 
