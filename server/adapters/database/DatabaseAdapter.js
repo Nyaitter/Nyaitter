@@ -996,7 +996,7 @@ class DatabaseAdapter {
 		throw new Error('markPollClosedNotified() must be implemented');
 	}
 
-	async getPollVoters(pollId) {
+	async getPollVoters(pollId, options = {}) {
 		return [];
 	}
 

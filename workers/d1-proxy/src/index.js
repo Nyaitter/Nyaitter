@@ -6888,11 +6888,14 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/polls\/(\d+)\/voters$/)) {
 				const pollId = Number(pathname.split('/')[2]);
+				const limit = Math.max(1, Math.min(Math.trunc(Number(url.searchParams.get('limit'))) || 500, 1000));
+				const offset = Math.max(0, Math.trunc(Number(url.searchParams.get('offset'))) || 0);
 				const { results } = await db.prepare(
 					`SELECT DISTINCT user_id
 					 FROM poll_votes
-					 WHERE poll_id = ?`
-				).bind(pollId).all();
+					 WHERE poll_id = ?
+					 ORDER BY user_id LIMIT ? OFFSET ?`
+				).bind(pollId, limit, offset).all();
 				return json((results || []).map((row) => Number(row.user_id)));
 			}
 

@@ -1,4 +1,5 @@
 const config = require('../config');
+const { readResponseJson, readResponseText } = require('./boundedResponse');
 
 const IphubAPIKey = process.env.IPHUB_KEY;
 const scratchVerificationPolicy = config.auth.scratchVerification;
@@ -41,7 +42,7 @@ async function checkIpWithIphub(ip) {
       return { ok: false, error: `IPHub API error: ${res.status}` };
     }
 
-    const data = await res.json();
+    const data = await readResponseJson(res, 64 * 1024);
 
     if (data.block && data.block >= 1) {
       return { ok: false, reason: "VPN/Proxy/Anonymity network is not allowed." };
@@ -66,7 +67,7 @@ async function checkScratchProfile(username) {
       return { ok: false, error: `Scratch profile fetch failed: ${res.status}` };
     }
 
-    const html = await res.text();
+    const html = await readResponseText(res, 2 * 1024 * 1024);
     const cleanHtml = html.replace(/<script[\s\S]*?<\/script>/gi, "");
 
     if (!cleanHtml.includes('<span class="location">Japan</span>')) {
@@ -118,7 +119,7 @@ async function countQualifiedFollowers(username, minimum = scratchVerificationPo
       );
       if (!res.ok) break;
 
-      const followers = await res.json();
+      const followers = await readResponseJson(res, 1024 * 1024);
       if (!Array.isArray(followers) || !followers.length) break;
 
       for (const f of followers) {

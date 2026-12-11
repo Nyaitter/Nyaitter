@@ -42,12 +42,12 @@ function startPollExpirationScheduler(
         const postId = Number(poll.post_id);
         const authorId = Number(poll.user_id);
 
-        // 1件の失敗で残りの投票を止めない。投票者取得まではフラグを立てないため、
-        // そこで失敗した投票は次回のスイープで再び対象になる。
+        // 投票者はページ単位で取得し、全員分を一度に抱えない。
+        const PAGE_SIZE = 500;
         let voters;
         try {
           voters = typeof dbAdapter.getPollVoters === 'function'
-            ? await dbAdapter.getPollVoters(pollId)
+            ? await dbAdapter.getPollVoters(pollId, { limit: PAGE_SIZE, offset: 0 })
             : [];
         } catch (votersErr) {
           logger.warn?.(`[polls] getPollVoters failed for poll #${pollId}, will retry next sweep:`, votersErr.message);
@@ -73,30 +73,52 @@ function startPollExpirationScheduler(
         ]);
 
         // 通知文は保存されるため、投票タイトルは埋め込まない。
-        const recipientVoters = voters.filter((vId) => Number(vId) !== authorId);
-        const notifications = [
-          {
-            userId: authorId,
-            type: 'poll_ended',
-            fromUserId: authorId,
-            target: { kind: 'post', id: postId },
-            message: '投票が終了しました。結果を確認しましょう！',
-          },
-          ...recipientVoters.map((voterId) => ({
-            userId: voterId,
-            type: 'poll_ended',
-            fromUserId: authorId,
-            target: { kind: 'post', id: postId },
-            message: 'あなたが投票した投票が終了しました。結果を確認しましょう！',
-          })),
-        ];
-        try {
-          await createNotificationsIfAllowed(dbAdapter, notifications, {
-            fromUsers: authorUser ? [authorUser] : [],
-            targetPosts: targetPost ? [targetPost] : [],
-          });
-        } catch (err) {
-          logger.warn?.('[polls] failed to notify poll recipients:', err.message);
+        let offset = 0;
+        let firstPage = true;
+        let previousFirstVoter;
+        for (;;) {
+          const page = Array.isArray(voters) ? voters : [];
+          // 取得先がページ指定を受け付けないと、同じ投票者が繰り返し返る。
+          // 先頭が前ページと重なったら通知済みとして打ち切る。
+          if (page.length > 0 && page[0] === previousFirstVoter) break;
+          previousFirstVoter = page[0];
+          const notifications = [
+            ...(firstPage ? [{
+              userId: authorId,
+              type: 'poll_ended',
+              fromUserId: authorId,
+              target: { kind: 'post', id: postId },
+              message: '投票が終了しました。結果を確認しましょう！',
+            }] : []),
+            ...page
+              .filter((vId) => Number(vId) !== authorId)
+              .map((voterId) => ({
+                userId: voterId,
+                type: 'poll_ended',
+                fromUserId: authorId,
+                target: { kind: 'post', id: postId },
+                message: 'あなたが投票した投票が終了しました。結果を確認しましょう！',
+              })),
+          ];
+          try {
+            await createNotificationsIfAllowed(dbAdapter, notifications, {
+              fromUsers: authorUser ? [authorUser] : [],
+              targetPosts: targetPost ? [targetPost] : [],
+            });
+          } catch (err) {
+            logger.warn?.('[polls] failed to notify poll recipients:', err.message);
+          }
+          firstPage = false;
+          // ページ指定どおりの件数で返ったときだけ次ページがある。
+          // 多く返った場合は全件取得として扱い、繰り返し取得しない。
+          if (page.length !== PAGE_SIZE) break;
+          offset += page.length;
+          try {
+            voters = await dbAdapter.getPollVoters(pollId, { limit: PAGE_SIZE, offset });
+          } catch (votersErr) {
+            logger.warn?.(`[polls] getPollVoters failed for poll #${pollId}:`, votersErr.message);
+            break;
+          }
         }
       };
       // 投票同士は独立しているため、同時実行数を絞って並行に処理する。

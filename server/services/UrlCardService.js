@@ -9,7 +9,6 @@ const MAX_OEMBED_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 8000;
 const CACHE_TTL_MS = 60 * 60 * 1000;
-const POST_CARD_CACHE_TTL_MS = 60 * 1000;
 const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 1000;
 const cardCache = new Map();
@@ -444,10 +443,8 @@ async function getUrlCard(value, context = {}) {
   // 1. Check if raw URL/path matches a Nyaitter post and can be resolved via database
   const detectedPostId = extractNyaitterPostIdFromRawString(value);
   if (detectedPostId && context.db && typeof context.db.getPostById === 'function') {
+    // 公開範囲の変更を遅らせないため、投稿カード自体は保持しない。
     const postCacheKey = `nyaitter:${detectedPostId}:${context.currentUserId || 0}`;
-    const cachedPost = cardCache.get(postCacheKey);
-    if (cachedPost && cachedPost.expiresAt > now) return cachedPost.card;
-    if (cachedPost) cardCache.delete(postCacheKey);
     const pendingPost = pendingCardFetches.get(postCacheKey);
     if (pendingPost) return pendingPost;
     const postTask = (async () => {
@@ -469,8 +466,6 @@ async function getUrlCard(value, context = {}) {
           post_id: Number(post.id),
           post: serialized,
         };
-        cardCache.set(postCacheKey, { card: postCard, expiresAt: Date.now() + POST_CARD_CACHE_TTL_MS });
-        pruneCardCache(Date.now());
         return postCard;
       } catch (_) {
         return null;

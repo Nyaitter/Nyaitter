@@ -3438,8 +3438,10 @@ class D1Adapter extends DatabaseAdapter {
 		return this._write(`/polls/${requireId(pollId, 'pollId')}/mark-notified`, {});
 	}
 
-	async getPollVoters(pollId) {
-		const res = await this._read(`/polls/${requireId(pollId, 'pollId')}/voters`, { cacheSeconds: 0 });
+	async getPollVoters(pollId, { limit = 500, offset = 0 } = {}) {
+		const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit)) || 500, 1000));
+		const safeOffset = Math.max(0, Math.trunc(Number(offset)) || 0);
+		const res = await this._read(this._query(`/polls/${requireId(pollId, 'pollId')}/voters`, { limit: safeLimit, offset: safeOffset }), { cacheSeconds: 0 });
 		return Array.isArray(res) ? res : [];
 	}
 

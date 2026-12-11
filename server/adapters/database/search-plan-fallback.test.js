@@ -497,12 +497,12 @@ test('グループ内単純検索の2文字の語は候補確認に文字間に 
   assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
 });
 
-test('記号だけの2文字の語では文字間に 0 を挟んだ候補確認を使わず、大文字は小文字化して使う', async () => {
-  const symbol = adapterWithSimplePlan({ failMode: 'ok', plan: 'Index Only Scan using idx_posts_search_ordered on posts' });
+test('ASCII 記号だけの語は符号化した候補確認で引き、大文字は小文字化して使う', async () => {
+  const symbol = adapterWithSimplePlan();
   const symbolResult = await symbol.adapter.searchPostIds('!!', 30, 0);
   assert.deepEqual(symbolResult.ids, [7]);
-  assert.equal(symbol.state.spacedSelects, 0);
-  assert.equal(symbol.state.orderedSelects, 1);
+  assert.equal(symbol.state.spacedSelects, 1);
+  assert.deepEqual(symbol.state.spacedValues[0].slice(0, 2), ['%0Ꭱ0Ꭱ0%', '!!']);
 
   const upper = adapterWithSimplePlan();
   const upperResult = await upper.adapter.searchPostIds('XY', 30, 0);
@@ -530,6 +530,26 @@ test('記号や絵文字だけの短い語は符号化した候補確認で引�
   assert.deepEqual(fullwidth.state.spacedValues[0].slice(0, 2), ['%0zff01z0zff1fz0%', '！？']);
 });
 
+test('3文字以上の絵文字列と空白を含む語は符号化した候補確認で引く', async () => {
+  const emoji = adapterWithSimplePlan();
+  const emojiResult = await emoji.adapter.searchPostIds('🦄🦄🦄', 30, 0);
+  assert.deepEqual(emojiResult.ids, [7]);
+  assert.equal(emoji.state.spacedSelects, 1);
+  assert.deepEqual(emoji.state.spacedValues[0].slice(0, 2), ['%0z1f984z0z1f984z0z1f984z0%', '🦄🦄🦄']);
+
+  const phrase = adapterWithSimplePlan();
+  const phraseResult = await phrase.adapter.searchPostIds('ねこ いぬ', 30, 0);
+  assert.deepEqual(phraseResult.ids, [7]);
+  assert.equal(phrase.state.spacedSelects, 1);
+  assert.deepEqual(phrase.state.spacedValues[0].slice(0, 2), ['%0ね0こ0Ꭰ0い0ぬ0%', 'ねこ いぬ']);
+
+  const family = adapterWithSimplePlan();
+  const familyResult = await family.adapter.searchPostIds('👨‍👩‍👧‍👦', 30, 0);
+  assert.deepEqual(familyResult.ids, [7]);
+  assert.equal(family.state.spacedSelects, 1);
+  assert.ok(family.state.spacedValues[0][0].includes('0z1f468z0z200dz0z1f469z'));
+});
+
 test('OR を含む詳細検索の短い語はまとまりごとの候補条件を OR でつなぐ', async () => {
   const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
   const filters = parsePostSearchQuery('ねこ OR 🦄');
@@ -549,6 +569,36 @@ test('OR の片側が長い語でも短い語の候補条件を足す', async ()
   assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
   assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
   assert.ok(state.candidateValues[0].includes('%テスト投稿%'));
+});
+
+test('OR の片側が著者だけでも候補確認の条件をまとまりごとに分ける', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('ねこ OR from:#100');
+  filters.tokens.find((token) => token.type === 'from').userId = 100;
+  const result = await adapter.searchPostIds('ねこ OR from:#100', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateSql[0].includes('user_id = $'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+  assert.ok(state.candidateValues[0].includes(100));
+});
+
+test('OR の片側が否定だけでも短い語の候補条件を足す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('ねこ OR -has:media');
+  const result = await adapter.searchPostIds('ねこ OR -has:media', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateSql[0].includes('NOT (CASE WHEN'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+});
+
+test('空白が続く語の候補条件は空白だけの窓にしない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('"        🦄🦄"');
+  const result = await adapter.searchPostIds('"        🦄🦄"', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateValues[0].some((value) => typeof value === 'string' && value.includes('0z1f984z')));
 });
 
 test('深い取得では順序走査がすぐ終われば候補確認を始めない', async () => {
@@ -578,6 +628,18 @@ test('深い取得で順序走査が予算内に終わらなければ止めて�
   assert.deepEqual(result.ids, [7]);
   assert.equal(state.substringSelects, 1);
   assert.ok(state.cancels.length >= 1);
+});
+
+test('深い取得で文字間に 0 を挟んだ候補確認が失敗しても順序走査はやり直さない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    orderedDelayMs: 300,
+    spacedFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('!!', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.spacedSelects, 1);
+  assert.equal(state.orderedSelects, 1);
 });
 
 test('深い取得で候補確認も失敗したら順序走査を単独でやり直す', async () => {

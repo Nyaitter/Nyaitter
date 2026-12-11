@@ -79,94 +79,114 @@ function simpleSubstringCandidate(word) {
 	return word.slice(1);
 }
 
-// 2文字以下の語は trigram を作れず、候補確認が使えない。本文とタグの
-// 小文字化済みテキストの全文字の前に 0 を挟んだ形へ trigram 索引を張ると、
-// 1〜2文字の語も「0ね0こ0」のようなパターンで候補を引ける。一致する行は
-// この形にも必ず一致するため、厳密条件と組み合わせれば結果は変わらない。
+// trigram を作れない語は候補確認が使えない。本文とタグの小文字化済み
+// テキストの全文字の前に 0 を挟んだ形へ trigram 索引を張ると、短い語も
+// 「0ね0こ0」のようなパターンで候補を引ける。一致する行はこの形にも
+// 必ず一致するため、厳密条件と組み合わせれば結果は変わらない。
 // 記号や絵文字はそのままでは trigram の語を区切ってしまうため、
-// nyaitter_search_spaced が対象の記号を z と16進数と z の並びに置き換える。
-// 対象範囲はマイグレーション084の関数と一致させる。範囲内の文字と
-// 数字は置き換えの対象に含めない。小文字化が ASCII の範囲で閉じる
-// 文字だけに限る。
+// nyaitter_search_spaced が置き換える。ASCII の記号と空白は対応する
+// 1文字へ、それ以外の対象記号は z と16進数と z の並びへ置き換える。
+// 対象範囲と対応表はマイグレーション085の関数と一致させる。
+// 小文字化済みテキストには現れない大文字を対応先に使うため、
+// 対応先の文字そのものを含む投稿が候補に混ざることはない。
+const SPACED_ASCII_SYMBOLS = ' !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~\t\n\r\u00a0';
 const SPACED_SYMBOL_RANGES = [
-	[0x00a1, 0x00a9], [0x00ab, 0x00b1], [0x00b4, 0x00b4], [0x00b6, 0x00b8],
-	[0x00bb, 0x00bb], [0x00bf, 0x00bf], [0x00d7, 0x00d7], [0x00f7, 0x00f7], [0x0300, 0x036f],
-	[0x2000, 0x205f], [0x2190, 0x245f], [0x2500, 0x2775], [0x2794, 0x2bff],
+	[0x00a1, 0x00a9], [0x00ab, 0x00b1], [0x00ad, 0x00ad], [0x00b4, 0x00b4],
+	[0x00b6, 0x00b8], [0x00bb, 0x00bb], [0x00bf, 0x00bf], [0x00d7, 0x00d7],
+	[0x00f7, 0x00f7], [0x0300, 0x036f], [0x2000, 0x205f], [0x2190, 0x245f],
+	[0x2460, 0x24b5], [0x24ea, 0x24ea], [0x2500, 0x2775], [0x2794, 0x2bff],
 	[0x3000, 0x3004], [0x3008, 0x3020], [0x302e, 0x3030], [0x303d, 0x303f],
 	[0xfe00, 0xfe0f], [0xfe30, 0xfe6f], [0xff01, 0xff0f], [0xff1a, 0xff20],
 	[0xff3b, 0xff40], [0xff5b, 0xff65], [0x1f000, 0x1f0ff], [0x1f10d, 0x1faff],
 ];
 
+function spacedSearchToken(ch) {
+	const asciiIndex = SPACED_ASCII_SYMBOLS.indexOf(ch);
+	if (asciiIndex >= 0) return `0${String.fromCodePoint(0x13a0 + asciiIndex)}`;
+	const cp = ch.codePointAt(0);
+	if (SPACED_SYMBOL_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi)) {
+		if (ch.toLowerCase() !== ch) return null;
+		return `0z${cp.toString(16)}z`;
+	}
+	if (/^[\p{L}\p{N}]$/u.test(ch)) {
+		const lower = ch.toLowerCase();
+		if (lower !== ch && !/^[A-Z]$/.test(ch)) return null;
+		return `0${escapeLikePattern(lower)}`;
+	}
+	return null;
+}
+
+// 文字や数字が3つ続く語は通常の trigram で候補を引けるため対象にしない。
+// それ以外の語は、置き換えられる文字が続く最長の区間から最大8文字を
+// 候補条件にする。区間は語の部分文字列なので、一致する行では必ず成り立つ。
 function spacedSearchPattern(word) {
 	if (typeof word !== 'string') return null;
 	const chars = [...word];
-	if (chars.length < 1 || chars.length > 2) return null;
-	const tokens = [];
+	if (chars.length < 1) return null;
+	let letterRun = 0;
 	for (const ch of chars) {
-		if (/^[\p{L}\p{N}]$/u.test(ch)) {
-			const lower = ch.toLowerCase();
-			if (lower !== ch && !/^[A-Z]$/.test(ch)) return null;
-			tokens.push(`0${escapeLikePattern(lower)}`);
-			continue;
-		}
-		const cp = ch.codePointAt(0);
-		if (ch.toLowerCase() !== ch) return null;
-		if (!SPACED_SYMBOL_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi)) return null;
-		tokens.push(`0z${cp.toString(16)}z`);
+		letterRun = /^[\p{L}\p{N}]$/u.test(ch) ? letterRun + 1 : 0;
+		if (letterRun >= 3) return null;
 	}
-	return `%${tokens.join('')}0%`;
+	let best = [];
+	let current = [];
+	for (const ch of chars) {
+		const token = spacedSearchToken(ch);
+		current = token ? [...current, token] : [];
+		if (current.length > best.length) best = current;
+	}
+	if (best.length < 1) return null;
+	// 区間が文字1つだけの場合は候補が膨らむため、1文字の語だけに限る。
+	// 空白1つだけの区間も同じ理由で使わない。
+	if (best.length === 1 && (chars.length > 1 || best[0] === '0Ꭰ')
+		&& /^0[\p{L}\p{N}]$/u.test(best[0])) return null;
+	// 空白はどの投稿にもあるため、8文字に切り取る場合は空白の少ない
+	// 窓を選ぶ。窓は区間の部分文字列なので一致する行では必ず成り立つ。
+	let window = best.slice(0, 8);
+	let windowSpaces = window.filter((token) => token === '0Ꭰ').length;
+	for (let start = 1; start + 8 <= best.length && windowSpaces > 0; start += 1) {
+		const candidate = best.slice(start, start + 8);
+		const spaces = candidate.filter((token) => token === '0Ꭰ').length;
+		if (spaces < windowSpaces) {
+			window = candidate;
+			windowSpaces = spaces;
+		}
+	}
+	return `%${window.join('')}0%`;
 }
 
 function spacedSearchExpr(alias = '') {
 	return `nyaitter_search_spaced(COALESCE(${alias}view_content_lower, '') || chr(1) || COALESCE(${alias}tags_search_text_lower, ''))`;
 }
 
-// 詳細検索の候補確認に足す候補条件。OR のない検索では2文字以下の語ごとに
-// 足す。OR を含む検索では、まとまりごとに候補条件を作り OR でつなぐ。
-// まとまりの中に2文字以下の語があればその候補条件、なければ3文字以上の
-// 語のパターン照合が候補条件になる。どちらの形も、そのまとまりに一致する
-// 行では必ず成り立つため、全体の候補条件として足しても結果は変わらない。
-// 候補条件を作れないまとまりがある検索では足さない。
-function spacedSearchClauses(searchFilters, alias, values) {
-	const tokens = searchFilters?.tokens || [];
+// 詳細検索の候補確認の条件。OR のまとまりごとに、厳密条件と、その
+// まとまりに一致する行では必ず成り立つ候補条件を AND でつなぎ、
+// まとまり同士を OR でつなぐ。候補条件を作れないまとまりは厳密条件
+// だけになるため、否定や著者などの条件だけのまとまりも、その条件に
+// 使える索引で候補を引ける。全体の真偽は厳密条件だけの場合と変わらない。
+function buildSearchCandidateClauses(searchFilters, alias, values) {
 	const groups = [[]];
-	for (const token of tokens) {
+	for (const token of searchFilters?.tokens || []) {
 		if (token.type === 'or') { groups.push([]); continue; }
 		groups[groups.length - 1].push(token);
 	}
 	const effectiveGroups = groups.filter((group) => group.length > 0);
-	if (effectiveGroups.length <= 1) {
-		const clauses = [];
-		for (const token of tokens) {
+	const branchClauses = effectiveGroups.map((group) => {
+		const clauses = buildPostSearchSql(
+			{ tokens: group },
+			{ values, alias: alias ? alias.slice(0, -1) : '', textForm: 'pattern' },
+		).clauses;
+		for (const token of group) {
 			if (token.type !== 'text' || token.negative) continue;
 			const pattern = spacedSearchPattern(token.value);
 			if (!pattern) continue;
 			values.push(pattern);
 			clauses.push(`${spacedSearchExpr(alias)} LIKE $${values.length}`);
 		}
-		return clauses;
-	}
-	const groupClauses = [];
-	for (const group of effectiveGroups) {
-		const patterns = group
-			.filter((token) => token.type === 'text' && !token.negative)
-			.map((token) => spacedSearchPattern(token.value))
-			.filter(Boolean);
-		if (patterns.length > 0) {
-			const parts = patterns.map((pattern) => {
-				values.push(pattern);
-				return `${spacedSearchExpr(alias)} LIKE $${values.length}`;
-			});
-			groupClauses.push(parts.length === 1 ? parts[0] : `(${parts.join(' AND ')})`);
-			continue;
-		}
-		const longToken = group.find((token) => token.type === 'text' && !token.negative
-			&& /[\p{L}\p{N}]{3}/u.test(token.value) && !token.value.includes('\u0001'));
-		if (!longToken) return [];
-		values.push(`%${escapeLikePattern(longToken.value.toLowerCase())}%`);
-		groupClauses.push(`(${alias}view_content ILIKE $${values.length} OR ${alias}tags_search_text ILIKE $${values.length})`);
-	}
-	return [`(${groupClauses.join(' OR ')})`];
+		return clauses.length === 1 ? clauses[0] : `(${clauses.join(' AND ')})`;
+	});
+	if (branchClauses.length <= 1) return branchClauses;
+	return [`(${branchClauses.join(' OR ')})`];
 }
 
 // 検索プランの勝敗は語と取得の深さで決まる。カーソルやオフセットの
@@ -3903,21 +3923,19 @@ class PostgresAdapter extends DatabaseAdapter {
 				? [Number(userId)]
 				: [Number(userId), textForm === 'position' ? normalizedQuery : `%${escapeLikePattern(normalizedQuery)}%`];
 			const searchClauses = searchFilters
-				? buildPostSearchSql(searchFilters, { values, alias: 'p', textForm }).clauses
+				? (textForm === 'pattern'
+					? buildSearchCandidateClauses(searchFilters, 'p.', values)
+					: buildPostSearchSql(searchFilters, { values, alias: 'p', textForm }).clauses)
 				: [textForm === 'position' ? 'position($2 in p.view_content_lower) > 0' : 'p.view_content ILIKE $2'];
 			const clauses = [
 				'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = $1 AND m.muted_user_id = p.user_id)',
 				...searchClauses,
 			];
-			if (textForm === 'pattern') {
-				if (searchFilters) {
-					clauses.push(...spacedSearchClauses(searchFilters, 'p.', values));
-				} else {
-					const pattern = spacedSearchPattern(normalizedQuery);
-					if (pattern) {
-						values.push(pattern);
-						clauses.push(`${spacedSearchExpr('p.')} LIKE $${values.length}`);
-					}
+			if (textForm === 'pattern' && !searchFilters) {
+				const pattern = spacedSearchPattern(normalizedQuery);
+				if (pattern) {
+					values.push(pattern);
+					clauses.push(`${spacedSearchExpr('p.')} LIKE $${values.length}`);
 				}
 			}
 			if (decodedCursor) {
@@ -5548,7 +5566,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
 		// 発行前検証に要る項目まで返し、投稿ごとの取り直しを省く。
 		const { rows } = await this.pool.query(
-			'SELECT id, user_id, attachments, group_id, announcement, group_announcement FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
+			'SELECT id, user_id, attachments, group_id, announcement, group_announcement, reply_to, repost_to FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
 			[now, limit],
 		);
 		return rows.map((row) => normalizePostRow(row));
@@ -7219,7 +7237,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 順序走査が速いため、見積もりでは判別できない。順序走査を先に始め、
 	// 終わらなければ通常プランも始めて、先に終わった方を採用する。
 	// 先頭の trigram が重い語では、部分文字列で候補を絞るプランも競走に
-	// 加える。2文字以下の語は文字間に 0 を挟んだ形の候補確認と競走させる。
+	// 加える。trigram を作れない語は文字間に 0 を挟んだ形の候補確認と競走させる。
 	// 採用結果は語と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
 	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
@@ -7292,11 +7310,15 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth = 0) {
+		// 文字間に 0 を挟んだ候補確認は、候補が多い語では確認自体が重く
+		// 制限時間を超える。その場合に順序走査まで止めるとやり直しになる
+		// ため、順序走査は予算で止めず最後まで走らせる。
+		const spaced = candidate?.mode === 'spaced';
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
-				cancelAfterMs: searchOrderedBudgetMs(depth),
-				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
+				cancelAfterMs: spaced ? 0 : searchOrderedBudgetMs(depth),
+				settings: `BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${spaced ? 10000 : 1000}ms'`,
 			},
 		];
 		if (candidate?.mode !== 'spaced') {
@@ -7321,7 +7343,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
-			remember(winner.mode, winner.mode === 'plain' ? 250 : 1000);
+			remember(winner.mode, winner.mode === 'plain' ? 250 : spaced && winner.mode === 'ordered' ? 10000 : 1000);
 			return winner.rows;
 		} catch (error) {
 			if (candidate?.mode === 'spaced') {
@@ -7367,8 +7389,9 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const buildAdvanced = (textForm) => {
 			const values = [];
-			const clauses = ['group_id IS NULL', ...buildPostSearchSql(options.searchFilters, { values, textForm }).clauses];
-			if (textForm === 'pattern') clauses.push(...spacedSearchClauses(options.searchFilters, '', values));
+			const clauses = ['group_id IS NULL', ...(textForm === 'pattern'
+				? buildSearchCandidateClauses(options.searchFilters, '', values)
+				: buildPostSearchSql(options.searchFilters, { values, textForm }).clauses)];
 			if (decodedCursor) {
 				values.push(decodedCursor.createdAt, decodedCursor.id);
 				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
@@ -7464,7 +7487,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			const orderedValues = [q, ...values.slice(1)];
 			// 候補確認プラン。候補条件と厳密条件の2つで通常プランと等価。
-			// 長い語は部分文字列、2文字以下の語は文字間に 0 を挟んだ形で引く。
+			// 長い語は部分文字列、trigram を作れない語は文字間に 0 を挟んだ形で引く。
 			const substring = simpleSubstringCandidate(q);
 			const spacedPattern = substring ? null : spacedSearchPattern(q);
 			let candidate = null;
@@ -7537,7 +7560,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(need);
 			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
 			// 候補確認プラン。段の語が全て対象の場合だけ候補条件を足す。
-			// 候補は段の語の部分文字列か、2文字以下の語では文字間に 0 を
+			// 候補は段の語の部分文字列か、trigram を作れない語では文字間に 0 を
 			// 挟んだ形のいずれかで、厳密条件は段そのもの。
 			const tierWords = words.slice(0, wordCount);
 			const substrings = tierWords.map((word) => simpleSubstringCandidate(word));
@@ -12007,13 +12030,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 	}
 
-	async getPollVoters(pollId) {
+	async getPollVoters(pollId, { limit = 500, offset = 0 } = {}) {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		if (!/^[A-Za-z0-9_-]+$/.test(pId)) return [];
+		const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit)) || 500, 1000));
+		const safeOffset = Math.max(0, Math.trunc(Number(offset)) || 0);
 
 		const { rows } = await this.pool.query(
-			'SELECT DISTINCT user_id FROM poll_votes WHERE poll_id::text = $1',
-			[pId],
+			'SELECT DISTINCT user_id FROM poll_votes WHERE poll_id::text = $1 ORDER BY user_id LIMIT $2 OFFSET $3',
+			[pId, safeLimit, safeOffset],
 		);
 		return rows.map((r) => String(r.user_id)).filter((id) => /^[A-Za-z0-9_-]+$/.test(id));
 	}

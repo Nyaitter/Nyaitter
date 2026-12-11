@@ -7,6 +7,7 @@ const {
 } = require('../utils/scratchVerifier');
 
 const { verifyScratchAccount } = require('../utils/scratchAccountVerifier');
+const { readResponseJson } = require('../utils/boundedResponse');
 const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
 const {
@@ -128,7 +129,7 @@ async function verifyTurnstileToken(token) {
       signal: AbortSignal.timeout(10000),
     });
 
-    const data = await verifyRes.json();
+    const data = await readResponseJson(verifyRes, 64 * 1024);
     if (data?.success) return { success: true };
     console.warn('[turnstile] siteverify failed:', data);
     return {
