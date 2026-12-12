@@ -2324,6 +2324,20 @@ class D1Adapter extends DatabaseAdapter {
 		return recorded;
 	}
 
+	async recordRecentViews(userId, postIds) {
+		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+		if (ids.length === 0) return [];
+		const recorded = [];
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			const result = await this._write('/posts/recent-views/record', {
+				userId: requireId(userId, 'userId'),
+				postIds: ids.slice(offset, offset + this.batchMaxItems),
+			});
+			if (Array.isArray(result?.recorded)) recorded.push(...result.recorded.map(Number));
+		}
+		return recorded;
+	}
+
 	async addRawImpressions(postIds, counts = null) {
 		const seen = new Set();
 		const ids = [];

@@ -11,6 +11,18 @@ const IMPRESSION_KINDS = Object.freeze(['view', 'reaction', 'detail']);
 const RECORDED_TTL_MS = 10 * 60 * 1000;
 const RECORDED_MAX = 100000;
 const recordedUntilByKey = new Map();
+// view は 1/100 の確率でだけ数え、数えた分は 100 倍する。
+const VIEW_SAMPLE_RATE = 100;
+const VIEW_SAMPLE_SCALE = 100;
+let viewSampler = () => Math.random() < 1 / VIEW_SAMPLE_RATE;
+
+function setImpressionViewSampler(sampler) {
+	viewSampler = typeof sampler === 'function' ? sampler : () => Math.random() < 1 / VIEW_SAMPLE_RATE;
+}
+
+function resetImpressionViewSampler() {
+	viewSampler = () => Math.random() < 1 / VIEW_SAMPLE_RATE;
+}
 // 生の表示回数は参考値のため、短時間分をまとめて1回の加算にする。
 const RAW_FLUSH_MS = 5000;
 const RAW_FLUSH_MAX_POSTS = 1000;
@@ -70,10 +82,24 @@ async function recordPostImpressions(db, userId, kind, targets) {
 			freshIds.push(id);
 		}
 		if (freshIds.length === 0) return;
+		// view は重複弾き後の新鮮な分を直近閲覧へ残し、数えるのは
+		// サンプリングで選ばれた分だけにする。
+		let idsToRecord = freshIds;
+		if (kind === 'view') {
+			if (db && typeof db.recordRecentViews === 'function') {
+				try {
+					await db.recordRecentViews(viewerId, freshIds);
+				} catch (_) {
+					// 直近閲覧の失敗で表示を止めない。
+				}
+			}
+			idsToRecord = freshIds.filter(() => viewSampler());
+			if (idsToRecord.length === 0) return;
+		}
 		try {
-			await db.recordImpressions(viewerId, freshIds, kind);
+			await db.recordImpressions(viewerId, idsToRecord, kind);
 		} catch (error) {
-			for (const id of freshIds) recordedUntilByKey.delete(`${viewerId}:${kind}:${id}`);
+			for (const id of idsToRecord) recordedUntilByKey.delete(`${viewerId}:${kind}:${id}`);
 			throw error;
 		}
 	} catch (_) {
@@ -138,10 +164,14 @@ function recordRawImpressionsInBackground(db, targets) {
 
 module.exports = {
 	IMPRESSION_KINDS,
+	VIEW_SAMPLE_RATE,
+	VIEW_SAMPLE_SCALE,
 	averageEngagementCount,
 	recordPostImpressions,
 	recordPostImpressionsInBackground,
 	recordRawImpressions,
 	recordRawImpressionsInBackground,
 	flushRawImpressions,
+	setImpressionViewSampler,
+	resetImpressionViewSampler,
 };

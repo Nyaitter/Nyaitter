@@ -14,6 +14,10 @@ const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewCont
 const { buildTrendingTags } = require('../../utils/trendingTags');
 const { isHashtagQuery, searchHashtagsInRows } = require('../../utils/hashtagSearch');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
+const RoaringBitmap = require('../../utils/roaringBitmap');
+const HyperLogLog = require('../../utils/hyperLogLog');
+const RECENT_VIEWS_MAX = 1000;
+const VIEW_SAMPLE_SCALE = 100;
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
 
@@ -239,7 +243,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost = new Map();
 		this.starCountByPost = new Map();
 		this.repostCountByPost = new Map();
-		this.impressions = new Set(); // `${userId}:${postId}:${kind}`
+		this.impressionSketches = new Map(); // postId -> { reaction: RoaringBitmap, detail: HyperLogLog }
+		this.recentViews = new Map(); // userId -> Map(postId -> viewedAt), newest last
 		this.impressionCountsByPost = new Map(); // postId -> { view, reaction, detail }
 		this.likes = new Map(); // `${userId}:${postId}` -> true
 		this.likedUserIdsByPost = new Map();
@@ -3982,13 +3987,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (const candidate of this.posts.values()) {
 				if (Number(candidate.replyTo) === id) replies += 1;
 			}
-			const impressions = { view: 0, reaction: 0, detail: 0 };
-			for (const key of this.impressions) {
-				const parts = key.split(':');
-				if (Number(parts[1]) === id && impressions[parts[2]] !== undefined) {
-					impressions[parts[2]] += 1;
-				}
-			}
+			const sketch = this.impressionSketches.get(id);
+			const impressions = {
+				view: (this.impressionCountsByPost.get(id) || { view: 0 }).view,
+				reaction: sketch ? sketch.reaction.cardinality() : 0,
+				detail: sketch ? Math.round(sketch.detail.estimate()) : 0,
+			};
 
 			this.likeCountByPost.set(id, likes);
 			this.starCountByPost.set(id, stars);
@@ -4047,16 +4051,60 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const recorded = [];
 			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
 				if (postId <= 0 || !this.posts.has(postId)) continue;
-				const key = `${viewerId}:${postId}:${kind}`;
-				if (this.impressions.has(key)) continue;
-				this.impressions.add(key);
 				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
-				counts[kind] += 1;
+				if (kind === 'view') {
+					counts.view += VIEW_SAMPLE_SCALE;
+				} else {
+					let sketch = this.impressionSketches.get(postId);
+					if (!sketch) {
+						sketch = { reaction: new RoaringBitmap(), detail: new HyperLogLog() };
+						this.impressionSketches.set(postId, sketch);
+					}
+					if (kind === 'reaction') {
+						if (!sketch.reaction.add(viewerId)) continue;
+						counts.reaction = sketch.reaction.cardinality();
+					} else {
+						sketch.detail.add(viewerId);
+						counts.detail = Math.round(sketch.detail.estimate());
+					}
+				}
 				this.impressionCountsByPost.set(postId, counts);
 				this._syncPostRowCounters(postId);
 				recorded.push(postId);
 			}
 			return recorded;
+		}
+
+		async recordRecentViews(userId, postIds) {
+			const viewerId = Number(userId);
+			if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return [];
+			const ids = [...new Set((postIds || []).map(Number)
+				.filter((id) => Number.isSafeInteger(id) && id > 0))];
+			if (ids.length === 0) return [];
+			let views = this.recentViews.get(viewerId);
+			if (!views) {
+				views = new Map();
+				this.recentViews.set(viewerId, views);
+			}
+			const now = Date.now();
+			for (const postId of ids) {
+				views.delete(postId);
+				views.set(postId, now);
+			}
+			while (views.size > RECENT_VIEWS_MAX) {
+				views.delete(views.keys().next().value);
+			}
+			return ids;
+		}
+
+		async getViewedPostIds(userId, postIds) {
+			const viewerId = Number(userId);
+			if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return new Set();
+			const views = this.recentViews.get(viewerId);
+			if (!views) return new Set();
+			const ids = new Set((postIds || []).map(Number)
+				.filter((id) => Number.isSafeInteger(id) && id > 0));
+			return new Set([...ids].filter((id) => views.has(id)));
 		}
 
 		async addRawImpressions(postIds, counts = null) {

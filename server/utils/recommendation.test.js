@@ -192,3 +192,16 @@ test('発見枠: 上位がフォロー中著者だけなら非フォローの最
   assert.equal(scored.length, 6);
   assert.equal(scored[4].authorId, 99, `order=${scored.map((s) => s.authorId)}`);
 });
+
+test('scoreRecommendedPosts: 見た投稿は割り引かれて下がる', () => {
+  const now = new Date('2026-01-01T01:00:00Z').getTime();
+  const posts = [post(1, 2), post(2, 3)];
+  const plain = scoreRecommendedPosts(posts, { viewerId: 1, now, limit: 10 });
+  assert.equal(plain[0].score, plain[1].score);
+  const viewed = scoreRecommendedPosts(posts, {
+    viewerId: 1, now, limit: 10, viewedPostIds: new Set([1]),
+  });
+  assert.equal(viewed[0].id, 2);
+  assert.ok(viewed[1].score < viewed[0].score, `scores=${viewed.map((s) => s.score)}`);
+  assert.equal(viewed[1].score, plain[1].score * 0.7);
+});

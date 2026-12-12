@@ -429,6 +429,14 @@ class DatabaseAdapter {
 		return [];
 	}
 
+	async recordRecentViews(userId, postIds) {
+		return [];
+	}
+
+	async getViewedPostIds(userId, postIds) {
+		return new Set();
+	}
+
 	async addRawImpressions(postIds, counts = null) {
 		return;
 	}
