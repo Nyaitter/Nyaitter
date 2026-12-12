@@ -130,6 +130,7 @@ class PostService {
         groupAnnouncement,
         scheduledAt,
         scheduledOrigin,
+        scheduled_origin: scheduledOrigin,
         replyControl: normalizedReplyControl,
         reply_control: normalizedReplyControl,
         replyTo,

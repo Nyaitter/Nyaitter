@@ -11,6 +11,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/rec
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
+const { normalizeScheduledOrigin } = require('../../utils/scheduledPostOrigin');
 const { buildTrendingTags } = require('../../utils/trendingTags');
 const { isHashtagQuery, searchHashtagsInRows } = require('../../utils/hashtagSearch');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
@@ -3737,6 +3738,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const extractionVersion = Math.max(0, Math.trunc(Number(
 			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
 		)) || 0);
+		const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
 		const post = {
 			id,
 			userId: postData.userId,
@@ -3759,8 +3761,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			announcement: !!postData.announcement,
 			groupId: postData.groupId ?? postData.group_id ?? null,
 			scheduledAt: postData.scheduledAt ?? postData.scheduled_at ?? null,
-			scheduledOrigin: postData.scheduledOrigin ?? postData.scheduled_origin ?? null,
-			scheduled_origin: postData.scheduledOrigin ?? postData.scheduled_origin ?? null,
+		scheduledOrigin,
+			scheduled_origin: scheduledOrigin,
 			group_id: postData.groupId ?? postData.group_id ?? null,
 			groupAnnouncement: !!(postData.groupAnnouncement ?? postData.group_announcement),
 			group_announcement: !!(postData.groupAnnouncement ?? postData.group_announcement),

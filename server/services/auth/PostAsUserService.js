@@ -21,6 +21,13 @@ function postAsAuthorizationError(message, statusCode = 403) {
  * またはそのアカウントが操作できるインポスターを投稿先として返す。
  */
 async function resolvePostingUser(req, db, requestedUserId = null) {
+  return (await resolvePostingUserWithOrigin(req, db, requestedUserId)).user;
+}
+
+// resolvePostingUser と同じ解決に加え、別アカウントへの委譲だった場合に
+// 委譲元を返す。予約投稿はこの委譲元を保存し、発行時に再検証する。
+// 連携アプリ・Bot の委譲は呼び出し側で合わせて記録する。
+async function resolvePostingUserWithOrigin(req, db, requestedUserId = null) {
   const currentUserId = normalizeUserId(req.user?.id);
   const requestedId = requestedUserId == null || requestedUserId === ''
     ? currentUserId
@@ -30,7 +37,7 @@ async function resolvePostingUser(req, db, requestedUserId = null) {
   }
 
   if (requestedId === currentUserId) {
-    return db.getUserById(requestedId, { fresh: true });
+    return { user: await db.getUserById(requestedId, { fresh: true }), origin: null };
   }
 
   // キュー待機中のセッション失効や権限変更をキャッシュで見逃さない。
@@ -38,14 +45,23 @@ async function resolvePostingUser(req, db, requestedUserId = null) {
     const session = await db.getSessionByToken(SessionManager.hashToken(account.token));
     if (!session || Number(session.userId) !== account.userId) return null;
     const user = await db.getUserById(session.userId, { fresh: true });
-    return user ? { userId: Number(user.id), user } : null;
+    return user ? { userId: Number(user.id), user, token: account.token } : null;
   }))).filter(Boolean);
   const directAccount = rememberedAccounts.find((account) => account.userId === requestedId);
-  if (directAccount) return directAccount.user;
+  if (directAccount) {
+    return {
+      user: directAccount.user,
+      origin: {
+        byUserId: currentUserId,
+        kind: 'remembered',
+        sessionHash: SessionManager.hashToken(directAccount.token),
+      },
+    };
+  }
 
   const imposter = await db.getUserById(requestedId, { fresh: true });
   if (imposter && rememberedAccounts.some((account) => canOperateImposter(imposter, account.userId))) {
-    return imposter;
+    return { user: imposter, origin: { byUserId: currentUserId, kind: 'imposter' } };
   }
 
   throw postAsAuthorizationError('このブラウザで投稿を許可されたアカウントではありません。');
@@ -88,6 +104,7 @@ async function assertAuthenticatedUserAccess(req, db, features) {
 
 module.exports = {
   resolvePostingUser,
+  resolvePostingUserWithOrigin,
   assertPostingUserWritable,
   assertPostingUserAccess,
   assertAuthenticatedUserAccess,

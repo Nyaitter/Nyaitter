@@ -21,6 +21,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
+const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/PostBodyArchive');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
@@ -411,6 +412,7 @@ function normalizePostRow(row) {
 	const extractionVersion = Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0);
 	const groupId = row.group_id ?? row.groupId ?? null;
 	const groupAnnouncement = Boolean(row.group_announcement ?? row.groupAnnouncement);
+	const scheduledOrigin = normalizeScheduledOrigin(row.scheduled_origin ?? row.scheduledOrigin);
 	const viewContent = row.view_content ?? row.viewContent ?? extractViewContent(row.content || '');
 	const replyControl = row.reply_control ?? row.replyControl ?? 'everyone';
 
@@ -462,8 +464,8 @@ function normalizePostRow(row) {
 		group_id: groupId == null ? null : String(groupId),
 		groupAnnouncement,
 		scheduledAt: toIsoString(row.scheduled_at ?? row.scheduledAt),
-		scheduledOrigin: parseJsonSafe(row.scheduled_origin ?? row.scheduledOrigin, null),
-		scheduled_origin: parseJsonSafe(row.scheduled_origin ?? row.scheduledOrigin, null),
+		scheduledOrigin,
+		scheduled_origin: scheduledOrigin,
 		group_announcement: groupAnnouncement,
 		replyControl,
 		reply_control: replyControl,
@@ -4804,6 +4806,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const extractionVersion = Math.max(0, Math.trunc(Number(
 			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
 		)) || 0);
+		const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
 
 		const values = [
 			Number(postData.userId),
@@ -4826,9 +4829,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			postData.language ? String(postData.language) : null,
 			JSON.stringify(normalizePostGenres(postData.genres)),
 			extractionVersion,
-			postData.scheduledOrigin ?? postData.scheduled_origin
-				? JSON.stringify(postData.scheduledOrigin ?? postData.scheduled_origin)
-				: null,
+			scheduledOrigin ? JSON.stringify(scheduledOrigin) : null,
 		];
 
 		const insertQuery = hasExplicitId

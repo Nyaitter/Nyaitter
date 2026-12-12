@@ -3,6 +3,7 @@ const DatabaseAdapter = require('../DatabaseAdapter');
 const { normalizeBlockList } = require('../../../utils/blockList');
 const { isHashtagQuery } = require('../../../utils/hashtagSearch');
 const { extractViewContent } = require('../../../utils/viewContent');
+const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
 const { normalizePostGenres } = require('../../../services/PostGenreService');
@@ -157,7 +158,7 @@ function normalizePost(post) {
 	post.group_id = post.groupId;
 	post.scheduledAt = post.scheduledAt ?? post.scheduled_at ?? null;
 	post.scheduled_at = post.scheduledAt;
-	post.scheduledOrigin = post.scheduledOrigin ?? post.scheduled_origin ?? null;
+	post.scheduledOrigin = normalizeScheduledOrigin(post.scheduledOrigin ?? post.scheduled_origin);
 	post.scheduled_origin = post.scheduledOrigin;
 	post.groupAnnouncement = !!(post.groupAnnouncement ?? post.group_announcement);
 	post.group_announcement = post.groupAnnouncement;
