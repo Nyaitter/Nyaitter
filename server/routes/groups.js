@@ -840,13 +840,14 @@ router.post({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    await requireGroupPermission(db, group, req.user.id, 'invite');
     if (inviteeId === Number(req.user.id)) return res.status(400).json({ error: '自分自身を招待することはできません。' });
     if (!await db.getUserById(inviteeId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
     if (await hasBlockRelationship(db, req.user.id, inviteeId)) {
       return res.status(403).json({ error: 'ブロック関係のあるユーザーは招待できません。' });
     }
     const inviteOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      // 権限判定は直列化区間の中で行い、降格と招待の競合で古い権限が使われないようにする。
+      await requireGroupPermission(db, group, req.user.id, 'invite');
       const membership = await db.getGroupMembership(group.id, inviteeId);
       if (membership?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, inviteeId)) return { status: 403, error: 'このユーザーはグループへの参加を禁止されています。' };
       if (membership?.status === 'active') return { status: 409, error: 'このユーザーはすでに参加しています。' };
@@ -911,9 +912,10 @@ router.post({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    await requireGroupPermission(db, group, req.user.id, 'invite');
     // 応答の確定とメンバーシップ作成をグループ単位で直列化し、申請は中で読み直す。
+    // 権限判定も同じ区間の中で行い、降格と応答の競合で古い権限が使われないようにする。
     return await runGroupWriteSerialized(String(group.id), async () => {
+    await requireGroupPermission(db, group, req.user.id, 'invite');
     const request = await db.getGroupJoinRequest(req.params.requestId);
     if (!request || String(request.groupId ?? request.group_id) !== group.id || request.status !== 'pending') return res.status(404).json({ error: '保留中の参加申請が見つかりません。' });
     if (decision === 'approve') {
@@ -966,10 +968,15 @@ router.post({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
-    const state = await requireActiveMembership(getDb(req), group, req.user.id);
-    if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
     const roleLimit = Number(config.limits.groupMaxRolesPerGroup) || 100;
     const roleOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      // 権限判定は直列化区間の中で行い、降格と作成の競合で古い権限が使われないようにする。
+      const state = await requireActiveMembership(getDb(req), group, req.user.id);
+      if (!isAdmin(group, state.membership, state.role)) {
+        const error = new Error('ロールを管理する権限がありません。');
+        error.statusCode = 403;
+        throw error;
+      }
       const roles = await getDb(req).getGroupRoles(group.id);
       if (roles.length >= roleLimit) return { limited: true };
       if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return { conflict: true };
@@ -995,8 +1002,6 @@ router.patch({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    const state = await requireActiveMembership(db, group, req.user.id);
-    if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
     const role = await db.getGroupRoleById(group.id, req.params.roleId);
     if (!role) return res.status(404).json({ error: 'ロールが見つかりません。' });
     if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは変更できません。' });
@@ -1015,6 +1020,13 @@ router.patch({
       || (fields.name !== undefined && fields.name.length > config.limits.groupRoleNameLength)) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
     // 同名チェックと更新を作成と同じ直列化の中で行い、同時改名で重複名ができないようにする。
     const updateOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      // 権限判定は直列化区間の中で行い、降格と更新の競合で古い権限が使われないようにする。
+      const state = await requireActiveMembership(db, group, req.user.id);
+      if (!isAdmin(group, state.membership, state.role)) {
+        const error = new Error('ロールを管理する権限がありません。');
+        error.statusCode = 403;
+        throw error;
+      }
       const current = await db.getGroupRoleById(group.id, role.id);
       if (!current) return { missing: true };
       // ロールの権限を外して他管理者を降格する経路も塞ぐ。

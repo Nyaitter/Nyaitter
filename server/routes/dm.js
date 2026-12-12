@@ -856,52 +856,13 @@ async function findDirectDmBetweenUsers(db, userId, otherUserId) {
 }
 
 async function getBlockedDmMemberIds(db, userId, memberIds, usersById = null) {
-	const blockedMemberIds = new Set();
-	const userCache = usersById instanceof Map ? usersById : null;
-	const uncachedIds = [];
-	for (const memberId of new Set((memberIds || []).map(Number))) {
-		if (memberId === Number(userId)) continue;
-		if (userCache && userCache.has(Number(userId)) && userCache.has(memberId)) {
-			const userBlocksMember = normalizeBlockList(userCache.get(Number(userId))?.block, userId).includes(memberId);
-			const memberBlocksUser = normalizeBlockList(userCache.get(memberId)?.block, memberId).includes(Number(userId));
-			if (userBlocksMember || memberBlocksUser) blockedMemberIds.add(memberId);
-			continue;
-		}
-		// 一括取得が部分結果の場合は、欠けた相手をブロックなしとみなさず確認する。
-		uncachedIds.push(memberId);
-	}
-	if (uncachedIds.length > 0) {
-		for (const memberId of await findBlockedTargetIds(db, userId, uncachedIds)) {
-			blockedMemberIds.add(memberId);
-		}
-	}
-	return blockedMemberIds;
+	// 直接のブロック一覧だけではインポスター人格のブロックを見落とすため、
+	// 人格展開を行う findBlockedTargetIds へ統一する。
+	return findBlockedTargetIds(db, userId, memberIds);
 }
 
 async function hasBlockedDmMemberPair(db, memberIds) {
 	const uniqueMemberIds = [...new Set((memberIds || []).map(Number))];
-	let usersById = null;
-	try {
-		const users = db.getUsersByIds
-			? await db.getUsersByIds(uniqueMemberIds)
-			: await Promise.all(uniqueMemberIds.map((id) => db.getUserById(id)));
-		usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
-	} catch (_) {
-		// 会話相手を取得できない場合は、ブロック関係なしとして扱う。
-	}
-	if (usersById && uniqueMemberIds.every((id) => usersById.has(id))) {
-		for (let index = 0; index < uniqueMemberIds.length; index += 1) {
-			const firstId = uniqueMemberIds[index];
-			const firstBlocks = new Set(normalizeBlockList(usersById.get(firstId)?.block, firstId));
-			for (let otherIndex = index + 1; otherIndex < uniqueMemberIds.length; otherIndex += 1) {
-				const secondId = uniqueMemberIds[otherIndex];
-				if (firstBlocks.has(secondId) || normalizeBlockList(usersById.get(secondId)?.block, secondId).includes(firstId)) {
-					return true;
-				}
-			}
-		}
-		return false;
-	}
 	for (let index = 0; index < uniqueMemberIds.length; index += 1) {
 		for (let otherIndex = index + 1; otherIndex < uniqueMemberIds.length; otherIndex += 1) {
 			if (await hasBlockRelationship(db, uniqueMemberIds[index], uniqueMemberIds[otherIndex])) {

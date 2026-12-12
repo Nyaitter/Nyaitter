@@ -30,27 +30,6 @@ async function hasBlockedDmMember(db, userId, memberIds) {
 	return blocked.size > 0;
 }
 
-async function getUsersByIdsForDmVisibility(db, ids) {
-	const normalizedIds = [...new Set((ids || [])
-		.map(Number)
-		.filter(Number.isInteger))];
-	if (normalizedIds.length === 0) return new Map();
-
-	let users = [];
-	if (typeof db.getUsersByIds === 'function') {
-		try {
-			users = await db.getUsersByIds(normalizedIds);
-		} catch (error) {
-			console.warn('[dmVisibility] batch member lookup fallback:', error.message);
-		}
-	}
-	if (!Array.isArray(users) || users.length === 0) {
-		if (typeof db.getUserById !== 'function') return new Map();
-		users = await Promise.all(normalizedIds.map((id) => db.getUserById(id)));
-	}
-	return new Map(users.filter(Boolean).map((user) => [Number(user.id), user]));
-}
-
 /**
  * 閲覧者に表示できるDMの未読合計を返す。
  * ブロック関係を含む会話は、相手メッセージと存在を推測できる未読数の双方を除外する。
@@ -89,31 +68,22 @@ async function getVisibleDmUnreadCount(db, userId, { viewer: knownViewer = null 
 		}
 	}
 
-	const [viewer, membersById, mutedMemberIds] = await Promise.all([
-		knownViewer || (typeof db.getUserById === 'function' ? db.getUserById(normalizedUserId) : null),
-		getUsersByIdsForDmVisibility(db, [...memberIds]),
+	const [blockedMemberIds, mutedMemberIds] = await Promise.all([
+		findBlockedTargetIds(db, normalizedUserId, [...memberIds]).catch(() => new Set()),
 		findMutedTargetIds(db, normalizedUserId, [...memberIds]).catch(() => new Set()),
 	]);
 
-	const viewerBlockedIds = new Set(normalizeBlockList(viewer?.block, viewer?.id));
-	const memberBlocksViewer = new Map();
 	let unreadCount = 0;
 	for (const dm of dmsWithUnread) {
 		const hasBlockedMember = [...(dm?.member || []), ...(dm?.unread_author_ids || [])].some((memberId) => {
 			const normalizedMemberId = Number(memberId);
 			if (!Number.isInteger(normalizedMemberId) || normalizedMemberId === normalizedUserId) return false;
-			if (viewerBlockedIds.has(normalizedMemberId)) return true;
+			// ブロック判定は人格展開を行う findBlockedTargetIds へ統一する。
+			// 直接のブロック一覧だけではインポスター人格のブロックを見落とす。
+			if (blockedMemberIds.has(normalizedMemberId)) return true;
 			// ミュートした相手を含む会話の未読も数えない。
 			if (mutedMemberIds.has(normalizedMemberId)) return true;
-
-			if (!memberBlocksViewer.has(normalizedMemberId)) {
-				const member = membersById.get(normalizedMemberId) || null;
-				memberBlocksViewer.set(
-					normalizedMemberId,
-					new Set(normalizeBlockList(member?.block, member?.id)).has(normalizedUserId),
-				);
-			}
-			return memberBlocksViewer.get(normalizedMemberId);
+			return false;
 		});
 		if (hasBlockedMember) continue;
 		unreadCount += getDmUnreadCount(dm, normalizedUserId);
