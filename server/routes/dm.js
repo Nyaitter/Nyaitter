@@ -1956,7 +1956,7 @@ router.put({
 	path: '/:dmId',
 	summary: 'DMグループの設定・メンバー更新',
 	auth: 'required',
-}, requireAuth, requireDmKeyProof, async (req, res) => {
+}, requireAuth, requireDmKeyProof, dmSendLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;
