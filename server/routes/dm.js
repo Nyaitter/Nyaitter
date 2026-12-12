@@ -1763,6 +1763,16 @@ router.post({
 				recipientPublicKey: entry.recipient_public_key,
 			});
 		}
+		// 新しい版を部分的な集合で先取りされると正規の更新ができなくなるため、
+		// 新規作成する版は承認済みの全員分が揃っていないと受け付けない。
+		// 既存の版へ後から加入者の分を追加する場合は、部分的な集合でよい。
+		const state = await db.getDmConversationKeyCurrent(req.params.dmId);
+		if (version === state.current_version + 1) {
+			const acceptedIds = getAcceptedDmMemberIds(loaded.dm);
+			if (acceptedIds.some((userId) => !seenUserIds.has(userId))) {
+				return res.status(400).json({ error: 'Invalid conversation key entry' });
+			}
+		}
 		// 受信者の公開鍵は登録済みのものと一致する分だけ受け付ける。
 		const publicKeyRows = await db.getDmPublicKeys(parsedEntries.map((entry) => entry.userId));
 		const registeredKeys = new Map((publicKeyRows || [])
@@ -1771,7 +1781,6 @@ router.post({
 		if (parsedEntries.some((entry) => registeredKeys.get(entry.userId) !== entry.recipientPublicKey)) {
 			return res.status(400).json({ error: 'Invalid conversation key entry' });
 		}
-		const state = await db.getDmConversationKeyCurrent(req.params.dmId);
 		if (version > state.current_version + 1) {
 			return res.status(400).json({ error: 'Invalid conversation key version' });
 		}
