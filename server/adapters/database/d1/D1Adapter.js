@@ -1476,9 +1476,19 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async toggleFollow(followerId, followingId) {
-		return this._write(`/users/${requireId(followingId, 'followingId')}/follow`, {
-			followerId: requireId(followerId, 'followerId'),
-		});
+		try {
+			return await this._write(`/users/${requireId(followingId, 'followingId')}/follow`, {
+				followerId: requireId(followerId, 'followerId'),
+			});
+		} catch (error) {
+			if (error?.status === 400 || error?.status === 404) {
+				throw Object.assign(
+					new Error(error.status === 404 ? 'User not found' : 'Cannot follow yourself'),
+					{ statusCode: error.status },
+				);
+			}
+			throw error;
+		}
 	}
 
 	async toggleBlock(userId, targetUserId) {

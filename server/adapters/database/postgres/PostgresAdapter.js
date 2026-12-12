@@ -10985,10 +10985,24 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (delResult.rowCount > 0) {
 				return { following: false };
 			}
-			await client.query(
-				'INSERT INTO follows (follower_id, following_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+			const inserted = await client.query(
+				`INSERT INTO follows (follower_id, following_id, created_at)
+				 SELECT $1, $2, $3
+				 WHERE EXISTS (SELECT 1 FROM users WHERE id = $1)
+				   AND EXISTS (SELECT 1 FROM users WHERE id = $2)
+				 ON CONFLICT DO NOTHING
+				 RETURNING 1`,
 				[u1, u2, now],
 			);
+			if (inserted.rowCount === 0) {
+				const existing = await client.query(
+					'SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2',
+					[u1, u2],
+				);
+				if (existing.rowCount === 0) {
+					throw Object.assign(new Error('User not found'), { statusCode: 404 });
+				}
+			}
 			return { following: true };
 		});
 		const followCache = this._followCache?.get(u1);

@@ -1208,13 +1208,27 @@ router.post({
 	}
 
 	try {
-		if (await hasBlockRelationship(db, followerId, followingId)) {
-			return res.status(403).json({ error: 'ブロック関係にあるユーザーをフォローすることはできません。' });
-		}
 		const queue = req.app.locals.postActionQueue;
-		if (queue && typeof db.getFollowIds === 'function') {
-			const follows = await db.getFollowIds(followerId);
-			const currentlyFollowing = follows.some((id) => Number(id) === followingId);
+		const follows = queue && typeof db.getFollowIds === 'function'
+			? await db.getFollowIds(followerId)
+			: null;
+		const currentlyFollowing = follows
+			? follows.some((id) => Number(id) === followingId)
+			: (typeof db.isFollowing === 'function'
+				? Boolean(await db.isFollowing(followerId, followingId))
+				: false);
+		// 新規フォローだけ実在とブロック関係を確認する。削除済み相手や
+		// ブロック後に残った関係の解除は、掃除のため妨げない。
+		if (!currentlyFollowing) {
+			const target = await db.getUserById(followingId);
+			if (!target) {
+				return res.status(404).json({ error: 'User not found' });
+			}
+			if (await hasBlockRelationship(db, followerId, followingId)) {
+				return res.status(403).json({ error: 'ブロック関係にあるユーザーをフォローすることはできません。' });
+			}
+		}
+		if (queue && follows) {
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
 				const result = await db.toggleFollow(followerId, followingId);
@@ -1998,7 +2012,9 @@ router.put({
 		});
 
 		res.json({
-			user: await serializeUser(db, updated, req.user.id, getPublicUrl(req)),
+			user: await serializeUser(db, updated, req.user.id, getPublicUrl(req), {
+				includeSearchExclusion: true,
+			}),
 		});
 	} catch (err) {
 		console.error('[users] admin update error:', err);

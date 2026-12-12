@@ -5001,20 +5001,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async toggleFollow(followerId, followingId) {
-		if (followerId === followingId) {
+		const follower = Number(followerId);
+		const following = Number(followingId);
+		if (follower === following) {
 			throw Object.assign(new Error('Cannot follow yourself'), { statusCode: 400 });
 		}
 
-		const key = `${followerId}:${followingId}`;
+		const key = `${follower}:${following}`;
 		const currentlyFollowing = this.follows.has(key);
 
 		if (currentlyFollowing) {
 			this.follows.delete(key);
-			this._updateFollowIndexes(followerId, followingId, false);
-					} else {
-				this.follows.set(key, new Date().toISOString());
-				this._updateFollowIndexes(followerId, followingId, true);
-
+			this._updateFollowIndexes(follower, following, false);
+		} else {
+			if (!this.users.has(follower) || !this.users.has(following)) {
+				throw Object.assign(new Error('User not found'), { statusCode: 404 });
+			}
+			this.follows.set(key, new Date().toISOString());
+			this._updateFollowIndexes(follower, following, true);
 		}
 
 		return {
