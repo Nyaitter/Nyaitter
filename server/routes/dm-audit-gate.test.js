@@ -52,7 +52,18 @@ async function makeUser(scid) {
   };
 }
 
+// 初回設定とリセットは本人確認が要るため、済んだ状態を直接記録する。
+async function markReauthenticated(token) {
+  const session = await db.getSessionByToken(SessionManager.hashToken(token));
+  await db.setDmReauthenticatedUntil(
+    session.userId,
+    SessionManager.hashToken(token),
+    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  );
+}
+
 async function setupKey(user, seed) {
+  await markReauthenticated(user.token);
   const issued = await call('POST', '/dm/keys/challenge/answer', user.token, {});
   assert.equal(issued.status, 200);
   const setup = await call('POST', '/dm/keys/setup', user.token, material(seed));

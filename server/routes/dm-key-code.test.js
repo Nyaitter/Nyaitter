@@ -85,8 +85,20 @@ async function call(method, path, token, body) {
   return { status: res.status, data };
 }
 
+
+// 初回設定とリセットは本人確認が要るため、済んだ状態を直接記録する。
+async function markReauthenticated(token) {
+  const session = await db.getSessionByToken(SessionManager.hashToken(token));
+  await db.setDmReauthenticatedUntil(
+    session.userId,
+    SessionManager.hashToken(token),
+    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  );
+}
+
 let currentAnswer;
 async function saveMaterial(token, path, seed, extra = {}) {
+  if (path !== '/dm/keys/change') await markReauthenticated(token);
   const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
   assert.equal(issued.status, 200);
   currentAnswer = issued.data.answer;
@@ -652,6 +664,7 @@ test('公開鍵一覧は重複を除き、件数に上限がある', async () =>
 test('キーコード設定は反復数の下限未満を受け付けず、保存済みの低い反復数でも証明できる', async () => {
   const dave = await db.createUser({ scid: 'dave_user', name: 'Dave', auth_provider: 'scratch' });
   const daveToken = (await new SessionManager({ dbAdapter: db }).createSession(dave.id, {})).token;
+  await markReauthenticated(daveToken);
   await call('POST', '/dm/keys/challenge/answer', daveToken, {});
   const low = await call('POST', '/dm/keys/setup', daveToken, {
     ...material('F'),
@@ -822,6 +835,7 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
   const unconfiguredChallenge = await call('GET', '/dm/keys/challenge', frankBot);
   assert.equal(unconfiguredChallenge.status, 404);
 
+  await markReauthenticated(frankToken);
   const issued = await call('POST', '/dm/keys/challenge/answer', frankToken, {});
   assert.equal(issued.status, 200);
   const setup = await call('POST', '/dm/keys/setup', frankToken, material('F'));

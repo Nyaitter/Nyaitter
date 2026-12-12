@@ -80,6 +80,9 @@ class BaseAuthProvider {
    * @param {object} context
    * @returns {Promise<object>}
    */
+  // 検証に使ったコードを消費する。コード方式だけが上書きする。
+  consumeVerification(authResult) {}
+
   async initiate(req, payload, context) {
     throw new Error(`Initiate not implemented for provider ${this.name}`);
   }

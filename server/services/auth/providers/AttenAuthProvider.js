@@ -140,6 +140,12 @@ displayName,
 };
 }
 
+consumeVerification(authResult) {
+if (authResult?.identity?.externalId) {
+this.codeService.consumeCode(authResult.identity.externalId);
+}
+}
+
 async resolveUser(db, authResult, context = {}) {
 const providedName = String(context.payload?.name || context.payload?.username || '').trim();
 let user;

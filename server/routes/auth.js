@@ -516,6 +516,62 @@ router.delete({
   }
 });
 
+/**
+ * POST /server/auth/reauth/:provider/initiate
+ * ログイン手段での本人確認を開始する
+ */
+router.post({
+	path: '/reauth/:provider/initiate',
+	summary: 'ログイン手段での本人確認の開始',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントでは本人確認を行えません。' });
+  }
+  const provider = String(req.params.provider || '').toLowerCase();
+  try {
+    const data = await authService.initiateReauth(provider, req.user.id, req, req.body, {
+      config,
+      db: getDbAdapter(req),
+      verifyTurnstile: verifyTurnstileToken,
+    });
+    res.json(data);
+  } catch (error) {
+    sendAuthError(res, error, '本人確認の開始に失敗しました。');
+  }
+});
+
+/**
+ * POST /server/auth/reauth/:provider/verify
+ * ログイン手段での本人確認を完了し、このセッションに記録する
+ */
+router.post({
+	path: '/reauth/:provider/verify',
+	summary: 'ログイン手段での本人確認の完了',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントでは本人確認を行えません。' });
+  }
+  const provider = String(req.params.provider || '').toLowerCase();
+  const db = getDbAdapter(req);
+  try {
+    await authService.verifyReauth(provider, req.user.id, req, req.body, {
+      config,
+      db,
+      verifyTurnstile: verifyTurnstileToken,
+    });
+    await db.setDmReauthenticatedUntil(
+      req.user.id,
+      req.user.sessionTokenHash,
+      new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+    );
+    res.json({ success: true });
+  } catch (error) {
+    sendAuthError(res, error, '本人確認に失敗しました。');
+  }
+});
+
 router.post({
 	path: '/scratch/generate',
 	summary: 'Scratch 認証用確認コードの生成',

@@ -4888,7 +4888,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const key = `${Number(userId)}:${String(sessionHash)}`;
 		if (!this.dmE2ESessionState.has(key)) {
 			this.dmE2ESessionState.set(key, {
-				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0,
+				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0, reauth_expires_at: null,
 			});
 		}
 		return this.dmE2ESessionState.get(key);
@@ -4934,6 +4934,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async markDmProved(userId, sessionHash, version) {
 		const record = this._dmUnlockStateRecord(userId, sessionHash);
 		record.proved_version = Number(version);
+	}
+
+	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.reauth_expires_at = expiresAt == null ? null : String(expiresAt);
 	}
 
 

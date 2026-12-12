@@ -19,6 +19,8 @@ const NOTIFICATION_TYPES = new Set([
   'scheduled_post',
   'auto_moderation',
   'login_approval',
+  'dm_key_code_setup',
+  'dm_key_code_reset',
   'account_recovery',
   'moderation_assignment',
   'moderation_action_taken',
@@ -161,6 +163,8 @@ function getNotificationActionText(notification) {
     case 'scheduled_post': return '予約投稿を公開しました。';
     case 'auto_moderation': return '自動モデレーションによりポストの公開範囲が変更されました。';
     case 'login_approval': return '不明な場所からのログイン承認が必要です。';
+    case 'dm_key_code_setup': return 'キーコードが設定されました。';
+    case 'dm_key_code_reset': return 'キーコードがリセットされました。';
     case 'account_recovery': return '不明な場所からアカウントアクセスの復旧依頼が届いています。';
     case 'moderation_assignment': return '新しい報告があなたに割り当てられました。';
     case 'moderation_action_taken': return 'あなたが報告したコンテンツは、審査により不適切であると判定されました。';

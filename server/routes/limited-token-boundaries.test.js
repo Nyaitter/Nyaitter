@@ -75,6 +75,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 
   // 所有者のセッションはキーコードを設定して証明済みにしておく
+  await db.setDmReauthenticatedUntil(ownerId, SessionManager.hashToken(sessionToken), new Date(Date.now() + 600000).toISOString());
   const issued = await call('POST', '/dm/keys/challenge/answer', sessionToken, {});
   assert.equal(issued.status, 200);
   const setup = await call('POST', '/dm/keys/setup', sessionToken, {

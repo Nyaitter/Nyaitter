@@ -6549,7 +6549,7 @@ export default {
 					return badRequest('user_id and session_hash are required');
 				}
 				const row = await db.prepare(
-					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
+					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version, reauth_expires_at FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
 				).bind(userId, sessionHash).first();
 				if (!row) return json(null);
 				return json({
@@ -6558,6 +6558,7 @@ export default {
 					pending_verifier: row.pending_verifier ? String(row.pending_verifier) : null,
 					pending_expires_at: row.pending_expires_at ? String(row.pending_expires_at) : null,
 					proved_version: Number(row.proved_version || 0),
+					reauth_expires_at: row.reauth_expires_at ? String(row.reauth_expires_at) : null,
 				});
 			}
 
@@ -6628,6 +6629,22 @@ export default {
 						proved_version = excluded.proved_version,
 						updated_at = excluded.updated_at`,
 				).bind(userId, String(body.sessionHash), Number(body.version), new Date().toISOString()).run();
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/reauthenticated') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash) {
+					return badRequest('userId and sessionHash are required');
+				}
+				await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, reauth_expires_at, updated_at)
+					 VALUES (?, ?, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						reauth_expires_at = excluded.reauth_expires_at,
+						updated_at = excluded.updated_at`,
+				).bind(userId, String(body.sessionHash), body.expiresAt || null, new Date().toISOString()).run();
 				return json({ success: true });
 			}
 

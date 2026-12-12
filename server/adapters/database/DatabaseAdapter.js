@@ -715,6 +715,11 @@ class DatabaseAdapter {
 		throw new Error('markDmProved() must be implemented');
 	}
 
+	// ログイン手段での再認証の期限をセッションに記録する。期限が null なら消す。
+	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
+		throw new Error('setDmReauthenticatedUntil() must be implemented');
+	}
+
 
 
 

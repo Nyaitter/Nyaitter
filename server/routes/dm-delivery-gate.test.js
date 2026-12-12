@@ -49,6 +49,16 @@ function fakeSocket() {
 
 const dmMessages = (socket) => socket.received.filter((event) => event.type === 'dm_message');
 
+// 初回設定とリセットは本人確認が要るため、済んだ状態を直接記録する。
+async function markReauthenticated(token) {
+  const session = await db.getSessionByToken(SessionManager.hashToken(token));
+  await db.setDmReauthenticatedUntil(
+    session.userId,
+    SessionManager.hashToken(token),
+    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  );
+}
+
 before(async () => {
   config.dm.e2eEnabled = true;
   db = new InMemoryAdapter();
@@ -77,6 +87,7 @@ before(async () => {
 
   // Alice と Bob はキーコードを設定済み。設定したセッションだけが証明済みになる。
   for (const [token, seed] of [[aliceToken, 'A'], [bobToken, 'B']]) {
+    await markReauthenticated(token);
     const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
     assert.equal(issued.status, 200);
     const setup = await call('POST', '/dm/keys/setup', token, material(seed));

@@ -113,6 +113,12 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     };
   }
 
+  consumeVerification(authResult) {
+    if (authResult?.identity?.externalId) {
+      this.codeService.consumeCode(authResult.identity.externalId);
+    }
+  }
+
   async resolveUser(db, authResult, context = {}) {
     const user = await super.resolveUser(db, authResult, context);
     if (authResult?.identity?.externalId) {
