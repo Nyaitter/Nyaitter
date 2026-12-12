@@ -1,7 +1,12 @@
 const { extractViewContent } = require('../utils/viewContent');
 const { updateUserReaction } = require('../utils/UserReactionCache');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { generateAttachmentId, isValidAttachmentId } = require('../utils/attachments');
+const {
+  generateAttachmentId,
+  isValidAttachmentId,
+  cleanAttachmentName,
+  normalizeAttachmentType,
+} = require('../utils/attachments');
 
 class PostService {
   constructor({ dbAdapter, storageAdapter }) {
@@ -16,10 +21,11 @@ class PostService {
    * - アップロード済みファイル: { id, key, type, name }
    * - 投票: { id, type: 'poll' }。集計データへの参照 poll_id は作成後に付く。
    */
-  async createPost({ userId, content, viewContent = null, tags = [], genres = [], tagsGeneratedAt = null, extractionVersion = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
+  // ファイル添付を保存形へそろえる。作成と編集で同じ形にし、受け取った
+  // オブジェクトの余分な項目や本文データそのものがポストに残らないようにする。
+  async prepareFileAttachments(attachments, userId, usedAttachmentIds = new Set()) {
     const attachmentData = [];
     const uploadedKeys = [];
-    const usedAttachmentIds = new Set();
     const takeAttachmentId = (att) => {
       const id = isValidAttachmentId(att.id) && !usedAttachmentIds.has(att.id)
         ? att.id
@@ -27,9 +33,6 @@ class PostService {
       usedAttachmentIds.add(id);
       return id;
     };
-    const normalizedViewContent = viewContent != null ? String(viewContent) : extractViewContent(content);
-    const normalizedReplyControl = String(replyControl || reply_control || 'everyone');
-
     try {
       for (const att of attachments) {
         if (att.type === 'poll') {
@@ -39,13 +42,14 @@ class PostService {
 
         // 先に /uploads で所有者検証済みのファイルは、key の参照だけで投稿へ関連付ける。
         if (att.key) {
-          const type = att.type || (att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'));
+          const type = normalizeAttachmentType(att.type, att.contentType);
           attachmentData.push({
             id: takeAttachmentId(att),
             key: att.key,
             type,
-            name: att.name || att.fileName || '添付ファイル',
-            ...(type === 'image' && Number.isInteger(att.width) && att.width > 0 && Number.isInteger(att.height) && att.height > 0
+            name: cleanAttachmentName(att.name || att.fileName),
+            ...(type === 'image' && Number.isInteger(att.width) && att.width > 0 && att.width <= 1000000
+              && Number.isInteger(att.height) && att.height > 0 && att.height <= 1000000
               ? { width: att.width, height: att.height }
               : {}),
             ...(att.mask ? { mask: true } : {}),
@@ -67,14 +71,41 @@ class PostService {
         attachmentData.push({
           id: takeAttachmentId(att),
           key: uploaded.id,
-          type: att.contentType?.startsWith('image/') ? 'image' : (att.contentType?.startsWith('video/') ? 'video' : 'file'),
-          name: att.fileName,
-          ...(Number.isInteger(uploaded.width) && uploaded.width > 0 && Number.isInteger(uploaded.height) && uploaded.height > 0
+          type: normalizeAttachmentType(null, att.contentType),
+          name: cleanAttachmentName(att.fileName),
+          ...(Number.isInteger(uploaded.width) && uploaded.width > 0 && uploaded.width <= 1000000
+            && Number.isInteger(uploaded.height) && uploaded.height > 0 && uploaded.height <= 1000000
             ? { width: uploaded.width, height: uploaded.height }
             : {}),
           ...(att.mask ? { mask: true } : {}),
         });
       }
+    } catch (error) {
+      await this.deleteUploadedKeys(uploadedKeys);
+      throw error;
+    }
+    return { attachmentData, uploadedKeys };
+  }
+
+  async deleteUploadedKeys(uploadedKeys) {
+    if (!this.storage || uploadedKeys.length === 0) return;
+    try {
+      if (typeof this.storage.deleteMany === 'function') {
+        await this.storage.deleteMany(uploadedKeys);
+      } else if (typeof this.storage.delete === 'function') {
+        await Promise.all(uploadedKeys.map((key) => this.storage.delete(key)));
+      }
+    } catch (cleanupError) {
+      console.warn('[PostService] Attachment cleanup failed:', cleanupError.message);
+    }
+  }
+
+  async createPost({ userId, content, viewContent = null, tags = [], genres = [], tagsGeneratedAt = null, extractionVersion = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
+    const normalizedViewContent = viewContent != null ? String(viewContent) : extractViewContent(content);
+    const normalizedReplyControl = String(replyControl || reply_control || 'everyone');
+    const { attachmentData, uploadedKeys } = await this.prepareFileAttachments(attachments, userId);
+
+    try {
 
       return await this.db.createPost({
         userId,
@@ -100,17 +131,7 @@ class PostService {
         repostTo,
       });
     } catch (error) {
-		if (this.storage && uploadedKeys.length > 0) {
-			try {
-				if (typeof this.storage.deleteMany === 'function') {
-					await this.storage.deleteMany(uploadedKeys);
-				} else if (typeof this.storage.delete === 'function') {
-					await Promise.all(uploadedKeys.map((key) => this.storage.delete(key)));
-				}
-			} catch (cleanupError) {
-				console.warn('[PostService] Attachment cleanup failed:', cleanupError.message);
-			}
-		}
+      await this.deleteUploadedKeys(uploadedKeys);
       throw error;
     }
   }

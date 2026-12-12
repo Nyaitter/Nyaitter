@@ -18,6 +18,27 @@ function isValidAttachmentId(id) {
   return typeof id === 'string' && ATTACHMENT_ID_PATTERN.test(id);
 }
 
+// 添付の表示名と種別は保存前にここでそろえる。受け取ったオブジェクトを
+// そのまま保存すると、任意の項目や際限のない文字列がポストやDMに残り、
+// 閲覧者全員へ配られてしまう。
+const ATTACHMENT_TYPES = new Set(['image', 'video', 'audio', 'file']);
+
+function cleanAttachmentName(value) {
+  const name = typeof value === 'string'
+    ? value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 255)
+    : '';
+  return name || '添付ファイル';
+}
+
+function normalizeAttachmentType(type, contentType) {
+  if (ATTACHMENT_TYPES.has(type)) return type;
+  const normalized = normalizeContentType(contentType);
+  if (normalized.startsWith('image/')) return 'image';
+  if (normalized.startsWith('video/')) return 'video';
+  if (normalized.startsWith('audio/')) return 'audio';
+  return 'file';
+}
+
 function generateAttachmentId(existingIds = new Set()) {
   let id;
   do {
@@ -122,6 +143,15 @@ function validateAttachmentReferences(attachments, userId) {
       if (validOptions.length > config.limits.pollMaxOptions) {
         throw new Error(`投票の選択肢は${config.limits.pollMaxOptions}件までです`);
       }
+      if (attachment.title !== undefined && typeof attachment.title !== 'string') {
+        throw new Error('Invalid poll title');
+      }
+      const expiresAt = attachment.expires_at ?? attachment.expiresAt;
+      if (expiresAt !== undefined && expiresAt !== null
+        && (typeof expiresAt !== 'string' && typeof expiresAt !== 'number'
+          || !Number.isFinite(new Date(expiresAt).getTime()))) {
+        throw new Error('Invalid poll expiration');
+      }
       continue;
     }
     if (attachment.data !== undefined) {
@@ -140,6 +170,8 @@ module.exports = {
   ATTACHMENT_ID_PATTERN,
   isValidAttachmentId,
   generateAttachmentId,
+  cleanAttachmentName,
+  normalizeAttachmentType,
   decodeBase64File,
   normalizeLegacyAttachmentReferences,
   rewriteLegacyAttachReferences,

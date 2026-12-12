@@ -934,7 +934,8 @@ router.post({
       const roles = await getDb(req).getGroupRoles(group.id);
       if (roles.length >= roleLimit) return { limited: true };
       if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return { conflict: true };
-      const created = await getDb(req).createGroupRole({ id: crypto.randomUUID(), groupId: group.id, name, permissions, isSystem: false, sortOrder: Number(req.body?.sort_order) || roles.length + 10 });
+      const requestedSortOrder = Number(req.body?.sort_order);
+      const created = await getDb(req).createGroupRole({ id: crypto.randomUUID(), groupId: group.id, name, permissions, isSystem: false, sortOrder: Number.isFinite(requestedSortOrder) && requestedSortOrder !== 0 ? requestedSortOrder : roles.length + 10 });
       return { role: created };
     });
     if (roleOutcome.limited) return res.status(409).json({ error: `ロールは最大${roleLimit}件まで作成できます。` });
@@ -967,7 +968,10 @@ router.patch({
     if (req.body?.name !== undefined) fields.name = String(req.body.name).trim();
     if (fields.name !== undefined && fields.name.toLowerCase() === 'owner') return res.status(400).json({ error: 'そのロール名は使用できません。' });
     if (req.body?.permissions !== undefined) fields.permissions = normalizePermissionList(req.body.permissions);
-    if (req.body?.sort_order !== undefined) fields.sortOrder = Number(req.body.sort_order) || 0;
+    if (req.body?.sort_order !== undefined) {
+      const requestedSortOrder = Number(req.body.sort_order);
+      fields.sortOrder = Number.isFinite(requestedSortOrder) ? requestedSortOrder : 0;
+    }
     if (!fields.name && fields.name !== undefined || fields.permissions === null
       || (fields.name !== undefined && fields.name.length > config.limits.groupRoleNameLength)) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
     // 同名チェックと更新を作成と同じ直列化の中で行い、同時改名で重複名ができないようにする。

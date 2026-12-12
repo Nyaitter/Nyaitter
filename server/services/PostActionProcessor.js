@@ -795,40 +795,72 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   let finalAttachments = attachments === undefined
     ? (Array.isArray(post.attachments) ? post.attachments : null)
     : [];
+  let uploadedAttachmentKeys = [];
+  const postService = new PostService({
+    dbAdapter: context.db,
+    storageAdapter: context.storage,
+  });
   if (Array.isArray(attachments) && attachments.length > 0) {
     const existingPollIds = new Set(
       (Array.isArray(post.attachments) ? post.attachments : [])
         .filter((attachment) => attachment && attachment.type === 'poll' && attachment.poll_id !== undefined)
         .map((attachment) => String(attachment.poll_id)),
     );
-    const usedAttachmentIds = new Set(
-      attachments.map((attachment) => attachment?.id).filter((id) => typeof id === 'string'),
-    );
+    const usedAttachmentIds = new Set();
+    // ファイル添付は作成時と同じ保存形へそろえる。本文データ付きの添付は
+    // ストレージへ保存し、受け取ったオブジェクトはそのまま残さない。
+    const fileAttachments = attachments
+      .filter((attachment) => attachment?.type !== 'poll')
+      .map((attachment) => (attachment.data !== undefined
+        ? {
+          id: attachment.id,
+          buffer: decodeBase64File(attachment.data),
+          fileName: attachment.fileName || attachment.name || 'file',
+          contentType: normalizeContentType(attachment.contentType),
+          ...(attachment.mask ? { mask: true } : {}),
+        }
+        : attachment));
+    const prepared = await postService.prepareFileAttachments(fileAttachments, userId, usedAttachmentIds);
+    uploadedAttachmentKeys = prepared.uploadedKeys;
+    const preparedFiles = [...prepared.attachmentData];
     finalAttachments = [];
-    for (const attachment of attachments) {
-      if (attachment?.type === 'poll' && attachment.poll_id === undefined) {
-        if (typeof context.db.createPoll !== 'function') throw new Error('Invalid attachment');
-        const createdPoll = await context.db.createPoll({
-          postId,
-          userId,
-          title: attachment.title || normalizedContent || '投票',
-          options: attachment.options,
-          allowMultiple: Boolean(attachment.allow_multiple ?? attachment.allowMultiple),
-          allowOther: Boolean(attachment.allow_other ?? attachment.allowOther),
-          showResultsBeforeVoting: Boolean(attachment.show_results_before_voting ?? attachment.showResultsBeforeVoting ?? true),
-          expiresAt: attachment.expires_at ?? attachment.expiresAt ?? null,
-        });
-        const pollAttachmentId = typeof attachment.id === 'string'
-          ? attachment.id
-          : generateAttachmentId(usedAttachmentIds);
-        usedAttachmentIds.add(pollAttachmentId);
-        finalAttachments.push({ id: pollAttachmentId, type: 'poll', poll_id: String(createdPoll.id) });
-        continue;
+    try {
+      for (const attachment of attachments) {
+        if (attachment?.type === 'poll' && attachment.poll_id === undefined) {
+          if (typeof context.db.createPoll !== 'function') throw new Error('Invalid attachment');
+          const createdPoll = await context.db.createPoll({
+            postId,
+            userId,
+            title: attachment.title || normalizedContent || '投票',
+            options: attachment.options,
+            allowMultiple: Boolean(attachment.allow_multiple ?? attachment.allowMultiple),
+            allowOther: Boolean(attachment.allow_other ?? attachment.allowOther),
+            showResultsBeforeVoting: Boolean(attachment.show_results_before_voting ?? attachment.showResultsBeforeVoting ?? true),
+            expiresAt: attachment.expires_at ?? attachment.expiresAt ?? null,
+          });
+          const pollAttachmentId = typeof attachment.id === 'string'
+            ? attachment.id
+            : generateAttachmentId(usedAttachmentIds);
+          usedAttachmentIds.add(pollAttachmentId);
+          finalAttachments.push({ id: pollAttachmentId, type: 'poll', poll_id: String(createdPoll.id) });
+          continue;
+        }
+        if (attachment?.type === 'poll') {
+          if (!existingPollIds.has(String(attachment.poll_id))) {
+            throw new Error('Invalid attachment');
+          }
+          const pollAttachmentId = typeof attachment.id === 'string'
+            ? attachment.id
+            : generateAttachmentId(usedAttachmentIds);
+          usedAttachmentIds.add(pollAttachmentId);
+          finalAttachments.push({ id: pollAttachmentId, type: 'poll', poll_id: String(attachment.poll_id) });
+          continue;
+        }
+        finalAttachments.push(preparedFiles.shift());
       }
-      if (attachment?.type === 'poll' && !existingPollIds.has(String(attachment.poll_id))) {
-        throw new Error('Invalid attachment');
-      }
-      finalAttachments.push(attachment);
+    } catch (error) {
+      await postService.deleteUploadedKeys(uploadedAttachmentKeys);
+      throw error;
     }
   }
 
@@ -860,7 +892,13 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     updatePayload.replyControl = replyControl;
   }
 
-  const updated = await context.db.updatePost(postId, updatePayload);
+  let updated;
+  try {
+    updated = await context.db.updatePost(postId, updatePayload);
+  } catch (error) {
+    await postService.deleteUploadedKeys(uploadedAttachmentKeys);
+    throw error;
+  }
   if (keywordsDeferred) enqueueKeywordBackfill(context, postId);
   await require('./ReputationService').syncPostTrust(context.db,postId);
   invalidateImmutablePostCache(postId);
