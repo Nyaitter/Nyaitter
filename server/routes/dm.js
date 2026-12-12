@@ -11,7 +11,7 @@ const config = require('../config');
 const { MAX_SCAN } = require('../utils/boundedUniqueList');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
-const { countEffectiveCharacters } = require('../utils/nyarkdown');
+const { countEffectiveCharacters, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
 const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
@@ -643,6 +643,9 @@ async function normalizeClientMessage(message, userId, storage) {
 	if ((attachments || []).some((attachment) => attachment.e2e)) {
 		throw new Error('Encrypted attachments require an E2E message');
 	}
+	if (content && exceedsUnclosedAnimateLowerBound(content, config.limits.dmContentLength)) {
+		throw new Error(lengthError('DM content', config.limits.dmContentLength));
+	}
 	if (content && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		throw new Error(lengthError('DM content', config.limits.dmContentLength));
 	}
@@ -799,6 +802,9 @@ async function validateMessageHistoryUpdate(existingMessages, requestedMessages,
 			throw new Error('Encrypted attachments require an E2E message');
 		}
 		const content = String(message.content || '').trim();
+		if (content && !message.e2e && exceedsUnclosedAnimateLowerBound(content, config.limits.dmContentLength)) {
+			throw new Error(lengthError('DM content', config.limits.dmContentLength));
+		}
 		if (content && !message.e2e && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 			throw new Error(lengthError('DM content', config.limits.dmContentLength));
 		}
@@ -2328,7 +2334,7 @@ router.patch({
 		} catch (error) {
 			return res.status(400).json({ error: error.message || 'Invalid E2E message' });
 		}
-	} else if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
+	} else if (typeof content !== 'string' || !content.trim() || exceedsUnclosedAnimateLowerBound(content, config.limits.dmContentLength) || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		return res.status(400).json({ error: lengthError('DM content', config.limits.dmContentLength) });
 	}
 	try {

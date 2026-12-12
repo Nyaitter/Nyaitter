@@ -35,6 +35,46 @@ test('extractViewContent は代表ケースで従来どおり抽出する', () =
   }
 });
 
+test('extractViewContent は表とパイプの整えを従来どおり行う', () => {
+  const cases = [
+    ['| a | b |\n|---|---|\n| 1 | 2 |', 'a | b\n\n1 | 2'],
+    ['| a | b |\n| --- | --- |\n| 1 | 2 |', 'a | b\n\n1 | 2'],
+    ['|a|b|\n|:---|---:|\n|c|d|', 'a|b\n\nc|d'],
+    ['---\n本文\n***\n___', '本文'],
+    ['# 見出し\n## 見出し2\n本文', '見出し\n見出し2\n本文'],
+    ['> 引用行\n> 続き', '引用行\n続き'],
+    ['text | tail\nnext | line', 'text | tail\nnext | line'],
+    ['|先頭パイプ\n行末パイプ|', '先頭パイプ\n行末パイプ'],
+    // パイプだけの行は空行になる。行をまたいで改行を消す従来の挙動は直している。
+    ['a\n|\nb', 'a\n\nb'],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(extractViewContent(input), expected, `input=${JSON.stringify(input)}`);
+  }
+});
+
+test('extractViewContent は入れ子の animate 対応を従来どおり行う', () => {
+  const cases = [
+    ['[animate=x]a[animate=y]b[/animate]c[/animate]後', '後'],
+    ['[animate=x]a[/animate]b[animate=y]c[/animate]d', 'bd'],
+    ['[animate=x]未閉じ', '未閉じ'],
+    ['[animate=x]a[animate=y]b', 'ab'],
+    ['[/animate]先行閉じ[animate=x]a[/animate]', '先行閉じ'],
+    ['[animate=x]a[/an]b', 'b'],
+    ['[animate=x][animate=y][animate=z]deep[/animate][/animate][/animate]', ''],
+    ['a[animate=x]b[/animate]c[animate=y]d', 'acd'],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(extractViewContent(input), expected, `input=${JSON.stringify(input)}`);
+  }
+});
+
+test('extractViewContent は改行の連打で極端に遅くならない', () => {
+  const start = Date.now();
+  assert.equal(extractViewContent('\n'.repeat(40000)), '');
+  assert.equal(extractViewContent('[animate=x]'.repeat(8000)), '');
+  assert.ok(Date.now() - start < 5000, `elapsed=${Date.now() - start}ms`);
+});
 test('extractViewContent は繰り返し呼んでも同じ結果を返す', () => {
   const input = '[color=red]赤[/color][tip=説明]本文[/tip][math]x[/math]'.repeat(20);
   const first = extractViewContent(input);

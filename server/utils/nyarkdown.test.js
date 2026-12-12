@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { countEffectiveCharacters, expandAbbreviatedTags } = require('./nyarkdown');
+const { countEffectiveCharacters, expandAbbreviatedTags, exceedsUnclosedAnimateLowerBound } = require('./nyarkdown');
 const { isWithinRange } = require('./settingFormats');
 
 test('装飾コードは 1/3 だけ数える', () => {
@@ -48,4 +48,29 @@ test('有効文字数が上限を超えたら通らない', () => {
 	const range = { min: null, max: 12 };
 	const content = '[color=red]あいうえおか[/color]';
 	assert.equal(isWithinRange(countEffectiveCharacters(content), range), false);
+});
+
+test('閉じていない animate の連打は下限で早期に弾ける', () => {
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]'.repeat(2000), 1000), true);
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]'.repeat(100), 1000), false);
+	assert.equal(exceedsUnclosedAnimateLowerBound('[an=x]'.repeat(200), 1000), true);
+	// 閉じた animate は数えないため、下限には入らない。
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]ok[/animate]'.repeat(500), 1000), false);
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]ok[/animate]'.repeat(500) + '[animate=x]'.repeat(200), 1000), true);
+	// 先行する閉じは開きと対応しない。
+	assert.equal(exceedsUnclosedAnimateLowerBound('[/animate]'.repeat(300) + '[animate=x]'.repeat(200), 1000), true);
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]'.repeat(200) + '[/an]'.repeat(150), 1000), false);
+	// [/] は animate を閉じない。
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]'.repeat(200) + '[/]'.repeat(150), 1000), true);
+	// 段落をまたいだ閉じは対応しない。
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]'.repeat(200) + '\n\n' + '[/animate]'.repeat(200), 1000), true);
+	assert.equal(exceedsUnclosedAnimateLowerBound('あいうえお', 1000), false);
+	assert.equal(exceedsUnclosedAnimateLowerBound('', 1000), false);
+	assert.equal(exceedsUnclosedAnimateLowerBound(null, 1000), false);
+});
+
+test('閉じていない animate の連打はガードが線形時間で弾く', () => {
+	const start = Date.now();
+	assert.equal(exceedsUnclosedAnimateLowerBound('[animate=x]'.repeat(8000), 1000), true);
+	assert.ok(Date.now() - start < 5000, `elapsed=${Date.now() - start}ms`);
 });

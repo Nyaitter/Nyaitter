@@ -127,22 +127,28 @@ function findCloseTagEnd(source, from, tagName, limit) {
   return -1;
 }
 
-function findAnimateEnd(source, from) {
+// [animate] の対応付けを1回の走査で求める。開きタグごとに末尾まで
+// 探すと未閉じの連打で二次計算量になるため、対応表を作って引く。
+// 対応は括弧の対応と同じく後入れ先出しで決まる。
+function buildAnimateCloseIndex(source) {
   const pattern = ANIMATE_TAG_SEARCH_PATTERN;
-  pattern.lastIndex = from;
-  let depth = 1;
+  pattern.lastIndex = 0;
+  const ends = new Map();
+  const stack = [];
   let candidate;
   while ((candidate = pattern.exec(source)) !== null) {
     if (candidate[0].startsWith('[/')) {
       if (resolveBracketTagName(candidate[1]) === 'animate') {
-        depth -= 1;
-        if (depth === 0) return candidate.index + candidate[0].length;
+        const openEnd = stack.pop();
+        if (openEnd !== undefined) ends.set(openEnd, candidate.index + candidate[0].length);
       }
       continue;
     }
-    if (candidate[2] && resolveBracketTagName(candidate[2]) === 'animate') depth += 1;
+    if (candidate[2] && resolveBracketTagName(candidate[2]) === 'animate') {
+      stack.push(candidate.index + candidate[0].length);
+    }
   }
-  return -1;
+  return ends;
 }
 
 function findFenceEnd(source, start) {
@@ -186,6 +192,7 @@ function scanDisplayText(source, footnoteRefs) {
   const length = source.length;
   let output = '';
   let index = 0;
+  let animateIndex = null;
 
   while (index < length) {
     const char = source[index];
@@ -303,8 +310,9 @@ function scanDisplayText(source, footnoteRefs) {
           }
         }
         if (resolved === 'animate' && match[2] !== undefined) {
-          const end = findAnimateEnd(source, index + match[0].length);
-          if (end !== -1) {
+          if (!animateIndex) animateIndex = buildAnimateCloseIndex(source);
+          const end = animateIndex.get(index + match[0].length);
+          if (end !== undefined) {
             index = end;
             continue;
           }
@@ -371,12 +379,13 @@ function extractDisplayText(content) {
 }
 
 // 走査で残ったプレーンテキストの体裁を整える（見出し・引用・表の記号と、対の装飾記号）。
+// 空白は行内に閉じる。\s は改行を含むため、行をまたいで後戻りして二次計算量になる。
 function cleanupPlainText(text) {
   let output = text;
-  output = output.replace(/^(?:-{3,}|\*{3,}|_{3,})\s*$/gm, '');
-  output = output.replace(/^(?:#{1,6})\s+/gm, '');
-  output = output.replace(/^>\s*/gm, '');
-  output = output.replace(/^\|?(?:\s*:?-{2,}:?\s*\|?)+\s*$/gm, '');
+  output = output.replace(/^(?:-{3,}|\*{3,}|_{3,})[^\S\r\n]*$/gm, '');
+  output = output.replace(/^(?:#{1,6})[^\S\r\n]+/gm, '');
+  output = output.replace(/^>[^\S\r\n]*/gm, '');
+  output = output.replace(/^\|?(?:[^\S\r\n]*:?-{2,}:?[^\S\r\n]*\|?)+[^\S\r\n]*$/gm, '');
   output = output.replace(/\*\*\*([^*\r\n]+)\*\*\*/g, '$1');
   output = output.replace(/\*\*([^*\r\n]+)\*\*/g, '$1');
   output = output.replace(/\*([^*\r\n]+)\*/g, '$1');
@@ -385,7 +394,7 @@ function cleanupPlainText(text) {
   output = output.replace(/\+\+([^+\r\n]+)\+\+/g, '$1');
   output = output.replace(/\^([^\^\r\n]+)\^/g, '$1');
   output = output.replace(/~([^~\r\n]+)~/g, '$1');
-  output = output.replace(/(?<=\n|^)\|\s*/gm, '').replace(/\s*\|(?=\n|$)/gm, '');
+  output = output.replace(/(?<=\n|^)\|[^\S\r\n]*/gm, '').replace(/[^\S\r\n]*\|(?=\n|$)/gm, '');
   return output.trim();
 }
 
