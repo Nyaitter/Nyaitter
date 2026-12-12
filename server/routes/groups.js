@@ -963,6 +963,10 @@ router.patch({
     const updateOutcome = await runGroupWriteSerialized(String(group.id), async () => {
       const current = await db.getGroupRoleById(group.id, role.id);
       if (!current) return { missing: true };
+      // ロールの権限を外して他管理者を降格する経路も塞ぐ。
+      if (!isOwner(group, req.user.id) && fields.permissions !== undefined
+        && Array.isArray(current.permissions) && current.permissions.includes('admin')
+        && !fields.permissions.includes('admin')) return { forbidden: true };
       if (fields.name !== undefined) {
         const roles = await db.getGroupRoles(group.id);
         if (roles.some((other) => other.id !== role.id && other.name.toLowerCase() === fields.name.toLowerCase())) return { conflict: true };
@@ -971,6 +975,7 @@ router.patch({
       return updated ? { updated } : { missing: true };
     });
     if (updateOutcome.missing) return res.status(404).json({ error: 'ロールが見つかりません。' });
+    if (updateOutcome.forbidden) return res.status(403).json({ error: '管理者権限を外せるのはオーナーのみです。' });
     if (updateOutcome.conflict) return res.status(409).json({ error: '同名のロールがすでにあります。' });
     res.json({ role: rolePayload(updateOutcome.updated) });
   } catch (error) {
@@ -993,6 +998,11 @@ router.delete({
     const role = await db.getGroupRoleById(group.id, req.params.roleId);
     if (!role) return res.status(404).json({ error: 'ロールが見つかりません。' });
     if (role.isSystem ?? role.is_system) return res.status(403).json({ error: 'システムロールは削除できません。' });
+    // ロールを消して他管理者を降格する経路も塞ぐ。
+    if (!isOwner(group, req.user.id)
+      && Array.isArray(role.permissions) && role.permissions.includes('admin')) {
+      return res.status(403).json({ error: '管理者ロールを削除できるのはオーナーのみです。' });
+    }
     await db.deleteGroupRole(role.id);
     res.json({ success: true });
     });
@@ -1049,6 +1059,15 @@ router.patch({
     const role = roleId ? await db.getGroupRoleById(group.id, roleId) : null;
     if (!role) return res.status(400).json({ error: 'ロールが正しくありません。' });
     if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは割り当てできません。' });
+    // 管理者を禁止できるのはオーナーのみのため、降格してから禁止する経路も塞ぐ。
+    if (!isOwner(group, req.user.id) && memberId !== Number(req.user.id)
+      && !(Array.isArray(role.permissions) && role.permissions.includes('admin'))) {
+      const currentRoleId = member.roleId ?? member.role_id ?? null;
+      const currentRole = currentRoleId != null ? await db.getGroupRoleById(group.id, currentRoleId) : null;
+      if (isAdmin(group, member, currentRole)) {
+        return res.status(403).json({ error: '管理者を降格できるのはオーナーのみです。' });
+      }
+    }
     const updated = await db.updateGroupMembership(group.id, memberId, { roleId: role.id });
     if (!updated) return res.status(404).json({ error: 'メンバーが見つかりません。' });
     invalidateUserBriefCache(memberId);

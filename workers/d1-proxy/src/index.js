@@ -583,9 +583,7 @@ function formatD1PollRow(poll, voteRows = [], currentUserId = null) {
 	}
 
 	const votes = voteRows || [];
-	const totalVotesCount = votes.length;
 	const voterIds = new Set(votes.map((v) => Number(v.user_id)));
-	const totalVotersCount = voterIds.size;
 
 	const myVotes = [];
 	let myOtherText = null;
@@ -619,9 +617,14 @@ function formatD1PollRow(poll, voteRows = [], currentUserId = null) {
 
 	const hasVoted = currentUserId != null && myVotes.length > 0;
 	const showResultsBeforeVoting = Boolean(poll.show_results_before_voting);
+	// 投票前に結果を出さない投票は、集計値も出さない。
+	const revealResults = isExpired || hasVoted || showResultsBeforeVoting;
+	const totalVotesCount = revealResults ? votes.length : 0;
+	const totalVotersCount = revealResults ? voterIds.size : 0;
+	if (!revealResults) otherCount = 0;
 
 	const formattedOptions = rawOptions.map((opt) => {
-		const count = votesByOption.get(Number(opt.id)) || 0;
+		const count = revealResults ? (votesByOption.get(Number(opt.id)) || 0) : 0;
 		const percentage = totalVotesCount > 0 ? Math.round((count / totalVotesCount) * 100) : 0;
 		return {
 			id: Number(opt.id),
@@ -642,7 +645,7 @@ function formatD1PollRow(poll, voteRows = [], currentUserId = null) {
 		show_results_before_voting: showResultsBeforeVoting,
 		other_count: otherCount,
 		other_percentage: totalVotesCount > 0 ? Math.round((otherCount / totalVotesCount) * 100) : 0,
-		other_votes: isExpired || hasVoted || showResultsBeforeVoting ? otherVotes : [],
+		other_votes: revealResults ? otherVotes : [],
 		total_votes: totalVotesCount,
 		total_voters: totalVotersCount,
 		my_votes: myVotes,
@@ -7023,7 +7026,15 @@ export default {
 				const postId = Number(body.postId ?? body.post_id);
 				const userId = Number(body.userId ?? body.user_id);
 				const title = String(body.title || '').trim() || '投票';
-				const options = JSON.stringify(body.options || []);
+				// 選択肢IDは保存時に連番へそろえる。指定値の重複や「その他」との衝突を残さない。
+				const normOptions = Array.isArray(body.options)
+					? body.options
+						.map((opt) => String(opt && typeof opt === 'object' ? (opt.text ?? '') : opt).trim())
+						.filter((text) => text.length > 0)
+						.map((text, idx) => ({ id: idx + 1, text }))
+					: [];
+				if (normOptions.length < 2) return badRequest('投票には最低2つの選択肢が必要です');
+				const options = JSON.stringify(normOptions);
 				const allowMultiple = body.allowMultiple || body.allow_multiple ? 1 : 0;
 				const allowOther = body.allowOther || body.allow_other ? 1 : 0;
 				const showResultsBeforeVoting = body.showResultsBeforeVoting !== false && body.show_results_before_voting !== false ? 1 : 0;

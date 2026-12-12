@@ -1206,6 +1206,9 @@ router.post({
 	if (!Number.isInteger(followingId) || followingId <= 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
+	if (followingId === Number(followerId)) {
+		return res.status(400).json({ error: '自分自身をフォローすることはできません。' });
+	}
 
 	try {
 		const queue = req.app.locals.postActionQueue;
