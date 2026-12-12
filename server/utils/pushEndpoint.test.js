@@ -9,6 +9,37 @@ const dns = require('node:dns').promises;
 const https = require('node:https');
 const { resolvePushEndpointAgent } = require('./pushEndpoint');
 
+test('push agent cache は落としたホストの Agent を破棄する', async () => {
+  const originalLookup = dns.lookup;
+  const originalDestroy = https.Agent.prototype.destroy;
+  let destroyed = 0;
+  dns.lookup = async () => [{ address: '93.184.216.34', family: 4 }];
+  https.Agent.prototype.destroy = function (...args) {
+    destroyed += 1;
+    return originalDestroy.apply(this, args);
+  };
+  try {
+    // 上限を超えるまで入れてキャッシュを埋める。
+    for (let i = 0; i < 300; i += 1) {
+      const agent = await resolvePushEndpointAgent(`https://evict-fill-${i}.example.com/notify`);
+      assert.ok(agent instanceof https.Agent);
+    }
+    assert.equal(destroyed, 300 - 256);
+    // キャッシュが満杯の状態で新しいホストを入れると、古いホストが
+    // 1件ずつ落とされ、その Agent が破棄される。
+    destroyed = 0;
+    const total = 40;
+    for (let i = 0; i < total; i += 1) {
+      const agent = await resolvePushEndpointAgent(`https://evict-${i}.example.com/notify`);
+      assert.ok(agent instanceof https.Agent);
+    }
+    assert.equal(destroyed, total);
+  } finally {
+    dns.lookup = originalLookup;
+    https.Agent.prototype.destroy = originalDestroy;
+  }
+});
+
 test('push agent cache は上限を超えた古いホストを落とす', async () => {
   const originalLookup = dns.lookup;
   const lookupCounts = new Map();

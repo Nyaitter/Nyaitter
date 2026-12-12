@@ -29,6 +29,12 @@ function cloneJson(value, fallback = {}) {
   }
 }
 
+// 処分理由そのものは resolution へ残さない。取り消し時に現在の理由と
+// 照合するため、理由のハッシュだけを残す。
+function reasonDigest(value) {
+  return crypto.createHash('sha256').update(String(value ?? '')).digest('hex');
+}
+
 function toSafeInteger(value, field, { minimum = 0 } = {}) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < minimum) {
@@ -1165,6 +1171,10 @@ class ModerationReportService {
       actionTaken,
       applied,
       profileReset: Object.keys(profileReset).length > 0 ? profileReset : undefined,
+      appliedDigests: {
+        ...(applied.maskPost && normalizedActions.maskReason ? { maskReason: reasonDigest(normalizedActions.maskReason) } : {}),
+        ...(applied.freeze && normalizedActions.freezeReason ? { freezeReason: reasonDigest(normalizedActions.freezeReason) } : {}),
+      },
       targetUserId: normalizedActions.targetUserId,
       notice: normalizedActions.notice || null,
       handledAt: this.now().toISOString(),
@@ -1301,14 +1311,26 @@ class ModerationReportService {
       if (post) {
         postExists = true;
         const postUpdates = {};
-        if (applied.maskPost) { postUpdates.mask = false; postUpdates.mask_reason = null; postUpdates.maskReason = null; }
-        if (applied.makePrivate) postUpdates.lock = false;
-        const updated = await modLog.operation(this.db, 'admin', adminId, 'undo_post_moderation', 'post', postId, () => this.db.updatePost(postId, postUpdates), 'failure');
-        if (updated) {
-          require('../utils/TimelineCacheManager').updatePost(updated);
-          require('../utils/serialize').invalidateImmutablePostCache(postId);
-          undoneActions.maskPost = Boolean(applied.maskPost);
-          undoneActions.makePrivate = Boolean(applied.makePrivate);
+        const digests = resolution.appliedDigests || {};
+        const maskStillApplied = applied.maskPost && post.mask === true &&
+          (!digests.maskReason || reasonDigest(post.mask_reason ?? post.maskReason ?? '') === digests.maskReason);
+        const lockStillApplied = applied.makePrivate && post.lock === true;
+        if (applied.maskPost && !maskStillApplied) {
+          await modLog.record(this.db, 'admin', adminId, 'undo_post_moderation', 'post', postId, 'skipped');
+        }
+        if (applied.makePrivate && !lockStillApplied) {
+          await modLog.record(this.db, 'admin', adminId, 'undo_post_moderation', 'post', postId, 'skipped');
+        }
+        if (maskStillApplied) { postUpdates.mask = false; postUpdates.mask_reason = null; postUpdates.maskReason = null; }
+        if (lockStillApplied) postUpdates.lock = false;
+        if (Object.keys(postUpdates).length > 0) {
+          const updated = await modLog.operation(this.db, 'admin', adminId, 'undo_post_moderation', 'post', postId, () => this.db.updatePost(postId, postUpdates), 'failure');
+          if (updated) {
+            require('../utils/TimelineCacheManager').updatePost(updated);
+            require('../utils/serialize').invalidateImmutablePostCache(postId);
+            undoneActions.maskPost = 'mask' in postUpdates;
+            undoneActions.makePrivate = 'lock' in postUpdates;
+          }
         }
       }
     }
@@ -1317,35 +1339,45 @@ class ModerationReportService {
     const profileReset = resolution.profileReset || {};
     const wantsProfileRestore = applied.resetDisplayName || applied.resetBio || applied.resetIcon || applied.removeHandleId;
     if ((applied.searchExclude || applied.freeze || wantsProfileRestore) && Number.isSafeInteger(targetUserId) && targetUserId > 0) {
+      const targetUser = await this.db.getUserById(targetUserId);
       const updates = {};
-      if (applied.searchExclude) updates.shadow = false;
-      if (applied.freeze) updates.freeze = null;
-      let handleRestorable = false;
-      if (applied.removeHandleId && typeof profileReset.handleId === 'string' && profileReset.handleId) {
-        const holder = typeof this.db.getUserByHandleId === 'function' ? await this.db.getUserByHandleId(profileReset.handleId) : null;
-        if (!holder || Number(holder.id) === targetUserId) { updates.handle_id = profileReset.handleId; handleRestorable = true; }
+      if (targetUser) {
+        const digests = resolution.appliedDigests || {};
+        if (applied.searchExclude && targetUser.shadow === true) updates.shadow = false;
+        if (applied.freeze && targetUser.freeze != null &&
+          (!digests.freezeReason || reasonDigest(String(targetUser.freeze)) === digests.freezeReason)) {
+          updates.freeze = null;
+        }
+        if (applied.removeHandleId && targetUser.handle_id == null && typeof profileReset.handleId === 'string' && profileReset.handleId) {
+          const holder = typeof this.db.getUserByHandleId === 'function' ? await this.db.getUserByHandleId(profileReset.handleId) : null;
+          if (!holder || Number(holder.id) === targetUserId) { updates.handle_id = profileReset.handleId; }
+        }
+        if (applied.resetDisplayName && typeof profileReset.displayName === 'string' && targetUser.name === '') updates.name = profileReset.displayName;
+        if (applied.resetBio && typeof profileReset.bio === 'string' && targetUser.me === '') updates.me = profileReset.bio;
+        if (applied.resetIcon && 'iconData' in profileReset && targetUser.icon_data == null) updates.icon_data = profileReset.iconData;
       }
-      if (applied.resetDisplayName && typeof profileReset.displayName === 'string') updates.name = profileReset.displayName;
-      if (applied.resetBio && typeof profileReset.bio === 'string') updates.me = profileReset.bio;
-      if (applied.resetIcon && 'iconData' in profileReset) updates.icon_data = profileReset.iconData;
-      const updated = await modLog.operation(this.db, 'admin', adminId, 'undo_user_moderation', 'user', targetUserId, () => this.db.updateUserProfile(targetUserId, updates), 'failure');
-      if (updated) {
-        if (applied.searchExclude) {
-          require('../utils/serialize').invalidateUserBriefCache(targetUserId);
-          const timelineCacheManager = require('../utils/TimelineCacheManager');
-          timelineCacheManager.updatePostAuthor(targetUserId, { shadow: false });
-          timelineCacheManager.invalidateAuthorEntries(targetUserId);
+      if (Object.keys(updates).length > 0) {
+        const updated = await modLog.operation(this.db, 'admin', adminId, 'undo_user_moderation', 'user', targetUserId, () => this.db.updateUserProfile(targetUserId, updates), 'failure');
+        if (updated) {
+          if ('shadow' in updates) {
+            require('../utils/serialize').invalidateUserBriefCache(targetUserId);
+            const timelineCacheManager = require('../utils/TimelineCacheManager');
+            timelineCacheManager.updatePostAuthor(targetUserId, { shadow: false });
+            timelineCacheManager.invalidateAuthorEntries(targetUserId);
+          }
+          if ('name' in updates || 'me' in updates || 'icon_data' in updates || 'handle_id' in updates) {
+            require('../utils/serialize').invalidateUserBriefCache(targetUserId);
+            require('../utils/TimelineCacheManager').invalidateAuthorEntries(targetUserId);
+          }
+          undoneActions.searchExclude = 'shadow' in updates;
+          undoneActions.freeze = 'freeze' in updates;
+          undoneActions.removeHandleId = 'handle_id' in updates;
+          undoneActions.resetDisplayName = 'name' in updates;
+          undoneActions.resetBio = 'me' in updates;
+          undoneActions.resetIcon = 'icon_data' in updates;
         }
-        if (applied.resetDisplayName || applied.resetBio || applied.resetIcon || applied.removeHandleId) {
-          require('../utils/serialize').invalidateUserBriefCache(targetUserId);
-          require('../utils/TimelineCacheManager').invalidateAuthorEntries(targetUserId);
-        }
-        undoneActions.searchExclude = Boolean(applied.searchExclude);
-        undoneActions.freeze = Boolean(applied.freeze);
-        undoneActions.removeHandleId = Boolean(applied.removeHandleId && handleRestorable);
-        undoneActions.resetDisplayName = Boolean(applied.resetDisplayName && 'name' in updates);
-        undoneActions.resetBio = Boolean(applied.resetBio && 'me' in updates);
-        undoneActions.resetIcon = Boolean(applied.resetIcon && 'icon_data' in updates);
+      } else {
+        await modLog.record(this.db, 'admin', adminId, 'undo_user_moderation', 'user', targetUserId, 'skipped');
       }
     }
 
@@ -1370,7 +1402,8 @@ class ModerationReportService {
     if (!updated) throw new Error('対応の取り消しを記録できませんでした');
 
     const apologyTargetId = Number.isSafeInteger(subjectId) && subjectId > 0 ? subjectId : targetUserId;
-    if (Number.isSafeInteger(apologyTargetId) && apologyTargetId > 0) {
+    const actuallyUndone = Object.values(undoneActions).some(Boolean);
+    if (actuallyUndone && Number.isSafeInteger(apologyTargetId) && apologyTargetId > 0) {
       const subject = undoneActions.maskPost || undoneActions.makePrivate
         ? 'あなたのポストへの対応'
         : undoneActions.searchExclude || undoneActions.freeze
@@ -1414,8 +1447,17 @@ class ModerationReportService {
     const action = decision === 'approved' ? 'appeal_approve' : 'appeal_reject';
     const resolved = await modLog.operation(this.db, 'admin', adminId, action, 'report', appeal.id, async () => {
       if (decision === 'approved') {
-        const updated = await modLog.operation(this.db, 'admin', adminId, 'unfreeze', 'user', appellantId, () => this.db.updateUserProfile(appellantId, { freeze: null }), 'failure');
-        if (!updated) throw new Error('異議申し立て対象のユーザーが見つかりません');
+        const current = await this.db.getUserById(appellantId);
+        if (!current) throw new Error('異議申し立て対象のユーザーが見つかりません');
+        // 申し立て時と別の理由で凍結し直されていたら、その凍結は残す。
+        const snapshotReason = appeal.targetSnapshot?.freezeReason;
+        const sameFreeze = snapshotReason == null || current.freeze == null || String(current.freeze) === String(snapshotReason);
+        if (sameFreeze) {
+          const updated = await modLog.operation(this.db, 'admin', adminId, 'unfreeze', 'user', appellantId, () => this.db.updateUserProfile(appellantId, { freeze: null }), 'failure');
+          if (!updated) throw new Error('異議申し立て対象のユーザーが見つかりません');
+        } else {
+          await modLog.record(this.db, 'admin', adminId, 'unfreeze', 'user', appellantId, 'skipped');
+        }
       }
       const resolution = {
       appealDecision: decision,

@@ -13282,11 +13282,11 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async listEngagedUsersByPostPage(postId,{afterUserId=0,limit=500}={}) {
 		const {rows}=await this.pool.query(`SELECT user_id FROM (
-			SELECT user_id FROM likes WHERE post_id=$1
-			UNION SELECT user_id FROM stars WHERE post_id=$1
-			UNION SELECT user_id FROM reposts WHERE post_id=$1
-			UNION SELECT user_id FROM posts WHERE reply_to=$1
-		) engaged WHERE user_id>$2 ORDER BY user_id LIMIT $3`,[Number(postId),Number(afterUserId),Math.min(500,Math.max(1,Number(limit)||500))]);
+			SELECT user_id FROM likes WHERE post_id=$1 AND user_id>$2
+			UNION SELECT user_id FROM stars WHERE post_id=$1 AND user_id>$2
+			UNION SELECT user_id FROM reposts WHERE post_id=$1 AND user_id>$2
+			UNION SELECT user_id FROM posts WHERE reply_to=$1 AND user_id>$2
+		) engaged ORDER BY user_id LIMIT $3`,[Number(postId),Number(afterUserId),Math.min(500,Math.max(1,Number(limit)||500))]);
 		return rows.map(row=>Number(row.user_id)).filter(Number.isSafeInteger);
 	}
 

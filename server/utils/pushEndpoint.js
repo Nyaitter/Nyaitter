@@ -30,15 +30,25 @@ const pushAgentCache = new Map();
 
 // 購読先ホストの種類だけ増える。使われなくなったホストの Agent が
 // プロセスに残り続けないよう、件数に上限を設ける。
+function destroyPushAgent(entry) {
+  try {
+    entry?.agent?.destroy?.();
+  } catch (_) {}
+}
+
 function prunePushAgentCache(now) {
   if (pushAgentCache.size <= PUSH_AGENT_CACHE_MAX_ENTRIES) return;
   for (const [hostname, entry] of pushAgentCache) {
     if (pushAgentCache.size <= PUSH_AGENT_CACHE_MAX_ENTRIES) break;
-    if (entry.expiresAt <= now) pushAgentCache.delete(hostname);
+    if (entry.expiresAt <= now) {
+      pushAgentCache.delete(hostname);
+      destroyPushAgent(entry);
+    }
   }
   while (pushAgentCache.size > PUSH_AGENT_CACHE_MAX_ENTRIES) {
     const oldest = pushAgentCache.keys().next().value;
     if (oldest === undefined) break;
+    destroyPushAgent(pushAgentCache.get(oldest));
     pushAgentCache.delete(oldest);
   }
 }
@@ -57,7 +67,10 @@ async function resolvePushEndpointAgent(endpoint) {
 
   const cached = pushAgentCache.get(hostname);
   if (cached && cached.expiresAt > Date.now()) return cached.agent;
-  if (cached) pushAgentCache.delete(hostname);
+  if (cached) {
+    pushAgentCache.delete(hostname);
+    destroyPushAgent(cached);
+  }
 
   let records;
   try {

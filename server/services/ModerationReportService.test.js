@@ -629,3 +629,96 @@ test('資格を失った担当者の対応取り消しは 403 になる', async 
   const after = await db.getModerationReportById(report.id);
   assert.equal(after.status, 'resolved');
 });
+
+function apologyNotifications(db, userId) {
+  return [...db.notificationsById.values()].filter((n) => n.userId === userId && String(n.message || '').includes('見直した結果'));
+}
+
+test('取り消しは後から別の理由でマスクし直されたポストを解かない', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '問題のあるポストです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id, actions: { maskPost: true, maskReason: '最初の理由' },
+  });
+  assert.equal((await db.getPostById(post.id)).mask, true);
+  // 別の対応で同じポストが別の理由でマスクし直された。
+  await db.updatePost(post.id, { mask: true, mask_reason: '別の理由', maskReason: '別の理由' });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.maskPost, false);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.mask, true);
+  assert.equal(after.mask_reason, '別の理由');
+  // 実際に解いたものがないため謝罪通知は出ない。
+  assert.equal(apologyNotifications(db, author.id).length, 0);
+});
+
+test('取り消しは理由が変わっていないマスクだけを解く', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '問題のあるポストです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id, actions: { maskPost: true, maskReason: '最初の理由' },
+  });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.maskPost, true);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.mask, false);
+  assert.equal(apologyNotifications(db, author.id).length, 1);
+});
+
+test('取り消しは後から別の理由で凍結し直されたアカウントを解かない', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'user', targetId: author.id, description: '問題のあるユーザーです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id,
+    actions: { freeze: true, freezeReason: '最初の理由', targetUserId: author.id },
+  });
+  assert.equal((await db.getUserById(author.id)).freeze, '最初の理由');
+  await db.updateUserProfile(author.id, { freeze: '別の理由' });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.freeze, false);
+  assert.equal((await db.getUserById(author.id)).freeze, '別の理由');
+  assert.equal(apologyNotifications(db, author.id).length, 0);
+});
+
+test('取り消しは本人が表示名を変えた後では元の表示名に戻さない', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'user', targetId: author.id, description: '問題のあるユーザーです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id,
+    actions: { resetDisplayName: true, targetUserId: author.id },
+  });
+  assert.equal((await db.getUserById(author.id)).name, '');
+  await db.updateUserProfile(author.id, { name: '新しい名前' });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.resetDisplayName, false);
+  assert.equal((await db.getUserById(author.id)).name, '新しい名前');
+});
+
+test('異議申し立ての承認は後から別の理由で凍結し直されていたら解かない', async () => {
+  const { db, service, siteAdmin, author } = await setup();
+  await db.updateUserProfile(author.id, { freeze: '最初の理由' });
+  const appeal = await service.createFreezeAppeal({ userId: author.id, description: '凍結を解除してください' });
+  await db.updateUserProfile(author.id, { freeze: '別の理由' });
+  const resolved = await service.resolveFreezeAppeal({ reportId: appeal.id, adminId: siteAdmin.id, decision: 'approved' });
+  assert.equal(resolved.resolution.appealDecision, 'approved');
+  assert.equal((await db.getUserById(author.id)).freeze, '別の理由');
+});
+
+test('異議申し立ての承認は申し立て時の凍結のままなら解く', async () => {
+  const { db, service, siteAdmin, author } = await setup();
+  await db.updateUserProfile(author.id, { freeze: '最初の理由' });
+  const appeal = await service.createFreezeAppeal({ userId: author.id, description: '凍結を解除してください' });
+  const resolved = await service.resolveFreezeAppeal({ reportId: appeal.id, adminId: siteAdmin.id, decision: 'approved' });
+  assert.equal(resolved.resolution.appealDecision, 'approved');
+  assert.equal((await db.getUserById(author.id)).freeze, null);
+});
