@@ -32,6 +32,9 @@ const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
 const { createKeyedLock } = require('../utils/keyedLock');
 const runDmCreateSerialized = createKeyedLock();
 const runDmKeyProveSerialized = createKeyedLock();
+// 鍵素材の保存は、再認証の期限確認から消費までをユーザー単位で直列化する。
+// 直列化しないと、1回の再認証で並行リセットが複数通る。
+const runDmKeyMaterialSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
@@ -1695,19 +1698,19 @@ router.post({
 	path: '/keys/setup',
 	summary: 'キーコードの初回設定',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => saveDmKeyMaterial(req, res, 'setup'));
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => runDmKeyMaterialSerialized(String(req.user.id), () => saveDmKeyMaterial(req, res, 'setup')));
 
 router.post({
 	path: '/keys/change',
 	summary: 'キーコードの変更',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => saveDmKeyMaterial(req, res, 'change'));
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => runDmKeyMaterialSerialized(String(req.user.id), () => saveDmKeyMaterial(req, res, 'change')));
 
 router.post({
 	path: '/keys/reset',
 	summary: 'キーコードと鍵のリセット',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => saveDmKeyMaterial(req, res, 'reset'));
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => runDmKeyMaterialSerialized(String(req.user.id), () => saveDmKeyMaterial(req, res, 'reset')));
 
 async function loadDmForConversationKeys(req, res) {
 	const db = getDbAdapter(req);

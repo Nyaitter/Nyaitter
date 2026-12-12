@@ -2011,6 +2011,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this.trustedLoginIps.delete(this._trustedLoginIpKey(userId, ipHash));
 	}
 
+	async listTrustedLoginIps(userId) {
+		const normalizedUserId = Number(userId);
+		const records = [];
+		for (const trusted of this.trustedLoginIps.values()) {
+			if (Number(trusted.userId) === normalizedUserId) records.push({ ...trusted });
+		}
+		records.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+		return records.slice(0, 200);
+	}
+
 	async invalidateSessionsByIp(userId, ipHash) {
 		let count = 0;
 		for (const [token, session] of this.sessions.entries()) {
@@ -2062,6 +2072,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const stored = this.loginApprovals.get(String(id));
 		stored.status = (decision === 'approve' || decision === 'approved') ? 'approved' : 'denied';
 		stored.decidedAt = new Date();
+		return { ...stored };
+	}
+
+	async getPendingLoginApproval(userId, ipHash) {
+		const now = new Date();
+		for (const approval of this.loginApprovals.values()) {
+			if (Number(approval.userId) !== Number(userId) || approval.ipHash !== String(ipHash)) continue;
+			if (approval.status === 'pending' && approval.expiresAt <= now) approval.status = 'expired';
+			if (approval.status === 'pending') return { ...approval };
+		}
+		return null;
+	}
+
+	async rotateLoginApprovalPollToken(id, pollTokenHash) {
+		const approval = await this.getLoginApproval(id);
+		if (!approval || approval.status !== 'pending') return null;
+		const stored = this.loginApprovals.get(String(id));
+		stored.pollTokenHash = String(pollTokenHash);
 		return { ...stored };
 	}
 

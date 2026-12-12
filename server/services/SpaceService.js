@@ -84,10 +84,12 @@ async function isActiveGroupMember(db, groupId, userId) {
 
 async function canAccessSpace(db, space, userId, membership) {
   if (!space) return false;
-  if (hasSpaceAccess(space, membership)) return true;
+  // グループ公開のスペースは、参加行が残っていても現行のグループ資格を要求する。
+  // 禁止・脱退した招待メンバーが詳細を見続けられないようにする。
   if (String(space.visibility || 'public') === 'group') {
     return isActiveGroupMember(db, space.groupId ?? space.group_id, userId);
   }
+  if (hasSpaceAccess(space, membership)) return true;
   return false;
 }
 

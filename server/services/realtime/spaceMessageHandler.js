@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalizeSpaceId } = require('../SpaceService');
+const { normalizeSpaceId, isActiveGroupMember } = require('../SpaceService');
 const { hasBlockRelationship } = require('../../utils/blockRelationship');
 
 // スペースのテキスト購読とボイス通話のシグナリングを WebSocket 上で処理する。
@@ -22,6 +22,14 @@ function createSpaceMessageHandler({ getDb, realtimeConnections, cachedLookup })
     ]);
     if (!space) return sendSpaceError('スペースが見つかりません。');
     if (!membership && Number(space.ownerId ?? space.owner_id) !== Number(userId)) return sendSpaceError('このスペースに参加している必要があります。');
+    // グループ公開のスペースは、参加行が残っていても現行のグループ資格を要求する。
+    // 退出だけは禁止後も行えるようにする。
+    const isLeave = message.type === 'space:unsubscribe' || message.type === 'space:leave_voice';
+    if (!isLeave && String(space.visibility || 'public') === 'group') {
+      const groupMember = await cachedLookup(`space-group-member:${spaceId}:${userId}`,
+        () => isActiveGroupMember(db, space.groupId ?? space.group_id, userId).catch(() => false));
+      if (!groupMember) return sendSpaceError('このスペースにアクセスする権限がありません。');
+    }
 
     const blockedWith = (otherId) => {
       const a = Math.min(Number(userId), Number(otherId));
@@ -29,7 +37,6 @@ function createSpaceMessageHandler({ getDb, realtimeConnections, cachedLookup })
       return cachedLookup(`connect-block:${a}:${b}`, () => hasBlockRelationship(db, userId, otherId).catch(() => false));
     };
     // 退出だけはブロック後も行えるようにする。
-    const isLeave = message.type === 'space:unsubscribe' || message.type === 'space:leave_voice';
     if (!isLeave && Number(space.ownerId ?? space.owner_id) !== Number(userId)
       && await blockedWith(space.ownerId ?? space.owner_id)) {
       return sendSpaceError('このスペースに参加している必要があります。');
