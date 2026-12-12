@@ -8,7 +8,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { processCreatePostAction } = require('./PostActionProcessor');
+const { processCreatePostAction, processEditPostAction } = require('./PostActionProcessor');
 
 function makeContext(db, userId) {
   return {
@@ -103,6 +103,42 @@ test('他人の保存先キーを id として送る投稿は従来どおり拒�
     }),
     /Invalid attachment id/,
   );
+});
+
+test('編集で外れた添付は他投稿の参照が無くなったときだけ実体を消す', async () => {
+  const { db, actor } = await setup();
+  const keyA = `attachments/${actor.id}/d570eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTMucG5n.webp`;
+  const keyB = `attachments/${actor.id}/e670eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTQucG5n.webp`;
+  const deleted = [];
+  const ctx = {
+    ...makeContext(db, actor.id),
+    storage: { deleteMany: async (keys) => { deleted.push(...keys); } },
+  };
+  const post1 = await processCreatePostAction(ctx, {
+    content: 'post1',
+    attachments: [
+      { type: 'image', id: keyA, name: 'a.png' },
+      { type: 'image', id: keyB, name: 'b.png' },
+    ],
+  });
+  const post2 = await processCreatePostAction(ctx, {
+    content: 'post2',
+    attachments: [{ type: 'image', id: keyB, name: 'b.png' }],
+  });
+  const stored1 = await db.getPostById(post1.id);
+  const attachmentA = stored1.attachments.find((attachment) => attachment.key === keyA);
+
+  // post1 から B を外す。post2 が B を参照しているので実体は消えない。
+  await processEditPostAction(ctx, {
+    postId: post1.id, userId: actor.id, content: 'post1 edited', attachments: [attachmentA],
+  });
+  assert.deepEqual(deleted, [], '他投稿が参照するキーは消えない');
+
+  // post2 からも B を外す。参照が無くなるので実体が消える。
+  await processEditPostAction(ctx, {
+    postId: post2.id, userId: actor.id, content: 'post2 edited', attachments: [],
+  });
+  assert.deepEqual(deleted, [keyB], '参照が無くなったキーだけ実体が消える');
 });
 
 test('ハンドルメンションは重複して書いても宛先ごとに通知1件だけが作られる', async () => {

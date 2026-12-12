@@ -10,7 +10,17 @@ const BATCH_CONCURRENCY = 8;
 
 // 切替や招待の繰り返しで同じ知らせを量産できる種類は、同じ相手からの
 // 同じ内容を短い間隔では一度だけ届ける。操作自体は従来どおり行われる。
-const REPEAT_SUPPRESSED_TYPES = new Set(['follow', 'group_invite', 'group_join_request']);
+// クライアントが直接作成できる種類（mention／dm_invite／dm_removed／
+// dm_host_transfer）も同じ抑制に入れる。
+const REPEAT_SUPPRESSED_TYPES = new Set([
+	'follow',
+	'group_invite',
+	'group_join_request',
+	'mention',
+	'dm_invite',
+	'dm_removed',
+	'dm_host_transfer',
+]);
 const REPEAT_SUPPRESSION_WINDOW_MS = 10 * 60 * 1000;
 const MAX_REPEAT_SUPPRESSION_KEYS = 10000;
 const recentRepeatNotifications = new Map();

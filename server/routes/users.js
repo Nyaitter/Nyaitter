@@ -1257,6 +1257,16 @@ router.post({
 		if (queue && follows) {
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
+				// 実行時にフォロー関係が変わっていたら、作る方向だけ再判定する。
+				// 外す方向は掃除のため妨げない。
+				const followingNow = typeof db.isFollowing === 'function'
+					? Boolean(await db.isFollowing(followerId, followingId))
+					: currentlyFollowing;
+				if (!followingNow) {
+					const target = await db.getUserById(followingId);
+					if (!target) return null;
+					if (await hasBlockRelationship(db, followerId, followingId)) return null;
+				}
 				const result = await db.toggleFollow(followerId, followingId);
 				timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
 				revalidateAuthorPostSubscriptions(req, [followerId, followingId]);

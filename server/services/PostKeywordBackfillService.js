@@ -96,8 +96,18 @@ class PostKeywordBackfillService {
             this.failuresByPostId.delete(normalizedId);
             return;
           }
-          const viewContent = extractViewContent(currentPost.content || '');
+          const sourceContent = String(currentPost.content || '');
+          const viewContent = extractViewContent(sourceContent);
           const tags = await extractPostKeywords(viewContent);
+          // 抽出中に編集されていたら、古い本文から作った主要語は書き込まない。
+          // 編集側で主要語も付け直されている。
+          const latestPost = await db.getPostById(normalizedId).catch(() => null);
+          if (!latestPost
+            || String(latestPost.content || '') !== sourceContent
+            || !needsExtraction(latestPost)) {
+            this.failuresByPostId.delete(normalizedId);
+            return;
+          }
           const updateFields = {
             viewContent,
             view_content: viewContent,

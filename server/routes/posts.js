@@ -125,7 +125,9 @@ function getCachedTrendingHashtags(db, limit, type) {
 
 const trendingPostsCaches = new WeakMap();
 
-function getCachedTrendingPosts(db, limit) {
+// トレンドの順位だけを保持し、投稿本体は返却時に現行行で取り直す。
+// 生オブジェクトを保持すると、削除・編集・鍵化が最長5分反映されない。
+async function getCachedTrendingPostIds(db, limit) {
 	let cache = trendingPostsCaches.get(db);
 	if (!cache) {
 		cache = new RefreshAheadCache({
@@ -135,7 +137,12 @@ function getCachedTrendingPosts(db, limit) {
 		});
 		trendingPostsCaches.set(db, cache);
 	}
-	return cache.get(`trending-posts:${limit}`, () => db.getTrendingPosts(limit));
+	return cache.get(`trending-posts:${limit}`, async () => {
+		const posts = await db.getTrendingPosts(limit);
+		return (posts || [])
+			.map((post) => Number(post.id))
+			.filter((id) => Number.isInteger(id) && id > 0);
+	});
 }
 
 function getDbAdapter(req) {
@@ -541,7 +548,17 @@ async function collectMergedSearchPage({
 		if (groupPage) {
 			const groupPosts = await db.getPostsByIds(groupPage.ids || []);
 			const seenGlobal = new Set(candidates.map((c) => Number(c.post.id)));
-			for (const post of groupPosts || []) {
+			// グループ検索も全体検索と同じ発見可能性の判定を通す。
+			// 検索除外の著者・NGワードに当たる投稿は候補に入れない。
+			let visibleGroupPosts = groupPosts || [];
+			try {
+				const visibilityContext = await createPostVisibilityContext(db, visibleGroupPosts, viewerId);
+				visibleGroupPosts = await filterViewablePosts(db, visibleGroupPosts, viewerId, visibilityContext);
+				visibleGroupPosts = await filterDiscoverablePosts(db, visibleGroupPosts, viewerId, visibilityContext, { ngWords, includeJoinedGroups: true });
+			} catch (_) {
+				visibleGroupPosts = [];
+			}
+			for (const post of visibleGroupPosts) {
 				// 全体検索と重なる投稿は全体側で数える。
 				if (!post || seenGlobal.has(Number(post.id))) continue;
 				candidates.push({ source: 'g', post, tier: 0, visibilityContext: null });
@@ -853,7 +870,19 @@ router.get({
 	const limit = Math.min(parseInt(req.query.limit, 10) || 20, 50);
 
 		try {
-						const posts = await getCachedTrendingPosts(db, limit);
+						const cachedPostIds = await getCachedTrendingPostIds(db, limit);
+				// 順位はキャッシュの並びを保ち、本体は現行行で取り直す。
+				// 削除された投稿はここで落ちる。
+				let freshPosts = [];
+				if (typeof db.getPostsByIds === 'function') {
+					freshPosts = await db.getPostsByIds(cachedPostIds).catch(() => []);
+				} else if (typeof db.getPostById === 'function') {
+					freshPosts = (await Promise.all(
+						cachedPostIds.map((id) => db.getPostById(id).catch(() => null)),
+					)).filter(Boolean);
+				}
+				const freshById = new Map((freshPosts || []).map((post) => [Number(post.id), post]));
+				const posts = cachedPostIds.map((id) => freshById.get(id)).filter(Boolean);
 				const currentUserId = req.user ? req.user.id : null;
 				const knownViewer = req.user?.visibilityUser || null;
 				const visibilityContext = await createPostVisibilityContext(
@@ -1854,12 +1883,20 @@ router.get({
 	}
 });
 
+// 実行時に表示できる現行行を返す。表示できなくなっていたら null。
+// 反応のキュー実行時に、受付時の判定を使い回さないための再判定。
+async function getViewablePostForReaction(db, postId, userId, knownViewer) {
+	const freshPost = await db.getPostById(postId);
+	if (!freshPost) return null;
+	if (!(await canViewPost(db, freshPost, userId, null, null, knownViewer || null))) return null;
+	return freshPost;
+}
+
 router.post({
 	path: '/:id/like',
 	summary: '投稿へのいいね',
 	auth: 'required',
-}, requireAuth, postWriteLimiter, async (req, res) => {
-	const db = getDbAdapter(req);
+}, requireAuth, postWriteLimiter, async (req, res) => {	const db = getDbAdapter(req);
 	const storage = getStorageAdapter(req);
 	const postService = new PostService({ dbAdapter: db, storageAdapter: storage });
 
@@ -1885,14 +1922,16 @@ router.post({
 			]);
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
+				const freshPost = await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser);
+				if (!freshPost) return null;
 				const result = await postService.toggleLike(userId, postId);
 				publishPostMetricsEvent(req, postId, { like_count: result.count });
 				if (result.liked) {
-					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+					recordPostImpressionsInBackground(db, userId, 'reaction', [freshPost]);
 				}
-				if (result.liked && post.userId !== userId) {
+				if (result.liked && freshPost.userId !== userId) {
 					await createNotificationIfAllowed(db, {
-						userId: post.userId,
+						userId: freshPost.userId,
 						type: 'like',
 						fromUserId: userId,
 						target: { kind: 'post', id: postId },
@@ -1974,10 +2013,12 @@ router.post({
 			]);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
+				const freshPost = await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser);
+				if (!freshPost) return null;
 				const result = await postService.toggleStar(userId, postId);
 				publishPostMetricsEvent(req, postId, { star_count: result.count });
 				if (result.starred) {
-					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+					recordPostImpressionsInBackground(db, userId, 'reaction', [freshPost]);
 				}
 				return result;
 			}, req.trustPolicy);
@@ -2412,6 +2453,7 @@ router.post({
 			if (queue) {
 				const actionId = queue.enqueue('dislike', async () => {
 					await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
+					if (!(await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser))) return null;
 					const result = await db.dislikePost(userId, postId);
 					timelineCacheManager.invalidateViewerEntries(userId);
 					return result;

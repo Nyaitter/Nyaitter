@@ -130,6 +130,31 @@ async function deleteStoredAttachments(storage, attachments, context, authorId) 
   }
 }
 
+// 編集で外れた添付のうち、他の投稿から参照されていないものだけ実体を消す。
+// 参照確認が取れない場合は消さずに残す。
+async function deleteRemovedAttachments(context, previousAttachmentKeys, nextAttachments, authorId) {
+  const nextKeys = new Set(getAttachmentStorageKeys(nextAttachments));
+  const removedKeys = (Array.isArray(previousAttachmentKeys) ? previousAttachmentKeys : [])
+    .filter((key) => !nextKeys.has(key));
+  if (removedKeys.length === 0 || !context.storage) return;
+  if (typeof context.db?.getAccountAttachmentKeys !== 'function') return;
+  let remainingKeys;
+  try {
+    remainingKeys = new Set(await context.db.getAccountAttachmentKeys(authorId));
+  } catch (error) {
+    console.warn('[post-actions] Failed to check attachment references during post edit:', error.message);
+    return;
+  }
+  const orphanKeys = removedKeys.filter((key) => !remainingKeys.has(key));
+  if (orphanKeys.length === 0) return;
+  await deleteStoredAttachments(
+    context.storage,
+    orphanKeys.map((key) => ({ key })),
+    'post edit',
+    authorId,
+  );
+}
+
 async function notifyPostAction(context, { userId, type, fromUserId, postId }) {
   if (Number(userId) === Number(fromUserId)) return;
   await createNotificationIfAllowed(context.db, {
@@ -200,11 +225,11 @@ async function syncParentPostMetrics(context, post) {
   }
 }
 
-function publishNewPostReply(context, post) {
+async function publishNewPostReply(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   if (!replyTo || !context.realtime?.publishPostReply) return;
   try {
-    context.realtime.publishPostReply(replyTo, post);
+    await context.realtime.publishPostReply(replyTo, post, context.db);
   } catch (error) {
     console.warn('[post-actions] reply realtime delivery failed:', error.message);
   }
@@ -217,7 +242,7 @@ async function publishNewTimelinePost(context, post) {
   try {
     if (groupId) {
       if (context.realtime.publishPostToGroupStream) {
-        context.realtime.publishPostToGroupStream(groupId, post.userId, post);
+        await context.realtime.publishPostToGroupStream(groupId, post.userId, post, context.db);
       }
     } else {
       // タイムライン配信とおすすめ合図は独立しているため重ねる。
@@ -742,7 +767,7 @@ async function processCreatePostAction(context, payload) {
   timelineCacheManager.onPostCreated(post, postingUser);
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
-  publishNewPostReply(context, post);
+  await publishNewPostReply(context, post);
   void Promise.allSettled(notificationTasks).catch((err) => {
     console.warn('[post-actions] background notification delivery error:', err.message);
   });
@@ -911,6 +936,9 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     updatePayload.replyControl = replyControl;
   }
 
+  // 更新は保存中の行を直接書き換える場合があるため、編集前の添付キーは
+  // ここで控えておく。
+  const previousAttachmentKeys = getAttachmentStorageKeys(post.attachments);
   let updated;
   try {
     updated = await context.db.updatePost(postId, updatePayload);
@@ -918,6 +946,8 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     await postService.deleteUploadedKeys(uploadedAttachmentKeys);
     throw error;
   }
+  // 編集で外れた添付は、他投稿からの参照が無いものだけ実体も消す。
+  await deleteRemovedAttachments(context, previousAttachmentKeys, finalAttachments, userId);
   if (keywordsDeferred) enqueueKeywordBackfill(context, postId);
   await require('./ReputationService').syncPostTrust(context.db,postId);
   invalidateImmutablePostCache(postId);

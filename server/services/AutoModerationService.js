@@ -332,6 +332,10 @@ class AutoModerationService {
     }
 
     const isV2 = this.mode === 'v2';
+    // 分類対象の本文・添付はここで控える。保存中の行を直接書き換える
+    // 場合、投稿オブジェクト自体は分類中に変わってしまうため。
+    const classifiedContent = String(post.content || '');
+    const classifiedAttachmentsSignature = attachmentSignature(post.attachments);
     const privateLevel = getPrivateLevel(post);
     if (privateLevel === 4 && !isV2) {
       await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'skipped');
@@ -362,6 +366,13 @@ class AutoModerationService {
     }
     const level = classification.level;
     const actionsEnabled = this.actionsEnabled;
+
+    // 分類中に編集されていたら、古い判定は適用しない。編集後の投稿は
+    // 別途キューに入った新しい判定で扱う。
+    if (!(await this._isPostUnchanged(post, classifiedContent, classifiedAttachmentsSignature))) {
+      await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'skipped');
+      return;
+    }
 
     let acted = false;
     if (level > privateLevel && privateLevel < 4 && !classification.reason) {
@@ -433,6 +444,22 @@ class AutoModerationService {
     if (!acted && level <= privateLevel) {
       await modLog.record(this.db, 'automod', null, action, 'post', job.postId, 'skipped');
     }
+  }
+
+  // 分類した投稿と現行行の本文・添付が一致するかを返す。
+  // 取得できない場合や投稿が無くなった場合は不一致として扱う。
+  // 比較する本文・添付は呼び出し側で控えた値で、保存中の行を直接
+  // 書き換える場合に備えて投稿オブジェクト自体とは比べない。
+  async _isPostUnchanged(post, expectedContent, expectedAttachmentsSignature) {
+    let current;
+    try {
+      current = await this.db.getPostById(post.id);
+    } catch (_) {
+      return false;
+    }
+    if (!current) return false;
+    return String(current.content || '') === String(expectedContent || '')
+      && attachmentSignature(current.attachments) === expectedAttachmentsSignature;
   }
 
   async _reportToAdmin(post, classification) {

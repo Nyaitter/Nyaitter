@@ -180,3 +180,40 @@ test('補完後はタイムラインキャッシュに古い genres が残らな
   assert.deepEqual(idsEntry.posts[0].genres, post.genres);
   timelineCacheManager.clear();
 });
+
+test('抽出中に編集された投稿へ古い本文の主要語を書き込まない', async () => {
+  const post = {
+    id: 7, content: 'original content here', tags: [], genres: [],
+    tagsGeneratedAt: null, extraction_version: 0,
+  };
+  const updateCalls = [];
+  let fetchCount = 0;
+  const db = {
+    async getPostById(id) {
+      if (Number(id) !== 7) return null;
+      fetchCount += 1;
+      // 再照合の読み直しでは、抽出の待ち時間に編集が入った後の行を返す。
+      if (fetchCount >= 2) {
+        post.content = 'edited content here';
+        post.tags = ['edited'];
+        post.genres = ['edited'];
+        post.tagsGeneratedAt = new Date().toISOString();
+        post.extraction_version = EXTRACTION_VERSION;
+      }
+      return post;
+    },
+    async updatePost(id, fields) {
+      updateCalls.push(Number(id));
+      Object.assign(post, fields);
+      if (fields.extractionVersion) post.extraction_version = fields.extractionVersion;
+      return post;
+    },
+  };
+  const jobs = [];
+  const queue = { enqueue(name, job) { jobs.push(job); } };
+  const service = new PostKeywordBackfillService({ postActionQueue: queue });
+  assert.equal(service.enqueueById(db, 7), true);
+  while (jobs.length > 0) await jobs.shift()();
+  assert.deepEqual(updateCalls, [], '古い本文の主要語で上書きしない');
+  assert.deepEqual(post.tags, ['edited'], '編集側の主要語が残る');
+});

@@ -7,7 +7,27 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
-const { hasBlockedDmMember } = require('./DmVisibilityService');
+const { hasBlockedDmMember, getVisibleDmUnreadCount } = require('./DmVisibilityService');
+
+test('インポスター人格のブロックは未読数からも除外される', async () => {
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ scid: 'c6viewer', name: 'C6Viewer', auth_provider: 'scratch' });
+  const blockedParent = await db.createUser({ scid: 'c6parent', name: 'C6Parent', auth_provider: 'scratch' });
+  const imposter = await db.createUser({
+    scid: 'c6imposter',
+    name: 'C6Imposter',
+    auth_provider: 'imposter',
+    settings: { imposter: { parent_id: blockedParent.id, members: [] } },
+  });
+  await db.toggleBlock(viewer.id, blockedParent.id);
+  assert.equal(await hasBlockedDmMember(db, viewer.id, [imposter.id]), true);
+  await db.createGroupDm({
+    hostId: imposter.id,
+    member: [viewer.id, imposter.id],
+    unread: { [viewer.id]: 5 },
+  });
+  assert.equal(await getVisibleDmUnreadCount(db, viewer.id), 0);
+});
 
 async function sequential(db, userId, memberIds) {
   for (const memberId of new Set((memberIds || []).map(Number))) {

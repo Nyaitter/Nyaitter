@@ -142,6 +142,7 @@ module.exports = {
     normalizeUserId,
     identityIdsOf,
     blocksUser,
+    hasBlockBetween,
     hasBlockRelationship,
     findBlockedTargetIds,
 };
