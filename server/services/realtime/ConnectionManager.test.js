@@ -225,3 +225,28 @@ test('購読見直しは索引済みの無関係なポストを DB へ要求せ�
   assert.deepEqual(await manager.getSubscribedGroupPostIds('g1', dbAdapter), [3]);
   assert.equal(requestedIds, 1);
 });
+
+test('購読の判定と登録の間に表示できなくなったポストは見直しで外れる', async () => {
+  const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const post = await db.createPost({ userId: author.id, content: 'hello' });
+
+  const manager = new ConnectionManager();
+  const socket = fakeSocket();
+  manager.register(viewer.id, socket);
+  // 判定時は表示できたポストを登録する。
+  manager.setPostSubscriptions(viewer.id, socket, [post.id]);
+  assert.ok(manager.socketsByPostId.get(Number(post.id))?.has(socket), '登録直後は購読がある');
+
+  // 登録の直後に投稿者が閲覧者をブロックし、表示できなくなる。
+  await db.toggleBlock(author.id, viewer.id);
+
+  // 見直しを呼ばなければ購読は残ったままになる（競合の窓）。
+  assert.ok(manager.socketsByPostId.get(Number(post.id))?.has(socket), '見直し前は購読が残っている');
+
+  const removed = await manager.revalidatePostSubscriptions(post.id, db);
+  assert.equal(removed, 1, '見直しで購読が外れる');
+  assert.equal(manager.socketsByPostId.has(Number(post.id)), false, '購読が消えている');
+});
