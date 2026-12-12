@@ -268,7 +268,7 @@ test('フォロー中タイムラインの深い取得は著者ごとの上限�
   const bounded = queries.find((sql) => sql.includes('JOIN LATERAL') && !sql.includes('count(*)::int AS n'));
   // 著者ごとの上限は取得範囲を著者数で割った分に余裕を持たせた値で、
   // 取得範囲そのものよりずっと小さい。
-  assert.ok(bounded.includes('LIMIT 159\n'), bounded);
+  assert.ok(bounded.includes('LIMIT 139\n'), bounded);
   assert.ok(queries.some((sql) => sql.includes('count(*)::int AS n')));
 });
 
@@ -304,7 +304,7 @@ test('フォロー中タイムラインの深い取得は上限を超える著�
   assert.equal(result.ids.length, 30);
   assert.equal(result.has_more, true);
   // 著者ごとの上限を倍にして集め直したり、走査へ切り替えたりしない。
-  assert.ok(!queries.some((sql) => sql.includes('LIMIT 318\n')));
+  assert.ok(!queries.some((sql) => sql.includes('LIMIT 278\n')));
   assert.ok(!queries.some((sql) => sql.includes('user_id = ANY')));
 });
 

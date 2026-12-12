@@ -690,6 +690,13 @@ const config = {
       2000,
       1,
     ),
+    groupCategoryLength: exactIntegerSetting(
+      'group category length',
+      ['NYAITTER_LIMIT_GROUP_CATEGORY_LENGTH'],
+      ['limits.groupCategoryLength'],
+      50,
+      1,
+    ),
     groupRoleNameLength: exactIntegerSetting(
       'group role name length',
       ['NYAITTER_LIMIT_GROUP_ROLE_NAME_LENGTH'],

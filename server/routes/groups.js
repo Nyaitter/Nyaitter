@@ -385,7 +385,13 @@ router.post({
   if (String(req.body?.visibility || '').trim() && visibility === null) {
     return res.status(400).json({ error: 'グループの公開範囲が正しくありません。' });
   }
+  if (req.body?.category != null && typeof req.body.category !== 'string') {
+    return res.status(400).json({ error: 'カテゴリの形式が正しくありません。' });
+  }
   const category = String(req.body?.category || '').trim() || null;
+  if (category && category.length > config.limits.groupCategoryLength) {
+    return res.status(400).json({ error: 'カテゴリが長すぎます。' });
+  }
 
   if (!name || name.length > config.limits.groupNameLength) {
     return res.status(400).json({ error: 'グループ名の長さが正しくありません。' });
@@ -416,8 +422,8 @@ router.post({
         visibility,
         category,
         ownerId: req.user.id,
-        iconData,
-        headerImage,
+        iconData: normalizeDesignatedImageValue(iconData),
+        headerImage: normalizeDesignatedImageValue(headerImage),
       });
       return { group };
     });
@@ -615,18 +621,20 @@ router.patch({
     if (req.body?.description !== undefined) fields.description = String(req.body.description);
     // 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
     if (req.body?.icon_data !== undefined) {
-      if (normalizeDesignatedImageValue(req.body.icon_data) !== normalizeDesignatedImageValue(group.iconData ?? group.icon_data ?? null)
-        && !isAcceptableDesignatedImageValue(req.body.icon_data, req.user.id)) {
+      if ((req.body.icon_data !== null && typeof req.body.icon_data !== 'string')
+        || (normalizeDesignatedImageValue(req.body.icon_data) !== normalizeDesignatedImageValue(group.iconData ?? group.icon_data ?? null)
+          && !isAcceptableDesignatedImageValue(req.body.icon_data, req.user.id))) {
         return res.status(400).json({ error: 'アイコンに指定できないファイルです。' });
       }
-      fields.iconData = req.body.icon_data;
+      fields.iconData = normalizeDesignatedImageValue(req.body.icon_data);
     }
     if (req.body?.header_image !== undefined) {
-      if (normalizeDesignatedImageValue(req.body.header_image) !== normalizeDesignatedImageValue(group.headerImage ?? group.header_image ?? null)
-        && !isAcceptableDesignatedImageValue(req.body.header_image, req.user.id)) {
+      if ((req.body.header_image !== null && typeof req.body.header_image !== 'string')
+        || (normalizeDesignatedImageValue(req.body.header_image) !== normalizeDesignatedImageValue(group.headerImage ?? group.header_image ?? null)
+          && !isAcceptableDesignatedImageValue(req.body.header_image, req.user.id))) {
         return res.status(400).json({ error: 'ヘッダー画像に指定できないファイルです。' });
       }
-      fields.headerImage = req.body.header_image;
+      fields.headerImage = normalizeDesignatedImageValue(req.body.header_image);
     }
     if (req.body?.visibility !== undefined) fields.visibility = normalizeVisibility(req.body.visibility);
     if ((fields.name !== undefined && (!fields.name || fields.name.length > config.limits.groupNameLength)) || (fields.description !== undefined && fields.description.length > config.limits.groupDescriptionLength) || fields.visibility === null) {
