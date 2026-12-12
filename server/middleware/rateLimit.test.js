@@ -5,7 +5,8 @@ process.env.TRUST_PROXY = 'true';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { getClientIp, createRateLimiter } = require('./rateLimit');
+const { getClientIp, createRateLimiter, isAuthAttemptPath } = require('./rateLimit');
+const { isTrustedProxyPeer, rateLimitIpKey } = require('../utils/clientIp');
 
 function mockReq({ remoteAddress, headers = {}, ip = null }) {
   return { headers, ip, socket: { remoteAddress } };
@@ -148,4 +149,58 @@ test('IP でない cf-connecting-ip は採用せず接続元を使う', () => {
 test('IPv4-mapped IPv6 の接続元は IPv4 表記に正規化される', () => {
   const req = mockReq({ remoteAddress: '::ffff:203.0.113.77', headers: {}, ip: '::ffff:203.0.113.77' });
   assert.equal(getClientIp(req), '203.0.113.77');
+});
+
+test('ホップ数指定でも信頼できない接続元の転送ヘッダーは採用しない', () => {
+  assert.equal(isTrustedProxyPeer('8.8.8.8', 1), false);
+  assert.equal(isTrustedProxyPeer('127.0.0.1', 1), true);
+  assert.equal(isTrustedProxyPeer('104.24.10.20', 1), true);
+  assert.equal(isTrustedProxyPeer('203.0.113.10', '203.0.113.0/24'), true);
+  assert.equal(isTrustedProxyPeer('8.8.8.8', '203.0.113.0/24'), false);
+  assert.equal(isTrustedProxyPeer('104.24.10.20', 'loopback'), false);
+  assert.equal(isTrustedProxyPeer('127.0.0.1', 'loopback'), true);
+});
+
+test('巨大な転送ヘッダーは接続元へ戻り、キーも固定長になる', () => {
+  const huge = 'x'.repeat(7000);
+  const req = mockReq({
+    remoteAddress: '127.0.0.1',
+    headers: { 'x-forwarded-for': huge, 'cf-connecting-ip': huge },
+    ip: huge,
+  });
+  assert.equal(getClientIp(req), '127.0.0.1');
+  assert.ok(rateLimitIpKey(huge).length <= 40);
+});
+
+test('認証試行パスは末尾スラッシュと大文字でも数える', () => {
+  assert.equal(isAuthAttemptPath('/dev-login'), true);
+  assert.equal(isAuthAttemptPath('/dev-login/'), true);
+  assert.equal(isAuthAttemptPath('/DEV-LOGIN'), true);
+  assert.equal(isAuthAttemptPath('/Scratch/Generate/'), true);
+  assert.equal(isAuthAttemptPath('/token/', { tokenExchangeOnly: true }), true);
+  assert.equal(isAuthAttemptPath('/userinfo', { tokenExchangeOnly: true }), false);
+});
+
+test('ストアは上限を超えて保持せず古いキーから落とす', async () => {
+  let currentUser = 0;
+  const limiter = createRateLimiter({
+    category: 'general',
+    windowMs: 600000,
+    max: 1,
+    maxTrackedKeys: 100,
+    keyGenerator: () => `user:${currentUser}`,
+  });
+  const run = async (user, ip) => {
+    currentUser = user;
+    const res = mockRateLimitRes();
+    let passed = false;
+    await limiter(mockRateLimitReq(ip), res, () => { passed = true; });
+    return passed;
+  };
+  assert.equal(await run(0, '192.0.2.1'), true);
+  assert.equal(await run(0, '192.0.2.2'), false);
+  for (let i = 1; i <= 150; i += 1) {
+    await run(i, `198.51.${(i >> 8) & 255}.${i & 255}`);
+  }
+  assert.equal(await run(0, '192.0.2.3'), true);
 });

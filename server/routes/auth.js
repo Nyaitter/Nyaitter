@@ -37,6 +37,7 @@ const {
 const {
   formatNyaitterId,
   getPublicUrl,
+  getRequestProtocol,
   getUserNyaitterId,
   resolveUserIdValue,
 } = require('../utils/nyaitterAddress');
@@ -165,7 +166,7 @@ function setSessionCookie(req, res, token, expiresAt) {
     ? new Date(expiresAt).getTime() - Date.now()
     : 30 * 24 * 60 * 60 * 1000;
   const isProduction = (process.env.NODE_ENV || 'development') === 'production';
-  const isSecure = isProduction || req.secure || req.get('x-forwarded-proto') === 'https';
+  const isSecure = isProduction || getRequestProtocol(req) === 'https';
 
   res.cookie('nyaitter_session', token, {
     httpOnly: true,

@@ -16,6 +16,7 @@ const MAX_PENDING_REQUESTS = 2000;
 // 承認のたびに補充できるため、コード側に上限がないと保存先が膨らむ。
 // 上限時は既存のコードやリクエストを消さず、新規の承認だけを断る。
 const MAX_PENDING_CODES = 2000;
+const MAX_PENDING_STORE_BYTES = 16 * 1024 * 1024;
 // 一覧で返る件数に合わせる。これを超えると設定画面から見えず解除もできない。
 const MAX_AUTHORIZED_APPS_PER_USER = 200;
 const runApproveSerialized = createKeyedLock();
@@ -213,18 +214,26 @@ class NyaitterAuthManager {
         return;
       }
       if (fileKey === NyaitterAuthManager._pendingStoreKey) return;
-      const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
       NyaitterAuthManager._pendingStoreKey = fileKey;
+      if (Number(fileKey.split(':')[2]) > MAX_PENDING_STORE_BYTES) return;
+      const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
+        const now = Date.now();
         if (Array.isArray(parsed.requests)) {
           for (const r of parsed.requests) {
-            if (r && r.requestId) NyaitterAuthManager.pendingRequests.set(r.requestId, r);
+            if (!r || !r.requestId || !(r.expiresAt > now)) continue;
+            if (NyaitterAuthManager.pendingRequests.size >= MAX_PENDING_REQUESTS
+              && !NyaitterAuthManager.pendingRequests.has(r.requestId)) continue;
+            NyaitterAuthManager.pendingRequests.set(r.requestId, r);
           }
         }
         if (Array.isArray(parsed.codes)) {
           for (const c of parsed.codes) {
-            if (c && c.code) NyaitterAuthManager.pendingCodes.set(c.code, c);
+            if (!c || !c.code || !(c.expiresAt > now)) continue;
+            if (NyaitterAuthManager.pendingCodes.size >= MAX_PENDING_CODES
+              && !NyaitterAuthManager.pendingCodes.has(c.code)) continue;
+            NyaitterAuthManager.pendingCodes.set(c.code, c);
           }
         }
       }
@@ -240,7 +249,7 @@ class NyaitterAuthManager {
         requests: Array.from(NyaitterAuthManager.pendingRequests.values()),
         codes: Array.from(NyaitterAuthManager.pendingCodes.values()),
       };
-      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
       fs.chmodSync(PENDING_STORE_FILE, 0o600);
       NyaitterAuthManager._pendingStoreKey = NyaitterAuthManager._pendingStoreFileKey();
     } catch (_) {

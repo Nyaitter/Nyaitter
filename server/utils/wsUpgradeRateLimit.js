@@ -2,42 +2,44 @@
 
 const { rateLimitIpKey } = require('./clientIp');
 
-// WebSocket アップグレード試行の接続元ごとの回数制限。
-// 上限を超えたときに失効済みエントリを回収する走査は、毎回行うと
-// エントリ数に比例するコストが試行のたびに掛かるため、間隔を空ける。
-// 回収が遅れても判定は変わらない: 失効したエントリは次にその接続元が
-// 来た時点で数え直され、ウィンドウ内のエントリは回収対象にならない。
+// WebSocket アップグレード試行の回数制限。接続元と資格情報の
+// どちらでも数えられるよう、キーは呼び出し側が決める。
 const WINDOW_MS = 60 * 1000;
 const MAX_ATTEMPTS = 60;
 const MAX_TRACKED_KEYS = 10000;
-const SWEEP_INTERVAL_MS = 1000;
+
+function normalizeKey(key) {
+  const text = String(key || 'unknown');
+  if (text.startsWith('ip:')) return `ip:${rateLimitIpKey(text.slice(3))}`;
+  if (text.startsWith('cred:')) return text.slice(0, 128);
+  return `ip:${rateLimitIpKey(text)}`;
+}
 
 function createWsUpgradeRateLimiter() {
   const attempts = new Map();
-  let lastSweepAt = 0;
 
-  function check(ip) {
-    // IPv6 の一時アドレス回転で上限を回避できないよう /64 単位で数える。
-    const key = rateLimitIpKey(ip);
+  function check(key, maxAttempts = MAX_ATTEMPTS) {
+    const normalizedKey = normalizeKey(key);
     const now = Date.now();
-    const entry = attempts.get(key) || { count: 0, resetTime: now + WINDOW_MS };
-    if (now >= entry.resetTime) {
+    let entry = attempts.get(normalizedKey);
+    if (entry && now >= entry.resetTime) {
       entry.count = 0;
       entry.resetTime = now + WINDOW_MS;
     }
-    entry.count += 1;
-    attempts.set(key, entry);
-    if (attempts.size > MAX_TRACKED_KEYS && now - lastSweepAt >= SWEEP_INTERVAL_MS) {
-      lastSweepAt = now;
-      for (const [key, value] of attempts) {
-        if (attempts.size <= MAX_TRACKED_KEYS) break;
-        if (now >= value.resetTime) attempts.delete(key);
+    if (!entry) {
+      // 保持件数は上限で止め、古いものから落とす。
+      while (attempts.size >= MAX_TRACKED_KEYS) {
+        attempts.delete(attempts.keys().next().value);
       }
+      entry = { count: 0, resetTime: now + WINDOW_MS };
     }
-    return entry.count <= MAX_ATTEMPTS;
+    entry.count += 1;
+    attempts.delete(normalizedKey);
+    attempts.set(normalizedKey, entry);
+    return entry.count <= maxAttempts;
   }
 
   return { check, attempts };
 }
 
-module.exports = { createWsUpgradeRateLimiter };
+module.exports = { createWsUpgradeRateLimiter, MAX_ATTEMPTS, MAX_TRACKED_KEYS };

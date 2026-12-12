@@ -1,4 +1,5 @@
 const config = require('../config');
+const { hasTrustedProxyPeer } = require('./clientIp');
 
 const DEFAULT_PORTS = new Map([
   ['http:', '80'],
@@ -41,12 +42,23 @@ function isSafeHost(host) {
   }
 }
 
+// 転送プロトコルは信頼できる接続元からのときだけ採用する。
+function getRequestProtocol(req) {
+  if (hasTrustedProxyPeer(req)) {
+    const forwarded = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (forwarded === 'https' || forwarded === 'http') return forwarded;
+  }
+  if (req?.socket) return req.socket.encrypted ? 'https' : 'http';
+  return req?.protocol === 'https' ? 'https' : 'http';
+}
+
 /**
  * Derive this instance's public base URL (origin + optional subpath) from the
  * active request. Behind a proxy, Express's req.protocol and req.hostname follow
  * forwarded headers only when server.trustProxy is enabled. A configured
  * PUBLIC_URL is preferred and is the only way to keep a reverse-proxy subpath.
  */
+
 function getPublicUrl(req = null) {
   const configured = normalizePublicUrl(
     config.client?.publicUrl ||
@@ -63,12 +75,12 @@ function getPublicUrl(req = null) {
   }
 
   if (req && typeof req.get === 'function') {
-    const forwardedHost = config.server?.trustProxy === true
+    const forwardedHost = hasTrustedProxyPeer(req)
       ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim()
       : '';
     const host = forwardedHost || req.get('host');
     if (isSafeHost(host)) {
-      const protocol = req.protocol === 'https' ? 'https' : 'http';
+      const protocol = getRequestProtocol(req);
       const derived = normalizePublicUrl(`${protocol}://${host}`);
       if (derived) return derived;
     }
@@ -193,6 +205,7 @@ async function resolveUserIdValue(db, value) {
 module.exports = {
   formatNyaitterId,
   getPublicUrl,
+  getRequestProtocol,
   getApiPublicUrl,
   getFrontendUrl,
   getShareUrl,

@@ -237,3 +237,17 @@ test('保留ストアは変わらない間は読み直さず、外部の変更�
   const external = await m.getAuthorizationRequest('req_external', null, fakeDb());
   assert.equal(external.app_id, 'app-2');
 });
+
+test('保存済みストアの読み込みでも保持件数の上限を超えない', () => {
+  const expiresAt = Date.now() + 60_000;
+  const data = {
+    requests: Array.from({ length: 2001 }, (_, i) => ({ requestId: `req_${i}`, expiresAt })),
+    codes: Array.from({ length: 2001 }, (_, i) => ({ code: `code_${i}`, expiresAt })),
+  };
+  fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
+  fs.writeFileSync(STORE_FILE, JSON.stringify(data), 'utf8');
+  NyaitterAuthManager._pendingStoreKey = null;
+  NyaitterAuthManager._loadPendingStore();
+  assert.equal(NyaitterAuthManager.pendingRequests.size, 2000);
+  assert.equal(NyaitterAuthManager.pendingCodes.size, 2000);
+});

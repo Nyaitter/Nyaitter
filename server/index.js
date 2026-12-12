@@ -18,6 +18,7 @@ require('dotenv').config({ path: __dirname + '/.env' });
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const nodeCrypto = require('crypto');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 
@@ -39,6 +40,7 @@ const {
     connectCors,
     securityHeaders,
     getAuthenticatedPrincipal,
+    extractToken,
 } = require('./middleware/auth');
 const {
     requestId,
@@ -76,7 +78,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, getRequestProtocol, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -260,6 +262,18 @@ const preParseLimiter = createRateLimiter({
     keyGenerator: (req) => `ip:${getClientIp(req)}`,
 });
 app.use(API_ENDPOINT, preParseLimiter);
+// ルート直下の共有・埋め込み表示も接続元で数える。
+const embedLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: Math.max(120, config.rateLimit?.general?.max || 600),
+    keyGenerator: (req) => `ip:${getClientIp(req)}`,
+});
+const EMBED_PATH = /^(?:\/page)?(?:\/(?:@[^/]+\/)?posts?\/\d+|\/(?:groups?|stages?|spaces?)\/[^/]+|\/(?:api\/)?oembed)\/?$/i;
+app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (!EMBED_PATH.test(req.path) && !(req.path === '/' && req.query.post)) return next();
+    return embedLimiter(req, res, next);
+});
 app.use(API_ENDPOINT, express.json({ limit: config.server.jsonBodyLimit }));
 app.use(
     API_ENDPOINT,
@@ -323,18 +337,26 @@ if (config.federation?.publicUrl) {
 }
 
 const wsUpgradeRateLimiter = createWsUpgradeRateLimiter();
-function checkWsUpgradeRateLimit(ip) {
-    return wsUpgradeRateLimiter.check(ip);
+// 資格情報がある試行は資格情報ごとに数え、接続元は緩い上限だけを掛ける。
+// 前段プロキシ配下で全利用者が同じ接続元に見えても止まらない。
+function checkWsUpgradeRateLimit(request, clientIp) {
+    const guestToken = String(request.headers.cookie || '').split(';')
+        .map((part) => part.trim())
+        .find((part) => part.startsWith('nyaitter_stage_guest='))
+        ?.slice('nyaitter_stage_guest='.length);
+    const credential = extractToken(request) || guestToken;
+    if (!credential) return wsUpgradeRateLimiter.check(`ip:${clientIp}`);
+    const digest = nodeCrypto.createHash('sha256').update(String(credential)).digest('hex');
+    const credentialAllowed = wsUpgradeRateLimiter.check(`cred:${digest.slice(0, 32)}`);
+    const ipAllowed = wsUpgradeRateLimiter.check(`ip:${clientIp}`, 1200);
+    return credentialAllowed && ipAllowed;
 }
 
 function isAllowedRealtimeOrigin(request) {
     const origin = request.headers.origin;
     if (!origin) return true;
 
-    const forwardedProto = String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-    const protocol = config.server.trustProxy && forwardedProto
-        ? (forwardedProto === 'https' ? 'https' : 'http')
-        : (request.socket.encrypted ? 'https' : 'http');
+    const protocol = getRequestProtocol(request);
     const sameOrigin = request.headers.host && origin === `${protocol}://${request.headers.host}`;
     return sameOrigin || config.cors?.allowUnknownClient === true || allowedOriginsSet.has(origin);
 }
@@ -362,7 +384,7 @@ async function handleRealtimeUpgrade(request, socket, head) {
         return socket.destroy();
     }
     const clientIp = getClientIp(request);
-    if (!checkWsUpgradeRateLimit(clientIp)) {
+    if (!checkWsUpgradeRateLimit(request, clientIp)) {
         return rejectRealtimeUpgrade(socket, 429, 'Too Many Requests');
     }
     if (!isAllowedRealtimeOrigin(request)) {

@@ -9,6 +9,7 @@ const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
+const { getRequestProtocol } = require('../utils/nyaitterAddress');
 
 // 未認証で作れるゲストセッションが保持枠を埋めないよう、接続元で区切る。
 const guestSessionLimiter = createRateLimiter({
@@ -215,7 +216,7 @@ router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲ
     if (!stage || stage.visibility !== 'public' || !stage.allow_guest_join || stage.status === 'ended') fail(403, 'このステージはゲスト参加できません。');
     revokeGuestCallSession(guestCookie(req));
     const guest = createGuestCallSession(stage.id);
-    const secure = req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+    const secure = getRequestProtocol(req) === 'https';
     res.set('Cache-Control', 'no-store');
     res.cookie('nyaitter_stage_guest', guest.token, { httpOnly: true, sameSite: 'strict', secure, path: guestCookiePath, maxAge: SESSION_TTL_MS });
     res.json({ guest_id: guest.guestId });

@@ -658,7 +658,7 @@ function inspect() {
                 'warning',
                 'TRUST_PROXY_DISABLED',
                 '本番環境でTRUST_PROXYが無効です。リバースプロキシ配下ではIP・HTTPS判定が正しくない場合があります。',
-                '信頼できるリバースプロキシの背後で運用する場合だけ TRUST_PROXY=true、または NYAITTER_TRUST_PROXY_HOPS に信頼するホップ数を設定してください。',
+                '信頼できるリバースプロキシの背後で運用する場合だけ TRUST_PROXY=true、または NYAITTER_TRUST_PROXY_HOPS に信頼するホップ数か送信元範囲を設定してください。',
             );
         }
         if (trustProxyRaw !== '' && !['true', 'false'].includes(trustProxyRaw) && trustProxyHops === '') {
@@ -666,7 +666,7 @@ function inspect() {
                 'warning',
                 'TRUST_PROXY_VALUE_IGNORED',
                 `TRUST_PROXY の値は実行時に無視されます: ${trustProxyRaw}`,
-                'TRUST_PROXY は true / false のみ有効です。ホップ数は NYAITTER_TRUST_PROXY_HOPS に設定してください。',
+                'TRUST_PROXY は true / false のみ有効です。ホップ数と送信元範囲は NYAITTER_TRUST_PROXY_HOPS に設定してください。',
             );
         }
     }
