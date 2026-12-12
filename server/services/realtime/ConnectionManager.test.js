@@ -75,7 +75,7 @@ test('revalidateGroupStreamSubscriptions は参加状態を失った接続のグ
   const removed = await manager.revalidateGroupStreamSubscriptions('123e4567-e89b-42d3-a456-426614174002', dbAdapter);
   assert.equal(removed, 2);
 
-  const delivered = manager.publishPostToGroupStream('123e4567-e89b-42d3-a456-426614174002', 99, { id: 42 });
+  const delivered = await manager.publishPostToGroupStream('123e4567-e89b-42d3-a456-426614174002', 99, { id: 42 });
   assert.equal(delivered, 1);
   assert.equal(activeSocket.sent.length, 1);
   assert.equal(bannedSocket.sent.length, 0);
@@ -91,7 +91,7 @@ test('revalidateGroupStreamSubscriptions はグループが消えた場合に全
 
   const removed = await manager.revalidateGroupStreamSubscriptions('123e4567-e89b-42d3-a456-426614174002', dbAdapter);
   assert.equal(removed, 1);
-  assert.equal(manager.publishPostToGroupStream('123e4567-e89b-42d3-a456-426614174002', 99, { id: 42 }), 0);
+  assert.equal(await manager.publishPostToGroupStream('123e4567-e89b-42d3-a456-426614174002', 99, { id: 42 }), 0);
   assert.equal(socket.sent.length, 0);
 });
 
@@ -249,4 +249,91 @@ test('購読の判定と登録の間に表示できなくなったポストは�
   const removed = await manager.revalidatePostSubscriptions(post.id, db);
   assert.equal(removed, 1, '見直しで購読が外れる');
   assert.equal(manager.socketsByPostId.has(Number(post.id)), false, '購読が消えている');
+});
+
+test('全体タイムラインの合図は遮断した相手のインポスター人格にも届かない', async () => {
+  const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const parent = await db.createUser({ name: 'parent' });
+  const imposter = await db.createUser({
+    name: 'imposter',
+    auth_provider: 'imposter',
+    settings: { imposter: { parent_id: parent.id, members: [] } },
+  });
+  const normal = await db.createUser({ name: 'normal' });
+  // 著者は親を遮断している。インポスター人格は親と同一人物として扱う。
+  await db.toggleBlock(author.id, parent.id);
+
+  const manager = new ConnectionManager();
+  const sockets = {};
+  for (const user of [imposter, normal]) {
+    const socket = fakeSocket();
+    manager.register(user.id, socket);
+    manager.subscribeTimeline(user.id, socket, 'all');
+    sockets[user.id] = socket;
+  }
+  const post = await db.createPost({ userId: author.id, content: 'hello' });
+
+  const delivered = await manager.publishPostToAllStream(author.id, db, post);
+  assert.equal(delivered, 1, '通常の受信者にだけ届く');
+  assert.equal(sockets[imposter.id].sent.length, 0, '遮断した相手の人格には届かない');
+  assert.equal(sockets[normal.id].sent.length, 1, '通常の受信者には届く');
+});
+
+test('グループ配信は著者を遮断・ミュートしている相手に届かない', async () => {
+  const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const groupId = '123e4567-e89b-42d3-a456-426614174003';
+  const author = await db.createUser({ name: 'author' });
+  const blocker = await db.createUser({ name: 'blocker' });
+  const muter = await db.createUser({ name: 'muter' });
+  const normal = await db.createUser({ name: 'normal' });
+  await db.toggleBlock(blocker.id, author.id);
+  await db.toggleMute(muter.id, author.id);
+
+  const manager = new ConnectionManager();
+  const sockets = {};
+  for (const user of [blocker, muter, normal]) {
+    const socket = fakeSocket();
+    manager.register(user.id, socket);
+    manager.subscribeTimeline(user.id, socket, `group:${groupId}`);
+    sockets[user.id] = socket;
+  }
+  const post = await db.createPost({ userId: author.id, content: 'hello' });
+
+  const delivered = await manager.publishPostToGroupStream(groupId, author.id, post, db);
+  assert.equal(delivered, 1, '通常の受信者にだけ届く');
+  assert.equal(sockets[blocker.id].sent.length, 0, '著者を遮断している相手には届かない');
+  assert.equal(sockets[muter.id].sent.length, 0, '著者をミュートしている相手には届かない');
+  assert.equal(sockets[normal.id].sent.length, 1, '通常の受信者には届く');
+});
+
+test('返信の合図は親ポストの購読者のうち著者を遮断・ミュートしている相手に届かない', async () => {
+  const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const parentAuthor = await db.createUser({ name: 'parentAuthor' });
+  const blocker = await db.createUser({ name: 'blocker' });
+  const muter = await db.createUser({ name: 'muter' });
+  const normal = await db.createUser({ name: 'normal' });
+  await db.toggleBlock(blocker.id, author.id);
+  await db.toggleMute(muter.id, author.id);
+
+  const manager = new ConnectionManager();
+  const parent = await db.createPost({ userId: parentAuthor.id, content: 'parent' });
+  const sockets = {};
+  for (const user of [blocker, muter, normal]) {
+    const socket = fakeSocket();
+    manager.register(user.id, socket);
+    manager.setPostSubscriptions(user.id, socket, [parent.id]);
+    sockets[user.id] = socket;
+  }
+  const reply = await db.createPost({ userId: author.id, content: 'reply', replyTo: parent.id });
+
+  const delivered = await manager.publishPostReply(parent.id, reply, db);
+  assert.equal(delivered, 1, '通常の受信者にだけ届く');
+  assert.equal(sockets[blocker.id].sent.length, 0, '著者を遮断している相手には届かない');
+  assert.equal(sockets[muter.id].sent.length, 0, '著者をミュートしている相手には届かない');
+  assert.equal(sockets[normal.id].sent.length, 1, '通常の受信者には届く');
 });

@@ -225,11 +225,11 @@ async function syncParentPostMetrics(context, post) {
   }
 }
 
-function publishNewPostReply(context, post) {
+async function publishNewPostReply(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   if (!replyTo || !context.realtime?.publishPostReply) return;
   try {
-    context.realtime.publishPostReply(replyTo, post);
+    await context.realtime.publishPostReply(replyTo, post, context.db);
   } catch (error) {
     console.warn('[post-actions] reply realtime delivery failed:', error.message);
   }
@@ -242,7 +242,7 @@ async function publishNewTimelinePost(context, post) {
   try {
     if (groupId) {
       if (context.realtime.publishPostToGroupStream) {
-        context.realtime.publishPostToGroupStream(groupId, post.userId, post);
+        await context.realtime.publishPostToGroupStream(groupId, post.userId, post, context.db);
       }
     } else {
       // タイムライン配信とおすすめ合図は独立しているため重ねる。
@@ -751,7 +751,7 @@ async function processCreatePostAction(context, payload) {
   timelineCacheManager.onPostCreated(post, postingUser);
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
-  publishNewPostReply(context, post);
+  await publishNewPostReply(context, post);
   void Promise.allSettled(notificationTasks).catch((err) => {
     console.warn('[post-actions] background notification delivery error:', err.message);
   });
