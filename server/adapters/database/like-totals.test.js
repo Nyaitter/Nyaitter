@@ -102,6 +102,33 @@ test('保持期間の定期掃除がいいね総数の期限切れ差し引き�
   assert.equal(expired, 1);
 });
 
+test('おすすめのいいね評価価値は総数カウンタだけから集計し、付けた人を数え直さない', async () => {
+  const candidate = {
+    id: 1, user_id: 2, created_at: new Date().toISOString(), tags: [], genres: [],
+    like_count: 3, star_count: 0, repost_count: 0, reply_count: 0, recommendation_penalty: 0,
+  };
+  const { adapter, calls } = recordingAdapter((sql) => {
+    if (sql.includes('information_schema.tables')) return { rows: [{ n: 2 }], rowCount: 1 };
+    if (sql.includes('FROM user_like_totals_state')) return { rows: [{ '?column?': 1 }], rowCount: 1 };
+    if (sql.includes('FROM likes l')) return { rows: [{ post_id: 1, weight: 1.5 }], rowCount: 1 };
+    if (sql.includes("INTERVAL '7 days'")) return { rows: [], rowCount: 0 };
+    if (sql.includes('FROM posts p')) return { rows: [candidate], rowCount: 1 };
+    return null;
+  });
+  delete adapter._likeTotalsTableState;
+  const result = await adapter.getRecommendedPostIds({ viewerId: null, limit: 30 });
+  assert.deepEqual(result.ids, [1]);
+  const weightQuery = calls.find((c) => c.sql.includes('FROM likes l'));
+  assert.ok(weightQuery, '総数カウンタと結合して集計する');
+  assert.match(weightQuery.sql, /LEFT JOIN user_like_totals/);
+  assert.ok(!calls.some((c) => c.sql.includes('ARRAY_AGG')), 'カウンタの無い付けた人を集めない');
+  assert.ok(!calls.some((c) => c.sql.includes("INTERVAL '90 days'")), '付けた人の総数を数え直さない');
+  assert.ok(
+    calls.some((c) => c.sql.includes('FROM user_like_totals_state WHERE id = 1')),
+    '差し引き位置が無いDBではカウンタを使わない',
+  );
+});
+
 test('単純検索の同じ条件は30秒保持され、条件が違えば引き直す', async () => {
   const adapter = new PostgresAdapter({});
   let calls = 0;

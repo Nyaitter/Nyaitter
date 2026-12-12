@@ -6167,9 +6167,12 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 著者の境界より新しい分だけを追加で集めて合わせる。集めた分と
 			// 追加分以外は境界より新しくならないため、取得範囲は変わらない。
 			const tryBounded = async (scanFallback) => {
+				// 集め量は取得範囲を著者数で割った分に少しの余裕を足した量で
+				// 足りる。余裕を超えて新しい投稿を持つ著者は、境界の確認で
+				// 見つけて追加分を合わせるため、結果は集め量によらない。
 				let perAuthor = scanFallback
 					? Math.max(1, Math.ceil((rangeLimit / authorIds.length) * 1.5))
-					: Math.ceil((rangeLimit / authorIds.length) * 1.5) + 8;
+					: Math.ceil((rangeLimit / authorIds.length) * 1.3) + 8;
 				while (perAuthor < rangeLimit
 					&& authorIds.length * perAuthor <= rangeLimit * 4 + 50000) {
 					const boundedSelect = `
@@ -6949,8 +6952,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 生カウントで採点する。
 		// 付けた人の90日いいね総数は恒常カウンタ（user_like_totals）から引く。
 		// 重み付けと合計はデータベース側で行い、投稿ごとの合計だけを受け取る。
-		// カウンタの行が無い利用者は総数0として集計されるため、その分だけ
-		// その場で数えて10分保持し、差分を補正する。
+		// カウンタは移行時の再計算と付与・解除のたびの増減で維持されるため、
+		// 行が無い利用者は90日以内のいいねが無いものとして総数0で集計する。
+		// カウンタが使えないDBでは、付けた人ごとにその場で数える。
 		// 投稿ごとの合計は候補の保持と同じ30秒だけ使い回す。いいねの
 		// 付け外しがあった投稿はその時点で捨てる。
 		const likeWeightsTask = (async () => {
@@ -6977,20 +6981,10 @@ class PostgresAdapter extends DatabaseAdapter {
 						}
 					}
 					if (fetchIds.length === 0) return cachedWeights;
-					if (!this._likerTotalCache) this._likerTotalCache = new Map();
-					const likerTotalCache = this._likerTotalCache;
-					if (likerTotalCache.size > 20000) {
-						for (const [id, entry] of likerTotalCache) {
-							if (entry.expiresAt <= now) likerTotalCache.delete(id);
-						}
-					}
-					let likeRows = null;
-					let missingByPost = null;
 					if (await this._likeTotalsReady(this.pool)) {
 						const { rows: aggRows } = await this.pool.query(
 							`SELECT l.post_id,
-							        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(t.total, 0)))) AS weight,
-							        ARRAY_AGG(l.user_id) FILTER (WHERE t.user_id IS NULL) AS missing
+							        SUM(0.1 + 0.9 / (1 + LN(1 + COALESCE(t.total, 0)))) AS weight
 							 FROM likes l
 							 LEFT JOIN user_like_totals t ON t.user_id = l.user_id
 							 WHERE l.post_id = ANY($1::int[])
@@ -6998,60 +6992,47 @@ class PostgresAdapter extends DatabaseAdapter {
 							[fetchIds],
 						);
 						likeWeights = new Map();
-						missingByPost = new Map();
 						for (const row of aggRows || []) {
-							const postId = Number(row.post_id);
-							likeWeights.set(postId, Number(row.weight) || 0);
-							if (Array.isArray(row.missing) && row.missing.length > 0) {
-								missingByPost.set(postId, row.missing.map(Number));
-							}
+							likeWeights.set(Number(row.post_id), Number(row.weight) || 0);
 						}
 					} else {
+						if (!this._likerTotalCache) this._likerTotalCache = new Map();
+						const likerTotalCache = this._likerTotalCache;
+						if (likerTotalCache.size > 20000) {
+							for (const [id, entry] of likerTotalCache) {
+								if (entry.expiresAt <= now) likerTotalCache.delete(id);
+							}
+						}
 						const { rows } = await this.pool.query(
 							'SELECT post_id, user_id FROM likes WHERE post_id = ANY($1::int[])',
 							[fetchIds],
 						);
-						likeRows = rows || [];
-					}
-					const likerIds = missingByPost
-						? [...new Set([...missingByPost.values()].flat())]
-						: [...new Set((likeRows || []).map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-					const totals = new Map();
-					const missingIds = likerIds;
-					const uncountedIds = [];
-					for (const id of missingIds) {
-						const entry = likerTotalCache.get(id);
-						if (entry && entry.expiresAt > now) totals.set(id, entry.total);
-						else uncountedIds.push(id);
-					}
-					if (uncountedIds.length > 0) {
-						const { rows: countRows } = await this.pool.query(
-							`SELECT user_id, COUNT(*)::float AS total
-							 FROM likes
-							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '90 days'
-							 GROUP BY user_id`,
-							[uncountedIds],
-					);
-						const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
-						for (const id of uncountedIds) {
-							const total = fetched.get(id) || 0;
-							likerTotalCache.set(id, { total, expiresAt: now + 600000 });
-							totals.set(id, total);
+						const likeRows = rows || [];
+						const likerIds = [...new Set(likeRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+						const totals = new Map();
+						const uncountedIds = [];
+						for (const id of likerIds) {
+							const entry = likerTotalCache.get(id);
+							if (entry && entry.expiresAt > now) totals.set(id, entry.total);
+							else uncountedIds.push(id);
 						}
-					}
-					if (missingByPost) {
-						// 総数0で集計した分を、実際の総数の重みへ置き換える。
-						for (const [postId, userIds] of missingByPost) {
-							let adjust = 0;
-							for (const userId of userIds) {
-								const total = totals.get(userId) || 0;
-								adjust += (0.1 + 0.9 / (1 + Math.log(1 + total))) - 1;
+						if (uncountedIds.length > 0) {
+							const { rows: countRows } = await this.pool.query(
+								`SELECT user_id, COUNT(*)::float AS total
+								 FROM likes
+								 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '90 days'
+								 GROUP BY user_id`,
+								[uncountedIds],
+							);
+							const fetched = new Map((countRows || []).map((row) => [Number(row.user_id), Number(row.total)]));
+							for (const id of uncountedIds) {
+								const total = fetched.get(id) || 0;
+								likerTotalCache.set(id, { total, expiresAt: now + 600000 });
+								totals.set(id, total);
 							}
-							likeWeights.set(postId, (likeWeights.get(postId) || 0) + adjust);
 						}
-					} else {
 						likeWeights = new Map();
-						for (const row of likeRows || []) {
+						for (const row of likeRows) {
 							const postId = Number(row.post_id);
 							const total = totals.get(Number(row.user_id)) || 0;
 							const weight = 0.1 + 0.9 / (1 + Math.log(1 + total));
@@ -7421,7 +7402,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		if (!rows) {
 			const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
-			const scoreSql = relatedScoreTimes3Sql('c', targetTags, targetGenreIds, values);
+			// スコアは候補を絞る段階で計算し、タグとジャンルの本体は
+			// 候補の保持へ持ち込まない。候補の実体化は、順序走査で
+			// 全件にタグ判定を掛ける計画へ化けないために残す。
+			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -7429,8 +7413,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
 			),
 			candidates AS MATERIALIZED (
-				SELECT p.id, p.created_at, p.tags, p.genres, p.repost_to,
-					p.impression_view_count, p.impression_reaction_count, p.impression_detail_count
+				SELECT p.id, p.created_at, p.repost_to, ${scoreSql} AS related_score
 				FROM posts p
 				WHERE p.reply_to IS NULL
 				  AND p.id <> $1
@@ -7460,7 +7443,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					SELECT 1 FROM up WHERE up.id = $1
 				)
 			   )
-			ORDER BY ${scoreSql} DESC, c.created_at DESC, c.id DESC
+			ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
 			LIMIT $3 OFFSET $4`,
 				values,
 			));
@@ -9038,16 +9021,23 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// 直近90日のいいね総数カウンタ（user_like_totals）の有無。
-	// マイグレーション前の DB では従来の数え直しに落とす。
+	// 期限切れの差し引き位置が無いDBではカウンタが維持されないため、
+	// マイグレーション前のDBとあわせて従来の数え直しに落とす。
 	async _likeTotalsReady(client) {
 		const cached = this._likeTotalsTableState;
 		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
 		let ready = false;
 		try {
 			const { rows } = await client.query(
-				"SELECT 1 FROM information_schema.tables WHERE table_name = 'user_like_totals' LIMIT 1",
+				`SELECT count(*)::int AS n FROM information_schema.tables
+				 WHERE table_name IN ('user_like_totals', 'user_like_totals_state')`,
 			);
-			ready = rows.length > 0;
+			if (rows[0]?.n >= 2) {
+				const { rows: stateRows } = await client.query(
+					'SELECT 1 FROM user_like_totals_state WHERE id = 1 LIMIT 1',
+				);
+				ready = stateRows.length > 0;
+			}
 		} catch (_) {
 			ready = false;
 		}
