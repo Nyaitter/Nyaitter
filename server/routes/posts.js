@@ -1761,15 +1761,8 @@ router.get({
 		if (!root) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const serializedRoot = await serializePost(
-			db,
-			root,
-			currentUserId,
-			0,
-			getPublicUrl(req),
-			knownViewer,
-		);
-		if (!serializedRoot) {
+		// 応答に含めない投稿本体のシリアライズは行わず、閲覧可否だけを判定する。
+		if (!(await canViewPost(db, root, currentUserId, null, null, knownViewer))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);

@@ -13117,6 +13117,23 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { count: userIds.length, userIds };
 	}
 
+	async hasUserEngagedWithPosts(postIds, userId) {
+		const ids = [...new Set((postIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const engaged = new Set();
+		for (let offset = 0; offset < ids.length; offset += 1000) {
+			const chunk = ids.slice(offset, offset + 1000);
+			const { rows } = await this.pool.query(
+				`SELECT post_id FROM likes WHERE post_id = ANY($1::int[]) AND user_id = $2
+				 UNION SELECT post_id FROM stars WHERE post_id = ANY($1::int[]) AND user_id = $2
+				 UNION SELECT post_id FROM reposts WHERE post_id = ANY($1::int[]) AND user_id = $2
+				 UNION SELECT reply_to AS post_id FROM posts WHERE reply_to = ANY($1::int[]) AND user_id = $2`,
+				[chunk, Number(userId)],
+			);
+			for (const row of rows) engaged.add(Number(row.post_id));
+		}
+		return engaged;
+	}
+
 	async hasUserEngagedWithPost(postId, userId) {
 		const { rows } = await this.pool.query(
 			`SELECT 1 AS hit FROM (
@@ -13137,16 +13154,19 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getCommonFollowData(userId, otherUserId) {
 		const { rows } = await this.pool.query(
-			`SELECT f1.following_id FROM follows f1 JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = $2 WHERE f1.follower_id = $1`,
+			`SELECT COALESCE((SELECT array_agg(f1.following_id) FROM follows f1
+				JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = $2
+				WHERE f1.follower_id = $1), '{}'::int[]) AS common_ids,
+				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS user_count,
+				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $2) AS author_count`,
 			[Number(userId), Number(otherUserId)],
 		);
-		const commonIds = rows.map((r) => Number(r.following_id)).filter(Number.isSafeInteger);
-		const { rows: counts } = await this.pool.query(
-			'SELECT follower_id, COUNT(*)::int AS total FROM follows WHERE follower_id = ANY($1::int[]) GROUP BY follower_id',
-			[[Number(userId), Number(otherUserId)]],
-		);
-		const totals = new Map(counts.map((r) => [Number(r.follower_id), Number(r.total)]));
-		return { commonIds, userCount: totals.get(Number(userId)) || 0, authorCount: totals.get(Number(otherUserId)) || 0 };
+		const row = rows[0] || {};
+		return {
+			commonIds: (row.common_ids || []).map(Number).filter(Number.isSafeInteger),
+			userCount: Number(row.user_count) || 0,
+			authorCount: Number(row.author_count) || 0,
+		};
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {
@@ -13264,8 +13284,18 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getSharedGroupMembership(userId1, userId2) {
-		const groups = await this.getSharedGroupCount(userId1, userId2);
-		const dms = await this.getSharedDmCount(userId1, userId2);
+		const { rows } = await this.pool.query(
+			`SELECT
+				(SELECT COUNT(*)::int FROM group_memberships a
+					JOIN group_memberships b ON a.group_id = b.group_id
+					WHERE a.user_id = $1 AND b.user_id = $2
+						AND a.status = 'active' AND b.status = 'active') AS groups,
+				(SELECT COUNT(*)::int FROM dm_channels WHERE participants @> ARRAY[$1::int, $2::int])
+					+ (SELECT COUNT(*)::int FROM group_dms WHERE member @> ARRAY[$1::int, $2::int]) AS dms`,
+			[Number(userId1), Number(userId2)],
+		);
+		const groups = Number(rows?.[0]?.groups || 0);
+		const dms = Number(rows?.[0]?.dms || 0);
 		const bonus = (groups > 0 || dms > 0) ? 0.2 : 0;
 		return { groups, dms, total: groups + dms, bonus };
 	}

@@ -267,6 +267,33 @@ test('canRead: 事前投入した評価とブロック関係で個別取得を�
   assert.deepEqual(primed, plain);
 });
 
+test('canRead: エンゲージ判定は未評価の limited／review 分だけ一括で事前投入する', async () => {
+  const { db, post, notes } = makeCanReadDb();
+  let singleCalls = 0;
+  const batchCalls = [];
+  const origSingle = db.hasUserEngagedWithPost;
+  db.hasUserEngagedWithPost = async (...args) => { singleCalls += 1; return origSingle(...args); };
+  db.hasUserEngagedWithPosts = async (postIds, userId) => {
+    batchCalls.push([...postIds]);
+    return new Set(postIds.filter(() => [1, 3].includes(Number(userId))));
+  };
+  const fetched = [
+    { ...notes.lim, myRating: null },
+    { id: 11, postId: 11, userId: NOTE_AUTHOR, status: 'review', myRating: null },
+    { id: 12, postId: 12, userId: NOTE_AUTHOR, status: 'limited', myRating: null },
+    { id: 13, postId: 13, userId: NOTE_AUTHOR, status: 'public', myRating: null },
+    { id: 14, postId: 14, userId: NOTE_AUTHOR, status: 'limited', myRating: true },
+    { id: 15, postId: 15, userId: NOTE_AUTHOR, status: 'rejected', myRating: null },
+  ];
+  const cache = notesService.createReadCache();
+  await notesService.primeReadCache(db, cache, 1, fetched);
+  assert.deepEqual(batchCalls, [[10, 11, 12]]);
+  const primed = await notesService.canRead(db, notes.lim, 1, post, cache);
+  assert.equal(singleCalls, 0);
+  const plain = await notesService.canRead(db, notes.lim, 1, post);
+  assert.equal(primed, plain);
+});
+
 test('統合: 公開・却下の reputation イベントは trust ディメンションに一本化される', async () => {
   const helpfulVotes = [
     { userId: 1, helpful: true, castAt: '2026-01-02T00:00:00.000Z' },
