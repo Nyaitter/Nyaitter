@@ -425,7 +425,7 @@ async function processCreatePostAction(context, payload) {
         // getPostAncestors 非対応時は、返信先を1つずつ辿って祖先を求める。
         let currentAncestor = replyTarget;
         const visited = new Set([Number(replyTarget.id)]);
-        while (currentAncestor && (currentAncestor.replyTo || currentAncestor.reply_to)) {
+        while (currentAncestor && visited.size <= 20 && (currentAncestor.replyTo || currentAncestor.reply_to)) {
           const nextParentId = Number(currentAncestor.replyTo || currentAncestor.reply_to);
           if (!Number.isInteger(nextParentId) || visited.has(nextParentId)) break;
           visited.add(nextParentId);

@@ -27,7 +27,9 @@ function sample(note,userId,selectionKey=String(userId)) {
 async function commonFollowScore(db,userId,authorId) {
   if (typeof db.getCommonFollowData==='function') {
     const data=await db.getCommonFollowData(userId,authorId);
-    const common=(data.commonIds||[]).map(Number).filter(Number.isSafeInteger).length;
+    const common=data.commonCount!=null&&Number.isSafeInteger(Number(data.commonCount))
+      ? Number(data.commonCount)
+      : (data.commonIds||[]).map(Number).filter(Number.isSafeInteger).length;
     const union=Number(data.userCount||0)+Number(data.authorCount||0)-common;
     return union>0?common/union:0;
   }
@@ -133,6 +135,42 @@ async function primeReadCache(db,cache,userId,notes,viewablePostIds=null) {
       cache.engaged.set(`${postId}:${uid}`,engagedIds.has(postId));
     }
   }
+  // 関連度判定に進み得る著者を控える。実際の一括取得は、サンプル判定の
+  // 通過が3件目に達した時点で1回だけ行う。
+  cache.relevanceAuthorIds ||= new Set();
+  cache.relevanceViewerId = uid;
+  for (const note of notes) {
+    if (!note || !['limited','review'].includes(note.status)) continue;
+    if (note.myRating!==null && note.myRating!==undefined) continue;
+    const authorId=Number(note.userId);
+    if (!Number.isSafeInteger(authorId) || authorId<=0 || authorId===uid) continue;
+    if (cache.blocks.get(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`)) continue;
+    cache.relevanceAuthorIds.add(authorId);
+  }
+}
+
+// 控えた著者全員分の関連度材料を1回で取り、著者ごとのキャッシュへ入れる。
+// 失敗した場合は何も入れず、著者ごとの取得へ戻る。
+async function loadRelevanceBulk(db,cache,userId) {
+  if (!cache.relevanceBulkPromise) {
+    const authorIds=[...(cache.relevanceAuthorIds||[])];
+    cache.relevanceBulkPromise=(async()=>{
+      const data=await db.getNoteRelevanceData(userId,authorIds);
+      cache.shared ||= new Map();
+      cache.follows ||= new Map();
+      for (const authorId of authorIds) {
+        const row=data.get(authorId);
+        if (!row) continue;
+        const common=Number(row.commonCount)||0;
+        const union=(Number(row.userCount)||0)+(Number(row.authorCount)||0)-common;
+        const sharedKey=`${Number(userId)}:${authorId}`;
+        if (!cache.shared.has(sharedKey)) cache.shared.set(sharedKey,Promise.resolve({total:Number(row.sharedTotal)||0}));
+        const followsKey=`common:${Number(userId)}:${authorId}`;
+        if (!cache.follows.has(followsKey)) cache.follows.set(followsKey,Promise.resolve(union>0?common/union:0));
+      }
+    })().catch(()=>{ cache.relevanceBulkPromise=null; });
+  }
+  await cache.relevanceBulkPromise;
 }
 
 async function canRead(db,note,userId,post=null,cache=null) {
@@ -187,6 +225,15 @@ async function computeNoteRelevance(db,note,userId,engaged=false,review=null,sel
   const limit=review?policy.notes.reviewRelevanceLimit:policy.notes.relevanceLimit;
   const maxRelevance=1+sharedGroupRelevance;
   const authorId=Number(note.userId);
+  // 通過が少ない間は著者ごとの取得の方が軽いため、3件目から一括へ切り替える。
+  if (cache) cache.relevanceSamplePasses=(cache.relevanceSamplePasses||0)+1;
+  if (cache?.relevanceAuthorIds?.has(authorId)
+    && cache.relevanceAuthorIds.size>=2
+    && cache.relevanceSamplePasses>=3
+    && Number(cache.relevanceViewerId)===Number(userId)
+    && typeof db.getNoteRelevanceData==='function') {
+    await loadRelevanceBulk(db,cache,userId);
+  }
   const [shared,commonScore]=await Promise.all([
     cachedValue(cache?.shared,`${Number(userId)}:${authorId}`,()=>db.getSharedGroupMembership(userId,authorId)),
     cachedValue(cache?.follows,`common:${Number(userId)}:${authorId}`,()=>commonFollowScore(db,userId,authorId)),
@@ -499,7 +546,11 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
     ? new Map(providedPosts.map(p=>[Number(p.id),p]))
     : new Map((await db.getPostsByIds(postIds)).map(p=>[Number(p.id),p]));
   const engaged=new Map();
-  const relevanceCache={profiles:new Map(),follows:new Map(),shared:new Map()};
+  const relevanceCache={
+    profiles:new Map(),follows:new Map(),shared:new Map(),
+    relevanceAuthorIds:new Set(targetNotes.map(note=>Number(note.userId)).filter(id=>Number.isSafeInteger(id)&&id>0)),
+    relevanceViewerId:Number(userId),
+  };
   const additions=[];
   const distribute=async()=>{
     const rows=additions.splice(0,additions.length);

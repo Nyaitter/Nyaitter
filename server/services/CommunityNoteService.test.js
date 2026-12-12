@@ -294,6 +294,64 @@ test('canRead: エンゲージ判定は未評価の limited／review 分だけ�
   assert.equal(primed, plain);
 });
 
+test('canRead: 関連度材料は著者全員分を1回の一括取得でまかなう', async () => {
+  const authors = [101, 102, 103, 104, 105];
+  const notes = authors.map((authorId, i) => ({
+    id: 20 + i, postId: 30 + i, userId: authorId, status: 'limited', myRating: null,
+    distributionKey: `bulk-${authorId}`,
+  }));
+  // 全ノートでサンプル判定を通過するキーを選ぶ。
+  let key = null;
+  for (let i = 0; i < 100000 && !key; i++) {
+    const candidate = `bulk-key-${i}`;
+    if (notes.every((note) => notesService.sample(note, 1, candidate) < 0.25)) key = candidate;
+  }
+  assert.ok(key);
+  const relevanceRows = new Map(authors.map((authorId) => [authorId, {
+    commonCount: 1, userCount: 10, authorCount: 10, sharedTotal: 0,
+  }]));
+  const makeDb = (withBulk, counts) => ({
+    async getPostById(id) { return { id: Number(id), userId: POST_AUTHOR }; },
+    async getUserById(id) { return { id: Number(id), settings: {}, block: [] }; },
+    async getUsersByIds(ids) { return ids.map((id) => ({ id: Number(id), settings: {}, block: [] })); },
+    async getFollowRelationshipSnapshot() { return { followingIds: new Set(), followerIds: new Set() }; },
+    async getRatingsSummary() { return { myRating: null }; },
+    async hasUserEngagedWithPost() { return true; },
+    async hasUserEngagedWithPosts(postIds) { return new Set(postIds); },
+    async getReputationProfile() { return {}; },
+    async getNoteSelectionKeys(ids) { return Object.fromEntries(ids.map((id) => [id, key])); },
+    async getSharedGroupMembership() { counts.single += 1; return { total: 0 }; },
+    async getCommonFollowData() { counts.single += 1; return { commonCount: 1, userCount: 10, authorCount: 10 }; },
+    ...(withBulk ? {
+      async getNoteRelevanceData(userId, authorIds) {
+        counts.bulk += 1;
+        counts.bulkAuthors = [...authorIds].sort((a, b) => a - b);
+        return relevanceRows;
+      },
+    } : {}),
+  });
+  const bulkCounts = { single: 0, bulk: 0, bulkAuthors: [] };
+  const bulkDb = makeDb(true, bulkCounts);
+  const cache = notesService.createReadCache();
+  await notesService.primeReadCache(bulkDb, cache, 1, notes);
+  const bulkResults = [];
+  for (const note of notes) {
+    bulkResults.push(await notesService.canRead(bulkDb, note, 1, { id: note.postId, userId: POST_AUTHOR }, cache));
+  }
+  assert.equal(bulkCounts.bulk, 1);
+  assert.deepEqual(bulkCounts.bulkAuthors, authors);
+  // 最初の2件は著者ごと、3件目から一括取得でまかなう。
+  assert.equal(bulkCounts.single, 4);
+  const plainCounts = { single: 0, bulk: 0, bulkAuthors: [] };
+  const plainDb = makeDb(false, plainCounts);
+  const plainResults = [];
+  for (const note of notes) {
+    plainResults.push(await notesService.canRead(plainDb, note, 1, { id: note.postId, userId: POST_AUTHOR }));
+  }
+  assert.deepEqual(bulkResults, plainResults);
+  assert.ok(plainCounts.single > 0);
+});
+
 test('統合: 公開・却下の reputation イベントは trust ディメンションに一本化される', async () => {
   const helpfulVotes = [
     { userId: 1, helpful: true, castAt: '2026-01-02T00:00:00.000Z' },
