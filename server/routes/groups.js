@@ -34,6 +34,7 @@ const {
 
 const api = require('../utils/ApiRegistry');
 const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
+const timelineCacheManager = require('../utils/TimelineCacheManager');
 
 const router = api.createRouter({
   tag: 'groups',
@@ -819,6 +820,7 @@ router.post({
     if (!membership || membership.status !== 'active') return res.status(404).json({ error: '参加状態が見つかりません。' });
     const updated = await getDb(req).updateGroupMembership(group.id, req.user.id, { status: 'pending', roleId: null, joinedAt: null });
     revalidateGroupPostSubscriptions(req, group.id);
+    timelineCacheManager.invalidateViewerEntries(req.user.id);
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
     await removeGroupConnectParticipants(req, group.id, [req.user.id]);
     invalidateUserBriefCache(req.user.id);
@@ -1201,6 +1203,10 @@ router.post({
     await cancelPendingGroupJoinRequests(db, group.id, memberId);
     await cancelPendingGroupInvites(db, group.id, memberId);
     revalidateGroupPostSubscriptions(req, group.id);
+    timelineCacheManager.invalidateViewerEntries(memberId);
+    for (const identityId of identityIds) {
+      if (identityId !== memberId) timelineCacheManager.invalidateViewerEntries(identityId);
+    }
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
     await removeGroupConnectParticipants(req, group.id, [...identityIds]);
     invalidateUserBriefCache(memberId);
