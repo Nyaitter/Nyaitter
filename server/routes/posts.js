@@ -125,7 +125,9 @@ function getCachedTrendingHashtags(db, limit, type) {
 
 const trendingPostsCaches = new WeakMap();
 
-function getCachedTrendingPosts(db, limit) {
+// トレンドの順位だけを保持し、投稿本体は返却時に現行行で取り直す。
+// 生オブジェクトを保持すると、削除・編集・鍵化が最長5分反映されない。
+async function getCachedTrendingPostIds(db, limit) {
 	let cache = trendingPostsCaches.get(db);
 	if (!cache) {
 		cache = new RefreshAheadCache({
@@ -135,7 +137,12 @@ function getCachedTrendingPosts(db, limit) {
 		});
 		trendingPostsCaches.set(db, cache);
 	}
-	return cache.get(`trending-posts:${limit}`, () => db.getTrendingPosts(limit));
+	return cache.get(`trending-posts:${limit}`, async () => {
+		const posts = await db.getTrendingPosts(limit);
+		return (posts || [])
+			.map((post) => Number(post.id))
+			.filter((id) => Number.isInteger(id) && id > 0);
+	});
 }
 
 function getDbAdapter(req) {
@@ -850,7 +857,19 @@ router.get({
 	const limit = Math.min(parseInt(req.query.limit, 10) || 20, 50);
 
 		try {
-						const posts = await getCachedTrendingPosts(db, limit);
+						const cachedPostIds = await getCachedTrendingPostIds(db, limit);
+				// 順位はキャッシュの並びを保ち、本体は現行行で取り直す。
+				// 削除された投稿はここで落ちる。
+				let freshPosts = [];
+				if (typeof db.getPostsByIds === 'function') {
+					freshPosts = await db.getPostsByIds(cachedPostIds).catch(() => []);
+				} else if (typeof db.getPostById === 'function') {
+					freshPosts = (await Promise.all(
+						cachedPostIds.map((id) => db.getPostById(id).catch(() => null)),
+					)).filter(Boolean);
+				}
+				const freshById = new Map((freshPosts || []).map((post) => [Number(post.id), post]));
+				const posts = cachedPostIds.map((id) => freshById.get(id)).filter(Boolean);
 				const currentUserId = req.user ? req.user.id : null;
 				const knownViewer = req.user?.visibilityUser || null;
 				const visibilityContext = await createPostVisibilityContext(
