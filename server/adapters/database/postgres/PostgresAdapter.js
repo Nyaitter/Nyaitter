@@ -327,7 +327,7 @@ function normalizePostTags(value) {
 // 関連スコアの式。対象タグは重複を取り除いてあるため、タグごとの
 // 存在判定の合計が共通タグ数と一致する。ジャンルも対象ごとに
 // 包含判定で数え、候補側の重複を数えない。
-function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
+function relatedCommonScoreSql(alias, targetTags, targetGenreIds, values) {
 	const tagScore = targetTags.length > 0
 		? targetTags.map((tag) => {
 			values.push(tag);
@@ -342,8 +342,23 @@ function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
 			return `(${alias}.genres @> $${values.length}::jsonb)::int`;
 		}).join(' + ')
 		: '0';
-	return `(((${tagScore}) * 2 + ${genreScore}) * 2`
-		+ ` + (COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0)) / 3.0)`;
+	return `((${tagScore}) * 2 + ${genreScore})`;
+}
+
+function relatedImpressionSumSql(alias) {
+	return `(COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0))`;
+}
+
+function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
+	return `(${relatedCommonScoreSql(alias, targetTags, targetGenreIds, values)} * 2`
+		+ ` + ${relatedImpressionSumSql(alias)} / 3.0)`;
+}
+
+// 並び替えだけに使う場合は、スコアを3倍した整数で比べると順序が一致し、
+// 候補ごとの小数演算を避けられる。
+function relatedScoreTimes3Sql(alias, targetTags, targetGenreIds, values) {
+	return `(${relatedCommonScoreSql(alias, targetTags, targetGenreIds, values)} * 6`
+		+ ` + ${relatedImpressionSumSql(alias)})`;
 }
 
 // 関連順の並び。スコア降順、同点は新しい順、最後は ID 降順。
@@ -7383,7 +7398,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		if (!rows) {
 			const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
-			const scoreSql = relatedScoreSql('c', targetTags, targetGenreIds, values);
+			const scoreSql = relatedScoreTimes3Sql('c', targetTags, targetGenreIds, values);
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -7405,28 +7420,24 @@ class PostgresAdapter extends DatabaseAdapter {
 					)
 				  )
 			)
-			SELECT scored.id
-			FROM (
-				SELECT c.id, c.created_at,
-					${scoreSql} AS related_score
-				FROM candidates c
-				WHERE c.repost_to IS NULL
-				   OR (
-					c.repost_to <> $1
-					AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
-					AND NOT EXISTS (
-						WITH RECURSIVE up(id) AS (
-							SELECT p.reply_to FROM posts p
-							WHERE p.id = c.repost_to AND p.reply_to IS NOT NULL
-							UNION
-							SELECT p.reply_to FROM posts p JOIN up ON p.id = up.id
-							WHERE p.reply_to IS NOT NULL
-						)
-						SELECT 1 FROM up WHERE up.id = $1
+			SELECT c.id
+			FROM candidates c
+			WHERE c.repost_to IS NULL
+			   OR (
+				c.repost_to <> $1
+				AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
+				AND NOT EXISTS (
+					WITH RECURSIVE up(id) AS (
+						SELECT p.reply_to FROM posts p
+						WHERE p.id = c.repost_to AND p.reply_to IS NOT NULL
+						UNION
+						SELECT p.reply_to FROM posts p JOIN up ON p.id = up.id
+						WHERE p.reply_to IS NOT NULL
 					)
-				   )
-			) scored
-			ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+					SELECT 1 FROM up WHERE up.id = $1
+				)
+			   )
+			ORDER BY ${scoreSql} DESC, c.created_at DESC, c.id DESC
 			LIMIT $3 OFFSET $4`,
 				values,
 			));
@@ -8272,7 +8283,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
 			const { rows: targetRows } = await this.pool.query(
-				'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
+				'SELECT tags, genres, reply_count FROM posts WHERE id = $1 LIMIT 1',
 				[Number(parentPostId)],
 			);
 			const targetTags = targetRows.length > 0 ? normalizePostTags(targetRows[0].tags) : [];
@@ -8293,6 +8304,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					[parentId, normalizedLimit + 1, normalizedOffset],
 				));
 			} else {
+				const replyCount = Number(targetRows[0]?.reply_count) || 0;
 				const scanCap = want + 8192;
 				const scored = [];
 				let cursor = null;
@@ -8355,6 +8367,10 @@ class PostgresAdapter extends DatabaseAdapter {
 							if (preceding >= want) { proven = true; break; }
 						}
 					}
+					// 返信が少ない場合は、残りを何度も辿るより全返信を
+					// 一度に採点する方が軽い。最初の取得で絞り切れた
+					// 場合はそのまま使う。
+					if (!proven && replyCount > scored.length && replyCount <= 4096) break;
 				}
 				if (proven) {
 					rows = [...scored].sort(compareRelatedRows)
@@ -8362,18 +8378,14 @@ class PostgresAdapter extends DatabaseAdapter {
 				}
 			}
 			if (!rows) {
-				// 上限まで辿っても絞り切れない場合は全返信を採点する。
+				// 絞り切れない場合は全返信を採点する。
 				const values = [parentId, normalizedLimit + 1, normalizedOffset];
-				const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
+				const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
 				({ rows } = await this.pool.query(
-					`SELECT scored.id, scored.created_at
-					FROM (
-						SELECT p.id, p.created_at,
-							${scoreSql} AS related_score
-						FROM posts p
-						WHERE p.reply_to = $1
-					) scored
-					ORDER BY scored.related_score DESC, scored.created_at DESC, scored.id DESC
+					`SELECT p.id, p.created_at
+					FROM posts p
+					WHERE p.reply_to = $1
+					ORDER BY ${scoreSql} DESC, p.created_at DESC, p.id DESC
 					LIMIT $2 OFFSET $3`,
 					values,
 				));
@@ -10973,10 +10985,24 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (delResult.rowCount > 0) {
 				return { following: false };
 			}
-			await client.query(
-				'INSERT INTO follows (follower_id, following_id, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+			const inserted = await client.query(
+				`INSERT INTO follows (follower_id, following_id, created_at)
+				 SELECT $1, $2, $3
+				 WHERE EXISTS (SELECT 1 FROM users WHERE id = $1)
+				   AND EXISTS (SELECT 1 FROM users WHERE id = $2)
+				 ON CONFLICT DO NOTHING
+				 RETURNING 1`,
 				[u1, u2, now],
 			);
+			if (inserted.rowCount === 0) {
+				const existing = await client.query(
+					'SELECT 1 FROM follows WHERE follower_id = $1 AND following_id = $2',
+					[u1, u2],
+				);
+				if (existing.rowCount === 0) {
+					throw Object.assign(new Error('User not found'), { statusCode: 404 });
+				}
+			}
 			return { following: true };
 		});
 		const followCache = this._followCache?.get(u1);

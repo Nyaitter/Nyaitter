@@ -338,7 +338,7 @@ async function serializeNotification(db, notification, publicUrl = null) {
 	return serialized || null;
 }
 
-async function serializeUser(db, user, viewerId = null, publicUrl = null) {
+async function serializeUser(db, user, viewerId = null, publicUrl = null, { includeSearchExclusion = false } = {}) {
 	if (!user) return null;
 	// ランクとグループ管理者判定は bootstrap 取得と独立しているため、先に始めて重ねる。
 	const ranksPromise = attachDisplayRanks(db, [user]);
@@ -430,7 +430,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null) {
 		verify: !!user.verify,
 		is_imposter: !!user.settings?.imposter?.parent_id,
 		freeze: user.freeze || null,
-		shadow: !!user.shadow,
+		...(includeSearchExclusion ? { shadow: !!user.shadow } : {}),
 		lock: !!(user.settings && user.settings.lock),
 		// 一覧の公開範囲はプロフィールの各項目と同じ設定で決める。
 		follow: isSelf || user.settings?.show_follow ? follow : [],

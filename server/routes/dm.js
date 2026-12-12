@@ -1963,7 +1963,7 @@ router.put({
 				const currentAccepted = (Array.isArray(dm.accepted)
 					? dm.accepted.slice()
 					: (Array.isArray(dm.unread?._accepted) ? dm.unread._accepted.slice() : (dm.member || []).slice()))
-					.filter((id) => dm.member.includes(Number(id)));
+					.filter((id) => dm.member.includes(Number(id)) && memberIds.includes(Number(id)));
 				const newlyAddedMemberIds = memberIds.filter((id) => !dm.member.includes(id));
 				const fetchedNewMembers = db.getUsersByIds
 					? await db.getUsersByIds(newlyAddedMemberIds)
@@ -2004,10 +2004,13 @@ router.put({
 			}
 			// ホストの委譲は所有権の移転なので、対話セッション以外では書き換えない。
 			if (body.host_id !== undefined && req.user?.tokenType === 'session') {
-				if (!dm.member.includes(Number(body.host_id))) {
-					return res.status(400).json({ error: 'New host must be a member' });
+				const newHostId = Number(body.host_id);
+				const finalMemberIds = updates.member || dm.member.map(Number);
+				const finalAcceptedIds = updates.accepted || getAcceptedDmMemberIds(dm);
+				if (!finalMemberIds.includes(newHostId) || !finalAcceptedIds.includes(newHostId)) {
+					return res.status(400).json({ error: 'New host must be an accepted member' });
 				}
-				updates.host_id = Number(body.host_id);
+				updates.host_id = newHostId;
 			}
 		}
 

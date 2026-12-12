@@ -2984,10 +2984,17 @@ export default {
 				const body = await request.json();
 				const followerId = Number(body.followerId);
 
+				if (followerId === followingId) {
+					return json({ error: 'Cannot follow yourself' }, 400);
+				}
 				const existing = await db.prepare('SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?').bind(followerId, followingId).first();
 				if (existing) {
 					await db.prepare('DELETE FROM follows WHERE follower_id = ? AND following_id = ?').bind(followerId, followingId).run();
 					return json({ following: false });
+				}
+				const { results: users } = await db.prepare('SELECT id FROM users WHERE id IN (?, ?)').bind(followerId, followingId).all();
+				if (!users || users.length < 2) {
+					return json({ error: 'User not found' }, 404);
 				}
 				const now = new Date().toISOString();
 				await db.prepare('INSERT INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)').bind(followerId, followingId, now).run();
