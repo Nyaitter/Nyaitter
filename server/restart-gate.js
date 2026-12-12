@@ -2,8 +2,34 @@
 
 // 再起動中の要求を保持し、アプリの復旧後に送り直すゲート。Node 標準のみで動く。
 // WebSocket の upgrade は保持せず、アプリ停止中はすぐ切る。
+const fs = require('fs');
 const http = require('http');
 const net = require('net');
+const path = require('path');
+
+// server/.env から待ち受けまわりの設定だけを読む。既存の環境変数が優先。
+function loadDotEnv() {
+    let text;
+    try {
+        text = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
+    } catch (_) {
+        return;
+    }
+    for (const line of text.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq === -1) continue;
+        const key = trimmed.slice(0, eq).trim();
+        if (!key || process.env[key] !== undefined) continue;
+        if (!key.startsWith('NYAITTER_') && !['PORT', 'SHARE_PORT', 'POST_SHARE_PORT', 'NODE_ENV'].includes(key)) continue;
+        let value = trimmed.slice(eq + 1).trim();
+        if (value.length >= 2 && value[0] === value[value.length - 1] && (value[0] === '"' || value[0] === "'")) {
+            value = value.slice(1, -1);
+        }
+        process.env[key] = value;
+    }
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
     'connection',
@@ -441,6 +467,7 @@ function routesFromConfig(config) {
 }
 
 async function main() {
+    loadDotEnv();
     const config = require('./config');
     const gate = config.restartGate || {};
     if (!gate.enabled) {
