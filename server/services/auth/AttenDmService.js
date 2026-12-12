@@ -1,35 +1,100 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { AttenClient } = require('../../../nap_modules/nyaxlab/atten.js/index.js');
 
+const DEFAULT_STATE_FILE = path.resolve(__dirname, '../../data/atten-tokens.json');
+
 class AttenDmService {
-  constructor({ config = {} } = {}) {
+  constructor({ config = {}, stateFile, clientFactory } = {}) {
     this.config = config;
+    this._stateFile = stateFile || process.env.ATTEN_TOKEN_STATE_FILE || DEFAULT_STATE_FILE;
+    this._clientFactory = clientFactory || ((options) => new AttenClient(options));
     this._client = null;
     this._clientKey = null;
+    this._clientInitialTokens = null;
   }
 
   _methodConfig() {
     return this.config?.auth?.methods?.atten || {};
   }
 
+  _loadSavedTokens() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this._stateFile, 'utf8'));
+      if (!parsed || typeof parsed !== 'object') return null;
+      const accessToken = String(parsed.accessToken || '').trim();
+      if (!accessToken) return null;
+      const refreshToken = String(parsed.refreshToken || '').trim();
+      return { accessToken, refreshToken: refreshToken || null };
+    } catch {
+      return null;
+    }
+  }
+
+  _effectiveTokens() {
+    const method = this._methodConfig();
+    const saved = this._loadSavedTokens();
+    return {
+      accessToken: (saved && saved.accessToken) || String(method.accessToken || '').trim(),
+      refreshToken: (saved && saved.refreshToken)
+        || String(method.refreshToken || '').trim() || null,
+    };
+  }
+
   isConfigured() {
-    return Boolean(String(this._methodConfig().accessToken || '').trim());
+    return Boolean(this._effectiveTokens().accessToken);
+  }
+
+  _saveTokens(accessToken, refreshToken) {
+    try {
+      const dir = path.dirname(this._stateFile);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmpFile = `${this._stateFile}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpFile, JSON.stringify({ accessToken, refreshToken: refreshToken || null }), { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(tmpFile, 0o600);
+      fs.renameSync(tmpFile, this._stateFile);
+      fs.chmodSync(this._stateFile, 0o600);
+    } catch (err) {
+      console.error('[auth:atten] トークンの保存に失敗しました:', err.code || err.message);
+    }
+  }
+
+  _persistClientTokens(client) {
+    if (!client) return;
+    const accessToken = String(client.accessToken || '').trim();
+    if (!accessToken) return;
+    const refreshToken = String(client.refreshToken || '').trim() || null;
+    const initial = this._clientInitialTokens;
+    if (initial && initial.accessToken === accessToken && initial.refreshToken === refreshToken) return;
+    const saved = this._loadSavedTokens();
+    if (saved && saved.accessToken === accessToken && saved.refreshToken === refreshToken) return;
+    this._saveTokens(accessToken, refreshToken);
   }
 
   _getClient() {
     const method = this._methodConfig();
+    const tokens = this._effectiveTokens();
     const options = {
-      accessToken: String(method.accessToken || '').trim(),
-      refreshToken: String(method.refreshToken || '').trim() || undefined,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken || undefined,
       apiBaseUrl: String(method.apiBaseUrl || '').trim() || undefined,
       scratchName: String(method.serviceUsername || '').trim() || undefined,
       actingUserId: method.actingUserId || undefined,
     };
     const key = JSON.stringify(options);
     if (!this._client || this._clientKey !== key) {
-      this._client = new AttenClient(options);
+      const client = this._clientFactory(options);
+      const refreshSession = client.refreshSession.bind(client);
+      client.refreshSession = async (...args) => {
+        const ok = await refreshSession(...args);
+        if (ok) this._persistClientTokens(client);
+        return ok;
+      };
+      this._client = client;
       this._clientKey = key;
+      this._clientInitialTokens = { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
     }
     return this._client;
   }
@@ -38,7 +103,9 @@ class AttenDmService {
     if (!this.isConfigured()) return null;
     const username = String(attenId || '').trim().replace(/^@+/, '');
     try {
-      const user = await this._getClient().getUser(username);
+      const client = this._getClient();
+      const user = await client.getUser(username);
+      this._persistClientTokens(client);
       const displayName = String(user?.display_name || user?.user?.display_name || '').trim();
       return displayName || null;
     } catch (err) {
@@ -70,6 +137,7 @@ class AttenDmService {
       for (const text of texts) {
         await client.sendMessage(channelId, String(text));
       }
+      this._persistClientTokens(client);
     } catch (err) {
       console.error('[auth:atten] 送信エラー:', err.status || '', err.code || err.message);
       if (err.status === 404) {
