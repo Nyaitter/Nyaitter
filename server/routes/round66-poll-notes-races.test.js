@@ -179,11 +179,14 @@ test('プレビュー生成は同時実行数を絞る', async (t) => {
       throw error;
     },
   };
-  const base = await startApp(t, new InMemoryAdapter(), [['/uploads', uploadsRouter]], {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const headers = await authHeaders(db, owner.id);
+  const base = await startApp(t, db, [['/uploads', uploadsRouter]], {
     storageAdapter: storage,
   });
   const requests = Array.from({ length: 24 }, (_, i) => (
-    fetch(`${base}/uploads/preview?file_id=${encodeURIComponent(`attachments/1/f${i}.png`)}`)
+    fetch(`${base}/uploads/preview?file_id=${encodeURIComponent(`attachments/${owner.id}/f${i}.png`)}`, { headers })
   ));
   await new Promise((resolve) => setTimeout(resolve, 100));
   const concurrentReads = reads;

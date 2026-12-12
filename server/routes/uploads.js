@@ -6,7 +6,8 @@ function loadSharp() {
 	if (!sharpModule) sharpModule = require('sharp');
 	return sharpModule;
 }
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { canViewPost } = require('../utils/postVisibility');
 const config = require('../config');
 const {
 	getOriginalFileNameFromStorageKey,
@@ -110,6 +111,60 @@ function uploadSizeLimitBytes(fileName) {
 
 function getStorageAdapter(req) {
 	return req.app.locals.storageAdapter;
+}
+
+// attachments/<所有者ID>/... の形から所有者を引く。形が違うキーは null。
+function ownerIdFromAttachmentKey(fileId) {
+	const parts = String(fileId || '').split('/');
+	if (parts.length !== 3 || parts[0] !== 'attachments') return null;
+	const id = Number(parts[1]);
+	return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function isAcceptedDmMember(dm, userId) {
+	if (!dm || userId == null) return false;
+	const accepted = Array.isArray(dm.accepted)
+		? dm.accepted
+		: (dm.unread && Array.isArray(dm.unread._accepted) ? dm.unread._accepted : dm.member);
+	return (Array.isArray(accepted) ? accepted : []).map(Number).includes(Number(userId));
+}
+
+// 添付の閲覧可否。公開投稿の添付はゲストにも見える。
+// 逆引きできないファイルは所有者だけが取得できる。
+// isPublic はゲストにも見える添付かどうかで、プレビューのキャッシュ可否に使う。
+async function authorizeAttachmentAccess(req, fileId) {
+	const db = req.app.locals.dbAdapter;
+	const viewerId = req.user?.id != null ? Number(req.user.id) : null;
+	const ownerId = ownerIdFromAttachmentKey(fileId);
+	if (viewerId != null && ownerId != null && viewerId === ownerId) {
+		return { allowed: true, isPublic: false };
+	}
+	let references = null;
+	try {
+		references = typeof db?.findAttachmentReferences === 'function'
+			? await db.findAttachmentReferences(fileId)
+			: null;
+	} catch (_) {
+		references = null;
+	}
+	if (!references) return { allowed: false, isPublic: false };
+	let allowed = false;
+	let isPublic = false;
+	for (const post of references.posts || []) {
+		if (!isPublic && await canViewPost(db, post, null)) isPublic = true;
+		if (!allowed && viewerId != null && await canViewPost(db, post, viewerId)) allowed = true;
+		if (allowed && isPublic) break;
+	}
+	if (viewerId == null) allowed = isPublic;
+	if (!allowed) {
+		for (const dm of references.groupDms || []) {
+			if (isAcceptedDmMember(dm, viewerId)) {
+				allowed = true;
+				break;
+			}
+		}
+	}
+	return { allowed, isPublic };
 }
 
 function decodeBase64File(value) {
@@ -223,8 +278,8 @@ router.put({
 router.get({
 	path: '/preview',
 	summary: '添付画像ファイルのサムネイル取得',
-	auth: 'none',
-}, async (req, res) => {
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
 	const storage = getStorageAdapter(req);
 	if (!storage || typeof storage.read !== 'function') {
 		return res.status(501).json({ error: 'Storage adapter not available' });
@@ -240,8 +295,13 @@ router.get({
 		return res.status(404).json({ error: 'Preview not found' });
 	}
 
+	const access = await authorizeAttachmentAccess(req, fileId);
+	if (!access.allowed) {
+		return res.status(403).json({ error: 'Preview not found' });
+	}
+
 	try {
-		let preview = getCachedPreview(fileId);
+		let preview = access.isPublic ? getCachedPreview(fileId) : null;
 		if (!preview) {
 			if (!pendingPreviews.has(fileId)) {
 				const generation = previewGenerations.get(fileId) || 0;
@@ -262,7 +322,7 @@ router.get({
 						.resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
 						.webp({ quality: 38, effort: 3, smartSubsample: true })
 						.toBuffer();
-					if ((previewGenerations.get(fileId) || 0) === generation) {
+					if (access.isPublic && (previewGenerations.get(fileId) || 0) === generation) {
 						setCachedPreview(fileId, generated);
 					}
 					return generated;
@@ -277,7 +337,8 @@ router.get({
 		res.set({
 			'Content-Type': 'image/webp',
 			// 同じIDのファイルは置き換えと削除ができるため、長く固定しない。
-			'Cache-Control': 'public, max-age=300',
+			// 非公開の添付は共有キャッシュに残さない。
+			'Cache-Control': access.isPublic ? 'public, max-age=300' : 'private, no-store',
 			'X-Content-Type-Options': 'nosniff',
 		});
 		res.send(preview);
@@ -299,8 +360,8 @@ router.get({
 router.get({
 	path: '/download',
 	summary: '添付ファイルのダウンロード',
-	auth: 'none',
-}, async (req, res) => {
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
 	const storage = getStorageAdapter(req);
 	if (!storage || typeof storage.read !== 'function') {
 		return res.status(501).json({ error: 'Storage adapter not available' });
@@ -316,6 +377,11 @@ router.get({
 		return res.status(404).json({ error: 'File not found' });
 	}
 
+	const access = await authorizeAttachmentAccess(req, fileId);
+	if (!access.allowed) {
+		return res.status(403).json({ error: 'File not found' });
+	}
+
 	try {
 		const file = await storage.read(fileId);
 		if (!file?.buffer) {
@@ -327,6 +393,7 @@ router.get({
 			'Content-Type': normalizeContentType(file.contentType),
 			'Content-Disposition': `attachment; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
 			'Content-Length': file.buffer.length,
+			...(access.isPublic ? {} : { 'Cache-Control': 'private, no-store' }),
 			'X-Content-Type-Options': 'nosniff',
 		});
 		return res.send(file.buffer);

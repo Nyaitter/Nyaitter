@@ -186,7 +186,7 @@ test('ファイル削除と置き換えの後は古いプレビューを返さ�
   const headers = await sessionHeaders(db, owner.id);
   const previewUrl = (key) => `${base}/uploads/preview?file_id=${encodeURIComponent(key)}`;
 
-  const beforeDelete = await fetch(previewUrl(keyA));
+  const beforeDelete = await fetch(previewUrl(keyA), { headers });
   assert.equal(beforeDelete.status, 200);
   await beforeDelete.arrayBuffer();
   const deleted = await fetch(`${base}/uploads`, {
@@ -194,11 +194,11 @@ test('ファイル削除と置き換えの後は古いプレビューを返さ�
   });
   assert.equal(deleted.status, 200, await deleted.clone().text());
   await deleted.arrayBuffer();
-  const afterDelete = await fetch(previewUrl(keyA));
+  const afterDelete = await fetch(previewUrl(keyA), { headers });
   assert.equal(afterDelete.status, 404);
   await afterDelete.arrayBuffer();
 
-  const beforeReplace = await fetch(previewUrl(keyB));
+  const beforeReplace = await fetch(previewUrl(keyB), { headers });
   assert.equal(beforeReplace.status, 200);
   const oldPreview = Buffer.from(await beforeReplace.arrayBuffer());
   const replaced = await fetch(`${base}/uploads/${keyB}`, {
@@ -208,7 +208,7 @@ test('ファイル削除と置き換えの後は古いプレビューを返さ�
   });
   assert.equal(replaced.status, 200, await replaced.clone().text());
   await replaced.arrayBuffer();
-  const afterReplace = await fetch(previewUrl(keyB));
+  const afterReplace = await fetch(previewUrl(keyB), { headers });
   assert.equal(afterReplace.status, 200);
   const newPreview = Buffer.from(await afterReplace.arrayBuffer());
   assert.equal(oldPreview.equals(newPreview), false);

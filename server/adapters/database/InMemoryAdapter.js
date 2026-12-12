@@ -7075,6 +7075,38 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return [...keys];
 	}
 
+	async findAttachmentReferences(storageKey) {
+		const key = String(storageKey || '');
+		if (!key) return { posts: [], groupDms: [] };
+		const posts = [];
+		for (const post of this.posts.values()) {
+			if (!Array.isArray(post?.attachments)) continue;
+			if (!post.attachments.some((attachment) => attachment
+				&& (attachment.key === key || attachment.id === key))) continue;
+			posts.push(post);
+			if (posts.length >= 10) break;
+		}
+		const groupDms = [];
+		for (const dm of this.groupDms.values()) {
+			const messages = Array.isArray(dm?.post) ? dm.post : [];
+			const hit = messages.some((message) => Array.isArray(message?.attachments)
+				&& message.attachments.some((attachment) => attachment
+					&& (attachment.key === key || attachment.id === key)));
+			if (!hit) continue;
+			groupDms.push({
+				id: dm.id,
+				member: (dm.member || []).map(Number),
+				accepted: Array.isArray(dm.accepted)
+					? dm.accepted.map(Number)
+					: (Array.isArray(dm.unread?._accepted)
+						? dm.unread._accepted.map(Number)
+						: (dm.member || []).map(Number)),
+			});
+			if (groupDms.length >= 10) break;
+		}
+		return { posts, groupDms };
+	}
+
 	async deleteAccount(userId) {
 		const normalizedUserId = Number(userId);
 		const user = this.users.get(normalizedUserId);
