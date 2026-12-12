@@ -1872,12 +1872,20 @@ router.get({
 	}
 });
 
+// 実行時に表示できる現行行を返す。表示できなくなっていたら null。
+// 反応のキュー実行時に、受付時の判定を使い回さないための再判定。
+async function getViewablePostForReaction(db, postId, userId, knownViewer) {
+	const freshPost = await db.getPostById(postId);
+	if (!freshPost) return null;
+	if (!(await canViewPost(db, freshPost, userId, null, null, knownViewer || null))) return null;
+	return freshPost;
+}
+
 router.post({
 	path: '/:id/like',
 	summary: '投稿へのいいね',
 	auth: 'required',
-}, requireAuth, postWriteLimiter, async (req, res) => {
-	const db = getDbAdapter(req);
+}, requireAuth, postWriteLimiter, async (req, res) => {	const db = getDbAdapter(req);
 	const storage = getStorageAdapter(req);
 	const postService = new PostService({ dbAdapter: db, storageAdapter: storage });
 
@@ -1903,14 +1911,16 @@ router.post({
 			]);
 			const actionId = queue.enqueue('like', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
+				const freshPost = await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser);
+				if (!freshPost) return null;
 				const result = await postService.toggleLike(userId, postId);
 				publishPostMetricsEvent(req, postId, { like_count: result.count });
 				if (result.liked) {
-					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+					recordPostImpressionsInBackground(db, userId, 'reaction', [freshPost]);
 				}
-				if (result.liked && post.userId !== userId) {
+				if (result.liked && freshPost.userId !== userId) {
 					await createNotificationIfAllowed(db, {
-						userId: post.userId,
+						userId: freshPost.userId,
 						type: 'like',
 						fromUserId: userId,
 						target: { kind: 'post', id: postId },
@@ -1992,10 +2002,12 @@ router.post({
 			]);
 			const actionId = queue.enqueue('star', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
+				const freshPost = await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser);
+				if (!freshPost) return null;
 				const result = await postService.toggleStar(userId, postId);
 				publishPostMetricsEvent(req, postId, { star_count: result.count });
 				if (result.starred) {
-					recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
+					recordPostImpressionsInBackground(db, userId, 'reaction', [freshPost]);
 				}
 				return result;
 			}, req.trustPolicy);
@@ -2430,6 +2442,7 @@ router.post({
 			if (queue) {
 				const actionId = queue.enqueue('dislike', async () => {
 					await assertAuthenticatedUserAccess(req, db, ['write', 'posts']);
+					if (!(await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser))) return null;
 					const result = await db.dislikePost(userId, postId);
 					timelineCacheManager.invalidateViewerEntries(userId);
 					return result;
