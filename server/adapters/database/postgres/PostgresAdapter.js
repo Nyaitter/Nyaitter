@@ -13148,25 +13148,77 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async getCommonFollowIds(userId, otherUserId) {
-		const data = await this.getCommonFollowData(userId, otherUserId);
-		return data.commonIds;
+		const { rows } = await this.pool.query(
+			`SELECT f1.following_id FROM follows f1
+				JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = $2
+				WHERE f1.follower_id = $1`,
+			[Number(userId), Number(otherUserId)],
+		);
+		return rows.map((row) => Number(row.following_id)).filter(Number.isSafeInteger);
 	}
 
+	// 関連度判定は共通フォローの件数だけを使うため、ID列は返さない。
 	async getCommonFollowData(userId, otherUserId) {
 		const { rows } = await this.pool.query(
-			`SELECT COALESCE((SELECT array_agg(f1.following_id) FROM follows f1
+			`SELECT (SELECT COUNT(*)::int FROM follows f1
 				JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = $2
-				WHERE f1.follower_id = $1), '{}'::int[]) AS common_ids,
+				WHERE f1.follower_id = $1) AS common_count,
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS user_count,
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $2) AS author_count`,
 			[Number(userId), Number(otherUserId)],
 		);
 		const row = rows[0] || {};
 		return {
-			commonIds: (row.common_ids || []).map(Number).filter(Number.isSafeInteger),
+			commonCount: Number(row.common_count) || 0,
 			userCount: Number(row.user_count) || 0,
 			authorCount: Number(row.author_count) || 0,
 		};
+	}
+
+	// ノート著者全員分の関連度材料をまとめて取る。著者ごとの
+	// getCommonFollowData と getSharedGroupMembership の組と同じ値を返す。
+	// 大きな1クエリは計画だけで重いため、フォロー分と共有分を分けて並行に引く。
+	async getNoteRelevanceData(userId, authorIds) {
+		const uid = Number(userId);
+		const ids = [...new Set((authorIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+		const result = new Map();
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const chunk = ids.slice(offset, offset + 500);
+			const [followRows, sharedRows] = await Promise.all([
+				this.pool.query(
+					`SELECT a.author_id,
+						(SELECT COUNT(*)::int FROM follows f1
+							JOIN follows f2 ON f2.following_id = f1.following_id AND f2.follower_id = a.author_id
+							WHERE f1.follower_id = $1) AS common_count,
+						(SELECT COUNT(*)::int FROM follows WHERE follower_id = a.author_id) AS author_count,
+						(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS user_count
+					FROM unnest($2::int[]) AS a(author_id)`,
+					[uid, chunk],
+				).then(({ rows }) => rows),
+				this.pool.query(
+					`SELECT a.author_id,
+						(SELECT COUNT(*)::int FROM group_memberships gm
+							JOIN group_memberships vg ON vg.group_id = gm.group_id
+								AND vg.user_id = $1 AND vg.status = 'active'
+							WHERE gm.user_id = a.author_id AND gm.status = 'active')
+						+ (SELECT COUNT(*)::int FROM dm_channels WHERE participants @> ARRAY[$1::int, a.author_id])
+						+ (SELECT COUNT(*)::int FROM group_dms WHERE member @> ARRAY[$1::int, a.author_id]) AS shared_total
+					FROM unnest($2::int[]) AS a(author_id)`,
+					[uid, chunk],
+				).then(({ rows }) => rows),
+			]);
+			const sharedByAuthor = new Map(sharedRows.map((row) => [Number(row.author_id), Number(row.shared_total) || 0]));
+			for (const row of followRows) {
+				const authorId = Number(row.author_id);
+				result.set(authorId, {
+					commonCount: Number(row.common_count) || 0,
+					userCount: Number(row.user_count) || 0,
+					authorCount: Number(row.author_count) || 0,
+					sharedTotal: sharedByAuthor.get(authorId) || 0,
+				});
+			}
+		}
+		return result;
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {

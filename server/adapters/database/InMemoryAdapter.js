@@ -7711,7 +7711,29 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async getCommonFollowData(userId, otherUserId) {
 		const a = new Set([...(this.followingIdsByUser.get(Number(userId)) || [])].map(Number));
 		const b = new Set([...(this.followingIdsByUser.get(Number(otherUserId)) || [])].map(Number));
-		return { commonIds: [...a].filter((id) => b.has(id)), userCount: a.size, authorCount: b.size };
+		const commonIds = [...a].filter((id) => b.has(id));
+		return { commonIds, commonCount: commonIds.length, userCount: a.size, authorCount: b.size };
+	}
+
+	async getNoteRelevanceData(userId, authorIds) {
+		const uid = Number(userId);
+		const viewerFollows = new Set([...(this.followingIdsByUser.get(uid) || [])].map(Number));
+		const result = new Map();
+		for (const authorId of authorIds || []) {
+			const aid = Number(authorId);
+			if (!Number.isSafeInteger(aid) || aid <= 0 || result.has(aid)) continue;
+			const authorFollows = new Set([...(this.followingIdsByUser.get(aid) || [])].map(Number));
+			let commonCount = 0;
+			for (const id of viewerFollows) if (authorFollows.has(id)) commonCount++;
+			const shared = await this.getSharedGroupMembership(uid, aid);
+			result.set(aid, {
+				commonCount,
+				userCount: viewerFollows.size,
+				authorCount: authorFollows.size,
+				sharedTotal: Number(shared.total) || 0,
+			});
+		}
+		return result;
 	}
 
 	async updateNoteDistribution(noteId, userId, fields = {}) {
