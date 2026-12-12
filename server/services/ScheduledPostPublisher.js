@@ -61,7 +61,7 @@ async function assertScheduledPostPublishable(db, post) {
       } else {
         const visited = new Set([Number(replyTarget.id)]);
         let current = replyTarget;
-        while (current && (current.replyTo || current.reply_to)) {
+        while (current && visited.size <= 20 && (current.replyTo || current.reply_to)) {
           const parentId = Number(current.replyTo || current.reply_to);
           if (!Number.isInteger(parentId) || visited.has(parentId)) break;
           visited.add(parentId);

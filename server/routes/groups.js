@@ -633,6 +633,9 @@ router.patch({
       return res.status(400).json({ error: '更新内容が正しくありません。' });
     }
     const updated = await getDb(req).updateGroup(group.id, fields);
+    if (fields.visibility !== undefined && fields.visibility !== (group.visibility || 'open')) {
+      revalidateGroupPostSubscriptions(req, group.id);
+    }
     clearUserBriefCache();
     res.json({ group: groupPayload(updated) });
     });
