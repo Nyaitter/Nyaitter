@@ -453,11 +453,17 @@ function sendPrivateProfileSection(res, section) {
 	});
 }
 
+// 既定アイコンはクライアント側の素材のため、API の相対パスではなく
+// フロントの公開 URL で返す。API の配信元には置いていない。
+function redirectToDefaultIcon(req, res) {
+	return res.redirect(302, `${getFrontendUrl(req)}/emoji/neko.svg`);
+}
+
 async function handleUserIcon(req, res) {
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 	if (!Number.isInteger(userId) || userId <= 0) {
-		return res.redirect(302, '/emoji/neko.svg');
+		return redirectToDefaultIcon(req, res);
 	}
 
 	try {
@@ -471,7 +477,7 @@ async function handleUserIcon(req, res) {
 			// 配信も公開URLへのリダイレクトも、本人のファイルの場合だけ行う。
 			if (!/^(?:https?:)?\/\//i.test(iconData) && !iconData.startsWith('/')) {
 				if (!isOwnedIconKey(iconData, userId)) {
-					return res.redirect(302, '/emoji/neko.svg');
+					return redirectToDefaultIcon(req, res);
 				}
 				if (await sendStoredIcon(req, res, iconData)) return;
 				const storage = getStorageAdapter(req);
@@ -489,7 +495,7 @@ async function handleUserIcon(req, res) {
 				// ユーザーファイルの公開URLを設定していない場合でも、Push通知が
 				// このAPIを読み込めるよう、保存済み画像を直接返す。
 				if (await sendStoredIcon(req, res, iconData)) return;
-				return res.redirect(302, '/emoji/neko.svg');
+				return redirectToDefaultIcon(req, res);
 			}
 
 			// 相対パスは自分のユーザーファイルへのものだけをリダイレクトする。
@@ -503,7 +509,7 @@ async function handleUserIcon(req, res) {
 					}
 				}
 				if (owned) return res.redirect(302, iconData);
-				return res.redirect(302, '/emoji/neko.svg');
+				return redirectToDefaultIcon(req, res);
 			}
 
 			// 許可済みScratch CDNのURLだけをリダイレクトする。
@@ -511,13 +517,13 @@ async function handleUserIcon(req, res) {
 			if (isAllowedIconRedirectUrl(iconData)) {
 				return res.redirect(302, iconData);
 			}
-			return res.redirect(302, '/emoji/neko.svg');
+			return redirectToDefaultIcon(req, res);
 		}
 	} catch (err) {
 		console.error('[users] icon route error:', err);
 	}
 
-	return res.redirect(302, '/emoji/neko.svg');
+	return redirectToDefaultIcon(req, res);
 }
 
 async function getAllActiveUserGroups(db, userId) {

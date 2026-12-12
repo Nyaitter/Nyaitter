@@ -174,9 +174,11 @@ class PushNotificationService {
         return;
       }
 
-      // 同じブラウザーセッションがWebSocketで接続中なら、画面内のリアルタイム通知で
-      // 受信できるため、その購読へのWeb Pushは送らない。他セッションの購読は維持する。
-      if (this.realtime?.hasActiveSession?.(userId, subscription.sessionToken)) {
+      // 本人のセッションがWebSocketで接続中なら、画面内のリアルタイム通知で
+      // 受信できるため、Web Pushは送らない。購読に残るセッションは再ログインで
+      // 変わるため、購読ごとの照合ではなく接続中のセッションで判定する。
+      if (this._hasActiveSessionConnection(userId)) {
+        console.debug('[push] suppressed: active realtime session userId=' + userId);
         result.skipped += 1;
         return;
       }
@@ -184,6 +186,7 @@ class PushNotificationService {
       // 送信先ホストの解決先が公開アドレスでない購読には送らない。
       const agent = await this.resolveEndpointAgent(subscription.endpoint).catch(() => null);
       if (!agent) {
+        console.debug('[push] no agent for endpoint, skipping send userId=' + userId);
         result.skipped += 1;
         return;
       }
@@ -223,6 +226,16 @@ class PushNotificationService {
     }));
 
     return result;
+  }
+
+  // 本人のセッションが接続中かどうか。連携アプリや Bot の接続は含めない。
+  _hasActiveSessionConnection(userId) {
+    const realtime = this.realtime;
+    if (!realtime) return false;
+    if (typeof realtime.hasActiveSessionConnection === 'function') {
+      return realtime.hasActiveSessionConnection(userId);
+    }
+    return realtime.hasActiveConnection?.(userId) ?? false;
   }
 
   async _getSessionStatus(userId, sessionToken) {

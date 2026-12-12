@@ -46,7 +46,7 @@ function makeService({
       vapidPublicKey: 'public-key',
       vapidPrivateKey: 'private-key',
     },
-    realtime: { hasActiveSession: () => activeSession },
+    realtime: { hasActiveSessionConnection: () => activeSession },
     resolveEndpointAgent,
   });
 }
@@ -125,6 +125,103 @@ test('push is skipped for the session that is connected', async () => {
   assert.equal(result.delivered, 0);
   assert.equal(result.skipped, 1);
   assert.equal(sent.length, 0);
+});
+
+test('notification push is skipped while another session is connected', async () => {
+  sent.length = 0;
+  const ConnectionManager = require('./realtime/ConnectionManager');
+  const realtime = new ConnectionManager();
+  const socket = {
+    readyState: 1,
+    isAlive: true,
+    on() {},
+    send() {},
+    close() {},
+    terminate() {},
+  };
+  realtime.register(10, socket, 'session-hash-live', { tokenType: 'session' });
+  const service = new PushNotificationService({
+    dbAdapter: {
+      async getPushSubscriptions() {
+        return [{
+          endpoint: 'https://push.example.com/sub-1',
+          keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
+          // 購読に残るセッションは再ログイン後の接続とは別物になる。
+          sessionToken: 'session-hash-stale',
+        }];
+      },
+      async getSessionByToken() {
+        return { userId: 10 };
+      },
+      async deletePushSubscription() {},
+    },
+    pushConfig: {
+      vapidSubject: 'mailto:test@example.com',
+      vapidPublicKey: 'public-key',
+      vapidPrivateKey: 'private-key',
+    },
+    realtime,
+    resolveEndpointAgent: async () => ({}),
+  });
+  try {
+    const result = await service.sendNotificationToUser(10, {
+      id: 7,
+      type: 'like',
+      from: { id: 20, name: '送信者' },
+      target: { kind: 'post', id: 5 },
+    });
+    assert.equal(result.delivered, 0);
+    assert.equal(result.skipped, 1);
+    assert.equal(sent.length, 0);
+  } finally {
+    realtime.unregister(10, socket);
+  }
+});
+
+test('notification push resumes after the session disconnects', async () => {
+  sent.length = 0;
+  const ConnectionManager = require('./realtime/ConnectionManager');
+  const realtime = new ConnectionManager();
+  const socket = {
+    readyState: 1,
+    isAlive: true,
+    on() {},
+    send() {},
+    close() {},
+    terminate() {},
+  };
+  realtime.register(10, socket, 'session-hash-live', { tokenType: 'session' });
+  realtime.unregister(10, socket);
+  const service = new PushNotificationService({
+    dbAdapter: {
+      async getPushSubscriptions() {
+        return [{
+          endpoint: 'https://push.example.com/sub-1',
+          keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
+          sessionToken: 'session-hash-stale',
+        }];
+      },
+      async getSessionByToken() {
+        return { userId: 10 };
+      },
+      async deletePushSubscription() {},
+    },
+    pushConfig: {
+      vapidSubject: 'mailto:test@example.com',
+      vapidPublicKey: 'public-key',
+      vapidPrivateKey: 'private-key',
+    },
+    realtime,
+    resolveEndpointAgent: async () => ({}),
+  });
+  const result = await service.sendNotificationToUser(10, {
+    id: 7,
+    type: 'like',
+    from: { id: 20, name: '送信者' },
+    target: { kind: 'post', id: 5 },
+  });
+  assert.equal(result.delivered, 1);
+  assert.equal(sent.length, 1);
 });
 
 test('notification push still builds its payload after the shared fan-out refactor', async () => {
