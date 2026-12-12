@@ -493,6 +493,10 @@ function validatedDmAttachments(message, userId) {
 			if (attachment.e2e !== undefined) {
 				throw new Error('Invalid encrypted attachment');
 			}
+			if (attachment.key !== undefined
+				&& (typeof attachment.key !== 'string' || !isOwnedDmAttachmentKey(attachment.key, userId))) {
+				throw new Error('Attachment does not belong to the current user');
+			}
 			// 投稿と同じ検証を通す。本文データは保存前にストレージへ移すため、
 			// ここでは必要な項目だけにそろえる。
 			decodeBase64File(attachment.data);

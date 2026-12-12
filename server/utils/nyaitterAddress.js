@@ -19,7 +19,8 @@ function normalizePublicUrl(value) {
 
   try {
     const parsed = new URL(value.trim());
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password
+      || !isSafeHost(parsed.host)) {
       return null;
     }
     // 任意の配信ベース（サブパス）配下でも成立するようパス接頭辞を保持する。
@@ -33,10 +34,11 @@ function normalizePublicUrl(value) {
 
 function isSafeHost(host) {
   if (typeof host !== 'string' || host.length === 0 || host.length > 255) return false;
-  if (/\s|[\\/@?#]/.test(host)) return false;
+  const match = /^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?)(?::(\d{1,5}))?$/.exec(host);
+  if (!match) return false;
+  if (match[1] !== undefined && (Number(match[1]) < 1 || Number(match[1]) > 65535)) return false;
   try {
-    const parsed = new URL(`http://${host}`);
-    return parsed.hostname === host.split(':')[0] || host.startsWith('[');
+    return new URL(`http://${host}`).host.toLowerCase() === host.toLowerCase();
   } catch (_) {
     return false;
   }

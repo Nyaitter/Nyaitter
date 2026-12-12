@@ -6909,6 +6909,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (scanned > 500) break;
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
+			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			const author = this.users.get(Number(post.userId ?? post.user_id));
+			if (author?.shadow || author?.settings?.lock) continue;
 			const createdAtTime = new Date(post.createdAt || post.created_at || 0).getTime();
 			if (createdAtTime && createdAtTime < threeDaysAgo) continue;
 			rows.push({
@@ -6955,7 +6958,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(post.userId) !== Number(userId)) continue;
 			for (const attachment of Array.isArray(post.attachments) ? post.attachments : []) {
 				const key = attachment?.key || attachment?.id;
-				if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
+				if (typeof key === 'string' && key.startsWith(`attachments/${Number(userId)}/`)) keys.add(key);
 			}
 		}
 		return [...keys];

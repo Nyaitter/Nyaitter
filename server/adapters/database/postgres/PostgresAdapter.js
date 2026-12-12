@@ -2581,7 +2581,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const attachments = Array.isArray(row.attachments) ? row.attachments : parseJsonSafe(row.attachments, []);
 			for (const attachment of attachments) {
 				const key = attachment?.key || attachment?.id;
-				if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
+				if (typeof key === 'string' && key.startsWith(`attachments/${Number(userId)}/`)) keys.add(key);
 			}
 		}
 		return [...keys];
@@ -8800,6 +8800,15 @@ class PostgresAdapter extends DatabaseAdapter {
 				tags
 			 FROM posts
 			 WHERE group_id IS NULL
+			   AND NOT COALESCE(lock, false)
+			   AND NOT COALESCE(mask, false)
+			   AND scheduled_at IS NULL
+			   AND NOT EXISTS (
+				 SELECT 1 FROM users
+				 WHERE users.id = posts.user_id
+				   AND (COALESCE(users.shadow, false)
+					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
+			   )
 			   AND created_at >= NOW() - INTERVAL '3 days'
 			 ORDER BY created_at DESC
 			 LIMIT 500`,

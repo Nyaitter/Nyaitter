@@ -75,14 +75,18 @@ function isSupportedImage(contentType) {
 
 function inferContentType(params) {
   const normalized = normalizeContentType(params?.contentType);
+  const keyExt = path.extname(String(params?.key || params?.id || '')).toLowerCase();
+  const ext = keyExt || path.extname(String(params?.originalFileName || params?.fileName || '')).toLowerCase();
+  let extMime = null;
+  for (const [mime, extension] of CONTENT_TYPE_EXTENSIONS.entries()) {
+    if (extension === ext) { extMime = mime; break; }
+  }
+  // 画像の拡張子を持つ保存先へは、申告が違っても画像として検証して保存する。
+  if (extMime && isSupportedImage(extMime) && !isSupportedImage(normalized)) return extMime;
   if (normalized && normalized !== 'application/octet-stream' && normalized !== 'binary/octet-stream') {
     return normalized;
   }
-  const ext = path.extname(String(params?.originalFileName || params?.fileName || '')).toLowerCase();
-  for (const [mime, extension] of CONTENT_TYPE_EXTENSIONS.entries()) {
-    if (extension === ext) return mime;
-  }
-  return normalized || 'application/octet-stream';
+  return extMime || normalized || 'application/octet-stream';
 }
 
 async function readFileToBuffer(file, maxBytes) {

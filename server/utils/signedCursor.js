@@ -42,4 +42,38 @@ function decodeSignedCursor(prefixes, rawCursor) {
   }
 }
 
-module.exports = { encodeSignedCursor, decodeSignedCursor };
+// 中身を読ませない再開カーソル。候補の位置だけを暗号化して渡す。
+const opaqueKey = crypto.createHash('sha256').update(cursorSecret).digest();
+
+function encodeOpaqueCursor(prefix, state) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', opaqueKey, iv);
+  cipher.setAAD(Buffer.from(prefix));
+  const body = Buffer.concat([cipher.update(JSON.stringify(state), 'utf8'), cipher.final()]);
+  return `${prefix}${Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url')}`;
+}
+
+function decodeOpaqueCursor(prefix, rawCursor) {
+  if (typeof rawCursor !== 'string' || rawCursor.length > MAX_CURSOR_LENGTH
+    || !rawCursor.startsWith(prefix)) return null;
+  try {
+    const raw = Buffer.from(rawCursor.slice(prefix.length), 'base64url');
+    if (raw.length <= 28) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', opaqueKey, raw.subarray(0, 12));
+    decipher.setAAD(Buffer.from(prefix));
+    decipher.setAuthTag(raw.subarray(12, 28));
+    const parsed = JSON.parse(Buffer.concat([
+      decipher.update(raw.subarray(28)), decipher.final(),
+    ]).toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+module.exports = {
+  encodeSignedCursor,
+  decodeSignedCursor,
+  encodeOpaqueCursor,
+  decodeOpaqueCursor,
+};

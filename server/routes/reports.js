@@ -156,6 +156,9 @@ router.post({
       report: serializeReportBrief(report, req.user.id),
     });
   } catch (error) {
+    if (error.statusCode && error.statusCode < 500) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     console.error('[reports] create error:', error);
     return res.status(500).json({ error: '通報を送信できませんでした' });
   }

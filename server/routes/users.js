@@ -1959,6 +1959,7 @@ async function updateOwnProfile(req, res) {
 			}
 		}
 		if (settings !== undefined && Boolean(updated.settings?.lock) && !previousLock) {
+			timelineCacheManager.invalidateAuthorEntries(userId);
 			revalidateAuthorPostSubscriptions(req, [userId]);
 		}
 		timelineCacheManager.updatePostAuthor(userId, {

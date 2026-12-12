@@ -10,6 +10,7 @@ const {
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const {
+  isOwnedAttachmentKey,
   normalizeContentType,
 } = require('../adapters/storage/safeStoragePath');
 const {
@@ -111,8 +112,9 @@ function getAttachmentStorageKeys(attachments) {
     .filter((key) => typeof key === 'string' && key.length > 0))];
 }
 
-async function deleteStoredAttachments(storage, attachments, context) {
-  const keys = getAttachmentStorageKeys(attachments);
+async function deleteStoredAttachments(storage, attachments, context, authorId) {
+  const keys = getAttachmentStorageKeys(attachments)
+    .filter((key) => isOwnedAttachmentKey(key, authorId));
   if (keys.length === 0 || !storage) return;
   try {
     if (typeof storage.deleteMany === 'function') {
@@ -721,7 +723,7 @@ async function processCreatePostAction(context, payload) {
     notificationTasks.push(createNotificationsIfAllowed(context.db, notificationDataList));
   }
 
-  timelineCacheManager.onPostCreated(post);
+  timelineCacheManager.onPostCreated(post, postingUser);
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
   publishNewPostReply(context, post);
@@ -777,6 +779,7 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
     context.storage,
     postToDelete.attachments,
     admin ? 'admin post deletion' : 'post deletion',
+    postToDelete.userId ?? postToDelete.user_id,
   );
 }
 

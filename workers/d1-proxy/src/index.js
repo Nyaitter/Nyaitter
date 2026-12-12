@@ -2473,7 +2473,7 @@ export default {
 						for (const row of results || []) {
 							for (const attachment of parseJsonSafe(row.attachments, [])) {
 								const key = attachment?.id || attachment?.key;
-								if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
+								if (typeof key === 'string' && key.startsWith(`attachments/${userId}/`)) keys.add(key);
 							}
 						}
 						return json([...keys]);
@@ -5480,7 +5480,19 @@ export default {
 				const type = String(url.searchParams.get('type') || '').trim().toLowerCase();
 				const isSummary = url.searchParams.get('summary') === 'true' || url.searchParams.get('detailed') === 'true';
 				const { results } = await db.prepare(
-					"SELECT user_id, content, tags FROM posts WHERE group_id IS NULL AND created_at >= datetime('now', '-3 days') ORDER BY created_at DESC LIMIT 500"
+					`SELECT user_id, content, tags FROM posts
+					 WHERE group_id IS NULL
+					   AND COALESCE(lock, 0) = 0
+					   AND COALESCE(mask, 0) = 0
+					   AND scheduled_at IS NULL
+					   AND NOT EXISTS (
+						 SELECT 1 FROM users
+						 WHERE users.id = posts.user_id
+						   AND (COALESCE(users.shadow, 0) != 0
+							 OR COALESCE(CASE WHEN json_valid(users.settings) THEN json_extract(users.settings, '$.lock') END, 0) NOT IN (0, 'false'))
+					   )
+					   AND created_at >= datetime('now', '-3 days')
+					 ORDER BY created_at DESC LIMIT 500`
 				).all();
 				const hashtagUsers = new Map();
 				const hashtagForms = new Map();

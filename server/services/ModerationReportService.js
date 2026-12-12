@@ -171,11 +171,13 @@ class ModerationReportService {
       // 見られないポストは、存在しないポストと同じ扱いにする。
       // 公開ポストは作者にブロックされていても報告できる。
       const post = await this.db.getPostById(id);
-      if (!post && !existing) throw new Error('報告対象のポストが見つかりません');
+      if (!post && !existing) {
+        throw Object.assign(new Error('報告対象のポストが見つかりません'), { statusCode: 404 });
+      }
       if (post
         && !await canViewPost(this.db, post, reporterId)
         && !await canViewPost(this.db, post, null)) {
-        throw new Error('報告対象のポストが見つかりません');
+        throw Object.assign(new Error('報告対象のポストが見つかりません'), { statusCode: 404 });
       }
     }
     if (existing) {
@@ -559,9 +561,25 @@ class ModerationReportService {
 
     if (targetKind === 'post') {
       const post = await this.db.getPostById(targetId);
-      if (!post) throw new Error('報告対象のポストが見つかりません');
+      if (!post) {
+        throw Object.assign(new Error('報告対象のポストが見つかりません'), { statusCode: 404 });
+      }
       const authorId = Number(post.userId ?? post.user_id);
       if (authorId === Number(reporterUserId)) throw new Error('自分のポストは報告できません');
+      // スナップショットを作る人が見られないポストは取り込まない。
+      // 公開ポストの報告とサイト管理者の直接対応は除く。
+      if (Number(reporterUserId) > 0
+        && !await canViewPost(this.db, post, Number(reporterUserId))) {
+        const groupId = post.groupId ?? post.group_id ?? null;
+        let allowed = !groupId && await canViewPost(this.db, post, null);
+        if (!allowed && !groupId) {
+          const requester = await this.db.getUserById(Number(reporterUserId)).catch(() => null);
+          allowed = Boolean(requester && (requester.role === 'admin' || requester.admin));
+        }
+        if (!allowed) {
+          throw Object.assign(new Error('報告対象のポストが見つかりません'), { statusCode: 404 });
+        }
+      }
       const author = await this.db.getUserById(authorId);
       return {
         subjectUser: snapshotUser(author),
@@ -753,7 +771,40 @@ class ModerationReportService {
       }
       if (moderatorIds !== null) {
         groupModerator = true;
-        selected = await this._chooseGroupModerator(moderatorIds, excluded, groupCache?.countsByAdmin || null);
+        const snapshotPost = report.targetSnapshot?.post || {};
+        const postId = Number(snapshotPost.id || report.targetId);
+        const livePost = Number.isSafeInteger(postId) && postId > 0
+          ? await this.db.getPostById(postId).catch(() => null)
+          : null;
+        const postForView = livePost || {
+          id: postId,
+          userId: snapshotPost.userId ?? snapshotPost.userid,
+          groupId,
+          lock: Boolean(snapshotPost.lock),
+          scheduled_at: snapshotPost.scheduled_at ?? null,
+        };
+        const conflictIds = new Set([
+          Number(snapshotPost.userId ?? snapshotPost.userid),
+          ...reportEntriesOf(report).map((entry) => Number(entry.reporter_id)),
+        ]);
+        const eligibleIds = [];
+        if (groupCache && !groupCache.viewableByKey) groupCache.viewableByKey = new Map();
+        for (const moderatorId of moderatorIds) {
+          if (conflictIds.has(Number(moderatorId)) || excluded.includes(Number(moderatorId))) continue;
+          const viewKey = [
+            groupId,
+            Number(postForView.userId ?? postForView.user_id),
+            postForView.scheduledAt ?? postForView.scheduled_at ? 1 : 0,
+            Number(moderatorId),
+          ].join(':');
+          let viewable = groupCache?.viewableByKey.get(viewKey);
+          if (viewable === undefined) {
+            viewable = await canViewPost(this.db, postForView, Number(moderatorId));
+            groupCache?.viewableByKey.set(viewKey, viewable);
+          }
+          if (viewable) eligibleIds.push(moderatorId);
+        }
+        selected = await this._chooseGroupModerator(eligibleIds, excluded, groupCache?.countsByAdmin || null);
       }
     }
     if (!selected && !groupModerator) {
@@ -967,7 +1018,7 @@ class ModerationReportService {
       }
       if (post && await modLog.operation(this.db, 'admin', adminId, 'delete_post', 'post', postId, () => this.db.adminDeletePost(postId))) {
         await require('./ReputationService').cancelPostEvents(this.db,postId,notesToDelete);
-        await this._deletePostAttachments(post.attachments);
+        await this._deletePostAttachments(post.attachments, post.userId ?? post.user_id);
         require('../utils/TimelineCacheManager').onPostDeleted(postId);
         require('../utils/serialize').invalidateImmutablePostCache(postId);
         applied.deletePost = true;
@@ -1396,8 +1447,9 @@ class ModerationReportService {
     return resolved;
   }
 
-  async _deletePostAttachments(attachments) {
-    const keys = attachmentKeys(attachments);
+  async _deletePostAttachments(attachments, authorId) {
+    const prefix = `attachments/${Number(authorId)}/`;
+    const keys = attachmentKeys(attachments).filter((key) => key.startsWith(prefix));
     if (keys.length === 0 || !this.storage) return;
     try {
       if (typeof this.storage.deleteMany === 'function') {

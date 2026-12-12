@@ -141,8 +141,11 @@ const userFilesStaticOptions = {
     maxAge: '365d',
     etag: true,
     lastModified: true,
-    setHeaders: (res) => {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    setHeaders: (res, filePath) => {
+        const isReportEvidence = String(filePath || '').split(path.sep).includes('moderation-reports');
+        res.setHeader('Cache-Control', isReportEvidence
+            ? 'private, no-store'
+            : 'public, max-age=31536000, immutable');
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
     },
