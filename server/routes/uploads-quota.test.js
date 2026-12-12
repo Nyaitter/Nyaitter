@@ -99,3 +99,24 @@ test('PUT 直接アップロードが容量上限を超えたら 413 を返す',
   assert.equal(res.status, 413, await res.text());
   assert.equal(inner.stored.size, 0);
 });
+
+test('画像の正規化が満杯のとき 73 件目は 503 で即座に断られる', async () => {
+  const inner = fakeInner(0);
+  const storage = new ImageNormalizingStorageAdapter(inner, {}, { userQuotaMB: 4096 });
+  // 1x1 の PNG。同期ループで 73 件を投げると、ゲートの 8 実行枠と
+  // 64 件の待ち行列が埋まる前に解放されることはない。
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const jobs = Array.from({ length: 73 }, (_, i) => storage.upload({
+    file: png, contentType: 'image/png', fileName: 'tiny.png',
+    folder: 'attachments/1', key: `attachments/1/tiny-${i}.png`,
+  }));
+  const results = await Promise.allSettled(jobs);
+  const rejected = results.filter((r) => r.status === 'rejected');
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].reason.statusCode, 503);
+  assert.equal(rejected[0].reason.code, 'IMAGE_GENERATION_BUSY');
+  assert.equal(results.filter((r) => r.status === 'fulfilled').length, 72);
+});

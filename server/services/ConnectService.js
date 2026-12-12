@@ -79,6 +79,16 @@ async function requireConnectHost(db, instance, userId) {
     error.statusCode = 403;
     throw error;
   }
+  // hostId が残っていても、退出して参加者行がないホストはホスト権限を使えない。
+  // 参加者行の削除は退出・グループ離脱の両方で行われるため、ここでの確認で両方を覆う。
+  const participant = typeof db?.getConnectParticipant === 'function'
+    ? await db.getConnectParticipant(instance.id, userId)
+    : null;
+  if (!participant || participant.role !== 'host') {
+    const error = new Error('インスタンスのホストではありません。');
+    error.statusCode = 403;
+    throw error;
+  }
   return instance;
 }
 

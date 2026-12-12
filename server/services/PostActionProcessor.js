@@ -33,10 +33,11 @@ const {
   recordPostImpressionsInBackground,
 } = require('./ImpressionService');
 const {
-  resolvePostingUser,
+  resolvePostingUserWithOrigin,
   assertPostingUserAccess,
   assertAuthenticatedUserAccess,
 } = require('./auth/PostAsUserService');
+const { normalizeScheduledOrigin } = require('../utils/scheduledPostOrigin');
 const {
   normalizeGroupId,
   requireGroupPermission,
@@ -130,6 +131,31 @@ async function deleteStoredAttachments(storage, attachments, context, authorId) 
   }
 }
 
+// 編集で外れた添付のうち、他の投稿から参照されていないものだけ実体を消す。
+// 参照確認が取れない場合は消さずに残す。
+async function deleteRemovedAttachments(context, previousAttachmentKeys, nextAttachments, authorId) {
+  const nextKeys = new Set(getAttachmentStorageKeys(nextAttachments));
+  const removedKeys = (Array.isArray(previousAttachmentKeys) ? previousAttachmentKeys : [])
+    .filter((key) => !nextKeys.has(key));
+  if (removedKeys.length === 0 || !context.storage) return;
+  if (typeof context.db?.getAccountAttachmentKeys !== 'function') return;
+  let remainingKeys;
+  try {
+    remainingKeys = new Set(await context.db.getAccountAttachmentKeys(authorId));
+  } catch (error) {
+    console.warn('[post-actions] Failed to check attachment references during post edit:', error.message);
+    return;
+  }
+  const orphanKeys = removedKeys.filter((key) => !remainingKeys.has(key));
+  if (orphanKeys.length === 0) return;
+  await deleteStoredAttachments(
+    context.storage,
+    orphanKeys.map((key) => ({ key })),
+    'post edit',
+    authorId,
+  );
+}
+
 async function notifyPostAction(context, { userId, type, fromUserId, postId }) {
   if (Number(userId) === Number(fromUserId)) return;
   await createNotificationIfAllowed(context.db, {
@@ -200,11 +226,11 @@ async function syncParentPostMetrics(context, post) {
   }
 }
 
-function publishNewPostReply(context, post) {
+async function publishNewPostReply(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   if (!replyTo || !context.realtime?.publishPostReply) return;
   try {
-    context.realtime.publishPostReply(replyTo, post);
+    await context.realtime.publishPostReply(replyTo, post, context.db);
   } catch (error) {
     console.warn('[post-actions] reply realtime delivery failed:', error.message);
   }
@@ -217,7 +243,7 @@ async function publishNewTimelinePost(context, post) {
   try {
     if (groupId) {
       if (context.realtime.publishPostToGroupStream) {
-        context.realtime.publishPostToGroupStream(groupId, post.userId, post);
+        await context.realtime.publishPostToGroupStream(groupId, post.userId, post, context.db);
       }
     } else {
       // タイムライン配信とおすすめ合図は独立しているため重ねる。
@@ -277,6 +303,27 @@ async function notifyGroupAnnouncement(context, group, post, knownMemberIds = nu
   await forEachActiveGroupMemberPage(context.db, group.id, notifyPage);
 }
 
+// 予約投稿の出所を残す。発行時に委譲が今も有効かを確認するため。
+// 連携アプリ・Bot の委譲と post_as_user の委譲は両方記録する。
+// post_as_user 分はアプリ等の委譲の中へ入れ、発行時に両方を検証する。
+function scheduledOriginFor(principal, payload) {
+  if (principal?.tokenType === 'app' && principal.appId && principal.appTokenHash) {
+    // 連携レコードは解除・再承認で作り直されるため、識別は
+    // レコードIDでなくアプリの識別子で行う。
+    return { kind: 'app', appId: String(principal.appId), appTokenHash: String(principal.appTokenHash) };
+  }
+  if (principal?.tokenType === 'bot' && principal.botTokenId != null) {
+    return { kind: 'bot', botTokenId: String(principal.botTokenId) };
+  }
+  return null;
+}
+
+function combineScheduledOrigins(appOrigin, postAsOrigin) {
+  if (!appOrigin) return postAsOrigin ?? null;
+  if (!postAsOrigin) return appOrigin;
+  return { ...appOrigin, postAsUser: postAsOrigin };
+}
+
 async function processCreatePostAction(context, payload) {
   const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
   const pollAttachments = attachments.filter((a) => a && a.type === 'poll');
@@ -284,10 +331,11 @@ async function processCreatePostAction(context, payload) {
   const features = ['write', 'posts'];
   if (pollAttachments.length > 0) features.push('polls');
   if (fileAttachments.length > 0) features.push('uploads');
+  const resolvedPostingUser = await resolvePostingUserWithOrigin(context.authRequest, context.db, payload.postAsUserId);
   const postingUser = await assertPostingUserAccess(
     context.authRequest,
     context.db,
-    await resolvePostingUser(context.authRequest, context.db, payload.postAsUserId),
+    resolvedPostingUser.user,
     features,
   );
   const userId = Number(postingUser.id);
@@ -544,6 +592,13 @@ async function processCreatePostAction(context, payload) {
     groupId,
     groupAnnouncement,
     scheduledAt,
+    // 委譲元は予約投稿だけに保存し、発行時に再検証する。即時公開分には残さない。
+    scheduledOrigin: scheduledAt
+      ? combineScheduledOrigins(
+        scheduledOriginFor(context.authRequest?.user, payload),
+        resolvedPostingUser.origin,
+      )
+      : null,
     replyControl,
     reply_control: replyControl,
     replyTo,
@@ -726,7 +781,7 @@ async function processCreatePostAction(context, payload) {
   timelineCacheManager.onPostCreated(post, postingUser);
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
-  publishNewPostReply(context, post);
+  await publishNewPostReply(context, post);
   void Promise.allSettled(notificationTasks).catch((err) => {
     console.warn('[post-actions] background notification delivery error:', err.message);
   });
@@ -752,16 +807,24 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   }
   const postToDelete = await context.db.getPostById(postId);
   if (!postToDelete) throw new Error('Post not found');
-  if (!admin && Number(postToDelete.userId) !== Number(userId)) {
-    const error = new Error('自分の投稿だけを削除できます。');
-    error.statusCode = 403;
-    throw error;
+  const effectiveOwnerId = Number(postToDelete.userId);
+  if (!admin && effectiveOwnerId !== Number(userId)) {
+    // 未公開の予約投稿は、委譲した本人も取り消せる。アプリ等と併用した
+    // post_as_user の委譲元は postAsUser の中に入っている。
+    const origin = normalizeScheduledOrigin(postToDelete.scheduledOrigin ?? postToDelete.scheduled_origin);
+    const isScheduled = Boolean(postToDelete.scheduledAt ?? postToDelete.scheduled_at);
+    const delegatorId = Number(origin?.byUserId ?? origin?.postAsUser?.byUserId);
+    if (!isScheduled || !origin || delegatorId !== Number(userId)) {
+      const error = new Error('自分の投稿だけを削除できます。');
+      error.statusCode = 403;
+      throw error;
+    }
   }
   const notesToDelete=await context.db.listNotesByPost(postId);
 
   const success = admin
     ? await require('./ModLogService').operation(context.db, 'admin', userId, 'delete_post', 'post', postId, () => context.db.adminDeletePost(postId), 'failure')
-    : await context.db.deletePost(postId, userId);
+    : await context.db.deletePost(postId, effectiveOwnerId);
   if (!success) {
     throw new Error(admin ? 'Post not found' : 'You do not have permission to delete this post');
   }
@@ -895,6 +958,9 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     updatePayload.replyControl = replyControl;
   }
 
+  // 更新は保存中の行を直接書き換える場合があるため、編集前の添付キーは
+  // ここで控えておく。
+  const previousAttachmentKeys = getAttachmentStorageKeys(post.attachments);
   let updated;
   try {
     updated = await context.db.updatePost(postId, updatePayload);
@@ -902,6 +968,8 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     await postService.deleteUploadedKeys(uploadedAttachmentKeys);
     throw error;
   }
+  // 編集で外れた添付は、他投稿からの参照が無いものだけ実体も消す。
+  await deleteRemovedAttachments(context, previousAttachmentKeys, finalAttachments, userId);
   if (keywordsDeferred) enqueueKeywordBackfill(context, postId);
   await require('./ReputationService').syncPostTrust(context.db,postId);
   invalidateImmutablePostCache(postId);

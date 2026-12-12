@@ -1,12 +1,5 @@
 const express = require('express');
 const crypto = require('crypto');
-const {
-  generateVerificationCode,
-  verifyPendingCode,
-  consumeVerificationCode,
-} = require('../utils/scratchVerifier');
-
-const { verifyScratchAccount } = require('../utils/scratchAccountVerifier');
 const { readResponseJson } = require('../utils/boundedResponse');
 const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
@@ -57,6 +50,10 @@ const {
 const { defaultRegistry: authProviderRegistry } = require('../services/auth/AuthProviderRegistry');
 const { AccountRecoveryService } = require('../services/auth/AccountRecoveryService');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
+const { createKeyedLock } = require('../utils/keyedLock');
+
+// 同じユーザーへの承認作成は、確認から作成まで直列化して重複を作らない。
+const runLoginApprovalSerialized = createKeyedLock();
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -279,18 +276,32 @@ async function beginProtectedLogin(req, res, user, provider = null) {
   const recovery = await getAccountRecoveryService(req).resumeActiveRecovery({ user, metadata });
   if (recovery) return { kind: 'recovery_waiting', ...recovery };
 
-  const pollToken = generateApprovalPollToken();
-  const approval = await db.createLoginApproval({
-    userId: user.id,
-    ipHash: metadata.ipHash,
-    ipMasked: metadata.ipMasked,
-    userAgent: metadata.userAgent,
-    authProvider: provider ? String(provider).toLowerCase() : null,
-    pollTokenHash: hashApprovalPollToken(pollToken),
-    expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+  // 同じユーザー・同じIPの保留中承認があれば再利用し、新しい通知を作らない。
+  // 確認から作成までを直列化し、並行ログインで重複承認ができないようにする。
+  // 再利用時はポーリング用トークンだけを回転させ、有効期限は延ばさない。
+  const created = await runLoginApprovalSerialized(String(user.id), async () => {
+    const pollToken = generateApprovalPollToken();
+    if (typeof db.getPendingLoginApproval === 'function'
+      && typeof db.rotateLoginApprovalPollToken === 'function') {
+      const existing = await db.getPendingLoginApproval(user.id, metadata.ipHash);
+      if (existing) {
+        const rotated = await db.rotateLoginApprovalPollToken(existing.id, hashApprovalPollToken(pollToken));
+        if (rotated) return { kind: 'approval_required', approval: rotated, pollToken, isNew: false };
+      }
+    }
+    const approval = await db.createLoginApproval({
+      userId: user.id,
+      ipHash: metadata.ipHash,
+      ipMasked: metadata.ipMasked,
+      userAgent: metadata.userAgent,
+      authProvider: provider ? String(provider).toLowerCase() : null,
+      pollTokenHash: hashApprovalPollToken(pollToken),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    });
+    return { kind: 'approval_required', approval, pollToken, isNew: true };
   });
-  await publishLoginApprovalNotification(req, user.id, approval);
-  return { kind: 'approval_required', approval, pollToken };
+  if (created.isNew) await publishLoginApprovalNotification(req, user.id, created.approval);
+  return { kind: created.kind, approval: created.approval, pollToken: created.pollToken };
 }
 
 function sendLoginResult(req, res, user, result, { external = false } = {}) {
@@ -579,6 +590,7 @@ router.post({
 }, async (req, res) => {
   try {
     const data = await authService.initiate('scratch', req, {
+      username: req.body?.username,
       turnstile_token: req.body?.turnstile_token,
     }, {
       config,
@@ -598,6 +610,7 @@ router.post({
   const db = getDbAdapter(req);
   try {
     const { user } = await authService.verifyAndResolveUser('scratch', req, {
+      username: req.body?.username,
       code: req.body?.code,
       session_token: req.body?.session_token,
       turnstile_token: req.body?.turnstile_token,
@@ -761,8 +774,30 @@ router.post({
     return res.status(400).json({ error: 'decision must be approve or deny' });
   }
   const db = getDbAdapter(req);
+  const current = await db.getLoginApproval(req.params.approvalId);
+  if (!current || Number(current.userId) !== Number(req.user.id)) {
+    return res.status(404).json({ error: 'ログイン承認依頼が見つかりません。' });
+  }
+  // 決着済みの依頼への再決定は成功として返さない。現在の状態を 409 で返す。
+  if (current.status !== 'pending') {
+    return res.status(409).json({
+      success: false,
+      error: 'この承認依頼は既に処理済みです。',
+      code: 'decision_already_settled',
+      approval: serializeLoginApprovalForOwner(current),
+    });
+  }
   const approval = await db.decideLoginApproval(req.user.id, req.params.approvalId, decision);
   if (!approval) return res.status(404).json({ error: 'ログイン承認依頼が見つかりません。' });
+  const expectedStatus = decision === 'approve' ? 'approved' : 'denied';
+  if (approval.status !== expectedStatus) {
+    return res.status(409).json({
+      success: false,
+      error: 'この承認依頼は既に処理済みです。',
+      code: 'decision_already_settled',
+      approval: serializeLoginApprovalForOwner(approval),
+    });
+  }
   if (approval.status === 'approved') {
     // 復旧をブロックしたIPを、古い承認操作から信頼済みに戻さない。
     if (typeof db.getBlockedLoginIp === 'function') {
@@ -973,8 +1008,28 @@ router.post({
     return res.status(400).json({ error: 'decision must be approve or deny' });
   }
   const db = getDbAdapter(req);
+  const current = await db.getDeviceLoginRequest(req.params.requestId);
+  if (!current) return res.status(404).json({ error: 'ログインリクエストが見つかりません。' });
+  // 決着済みの依頼への再決定は成功として返さない。現在の状態を 409 で返す。
+  if (current.status !== 'pending') {
+    return res.status(409).json({
+      success: false,
+      error: 'このログインリクエストは既に処理済みです。',
+      code: 'decision_already_settled',
+      request: serializeDeviceLoginRequest(current),
+    });
+  }
   const request = await db.decideDeviceLoginRequest(req.user.id, req.params.requestId, decision);
   if (!request) return res.status(404).json({ error: 'ログインリクエストが見つかりません。' });
+  const expectedStatus = decision === 'approve' ? 'approved' : 'denied';
+  if (request.status !== expectedStatus) {
+    return res.status(409).json({
+      success: false,
+      error: 'このログインリクエストは既に処理済みです。',
+      code: 'decision_already_settled',
+      request: serializeDeviceLoginRequest(request),
+    });
+  }
   if (request.status === 'approved') {
     if (typeof db.getBlockedLoginIp === 'function') {
       const blocked = await db.getBlockedLoginIp(req.user.id, request.ipHash);
@@ -1156,6 +1211,20 @@ router.post({
 
     await db.trustLoginIp(user.id, metadata);
     const session = await createAuthenticatedSession(req, res, user, metadata);
+    // 復旧の完了を所有者へ知らせる。開始時の通知だけでは新しい端末の
+    // ログインに気づけない。通知に失敗してもログイン自体は止めない。
+    // 所有者承認・待機期間経過のどちらも同じ消費経路を通る。
+    try {
+      await createNotificationIfAllowed(db, {
+        userId: user.id,
+        type: 'account_recovery_completed',
+        fromUserId: null,
+        target: { kind: 'route', value: `#account-recovery/${result.request.id}` },
+        message: 'アカウントアクセスの復旧が完了し、新しい端末でログインされました。心当たりがない場合は設定のセッション一覧を確認してください。',
+      });
+    } catch (error) {
+      console.warn('[auth] account recovery completion notification failed:', error.message);
+    }
     return res.json({
       success: true,
       expires_at: session.expiresAt,
@@ -1208,6 +1277,23 @@ router.post({
   }
   const decisionMetadata = getRequestLoginMetadata(req);
   const service = getAccountRecoveryService(req);
+  // 承認は待機中の依頼にだけ行える。決着済みへの再承認は 409 で現在の状態を返す。
+  // ブロックは承認済み（未消費）からも防御として行える設計のため、この判定の対象外とする。
+  if (decision === 'approve') {
+    const db = getDbAdapter(req);
+    const current = await db.getAccountRecoveryRequest(req.params.recoveryId);
+    if (!current || Number(current.userId) !== Number(req.user.id)) {
+      return res.status(404).json({ error: '復旧依頼が見つかりません。' });
+    }
+    if (current.status !== 'waiting') {
+      return res.status(409).json({
+        success: false,
+        error: 'この復旧依頼は既に処理済みです。',
+        code: 'decision_already_settled',
+        recovery: serializeAccountRecoveryForOwner(current, service, decisionMetadata.ipHash),
+      });
+    }
+  }
   try {
     const request = await service.decideRecovery({
       user: req.user,
@@ -1324,6 +1410,75 @@ router.post({
   }
   await db.trustLoginIp(req.user.id, metadata);
   return res.json({ success: true, ip_masked: metadata.ipMasked });
+});
+
+/**
+ * GET /server/auth/login-security/trusted-ips
+ * 信頼済みIPの一覧。セッションを失った後も信頼だけが残るため、一覧と解除の手段を置く。
+ */
+router.get({
+	path: '/login-security/trusted-ips',
+	summary: '信頼済みIP一覧の取得',
+	auth: 'session',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントでは信頼済みIPを管理できません。' });
+  }
+  const db = getDbAdapter(req);
+  if (typeof db.listTrustedLoginIps !== 'function') return res.json({ trusted_ips: [] });
+  const currentIpHash = getRequestLoginMetadata(req).ipHash;
+  const records = await db.listTrustedLoginIps(req.user.id);
+  res.set('Cache-Control', 'no-store');
+  return res.json({
+    trusted_ips: (records || []).map((record) => ({
+      ip_hash: record.ipHash,
+      ip_masked: record.ipMasked || '不明なIPアドレス',
+      created_at: record.createdAt || null,
+      last_used_at: record.lastUsedAt || null,
+      is_current_ip: Boolean(record.ipHash) && record.ipHash === currentIpHash,
+    })),
+  });
+});
+
+/**
+ * DELETE /server/auth/login-security/trusted-ips/:ipHash
+ * 指定したIPの信頼を解除し、そのIPのセッションも無効化する。
+ */
+router.delete({
+	path: '/login-security/trusted-ips/:ipHash',
+	summary: '信頼済みIPの個別解除',
+	auth: 'session',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントでは信頼済みIPを管理できません。' });
+  }
+  const ipHash = String(req.params.ipHash || '');
+  if (!/^[a-f0-9]{64}$/i.test(ipHash)) {
+    return res.status(400).json({ error: 'IPアドレスの識別子が無効です。' });
+  }
+  const db = getDbAdapter(req);
+  const trusted = typeof db.getTrustedLoginIp === 'function'
+    ? await db.getTrustedLoginIp(req.user.id, ipHash)
+    : null;
+  if (!trusted) return res.status(404).json({ error: '信頼済みIPが見つかりません。' });
+  const sessions = await db.getUserSessions(req.user.id);
+  const affectedTokens = (sessions || [])
+    .filter((session) => session.ipHash === ipHash)
+    .map((session) => session.token)
+    .filter((token) => typeof token === 'string' && token);
+  const revokedTrust = await db.revokeTrustedLoginIp(req.user.id, ipHash);
+  const invalidated = await db.invalidateSessionsByIp(req.user.id, ipHash);
+  SessionManager.notifySessionsInvalidated();
+  for (const affectedToken of affectedTokens) {
+    req.app.locals.realtime?.closeUserSession?.(req.user.id, affectedToken, 1012, 'Session revoked');
+  }
+  const currentToken = getCookieValue(req, 'nyaitter_session');
+  const activeRemoved = Boolean(currentToken && affectedTokens.includes(SessionManager.hashToken(currentToken)));
+  setRememberedAccountsCookie(res, readRememberedAccounts(req)
+    .filter((account) => !affectedTokens.includes(SessionManager.hashToken(account.token))));
+  if (activeRemoved) clearSessionCookie(res);
+  res.set('Cache-Control', 'no-store');
+  return res.json({ success: true, trust_revoked: revokedTrust, invalidated, active_removed: activeRemoved });
 });
 
 /**
@@ -1640,6 +1795,12 @@ router.post({
   const headerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
   const token = headerToken || cookieToken;
 
+  // 連携アプリや Bot のトークンでのログアウトは、セッションの無効化を行わない。
+  // 所有インポスターの全セッション失効などの副作用は、対話セッションの場合だけ行う。
+  if (req.user && req.user.tokenType !== 'session') {
+    return res.json({ message: 'Logged out successfully' });
+  }
+
   const sessionManager = new SessionManager({ dbAdapter: db });
 
   let imposterIds = new Set();
@@ -1659,7 +1820,11 @@ router.post({
   const accountsToInvalidate = [];
   for (const account of currentRemembered) {
     if (
-      account.token === cookieToken ||
+      // Cookie のセッションは、その持ち主が認証主体と一致するときだけ失効させる。
+      // Bearer が認証した本人と Cookie の持ち主が食い違うと、他人のセッションまで切れる。
+      // 認証主体がいない（Bearer が無効な）場合は、Cookie だけのログアウトとして扱う。
+      (account.token === cookieToken
+        && (req.user?.id == null || account.userId === req.user.id)) ||
       (req.user?.id && account.userId === req.user.id) ||
       imposterIds.has(account.userId)
     ) {

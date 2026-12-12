@@ -6,6 +6,7 @@ const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedW
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
+import { RoaringBitmap, HyperLogLog } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
 const { buildPostSearchSql } = postSearchQuery;
@@ -141,6 +142,29 @@ async function requireAuth(request, env) {
 		return false;
 	}
 	return secureTokenEqual(token, expected);
+}
+
+// 予約投稿の委譲元。server/utils/scheduledPostOrigin.js と同じ形にそろえる。
+function normalizeScheduledOrigin(value) {
+	if (typeof value === 'string') {
+		try {
+			return normalizeScheduledOrigin(JSON.parse(value));
+		} catch (_) {
+			return null;
+		}
+	}
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const byUserId = Number(value.byUserId ?? value.by_user_id);
+	if (!Number.isInteger(byUserId) || byUserId <= 0) return null;
+	const kind = String(value.kind || '');
+	if (!kind) return null;
+	const origin = { byUserId, kind };
+	if (!['remembered', 'imposter', 'app'].includes(kind)) return origin;
+	const sessionHash = value.sessionHash ?? value.session_hash;
+	if (typeof sessionHash === 'string' && sessionHash) origin.sessionHash = sessionHash;
+	const appId = value.appId ?? value.app_id;
+	if (typeof appId === 'string' && appId) origin.appId = appId;
+	return origin;
 }
 
 function parseJsonSafe(value, fallback = null) {
@@ -1171,6 +1195,7 @@ function normalizeSpaceMessageRow(row) {
 
 function normalizePostRow(row) {
 	if (!row) return null;
+	const scheduledOrigin = normalizeScheduledOrigin(row.scheduled_origin ?? row.scheduledOrigin);
 	return {
 		id: row.id,
 		userId: row.user_id,
@@ -1197,6 +1222,8 @@ function normalizePostRow(row) {
 		group_announcement: Boolean(row.group_announcement),
 		scheduledAt: row.scheduled_at ?? row.scheduledAt ?? null,
 		scheduled_at: row.scheduled_at ?? row.scheduledAt ?? null,
+		scheduledOrigin,
+		scheduled_origin: scheduledOrigin,
 		replyControl: row.reply_control ?? row.replyControl ?? 'everyone',
 		reply_control: row.reply_control ?? row.replyControl ?? 'everyone',
 		replyTo: row.reply_to || null,
@@ -4359,6 +4386,8 @@ export default {
 				const groupAnnouncement = postData.groupAnnouncement ?? postData.group_announcement ? 1 : 0;
 				const replyControl = String(postData.replyControl ?? postData.reply_control ?? 'everyone');
 				const scheduledAt = postData.scheduledAt ?? null;
+				const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
+				const scheduledOriginJson = scheduledOrigin ? JSON.stringify(scheduledOrigin) : null;
 				const now = postData.createdAt ? new Date(postData.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
 
@@ -4366,14 +4395,14 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion).run();
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
 					createdId = res.meta.last_row_id;
 				}
 
@@ -4501,20 +4530,14 @@ export default {
 							FROM posts JOIN requested ON requested.id = posts.reply_to
 							GROUP BY posts.reply_to
 						), impression_view_counts AS (
-							SELECT post_impressions.post_id, COUNT(*) AS count
-							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
-							WHERE post_impressions.kind = 'view'
-							GROUP BY post_impressions.post_id
+							SELECT post_rows.id AS post_id, COALESCE(post_rows.impression_view_count, 0) AS count
+							FROM posts post_rows JOIN requested ON requested.id = post_rows.id
 						), impression_reaction_counts AS (
-							SELECT post_impressions.post_id, COUNT(*) AS count
-							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
-							WHERE post_impressions.kind = 'reaction'
-							GROUP BY post_impressions.post_id
+							SELECT post_rows.id AS post_id, COALESCE(post_rows.impression_reaction_count, 0) AS count
+							FROM posts post_rows JOIN requested ON requested.id = post_rows.id
 						), impression_detail_counts AS (
-							SELECT post_impressions.post_id, COUNT(*) AS count
-							FROM post_impressions JOIN requested ON requested.id = post_impressions.post_id
-							WHERE post_impressions.kind = 'detail'
-							GROUP BY post_impressions.post_id
+							SELECT post_rows.id AS post_id, COALESCE(post_rows.impression_detail_count, 0) AS count
+							FROM posts post_rows JOIN requested ON requested.id = post_rows.id
 						)
 						SELECT requested.id AS post_id,
 							COALESCE(like_counts.count, 0) AS like_count,
@@ -4596,12 +4619,70 @@ export default {
 					|| !['view', 'reaction', 'detail'].includes(kind)) {
 					return json({ recorded: [] });
 				}
-				const statements = ids.map((postId) => db.prepare(
-					'INSERT OR IGNORE INTO post_impressions (post_id, user_id, kind) VALUES (?, ?, ?)',
-				).bind(postId, userId, kind));
-				const results = await db.batch(statements);
-				const recorded = ids.filter((_, index) => (results[index]?.meta?.changes || 0) > 0);
+				const recorded = [];
+				if (kind === 'view') {
+					const statements = ids.map((postId) => db.prepare(
+						'UPDATE posts SET impression_view_count = impression_view_count + 100 WHERE id = ?',
+					).bind(postId));
+					const results = await db.batch(statements);
+					ids.forEach((postId, index) => {
+						if ((results[index]?.meta?.changes || 0) > 0) recorded.push(postId);
+					});
+					return json({ recorded });
+				}
+				for (const postId of ids) {
+					const post = await db.prepare('SELECT 1 AS found FROM posts WHERE id = ? LIMIT 1').bind(postId).first();
+					if (!post) continue;
+					const sketch = await db.prepare(
+						'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = ? LIMIT 1',
+					).bind(postId).first();
+					const bitmap = RoaringBitmap.deserialize(sketch?.reaction_bitmap);
+					const hll = HyperLogLog.deserialize(sketch?.detail_hll);
+					if (kind === 'reaction') bitmap.add(userId);
+					else hll.add(userId);
+					const reactionCount = bitmap.cardinality();
+					const detailCount = Math.round(hll.estimate());
+					await db.batch([
+						db.prepare(
+							'UPDATE posts SET impression_reaction_count = ?, impression_detail_count = ? WHERE id = ?',
+						).bind(reactionCount, detailCount, postId),
+						db.prepare(
+							`INSERT INTO post_impression_sketches (post_id, reaction_bitmap, detail_hll)
+							 VALUES (?, ?, ?)
+							 ON CONFLICT(post_id) DO UPDATE
+							 SET reaction_bitmap = excluded.reaction_bitmap,
+							     detail_hll = excluded.detail_hll`,
+						).bind(postId, bitmap.serialize(), hll.serialize()),
+					]);
+					recorded.push(postId);
+				}
 				return json({ recorded });
+			}
+
+			if (method === 'POST' && pathname === '/posts/recent-views/record') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (!Number.isSafeInteger(userId) || userId <= 0 || ids.length === 0) {
+					return json({ recorded: [] });
+				}
+				await db.batch(ids.map((postId) => db.prepare(
+					`INSERT INTO user_recent_views (user_id, post_id, viewed_at)
+					 VALUES (?, ?, datetime('now'))
+					 ON CONFLICT(user_id, post_id) DO UPDATE SET viewed_at = excluded.viewed_at`,
+				).bind(userId, postId)));
+				await db.prepare(
+					`DELETE FROM user_recent_views
+					 WHERE user_id = ?
+					   AND post_id NOT IN (
+						 SELECT post_id FROM user_recent_views
+						 WHERE user_id = ?
+						 ORDER BY viewed_at DESC, post_id DESC
+						 LIMIT 1000
+					   )`,
+				).bind(userId, userId).run();
+				return json({ recorded: ids });
 			}
 
 			if (method === 'POST' && pathname === '/posts/reactions/batch') {
@@ -5014,7 +5095,7 @@ export default {
 							)
 						  )
 						ORDER BY ((shared_tags * 2 + shared_genres) * 2
-							+ (SELECT COUNT(*) FROM post_impressions WHERE post_id = p.id) / 3.0) DESC,
+							+ (p.impression_view_count + p.impression_reaction_count + p.impression_detail_count) / 3.0) DESC,
 							p.created_at DESC, p.id DESC
 						LIMIT ? OFFSET ?`
 					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, limit + 1, offset).all();
@@ -5327,7 +5408,7 @@ export default {
 						FROM posts p
 						WHERE p.reply_to = ?
 						ORDER BY ((shared_tags * 2 + shared_genres) * 2
-							+ (SELECT COUNT(*) FROM post_impressions WHERE post_id = p.id) / 3.0) DESC,
+							+ (p.impression_view_count + p.impression_reaction_count + p.impression_detail_count) / 3.0) DESC,
 							p.created_at DESC, p.id DESC
 						LIMIT ? OFFSET ?`
 					).bind(targetTagsJson, targetGenreIdsJson, parentPostId, limit + 1, offset).all();
@@ -5341,10 +5422,10 @@ export default {
 				}
 
 				if (popular) {
-					// 平均関与ユーザー数は post_impressions の行数 / 3 と単調なので、行数の降順で並べる。
+					// 平均関与ユーザー数は posts の関与カウンタの合計 / 3 と単調なので、合計の降順で並べる。
 					const { results } = await db.prepare(
 						`SELECT id, created_at FROM posts WHERE reply_to = ?
-						 ORDER BY (SELECT COUNT(*) FROM post_impressions WHERE post_id = posts.id) DESC, created_at DESC, id DESC
+						 ORDER BY (posts.impression_view_count + posts.impression_reaction_count + posts.impression_detail_count) / 3.0 DESC, created_at DESC, id DESC
 						 LIMIT ? OFFSET ?`
 					).bind(parentPostId, limit + 1, offset).all();
 					const rows = results || [];

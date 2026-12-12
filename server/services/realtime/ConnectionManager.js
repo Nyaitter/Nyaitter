@@ -4,6 +4,7 @@ const {
 const { buildAffinityProfile } = require('../../utils/recommendation');
 const { canViewPost, isPrivatePost } = require('../../utils/postVisibility');
 const { findMuterIds } = require('../../utils/muteRelationship');
+const { findBlockedTargetIds, hasBlockBetween } = require('../../utils/blockRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
 const { normalizeSpaceId } = require('../SpaceService');
 const { normalizeGroupId } = require('../GroupService');
@@ -31,21 +32,6 @@ function requiredScopesForEvent(eventType) {
     if (pattern.test(eventType)) return scopes;
   }
   return null;
-}
-
-function getBlockedUserIds(user) {
-  return new Set(
-    (Array.isArray(user?.block) ? user.block : [])
-      .map(Number)
-      .filter(Number.isInteger),
-  );
-}
-
-function blocksUser(user, targetUserId) {
-  for (const blockedUserId of Array.isArray(user?.block) ? user.block : []) {
-    if (Number(blockedUserId) === targetUserId) return true;
-  }
-  return false;
 }
 
 class ConnectionManager {
@@ -932,7 +918,7 @@ class ConnectionManager {
     this.userIdBySocket.delete(socket);
   }
 
-  _sendToPostSubscribers(postId, event) {
+  _sendToPostSubscribers(postId, event, excludedUserIds = null) {
     const sockets = this.socketsByPostId.get(Number(postId));
     if (!sockets || sockets.size === 0) return 0;
     let serialized;
@@ -946,6 +932,7 @@ class ConnectionManager {
     for (const socket of Array.from(sockets)) {
       const userId = this.userIdBySocket.get(socket);
       if (userId === undefined) continue;
+      if (excludedUserIds?.has(userId)) continue;
       if (this._sendSerializedToSocket(userId, socket, serialized, event?.type)) delivered += 1;
     }
     return delivered;
@@ -986,18 +973,46 @@ class ConnectionManager {
   }
 
   /** 返信の発生を、親ポストを表示している接続にだけ知らせる。 */
-  publishPostReply(parentPostId, replyPost) {
+  async publishPostReply(parentPostId, replyPost, dbAdapter = null) {
     const normalizedParentId = Number(parentPostId);
     const replyId = Number(replyPost?.id);
     const authorId = Number(replyPost?.userId ?? replyPost?.user_id ?? replyPost?.userid);
     if (!Number.isInteger(normalizedParentId) || normalizedParentId < 1) return 0;
     if (!Number.isInteger(replyId) || replyId < 1) return 0;
+    const excludedUserIds = await this._excludedRecipientIds(
+      dbAdapter,
+      authorId,
+      this._postSubscriberUserIds(normalizedParentId),
+    );
     return this._sendToPostSubscribers(normalizedParentId, {
       type: 'post_reply',
       post_id: normalizedParentId,
       reply_id: replyId,
       ...(Number.isInteger(authorId) && authorId > 0 ? { author_id: authorId } : {}),
-    });
+    }, excludedUserIds);
+  }
+
+  // 購読中の接続の利用者 ID を返す。
+  _postSubscriberUserIds(postId) {
+    const sockets = this.socketsByPostId.get(Number(postId));
+    if (!sockets) return [];
+    return [...new Set(
+      [...sockets]
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId)),
+    )];
+  }
+
+  // 著者を遮断・ミュートしている相手を返す。取得できない場合は空にする。
+  async _excludedRecipientIds(dbAdapter, authorId, recipientIds) {
+    if (!dbAdapter || !Number.isInteger(authorId) || authorId < 1 || recipientIds.length === 0) {
+      return new Set();
+    }
+    const [blockedIds, muterIds] = await Promise.all([
+      findBlockedTargetIds(dbAdapter, authorId, recipientIds).catch(() => new Set()),
+      findMuterIds(dbAdapter, authorId, recipientIds).catch(() => new Set()),
+    ]);
+    return new Set([...blockedIds, ...muterIds]);
   }
 
   _socketsSubscribedToStream(stream) {
@@ -1058,16 +1073,16 @@ class ConnectionManager {
   }
 
   _deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent, muterIds = new Set()) {
-    const authorBlocks = getBlockedUserIds(usersById.get(authorId));
     const socketsByUserId = this._socketsByUserId(streamSockets);
     let deliveredCount = 0;
     for (const recipientId of recipientIds) {
       const recipient = usersById.get(recipientId);
       if (!recipient) continue;
-      if (authorBlocks.has(recipientId) || blocksUser(recipient, authorId)) {
+      // 人格を広げたブロック判定で、片方が他方を遮断していれば届けない。
+      if (hasBlockBetween(usersById, authorId, recipientId)) {
         continue;
       }
-      // 著者をミュートしている相手へは配信しない。
+      // 著者をミュートしている相手へは配信しない.
       if (muterIds.has(recipientId)) continue;
       for (const socket of socketsByUserId.get(recipientId) || []) {
         if (this._sendSerializedToSocket(recipientId, socket, serializedEvent, 'timeline_post')) {
@@ -1435,7 +1450,7 @@ class ConnectionManager {
   }
 
   /** グループのタイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
-  publishPostToGroupStream(groupId, authorUserId, post) {
+  async publishPostToGroupStream(groupId, authorUserId, post, dbAdapter = null) {
     if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
       return 0;
     }
@@ -1447,6 +1462,14 @@ class ConnectionManager {
     const stream = `group:${String(groupId)}`;
     const streamSockets = this._socketsSubscribedToStream(stream);
     if (streamSockets.length === 0) return 0;
+
+    const excludedUserIds = await this._excludedRecipientIds(
+      dbAdapter,
+      authorId,
+      [...new Set(streamSockets
+        .map((socket) => this.userIdBySocket.get(socket))
+        .filter((userId) => Number.isInteger(userId)))],
+    );
 
     let serializedEvent;
     try {
@@ -1467,6 +1490,7 @@ class ConnectionManager {
     for (const socket of streamSockets) {
       const userId = this.userIdBySocket.get(socket);
       if (!Number.isInteger(userId) || userId === authorId) continue;
+      if (excludedUserIds.has(userId)) continue;
       if (this._sendSerializedToSocket(userId, socket, serializedEvent, 'timeline_post', GROUP_STREAM_SCOPES)) {
         deliveredCount += 1;
       }

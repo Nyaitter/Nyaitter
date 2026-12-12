@@ -166,6 +166,8 @@ async function resolveAuthenticatedPrincipal(req) {
         isApp: true,
         appId: appAuth.appId,
         appName: appAuth.appName,
+        appAuthId: appAuth.id != null ? Number(appAuth.id) : null,
+        appTokenHash: appAuth.appTokenHash || null,
         scopes: Array.isArray(appAuth.scopes) ? appAuth.scopes : [],
         admin: false,
         frozen: Boolean(owner.freeze),

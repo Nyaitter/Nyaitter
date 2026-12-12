@@ -1,7 +1,18 @@
 const StorageAdapter = require('./StorageAdapter');
-const { normalizeImageUpload } = require('../../services/ImageUploadProcessor');
+const { normalizeImageUpload, inferContentType, isSupportedImage } = require('../../services/ImageUploadProcessor');
 const { normalizeFolder } = require('./safeStoragePath');
 const { createKeyedLock } = require('../../utils/keyedLock');
+const { runImageGeneration } = require('../../utils/imageGenerationGate');
+
+// 画像の正規化は重い処理のため、画像生成ゲートに通す。
+// 満杯のときは 503 で断り、並行実行でメモリと CPU を食い潰さない。
+// 非画像は正規化しないため、ゲートには通さない。
+async function normalizeUploadImage(params, imageOptions) {
+  if (!isSupportedImage(inferContentType(params))) {
+    return normalizeImageUpload(params, imageOptions);
+  }
+  return runImageGeneration(() => normalizeImageUpload(params, imageOptions));
+}
 
 function getFileSize(file) {
   if (Buffer.isBuffer(file) || file instanceof Uint8Array) return file.byteLength;
@@ -75,7 +86,7 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
 
   async upload(params) {
     // 画像はここで再エンコード済みなので、以降の判定は圧縮後の実サイズに基づく。
-    const normalizedParams = await normalizeImageUpload(params, this.imageOptions);
+    const normalizedParams = await normalizeUploadImage(params, this.imageOptions);
     const userFolder = getUserStorageFolder(normalizedParams.folder);
     const fileSize = getFileSize(normalizedParams.file);
     if (!userFolder || fileSize == null || typeof this.storageAdapter.getUsage !== 'function') {
@@ -98,7 +109,7 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
   }
 
   async uploadToId(params) {
-    const normalizedParams = await normalizeImageUpload(params, this.imageOptions);
+    const normalizedParams = await normalizeUploadImage(params, this.imageOptions);
     const userFolder = getUserStorageFolder(normalizedParams.folder)
       || getUserStorageFolderFromKey(normalizedParams.key || normalizedParams.id);
     const fileSize = getFileSize(normalizedParams.file);

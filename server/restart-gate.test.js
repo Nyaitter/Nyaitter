@@ -52,13 +52,105 @@ function echoBackend() {
 async function startGate(route, limits = {}) {
     const publicPort = await freePort();
     const gate = createRestartGate({
-        routes: [{ name: 'test', publicPort, internalPort: route.internalPort, host: '127.0.0.1', publicHost: '127.0.0.1' }],
+        routes: [{ name: 'test', publicPort, internalPort: route.internalPort, host: '127.0.0.1', publicHost: '127.0.0.1', healthPath: '/health', readyPath: '/ready' }],
         probeIntervalMs: 20,
         ...limits,
     });
     await gate.start();
     return { gate, publicPort };
 }
+
+test('appends the client address to X-Forwarded-For when proxying', async (t) => {
+    const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(String(req.headers['x-forwarded-for'] || ''));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const { gate, publicPort } = await startGate({ internalPort: server.address().port });
+    t.after(() => gate.close());
+
+    const plain = await httpRequest(publicPort, { path: '/' });
+    assert.equal(plain.body, '127.0.0.1');
+
+    const forwarded = await httpRequest(publicPort, {
+        path: '/',
+        headers: { 'X-Forwarded-For': '1.2.3.4' },
+    });
+    assert.equal(forwarded.body, '1.2.3.4, 127.0.0.1');
+});
+
+test('returns 503 at once for a health check whose proxy fails mid-flight', async (t) => {
+    const { server, port } = await echoBackend();
+    const { gate, publicPort } = await startGate({ internalPort: port }, { maxWaitMs: 10000 });
+    t.after(() => gate.close());
+
+    const ok = await httpRequest(publicPort, { path: '/health' });
+    assert.equal(ok.status, 201);
+
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const started = Date.now();
+    const res = await httpRequest(publicPort, { path: '/health' });
+    assert.equal(res.status, 503);
+    assert.ok(Date.now() - started < 2000);
+});
+
+test('does not hold health checks while the backend is down', async (t) => {
+    const internalPort = await freePort();
+    const { gate, publicPort } = await startGate({ internalPort }, { maxWaitMs: 5000 });
+    t.after(() => gate.close());
+
+    const held = httpRequest(publicPort, { path: '/held' });
+    // 先の要求の転送失敗でゲートが停止を検知するまで待つ。
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const started = Date.now();
+    const health = await httpRequest(publicPort, { path: '/health' });
+    assert.equal(health.status, 503);
+    assert.ok(Date.now() - started < 1000);
+
+    const backend = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end(req.url === '/health' ? 'ok' : 'back');
+    });
+    await new Promise((resolve) => backend.listen(internalPort, '127.0.0.1', resolve));
+    t.after(() => backend.close());
+
+    const res = await held;
+    assert.equal(res.status, 200);
+    assert.equal(res.body, 'back');
+});
+
+test('treats the backend as down while its health check fails', async (t) => {
+    const internalPort = await freePort();
+    const { gate, publicPort } = await startGate({ internalPort }, { maxWaitMs: 400 });
+    t.after(() => gate.close());
+
+    // First request marks the backend down and is held.
+    const first = httpRequest(publicPort, { path: '/held' });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    // This backend answers TCP and other paths, but its health check fails.
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/health') {
+            res.writeHead(503);
+            res.end('not ready');
+            return;
+        }
+        res.writeHead(200);
+        res.end('backend-body');
+    });
+    await new Promise((resolve) => backend.listen(internalPort, '127.0.0.1', resolve));
+    t.after(() => backend.close());
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    const res = await httpRequest(publicPort, { path: '/later' });
+    assert.equal(res.status, 503);
+    assert.match(res.body, /restarting/);
+    const firstRes = await first;
+    assert.equal(firstRes.status, 503);
+    assert.match(firstRes.body, /restarting/);
+});
 
 test('proxies GET and POST with body to the backend', async (t) => {
     const { server, port } = await echoBackend();

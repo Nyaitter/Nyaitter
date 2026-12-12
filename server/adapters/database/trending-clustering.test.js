@@ -51,3 +51,17 @@ test('長さが大きく違うタグは統合されず、近いタグは統合�
   assert.equal(byName.get('#abc'), 1);
   assert.equal(byName.get('#日本語テス'), 2);
 });
+
+test('対象年齢が付いた投稿はトレンド集計に入らない', async () => {
+  const adapter = buildAdapter();
+  const now = Date.now();
+  adapter.posts.set(10001, {
+    id: 10001, userId: 1, content: 'adult #adultonly', viewContent: 'adult #adultonly',
+    tags: ['adultonly'], age_rating: 18, createdAt: new Date(now).toISOString(),
+  });
+  adapter.postIdsNewest.push(10001);
+  const hashtags = await adapter.getTrendingHashtags(50, { type: 'hashtags' });
+  const words = await adapter.getTrendingHashtags(25, { type: 'words' });
+  assert.equal(hashtags.some((h) => h.tag_name === '#adultonly'), false, '対象年齢つき投稿のタグは集計に出ない');
+  assert.equal(words.some((w) => w.tag_name === 'adultonly'), false, '対象年齢つき投稿の単語は集計に出ない');
+});

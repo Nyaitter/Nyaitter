@@ -539,6 +539,10 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message, pri
         const posts = await db.getPostsByIds(requestedIds).catch(() => []);
         const viewable = await filterViewablePosts(db, posts, userId).catch(() => []);
         realtimeConnections.setPostSubscriptions(userId, webSocket, viewable.map((post) => post.id));
+        // 判定と登録の間に権限が変わっていた場合、登録直後に見直して外す。
+        for (const post of viewable) {
+            await realtimeConnections.revalidatePostSubscriptions(post.id, db).catch(() => 0);
+        }
         return;
     }
 
@@ -570,6 +574,8 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message, pri
                 return;
             }
             realtimeConnections.subscribeTimeline(userId, webSocket, `group:${groupId}`);
+            // 判定と登録の間に参加状態が変わっていた場合、登録直後に見直して外す。
+            await realtimeConnections.revalidateGroupStreamSubscriptions(groupId, db).catch(() => 0);
         }
         return;
     }

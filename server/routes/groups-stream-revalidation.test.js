@@ -76,7 +76,7 @@ test('脱退したメンバーのグループ購読は外れ、新規投稿の�
 
   await waitForSubscriptionRemoval(ctx.realtime, ctx.group.id);
 
-  const delivered = ctx.realtime.publishPostToGroupStream(ctx.group.id, ctx.owner.id, { id: 42 });
+  const delivered = await ctx.realtime.publishPostToGroupStream(ctx.group.id, ctx.owner.id, { id: 42 });
   assert.equal(delivered, 0);
   assert.equal(ctx.memberSocket.sent.length, 0);
   // 参加中のオーナー自身は投稿者なので対象外。購読集合にはオーナーだけが残る。

@@ -50,27 +50,47 @@ class ScratchAuthProvider extends BaseAuthProvider {
   }
 
   async initiate(req, payload = {}, context = {}) {
+    const { username } = payload;
     const { config } = context;
+
+    if (!username || typeof username !== 'string') {
+      const err = new Error('Scratchユーザー名を入力してください。');
+      err.status = 400;
+      throw err;
+    }
+
+    if (!isValidScratchUsername(username, config?.limits?.scratchUsernameLength)) {
+      const err = new Error('Scratchユーザー名の形式が無効です。');
+      err.status = 400;
+      throw err;
+    }
+
     const scratchConfig = config?.auth?.methods?.scratch || {};
     const projectId = scratchConfig.verificationProjectId || config?.scratch?.verificationProjectId || '';
 
-    const { code, sessionToken, expiresAt } = generateVerificationCode();
+    const { code, sessionToken, expiresAt } = generateVerificationCode(username);
 
     return {
       code,
       session_token: sessionToken,
       expiresAt,
+      profileUrl: `https://scratch.mit.edu/users/${encodeURIComponent(username)}/`,
       projectUrl: projectId ? `https://scratch.mit.edu/projects/${encodeURIComponent(projectId)}/` : '',
     };
   }
 
   async verify(req, payload = {}, context = {}) {
-    const { code, turnstile_token } = payload;
+    const { username, code, turnstile_token } = payload;
     const { config, verifyTurnstile } = context;
     const ip = getClientIp(req);
 
-    if (!code || typeof code !== 'string') {
-      const err = new Error('認証コードが必要です。');
+    if (!username || !code) {
+      const err = new Error('ユーザー名と認証コードが必要です。');
+      err.status = 400;
+      throw err;
+    }
+    if (!isValidScratchUsername(username, config?.limits?.scratchUsernameLength)) {
+      const err = new Error('Scratchユーザー名の形式が無効です。');
       err.status = 400;
       throw err;
     }
@@ -85,16 +105,9 @@ class ScratchAuthProvider extends BaseAuthProvider {
       }
     }
 
-    const codeResult = await verifyPendingCode(code.toUpperCase(), payload.session_token);
+    const codeResult = await verifyPendingCode(username, code.toUpperCase(), payload.session_token);
     if (!codeResult.success) {
       const err = new Error(codeResult.reason);
-      err.status = 400;
-      throw err;
-    }
-
-    const username = codeResult.username;
-    if (!isValidScratchUsername(username, config?.limits?.scratchUsernameLength)) {
-      const err = new Error('Scratchユーザー名の形式が無効です。');
       err.status = 400;
       throw err;
     }
@@ -106,7 +119,7 @@ class ScratchAuthProvider extends BaseAuthProvider {
       throw err;
     }
 
-    const consumption = consumeVerificationCode(code, payload.session_token);
+    const consumption = consumeVerificationCode(username, code, payload.session_token);
     if (!consumption.success) {
       const err = new Error(consumption.reason);
       err.status = 400;

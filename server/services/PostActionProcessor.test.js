@@ -1,23 +1,35 @@
 'use strict';
 
+// テスト用の remembered cookie 署名鍵。PostActionProcessor の読み込み前に置く。
+process.env.MULTI_ACCOUNT_COOKIE_SECRET = process.env.MULTI_ACCOUNT_COOKIE_SECRET || 'perf96-test-secret';
+
 // 引用・リポストの通知仕様の回帰テスト。
 // 仕様: 引用（repost_to + 本文あり）には通知自体が存在しない。
 // 純粋なリポスト（repost_to + 本文なし）では、従来どおり元投稿の作者へ
 // repost 通知が1件作られる。
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { processCreatePostAction } = require('./PostActionProcessor');
+const SessionManager = require('./auth/SessionManager');
+const { processCreatePostAction, processEditPostAction, processDeletePostAction } = require('./PostActionProcessor');
 
-function makeContext(db, userId) {
+function makeContext(db, userId, cookie = '') {
   return {
     db,
     storage: undefined,
     realtime: undefined,
     autoModerationService: undefined,
-    authRequest: { user: { id: userId }, headers: { cookie: '' } },
+    authRequest: { user: { id: userId }, headers: { cookie } },
   };
+}
+
+function rememberedCookie(token, userId) {
+  const payload = Buffer.from(JSON.stringify([{ token, userId: Number(userId) }]), 'utf8').toString('base64url');
+  const signature = crypto.createHmac('sha256', process.env.MULTI_ACCOUNT_COOKIE_SECRET)
+    .update(payload).digest('base64url');
+  return `nyaitter_accounts=${payload}.${signature}`;
 }
 
 // 通知は投稿処理の末尾で非同期に発火するため、着弾を待ってから一覧を返す。
@@ -105,6 +117,42 @@ test('他人の保存先キーを id として送る投稿は従来どおり拒�
   );
 });
 
+test('編集で外れた添付は他投稿の参照が無くなったときだけ実体を消す', async () => {
+  const { db, actor } = await setup();
+  const keyA = `attachments/${actor.id}/d570eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTMucG5n.webp`;
+  const keyB = `attachments/${actor.id}/e670eb45ab937bddc5b11fd51c63cbb8--n-SU1HXzAzNTQucG5n.webp`;
+  const deleted = [];
+  const ctx = {
+    ...makeContext(db, actor.id),
+    storage: { deleteMany: async (keys) => { deleted.push(...keys); } },
+  };
+  const post1 = await processCreatePostAction(ctx, {
+    content: 'post1',
+    attachments: [
+      { type: 'image', id: keyA, name: 'a.png' },
+      { type: 'image', id: keyB, name: 'b.png' },
+    ],
+  });
+  const post2 = await processCreatePostAction(ctx, {
+    content: 'post2',
+    attachments: [{ type: 'image', id: keyB, name: 'b.png' }],
+  });
+  const stored1 = await db.getPostById(post1.id);
+  const attachmentA = stored1.attachments.find((attachment) => attachment.key === keyA);
+
+  // post1 から B を外す。post2 が B を参照しているので実体は消えない。
+  await processEditPostAction(ctx, {
+    postId: post1.id, userId: actor.id, content: 'post1 edited', attachments: [attachmentA],
+  });
+  assert.deepEqual(deleted, [], '他投稿が参照するキーは消えない');
+
+  // post2 からも B を外す。参照が無くなるので実体が消える。
+  await processEditPostAction(ctx, {
+    postId: post2.id, userId: actor.id, content: 'post2 edited', attachments: [],
+  });
+  assert.deepEqual(deleted, [keyB], '参照が無くなったキーだけ実体が消える');
+});
+
 test('ハンドルメンションは重複して書いても宛先ごとに通知1件だけが作られる', async () => {
   const { db, actor } = await setup();
   const targetA = await db.createUser({ name: 'targetA' });
@@ -126,4 +174,94 @@ test('ハンドルメンションは重複して書いても宛先ごとに通�
   const mentionsB = notificationsB.filter((n) => n.type === 'mention');
   assert.equal(mentionsB.length, 1);
   assert.equal(Number(mentionsB[0].fromUserId), Number(actor.id));
+});
+
+test('他アカウントのセッションで作る予約投稿には委譲元が保存される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-delegate' });
+  const delegator = await db.createUser({ name: 'delegator-create' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const session = await sessions.createSession(author.id, {});
+  const cookie = rememberedCookie(session.token, author.id);
+  const scheduledAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+  const scheduled = await processCreatePostAction(makeContext(db, delegator.id, cookie), {
+    content: 'delegated scheduled', postAsUserId: author.id, scheduledAt,
+  });
+  const stored = await db.getPostById(scheduled.id);
+  assert.deepEqual(stored.scheduledOrigin, {
+    byUserId: Number(delegator.id),
+    kind: 'remembered',
+    sessionHash: SessionManager.hashToken(session.token),
+  });
+
+  const immediate = await processCreatePostAction(makeContext(db, delegator.id, cookie), {
+    content: 'delegated immediate', postAsUserId: author.id,
+  });
+  const immediateStored = await db.getPostById(immediate.id);
+  assert.equal(immediateStored.scheduledOrigin ?? null, null);
+});
+
+test('連携アプリ経由で他アカウントとして作る予約投稿は両方の委譲元が保存される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-app-delegate' });
+  const delegator = await db.createUser({ name: 'delegator-app' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const session = await sessions.createSession(author.id, {});
+  const cookie = rememberedCookie(session.token, author.id);
+  const scheduledAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+  const context = makeContext(db, delegator.id, cookie);
+  context.authRequest.user = {
+    ...context.authRequest.user,
+    tokenType: 'app',
+    appId: 'app-96',
+    appTokenHash: 'hash-96',
+  };
+  const scheduled = await processCreatePostAction(context, {
+    content: 'app delegated scheduled', postAsUserId: author.id, scheduledAt,
+  });
+  const stored = await db.getPostById(scheduled.id);
+  assert.deepEqual(stored.scheduledOrigin, {
+    kind: 'app',
+    appId: 'app-96',
+    appTokenHash: 'hash-96',
+    postAsUser: {
+      byUserId: Number(delegator.id),
+      kind: 'remembered',
+      sessionHash: SessionManager.hashToken(session.token),
+    },
+  });
+});
+
+test('委譲者はまだ公開されていない予約投稿を取り消せる', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-cancel' });
+  const delegator = await db.createUser({ name: 'delegator-cancel' });
+  const stranger = await db.createUser({ name: 'stranger-cancel' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const session = await sessions.createSession(author.id, {});
+  const cookie = rememberedCookie(session.token, author.id);
+  const scheduledAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+
+  const scheduled = await processCreatePostAction(makeContext(db, delegator.id, cookie), {
+    content: 'to cancel', postAsUserId: author.id, scheduledAt,
+  });
+  await assert.rejects(
+    () => processDeletePostAction(makeContext(db, stranger.id), { postId: scheduled.id, userId: stranger.id }),
+    /権限|削除/,
+  );
+  await processDeletePostAction(makeContext(db, delegator.id, cookie), {
+    postId: scheduled.id, userId: delegator.id,
+  });
+  assert.equal(await db.getPostById(scheduled.id), null);
+
+  const published = await processCreatePostAction(makeContext(db, delegator.id, cookie), {
+    content: 'published one', postAsUserId: author.id,
+  });
+  await assert.rejects(
+    () => processDeletePostAction(makeContext(db, delegator.id, cookie), { postId: published.id, userId: delegator.id }),
+    /権限|削除/,
+  );
+  assert.ok(await db.getPostById(published.id));
 });

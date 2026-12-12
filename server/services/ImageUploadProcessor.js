@@ -194,6 +194,7 @@ async function normalizeImageUpload(params, configuredOptions = {}) {
 module.exports = {
   ImageUploadError,
   getImageOptions,
+  inferContentType,
   isSupportedImage,
   normalizeImageUpload,
 };

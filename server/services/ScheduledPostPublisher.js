@@ -6,18 +6,22 @@ const { assertPostingUserWritable } = require('./auth/PostAsUserService');
 const { requireGroupPermission, hasPermission } = require('./GroupService');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
 const { publishNewTimelinePost, publishNewPostReply } = require('./PostActionProcessor');
+const { assertScheduledOriginStillValid } = require('../utils/scheduledPostOrigin');
 const { canViewPost } = require('../utils/postVisibility');
 const { isMentionedInText } = require('../utils/mentionText');
 
 // 予約作成後に権限が失効していることがあるため、発行直前に作成時と同等の
 // 投稿可否を再検証する。失効していたら公開せず、予約はそのまま残す
 // （権限が戻れば次の巡回で公開される）。
+// 予約作成時の委譲が今も有効かは、委譲元の種類ごとに確認する。
+// 出所の記録がない予約は、変更前の予約として従来どおり扱う。
 async function assertScheduledPostPublishable(db, post) {
   const userId = Number(post.userId ?? post.user_id);
   const author = typeof db.getUserById === 'function'
     ? await db.getUserById(userId, { fresh: true })
     : null;
   assertPostingUserWritable(author);
+  await assertScheduledOriginStillValid(db, post);
 
   const attachments = Array.isArray(post.attachments) ? post.attachments : [];
   const features = ['write', 'posts'];
@@ -146,7 +150,8 @@ function startScheduledPostPublisher(
         try {
           // 期限到来の取得が検証に要る項目まで含む場合は、同じ投稿を取り直さない。
           const hasValidationFields = (duePost.userId ?? duePost.user_id) != null
-            && Object.prototype.hasOwnProperty.call(duePost, 'attachments');
+            && Object.prototype.hasOwnProperty.call(duePost, 'attachments')
+            && Object.prototype.hasOwnProperty.call(duePost, 'scheduledOrigin');
           const scheduledPost = hasValidationFields
             ? duePost
             : (typeof dbAdapter.getPostById === 'function'

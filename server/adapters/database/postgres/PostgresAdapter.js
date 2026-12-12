@@ -21,6 +21,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
+const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/PostBodyArchive');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
@@ -28,6 +29,11 @@ const { encodePostCursor, decodePostCursor } = require('../../../utils/postCurso
 const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 const { buildTrendingTags } = require('../../../utils/trendingTags');
+const RoaringBitmap = require('../../../utils/roaringBitmap');
+const HyperLogLog = require('../../../utils/hyperLogLog');
+const RECENT_VIEWS_MAX = 1000;
+const VIEW_SAMPLE_SCALE = 100;
+const { isHashtagQuery, searchHashtagsInRows } = require('../../../utils/hashtagSearch');
 
 // アーカイブに失敗したポストを再試行対象から外す時間。
 const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
@@ -406,6 +412,7 @@ function normalizePostRow(row) {
 	const extractionVersion = Math.max(0, Math.trunc(Number(row.extraction_version ?? row.extractionVersion)) || 0);
 	const groupId = row.group_id ?? row.groupId ?? null;
 	const groupAnnouncement = Boolean(row.group_announcement ?? row.groupAnnouncement);
+	const scheduledOrigin = normalizeScheduledOrigin(row.scheduled_origin ?? row.scheduledOrigin);
 	const viewContent = row.view_content ?? row.viewContent ?? extractViewContent(row.content || '');
 	const replyControl = row.reply_control ?? row.replyControl ?? 'everyone';
 
@@ -457,6 +464,8 @@ function normalizePostRow(row) {
 		group_id: groupId == null ? null : String(groupId),
 		groupAnnouncement,
 		scheduledAt: toIsoString(row.scheduled_at ?? row.scheduledAt),
+		scheduledOrigin,
+		scheduled_origin: scheduledOrigin,
 		group_announcement: groupAnnouncement,
 		replyControl,
 		reply_control: replyControl,
@@ -2805,6 +2814,20 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rowCount > 0;
 	}
 
+	async listTrustedLoginIps(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT * FROM trusted_login_ips WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
+			[Number(userId)],
+		);
+		return rows.map((row) => ({
+			userId: Number(row.user_id),
+			ipHash: row.ip_hash,
+			ipMasked: row.ip_masked,
+			createdAt: toIsoString(row.created_at),
+			lastUsedAt: toIsoString(row.last_used_at),
+		}));
+	}
+
 	// ==================== Login Approvals ====================
 
 	async createLoginApproval(approvalData) {
@@ -2880,6 +2903,28 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (rows[0]) return mapLoginApproval(rows[0]);
 		const existing = await this.getLoginApproval(id);
 		return existing && Number(existing.userId) === Number(userId) ? existing : null;
+	}
+
+	async getPendingLoginApproval(userId, ipHash) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`SELECT * FROM login_approvals
+			 WHERE user_id = $1 AND ip_hash = $2 AND status = 'pending' AND expires_at > $3
+			 ORDER BY created_at ASC LIMIT 1`,
+			[Number(userId), String(ipHash), now],
+		);
+		return mapLoginApproval(rows[0]);
+	}
+
+	async rotateLoginApprovalPollToken(id, pollTokenHash) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`UPDATE login_approvals SET poll_token_hash = $2
+			 WHERE id = $1 AND status = 'pending' AND expires_at > $3
+			 RETURNING *`,
+			[String(id), String(pollTokenHash), now],
+		);
+		return mapLoginApproval(rows[0]);
 	}
 
 	async consumeLoginApproval(id, pollTokenHash) {
@@ -4797,6 +4842,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const extractionVersion = Math.max(0, Math.trunc(Number(
 			postData.extractionVersion ?? postData.extraction_version ?? (postData.tagsGeneratedAt ? EXTRACTION_VERSION : 0),
 		)) || 0);
+		const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
 
 		const values = [
 			Number(postData.userId),
@@ -4819,14 +4865,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			postData.language ? String(postData.language) : null,
 			JSON.stringify(normalizePostGenres(postData.genres)),
 			extractionVersion,
+			scheduledOrigin ? JSON.stringify(scheduledOrigin) : null,
 		];
 
 		const insertQuery = hasExplicitId
-			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version)
-			   VALUES ($21, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)
+			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin)
+			   VALUES ($22, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb)
 			   RETURNING *`
-			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version)
-			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)
+			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin)
+			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb)
 			   RETURNING *`;
 
 		if (hasExplicitId) {
@@ -5569,18 +5616,28 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!Number.isSafeInteger(id) || id <= 0) return null;
 
 		return this._withTransaction(async (client) => {
+			const { rows: sketchRows } = await client.query(
+				'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = $1',
+				[id],
+			);
+			const sketch = sketchRows[0] || null;
+			const reactionCount = sketch?.reaction_bitmap
+				? RoaringBitmap.deserialize(sketch.reaction_bitmap).cardinality()
+				: 0;
+			const detailCount = sketch?.detail_hll
+				? Math.round(HyperLogLog.deserialize(sketch.detail_hll).estimate())
+				: 0;
 			const { rows } = await client.query(
 				`UPDATE posts
 				 SET like_count = (SELECT COUNT(*)::int FROM likes WHERE post_id = $1),
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
 				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1),
-				     impression_view_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'view'),
-				     impression_reaction_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'reaction'),
-				     impression_detail_count = (SELECT COUNT(*)::int FROM post_impressions WHERE post_id = $1 AND kind = 'detail')
+				     impression_reaction_count = $2,
+				     impression_detail_count = $3
 				 WHERE id = $1
 				 RETURNING *`,
-				[id],
+				[id, reactionCount, detailCount],
 			);
 			const post = normalizePostRow(rows[0] || null);
 			if (post) {
@@ -5795,7 +5852,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
 		// 発行前検証に要る項目まで返し、投稿ごとの取り直しを省く。
 		const { rows } = await this.pool.query(
-			'SELECT id, user_id, attachments, group_id, announcement, group_announcement, reply_to, repost_to FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
+			'SELECT id, user_id, attachments, group_id, announcement, group_announcement, reply_to, repost_to, scheduled_origin FROM posts WHERE scheduled_at IS NOT NULL AND scheduled_at <= $1 ORDER BY scheduled_at ASC LIMIT $2',
 			[now, limit],
 		);
 		return rows.map((row) => normalizePostRow(row));
@@ -7116,11 +7173,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (validViewerId != null && candidateRows.length > 0) {
 				try {
 					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-					const { rows: viewRows } = await this.pool.query(
-						'SELECT post_id FROM post_impressions WHERE user_id = $1 AND kind = $2 AND post_id = ANY($3::int[])',
-						[validViewerId, 'view', postIds],
-					);
-					viewedPostIds = new Set((viewRows || []).map((row) => Number(row.post_id)));
+					viewedPostIds = await this.getViewedPostIds(validViewerId, postIds);
 				} catch (err) {
 					console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
 					viewedPostIds = new Set();
@@ -8802,6 +8855,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE group_id IS NULL
 			   AND NOT COALESCE(lock, false)
 			   AND NOT COALESCE(mask, false)
+			   AND COALESCE(age_rating, 0) <= 0
 			   AND scheduled_at IS NULL
 			   AND NOT EXISTS (
 				 SELECT 1 FROM users
@@ -8820,6 +8874,35 @@ class PostgresAdapter extends DatabaseAdapter {
 				? row.tags
 				: (typeof row.tags === 'string' ? parseJsonSafe(row.tags, []) : []),
 		})), limit, options);
+	}
+
+	async searchHashtags(prefix, limit = 10) {
+		const query = isHashtagQuery(prefix);
+		if (!query) return [];
+		const { rows } = await this.pool.query(
+			`SELECT user_id,
+				CASE WHEN view_content IS NOT NULL AND view_content <> ''
+				THEN view_content ELSE content END AS body,
+				(view_content IS NULL OR view_content = '') AS needs_extract
+			 FROM posts
+			 WHERE group_id IS NULL
+			   AND NOT COALESCE(lock, false)
+			   AND NOT COALESCE(mask, false)
+			   AND scheduled_at IS NULL
+			   AND NOT EXISTS (
+				 SELECT 1 FROM users
+				 WHERE users.id = posts.user_id
+				   AND (COALESCE(users.shadow, false)
+					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
+			   )
+			   AND created_at >= NOW() - INTERVAL '30 days'
+			 ORDER BY created_at DESC
+			 LIMIT 2000`,
+		);
+		return searchHashtagsInRows(rows.map((row) => ({
+			userId: row.user_id || 'anonymous',
+			content: row.needs_extract ? extractViewContent(row.body || '') : row.body,
+		})), query, limit);
 	}
 
 	async getPostCount(userId) {
@@ -9288,35 +9371,108 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async recordImpressions(userId, postIds, kind) {
-		const columnByKind = {
-			view: 'impression_view_count',
-			reaction: 'impression_reaction_count',
-			detail: 'impression_detail_count',
-		};
-		const column = columnByKind[kind];
 		const viewerId = Number(userId);
 		const ids = [...new Set((postIds || []).map(Number)
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
-		if (!column || !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
-		const { rows } = await this.pool.query(
-			`WITH inserted AS (
-				INSERT INTO post_impressions (post_id, user_id, kind)
-				SELECT p.id, $1, $3 FROM posts p WHERE p.id = ANY($2::int[])
-				ON CONFLICT DO NOTHING
-				RETURNING post_id
-			)
-			UPDATE posts p SET ${column} = ${column} + 1
-			FROM inserted i
-			WHERE p.id = i.post_id
-			RETURNING p.id`,
-			[viewerId, ids, kind],
-		);
-		const recorded = rows.map((row) => Number(row.id));
+		if (!['view', 'reaction', 'detail'].includes(kind)
+			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
+		if (kind === 'view') {
+			const { rows } = await this.pool.query(
+				`UPDATE posts SET impression_view_count = impression_view_count + $2
+				 WHERE id = ANY($1::int[])
+				 RETURNING id`,
+				[ids, VIEW_SAMPLE_SCALE],
+			);
+			const recorded = rows.map((row) => Number(row.id));
+			for (const id of recorded) {
+				this._getPostMetricsCache()?.delete(id);
+				this._getPostCache()?.delete(id);
+			}
+			return recorded;
+		}
+		const recorded = await this._withTransaction(async (client) => {
+			const done = [];
+			for (const postId of ids) {
+				const { rows: postRows } = await client.query(
+					'SELECT 1 FROM posts WHERE id = $1',
+					[postId],
+				);
+				if (postRows.length === 0) continue;
+				const { rows: sketchRows } = await client.query(
+					'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = $1 FOR UPDATE',
+					[postId],
+				);
+				const sketch = sketchRows[0] || null;
+				const bitmap = sketch?.reaction_bitmap
+					? RoaringBitmap.deserialize(sketch.reaction_bitmap)
+					: new RoaringBitmap();
+				const hll = sketch?.detail_hll
+					? HyperLogLog.deserialize(sketch.detail_hll)
+					: new HyperLogLog();
+				if (kind === 'reaction') bitmap.add(viewerId);
+				else hll.add(viewerId);
+				const reactionCount = bitmap.cardinality();
+				const detailCount = Math.round(hll.estimate());
+				await client.query(
+					`UPDATE posts
+					 SET impression_reaction_count = $2, impression_detail_count = $3
+					 WHERE id = $1`,
+					[postId, reactionCount, detailCount],
+				);
+				await client.query(
+					`INSERT INTO post_impression_sketches (post_id, reaction_bitmap, detail_hll)
+					 VALUES ($1, $2, $3)
+					 ON CONFLICT (post_id) DO UPDATE
+					 SET reaction_bitmap = EXCLUDED.reaction_bitmap,
+					     detail_hll = EXCLUDED.detail_hll`,
+					[postId, bitmap.serialize(), hll.serialize()],
+				);
+				done.push(postId);
+			}
+			return done;
+		});
 		for (const id of recorded) {
 			this._getPostMetricsCache()?.delete(id);
 			this._getPostCache()?.delete(id);
 		}
 		return recorded;
+	}
+
+	async getViewedPostIds(userId, postIds) {
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return new Set();
+		const { rows } = await this.pool.query(
+			'SELECT post_id FROM user_recent_views WHERE user_id = $1 AND post_id = ANY($2::int[])',
+			[viewerId, ids],
+		);
+		return new Set((rows || []).map((row) => Number(row.post_id)));
+	}
+
+	async recordRecentViews(userId, postIds) {
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
+		await this.pool.query(
+			`WITH upserted AS (
+				INSERT INTO user_recent_views (user_id, post_id, viewed_at)
+				SELECT $1, unnest($2::int[]), NOW()
+				ON CONFLICT (user_id, post_id) DO UPDATE SET viewed_at = EXCLUDED.viewed_at
+				RETURNING post_id
+			)
+			DELETE FROM user_recent_views
+			WHERE user_id = $1
+			  AND post_id NOT IN (
+				SELECT post_id FROM user_recent_views
+				WHERE user_id = $1
+				ORDER BY viewed_at DESC, post_id DESC
+				LIMIT $3
+			)`,
+			[viewerId, ids, RECENT_VIEWS_MAX],
+		);
+		return ids;
 	}
 
 	async addRawImpressions(postIds, counts = null) {
@@ -13164,11 +13320,11 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async listEngagedUsersByPostPage(postId,{afterUserId=0,limit=500}={}) {
 		const {rows}=await this.pool.query(`SELECT user_id FROM (
-			SELECT user_id FROM likes WHERE post_id=$1
-			UNION SELECT user_id FROM stars WHERE post_id=$1
-			UNION SELECT user_id FROM reposts WHERE post_id=$1
-			UNION SELECT user_id FROM posts WHERE reply_to=$1
-		) engaged WHERE user_id>$2 ORDER BY user_id LIMIT $3`,[Number(postId),Number(afterUserId),Math.min(500,Math.max(1,Number(limit)||500))]);
+			SELECT user_id FROM likes WHERE post_id=$1 AND user_id>$2
+			UNION SELECT user_id FROM stars WHERE post_id=$1 AND user_id>$2
+			UNION SELECT user_id FROM reposts WHERE post_id=$1 AND user_id>$2
+			UNION SELECT user_id FROM posts WHERE reply_to=$1 AND user_id>$2
+		) engaged ORDER BY user_id LIMIT $3`,[Number(postId),Number(afterUserId),Math.min(500,Math.max(1,Number(limit)||500))]);
 		return rows.map(row=>Number(row.user_id)).filter(Number.isSafeInteger);
 	}
 

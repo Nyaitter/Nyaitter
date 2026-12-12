@@ -34,6 +34,7 @@ const {
 
 const api = require('../utils/ApiRegistry');
 const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
+const timelineCacheManager = require('../utils/TimelineCacheManager');
 
 const router = api.createRouter({
   tag: 'groups',
@@ -819,6 +820,7 @@ router.post({
     if (!membership || membership.status !== 'active') return res.status(404).json({ error: '参加状態が見つかりません。' });
     const updated = await getDb(req).updateGroupMembership(group.id, req.user.id, { status: 'pending', roleId: null, joinedAt: null });
     revalidateGroupPostSubscriptions(req, group.id);
+    timelineCacheManager.invalidateViewerEntries(req.user.id);
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
     await removeGroupConnectParticipants(req, group.id, [req.user.id]);
     invalidateUserBriefCache(req.user.id);
@@ -840,13 +842,14 @@ router.post({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    await requireGroupPermission(db, group, req.user.id, 'invite');
     if (inviteeId === Number(req.user.id)) return res.status(400).json({ error: '自分自身を招待することはできません。' });
     if (!await db.getUserById(inviteeId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
     if (await hasBlockRelationship(db, req.user.id, inviteeId)) {
       return res.status(403).json({ error: 'ブロック関係のあるユーザーは招待できません。' });
     }
     const inviteOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      // 権限判定は直列化区間の中で行い、降格と招待の競合で古い権限が使われないようにする。
+      await requireGroupPermission(db, group, req.user.id, 'invite');
       const membership = await db.getGroupMembership(group.id, inviteeId);
       if (membership?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, inviteeId)) return { status: 403, error: 'このユーザーはグループへの参加を禁止されています。' };
       if (membership?.status === 'active') return { status: 409, error: 'このユーザーはすでに参加しています。' };
@@ -911,9 +914,10 @@ router.post({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    await requireGroupPermission(db, group, req.user.id, 'invite');
     // 応答の確定とメンバーシップ作成をグループ単位で直列化し、申請は中で読み直す。
+    // 権限判定も同じ区間の中で行い、降格と応答の競合で古い権限が使われないようにする。
     return await runGroupWriteSerialized(String(group.id), async () => {
+    await requireGroupPermission(db, group, req.user.id, 'invite');
     const request = await db.getGroupJoinRequest(req.params.requestId);
     if (!request || String(request.groupId ?? request.group_id) !== group.id || request.status !== 'pending') return res.status(404).json({ error: '保留中の参加申請が見つかりません。' });
     if (decision === 'approve') {
@@ -966,10 +970,15 @@ router.post({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
-    const state = await requireActiveMembership(getDb(req), group, req.user.id);
-    if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
     const roleLimit = Number(config.limits.groupMaxRolesPerGroup) || 100;
     const roleOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      // 権限判定は直列化区間の中で行い、降格と作成の競合で古い権限が使われないようにする。
+      const state = await requireActiveMembership(getDb(req), group, req.user.id);
+      if (!isAdmin(group, state.membership, state.role)) {
+        const error = new Error('ロールを管理する権限がありません。');
+        error.statusCode = 403;
+        throw error;
+      }
       const roles = await getDb(req).getGroupRoles(group.id);
       if (roles.length >= roleLimit) return { limited: true };
       if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return { conflict: true };
@@ -995,8 +1004,6 @@ router.patch({
     const group = await getGroupOr404(req, res);
     if (!group) return;
     const db = getDb(req);
-    const state = await requireActiveMembership(db, group, req.user.id);
-    if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
     const role = await db.getGroupRoleById(group.id, req.params.roleId);
     if (!role) return res.status(404).json({ error: 'ロールが見つかりません。' });
     if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは変更できません。' });
@@ -1015,6 +1022,13 @@ router.patch({
       || (fields.name !== undefined && fields.name.length > config.limits.groupRoleNameLength)) return res.status(400).json({ error: 'ロール更新内容が正しくありません。' });
     // 同名チェックと更新を作成と同じ直列化の中で行い、同時改名で重複名ができないようにする。
     const updateOutcome = await runGroupWriteSerialized(String(group.id), async () => {
+      // 権限判定は直列化区間の中で行い、降格と更新の競合で古い権限が使われないようにする。
+      const state = await requireActiveMembership(db, group, req.user.id);
+      if (!isAdmin(group, state.membership, state.role)) {
+        const error = new Error('ロールを管理する権限がありません。');
+        error.statusCode = 403;
+        throw error;
+      }
       const current = await db.getGroupRoleById(group.id, role.id);
       if (!current) return { missing: true };
       // ロールの権限を外して他管理者を降格する経路も塞ぐ。
@@ -1148,16 +1162,6 @@ router.post({
     if (isOwner(group, memberId)) return res.status(403).json({ error: 'オーナーを追放することはできません。' });
     if (!await db.getUserById(memberId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
     const current = await db.getGroupMembership(group.id, memberId);
-    if (current?.status === 'active' && !isOwner(group, req.user.id)) {
-      const targetRoleId = current.roleId ?? current.role_id ?? null;
-      const targetRole = targetRoleId != null ? await db.getGroupRoleById(group.id, targetRoleId) : null;
-      if (isAdmin(group, current, targetRole)) {
-        return res.status(403).json({ error: '管理者を禁止できるのはオーナーのみです。' });
-      }
-    }
-    const updated = current
-      ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
-      : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
     // 禁止は人格単位で効くため、親・共同運用者とそのインポスターにも同じ禁止を付ける。
     const identityIds = await identityIdsForUser(db, memberId).catch(() => new Set([memberId]));
     if (typeof db.getImpostersRelatedToUserIds === 'function') {
@@ -1167,6 +1171,22 @@ router.post({
       }
     }
     const ownerId = Number(group.ownerId ?? group.owner_id);
+    // 管理者保護は名指しの対象だけでなく、展開した全人格に適用する。
+    if (!isOwner(group, req.user.id)) {
+      for (const identityId of identityIds) {
+        if (identityId === ownerId) continue;
+        const membership = await db.getGroupMembership(group.id, identityId);
+        if (membership?.status !== 'active') continue;
+        const targetRoleId = membership.roleId ?? membership.role_id ?? null;
+        const targetRole = targetRoleId != null ? await db.getGroupRoleById(group.id, targetRoleId) : null;
+        if (isAdmin(group, membership, targetRole)) {
+          return res.status(403).json({ error: '管理者を禁止できるのはオーナーのみです。' });
+        }
+      }
+    }
+    const updated = current
+      ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
+      : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
     for (const identityId of identityIds) {
       if (identityId === memberId || identityId === ownerId) continue;
       const membership = await db.getGroupMembership(group.id, identityId);
@@ -1183,6 +1203,10 @@ router.post({
     await cancelPendingGroupJoinRequests(db, group.id, memberId);
     await cancelPendingGroupInvites(db, group.id, memberId);
     revalidateGroupPostSubscriptions(req, group.id);
+    timelineCacheManager.invalidateViewerEntries(memberId);
+    for (const identityId of identityIds) {
+      if (identityId !== memberId) timelineCacheManager.invalidateViewerEntries(identityId);
+    }
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
     await removeGroupConnectParticipants(req, group.id, [...identityIds]);
     invalidateUserBriefCache(memberId);
@@ -1209,6 +1233,22 @@ router.post({
     const membership = await db.getGroupMembership(group.id, memberId);
     if (!membership || membership.status !== 'banned') return res.status(404).json({ error: '禁止状態のメンバーが見つかりません。' });
     const updated = await db.updateGroupMembership(group.id, memberId, { status: 'pending', roleId: null, joinedAt: null });
+    // 禁止は人格単位で付くため、解除も展開した全人格へ戻す。
+    const identityIds = await identityIdsForUser(db, memberId).catch(() => new Set([memberId]));
+    if (typeof db.getImpostersRelatedToUserIds === 'function') {
+      const related = await db.getImpostersRelatedToUserIds([...identityIds]).catch(() => []);
+      for (const imposter of related || []) {
+        for (const identityId of identityIdsOf(imposter)) identityIds.add(identityId);
+      }
+    }
+    const ownerId = Number(group.ownerId ?? group.owner_id);
+    for (const identityId of identityIds) {
+      if (identityId === memberId || identityId === ownerId) continue;
+      const relatedMembership = await db.getGroupMembership(group.id, identityId);
+      if (relatedMembership?.status !== 'banned') continue;
+      await db.updateGroupMembership(group.id, identityId, { status: 'pending', roleId: null, joinedAt: null });
+      invalidateUserBriefCache(identityId);
+    }
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });

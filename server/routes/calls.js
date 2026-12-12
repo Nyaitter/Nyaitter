@@ -2,7 +2,7 @@
 
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
-const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner } = require('../services/SpaceService');
+const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner, isActiveGroupMember } = require('../services/SpaceService');
 const { authorizeRoom, stagePayload, fail } = require('../services/CallService');
 const { createNotificationsIfAllowed } = require('../services/NotificationDeliveryService');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
@@ -177,8 +177,9 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
             groupId = String(v.group_id ?? v.groupId ?? '').trim();
             const group = groupId ? await db(req).getGroupById(groupId) : null;
             if (!group) fail(400, '対象のグループが見つかりません。');
-            const membership = await db(req).getGroupMembership(group.id ?? group.groupId ?? groupId, req.user.id);
-            if (membership?.status !== 'active') fail(403, 'このグループのメンバーのみ作成できます。');
+            if (!await isActiveGroupMember(db(req), group.id ?? group.groupId ?? groupId, req.user.id)) {
+                fail(403, 'このグループのメンバーのみ作成できます。');
+            }
         }
         await assertUsersExist(db(req), [...inviteIds, ...speakers]);
         if ((await findBlockedTargetIds(db(req), req.user.id, [...inviteIds, ...speakers])).size > 0) {

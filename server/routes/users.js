@@ -44,6 +44,7 @@ const router = api.createRouter({
 const { createRateLimiter } = require('../middleware/rateLimit');
 const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
+const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
@@ -453,11 +454,17 @@ function sendPrivateProfileSection(res, section) {
 	});
 }
 
+// 既定アイコンはクライアント側の素材のため、API の相対パスではなく
+// フロントの公開 URL で返す。API の配信元には置いていない。
+function redirectToDefaultIcon(req, res) {
+	return res.redirect(302, `${getFrontendUrl(req)}/emoji/neko.svg`);
+}
+
 async function handleUserIcon(req, res) {
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 	if (!Number.isInteger(userId) || userId <= 0) {
-		return res.redirect(302, '/emoji/neko.svg');
+		return redirectToDefaultIcon(req, res);
 	}
 
 	try {
@@ -471,7 +478,7 @@ async function handleUserIcon(req, res) {
 			// 配信も公開URLへのリダイレクトも、本人のファイルの場合だけ行う。
 			if (!/^(?:https?:)?\/\//i.test(iconData) && !iconData.startsWith('/')) {
 				if (!isOwnedIconKey(iconData, userId)) {
-					return res.redirect(302, '/emoji/neko.svg');
+					return redirectToDefaultIcon(req, res);
 				}
 				if (await sendStoredIcon(req, res, iconData)) return;
 				const storage = getStorageAdapter(req);
@@ -489,7 +496,7 @@ async function handleUserIcon(req, res) {
 				// ユーザーファイルの公開URLを設定していない場合でも、Push通知が
 				// このAPIを読み込めるよう、保存済み画像を直接返す。
 				if (await sendStoredIcon(req, res, iconData)) return;
-				return res.redirect(302, '/emoji/neko.svg');
+				return redirectToDefaultIcon(req, res);
 			}
 
 			// 相対パスは自分のユーザーファイルへのものだけをリダイレクトする。
@@ -503,7 +510,7 @@ async function handleUserIcon(req, res) {
 					}
 				}
 				if (owned) return res.redirect(302, iconData);
-				return res.redirect(302, '/emoji/neko.svg');
+				return redirectToDefaultIcon(req, res);
 			}
 
 			// 許可済みScratch CDNのURLだけをリダイレクトする。
@@ -511,13 +518,13 @@ async function handleUserIcon(req, res) {
 			if (isAllowedIconRedirectUrl(iconData)) {
 				return res.redirect(302, iconData);
 			}
-			return res.redirect(302, '/emoji/neko.svg');
+			return redirectToDefaultIcon(req, res);
 		}
 	} catch (err) {
 		console.error('[users] icon route error:', err);
 	}
 
-	return res.redirect(302, '/emoji/neko.svg');
+	return redirectToDefaultIcon(req, res);
 }
 
 async function getAllActiveUserGroups(db, userId) {
@@ -853,13 +860,15 @@ router.get({
 
 	try {
 		const users = await db.getUsersByIds(ids);
+		// 関係フラグは users:read の範囲。profile:read だけの連携アプリへは出さない。
+		const includeRelationship = hasAppScope(req.user, ['users:read', 'read:users']);
 		const [, followerIds] = await Promise.all([
 			attachGroupBadgesToUsers(db, users),
-			viewerFollowerIdSet(db, req.user?.id ?? null, users),
+			includeRelationship ? viewerFollowerIdSet(db, req.user?.id ?? null, users) : null,
 		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
 			includeSearchExclusion: Boolean(req.user?.admin),
-			followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
+			followsViewer: includeRelationship && followerIds ? followerIds.has(Number(user.id)) : null,
 		})) });
 
 	} catch (err) {
@@ -1249,6 +1258,16 @@ router.post({
 		if (queue && follows) {
 			const actionId = queue.enqueue('follow', async () => {
 				await assertAuthenticatedUserAccess(req, db, ['write']);
+				// 実行時にフォロー関係が変わっていたら、作る方向だけ再判定する。
+				// 外す方向は掃除のため妨げない。
+				const followingNow = typeof db.isFollowing === 'function'
+					? Boolean(await db.isFollowing(followerId, followingId))
+					: currentlyFollowing;
+				if (!followingNow) {
+					const target = await db.getUserById(followingId);
+					if (!target) return null;
+					if (await hasBlockRelationship(db, followerId, followingId)) return null;
+				}
 				const result = await db.toggleFollow(followerId, followingId);
 				timelineCacheManager.invalidateRelationshipEntries(followerId, followingId);
 				revalidateAuthorPostSubscriptions(req, [followerId, followingId]);
@@ -1404,6 +1423,12 @@ router.get({
 	try {
 		const user = await db.getUserById(userId);
 		if (!user) return res.status(404).json({ error: 'User not found' });
+		// 非公開設定の項目は、連携アプリが著者本人として扱われても users:read なしでは出さない。
+		if (req.user?.tokenType === 'app'
+			&& !isProfileSectionVisible(user, null, section)
+			&& !hasAppScope(req.user, ['users:read', 'read:users'])) {
+			return sendPrivateProfileSection(res, section);
+		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
 		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
 		// 表示可能なものだけを数えてページを組み立てる。
@@ -1763,17 +1788,22 @@ router.delete({
 		// 共同運用メンバーとして参加しているインポスターからは外し、
 		// 切り替え済みセッションも残さない。
 		for (const imposter of await listAccessibleImposters(db, req.user.id)) {
-			const metadata = getImposterMetadata(imposter);
-			if (!metadata || metadata.parent_id === Number(req.user.id)) continue;
-			if (!metadata.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
-			await db.updateUserProfile(imposter.id, {
-				settings: {
-					...(imposter.settings || {}),
-					imposter: toImposterSettings(
-						metadata.parent_id,
-						metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
-					),
-				},
+			const listed = getImposterMetadata(imposter);
+			if (!listed || listed.parent_id === Number(req.user.id)) continue;
+			if (!listed.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
+			await runUserSettingsSerialized(String(imposter.id), async () => {
+				const fresh = await db.getUserById(imposter.id);
+				const metadata = getImposterMetadata(fresh);
+				if (!metadata || !metadata.members.some((entry) => entry.user_id === Number(req.user.id))) return;
+				await db.updateUserProfile(imposter.id, {
+					settings: {
+						...(fresh.settings || {}),
+						imposter: toImposterSettings(
+							metadata.parent_id,
+							metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
+						),
+					},
+				});
 			});
 			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member account deletion');
 			await db.invalidateAllSessions(imposter.id);
@@ -1806,10 +1836,12 @@ router.put({
 		? runBlockUpdateSerialized(String(req.user.id), () => updateOwnProfile(req, res))
 		: updateOwnProfile(req, res));
 	const handleKey = req.body?.handle_id !== undefined ? normalizeHandleId(req.body.handle_id) : null;
-	if (handleKey !== null) {
-		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), run);
-	}
-	return run();
+	// 設定の読み取りから書き戻しまでをユーザー単位で直列化し、インポスター
+	// 共同運用者の操作と同時に走っても除去済みメンバーが復活しないようにする。
+	const runSettings = () => (handleKey !== null
+		? runHandleIdUpdateSerialized(handleKey.toLowerCase(), run)
+		: run());
+	return runUserSettingsSerialized(String(req.user.id), runSettings);
 });
 
 async function updateOwnProfile(req, res) {

@@ -104,7 +104,7 @@ class PostService {
     }
   }
 
-  async createPost({ userId, content, viewContent = null, tags = [], genres = [], tagsGeneratedAt = null, extractionVersion = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null }) {
+  async createPost({ userId, content, viewContent = null, tags = [], genres = [], tagsGeneratedAt = null, extractionVersion = null, attachments = [], mask = false, maskReason = null, mask_reason = null, lock = false, announcement = false, groupId = null, groupAnnouncement = false, replyControl = 'everyone', reply_control = 'everyone', replyTo = null, repostTo = null, scheduledAt = null, scheduledOrigin = null }) {
     const normalizedViewContent = viewContent != null ? String(viewContent) : extractViewContent(content);
     const normalizedReplyControl = String(replyControl || reply_control || 'everyone');
     const { attachmentData, uploadedKeys } = await this.prepareFileAttachments(attachments, userId);
@@ -129,6 +129,8 @@ class PostService {
         groupId,
         groupAnnouncement,
         scheduledAt,
+        scheduledOrigin,
+        scheduled_origin: scheduledOrigin,
         replyControl: normalizedReplyControl,
         reply_control: normalizedReplyControl,
         replyTo,

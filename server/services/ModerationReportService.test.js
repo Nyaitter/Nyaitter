@@ -539,3 +539,238 @@ test('割当スイープは同一グループのモデレーターと負荷を�
   assert.deepEqual(perAdmin.sort(), [1, 2]);
   assert.deepEqual(counts, { group: 1, members: 1, users: 3, loads: 2 });
 });
+
+test('管理者を外された担当者の対応は 403 になり、別の管理者へ振り直される', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const siteAdmin2 = await db.createUser({ name: 'site-admin-2', admin: true });
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  const handlerId = Number(report.assignedAdminId);
+  const otherId = handlerId === Number(siteAdmin.id) ? Number(siteAdmin2.id) : Number(siteAdmin.id);
+  db.users.get(handlerId).admin = false;
+  await assert.rejects(
+    service.resolveReport({ reportId: report.id, adminId: handlerId, actions: { maskPost: true, maskReason: '暴力的' } }),
+    (err) => err.statusCode === 403 && /資格/.test(err.message),
+  );
+  const after = await db.getModerationReportById(report.id);
+  assert.equal(after.status, 'assigned');
+  assert.equal(Number(after.assignedAdminId), otherId);
+  const resolved = await service.resolveReport({
+    reportId: report.id, adminId: otherId, actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  assert.equal(resolved.status, 'resolved');
+});
+
+test('グループのモデレーターを外された担当者の対応は 403 になり、別のモデレーターへ振り直される', async () => {
+  const { db, service, owner, author, reporter, group } = await setup();
+  // 所有者は役割に関わらず常にモデレーターのため、降格の対象は所有者以外にする。
+  const mods = [];
+  for (const name of ['group-mod-96a', 'group-mod-96b']) {
+    const mod = await db.createUser({ name });
+    const roles = await db.getGroupRoles(group.id);
+    const adminRole = roles.find((role) => role.name === 'admin');
+    await db.createGroupMembership({ groupId: group.id, userId: mod.id, roleId: adminRole.id, status: 'active' });
+    mods.push(mod);
+  }
+  // 所有者を投稿者にすると利害で除外され、報告はモデレーターへ割り当てられる。
+  const post = await db.createPost({ userId: owner.id, content: 'group post', groupId: group.id });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  const handlerId = Number(report.assignedAdminId);
+  assert.ok(mods.some((mod) => Number(mod.id) === handlerId));
+  const otherId = Number(mods.find((mod) => Number(mod.id) !== handlerId).id);
+  await db.updateGroupMembership(group.id, handlerId, { roleId: null });
+  await assert.rejects(
+    service.resolveReport({ reportId: report.id, adminId: handlerId, actions: { maskPost: true, maskReason: '暴力的' } }),
+    (err) => err.statusCode === 403 && /資格/.test(err.message),
+  );
+  const after = await db.getModerationReportById(report.id);
+  assert.equal(after.status, 'assigned');
+  assert.equal(Number(after.assignedAdminId), otherId);
+  const resolved = await service.resolveReport({
+    reportId: report.id, adminId: otherId, actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  assert.equal(resolved.status, 'resolved');
+});
+
+test('資格を失った担当者の対応取り消しは 403 になる', async () => {
+  const { db, service, owner, author, reporter, group } = await setup();
+  const mod = await db.createUser({ name: 'group-mod-undo-96' });
+  const roles = await db.getGroupRoles(group.id);
+  const adminRole = roles.find((role) => role.name === 'admin');
+  await db.createGroupMembership({ groupId: group.id, userId: mod.id, roleId: adminRole.id, status: 'active' });
+  const post = await db.createPost({ userId: owner.id, content: 'group post', groupId: group.id });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  assert.equal(Number(report.assignedAdminId), Number(mod.id));
+  await service.resolveReport({
+    reportId: report.id,
+    adminId: mod.id,
+    actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  await db.updateGroupMembership(group.id, mod.id, { roleId: null });
+  await assert.rejects(
+    service.undoResolution({ reportId: report.id, adminId: mod.id }),
+    (err) => err.statusCode === 403 && /資格/.test(err.message),
+  );
+  const after = await db.getModerationReportById(report.id);
+  assert.equal(after.status, 'resolved');
+});
+
+function apologyNotifications(db, userId) {
+  return [...db.notificationsById.values()].filter((n) => n.userId === userId && String(n.message || '').includes('見直した結果'));
+}
+
+test('取り消しは後から別の理由でマスクし直されたポストを解かない', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '問題のあるポストです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id, actions: { maskPost: true, maskReason: '最初の理由' },
+  });
+  assert.equal((await db.getPostById(post.id)).mask, true);
+  // 別の対応で同じポストが別の理由でマスクし直された。
+  await db.updatePost(post.id, { mask: true, mask_reason: '別の理由', maskReason: '別の理由' });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.maskPost, false);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.mask, true);
+  assert.equal(after.mask_reason, '別の理由');
+  // 実際に解いたものがないため謝罪通知は出ない。
+  assert.equal(apologyNotifications(db, author.id).length, 0);
+});
+
+test('取り消しは理由が変わっていないマスクだけを解く', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '問題のあるポストです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id, actions: { maskPost: true, maskReason: '最初の理由' },
+  });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.maskPost, true);
+  const after = await db.getPostById(post.id);
+  assert.equal(after.mask, false);
+  assert.equal(apologyNotifications(db, author.id).length, 1);
+});
+
+test('取り消しは後から別の理由で凍結し直されたアカウントを解かない', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'user', targetId: author.id, description: '問題のあるユーザーです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id,
+    actions: { freeze: true, freezeReason: '最初の理由', targetUserId: author.id },
+  });
+  assert.equal((await db.getUserById(author.id)).freeze, '最初の理由');
+  await db.updateUserProfile(author.id, { freeze: '別の理由' });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.freeze, false);
+  assert.equal((await db.getUserById(author.id)).freeze, '別の理由');
+  assert.equal(apologyNotifications(db, author.id).length, 0);
+});
+
+test('取り消しは本人が表示名を変えた後では元の表示名に戻さない', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'user', targetId: author.id, description: '問題のあるユーザーです',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: siteAdmin.id,
+    actions: { resetDisplayName: true, targetUserId: author.id },
+  });
+  assert.equal((await db.getUserById(author.id)).name, '');
+  await db.updateUserProfile(author.id, { name: '新しい名前' });
+  const undone = await service.undoResolution({ reportId: report.id, adminId: siteAdmin.id });
+  assert.equal(undone.resolution.undone.actions.resetDisplayName, false);
+  assert.equal((await db.getUserById(author.id)).name, '新しい名前');
+});
+
+test('異議申し立ての承認は後から別の理由で凍結し直されていたら解かない', async () => {
+  const { db, service, siteAdmin, author } = await setup();
+  await db.updateUserProfile(author.id, { freeze: '最初の理由' });
+  const appeal = await service.createFreezeAppeal({ userId: author.id, description: '凍結を解除してください' });
+  await db.updateUserProfile(author.id, { freeze: '別の理由' });
+  const resolved = await service.resolveFreezeAppeal({ reportId: appeal.id, adminId: siteAdmin.id, decision: 'approved' });
+  assert.equal(resolved.resolution.appealDecision, 'approved');
+  assert.equal((await db.getUserById(author.id)).freeze, '別の理由');
+});
+
+test('異議申し立ての承認は申し立て時の凍結のままなら解く', async () => {
+  const { db, service, siteAdmin, author } = await setup();
+  await db.updateUserProfile(author.id, { freeze: '最初の理由' });
+  const appeal = await service.createFreezeAppeal({ userId: author.id, description: '凍結を解除してください' });
+  const resolved = await service.resolveFreezeAppeal({ reportId: appeal.id, adminId: siteAdmin.id, decision: 'approved' });
+  assert.equal(resolved.resolution.appealDecision, 'approved');
+  assert.equal((await db.getUserById(author.id)).freeze, null);
+});
+
+test('通報スナップショットに検索除外状態と凍結理由は入らない', async () => {
+  const { service, db, group, owner, author, reporter } = await setup();
+  const authorRow = db.users.get(Number(author.id));
+  authorRow.shadow = true;
+  authorRow.freeze = '凍結理由';
+  const post = await db.createPost({ userId: author.id, content: '問題投稿', groupId: group.id });
+  const report = await service.createReport({
+    reporterId: reporter.id, targetKind: 'post', targetId: post.id, reason: '攻撃的',
+  });
+  assert.equal(report.targetSnapshot.post.author.shadow, undefined);
+  assert.equal(report.targetSnapshot.post.author.freeze, undefined);
+  const subjectUser = report.targetSnapshot.subjectUser;
+  assert.equal(subjectUser.shadow, undefined);
+  assert.equal(subjectUser.freeze, undefined);
+});
+
+test('通報スナップショットはユーザー対象でも検索除外状態と凍結理由を出さない', async () => {
+  const { service, db, author, reporter } = await setup();
+  const authorRow = db.users.get(Number(author.id));
+  authorRow.shadow = true;
+  authorRow.freeze = '凍結理由';
+  const report = await service.createReport({
+    reporterId: reporter.id, targetKind: 'user', targetId: author.id, reason: 'なりすまし',
+  });
+  assert.equal(report.targetSnapshot.subjectUser.shadow, undefined);
+  assert.equal(report.targetSnapshot.subjectUser.freeze, undefined);
+});
+
+test('二重の取り消しは直列化され謝罪は一度だけ送られる', async () => {
+  const { service, db, group, owner, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: '対象投稿', groupId: group.id });
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '攻撃的',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: owner.id, actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  const outcomes = await Promise.allSettled([
+    service.undoResolution({ reportId: report.id, adminId: owner.id }),
+    service.undoResolution({ reportId: report.id, adminId: owner.id }),
+  ]);
+  assert.equal(outcomes.filter((o) => o.status === 'fulfilled').length, 1);
+  const rejected = outcomes.find((o) => o.status === 'rejected');
+  assert.match(rejected.reason.message, /既に取り消されています/);
+  const updated = await db.getModerationReportById(report.id);
+  assert.equal(updated.resolution.undone.by, Number(owner.id));
+  const notifications = await db.getNotifications(author.id, 100, 0);
+  const apologies = notifications.filter((n) => n.type === 'moderation_action'
+    && String(n.message || '').includes('取り消しました'));
+  assert.equal(apologies.length, 1);
+});

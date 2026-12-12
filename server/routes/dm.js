@@ -11,7 +11,7 @@ const config = require('../config');
 const { MAX_SCAN } = require('../utils/boundedUniqueList');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
-const { countEffectiveCharacters } = require('../utils/nyarkdown');
+const { countEffectiveCharacters, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
 const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
@@ -32,6 +32,9 @@ const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
 const { createKeyedLock } = require('../utils/keyedLock');
 const runDmCreateSerialized = createKeyedLock();
 const runDmKeyProveSerialized = createKeyedLock();
+// 鍵素材の保存は、再認証の期限確認から消費までをユーザー単位で直列化する。
+// 直列化しないと、1回の再認証で並行リセットが複数通る。
+const runDmKeyMaterialSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
 	return req.app.locals.dbAdapter;
@@ -643,6 +646,9 @@ async function normalizeClientMessage(message, userId, storage) {
 	if ((attachments || []).some((attachment) => attachment.e2e)) {
 		throw new Error('Encrypted attachments require an E2E message');
 	}
+	if (content && exceedsUnclosedAnimateLowerBound(content, config.limits.dmContentLength)) {
+		throw new Error(lengthError('DM content', config.limits.dmContentLength));
+	}
 	if (content && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		throw new Error(lengthError('DM content', config.limits.dmContentLength));
 	}
@@ -799,6 +805,9 @@ async function validateMessageHistoryUpdate(existingMessages, requestedMessages,
 			throw new Error('Encrypted attachments require an E2E message');
 		}
 		const content = String(message.content || '').trim();
+		if (content && !message.e2e && exceedsUnclosedAnimateLowerBound(content, config.limits.dmContentLength)) {
+			throw new Error(lengthError('DM content', config.limits.dmContentLength));
+		}
 		if (content && !message.e2e && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 			throw new Error(lengthError('DM content', config.limits.dmContentLength));
 		}
@@ -856,52 +865,13 @@ async function findDirectDmBetweenUsers(db, userId, otherUserId) {
 }
 
 async function getBlockedDmMemberIds(db, userId, memberIds, usersById = null) {
-	const blockedMemberIds = new Set();
-	const userCache = usersById instanceof Map ? usersById : null;
-	const uncachedIds = [];
-	for (const memberId of new Set((memberIds || []).map(Number))) {
-		if (memberId === Number(userId)) continue;
-		if (userCache && userCache.has(Number(userId)) && userCache.has(memberId)) {
-			const userBlocksMember = normalizeBlockList(userCache.get(Number(userId))?.block, userId).includes(memberId);
-			const memberBlocksUser = normalizeBlockList(userCache.get(memberId)?.block, memberId).includes(Number(userId));
-			if (userBlocksMember || memberBlocksUser) blockedMemberIds.add(memberId);
-			continue;
-		}
-		// 一括取得が部分結果の場合は、欠けた相手をブロックなしとみなさず確認する。
-		uncachedIds.push(memberId);
-	}
-	if (uncachedIds.length > 0) {
-		for (const memberId of await findBlockedTargetIds(db, userId, uncachedIds)) {
-			blockedMemberIds.add(memberId);
-		}
-	}
-	return blockedMemberIds;
+	// 直接のブロック一覧だけではインポスター人格のブロックを見落とすため、
+	// 人格展開を行う findBlockedTargetIds へ統一する。
+	return findBlockedTargetIds(db, userId, memberIds);
 }
 
 async function hasBlockedDmMemberPair(db, memberIds) {
 	const uniqueMemberIds = [...new Set((memberIds || []).map(Number))];
-	let usersById = null;
-	try {
-		const users = db.getUsersByIds
-			? await db.getUsersByIds(uniqueMemberIds)
-			: await Promise.all(uniqueMemberIds.map((id) => db.getUserById(id)));
-		usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
-	} catch (_) {
-		// 会話相手を取得できない場合は、ブロック関係なしとして扱う。
-	}
-	if (usersById && uniqueMemberIds.every((id) => usersById.has(id))) {
-		for (let index = 0; index < uniqueMemberIds.length; index += 1) {
-			const firstId = uniqueMemberIds[index];
-			const firstBlocks = new Set(normalizeBlockList(usersById.get(firstId)?.block, firstId));
-			for (let otherIndex = index + 1; otherIndex < uniqueMemberIds.length; otherIndex += 1) {
-				const secondId = uniqueMemberIds[otherIndex];
-				if (firstBlocks.has(secondId) || normalizeBlockList(usersById.get(secondId)?.block, secondId).includes(firstId)) {
-					return true;
-				}
-			}
-		}
-		return false;
-	}
 	for (let index = 0; index < uniqueMemberIds.length; index += 1) {
 		for (let otherIndex = index + 1; otherIndex < uniqueMemberIds.length; otherIndex += 1) {
 			if (await hasBlockRelationship(db, uniqueMemberIds[index], uniqueMemberIds[otherIndex])) {
@@ -1695,19 +1665,19 @@ router.post({
 	path: '/keys/setup',
 	summary: 'キーコードの初回設定',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => saveDmKeyMaterial(req, res, 'setup'));
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => runDmKeyMaterialSerialized(String(req.user.id), () => saveDmKeyMaterial(req, res, 'setup')));
 
 router.post({
 	path: '/keys/change',
 	summary: 'キーコードの変更',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => saveDmKeyMaterial(req, res, 'change'));
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmKeyProof, requireDmE2e, async (req, res) => runDmKeyMaterialSerialized(String(req.user.id), () => saveDmKeyMaterial(req, res, 'change')));
 
 router.post({
 	path: '/keys/reset',
 	summary: 'キーコードと鍵のリセット',
 	auth: 'required',
-}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => saveDmKeyMaterial(req, res, 'reset'));
+}, requireAuth, dmNoStore, requireInteractiveSession, requireDmE2e, async (req, res) => runDmKeyMaterialSerialized(String(req.user.id), () => saveDmKeyMaterial(req, res, 'reset')));
 
 async function loadDmForConversationKeys(req, res) {
 	const db = getDbAdapter(req);
@@ -1802,6 +1772,16 @@ router.post({
 				recipientPublicKey: entry.recipient_public_key,
 			});
 		}
+		// 新しい版を部分的な集合で先取りされると正規の更新ができなくなるため、
+		// 新規作成する版は承認済みの全員分が揃っていないと受け付けない。
+		// 既存の版へ後から加入者の分を追加する場合は、部分的な集合でよい。
+		const state = await db.getDmConversationKeyCurrent(req.params.dmId);
+		if (version === state.current_version + 1) {
+			const acceptedIds = getAcceptedDmMemberIds(loaded.dm);
+			if (acceptedIds.some((userId) => !seenUserIds.has(userId))) {
+				return res.status(400).json({ error: 'Invalid conversation key entry' });
+			}
+		}
 		// 受信者の公開鍵は登録済みのものと一致する分だけ受け付ける。
 		const publicKeyRows = await db.getDmPublicKeys(parsedEntries.map((entry) => entry.userId));
 		const registeredKeys = new Map((publicKeyRows || [])
@@ -1810,7 +1790,6 @@ router.post({
 		if (parsedEntries.some((entry) => registeredKeys.get(entry.userId) !== entry.recipientPublicKey)) {
 			return res.status(400).json({ error: 'Invalid conversation key entry' });
 		}
-		const state = await db.getDmConversationKeyCurrent(req.params.dmId);
 		if (version > state.current_version + 1) {
 			return res.status(400).json({ error: 'Invalid conversation key version' });
 		}
@@ -1995,7 +1974,7 @@ router.put({
 	path: '/:dmId',
 	summary: 'DMグループの設定・メンバー更新',
 	auth: 'required',
-}, requireAuth, requireDmKeyProof, async (req, res) => {
+}, requireAuth, requireDmKeyProof, dmSendLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;
@@ -2328,7 +2307,7 @@ router.patch({
 		} catch (error) {
 			return res.status(400).json({ error: error.message || 'Invalid E2E message' });
 		}
-	} else if (typeof content !== 'string' || !content.trim() || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
+	} else if (typeof content !== 'string' || !content.trim() || exceedsUnclosedAnimateLowerBound(content, config.limits.dmContentLength) || !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 		return res.status(400).json({ error: lengthError('DM content', config.limits.dmContentLength) });
 	}
 	try {

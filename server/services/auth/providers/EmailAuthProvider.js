@@ -121,6 +121,11 @@ class EmailAuthProvider extends BaseAuthProvider {
     }
   }
 
+  // メールアドレスはハイフンを落とさない。別アドレスと一致させてはならない。
+  normalizeDestination(value) {
+    return this.emailService.normalizeEmail(value);
+  }
+
   async resolveUser(db, authResult, context = {}) {
     const user = await super.resolveUser(db, authResult, context);
     if (authResult?.identity?.externalId) {

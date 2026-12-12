@@ -28,8 +28,8 @@ const router = api.createRouter({
 });
 
 const { createKeyedLock } = require('../utils/keyedLock');
+const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const runImposterCreateSerialized = createKeyedLock();
-const runImposterMemberSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
   return req.app.locals.dbAdapter;
@@ -167,7 +167,8 @@ router.post({
   try {
     // 読み取りから書き戻しまでをインポスター単位で直列化し、同時更新で
     // 削除済みメンバーが復活したり上限を超えたりしないようにする。
-    await runImposterMemberSerialized(String(imposterId), async () => {
+    // PUT /me と同じロックを共有する。
+    await runUserSettingsSerialized(String(imposterId), async () => {
       const { db, imposter } = await getManageableImposter(req, imposterId);
       if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
       const metadata = getImposterMetadata(imposter);
@@ -223,7 +224,7 @@ router.patch({
   }
 
   try {
-    await runImposterMemberSerialized(String(imposterId), async () => {
+    await runUserSettingsSerialized(String(imposterId), async () => {
       const { db, imposter } = await getManageableImposter(req, imposterId);
       if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
       const metadata = getImposterMetadata(imposter);
@@ -261,7 +262,7 @@ router.delete({
   }
 
   try {
-    await runImposterMemberSerialized(String(imposterId), async () => {
+    await runUserSettingsSerialized(String(imposterId), async () => {
       const { db, imposter } = await getManageableImposter(req, imposterId);
       if (!imposter) return res.status(403).json({ error: 'インポスターの管理権限がありません。' });
       const metadata = getImposterMetadata(imposter);
@@ -300,7 +301,7 @@ router.delete({
   const db = getDbAdapter(req);
   let deletionStarted = false;
   try {
-    await runImposterMemberSerialized(String(imposterId), async () => {
+    await runUserSettingsSerialized(String(imposterId), async () => {
       const { imposter } = await getManageableImposter(req, imposterId);
       if (!imposter) return res.status(403).json({ error: 'インポスターの削除権限がありません。' });
 

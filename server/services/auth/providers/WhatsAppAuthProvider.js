@@ -119,6 +119,12 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     }
   }
 
+  // 電話番号は空白・ハイフン・括弧だけを落とす。国番号の表記ゆれは
+  // E.164 形式を必須とする発行時の検証で縛られている。
+  normalizeDestination(value) {
+    return this.codeService.normalizePhone(value);
+  }
+
   async resolveUser(db, authResult, context = {}) {
     const user = await super.resolveUser(db, authResult, context);
     if (authResult?.identity?.externalId) {

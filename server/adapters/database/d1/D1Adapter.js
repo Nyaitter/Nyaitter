@@ -1,7 +1,9 @@
 const DatabaseAdapter = require('../DatabaseAdapter');
 
 const { normalizeBlockList } = require('../../../utils/blockList');
+const { isHashtagQuery } = require('../../../utils/hashtagSearch');
 const { extractViewContent } = require('../../../utils/viewContent');
+const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
 const { normalizePostGenres } = require('../../../services/PostGenreService');
@@ -155,6 +157,9 @@ function normalizePost(post) {
 	post.groupId = post.groupId ?? post.group_id ?? null;
 	post.group_id = post.groupId;
 	post.scheduledAt = post.scheduledAt ?? post.scheduled_at ?? null;
+	post.scheduled_at = post.scheduledAt;
+	post.scheduledOrigin = normalizeScheduledOrigin(post.scheduledOrigin ?? post.scheduled_origin);
+	post.scheduled_origin = post.scheduledOrigin;
 	post.groupAnnouncement = !!(post.groupAnnouncement ?? post.group_announcement);
 	post.group_announcement = post.groupAnnouncement;
 	post.replyControl = post.replyControl ?? post.reply_control ?? 'everyone';
@@ -760,6 +765,11 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
+	async listTrustedLoginIps(userId) {
+		const records = await this._read(`/users/${requireId(userId, 'userId')}/trusted-ips`, { cacheSeconds: 0 });
+		return Array.isArray(records) ? records : [];
+	}
+
 	async createLoginApproval(approvalData) {
 		const approval = await this._write('/login-approvals', approvalData);
 		return mapLoginApproval(approval);
@@ -791,6 +801,21 @@ class D1Adapter extends DatabaseAdapter {
 
 	async consumeLoginApproval(id, pollTokenHash) {
 		const approval = await this._write(`/login-approvals/${encodeURIComponent(String(id))}/consume`, {
+			pollTokenHash: String(pollTokenHash),
+		});
+		return mapLoginApproval(approval);
+	}
+
+	async getPendingLoginApproval(userId, ipHash) {
+		const approval = await this._read('/login-approvals/pending', {
+			body: { userId: requireId(userId, 'userId'), ipHash: String(ipHash) },
+			cacheSeconds: 0,
+		});
+		return mapLoginApproval(approval);
+	}
+
+	async rotateLoginApprovalPollToken(id, pollTokenHash) {
+		const approval = await this._write(`/login-approvals/${encodeURIComponent(String(id))}/rotate-poll-token`, {
 			pollTokenHash: String(pollTokenHash),
 		});
 		return mapLoginApproval(approval);
@@ -2323,6 +2348,20 @@ class D1Adapter extends DatabaseAdapter {
 		return recorded;
 	}
 
+	async recordRecentViews(userId, postIds) {
+		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+		if (ids.length === 0) return [];
+		const recorded = [];
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			const result = await this._write('/posts/recent-views/record', {
+				userId: requireId(userId, 'userId'),
+				postIds: ids.slice(offset, offset + this.batchMaxItems),
+			});
+			if (Array.isArray(result?.recorded)) recorded.push(...result.recorded.map(Number));
+		}
+		return recorded;
+	}
+
 	async addRawImpressions(postIds, counts = null) {
 		const seen = new Set();
 		const ids = [];
@@ -2727,6 +2766,22 @@ class D1Adapter extends DatabaseAdapter {
 			};
 		}
 		return Array.isArray(res) ? res : [];
+	}
+
+	async searchHashtags(prefix, limit = 10) {
+		const query = isHashtagQuery(prefix);
+		if (!query) return [];
+		const res = await this._read(this._query('/posts/hashtags/search', {
+			q: query,
+			limit: this._limit(limit, 10, 20),
+		}), { cacheSeconds: 0 });
+		const hashtags = Array.isArray(res?.hashtags) ? res.hashtags : [];
+		return hashtags
+			.filter((item) => typeof item?.tag_name === 'string')
+			.map((item) => ({
+				tag_name: item.tag_name,
+				occurrence_count: Number(item.occurrence_count) || 0,
+			}));
 	}
 
 	async getPostCount(userId) {

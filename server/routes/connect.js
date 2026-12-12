@@ -21,6 +21,9 @@ const {
   canJoinConnectInstance,
 } = require('../services/ConnectService');
 const { isActiveGroupMember } = require('../services/SpaceService');
+const { assertPostingUserWritable } = require('../services/auth/PostAsUserService');
+const { hasFeatureAccess } = require('../utils/featureAccess');
+const { trustRank } = require('../utils/reputationPolicy');
 const { serializeUserBrief } = require('../utils/serialize');
 const { attachDisplayRanks } = require('../utils/rankDisplay');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
@@ -52,7 +55,7 @@ function requireConnectScope(req, res, next) {
 const auth = [requireAuth, requireConnectScope];
 
 const { createKeyedLock } = require('../utils/keyedLock');
-const runConnectJoinSerialized = createKeyedLock();
+const runConnectInstanceSerialized = createKeyedLock();
 const runConnectCreateSerialized = createKeyedLock();
 
 function errorResponse(res, error, contextMessage = 'server error') {
@@ -131,15 +134,23 @@ async function listAllConnectParticipants(db, instanceId) {
 function notifyParticipants(req, instanceId, event, exceptUserId = null, { excludeInvited = false } = {}) {
   const realtime = req.app.locals.realtime;
   if (!realtime?.sendToUser && !realtime?.sendToUsers) return;
-  listAllConnectParticipants(getDb(req), instanceId)
-    .then((participants) => {
-      const userIds = [];
-      for (const participant of participants || []) {
-        if (excludeInvited && participant.role === 'invited') continue;
+  const db = getDb(req);
+  listAllConnectParticipants(db, instanceId)
+    .then(async (participants) => {
+      const instance = await db.getConnectInstanceById(instanceId).catch(() => null);
+      // インスタンスが消えている場合や取得に失敗した場合は送らない。
+      if (!instance) return;
+      const checks = await Promise.all((participants || []).map(async (participant) => {
+        if (excludeInvited && participant.role === 'invited') return null;
         const userId = Number(participant.userId ?? participant.user_id);
-        if (!Number.isInteger(userId) || userId === Number(exceptUserId)) continue;
-        userIds.push(userId);
-      }
+        if (!Number.isInteger(userId) || userId === Number(exceptUserId)) return null;
+        // 送信直前に参加資格を再判定する。フォロー解除・ブロック・種別変更で
+        // 資格を失った参加者へは、Memory 全文を含む通知を送らない。
+        const canJoin = await canJoinConnectInstance(db, instance, userId, participant).catch(() => false);
+        return canJoin ? userId : null;
+      }));
+      const userIds = checks.filter((userId) => userId != null);
+      if (userIds.length === 0) return;
       if (typeof realtime.sendToUsers === 'function') {
         realtime.sendToUsers(userIds, event);
       } else {
@@ -149,7 +160,25 @@ function notifyParticipants(req, instanceId, event, exceptUserId = null, { exclu
     .catch(() => {});
 }
 
+// 参加記録を作る前に、投稿時と同等の凍結・機能制限を確かめる。リアルタイム層の
+// connect:join と同じ基準にし、REST だけが参加を許す食い違いをなくす。
+// 既に参加済みの行がある場合は、参加資格の失効範囲の判断に触れないため確かめない。
+async function assertConnectJoinWritable(db, userId) {
+  const user = await db.getUserById(userId, { fresh: true }).catch(() => null);
+  assertPostingUserWritable(user);
+  if (user.admin === true) return;
+  const profile = typeof db.getReputationProfile === 'function'
+    ? await db.getReputationProfile(userId)
+    : null;
+  if (!hasFeatureAccess(config.reputation, trustRank(profile, config.reputation), ['write'])) {
+    const error = new Error('現在のアカウント状態ではこの機能を利用できません');
+    error.statusCode = 403;
+    throw error;
+  }
+}
+
 // P2P接続はサーバーのWebSocket経由で仲介する。RESTではICEサーバーの設定のみ渡す。
+
 router.get({
   path: '/ice-servers',
   summary: 'P2P接続用 ICE サーバー設定の取得',
@@ -390,23 +419,28 @@ router.put({
   auth: 'required',
 }, ...auth, async (req, res) => {
   try {
-    const db = getDb(req);
-    const instance = await getInstanceOrError(req);
-    await requireMemoryParticipant(req, instance);
-    const memory = normalizeConnectMemory(req.body?.memory, {
-      memoryLength: config.limits?.connectMemoryLength ?? 2000,
+    // 参加確認から書き込み・通知までをインスタンス単位で直列化し、
+    // 書き込みと退出・追放の競合で参加者以外へ書き込みが通らないようにする。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    return await runConnectInstanceSerialized(lockKey, async () => {
+      const db = getDb(req);
+      const instance = await getInstanceOrError(req);
+      await requireMemoryParticipant(req, instance);
+      const memory = normalizeConnectMemory(req.body?.memory, {
+        memoryLength: config.limits?.connectMemoryLength ?? 2000,
+      });
+      if (memory === undefined) {
+        return res.status(400).json({ error: 'Memoryが長すぎます。' });
+      }
+      await db.updateConnectInstance(instance.id, { memory });
+      // Memory は参加済みメンバーだけが読めるため、更新通知も同じ範囲に限る。
+      notifyParticipants(req, instance.id, {
+        type: 'connect_memory_updated',
+        instance_id: instance.id,
+        memory,
+      }, req.user.id, { excludeInvited: true });
+      return res.json({ memory });
     });
-    if (memory === undefined) {
-      return res.status(400).json({ error: 'Memoryが長すぎます。' });
-    }
-    await db.updateConnectInstance(instance.id, { memory });
-    // Memory は参加済みメンバーだけが読めるため、更新通知も同じ範囲に限る。
-    notifyParticipants(req, instance.id, {
-      type: 'connect_memory_updated',
-      instance_id: instance.id,
-      memory,
-    }, req.user.id, { excludeInvited: true });
-    res.json({ memory });
   } catch (error) {
     errorResponse(res, error, 'memory put error');
   }
@@ -442,13 +476,14 @@ router.post({
     // 参加可否と上限の確認から登録までをインスタンス単位で直列化し、
     // 同時参加で上限を超えないようにする。判定は直列化の中で最新の状態で読む。
     const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
-    const outcome = await runConnectJoinSerialized(lockKey, async () => {
+    const outcome = await runConnectInstanceSerialized(lockKey, async () => {
       const instance = await getInstanceOrError(req);
       const existing = await db.getConnectParticipant(instance.id, req.user.id);
       await assertCanJoinConnectInstance(db, instance, req.user.id, existing);
       if (existing && existing.role !== 'invited') {
         return { kind: 'already', participant: existing };
       }
+      await assertConnectJoinWritable(db, req.user.id);
       const serverCap = config.limits?.connectMaxParticipants ?? 100;
       const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
       const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);
@@ -492,21 +527,28 @@ router.post({
   auth: 'required',
 }, ...auth, async (req, res) => {
   try {
-    const db = getDb(req);
-    const instance = await getInstanceOrError(req);
-    const realtime = req.app.locals.realtime;
-    if (realtime?.leaveConnect) realtime.leaveConnect(req.user.id, instance.id);
-    const removed = await db.deleteConnectParticipant(instance.id, req.user.id);
-    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${req.user.id}`);
-    if (removed) {
-      await db.updateConnectInstanceParticipantCount(instance.id);
-      notifyParticipants(req, instance.id, {
+    // 退出と Memory 書き込みの競合を防ぐため、削除までをインスタンス単位で直列化する。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    const outcome = await runConnectInstanceSerialized(lockKey, async () => {
+      const db = getDb(req);
+      const instance = await getInstanceOrError(req);
+      const realtime = req.app.locals.realtime;
+      if (realtime?.leaveConnect) realtime.leaveConnect(req.user.id, instance.id);
+      const removed = await db.deleteConnectParticipant(instance.id, req.user.id);
+      req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${req.user.id}`);
+      if (removed) {
+        await db.updateConnectInstanceParticipantCount(instance.id);
+      }
+      return { removed, instanceId: instance.id };
+    });
+    if (outcome.removed) {
+      notifyParticipants(req, outcome.instanceId, {
         type: 'connect_participant_left',
-        instance_id: instance.id,
+        instance_id: outcome.instanceId,
         user_id: req.user.id,
       }, req.user.id);
     }
-    res.json({ removed });
+    res.json({ removed: outcome.removed });
   } catch (error) {
     errorResponse(res, error, 'leave error');
   }
@@ -547,7 +589,7 @@ router.post({
     const realtime = req.app.locals.realtime;
     // 招待中を含めた記録の総量を確認してから作る。参加と同じ直列化で競合を防ぐ。
     const totalCap = Number(config.limits?.connectMaxParticipantsTotal) || 1000;
-    const outcome = await runConnectJoinSerialized(String(instance.id), async () => {
+    const outcome = await runConnectInstanceSerialized(String(instance.id), async () => {
       const existingFlags = await Promise.all(targetIds.map(async (userId) => (
         Boolean(await db.getConnectParticipant(instance.id, userId))
       )));
@@ -615,11 +657,18 @@ router.delete({
       return res.status(400).json({ error: 'ホスト自身はこの操作では退出させられません。' });
     }
     const realtime = req.app.locals.realtime;
-    if (realtime?.leaveConnect) realtime.leaveConnect(targetUserId, instance.id);
-    const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
-    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${targetUserId}`);
+    // 追放と Memory 書き込みの競合を防ぐため、削除までをインスタンス単位で直列化する。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    const removed = await runConnectInstanceSerialized(lockKey, async () => {
+      if (realtime?.leaveConnect) realtime.leaveConnect(targetUserId, instance.id);
+      const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
+      req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${targetUserId}`);
+      if (removed) {
+        await db.updateConnectInstanceParticipantCount(instance.id);
+      }
+      return removed;
+    });
     if (removed) {
-      await db.updateConnectInstanceParticipantCount(instance.id);
       if (realtime?.sendToUser) {
         realtime.sendToUser(targetUserId, { type: 'connect_participant_removed', instance_id: instance.id });
       }

@@ -7,7 +7,7 @@ const TARGET_PROJECT_ID = process.env.SCRATCH_PROJECT_ID || scratchConfig.verifi
 const PROJECT_OWNER_USERNAME = process.env.SCRATCH_PROJECT_OWNER || scratchConfig.verificationProjectOwner || '';
 
 // メモリ上に保存する一時的なコード
-// (code -> { code, expiresAt, sessionTokenHash })
+// (username -> { code, expiresAt, sessionTokenHash })
 const pendingCodes = new Map();
 const MAX_PENDING_CODES = Math.max(
   1,
@@ -15,17 +15,17 @@ const MAX_PENDING_CODES = Math.max(
 );
 
 function discardExpiredCodes(now = Date.now()) {
-  for (const [code, value] of pendingCodes) {
-    if (!value || value.expiresAt <= now) pendingCodes.delete(code);
+  for (const [username, value] of pendingCodes) {
+    if (!value || value.expiresAt <= now) pendingCodes.delete(username);
   }
 }
 
 function makeRoomForPendingCode() {
   discardExpiredCodes();
   while (pendingCodes.size >= MAX_PENDING_CODES) {
-    const oldestCode = pendingCodes.keys().next().value;
-    if (oldestCode === undefined) break;
-    pendingCodes.delete(oldestCode);
+    const oldestUsername = pendingCodes.keys().next().value;
+    if (oldestUsername === undefined) break;
+    pendingCodes.delete(oldestUsername);
   }
 }
 
@@ -40,19 +40,21 @@ function matchesSecret(expectedValue, actualValue) {
 }
 
 /**
- * 検証コードを生成する。コードは発行時に渡す一時セッションに紐付ける。
+ * 検証コードを生成する。コードは入力された Scratch ユーザー名に紐付ける。
+ * @param {string} username - Scratchユーザー名
  * @returns {{ code: string, sessionToken: string, expiresAt: number }}
  */
-function generateVerificationCode() {
+function generateVerificationCode(username) {
   const code = crypto.randomBytes(config.auth?.verificationCodeBytes || 4).toString('hex').toUpperCase();
   const msPerMinute = 1000 * 60;
   const expiryMins = config.auth?.verificationCodeExpiryMinutes || 10;
   const expiresAt = Date.now() + msPerMinute * expiryMins;
 
-  if (pendingCodes.has(code)) discardExpiredCodes();
+  const normalizedUsername = String(username || '').trim().toLowerCase();
+  if (pendingCodes.has(normalizedUsername)) discardExpiredCodes();
   else makeRoomForPendingCode();
   const sessionToken = crypto.randomBytes(32).toString('base64url');
-  pendingCodes.set(code, {
+  pendingCodes.set(normalizedUsername, {
     code,
     expiresAt,
     sessionTokenHash: crypto.createHash('sha256').update(sessionToken).digest('hex'),
@@ -89,13 +91,15 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
 }
 
 /**
- * 認証用プロジェクトのコメントから検証コードを探し、投稿者を返す。
+ * 入力されたユーザーが投稿した検証コードを Scratch のコメントから探す。
+ * @param {string} username Scratchユーザー名
  * @param {string} code 検証コード
- * @returns {Promise<string|null>} コメント投稿者の Scratch ユーザー名
+ * @returns {Promise<boolean>}
  */
-async function findScratchCodeAuthor(code) {
-  if (!code || !TARGET_PROJECT_ID) return null;
+async function verifyScratchComment(username, code) {
+  if (!username || !code) return false;
 
+  const targetUser = username.trim().toLowerCase();
   const targetCode = code.trim().toUpperCase();
 
   try {
@@ -105,18 +109,44 @@ async function findScratchCodeAuthor(code) {
     if (res.ok) {
       const comments = await readResponseJson(res, 1024 * 1024);
       if (Array.isArray(comments)) {
-        const found = comments.find(c => {
+        const found = comments.some(c => {
+          const author = (c.author?.username || '').trim().toLowerCase();
           const content = (c.content || '').trim().toUpperCase();
-          return c.author?.username && content.includes(targetCode);
+          return author === targetUser && content.includes(targetCode);
         });
+
         if (found) {
-          console.log(`[scratchVerifier] コード検証成功 (Project REST API): user=${found.author.username}`);
-          return String(found.author.username);
+          console.log(`[scratchVerifier] コード検証成功 (Project REST API): user=${username}`);
+          return true;
         }
       }
     }
   } catch (err) {
     console.warn('[scratchVerifier] Project REST API fetch warning:', err.message);
+  }
+
+  try {
+    const profileCommentsUrl = `https://scratch.mit.edu/site-api/comments/user/${encodeURIComponent(username)}/?cache=${Date.now()}`;
+    const res = await fetchWithTimeout(profileCommentsUrl);
+
+    if (res.ok) {
+      const html = await readResponseText(res, 2 * 1024 * 1024);
+      const commentRegex = /<a[^>]*data-comment-user="([^"]+)"[^>]*>[\s\S]*?<div class="content">([\s\S]*?)<\/div>/gmi;
+      let match;
+
+      while ((match = commentRegex.exec(html)) !== null) {
+        const commentUser = (match[1] || '').trim().toLowerCase();
+        const rawContent = match[2] || '';
+        const decodedContent = decodeHtmlEntities(rawContent).toUpperCase();
+
+        if (commentUser === targetUser && decodedContent.includes(targetCode)) {
+          console.log(`[scratchVerifier] コード検証成功 (Profile Site API): user=${username}`);
+          return true;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[scratchVerifier] Profile Site API fetch warning:', err.message);
   }
 
   try {
@@ -129,12 +159,13 @@ async function findScratchCodeAuthor(code) {
       let match;
 
       while ((match = commentRegex.exec(html)) !== null) {
-        const commentUser = (match[1] || '').trim();
-        const decodedContent = decodeHtmlEntities(match[2] || '').toUpperCase();
+        const commentUser = (match[1] || '').trim().toLowerCase();
+        const rawContent = match[2] || '';
+        const decodedContent = decodeHtmlEntities(rawContent).toUpperCase();
 
-        if (commentUser && decodedContent.includes(targetCode)) {
-          console.log(`[scratchVerifier] コード検証成功 (Project Site API): user=${commentUser}`);
-          return commentUser;
+        if (commentUser === targetUser && decodedContent.includes(targetCode)) {
+          console.log(`[scratchVerifier] コード検証成功 (Project Site API): user=${username}`);
+          return true;
         }
       }
     }
@@ -142,21 +173,21 @@ async function findScratchCodeAuthor(code) {
     console.warn('[scratchVerifier] Project Site API fetch warning:', err.message);
   }
 
-  console.warn(`[scratchVerifier] コードが見つかりませんでした: code=${code}`);
-  return null;
+  console.warn(`[scratchVerifier] コードが見つかりませんでした: user=${username}, code=${code}`);
+  return false;
 }
 
 /**
  * 発行済みコードの有効期限と一致を確認する。ここではコードを消費しない。
  */
-function checkVerificationCode(code, sessionToken) {
-  const cleanInputCode = String(code || '').trim().toUpperCase();
-  const record = pendingCodes.get(cleanInputCode);
+function checkVerificationCode(username, code, sessionToken) {
+  const normalizedUsername = String(username || '').trim().toLowerCase();
+  const record = pendingCodes.get(normalizedUsername);
   if (!record) {
     return { success: false, reason: 'コードが見つかりません。再度「コードを取得」してください。' };
   }
   if (record.expiresAt < Date.now()) {
-    pendingCodes.delete(cleanInputCode);
+    pendingCodes.delete(normalizedUsername);
     return { success: false, reason: 'コードの有効期限が切れています。再度コードを取得してください。' };
   }
   const sessionTokenHash = crypto.createHash('sha256').update(String(sessionToken || '')).digest('hex');
@@ -164,6 +195,7 @@ function checkVerificationCode(code, sessionToken) {
     return { success: false, reason: '認証セッションが無効です。最初からやり直してください。' };
   }
 
+  const cleanInputCode = String(code || '').trim().toUpperCase();
   if (!matchesSecret(record.code.toUpperCase(), cleanInputCode)) {
     return { success: false, reason: '入力されたコードが一致しません。' };
   }
@@ -172,41 +204,40 @@ function checkVerificationCode(code, sessionToken) {
 }
 
 /**
- * 認証用プロジェクトのコメントを確認し、投稿者を Scratch ユーザー名として返す。
- * 確認失敗時も、コードは有効期限まで保持する。
+ * Scratch上のコメントを確認する。確認失敗時も、コードは有効期限まで保持する。
  */
-async function verifyPendingCode(code, sessionToken) {
-  const codeResult = checkVerificationCode(code, sessionToken);
+async function verifyPendingCode(username, code, sessionToken) {
+  const codeResult = checkVerificationCode(username, code, sessionToken);
   if (!codeResult.success) return codeResult;
 
-  const username = await findScratchCodeAuthor(codeResult.code);
-  if (!username) {
+  const isVerified = await verifyScratchComment(username, codeResult.code);
+  if (!isVerified) {
     return {
       success: false,
-      reason: 'Scratchの指定プロジェクトのコメントにコードが見つかりませんでした。コメントした直後の場合は数秒置いて再度お試しください。'
+      reason: 'Scratchの指定プロジェクトまたはプロフィールコメントにコードが見つかりませんでした。コメントした直後の場合は数秒置いて再度お試しください。'
     };
   }
 
-  return { success: true, username };
+  return { success: true };
 }
 
 /**
  * 認証完了後にだけコードを消費する。別のリクエストで先に消費・更新された場合も防ぐ。
  */
-function consumeVerificationCode(code, sessionToken) {
-  const codeResult = checkVerificationCode(code, sessionToken);
+function consumeVerificationCode(username, code, sessionToken) {
+  const codeResult = checkVerificationCode(username, code, sessionToken);
   if (!codeResult.success) return codeResult;
 
-  pendingCodes.delete(codeResult.code);
+  pendingCodes.delete(String(username || '').trim().toLowerCase());
   return { success: true };
 }
 
-async function checkAndConsumeCode(code, sessionToken) {
-  const verification = await verifyPendingCode(code, sessionToken);
+async function checkAndConsumeCode(username, code, sessionToken) {
+  const verification = await verifyPendingCode(username, code, sessionToken);
   if (!verification.success) return verification;
-  const consumption = consumeVerificationCode(code, sessionToken);
+  const consumption = consumeVerificationCode(username, code, sessionToken);
   if (!consumption.success) return consumption;
-  return { success: true, username: verification.username };
+  return { success: true };
 }
 
 module.exports = {
@@ -215,5 +246,5 @@ module.exports = {
   verifyPendingCode,
   consumeVerificationCode,
   checkAndConsumeCode,
-  findScratchCodeAuthor,
+  verifyScratchComment,
 };
