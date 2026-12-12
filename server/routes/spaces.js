@@ -228,6 +228,7 @@ router.post({
     req.app.locals.invalidateRealtimeMembership?.(`space-member:${space.id}:${req.user.id}`);
     const realtime = req.app.locals.realtime;
     if (removed && realtime?.leaveAllSpaceVoice) realtime.leaveAllSpaceVoice(req.user.id, space.id);
+    if (removed) await req.app.locals.calls?.refreshStage(space.id);
     if (removed && realtime?.broadcastToSpace) {
       realtime.broadcastToSpace(space.id, getDb(req), { type: 'space_member_left', space_id: space.id, user_id: req.user.id });
     }

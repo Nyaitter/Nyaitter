@@ -75,6 +75,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 
   // 所有者のセッションはキーコードを設定して証明済みにしておく
+  await db.setDmReauthenticatedUntil(ownerId, SessionManager.hashToken(sessionToken), new Date(Date.now() + 600000).toISOString());
   const issued = await call('POST', '/dm/keys/challenge/answer', sessionToken, {});
   assert.equal(issued.status, 200);
   const setup = await call('POST', '/dm/keys/setup', sessionToken, {
@@ -85,6 +86,12 @@ before(async () => {
     kdf_params: { algorithm: 'PBKDF2-HMAC-SHA256', iterations: 1200000 },
   });
   assert.equal(setup.status, 200);
+
+  // Botも証明済みにしておく
+  const proved = await call('POST', '/dm/keys/prove', botToken, { answer: issued.data.answer });
+  assert.equal(proved.status, 200);
+  const rotated = await call('POST', '/dm/keys/challenge', botToken, { challenge: 'r'.repeat(80) });
+  assert.equal(rotated.status, 200);
 });
 
 after(() => server.close());

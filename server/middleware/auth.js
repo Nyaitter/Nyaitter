@@ -4,6 +4,7 @@ const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const config = require('../config');
+const { getRequestProtocol } = require('../utils/nyaitterAddress');
 
 function buildContentSecurityPolicy(advertisingOrigins = config.security?.advertisingOrigins || {}, clientAssetOrigins = config.security?.clientAssetOrigins || []) {
   const sourceList = (name) => (advertisingOrigins[name] || []).join(' ');
@@ -259,7 +260,8 @@ async function optionalAuth(req, res, next) {
 function isDevelopmentCorsMode() {
   // npm run dev は DEV_BYPASS_AUTH=true を設定するため、開発用途では
   // 一時公開先を含む任意のオリジンから利用できるようにする。
-  return process.env.DEV_BYPASS_AUTH === 'true';
+  return process.env.DEV_BYPASS_AUTH === 'true'
+    && ['development', 'test'].includes(process.env.NODE_ENV || '');
 }
 
 function isCorsOriginAllowed(origin) {
@@ -286,7 +288,7 @@ function isSameOriginRequest(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
 
-  const protocol = req.protocol === 'https' ? 'https' : 'http';
+  const protocol = getRequestProtocol(req);
   const expectedOrigin = `${protocol}://${req.get('host')}`;
   if (origin === expectedOrigin) return true;
 

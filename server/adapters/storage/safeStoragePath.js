@@ -22,7 +22,7 @@ const CONTENT_TYPE_EXTENSIONS = new Map([
 const SAFE_FILENAME_EXTENSIONS = new Set([
   '.jpg', '.jpeg', '.png', '.gif', '.webp',
   '.mp4', '.webm', '.mp3', '.ogg', '.wav',
-  '.pdf', '.txt', '.csv', '.zip',
+  '.pdf', '.txt', '.csv', '.zip', '.bin',
   // DM の暗号化添付コンテナ
   '.nye',
 ]);
@@ -114,11 +114,21 @@ function isOwnedAttachmentKey(key, userId) {
   return normalizedKey.startsWith(expectedPrefix);
 }
 
+// 直接アップロード先は発行済みキーと同じ形に限る。
+function isDirectUploadKey(key, userId) {
+  if (!isOwnedAttachmentKey(key, userId)) return false;
+  const parts = normalizeStorageKey(key).split('/');
+  if (parts.length !== 3) return false;
+  const extension = path.extname(parts[2]).toLowerCase();
+  return extension === '' || SAFE_FILENAME_EXTENSIONS.has(extension);
+}
+
 module.exports = {
   CONTENT_TYPE_EXTENSIONS,
   createStorageFileName,
   getOriginalFileNameFromStorageKey,
   getSafeExtension,
+  isDirectUploadKey,
   isOwnedAttachmentKey,
   normalizeContentType,
   normalizeFolder,

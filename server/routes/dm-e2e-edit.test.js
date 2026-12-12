@@ -28,6 +28,16 @@ let aliceToken;
 let bobToken;
 let dmId;
 
+// 初回設定とリセットは本人確認が要るため、済んだ状態を直接記録する。
+async function markReauthenticated(token) {
+  const session = await db.getSessionByToken(SessionManager.hashToken(token));
+  await db.setDmReauthenticatedUntil(
+    session.userId,
+    SessionManager.hashToken(token),
+    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  );
+}
+
 before(async () => {
   config.dm.e2eEnabled = true;
   db = new InMemoryAdapter();
@@ -49,6 +59,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
 
   for (const [token, seed] of [[aliceToken, 'A'], [bobToken, 'B']]) {
+    await markReauthenticated(token);
     const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
     assert.equal(issued.status, 200);
     const setup = await call('POST', '/dm/keys/setup', token, material(seed));
@@ -62,15 +73,15 @@ before(async () => {
     title: 'e2e-edit',
   });
   dmId = dm.id;
-  const entry = (userId) => ({
+  const entry = (userId, seed) => ({
     user_id: userId,
     wrapped_key: b64('w', 80),
     wrapper_public_key: b64('W', 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64(seed, 100),
   });
   const created = await call('POST', `/dm/${dmId}/keys`, aliceToken, {
     version: 1,
-    entries: [entry(aliceId), entry(bobId)],
+    entries: [entry(aliceId, 'A'), entry(bobId, 'B')],
   });
   assert.equal(created.status, 200);
 });
@@ -149,7 +160,7 @@ test('平文メッセージへ封筒の編集はできない', async () => {
     user_id: aliceId,
     wrapped_key: b64('w', 80),
     wrapper_public_key: b64('W', 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64('A', 100),
   };
   const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
     version: 1,

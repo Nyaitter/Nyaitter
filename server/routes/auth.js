@@ -24,6 +24,7 @@ const { isWithinRange } = require('../utils/settingFormats');
 const { serializeUser } = require('../utils/serialize');
 const { getClientIp } = require('../utils/clientIp');
 const { requireAppScope } = require('../utils/appScope');
+const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
 const {
   isImposter,
   getImposterRole,
@@ -36,6 +37,7 @@ const {
 const {
   formatNyaitterId,
   getPublicUrl,
+  getRequestProtocol,
   getUserNyaitterId,
   resolveUserIdValue,
 } = require('../utils/nyaitterAddress');
@@ -164,7 +166,7 @@ function setSessionCookie(req, res, token, expiresAt) {
     ? new Date(expiresAt).getTime() - Date.now()
     : 30 * 24 * 60 * 60 * 1000;
   const isProduction = (process.env.NODE_ENV || 'development') === 'production';
-  const isSecure = isProduction || req.secure || req.get('x-forwarded-proto') === 'https';
+  const isSecure = isProduction || getRequestProtocol(req) === 'https';
 
   res.cookie('nyaitter_session', token, {
     httpOnly: true,
@@ -511,6 +513,62 @@ router.delete({
     });
   } catch (error) {
     sendAuthError(res, error, '認証方法の連携解除に失敗しました。');
+  }
+});
+
+/**
+ * POST /server/auth/reauth/:provider/initiate
+ * ログイン手段での本人確認を開始する
+ */
+router.post({
+	path: '/reauth/:provider/initiate',
+	summary: 'ログイン手段での本人確認の開始',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントでは本人確認を行えません。' });
+  }
+  const provider = String(req.params.provider || '').toLowerCase();
+  try {
+    const data = await authService.initiateReauth(provider, req.user.id, req, req.body, {
+      config,
+      db: getDbAdapter(req),
+      verifyTurnstile: verifyTurnstileToken,
+    });
+    res.json(data);
+  } catch (error) {
+    sendAuthError(res, error, '本人確認の開始に失敗しました。');
+  }
+});
+
+/**
+ * POST /server/auth/reauth/:provider/verify
+ * ログイン手段での本人確認を完了し、このセッションに記録する
+ */
+router.post({
+	path: '/reauth/:provider/verify',
+	summary: 'ログイン手段での本人確認の完了',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  if (isImposterRequest(req)) {
+    return res.status(403).json({ error: 'インポスターアカウントでは本人確認を行えません。' });
+  }
+  const provider = String(req.params.provider || '').toLowerCase();
+  const db = getDbAdapter(req);
+  try {
+    await authService.verifyReauth(provider, req.user.id, req, req.body, {
+      config,
+      db,
+      verifyTurnstile: verifyTurnstileToken,
+    });
+    await db.setDmReauthenticatedUntil(
+      req.user.id,
+      req.user.sessionTokenHash,
+      new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+    );
+    res.json({ success: true });
+  } catch (error) {
+    sendAuthError(res, error, '本人確認に失敗しました。');
   }
 });
 
@@ -1664,8 +1722,10 @@ router.post({
 	summary: '開発環境用簡易ログイン',
 	auth: 'none',
 }, async (req, res) => {
-  const isProd = (process.env.NODE_ENV || 'development') === 'production';
-  if (process.env.DEV_BYPASS_AUTH !== 'true' || isProd) {
+  const isDevEnv = ['development', 'test'].includes(process.env.NODE_ENV || '');
+  const remoteAddress = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  const isLoopback = ['127.0.0.1', '::1'].includes(remoteAddress);
+  if (process.env.DEV_BYPASS_AUTH !== 'true' || !isDevEnv || !isLoopback) {
     return res.status(403).json({ error: 'DEV_BYPASS_AUTH が有効な場合のみ使用可能です' });
   }
 
@@ -1709,6 +1769,10 @@ router.post({
 
   if (!userId) {
     return res.status(401).json({ error: '認証が必要です' });
+  }
+  // キーコード設定済みのアカウントでは、証明済みの端末からだけ発行する。
+  if (!await isDmKeyGatePassed(db, userId, req.user.sessionTokenHash, { allowUnconfigured: true })) {
+    return res.status(403).json({ error: 'キーコードの入力が必要です', code: 'dm-key-proof-required' });
   }
 
   const botTokenManager = new BotTokenManager({ dbAdapter: db });

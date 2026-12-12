@@ -177,7 +177,7 @@ function resolvePaginationCursor(query = {}) {
 		if (/^\d+$/.test(candidate) && Number.isSafeInteger(Number(candidate)) && Number(candidate) > 0) {
 			if (beforeId == null) beforeId = Number(candidate);
 		} else {
-			const decoded = decodePostCursor(candidate);
+			const decoded = decodePostCursor(candidate) || candidate.startsWith('pres1.');
 			if (decoded) {
 				if (cursor == null) cursor = candidate;
 			} else if (Number.isSafeInteger(Number(candidate)) && Number(candidate) > 0) {
@@ -1077,6 +1077,8 @@ router.get({
 			(tab !== 'all' || currentUserId == null) &&
 			!req.query.q &&
 			!ngWordsKey &&
+			order === 'latest' &&
+			rawSinceId == null &&
 			offset === 0
 		) {
 			const ringResult = timelineCacheManager.getPublicRingBufferPage(limit, beforeId);
@@ -1101,10 +1103,10 @@ router.get({
 					ngWords,
 					order,
 				});
-				if (result?.ids && mode === 'timeline' && (tab === 'all' || tab === 'foryou')) {
+				if (result?.posts && currentUserId == null && mode === 'timeline' && (tab === 'all' || tab === 'foryou')) {
 					// この直後に同じキーへ setPayload するため、ID 形式の保存は
 					// 上書きされて残らない。残る効果は公開リングバッファへの投入だけ。
-					timelineCacheManager.seedPublicRingBuffer(result.ids);
+					timelineCacheManager.seedPublicRingBuffer(result.posts);
 				}
 			} else if (mode === 'profile') {
 				const userId = safeParsePostId(req.query.user_id);
@@ -2289,7 +2291,7 @@ router.post({
 			lock: isPrivatePost(original, originalAuthor),
 		});
 		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
-		timelineCacheManager.onPostCreated(repost);
+		timelineCacheManager.onPostCreated(repost, knownViewer);
 		const newRepostCount = (Number(original.repost_count ?? original.repostCount) || 0) + 1;
 		timelineCacheManager.updatePostMetrics(postId, {
 			repost_count: newRepostCount,

@@ -9,6 +9,7 @@ const { normalizeSpaceId, isActiveGroupMember } = require('./SpaceService');
 const { createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 const { deliverDmEvent } = require('../utils/dmDelivery');
 const { createKeyedLock } = require('../utils/keyedLock');
+const { banGuestCallClient } = require('./GuestCallSessionService');
 
 const STAGE_RECOVERY_RETRY_MS = 30000;
 const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
@@ -476,6 +477,22 @@ class CallService {
         return this.withStageLock(id, () => this.refreshStageUnlocked(id));
     }
 
+    async stageIdsForGroup(groupId) {
+        const ids = [];
+        for (const key of this.rooms.keys()) {
+            if (!key.startsWith('stage:')) continue;
+            const id = key.slice(6);
+            const space = await this.getDb().getSpaceById(id).catch(() => null);
+            if (String(space?.groupId ?? space?.group_id ?? '') === String(groupId)) ids.push(id);
+        }
+        return ids;
+    }
+
+    async refreshStagesForGroup(groupId, knownIds = null) {
+        const ids = knownIds || await this.stageIdsForGroup(groupId);
+        await Promise.all(ids.map((id) => this.refreshStage(id).catch(() => {})));
+    }
+
     async refreshStageUnlocked(id, space = undefined) {
         const key = `stage:${id}`;
         if (space === undefined) space = await this.getDb().getSpaceById(id);
@@ -789,6 +806,7 @@ class CallService {
                 let banned = this.stageBans.get(id);
                 if (!banned) this.stageBans.set(id, banned = new Set());
                 banned.add(targetId);
+                if (target.guest) banGuestCallClient(id, target.user_id);
                 this.send(target.socket, { type: 'call:kicked', room: key, message: 'ホストによりこのステージのセッションから退出させられました。ステージ終了まで再参加できません。' });
                 room.delete(target.user_id);
                 if (room.size) await this.publishRoster(key);

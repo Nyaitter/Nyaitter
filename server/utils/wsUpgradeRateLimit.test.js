@@ -1,8 +1,7 @@
 'use strict';
 
 // WebSocket アップグレード試行の回数制限の回帰テスト。
-// 判定 (60回/分/接続元) が従来どおりであることと、上限超過時の
-// 失効エントリ回収が毎回でなく間隔を空けて行われること。
+// 判定と保持件数の上限を確認する。
 
 const assert = require('node:assert/strict');
 const { test, mock } = require('node:test');
@@ -23,28 +22,16 @@ test('60回までは許可され、61回目から拒否され、ウィンドウ�
   }
 });
 
-test('上限超過時の失効エントリ回収は間隔を空けて行われる', () => {
-  mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
-  try {
-    const limiter = createWsUpgradeRateLimiter();
-    // 上限いっぱいまで埋める。
-    for (let i = 0; i < 10000; i += 1) limiter.check(`10.0.${(i >> 8) & 255}.${i & 255}`);
-    assert.equal(limiter.attempts.size, 10000);
-    // 全エントリが失効するまで進め、上限を1件超える。
-    mock.timers.tick(60 * 1000);
-    limiter.check('198.51.100.1');
-    // 初回の回収で失効分が落ち、上限まで戻る。
-    assert.equal(limiter.attempts.size, 10000);
-    // 直後に上限を超えても、次の回収までは失効エントリが残る (毎回走査しない)。
-    limiter.check('198.51.100.2');
-    limiter.check('198.51.100.3');
-    assert.equal(limiter.attempts.size, 10002);
-    // 回収間隔を過ぎると再び上限まで戻る。判定自体は影響を受けない。
-    mock.timers.tick(1000);
-    limiter.check('198.51.100.4');
-    assert.equal(limiter.attempts.size, 10000);
-    assert.equal(limiter.check('198.51.100.4'), true);
-  } finally {
-    mock.timers.reset();
-  }
+test('保持件数は上限を超えず古いキーから落とす', () => {
+  const limiter = createWsUpgradeRateLimiter();
+  for (let i = 0; i < 12000; i += 1) limiter.check(`10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`);
+  assert.equal(limiter.attempts.size, 10000);
+});
+
+test('資格情報キーと接続元キーは別々に数える', () => {
+  const limiter = createWsUpgradeRateLimiter();
+  for (let i = 0; i < 60; i += 1) assert.equal(limiter.check('cred:aaa'), true);
+  assert.equal(limiter.check('cred:aaa'), false);
+  assert.equal(limiter.check('cred:bbb'), true);
+  assert.equal(limiter.check('ip:192.0.2.1', 1200), true);
 });

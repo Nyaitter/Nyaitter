@@ -16,9 +16,31 @@ const MAX_PENDING_REQUESTS = 2000;
 // 承認のたびに補充できるため、コード側に上限がないと保存先が膨らむ。
 // 上限時は既存のコードやリクエストを消さず、新規の承認だけを断る。
 const MAX_PENDING_CODES = 2000;
+const MAX_PENDING_STORE_BYTES = 16 * 1024 * 1024;
 // 一覧で返る件数に合わせる。これを超えると設定画面から見えず解除もできない。
 const MAX_AUTHORIZED_APPS_PER_USER = 200;
 const runApproveSerialized = createKeyedLock();
+const OFFICIAL_LOGIN_APP_ID = 'nyaitter_client_login';
+const OFFICIAL_LOGIN_API_TOKEN = 'nyaitter_login_token';
+
+function isLoopbackHost(hostname) {
+  return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(String(hostname || '').toLowerCase());
+}
+
+function redirectAllowedByList(redirectUri, allowlist) {
+  return (Array.isArray(allowlist) ? allowlist : []).some((entry) => {
+    const allowed = String(entry || '').trim();
+    if (!allowed) return false;
+    if (allowed.endsWith('/*')) return redirectUri.startsWith(allowed.slice(0, -1));
+    if (allowed === redirectUri) return true;
+    try {
+      return new URL(allowed).origin === new URL(redirectUri).origin
+        && new URL(allowed).pathname === '/';
+    } catch (_) {
+      return false;
+    }
+  });
+}
 
 const STANDARD_SCOPES = {
   'profile:read': {
@@ -213,18 +235,26 @@ class NyaitterAuthManager {
         return;
       }
       if (fileKey === NyaitterAuthManager._pendingStoreKey) return;
-      const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
       NyaitterAuthManager._pendingStoreKey = fileKey;
+      if (Number(fileKey.split(':')[2]) > MAX_PENDING_STORE_BYTES) return;
+      const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
+        const now = Date.now();
         if (Array.isArray(parsed.requests)) {
           for (const r of parsed.requests) {
-            if (r && r.requestId) NyaitterAuthManager.pendingRequests.set(r.requestId, r);
+            if (!r || !r.requestId || !(r.expiresAt > now)) continue;
+            if (NyaitterAuthManager.pendingRequests.size >= MAX_PENDING_REQUESTS
+              && !NyaitterAuthManager.pendingRequests.has(r.requestId)) continue;
+            NyaitterAuthManager.pendingRequests.set(r.requestId, r);
           }
         }
         if (Array.isArray(parsed.codes)) {
           for (const c of parsed.codes) {
-            if (c && c.code) NyaitterAuthManager.pendingCodes.set(c.code, c);
+            if (!c || !c.code || !(c.expiresAt > now)) continue;
+            if (NyaitterAuthManager.pendingCodes.size >= MAX_PENDING_CODES
+              && !NyaitterAuthManager.pendingCodes.has(c.code)) continue;
+            NyaitterAuthManager.pendingCodes.set(c.code, c);
           }
         }
       }
@@ -240,7 +270,7 @@ class NyaitterAuthManager {
         requests: Array.from(NyaitterAuthManager.pendingRequests.values()),
         codes: Array.from(NyaitterAuthManager.pendingCodes.values()),
       };
-      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
       fs.chmodSync(PENDING_STORE_FILE, 0o600);
       NyaitterAuthManager._pendingStoreKey = NyaitterAuthManager._pendingStoreFileKey();
     } catch (_) {
@@ -323,8 +353,8 @@ class NyaitterAuthManager {
 
     const appId = String(params.app_id || params.appId || params.client_id || '').trim();
     const apiToken = String(params.api_token || params.apiToken || params.client_secret || '').trim();
-    const name = String(params.name || params.app_name || params.appName || '').trim();
-    const iconUrl = params.icon_url || params.iconUrl || params.app_icon_url || null;
+    let name = String(params.name || params.app_name || params.appName || '').trim();
+    let iconUrl = params.icon_url || params.iconUrl || params.app_icon_url || null;
     const redirectUri = String(params.redirect_uri || params.redirectUri || '').trim();
     const state = params.state ? String(params.state) : null;
     const rawScopes = params.scopes || params.permissions || [];
@@ -383,6 +413,18 @@ class NyaitterAuthManager {
       err.status = 400;
       throw err;
     }
+    if (redirectUrl.protocol === 'http:' && !isLoopbackHost(redirectUrl.hostname)) {
+      const err = new Error('リダイレクト先URLは https で指定してください。');
+      err.status = 400;
+      throw err;
+    }
+    const codeChallenge = String(params.code_challenge || params.codeChallenge || '').trim();
+    const codeChallengeMethod = String(params.code_challenge_method || params.codeChallengeMethod || '').trim();
+    if (codeChallenge && (codeChallengeMethod !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge))) {
+      const err = new Error('code_challenge が正しくありません。');
+      err.status = 400;
+      throw err;
+    }
     if (NyaitterAuthManager.pendingRequests.size >= MAX_PENDING_REQUESTS) {
       const err = new Error('認証リクエストが多すぎます。しばらく待ってから再度お試しください。');
       err.status = 429;
@@ -391,6 +433,52 @@ class NyaitterAuthManager {
 
     const appTokenHash = NyaitterAuthManager.computeAppTokenHash(appId, apiToken);
     const scopes = this.normalizeRequestedScopes(rawScopes);
+
+    const authConfig = config.auth?.nyaitterAuth || {};
+    if (appId === OFFICIAL_LOGIN_APP_ID) {
+      const scopeIds = scopes.map((scope) => scope.scope);
+      const hash = redirectUrl.hash || '';
+      if (apiToken !== OFFICIAL_LOGIN_API_TOKEN
+        || !scopeIds.every((scope) => ['profile:read', 'read:profile'].includes(scope))
+        || !(hash === '#login-callback' || hash.startsWith('#login-callback?'))) {
+        const err = new Error('このアプリケーションIDは利用できません。');
+        err.status = 403;
+        throw err;
+      }
+      name = 'Nyaitter Client';
+      iconUrl = null;
+    } else {
+      const normalizedName = name.toLowerCase().replace(/[\s_-]+/g, '');
+      if (['nyaitterclient', 'nyaitterofficial', 'nyaitter'].includes(normalizedName)) {
+        const err = new Error('このアプリケーション名は利用できません。');
+        err.status = 403;
+        throw err;
+      }
+      const registeredClients = Array.isArray(authConfig.registeredClients)
+        ? authConfig.registeredClients : [];
+      const registered = registeredClients.find((client) => (
+        String(client?.appId || client?.app_id || '') === appId
+      ));
+      if (registered || authConfig.requireRegisteredClients) {
+        const registeredHash = String(registered?.apiTokenHash || registered?.api_token_hash || '');
+        const registeredRedirects = registered?.redirectUris || registered?.redirect_uris || [];
+        if (!registered || registeredHash !== appTokenHash
+          || !redirectAllowedByList(redirectUri, registeredRedirects)) {
+          const err = new Error('このアプリケーションは登録されていません。');
+          err.status = 403;
+          throw err;
+        }
+        if (registered.name) name = String(registered.name);
+        if (registered.iconUrl || registered.icon_url) iconUrl = registered.iconUrl || registered.icon_url;
+      }
+      const redirectAllowlist = Array.isArray(authConfig.redirectAllowlist)
+        ? authConfig.redirectAllowlist : [];
+      if (redirectAllowlist.length > 0 && !redirectAllowedByList(redirectUri, redirectAllowlist)) {
+        const err = new Error('このリダイレクト先URLは許可されていません。');
+        err.status = 403;
+        throw err;
+      }
+    }
     const requestId = 'req_' + crypto.randomBytes(24).toString('hex');
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes TTL
 
@@ -403,6 +491,8 @@ class NyaitterAuthManager {
       redirectUri,
       scopes,
       state,
+      codeChallenge: codeChallenge || null,
+      boundUserId: null,
       createdAt: Date.now(),
       expiresAt,
     };
@@ -438,6 +528,19 @@ class NyaitterAuthManager {
       err.status = 404;
       err.code = 'request_not_found';
       throw err;
+    }
+
+    if (currentUserId) {
+      if (requestData.boundUserId && Number(requestData.boundUserId) !== Number(currentUserId)) {
+        const err = new Error('認証リクエストが見つからないか、有効期限が切れています。');
+        err.status = 404;
+        err.code = 'request_not_found';
+        throw err;
+      }
+      if (!requestData.boundUserId) {
+        requestData.boundUserId = Number(currentUserId);
+        NyaitterAuthManager._savePendingStore();
+      }
     }
 
     let alreadyAuthorized = false;
@@ -519,6 +622,11 @@ class NyaitterAuthManager {
     if (!userId) {
       const err = new Error('認証を完了するにはログインが必要です。');
       err.status = 401;
+      throw err;
+    }
+    if (requestData.boundUserId && Number(requestData.boundUserId) !== Number(userId)) {
+      const err = new Error('認証リクエストが見つからないか、有効期限が切れています。');
+      err.status = 404;
       throw err;
     }
 
@@ -627,6 +735,7 @@ class NyaitterAuthManager {
       userId: Number(userId),
       user: userSnapshot,
       grantedScopes: finalGrantedScopes,
+      codeChallenge: requestData.codeChallenge || null,
       accessToken: fullAccessToken,
       createdAt: Date.now(),
       expiresAt: codeExpiresAt,
@@ -709,6 +818,19 @@ class NyaitterAuthManager {
       err.status = 401;
       err.code = 'invalid_credentials';
       throw err;
+    }
+
+    if (approvedData.codeChallenge) {
+      const verifier = String(params.code_verifier || params.codeVerifier || '');
+      const computed = crypto.createHash('sha256').update(verifier).digest('base64url');
+      const expected = Buffer.from(approvedData.codeChallenge);
+      const actual = Buffer.from(computed);
+      if (!verifier || expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+        const err = new Error('認証コードの検証に失敗しました。');
+        err.status = 400;
+        err.code = 'invalid_code_verifier';
+        throw err;
+      }
     }
 
     // Consume code (single-use)

@@ -7,6 +7,7 @@ const {
   cleanAttachmentName,
   normalizeAttachmentType,
 } = require('../utils/attachments');
+const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
 
 class PostService {
   constructor({ dbAdapter, storageAdapter }) {
@@ -42,6 +43,9 @@ class PostService {
 
         // 先に /uploads で所有者検証済みのファイルは、key の参照だけで投稿へ関連付ける。
         if (att.key) {
+          if (!isOwnedAttachmentKey(att.key, userId)) {
+            throw new Error('Attachment does not belong to the current user');
+          }
           const type = normalizeAttachmentType(att.type, att.contentType);
           attachmentData.push({
             id: takeAttachmentId(att),

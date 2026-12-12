@@ -7,6 +7,9 @@ const {
 	encodePostCursor,
 	decodePostCursor,
 } = require('../utils/postCursor');
+const { encodeOpaqueCursor, decodeOpaqueCursor } = require('../utils/signedCursor');
+
+const RESUME_CURSOR_PREFIX = 'pres1.';
 
 function normalizePostIds(ids) {
 	return [...new Set((ids || []).map(Number).filter(Number.isInteger))];
@@ -41,7 +44,18 @@ async function getDiscoverablePostPage({
 	}
 
 	const normalizedLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
-	const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
+	const resumeState = typeof cursor === 'string' ? decodeOpaqueCursor(RESUME_CURSOR_PREFIX, cursor.trim()) : null;
+	const decodedCursor = resumeState
+		? {
+			createdAt: resumeState.c,
+			id: Number(resumeState.i),
+			...(Number.isInteger(resumeState.p) ? { position: resumeState.p } : {}),
+		}
+		: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
+	if (decodedCursor && (!Number.isInteger(decodedCursor.id) || decodedCursor.id <= 0
+		|| Number.isNaN(new Date(decodedCursor.createdAt).getTime()))) {
+		return { ids: [], posts: [], post_tiers: {}, visibilityContext: null, has_more: false, use_offset_pagination: false, next_cursor: null };
+	}
 	const normalizedBeforeId = Number.isInteger(Number(beforeId)) && Number(beforeId) > 0
 		? Number(beforeId)
 		: null;
@@ -222,15 +236,15 @@ async function getDiscoverablePostPage({
 	const effectiveHasMore = hasMore || collectedPosts.length > normalizedLimit || canResumeAfterCap;
 	let resumeCursor = null;
 	if (canResumeAfterCap) {
-		if (lastCandidatePost) {
-			const candidateTier = postTiers[Number(lastCandidatePost.id)];
-			resumeCursor = encodePostCursor(lastCandidatePost, Number.isInteger(candidateTier) ? candidateTier : null);
-		}
-		if (!resumeCursor && candidateCursor) {
-			resumeCursor = encodePostCursor(
-				{ id: candidateCursor.id, created_at: candidateCursor.createdAt },
-				Number.isInteger(candidateCursor.position) ? candidateCursor.position : null,
-			);
+		const resumePost = lastCandidatePost
+			|| (candidateCursor ? { id: candidateCursor.id, created_at: candidateCursor.createdAt } : null);
+		if (resumePost) {
+			const candidateTier = lastCandidatePost ? postTiers[Number(lastCandidatePost.id)] : candidateCursor?.position;
+			resumeCursor = encodeOpaqueCursor(RESUME_CURSOR_PREFIX, {
+				c: new Date(resumePost.createdAt ?? resumePost.created_at).toISOString(),
+				i: Number(resumePost.id),
+				...(Number.isInteger(candidateTier) ? { p: candidateTier } : {}),
+			});
 		}
 	}
 	const nextCursor = !requiresOffsetPagination && order === 'latest' && effectiveHasMore

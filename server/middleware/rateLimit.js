@@ -1,12 +1,16 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const config = require('../config');
 const { getClientIp, rateLimitIpKey } = require('../utils/clientIp');
 
 // 接続元キーは IPv6 の /64 単位に揃える。キー生成側の書き方によらず効かせる。
 function normalizeRateLimitKey(key) {
   const text = String(key);
-  return text.startsWith('ip:') ? `ip:${rateLimitIpKey(text.slice(3))}` : text;
+  const normalized = text.startsWith('ip:') ? `ip:${rateLimitIpKey(text.slice(3))}` : text;
+  if (normalized.length <= 128) return normalized;
+  const digest = crypto.createHash('sha256').update(normalized).digest('hex');
+  return `hash:${digest.slice(0, 32)}`;
 }
 
 function createRateLimiter(options = {}) {
@@ -24,11 +28,7 @@ function createRateLimiter(options = {}) {
     Number(options.maxTrackedKeys ?? config.rateLimit?.maxTrackedKeys) || 10000,
   );
 
-  const PRUNE_INTERVAL_MS = 1000;
-  let lastPruneAt = 0;
-
   const pruneExpiredEntries = (now = Date.now()) => {
-    lastPruneAt = now;
     for (const [key, entry] of store) {
       if (!entry || (entry.resetTime <= now && (!entry.blockedUntil || entry.blockedUntil <= now))) {
         store.delete(key);
@@ -36,15 +36,29 @@ function createRateLimiter(options = {}) {
     }
   };
 
-  const trimStore = (now = Date.now()) => {
-    if (store.size < maxTrackedKeys) return;
-    // 上限超過時の回収は失効済みエントリだけを落とす。ブロック中・ウィンドウ内の
-    // エントリを追い出すと、別キーを大量に作るだけで制限を回避できてしまう。
-    // 落とせるものが無ければ一時的に上限を超えて保持する。
-    // 回収の全走査は間隔を空ける。失効済みエントリは判定に使われないため、
-    // 回収が遅れても制限の効きは変わらない。
-    if (now - lastPruneAt < PRUNE_INTERVAL_MS) return;
-    pruneExpiredEntries(now);
+  // 保持件数は上限で止める。古い順に、失効済みとブロック中でないものを
+  // 優先して落とす。走査は先頭の少数だけに限る。
+  const makeRoom = (now = Date.now()) => {
+    while (store.size >= maxTrackedKeys) {
+      let oldestKey = null;
+      let evictKey = null;
+      let scanned = 0;
+      for (const [key, entry] of store) {
+        if (oldestKey === null) oldestKey = key;
+        const expired = !entry
+          || (entry.resetTime <= now && (!entry.blockedUntil || entry.blockedUntil <= now));
+        if (expired) { evictKey = key; break; }
+        if (!evictKey && (!entry.blockedUntil || entry.blockedUntil <= now)) evictKey = key;
+        scanned += 1;
+        if (scanned >= 16) break;
+      }
+      store.delete(evictKey || oldestKey);
+    }
+  };
+
+  const touch = (key, entry) => {
+    store.delete(key);
+    store.set(key, entry);
   };
 
   const timer = setInterval(() => {
@@ -78,7 +92,7 @@ function createRateLimiter(options = {}) {
     const consumeIpBudget = () => {
       let ipEntry=store.get(ipKey);
       if (ipEntry?.blockedUntil && now<ipEntry.blockedUntil) {res.setHeader('Retry-After',Math.max(1,Math.ceil((ipEntry.blockedUntil-now)/1000)));res.status(429).json({error:'Too Many Requests'});return true;}
-      if (!ipEntry || now>=ipEntry.resetTime) {if (!ipEntry) trimStore(now);ipEntry={count:0,resetTime:now+windowMs};store.set(ipKey,ipEntry);}
+      if (!ipEntry || now>=ipEntry.resetTime) {if (!ipEntry) makeRoom(now);ipEntry={count:0,resetTime:now+windowMs};store.set(ipKey,ipEntry);} else touch(ipKey,ipEntry);
       ipEntry.count++;
       if (ipEntry.count>max) {res.setHeader('Retry-After',Math.max(1,Math.ceil((ipEntry.resetTime-now)/1000)));res.status(429).json({error:'Too Many Requests',message:'接続元からのリクエストが多すぎます。'});return true;}
       return false;
@@ -105,9 +119,11 @@ function createRateLimiter(options = {}) {
     }
 
     if (!entry || now >= entry.resetTime) {
-      if (!entry) trimStore(now);
+      if (!entry) makeRoom(now);
       entry = { count: 0, resetTime: now + windowMs, blockedUntil: 0 };
       store.set(key, entry);
+    } else {
+      touch(key, entry);
     }
 
     entry.count += 1;
@@ -159,7 +175,14 @@ const TOKEN_EXCHANGE_PATH = /^\/(?:nyaitter-auth\/)?token$/;
 // 認証試行の種類で判定する。tokenExchangeOnly は認可ルーター自身の
 // マウント配下で、トークン交換だけを数える。
 function isAuthAttemptPath(path, { tokenExchangeOnly = false } = {}) {
-  return tokenExchangeOnly ? TOKEN_EXCHANGE_PATH.test(path) : AUTH_ATTEMPT_PATH.test(path);
+  let normalized = String(path || '');
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch (_) {
+    // 復号できないパスはそのまま照合する。
+  }
+  normalized = normalized.toLowerCase().replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+  return tokenExchangeOnly ? TOKEN_EXCHANGE_PATH.test(normalized) : AUTH_ATTEMPT_PATH.test(normalized);
 }
 
 module.exports = {

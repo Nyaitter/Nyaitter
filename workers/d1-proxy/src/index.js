@@ -2473,7 +2473,7 @@ export default {
 						for (const row of results || []) {
 							for (const attachment of parseJsonSafe(row.attachments, [])) {
 								const key = attachment?.id || attachment?.key;
-								if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
+								if (typeof key === 'string' && key.startsWith(`attachments/${userId}/`)) keys.add(key);
 							}
 						}
 						return json([...keys]);
@@ -5480,7 +5480,19 @@ export default {
 				const type = String(url.searchParams.get('type') || '').trim().toLowerCase();
 				const isSummary = url.searchParams.get('summary') === 'true' || url.searchParams.get('detailed') === 'true';
 				const { results } = await db.prepare(
-					"SELECT user_id, content, tags FROM posts WHERE group_id IS NULL AND created_at >= datetime('now', '-3 days') ORDER BY created_at DESC LIMIT 500"
+					`SELECT user_id, content, tags FROM posts
+					 WHERE group_id IS NULL
+					   AND COALESCE(lock, 0) = 0
+					   AND COALESCE(mask, 0) = 0
+					   AND scheduled_at IS NULL
+					   AND NOT EXISTS (
+						 SELECT 1 FROM users
+						 WHERE users.id = posts.user_id
+						   AND (COALESCE(users.shadow, 0) != 0
+							 OR COALESCE(CASE WHEN json_valid(users.settings) THEN json_extract(users.settings, '$.lock') END, 0) NOT IN (0, 'false'))
+					   )
+					   AND created_at >= datetime('now', '-3 days')
+					 ORDER BY created_at DESC LIMIT 500`
 				).all();
 				const hashtagUsers = new Map();
 				const hashtagForms = new Map();
@@ -6080,12 +6092,20 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/visibility$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
-					`SELECT id, member, unread FROM group_dms
+					`SELECT id, member, unread,
+						(SELECT json_group_array(author_id) FROM (
+							SELECT DISTINCT CAST(json_extract(p.value, '$.userid') AS INTEGER) AS author_id
+								FROM json_each(group_dms.post) p
+							WHERE p.key >= json_array_length(group_dms.post)
+								- CAST(COALESCE(json_extract(group_dms.unread, '$.' || ?), 0) AS INTEGER)
+								AND json_extract(p.value, '$.userid') IS NOT NULL
+						)) AS unread_author_ids
+					FROM group_dms
 					 WHERE (host_id = ? OR EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
 					 )) AND CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) > 0`,
-				).bind(userId, userId, String(userId)).all();
+				).bind(String(userId), userId, userId, String(userId)).all();
 				return json((results || []).map((row) => {
 					const unread = parseJsonSafe(row.unread, {});
 					const member = parseJsonSafe(row.member, []);
@@ -6094,6 +6114,7 @@ export default {
 					member,
 					accepted: Array.isArray(unread._accepted) ? unread._accepted.map(Number) : member.map(Number),
 					unread,
+					unread_author_ids: parseJsonSafe(row.unread_author_ids, []).map(Number).filter(Number.isInteger),
 				};}));
 			}
 
@@ -6528,7 +6549,7 @@ export default {
 					return badRequest('user_id and session_hash are required');
 				}
 				const row = await db.prepare(
-					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
+					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version, reauth_expires_at FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
 				).bind(userId, sessionHash).first();
 				if (!row) return json(null);
 				return json({
@@ -6537,6 +6558,7 @@ export default {
 					pending_verifier: row.pending_verifier ? String(row.pending_verifier) : null,
 					pending_expires_at: row.pending_expires_at ? String(row.pending_expires_at) : null,
 					proved_version: Number(row.proved_version || 0),
+					reauth_expires_at: row.reauth_expires_at ? String(row.reauth_expires_at) : null,
 				});
 			}
 
@@ -6607,6 +6629,22 @@ export default {
 						proved_version = excluded.proved_version,
 						updated_at = excluded.updated_at`,
 				).bind(userId, String(body.sessionHash), Number(body.version), new Date().toISOString()).run();
+				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/dm-e2e-session-state/reauthenticated') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash) {
+					return badRequest('userId and sessionHash are required');
+				}
+				await db.prepare(
+					`INSERT INTO dm_e2e_session_state (user_id, session_hash, reauth_expires_at, updated_at)
+					 VALUES (?, ?, ?, ?)
+					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+						reauth_expires_at = excluded.reauth_expires_at,
+						updated_at = excluded.updated_at`,
+				).bind(userId, String(body.sessionHash), body.expiresAt || null, new Date().toISOString()).run();
 				return json({ success: true });
 			}
 

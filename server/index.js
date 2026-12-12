@@ -18,6 +18,7 @@ require('dotenv').config({ path: __dirname + '/.env' });
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const nodeCrypto = require('crypto');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 
@@ -39,6 +40,7 @@ const {
     connectCors,
     securityHeaders,
     getAuthenticatedPrincipal,
+    extractToken,
 } = require('./middleware/auth');
 const {
     requestId,
@@ -76,7 +78,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, getRequestProtocol, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -93,12 +95,12 @@ let embeddedMailServer = null;
 
 // ── Security Check ─────────────────────────────────────────────────────────────
 if (process.env.DEV_BYPASS_AUTH === 'true') {
-    const isProd = (process.env.NODE_ENV || 'development') === 'production';
+    const isDevEnv = ['development', 'test'].includes(process.env.NODE_ENV || '');
     console.warn('\n⚠️  WARNING: DEV_BYPASS_AUTH is ENABLED');
     console.warn('     This completely disables authentication verification.');
     console.warn('     NEVER enable this in production or on publicly accessible servers.\n');
-    if (isProd) {
-        console.error('❌ FATAL: DEV_BYPASS_AUTH=true is not allowed in production. Refusing to start.');
+    if (!isDevEnv) {
+        console.error('❌ FATAL: DEV_BYPASS_AUTH=true requires NODE_ENV=development. Refusing to start.');
         process.exit(1);
     }
 }
@@ -107,7 +109,9 @@ if (process.env.DEV_BYPASS_AUTH === 'true') {
 const app = express();
 app.disable('x-powered-by');
 
-const PORT = config.server.port || 3000;
+const PORT = config.restartGate?.enabled
+    ? (config.restartGate.internalPort || 3000)
+    : (config.server.port || 3000);
 const LISTEN_HOST = config.server.listenHost;
 const DISPLAY_HOST = LISTEN_HOST || 'localhost';
 const USER_FILES_HOST = config.userFiles.listenHost;
@@ -130,7 +134,9 @@ const uploadsDir = path.isAbsolute(configuredUploadDir)
     ? configuredUploadDir
     : path.resolve(process.cwd(), configuredUploadDir);
 const userFilesEndpoint = config.userFiles?.endpoint;
-const userFilesPort = config.userFiles?.port;
+const userFilesPort = config.restartGate?.enabled
+    ? (config.restartGate.userFilesInternalPort || null)
+    : config.userFiles?.port;
 // 専用ポートの配信は、公開先がフルURLのときはそのパス部分で受ける。
 const userFilesMountPath = userFilesEndpoint && /^https?:\/\//i.test(userFilesEndpoint)
     ? new URL(userFilesEndpoint).pathname || '/'
@@ -139,8 +145,11 @@ const userFilesStaticOptions = {
     maxAge: '365d',
     etag: true,
     lastModified: true,
-    setHeaders: (res) => {
-        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    setHeaders: (res, filePath) => {
+        const isReportEvidence = String(filePath || '').split(path.sep).includes('moderation-reports');
+        res.setHeader('Cache-Control', isReportEvidence
+            ? 'private, no-store'
+            : 'public, max-age=31536000, immutable');
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
     },
@@ -260,6 +269,18 @@ const preParseLimiter = createRateLimiter({
     keyGenerator: (req) => `ip:${getClientIp(req)}`,
 });
 app.use(API_ENDPOINT, preParseLimiter);
+// ルート直下の共有・埋め込み表示も接続元で数える。
+const embedLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: Math.max(120, config.rateLimit?.general?.max || 600),
+    keyGenerator: (req) => `ip:${getClientIp(req)}`,
+});
+const EMBED_PATH = /^(?:\/page)?(?:\/(?:@[^/]+\/)?posts?\/\d+|\/(?:groups?|stages?|spaces?)\/[^/]+|\/(?:api\/)?oembed)\/?$/i;
+app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (!EMBED_PATH.test(req.path) && !(req.path === '/' && req.query.post)) return next();
+    return embedLimiter(req, res, next);
+});
 app.use(API_ENDPOINT, express.json({ limit: config.server.jsonBodyLimit }));
 app.use(
     API_ENDPOINT,
@@ -323,18 +344,26 @@ if (config.federation?.publicUrl) {
 }
 
 const wsUpgradeRateLimiter = createWsUpgradeRateLimiter();
-function checkWsUpgradeRateLimit(ip) {
-    return wsUpgradeRateLimiter.check(ip);
+// 資格情報がある試行は資格情報ごとに数え、接続元は緩い上限だけを掛ける。
+// 前段プロキシ配下で全利用者が同じ接続元に見えても止まらない。
+function checkWsUpgradeRateLimit(request, clientIp) {
+    const guestToken = String(request.headers.cookie || '').split(';')
+        .map((part) => part.trim())
+        .find((part) => part.startsWith('nyaitter_stage_guest='))
+        ?.slice('nyaitter_stage_guest='.length);
+    const credential = extractToken(request) || guestToken;
+    if (!credential) return wsUpgradeRateLimiter.check(`ip:${clientIp}`);
+    const digest = nodeCrypto.createHash('sha256').update(String(credential)).digest('hex');
+    const credentialAllowed = wsUpgradeRateLimiter.check(`cred:${digest.slice(0, 32)}`);
+    const ipAllowed = wsUpgradeRateLimiter.check(`ip:${clientIp}`, 1200);
+    return credentialAllowed && ipAllowed;
 }
 
 function isAllowedRealtimeOrigin(request) {
     const origin = request.headers.origin;
     if (!origin) return true;
 
-    const forwardedProto = String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-    const protocol = config.server.trustProxy && forwardedProto
-        ? (forwardedProto === 'https' ? 'https' : 'http')
-        : (request.socket.encrypted ? 'https' : 'http');
+    const protocol = getRequestProtocol(request);
     const sameOrigin = request.headers.host && origin === `${protocol}://${request.headers.host}`;
     return sameOrigin || config.cors?.allowUnknownClient === true || allowedOriginsSet.has(origin);
 }
@@ -362,7 +391,7 @@ async function handleRealtimeUpgrade(request, socket, head) {
         return socket.destroy();
     }
     const clientIp = getClientIp(request);
-    if (!checkWsUpgradeRateLimit(clientIp)) {
+    if (!checkWsUpgradeRateLimit(request, clientIp)) {
         return rejectRealtimeUpgrade(socket, 429, 'Too Many Requests');
     }
     if (!isAllowedRealtimeOrigin(request)) {
@@ -448,13 +477,11 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     if (!instance) return sendConnectError('インスタンスが見つかりません。');
     if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
     const { hasBlockRelationship } = require('./utils/blockRelationship');
-    const blockedWith = (otherId) => {
-        const a = Math.min(Number(userId), Number(otherId));
-        const b = Math.max(Number(userId), Number(otherId));
-        return cachedRealtimeLookup(`connect-block:${a}:${b}`, () => hasBlockRelationship(db, userId, otherId).catch(() => false));
-    };
-    if (Number(instance.hostId ?? instance.host_id) !== Number(userId)
-        && await blockedWith(instance.hostId ?? instance.host_id)) {
+    const { canJoinConnectInstance } = require('./services/ConnectService');
+    const blockedWith = (otherId) => hasBlockRelationship(db, userId, otherId).catch(() => false);
+    // 参加条件はメッセージごとに現在の状態で判定する。
+    if (!await canJoinConnectInstance(db, instance, userId, participant).catch(() => false)) {
+        realtimeConnections.leaveConnect(userId, instanceId);
         return sendConnectError('このインスタンスに参加している必要があります。');
     }
 
@@ -474,6 +501,11 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
         const toUserId = Number(message.toUserId);
         if (!Number.isInteger(toUserId) || !message.data) return;
         if (await blockedWith(toUserId)) return sendConnectError('接続先の参加者が見つかりません。');
+        const targetParticipant = await db.getConnectParticipant(instanceId, toUserId).catch(() => null);
+        if (!targetParticipant || targetParticipant.role === 'invited'
+            || !await canJoinConnectInstance(db, instance, toUserId, targetParticipant).catch(() => false)) {
+            return sendConnectError('接続先の参加者が見つかりません。');
+        }
         const delivered = realtimeConnections.relayConnectSignal(userId, instanceId, toUserId, message.data);
         if (!delivered) sendConnectError('接続先の参加者が見つかりません。');
         return;
@@ -1247,7 +1279,9 @@ async function startServer() {
             });
         }
 
-        const sharePort = config.sharePort ? Number(config.sharePort) : null;
+        const sharePort = config.restartGate?.enabled
+            ? (config.restartGate.shareInternalPort || null)
+            : (config.sharePort ? Number(config.sharePort) : null);
         if (sharePort && sharePort !== PORT && Number.isInteger(sharePort) && sharePort > 0) {
             shareServer = http.createServer(app);
             shareServer.once('error', (error) => {
@@ -1285,6 +1319,20 @@ startServer().catch((err) => {
 // ── Graceful Shutdown ──────────────────────────────────────────────────────────
 let isShuttingDown = false;
 
+// 新規の接続を止め、処理中の要求の完了を待つ。猶予を過ぎたら残りを切る。
+async function closeHttpServers() {
+    const servers = [httpServer, userFilesServer, shareServer].filter(Boolean);
+    if (servers.length === 0) return;
+    const closes = servers.map((server) => new Promise((resolve) => {
+        server.close(() => resolve());
+    }));
+    await Promise.race([
+        Promise.all(closes),
+        new Promise((resolve) => setTimeout(resolve, 8000)),
+    ]);
+    for (const server of servers) server.closeAllConnections?.();
+}
+
 async function shutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
@@ -1317,6 +1365,15 @@ async function shutdown(signal) {
         readOnlyRequestQueue.stop();
         postEventOutbox?.stop();
         realtimeConnections.closeAll();
+        await closeHttpServers();
+        if (operatorControl) {
+            await operatorControl.close().catch(() => {});
+            operatorControl = null;
+        }
+        if (embeddedMailServer) {
+            await embeddedMailServer.close().catch(() => {});
+            embeddedMailServer = null;
+        }
         console.log('[server] Graceful shutdown complete. Exiting.');
         try {
             const pidFile = path.resolve(__dirname, '../data/server.pid');

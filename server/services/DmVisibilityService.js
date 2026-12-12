@@ -80,7 +80,8 @@ async function getVisibleDmUnreadCount(db, userId, { viewer: knownViewer = null 
 
 	const memberIds = new Set();
 	for (const dm of dmsWithUnread) {
-		for (const memberId of dm?.member || []) {
+		// 退出済みの送信者も未読の著者として判定に含める。
+		for (const memberId of [...(dm?.member || []), ...(dm?.unread_author_ids || [])]) {
 			const normalizedMemberId = Number(memberId);
 			if (Number.isInteger(normalizedMemberId) && normalizedMemberId !== normalizedUserId) {
 				memberIds.add(normalizedMemberId);
@@ -98,7 +99,7 @@ async function getVisibleDmUnreadCount(db, userId, { viewer: knownViewer = null 
 	const memberBlocksViewer = new Map();
 	let unreadCount = 0;
 	for (const dm of dmsWithUnread) {
-		const hasBlockedMember = (dm?.member || []).some((memberId) => {
+		const hasBlockedMember = [...(dm?.member || []), ...(dm?.unread_author_ids || [])].some((memberId) => {
 			const normalizedMemberId = Number(memberId);
 			if (!Number.isInteger(normalizedMemberId) || normalizedMemberId === normalizedUserId) return false;
 			if (viewerBlockedIds.has(normalizedMemberId)) return true;

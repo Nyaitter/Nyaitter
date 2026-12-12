@@ -69,10 +69,18 @@ TRUST_PROXY=true
 PUBLIC_URL=https://nyaitter.example.com
 ```
 
-`TRUST_PROXY=true` はすべてのプロキシを信頼します。`X-Forwarded-For` の偽装を防ぐには、信頼するホップ数を明示します。
+転送ヘッダーは、同一ホストやプライベート網の前段と Cloudflare の送信元から届いたときだけ採用します。プロキシでは利用者が送った転送ヘッダーを上書きしてください。
+
+前段が複数ある場合は信頼するホップ数を明示します。
 
 ```dotenv
 NYAITTER_TRUST_PROXY_HOPS=1
+```
+
+前段が公開アドレスにある場合は、その送信元範囲を明示します。
+
+```dotenv
+NYAITTER_TRUST_PROXY_HOPS=203.0.113.10/32
 ```
 
 #### 直接公開する

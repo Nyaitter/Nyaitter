@@ -10,6 +10,7 @@ const { requireAuth } = require('../middleware/auth');
 const config = require('../config');
 const {
 	getOriginalFileNameFromStorageKey,
+	isDirectUploadKey,
 	isOwnedAttachmentKey,
 	normalizeContentType,
 	normalizeStorageKey,
@@ -149,7 +150,7 @@ router.post({
 			} catch (_) {
 				return res.status(400).json({ error: 'Invalid replaceId' });
 			}
-			if (!isOwnedAttachmentKey(normalizedReplaceId, uploadUser.id)) {
+			if (!isDirectUploadKey(normalizedReplaceId, uploadUser.id)) {
 				return res.status(403).json({ error: 'You can only replace your own attachments' });
 			}
 			const url = typeof storage.getPublicUrl === 'function'
@@ -189,7 +190,7 @@ router.put({
 	}
 	try {
 		const uploadUser = await resolveUploadUser(req, req.headers['x-as-user-id']);
-		if (!isOwnedAttachmentKey(uploadId, uploadUser.id)) {
+		if (!isDirectUploadKey(uploadId, uploadUser.id)) {
 			return res.status(403).json({ error: 'You can only upload to your own attachments' });
 		}
 		if (!Buffer.isBuffer(req.body) || req.body.length === 0) {

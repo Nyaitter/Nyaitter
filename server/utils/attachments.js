@@ -154,6 +154,10 @@ function validateAttachmentReferences(attachments, userId) {
       }
       continue;
     }
+    if (attachment.key !== undefined
+      && (typeof attachment.key !== 'string' || !isOwnedAttachmentKey(attachment.key, userId))) {
+      throw new Error('Attachment does not belong to the current user');
+    }
     if (attachment.data !== undefined) {
       // MIMEタイプはクライアント申告値を保存するだけで、形式による拒否は行わない。
       normalizeContentType(attachment.contentType);

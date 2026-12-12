@@ -1769,7 +1769,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		for (const id of userIds || []) {
 			const user = this._normalizeUserBlockList(this.users.get(id) || this.users.get(Number(id)));
 			if (!user) continue;
-			results.push({ id: Number(user.id), block: [...(user.block || [])] });
+			const imposter = user.settings?.imposter || {};
+			results.push({
+				id: Number(user.id),
+				block: [...(user.block || [])],
+				imposter_parent_id: Number(imposter.parent_id) || null,
+				imposter_member_ids: (Array.isArray(imposter.members) ? imposter.members : [])
+					.map((member) => Number(member?.user_id)).filter((id) => id > 0),
+			});
 		}
 		return results;
 	}
@@ -3393,7 +3400,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const viewerUser = this.users.get(viewer);
 		if (normalizeBlockList(host?.block, instance.hostId).includes(viewer)
 			|| normalizeBlockList(viewerUser?.block, viewer).includes(instance.hostId)) return false;
-		if (this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer))) return true;
+		if (instance.type === 'invite') {
+			return this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer));
+		}
 		const hostId = instance.hostId;
 		if (instance.type === 'public') return true;
 		if (instance.type === 'follower') return this.follows.has(`${viewer}:${hostId}`);
@@ -4479,11 +4488,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const dmIds = this.groupDmIdsByMember.get(Number(userId)) || new Set();
 		return [...dmIds].filter((dmId) => Number(this.groupDms.get(dmId)?.unread?.[userId] ?? this.groupDms.get(dmId)?.unread?.[String(userId)] ?? 0) > 0).map((dmId) => {
 			const dm = this.groupDms.get(dmId);
+			const unreadCount = Number(dm?.unread?.[userId] ?? dm?.unread?.[String(userId)] ?? 0);
 			return dm ? {
 				id: dm.id,
 				member: (dm.member || []).map(Number),
 				accepted: Array.isArray(dm.accepted) ? dm.accepted.map(Number) : (dm.member || []).map(Number),
 				unread: dm.unread || {},
+				unread_author_ids: [...new Set((dm.post || []).slice(-unreadCount)
+					.map((message) => Number(message?.userid)).filter(Number.isInteger))],
 			} : null;
 		}).filter(Boolean);
 	}
@@ -4876,7 +4888,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const key = `${Number(userId)}:${String(sessionHash)}`;
 		if (!this.dmE2ESessionState.has(key)) {
 			this.dmE2ESessionState.set(key, {
-				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0,
+				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0, reauth_expires_at: null,
 			});
 		}
 		return this.dmE2ESessionState.get(key);
@@ -4922,6 +4934,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async markDmProved(userId, sessionHash, version) {
 		const record = this._dmUnlockStateRecord(userId, sessionHash);
 		record.proved_version = Number(version);
+	}
+
+	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
+		const record = this._dmUnlockStateRecord(userId, sessionHash);
+		record.reauth_expires_at = expiresAt == null ? null : String(expiresAt);
 	}
 
 
@@ -6897,6 +6914,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (scanned > 500) break;
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
+			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			const author = this.users.get(Number(post.userId ?? post.user_id));
+			if (author?.shadow || author?.settings?.lock) continue;
 			const createdAtTime = new Date(post.createdAt || post.created_at || 0).getTime();
 			if (createdAtTime && createdAtTime < threeDaysAgo) continue;
 			rows.push({
@@ -6943,7 +6963,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(post.userId) !== Number(userId)) continue;
 			for (const attachment of Array.isArray(post.attachments) ? post.attachments : []) {
 				const key = attachment?.key || attachment?.id;
-				if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
+				if (typeof key === 'string' && key.startsWith(`attachments/${Number(userId)}/`)) keys.add(key);
 			}
 		}
 		return [...keys];

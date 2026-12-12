@@ -3085,6 +3085,14 @@ class D1Adapter extends DatabaseAdapter {
 		});
 	}
 
+	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
+		await this._write('/dm-e2e-session-state/reauthenticated', {
+			userId: requireId(userId, 'userId'),
+			sessionHash: String(sessionHash),
+			expiresAt: expiresAt == null ? null : String(expiresAt),
+		});
+	}
+
 
 
 

@@ -162,7 +162,10 @@ function startScheduledPostPublisher(
           publishedPost = published;
           failuresByPostId.delete(postId);
 
-          timelineCacheManager.onPostCreated(published);
+          const publishedAuthor = typeof dbAdapter.getUserById === 'function'
+            ? await dbAdapter.getUserById(Number(published.userId ?? published.user_id)).catch(() => null)
+            : null;
+          timelineCacheManager.onPostCreated(published, publishedAuthor);
           await publishNewTimelinePost({
             db: dbAdapter,
             realtime: realtimeConnections,

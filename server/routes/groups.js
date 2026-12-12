@@ -10,7 +10,7 @@ const { serializePostsByIds, serializeUserBrief, invalidateUserBriefCache, clear
 const { getPublicUrl , resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 const { resolvePostingUser } = require('../services/auth/PostAsUserService');
-const { hasBlockRelationship } = require('../utils/blockRelationship');
+const { hasBlockRelationship, identityIdsForUser, identityIdsOf } = require('../utils/blockRelationship');
 const {
   GROUP_VISIBILITIES,
   normalizeGroupId,
@@ -325,6 +325,39 @@ function revalidateGroupPostSubscriptions(req, groupId, knownPostIds = null) {
   }
 }
 
+// 禁止は人格単位で効く。親や共同運用者が禁止されていればインポスターでも参加できない。
+async function isIdentityBannedFromGroup(db, groupId, userId) {
+  const identityIds = await identityIdsForUser(db, userId).catch(() => new Set([Number(userId)]));
+  const memberships = await Promise.all(
+    [...identityIds].map((identityId) => db.getGroupMembership(groupId, identityId)),
+  );
+  return memberships.some((membership) => membership?.status === 'banned');
+}
+
+// グループを離れた人の参加記録は、対象グループのインスタンスから外す。
+async function removeGroupConnectParticipants(req, groupId, userIds) {
+  const db = getDb(req);
+  if (typeof db.listUserConnectInstances !== 'function') return;
+  for (const userId of userIds) {
+    const collected = [];
+    for (let offset = 0; ; offset += 100) {
+      const instances = await db.listUserConnectInstances(userId, { limit: 100, offset }).catch(() => []);
+      collected.push(...(instances || []));
+      if (!instances || instances.length < 100) break;
+    }
+    {
+      for (const instance of collected) {
+        if (String(instance.type || '') !== 'group') continue;
+        if (String(instance.groupId ?? instance.group_id ?? '') !== String(groupId)) continue;
+        req.app?.locals?.realtime?.leaveConnect?.(userId, instance.id);
+        await db.deleteConnectParticipant(instance.id, userId).catch(() => false);
+        await db.updateConnectInstanceParticipantCount(instance.id).catch(() => null);
+        req.app?.locals?.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${userId}`);
+      }
+    }
+  }
+}
+
 async function getDefaultMemberRoleOrThrow(db, groupId) {
   const roles = await db.getGroupRoles(groupId);
   const memberRole = getDefaultMemberRole(roles);
@@ -526,7 +559,7 @@ router.post({
     const groupId = invite.groupId ?? invite.group_id;
     if (decision === 'accept') {
       const existing = await db.getGroupMembership(groupId, req.user.id);
-      if (existing?.status === 'banned') {
+      if (existing?.status === 'banned' || await isIdentityBannedFromGroup(db, groupId, req.user.id)) {
         return res.status(403).json({ error: 'このグループへの参加を禁止されています。' });
       }
       if (existing?.status !== 'active') {
@@ -698,8 +731,12 @@ router.delete({
     const subscribedGroupPostIds = realtime && typeof realtime.getSubscribedGroupPostIds === 'function'
       ? await realtime.getSubscribedGroupPostIds(group.id, getDb(req)).catch(() => [])
       : [];
+    const stageIds = await req.app?.locals?.calls?.stageIdsForGroup(group.id).catch(() => []) || [];
     const deleted = await getDb(req).deleteGroup(group.id);
-    if (deleted) revalidateGroupPostSubscriptions(req, group.id, subscribedGroupPostIds);
+    if (deleted) {
+      revalidateGroupPostSubscriptions(req, group.id, subscribedGroupPostIds);
+      await req.app?.locals?.calls?.refreshStagesForGroup(group.id, stageIds);
+    }
     clearUserBriefCache();
     res.json({ success: Boolean(deleted) });
     });
@@ -722,7 +759,7 @@ router.post({
     const freshGroup = await db.getGroupById(group.id);
     if (!freshGroup) return res.status(404).json({ error: 'グループが見つかりません。' });
     const existing = await db.getGroupMembership(group.id, req.user.id);
-    if (existing?.status === 'banned') return res.status(403).json({ error: 'このグループへの参加は禁止されています。' });
+    if (existing?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, req.user.id)) return res.status(403).json({ error: 'このグループへの参加は禁止されています。' });
     if (existing?.status === 'active') return res.json({ membership: membershipPayload(existing), joined: true });
     // 非公開グループへの参加は招待の受諾でのみ成立する。
     if (!['open', 'invite', 'open_invite'].includes(freshGroup.visibility)) {
@@ -782,6 +819,8 @@ router.post({
     if (!membership || membership.status !== 'active') return res.status(404).json({ error: '参加状態が見つかりません。' });
     const updated = await getDb(req).updateGroupMembership(group.id, req.user.id, { status: 'pending', roleId: null, joinedAt: null });
     revalidateGroupPostSubscriptions(req, group.id);
+    await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
+    await removeGroupConnectParticipants(req, group.id, [req.user.id]);
     invalidateUserBriefCache(req.user.id);
     res.json({ success: true, membership: membershipPayload(updated) });
     });
@@ -809,7 +848,7 @@ router.post({
     }
     const inviteOutcome = await runGroupWriteSerialized(String(group.id), async () => {
       const membership = await db.getGroupMembership(group.id, inviteeId);
-      if (membership?.status === 'banned') return { status: 403, error: 'このユーザーはグループへの参加を禁止されています。' };
+      if (membership?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, inviteeId)) return { status: 403, error: 'このユーザーはグループへの参加を禁止されています。' };
       if (membership?.status === 'active') return { status: 409, error: 'このユーザーはすでに参加しています。' };
       const existing = await db.getGroupInvites({ groupId: group.id, inviteeId, status: 'pending', limit: 1 });
       if (existing.length > 0) return { status: 409, error: '保留中の招待がすでにあります。' };
@@ -880,7 +919,7 @@ router.post({
     if (decision === 'approve') {
       const applicantId = Number(request.userId ?? request.user_id);
       const existingMembership = await db.getGroupMembership(group.id, applicantId);
-      if (existingMembership?.status === 'banned') {
+      if (existingMembership?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, applicantId)) {
         return res.status(403).json({ error: 'このユーザーはグループへの参加を禁止されています。' });
       }
       if (existingMembership?.status !== 'active') {
@@ -1119,9 +1158,33 @@ router.post({
     const updated = current
       ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
       : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
+    // 禁止は人格単位で効くため、親・共同運用者とそのインポスターにも同じ禁止を付ける。
+    const identityIds = await identityIdsForUser(db, memberId).catch(() => new Set([memberId]));
+    if (typeof db.getImpostersRelatedToUserIds === 'function') {
+      const related = await db.getImpostersRelatedToUserIds([...identityIds]).catch(() => []);
+      for (const imposter of related || []) {
+        for (const identityId of identityIdsOf(imposter)) identityIds.add(identityId);
+      }
+    }
+    const ownerId = Number(group.ownerId ?? group.owner_id);
+    for (const identityId of identityIds) {
+      if (identityId === memberId || identityId === ownerId) continue;
+      const membership = await db.getGroupMembership(group.id, identityId);
+      if (membership?.status === 'banned') continue;
+      if (membership) {
+        await db.updateGroupMembership(group.id, identityId, { status: 'banned', roleId: null, joinedAt: null });
+      } else {
+        await db.createGroupMembership({ groupId: group.id, userId: identityId, roleId: null, status: 'banned', joinedAt: null });
+      }
+      await cancelPendingGroupJoinRequests(db, group.id, identityId);
+      await cancelPendingGroupInvites(db, group.id, identityId);
+      invalidateUserBriefCache(identityId);
+    }
     await cancelPendingGroupJoinRequests(db, group.id, memberId);
     await cancelPendingGroupInvites(db, group.id, memberId);
     revalidateGroupPostSubscriptions(req, group.id);
+    await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
+    await removeGroupConnectParticipants(req, group.id, [...identityIds]);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
     });

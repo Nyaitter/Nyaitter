@@ -90,7 +90,7 @@ function joinDeniedError(message) {
 
 /**
  * 種類ごとの参加条件を判定し、参加できない理由を返す。参加できれば null。
- * 既に参加している人と招待済みの人は、種類によらず通す。
+ * 招待制では招待記録が資格になり、それ以外は現在の条件で毎回判定する。
  */
 async function connectJoinDenial(db, instance, userId, existingParticipant = undefined) {
   if (isConnectHost(instance, userId)) return null;
@@ -102,9 +102,12 @@ async function connectJoinDenial(db, instance, userId, existingParticipant = und
   const existing = existingParticipant === undefined
     ? await db.getConnectParticipant(instance.id, userId)
     : existingParticipant;
-  if (existing) return null;
 
   const type = String(instance.type || 'public');
+  // 参加記録が資格になるのは招待制だけ。グループ・フォロー条件は毎回判定する。
+  if (type === 'invite') {
+    return existing ? null : 'このインスタンスは招待された人のみ参加できます。';
+  }
   const hostId = Number(instance.hostId ?? instance.host_id);
   if (type === 'public') return null;
   if (type === 'follower' || type === 'friend') {
@@ -122,9 +125,6 @@ async function connectJoinDenial(db, instance, userId, existingParticipant = und
       if (!followedBy) return 'このインスタンスはフレンドのみ参加できます。';
     }
     return null;
-  }
-  if (type === 'invite') {
-    return 'このインスタンスは招待された人のみ参加できます。';
   }
   if (type === 'group') {
     if (!await isActiveGroupMember(db, instance.groupId ?? instance.group_id, userId)) {

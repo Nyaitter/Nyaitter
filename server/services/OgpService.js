@@ -295,17 +295,17 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 
 	// メンション @123 または @name
 	text = text.replace(/@(\d+)/g, (_, userId) => {
-		return `<a href="${publicUrl}/#profile/${userId}" style="color:#79529c;font-weight:600;text-decoration:none;">@#${userId.padStart(4, '0')}</a>`;
+		return `<a href="${escapeHtml(publicUrl)}/#profile/${userId}" style="color:#79529c;font-weight:600;text-decoration:none;">@#${userId.padStart(4, '0')}</a>`;
 	});
 
 	// ハッシュタグ #tag
 	text = text.replace(/(?:^|\s)#([a-zA-Z0-9_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)/g, (match, tag) => {
-		return ` <a href="${publicUrl}/#explore?q=%23${encodeURIComponent(tag)}" style="color:#79529c;font-weight:500;text-decoration:none;">#${tag}</a>`;
+		return ` <a href="${escapeHtml(publicUrl)}/#explore?q=%23${encodeURIComponent(tag)}" style="color:#79529c;font-weight:500;text-decoration:none;">#${tag}</a>`;
 	});
 
 	// カスタム絵文字 _emoji_
 	text = text.replace(/_([A-Za-z0-9_-]{1,80})_/g, (_, emojiId) => {
-		return `<img src="${publicUrl}/emoji/${encodeURIComponent(emojiId)}.svg" alt="_${emojiId}_" style="height:1.2em;vertical-align:-0.2em;margin:0 0.05em;" onerror="this.outerHTML='_${emojiId}_'" />`;
+		return `<img src="${escapeHtml(publicUrl)}/emoji/${encodeURIComponent(emojiId)}.svg" alt="_${emojiId}_" style="height:1.2em;vertical-align:-0.2em;margin:0 0.05em;" onerror="this.outerHTML='_${emojiId}_'" />`;
 	});
 
 	// 7. 見出しと引用

@@ -2,6 +2,7 @@
 
 const { normalizeBlockList } = require('./blockList');
 const { findMutedTargetIds } = require('./muteRelationship');
+const { identityIdsOf, findBlockedTargetIds } = require('./blockRelationship');
 const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
 
 let cachedConfig = null;
@@ -72,11 +73,13 @@ function normalizeUserId(value) {
 	return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-function buildAuthorBlockedViewerIds(authorsById, viewerId) {
+function buildAuthorBlockedViewerIds(authorsById, viewerId, viewer = null) {
 	const blocked = new Set();
 	if (viewerId == null || !(authorsById instanceof Map)) return blocked;
+	const viewerIds = identityIdsOf(viewer || { id: viewerId });
 	for (const [authorId, author] of authorsById) {
-		if (normalizeBlockList(author?.block, author?.id).includes(viewerId)) {
+		const authorBlock = normalizeBlockList(author?.block, author?.id);
+		if ([...viewerIds].some((id) => authorBlock.includes(id))) {
 			blocked.add(Number(authorId));
 		}
 	}
@@ -87,6 +90,17 @@ function buildAuthorBlockedViewerIds(authorsById, viewerId) {
  * 投稿の非公開状態を返す。
  * 投稿自身の lock または投稿者設定 settings.lock のいずれかが有効なら非公開である。
  */
+async function resolveBlockedAuthorIds(db, viewerId, viewer, authorsById, authorIds) {
+	const blocked = buildAuthorBlockedViewerIds(authorsById, viewerId, viewer);
+	const involvesImposter = identityIdsOf(viewer || { id: viewerId }).size > 1
+		|| [...(authorsById?.values() || [])].some((author) => identityIdsOf(author).size > 1);
+	if (viewerId == null || !involvesImposter) return blocked;
+	try {
+		for (const id of await findBlockedTargetIds(db, viewerId, authorIds)) blocked.add(id);
+	} catch (_) {}
+	return blocked;
+}
+
 function isPrivatePost(post, author = null) {
 	return Boolean(post?.lock || author?.settings?.lock);
 }
@@ -303,13 +317,16 @@ async function createPostVisibilityContext(
 		}
 	}
 
+	const authorBlockedViewerIds = await resolveBlockedAuthorIds(
+		db, normalizedViewerId, viewer, resolvedAuthorsById, authorIds,
+	);
 	return {
 		viewerId: normalizedViewerId,
 		viewer,
 		authorsById: resolvedAuthorsById,
 		viewerBlockedIds: new Set(normalizeBlockList(viewer?.block, viewer?.id)),
 		viewerMutedIds: viewerRelationship.mutedIds,
-		authorBlockedViewerIds: buildAuthorBlockedViewerIds(resolvedAuthorsById, normalizedViewerId),
+		authorBlockedViewerIds,
 		followingIds: viewerRelationship.followingIds,
 		followerIds: viewerRelationship.followerIds,
 		relationshipAuthorIds: new Set(authorIds.filter((id) => id !== normalizedViewerId)),
@@ -402,6 +419,10 @@ async function extendPostVisibilityContext(
 	if (normalizedViewerId != null && !viewer) {
 		return createPostVisibilityContext(db, posts, viewerId, mergedAuthorsById, knownViewer);
 	}
+	const authorBlockedViewerIds = await resolveBlockedAuthorIds(
+		db, normalizedViewerId, viewer, mergedAuthorsById, authorIds,
+	);
+	for (const id of visibilityContext.authorBlockedViewerIds || []) authorBlockedViewerIds.add(id);
 	return {
 		viewerId: normalizedViewerId,
 		viewer,
@@ -413,7 +434,7 @@ async function extendPostVisibilityContext(
 			...(visibilityContext.viewerMutedIds || []),
 			...additionalRelationships.mutedIds,
 		]),
-		authorBlockedViewerIds: buildAuthorBlockedViewerIds(mergedAuthorsById, normalizedViewerId),
+		authorBlockedViewerIds,
 		followingIds: new Set([
 			...(visibilityContext.followingIds || []),
 			...additionalRelationships.followingIds,
@@ -473,12 +494,16 @@ function mergePostVisibilityContexts(contexts) {
 
 function hasBlockRelationshipInContext(context, authorId) {
 	if (!context || context.viewerId == null || context.viewerId === authorId) return false;
-	if (context.viewerBlockedIds?.has(authorId)) return true;
+	const authorIdentityIds = identityIdsOf(context.authorsById?.get(authorId) || { id: authorId });
+	if (context.viewer && [...identityIdsOf(context.viewer)].some((id) => authorIdentityIds.has(id))) return false;
+	if ([...authorIdentityIds].some((id) => context.viewerBlockedIds?.has(id))) return true;
 	if (context.authorBlockedViewerIds instanceof Set) {
 		return context.authorBlockedViewerIds.has(authorId);
 	}
 	const author = context.authorsById?.get(authorId) || null;
-	return normalizeBlockList(author?.block, author?.id).includes(context.viewerId);
+	const authorBlock = normalizeBlockList(author?.block, author?.id);
+	return [...identityIdsOf(context.viewer || { id: context.viewerId })]
+		.some((id) => authorBlock.includes(id));
 }
 
 function canViewPostWithContext(post, context) {

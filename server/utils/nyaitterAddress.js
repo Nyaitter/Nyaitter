@@ -1,4 +1,5 @@
 const config = require('../config');
+const { hasTrustedProxyPeer } = require('./clientIp');
 
 const DEFAULT_PORTS = new Map([
   ['http:', '80'],
@@ -18,7 +19,8 @@ function normalizePublicUrl(value) {
 
   try {
     const parsed = new URL(value.trim());
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password
+      || !isSafeHost(parsed.host)) {
       return null;
     }
     // 任意の配信ベース（サブパス）配下でも成立するようパス接頭辞を保持する。
@@ -32,13 +34,24 @@ function normalizePublicUrl(value) {
 
 function isSafeHost(host) {
   if (typeof host !== 'string' || host.length === 0 || host.length > 255) return false;
-  if (/\s|[\\/@?#]/.test(host)) return false;
+  const match = /^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?)(?::(\d{1,5}))?$/.exec(host);
+  if (!match) return false;
+  if (match[1] !== undefined && (Number(match[1]) < 1 || Number(match[1]) > 65535)) return false;
   try {
-    const parsed = new URL(`http://${host}`);
-    return parsed.hostname === host.split(':')[0] || host.startsWith('[');
+    return new URL(`http://${host}`).host.toLowerCase() === host.toLowerCase();
   } catch (_) {
     return false;
   }
+}
+
+// 転送プロトコルは信頼できる接続元からのときだけ採用する。
+function getRequestProtocol(req) {
+  if (hasTrustedProxyPeer(req)) {
+    const forwarded = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (forwarded === 'https' || forwarded === 'http') return forwarded;
+  }
+  if (req?.socket) return req.socket.encrypted ? 'https' : 'http';
+  return req?.protocol === 'https' ? 'https' : 'http';
 }
 
 /**
@@ -47,6 +60,7 @@ function isSafeHost(host) {
  * forwarded headers only when server.trustProxy is enabled. A configured
  * PUBLIC_URL is preferred and is the only way to keep a reverse-proxy subpath.
  */
+
 function getPublicUrl(req = null) {
   const configured = normalizePublicUrl(
     config.client?.publicUrl ||
@@ -63,12 +77,12 @@ function getPublicUrl(req = null) {
   }
 
   if (req && typeof req.get === 'function') {
-    const forwardedHost = config.server?.trustProxy === true
+    const forwardedHost = hasTrustedProxyPeer(req)
       ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim()
       : '';
     const host = forwardedHost || req.get('host');
     if (isSafeHost(host)) {
-      const protocol = req.protocol === 'https' ? 'https' : 'http';
+      const protocol = getRequestProtocol(req);
       const derived = normalizePublicUrl(`${protocol}://${host}`);
       if (derived) return derived;
     }
@@ -193,6 +207,7 @@ async function resolveUserIdValue(db, value) {
 module.exports = {
   formatNyaitterId,
   getPublicUrl,
+  getRequestProtocol,
   getApiPublicUrl,
   getFrontendUrl,
   getShareUrl,

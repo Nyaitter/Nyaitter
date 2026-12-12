@@ -199,6 +199,9 @@ class EmbeddedMailServer extends EventEmitter {
     let lastError = null;
     for (const mx of mxRecords) {
       try {
+        if (net.isIP(String(mx.exchange || '').replace(/\.$/, '')) !== 0) {
+          throw new Error('MX host is an IP literal');
+        }
         // 宛先ドメインは利用者が選べるため、内部アドレスのSMTPへは接続しない。
         const [record] = await resolvePublicAddresses(mx.exchange);
         const result = await this._sendSmtpTransaction(record.address, 25, {

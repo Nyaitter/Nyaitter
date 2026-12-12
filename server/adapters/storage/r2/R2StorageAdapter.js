@@ -238,7 +238,9 @@ class R2StorageAdapter extends StorageAdapter {
       Key: destinationKey,
       Body: source.buffer,
       ContentType: getSafeServingContentType(source.contentType),
-      CacheControl: this.cacheControl || undefined,
+      CacheControl: destinationKey.startsWith('moderation-reports/')
+        ? 'private, no-store'
+        : (this.cacheControl || undefined),
     }));
     return {
       id: destinationKey,

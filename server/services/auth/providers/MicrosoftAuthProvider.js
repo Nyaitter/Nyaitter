@@ -10,6 +10,7 @@ class MicrosoftAuthProvider extends OAuth2ProviderBase {
       userinfoUrl: 'https://graph.microsoft.com/oidc/userinfo',
       scope: 'openid email profile offline_access',
       configKey: 'microsoft',
+      jwksUrl: 'https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys',
     });
   }
 

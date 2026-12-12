@@ -15,8 +15,9 @@ const { countEffectiveCharacters } = require('../utils/nyarkdown');
 const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
-const { isDmKeyProved } = require('../utils/dmKeyProof');
+const { isDmKeyProved, isDmKeyGatePassed } = require('../utils/dmKeyProof');
 const { deliverDmEvent } = require('../utils/dmDelivery');
+const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 
 const router = api.createRouter({
 	tag: 'dm',
@@ -130,10 +131,17 @@ async function dmKeyActuallyProved(db, req, knownMaterial = null) {
 	return isDmKeyProved(db, req.user.id, subject, knownMaterial);
 }
 
-// メッセージAPIのゲートでは対話セッション以外は証明の対象外として通す
+// メッセージAPIのゲート。対話セッションは未設定でも通さない。
+// Botと連携アプリは未設定のアカウントだけ通し、設定済みなら証明が要る。
 async function dmKeyProved(db, req, knownMaterial = null) {
-	if (req.user?.tokenType !== 'session') return true;
-	return dmKeyActuallyProved(db, req, knownMaterial);
+	if (req.user?.tokenType === 'session') {
+		return dmKeyActuallyProved(db, req, knownMaterial);
+	}
+	if (knownMaterial) {
+		if (!knownMaterial.wrapped_private_key) return true;
+		return dmKeyActuallyProved(db, req, knownMaterial);
+	}
+	return isDmKeyGatePassed(db, req.user.id, dmKeyProofSubject(req), { allowUnconfigured: true });
 }
 
 function dmKeyAnswerHash(answer) {
@@ -220,11 +228,17 @@ function canonicalDmValue(value) {
 	return value;
 }
 
-async function publishDmMessage(req, userIds, dmId, message, sender = null) {
+async function publishDmMessage(req, userIds, dmId, message, sender = null, acceptedIds = null) {
 	const realtime = req.app.locals.realtime;
 	if (!realtime) return;
 
 	const db = getDbAdapter(req);
+	// 招待の受諾前はメッセージを届けない。
+	let acceptedSet = Array.isArray(acceptedIds) ? new Set(acceptedIds.map(Number)) : null;
+	if (!acceptedSet) {
+		const meta = await getDmMeta(db, dmId).catch(() => null);
+		acceptedSet = new Set(meta ? getAcceptedDmMemberIds(meta) : []);
+	}
 	const senderId = Number(message?.userid);
 	let blockedUserIds = new Set();
 	const recipientIds = new Set((userIds || []).map(Number));
@@ -247,7 +261,7 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 		muterIds = await findMuterIds(db, senderId, [...recipientIds]).catch(() => new Set());
 	}
 	const deliverableIds = [...new Set((userIds || []).map(Number))]
-		.filter((userId) => Number.isInteger(userId) && userId >= 0 && !blockedUserIds.has(userId) && !muterIds.has(userId));
+		.filter((userId) => Number.isInteger(userId) && userId >= 0 && acceptedSet.has(userId) && !blockedUserIds.has(userId) && !muterIds.has(userId));
 	try {
 		await deliverDmEvent(db, realtime, deliverableIds, {
 			type: 'dm_message',
@@ -263,6 +277,7 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null) {
 	if (pushService?.enabled && message?.type !== 'system') {
 		for (const userId of new Set((userIds || []).map(Number))) {
 			if (!Number.isInteger(userId) || userId < 0) continue;
+			if (!acceptedSet.has(userId)) continue;
 			if (userId === senderId) continue;
 			if (blockedUserIds.has(userId)) continue;
 			if (muterIds.has(userId)) continue;
@@ -342,7 +357,7 @@ async function appendSystemEvent(req, dmId, actorId, content, { full = true } = 
 	if (!appended) throw new Error('DM system event could not be saved');
 	const actor = await db.getUserById(actorId);
 	await attachDisplayRanks(db, [actor]);
-	await publishDmMessage(req, appended.member || [], dmId, message, actor ? serializeDmMember(actor) : null);
+	await publishDmMessage(req, appended.member || [], dmId, message, actor ? serializeDmMember(actor) : null, getAcceptedDmMemberIds(appended));
 	await publishDmUnreadCounts(req, appended.member || [], dmId);
 	if (!full) return appended;
 	// 応答の組み立てに全履歴を使う呼び出し側向けに、最新の全件を返す。
@@ -402,6 +417,16 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
 			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
 		});
+	let unreadAuthorsByDm = new Map();
+	if (!includePosts && typeof db.getGroupDmVisibilityDataForUser === 'function'
+		&& visibleDms.some((dm) => Number(dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0) > 0)) {
+		try {
+			const visibility = await db.getGroupDmVisibilityDataForUser(userId);
+			unreadAuthorsByDm = new Map((visibility || []).map((entry) => [String(entry.id), entry.unread_author_ids || []]));
+		} catch (_) {
+			// 未読著者が取れない場合は従来の判定で返す。
+		}
+	}
 	const records = await Promise.all(
 		visibleDms.map(async (dm) => {
 			let source = dm;
@@ -409,7 +434,7 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			if (!includePosts && typeof db.getGroupDm === 'function') {
 				// 一覧では post が最新1件に切り詰められる場合があるため、ブロック関係が
 				// ある会話だけ全履歴を取得し、表示可能な件数を正確に数える。
-				const authorIds = (dm.post || []).map((message) => Number(message?.userid)).filter(Number.isInteger);
+				const authorIds = [...(dm.post || []).map((message) => Number(message?.userid)), ...(unreadAuthorsByDm.get(String(dm.id)) || []).map(Number)].filter(Number.isInteger);
 				const blocked = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
 				if (blocked.size > 0) {
 					try {
@@ -423,6 +448,7 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 				if (source === dm) blockedMemberIds = blocked;
 			}
 			return serializeGroupDm(db, source, userId, {
+				unreadAuthorIds: unreadAuthorsByDm.get(String(dm.id)) || [],
 				includePosts,
 				hideLatestContent,
 				messageLimit,
@@ -464,6 +490,14 @@ function validatedDmAttachments(message, userId) {
 			throw new Error('Invalid attachment');
 		}
 		if (attachment.data !== undefined) {
+			// 暗号化添付は .nye コンテナへの参照だけを受け付ける。
+			if (attachment.e2e !== undefined) {
+				throw new Error('Invalid encrypted attachment');
+			}
+			if (attachment.key !== undefined
+				&& (typeof attachment.key !== 'string' || !isOwnedDmAttachmentKey(attachment.key, userId))) {
+				throw new Error('Attachment does not belong to the current user');
+			}
 			// 投稿と同じ検証を通す。本文データは保存前にストレージへ移すため、
 			// ここでは必要な項目だけにそろえる。
 			decodeBase64File(attachment.data);
@@ -904,10 +938,10 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false, unreadAuthorIds = [] } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
-	const authorIds = rawMessages.map((message) => Number(message?.userid)).filter(Number.isInteger);
+	const authorIds = [...rawMessages.map((message) => Number(message?.userid)), ...(unreadAuthorIds || []).map(Number)].filter(Number.isInteger);
 	const blockedMemberIds = providedBlockedMemberIds
 		? new Set([...providedBlockedMemberIds].map(Number))
 		: await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
@@ -976,10 +1010,11 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		host_id: dm.host_id,
 		...(dm.state_version == null ? {} : { state_version: String(dm.state_version) }),
 		created_at: dm.created_at || dm.createdAt || dm.time || null,
-		post: includePosts ? windowedMessages : [],
-		...(includePosts && messageLimit != null ? { has_more_messages: hasMoreMessages } : {}),
-		message_count: messageCount,
-		latest_message: includePosts ? null : (latestMessage ? {
+		// 招待の受諾前は履歴も最新メッセージも返さない。
+		post: includePosts && !isPending ? windowedMessages : [],
+		...(includePosts && messageLimit != null ? { has_more_messages: isPending ? false : hasMoreMessages } : {}),
+		message_count: isPending ? 0 : messageCount,
+		latest_message: includePosts || isPending ? null : (latestMessage ? {
 			id: latestMessage.id,
 			created_at: latestMessage.created_at,
 			type: latestMessage.type,
@@ -1202,9 +1237,9 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 		host_id: meta.host_id,
 		...(meta.state_version == null ? {} : { state_version: String(meta.state_version) }),
 		created_at: meta.created_at || meta.createdAt || meta.time || null,
-		post: messages,
-		has_more_messages: eligibleVisibleTotal > safeLimit,
-		message_count: messageCount,
+		post: isPending ? [] : messages,
+		has_more_messages: isPending ? false : eligibleVisibleTotal > safeLimit,
+		message_count: isPending ? 0 : messageCount,
 		latest_message: null,
 		unread_count: blocked.size > 0 || isPending ? 0 : unreadCount,
 	};
@@ -1313,7 +1348,7 @@ router.get({
 				if (!vis || (accepted && !accepted.includes(Number(userId)))) {
 					count = 0;
 				} else {
-					blockCheckEntries.push({ dmId, memberIds: vis.member || [] });
+					blockCheckEntries.push({ dmId, memberIds: [...(vis.member || []), ...(vis.unread_author_ids || [])] });
 				}
 			}
 			unreadByDm[dmId] = count;
@@ -1434,11 +1469,15 @@ router.get({
 		const locked = configured
 			? (await dmKeyLockState(db, req.user.id, dmKeyProofSubject(req))).locked
 			: false;
+		const unlockState = await db.getDmUnlockState(req.user.id, dmKeyProofSubject(req));
+		const reauthenticated = Boolean(unlockState?.reauth_expires_at
+			&& new Date(unlockState.reauth_expires_at).getTime() > Date.now());
 		res.json({
 			user_id: req.user.id,
 			configured,
 			proved,
 			locked,
+			reauthenticated,
 			public_key: configured ? material.public_key : null,
 			wrapped_private_key: proved ? material.wrapped_private_key : null,
 			salt: proved ? material.salt : null,
@@ -1611,6 +1650,22 @@ async function saveDmKeyMaterial(req, res, mode) {
 		if (mode === 'change' && !existing?.wrapped_private_key) {
 			return res.status(404).json({ error: 'キーコードが設定されていません', configured: false });
 		}
+		if (mode !== 'change') {
+			// 初回設定とリセットは、証明済みか、ログイン手段での本人確認が
+			// 済んだセッションだけが行える。
+			const proved = await dmKeyActuallyProved(db, req);
+			if (!proved) {
+				const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
+				const reauthenticated = Boolean(state?.reauth_expires_at
+					&& new Date(state.reauth_expires_at).getTime() > Date.now());
+				if (!reauthenticated) {
+					return res.status(403).json({
+						error: '本人確認が必要です',
+						code: 'dm-key-reauth-required',
+					});
+				}
+			}
+		}
 		const verifier = await consumeDmKeyAnswer(db, req);
 		if (!verifier) return res.status(400).json({ error: 'challenge answer is required' });
 		const version = await db.setDmKeyMaterial(req.user.id, {
@@ -1620,6 +1675,15 @@ async function saveDmKeyMaterial(req, res, mode) {
 		});
 		await db.clearDmUnlockFailures(req.user.id);
 		await db.markDmProved(req.user.id, req.user.sessionTokenHash, version);
+		if (mode !== 'change') {
+			await db.setDmReauthenticatedUntil(req.user.id, req.user.sessionTokenHash, null);
+			await createNotificationIfAllowed(db, {
+				userId: req.user.id,
+				type: mode === 'setup' ? 'dm_key_code_setup' : 'dm_key_code_reset',
+				fromUserId: null,
+				target: { kind: 'route', value: '#dm' },
+			});
+		}
 		res.json({ success: true, version });
 	} catch (err) {
 		console.error(DM_KEY_SAVE_FAILURES[mode].log, err);
@@ -1737,6 +1801,14 @@ router.post({
 				wrapperPublicKey: entry.wrapper_public_key,
 				recipientPublicKey: entry.recipient_public_key,
 			});
+		}
+		// 受信者の公開鍵は登録済みのものと一致する分だけ受け付ける。
+		const publicKeyRows = await db.getDmPublicKeys(parsedEntries.map((entry) => entry.userId));
+		const registeredKeys = new Map((publicKeyRows || [])
+			.filter((row) => row.public_key)
+			.map((row) => [Number(row.user_id), row.public_key]));
+		if (parsedEntries.some((entry) => registeredKeys.get(entry.userId) !== entry.recipientPublicKey)) {
+			return res.status(400).json({ error: 'Invalid conversation key entry' });
 		}
 		const state = await db.getDmConversationKeyCurrent(req.params.dmId);
 		if (version > state.current_version + 1) {
@@ -2358,7 +2430,7 @@ router.post({
 			return res.status(400).json({ error: error.message || 'Invalid message' });
 		}
 
-		if (!msg.e2e && config.dm.e2eEnabled && req.user?.tokenType === 'session') {
+		if (!msg.e2e && config.dm.e2eEnabled) {
 			// 全メンバーが公開鍵を持つ会話では平文を受け付けない
 			const memberIds = [...new Set((dm.member || []).map(Number))];
 			const keyRows = await db.getDmPublicKeys(memberIds);
@@ -2429,8 +2501,8 @@ router.post({
 		};
 		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: updated.idempotencyReplay });
 		try {
-			if (joinEvent) await publishDmMessage(req, updated.member || [], dmId, joinEvent, sender ? serializeDmMember(sender) : null);
-			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null);
+			if (joinEvent) await publishDmMessage(req, updated.member || [], dmId, joinEvent, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
+			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
 			await publishDmUnreadCounts(
 				req,
 				(updated.member || []).filter((memberId) => newlyJoined || Number(memberId) !== Number(userId)),
@@ -2485,7 +2557,7 @@ router.post({
 	path: '/:dmId/decline',
 	summary: 'DMグループ招待の拒否',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, requireDmKeyProof, async (req, res) => {
 	const db = getDbAdapter(req);
 	const { dmId } = req.params;
 	const userId = req.user.id;

@@ -1567,19 +1567,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		for (const id of ids) {
 			const cached = cache?.get(id);
 			if (cached) {
-				resultById.set(id, { id, block: [...(cached.block || [])] });
+				const imposter = cached.settings?.imposter || {};
+				resultById.set(id, {
+					id,
+					block: [...(cached.block || [])],
+					imposter_parent_id: Number(imposter.parent_id) || null,
+					imposter_member_ids: (Array.isArray(imposter.members) ? imposter.members : [])
+						.map((member) => Number(member?.user_id)).filter((memberId) => memberId > 0),
+				});
 			} else {
 				missingIds.push(id);
 			}
 		}
 		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
-				'SELECT id, block FROM users WHERE id = ANY($1::int[])',
+				`SELECT id, block,
+				        settings -> 'imposter' ->> 'parent_id' AS imposter_parent_id,
+				        settings -> 'imposter' -> 'members' AS imposter_members
+				 FROM users WHERE id = ANY($1::int[])`,
 				[missingIds.slice(offset, offset + 500)],
 			);
 			for (const row of rows) {
 				const id = Number(row.id);
-				resultById.set(id, { id, block: normalizeBlockList(parseJsonSafe(row.block, []), id) });
+				const members = parseJsonSafe(row.imposter_members, []);
+				resultById.set(id, {
+					id,
+					block: normalizeBlockList(parseJsonSafe(row.block, []), id),
+					imposter_parent_id: Number(row.imposter_parent_id) || null,
+					imposter_member_ids: (Array.isArray(members) ? members : [])
+						.map((member) => Number(member?.user_id)).filter((memberId) => memberId > 0),
+				});
 			}
 		}
 		return ids.map((id) => resultById.get(id)).filter(Boolean);
@@ -2564,7 +2581,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const attachments = Array.isArray(row.attachments) ? row.attachments : parseJsonSafe(row.attachments, []);
 			for (const attachment of attachments) {
 				const key = attachment?.key || attachment?.id;
-				if (typeof key === 'string' && key.startsWith('attachments/')) keys.add(key);
+				if (typeof key === 'string' && key.startsWith(`attachments/${Number(userId)}/`)) keys.add(key);
 			}
 		}
 		return [...keys];
@@ -4506,7 +4523,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				AND NOT EXISTS (SELECT 1 FROM users vu WHERE vu.id = ${v} AND vu.block @> to_jsonb(i.host_id))))`);
 		clauses.push(`(
 			i.host_id = ${v}
-			OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ${v})
+			OR (i.type = 'invite' AND EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ${v}))
 			OR i.type = 'public'
 			OR (i.type = 'follower' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ${v} AND f.following_id = i.host_id))
 			OR (i.type = 'friend' AND EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = ${v} AND f1.following_id = i.host_id)
@@ -8783,6 +8800,15 @@ class PostgresAdapter extends DatabaseAdapter {
 				tags
 			 FROM posts
 			 WHERE group_id IS NULL
+			   AND NOT COALESCE(lock, false)
+			   AND NOT COALESCE(mask, false)
+			   AND scheduled_at IS NULL
+			   AND NOT EXISTS (
+				 SELECT 1 FROM users
+				 WHERE users.id = posts.user_id
+				   AND (COALESCE(users.shadow, false)
+					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
+			   )
 			   AND created_at >= NOW() - INTERVAL '3 days'
 			 ORDER BY created_at DESC
 			 LIMIT 500`,
@@ -9992,8 +10018,21 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getGroupDmVisibilityDataForUser(userId) {
 		return this._cachedGroupDmRead(`visibility:${Number(userId)}`, async () => {
+			// 未読分の著者だけを返す。退出済みの送信者の判定に使う。
+			const unreadAuthorsExpr = await this._groupDmMessagesTableReady(this.pool)
+				? `COALESCE((SELECT array_agg(DISTINCT sender_id) FROM (
+						SELECT sender_id FROM group_dm_messages
+						 WHERE dm_id = group_dms.id AND sender_id IS NOT NULL
+						 ORDER BY seq DESC LIMIT (group_dms.unread ->> $2)::int
+					) tail), ARRAY[]::int[])`
+				: `COALESCE((SELECT array_agg(DISTINCT author_id) FROM (
+						SELECT (elem ->> 'userid')::int AS author_id
+						  FROM jsonb_array_elements(group_dms.post) WITH ORDINALITY AS t(elem, ord)
+						 WHERE ord > jsonb_array_length(group_dms.post) - (group_dms.unread ->> $2)::int
+						   AND elem ->> 'userid' ~ '^[0-9]+$'
+					) tail), ARRAY[]::int[])`;
 			const { rows } = await this.pool.query(
-				`SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
+				`SELECT id, member, unread, ${unreadAuthorsExpr} AS unread_author_ids FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
 				[Number(userId), String(userId)],
 			);
 			return rows.map((row) => ({
@@ -10006,6 +10045,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					return Array.isArray(unread._accepted) ? unread._accepted.map(Number) : (row.member || []).map(Number);
 				})(),
 				unread: typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {}),
+				unread_author_ids: (row.unread_author_ids || []).map(Number).filter(Number.isInteger),
 			}));
 		});
 	}
@@ -10856,7 +10896,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getDmUnlockState(userId, sessionHash) {
 		const { rows } = await this.pool.query(
-			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version
+			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version, reauth_expires_at
 			 FROM dm_e2e_session_state WHERE user_id = $1 AND session_hash = $2`,
 			[Number(userId), String(sessionHash)],
 		);
@@ -10867,6 +10907,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			pending_verifier: rows[0].pending_verifier ? String(rows[0].pending_verifier) : null,
 			pending_expires_at: rows[0].pending_expires_at ? new Date(rows[0].pending_expires_at).toISOString() : null,
 			proved_version: Number(rows[0].proved_version || 0),
+			reauth_expires_at: rows[0].reauth_expires_at ? new Date(rows[0].reauth_expires_at).toISOString() : null,
 		};
 	}
 
@@ -10939,6 +10980,17 @@ class PostgresAdapter extends DatabaseAdapter {
 				proved_version = EXCLUDED.proved_version,
 				updated_at = NOW()`,
 			[Number(userId), String(sessionHash), Number(version)],
+		);
+	}
+
+	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
+		await this.pool.query(
+			`INSERT INTO dm_e2e_session_state (user_id, session_hash, reauth_expires_at)
+			 VALUES ($1, $2, $3)
+			 ON CONFLICT (user_id, session_hash) DO UPDATE SET
+				reauth_expires_at = EXCLUDED.reauth_expires_at,
+				updated_at = NOW()`,
+			[Number(userId), String(sessionHash), expiresAt],
 		);
 	}
 

@@ -183,6 +183,7 @@ class AuthService {
     const { identity, profile } = authResult;
     const providerUserId = identity.externalId || identity.scid;
 
+    provider.consumeVerification?.(authResult);
     const record = await db.linkAuthProvider(
       userId,
       identity.authProvider || providerName,
@@ -200,6 +201,82 @@ class AuthService {
         linkedAt: record.createdAt || record.created_at,
       },
     };
+  }
+
+  // 再認証に使えるのは、アカウントに紐付いた作成可能なログイン手段だけ。
+  async assertReauthProvider(providerName, userId, db, payload = {}) {
+    const provider = this.registry.getProvider(providerName);
+    if (!provider || !provider.canCreateAccount) {
+      const err = new Error('この認証方式では本人確認できません。');
+      err.status = 403;
+      err.code = 'reauth_provider_not_allowed';
+      throw err;
+    }
+    const linked = (await this.getLinkedProviders(userId, db))
+      .filter((p) => String(p.provider).toLowerCase() === String(providerName).toLowerCase()
+        && p.canCreateAccount);
+    if (linked.length === 0) {
+      const err = new Error('この認証方式では本人確認できません。');
+      err.status = 403;
+      err.code = 'reauth_provider_not_linked';
+      throw err;
+    }
+    // 宛先を指定する方式では、紐付いた宛先以外へコードを送らせない。
+    const destination = payload.email ?? payload.phone
+      ?? payload.attenId ?? payload.id ?? payload.username ?? null;
+    const normalizeDestination = (value) => String(value).trim().replace(/^@+/, '')
+      .replace(/[\s-]/g, '').toLowerCase();
+    if (destination != null && String(destination).trim() !== ''
+      && !linked.some((p) => normalizeDestination(p.providerUserId)
+        === normalizeDestination(destination))) {
+      const err = new Error('この認証方式では本人確認できません。');
+      err.status = 403;
+      err.code = 'reauth_destination_mismatch';
+      throw err;
+    }
+    return provider;
+  }
+
+  async initiateReauth(providerName, userId, req, payload = {}, context = {}) {
+    const db = context.db || req.app?.locals?.dbAdapter;
+    await this.assertReauthProvider(providerName, userId, db, payload);
+    return this.initiate(providerName, req, payload, context);
+  }
+
+  // ログイン手段で本人確認し、紐付いたアイデンティティであることまで確かめる。
+  async verifyReauth(providerName, userId, req, payload = {}, context = {}) {
+    const db = context.db || req.app?.locals?.dbAdapter;
+    const provider = await this.assertReauthProvider(providerName, userId, db);
+    const cfg = context.config || this.config;
+    if (!provider.isEnabled(cfg, req)) {
+      const err = new Error(`この認証方式は無効化されています: ${providerName}`);
+      err.status = 403;
+      err.code = 'auth_provider_disabled';
+      throw err;
+    }
+    const authResult = await provider.verify(req, payload, {
+      config: cfg,
+      ...context,
+    });
+    if (!authResult || authResult.success !== true) {
+      const err = new Error(authResult?.error || '認証に失敗しました。');
+      err.status = 400;
+      throw err;
+    }
+    const identity = authResult.identity || {};
+    const providerUserId = identity.externalId || identity.scid;
+    const linked = (await this.getLinkedProviders(userId, db))
+      .filter((p) => String(p.provider).toLowerCase() === String(providerName).toLowerCase()
+        && p.canCreateAccount);
+    if (!providerUserId || !linked.some((p) => String(p.providerUserId).toLowerCase()
+      === String(providerUserId).toLowerCase())) {
+      const err = new Error('本人確認できませんでした。');
+      err.status = 403;
+      err.code = 'reauth_identity_mismatch';
+      throw err;
+    }
+    provider.consumeVerification?.(authResult);
+    return { success: true, provider: providerName };
   }
 
   /**

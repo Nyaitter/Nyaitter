@@ -1,12 +1,25 @@
+const crypto = require('crypto');
 const config = require('../config');
-const { isDmKeyProved } = require('./dmKeyProof');
+const { isDmKeyProved, isDmKeyGatePassed } = require('./dmKeyProof');
 
 // 本文も添付も暗号化されたメッセージは、証明していないセッションでも参照できない。
-// 平文を含むメッセージは、証明済みセッションと Bot・アプリ認証の接続にだけ届ける。
+// 平文を含むメッセージは、キーコードのゲートを通った接続にだけ届ける。
 function dmMessageNeedsProofGate(message) {
   if (!config.dm.e2eEnabled) return false;
   if (!message?.e2e || message.content) return true;
   return (message.attachments || []).some((attachment) => !attachment?.e2e);
+}
+
+async function sessionKeyGatePassed(db, userId, sessionKey) {
+  if (typeof sessionKey === 'string' && sessionKey.startsWith('bot:')) {
+    const tokenId = sessionKey.slice('bot:'.length);
+    const subject = `bot:${crypto.createHash('sha256').update(tokenId).digest('hex')}`;
+    return isDmKeyGatePassed(db, userId, subject, { allowUnconfigured: true });
+  }
+  if (!sessionKey || sessionKey.startsWith('app-auth:')) {
+    return isDmKeyGatePassed(db, userId, null, { allowUnconfigured: true });
+  }
+  return isDmKeyProved(db, userId, sessionKey);
 }
 
 async function deliverDmEvent(db, realtime, userIds, event, message) {
@@ -33,13 +46,8 @@ async function deliverDmEvent(db, realtime, userIds, event, message) {
     const sessionKeys = realtime.getSessionKeys(userId);
     const allowed = new Set();
     await Promise.all(sessionKeys.map(async (sessionKey) => {
-      // Bot・アプリ認証の接続は証明の対象外。セッション接続はハッシュで判定する。
-      if (!sessionKey || sessionKey.startsWith('bot:') || sessionKey.startsWith('app-auth:')) {
-        allowed.add(sessionKey);
-        return;
-      }
       try {
-        if (await isDmKeyProved(db, userId, sessionKey)) allowed.add(sessionKey);
+        if (await sessionKeyGatePassed(db, userId, sessionKey)) allowed.add(sessionKey);
       } catch (error) {
         console.warn('[dm] key proof check failed for realtime delivery:', error.message);
       }

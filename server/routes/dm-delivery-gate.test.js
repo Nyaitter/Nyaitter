@@ -10,6 +10,7 @@ const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const ConnectionManager = require('../services/realtime/ConnectionManager');
 const config = require('../config');
+const crypto = require('node:crypto');
 const dmRouter = require('./dm');
 
 const b64 = (char, length) => char.repeat(length);
@@ -48,6 +49,16 @@ function fakeSocket() {
 
 const dmMessages = (socket) => socket.received.filter((event) => event.type === 'dm_message');
 
+// 初回設定とリセットは本人確認が要るため、済んだ状態を直接記録する。
+async function markReauthenticated(token) {
+  const session = await db.getSessionByToken(SessionManager.hashToken(token));
+  await db.setDmReauthenticatedUntil(
+    session.userId,
+    SessionManager.hashToken(token),
+    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+  );
+}
+
 before(async () => {
   config.dm.e2eEnabled = true;
   db = new InMemoryAdapter();
@@ -76,6 +87,7 @@ before(async () => {
 
   // Alice と Bob はキーコードを設定済み。設定したセッションだけが証明済みになる。
   for (const [token, seed] of [[aliceToken, 'A'], [bobToken, 'B']]) {
+    await markReauthenticated(token);
     const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
     assert.equal(issued.status, 200);
     const setup = await call('POST', '/dm/keys/setup', token, material(seed));
@@ -95,7 +107,7 @@ async function call(method, path, token, body) {
   return { status: res.status, data };
 }
 
-test('平文メッセージは証明済みセッションとBot接続にだけ届く', async () => {
+test('平文メッセージは証明済みの接続にだけ届く', async () => {
   const dm = await db.createGroupDm({
     hostId: aliceId,
     member: [aliceId, bobId, carolId],
@@ -105,10 +117,15 @@ test('平文メッセージは証明済みセッションとBot接続にだけ�
   const bobProvedSocket = fakeSocket();
   const bobUnprovedSocket = fakeSocket();
   const bobBotSocket = fakeSocket();
+  const bobProvedBotSocket = fakeSocket();
+  const bobAppSocket = fakeSocket();
   const carolSocket = fakeSocket();
   realtime.register(bobId, bobProvedSocket, SessionManager.hashToken(bobToken));
   realtime.register(bobId, bobUnprovedSocket, SessionManager.hashToken(bobSecondToken));
   realtime.register(bobId, bobBotSocket, 'bot:1');
+  await db.markDmProved(bobId, `bot:${crypto.createHash('sha256').update('2').digest('hex')}`, 1);
+  realtime.register(bobId, bobProvedBotSocket, 'bot:2');
+  realtime.register(bobId, bobAppSocket, 'app-auth:1');
   realtime.register(carolId, carolSocket, SessionManager.hashToken(carolToken));
 
   const sent = await call('POST', `/dm/${dm.id}/messages`, aliceToken, {
@@ -120,7 +137,9 @@ test('平文メッセージは証明済みセッションとBot接続にだけ�
   assert.equal(dmMessages(bobProvedSocket)[0].message.content, '平文の秘密');
   assert.equal(dmMessages(bobUnprovedSocket).length, 0);
   assert.equal(dmMessages(carolSocket).length, 0);
-  assert.equal(dmMessages(bobBotSocket).length, 1);
+  assert.equal(dmMessages(bobBotSocket).length, 0);
+  assert.equal(dmMessages(bobProvedBotSocket).length, 1);
+  assert.equal(dmMessages(bobAppSocket).length, 0);
 
   // 編集の配信も同じ判定を通る
   const edited = await call('PATCH', `/dm/${dm.id}/messages/${sent.data.message.id}`, aliceToken, {
@@ -140,15 +159,15 @@ test('暗号化メッセージは未確認セッションにもそのまま届�
     accepted: [aliceId, bobId],
     title: 'delivery-gate-e2e',
   });
-  const entry = (userId) => ({
+  const entry = (userId, seed) => ({
     user_id: userId,
     wrapped_key: b64('w', 80),
     wrapper_public_key: b64('W', 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64(seed, 100),
   });
   const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
     version: 1,
-    entries: [entry(aliceId), entry(bobId)],
+    entries: [entry(aliceId, 'A'), entry(bobId, 'B')],
   });
   assert.equal(created.status, 200);
 

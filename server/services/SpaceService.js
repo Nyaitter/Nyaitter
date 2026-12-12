@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const config = require('../config');
+const { identityIdsForUser } = require('../utils/blockRelationship');
 
 const SPACE_VISIBILITIES = new Set(['public', 'private', 'group']);
 const SPACE_CHANNEL_KINDS = new Set(['text', 'voice']);
@@ -73,7 +74,12 @@ async function isActiveGroupMember(db, groupId, userId) {
   const id = String(groupId || '').trim();
   if (!id) return false;
   const membership = await db.getGroupMembership(id, userId);
-  return membership?.status === 'active';
+  if (membership?.status !== 'active') return false;
+  const identityIds = await identityIdsForUser(db, userId).catch(() => new Set());
+  const otherIds = [...identityIds].filter((identityId) => identityId !== Number(userId));
+  if (otherIds.length === 0) return true;
+  const memberships = await Promise.all(otherIds.map((identityId) => db.getGroupMembership(id, identityId)));
+  return !memberships.some((entry) => entry?.status === 'banned');
 }
 
 async function canAccessSpace(db, space, userId, membership) {
