@@ -548,7 +548,17 @@ async function collectMergedSearchPage({
 		if (groupPage) {
 			const groupPosts = await db.getPostsByIds(groupPage.ids || []);
 			const seenGlobal = new Set(candidates.map((c) => Number(c.post.id)));
-			for (const post of groupPosts || []) {
+			// グループ検索も全体検索と同じ発見可能性の判定を通す。
+			// 検索除外の著者・NGワードに当たる投稿は候補に入れない。
+			let visibleGroupPosts = groupPosts || [];
+			try {
+				const visibilityContext = await createPostVisibilityContext(db, visibleGroupPosts, viewerId);
+				visibleGroupPosts = await filterViewablePosts(db, visibleGroupPosts, viewerId, visibilityContext);
+				visibleGroupPosts = await filterDiscoverablePosts(db, visibleGroupPosts, viewerId, visibilityContext, { ngWords, includeJoinedGroups: true });
+			} catch (_) {
+				visibleGroupPosts = [];
+			}
+			for (const post of visibleGroupPosts) {
 				// 全体検索と重なる投稿は全体側で数える。
 				if (!post || seenGlobal.has(Number(post.id))) continue;
 				candidates.push({ source: 'g', post, tier: 0, visibilityContext: null });
