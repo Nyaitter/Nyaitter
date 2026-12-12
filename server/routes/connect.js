@@ -21,6 +21,9 @@ const {
   canJoinConnectInstance,
 } = require('../services/ConnectService');
 const { isActiveGroupMember } = require('../services/SpaceService');
+const { assertPostingUserWritable } = require('../services/auth/PostAsUserService');
+const { hasFeatureAccess } = require('../utils/featureAccess');
+const { trustRank } = require('../utils/reputationPolicy');
 const { serializeUserBrief } = require('../utils/serialize');
 const { attachDisplayRanks } = require('../utils/rankDisplay');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
@@ -131,15 +134,23 @@ async function listAllConnectParticipants(db, instanceId) {
 function notifyParticipants(req, instanceId, event, exceptUserId = null, { excludeInvited = false } = {}) {
   const realtime = req.app.locals.realtime;
   if (!realtime?.sendToUser && !realtime?.sendToUsers) return;
-  listAllConnectParticipants(getDb(req), instanceId)
-    .then((participants) => {
-      const userIds = [];
-      for (const participant of participants || []) {
-        if (excludeInvited && participant.role === 'invited') continue;
+  const db = getDb(req);
+  listAllConnectParticipants(db, instanceId)
+    .then(async (participants) => {
+      const instance = await db.getConnectInstanceById(instanceId).catch(() => null);
+      // インスタンスが消えている場合や取得に失敗した場合は送らない。
+      if (!instance) return;
+      const checks = await Promise.all((participants || []).map(async (participant) => {
+        if (excludeInvited && participant.role === 'invited') return null;
         const userId = Number(participant.userId ?? participant.user_id);
-        if (!Number.isInteger(userId) || userId === Number(exceptUserId)) continue;
-        userIds.push(userId);
-      }
+        if (!Number.isInteger(userId) || userId === Number(exceptUserId)) return null;
+        // 送信直前に参加資格を再判定する。フォロー解除・ブロック・種別変更で
+        // 資格を失った参加者へは、Memory 全文を含む通知を送らない。
+        const canJoin = await canJoinConnectInstance(db, instance, userId, participant).catch(() => false);
+        return canJoin ? userId : null;
+      }));
+      const userIds = checks.filter((userId) => userId != null);
+      if (userIds.length === 0) return;
       if (typeof realtime.sendToUsers === 'function') {
         realtime.sendToUsers(userIds, event);
       } else {
@@ -149,7 +160,25 @@ function notifyParticipants(req, instanceId, event, exceptUserId = null, { exclu
     .catch(() => {});
 }
 
+// 参加記録を作る前に、投稿時と同等の凍結・機能制限を確かめる。リアルタイム層の
+// connect:join と同じ基準にし、REST だけが参加を許す食い違いをなくす。
+// 既に参加済みの行がある場合は、参加資格の失効範囲の判断に触れないため確かめない。
+async function assertConnectJoinWritable(db, userId) {
+  const user = await db.getUserById(userId, { fresh: true }).catch(() => null);
+  assertPostingUserWritable(user);
+  if (user.admin === true) return;
+  const profile = typeof db.getReputationProfile === 'function'
+    ? await db.getReputationProfile(userId)
+    : null;
+  if (!hasFeatureAccess(config.reputation, trustRank(profile, config.reputation), ['write'])) {
+    const error = new Error('現在のアカウント状態ではこの機能を利用できません');
+    error.statusCode = 403;
+    throw error;
+  }
+}
+
 // P2P接続はサーバーのWebSocket経由で仲介する。RESTではICEサーバーの設定のみ渡す。
+
 router.get({
   path: '/ice-servers',
   summary: 'P2P接続用 ICE サーバー設定の取得',
@@ -449,6 +478,7 @@ router.post({
       if (existing && existing.role !== 'invited') {
         return { kind: 'already', participant: existing };
       }
+      await assertConnectJoinWritable(db, req.user.id);
       const serverCap = config.limits?.connectMaxParticipants ?? 100;
       const cap = Math.min(instance.maxParticipants ?? instance.max_participants ?? serverCap, serverCap);
       const currentCount = Math.max(0, Number(instance.participantCount ?? instance.participant_count) || 0);

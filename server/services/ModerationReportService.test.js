@@ -539,3 +539,55 @@ test('割当スイープは同一グループのモデレーターと負荷を�
   assert.deepEqual(perAdmin.sort(), [1, 2]);
   assert.deepEqual(counts, { group: 1, members: 1, users: 3, loads: 2 });
 });
+
+test('通報スナップショットに検索除外状態と凍結理由は入らない', async () => {
+  const { service, db, group, owner, author, reporter } = await setup();
+  const authorRow = db.users.get(Number(author.id));
+  authorRow.shadow = true;
+  authorRow.freeze = '凍結理由';
+  const post = await db.createPost({ userId: author.id, content: '問題投稿', groupId: group.id });
+  const report = await service.createReport({
+    reporterId: reporter.id, targetKind: 'post', targetId: post.id, reason: '攻撃的',
+  });
+  assert.equal(report.targetSnapshot.post.author.shadow, undefined);
+  assert.equal(report.targetSnapshot.post.author.freeze, undefined);
+  const subjectUser = report.targetSnapshot.subjectUser;
+  assert.equal(subjectUser.shadow, undefined);
+  assert.equal(subjectUser.freeze, undefined);
+});
+
+test('通報スナップショットはユーザー対象でも検索除外状態と凍結理由を出さない', async () => {
+  const { service, db, author, reporter } = await setup();
+  const authorRow = db.users.get(Number(author.id));
+  authorRow.shadow = true;
+  authorRow.freeze = '凍結理由';
+  const report = await service.createReport({
+    reporterId: reporter.id, targetKind: 'user', targetId: author.id, reason: 'なりすまし',
+  });
+  assert.equal(report.targetSnapshot.subjectUser.shadow, undefined);
+  assert.equal(report.targetSnapshot.subjectUser.freeze, undefined);
+});
+
+test('二重の取り消しは直列化され謝罪は一度だけ送られる', async () => {
+  const { service, db, group, owner, author, reporter } = await setup();
+  const post = await db.createPost({ userId: author.id, content: '対象投稿', groupId: group.id });
+  const report = await service.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '攻撃的',
+  });
+  await service.resolveReport({
+    reportId: report.id, adminId: owner.id, actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  const outcomes = await Promise.allSettled([
+    service.undoResolution({ reportId: report.id, adminId: owner.id }),
+    service.undoResolution({ reportId: report.id, adminId: owner.id }),
+  ]);
+  assert.equal(outcomes.filter((o) => o.status === 'fulfilled').length, 1);
+  const rejected = outcomes.find((o) => o.status === 'rejected');
+  assert.match(rejected.reason.message, /既に取り消されています/);
+  const updated = await db.getModerationReportById(report.id);
+  assert.equal(updated.resolution.undone.by, Number(owner.id));
+  const notifications = await db.getNotifications(author.id, 100, 0);
+  const apologies = notifications.filter((n) => n.type === 'moderation_action'
+    && String(n.message || '').includes('取り消しました'));
+  assert.equal(apologies.length, 1);
+});

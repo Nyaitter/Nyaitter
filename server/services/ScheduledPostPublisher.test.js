@@ -165,3 +165,87 @@ test('発行前に返信制限が強まった予約返信は公開されない',
   publisher.stop();
   assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
 });
+
+const SessionManager = require('./auth/SessionManager');
+
+async function runPublisher(db) {
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  try { await publisher.run(); } finally { publisher.stop(); }
+}
+
+test('委譲が有効な予約投稿は発行される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-origin' });
+  const delegator = await db.createUser({ name: 'delegator-origin' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const session = await sessions.createSession(author.id, {});
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({
+    userId: author.id, content: 'remembered scheduled', scheduledAt,
+    scheduledOrigin: { byUserId: delegator.id, kind: 'remembered', sessionHash: SessionManager.hashToken(session.token) },
+  });
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+});
+
+test('委譲元のセッションが無効化された予約投稿は発行されず予約のまま残る', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-origin-dead' });
+  const delegator = await db.createUser({ name: 'delegator-origin-dead' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const session = await sessions.createSession(author.id, {});
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({
+    userId: author.id, content: 'remembered dead scheduled', scheduledAt,
+    scheduledOrigin: { byUserId: delegator.id, kind: 'remembered', sessionHash: SessionManager.hashToken(session.token) },
+  });
+  await sessions.invalidateSession(author.id, session.token);
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+});
+
+test('なりすまし委譲は操作可能な間だけ発行され、操作不能になると止まる', async () => {
+  const db = new InMemoryAdapter();
+  const delegator = await db.createUser({ name: 'delegator-imposter' });
+  const author = await db.createUser({
+    name: 'author-imposter',
+    settings: { imposter: { parent_id: delegator.id, members: [] } },
+  });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const live = await db.createPost({
+    userId: author.id, content: 'imposter live', scheduledAt,
+    scheduledOrigin: { byUserId: delegator.id, kind: 'imposter' },
+  });
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(live.id)).scheduledAt, null);
+
+  db.users.get(Number(author.id)).settings = {};
+  const dead = await db.createPost({
+    userId: author.id, content: 'imposter dead', scheduledAt,
+    scheduledOrigin: { byUserId: delegator.id, kind: 'imposter' },
+  });
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(dead.id)).scheduledAt, scheduledAt);
+});
+
+test('委譲元が読めない予約投稿は発行されず予約のまま残る', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-origin-unknown' });
+  const delegator = await db.createUser({ name: 'delegator-origin-unknown' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({
+    userId: author.id, content: 'unknown origin scheduled', scheduledAt,
+    scheduledOrigin: { byUserId: delegator.id, kind: 'carrier-pigeon' },
+  });
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+});
+
+test('委譲元がない従来の予約投稿は発行される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author-origin-legacy' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'legacy scheduled', scheduledAt });
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+});

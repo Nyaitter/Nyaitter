@@ -144,6 +144,29 @@ async function requireAuth(request, env) {
 	return secureTokenEqual(token, expected);
 }
 
+// 予約投稿の委譲元。server/utils/scheduledPostOrigin.js と同じ形にそろえる。
+function normalizeScheduledOrigin(value) {
+	if (typeof value === 'string') {
+		try {
+			return normalizeScheduledOrigin(JSON.parse(value));
+		} catch (_) {
+			return null;
+		}
+	}
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const byUserId = Number(value.byUserId ?? value.by_user_id);
+	if (!Number.isInteger(byUserId) || byUserId <= 0) return null;
+	const kind = String(value.kind || '');
+	if (!kind) return null;
+	const origin = { byUserId, kind };
+	if (!['remembered', 'imposter', 'app'].includes(kind)) return origin;
+	const sessionHash = value.sessionHash ?? value.session_hash;
+	if (typeof sessionHash === 'string' && sessionHash) origin.sessionHash = sessionHash;
+	const appId = value.appId ?? value.app_id;
+	if (typeof appId === 'string' && appId) origin.appId = appId;
+	return origin;
+}
+
 function parseJsonSafe(value, fallback = null) {
 	if (!value) return fallback;
 	if (typeof value !== 'string') return value;
@@ -1172,6 +1195,7 @@ function normalizeSpaceMessageRow(row) {
 
 function normalizePostRow(row) {
 	if (!row) return null;
+	const scheduledOrigin = normalizeScheduledOrigin(row.scheduled_origin ?? row.scheduledOrigin);
 	return {
 		id: row.id,
 		userId: row.user_id,
@@ -1198,6 +1222,8 @@ function normalizePostRow(row) {
 		group_announcement: Boolean(row.group_announcement),
 		scheduledAt: row.scheduled_at ?? row.scheduledAt ?? null,
 		scheduled_at: row.scheduled_at ?? row.scheduledAt ?? null,
+		scheduledOrigin,
+		scheduled_origin: scheduledOrigin,
 		replyControl: row.reply_control ?? row.replyControl ?? 'everyone',
 		reply_control: row.reply_control ?? row.replyControl ?? 'everyone',
 		replyTo: row.reply_to || null,
@@ -4360,6 +4386,8 @@ export default {
 				const groupAnnouncement = postData.groupAnnouncement ?? postData.group_announcement ? 1 : 0;
 				const replyControl = String(postData.replyControl ?? postData.reply_control ?? 'everyone');
 				const scheduledAt = postData.scheduledAt ?? null;
+				const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
+				const scheduledOriginJson = scheduledOrigin ? JSON.stringify(scheduledOrigin) : null;
 				const now = postData.createdAt ? new Date(postData.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
 
@@ -4367,14 +4395,14 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion).run();
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
 					createdId = res.meta.last_row_id;
 				}
 

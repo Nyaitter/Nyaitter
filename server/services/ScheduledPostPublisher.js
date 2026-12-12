@@ -6,6 +6,7 @@ const { assertPostingUserWritable } = require('./auth/PostAsUserService');
 const { requireGroupPermission, hasPermission } = require('./GroupService');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
 const { publishNewTimelinePost, publishNewPostReply } = require('./PostActionProcessor');
+const { assertScheduledOriginStillValid } = require('../utils/scheduledPostOrigin');
 const { canViewPost } = require('../utils/postVisibility');
 const { isMentionedInText } = require('../utils/mentionText');
 
@@ -18,6 +19,10 @@ async function assertScheduledPostPublishable(db, post) {
     ? await db.getUserById(userId, { fresh: true })
     : null;
   assertPostingUserWritable(author);
+
+  // 別アカウントへの委譲で予約した分は、委譲が今も有効かを確かめる。
+  // 委譲元が残っていない既存の予約は本人分として通す。
+  await assertScheduledOriginStillValid(db, post);
 
   const attachments = Array.isArray(post.attachments) ? post.attachments : [];
   const features = ['write', 'posts'];

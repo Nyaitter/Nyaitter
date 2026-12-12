@@ -48,3 +48,60 @@ test('Memory 更新通知は招待中ユーザーへ届かない', async (t) => 
   assert.equal(sent[0].event.type, 'connect_memory_updated');
   assert.deepEqual(sent[0].userIds, [member.id]);
 });
+
+test('フォローを外した参加者へ Memory 更新通知は届かない', async (t) => {
+  const db = new InMemoryAdapter();
+  const host = await db.createUser({ name: 'host' });
+  const staying = await db.createUser({ name: 'staying' });
+  const leaver = await db.createUser({ name: 'leaver' });
+  const instance = await db.createConnectInstance({ hostId: host.id, name: 'fol', type: 'follower' });
+  await db.createConnectParticipant({ instanceId: instance.id, userId: host.id, role: 'host' });
+
+  const sent = [];
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.locals.realtime = {
+    sendToUsers(userIds, event) { sent.push({ userIds: [...userIds], event }); },
+    sendToUser(userId, event) { sent.push({ userIds: [userId], event }); },
+  };
+  app.use('/connect', connectRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const sessions = new SessionManager({ dbAdapter: db });
+  const headersFor = async (userId) => {
+    const session = await sessions.createSession(userId, {});
+    return { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' };
+  };
+
+  for (const user of [staying, leaver]) {
+    await db.toggleFollow(user.id, host.id);
+    const res = await fetch(`${base}/connect/instances/${instance.id}/join`, {
+      method: 'POST', headers: await headersFor(user.id),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+  }
+  // leaver だけフォローを外す。REST の Memory 取得は 403 になる状態。
+  await db.toggleFollow(leaver.id, host.id);
+  const leaverHeaders = await headersFor(leaver.id);
+  const memoryRes = await fetch(`${base}/connect/instances/${instance.id}/memory`, {
+    headers: leaverHeaders,
+  });
+  assert.equal(memoryRes.status, 403);
+
+  const hostHeaders = await headersFor(host.id);
+  const res = await fetch(`${base}/connect/instances/${instance.id}/memory`, {
+    method: 'PUT', headers: hostHeaders, body: JSON.stringify({ memory: 'secret-memory' }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  // 通知は非同期に列挙されるため、Memory 更新の通知が届くまで待つ。
+  for (let i = 0; i < 100 && !sent.some((entry) => entry.event.type === 'connect_memory_updated'); i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const memoryEvents = sent.filter((entry) => entry.event.type === 'connect_memory_updated');
+  assert.equal(memoryEvents.length, 1);
+  assert.deepEqual(memoryEvents[0].userIds, [staying.id]);
+});

@@ -33,10 +33,11 @@ const {
   recordPostImpressionsInBackground,
 } = require('./ImpressionService');
 const {
-  resolvePostingUser,
+  resolvePostingUserWithOrigin,
   assertPostingUserAccess,
   assertAuthenticatedUserAccess,
 } = require('./auth/PostAsUserService');
+const { normalizeScheduledOrigin } = require('../utils/scheduledPostOrigin');
 const {
   normalizeGroupId,
   requireGroupPermission,
@@ -284,10 +285,11 @@ async function processCreatePostAction(context, payload) {
   const features = ['write', 'posts'];
   if (pollAttachments.length > 0) features.push('polls');
   if (fileAttachments.length > 0) features.push('uploads');
+  const resolvedPostingUser = await resolvePostingUserWithOrigin(context.authRequest, context.db, payload.postAsUserId);
   const postingUser = await assertPostingUserAccess(
     context.authRequest,
     context.db,
-    await resolvePostingUser(context.authRequest, context.db, payload.postAsUserId),
+    resolvedPostingUser.user,
     features,
   );
   const userId = Number(postingUser.id);
@@ -544,6 +546,8 @@ async function processCreatePostAction(context, payload) {
     groupId,
     groupAnnouncement,
     scheduledAt,
+    // 委譲元は予約投稿だけに保存し、発行時に再検証する。即時公開分には残さない。
+    scheduledOrigin: scheduledAt ? resolvedPostingUser.origin : null,
     replyControl,
     reply_control: replyControl,
     replyTo,
@@ -752,16 +756,22 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   }
   const postToDelete = await context.db.getPostById(postId);
   if (!postToDelete) throw new Error('Post not found');
-  if (!admin && Number(postToDelete.userId) !== Number(userId)) {
-    const error = new Error('自分の投稿だけを削除できます。');
-    error.statusCode = 403;
-    throw error;
+  const effectiveOwnerId = Number(postToDelete.userId);
+  if (!admin && effectiveOwnerId !== Number(userId)) {
+    // 未公開の予約投稿は、委譲した本人も取り消せる。
+    const origin = normalizeScheduledOrigin(postToDelete.scheduledOrigin ?? postToDelete.scheduled_origin);
+    const isScheduled = Boolean(postToDelete.scheduledAt ?? postToDelete.scheduled_at);
+    if (!isScheduled || !origin || Number(origin.byUserId) !== Number(userId)) {
+      const error = new Error('自分の投稿だけを削除できます。');
+      error.statusCode = 403;
+      throw error;
+    }
   }
   const notesToDelete=await context.db.listNotesByPost(postId);
 
   const success = admin
     ? await require('./ModLogService').operation(context.db, 'admin', userId, 'delete_post', 'post', postId, () => context.db.adminDeletePost(postId), 'failure')
-    : await context.db.deletePost(postId, userId);
+    : await context.db.deletePost(postId, effectiveOwnerId);
   if (!success) {
     throw new Error(admin ? 'Post not found' : 'You do not have permission to delete this post');
   }
