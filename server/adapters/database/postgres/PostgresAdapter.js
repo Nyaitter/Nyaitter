@@ -5423,6 +5423,56 @@ class PostgresAdapter extends DatabaseAdapter {
 		return post;
 	}
 
+	async findAttachmentReferences(storageKey) {
+		const key = String(storageKey || '');
+		if (!key) return { posts: [], groupDms: [] };
+		const { rows } = await this.pool.query(
+			`SELECT ${postRowColumns('p')} FROM posts p
+			 WHERE p.attachments @> $1::jsonb OR p.attachments @> $2::jsonb
+			 LIMIT 10`,
+			[JSON.stringify([{ key }]), JSON.stringify([{ id: key }])],
+		);
+		const posts = rows.map((row) => normalizePostRow(row)).filter(Boolean);
+		// DM の添付はメッセージ JSON の中に key または id で入る。
+		// キー自体を LIKE で探すのではなく、添付参照の形で探す。
+		const escaped = escapeLikePattern(key);
+		const keyPattern = `%\"key\":\"${escaped}\"%`;
+		const idPattern = `%\"id\":\"${escaped}\"%`;
+		let dmRows = [];
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			({ rows: dmRows } = await this.pool.query(
+				`SELECT g.id, g.member, g.unread FROM group_dms g
+				 WHERE EXISTS (
+				   SELECT 1 FROM group_dm_messages m
+				   WHERE m.dm_id = g.id
+				     AND (m.body::text LIKE $1 ESCAPE '\\' OR m.body::text LIKE $2 ESCAPE '\\')
+				 )
+				 LIMIT 10`,
+				[keyPattern, idPattern],
+			));
+		} else {
+			({ rows: dmRows } = await this.pool.query(
+				`SELECT id, member, unread FROM group_dms
+				 WHERE post::text LIKE $1 ESCAPE '\\' OR post::text LIKE $2 ESCAPE '\\'
+				 LIMIT 10`,
+				[keyPattern, idPattern],
+			));
+		}
+		const groupDms = dmRows.map((row) => {
+			const member = parseJsonSafe(row.member, []);
+			const memberList = Array.isArray(member) ? member.map(Number).filter(Number.isInteger) : [];
+			const unread = parseJsonSafe(row.unread, {});
+			return {
+				id: String(row.id),
+				member: memberList,
+				accepted: Array.isArray(unread?._accepted)
+					? unread._accepted.map(Number).filter(Number.isInteger)
+					: memberList,
+			};
+		});
+		return { posts, groupDms };
+	}
+
 	// ID 指定でポスト本体と著者を引く。著者を結合すると、取得件数が多い場合に
 	// 利用者全体を走査する結合が選ばれるため、著者は ID で分けて引く。
 	// 返す行の形は結合した場合と同じ author_* 列を持つ。

@@ -8,6 +8,7 @@ const { test } = require('node:test');
 const express = require('express');
 const sharp = require('sharp');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const SessionManager = require('../services/auth/SessionManager');
 const uploadsRouter = require('./uploads');
 const usersRouter = require('./users');
 const hub = require('../services/HubService');
@@ -49,10 +50,14 @@ test('プレビュー生成の待ち行列は上限を超えたら503で返す',
       throw error;
     },
   };
-  const base = await startApp(t, [['/uploads', uploadsRouter]], { storageAdapter: storage, dbAdapter: {} });
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const session = await new SessionManager({ dbAdapter: db }).createSession(owner.id, {});
+  const headers = { authorization: `Bearer ${session.token}` };
+  const base = await startApp(t, [['/uploads', uploadsRouter]], { storageAdapter: storage, dbAdapter: db });
   const settled = [];
   const requests = Array.from({ length: 90 }, (_, i) => (
-    fetch(`${base}/uploads/preview?file_id=${encodeURIComponent(`attachments/1/q${i}.png`)}`)
+    fetch(`${base}/uploads/preview?file_id=${encodeURIComponent(`attachments/${owner.id}/q${i}.png`)}`, { headers })
       .then(async (res) => { settled.push(res.status); await res.arrayBuffer(); return res.status; })
   ));
   const deadline = Date.now() + 10000;
