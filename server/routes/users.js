@@ -64,6 +64,7 @@ const reputation = require('../services/ReputationService');
 const { containsProtectedStatus } = require('../utils/protectedStatus');
 const { actualRanks, displayRanks, displayOptions, validateDisplaySettings, ownDisplaySettings } = require('../utils/rankDisplay');
 const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
+const { hasAppScope } = require('../utils/appScope');
 
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
 	try {
@@ -742,27 +743,40 @@ router.get({
 		}
 
 		const viewerId = req.user ? req.user.id : null;
+		// 連携アプリでは、関係情報は users:read、所属グループは groups:read の
+		// 承認がある場合だけ本人として扱う。管理者向けの項目はセッションだけに出す。
+		const relationshipViewerId = hasAppScope(req.user, ['users:read', 'read:users'])
+			? viewerId
+			: null;
+		const groupsViewerId = hasAppScope(req.user, ['groups:read', 'read:groups'])
+			? viewerId
+			: null;
+		const viewerUser = relationshipViewerId == null
+			? null
+			: (req.user?.tokenType === 'session'
+				? (req.user?.visibilityUser || req.user)
+				: { ...(req.user?.visibilityUser || {}), id: req.user.id, admin: false });
 		let groups = [];
 		let groupsTotal = 0;
 
 		// グループ一覧とプロフィール本体は独立しているため重ねる。
 		// 本人のバッジ取得も Promise のまま渡し、本体の統計取得と重ねる。
 		const profilePromise = (async () => {
-			const targetGroups = viewerId != null && viewerId === userId
+			const targetGroups = groupsViewerId != null && groupsViewerId === userId
 				? fetchSelfBadgeGroups(db, userId)
 				: null;
 			return serializePublicProfile(
 				db,
 				user,
-				viewerId,
+				relationshipViewerId,
 				getPublicUrl(req),
-				req.user?.visibilityUser || req.user || null,
+				viewerUser,
 				targetGroups,
 			);
 		})();
 		profilePromise.catch(() => {});
-		if (viewerId != null) {
-			const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
+		if (groupsViewerId != null) {
+			const page = await fetchProfileGroupsPage(db, userId, groupsViewerId, { limit: PROFILE_GROUPS_PAGE_SIZE, offset: 0 });
 			groups = page.groups;
 			groupsTotal = page.total;
 		}

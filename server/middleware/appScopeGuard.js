@@ -31,11 +31,19 @@ const APP_RESOURCE_SCOPES = {
   },
 };
 
+// Express のルーティングは末尾のスラッシュと大文字小文字を区別しないため、
+// スコープ判定でも同じ形にそろえてから経路を比べる。
+function normalizeRequestPath(requestPath) {
+  const collapsed = String(requestPath || '/').toLowerCase().replace(/\/{2,}/g, '/');
+  return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
+}
+
 // リソース単位の原則では足りない経路だけ、必要なスコープを個別に決める。
 // null はスコープによらず通し、空配列は連携アプリでは使えない経路を表す。
-function requiredScopesFor(resourcePath, method, requestPath) {
+function requiredScopesFor(resourcePath, method, rawRequestPath) {
   const policy = APP_RESOURCE_SCOPES[resourcePath];
   if (!policy) return null;
+  const requestPath = normalizeRequestPath(rawRequestPath);
   const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
 
   // 添付の公開取得はトークンの有無によらず従来どおり公開する。
@@ -62,6 +70,11 @@ function requiredScopesFor(resourcePath, method, requestPath) {
   if (resourcePath === 'users' && isReadMethod
     && /^\/[^/]+\/(posts|media|likes|stars|pin|scheduled)$/.test(requestPath)) {
     return APP_RESOURCE_SCOPES.posts.read;
+  }
+  // 所属グループの一覧はグループのスコープで判定する。
+  if (resourcePath === 'users' && isReadMethod
+    && /^\/[^/]+\/groups$/.test(requestPath)) {
+    return APP_RESOURCE_SCOPES.groups.read;
   }
   // 他のユーザーへの通知作成は、自分の通知の既読操作とは分けて判定する。
   if (resourcePath === 'notifications' && method === 'POST' && requestPath === '/') {

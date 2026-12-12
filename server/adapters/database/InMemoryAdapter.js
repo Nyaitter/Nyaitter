@@ -7684,6 +7684,26 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return (await this.listEngagedUsersByPost(postId)).map(Number).includes(Number(userId));
 	}
 
+	async hasUserEngagedWithPosts(postIds, userId) {
+		const uid = Number(userId);
+		const engaged = new Set();
+		for (const postId of postIds || []) {
+			const pId = Number(postId);
+			if (!Number.isSafeInteger(pId) || pId <= 0 || engaged.has(pId)) continue;
+			const inSet = (set) => Boolean(set && (set.has(uid) || set.has(String(uid))));
+			if (inSet(this.likedUserIdsByPost.get(pId)) || inSet(this.starredUserIdsByPost.get(pId))
+				|| inSet(this.repostsByPost.get(pId))) {
+				engaged.add(pId);
+				continue;
+			}
+			for (const replyId of this.replyIdsByParent.get(pId) || []) {
+				const reply = this.posts.get(Number(replyId));
+				if (reply && Number(reply.userId ?? reply.user_id) === uid) { engaged.add(pId); break; }
+			}
+		}
+		return engaged;
+	}
+
 	async getCommonFollowIds(userId, otherUserId) {
 		return (await this.getCommonFollowData(userId, otherUserId)).commonIds;
 	}

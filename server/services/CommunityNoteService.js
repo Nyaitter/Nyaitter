@@ -93,7 +93,10 @@ async function primeReadCache(db,cache,userId,notes,viewablePostIds=null) {
     const pid=Number(postId);
     if (Number.isSafeInteger(pid) && pid>0) cache.viewable.set(`${pid}:${uid}`,true);
   }
+  cache.engaged ||= new Map();
   const authorIds=new Set();
+  // エンゲージ判定が要るのは、未評価の limited／review ノートだけ。
+  const engagedCandidates=new Map();
   for (const note of notes) {
     if (!note) continue;
     const noteId=Number(note.id);
@@ -105,11 +108,30 @@ async function primeReadCache(db,cache,userId,notes,viewablePostIds=null) {
       && !cache.blocks.has(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`)) {
       authorIds.add(authorId);
     }
+    const postId=Number(note.postId);
+    if (['limited','review'].includes(note.status) && authorId!==uid
+      && note.myRating===null && Number.isSafeInteger(postId) && postId>0
+      && !cache.engaged.has(`${postId}:${uid}`)) {
+      if (!engagedCandidates.has(postId)) engagedCandidates.set(postId,new Set());
+      engagedCandidates.get(postId).add(authorId);
+    }
   }
-  if (authorIds.size===0) return;
-  const blockedIds=await findBlockedTargetIds(db,uid,[...authorIds]);
-  for (const authorId of authorIds) {
-    cache.blocks.set(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`,blockedIds.has(authorId));
+  if (authorIds.size>0) {
+    const blockedIds=await findBlockedTargetIds(db,uid,[...authorIds]);
+    for (const authorId of authorIds) {
+      cache.blocks.set(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`,blockedIds.has(authorId));
+    }
+  }
+  // ブロック相手のノートだけの投稿は判定自体が要らないため除く。
+  const engagedPostIds=[...engagedCandidates.entries()]
+    .filter(([,authors])=>[...authors].some((authorId)=>
+      !cache.blocks.get(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`)))
+    .map(([postId])=>postId);
+  if (engagedPostIds.length>0 && typeof db.hasUserEngagedWithPosts==='function') {
+    const engagedIds=await db.hasUserEngagedWithPosts(engagedPostIds,uid);
+    for (const postId of engagedPostIds) {
+      cache.engaged.set(`${postId}:${uid}`,engagedIds.has(postId));
+    }
   }
 }
 
@@ -165,8 +187,11 @@ async function computeNoteRelevance(db,note,userId,engaged=false,review=null,sel
   const limit=review?policy.notes.reviewRelevanceLimit:policy.notes.relevanceLimit;
   const maxRelevance=1+sharedGroupRelevance;
   const authorId=Number(note.userId);
-  const shared=await cachedValue(cache?.shared,`${Number(userId)}:${authorId}`,()=>db.getSharedGroupMembership(userId,authorId));
-  const score=await cachedValue(cache?.follows,`common:${Number(userId)}:${authorId}`,()=>commonFollowScore(db,userId,authorId))+(shared.total>0?sharedGroupRelevance:0);
+  const [shared,commonScore]=await Promise.all([
+    cachedValue(cache?.shared,`${Number(userId)}:${authorId}`,()=>db.getSharedGroupMembership(userId,authorId)),
+    cachedValue(cache?.follows,`common:${Number(userId)}:${authorId}`,()=>commonFollowScore(db,userId,authorId)),
+  ]);
+  const score=commonScore+(shared.total>0?sharedGroupRelevance:0);
   return score<=limit+(maxRelevance-limit)*coverage;
 }
 
