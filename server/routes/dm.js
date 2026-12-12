@@ -12,7 +12,7 @@ const { MAX_SCAN } = require('../utils/boundedUniqueList');
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters } = require('../utils/nyarkdown');
-const { decodeBase64File } = require('../utils/attachments');
+const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
 const { isDmKeyProved } = require('../utils/dmKeyProof');
@@ -464,10 +464,14 @@ function validatedDmAttachments(message, userId) {
 			throw new Error('Invalid attachment');
 		}
 		if (attachment.data !== undefined) {
-			// 投稿と同じ検証を通す。
-			normalizeContentType(attachment.contentType);
+			// 投稿と同じ検証を通す。本文データは保存前にストレージへ移すため、
+			// ここでは必要な項目だけにそろえる。
 			decodeBase64File(attachment.data);
-			normalized.push(attachment);
+			normalized.push({
+				data: attachment.data,
+				fileName: cleanAttachmentName(attachment.fileName || attachment.name),
+				contentType: normalizeContentType(attachment.contentType),
+			});
 			continue;
 		}
 		// DM では保存先キーが id に入る形と key に入る形の両方がある。
@@ -491,9 +495,57 @@ function validatedDmAttachments(message, userId) {
 			normalized.push({ id: reference, e2e: { v: 1, kv: e2e.kv } });
 			continue;
 		}
-		normalized.push(attachment);
+		// 受け取ったオブジェクトはそのまま保存せず、表示に使う項目だけを残す。
+		normalized.push({
+			id: typeof attachment.id === 'string' && attachment.id.length <= 512 ? attachment.id : reference,
+			...(typeof attachment.key === 'string' && attachment.key ? { key: attachment.key } : {}),
+			name: cleanAttachmentName(attachment.name || attachment.fileName),
+			type: normalizeAttachmentType(attachment.type, attachment.contentType),
+		});
 	}
 	return normalized;
+}
+
+// 本文データ付きの添付はメッセージへ埋め込まず、投稿と同じくストレージへ
+// 保存して参照だけを残す。保存量の上限も通常のアップロードと同じ経路で効く。
+async function resolveDmAttachmentData(attachments, userId, storage) {
+	if (!attachments || !attachments.some((attachment) => attachment.data !== undefined)) {
+		return attachments;
+	}
+	if (!storage || typeof storage.upload !== 'function') {
+		throw new Error('Invalid attachment or unavailable storage adapter');
+	}
+	const resolved = [];
+	const uploadedKeys = [];
+	try {
+		for (const attachment of attachments) {
+			if (attachment.data === undefined) {
+				resolved.push(attachment);
+				continue;
+			}
+			const uploaded = await storage.upload({
+				file: decodeBase64File(attachment.data),
+				fileName: attachment.fileName,
+				contentType: attachment.contentType,
+				folder: `attachments/${userId}`,
+			});
+			uploadedKeys.push(uploaded.id);
+			resolved.push({
+				id: uploaded.id,
+				name: cleanAttachmentName(attachment.fileName),
+				type: normalizeAttachmentType(null, attachment.contentType),
+			});
+		}
+	} catch (error) {
+		if (uploadedKeys.length > 0) {
+			try {
+				if (typeof storage.deleteMany === 'function') await storage.deleteMany(uploadedKeys);
+				else if (typeof storage.delete === 'function') await Promise.all(uploadedKeys.map((key) => storage.delete(key)));
+			} catch (_) {}
+		}
+		throw error;
+	}
+	return resolved;
 }
 
 function validatedDmE2eEnvelope(e2e) {
@@ -516,7 +568,7 @@ function validatedDmE2eEnvelope(e2e) {
 	return { v: 2, kv: e2e.kv, iv: e2e.iv, data: e2e.data };
 }
 
-function normalizeClientMessage(message, userId) {
+async function normalizeClientMessage(message, userId, storage) {
 	if (!message || typeof message !== 'object') {
 		throw new Error('message is required');
 	}
@@ -564,6 +616,7 @@ function normalizeClientMessage(message, userId) {
 		throw new Error('Message content or attachments are required');
 	}
 
+	const resolvedAttachments = await resolveDmAttachmentData(attachments, userId, storage);
 	return {
 		id: crypto.randomUUID(),
 		created_at: new Date().toISOString(),
@@ -571,7 +624,7 @@ function normalizeClientMessage(message, userId) {
 		userid: userId,
 		content,
 		...(message.reply_to !== undefined ? { reply_to: message.reply_to } : {}),
-		...(attachments !== undefined ? { attachments } : {}),
+		...(resolvedAttachments !== undefined ? { attachments: resolvedAttachments } : {}),
 	};
 }
 
@@ -645,7 +698,7 @@ function hasHistoryEditBeyondDeletion(requested, original, removedIds, derivedRe
 	return trimmed !== '' && trimmed !== String(original.content ?? '');
 }
 
-function validateMessageHistoryUpdate(existingMessages, requestedMessages, userId, readCountById = null) {
+async function validateMessageHistoryUpdate(existingMessages, requestedMessages, userId, readCountById = null, storage = null) {
 	if (!Array.isArray(requestedMessages)) {
 		throw new Error('post must be an array');
 	}
@@ -667,6 +720,7 @@ function validateMessageHistoryUpdate(existingMessages, requestedMessages, userI
 		removedIds.add(original.id);
 	}
 
+	const ownEdits = [];
 	for (const [index, message] of requestedMessages.entries()) {
 		const original = existingById.get(message.id);
 		if (!original) {
@@ -700,10 +754,36 @@ function validateMessageHistoryUpdate(existingMessages, requestedMessages, userI
 		if (!original.e2e && message.content !== undefined && typeof message.content !== 'string') {
 			throw new Error('Invalid message content');
 		}
-		validatedDmAttachments(message, userId);
+		const attachments = validatedDmAttachments(message, userId);
+		if (original.e2e) {
+			for (const attachment of attachments || []) {
+				if (!attachment.e2e || attachment.e2e.kv !== original.e2e.kv) {
+					throw new Error('E2E message attachments must be encrypted with the same conversation key');
+				}
+			}
+		} else if ((attachments || []).some((attachment) => attachment.e2e)) {
+			throw new Error('Encrypted attachments require an E2E message');
+		}
 		const content = String(message.content || '').trim();
 		if (content && !message.e2e && !isWithinRange(countEffectiveCharacters(content), config.limits.dmContentLength)) {
 			throw new Error(lengthError('DM content', config.limits.dmContentLength));
+		}
+		ownEdits.push({ index, original, message, attachments, content });
+	}
+
+	// 自分の行も受け取ったオブジェクトでは保存しない。保存済みの行へ
+	// 本文と添付だけを差し替え、時刻や余分な項目の書き換えを残さない。
+	for (const { index, original, message, attachments, content } of ownEdits) {
+		const resolvedAttachments = attachments === undefined
+			? undefined
+			: await resolveDmAttachmentData(attachments, userId, storage);
+		requestedMessages[index] = {
+			...original,
+			content: original.e2e || message.content === undefined ? original.content : content,
+			...(resolvedAttachments !== undefined ? { attachments: resolvedAttachments } : {}),
+		};
+		if (message.reply_to === undefined && removedIds.has(original.reply_to)) {
+			delete requestedMessages[index].reply_to;
 		}
 	}
 
@@ -1694,7 +1774,10 @@ router.post({
 			return res.status(400).json({ error: `DMの名前は${config.limits.dmTitleLength}文字までです` });
 		}
 
-		const memberIds = await Promise.all(Array.from(new Set(member)).map((value) => resolveUserIdValue(db, value)));
+		// 表記の違う同じ相手が重複して入らないよう、解決後に重複を除く。
+		const memberIds = Array.from(new Set(
+			await Promise.all(Array.from(new Set(member)).map((value) => resolveUserIdValue(db, value))),
+		));
 		if (memberIds.some((id) => !Number.isInteger(id) || id < 0)) {
 			return res.status(400).json({ error: 'Invalid member ids' });
 		}
@@ -1882,7 +1965,7 @@ router.put({
 			try {
 				const visiblePost = expectedPost.filter((message) => !blocked.has(Number(message?.userid)));
 				const readCountById = new Map(expectedPost.map((message, index) => [message.id, computeSerializedReadCount(dm, message, index, expectedPost.length)]));
-				const removedIds = validateMessageHistoryUpdate(visiblePost, requestedPost, userId, readCountById);
+				const removedIds = await validateMessageHistoryUpdate(visiblePost, requestedPost, userId, readCountById, req.app.locals.storageAdapter);
 				if (historyWithoutVersion) {
 					const visibleById = new Map(visiblePost.map((message) => [message.id, message]));
 					const edited = requestedPost.some((message) => {
@@ -2270,7 +2353,7 @@ router.post({
 
 		let msg;
 		try {
-			msg = normalizeClientMessage(message, userId);
+			msg = await normalizeClientMessage(message, userId, req.app.locals.storageAdapter);
 		} catch (error) {
 			return res.status(400).json({ error: error.message || 'Invalid message' });
 		}
