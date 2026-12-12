@@ -203,7 +203,7 @@
     "server/migrations/migrate.test.js": "d76201af3f3acf8b6c1c3f444de27700a5ed4d4b10bd4c2f47bdcd5d73f1eeed",
     "server/model-update.js": "e37a37f106f1c3b3d531df1dbde0de109231358513c2b464a4481b78a1586e0a",
     "server/recompute-affinities.js": "c23a61f20ec2b4dd9e3e785771037200d7896f946a58dcd9781740f91fff9395",
-    "server/restart-gate.js": "6e1b2aa180d198751729ed7cbe407873852fa94d7a4ad05375665cd442ff435a",
+    "server/restart-gate.js": "17ae6ff188ff33903ca499d37a27024f14f53648fe40e08cd3c12e7727116649",
     "server/restart-gate.test.js": "718c6c2827f775484d1b93b92000b6219e593213475b95377c2f8e218f1117c6",
     "server/routes/age-hide-visibility.test.js": "52f3fcfe0e522411c8848aeea2d32c0b342a6f3ae195f96f4aff7a9d73f86e03",
     "server/routes/appeals-error-masking.test.js": "7d0bd8eda59ab5af6e0a5aa0fb06608a2b45dd1e16c1931e74ab117a5d4918ac",
