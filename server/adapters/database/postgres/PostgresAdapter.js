@@ -2814,6 +2814,20 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rowCount > 0;
 	}
 
+	async listTrustedLoginIps(userId) {
+		const { rows } = await this.pool.query(
+			'SELECT * FROM trusted_login_ips WHERE user_id = $1 ORDER BY created_at DESC LIMIT 200',
+			[Number(userId)],
+		);
+		return rows.map((row) => ({
+			userId: Number(row.user_id),
+			ipHash: row.ip_hash,
+			ipMasked: row.ip_masked,
+			createdAt: toIsoString(row.created_at),
+			lastUsedAt: toIsoString(row.last_used_at),
+		}));
+	}
+
 	// ==================== Login Approvals ====================
 
 	async createLoginApproval(approvalData) {
@@ -2889,6 +2903,28 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (rows[0]) return mapLoginApproval(rows[0]);
 		const existing = await this.getLoginApproval(id);
 		return existing && Number(existing.userId) === Number(userId) ? existing : null;
+	}
+
+	async getPendingLoginApproval(userId, ipHash) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`SELECT * FROM login_approvals
+			 WHERE user_id = $1 AND ip_hash = $2 AND status = 'pending' AND expires_at > $3
+			 ORDER BY created_at ASC LIMIT 1`,
+			[Number(userId), String(ipHash), now],
+		);
+		return mapLoginApproval(rows[0]);
+	}
+
+	async rotateLoginApprovalPollToken(id, pollTokenHash) {
+		const now = new Date().toISOString();
+		const { rows } = await this.pool.query(
+			`UPDATE login_approvals SET poll_token_hash = $2
+			 WHERE id = $1 AND status = 'pending' AND expires_at > $3
+			 RETURNING *`,
+			[String(id), String(pollTokenHash), now],
+		);
+		return mapLoginApproval(rows[0]);
 	}
 
 	async consumeLoginApproval(id, pollTokenHash) {

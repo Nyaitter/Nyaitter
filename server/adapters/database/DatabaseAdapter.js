@@ -60,10 +60,13 @@ class DatabaseAdapter {
 	async getTrustedLoginIp(userId, ipHash) { throw new Error('getTrustedLoginIp() must be implemented'); }
 	async countTrustedLoginIps(userId) { throw new Error('countTrustedLoginIps() must be implemented'); }
 	async revokeTrustedLoginIp(userId, ipHash) { throw new Error('revokeTrustedLoginIp() must be implemented'); }
+	async listTrustedLoginIps(userId) { throw new Error('listTrustedLoginIps() must be implemented'); }
 	async createLoginApproval(approvalData) { throw new Error('createLoginApproval() must be implemented'); }
 	async getLoginApproval(id) { throw new Error('getLoginApproval() must be implemented'); }
 	async getLoginApprovalByPollToken(id, pollTokenHash) { throw new Error('getLoginApprovalByPollToken() must be implemented'); }
 	async decideLoginApproval(userId, id, decision) { throw new Error('decideLoginApproval() must be implemented'); }
+	async getPendingLoginApproval(userId, ipHash) { throw new Error('getPendingLoginApproval() must be implemented'); }
+	async rotateLoginApprovalPollToken(id, pollTokenHash) { throw new Error('rotateLoginApprovalPollToken() must be implemented'); }
 	async consumeLoginApproval(id, pollTokenHash) { throw new Error('consumeLoginApproval() must be implemented'); }
 	async createDeviceLoginRequest(requestData) { throw new Error('createDeviceLoginRequest() must be implemented'); }
 	async getDeviceLoginRequest(id) { throw new Error('getDeviceLoginRequest() must be implemented'); }

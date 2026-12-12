@@ -765,6 +765,11 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
+	async listTrustedLoginIps(userId) {
+		const records = await this._read(`/users/${requireId(userId, 'userId')}/trusted-ips`, { cacheSeconds: 0 });
+		return Array.isArray(records) ? records : [];
+	}
+
 	async createLoginApproval(approvalData) {
 		const approval = await this._write('/login-approvals', approvalData);
 		return mapLoginApproval(approval);
@@ -796,6 +801,21 @@ class D1Adapter extends DatabaseAdapter {
 
 	async consumeLoginApproval(id, pollTokenHash) {
 		const approval = await this._write(`/login-approvals/${encodeURIComponent(String(id))}/consume`, {
+			pollTokenHash: String(pollTokenHash),
+		});
+		return mapLoginApproval(approval);
+	}
+
+	async getPendingLoginApproval(userId, ipHash) {
+		const approval = await this._read('/login-approvals/pending', {
+			body: { userId: requireId(userId, 'userId'), ipHash: String(ipHash) },
+			cacheSeconds: 0,
+		});
+		return mapLoginApproval(approval);
+	}
+
+	async rotateLoginApprovalPollToken(id, pollTokenHash) {
+		const approval = await this._write(`/login-approvals/${encodeURIComponent(String(id))}/rotate-poll-token`, {
 			pollTokenHash: String(pollTokenHash),
 		});
 		return mapLoginApproval(approval);

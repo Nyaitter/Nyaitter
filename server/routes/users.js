@@ -44,6 +44,7 @@ const router = api.createRouter({
 const { createRateLimiter } = require('../middleware/rateLimit');
 const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
+const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
@@ -1787,17 +1788,22 @@ router.delete({
 		// 共同運用メンバーとして参加しているインポスターからは外し、
 		// 切り替え済みセッションも残さない。
 		for (const imposter of await listAccessibleImposters(db, req.user.id)) {
-			const metadata = getImposterMetadata(imposter);
-			if (!metadata || metadata.parent_id === Number(req.user.id)) continue;
-			if (!metadata.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
-			await db.updateUserProfile(imposter.id, {
-				settings: {
-					...(imposter.settings || {}),
-					imposter: toImposterSettings(
-						metadata.parent_id,
-						metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
-					),
-				},
+			const listed = getImposterMetadata(imposter);
+			if (!listed || listed.parent_id === Number(req.user.id)) continue;
+			if (!listed.members.some((entry) => entry.user_id === Number(req.user.id))) continue;
+			await runUserSettingsSerialized(String(imposter.id), async () => {
+				const fresh = await db.getUserById(imposter.id);
+				const metadata = getImposterMetadata(fresh);
+				if (!metadata || !metadata.members.some((entry) => entry.user_id === Number(req.user.id))) return;
+				await db.updateUserProfile(imposter.id, {
+					settings: {
+						...(fresh.settings || {}),
+						imposter: toImposterSettings(
+							metadata.parent_id,
+							metadata.members.filter((entry) => entry.user_id !== Number(req.user.id)),
+						),
+					},
+				});
 			});
 			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter member account deletion');
 			await db.invalidateAllSessions(imposter.id);
@@ -1830,10 +1836,12 @@ router.put({
 		? runBlockUpdateSerialized(String(req.user.id), () => updateOwnProfile(req, res))
 		: updateOwnProfile(req, res));
 	const handleKey = req.body?.handle_id !== undefined ? normalizeHandleId(req.body.handle_id) : null;
-	if (handleKey !== null) {
-		return runHandleIdUpdateSerialized(handleKey.toLowerCase(), run);
-	}
-	return run();
+	// 設定の読み取りから書き戻しまでをユーザー単位で直列化し、インポスター
+	// 共同運用者の操作と同時に走っても除去済みメンバーが復活しないようにする。
+	const runSettings = () => (handleKey !== null
+		? runHandleIdUpdateSerialized(handleKey.toLowerCase(), run)
+		: run());
+	return runUserSettingsSerialized(String(req.user.id), runSettings);
 });
 
 async function updateOwnProfile(req, res) {
