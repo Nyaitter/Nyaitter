@@ -109,7 +109,9 @@ if (process.env.DEV_BYPASS_AUTH === 'true') {
 const app = express();
 app.disable('x-powered-by');
 
-const PORT = config.server.port || 3000;
+const PORT = config.restartGate?.enabled
+    ? (config.restartGate.internalPort || 3000)
+    : (config.server.port || 3000);
 const LISTEN_HOST = config.server.listenHost;
 const DISPLAY_HOST = LISTEN_HOST || 'localhost';
 const USER_FILES_HOST = config.userFiles.listenHost;
@@ -132,7 +134,9 @@ const uploadsDir = path.isAbsolute(configuredUploadDir)
     ? configuredUploadDir
     : path.resolve(process.cwd(), configuredUploadDir);
 const userFilesEndpoint = config.userFiles?.endpoint;
-const userFilesPort = config.userFiles?.port;
+const userFilesPort = config.restartGate?.enabled
+    ? (config.restartGate.userFilesInternalPort || null)
+    : config.userFiles?.port;
 // 専用ポートの配信は、公開先がフルURLのときはそのパス部分で受ける。
 const userFilesMountPath = userFilesEndpoint && /^https?:\/\//i.test(userFilesEndpoint)
     ? new URL(userFilesEndpoint).pathname || '/'
@@ -1275,7 +1279,9 @@ async function startServer() {
             });
         }
 
-        const sharePort = config.sharePort ? Number(config.sharePort) : null;
+        const sharePort = config.restartGate?.enabled
+            ? (config.restartGate.shareInternalPort || null)
+            : (config.sharePort ? Number(config.sharePort) : null);
         if (sharePort && sharePort !== PORT && Number.isInteger(sharePort) && sharePort > 0) {
             shareServer = http.createServer(app);
             shareServer.once('error', (error) => {
@@ -1313,6 +1319,20 @@ startServer().catch((err) => {
 // ── Graceful Shutdown ──────────────────────────────────────────────────────────
 let isShuttingDown = false;
 
+// 新規の接続を止め、処理中の要求の完了を待つ。猶予を過ぎたら残りを切る。
+async function closeHttpServers() {
+    const servers = [httpServer, userFilesServer, shareServer].filter(Boolean);
+    if (servers.length === 0) return;
+    const closes = servers.map((server) => new Promise((resolve) => {
+        server.close(() => resolve());
+    }));
+    await Promise.race([
+        Promise.all(closes),
+        new Promise((resolve) => setTimeout(resolve, 8000)),
+    ]);
+    for (const server of servers) server.closeAllConnections?.();
+}
+
 async function shutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
@@ -1345,6 +1365,15 @@ async function shutdown(signal) {
         readOnlyRequestQueue.stop();
         postEventOutbox?.stop();
         realtimeConnections.closeAll();
+        await closeHttpServers();
+        if (operatorControl) {
+            await operatorControl.close().catch(() => {});
+            operatorControl = null;
+        }
+        if (embeddedMailServer) {
+            await embeddedMailServer.close().catch(() => {});
+            embeddedMailServer = null;
+        }
         console.log('[server] Graceful shutdown complete. Exiting.');
         try {
             const pidFile = path.resolve(__dirname, '../data/server.pid');

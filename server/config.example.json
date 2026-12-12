@@ -144,6 +144,16 @@
     "trustProxy": false,
     "apiEndpoint": ""
   },
+  "restartGate": {
+    "enabled": false,
+    "internalPort": 0,
+    "userFilesInternalPort": 0,
+    "shareInternalPort": 0,
+    "maxQueued": 200,
+    "maxWaitMs": 30000,
+    "maxHeldBodyBytes": 8388608,
+    "maxTotalHeldBodyBytes": 33554432
+  },
   "userFiles": {
     "port": null
   },

@@ -319,6 +319,56 @@ const sharePortSetting = readNonNegativeInteger(
   0,
 ) || null;
 
+// 再起動中の待ち受けを担うゲート。既定は無効で、従来どおり公開ポートで直接待つ。
+// 有効にするとアプリは内部ポートで待ち、ゲートが公開ポートを受け持つ。
+// 内部ポートの未指定分は公開ポート + 100。
+const restartGateEnabled = envBoolean('NYAITTER_RESTART_GATE', get('restartGate.enabled', false));
+const restartGateInternalPortSetting = readNonNegativeInteger(
+  ['NYAITTER_RESTART_GATE_INTERNAL_PORT'],
+  ['restartGate.internalPort'],
+  0,
+) || null;
+const restartGateUserFilesInternalPortSetting = readNonNegativeInteger(
+  ['NYAITTER_RESTART_GATE_USER_FILES_INTERNAL_PORT'],
+  ['restartGate.userFilesInternalPort'],
+  0,
+) || null;
+const restartGateShareInternalPortSetting = readNonNegativeInteger(
+  ['NYAITTER_RESTART_GATE_SHARE_INTERNAL_PORT'],
+  ['restartGate.shareInternalPort'],
+  0,
+) || null;
+const restartGateSettings = {
+  enabled: restartGateEnabled,
+  internalPort: restartGateInternalPortSetting || serverListen.port + 100,
+  userFilesInternalPort: configuredUserFilesPort
+    ? (restartGateUserFilesInternalPortSetting || configuredUserFilesPort + 100)
+    : null,
+  shareInternalPort: sharePortSetting
+    ? (restartGateShareInternalPortSetting || sharePortSetting + 100)
+    : null,
+  maxQueued: readNonNegativeInteger(
+    ['NYAITTER_RESTART_GATE_MAX_QUEUED'],
+    ['restartGate.maxQueued'],
+    200,
+  ),
+  maxWaitMs: readNonNegativeInteger(
+    ['NYAITTER_RESTART_GATE_MAX_WAIT_MS'],
+    ['restartGate.maxWaitMs'],
+    30000,
+  ),
+  maxHeldBodyBytes: readNonNegativeInteger(
+    ['NYAITTER_RESTART_GATE_MAX_HELD_BODY_BYTES'],
+    ['restartGate.maxHeldBodyBytes'],
+    8 * 1024 * 1024,
+  ),
+  maxTotalHeldBodyBytes: readNonNegativeInteger(
+    ['NYAITTER_RESTART_GATE_MAX_TOTAL_HELD_BODY_BYTES'],
+    ['restartGate.maxTotalHeldBodyBytes'],
+    32 * 1024 * 1024,
+  ),
+};
+
 // PostgreSQL のプール上限。max_connections が小さい環境でも migration や
 // 管理用接続の枠を残すため、明示指定がなければ控えめな値に抑える。
 const POSTGRES_POOL_SAFE_MAX = 10;
@@ -1766,6 +1816,9 @@ const config = {
   shareListenHost: shareListenHost,
   postShareListenHost: shareListenHost,
 
+  // 再起動中の待ち受けを担うゲートの設定。
+  restartGate: restartGateSettings,
+
   // スペースの音声通話（WebRTC）。
   // ICE サーバーは TURN 認証情報付きのものを推奨。未指定の場合は公開 STUN のみを使う。
   spaces: {
@@ -1844,6 +1897,26 @@ function validateConfig() {
   }
   if (config.userFiles.port && config.userFiles.port === config.server.port) {
     errors.push('userFiles.port must differ from server.port');
+  }
+  if (config.restartGate?.enabled) {
+    const publicPorts = new Set(
+      [config.server.port, config.userFiles.port, config.sharePort].filter(Boolean),
+    );
+    const internalPorts = [
+      config.restartGate.internalPort,
+      config.restartGate.userFilesInternalPort,
+      config.restartGate.shareInternalPort,
+    ].filter(Boolean);
+    for (const port of internalPorts) {
+      if (port < 1 || port > 65535) {
+        errors.push('restartGate internal ports must be between 1 and 65535');
+      } else if (publicPorts.has(port)) {
+        errors.push('restartGate internal ports must differ from public ports');
+      }
+    }
+    if (new Set(internalPorts).size !== internalPorts.length) {
+      errors.push('restartGate internal ports must differ from each other');
+    }
   }
 
   if (errors.length > 0) {
