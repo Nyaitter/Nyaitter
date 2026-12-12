@@ -9,6 +9,7 @@ const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const SessionManager = require('../services/auth/SessionManager');
 const {
+  IMPOSTER_ROLES,
   normalizeUserId,
   normalizeRole,
   getImposterMetadata,
@@ -159,6 +160,9 @@ router.post({
   if (!imposterId || !memberId) {
     return res.status(400).json({ error: 'インポスターIDと共同運用者IDが必要です。' });
   }
+  if (req.body?.role !== undefined && !IMPOSTER_ROLES.has(req.body.role)) {
+    return res.status(400).json({ error: '共同運用者のロールが正しくありません。' });
+  }
 
   try {
     // 読み取りから書き戻しまでをインポスター単位で直列化し、同時更新で
@@ -180,8 +184,15 @@ router.post({
         return res.status(400).json({ error: 'インポスターアカウントを共同運用者に追加することはできません。' });
       }
 
+      const existingEntry = metadata.members.find((entry) => entry.user_id === memberId);
       const members = metadata.members.filter((entry) => entry.user_id !== memberId);
-      members.push({ user_id: memberId, role: normalizeRole(req.body?.role) });
+      // ロール未指定の再追加では既存のロールを保ち、降格させない。
+      members.push({
+        user_id: memberId,
+        role: req.body?.role === undefined
+          ? normalizeRole(existingEntry?.role)
+          : normalizeRole(req.body.role),
+      });
       const updated = await db.updateUserProfile(imposter.id, {
         settings: {
           ...(imposter.settings || {}),
@@ -206,6 +217,9 @@ router.patch({
   const memberId = normalizeUserId(req.params.memberId);
   if (!imposterId || !memberId) {
     return res.status(400).json({ error: 'インポスターIDと共同運用者IDが必要です。' });
+  }
+  if (!IMPOSTER_ROLES.has(req.body?.role)) {
+    return res.status(400).json({ error: '共同運用者のロールが正しくありません。' });
   }
 
   try {

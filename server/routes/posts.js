@@ -79,6 +79,19 @@ const TRENDING_POSTS_MAX_ENTRIES = 100;
 // 一括取得は他の一括系と同じく1回あたりの件数に上限を持つ。
 const MAX_BULK_POST_IDS = 1000;
 
+// 不正な返信制限を全員許可へ落とさない。未指定は undefined のまま返す。
+const REPLY_CONTROL_VALUES = new Map([
+	['everyone', 'everyone'],
+	['following', 'following'],
+	['mentioned', 'mentioned'],
+	['following_or_mentioned', 'following'],
+	['mentioned_only', 'mentioned'],
+]);
+function normalizeReplyControlInput(value) {
+	if (value === undefined || value === null) return undefined;
+	return REPLY_CONTROL_VALUES.get(value) ?? null;
+}
+
 const { collectUnique } = require('../utils/boundedUniqueList');
 
 function parseBulkPostIds(req, res) {
@@ -717,7 +730,11 @@ router.post({
 	} = req.body || {};
 	const normalizedReplyTo = reply_to ?? replyTo ?? reply_id ?? null;
 	const normalizedRepostTo = repost_to ?? repostTo ?? repost_id ?? null;
-	const normalizedReplyControl = reply_control ?? replyControl ?? 'everyone';
+	const replyControlInput = normalizeReplyControlInput(reply_control ?? replyControl);
+	if (replyControlInput === null) {
+		return res.status(400).json({ error: '返信制限の指定が正しくありません' });
+	}
+	const normalizedReplyControl = replyControlInput ?? 'everyone';
 	const hasContent = typeof content === 'string' && content.trim().length > 0;
 	const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 	const isSimpleRepost = (content === null || content === undefined || content === '') && normalizedRepostTo;
@@ -2407,12 +2424,10 @@ router.put({
 		}
 	}
 
-	const rawReplyControl = reply_control ?? replyControl;
-	const normalizedReplyControl = rawReplyControl !== undefined
-		? (['everyone', 'following', 'mentioned', 'following_or_mentioned', 'mentioned_only'].includes(rawReplyControl)
-			? (rawReplyControl === 'following_or_mentioned' ? 'following' : (rawReplyControl === 'mentioned_only' ? 'mentioned' : rawReplyControl))
-			: 'everyone')
-		: undefined;
+	const normalizedReplyControl = normalizeReplyControlInput(reply_control ?? replyControl);
+	if (normalizedReplyControl === null) {
+		return res.status(400).json({ error: '返信制限の指定が正しくありません' });
+	}
 
 	const queue = req.app.locals.postActionQueue;
 	if (!queue) {
