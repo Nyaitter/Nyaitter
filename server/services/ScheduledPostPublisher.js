@@ -12,12 +12,54 @@ const { isMentionedInText } = require('../utils/mentionText');
 // 予約作成後に権限が失効していることがあるため、発行直前に作成時と同等の
 // 投稿可否を再検証する。失効していたら公開せず、予約はそのまま残す
 // （権限が戻れば次の巡回で公開される）。
+// 予約作成時の委譲（連携アプリ・Bot）が今も有効かを確認する。
+// 出所の記録がない予約は、変更前の予約として従来どおり扱う。
+// post_as_user の委譲は別経路で再検証する。
+async function assertScheduledOriginValid(db, post) {
+  const origin = post.scheduledOrigin ?? post.scheduled_origin ?? null;
+  if (!origin || typeof origin !== 'object') return;
+  if (origin.kind === 'app') {
+    const userId = Number(post.userId ?? post.user_id);
+    const record = typeof db.getAuthorizedAppByUserAndAppToken === 'function'
+      ? await db.getAuthorizedAppByUserAndAppToken(
+        userId,
+        String(origin.appId ?? ''),
+        String(origin.appTokenHash ?? origin.app_token_hash ?? ''),
+      )
+      : null;
+    const scopes = Array.isArray(record?.scopes) ? record.scopes : [];
+    if (!record || !(scopes.includes('posts:write') || scopes.includes('write:posts'))) {
+      const error = new Error('連携アプリの許可が取り消されたため公開できません');
+      error.statusCode = 403;
+      throw error;
+    }
+    return;
+  }
+  if (origin.kind === 'bot') {
+    const userId = Number(post.userId ?? post.user_id);
+    const record = typeof db.getBotTokenById === 'function'
+      ? await db.getBotTokenById(String(origin.botTokenId ?? origin.bot_token_id ?? ''))
+      : null;
+    if (!record || Number(record.userId) !== userId) {
+      const error = new Error('Botトークンが失効したため公開できません');
+      error.statusCode = 403;
+      throw error;
+    }
+    return;
+  }
+  if (origin.kind === 'post_as_user') return;
+  const error = new Error('予約の出所が不明なため公開できません');
+  error.statusCode = 403;
+  throw error;
+}
+
 async function assertScheduledPostPublishable(db, post) {
   const userId = Number(post.userId ?? post.user_id);
   const author = typeof db.getUserById === 'function'
     ? await db.getUserById(userId, { fresh: true })
     : null;
   assertPostingUserWritable(author);
+  await assertScheduledOriginValid(db, post);
 
   const attachments = Array.isArray(post.attachments) ? post.attachments : [];
   const features = ['write', 'posts'];
@@ -146,7 +188,8 @@ function startScheduledPostPublisher(
         try {
           // 期限到来の取得が検証に要る項目まで含む場合は、同じ投稿を取り直さない。
           const hasValidationFields = (duePost.userId ?? duePost.user_id) != null
-            && Object.prototype.hasOwnProperty.call(duePost, 'attachments');
+            && Object.prototype.hasOwnProperty.call(duePost, 'attachments')
+            && Object.prototype.hasOwnProperty.call(duePost, 'scheduledOrigin');
           const scheduledPost = hasValidationFields
             ? duePost
             : (typeof dbAdapter.getPostById === 'function'

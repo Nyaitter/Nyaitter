@@ -277,6 +277,21 @@ async function notifyGroupAnnouncement(context, group, post, knownMemberIds = nu
   await forEachActiveGroupMemberPage(context.db, group.id, notifyPage);
 }
 
+// 予約投稿の出所を残す。発行時に委譲が今も有効かを確認するため。
+// post_as_user の委譲は別経路で記録するため、ここでは扱わない。
+function scheduledOriginFor(principal, payload) {
+  if (payload?.postAsUserId != null) return null;
+  if (principal?.tokenType === 'app' && principal.appId && principal.appTokenHash) {
+    // 連携レコードは解除・再承認で作り直されるため、識別は
+    // レコードIDでなくアプリの識別子で行う。
+    return { kind: 'app', appId: String(principal.appId), appTokenHash: String(principal.appTokenHash) };
+  }
+  if (principal?.tokenType === 'bot' && principal.botTokenId != null) {
+    return { kind: 'bot', botTokenId: String(principal.botTokenId) };
+  }
+  return null;
+}
+
 async function processCreatePostAction(context, payload) {
   const attachments = Array.isArray(payload.attachments) ? payload.attachments : [];
   const pollAttachments = attachments.filter((a) => a && a.type === 'poll');
@@ -544,6 +559,7 @@ async function processCreatePostAction(context, payload) {
     groupId,
     groupAnnouncement,
     scheduledAt,
+    scheduledOrigin: scheduledAt ? scheduledOriginFor(context.authRequest?.user, payload) : null,
     replyControl,
     reply_control: replyControl,
     replyTo,

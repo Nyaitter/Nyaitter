@@ -156,6 +156,9 @@ function normalizePost(post) {
 	post.groupId = post.groupId ?? post.group_id ?? null;
 	post.group_id = post.groupId;
 	post.scheduledAt = post.scheduledAt ?? post.scheduled_at ?? null;
+	post.scheduled_at = post.scheduledAt;
+	post.scheduledOrigin = post.scheduledOrigin ?? post.scheduled_origin ?? null;
+	post.scheduled_origin = post.scheduledOrigin;
 	post.groupAnnouncement = !!(post.groupAnnouncement ?? post.group_announcement);
 	post.group_announcement = post.groupAnnouncement;
 	post.replyControl = post.replyControl ?? post.reply_control ?? 'everyone';

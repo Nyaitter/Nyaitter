@@ -27,6 +27,49 @@ function isLoopbackHost(hostname) {
   return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(String(hostname || '').toLowerCase());
 }
 
+function originOf(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin;
+  } catch (_) {
+    try {
+      return new URL(`https://${raw}`).origin;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+// 公式ログインの戻り先は、公開定数で誰でも作れるリクエストのため、
+// このサーバーのクライアント公開URLか、信頼するサーバーのいずれかの
+// オリジンでなければならない。未設定の環境ではループバックだけを通す。
+function isOfficialLoginRedirectAllowed(redirectUrl) {
+  if (isLoopbackHost(redirectUrl.hostname)) return true;
+  const allowed = new Set();
+  for (const entry of [config.client?.publicUrl, config.federation?.publicUrl]) {
+    const origin = originOf(entry);
+    if (origin) allowed.add(origin);
+  }
+  const trusted = config.federation?.trusted_servers;
+  for (const entry of Array.isArray(trusted) ? trusted : []) {
+    const origin = originOf(entry);
+    if (origin) allowed.add(origin);
+  }
+  return allowed.has(redirectUrl.origin);
+}
+
+// なりすまし判定の前に名前を正規化する。不可視文字・結合文字・
+// バリエーションセレクタと、先頭末尾の記号類を取り除く。
+function normalizeAppNameForBlocklist(name) {
+  return String(name || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, '')
+    .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+    .replace(/[\s_-]+/g, '');
+}
+
 function redirectAllowedByList(redirectUri, allowlist) {
   return (Array.isArray(allowlist) ? allowlist : []).some((entry) => {
     const allowed = String(entry || '').trim();
@@ -106,7 +149,7 @@ const STANDARD_SCOPES = {
   'groups:write': {
     id: 'groups:write',
     name: 'グループの変更',
-    description: 'あなたのアカウントからグループの作成・編集・参加・脱退を行います。',
+    description: 'あなたのアカウントからグループの作成・編集・参加・脱退、メンバーの招待や参加申請への対応を行います。',
     defaultRequired: false,
   },
   'hub:read': {
@@ -440,7 +483,8 @@ class NyaitterAuthManager {
       const hash = redirectUrl.hash || '';
       if (apiToken !== OFFICIAL_LOGIN_API_TOKEN
         || !scopeIds.every((scope) => ['profile:read', 'read:profile'].includes(scope))
-        || !(hash === '#login-callback' || hash.startsWith('#login-callback?'))) {
+        || !(hash === '#login-callback' || hash.startsWith('#login-callback?'))
+        || !isOfficialLoginRedirectAllowed(redirectUrl)) {
         const err = new Error('このアプリケーションIDは利用できません。');
         err.status = 403;
         throw err;
@@ -448,7 +492,7 @@ class NyaitterAuthManager {
       name = 'Nyaitter Client';
       iconUrl = null;
     } else {
-      const normalizedName = name.toLowerCase().replace(/[\s_-]+/g, '');
+      const normalizedName = normalizeAppNameForBlocklist(name);
       if (['nyaitterclient', 'nyaitterofficial', 'nyaitter'].includes(normalizedName)) {
         const err = new Error('このアプリケーション名は利用できません。');
         err.status = 403;
@@ -899,6 +943,7 @@ class NyaitterAuthManager {
       userId: record.userId,
       appId: record.appId,
       appName: record.appName,
+      appTokenHash: record.appTokenHash,
       scopes: Array.isArray(record.scopes) ? record.scopes : [],
     };
   }

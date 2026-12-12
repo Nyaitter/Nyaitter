@@ -1402,7 +1402,11 @@ router.post({
 				}
 			}));
 			const posts = chunkResults.flat();
-		res.json({ posts });
+			// 予約投稿は連携アプリからは著者本人として扱わない。
+			const visiblePosts = req.user?.tokenType === 'app'
+				? posts.filter((post) => !(post && post.scheduled_at))
+				: posts;
+		res.json({ posts: visiblePosts });
 	} catch (err) {
 		console.error('[posts] hydrate error:', err);
 		res.status(500).json({ error: '投稿の取得に失敗しました' });
@@ -1654,6 +1658,10 @@ router.get({
 	try {
 		const post = await db.getPostById(postId);
 		if (!post) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		// 予約投稿は連携アプリからは著者本人として扱わない。
+		if ((post.scheduledAt ?? post.scheduled_at) && req.user?.tokenType === 'app') {
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		const userAgent = req.headers['user-agent'] || '';

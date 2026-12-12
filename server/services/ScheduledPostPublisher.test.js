@@ -165,3 +165,81 @@ test('発行前に返信制限が強まった予約返信は公開されない',
   publisher.stop();
   assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
 });
+
+async function runPublisher(db) {
+  const publisher = startScheduledPostPublisher(db, undefined, { autoStart: false, logger: { warn() {}, error() {} } });
+  await publisher.run();
+  publisher.stop();
+}
+
+test('連携を解除したアプリの予約投稿は公開されず、再承認すれば公開される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'sched-app-owner' });
+  const app = await db.createAuthorizedApp(
+    author.id, 'app-96', 'hash-96', 'App 96', null, ['profile:read', 'posts:write'],
+  );
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({
+    userId: author.id, content: 'app scheduled', scheduledAt,
+    scheduledOrigin: { kind: 'app', appId: 'app-96', appTokenHash: 'hash-96' },
+  });
+  assert.deepEqual(db.posts.get(Number(post.id)).scheduledOrigin, { kind: 'app', appId: 'app-96', appTokenHash: 'hash-96' });
+
+  await db.deleteAuthorizedApp(app.id, author.id);
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+
+  // 同じアプリを再承認すると、作り直された連携でも公開できる。
+  await db.createAuthorizedApp(
+    author.id, 'app-96', 'hash-96', 'App 96', null, ['profile:read', 'posts:write'],
+  );
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+});
+
+test('スコープを外したアプリの予約投稿は公開されない', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'sched-app-scope' });
+  const app = await db.createAuthorizedApp(
+    author.id, 'app-96-scope', 'hash-96-scope', 'App 96', null, ['profile:read', 'posts:write'],
+  );
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({
+    userId: author.id, content: 'app scheduled scope', scheduledAt,
+    scheduledOrigin: { kind: 'app', appId: 'app-96-scope', appTokenHash: 'hash-96-scope' },
+  });
+
+  await db.updateAuthorizedAppScopes(app.id, author.id, ['profile:read']);
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+
+  await db.updateAuthorizedAppScopes(app.id, author.id, ['profile:read', 'posts:write']);
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+});
+
+test('失効したBotトークンの予約投稿は公開されない', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'sched-bot-owner' });
+  const BotTokenManager = require('./auth/BotTokenManager');
+  const bot = await new BotTokenManager({ dbAdapter: db }).createBotToken(author.id, { name: 'bot96' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({
+    userId: author.id, content: 'bot scheduled', scheduledAt,
+    scheduledOrigin: { kind: 'bot', botTokenId: bot.tokenId },
+  });
+
+  await db.revokeBotToken(author.id, bot.tokenId);
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, scheduledAt);
+});
+
+test('出所の記録がない予約投稿は従来どおり公開される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'sched-legacy' });
+  const scheduledAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const post = await db.createPost({ userId: author.id, content: 'legacy scheduled', scheduledAt });
+  assert.equal(db.posts.get(Number(post.id)).scheduledOrigin, null);
+  await runPublisher(db);
+  assert.equal(db.posts.get(Number(post.id)).scheduledAt, null);
+});
