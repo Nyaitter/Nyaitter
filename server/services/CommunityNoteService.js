@@ -2,7 +2,7 @@
 
 const crypto=require('crypto');
 const {canViewPost}=require('../utils/postVisibility');
-const {hasBlockRelationship,blocksUser}=require('../utils/blockRelationship');
+const {hasBlockRelationship,blocksUser,findBlockedTargetIds}=require('../utils/blockRelationship');
 const {trustRank}=require('../utils/reputationPolicy');
 const {createNotificationIfAllowed}=require('./NotificationDeliveryService');
 const reputation=require('./ReputationService');
@@ -76,7 +76,41 @@ async function cachedValue(cache,key,load) {
 // 1リクエスト内の canRead 群で共有する取得キャッシュを作る。
 // 閲覧者・投稿・ノート著者はリクエスト中は不変として、重複取得だけを省く。
 function createReadCache() {
-  return {users:new Map(),viewable:new Map(),blocks:new Map(),engaged:new Map(),profiles:new Map(),follows:new Map(),shared:new Map(),selectionKeys:new Map()};
+  return {users:new Map(),viewable:new Map(),blocks:new Map(),engaged:new Map(),profiles:new Map(),follows:new Map(),shared:new Map(),selectionKeys:new Map(),ratings:new Map()};
+}
+
+// 閲覧者向けに取得済みのノート群について、判定材料を先に束ねて入れる。
+// myRating は取得時の閲覧者の評価であり、ブロック関係は著者全員分を
+// 1回の取得で判定する。canRead の個別取得をノート件数分繰り返さない。
+async function primeReadCache(db,cache,userId,notes,viewablePostIds=null) {
+  const uid=Number(userId);
+  if (!cache || !Number.isSafeInteger(uid) || uid<=0 || !Array.isArray(notes) || notes.length===0) return;
+  cache.blocks ||= new Map();
+  cache.ratings ||= new Map();
+  cache.viewable ||= new Map();
+  // 呼び出し元で閲覧可と判定済みの投稿は、その判定をそのまま使う。
+  for (const postId of viewablePostIds || []) {
+    const pid=Number(postId);
+    if (Number.isSafeInteger(pid) && pid>0) cache.viewable.set(`${pid}:${uid}`,true);
+  }
+  const authorIds=new Set();
+  for (const note of notes) {
+    if (!note) continue;
+    const noteId=Number(note.id);
+    if (Number.isSafeInteger(noteId) && note.myRating!==undefined && !cache.ratings.has(noteId)) {
+      cache.ratings.set(noteId,note.myRating!==null);
+    }
+    const authorId=Number(note.userId);
+    if (Number.isSafeInteger(authorId) && authorId>0 && authorId!==uid
+      && !cache.blocks.has(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`)) {
+      authorIds.add(authorId);
+    }
+  }
+  if (authorIds.size===0) return;
+  const blockedIds=await findBlockedTargetIds(db,uid,[...authorIds]);
+  for (const authorId of authorIds) {
+    cache.blocks.set(`${Math.min(uid,authorId)}:${Math.max(uid,authorId)}`,blockedIds.has(authorId));
+  }
 }
 
 async function canRead(db,note,userId,post=null,cache=null) {
@@ -97,9 +131,12 @@ async function canRead(db,note,userId,post=null,cache=null) {
     : await hasBlockRelationship(db,userId,note.userId);
   if (blocked) return false;
   if (Number(note.userId)===Number(userId) || note.status==='public') return true;
-  const rated=(await db.getRatingsSummary(note.id,userId)).myRating!==null;
+  if (!['rejected','limited','review'].includes(note.status)) return false;
+  const noteId=Number(note.id);
+  const rated=cache?.ratings?.has(noteId)
+    ? cache.ratings.get(noteId)
+    : (await db.getRatingsSummary(note.id,userId)).myRating!==null;
   if (note.status==='rejected') return rated;
-  if (!['limited','review'].includes(note.status)) return false;
   if (rated) return true;
   const engaged=Number.isSafeInteger(postId)
     ? await cachedValue(cache?.engaged,`${postId}:${uid}`,()=>isUserEngagedWithPost(db,note.postId,uid))
@@ -598,4 +635,4 @@ function publicNote(note) {
   return value;
 }
 
-module.exports={sample,relevance,canRead,createReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,invalidateTimelineNoteCache,evaluate,deleteNote,publicNote};
+module.exports={sample,relevance,canRead,createReadCache,primeReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,invalidateTimelineNoteCache,evaluate,deleteNote,publicNote};

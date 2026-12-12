@@ -1378,17 +1378,26 @@ router.post({
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
-			// 上限内の ID は全件処理する。取得は区切って進める。
-			const viewablePosts = [];
+			// 上限内の ID は全件処理する。取得は区切って並行に進め、並びは保つ。
+			const chunks = [];
 			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
-				const chunkPosts = await getViewablePosts(
-					db,
-					postIds.slice(offset, offset + config.limits.postBatchSize),
-					currentUserId,
-					knownViewer,
-				);
-				viewablePosts.push(...chunkPosts);
+				chunks.push(postIds.slice(offset, offset + config.limits.postBatchSize));
 			}
+			const chunkResults = new Array(chunks.length);
+			let nextChunk = 0;
+			await Promise.all(Array.from({ length: Math.min(4, chunks.length) }, async () => {
+				while (nextChunk < chunks.length) {
+					const index = nextChunk;
+					nextChunk += 1;
+					chunkResults[index] = await getViewablePosts(
+						db,
+						chunks[index],
+						currentUserId,
+						knownViewer,
+					);
+				}
+			}));
+			const viewablePosts = chunkResults.flat();
 			const viewableIds = viewablePosts.map((post) => Number(post.id));
 		const metrics = db.getPostMetricsBatch
 			? await buildPostMetrics(db, viewablePosts, currentUserId)
@@ -2102,7 +2111,9 @@ router.get({
 		let sourceDone = false;
 		while (collected.length < limit && !sourceDone) {
 			if (scanned >= MAX_SCAN) break;
-			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned);
+			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
+			// シリアライズまで走る。
+			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit - collected.length);
 			const chunk = await db.getQuotesOfPost(postId, want, sourceOffset);
 			const chunkPosts = Array.isArray(chunk) ? chunk : [];
 			sourceOffset += chunkPosts.length;

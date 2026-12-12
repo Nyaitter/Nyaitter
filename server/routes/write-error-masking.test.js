@@ -87,7 +87,7 @@ test('フォローとブロック: 内部エラーは汎用文で返し、検証
 
   const validation = await call(base, 'POST', `/users/${u1.id}/follow`, token, {});
   assert.equal(validation.status, 400);
-  assert.equal(validation.body.error, 'Cannot follow yourself');
+  assert.equal(validation.body.error, '自分自身をフォローすることはできません。');
 
   const okFollow = await call(base, 'POST', `/users/${u2.id}/follow`, token, {});
   assert.equal(okFollow.status, 200);

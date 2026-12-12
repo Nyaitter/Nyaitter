@@ -1206,6 +1206,9 @@ router.post({
 	if (!Number.isInteger(followingId) || followingId <= 0) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
+	if (followingId === Number(followerId)) {
+		return res.status(400).json({ error: '自分自身をフォローすることはできません。' });
+	}
 
 	try {
 		const queue = req.app.locals.postActionQueue;
@@ -1408,7 +1411,9 @@ router.get({
 				hasMore = true;
 				break;
 			}
-			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned);
+			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
+			// シリアライズまで走る。
+			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit + 1 - collected.length);
 			let chunkIds;
 			if (sourceList) {
 				chunkIds = sourceList.slice(sourceOffset, sourceOffset + want);

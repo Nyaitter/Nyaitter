@@ -7099,12 +7099,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 
-		const totalVotesCount = voteRows.length;
-		const totalVotersCount = uniqueVoters.size;
+		const isExpired = Boolean(poll.expires_at && new Date(poll.expires_at) <= new Date()) || Boolean(poll.closed);
+		const hasVoted = myVotes.length > 0;
+		const showResultsBeforeVoting = Boolean(poll.show_results_before_voting);
+		// 投票前に結果を出さない投票は、集計値も出さない。
+		const revealResults = isExpired || hasVoted || showResultsBeforeVoting;
+		const totalVotesCount = revealResults ? voteRows.length : 0;
+		const totalVotersCount = revealResults ? uniqueVoters.size : 0;
 
 		const options = rawOptions.map((opt) => {
 			const id = Number(opt.id);
-			const count = voteCounts.get(id) || 0;
+			const count = revealResults ? (voteCounts.get(id) || 0) : 0;
 			return {
 				id,
 				text: String(opt.text || ''),
@@ -7113,10 +7118,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		});
 
-		const otherCount = voteCounts.get(-1) || 0;
-		const isExpired = Boolean(poll.expires_at && new Date(poll.expires_at) <= new Date()) || Boolean(poll.closed);
-		const hasVoted = myVotes.length > 0;
-		const showResultsBeforeVoting = Boolean(poll.show_results_before_voting);
+		const otherCount = revealResults ? (voteCounts.get(-1) || 0) : 0;
 
 		return {
 			id: String(poll.id),
@@ -7129,7 +7131,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			show_results_before_voting: showResultsBeforeVoting,
 			other_count: otherCount,
 			other_percentage: totalVotesCount > 0 ? Math.round((otherCount / totalVotesCount) * 100) : 0,
-			other_votes: isExpired || hasVoted || showResultsBeforeVoting ? otherVotes : [],
+			other_votes: revealResults ? otherVotes : [],
 			total_votes: totalVotesCount,
 			total_voters: totalVotersCount,
 			my_votes: myVotes,
@@ -7153,10 +7155,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		showResultsBeforeVoting = true,
 		expiresAt = null,
 	}) {
-		const normOptions = Array.isArray(options) ? options.map((opt, idx) => ({
-			id: Number(opt.id ?? idx + 1),
-			text: String(opt.text ?? opt).trim(),
-		})).filter((opt) => opt.text.length > 0) : [];
+		// 選択肢IDは保存時に連番へそろえる。指定値の重複や「その他」との衝突を残さない。
+		const normOptions = Array.isArray(options)
+			? options
+				.map((opt) => String(opt && typeof opt === 'object' ? (opt.text ?? '') : opt).trim())
+				.filter((text) => text.length > 0)
+				.map((text, idx) => ({ id: idx + 1, text }))
+			: [];
 
 		if (normOptions.length < 2) {
 			throw new Error('投票には最低2つの選択肢が必要です');
