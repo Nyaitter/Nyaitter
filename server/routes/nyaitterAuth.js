@@ -7,6 +7,7 @@ const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
 const { requireAppScope } = require('../utils/appScope');
 const { isImposterRequest } = require('../services/ImposterService');
+const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
 
 // 未認証で作れる保留リクエストが全体の枠を埋めないよう、接続元で区切る。
 const initiateLimiter = createRateLimiter({
@@ -37,6 +38,27 @@ function rejectImposterSession(req, res, next) {
     return res.status(403).json({ success: false, error: 'インポスターアカウントではアプリ連携を管理できません。' });
   }
   return next();
+}
+
+const DM_SCOPES = ['dm:read', 'dm:write', 'read:dm', 'write:dm'];
+
+// DMの権限を含む連携は、キーコード設定済みなら証明済みの端末からだけ許可する。
+async function dmScopeGatePassed(req, scopes) {
+  if (!Array.isArray(scopes) || !scopes.some((scope) => DM_SCOPES.includes(scope))) return true;
+  return isDmKeyGatePassed(
+    req.app.locals.dbAdapter,
+    req.user.id,
+    req.user.sessionTokenHash,
+    { allowUnconfigured: true },
+  );
+}
+
+function sendDmKeyProofRequired(res) {
+  return res.status(403).json({
+    success: false,
+    error: 'キーコードの入力が必要です',
+    code: 'dm-key-proof-required',
+  });
 }
 
 function getAuthManager(req) {
@@ -106,6 +128,8 @@ router.post({
       });
     }
 
+    if (!await dmScopeGatePassed(req, granted_scopes)) return sendDmKeyProofRequired(res);
+
     const manager = getAuthManager(req);
     const result = await manager.approveAuthorization(
       request_id,
@@ -142,6 +166,8 @@ router.post({
         new_scopes: authReq.new_scopes,
       });
     }
+
+    if (!await dmScopeGatePassed(req, authReq.existing_scopes)) return sendDmKeyProofRequired(res);
 
     // 既存の許可済みスコープをそのまま適用して承認
     const result = await manager.approveAuthorization(
@@ -284,6 +310,8 @@ router.patch({
         error: 'scopes は配列である必要があります。',
       });
     }
+    if (!await dmScopeGatePassed(req, scopes)) return sendDmKeyProofRequired(res);
+
     const updated = await manager.updateAuthorizedAppScopes(
       req.params.id,
       req.user.id,

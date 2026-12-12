@@ -9992,8 +9992,21 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getGroupDmVisibilityDataForUser(userId) {
 		return this._cachedGroupDmRead(`visibility:${Number(userId)}`, async () => {
+			// 未読分の著者だけを返す。退出済みの送信者の判定に使う。
+			const unreadAuthorsExpr = await this._groupDmMessagesTableReady(this.pool)
+				? `COALESCE((SELECT array_agg(DISTINCT sender_id) FROM (
+						SELECT sender_id FROM group_dm_messages
+						 WHERE dm_id = group_dms.id AND sender_id IS NOT NULL
+						 ORDER BY seq DESC LIMIT (group_dms.unread ->> $2)::int
+					) tail), ARRAY[]::int[])`
+				: `COALESCE((SELECT array_agg(DISTINCT author_id) FROM (
+						SELECT (elem ->> 'userid')::int AS author_id
+						  FROM jsonb_array_elements(group_dms.post) WITH ORDINALITY AS t(elem, ord)
+						 WHERE ord > jsonb_array_length(group_dms.post) - (group_dms.unread ->> $2)::int
+						   AND elem ->> 'userid' ~ '^[0-9]+$'
+					) tail), ARRAY[]::int[])`;
 			const { rows } = await this.pool.query(
-				`SELECT id, member, unread FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
+				`SELECT id, member, unread, ${unreadAuthorsExpr} AS unread_author_ids FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
 				[Number(userId), String(userId)],
 			);
 			return rows.map((row) => ({
@@ -10006,6 +10019,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					return Array.isArray(unread._accepted) ? unread._accepted.map(Number) : (row.member || []).map(Number);
 				})(),
 				unread: typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {}),
+				unread_author_ids: (row.unread_author_ids || []).map(Number).filter(Number.isInteger),
 			}));
 		});
 	}

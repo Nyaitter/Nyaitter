@@ -62,15 +62,15 @@ before(async () => {
     title: 'e2e-edit',
   });
   dmId = dm.id;
-  const entry = (userId) => ({
+  const entry = (userId, seed) => ({
     user_id: userId,
     wrapped_key: b64('w', 80),
     wrapper_public_key: b64('W', 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64(seed, 100),
   });
   const created = await call('POST', `/dm/${dmId}/keys`, aliceToken, {
     version: 1,
-    entries: [entry(aliceId), entry(bobId)],
+    entries: [entry(aliceId, 'A'), entry(bobId, 'B')],
   });
   assert.equal(created.status, 200);
 });
@@ -149,7 +149,7 @@ test('平文メッセージへ封筒の編集はできない', async () => {
     user_id: aliceId,
     wrapped_key: b64('w', 80),
     wrapper_public_key: b64('W', 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64('A', 100),
   };
   const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
     version: 1,

@@ -4479,11 +4479,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const dmIds = this.groupDmIdsByMember.get(Number(userId)) || new Set();
 		return [...dmIds].filter((dmId) => Number(this.groupDms.get(dmId)?.unread?.[userId] ?? this.groupDms.get(dmId)?.unread?.[String(userId)] ?? 0) > 0).map((dmId) => {
 			const dm = this.groupDms.get(dmId);
+			const unreadCount = Number(dm?.unread?.[userId] ?? dm?.unread?.[String(userId)] ?? 0);
 			return dm ? {
 				id: dm.id,
 				member: (dm.member || []).map(Number),
 				accepted: Array.isArray(dm.accepted) ? dm.accepted.map(Number) : (dm.member || []).map(Number),
 				unread: dm.unread || {},
+				unread_author_ids: [...new Set((dm.post || []).slice(-unreadCount)
+					.map((message) => Number(message?.userid)).filter(Number.isInteger))],
 			} : null;
 		}).filter(Boolean);
 	}

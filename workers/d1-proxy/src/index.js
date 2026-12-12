@@ -6080,12 +6080,20 @@ export default {
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/visibility$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
-					`SELECT id, member, unread FROM group_dms
+					`SELECT id, member, unread,
+						(SELECT json_group_array(author_id) FROM (
+							SELECT DISTINCT CAST(json_extract(p.value, '$.userid') AS INTEGER) AS author_id
+								FROM json_each(group_dms.post) p
+							WHERE p.key >= json_array_length(group_dms.post)
+								- CAST(COALESCE(json_extract(group_dms.unread, '$.' || ?), 0) AS INTEGER)
+								AND json_extract(p.value, '$.userid') IS NOT NULL
+						)) AS unread_author_ids
+					FROM group_dms
 					 WHERE (host_id = ? OR EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
 					 )) AND CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) > 0`,
-				).bind(userId, userId, String(userId)).all();
+				).bind(String(userId), userId, userId, String(userId)).all();
 				return json((results || []).map((row) => {
 					const unread = parseJsonSafe(row.unread, {});
 					const member = parseJsonSafe(row.member, []);
@@ -6094,6 +6102,7 @@ export default {
 					member,
 					accepted: Array.isArray(unread._accepted) ? unread._accepted.map(Number) : member.map(Number),
 					unread,
+					unread_author_ids: parseJsonSafe(row.unread_author_ids, []).map(Number).filter(Number.isInteger),
 				};}));
 			}
 

@@ -250,20 +250,12 @@ test('会話鍵は版ごとに保存され、加入者への過去版の追加�
     accepted: [aliceId, bobId],
     title: 'keys',
   });
-  const entry = (userId, seed) => ({
+  const entry = (userId, seed, recipientSeed) => ({
     user_id: userId,
     wrapped_key: b64(seed.toLowerCase(), 80),
     wrapper_public_key: b64(seed, 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64(recipientSeed, 100),
   });
-
-  const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
-    version: 1,
-    entries: [entry(aliceId, 'A'), entry(bobId, 'A')],
-  });
-  assert.equal(created.status, 200);
-  assert.equal(created.data.created, true);
-  assert.equal(created.data.current_version, 1);
 
   // Bob もキーコードを設定してから会話鍵を扱う
   const answerBeforeBob = currentAnswer;
@@ -271,26 +263,39 @@ test('会話鍵は版ごとに保存され、加入者への過去版の追加�
   assert.equal(bobSetup.status, 200);
   currentAnswer = answerBeforeBob;
 
+  const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
+    version: 1,
+    entries: [entry(aliceId, 'A', 'E'), entry(bobId, 'A', 'B')],
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.data.created, true);
+  assert.equal(created.data.current_version, 1);
+
   // 同じ版を別の鍵で作り直そうとしても確保できない
   const race = await call('POST', `/dm/${dm.id}/keys`, bobToken, {
     version: 2,
-    entries: [entry(aliceId, 'B'), entry(bobId, 'B')],
+    entries: [entry(aliceId, 'B', 'E'), entry(bobId, 'B', 'B')],
   });
   assert.equal(race.data.created, true);
   const raceLoser = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
     version: 2,
-    entries: [entry(aliceId, 'C'), entry(bobId, 'C')],
+    entries: [entry(aliceId, 'C', 'E'), entry(bobId, 'C', 'B')],
   });
   assert.equal(raceLoser.data.created, false);
 
   // Carol が加入し、過去の版も含めて包んだ分を追加できる
+  const carolToken = (await new SessionManager({ dbAdapter: db }).createSession(carolId, {})).token;
+  const answerBeforeCarol = currentAnswer;
+  const carolSetup = await saveMaterial(carolToken, '/dm/keys/setup', 'C');
+  assert.equal(carolSetup.status, 200);
+  currentAnswer = answerBeforeCarol;
   const stored = await db.getGroupDm(dm.id);
   await db.updateGroupDm(dm.id, { member: [aliceId, bobId, carolId], accepted: [aliceId, bobId, carolId] });
   assert.ok(stored);
   for (const version of [1, 2]) {
     const backfill = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
       version,
-      entries: [entry(carolId, 'A')],
+      entries: [entry(carolId, 'A', 'C')],
     });
     assert.equal(backfill.status, 200);
     assert.equal(backfill.data.created, true);
@@ -325,11 +330,12 @@ test('会話鍵は版ごとに保存され、加入者への過去版の追加�
   const gatedKeys = await call('GET', `/dm/${dm.id}/keys`, unprovedToken);
   assert.equal(gatedKeys.status, 403);
 
-  // Botトークンは証明の対象外で、平文メッセージは送れる
+  // 未証明のBotトークンはメッセージAPIを使えない
   const botSent = await call('POST', `/dm/${dm.id}/messages`, botToken, {
     message: { type: 'user', content: 'bot hello' },
   });
-  assert.equal(botSent.status, 201);
+  assert.equal(botSent.status, 403);
+  assert.equal(botSent.data.code, 'dm-key-proof-required');
 
   // メンバーでないユーザーは会話鍵に触れない
   const outsider = await db.createUser({ scid: 'outsider_user', name: 'Out', auth_provider: 'scratch' });
@@ -349,15 +355,15 @@ test('暗号化添付は .nye 参照と鍵の版だけを保存し、平文添�
     accepted: [aliceId, bobId],
     title: 'encrypted-attachments',
   });
-  const entry = (userId) => ({
+  const entry = (userId, recipientSeed) => ({
     user_id: userId,
     wrapped_key: b64('w', 80),
     wrapper_public_key: b64('W', 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64(recipientSeed, 100),
   });
   const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
     version: 1,
-    entries: [entry(aliceId), entry(bobId)],
+    entries: [entry(aliceId, 'E'), entry(bobId, 'B')],
   });
   assert.equal(created.status, 200);
 
@@ -436,17 +442,19 @@ test('全メンバーが公開鍵を持つ会話では平文送信を受け付�
   assert.equal(plain.status, 400);
   assert.equal(plain.data.error, 'dm-e2e-required');
 
-  // Botトークンは対象外で平文を送れる
+  // 未証明のBotトークンはゲートで弾かれる
   const botPlain = await call('POST', `/dm/${dm.id}/messages`, botToken, {
     message: { type: 'user', content: 'bot hello' },
   });
-  assert.equal(botPlain.status, 201);
+  assert.equal(botPlain.status, 403);
+  assert.equal(botPlain.data.code, 'dm-key-proof-required');
 
   // 未設定のメンバーがいる会話では平文を送れる
+  const mixedUser = await db.createUser({ scid: 'mixed_user', name: 'Mixed', auth_provider: 'scratch' });
   const mixedDm = await db.createGroupDm({
     hostId: aliceId,
-    member: [aliceId, carolId],
-    accepted: [aliceId, carolId],
+    member: [aliceId, mixedUser.id],
+    accepted: [aliceId, mixedUser.id],
     title: 'mixed-plaintext',
   });
   const mixedPlain = await call('POST', `/dm/${mixedDm.id}/messages`, aliceToken, {
@@ -520,14 +528,15 @@ test('証明していないセッションは履歴の取得と会話の操作�
   const listed = list.data.dm.find((entry) => String(entry.id) === String(dm.id));
   assert.equal(listed.latest_message.content, '');
 
-  // 証明済みセッションと Bot トークンは従来どおり使える
+  // 証明済みセッションは従来どおり使える。未証明のBotは本文を見られない
   const provedList = await call('GET', '/dm', aliceToken);
   assert.ok(JSON.stringify(provedList.data).includes(secret));
   const botList = await call('GET', '/dm', botToken);
   assert.equal(botList.status, 200);
-  assert.ok(JSON.stringify(botList.data).includes(secret));
+  assert.ok(!JSON.stringify(botList.data).includes(secret));
   const botCreate = await call('POST', '/dm', botToken, { member: [aliceId, bobId] });
-  assert.equal(botCreate.status, 200);
+  assert.equal(botCreate.status, 403);
+  assert.equal(botCreate.data.code, 'dm-key-proof-required');
 
   // 設定済みで証明済みのセッションは公開鍵を登録できる
   const bobKeys = await call('POST', '/dm/keys', bobToken, { public_key: b64('B', 100) });
@@ -601,9 +610,10 @@ test('キーコード未設定のセッションはメッセージAPIを使え�
   const afterProve = await call('GET', `/dm/${dm.id}`, daveSecondToken);
   assert.equal(afterProve.status, 200);
 
-  // Botトークンは未設定・未確認でも免除される
+  // 設定済みアカウントの未証明Botトークンは弾かれる
   const botDetail = await call('GET', `/dm/${dm.id}`, botToken);
-  assert.equal(botDetail.status, 200);
+  assert.equal(botDetail.status, 403);
+  assert.equal(botDetail.data.code, 'dm-key-proof-required');
 
   // 無効化中は未設定でも従来どおり通る
   const erin = await db.createUser({ scid: 'erin_user', name: 'Erin', auth_provider: 'scratch' });
@@ -827,11 +837,11 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
     assert.equal(rotated.status, 200);
     return proved.data.answer;
   };
-  const entry = (userId, seed) => ({
+  const entry = (userId, seed, recipientSeed) => ({
     user_id: userId,
     wrapped_key: b64(seed.toLowerCase(), 80),
     wrapper_public_key: b64(seed, 100),
-    recipient_public_key: b64('R', 100),
+    recipient_public_key: b64(recipientSeed, 100),
   });
 
   const dm = await db.createGroupDm({
@@ -842,7 +852,7 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
   });
   const created = await call('POST', `/dm/${dm.id}/keys`, aliceToken, {
     version: 1,
-    entries: [entry(frank.id, 'A'), entry(aliceId, 'A')],
+    entries: [entry(frank.id, 'A', 'F'), entry(aliceId, 'A', 'E')],
   });
   assert.equal(created.status, 200);
 
@@ -853,7 +863,7 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
   for (const [method, path, body] of [
     ['GET', `/dm/${dm.id}/keys`, undefined],
     ['GET', `/dm/${dm.id}/keys/1`, undefined],
-    ['POST', `/dm/${dm.id}/keys`, { version: 1, entries: [entry(frank.id, 'F')] }],
+    ['POST', `/dm/${dm.id}/keys`, { version: 1, entries: [entry(frank.id, 'F', 'F')] }],
     ['POST', '/dm/keys/challenge', { challenge: b64('r', 80) }],
   ]) {
     const res = await call(method, path, frankBot, body);
@@ -876,7 +886,7 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
     ['POST', '/dm/keys', { public_key: b64('Z', 100) }],
     ['GET', `/dm/${dm.id}/keys`, undefined],
     ['GET', `/dm/${dm.id}/keys/1`, undefined],
-    ['POST', `/dm/${dm.id}/keys`, { version: 1, entries: [entry(aliceId, 'Z')] }],
+    ['POST', `/dm/${dm.id}/keys`, { version: 1, entries: [entry(aliceId, 'Z', 'E')] }],
   ]) {
     const res = await call(method, path, appToken, body);
     assert.equal(res.status, 403, `${method} ${path}`);
@@ -897,7 +907,7 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
   assert.equal(version1.status, 200);
   const rotatedKeys = await call('POST', `/dm/${dm.id}/keys`, frankBot, {
     version: 2,
-    entries: [entry(frank.id, 'F'), entry(aliceId, 'F')],
+    entries: [entry(frank.id, 'F', 'F'), entry(aliceId, 'F', 'E')],
   });
   assert.equal(rotatedKeys.status, 200);
   assert.equal(rotatedKeys.data.created, true);
@@ -908,7 +918,7 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
   });
   const backfill = await call('POST', `/dm/${dm.id}/keys`, frankBot, {
     version: 1,
-    entries: [entry(carolId, 'F')],
+    entries: [entry(carolId, 'F', 'C')],
   });
   assert.equal(backfill.status, 200);
   assert.equal(backfill.data.created, true);

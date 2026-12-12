@@ -24,6 +24,7 @@ const { isWithinRange } = require('../utils/settingFormats');
 const { serializeUser } = require('../utils/serialize');
 const { getClientIp } = require('../utils/clientIp');
 const { requireAppScope } = require('../utils/appScope');
+const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
 const {
   isImposter,
   getImposterRole,
@@ -1709,6 +1710,10 @@ router.post({
 
   if (!userId) {
     return res.status(401).json({ error: '認証が必要です' });
+  }
+  // キーコード設定済みのアカウントでは、証明済みの端末からだけ発行する。
+  if (!await isDmKeyGatePassed(db, userId, req.user.sessionTokenHash, { allowUnconfigured: true })) {
+    return res.status(403).json({ error: 'キーコードの入力が必要です', code: 'dm-key-proof-required' });
   }
 
   const botTokenManager = new BotTokenManager({ dbAdapter: db });
