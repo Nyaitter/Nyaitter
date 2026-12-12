@@ -52,7 +52,7 @@ function requireConnectScope(req, res, next) {
 const auth = [requireAuth, requireConnectScope];
 
 const { createKeyedLock } = require('../utils/keyedLock');
-const runConnectJoinSerialized = createKeyedLock();
+const runConnectInstanceSerialized = createKeyedLock();
 const runConnectCreateSerialized = createKeyedLock();
 
 function errorResponse(res, error, contextMessage = 'server error') {
@@ -390,23 +390,28 @@ router.put({
   auth: 'required',
 }, ...auth, async (req, res) => {
   try {
-    const db = getDb(req);
-    const instance = await getInstanceOrError(req);
-    await requireMemoryParticipant(req, instance);
-    const memory = normalizeConnectMemory(req.body?.memory, {
-      memoryLength: config.limits?.connectMemoryLength ?? 2000,
+    // 参加確認から書き込み・通知までをインスタンス単位で直列化し、
+    // 書き込みと退出・追放の競合で参加者以外へ書き込みが通らないようにする。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    return await runConnectInstanceSerialized(lockKey, async () => {
+      const db = getDb(req);
+      const instance = await getInstanceOrError(req);
+      await requireMemoryParticipant(req, instance);
+      const memory = normalizeConnectMemory(req.body?.memory, {
+        memoryLength: config.limits?.connectMemoryLength ?? 2000,
+      });
+      if (memory === undefined) {
+        return res.status(400).json({ error: 'Memoryが長すぎます。' });
+      }
+      await db.updateConnectInstance(instance.id, { memory });
+      // Memory は参加済みメンバーだけが読めるため、更新通知も同じ範囲に限る。
+      notifyParticipants(req, instance.id, {
+        type: 'connect_memory_updated',
+        instance_id: instance.id,
+        memory,
+      }, req.user.id, { excludeInvited: true });
+      return res.json({ memory });
     });
-    if (memory === undefined) {
-      return res.status(400).json({ error: 'Memoryが長すぎます。' });
-    }
-    await db.updateConnectInstance(instance.id, { memory });
-    // Memory は参加済みメンバーだけが読めるため、更新通知も同じ範囲に限る。
-    notifyParticipants(req, instance.id, {
-      type: 'connect_memory_updated',
-      instance_id: instance.id,
-      memory,
-    }, req.user.id, { excludeInvited: true });
-    res.json({ memory });
   } catch (error) {
     errorResponse(res, error, 'memory put error');
   }
@@ -442,7 +447,7 @@ router.post({
     // 参加可否と上限の確認から登録までをインスタンス単位で直列化し、
     // 同時参加で上限を超えないようにする。判定は直列化の中で最新の状態で読む。
     const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
-    const outcome = await runConnectJoinSerialized(lockKey, async () => {
+    const outcome = await runConnectInstanceSerialized(lockKey, async () => {
       const instance = await getInstanceOrError(req);
       const existing = await db.getConnectParticipant(instance.id, req.user.id);
       await assertCanJoinConnectInstance(db, instance, req.user.id, existing);
@@ -492,21 +497,28 @@ router.post({
   auth: 'required',
 }, ...auth, async (req, res) => {
   try {
-    const db = getDb(req);
-    const instance = await getInstanceOrError(req);
-    const realtime = req.app.locals.realtime;
-    if (realtime?.leaveConnect) realtime.leaveConnect(req.user.id, instance.id);
-    const removed = await db.deleteConnectParticipant(instance.id, req.user.id);
-    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${req.user.id}`);
-    if (removed) {
-      await db.updateConnectInstanceParticipantCount(instance.id);
-      notifyParticipants(req, instance.id, {
+    // 退出と Memory 書き込みの競合を防ぐため、削除までをインスタンス単位で直列化する。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    const outcome = await runConnectInstanceSerialized(lockKey, async () => {
+      const db = getDb(req);
+      const instance = await getInstanceOrError(req);
+      const realtime = req.app.locals.realtime;
+      if (realtime?.leaveConnect) realtime.leaveConnect(req.user.id, instance.id);
+      const removed = await db.deleteConnectParticipant(instance.id, req.user.id);
+      req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${req.user.id}`);
+      if (removed) {
+        await db.updateConnectInstanceParticipantCount(instance.id);
+      }
+      return { removed, instanceId: instance.id };
+    });
+    if (outcome.removed) {
+      notifyParticipants(req, outcome.instanceId, {
         type: 'connect_participant_left',
-        instance_id: instance.id,
+        instance_id: outcome.instanceId,
         user_id: req.user.id,
       }, req.user.id);
     }
-    res.json({ removed });
+    res.json({ removed: outcome.removed });
   } catch (error) {
     errorResponse(res, error, 'leave error');
   }
@@ -547,7 +559,7 @@ router.post({
     const realtime = req.app.locals.realtime;
     // 招待中を含めた記録の総量を確認してから作る。参加と同じ直列化で競合を防ぐ。
     const totalCap = Number(config.limits?.connectMaxParticipantsTotal) || 1000;
-    const outcome = await runConnectJoinSerialized(String(instance.id), async () => {
+    const outcome = await runConnectInstanceSerialized(String(instance.id), async () => {
       const existingFlags = await Promise.all(targetIds.map(async (userId) => (
         Boolean(await db.getConnectParticipant(instance.id, userId))
       )));
@@ -615,11 +627,18 @@ router.delete({
       return res.status(400).json({ error: 'ホスト自身はこの操作では退出させられません。' });
     }
     const realtime = req.app.locals.realtime;
-    if (realtime?.leaveConnect) realtime.leaveConnect(targetUserId, instance.id);
-    const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
-    req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${targetUserId}`);
+    // 追放と Memory 書き込みの競合を防ぐため、削除までをインスタンス単位で直列化する。
+    const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
+    const removed = await runConnectInstanceSerialized(lockKey, async () => {
+      if (realtime?.leaveConnect) realtime.leaveConnect(targetUserId, instance.id);
+      const removed = await db.deleteConnectParticipant(instance.id, targetUserId);
+      req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${targetUserId}`);
+      if (removed) {
+        await db.updateConnectInstanceParticipantCount(instance.id);
+      }
+      return removed;
+    });
     if (removed) {
-      await db.updateConnectInstanceParticipantCount(instance.id);
       if (realtime?.sendToUser) {
         realtime.sendToUser(targetUserId, { type: 'connect_participant_removed', instance_id: instance.id });
       }
