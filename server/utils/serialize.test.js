@@ -176,3 +176,27 @@ test('軽量形では表示用本文を持たず、通常形の取得を汚染�
   assert.ok(!('view_content' in lightAgain[0]));
   assert.equal(lightAgain[0].content, full[0].content);
 });
+
+test('返信可否は可視性判定の関係を使い、投票なしでは投票取得をしない', async () => {
+  const { serializePostsBatch } = require('./serialize');
+  const db = new InMemoryAdapter();
+  db.users.set(2, { id: 2, name: 'author', handle_id: 'author', settings: {}, block: [] });
+  db.users.set(3, { id: 3, name: 'viewer', handle_id: 'viewer', settings: {}, block: [] });
+  db.follows.set('2:3', new Date().toISOString());
+  let pollCalls = 0;
+  const originalPolls = db.getPollsByIds.bind(db);
+  db.getPollsByIds = async (...args) => { pollCalls += 1; return originalPolls(...args); };
+  let snapshotCalls = 0;
+  const originalSnapshot = db.getViewerRelationshipSnapshot.bind(db);
+  db.getViewerRelationshipSnapshot = async (...args) => { snapshotCalls += 1; return originalSnapshot(...args); };
+  const post = {
+    id: 902, userId: 2, user_id: 2, content: '本文',
+    reply_control: 'following', replyControl: 'following',
+    createdAt: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z',
+  };
+  db.posts.set(902, post);
+  const [serialized] = await serializePostsBatch(db, [post], 3);
+  assert.equal(serialized.can_reply, true);
+  assert.equal(pollCalls, 0);
+  assert.equal(snapshotCalls, 1);
+});

@@ -1049,13 +1049,10 @@ async function serializePostsBatch(
 		.filter((a) => a && a.type === 'poll' && a.poll_id !== undefined)
 		.map((a) => String(a.poll_id))))];
 
-	const [additionalUsers, metrics, pollsById, followSnapshot, rawNotesByPostId] = await Promise.all([
+	const [additionalUsers, metrics, pollsById, rawNotesByPostId] = await Promise.all([
 		fetchUsersByIds(db, missingAuthorIds, { attachBadges: false }),
 		fetchPostMetrics(db, allPosts, currentUserId, knownViewer),
-		typeof db.getPollsByIds === 'function' ? db.getPollsByIds(pollIds, currentUserId) : new Map(),
-		(followingCheckAuthorIds.length > 0 && typeof db.getFollowRelationshipSnapshot === 'function')
-			? db.getFollowRelationshipSnapshot(normalizedViewerId, followingCheckAuthorIds)
-			: null,
+		pollIds.length > 0 && typeof db.getPollsByIds === 'function' ? db.getPollsByIds(pollIds, currentUserId) : new Map(),
 		// コミュニティノートは投稿ごとの個別取得 (N+1) を避け、posts へ集約する。
 		// 取得失敗でタイムライン全体を落とさないよう、失敗時は空に倒す。
 		(normalizedViewerId != null && typeof db.listNotesByPostIds === 'function')
@@ -1065,23 +1062,6 @@ async function serializePostsBatch(
 			})
 			: new Map(),
 	]);
-
-	const authorsFollowingViewer = new Set();
-	if (followSnapshot?.followerIds) {
-		for (const authorId of followSnapshot.followerIds) {
-			authorsFollowingViewer.add(Number(authorId));
-		}
-	} else if (followingCheckAuthorIds.length > 0 && typeof db.isFollowing === 'function') {
-		await Promise.all(followingCheckAuthorIds.map(async (authorId) => {
-			try {
-				if (await db.isFollowing(authorId, normalizedViewerId)) {
-					authorsFollowingViewer.add(authorId);
-				}
-			} catch (_) {
-				// 個別のフォロー確認失敗は、未フォロー扱いのまま進む。
-			}
-		}));
-	}
 
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
@@ -1099,6 +1079,25 @@ async function serializePostsBatch(
 			knownViewer,
 		),
 	]);
+	// 返信可否に要る「著者が閲覧者をフォローしているか」は、可視性判定で
+	// 取得済みの関係をそのまま使う。関係の一括取得が使えない場合だけ個別に確認する。
+	const authorsFollowingViewer = new Set();
+	if (typeof db.getFollowRelationshipSnapshot === 'function'
+		|| typeof db.getViewerRelationshipSnapshot === 'function') {
+		for (const authorId of visibilityContext?.followerIds || []) {
+			authorsFollowingViewer.add(Number(authorId));
+		}
+	} else if (followingCheckAuthorIds.length > 0 && typeof db.isFollowing === 'function') {
+		await Promise.all(followingCheckAuthorIds.map(async (authorId) => {
+			try {
+				if (await db.isFollowing(authorId, normalizedViewerId)) {
+					authorsFollowingViewer.add(authorId);
+				}
+			} catch (_) {
+				// 個別のフォロー確認失敗は、未フォロー扱いのまま進む。
+			}
+		}));
+	}
 	const ageDisplay = resolveAgeDisplay();
 	let ageViewerUser = knownViewer || visibilityContext?.viewer || null;
 	// 閲覧者レコードに年齢推定が含まれない経路では、完全なレコードを取り直す

@@ -74,3 +74,36 @@ test('authorBlockedViewerIds を持たない手組みコンテキストでも従
   assert.equal(canViewPostWithContext(post(1, 100), context), true);
   assert.equal(canViewPostWithContext(post(2, 101), context), false);
 });
+
+test('ゲストの可視性コンテキストは関係取得を行わない', async () => {
+  let calls = 0;
+  const db = fakeDb();
+  db.getUserById = async () => { calls += 1; return null; };
+  db.getFollowRelationshipSnapshot = async () => { calls += 1; return { followingIds: [], followerIds: [] }; };
+  db.getViewerRelationshipSnapshot = async () => { calls += 1; return { followingIds: [], followerIds: [], mutedIds: [] }; };
+  db.findMutedTargetIds = async () => { calls += 1; return []; };
+  const posts = [post(1, 100)];
+  const context = await createPostVisibilityContext(db, posts, null, new Map(AUTHORS));
+  assert.equal(context.viewerId, null);
+  assert.equal(calls, 0);
+  assert.equal(canViewPostWithContext(posts[0], context), true);
+});
+
+test('フォロー関係とミュートは一括取得1回で集約する', async () => {
+  let calls = 0;
+  const db = fakeDb();
+  db.getViewerRelationshipSnapshot = async (viewerId, authorIds) => {
+    calls += 1;
+    assert.equal(viewerId, VIEWER.id);
+    assert.deepEqual([...authorIds].sort((a, b) => a - b), [100, 101, 102]);
+    return { followingIds: [100], followerIds: [100, 101], mutedIds: [102] };
+  };
+  db.getFollowRelationshipSnapshot = async () => { throw new Error('must not be called'); };
+  db.findMutedTargetIds = async () => { throw new Error('must not be called'); };
+  const posts = [post(1, 100), post(2, 101), post(3, 102)];
+  const context = await createPostVisibilityContext(db, posts, VIEWER.id, new Map(AUTHORS));
+  assert.equal(calls, 1);
+  assert.deepEqual([...context.followingIds], [100]);
+  assert.deepEqual([...context.followerIds].sort((a, b) => a - b), [100, 101]);
+  assert.deepEqual([...context.viewerMutedIds], [102]);
+});

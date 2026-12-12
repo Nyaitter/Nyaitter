@@ -60,7 +60,7 @@ test('投稿一覧は走査分の取得だけで返り、非公開・予約・�
 
   const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
   const authors = countCalls(db, 'getPostAuthorsByIds');
-  const snapshots = countCalls(db, 'getFollowRelationshipSnapshot');
+  const snapshots = countCalls(db, 'getViewerRelationshipSnapshot');
   const server = await startApp(db);
   t.after(() => server.close());
 

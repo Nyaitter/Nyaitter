@@ -6100,6 +6100,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { followingIds, followerIds };
 	}
 
+	async getViewerRelationshipSnapshot(userId, candidateUserIds) {
+		const normalizedUserId = Number(userId);
+		const candidates = [...new Set((candidateUserIds || [])
+			.map(Number)
+			.filter((id) => Number.isInteger(id) && id !== normalizedUserId))];
+		const muted = this.userMutes.get(normalizedUserId);
+		const followingIds = [];
+		const followerIds = [];
+		const mutedIds = [];
+		for (const candidateId of candidates) {
+			if (this.follows.has(`${normalizedUserId}:${candidateId}`)) followingIds.push(candidateId);
+			if (this.follows.has(`${candidateId}:${normalizedUserId}`)) followerIds.push(candidateId);
+			if (muted?.has(candidateId)) mutedIds.push(candidateId);
+		}
+		return { followingIds, followerIds, mutedIds };
+	}
+
 	async getPinnedPostId(userId) {
 		for (const key of this.pinnedPosts.keys()) {
 			const [uId, postId] = key.split(':').map(Number);
