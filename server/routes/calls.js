@@ -6,7 +6,7 @@ const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner } 
 const { authorizeRoom, stagePayload, fail } = require('../services/CallService');
 const { createNotificationsIfAllowed } = require('../services/NotificationDeliveryService');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
-const { createGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
+const { createGuestCallSession, revokeGuestCallSession, getGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const { getRequestProtocol } = require('../utils/nyaitterAddress');
@@ -38,6 +38,12 @@ const ids = value => {
     return [...new Set(value)];
 };
 const ice = () => Array.isArray(config.spaces?.iceServers) ? config.spaces.iceServers : [];
+// TURN の資格情報は、ログイン済みか対象ステージのゲストセッションを持つ相手にだけ渡す。
+const iceFor = (req, stageId) => {
+    const guest = getGuestCallSession(guestCookie(req));
+    if (req.user || (guest && guest.stageId === String(stageId))) return ice();
+    return ice().map((entry) => ({ urls: entry.urls }));
+};
 // クライアント側 RTCPeerConnection に渡す推奨設定（後方互換: 追加フィールドのみ）。
 const rtcPolicy = () => ({
     ice_transport_policy: config.spaces?.iceTransportPolicy || 'all',
@@ -205,7 +211,7 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
     }
     const host = await db(req).getUserById(info.stage.owner_id);
     const participants = await req.app.locals.calls.roster(req.app.locals.calls.rooms.get(`stage:${info.id}`) || new Map(), [host]);
-    res.json({ stage: info.stage, role: info.role, guest: !req.user, host: { id: info.stage.owner_id, name: host?.name || 'ホスト', display_ranks: publicDisplayRanks(host) }, participants, ...rtcPolicy(), ice_servers: ice() });
+    res.json({ stage: info.stage, role: info.role, guest: !req.user, host: { id: info.stage.owner_id, name: host?.name || 'ホスト', display_ranks: publicDisplayRanks(host) }, participants, ...rtcPolicy(), ice_servers: iceFor(req, info.id) });
 }));
 
 router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲスト通話セッションを作成' }, optionalAuth, guestSessionLimiter, wrap(async (req, res) => {
@@ -215,7 +221,7 @@ router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲ
     const stage = stagePayload(await db(req).getSpaceById(req.params.id));
     if (!stage || stage.visibility !== 'public' || !stage.allow_guest_join || stage.status === 'ended') fail(403, 'このステージはゲスト参加できません。');
     revokeGuestCallSession(guestCookie(req));
-    const guest = createGuestCallSession(stage.id);
+    const guest = createGuestCallSession(stage.id, getClientIp(req));
     const secure = getRequestProtocol(req) === 'https';
     res.set('Cache-Control', 'no-store');
     res.cookie('nyaitter_stage_guest', guest.token, { httpOnly: true, sameSite: 'strict', secure, path: guestCookiePath, maxAge: SESSION_TTL_MS });

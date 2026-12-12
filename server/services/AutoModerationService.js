@@ -5,6 +5,7 @@ const { createNotificationIfAllowed } = require('./NotificationDeliveryService')
 const { parseAgeRating, parseAuthorAgeBand, aggregateAuthorAge, resolveAutoModMode } = require('./AgeEstimateService');
 const modLog = require('./ModLogService');
 const { normalizeMaskReason } = require('../utils/maskReason');
+const { canViewPost, filterViewablePosts } = require('../utils/postVisibility');
 
 const MODERATION_LEVELS = Object.freeze({
   safe: 1,
@@ -732,8 +733,10 @@ class AutoModerationService {
           return { ok: true };
         case 'search_posts': {
           const limit = Math.min(10, Math.max(1, Number(args.limit) || 5));
-          const posts = await this.db.searchPosts(String(args.query || ''), limit);
-          return { posts: (posts || []).map((entry) => this._postSummary(entry, 200)) };
+          const viewerId = Number(post.userId ?? post.user_id) || null;
+          const posts = await this.db.searchPosts(String(args.query || ''), 50);
+          const viewable = await filterViewablePosts(this.db, posts || [], viewerId);
+          return { posts: viewable.slice(0, limit).map((entry) => this._postSummary(entry, 200)) };
         }
         case 'search_users': {
           const limit = Math.min(10, Math.max(1, Number(args.limit) || 5));
@@ -748,7 +751,10 @@ class AutoModerationService {
         }
         case 'get_post': {
           const target = await this.db.getPostById(Number(args.post_id));
-          if (!target) return { error: 'ポストが見つかりません' };
+          const viewerId = Number(post.userId ?? post.user_id) || null;
+          if (!target || !await canViewPost(this.db, target, viewerId)) {
+            return { error: 'ポストが見つかりません' };
+          }
           return { post: this._postSummary(target, 2000) };
         }
         case 'get_user': {
@@ -764,7 +770,10 @@ class AutoModerationService {
         }
         case 'get_attachments': {
           const target = args.post_id ? await this.db.getPostById(Number(args.post_id)) : post;
-          if (!target) return { error: 'ポストが見つかりません' };
+          const viewerId = Number(post.userId ?? post.user_id) || null;
+          if (!target || !await canViewPost(this.db, target, viewerId)) {
+            return { error: 'ポストが見つかりません' };
+          }
           const requestedIds = Array.isArray(args.attachment_ids)
             ? args.attachment_ids.map((id) => String(id)).filter(Boolean)
             : [];

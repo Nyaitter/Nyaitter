@@ -10,6 +10,8 @@ class GoogleAuthProvider extends OAuth2ProviderBase {
       userinfoUrl: 'https://openidconnect.googleapis.com/v1/userinfo',
       scope: 'openid email profile',
       configKey: 'google',
+      jwksUrl: 'https://www.googleapis.com/oauth2/v3/certs',
+      issuers: ['https://accounts.google.com', 'accounts.google.com'],
     });
   }
 

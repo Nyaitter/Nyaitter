@@ -1769,7 +1769,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		for (const id of userIds || []) {
 			const user = this._normalizeUserBlockList(this.users.get(id) || this.users.get(Number(id)));
 			if (!user) continue;
-			results.push({ id: Number(user.id), block: [...(user.block || [])] });
+			const imposter = user.settings?.imposter || {};
+			results.push({
+				id: Number(user.id),
+				block: [...(user.block || [])],
+				imposter_parent_id: Number(imposter.parent_id) || null,
+				imposter_member_ids: (Array.isArray(imposter.members) ? imposter.members : [])
+					.map((member) => Number(member?.user_id)).filter((id) => id > 0),
+			});
 		}
 		return results;
 	}
@@ -3393,7 +3400,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const viewerUser = this.users.get(viewer);
 		if (normalizeBlockList(host?.block, instance.hostId).includes(viewer)
 			|| normalizeBlockList(viewerUser?.block, viewer).includes(instance.hostId)) return false;
-		if (this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer))) return true;
+		if (instance.type === 'invite') {
+			return this.connectParticipants.has(this._connectParticipantKey(instance.id, viewer));
+		}
 		const hostId = instance.hostId;
 		if (instance.type === 'public') return true;
 		if (instance.type === 'follower') return this.follows.has(`${viewer}:${hostId}`);

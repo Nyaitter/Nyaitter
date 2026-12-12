@@ -95,12 +95,12 @@ let embeddedMailServer = null;
 
 // ── Security Check ─────────────────────────────────────────────────────────────
 if (process.env.DEV_BYPASS_AUTH === 'true') {
-    const isProd = (process.env.NODE_ENV || 'development') === 'production';
+    const isDevEnv = ['development', 'test'].includes(process.env.NODE_ENV || '');
     console.warn('\n⚠️  WARNING: DEV_BYPASS_AUTH is ENABLED');
     console.warn('     This completely disables authentication verification.');
     console.warn('     NEVER enable this in production or on publicly accessible servers.\n');
-    if (isProd) {
-        console.error('❌ FATAL: DEV_BYPASS_AUTH=true is not allowed in production. Refusing to start.');
+    if (!isDevEnv) {
+        console.error('❌ FATAL: DEV_BYPASS_AUTH=true requires NODE_ENV=development. Refusing to start.');
         process.exit(1);
     }
 }
@@ -470,13 +470,11 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
     if (!instance) return sendConnectError('インスタンスが見つかりません。');
     if (!participant || participant.role === 'invited') return sendConnectError('このインスタンスに参加している必要があります。');
     const { hasBlockRelationship } = require('./utils/blockRelationship');
-    const blockedWith = (otherId) => {
-        const a = Math.min(Number(userId), Number(otherId));
-        const b = Math.max(Number(userId), Number(otherId));
-        return cachedRealtimeLookup(`connect-block:${a}:${b}`, () => hasBlockRelationship(db, userId, otherId).catch(() => false));
-    };
-    if (Number(instance.hostId ?? instance.host_id) !== Number(userId)
-        && await blockedWith(instance.hostId ?? instance.host_id)) {
+    const { canJoinConnectInstance } = require('./services/ConnectService');
+    const blockedWith = (otherId) => hasBlockRelationship(db, userId, otherId).catch(() => false);
+    // 参加条件はメッセージごとに現在の状態で判定する。
+    if (!await canJoinConnectInstance(db, instance, userId, participant).catch(() => false)) {
+        realtimeConnections.leaveConnect(userId, instanceId);
         return sendConnectError('このインスタンスに参加している必要があります。');
     }
 
@@ -496,6 +494,11 @@ async function handleRealtimeConnectMessage(webSocket, principal, message) {
         const toUserId = Number(message.toUserId);
         if (!Number.isInteger(toUserId) || !message.data) return;
         if (await blockedWith(toUserId)) return sendConnectError('接続先の参加者が見つかりません。');
+        const targetParticipant = await db.getConnectParticipant(instanceId, toUserId).catch(() => null);
+        if (!targetParticipant || targetParticipant.role === 'invited'
+            || !await canJoinConnectInstance(db, instance, toUserId, targetParticipant).catch(() => false)) {
+            return sendConnectError('接続先の参加者が見つかりません。');
+        }
         const delivered = realtimeConnections.relayConnectSignal(userId, instanceId, toUserId, message.data);
         if (!delivered) sendConnectError('接続先の参加者が見つかりません。');
         return;

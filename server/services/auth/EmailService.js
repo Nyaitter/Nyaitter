@@ -22,7 +22,9 @@ class EmailService {
 
   isValidEmail(email) {
     const normalized = this.normalizeEmail(email);
-    return normalized.length >= 3 && normalized.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
+    if (!(normalized.length >= 3 && normalized.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized))) return false;
+    const domain = normalized.split('@').pop().replace(/^\[|\]$/g, '');
+    return net.isIP(domain) === 0;
   }
 
   hashCode(code, email) {

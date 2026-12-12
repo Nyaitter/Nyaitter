@@ -1666,8 +1666,10 @@ router.post({
 	summary: '開発環境用簡易ログイン',
 	auth: 'none',
 }, async (req, res) => {
-  const isProd = (process.env.NODE_ENV || 'development') === 'production';
-  if (process.env.DEV_BYPASS_AUTH !== 'true' || isProd) {
+  const isDevEnv = ['development', 'test'].includes(process.env.NODE_ENV || '');
+  const remoteAddress = String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  const isLoopback = ['127.0.0.1', '::1'].includes(remoteAddress);
+  if (process.env.DEV_BYPASS_AUTH !== 'true' || !isDevEnv || !isLoopback) {
     return res.status(403).json({ error: 'DEV_BYPASS_AUTH が有効な場合のみ使用可能です' });
   }
 

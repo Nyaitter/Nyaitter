@@ -1567,19 +1567,36 @@ class PostgresAdapter extends DatabaseAdapter {
 		for (const id of ids) {
 			const cached = cache?.get(id);
 			if (cached) {
-				resultById.set(id, { id, block: [...(cached.block || [])] });
+				const imposter = cached.settings?.imposter || {};
+				resultById.set(id, {
+					id,
+					block: [...(cached.block || [])],
+					imposter_parent_id: Number(imposter.parent_id) || null,
+					imposter_member_ids: (Array.isArray(imposter.members) ? imposter.members : [])
+						.map((member) => Number(member?.user_id)).filter((memberId) => memberId > 0),
+				});
 			} else {
 				missingIds.push(id);
 			}
 		}
 		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
-				'SELECT id, block FROM users WHERE id = ANY($1::int[])',
+				`SELECT id, block,
+				        settings -> 'imposter' ->> 'parent_id' AS imposter_parent_id,
+				        settings -> 'imposter' -> 'members' AS imposter_members
+				 FROM users WHERE id = ANY($1::int[])`,
 				[missingIds.slice(offset, offset + 500)],
 			);
 			for (const row of rows) {
 				const id = Number(row.id);
-				resultById.set(id, { id, block: normalizeBlockList(parseJsonSafe(row.block, []), id) });
+				const members = parseJsonSafe(row.imposter_members, []);
+				resultById.set(id, {
+					id,
+					block: normalizeBlockList(parseJsonSafe(row.block, []), id),
+					imposter_parent_id: Number(row.imposter_parent_id) || null,
+					imposter_member_ids: (Array.isArray(members) ? members : [])
+						.map((member) => Number(member?.user_id)).filter((memberId) => memberId > 0),
+				});
 			}
 		}
 		return ids.map((id) => resultById.get(id)).filter(Boolean);
@@ -4506,7 +4523,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				AND NOT EXISTS (SELECT 1 FROM users vu WHERE vu.id = ${v} AND vu.block @> to_jsonb(i.host_id))))`);
 		clauses.push(`(
 			i.host_id = ${v}
-			OR EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ${v})
+			OR (i.type = 'invite' AND EXISTS (SELECT 1 FROM connect_participants jp WHERE jp.instance_id = i.id AND jp.user_id = ${v}))
 			OR i.type = 'public'
 			OR (i.type = 'follower' AND EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ${v} AND f.following_id = i.host_id))
 			OR (i.type = 'friend' AND EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = ${v} AND f1.following_id = i.host_id)

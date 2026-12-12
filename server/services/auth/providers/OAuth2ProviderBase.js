@@ -24,13 +24,94 @@ function fromBase64url(value) {
  * shares the client credentials can complete the flow.
  */
 class OAuth2ProviderBase extends BaseAuthProvider {
-  constructor({ authorizeUrl, tokenUrl, userinfoUrl, scope, configKey = null }) {
+  static _jwksCache = new Map();
+  constructor({ authorizeUrl, tokenUrl, userinfoUrl, scope, configKey = null, jwksUrl = null, issuers = null }) {
     super();
     this.authorizeUrl = authorizeUrl;
     this.tokenUrl = tokenUrl;
     this.userinfoUrl = userinfoUrl;
     this.scope = scope;
     this.configKey = configKey || this.name;
+    this.jwksUrl = jwksUrl;
+    this.issuers = issuers;
+  }
+
+  _browserBinding(req) {
+    const ip = String(req?.ip || req?.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+    const userAgent = String(req?.headers?.['user-agent'] || '');
+    if (!ip && !userAgent) return null;
+    return crypto.createHash('sha256').update(`${ip}\n${userAgent}`).digest('base64url');
+  }
+
+  _jwksEndpoint(config) {
+    if (!this.jwksUrl) return null;
+    const tenant = String(this._methodConfig(config).tenant || 'common').trim();
+    return this.jwksUrl.replace('{tenant}', encodeURIComponent(tenant || 'common'));
+  }
+
+  async _fetchJwks(url) {
+    const cache = OAuth2ProviderBase._jwksCache;
+    const cached = cache.get(url);
+    if (cached && cached.expiresAt > Date.now()) return cached.keys;
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error('jwks fetch failed');
+    const data = await readResponseJson(response, 1024 * 1024);
+    const keys = Array.isArray(data?.keys) ? data.keys : [];
+    cache.set(url, { keys, expiresAt: Date.now() + 60 * 60 * 1000 });
+    return keys;
+  }
+
+  async _verifyIdToken(idToken, config) {
+    const fail = () => {
+      const err = new Error('認証応答の検証に失敗しました。もう一度ログインしてください。');
+      err.status = 400;
+      err.code = 'oauth_id_token_invalid';
+      throw err;
+    };
+    if (typeof idToken !== 'string') return null;
+    const parts = idToken.split('.');
+    if (parts.length !== 3) fail();
+    let header;
+    let payload;
+    try {
+      header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+      payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    } catch (_) {
+      fail();
+    }
+    const jwksUrl = this._jwksEndpoint(config);
+    if (jwksUrl) {
+      if (header.alg !== 'RS256' || !header.kid) fail();
+      let keys;
+      try {
+        keys = await this._fetchJwks(jwksUrl);
+      } catch (_) {
+        fail();
+      }
+      const jwk = keys.find((key) => key.kid === header.kid && key.kty === 'RSA');
+      if (!jwk) fail();
+      let verified = false;
+      try {
+        const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+        verified = crypto.verify(
+          'RSA-SHA256',
+          Buffer.from(`${parts[0]}.${parts[1]}`),
+          publicKey,
+          Buffer.from(parts[2], 'base64url'),
+        );
+      } catch (_) {
+        verified = false;
+      }
+      if (!verified) fail();
+    }
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSeconds) fail();
+    if (Array.isArray(this.issuers) && this.issuers.length > 0
+      && !this.issuers.includes(payload.iss)) fail();
+    return payload;
   }
 
   _methodConfig(config) {
@@ -127,6 +208,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       v: verifier,
       n: nonce,
       r: redirectUri,
+      b: this._browserBinding(req),
       exp: Date.now() + STATE_TTL_MS,
     }, config);
 
@@ -209,9 +291,15 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       info = null;
     }
 
-    const idPayload = this._decodeIdToken(idToken);
+    const idPayload = idToken ? await this._verifyIdToken(idToken, config) : null;
+    if (idPayload && info?.sub && idPayload.sub && String(info.sub) !== String(idPayload.sub)) {
+      const err = new Error('認証応答の検証に失敗しました。もう一度ログインしてください。');
+      err.status = 400;
+      err.code = 'oauth_subject_mismatch';
+      throw err;
+    }
     if (idPayload) {
-      if (idPayload.nonce && statePayload.n && idPayload.nonce !== statePayload.n) {
+      if (statePayload.n && idPayload.nonce !== statePayload.n) {
         const err = new Error('認証応答の検証に失敗しました。もう一度ログインしてください。');
         err.status = 400;
         err.code = 'oauth_nonce_mismatch';
@@ -219,7 +307,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       }
       const audience = Array.isArray(idPayload.aud) ? idPayload.aud : [idPayload.aud];
       const method = this._methodConfig(config);
-      if (idPayload.aud && !audience.includes(String(method.clientId))) {
+      if (!audience.includes(String(method.clientId))) {
         const err = new Error('認証応答の検証に失敗しました。もう一度ログインしてください。');
         err.status = 400;
         err.code = 'oauth_audience_mismatch';
@@ -266,7 +354,8 @@ class OAuth2ProviderBase extends BaseAuthProvider {
 
     if (payload.pending_token) {
       const pending = this._open(payload.pending_token, config);
-      if (!pending || pending.t !== 'pending' || !pending.identity) {
+      if (!pending || pending.t !== 'pending' || !pending.identity
+        || (pending.b && pending.b !== this._browserBinding(req))) {
         const err = new Error('認証の続行情報が無効か期限切れです。もう一度ログインしてください。');
         err.status = 400;
         err.code = 'oauth_pending_invalid';
@@ -295,6 +384,13 @@ class OAuth2ProviderBase extends BaseAuthProvider {
 
     const statePayload = this._open(payload.state, config);
     if (!statePayload || statePayload.p !== this.name || !statePayload.v || !statePayload.r) {
+      const err = new Error('認証の状態を確認できませんでした。もう一度ログインしてください。');
+      err.status = 400;
+      err.code = 'oauth_state_invalid';
+      throw err;
+    }
+
+    if (statePayload.b && statePayload.b !== this._browserBinding(req)) {
       const err = new Error('認証の状態を確認できませんでした。もう一度ログインしてください。');
       err.status = 400;
       err.code = 'oauth_state_invalid';
@@ -358,6 +454,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
           t: 'pending',
           identity,
           profile: profile || null,
+          b: this._browserBinding(context.req),
           exp: Date.now() + PENDING_TTL_MS,
         }, context.config || {});
         throw err;

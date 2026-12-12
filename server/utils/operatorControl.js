@@ -20,7 +20,68 @@ function getOperatorSocketPath() {
     return '\\\\.\\pipe\\nyaitter-operator';
   }
 
-  return path.join(os.tmpdir(), 'nyaitter-operator.sock');
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return path.join(os.tmpdir(), `nyaitter-operator-${uid}`, 'operator.sock');
+}
+
+// ソケット置き場は所有者だけが入れるディレクトリにする。
+async function ensureOperatorSocketDir(socketPath) {
+  if (process.platform === 'win32') return;
+  const dir = path.dirname(path.resolve(socketPath));
+  const usingDefault = !process.env.NYAITTER_OPERATOR_SOCKET;
+  try {
+    await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  const stat = await fs.promises.lstat(dir);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error('Operator socket directory is not a directory');
+  }
+  if (usingDefault) {
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw new Error('Operator socket directory is owned by another user');
+    }
+    await fs.promises.chmod(dir, 0o700);
+  }
+}
+
+function operatorDataDir() {
+  return path.resolve(process.env.NYAITTER_OPERATOR_DATA_DIR
+    || path.join(__dirname, '..', 'data', 'operator'));
+}
+
+// export と import は専用ディレクトリの中だけを扱う。
+async function resolveOperatorDataPath(filePath, { mustExist = false } = {}) {
+  const base = operatorDataDir();
+  await fs.promises.mkdir(base, { recursive: true, mode: 0o700 });
+  const baseReal = await fs.promises.realpath(base);
+  const target = path.resolve(baseReal, String(filePath || ''));
+  if (target === baseReal || !target.startsWith(`${baseReal}${path.sep}`)) {
+    return null;
+  }
+  const relativeParts = path.relative(baseReal, target).split(path.sep);
+  let current = baseReal;
+  for (const part of relativeParts.slice(0, -1)) {
+    current = path.join(current, part);
+    try {
+      const stat = await fs.promises.lstat(current);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      await fs.promises.mkdir(current, { mode: 0o700 });
+    }
+  }
+  try {
+    const stat = await fs.promises.lstat(target);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+  } catch (error) {
+    if (error.code !== 'ENOENT' || mustExist) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+  return target;
 }
 
 function parseUserId(value) {
@@ -315,8 +376,10 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
     if (command.action === 'export-data') {
       const filePath = typeof command.filePath === 'string' ? command.filePath : '';
       if (!filePath) return { ok: false, error: 'export-data requires filePath' };
+      const targetPath = await resolveOperatorDataPath(filePath);
+      if (!targetPath) return { ok: false, error: 'export-data filePath is outside the operator data directory' };
       const snapshot = await dbAdapter.exportDataSnapshot();
-      const savedPath = await writeSnapshot(filePath, snapshot);
+      const savedPath = await writeSnapshot(targetPath, snapshot);
       return { ok: true, filePath: savedPath };
     }
 
@@ -325,7 +388,9 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
       if (!filePath || command.replace !== true) {
         return { ok: false, error: 'import-data requires filePath and replace=true' };
       }
-      const snapshot = await readSnapshot(filePath);
+      const targetPath = await resolveOperatorDataPath(filePath, { mustExist: true });
+      if (!targetPath) return { ok: false, error: 'import-data filePath is outside the operator data directory' };
+      const snapshot = await readSnapshot(targetPath);
       const counts = await dbAdapter.importDataSnapshot(snapshot, { replace: true });
       return { ok: true, counts };
     }
@@ -345,6 +410,13 @@ async function removeStaleSocket(socketPath) {
   }
 
   if (!fs.existsSync(socketPath)) return;
+  const existing = await fs.promises.lstat(socketPath);
+  if (!existing.isSocket()) {
+    throw new Error('Operator socket path is occupied by a non-socket file');
+  }
+  if (typeof process.getuid === 'function' && existing.uid !== process.getuid()) {
+    throw new Error('Operator socket is owned by another user');
+  }
   const state = await new Promise((resolve, reject) => {
     const probe = net.createConnection(socketPath);
     probe.once('connect', () => {
@@ -378,6 +450,7 @@ async function removeStaleSocket(socketPath) {
 
 async function startOperatorControlServer({ dbAdapter, shutdown, getStatus, managers = {} }) {
   const socketPath = getOperatorSocketPath();
+  await ensureOperatorSocketDir(socketPath);
   await removeStaleSocket(socketPath);
   const handleCommand = createCommandHandler({ dbAdapter, shutdown, getStatus, managers });
 
@@ -421,13 +494,18 @@ async function startOperatorControlServer({ dbAdapter, shutdown, getStatus, mana
     socket.on('error', () => {});
   });
 
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen({ path: socketPath, readableAll: false, writableAll: false }, () => {
-      server.off('error', reject);
-      resolve();
+  const previousUmask = process.platform === 'win32' ? null : process.umask(0o077);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen({ path: socketPath, readableAll: false, writableAll: false }, () => {
+        server.off('error', reject);
+        resolve();
+      });
     });
-  });
+  } finally {
+    if (previousUmask !== null) process.umask(previousUmask);
+  }
 
   if (process.platform !== 'win32') {
     await fs.promises.chmod(socketPath, 0o600);
@@ -473,6 +551,7 @@ function requestOperatorCommand(command, { timeoutMs = 3000, socketPath = getOpe
 
 module.exports = {
   getOperatorSocketPath,
+  resolveOperatorDataPath,
   parseUserId,
   requestOperatorCommand,
   startOperatorControlServer,

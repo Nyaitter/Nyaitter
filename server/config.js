@@ -1029,6 +1029,14 @@ const config = {
 	      8,
 	      1,
 	    ),
+	    nyaitterAuth: {
+	      registeredClients: get('auth.nyaitterAuth.registeredClients', []),
+	      redirectAllowlist: get('auth.nyaitterAuth.redirectAllowlist', []),
+	      requireRegisteredClients: envBoolean(
+	        'AUTH_NYAITTER_REQUIRE_REGISTERED_CLIENTS',
+	        get('auth.nyaitterAuth.requireRegisteredClients', false),
+	      ),
+	    },
 	    methods: {
 	      scratch: {
 	        enabled: envBoolean(

@@ -364,8 +364,7 @@ async function requireMemoryParticipant(req, instance) {
   if (!participant || participant.role === 'invited') {
     throw httpError(403, 'このインスタンスに参加している必要があります。');
   }
-  if (!isConnectHost(instance, req.user.id)
-    && await hasBlockRelationship(getDb(req), req.user.id, instance.hostId ?? instance.host_id)) {
+  if (!await canJoinConnectInstance(getDb(req), instance, req.user.id, participant)) {
     throw httpError(403, 'このインスタンスに参加している必要があります。');
   }
   return participant;

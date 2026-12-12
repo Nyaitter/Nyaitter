@@ -5,7 +5,18 @@ const config = require('../config');
 
 const SESSION_TTL_MS = config.limits.guestCallSessionTtlMs;
 const sessions = new Map();
+const stageClientBans = new Map();
 const MAX_GUEST_SESSIONS = 10000;
+
+function banKey(stageId, clientKey) {
+    return crypto.createHash('sha256').update(`${stageId}\n${clientKey}`).digest('hex');
+}
+
+function pruneBans(now = Date.now()) {
+    for (const [key, expiresAt] of stageClientBans) {
+        if (expiresAt <= now) stageClientBans.delete(key);
+    }
+}
 
 function prune(now = Date.now()) {
     // 有効期間は全セッション共通のため、期限は挿入順に並ぶ。
@@ -16,15 +27,19 @@ function prune(now = Date.now()) {
     }
 }
 
-function createGuestCallSession(stageId) {
+function createGuestCallSession(stageId, clientKey = null) {
     prune();
+    pruneBans();
+    if (clientKey && stageClientBans.has(banKey(String(stageId), clientKey))) {
+        throw Object.assign(new Error('このステージにはゲスト参加できません。'), { statusCode: 403 });
+    }
     if (sessions.size >= MAX_GUEST_SESSIONS) {
         throw Object.assign(new Error('ゲスト参加が混み合っています。しばらく待ってから再度お試しください。'), { statusCode: 429 });
     }
     const token = crypto.randomBytes(32).toString('base64url');
     const guestId = `guest:${crypto.randomUUID()}`;
     const expiresAt = Date.now() + SESSION_TTL_MS;
-    sessions.set(crypto.createHash('sha256').update(token).digest('hex'), { guestId, stageId: String(stageId), expiresAt });
+    sessions.set(crypto.createHash('sha256').update(token).digest('hex'), { guestId, stageId: String(stageId), clientKey: clientKey || null, expiresAt });
     return { token, guestId, expiresAt };
 }
 
@@ -39,4 +54,29 @@ function revokeGuestCallSession(token) {
     if (token) sessions.delete(crypto.createHash('sha256').update(String(token)).digest('hex'));
 }
 
-module.exports = { createGuestCallSession, getGuestCallSession, revokeGuestCallSession, SESSION_TTL_MS };
+// 追放されたゲストは、同じ接続元から新しいセッションを作って戻れない。
+function banGuestCallClient(stageId, guestId) {
+    prune();
+    let clientKey = null;
+    for (const session of sessions.values()) {
+        if (session.guestId === guestId && session.stageId === String(stageId)) {
+            clientKey = session.clientKey;
+            break;
+        }
+    }
+    if (!clientKey) return false;
+    pruneBans();
+    if (stageClientBans.size >= MAX_GUEST_SESSIONS) {
+        const oldest = stageClientBans.keys().next().value;
+        if (oldest !== undefined) stageClientBans.delete(oldest);
+    }
+    stageClientBans.set(banKey(String(stageId), clientKey), Date.now() + SESSION_TTL_MS);
+    for (const [tokenHash, session] of sessions) {
+        if (session.stageId === String(stageId) && session.clientKey === clientKey) {
+            sessions.delete(tokenHash);
+        }
+    }
+    return true;
+}
+
+module.exports = { createGuestCallSession, getGuestCallSession, revokeGuestCallSession, banGuestCallClient, SESSION_TTL_MS };
