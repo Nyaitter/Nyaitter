@@ -246,7 +246,7 @@ test('リソース配下の特殊経路は中身に合ったスコープで判�
   assert.deepEqual(requiredScopesFor('users', 'GET', '/me/blocks'), ['users:read', 'read:users']);
   assert.deepEqual(requiredScopesFor('users', 'GET', '/me/mutes'), ['users:read', 'read:users']);
   assert.deepEqual(requiredScopesFor('users', 'GET', '/me/status'), ['users:read', 'read:users']);
-  assert.ok(requiredScopesFor('users', 'GET', '/5/scheduled').includes('posts:read'));
+  assert.deepEqual(requiredScopesFor('users', 'GET', '/5/scheduled'), []);
   assert.ok(requiredScopesFor('users', 'GET', '/5/posts').includes('posts:read'));
   assert.ok(requiredScopesFor('posts', 'POST', '/5/notes').includes('notes:write'));
   assert.ok(requiredScopesFor('posts', 'GET', '/5/notes').includes('notes:read'));

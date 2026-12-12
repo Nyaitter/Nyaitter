@@ -403,6 +403,8 @@ class ModerationReportService {
       return this.resolveReport({ reportId: id, adminId, actions });
     }
     if (typeof this.db.updateModerationReport === 'function') {
+      const report = await this.getReportById(id);
+      await this.assertHandlerQualified(report, adminId);
       return modLog.operation(this.db, 'admin', adminId, 'update_report_status', 'report', id, () => this.db.updateModerationReport(id, { status, note, updatedAt: this.now().toISOString() }), 'failure');
     }
     return this.getReportById(id);
@@ -735,6 +737,36 @@ class ModerationReportService {
     return memberIds.filter((userId, index) => fetched[index] && !fetched[index].freeze);
   }
 
+  // 処分の実行時に担当者の現行資格を再確認する。管理者剥奪やグループの
+  // 降格・禁止で資格を失っていたら、未解決の報告は再割り当てして止める。
+  async assertHandlerQualified(report, adminId) {
+    const groupId = report?.targetSnapshot?.post?.groupId ?? null;
+    let qualified = false;
+    if (groupId) {
+      const moderatorIds = await this._groupModeratorIds(groupId);
+      qualified = Array.isArray(moderatorIds)
+        && moderatorIds.map(Number).includes(Number(adminId));
+    } else {
+      const actor = await this.db.getUserById(Number(adminId)).catch(() => null);
+      qualified = Boolean(actor && (actor.role === 'admin' || actor.admin));
+    }
+    if (qualified) return;
+    if (report?.status !== 'resolved') {
+      try {
+        const excluded = [...new Set([
+          ...(report.excludedAdminIds || []),
+          Number(adminId),
+        ].filter(Number.isInteger))];
+        await this._assignReport(report, { excludedAdminIds: excluded });
+      } catch (error) {
+        console.warn(`[moderation] reassignment failed for report ${report.id}:`, error.message);
+      }
+    }
+    const error = new Error('担当資格が失効したため、この報告は対応できません');
+    error.statusCode = 403;
+    throw error;
+  }
+
   async _chooseGroupModerator(moderatorIds, excludedAdminIds = [], countsCache = null) {
     const candidates = (moderatorIds || []).filter((id) => !excludedAdminIds.includes(id));
     if (candidates.length === 0) return null;
@@ -925,6 +957,7 @@ class ModerationReportService {
     if (!report || report.status !== 'assigned' || Number(report.assignedAdminId) !== Number(adminId)) {
       throw new Error('この報告を対応する権限がありません');
     }
+    await this.assertHandlerQualified(report, adminId);
     if (report.assignmentType === 'freeze_appeal') {
       throw new Error('異議申し立ては承認または拒否で対応してください');
     }
@@ -1257,6 +1290,7 @@ class ModerationReportService {
     if (resolution.undone) {
       throw new Error('この対応は既に取り消されています');
     }
+    await this.assertHandlerQualified(report, adminId);
     const applied = resolution.applied || {};
     const undoneActions = { maskPost: false, makePrivate: false, searchExclude: false, freeze: false, removeHandleId: false, resetDisplayName: false, resetBio: false, resetIcon: false };
 
@@ -1368,6 +1402,7 @@ class ModerationReportService {
     ) {
       throw new Error('この異議申し立てを対応する権限がありません');
     }
+    await this.assertHandlerQualified(appeal, adminId);
     if (!['approved', 'rejected'].includes(decision)) {
       throw new Error('異議申し立ての判断が不正です');
     }
@@ -1411,6 +1446,7 @@ class ModerationReportService {
     ) {
       throw new Error('この認証申請を対応する権限がありません');
     }
+    await this.assertHandlerQualified(application, adminId);
     if (!['approved', 'rejected'].includes(decision)) {
       throw new Error('認証申請の判断が不正です');
     }

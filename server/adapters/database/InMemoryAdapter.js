@@ -3759,6 +3759,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			announcement: !!postData.announcement,
 			groupId: postData.groupId ?? postData.group_id ?? null,
 			scheduledAt: postData.scheduledAt ?? postData.scheduled_at ?? null,
+			scheduledOrigin: postData.scheduledOrigin ?? postData.scheduled_origin ?? null,
+			scheduled_origin: postData.scheduledOrigin ?? postData.scheduled_origin ?? null,
 			group_id: postData.groupId ?? postData.group_id ?? null,
 			groupAnnouncement: !!(postData.groupAnnouncement ?? postData.group_announcement),
 			group_announcement: !!(postData.groupAnnouncement ?? postData.group_announcement),

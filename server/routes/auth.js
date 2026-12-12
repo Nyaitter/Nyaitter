@@ -1635,6 +1635,12 @@ router.post({
   const headerToken = authHeader?.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
   const token = headerToken || cookieToken;
 
+  // 連携アプリや Bot のトークンでのログアウトは、セッションの無効化を行わない。
+  // 所有インポスターの全セッション失効などの副作用は、対話セッションの場合だけ行う。
+  if (req.user && req.user.tokenType !== 'session') {
+    return res.json({ message: 'Logged out successfully' });
+  }
+
   const sessionManager = new SessionManager({ dbAdapter: db });
 
   let imposterIds = new Set();

@@ -539,3 +539,93 @@ test('割当スイープは同一グループのモデレーターと負荷を�
   assert.deepEqual(perAdmin.sort(), [1, 2]);
   assert.deepEqual(counts, { group: 1, members: 1, users: 3, loads: 2 });
 });
+
+test('管理者を外された担当者の対応は 403 になり、別の管理者へ振り直される', async () => {
+  const { db, service, siteAdmin, author, reporter } = await setup();
+  const siteAdmin2 = await db.createUser({ name: 'site-admin-2', admin: true });
+  const post = await db.createPost({ userId: author.id, content: 'plain post' });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  const handlerId = Number(report.assignedAdminId);
+  const otherId = handlerId === Number(siteAdmin.id) ? Number(siteAdmin2.id) : Number(siteAdmin.id);
+  db.users.get(handlerId).admin = false;
+  await assert.rejects(
+    service.resolveReport({ reportId: report.id, adminId: handlerId, actions: { maskPost: true, maskReason: '暴力的' } }),
+    (err) => err.statusCode === 403 && /資格/.test(err.message),
+  );
+  const after = await db.getModerationReportById(report.id);
+  assert.equal(after.status, 'assigned');
+  assert.equal(Number(after.assignedAdminId), otherId);
+  const resolved = await service.resolveReport({
+    reportId: report.id, adminId: otherId, actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  assert.equal(resolved.status, 'resolved');
+});
+
+test('グループのモデレーターを外された担当者の対応は 403 になり、別のモデレーターへ振り直される', async () => {
+  const { db, service, owner, author, reporter, group } = await setup();
+  // 所有者は役割に関わらず常にモデレーターのため、降格の対象は所有者以外にする。
+  const mods = [];
+  for (const name of ['group-mod-96a', 'group-mod-96b']) {
+    const mod = await db.createUser({ name });
+    const roles = await db.getGroupRoles(group.id);
+    const adminRole = roles.find((role) => role.name === 'admin');
+    await db.createGroupMembership({ groupId: group.id, userId: mod.id, roleId: adminRole.id, status: 'active' });
+    mods.push(mod);
+  }
+  // 所有者を投稿者にすると利害で除外され、報告はモデレーターへ割り当てられる。
+  const post = await db.createPost({ userId: owner.id, content: 'group post', groupId: group.id });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  const handlerId = Number(report.assignedAdminId);
+  assert.ok(mods.some((mod) => Number(mod.id) === handlerId));
+  const otherId = Number(mods.find((mod) => Number(mod.id) !== handlerId).id);
+  await db.updateGroupMembership(group.id, handlerId, { roleId: null });
+  await assert.rejects(
+    service.resolveReport({ reportId: report.id, adminId: handlerId, actions: { maskPost: true, maskReason: '暴力的' } }),
+    (err) => err.statusCode === 403 && /資格/.test(err.message),
+  );
+  const after = await db.getModerationReportById(report.id);
+  assert.equal(after.status, 'assigned');
+  assert.equal(Number(after.assignedAdminId), otherId);
+  const resolved = await service.resolveReport({
+    reportId: report.id, adminId: otherId, actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  assert.equal(resolved.status, 'resolved');
+});
+
+test('資格を失った担当者の対応取り消しは 403 になる', async () => {
+  const { db, service, owner, author, reporter, group } = await setup();
+  const mod = await db.createUser({ name: 'group-mod-undo-96' });
+  const roles = await db.getGroupRoles(group.id);
+  const adminRole = roles.find((role) => role.name === 'admin');
+  await db.createGroupMembership({ groupId: group.id, userId: mod.id, roleId: adminRole.id, status: 'active' });
+  const post = await db.createPost({ userId: owner.id, content: 'group post', groupId: group.id });
+  const report = await service.createReport({
+    reporterUserId: reporter.id,
+    targetKind: 'post',
+    targetId: post.id,
+    description: '問題のあるポストです',
+  });
+  assert.equal(Number(report.assignedAdminId), Number(mod.id));
+  await service.resolveReport({
+    reportId: report.id,
+    adminId: mod.id,
+    actions: { maskPost: true, maskReason: '暴力的' },
+  });
+  await db.updateGroupMembership(group.id, mod.id, { roleId: null });
+  await assert.rejects(
+    service.undoResolution({ reportId: report.id, adminId: mod.id }),
+    (err) => err.statusCode === 403 && /資格/.test(err.message),
+  );
+  const after = await db.getModerationReportById(report.id);
+  assert.equal(after.status, 'resolved');
+});

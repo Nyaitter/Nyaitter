@@ -32,9 +32,19 @@ const APP_RESOURCE_SCOPES = {
 };
 
 // Express のルーティングは末尾のスラッシュと大文字小文字を区別しないため、
-// スコープ判定でも同じ形にそろえてから経路を比べる。
+// スコープ判定でも同じ形にそろえてから経路を比べる。百分率符号化された
+// セグメントも、ルーターが解釈するのと同じ形に解いてから比べる。
+function decodePathSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch (_) {
+    return segment;
+  }
+}
+
 function normalizeRequestPath(requestPath) {
-  const collapsed = String(requestPath || '/').toLowerCase().replace(/\/{2,}/g, '/');
+  const decoded = String(requestPath || '/').split('/').map(decodePathSegment).join('/');
+  const collapsed = decoded.toLowerCase().replace(/\/{2,}/g, '/');
   return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : collapsed;
 }
 
@@ -54,6 +64,52 @@ function requiredScopesFor(resourcePath, method, rawRequestPath) {
   // 投稿配下のノートは投稿ではなくノートのスコープで判定する。
   if (resourcePath === 'posts' && /^\/\d+\/notes$/.test(requestPath)) {
     return isReadMethod ? APP_RESOURCE_SCOPES.notes.read : APP_RESOURCE_SCOPES.notes.write;
+  }
+  // グループ内投稿の一覧は投稿本文を返すため、投稿の閲覧スコープで判定する。
+  if (resourcePath === 'groups' && isReadMethod && /^\/[^/]+\/posts$/.test(requestPath)) {
+    return APP_RESOURCE_SCOPES.posts.read;
+  }
+  // DM通話の参加情報はDMの閲覧スコープで判定する。
+  if (resourcePath === 'calls' && isReadMethod && /^\/dm\/[^/]+$/.test(requestPath)) {
+    return APP_RESOURCE_SCOPES.dm.read;
+  }
+  // ステージの作成・編集・終了は通話の利用だけでは行えない。
+  if (resourcePath === 'calls' && !isReadMethod
+    && ((method === 'POST' && requestPath === '/stages')
+      || (method === 'PATCH' && /^\/stages\/[^/]+$/.test(requestPath)))) {
+    return ['spaces:write', 'write:spaces'];
+  }
+  // スペースの変更はスペースの書き込みスコープだけが行える。退出は参加の範囲。
+  if (resourcePath === 'spaces' && !isReadMethod) {
+    if (/^\/[^/]+\/leave$/.test(requestPath)) {
+      return ['spaces:use', 'spaces:write', 'write:spaces'];
+    }
+    return ['spaces:write', 'write:spaces'];
+  }
+  // 禁止・ロール操作・所有権移転は連携アプリでは行えない。
+  if (resourcePath === 'groups' && !isReadMethod
+    && (/^\/[^/]+\/members\/[^/]+\/(ban|unban)$/.test(requestPath)
+      || /^\/[^/]+\/members\/[^/]+$/.test(requestPath)
+      || /^\/[^/]+\/roles(\/[^/]+)?$/.test(requestPath)
+      || /^\/[^/]+\/transfer-owner$/.test(requestPath))) {
+    return [];
+  }
+  // ユーザー検索・おすすめ・プレゼンス・フォロー関係の一覧は users:read が要る。
+  if (resourcePath === 'users' && isReadMethod
+    && (requestPath === '/search' || requestPath === '/recommended'
+      || /^\/[^/]+\/(followers|following|friends)$/.test(requestPath))) {
+    return ['users:read', 'read:users'];
+  }
+  if (resourcePath === 'users' && method === 'POST' && requestPath === '/presence') {
+    return ['users:read', 'read:users'];
+  }
+  // 予約投稿の一覧は連携アプリでは使えない。
+  if (resourcePath === 'users' && isReadMethod && /^\/[^/]+\/scheduled$/.test(requestPath)) {
+    return [];
+  }
+  // 通知の削除は書き込みスコープが要る。既読化は閲覧の範囲のまま。
+  if (resourcePath === 'notifications' && method === 'DELETE') {
+    return ['notifications:write', 'write:notifications'];
   }
   // フォロー・ブロックの変更に、プロフィール・設定・ミュートの変更は含めない。
   if (resourcePath === 'users'

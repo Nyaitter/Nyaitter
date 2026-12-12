@@ -251,3 +251,70 @@ test('保存済みストアの読み込みでも保持件数の上限を超え�
   assert.equal(NyaitterAuthManager.pendingRequests.size, 2000);
   assert.equal(NyaitterAuthManager.pendingCodes.size, 2000);
 });
+
+const config = require('../../config');
+
+const OFFICIAL_LOGIN_PARAMS = {
+  app_id: 'nyaitter_client_login',
+  api_token: 'nyaitter_login_token',
+  scopes: ['profile:read'],
+};
+
+test('公式ログインの戻り先が外部オリジンだと 403 になる', async () => {
+  const m = manager([]);
+  await assert.rejects(
+    () => m.createAuthorizationRequest({
+      ...OFFICIAL_LOGIN_PARAMS,
+      name: 'Nyaitter Client',
+      redirect_uri: 'https://evil.example/#login-callback?provider=nyaitter&server_url=https://evil.example',
+    }, null),
+    (err) => err.status === 403,
+  );
+});
+
+test('公式ログインの戻り先がループバックなら通り、信頼サーバーも通る', async (t) => {
+  const m = manager([]);
+  const loopback = await m.createAuthorizationRequest({
+    ...OFFICIAL_LOGIN_PARAMS,
+    name: 'Nyaitter Client',
+    redirect_uri: 'http://localhost:3000/#login-callback?provider=nyaitter&server_url=http://localhost:3000',
+  }, null);
+  assert.ok(loopback.request_id);
+
+  const originalTrusted = config.federation?.trusted_servers;
+  const originalClientUrl = config.client?.publicUrl;
+  if (config.federation) config.federation.trusted_servers = ['https://trusted.example'];
+  t.after(() => {
+    if (config.federation) config.federation.trusted_servers = originalTrusted;
+    if (config.client) config.client.publicUrl = originalClientUrl;
+  });
+  const trusted = await m.createAuthorizationRequest({
+    ...OFFICIAL_LOGIN_PARAMS,
+    name: 'Nyaitter Client',
+    redirect_uri: 'https://trusted.example/#login-callback?provider=nyaitter&server_url=https://trusted.example',
+  }, null);
+  assert.ok(trusted.request_id);
+
+  if (config.client) config.client.publicUrl = 'https://client.example';
+  const ownClient = await m.createAuthorizationRequest({
+    ...OFFICIAL_LOGIN_PARAMS,
+    name: 'Nyaitter Client',
+    redirect_uri: 'https://client.example/#login-callback?provider=nyaitter&server_url=https://client.example',
+  }, null);
+  assert.ok(ownClient.request_id);
+});
+
+test('不可視文字や記号を挟んだ公式風の名前は 403 になる', async () => {
+  const m = manager([]);
+  for (const name of ['Nyaitter\u200b', 'Nyaitter Client!', 'Nyaitter\ufe0f', 'Nya\u200ditter', 'Nyaitter\u00a0Client']) {
+    await assert.rejects(
+      () => m.createAuthorizationRequest({ ...BASE_PARAMS, name, scopes: ['profile:read'] }, null),
+      (err) => err.status === 403,
+      name,
+    );
+  }
+  const created = await m.createAuthorizationRequest({
+    ...BASE_PARAMS, name: 'Nyaitter\u200b Fan App', scopes: ['profile:read'],
+  }, null);
+  assert.ok(created.request_id);
+});

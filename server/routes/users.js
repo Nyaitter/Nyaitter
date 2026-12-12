@@ -859,13 +859,15 @@ router.get({
 
 	try {
 		const users = await db.getUsersByIds(ids);
+		// 関係フラグは users:read の範囲。profile:read だけの連携アプリへは出さない。
+		const includeRelationship = hasAppScope(req.user, ['users:read', 'read:users']);
 		const [, followerIds] = await Promise.all([
 			attachGroupBadgesToUsers(db, users),
-			viewerFollowerIdSet(db, req.user?.id ?? null, users),
+			includeRelationship ? viewerFollowerIdSet(db, req.user?.id ?? null, users) : null,
 		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
 			includeSearchExclusion: Boolean(req.user?.admin),
-			followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
+			followsViewer: includeRelationship && followerIds ? followerIds.has(Number(user.id)) : null,
 		})) });
 
 	} catch (err) {
@@ -1410,6 +1412,12 @@ router.get({
 	try {
 		const user = await db.getUserById(userId);
 		if (!user) return res.status(404).json({ error: 'User not found' });
+		// 非公開設定の項目は、連携アプリが著者本人として扱われても users:read なしでは出さない。
+		if (req.user?.tokenType === 'app'
+			&& !isProfileSectionVisible(user, null, section)
+			&& !hasAppScope(req.user, ['users:read', 'read:users'])) {
+			return sendPrivateProfileSection(res, section);
+		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
 		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
 		// 表示可能なものだけを数えてページを組み立てる。
