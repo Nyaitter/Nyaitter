@@ -572,7 +572,65 @@ function rewriteAttachmentReferences(attachments, replacementMap) {
 	return { attachments: rewritten, changed };
 }
 
-function formatD1PollRow(poll, voteRows = [], currentUserId = null) {
+// 投票の集計は票の全件ではなく、選択肢ごとの件数と投票者数、
+// 自分の票、その他の自由記述だけを引く。
+async function fetchD1PollVoteAggregates(db, pollIds, currentUserId = null) {
+	const aggregates = new Map();
+	const ids = [...new Set((pollIds || []).map(Number).filter(Number.isSafeInteger))];
+	if (ids.length === 0) return aggregates;
+	for (const id of ids) {
+		aggregates.set(id, {
+			votesByOption: new Map(),
+			otherCount: 0,
+			otherVotes: [],
+			totalVotes: 0,
+			totalVoters: 0,
+			myVotes: [],
+			myOtherText: null,
+		});
+	}
+	const placeholders = ids.map(() => '?').join(', ');
+	const [countRes, voterRes, otherRes, myRes] = await Promise.all([
+		db.prepare(`SELECT poll_id, option_id, COUNT(*) AS count FROM poll_votes WHERE poll_id IN (${placeholders}) GROUP BY poll_id, option_id`).bind(...ids).all(),
+		db.prepare(`SELECT poll_id, COUNT(DISTINCT user_id) AS count FROM poll_votes WHERE poll_id IN (${placeholders}) GROUP BY poll_id`).bind(...ids).all(),
+		db.prepare(`SELECT poll_id, user_id, other_text, created_at FROM poll_votes WHERE poll_id IN (${placeholders}) AND option_id = -1`).bind(...ids).all(),
+		currentUserId != null
+			? db.prepare(`SELECT poll_id, option_id, other_text FROM poll_votes WHERE poll_id IN (${placeholders}) AND user_id = ?`).bind(...ids, Number(currentUserId)).all()
+			: Promise.resolve(null),
+	]);
+	for (const row of countRes?.results || []) {
+		const aggregate = aggregates.get(Number(row.poll_id));
+		if (!aggregate) continue;
+		const optionId = Number(row.option_id);
+		const count = Number(row.count) || 0;
+		aggregate.totalVotes += count;
+		if (optionId === -1) aggregate.otherCount += count;
+		else aggregate.votesByOption.set(optionId, (aggregate.votesByOption.get(optionId) || 0) + count);
+	}
+	for (const row of voterRes?.results || []) {
+		const aggregate = aggregates.get(Number(row.poll_id));
+		if (aggregate) aggregate.totalVoters = Number(row.count) || 0;
+	}
+	for (const row of otherRes?.results || []) {
+		const aggregate = aggregates.get(Number(row.poll_id));
+		if (!aggregate || !row.other_text) continue;
+		aggregate.otherVotes.push({
+			user_id: Number(row.user_id),
+			text: row.other_text,
+			created_at: row.created_at,
+		});
+	}
+	for (const row of myRes?.results || []) {
+		const aggregate = aggregates.get(Number(row.poll_id));
+		if (!aggregate) continue;
+		const optionId = Number(row.option_id);
+		aggregate.myVotes.push(optionId);
+		if (optionId === -1 && row.other_text) aggregate.myOtherText = row.other_text;
+	}
+	return aggregates;
+}
+
+function formatD1PollRow(poll, aggregate = null, currentUserId = null) {
 	if (!poll) return null;
 	const isExpired = Boolean(poll.expires_at && new Date(poll.expires_at) <= new Date()) || Boolean(poll.closed);
 	let rawOptions = [];
@@ -582,45 +640,18 @@ function formatD1PollRow(poll, voteRows = [], currentUserId = null) {
 		rawOptions = [];
 	}
 
-	const votes = voteRows || [];
-	const voterIds = new Set(votes.map((v) => Number(v.user_id)));
-
-	const myVotes = [];
-	let myOtherText = null;
-	const votesByOption = new Map();
-	let otherCount = 0;
-	const otherVotes = [];
-
-	for (const v of votes) {
-		const optId = Number(v.option_id);
-		const vUserId = Number(v.user_id);
-		if (currentUserId != null && vUserId === Number(currentUserId)) {
-			myVotes.push(optId);
-			if (optId === -1 && v.other_text) {
-				myOtherText = v.other_text;
-			}
-		}
-
-		if (optId === -1) {
-			otherCount += 1;
-			if (v.other_text) {
-				otherVotes.push({
-					user_id: vUserId,
-					text: v.other_text,
-					created_at: v.created_at,
-				});
-			}
-		} else {
-			votesByOption.set(optId, (votesByOption.get(optId) || 0) + 1);
-		}
-	}
+	const votesByOption = aggregate?.votesByOption || new Map();
+	const myVotes = aggregate?.myVotes || [];
+	const myOtherText = aggregate?.myOtherText ?? null;
+	const otherVotes = aggregate?.otherVotes || [];
+	let otherCount = aggregate?.otherCount || 0;
 
 	const hasVoted = currentUserId != null && myVotes.length > 0;
 	const showResultsBeforeVoting = Boolean(poll.show_results_before_voting);
 	// 投票前に結果を出さない投票は、集計値も出さない。
 	const revealResults = isExpired || hasVoted || showResultsBeforeVoting;
-	const totalVotesCount = revealResults ? votes.length : 0;
-	const totalVotersCount = revealResults ? voterIds.size : 0;
+	const totalVotesCount = revealResults ? (aggregate?.totalVotes || 0) : 0;
+	const totalVotersCount = revealResults ? (aggregate?.totalVoters || 0) : 0;
 	if (!revealResults) otherCount = 0;
 
 	const formattedOptions = rawOptions.map((opt) => {
@@ -7047,7 +7078,7 @@ export default {
 				).bind(pollId, postId, userId, title, options, allowMultiple, allowOther, showResultsBeforeVoting, expiresAt, now).run();
 
 				const created = await db.prepare('SELECT * FROM polls WHERE id = ?').bind(pollId).first();
-				return json(formatD1PollRow(created, [], userId));
+				return json(formatD1PollRow(created, null, userId));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/polls\/(\d+)$/)) {
@@ -7055,8 +7086,8 @@ export default {
 				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
 				const poll = await db.prepare('SELECT * FROM polls WHERE id = ?').bind(pollId).first();
 				if (!poll) return notFound('Poll not found');
-				const { results: voteRows } = await db.prepare('SELECT * FROM poll_votes WHERE poll_id = ?').bind(poll.id).all();
-				return json(formatD1PollRow(poll, voteRows || [], currentUserId));
+				const aggregates = await fetchD1PollVoteAggregates(db, [poll.id], currentUserId);
+				return json(formatD1PollRow(poll, aggregates.get(Number(poll.id)), currentUserId));
 			}
 
 			if (method === 'GET' && pathname === '/polls/by-ids') {
@@ -7069,17 +7100,8 @@ export default {
 				const { results: polls } = await db.prepare(`SELECT * FROM polls WHERE id IN (${placeholders})`).bind(...pollIds).all();
 				if (!polls || polls.length === 0) return json([]);
 
-				const foundPollIds = polls.map((p) => p.id);
-				const pollPlaceholders = foundPollIds.map(() => '?').join(', ');
-				const { results: allVotes } = await db.prepare(`SELECT * FROM poll_votes WHERE poll_id IN (${pollPlaceholders})`).bind(...foundPollIds).all();
-
-				const votesByPoll = new Map();
-				for (const v of allVotes || []) {
-					if (!votesByPoll.has(v.poll_id)) votesByPoll.set(v.poll_id, []);
-					votesByPoll.get(v.poll_id).push(v);
-				}
-
-				const formattedList = polls.map((p) => formatD1PollRow(p, votesByPoll.get(p.id) || [], currentUserId)).filter(Boolean);
+				const aggregates = await fetchD1PollVoteAggregates(db, polls.map((p) => p.id), currentUserId);
+				const formattedList = polls.map((p) => formatD1PollRow(p, aggregates.get(Number(p.id)), currentUserId)).filter(Boolean);
 				return json(formattedList);
 			}
 
@@ -7130,8 +7152,8 @@ export default {
 					).bind(voteId, poll.id, userId, optId, optId === -1 ? otherText : null, now).run();
 				}
 
-				const { results: voteRows } = await db.prepare('SELECT * FROM poll_votes WHERE poll_id = ?').bind(poll.id).all();
-				return json(formatD1PollRow(poll, voteRows || [], userId));
+				const aggregates = await fetchD1PollVoteAggregates(db, [poll.id], userId);
+				return json(formatD1PollRow(poll, aggregates.get(Number(poll.id)), userId));
 			}
 
 			if (method === 'GET' && pathname === '/polls/expired-unnotified') {

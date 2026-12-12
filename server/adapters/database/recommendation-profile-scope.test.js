@@ -33,7 +33,7 @@ test('候補が渡された場合は候補についてだけ拡張フォロー�
   assert.deepEqual(profile.extendedFollows, [3]);
   const scoped = captured.find((entry) => entry.text.includes('unnest'));
   assert.ok(scoped, '候補単位の判定クエリが無い');
-  assert.deepEqual(scoped.params, [1, [3, 4]]);
+  assert.deepEqual(scoped.params, [[2], [3, 4]]);
   assert.ok(!captured.some((entry) => entry.text.includes('LIMIT 1000')));
 });
 

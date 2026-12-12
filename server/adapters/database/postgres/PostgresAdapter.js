@@ -2144,25 +2144,23 @@ class PostgresAdapter extends DatabaseAdapter {
 				dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 			};
 		}
-		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
-			this.pool.query(
-				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-				[id],
-			),
-			this.pool.query(
-				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-				[id],
-			).catch(() => ({ rows: [] })),
-			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
-			// 拡張フォローは候補の著者についてだけ判定する。全二段先を
-			// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
-			// 候補の著者が偶然外れる。候補が渡されない呼び出しでは従来どおり
-			// 上限付きで列挙する。空の候補では判定自体を行わない。
-			Array.isArray(options?.extendedCandidateIds)
-				? (() => {
-					const candidateIds = [...new Set(options.extendedCandidateIds.map(Number)
-						.filter((candidateId) => Number.isSafeInteger(candidateId) && candidateId > 0 && candidateId !== id))];
-					if (candidateIds.length === 0) return Promise.resolve({ rows: [] });
+		const followPromise = this._getAllFollowIdRows(id).then((rows) => ({ rows }));
+		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
+		// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
+		// 候補の著者が偶然外れる。候補が渡されない呼び出しでは従来どおり
+		// 上限付きで列挙する。空の候補では判定自体を行わない。
+		// 判定はフォロー先の一覧を渡し、候補のフォロワーの中にいるかで
+		// 行う。見つかった時点で止められるため、二段先の全列挙より軽い。
+		const extendedPromise = Array.isArray(options?.extendedCandidateIds)
+			? (async () => {
+				const candidateIds = [...new Set(options.extendedCandidateIds.map(Number)
+					.filter((candidateId) => Number.isSafeInteger(candidateId) && candidateId > 0 && candidateId !== id))];
+				if (candidateIds.length === 0) return { rows: [] };
+				const followIds = ((await followPromise).rows || [])
+					.map((row) => Number(row.following_id))
+					.filter((followId) => Number.isSafeInteger(followId) && followId > 0);
+				if (followIds.length === 0) return { rows: [] };
+				if (followIds.length > 20000) {
 					return this.pool.query(
 						`SELECT cand.id AS user_id
 						 FROM unnest($2::int[]) AS cand(id)
@@ -2173,15 +2171,36 @@ class PostgresAdapter extends DatabaseAdapter {
 						 )`,
 						[id, candidateIds],
 					);
-				})()
-				: this.pool.query(
-					`SELECT DISTINCT f2.following_id AS user_id
-					 FROM follows f1
-					 JOIN follows f2 ON f2.follower_id = f1.following_id
-					 WHERE f1.follower_id = $1 AND f2.following_id <> $1
-					 LIMIT 1000`,
-					[id],
-				),
+				}
+				return this.pool.query(
+					`SELECT cand.id AS user_id
+					 FROM unnest($2::int[]) AS cand(id)
+					 WHERE EXISTS (
+					   SELECT 1 FROM follows f2
+					   WHERE f2.follower_id = ANY($1::int[]) AND f2.following_id = cand.id
+					 )`,
+					[followIds, candidateIds],
+				);
+			})()
+			: this.pool.query(
+				`SELECT DISTINCT f2.following_id AS user_id
+				 FROM follows f1
+				 JOIN follows f2 ON f2.follower_id = f1.following_id
+				 WHERE f1.follower_id = $1 AND f2.following_id <> $1
+				 LIMIT 1000`,
+				[id],
+			);
+		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
+			this.pool.query(
+				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			),
+			this.pool.query(
+				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			).catch(() => ({ rows: [] })),
+			followPromise,
+			extendedPromise,
 			this.pool.query(
 				`SELECT post_id FROM (
 					(SELECT post_id, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
@@ -6769,9 +6788,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				matchClauses.push(`p.genres @> ANY($${channelParams.length}::jsonb[])`);
 			}
 			channelParams.push(200);
-			try {
-				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+			const limitParam = channelParams.length;
+			const channelSelect = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -6783,12 +6801,30 @@ class PostgresAdapter extends DatabaseAdapter {
 					     SELECT 1 FROM group_memberships gm
 					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
 					   ))${exclusionSql}
-					   AND p.created_at > NOW() - INTERVAL '90 days'
+					   AND p.created_at > NOW() - INTERVAL '90 days'`;
+			try {
+				// タグとジャンルの両方がある場合は分けて引いて合流する。
+				// 1つの取得で両方の判定を全候補に掛けるより軽く、
+				// 片方だけが索引で絞れる場合もそのまま効く。
+				// 各側は取得上限までで足り、重なりは合流時に除く。
+				const query = matchClauses.length > 1
+					? `SELECT * FROM (
+					     SELECT DISTINCT ON (id) * FROM (
+					       (${channelSelect} AND (${matchClauses[0]})
+					        ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitParam})
+					       UNION ALL
+					       (${channelSelect} AND (${matchClauses[1]})
+					        ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitParam})
+					     ) merged
+					     ORDER BY id, created_at DESC
+					   ) deduped
+					   ORDER BY created_at DESC, id DESC
+					   LIMIT $${limitParam}`
+					: `${channelSelect}
 					   AND (${matchClauses.join(' OR ')})
 					 ORDER BY p.created_at DESC, p.id DESC
-					 LIMIT $${channelParams.length}`,
-					channelParams,
-				);
+					 LIMIT $${limitParam}`;
+				const { rows } = await this.pool.query(query, channelParams);
 				return rows;
 			} catch (_) {
 				channelFetchOk = false;
@@ -7179,16 +7215,32 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			if (unknownIds.length === 0) return result;
 			try {
-				const { rows } = await this.pool.query(
-					`SELECT cand.id AS user_id
-					 FROM unnest($2::int[]) AS cand(id)
-					 WHERE EXISTS (
-					   SELECT 1 FROM follows f2
-					   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
-					   WHERE f2.following_id = cand.id
-					 )`,
-					[validViewerId, unknownIds],
-				);
+				// フォロー先の一覧を渡し、候補のフォロワーの中にいるかで判定する。
+				// 見つかった時点で止められるため、二段先の全列挙より軽い。
+				const followIds = [...directFollows]
+					.filter((followId) => Number.isSafeInteger(followId) && followId > 0);
+				const { rows } = followIds.length === 0
+					? { rows: [] }
+					: followIds.length > 20000
+						? await this.pool.query(
+							`SELECT cand.id AS user_id
+							 FROM unnest($2::int[]) AS cand(id)
+							 WHERE EXISTS (
+							   SELECT 1 FROM follows f2
+							   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
+							   WHERE f2.following_id = cand.id
+							 )`,
+							[validViewerId, unknownIds],
+						)
+						: await this.pool.query(
+							`SELECT cand.id AS user_id
+							 FROM unnest($2::int[]) AS cand(id)
+							 WHERE EXISTS (
+							   SELECT 1 FROM follows f2
+							   WHERE f2.follower_id = ANY($1::int[]) AND f2.following_id = cand.id
+							 )`,
+							[followIds, unknownIds],
+						);
 				const found = new Set((rows || []).map((row) => Number(row.user_id)));
 				if (entry.known.size + unknownIds.length > 5000) entry.known.clear();
 				for (const id of unknownIds) {
