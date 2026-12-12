@@ -1942,10 +1942,12 @@ router.put({
 				if (!Array.isArray(body.member) || body.member.length > MAX_SCAN) {
 					return res.status(400).json({ error: 'Invalid member ids' });
 				}
-				const memberIds = Array.from(new Set(body.member)).map(Number);
-				if (
-					memberIds.some((id) => !Number.isInteger(id) || id < 0)
-				) {
+				if (body.member.some((value) => !((typeof value === 'number' && Number.isInteger(value))
+					|| (typeof value === 'string' && /^\d+$/.test(value.trim()))))) {
+					return res.status(400).json({ error: 'Invalid member ids' });
+				}
+				const memberIds = Array.from(new Set(body.member.map(Number)));
+				if (memberIds.some((id) => id < 0)) {
 					return res.status(400).json({ error: 'Invalid member ids' });
 				}
 				if (memberIds.length > config.limits.dmMaxMembers && memberIds.length > previousMemberIds.length) {

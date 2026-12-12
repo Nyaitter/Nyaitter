@@ -289,6 +289,7 @@ function isOwnedIconKey(key, userId) {
 // through untouched so animation/vectors keep working exactly as before.
 const ICON_MAX_DIMENSION = config.limits.iconMaxDimension;
 const ICON_CACHE_LIMIT = 24 * 1024 * 1024;
+const ICON_CACHE_MAX_ENTRIES = 512;
 const STORED_ICON_CACHE_TTL_MS = 60 * 60 * 1000;
 const iconVariantCache = new Map();
 const pendingIconLoads = new Map();
@@ -308,7 +309,7 @@ function iconCacheSet(key, entry) {
 	if (existing) iconVariantCacheBytes -= existing.buffer.length;
 	iconVariantCache.set(key, entry);
 	iconVariantCacheBytes += entry.buffer.length;
-	while (iconVariantCacheBytes > ICON_CACHE_LIMIT && iconVariantCache.size > 1) {
+	while (iconVariantCache.size > 1 && (iconVariantCacheBytes > ICON_CACHE_LIMIT || iconVariantCache.size > ICON_CACHE_MAX_ENTRIES)) {
 		const oldestKey = iconVariantCache.keys().next().value;
 		const oldest = iconVariantCache.get(oldestKey);
 		iconVariantCache.delete(oldestKey);
@@ -370,7 +371,7 @@ async function sendStoredIcon(req, res, fileId) {
 		return entry ? sendEntry(entry) : false;
 	}
 	const loadPromise = loadStoredIconEntry(req, fileId);
-	pendingIconLoads.set(fileId, loadPromise);
+	if (pendingIconLoads.size < ICON_CACHE_MAX_ENTRIES) pendingIconLoads.set(fileId, loadPromise);
 	try {
 		const entry = await loadPromise;
 		return entry ? sendEntry(entry) : false;
@@ -1827,13 +1828,15 @@ async function updateOwnProfile(req, res) {
 	if (icon_data !== undefined || header_image !== undefined) {
 		const currentForImages = await db.getUserById(userId);
 		if (icon_data !== undefined
-			&& normalizeProfileImageValue(icon_data) !== normalizeProfileImageValue(currentForImages?.icon_data)
-			&& !isAcceptableProfileImageValue(icon_data, userId)) {
+			&& ((icon_data !== null && typeof icon_data !== 'string')
+				|| (normalizeProfileImageValue(icon_data) !== normalizeProfileImageValue(currentForImages?.icon_data)
+					&& !isAcceptableProfileImageValue(icon_data, userId)))) {
 			errors.push('アイコンに指定できないファイルです');
 		}
 		if (header_image !== undefined
-			&& normalizeProfileImageValue(header_image) !== normalizeProfileImageValue(currentForImages?.header_image)
-			&& !isAcceptableProfileImageValue(header_image, userId)) {
+			&& ((header_image !== null && typeof header_image !== 'string')
+				|| (normalizeProfileImageValue(header_image) !== normalizeProfileImageValue(currentForImages?.header_image)
+					&& !isAcceptableProfileImageValue(header_image, userId)))) {
 			errors.push('ヘッダー画像に指定できないファイルです');
 		}
 	}
@@ -1931,8 +1934,8 @@ async function updateOwnProfile(req, res) {
 			name,
 			me,
 			bio,
-			header_image,
-			icon_data,
+			header_image: header_image === undefined ? undefined : normalizeProfileImageValue(header_image),
+			icon_data: icon_data === undefined ? undefined : normalizeProfileImageValue(icon_data),
 			handle_id: nextHandleId,
 			settings: nextSettings,
 			block: nextBlock,

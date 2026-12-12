@@ -41,7 +41,8 @@ function isOwnedImageKey(key, userId) {
 // データURLだけ。相対パスや他人のファイルは指定できない。
 function isAcceptableDesignatedImageValue(value, userId) {
   if (value == null) return true;
-  const text = String(value).trim();
+  if (typeof value !== 'string') return false;
+  const text = value.trim();
   if (text === '') return true;
   if (text.startsWith('data:image/')) return text.length <= MAX_DESIGNATED_IMAGE_DATA_URL_LENGTH;
   if (text.length > MAX_DESIGNATED_IMAGE_REFERENCE_LENGTH) return false;
@@ -51,8 +52,8 @@ function isAcceptableDesignatedImageValue(value, userId) {
 }
 
 function normalizeDesignatedImageValue(value) {
-  if (value == null) return null;
-  const text = String(value).trim();
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
   return text === '' ? null : text;
 }
 
