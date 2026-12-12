@@ -12,6 +12,7 @@ const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostG
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
 const { buildTrendingTags } = require('../../utils/trendingTags');
+const { isHashtagQuery, searchHashtagsInRows } = require('../../utils/hashtagSearch');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
@@ -6926,6 +6927,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 			});
 		}
 		return buildTrendingTags(rows, limit, options);
+	}
+
+	async searchHashtags(prefix, limit = 10) {
+		const query = isHashtagQuery(prefix);
+		if (!query) return [];
+		const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+		const rows = [];
+		let scanned = 0;
+		for (const postId of this.postIdsNewest) {
+			scanned += 1;
+			if (scanned > 2000) break;
+			const post = this.posts.get(postId);
+			if (!post || post.groupId || post.group_id) continue;
+			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			const author = this.users.get(Number(post.userId ?? post.user_id));
+			if (author?.shadow || author?.settings?.lock) continue;
+			const createdAtTime = new Date(post.createdAt || post.created_at || 0).getTime();
+			if (createdAtTime && createdAtTime < thirtyDaysAgo) continue;
+			rows.push({
+				userId: post.userId || post.user_id || 'anonymous',
+				content: post.viewContent || post.view_content || extractViewContent(post.content || ''),
+			});
+		}
+		return searchHashtagsInRows(rows, query, limit);
 	}
 
 	async getUserStatus(userId) {

@@ -980,6 +980,10 @@ class DatabaseAdapter {
 		throw new Error('getTrendingHashtags() must be implemented');
 	}
 
+	async searchHashtags(prefix, limit = 10) {
+		throw new Error('searchHashtags() must be implemented');
+	}
+
 	async addLog(entry) {
 		throw new Error('addLog() must be implemented');
 	}

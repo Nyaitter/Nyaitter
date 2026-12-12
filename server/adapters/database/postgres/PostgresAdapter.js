@@ -28,6 +28,7 @@ const { encodePostCursor, decodePostCursor } = require('../../../utils/postCurso
 const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 const { buildTrendingTags } = require('../../../utils/trendingTags');
+const { isHashtagQuery, searchHashtagsInRows } = require('../../../utils/hashtagSearch');
 
 // アーカイブに失敗したポストを再試行対象から外す時間。
 const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
@@ -8820,6 +8821,35 @@ class PostgresAdapter extends DatabaseAdapter {
 				? row.tags
 				: (typeof row.tags === 'string' ? parseJsonSafe(row.tags, []) : []),
 		})), limit, options);
+	}
+
+	async searchHashtags(prefix, limit = 10) {
+		const query = isHashtagQuery(prefix);
+		if (!query) return [];
+		const { rows } = await this.pool.query(
+			`SELECT user_id,
+				CASE WHEN view_content IS NOT NULL AND view_content <> ''
+				THEN view_content ELSE content END AS body,
+				(view_content IS NULL OR view_content = '') AS needs_extract
+			 FROM posts
+			 WHERE group_id IS NULL
+			   AND NOT COALESCE(lock, false)
+			   AND NOT COALESCE(mask, false)
+			   AND scheduled_at IS NULL
+			   AND NOT EXISTS (
+				 SELECT 1 FROM users
+				 WHERE users.id = posts.user_id
+				   AND (COALESCE(users.shadow, false)
+					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
+			   )
+			   AND created_at >= NOW() - INTERVAL '30 days'
+			 ORDER BY created_at DESC
+			 LIMIT 2000`,
+		);
+		return searchHashtagsInRows(rows.map((row) => ({
+			userId: row.user_id || 'anonymous',
+			content: row.needs_extract ? extractViewContent(row.body || '') : row.body,
+		})), query, limit);
 	}
 
 	async getPostCount(userId) {

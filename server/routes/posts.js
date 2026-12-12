@@ -54,6 +54,7 @@ const fs = require('fs');
 const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../services/OgpService');
 const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
+const { isHashtagQuery } = require('../utils/hashtagSearch');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -1343,6 +1344,28 @@ router.get({
 	} catch (err) {
 		console.error('[posts] trending-hashtags error:', err);
 		res.status(500).json({ error: 'トレンドの取得に失敗しました' });
+	}
+});
+
+router.get({
+	path: '/hashtags/search',
+	summary: 'ハッシュタグの前方一致検索',
+	auth: 'optional',
+}, optionalAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 20);
+	const query = isHashtagQuery(req.query.q ?? req.query.query);
+	if (!query) {
+		res.status(400).json({ error: '検索するタグを入力してください' });
+		return;
+	}
+
+	try {
+		const hashtags = await db.searchHashtags(query, limit);
+		res.json({ hashtags });
+	} catch (err) {
+		console.error('[posts] hashtags-search error:', err);
+		res.status(500).json({ error: 'タグの検索に失敗しました' });
 	}
 });
 

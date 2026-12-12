@@ -1,6 +1,7 @@
 const DatabaseAdapter = require('../DatabaseAdapter');
 
 const { normalizeBlockList } = require('../../../utils/blockList');
+const { isHashtagQuery } = require('../../../utils/hashtagSearch');
 const { extractViewContent } = require('../../../utils/viewContent');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
@@ -2727,6 +2728,22 @@ class D1Adapter extends DatabaseAdapter {
 			};
 		}
 		return Array.isArray(res) ? res : [];
+	}
+
+	async searchHashtags(prefix, limit = 10) {
+		const query = isHashtagQuery(prefix);
+		if (!query) return [];
+		const res = await this._read(this._query('/posts/hashtags/search', {
+			q: query,
+			limit: this._limit(limit, 10, 20),
+		}), { cacheSeconds: 0 });
+		const hashtags = Array.isArray(res?.hashtags) ? res.hashtags : [];
+		return hashtags
+			.filter((item) => typeof item?.tag_name === 'string')
+			.map((item) => ({
+				tag_name: item.tag_name,
+				occurrence_count: Number(item.occurrence_count) || 0,
+			}));
 	}
 
 	async getPostCount(userId) {
