@@ -1160,16 +1160,6 @@ router.post({
     if (isOwner(group, memberId)) return res.status(403).json({ error: 'オーナーを追放することはできません。' });
     if (!await db.getUserById(memberId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
     const current = await db.getGroupMembership(group.id, memberId);
-    if (current?.status === 'active' && !isOwner(group, req.user.id)) {
-      const targetRoleId = current.roleId ?? current.role_id ?? null;
-      const targetRole = targetRoleId != null ? await db.getGroupRoleById(group.id, targetRoleId) : null;
-      if (isAdmin(group, current, targetRole)) {
-        return res.status(403).json({ error: '管理者を禁止できるのはオーナーのみです。' });
-      }
-    }
-    const updated = current
-      ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
-      : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
     // 禁止は人格単位で効くため、親・共同運用者とそのインポスターにも同じ禁止を付ける。
     const identityIds = await identityIdsForUser(db, memberId).catch(() => new Set([memberId]));
     if (typeof db.getImpostersRelatedToUserIds === 'function') {
@@ -1179,6 +1169,22 @@ router.post({
       }
     }
     const ownerId = Number(group.ownerId ?? group.owner_id);
+    // 管理者保護は名指しの対象だけでなく、展開した全人格に適用する。
+    if (!isOwner(group, req.user.id)) {
+      for (const identityId of identityIds) {
+        if (identityId === ownerId) continue;
+        const membership = await db.getGroupMembership(group.id, identityId);
+        if (membership?.status !== 'active') continue;
+        const targetRoleId = membership.roleId ?? membership.role_id ?? null;
+        const targetRole = targetRoleId != null ? await db.getGroupRoleById(group.id, targetRoleId) : null;
+        if (isAdmin(group, membership, targetRole)) {
+          return res.status(403).json({ error: '管理者を禁止できるのはオーナーのみです。' });
+        }
+      }
+    }
+    const updated = current
+      ? await db.updateGroupMembership(group.id, memberId, { status: 'banned', roleId: null, joinedAt: null })
+      : await db.createGroupMembership({ groupId: group.id, userId: memberId, roleId: null, status: 'banned', joinedAt: null });
     for (const identityId of identityIds) {
       if (identityId === memberId || identityId === ownerId) continue;
       const membership = await db.getGroupMembership(group.id, identityId);
@@ -1221,6 +1227,22 @@ router.post({
     const membership = await db.getGroupMembership(group.id, memberId);
     if (!membership || membership.status !== 'banned') return res.status(404).json({ error: '禁止状態のメンバーが見つかりません。' });
     const updated = await db.updateGroupMembership(group.id, memberId, { status: 'pending', roleId: null, joinedAt: null });
+    // 禁止は人格単位で付くため、解除も展開した全人格へ戻す。
+    const identityIds = await identityIdsForUser(db, memberId).catch(() => new Set([memberId]));
+    if (typeof db.getImpostersRelatedToUserIds === 'function') {
+      const related = await db.getImpostersRelatedToUserIds([...identityIds]).catch(() => []);
+      for (const imposter of related || []) {
+        for (const identityId of identityIdsOf(imposter)) identityIds.add(identityId);
+      }
+    }
+    const ownerId = Number(group.ownerId ?? group.owner_id);
+    for (const identityId of identityIds) {
+      if (identityId === memberId || identityId === ownerId) continue;
+      const relatedMembership = await db.getGroupMembership(group.id, identityId);
+      if (relatedMembership?.status !== 'banned') continue;
+      await db.updateGroupMembership(group.id, identityId, { status: 'pending', roleId: null, joinedAt: null });
+      invalidateUserBriefCache(identityId);
+    }
     revalidateGroupPostSubscriptions(req, group.id);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
