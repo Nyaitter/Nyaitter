@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "node server/index.js",
+    "gate": "node server/restart-gate.js",
     "dev": "node server/dev.js",
     "check:config": "node server/check-config.js",
     "model:update": "node server/model-update.js",

@@ -51,6 +51,22 @@ function stripHopByHop(headers) {
     return out;
 }
 
+// 実際の接続元を X-Forwarded-For の末尾へ足す。アプリ側は末尾から
+// 信頼できるホップ数を戻って読むため、偽装された先頭は採用されない。
+function appendForwardedFor(headers, req) {
+    const peer = req.socket?.remoteAddress;
+    if (!peer) return headers;
+    const clean = peer.startsWith('::ffff:') ? peer.slice('::ffff:'.length) : peer;
+    const existing = headers['x-forwarded-for'];
+    headers['x-forwarded-for'] = existing ? `${existing}, ${clean}` : clean;
+    return headers;
+}
+
+function isHealthCheck(state, url) {
+    const path = String(url || '').split('?')[0];
+    return path === state.healthPath || (state.readyPath && path === state.readyPath);
+}
+
 function createRestartGate({
     routes,
     maxQueued = 200,
@@ -58,6 +74,8 @@ function createRestartGate({
     maxHeldBodyBytes = 8 * 1024 * 1024,
     maxTotalHeldBodyBytes = 32 * 1024 * 1024,
     probeIntervalMs = 100,
+    healthPath = '/health',
+    readyPath = null,
     logger = console,
 } = {}) {
     const states = (routes || []).map((route) => ({
@@ -67,6 +85,8 @@ function createRestartGate({
         host: route.host || '127.0.0.1',
         publicHost: route.publicHost || '',
         backendUp: true,
+        healthPath: route.healthPath !== undefined ? route.healthPath : healthPath,
+        readyPath: route.readyPath !== undefined ? route.readyPath : readyPath,
         queue: [],
         heldBodyBytes: 0,
         probeTimer: null,
@@ -78,22 +98,44 @@ function createRestartGate({
         logger.log(`[restart-gate] ${message}`);
     }
 
+    // 復旧はヘルス応答で見る。TCP 接続だけでは起動途中と区別できない。
+    // ヘルスを持たない経路は TCP 接続で見る。
     function probeBackend(state) {
+        if (!state.healthPath) {
+            return new Promise((resolve) => {
+                const socket = net.connect(state.internalPort, state.host);
+                const timer = setTimeout(() => {
+                    socket.destroy();
+                    resolve(false);
+                }, 500);
+                socket.once('connect', () => {
+                    clearTimeout(timer);
+                    socket.destroy();
+                    resolve(true);
+                });
+                socket.once('error', () => {
+                    clearTimeout(timer);
+                    resolve(false);
+                });
+            });
+        }
         return new Promise((resolve) => {
-            const socket = net.connect(state.internalPort, state.host);
-            const timer = setTimeout(() => {
-                socket.destroy();
-                resolve(false);
-            }, 500);
-            socket.once('connect', () => {
-                clearTimeout(timer);
-                socket.destroy();
-                resolve(true);
+            const req = http.request({
+                host: state.host,
+                port: state.internalPort,
+                method: 'GET',
+                path: state.healthPath,
+                agent: false,
+            }, (res) => {
+                res.resume();
+                res.on('end', () => resolve(res.statusCode === 200));
             });
-            socket.once('error', () => {
-                clearTimeout(timer);
+            req.setTimeout(500, () => {
+                req.destroy();
                 resolve(false);
             });
+            req.once('error', () => resolve(false));
+            req.end();
         });
     }
 
@@ -252,7 +294,7 @@ function createRestartGate({
             port: state.internalPort,
             method: entry.method,
             path: entry.url,
-            headers: stripHopByHop(entry.headers),
+            headers: appendForwardedFor(stripHopByHop(entry.headers), entry.req),
             agent: false,
         });
         let headersReceived = false;
@@ -263,6 +305,10 @@ function createRestartGate({
             failed = true;
             try { backendReq.destroy(); } catch (_) {}
             markBackendDown(state);
+            if (isHealthCheck(state, entry.url)) {
+                send503(entry, 'health check not held');
+                return;
+            }
             if (entry.retried) {
                 send503(entry, 'backend failed on retry');
                 return;
@@ -359,6 +405,10 @@ function createRestartGate({
         });
         req.once('error', () => { failed = true; });
         if (!state.backendUp) {
+            if (isHealthCheck(state, entry.url)) {
+                send503(entry, 'health check not held');
+                return;
+            }
             holdRequest(state, entry);
             return;
         }
@@ -379,7 +429,21 @@ function createRestartGate({
             connected = true;
             const lines = [`${req.method} ${req.url} HTTP/1.1`];
             const raw = req.rawHeaders || [];
-            for (let i = 0; i + 1 < raw.length; i += 2) lines.push(`${raw[i]}: ${raw[i + 1]}`);
+            let forwardedFor = null;
+            for (let i = 0; i + 1 < raw.length; i += 2) {
+                if (String(raw[i]).toLowerCase() === 'x-forwarded-for') {
+                    forwardedFor = raw[i + 1];
+                    continue;
+                }
+                lines.push(`${raw[i]}: ${raw[i + 1]}`);
+            }
+            const peer = req.socket?.remoteAddress;
+            if (peer) {
+                const clean = peer.startsWith('::ffff:') ? peer.slice('::ffff:'.length) : peer;
+                lines.push(`X-Forwarded-For: ${forwardedFor ? `${forwardedFor}, ${clean}` : clean}`);
+            } else if (forwardedFor) {
+                lines.push(`X-Forwarded-For: ${forwardedFor}`);
+            }
             backend.write(`${lines.join('\r\n')}\r\n\r\n`);
             if (head && head.length > 0) backend.write(head);
             socket.pipe(backend);
@@ -438,12 +502,16 @@ function createRestartGate({
 
 function routesFromConfig(config) {
     const gate = config.restartGate || {};
+    const apiEndpoint = config.server?.apiEndpoint || '/server';
+    const healthPrefix = apiEndpoint === '/' ? '' : apiEndpoint;
     const routes = [{
         name: 'api',
         publicPort: config.server.port,
         internalPort: gate.internalPort,
         host: config.server.listenHost || '127.0.0.1',
         publicHost: config.server.listenHost || '',
+        healthPath: `${healthPrefix}/health`,
+        readyPath: `${healthPrefix}/ready`,
     }];
     if (config.userFiles?.port) {
         routes.push({
@@ -452,6 +520,8 @@ function routesFromConfig(config) {
             internalPort: gate.userFilesInternalPort,
             host: config.userFiles.listenHost || '127.0.0.1',
             publicHost: config.userFiles.listenHost || '',
+            healthPath: null,
+            readyPath: null,
         });
     }
     if (config.sharePort) {
@@ -461,6 +531,8 @@ function routesFromConfig(config) {
             internalPort: gate.shareInternalPort,
             host: config.shareListenHost || '127.0.0.1',
             publicHost: config.shareListenHost || '',
+            healthPath: null,
+            readyPath: null,
         });
     }
     return routes;
