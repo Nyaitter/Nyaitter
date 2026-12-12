@@ -46,7 +46,7 @@ function isAgeHiddenPost(post, authorId, context) {
 function getPostAuthorId(post) {
 	const value = post?.userId ?? post?.user_id ?? post?.userid;
 	const id = Number(value);
-	return Number.isInteger(id) ? id : null;
+	return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 function getReplyToPostId(post) {
@@ -67,8 +67,9 @@ function getPostGroupId(post) {
 }
 
 function normalizeUserId(value) {
+	if (value == null || value === '') return null;
 	const id = Number(value);
-	return Number.isInteger(id) ? id : null;
+	return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 function buildAuthorBlockedViewerIds(authorsById, viewerId) {
@@ -180,6 +181,39 @@ async function getFollowRelationshipSnapshot(db, viewerId, authorIds) {
 }
 
 /**
+ * 候補投稿者に対するフォロー関係とミュートをまとめて取得する。
+ * 一括取得に対応するアダプターでは1回のDB操作で完了し、
+ * 非対応の場合は従来の2取得を並行して行う。
+ */
+async function getViewerRelationship(db, viewerId, authorIds) {
+	const normalizedViewerId = normalizeUserId(viewerId);
+	const ids = [...new Set((authorIds || [])
+		.map(normalizeUserId)
+		.filter((id) => id != null && id !== normalizedViewerId))];
+	if (normalizedViewerId == null || ids.length === 0) {
+		return { followingIds: new Set(), followerIds: new Set(), mutedIds: new Set() };
+	}
+	if (typeof db.getViewerRelationshipSnapshot === 'function') {
+		try {
+			const snapshot = await db.getViewerRelationshipSnapshot(normalizedViewerId, ids);
+			return {
+				...normalizeFollowRelationshipSnapshot(snapshot),
+				mutedIds: new Set((snapshot?.mutedIds ?? snapshot?.muted_ids ?? [])
+					.map(normalizeUserId)
+					.filter((id) => id != null)),
+			};
+		} catch (error) {
+			console.warn('[postVisibility] batch viewer relationship fallback:', error.message);
+		}
+	}
+	const [followSnapshot, mutedIds] = await Promise.all([
+		getFollowRelationshipSnapshot(db, normalizedViewerId, ids),
+		findMutedTargetIds(db, normalizedViewerId, ids).catch(() => new Set()),
+	]);
+	return { ...followSnapshot, mutedIds };
+}
+
+/**
  * ページに含まれる投稿の可視性判定に必要なデータを一括取得する。
  * ブロックは閲覧者と投稿者の正規化済みblock配列だけで判定し、相互フォローは
  * 候補投稿者に限定した関係スナップショットで判定するため、投稿件数に比例した
@@ -232,13 +266,13 @@ async function createPostVisibilityContext(
 	const missingParentIds = replyToPostIds.filter((id) => !existingPostsById.has(id));
 
 	const hasGroupPosts = values.some((post) => Boolean(getPostGroupId(post)));
-	const [viewer, followSnapshot, fetchedParents, activeGroupIds, viewerMutedIds] = await Promise.all([
+	const [viewer, viewerRelationship, fetchedParents, activeGroupIds] = await Promise.all([
 		canReuseKnownViewer
 			? knownViewer
 			: normalizedViewerId != null && typeof db.getUserById === 'function'
 				? db.getUserById(normalizedViewerId).then((user) => user || knownViewer || null)
 				: knownViewer || null,
-		getFollowRelationshipSnapshot(db, normalizedViewerId, authorIds),
+		getViewerRelationship(db, normalizedViewerId, authorIds),
 		missingParentIds.length > 0 && typeof db.getPostsByIds === 'function'
 			? db.getPostsByIds(missingParentIds).catch((err) => {
 				console.warn('[postVisibility] batch parent posts fallback:', err.message);
@@ -252,10 +286,6 @@ async function createPostVisibilityContext(
 					console.warn('[postVisibility] group membership fallback:', err.message);
 					return new Set();
 				})
-			: new Set(),
-		// ミュート判定は候補著者に限定してアダプタ側で絞る。
-		normalizedViewerId != null
-			? findMutedTargetIds(db, normalizedViewerId, authorIds).catch(() => new Set())
 			: new Set(),
 	]);
 
@@ -278,10 +308,10 @@ async function createPostVisibilityContext(
 		viewer,
 		authorsById: resolvedAuthorsById,
 		viewerBlockedIds: new Set(normalizeBlockList(viewer?.block, viewer?.id)),
-		viewerMutedIds,
+		viewerMutedIds: viewerRelationship.mutedIds,
 		authorBlockedViewerIds: buildAuthorBlockedViewerIds(resolvedAuthorsById, normalizedViewerId),
-		followingIds: followSnapshot.followingIds,
-		followerIds: followSnapshot.followerIds,
+		followingIds: viewerRelationship.followingIds,
+		followerIds: viewerRelationship.followerIds,
 		relationshipAuthorIds: new Set(authorIds.filter((id) => id !== normalizedViewerId)),
 		replyToAuthorIdsByReplyId,
 		activeGroupIds,
@@ -337,8 +367,8 @@ async function extendPostVisibilityContext(
 	}
 	const missingParentIds = replyToPostIds.filter((id) => !mergedReplyToAuthorIds.has(id));
 
-	const [additionalRelationships, fetchedParents, additionalMutedIds] = await Promise.all([
-		getFollowRelationshipSnapshot(
+	const [additionalRelationships, fetchedParents] = await Promise.all([
+		getViewerRelationship(
 			db,
 			normalizedViewerId,
 			missingRelationshipAuthorIds,
@@ -349,9 +379,6 @@ async function extendPostVisibilityContext(
 				return [];
 			})
 			: [],
-		normalizedViewerId != null
-			? findMutedTargetIds(db, normalizedViewerId, missingRelationshipAuthorIds).catch(() => new Set())
-			: new Set(),
 	]);
 
 	for (const authorId of missingRelationshipAuthorIds) knownRelationshipAuthorIds.add(authorId);
@@ -384,7 +411,7 @@ async function extendPostVisibilityContext(
 		),
 		viewerMutedIds: new Set([
 			...(visibilityContext.viewerMutedIds || []),
-			...additionalMutedIds,
+			...additionalRelationships.mutedIds,
 		]),
 		authorBlockedViewerIds: buildAuthorBlockedViewerIds(mergedAuthorsById, normalizedViewerId),
 		followingIds: new Set([
@@ -667,12 +694,9 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 				const originalAuthorIds = [...new Set(originals
 					.map((post) => getPostAuthorId(post))
 					.filter((id) => id != null))];
-				const snapshot = await getFollowRelationshipSnapshot(db, context.viewerId, originalAuthorIds);
+				const snapshot = await getViewerRelationship(db, context.viewerId, originalAuthorIds);
 				repostFollowingIds = snapshot.followingIds;
-				if (context.viewerId != null) {
-					repostMutedAuthorIds = await findMutedTargetIds(db, context.viewerId, originalAuthorIds)
-						.catch(() => new Set());
-				}
+				repostMutedAuthorIds = snapshot.mutedIds;
 				for (const original of originals) {
 					repostAuthorByPostId.set(Number(original.id), originalAuthors.get(getPostAuthorId(original)) || null);
 				}
@@ -719,6 +743,7 @@ module.exports = {
 	extendPostVisibilityContext,
 	mergePostVisibilityContexts,
 	getFollowRelationshipSnapshot,
+	getViewerRelationship,
 	getPostAuthorId,
 	getReplyToPostId,
 	getRepostToPostId,

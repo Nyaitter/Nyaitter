@@ -20,6 +20,7 @@ const {
 	validateAttachmentReferences,
 } = require('../utils/attachments');
 const { getPublicUrl, getFrontendUrl, isShareRequest } = require('../utils/nyaitterAddress');
+const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
 	createPostVisibilityContext,
@@ -77,6 +78,19 @@ const TRENDING_HASHTAGS_MAX_ENTRIES = 200;
 const TRENDING_POSTS_MAX_ENTRIES = 100;
 // 一括取得は他の一括系と同じく1回あたりの件数に上限を持つ。
 const MAX_BULK_POST_IDS = 1000;
+
+// 不正な返信制限を全員許可へ落とさない。未指定は undefined のまま返す。
+const REPLY_CONTROL_VALUES = new Map([
+	['everyone', 'everyone'],
+	['following', 'following'],
+	['mentioned', 'mentioned'],
+	['following_or_mentioned', 'following'],
+	['mentioned_only', 'mentioned'],
+]);
+function normalizeReplyControlInput(value) {
+	if (value === undefined || value === null) return undefined;
+	return REPLY_CONTROL_VALUES.get(value) ?? null;
+}
 
 const { collectUnique } = require('../utils/boundedUniqueList');
 
@@ -716,7 +730,11 @@ router.post({
 	} = req.body || {};
 	const normalizedReplyTo = reply_to ?? replyTo ?? reply_id ?? null;
 	const normalizedRepostTo = repost_to ?? repostTo ?? repost_id ?? null;
-	const normalizedReplyControl = reply_control ?? replyControl ?? 'everyone';
+	const replyControlInput = normalizeReplyControlInput(reply_control ?? replyControl);
+	if (replyControlInput === null) {
+		return res.status(400).json({ error: '返信制限の指定が正しくありません' });
+	}
+	const normalizedReplyControl = replyControlInput ?? 'everyone';
 	const hasContent = typeof content === 'string' && content.trim().length > 0;
 	const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 	const isSimpleRepost = (content === null || content === undefined || content === '') && normalizedRepostTo;
@@ -1516,7 +1534,7 @@ router.get({
 			ancestorPosts = [];
 			let currentParentId = root.replyTo ?? root.reply_id ?? root.reply_to;
 			const visitedParentIds = new Set([postId]);
-			while (currentParentId != null) {
+			while (currentParentId != null && ancestorPosts.length < 50) {
 				const numParentId = Number(currentParentId);
 				if (!Number.isInteger(numParentId) || numParentId <= 0 || visitedParentIds.has(numParentId)) {
 					break;
@@ -2150,8 +2168,49 @@ router.get({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		const reposts = await db.getRepostsOfPost(postId, limit, offset);
-		res.json({ reposts });
+		// 鍵アカウント・検索除外・ブロック関係のリポストは、そのリポストを
+		// 見られない人へ一覧でも出さない。offset は表示可能な分を基準に数える。
+		const CHUNK_SIZE = 100;
+		const MAX_SCAN = 5000;
+		const collected = [];
+		let skipRemaining = offset;
+		let scanned = 0;
+		let sourceOffset = 0;
+		let sourceDone = false;
+		while (collected.length < limit && !sourceDone) {
+			if (scanned >= MAX_SCAN) break;
+			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit - collected.length);
+			const chunk = await db.getRepostsOfPost(postId, want, sourceOffset);
+			const rows = Array.isArray(chunk) ? chunk : [];
+			sourceOffset += rows.length;
+			if (rows.length < want) sourceDone = true;
+			if (rows.length === 0) break;
+			scanned += rows.length;
+			const reposterIds = rows.map((row) => Number(row.id ?? row.user_id));
+			const [users, blockedIds, snapshot] = await Promise.all([
+				db.getUsersByIds(reposterIds),
+				currentUserId ? findBlockedTargetIds(db, currentUserId, reposterIds) : new Set(),
+				getFollowRelationshipSnapshot(db, currentUserId, reposterIds),
+			]);
+			const usersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
+			for (const row of rows) {
+				const reposterId = Number(row.id ?? row.user_id);
+				const reposter = usersById.get(reposterId);
+				if (!reposter || blockedIds.has(reposterId)) continue;
+				if (reposterId !== currentUserId) {
+					const mutual = snapshot.followingIds.has(reposterId) && snapshot.followerIds.has(reposterId);
+					if (reposter.settings?.lock && !mutual) continue;
+					if (reposter.shadow && !snapshot.followingIds.has(reposterId)) continue;
+				}
+				if (skipRemaining > 0) {
+					skipRemaining -= 1;
+					continue;
+				}
+				collected.push(row);
+				if (collected.length >= limit) break;
+			}
+		}
+		res.json({ reposts: collected });
 	} catch (err) {
 		console.error('[posts] reposts list error:', err);
 		res.status(500).json({ error: 'リポスト一覧の取得に失敗しました' });
@@ -2365,12 +2424,10 @@ router.put({
 		}
 	}
 
-	const rawReplyControl = reply_control ?? replyControl;
-	const normalizedReplyControl = rawReplyControl !== undefined
-		? (['everyone', 'following', 'mentioned', 'following_or_mentioned', 'mentioned_only'].includes(rawReplyControl)
-			? (rawReplyControl === 'following_or_mentioned' ? 'following' : (rawReplyControl === 'mentioned_only' ? 'mentioned' : rawReplyControl))
-			: 'everyone')
-		: undefined;
+	const normalizedReplyControl = normalizeReplyControlInput(reply_control ?? replyControl);
+	if (normalizedReplyControl === null) {
+		return res.status(400).json({ error: '返信制限の指定が正しくありません' });
+	}
 
 	const queue = req.app.locals.postActionQueue;
 	if (!queue) {

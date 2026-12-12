@@ -425,7 +425,7 @@ async function processCreatePostAction(context, payload) {
         // getPostAncestors 非対応時は、返信先を1つずつ辿って祖先を求める。
         let currentAncestor = replyTarget;
         const visited = new Set([Number(replyTarget.id)]);
-        while (currentAncestor && (currentAncestor.replyTo || currentAncestor.reply_to)) {
+        while (currentAncestor && visited.size <= 20 && (currentAncestor.replyTo || currentAncestor.reply_to)) {
           const nextParentId = Number(currentAncestor.replyTo || currentAncestor.reply_to);
           if (!Number.isInteger(nextParentId) || visited.has(nextParentId)) break;
           visited.add(nextParentId);
@@ -790,7 +790,11 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   const normalizedContent = content.trim();
   const viewContent = extractViewContent(normalizedContent);
 
-  let finalAttachments = null;
+  // 指定されていない項目は保存済みの値を保つ。本文だけの編集で
+  // マスク・鍵・添付が外れて公開範囲が広がらないようにする。
+  let finalAttachments = attachments === undefined
+    ? (Array.isArray(post.attachments) ? post.attachments : null)
+    : [];
   if (Array.isArray(attachments) && attachments.length > 0) {
     const existingPollIds = new Set(
       (Array.isArray(post.attachments) ? post.attachments : [])
@@ -842,10 +846,12 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     tagsGeneratedAt: keywordsDeferred ? null : new Date().toISOString(),
     extractionVersion: keywordsDeferred ? 0 : EXTRACTION_VERSION,
     attachments: finalAttachments,
-    mask: !!mask,
-    mask_reason: mask ? normalizeMaskReason(mask_reason ?? maskReason) : null,
+    mask: mask === undefined ? Boolean(post.mask) : Boolean(mask),
+    mask_reason: (mask === undefined ? Boolean(post.mask) : Boolean(mask))
+      ? normalizeMaskReason(mask_reason ?? maskReason ?? post.mask_reason ?? post.maskReason)
+      : null,
     language: null,
-    lock: !!lock,
+    lock: lock === undefined ? Boolean(post.lock) : Boolean(lock),
   };
 
   const isReply = Boolean(post.replyTo != null || post.reply_to != null);
@@ -941,8 +947,8 @@ function buildEditDedupeKey({ postId, userId, content, mask, mask_reason, maskRe
     Number(postId),
     Number(userId),
     replyControl === undefined ? 'u' : String(replyControl),
-    mask ? 1 : 0,
-    lock ? 1 : 0,
+    mask === undefined ? 'u' : (mask ? 1 : 0),
+    lock === undefined ? 'u' : (lock ? 1 : 0),
     mask ? (normalizeMaskReason(mask_reason ?? maskReason) || '') : '',
     content,
   ].join('\u0000');
@@ -968,7 +974,8 @@ async function processEditPostAction(context, payload) {
     }
     validateAttachmentReferences(payload.attachments, Number(user.id));
   }
-  if (hasAttachments) return runEditPostAction(context, payload);
+  // 添付の明示指定（空配列での全削除を含む）は集約の対象にしない。
+  if (payload.attachments !== undefined) return runEditPostAction(context, payload);
 
   const dedupeKey = buildEditDedupeKey(payload);
   if (!dedupeKey) return runEditPostAction(context, payload);
