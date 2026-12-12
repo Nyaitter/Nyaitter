@@ -1,12 +1,5 @@
 const express = require('express');
 const crypto = require('crypto');
-const {
-  generateVerificationCode,
-  verifyPendingCode,
-  consumeVerificationCode,
-} = require('../utils/scratchVerifier');
-
-const { verifyScratchAccount } = require('../utils/scratchAccountVerifier');
 const { readResponseJson } = require('../utils/boundedResponse');
 const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
@@ -579,6 +572,7 @@ router.post({
 }, async (req, res) => {
   try {
     const data = await authService.initiate('scratch', req, {
+      username: req.body?.username,
       turnstile_token: req.body?.turnstile_token,
     }, {
       config,
@@ -598,6 +592,7 @@ router.post({
   const db = getDbAdapter(req);
   try {
     const { user } = await authService.verifyAndResolveUser('scratch', req, {
+      username: req.body?.username,
       code: req.body?.code,
       session_token: req.body?.session_token,
       turnstile_token: req.body?.turnstile_token,
