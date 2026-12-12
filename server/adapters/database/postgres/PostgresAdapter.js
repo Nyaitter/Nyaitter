@@ -8813,6 +8813,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			 WHERE group_id IS NULL
 			   AND NOT COALESCE(lock, false)
 			   AND NOT COALESCE(mask, false)
+			   AND COALESCE(age_rating, 0) <= 0
 			   AND scheduled_at IS NULL
 			   AND NOT EXISTS (
 				 SELECT 1 FROM users

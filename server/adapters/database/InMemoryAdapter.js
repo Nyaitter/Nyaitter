@@ -6964,6 +6964,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
 			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			if (Number(post.age_rating ?? post.ageRating ?? 0) > 0) continue;
 			const author = this.users.get(Number(post.userId ?? post.user_id));
 			if (author?.shadow || author?.settings?.lock) continue;
 			const createdAtTime = new Date(post.createdAt || post.created_at || 0).getTime();
