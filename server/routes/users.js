@@ -1408,7 +1408,9 @@ router.get({
 				hasMore = true;
 				break;
 			}
-			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned);
+			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
+			// シリアライズまで走る。
+			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit + 1 - collected.length);
 			let chunkIds;
 			if (sourceList) {
 				chunkIds = sourceList.slice(sourceOffset, sourceOffset + want);

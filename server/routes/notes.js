@@ -212,6 +212,7 @@ router.get({
       const rawList = Array.isArray(rawNotes) ? rawNotes : [];
       rawOffset += rawList.length;
       if (rawList.length < NOTES_PAGE_CHUNK) sourceExhausted = true;
+      await notesService.primeReadCache(db,readCache,req.user.id,rawList,[postId]);
       const readable = await Promise.all(rawList.map((note) => notesService.canRead(db,note,req.user.id,post,readCache)));
       const visible = rawList.filter((note, index) => readable[index]);
       let idx = 0;
@@ -278,6 +279,9 @@ router.post({
     ]);
     const postsById = new Map((Array.isArray(posts) ? posts : []).filter(Boolean).map((post) => [Number(post.id), post]));
     const readCache = notesService.createReadCache();
+    if (notesMap) {
+      await notesService.primeReadCache(db,readCache,req.user.id,[...notesMap.values()].flat());
+    }
     const results = await Promise.all(postIds.map(async (postId) => {
       const post = postsById.get(Number(postId));
       if (!post || !await canViewPost(db, post, req.user.id)) {
@@ -287,6 +291,7 @@ router.post({
       const notes = notesMap
         ? (notesMap.get(Number(postId)) || []).slice(0, 100)
         : await db.listNotesByPost(postId, req.user.id);
+      await notesService.primeReadCache(db,readCache,req.user.id,notes,[postId]);
       const readable = await Promise.all(notes.map((note) => notesService.canRead(db, note, req.user.id, post, readCache)));
       const filtered = [];
       notes.forEach((note, index) => {

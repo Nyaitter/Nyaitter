@@ -242,6 +242,31 @@ test('canRead: リクエスト共有キャッシュでも判定が一致し、�
   assert.ok((counts.get('getUserById:1') || 0) < plainUserFetches);
 });
 
+test('canRead: 事前投入した評価とブロック関係で個別取得を繰り返さない', async () => {
+  const { db, post, notes } = makeCanReadDb();
+  let ratingFetches = 0;
+  let blockListFetches = 0;
+  const origRatings = db.getRatingsSummary;
+  const origUsersByIds = db.getUsersByIds;
+  db.getRatingsSummary = async (...args) => { ratingFetches += 1; return origRatings(...args); };
+  db.getUsersByIds = async (ids) => { blockListFetches += 1; return origUsersByIds(ids); };
+  // 閲覧者2は lim と rej を評価済み。取得済みノートの myRating にその値が入る。
+  const fetched = Object.values(notes).map((note) => ({
+    ...note,
+    myRating: (note.id === 2 || note.id === 4) ? true : null,
+  }));
+  const cache = notesService.createReadCache();
+  await notesService.primeReadCache(db, cache, 2, fetched);
+  // ブロック関係は著者分をまとめて1回だけ取る。
+  assert.equal(blockListFetches, 1);
+  const primed = [];
+  for (const note of fetched) primed.push(await notesService.canRead(db, note, 2, post, cache));
+  assert.equal(ratingFetches, 0);
+  const plain = [];
+  for (const note of Object.values(notes)) plain.push(await notesService.canRead(db, note, 2, post));
+  assert.deepEqual(primed, plain);
+});
+
 test('統合: 公開・却下の reputation イベントは trust ディメンションに一本化される', async () => {
   const helpfulVotes = [
     { userId: 1, helpful: true, castAt: '2026-01-02T00:00:00.000Z' },
