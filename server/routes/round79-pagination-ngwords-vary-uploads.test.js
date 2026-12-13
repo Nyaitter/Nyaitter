@@ -58,7 +58,8 @@ test('負の limit / offset は既定値として扱われ、深い offset の�
   const negative = await fetch(`${base}/notifications?limit=-2&offset=-3abc`, { headers: { cookie } });
   assert.equal(negative.status, 200);
   assert.equal((await negative.json()).notifications.length, 3);
-  assert.deepEqual(seen, [[50, 0]]);
+  // 通知一覧は続きの有無を見るため既定の50件に番兵1件を足して取得する。
+  assert.deepEqual(seen, [[51, 0]]);
 
   const deep = await fetch(`${base}/notifications?offset=10001abc`, { headers: { cookie } });
   assert.equal(deep.status, 400);

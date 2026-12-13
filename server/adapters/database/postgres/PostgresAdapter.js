@@ -30,9 +30,7 @@ const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 const { buildTrendingTags } = require('../../../utils/trendingTags');
 const RoaringBitmap = require('../../../utils/roaringBitmap');
-const HyperLogLog = require('../../../utils/hyperLogLog');
 const RECENT_VIEWS_MAX = 1000;
-const VIEW_SAMPLE_SCALE = 100;
 const { isHashtagQuery, searchHashtagsInRows } = require('../../../utils/hashtagSearch');
 
 // アーカイブに失敗したポストを再試行対象から外す時間。
@@ -911,6 +909,7 @@ function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) 
 }
 
 class PostgresAdapter extends DatabaseAdapter {
+	supportsNotificationCursor = true;
 	async createModLog(input) {
 		const m = require('../modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		const inserted = await this.pool.query('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING RETURNING id', [row.id,row.createdAt,row.actorType,row.actorId,row.action,row.targetType,row.targetId,row.result]);
@@ -2271,6 +2270,43 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは読まない。
+	async getForyouRelevanceProfile(userId) {
+		const id = Number(userId);
+		if (!Number.isSafeInteger(id) || id <= 0) {
+			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
+		}
+		const [followResult, affinityResult, genreAffinityResult, blockResult] = await Promise.all([
+			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
+			this.pool.query(
+				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			),
+			this.pool.query(
+				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			).catch(() => ({ rows: [] })),
+			this.pool.query(
+				'SELECT block FROM users WHERE id = $1 LIMIT 1',
+				[id],
+			).catch(() => ({ rows: [] })),
+		]);
+		return {
+			follows: (followResult.rows || []).map((row) => Number(row.following_id)),
+			affinities: (affinityResult.rows || []).map((row) => ({
+				keyword: row.keyword,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})),
+			genreAffinities: (genreAffinityResult.rows || []).map((row) => ({
+				genre: row.genre,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})),
+			blockedAuthors: normalizeBlockList(blockResult.rows?.[0]?.block, id),
+		};
+	}
+
 	async getUserStatus(userId) {
 		const { rows } = await this.pool.query(
 			'SELECT shadow FROM users WHERE id = $1',
@@ -3319,8 +3355,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			   app_name = EXCLUDED.app_name,
 			   app_icon_url = EXCLUDED.app_icon_url,
 			   scopes = EXCLUDED.scopes,
-			   access_token_id = COALESCE(EXCLUDED.access_token_id, authorized_apps.access_token_id),
-			   access_token_hash = COALESCE(EXCLUDED.access_token_hash, authorized_apps.access_token_hash),
+			   access_token_id = EXCLUDED.access_token_id,
+			   access_token_hash = EXCLUDED.access_token_hash,
 			   updated_at = EXCLUDED.updated_at
 			 RETURNING *`,
 			[Number(userId), String(appId), String(appTokenHash), String(appName), appIconUrl ? String(appIconUrl) : null, scopesJson, accessTokenId, accessTokenHash, now],
@@ -5667,15 +5703,18 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		return this._withTransaction(async (client) => {
 			const { rows: sketchRows } = await client.query(
-				'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = $1',
+				'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = $1',
 				[id],
 			);
 			const sketch = sketchRows[0] || null;
+			const viewCount = sketch?.view_bitmap
+				? RoaringBitmap.deserialize(sketch.view_bitmap).cardinality()
+				: 0;
 			const reactionCount = sketch?.reaction_bitmap
 				? RoaringBitmap.deserialize(sketch.reaction_bitmap).cardinality()
 				: 0;
-			const detailCount = sketch?.detail_hll
-				? Math.round(HyperLogLog.deserialize(sketch.detail_hll).estimate())
+			const detailCount = sketch?.detail_bitmap
+				? RoaringBitmap.deserialize(sketch.detail_bitmap).cardinality()
 				: 0;
 			const { rows } = await client.query(
 				`UPDATE posts
@@ -5683,11 +5722,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
 				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1),
-				     impression_reaction_count = $2,
-				     impression_detail_count = $3
+				     impression_view_count = $2,
+				     impression_reaction_count = $3,
+				     impression_detail_count = $4
 				 WHERE id = $1
 				 RETURNING *`,
-				[id, reactionCount, detailCount],
+				[id, viewCount, reactionCount, detailCount],
 			);
 			const post = normalizePostRow(rows[0] || null);
 			if (post) {
@@ -6208,6 +6248,43 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { posts, hasMore: posts.length === limit };
 	}
 
+	// タイムライン候補の段階で除く著者（閲覧者がブロック／ミュートした相手）。
+	// 下流の可視性判定でも必ず落ちるため、候補から除いても表示は変わらない。
+	// getRecommendedPostIds と同じく 300 件で有界化し、60 秒キャッシュする。
+	async _getTimelineExcludedAuthorIds(validViewerId) {
+		if (validViewerId == null) return new Set();
+		if (!this._blockCache) this._blockCache = new Map();
+		if (!this._muteCache) this._muteCache = new Map();
+		const now = Date.now();
+		const cachedBlock = this._blockCache.get(validViewerId);
+		const cachedMute = this._muteCache.get(validViewerId);
+		let blockedAuthors = cachedBlock && cachedBlock.expiresAt > now
+			? cachedBlock.blocks
+			: null;
+		let mutedAuthors = cachedMute && cachedMute.expiresAt > now
+			? cachedMute.mutes
+			: null;
+		if (blockedAuthors == null || mutedAuthors == null) {
+			const [viewer, muteIds] = await Promise.all([
+				blockedAuthors == null ? this.getUserById(validViewerId).catch(() => null) : Promise.resolve(null),
+				mutedAuthors == null ? this.getMuteIds(validViewerId).catch(() => []) : Promise.resolve([]),
+			]);
+			if (blockedAuthors == null) {
+				blockedAuthors = new Set(Array.isArray(viewer?.block) ? viewer.block.map(Number).filter(Number.isInteger) : []);
+				if (this._blockCache.size >= 2000) this._blockCache.clear();
+				this._blockCache.set(validViewerId, { blocks: blockedAuthors, expiresAt: Date.now() + 60000 });
+			}
+			if (mutedAuthors == null) {
+				mutedAuthors = new Set((muteIds || []).map(Number).filter(Number.isInteger));
+				if (this._muteCache.size >= 2000) this._muteCache.clear();
+				this._muteCache.set(validViewerId, { mutes: mutedAuthors, expiresAt: Date.now() + 60000 });
+			}
+		}
+		return new Set([...blockedAuthors, ...mutedAuthors]
+			.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== validViewerId)
+			.slice(0, 300));
+	}
+
 	async getTimelinePostIds({ tab = 'foryou', followIds = [], viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
@@ -6221,6 +6298,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			: null;
 		const parsedViewerId = Number(viewerId);
 		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		const excludedAuthorIds = await this._getTimelineExcludedAuthorIds(validViewerId);
+		const exclusionSql = excludedAuthorIds.size > 0
+			? ` AND user_id NOT IN (${[...excludedAuthorIds].join(',')})`
+			: '';
 		const authorSelect = `u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow`;
 		const outerSelect = validViewerId == null
 			? `${postRowColumns('p')}, ${authorSelect}`
@@ -6268,6 +6349,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				authorIds = authorRows.map((row) => Number(row.author_id));
 			} else {
 				authorIds = [...new Set((followIds || []).map(Number).filter(Number.isSafeInteger))];
+			}
+			if (excludedAuthorIds.size > 0) {
+				authorIds = authorIds.filter((id) => !excludedAuthorIds.has(Number(id)));
 			}
 			if (authorIds.length === 0) return { ids: [], posts: [], has_more: false, next_cursor: null };
 
@@ -6506,7 +6590,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					: 'group_id IS NULL AND reply_to IS NULL';
 				query = wrapTopIds(fillPaging(`
 					SELECT id, created_at FROM posts
-					WHERE ${condition} ${pagingCondition}
+					WHERE ${condition} ${pagingCondition}${exclusionSql}
 					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
 				`, 0));
 				values = [...pagingValues, ...(offsetClause ? [pageOffset] : [])];
@@ -6515,14 +6599,14 @@ class PostgresAdapter extends DatabaseAdapter {
 				// どちらも必要な件数だけを索引で拾える形に閉じる。
 				query = wrapTopIds(fillPaging(`
 					(SELECT id, created_at FROM posts
-					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}
+					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}${exclusionSql}
 					 ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit})
 					UNION ALL
 					(SELECT p.id, p.created_at
 					 FROM group_memberships gm
 					 JOIN LATERAL (
 						SELECT id, created_at FROM posts
-						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}
+						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}${exclusionSql}
 						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
 					 ) p ON TRUE
 					 WHERE gm.user_id = $1 AND gm.status = 'active')
@@ -9426,20 +9510,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (!['view', 'reaction', 'detail'].includes(kind)
 			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
-		if (kind === 'view') {
-			const { rows } = await this.pool.query(
-				`UPDATE posts SET impression_view_count = impression_view_count + $2
-				 WHERE id = ANY($1::int[])
-				 RETURNING id`,
-				[ids, VIEW_SAMPLE_SCALE],
-			);
-			const recorded = rows.map((row) => Number(row.id));
-			for (const id of recorded) {
-				this._getPostMetricsCache()?.delete(id);
-				this._getPostCache()?.delete(id);
-			}
-			return recorded;
-		}
 		const recorded = await this._withTransaction(async (client) => {
 			const done = [];
 			for (const postId of ids) {
@@ -9449,33 +9519,35 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				if (postRows.length === 0) continue;
 				const { rows: sketchRows } = await client.query(
-					'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = $1 FOR UPDATE',
+					'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = $1 FOR UPDATE',
 					[postId],
 				);
 				const sketch = sketchRows[0] || null;
-				const bitmap = sketch?.reaction_bitmap
+				const view = sketch?.view_bitmap
+					? RoaringBitmap.deserialize(sketch.view_bitmap)
+					: new RoaringBitmap();
+				const reaction = sketch?.reaction_bitmap
 					? RoaringBitmap.deserialize(sketch.reaction_bitmap)
 					: new RoaringBitmap();
-				const hll = sketch?.detail_hll
-					? HyperLogLog.deserialize(sketch.detail_hll)
-					: new HyperLogLog();
-				if (kind === 'reaction') bitmap.add(viewerId);
-				else hll.add(viewerId);
-				const reactionCount = bitmap.cardinality();
-				const detailCount = Math.round(hll.estimate());
+				const detail = sketch?.detail_bitmap
+					? RoaringBitmap.deserialize(sketch.detail_bitmap)
+					: new RoaringBitmap();
+				const bitmapByKind = { view, reaction, detail };
+				bitmapByKind[kind].add(viewerId);
 				await client.query(
 					`UPDATE posts
-					 SET impression_reaction_count = $2, impression_detail_count = $3
+					 SET impression_view_count = $2, impression_reaction_count = $3, impression_detail_count = $4
 					 WHERE id = $1`,
-					[postId, reactionCount, detailCount],
+					[postId, view.cardinality(), reaction.cardinality(), detail.cardinality()],
 				);
 				await client.query(
-					`INSERT INTO post_impression_sketches (post_id, reaction_bitmap, detail_hll)
-					 VALUES ($1, $2, $3)
+					`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
+					 VALUES ($1, $2, $3, $4)
 					 ON CONFLICT (post_id) DO UPDATE
-					 SET reaction_bitmap = EXCLUDED.reaction_bitmap,
-					     detail_hll = EXCLUDED.detail_hll`,
-					[postId, bitmap.serialize(), hll.serialize()],
+					 SET view_bitmap = EXCLUDED.view_bitmap,
+					     reaction_bitmap = EXCLUDED.reaction_bitmap,
+					     detail_bitmap = EXCLUDED.detail_bitmap`,
+					[postId, view.serialize(), reaction.serialize(), detail.serialize()],
 				);
 				done.push(postId);
 			}
@@ -11102,7 +11174,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getDmUnlockState(userId, sessionHash) {
 		const { rows } = await this.pool.query(
-			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version, reauth_expires_at
+			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version
 			 FROM dm_e2e_session_state WHERE user_id = $1 AND session_hash = $2`,
 			[Number(userId), String(sessionHash)],
 		);
@@ -11113,7 +11185,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			pending_verifier: rows[0].pending_verifier ? String(rows[0].pending_verifier) : null,
 			pending_expires_at: rows[0].pending_expires_at ? new Date(rows[0].pending_expires_at).toISOString() : null,
 			proved_version: Number(rows[0].proved_version || 0),
-			reauth_expires_at: rows[0].reauth_expires_at ? new Date(rows[0].reauth_expires_at).toISOString() : null,
 		};
 	}
 
@@ -11188,21 +11259,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			[Number(userId), String(sessionHash), Number(version)],
 		);
 	}
-
-	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
-		await this.pool.query(
-			`INSERT INTO dm_e2e_session_state (user_id, session_hash, reauth_expires_at)
-			 VALUES ($1, $2, $3)
-			 ON CONFLICT (user_id, session_hash) DO UPDATE SET
-				reauth_expires_at = EXCLUDED.reauth_expires_at,
-				updated_at = NOW()`,
-			[Number(userId), String(sessionHash), expiresAt],
-		);
-	}
-
-
-
-
 
 	async getDmConversationKeyState(dmId, userId) {
 		const { rows } = await this.pool.query(
@@ -11891,7 +11947,22 @@ class PostgresAdapter extends DatabaseAdapter {
 			where += ` AND (n.from_user_id = ANY($${idsParam})
 				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(n.actors) AS a(v) WHERE a.v = ANY($${values.length})))`;
 		}
-		values.push(safeLimit, safeOffset);
+		const cursor = filters?.cursor;
+		let hasCursor = false;
+		if (cursor && Number.isInteger(Number(cursor.id)) && Number(cursor.id) > 0) {
+			const cursorCreatedAt = new Date(cursor.createdAt);
+			if (!Number.isNaN(cursorCreatedAt.getTime())) {
+				values.push(cursorCreatedAt.toISOString(), Number(cursor.id));
+				where += ` AND (n.created_at, n.id) < ($${values.length - 1}, $${values.length})`;
+				hasCursor = true;
+			}
+		}
+		const since = filters?.since ? new Date(filters.since) : null;
+		if (since && !Number.isNaN(since.getTime())) {
+			values.push(since.toISOString());
+			where += ` AND n.created_at > $${values.length}`;
+		}
+		values.push(safeLimit, hasCursor ? 0 : safeOffset);
 		// 取得範囲の ID を新しい順の索引走査で先に絞ってから、本体と
 		// 著者と対象ポストを結合する。見積もり次第では対象ユーザーの
 		// 通知を全て集めて並べ替える計画になり、取得範囲が浅くても

@@ -93,7 +93,7 @@ class EmailAuthProvider extends BaseAuthProvider {
     }
 
     const normalizedEmail = this.emailService.normalizeEmail(email);
-    const result = this.emailService.verifyCode(normalizedEmail, code, { consume: false, sessionToken: payload.session_token });
+    const result = this.emailService.verifyCode(normalizedEmail, code, { consume: true, sessionToken: payload.session_token });
     if (!result.success) {
       const err = new Error(result.reason || '認証コードの検証に失敗しました。');
       err.status = 400;
@@ -119,11 +119,6 @@ class EmailAuthProvider extends BaseAuthProvider {
     if (authResult?.identity?.externalId) {
       this.emailService.consumeCode(authResult.identity.externalId);
     }
-  }
-
-  // メールアドレスはハイフンを落とさない。別アドレスと一致させてはならない。
-  normalizeDestination(value) {
-    return this.emailService.normalizeEmail(value);
   }
 
   async resolveUser(db, authResult, context = {}) {

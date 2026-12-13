@@ -2,7 +2,7 @@
 
 // 候補39・41・44〜47・62〜67の回帰テスト。
 // 決定の取り消し不可、承認の再利用、信頼IPの一覧・解除、ログアウトの巻き添え防止、
-// 再認証の宛先正規化とコード直列化、鍵素材保存の直列化、設定マージ競合、
+// 鍵素材保存の直列化、設定マージ競合、
 // グループ公開スペースの資格再確認を固定する。
 
 const assert = require('node:assert/strict');
@@ -12,10 +12,6 @@ const crypto = require('node:crypto');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const { defaultRegistry } = require('../services/auth/AuthProviderRegistry');
-const AuthService = require('../services/auth/AuthService');
-const EmailAuthProvider = require('../services/auth/providers/EmailAuthProvider');
-const WhatsAppAuthProvider = require('../services/auth/providers/WhatsAppAuthProvider');
-const AttenAuthProvider = require('../services/auth/providers/AttenAuthProvider');
 const { hashIp, hashApprovalPollToken } = require('../services/auth/LoginSecurityService');
 const { isAuthAttemptPath } = require('../middleware/rateLimit');
 const { setRememberedAccountsCookie } = require('../services/auth/RememberedAccountService');
@@ -339,58 +335,15 @@ test('復旧の完了時に所有者へ完了通知が届く', async () => {
   assert.equal(after[0].target?.value, `#account-recovery/${request.id}`);
 });
 
-test('再認証の宛先照合は方式ごとの正規化で行う', async () => {
-  const service = new AuthService({ config: {} });
-  const user = await makeUser('reauth_norm_user', 'victim-name@example.com');
-
-  // ハイフンを落とした別アドレスは一致させない。
-  await assert.rejects(
-    service.assertReauthProvider('email', user.id, db, { email: 'victimname@example.com' }),
-    (err) => err.code === 'reauth_destination_mismatch',
-  );
-  const provider = await service.assertReauthProvider('email', user.id, db, { email: 'victim-name@example.com' });
-  assert.equal(provider.name, 'email');
-
-  // 方式ごとの正規化そのものを確認する。
-  assert.equal(new EmailAuthProvider().normalizeDestination('Victim-Name@Example.com'), 'victim-name@example.com');
-  assert.equal(new WhatsAppAuthProvider().normalizeDestination('+81 90-1234-5678'), '+819012345678');
-  assert.equal(new AttenAuthProvider().normalizeDestination('@FooBar'), 'foobar');
-
-  // 電話番号は区切り文字の表記ゆれだけを吸収する。
-  const phoneUser = await makeUser('reauth_phone_user', null);
-  await db.linkAuthProvider(phoneUser.id, 'whatsapp', '+819012345678', {});
-  const stubRegistry = { getProvider: (name) => (name === 'whatsapp' ? new WhatsAppAuthProvider() : null) };
-  const phoneService = new AuthService({ registry: stubRegistry, config: {} });
-  const phoneProvider = await phoneService.assertReauthProvider('whatsapp', phoneUser.id, db, { phone: '+81 90-1234-5678' });
-  assert.equal(phoneProvider.name, 'whatsapp');
-});
-
-test('reauth経路は認証試行リミッターの対象になる', () => {
-  assert.equal(isAuthAttemptPath('/reauth/email/initiate'), true);
-  assert.equal(isAuthAttemptPath('/reauth/email/verify'), true);
-  assert.equal(isAuthAttemptPath('/reauth/email/other'), false);
+test('認証試行は認証試行リミッターの対象になる', () => {
   assert.equal(isAuthAttemptPath('/email/initiate'), true);
   assert.equal(isAuthAttemptPath('/email/verify'), true);
-});
-
-test('同じコードでの並行再認証は1回だけ成功する', async () => {
-  const user = await makeUser('reauth_race_user', 'reauth-race@example.com');
-  const token = await makeSession(user.id);
-  const results = await Promise.all([
-    call('POST', '/auth/reauth/email/verify', token, { email: 'reauth-race@example.com', code: '123456' }),
-    call('POST', '/auth/reauth/email/verify', token, { email: 'reauth-race@example.com', code: '123456' }),
-  ]);
-  const statuses = results.map((r) => r.status).sort();
-  assert.deepEqual(statuses, [200, 400]);
+  assert.equal(isAuthAttemptPath('/email/other'), false);
 });
 
 test('鍵素材の並行リセットは1回だけ成功する', async () => {
   const user = await makeUser('dmkey_race_user', 'dmkey-race@example.com');
   const token = await makeSession(user.id);
-  const initiated = await call('POST', '/auth/reauth/email/initiate', token, { email: 'dmkey-race@example.com' });
-  assert.equal(initiated.status, 200);
-  const verified = await call('POST', '/auth/reauth/email/verify', token, { email: 'dmkey-race@example.com', code: '123456' });
-  assert.equal(verified.status, 200);
   await issueDmAnswer(token);
 
   const results = await Promise.all([

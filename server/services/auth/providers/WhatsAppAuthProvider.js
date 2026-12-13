@@ -91,7 +91,7 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     }
 
     const normalizedPhone = this.codeService.normalizePhone(phone);
-    const result = this.codeService.verifyCode(normalizedPhone, code, { consume: false, sessionToken: payload.session_token });
+    const result = this.codeService.verifyCode(normalizedPhone, code, { consume: true, sessionToken: payload.session_token });
     if (!result.success) {
       const err = new Error(result.reason || '認証コードの検証に失敗しました。');
       err.status = 400;
@@ -117,12 +117,6 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     if (authResult?.identity?.externalId) {
       this.codeService.consumeCode(authResult.identity.externalId);
     }
-  }
-
-  // 電話番号は空白・ハイフン・括弧だけを落とす。国番号の表記ゆれは
-  // E.164 形式を必須とする発行時の検証で縛られている。
-  normalizeDestination(value) {
-    return this.codeService.normalizePhone(value);
   }
 
   async resolveUser(db, authResult, context = {}) {

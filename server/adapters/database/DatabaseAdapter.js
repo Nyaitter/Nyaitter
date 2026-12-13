@@ -7,6 +7,8 @@
  */
 
 class DatabaseAdapter {
+	// 通知の (created_at, id) カーソルに対応するアダプタだけ true にする。
+	supportsNotificationCursor = false;
 	async createModLog() { throw new Error('createModLog not implemented'); }
 	async searchModLogs() { throw new Error('searchModLogs not implemented'); }
 	async getHubEmojiSets(filters = {}) { throw new Error('getHubEmojiSets not implemented'); }
@@ -529,6 +531,17 @@ class DatabaseAdapter {
 		};
 	}
 
+	// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは使わない。
+	async getForyouRelevanceProfile(userId) {
+		const profile = await this.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
+		return {
+			follows: Array.isArray(profile?.follows) ? profile.follows : [],
+			affinities: Array.isArray(profile?.affinities) ? profile.affinities : [],
+			genreAffinities: Array.isArray(profile?.genreAffinities) ? profile.genreAffinities : [],
+			blockedAuthors: Array.isArray(profile?.blockedAuthors) ? profile.blockedAuthors : [],
+		};
+	}
+
 	async getProfilePostIds(params = {}) {
 		throw new Error('getProfilePostIds() must be implemented');
 	}
@@ -734,11 +747,6 @@ class DatabaseAdapter {
 		throw new Error('markDmProved() must be implemented');
 	}
 
-	// ログイン手段での再認証の期限をセッションに記録する。期限が null なら消す。
-	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
-		throw new Error('setDmReauthenticatedUntil() must be implemented');
-	}
-
 
 
 
@@ -850,6 +858,8 @@ class DatabaseAdapter {
 	}
 
 	
+	// filters には types / fromUserIds のほか、cursor { createdAt, id } と
+	// since（ISO 文字列）を渡せる。対応するアダプタだけが解釈する。
 	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 		throw new Error('getNotifications() must be implemented');
 	}

@@ -411,3 +411,27 @@ test('distributeTimeline は同じページの繰り返しでノート取得と�
   }
   assert.equal(listCalls, 1);
 });
+
+test('削除したノートは同じ投稿へ作り直せる（他人の作成クレームは残る）', async () => {
+  const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const postAuthor = await db.createUser({ name: 'r97-post-author' });
+  const first = await db.createUser({ name: 'r97-first' });
+  const second = await db.createUser({ name: 'r97-second' });
+  const post = await db.createPost({ userId: postAuthor.id, content: 'target' });
+  const note = await db.createNote({ postId: post.id, userId: first.id, content: 'one', status: 'limited' });
+  await db.createNote({ postId: post.id, userId: second.id, content: 'other', status: 'limited' });
+
+  assert.equal(await notesService.deleteNote(db, note, { retract: false }), true);
+  const again = await db.createNote({ postId: post.id, userId: first.id, content: 'two', status: 'limited' });
+  assert.ok(again?.id, '所有者の削除後は同じ投稿へ作り直せる');
+  await assert.rejects(
+    db.createNote({ postId: post.id, userId: second.id, content: 'three', status: 'limited' }),
+    (error) => error.statusCode === 409,
+    '他人の作成クレームは削除されない',
+  );
+
+  assert.equal(await notesService.deleteNote(db, again, { retract: true, adminId: postAuthor.id }), true);
+  const third = await db.createNote({ postId: post.id, userId: first.id, content: 'three', status: 'limited' });
+  assert.ok(third?.id, '管理者の削除後も同じ投稿へ作り直せる');
+});

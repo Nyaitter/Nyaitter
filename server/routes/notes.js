@@ -8,6 +8,10 @@ const { trustRank } = require('../utils/reputationPolicy');
 const { canViewPost } = require('../utils/postVisibility');
 const { collectUnique, MAX_SCAN } = require('../utils/boundedUniqueList');
 const config = require('../config');
+const { createRateLimiter } = require('../middleware/rateLimit');
+
+const noteCreateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const noteRateLimiter = createRateLimiter(config.rateLimit.postWrite);
 
 const router = api.createRouter({
   tag: 'notes',
@@ -108,7 +112,7 @@ router.post({
   path: '/posts/:postId/notes',
   summary: 'コミュニティノートの作成',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, noteCreateLimiter, async (req, res) => {
   const postId = safeParsePositiveInt(req.params.postId);
   if (!postId) {
     return res.status(400).json({ error: '無効な投稿IDです' });
@@ -351,7 +355,7 @@ router.post({
   path: '/notes/:noteId/ratings',
   summary: 'コミュニティノートの評価',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, noteRateLimiter, async (req, res) => {
   const noteId = safeParsePositiveInt(req.params.noteId);
   if (!noteId) {
     return res.status(400).json({ error: '無効なノートIDです' });

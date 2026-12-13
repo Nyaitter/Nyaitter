@@ -1439,15 +1439,11 @@ router.get({
 		const locked = configured
 			? (await dmKeyLockState(db, req.user.id, dmKeyProofSubject(req))).locked
 			: false;
-		const unlockState = await db.getDmUnlockState(req.user.id, dmKeyProofSubject(req));
-		const reauthenticated = Boolean(unlockState?.reauth_expires_at
-			&& new Date(unlockState.reauth_expires_at).getTime() > Date.now());
 		res.json({
 			user_id: req.user.id,
 			configured,
 			proved,
 			locked,
-			reauthenticated,
 			public_key: configured ? material.public_key : null,
 			wrapped_private_key: proved ? material.wrapped_private_key : null,
 			salt: proved ? material.salt : null,
@@ -1620,22 +1616,6 @@ async function saveDmKeyMaterial(req, res, mode) {
 		if (mode === 'change' && !existing?.wrapped_private_key) {
 			return res.status(404).json({ error: 'キーコードが設定されていません', configured: false });
 		}
-		if (mode !== 'change') {
-			// 初回設定とリセットは、証明済みか、ログイン手段での本人確認が
-			// 済んだセッションだけが行える。
-			const proved = await dmKeyActuallyProved(db, req);
-			if (!proved) {
-				const state = await db.getDmUnlockState(req.user.id, req.user.sessionTokenHash);
-				const reauthenticated = Boolean(state?.reauth_expires_at
-					&& new Date(state.reauth_expires_at).getTime() > Date.now());
-				if (!reauthenticated) {
-					return res.status(403).json({
-						error: '本人確認が必要です',
-						code: 'dm-key-reauth-required',
-					});
-				}
-			}
-		}
 		const verifier = await consumeDmKeyAnswer(db, req);
 		if (!verifier) return res.status(400).json({ error: 'challenge answer is required' });
 		const version = await db.setDmKeyMaterial(req.user.id, {
@@ -1646,7 +1626,6 @@ async function saveDmKeyMaterial(req, res, mode) {
 		await db.clearDmUnlockFailures(req.user.id);
 		await db.markDmProved(req.user.id, req.user.sessionTokenHash, version);
 		if (mode !== 'change') {
-			await db.setDmReauthenticatedUntil(req.user.id, req.user.sessionTokenHash, null);
 			await createNotificationIfAllowed(db, {
 				userId: req.user.id,
 				type: mode === 'setup' ? 'dm_key_code_setup' : 'dm_key_code_reset',

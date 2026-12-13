@@ -2,11 +2,11 @@
 
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
-const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner, isActiveGroupMember } = require('../services/SpaceService');
-const { authorizeRoom, stagePayload, fail } = require('../services/CallService');
+const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner, isActiveGroupMember, isBannedGroupMember } = require('../services/SpaceService');
+const { authorizeRoom, stagePayload, stageSettings, fail } = require('../services/CallService');
 const { createNotificationsIfAllowed } = require('../services/NotificationDeliveryService');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
-const { createGuestCallSession, revokeGuestCallSession, getGuestCallSession, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
+const { createGuestCallSession, revokeGuestCallSession, getGuestCallSession, guestClientBanKey, SESSION_TTL_MS } = require('../services/GuestCallSessionService');
 const config = require('../config');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const { getRequestProtocol } = require('../utils/nyaitterAddress');
@@ -58,6 +58,11 @@ async function assertUsersExist(database, userIds) {
         : await Promise.all(unique.map((uid) => database.getUserById(uid)));
     const found = new Set((users || []).filter(Boolean).map((user) => Number(user.id)));
     if (unique.some((uid) => !found.has(Number(uid)))) fail(400, '招待先のユーザーが見つかりません。');
+}
+async function assertNoBannedGroupTargets(database, groupId, userIds) {
+    if (!groupId || !userIds.length) return;
+    const banned = await Promise.all(userIds.map((uid) => isBannedGroupMember(database, groupId, uid)));
+    if (banned.some(Boolean)) fail(403, 'グループから禁止されたユーザーは招待できません。');
 }
 async function notifyStageInvites(database, userIds, fromUserId, stageId) {
     const targets = [...new Set(userIds)].filter((uid) => uid !== fromUserId);
@@ -185,6 +190,9 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
         if ((await findBlockedTargetIds(db(req), req.user.id, [...inviteIds, ...speakers])).size > 0) {
             fail(403, 'ブロック関係のあるユーザーは招待できません。');
         }
+        if (visibility === 'group') {
+            await assertNoBannedGroupTargets(db(req), groupId, [...inviteIds, ...speakers]);
+        }
         const memberCap = Number(config.limits?.spaceMaxMembers) || 1000;
         if ([...new Set([...inviteIds, ...speakers])].filter((uid) => uid !== req.user.id).length > memberCap) {
             fail(409, '招待できる人数の上限に達しました。');
@@ -210,6 +218,8 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
         if (!stage || stage.visibility !== 'public') fail(403, 'このステージはゲスト参加できません。');
         info = { id: stage.id, stage, role: 'audience' };
     }
+    // 退出中のホストはホスト扱いしない。猶予中の再参加は従来どおりホストに戻る。
+    if (req.user && info.role === 'host' && info.stage.host_absent_since) info.role = 'audience';
     const host = await db(req).getUserById(info.stage.owner_id);
     const participants = await req.app.locals.calls.roster(req.app.locals.calls.rooms.get(`stage:${info.id}`) || new Map(), [host]);
     res.json({ stage: info.stage, role: info.role, guest: !req.user, host: { id: info.stage.owner_id, name: host?.name || 'ホスト', display_ranks: publicDisplayRanks(host) }, participants, ...rtcPolicy(), ice_servers: iceFor(req, info.id) });
@@ -219,8 +229,12 @@ router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲ
     if (req.user) fail(400, 'ログイン中のユーザーはゲスト参加を使えません。');
     if (!require('../utils/featureAccess').hasFeatureAccess(config.reputation, 'Neutral', ['write', 'call'])) fail(403, '現在のアカウント状態ではこの機能を利用できません');
     if (!normalizeSpaceId(req.params.id)) fail(404, 'ステージが見つかりません。');
-    const stage = stagePayload(await db(req).getSpaceById(req.params.id));
+    const space = await db(req).getSpaceById(req.params.id);
+    const stage = stagePayload(space);
     if (!stage || stage.visibility !== 'public' || !stage.allow_guest_join || stage.status === 'ended') fail(403, 'このステージはゲスト参加できません。');
+    if ((stageSettings(space)?.banned_guest_keys || []).includes(guestClientBanKey(stage.id, getClientIp(req)))) {
+        fail(403, 'このステージにはゲスト参加できません。');
+    }
     revokeGuestCallSession(guestCookie(req));
     const guest = createGuestCallSession(stage.id, getClientIp(req));
     const secure = getRequestProtocol(req) === 'https';
@@ -240,6 +254,8 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
     const newInviteIds = [];
     const updated = await req.app.locals.calls.updateStage(req.params.id, async (space, settings) => {
         if (Number(space.ownerId ?? space.owner_id) !== Number(req.user.id)) fail(403, 'ホストのみ操作できます。');
+        // 退出中のホストは操作できない。再参加すれば従来どおり操作できる。
+        if (settings.host_absent_since) fail(403, 'ホストが退出中のため操作できません。');
         if (req.body.status !== undefined) {
             if (!['live', 'ended'].includes(req.body.status) || (settings.status === 'ended' && req.body.status !== 'ended')) fail(400, 'ステージの状態を変更できません。');
             if (req.body.status === 'ended' && settings.status !== 'ended') {
@@ -247,8 +263,18 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
                 settings.end_reason = 'host';
                 settings.host_absent_since = null;
                 settings.host_absence_deadline = null;
+                settings.banned_user_ids = [];
+                settings.banned_guest_keys = [];
+                settings.moderated_users = {};
             }
             settings.status = req.body.status;
+        }
+        // 終了済みステージは status ended の再指定以外は変更できない。
+        if (settings.status === 'ended'
+            && (req.body.speaker_ids !== undefined
+                || (Array.isArray(req.body.invite_ids) && req.body.invite_ids.length > 0)
+                || req.body.allow_guest_join !== undefined)) {
+            fail(409, '終了したステージは変更できません。');
         }
         const previousSpeakerIds = new Set((settings.speaker_ids || []).map(Number));
         if (req.body.speaker_ids !== undefined) settings.speaker_ids = ids(req.body.speaker_ids);
@@ -261,6 +287,17 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
         const newTargetIds = [...invited, ...(settings.speaker_ids || []).filter((uid) => !previousSpeakerIds.has(Number(uid)))];
         if ((await findBlockedTargetIds(db(req), req.user.id, newTargetIds)).size > 0) {
             fail(403, 'ブロック関係のあるユーザーは招待できません。');
+        }
+        if (String(space.visibility || 'public') === 'group') {
+            await assertNoBannedGroupTargets(db(req), space.groupId ?? space.group_id, newTargetIds);
+        }
+        // 招待し直した相手のステージ追放は解く。ホストが明示で招き直す操作が解除の経路。
+        if (newTargetIds.length > 0 && Array.isArray(settings.banned_user_ids) && settings.banned_user_ids.length > 0) {
+            const lifted = new Set(newTargetIds.map(Number));
+            settings.banned_user_ids = settings.banned_user_ids.map(Number).filter((uid) => !lifted.has(uid));
+            if (settings.moderated_users) {
+                for (const uid of lifted) delete settings.moderated_users[String(uid)];
+            }
         }
         const targetIds = [...new Set([...(settings.speaker_ids || []), ...invited])]
             .filter((uid) => uid !== req.user.id);

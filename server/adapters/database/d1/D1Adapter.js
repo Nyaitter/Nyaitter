@@ -3140,14 +3140,6 @@ class D1Adapter extends DatabaseAdapter {
 		});
 	}
 
-	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
-		await this._write('/dm-e2e-session-state/reauthenticated', {
-			userId: requireId(userId, 'userId'),
-			sessionHash: String(sessionHash),
-			expiresAt: expiresAt == null ? null : String(expiresAt),
-		});
-	}
-
 
 
 
@@ -3219,6 +3211,10 @@ class D1Adapter extends DatabaseAdapter {
 			limit: this._limit(limit, 50, 200), offset: this._offset(offset),
 			types: types.length ? types.join(',') : undefined,
 			from_user_ids: fromUserIds.length ? fromUserIds.join(',') : undefined,
+			// Worker 側が対応していればカーソル・since を受け取る。未対応なら無視される。
+			cursor_created_at: filters?.cursor?.createdAt || undefined,
+			cursor_id: filters?.cursor?.id || undefined,
+			since: filters?.since || undefined,
 		}), { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
 	}

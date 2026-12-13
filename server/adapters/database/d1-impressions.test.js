@@ -7,7 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 
-// D1 プロキシのインプレッション記録がスケッチ方式で動くことを、
+// D1 プロキシのインプレッション記録が 3 経路とも bitmap で正確に数えることを、
 // 実物の Worker を SQLite スタブで実行して固定する。
 function d1Binding(sqlite) {
 	return {
@@ -58,6 +58,7 @@ async function setup() {
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0041_post_impressions.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0055_impression_sketches.sql'), 'utf8'));
+	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0057_all_bitmap_impressions.sql'), 'utf8'));
 
 	const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
 	const worker = (await import(workerUrl)).default;
@@ -79,14 +80,17 @@ async function createPost(call, userId, content) {
 	return created.body.id;
 }
 
-test('view は 100 倍でメトリクスに載る', async () => {
+test('view は 5 人でちょうど 5 になり、重複は数えない', async () => {
 	const { sqlite, call } = await setup();
 	const postId = await createPost(call, 1, 'hello');
-	const recorded = await call('POST', '/posts/impressions/record', { userId: 2, postIds: [postId], kind: 'view' });
-	assert.deepEqual(recorded.body.recorded, [postId]);
+	for (let userId = 2; userId <= 6; userId += 1) {
+		const recorded = await call('POST', '/posts/impressions/record', { userId, postIds: [postId], kind: 'view' });
+		assert.deepEqual(recorded.body.recorded, [postId]);
+	}
+	await call('POST', '/posts/impressions/record', { userId: 2, postIds: [postId], kind: 'view' });
 	const metrics = await call('POST', '/posts/metrics/batch', { ids: [postId] });
-	assert.equal(metrics.body[0].impression_view_count, 100);
-	assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM post_impression_sketches').get().n, 0);
+	assert.equal(metrics.body[0].impression_view_count, 5);
+	assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM post_impression_sketches').get().n, 1);
 });
 
 test('reaction は同じ利用者の重複を数えない', async () => {
@@ -99,16 +103,16 @@ test('reaction は同じ利用者の重複を数えない', async () => {
 	assert.equal(metrics.body[0].impression_reaction_count, 2);
 });
 
-test('detail は 100 人の推定値が誤差の範囲に収まる', async () => {
+test('detail は 100 人をちょうど 100 と数える', async () => {
 	const { call } = await setup();
 	const postId = await createPost(call, 1, 'hello');
 	for (let userId = 2; userId <= 101; userId += 1) {
 		const recorded = await call('POST', '/posts/impressions/record', { userId, postIds: [postId], kind: 'detail' });
 		assert.deepEqual(recorded.body.recorded, [postId]);
 	}
+	await call('POST', '/posts/impressions/record', { userId: 2, postIds: [postId], kind: 'detail' });
 	const metrics = await call('POST', '/posts/metrics/batch', { ids: [postId] });
-	assert.ok(Math.abs(metrics.body[0].impression_detail_count - 100) / 100 < 0.12,
-		`detail ${metrics.body[0].impression_detail_count}`);
+	assert.equal(metrics.body[0].impression_detail_count, 100);
 });
 
 test('直近閲覧は上限 1000 件で古い分が刈られる', async () => {

@@ -85,20 +85,8 @@ async function call(method, path, token, body) {
   return { status: res.status, data };
 }
 
-
-// 初回設定とリセットは本人確認が要るため、済んだ状態を直接記録する。
-async function markReauthenticated(token) {
-  const session = await db.getSessionByToken(SessionManager.hashToken(token));
-  await db.setDmReauthenticatedUntil(
-    session.userId,
-    SessionManager.hashToken(token),
-    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-  );
-}
-
 let currentAnswer;
 async function saveMaterial(token, path, seed, extra = {}) {
-  if (path !== '/dm/keys/change') await markReauthenticated(token);
   const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
   assert.equal(issued.status, 200);
   currentAnswer = issued.data.answer;
@@ -115,6 +103,23 @@ async function prove(token, answer) {
   }
   return proved;
 }
+
+test('未証明のセッションでも本人確認なしで初回設定とリセットができる', async () => {
+  const fresh = await db.createUser({ scid: 'no_reauth_user', name: 'NoReauth', auth_provider: 'scratch' });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const freshToken = (await sessions.createSession(fresh.id, {})).token;
+  const state = await call('GET', '/dm/keys/material', freshToken);
+  assert.equal(state.data.configured, false);
+  assert.equal(state.data.proved, false);
+  assert.equal('reauthenticated' in state.data, false);
+
+  const setup = await saveMaterial(freshToken, '/dm/keys/setup', 'Z');
+  assert.equal(setup.status, 200);
+
+  const reset = await saveMaterial(freshToken, '/dm/keys/reset', 'Y');
+  assert.equal(reset.status, 200);
+  assert.equal(reset.data.version, 2);
+});
 
 test('設定した端末は証明済みで、別端末は証明するまで包んだ秘密鍵を受け取れない', async () => {
   const beforeSetup = await call('GET', '/dm/keys/material', aliceToken);
@@ -664,7 +669,6 @@ test('公開鍵一覧は重複を除き、件数に上限がある', async () =>
 test('キーコード設定は反復数の下限未満を受け付けず、保存済みの低い反復数でも証明できる', async () => {
   const dave = await db.createUser({ scid: 'dave_user', name: 'Dave', auth_provider: 'scratch' });
   const daveToken = (await new SessionManager({ dbAdapter: db }).createSession(dave.id, {})).token;
-  await markReauthenticated(daveToken);
   await call('POST', '/dm/keys/challenge/answer', daveToken, {});
   const low = await call('POST', '/dm/keys/setup', daveToken, {
     ...material('F'),
@@ -835,7 +839,6 @@ test('Botトークンは証明して鍵素材と会話鍵を使え、失敗ロ�
   const unconfiguredChallenge = await call('GET', '/dm/keys/challenge', frankBot);
   assert.equal(unconfiguredChallenge.status, 404);
 
-  await markReauthenticated(frankToken);
   const issued = await call('POST', '/dm/keys/challenge/answer', frankToken, {});
   assert.equal(issued.status, 200);
   const setup = await call('POST', '/dm/keys/setup', frankToken, material('F'));

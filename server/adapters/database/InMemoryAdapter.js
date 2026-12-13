@@ -16,9 +16,7 @@ const { buildTrendingTags } = require('../../utils/trendingTags');
 const { isHashtagQuery, searchHashtagsInRows } = require('../../utils/hashtagSearch');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const RoaringBitmap = require('../../utils/roaringBitmap');
-const HyperLogLog = require('../../utils/hyperLogLog');
 const RECENT_VIEWS_MAX = 1000;
-const VIEW_SAMPLE_SCALE = 100;
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
 
@@ -54,6 +52,7 @@ function pageHubRecords(records, filters = {}) {
 }
 
 class InMemoryAdapter extends DatabaseAdapter {
+	supportsNotificationCursor = true;
 	async createModLog(input) {
 		const m = require('./modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		(this.modLogs ||= []);
@@ -244,7 +243,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost = new Map();
 		this.starCountByPost = new Map();
 		this.repostCountByPost = new Map();
-		this.impressionSketches = new Map(); // postId -> { reaction: RoaringBitmap, detail: HyperLogLog }
+		this.impressionSketches = new Map(); // postId -> { view, reaction, detail: RoaringBitmap }
 		this.recentViews = new Map(); // userId -> Map(postId -> viewedAt), newest last
 		this.impressionCountsByPost = new Map(); // postId -> { view, reaction, detail }
 		this.likes = new Map(); // `${userId}:${postId}` -> true
@@ -1204,6 +1203,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 					}
 				}
 				return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
+			}
+
+			// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは読まない。
+			async getForyouRelevanceProfile(userId) {
+				const id = Number(userId);
+				if (!Number.isInteger(id)) {
+					return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
+				}
+				const affinityMap = this.userKeywordAffinityByUser.get(id) || new Map();
+				const affinities = [...affinityMap.entries()].map(([keyword, value]) => ({
+					keyword,
+					score: Number(value?.score) || 0,
+					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
+				}));
+				const genreAffinityMap = this.userGenreAffinityByUser.get(id) || new Map();
+				const genreAffinities = [...genreAffinityMap.entries()].map(([genre, value]) => ({
+					genre,
+					score: Number(value?.score) || 0,
+					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
+				}));
+				const user = this.users.get(id);
+				return {
+					affinities,
+					genreAffinities,
+					follows: [...(this.followingIdsByUser.get(id) || [])],
+					blockedAuthors: normalizeBlockList(user?.block, id),
+				};
 			}
 
 			async getUserRecommendationProfile(userId, options = {}) {
@@ -4021,9 +4047,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			const sketch = this.impressionSketches.get(id);
 			const impressions = {
-				view: (this.impressionCountsByPost.get(id) || { view: 0 }).view,
+				view: sketch ? sketch.view.cardinality() : 0,
 				reaction: sketch ? sketch.reaction.cardinality() : 0,
-				detail: sketch ? Math.round(sketch.detail.estimate()) : 0,
+				detail: sketch ? sketch.detail.cardinality() : 0,
 			};
 
 			this.likeCountByPost.set(id, likes);
@@ -4083,23 +4109,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const recorded = [];
 			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
 				if (postId <= 0 || !this.posts.has(postId)) continue;
-				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
-				if (kind === 'view') {
-					counts.view += VIEW_SAMPLE_SCALE;
-				} else {
-					let sketch = this.impressionSketches.get(postId);
-					if (!sketch) {
-						sketch = { reaction: new RoaringBitmap(), detail: new HyperLogLog() };
-						this.impressionSketches.set(postId, sketch);
-					}
-					if (kind === 'reaction') {
-						if (!sketch.reaction.add(viewerId)) continue;
-						counts.reaction = sketch.reaction.cardinality();
-					} else {
-						sketch.detail.add(viewerId);
-						counts.detail = Math.round(sketch.detail.estimate());
-					}
+				let sketch = this.impressionSketches.get(postId);
+				if (!sketch) {
+					sketch = { view: new RoaringBitmap(), reaction: new RoaringBitmap(), detail: new RoaringBitmap() };
+					this.impressionSketches.set(postId, sketch);
 				}
+				if (!sketch[kind].add(viewerId)) continue;
+				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
+				counts[kind] = sketch[kind].cardinality();
 				this.impressionCountsByPost.set(postId, counts);
 				this._syncPostRowCounters(postId);
 				recorded.push(postId);
@@ -4969,7 +4986,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const key = `${Number(userId)}:${String(sessionHash)}`;
 		if (!this.dmE2ESessionState.has(key)) {
 			this.dmE2ESessionState.set(key, {
-				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0, reauth_expires_at: null,
+				failures: 0, locked: false, pending_verifier: null, pending_expires_at: null, proved_version: 0,
 			});
 		}
 		return this.dmE2ESessionState.get(key);
@@ -5015,11 +5032,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async markDmProved(userId, sessionHash, version) {
 		const record = this._dmUnlockStateRecord(userId, sessionHash);
 		record.proved_version = Number(version);
-	}
-
-	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
-		const record = this._dmUnlockStateRecord(userId, sessionHash);
-		record.reauth_expires_at = expiresAt == null ? null : String(expiresAt);
 	}
 
 
@@ -5720,6 +5732,22 @@ class InMemoryAdapter extends DatabaseAdapter {
 					(!types || types.has(notification.type)) &&
 					(!fromUserIds || fromUserIds.has(Number(notification.fromUserId ?? notification.from_user_id))
 						|| normalizeNotificationActors(notification.actors).some((actorId) => fromUserIds.has(actorId))));
+			}
+			const cursor = filters?.cursor;
+			if (cursor && Number.isInteger(Number(cursor.id)) && Number(cursor.id) > 0) {
+				const cursorTime = new Date(cursor.createdAt).getTime();
+				if (!Number.isNaN(cursorTime)) {
+					notifications = notifications.filter((notification) => {
+						const createdAt = new Date(notification.created_at ?? notification.createdAt).getTime();
+						return createdAt < cursorTime
+							|| (createdAt === cursorTime && Number(notification.id) < Number(cursor.id));
+					});
+				}
+			}
+			const since = filters?.since ? new Date(filters.since) : null;
+			if (since && !Number.isNaN(since.getTime())) {
+				notifications = notifications.filter((notification) =>
+					new Date(notification.created_at ?? notification.createdAt) > since);
 			}
 			// 追加順が古い→新しいなので、配列の複製・全件ソートを避けて後方から切り出す。
 			const start = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0) - Math.max(0, Number(limit) || 0));
@@ -6677,10 +6705,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 				? new Set()
 				: new Set([...(this.groupIdsByUser.get(Number(viewerId)) || new Set())].filter((groupId) =>
 					this.groupMemberships.get(this._groupMemberKey(groupId, viewerId))?.status === 'active'));
+			// ブロック／ミュートした著者は下流でも必ず落ちるため、候補の段階で除く。
+			const excludedAuthorIds = new Set();
+			if (viewerId != null) {
+				const viewer = this.users.get(Number(viewerId));
+				for (const id of normalizeBlockList(viewer?.block, Number(viewerId)) || []) {
+					excludedAuthorIds.add(Number(id));
+				}
+				for (const id of this.userMutes.get(Number(viewerId)) || []) {
+					excludedAuthorIds.add(Number(id));
+				}
+				excludedAuthorIds.delete(Number(viewerId));
+			}
 			const matched = [];
 			for (const id of this.postIdsNewest) {
 				const post = this.posts.get(id);
 				if (!post || post.replyTo != null) continue;
+				if (excludedAuthorIds.has(Number(post.userId ?? post.user_id))) continue;
 				const groupId = post.groupId ?? post.group_id ?? null;
 				if (groupId && (tab === 'following' || tab === 'friends' || tab === 'announce' || !activeGroupIds.has(String(groupId)))) continue;
 				if (decodedCursor && targetCreatedAt != null && targetId != null) {
@@ -6853,6 +6894,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (Number.isFinite(score) && score < 0) authorTrustScores.set(authorId, Math.max(-50, score));
 			}
 
+			// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
+			// 直近閲覧を候補分だけ引く。失敗してもおすすめ自体は止めない。
+			let viewedPostIds = new Set();
+			if (normalizedViewerId != null && candidates.length > 0) {
+				try {
+					viewedPostIds = await this.getViewedPostIds(
+						normalizedViewerId,
+						candidates.map((post) => Number(post.id)),
+					);
+				} catch (_) {
+					viewedPostIds = new Set();
+				}
+			}
+
 			const scored = scoreRecommendedPosts(candidates, {
 				viewerId: normalizedViewerId,
 				keywordProfile: keywordAffinities,
@@ -6860,6 +6915,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				directFollows: directFollowIds,
 				extendedFollows: extendedFollowIds,
 				reactedPostIds,
+				viewedPostIds,
 				dislikedPostIds,
 				dislikedAuthorCounts,
 				negativeTagCounts,
@@ -7739,6 +7795,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const nId = Number(noteId);
 		const note = this.communityNotes.get(nId);
 		if (!note) return false;
+		this.noteCreationClaims?.delete(`${Number(note.postId)}:${Number(note.userId)}`);
 		this.communityNotes.delete(nId);
 		this.noteIdsByPost.get(Number(note.postId))?.delete(nId);
 		this.noteRatingUsersByNote.delete(nId);

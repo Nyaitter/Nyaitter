@@ -6,7 +6,7 @@ const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedW
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
-import { RoaringBitmap, HyperLogLog } from './sketches.js';
+import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
 const { buildPostSearchSql } = postSearchQuery;
@@ -2123,8 +2123,8 @@ export default {
 					   app_name = excluded.app_name,
 					   app_icon_url = excluded.app_icon_url,
 					   scopes = excluded.scopes,
-					   access_token_id = COALESCE(excluded.access_token_id, authorized_apps.access_token_id),
-					   access_token_hash = COALESCE(excluded.access_token_hash, authorized_apps.access_token_hash),
+					   access_token_id = excluded.access_token_id,
+					   access_token_hash = excluded.access_token_hash,
 					   updated_at = excluded.updated_at`
 				).bind(userId, String(body.appId), String(body.appTokenHash), String(body.appName || ''), body.appIconUrl || null, scopes, body.accessTokenId || null, body.accessTokenHash || null, now, now).run();
 				const row = await db.prepare('SELECT * FROM authorized_apps WHERE user_id = ? AND app_id = ? AND app_token_hash = ?')
@@ -4620,39 +4620,29 @@ export default {
 					return json({ recorded: [] });
 				}
 				const recorded = [];
-				if (kind === 'view') {
-					const statements = ids.map((postId) => db.prepare(
-						'UPDATE posts SET impression_view_count = impression_view_count + 100 WHERE id = ?',
-					).bind(postId));
-					const results = await db.batch(statements);
-					ids.forEach((postId, index) => {
-						if ((results[index]?.meta?.changes || 0) > 0) recorded.push(postId);
-					});
-					return json({ recorded });
-				}
 				for (const postId of ids) {
 					const post = await db.prepare('SELECT 1 AS found FROM posts WHERE id = ? LIMIT 1').bind(postId).first();
 					if (!post) continue;
 					const sketch = await db.prepare(
-						'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = ? LIMIT 1',
+						'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = ? LIMIT 1',
 					).bind(postId).first();
-					const bitmap = RoaringBitmap.deserialize(sketch?.reaction_bitmap);
-					const hll = HyperLogLog.deserialize(sketch?.detail_hll);
-					if (kind === 'reaction') bitmap.add(userId);
-					else hll.add(userId);
-					const reactionCount = bitmap.cardinality();
-					const detailCount = Math.round(hll.estimate());
+					const view = RoaringBitmap.deserialize(sketch?.view_bitmap);
+					const reaction = RoaringBitmap.deserialize(sketch?.reaction_bitmap);
+					const detail = RoaringBitmap.deserialize(sketch?.detail_bitmap);
+					const bitmapByKind = { view, reaction, detail };
+					bitmapByKind[kind].add(userId);
 					await db.batch([
 						db.prepare(
-							'UPDATE posts SET impression_reaction_count = ?, impression_detail_count = ? WHERE id = ?',
-						).bind(reactionCount, detailCount, postId),
+							'UPDATE posts SET impression_view_count = ?, impression_reaction_count = ?, impression_detail_count = ? WHERE id = ?',
+						).bind(view.cardinality(), reaction.cardinality(), detail.cardinality(), postId),
 						db.prepare(
-							`INSERT INTO post_impression_sketches (post_id, reaction_bitmap, detail_hll)
-							 VALUES (?, ?, ?)
+							`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
+							 VALUES (?, ?, ?, ?)
 							 ON CONFLICT(post_id) DO UPDATE
-							 SET reaction_bitmap = excluded.reaction_bitmap,
-							     detail_hll = excluded.detail_hll`,
-						).bind(postId, bitmap.serialize(), hll.serialize()),
+							 SET view_bitmap = excluded.view_bitmap,
+							     reaction_bitmap = excluded.reaction_bitmap,
+							     detail_bitmap = excluded.detail_bitmap`,
+						).bind(postId, view.serialize(), reaction.serialize(), detail.serialize()),
 					]);
 					recorded.push(postId);
 				}
@@ -6630,7 +6620,7 @@ export default {
 					return badRequest('user_id and session_hash are required');
 				}
 				const row = await db.prepare(
-					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version, reauth_expires_at FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
+					'SELECT failures, locked, pending_verifier, pending_expires_at, proved_version FROM dm_e2e_session_state WHERE user_id = ? AND session_hash = ?',
 				).bind(userId, sessionHash).first();
 				if (!row) return json(null);
 				return json({
@@ -6639,7 +6629,6 @@ export default {
 					pending_verifier: row.pending_verifier ? String(row.pending_verifier) : null,
 					pending_expires_at: row.pending_expires_at ? String(row.pending_expires_at) : null,
 					proved_version: Number(row.proved_version || 0),
-					reauth_expires_at: row.reauth_expires_at ? String(row.reauth_expires_at) : null,
 				});
 			}
 
@@ -6710,22 +6699,6 @@ export default {
 						proved_version = excluded.proved_version,
 						updated_at = excluded.updated_at`,
 				).bind(userId, String(body.sessionHash), Number(body.version), new Date().toISOString()).run();
-				return json({ success: true });
-			}
-
-			if (method === 'POST' && pathname === '/dm-e2e-session-state/reauthenticated') {
-				const body = await request.json();
-				const userId = Number(body.userId);
-				if (!Number.isInteger(userId) || userId < 0 || !body.sessionHash) {
-					return badRequest('userId and sessionHash are required');
-				}
-				await db.prepare(
-					`INSERT INTO dm_e2e_session_state (user_id, session_hash, reauth_expires_at, updated_at)
-					 VALUES (?, ?, ?, ?)
-					 ON CONFLICT (user_id, session_hash) DO UPDATE SET
-						reauth_expires_at = excluded.reauth_expires_at,
-						updated_at = excluded.updated_at`,
-				).bind(userId, String(body.sessionHash), body.expiresAt || null, new Date().toISOString()).run();
 				return json({ success: true });
 			}
 
@@ -7806,6 +7779,7 @@ export default {
 				await db.prepare('DELETE FROM note_ratings WHERE note_id = ?').bind(noteId).run();
 				await db.prepare('DELETE FROM note_distribution WHERE note_id = ?').bind(noteId).run();
 				await db.prepare('DELETE FROM note_vote_admissions WHERE note_id = ?').bind(noteId).run();
+				await db.prepare('DELETE FROM note_creation_claims WHERE post_id=(SELECT post_id FROM community_notes WHERE id=?) AND user_id=(SELECT user_id FROM community_notes WHERE id=?)').bind(noteId,noteId).run();
 				const removed = await db.prepare('DELETE FROM community_notes WHERE id = ?').bind(noteId).run();
 				return json({ success: (removed.meta?.changes || 0) > 0 });
 			}

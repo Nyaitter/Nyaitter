@@ -112,7 +112,7 @@ throw err;
 }
 }
 
-const result = this.codeService.verifyCode(attenId, code, { consume: false, sessionToken: payload.session_token});
+const result = this.codeService.verifyCode(attenId, code, { consume: true, sessionToken: payload.session_token});
 if (!result.success) {
 const err = new Error(result.reason || '認証コードの検証に失敗しました。');
 err.status = 400;
@@ -144,11 +144,6 @@ consumeVerification(authResult) {
 if (authResult?.identity?.externalId) {
 this.codeService.consumeCode(authResult.identity.externalId);
 }
-}
-
-// Atten ID はコードの保管キーと同じく小文字化して照合する。
-normalizeDestination(value) {
-return this.codeService.normalizeAttenId(value).toLowerCase();
 }
 
 async resolveUser(db, authResult, context = {}) {

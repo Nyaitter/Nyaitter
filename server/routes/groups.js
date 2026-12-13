@@ -47,6 +47,8 @@ function getDb(req) {
 }
 
 const { createKeyedLock } = require('../utils/keyedLock');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const groupJoinLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // 参加状態・所有権・公開範囲の変更は、確認と更新の間に割り込まれると
 // 上限超過や不整合ができるため、グループ単位で直列化する。
@@ -189,12 +191,13 @@ async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId,
   const posts = [];
   let hasMore = false;
   let nextCursor = null;
+  const visibilityContextOut = { context: null };
 
   for (let windowIndex = 0; windowIndex < VISIBLE_MAX_WINDOWS; windowIndex += 1) {
     const isLastWindow = windowIndex === VISIBLE_MAX_WINDOWS - 1;
     const candidatePage = await fetchPage({ limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, cursor: windowCursor });
     const candidateIds = candidatePage.ids || [];
-    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser);
+    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser, visibilityContextOut.context, { visibilityContextOut });
     const visibleById = new Map(serialized.map((post) => [Number(post.id), post]));
     const visible = candidateIds.map((id) => visibleById.get(Number(id))).filter(Boolean);
     const remaining = visible.slice(skip);
@@ -750,7 +753,7 @@ router.post({
   path: '/:groupId/join',
   summary: 'グループへの参加・参加申請',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, groupJoinLimiter, async (req, res) => {
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;

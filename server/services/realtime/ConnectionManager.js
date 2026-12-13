@@ -2,7 +2,7 @@ const {
   getVisibleDmUnreadCount,
 } = require('../DmVisibilityService');
 const { buildAffinityProfile } = require('../../utils/recommendation');
-const { canViewPost, isPrivatePost } = require('../../utils/postVisibility');
+const { canViewPostWithContext, createPostVisibilityContext, isPrivatePost } = require('../../utils/postVisibility');
 const { findMuterIds } = require('../../utils/muteRelationship');
 const { findBlockedTargetIds, hasBlockBetween } = require('../../utils/blockRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
@@ -804,32 +804,64 @@ class ConnectionManager {
     return postIds;
   }
 
+  /** 取得済みの投稿群について、各購読ソケットの可視性をまとめて見直す。 */
+  async _revalidateFetchedPosts(entries, dbAdapter) {
+    if (!dbAdapter) return 0;
+    const targets = [];
+    const posts = [];
+    for (const { postId, post } of entries || []) {
+      const normalizedPostId = Number(postId);
+      if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1) continue;
+      const sockets = this.socketsByPostId.get(normalizedPostId);
+      if (!sockets || sockets.size === 0) continue;
+      if (post) {
+        this._recordPostMeta(post);
+        posts.push(post);
+      }
+      for (const socket of sockets) {
+        const userId = this.userIdBySocket.get(socket);
+        if (userId === undefined) continue;
+        targets.push({ socket, userId, postId: normalizedPostId, post: post || null });
+      }
+    }
+    if (targets.length === 0) return 0;
+    // 閲覧者ごとに可視性コンテキストを1回だけ作り、全投稿で使い回す。
+    const contexts = new Map();
+    await Promise.all([...new Set(targets.map((target) => target.userId))].map(async (viewerId) => {
+      try {
+        contexts.set(viewerId, await createPostVisibilityContext(dbAdapter, posts, viewerId));
+      } catch (_) {
+        contexts.set(viewerId, null);
+      }
+    }));
+    let removed = 0;
+    for (const target of targets) {
+      const context = contexts.get(target.userId);
+      const viewable = target.post && context
+        ? canViewPostWithContext(target.post, context)
+        : false;
+      if (viewable) continue;
+      this._removePostSubscription(target.socket, target.postId);
+      removed += 1;
+    }
+    return removed;
+  }
+
   /** ポストの公開範囲が変わったときに、そのポストの購読を見直す。 */
-  async revalidatePostSubscriptions(postId, dbAdapter) {
+  async revalidatePostSubscriptions(postId, dbAdapter, knownPost = null) {
     const normalizedPostId = Number(postId);
     if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || !dbAdapter) return 0;
     const sockets = this.socketsByPostId.get(normalizedPostId);
     if (!sockets || sockets.size === 0) return 0;
-    const posts = await dbAdapter.getPostsByIds([normalizedPostId]).catch(() => []);
-    const post = Array.isArray(posts) ? posts[0] : null;
-    if (post) this._recordPostMeta(post);
-    const targets = Array.from(sockets)
-      .map((socket) => ({ socket, userId: this.userIdBySocket.get(socket) }))
-      .filter(({ userId }) => userId !== undefined);
-    const viewable = await Promise.all(targets.map(({ userId }) =>
-      post ? canViewPost(dbAdapter, post, userId).catch(() => false) : false,
-    ));
-    let removed = 0;
-    targets.forEach(({ socket }, index) => {
-      if (viewable[index]) return;
-      this._removePostSubscription(socket, normalizedPostId);
-      removed += 1;
-    });
-    return removed;
+    const fetched = knownPost == null
+      ? await dbAdapter.getPostsByIds([normalizedPostId]).catch(() => [])
+      : null;
+    const post = knownPost ?? (Array.isArray(fetched) ? fetched[0] : null) ?? null;
+    return this._revalidateFetchedPosts([{ postId: normalizedPostId, post: post || null }], dbAdapter);
   }
 
-  /** そのグループのポストで、現在購読されているものの ID を返す。 */
-  async getSubscribedGroupPostIds(groupId, dbAdapter) {
+  /** そのグループのポストで、現在購読されているものを返す。 */
+  async _getSubscribedGroupPosts(groupId, dbAdapter) {
     const normalizedGroupId = String(groupId ?? '').trim();
     if (!normalizedGroupId || !dbAdapter) return [];
     const subscribedPostIds = this._subscribedPostIdsMatching(
@@ -839,21 +871,37 @@ class ConnectionManager {
     const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
     for (const post of Array.isArray(posts) ? posts : []) this._recordPostMeta(post);
     return (Array.isArray(posts) ? posts : [])
-      .filter((post) => String(post?.groupId ?? post?.group_id ?? '') === normalizedGroupId)
+      .filter((post) => String(post?.groupId ?? post?.group_id ?? '') === normalizedGroupId);
+  }
+
+  /** そのグループのポストで、現在購読されているものの ID を返す。 */
+  async getSubscribedGroupPostIds(groupId, dbAdapter) {
+    const posts = await this._getSubscribedGroupPosts(groupId, dbAdapter);
+    return posts
       .map((post) => Number(post.id))
       .filter((postId) => Number.isInteger(postId) && postId > 0);
   }
 
   /** グループの参加状態が変わったときに、そのグループのポストの購読を見直す。 */
   async revalidateGroupPostSubscriptions(groupId, dbAdapter, knownPostIds = null) {
-    const targetPostIds = Array.isArray(knownPostIds)
-      ? knownPostIds
-      : await this.getSubscribedGroupPostIds(groupId, dbAdapter);
-    let removed = 0;
-    for (const postId of targetPostIds) {
-      removed += await this.revalidatePostSubscriptions(postId, dbAdapter);
+    if (!dbAdapter) return 0;
+    let entries;
+    if (Array.isArray(knownPostIds)) {
+      const posts = knownPostIds.length > 0
+        ? await dbAdapter.getPostsByIds(knownPostIds).catch(() => [])
+        : [];
+      const byId = new Map((Array.isArray(posts) ? posts : [])
+        .filter((post) => post?.id != null)
+        .map((post) => [Number(post.id), post]));
+      entries = knownPostIds.map((postId) => ({
+        postId: Number(postId),
+        post: byId.get(Number(postId)) || null,
+      }));
+    } else {
+      entries = (await this._getSubscribedGroupPosts(groupId, dbAdapter))
+        .map((post) => ({ postId: Number(post.id), post }));
     }
-    return removed;
+    return this._revalidateFetchedPosts(entries, dbAdapter);
   }
 
   /** グループの参加状態が変わったときに、そのグループのタイムライン購読を見直す。 */
@@ -888,14 +936,13 @@ class ConnectionManager {
     );
     if (subscribedPostIds.length === 0) return 0;
     const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
-    for (const post of Array.isArray(posts) ? posts : []) this._recordPostMeta(post);
-    let removed = 0;
-    for (const post of Array.isArray(posts) ? posts : []) {
-      const postAuthorId = Number(post?.userId ?? post?.user_id ?? post?.userid);
-      if (postAuthorId !== normalizedAuthorId) continue;
-      removed += await this.revalidatePostSubscriptions(post.id, dbAdapter);
-    }
-    return removed;
+    const values = Array.isArray(posts) ? posts : [];
+    // 対象外の投稿の索引も温めておく。後の見直しで DB へ要求しないため。
+    for (const post of values) this._recordPostMeta(post);
+    const entries = values
+      .filter((post) => Number(post?.userId ?? post?.user_id ?? post?.userid) === normalizedAuthorId)
+      .map((post) => ({ postId: Number(post.id), post }));
+    return this._revalidateFetchedPosts(entries, dbAdapter);
   }
 
   clearSocketSubscriptions(socket) {
@@ -1352,8 +1399,10 @@ class ConnectionManager {
       expiresAt: now + FORYOU_RELEVANCE_TTL_MS,
     };
     try {
-      // 拡張フォローはここでは使わないため、判定自体を行わせない。
-      const profile = await dbAdapter.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
+      // 軽量プロファイルが無いアダプターでは全量プロファイルへ後退する。
+      const profile = typeof dbAdapter.getForyouRelevanceProfile === 'function'
+        ? await dbAdapter.getForyouRelevanceProfile(userId)
+        : await dbAdapter.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
       for (const followedId of profile?.follows || []) {
         const normalized = Number(followedId);
         if (Number.isInteger(normalized) && normalized > 0) entry.keys.add(`author:${normalized}`);
@@ -1392,7 +1441,9 @@ class ConnectionManager {
     }
     const authorId = Number(authorUserId);
     if (!Number.isInteger(authorId) || authorId < 0) return 0;
-    if (!dbAdapter || typeof dbAdapter.getUserRecommendationProfile !== 'function') return 0;
+    if (!dbAdapter
+      || (typeof dbAdapter.getForyouRelevanceProfile !== 'function'
+        && typeof dbAdapter.getUserRecommendationProfile !== 'function')) return 0;
     const streamSockets = this._socketsSubscribedToStream('foryou');
     if (streamSockets.length === 0) return 0;
     const candidateIds = [...new Set(

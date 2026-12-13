@@ -82,6 +82,20 @@ async function isActiveGroupMember(db, groupId, userId) {
   return !memberships.some((entry) => entry?.status === 'banned');
 }
 
+// isActiveGroupMember と違い、非メンバーには false を返す。
+// グループ禁止だけを調べるもので、招待対象の判定に使う。
+async function isBannedGroupMember(db, groupId, userId) {
+  const id = String(groupId || '').trim();
+  if (!id) return false;
+  const membership = await db.getGroupMembership(id, userId);
+  if (membership?.status === 'banned') return true;
+  const identityIds = await identityIdsForUser(db, userId).catch(() => new Set());
+  const otherIds = [...identityIds].filter((identityId) => identityId !== Number(userId));
+  if (otherIds.length === 0) return false;
+  const memberships = await Promise.all(otherIds.map((identityId) => db.getGroupMembership(id, identityId)));
+  return memberships.some((entry) => entry?.status === 'banned');
+}
+
 async function canAccessSpace(db, space, userId, membership) {
   if (!space) return false;
   // グループ公開のスペースは、参加行が残っていても現行のグループ資格を要求する。
@@ -230,6 +244,7 @@ module.exports = {
   hasSpaceAccess,
   canAccessSpace,
   isActiveGroupMember,
+  isBannedGroupMember,
   requireSpaceAccess,
   requireSpaceOwner,
   requireSpaceMembership,

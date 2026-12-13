@@ -83,12 +83,6 @@ class BaseAuthProvider {
   // 検証に使ったコードを消費する。コード方式だけが上書きする。
   consumeVerification(authResult) {}
 
-  // 再認証の宛先照合に使う正規化。宛先の表記ゆれは方式ごとに違うため、
-  // 全方式共通の正規化で別の宛先と一致させてはならない。方式ごとに上書きする。
-  normalizeDestination(value) {
-    return String(value ?? '').trim().toLowerCase();
-  }
-
   async initiate(req, payload, context) {
     throw new Error(`Initiate not implemented for provider ${this.name}`);
   }

@@ -5,6 +5,9 @@ const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { canViewPost } = require('../utils/postVisibility');
 const { collectUnique } = require('../utils/boundedUniqueList');
 const config = require('../config');
+const { createRateLimiter } = require('../middleware/rateLimit');
+
+const pollVoteLimiter = createRateLimiter(config.rateLimit.postWrite);
 
 const router = api.createRouter({
 	tag: 'polls',
@@ -64,7 +67,7 @@ router.post({
 	path: '/:pollId/vote',
 	summary: '投票の実行',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, pollVoteLimiter, async (req, res) => {
 	const pollId = safeParsePollId(req.params.pollId);
 	if (!pollId) {
 		return res.status(400).json({ error: '無効な投票IDです' });
