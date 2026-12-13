@@ -13,7 +13,7 @@ test('クライアント作成通知の繰り返しは抑制窓の間は一度�
   const sender = await db.createUser({ scid: 'c9sender', name: 'C9Sender', auth_provider: 'scratch' });
   const recipient = await db.createUser({ scid: 'c9recipient', name: 'C9Recipient', auth_provider: 'scratch' });
 
-  for (const type of ['mention', 'dm_invite', 'dm_removed', 'dm_host_transfer']) {
+  for (const type of ['mention', 'dm_invite', 'dm_removed', 'dm_host_transfer', 'like']) {
     const data = {
       userId: recipient.id,
       type,

@@ -7738,6 +7738,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const nId = Number(noteId);
 		const note = this.communityNotes.get(nId);
 		if (!note) return false;
+		this.noteCreationClaims?.delete(`${Number(note.postId)}:${Number(note.userId)}`);
 		this.communityNotes.delete(nId);
 		this.noteIdsByPost.get(Number(note.postId))?.delete(nId);
 		this.noteRatingUsersByNote.delete(nId);

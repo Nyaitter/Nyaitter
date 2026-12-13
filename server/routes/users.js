@@ -43,6 +43,9 @@ const router = api.createRouter({
 });
 const { createRateLimiter } = require('../middleware/rateLimit');
 const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const followLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const blockLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const muteLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
@@ -1222,7 +1225,7 @@ router.post({
 	path: '/:userId/follow',
 	summary: 'ユーザーのフォロー/フォロー解除',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, followLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const followerId = req.user.id;
 	const followingId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);
@@ -1320,7 +1323,7 @@ router.post({
 	path: '/:userId/block',
 	summary: 'ユーザーのブロック/ブロック解除（切り替え）',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, blockLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const targetUserId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);
@@ -1366,7 +1369,7 @@ router.post({
 	path: '/:userId/mute',
 	summary: 'ユーザーのミュート/ミュート解除（切り替え）',
 	auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, muteLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const targetUserId = await resolveUserIdValue(getDbAdapter(req), req.params.userId);

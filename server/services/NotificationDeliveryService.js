@@ -14,6 +14,7 @@ const BATCH_CONCURRENCY = 8;
 // dm_host_transfer）も同じ抑制に入れる。
 const REPEAT_SUPPRESSED_TYPES = new Set([
 	'follow',
+	'like',
 	'group_invite',
 	'group_join_request',
 	'mention',
