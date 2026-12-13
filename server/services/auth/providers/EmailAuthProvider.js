@@ -93,7 +93,7 @@ class EmailAuthProvider extends BaseAuthProvider {
     }
 
     const normalizedEmail = this.emailService.normalizeEmail(email);
-    const result = this.emailService.verifyCode(normalizedEmail, code, { consume: false, sessionToken: payload.session_token });
+    const result = this.emailService.verifyCode(normalizedEmail, code, { consume: true, sessionToken: payload.session_token });
     if (!result.success) {
       const err = new Error(result.reason || '認証コードの検証に失敗しました。');
       err.status = 400;

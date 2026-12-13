@@ -2123,8 +2123,8 @@ export default {
 					   app_name = excluded.app_name,
 					   app_icon_url = excluded.app_icon_url,
 					   scopes = excluded.scopes,
-					   access_token_id = COALESCE(excluded.access_token_id, authorized_apps.access_token_id),
-					   access_token_hash = COALESCE(excluded.access_token_hash, authorized_apps.access_token_hash),
+					   access_token_id = excluded.access_token_id,
+					   access_token_hash = excluded.access_token_hash,
 					   updated_at = excluded.updated_at`
 				).bind(userId, String(body.appId), String(body.appTokenHash), String(body.appName || ''), body.appIconUrl || null, scopes, body.accessTokenId || null, body.accessTokenHash || null, now, now).run();
 				const row = await db.prepare('SELECT * FROM authorized_apps WHERE user_id = ? AND app_id = ? AND app_token_hash = ?')

@@ -3317,8 +3317,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			   app_name = EXCLUDED.app_name,
 			   app_icon_url = EXCLUDED.app_icon_url,
 			   scopes = EXCLUDED.scopes,
-			   access_token_id = COALESCE(EXCLUDED.access_token_id, authorized_apps.access_token_id),
-			   access_token_hash = COALESCE(EXCLUDED.access_token_hash, authorized_apps.access_token_hash),
+			   access_token_id = EXCLUDED.access_token_id,
+			   access_token_hash = EXCLUDED.access_token_hash,
 			   updated_at = EXCLUDED.updated_at
 			 RETURNING *`,
 			[Number(userId), String(appId), String(appTokenHash), String(appName), appIconUrl ? String(appIconUrl) : null, scopesJson, accessTokenId, accessTokenHash, now],

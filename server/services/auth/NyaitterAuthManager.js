@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const config = require('../../config');
 const { getPublicUrl } = require('../../utils/nyaitterAddress');
 const { createKeyedLock } = require('../../utils/keyedLock');
+const { authenticateKey } = require('../ExtensionKeyService');
 const { MAX_SCAN } = require('../../utils/boundedUniqueList');
 const { claimLastUsedWrite } = require('../../utils/lastUsedWriteThrottle');
 
@@ -391,7 +392,7 @@ class NyaitterAuthManager {
     return normalized;
   }
 
-  async createAuthorizationRequest(params = {}, req = null) {
+  async createAuthorizationRequest(params = {}, req = null, options = {}) {
     NyaitterAuthManager._sweepExpired();
 
     const appId = String(params.app_id || params.appId || params.client_id || '').trim();
@@ -405,6 +406,12 @@ class NyaitterAuthManager {
     if (!appId) {
       const err = new Error('アプリケーションID (app_id) が必要です。');
       err.status = 400;
+      throw err;
+    }
+    // extension: は拡張キー経由の連携だけが使う予約の接頭辞で、公開経路からは名乗れない。
+    if (appId.startsWith('extension:') && !options.allowExtensionAppId) {
+      const err = new Error('このアプリケーションIDは利用できません。');
+      err.status = 403;
       throw err;
     }
     if (!apiToken) {
@@ -864,6 +871,22 @@ class NyaitterAuthManager {
       throw err;
     }
 
+    // 拡張の承認済みコードは、失効したキーでは公開経路から交換できない。
+    if (appId.startsWith('extension:')) {
+      let extension = null;
+      try {
+        extension = await authenticateKey(apiToken, 'nyaitter-auth');
+      } catch (_) {
+        extension = null;
+      }
+      if (!extension || extension.id !== appId.slice('extension:'.length)) {
+        const err = new Error('拡張APIキーが無効または失効しています。');
+        err.status = 401;
+        err.code = 'invalid_credentials';
+        throw err;
+      }
+    }
+
     if (approvedData.codeChallenge) {
       const verifier = String(params.code_verifier || params.codeVerifier || '');
       const computed = crypto.createHash('sha256').update(verifier).digest('base64url');
@@ -989,11 +1012,13 @@ class NyaitterAuthManager {
 
     let accessTokenId = existing.accessTokenId;
     let accessTokenHash = existing.accessTokenHash;
+    let fullAccessToken = null;
 
     if (hasContinuousAccess && !accessTokenId) {
       accessTokenId = crypto.randomBytes(16).toString('hex');
       const rawToken = crypto.randomBytes(32).toString('hex');
       accessTokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+      fullAccessToken = `nyauth_${accessTokenId}_${rawToken}`;
     } else if (!hasContinuousAccess && accessTokenId) {
       accessTokenId = null;
       accessTokenHash = null;
@@ -1009,6 +1034,7 @@ class NyaitterAuthManager {
       scopes: updated.scopes,
       has_continuous_access: Boolean(updated.accessTokenId),
       updated_at: updated.updatedAt,
+      ...(fullAccessToken ? { access_token: fullAccessToken } : {}),
     };
   }
 

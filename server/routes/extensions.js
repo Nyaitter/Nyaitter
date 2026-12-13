@@ -50,7 +50,7 @@ router.post('/nyaitter-auth/initiate', initiateLimiter, async (req, res) => {
       return res.status(400).json({ error: '許可されていない認証スコープです。' });
     }
     const manager = new NyaitterAuthManager({ dbAdapter: req.app.locals.dbAdapter });
-    return res.json(await manager.createAuthorizationRequest({ ...identity(req), redirect_uri: redirect.href, state: body.state, scopes }, req));
+    return res.json(await manager.createAuthorizationRequest({ ...identity(req), redirect_uri: redirect.href, state: body.state, scopes }, req, { allowExtensionAppId: true }));
   } catch (error) { return sendError(res, error); }
 });
 
