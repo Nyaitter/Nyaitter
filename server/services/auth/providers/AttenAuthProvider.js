@@ -146,11 +146,6 @@ this.codeService.consumeCode(authResult.identity.externalId);
 }
 }
 
-// Atten ID はコードの保管キーと同じく小文字化して照合する。
-normalizeDestination(value) {
-return this.codeService.normalizeAttenId(value).toLowerCase();
-}
-
 async resolveUser(db, authResult, context = {}) {
 const providedName = String(context.payload?.name || context.payload?.username || '').trim();
 let user;

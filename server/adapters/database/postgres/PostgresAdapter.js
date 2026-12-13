@@ -11092,7 +11092,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getDmUnlockState(userId, sessionHash) {
 		const { rows } = await this.pool.query(
-			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version, reauth_expires_at
+			`SELECT failures, locked, pending_verifier, pending_expires_at, proved_version
 			 FROM dm_e2e_session_state WHERE user_id = $1 AND session_hash = $2`,
 			[Number(userId), String(sessionHash)],
 		);
@@ -11103,7 +11103,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			pending_verifier: rows[0].pending_verifier ? String(rows[0].pending_verifier) : null,
 			pending_expires_at: rows[0].pending_expires_at ? new Date(rows[0].pending_expires_at).toISOString() : null,
 			proved_version: Number(rows[0].proved_version || 0),
-			reauth_expires_at: rows[0].reauth_expires_at ? new Date(rows[0].reauth_expires_at).toISOString() : null,
 		};
 	}
 
@@ -11178,21 +11177,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			[Number(userId), String(sessionHash), Number(version)],
 		);
 	}
-
-	async setDmReauthenticatedUntil(userId, sessionHash, expiresAt) {
-		await this.pool.query(
-			`INSERT INTO dm_e2e_session_state (user_id, session_hash, reauth_expires_at)
-			 VALUES ($1, $2, $3)
-			 ON CONFLICT (user_id, session_hash) DO UPDATE SET
-				reauth_expires_at = EXCLUDED.reauth_expires_at,
-				updated_at = NOW()`,
-			[Number(userId), String(sessionHash), expiresAt],
-		);
-	}
-
-
-
-
 
 	async getDmConversationKeyState(dmId, userId) {
 		const { rows } = await this.pool.query(

@@ -168,7 +168,7 @@ const authAttemptLimiter = createRateLimiter({
   max: config.rateLimit?.authAttempt?.max || 10,
 });
 
-const AUTH_ATTEMPT_PATH = /^\/(?:[^/]+\/(?:initiate|verify)|reauth\/[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login|nyaitter-auth\/token)$/;
+const AUTH_ATTEMPT_PATH = /^\/(?:[^/]+\/(?:initiate|verify)|link\/[^/]+\/(?:initiate|verify)|scratch\/(?:generate|verify)|account-recovery\/start|account-recovery\/[^/]+\/decision|login-approvals\/[^/]+\/decision|device\/requests(?:\/[^/]+\/decision)?|turnstile\/verify|dev-login|nyaitter-auth\/token)$/;
 const TOKEN_EXCHANGE_PATH = /^\/(?:nyaitter-auth\/)?token$/;
 
 // 同じルーターが複数の経路に載るため、制限はマウント位置ではなく
