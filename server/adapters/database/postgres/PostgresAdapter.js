@@ -909,6 +909,7 @@ function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) 
 }
 
 class PostgresAdapter extends DatabaseAdapter {
+	supportsNotificationCursor = true;
 	async createModLog(input) {
 		const m = require('../modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		const inserted = await this.pool.query('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING RETURNING id', [row.id,row.createdAt,row.actorType,row.actorId,row.action,row.targetType,row.targetId,row.result]);
@@ -6247,6 +6248,43 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { posts, hasMore: posts.length === limit };
 	}
 
+	// タイムライン候補の段階で除く著者（閲覧者がブロック／ミュートした相手）。
+	// 下流の可視性判定でも必ず落ちるため、候補から除いても表示は変わらない。
+	// getRecommendedPostIds と同じく 300 件で有界化し、60 秒キャッシュする。
+	async _getTimelineExcludedAuthorIds(validViewerId) {
+		if (validViewerId == null) return new Set();
+		if (!this._blockCache) this._blockCache = new Map();
+		if (!this._muteCache) this._muteCache = new Map();
+		const now = Date.now();
+		const cachedBlock = this._blockCache.get(validViewerId);
+		const cachedMute = this._muteCache.get(validViewerId);
+		let blockedAuthors = cachedBlock && cachedBlock.expiresAt > now
+			? cachedBlock.blocks
+			: null;
+		let mutedAuthors = cachedMute && cachedMute.expiresAt > now
+			? cachedMute.mutes
+			: null;
+		if (blockedAuthors == null || mutedAuthors == null) {
+			const [viewer, muteIds] = await Promise.all([
+				blockedAuthors == null ? this.getUserById(validViewerId).catch(() => null) : Promise.resolve(null),
+				mutedAuthors == null ? this.getMuteIds(validViewerId).catch(() => []) : Promise.resolve([]),
+			]);
+			if (blockedAuthors == null) {
+				blockedAuthors = new Set(Array.isArray(viewer?.block) ? viewer.block.map(Number).filter(Number.isInteger) : []);
+				if (this._blockCache.size >= 2000) this._blockCache.clear();
+				this._blockCache.set(validViewerId, { blocks: blockedAuthors, expiresAt: Date.now() + 60000 });
+			}
+			if (mutedAuthors == null) {
+				mutedAuthors = new Set((muteIds || []).map(Number).filter(Number.isInteger));
+				if (this._muteCache.size >= 2000) this._muteCache.clear();
+				this._muteCache.set(validViewerId, { mutes: mutedAuthors, expiresAt: Date.now() + 60000 });
+			}
+		}
+		return new Set([...blockedAuthors, ...mutedAuthors]
+			.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== validViewerId)
+			.slice(0, 300));
+	}
+
 	async getTimelinePostIds({ tab = 'foryou', followIds = [], viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
@@ -6260,6 +6298,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			: null;
 		const parsedViewerId = Number(viewerId);
 		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		const excludedAuthorIds = await this._getTimelineExcludedAuthorIds(validViewerId);
+		const exclusionSql = excludedAuthorIds.size > 0
+			? ` AND user_id NOT IN (${[...excludedAuthorIds].join(',')})`
+			: '';
 		const authorSelect = `u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow`;
 		const outerSelect = validViewerId == null
 			? `${postRowColumns('p')}, ${authorSelect}`
@@ -6307,6 +6349,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				authorIds = authorRows.map((row) => Number(row.author_id));
 			} else {
 				authorIds = [...new Set((followIds || []).map(Number).filter(Number.isSafeInteger))];
+			}
+			if (excludedAuthorIds.size > 0) {
+				authorIds = authorIds.filter((id) => !excludedAuthorIds.has(Number(id)));
 			}
 			if (authorIds.length === 0) return { ids: [], posts: [], has_more: false, next_cursor: null };
 
@@ -6545,7 +6590,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					: 'group_id IS NULL AND reply_to IS NULL';
 				query = wrapTopIds(fillPaging(`
 					SELECT id, created_at FROM posts
-					WHERE ${condition} ${pagingCondition}
+					WHERE ${condition} ${pagingCondition}${exclusionSql}
 					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
 				`, 0));
 				values = [...pagingValues, ...(offsetClause ? [pageOffset] : [])];
@@ -6554,14 +6599,14 @@ class PostgresAdapter extends DatabaseAdapter {
 				// どちらも必要な件数だけを索引で拾える形に閉じる。
 				query = wrapTopIds(fillPaging(`
 					(SELECT id, created_at FROM posts
-					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}
+					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}${exclusionSql}
 					 ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit})
 					UNION ALL
 					(SELECT p.id, p.created_at
 					 FROM group_memberships gm
 					 JOIN LATERAL (
 						SELECT id, created_at FROM posts
-						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}
+						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}${exclusionSql}
 						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
 					 ) p ON TRUE
 					 WHERE gm.user_id = $1 AND gm.status = 'active')
@@ -11902,7 +11947,22 @@ class PostgresAdapter extends DatabaseAdapter {
 			where += ` AND (n.from_user_id = ANY($${idsParam})
 				OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(n.actors) AS a(v) WHERE a.v = ANY($${values.length})))`;
 		}
-		values.push(safeLimit, safeOffset);
+		const cursor = filters?.cursor;
+		let hasCursor = false;
+		if (cursor && Number.isInteger(Number(cursor.id)) && Number(cursor.id) > 0) {
+			const cursorCreatedAt = new Date(cursor.createdAt);
+			if (!Number.isNaN(cursorCreatedAt.getTime())) {
+				values.push(cursorCreatedAt.toISOString(), Number(cursor.id));
+				where += ` AND (n.created_at, n.id) < ($${values.length - 1}, $${values.length})`;
+				hasCursor = true;
+			}
+		}
+		const since = filters?.since ? new Date(filters.since) : null;
+		if (since && !Number.isNaN(since.getTime())) {
+			values.push(since.toISOString());
+			where += ` AND n.created_at > $${values.length}`;
+		}
+		values.push(safeLimit, hasCursor ? 0 : safeOffset);
 		// 取得範囲の ID を新しい順の索引走査で先に絞ってから、本体と
 		// 著者と対象ポストを結合する。見積もり次第では対象ユーザーの
 		// 通知を全て集めて並べ替える計画になり、取得範囲が浅くても

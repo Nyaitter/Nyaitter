@@ -52,6 +52,7 @@ function pageHubRecords(records, filters = {}) {
 }
 
 class InMemoryAdapter extends DatabaseAdapter {
+	supportsNotificationCursor = true;
 	async createModLog(input) {
 		const m = require('./modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		(this.modLogs ||= []);
@@ -5732,6 +5733,22 @@ class InMemoryAdapter extends DatabaseAdapter {
 					(!fromUserIds || fromUserIds.has(Number(notification.fromUserId ?? notification.from_user_id))
 						|| normalizeNotificationActors(notification.actors).some((actorId) => fromUserIds.has(actorId))));
 			}
+			const cursor = filters?.cursor;
+			if (cursor && Number.isInteger(Number(cursor.id)) && Number(cursor.id) > 0) {
+				const cursorTime = new Date(cursor.createdAt).getTime();
+				if (!Number.isNaN(cursorTime)) {
+					notifications = notifications.filter((notification) => {
+						const createdAt = new Date(notification.created_at ?? notification.createdAt).getTime();
+						return createdAt < cursorTime
+							|| (createdAt === cursorTime && Number(notification.id) < Number(cursor.id));
+					});
+				}
+			}
+			const since = filters?.since ? new Date(filters.since) : null;
+			if (since && !Number.isNaN(since.getTime())) {
+				notifications = notifications.filter((notification) =>
+					new Date(notification.created_at ?? notification.createdAt) > since);
+			}
 			// 追加順が古い→新しいなので、配列の複製・全件ソートを避けて後方から切り出す。
 			const start = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0) - Math.max(0, Number(limit) || 0));
 			const end = Math.max(0, notifications.length - Math.max(0, Number(offset) || 0));
@@ -6688,10 +6705,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 				? new Set()
 				: new Set([...(this.groupIdsByUser.get(Number(viewerId)) || new Set())].filter((groupId) =>
 					this.groupMemberships.get(this._groupMemberKey(groupId, viewerId))?.status === 'active'));
+			// ブロック／ミュートした著者は下流でも必ず落ちるため、候補の段階で除く。
+			const excludedAuthorIds = new Set();
+			if (viewerId != null) {
+				const viewer = this.users.get(Number(viewerId));
+				for (const id of normalizeBlockList(viewer?.block, Number(viewerId)) || []) {
+					excludedAuthorIds.add(Number(id));
+				}
+				for (const id of this.userMutes.get(Number(viewerId)) || []) {
+					excludedAuthorIds.add(Number(id));
+				}
+				excludedAuthorIds.delete(Number(viewerId));
+			}
 			const matched = [];
 			for (const id of this.postIdsNewest) {
 				const post = this.posts.get(id);
 				if (!post || post.replyTo != null) continue;
+				if (excludedAuthorIds.has(Number(post.userId ?? post.user_id))) continue;
 				const groupId = post.groupId ?? post.group_id ?? null;
 				if (groupId && (tab === 'following' || tab === 'friends' || tab === 'announce' || !activeGroupIds.has(String(groupId)))) continue;
 				if (decodedCursor && targetCreatedAt != null && targetId != null) {

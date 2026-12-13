@@ -7,6 +7,8 @@
  */
 
 class DatabaseAdapter {
+	// 通知の (created_at, id) カーソルに対応するアダプタだけ true にする。
+	supportsNotificationCursor = false;
 	async createModLog() { throw new Error('createModLog not implemented'); }
 	async searchModLogs() { throw new Error('searchModLogs not implemented'); }
 	async getHubEmojiSets(filters = {}) { throw new Error('getHubEmojiSets not implemented'); }
@@ -856,6 +858,8 @@ class DatabaseAdapter {
 	}
 
 	
+	// filters には types / fromUserIds のほか、cursor { createdAt, id } と
+	// since（ISO 文字列）を渡せる。対応するアダプタだけが解釈する。
 	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
 		throw new Error('getNotifications() must be implemented');
 	}

@@ -3211,9 +3211,11 @@ class D1Adapter extends DatabaseAdapter {
 			limit: this._limit(limit, 50, 200), offset: this._offset(offset),
 			types: types.length ? types.join(',') : undefined,
 			from_user_ids: fromUserIds.length ? fromUserIds.join(',') : undefined,
+			// Worker 側が対応していればカーソル・since を受け取る。未対応なら無視される。
+			cursor_created_at: filters?.cursor?.createdAt || undefined,
+			cursor_id: filters?.cursor?.id || undefined,
+			since: filters?.since || undefined,
 		}), { cacheSeconds: 0 });
-		return Array.isArray(list) ? list : [];
-	}
 
 	async markNotificationAsRead(notificationId) {
 		return this._write(`/notifications/${requireId(notificationId, 'notificationId', 1)}/read`);

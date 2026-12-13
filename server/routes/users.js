@@ -10,14 +10,11 @@ const {
 	updateUserBriefCache,
 	serializePublicProfile,
 	serializePostsByIds,
-	serializePostsBatch,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
-	createPostVisibilityContext,
-	mergePostVisibilityContexts,
 	filterViewablePosts,
 	getFollowRelationshipSnapshot,
 	MAX_NG_WORDS,
@@ -46,6 +43,7 @@ const profileUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
+const { encodePostCursor } = require('../utils/postCursor');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
 // ブロック一覧はユーザー行にまとめて保存されるため総量に上限を置き、
@@ -1643,7 +1641,8 @@ router.get({
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
-	const offset = parseInt(req.query.offset, 10) || 0;
+	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
 	const mode = req.query.mode || 'all';
 
 	if (!Number.isInteger(userId) || userId < 0) {
@@ -1653,66 +1652,90 @@ router.get({
 	try {
 		const currentUserId = req.user ? req.user.id : null;
 		const knownViewer = req.user?.visibilityUser || null;
-		// 可視性・予約・返信の条件で落ちる分があるため、ページが埋まるか
-		// 取得元が尽きるまで有界なチャンクで辿る（窓の外で欠けさせない）。
+		const subType = mode === 'posts' ? 'posts_only' : mode === 'replies' ? 'replies_only' : 'all';
+		// 候補IDをカーソルで辿り、可視性で落ちる分を差し引いてページを埋める。
 		// 走査量には上限を置き、上限では残りがあるものとして返す（前進保証）。
 		const MAX_SCAN = 5000;
+		const WINDOW_LIMIT = 100;
 		const collected = [];
-		const chunkContexts = [];
-		let scanned = 0;
+		let scannedRaw = 0;
 		let exhausted = false;
 		let scanCapped = false;
-		while (collected.length < offset + limit + 1 && !exhausted) {
-			if (scanned >= MAX_SCAN) {
+		let windowCursor = rawCursor;
+		let windowOffset = offset;
+		let windowBeforeId = null;
+		let lastWindowCursor = null;
+		while (collected.length < limit + 1 && !exhausted) {
+			if (scannedRaw >= MAX_SCAN) {
 				scanCapped = true;
 				break;
 			}
-			const chunkSize = Math.min(
-				scanned === 0 ? Math.min(100, offset + limit + 1) : 100,
-				MAX_SCAN - scanned,
-			);
-			const chunk = await db.getPostsByUserId(userId, chunkSize, currentUserId, scanned);
-			scanned += chunk.length;
-			if (chunk.length < chunkSize) exhausted = true;
-			if (chunk.length === 0) break;
-			const chunkContext = await createPostVisibilityContext(
-				db,
-				chunk,
-				currentUserId,
-				null,
-				knownViewer,
-			);
-			chunkContexts.push(chunkContext);
-			let viewable = await filterViewablePosts(db, chunk, currentUserId, chunkContext);
-			viewable = viewable.filter((post) => !(post.scheduledAt ?? post.scheduled_at));
-			if (mode === 'posts') {
-				viewable = viewable.filter((p) => !p.replyTo);
-			} else if (mode === 'replies') {
-				viewable = viewable.filter((p) => p.replyTo);
+			const windowLimit = Math.min(WINDOW_LIMIT, MAX_SCAN - scannedRaw);
+			const result = await db.getProfilePostIds({
+				userId,
+				subType,
+				order: 'latest',
+				limit: windowLimit,
+				offset: windowOffset,
+				beforeId: windowBeforeId,
+				cursor: windowCursor,
+			});
+			const ids = Array.isArray(result?.ids)
+				? result.ids.map(Number).filter(Number.isInteger)
+				: [];
+			scannedRaw += ids.length;
+			if (ids.length === 0) {
+				exhausted = true;
+				break;
 			}
-			collected.push(...viewable);
-		}
-		const slice = collected.slice(offset, offset + limit);
-		const has_more = collected.length > offset + limit || scanCapped;
-		// 走査で作ったコンテキストは slice の投稿を全て含むため、寄せて使い回す。
-		const visibilityContext = mergePostVisibilityContexts(chunkContexts)
-			|| await createPostVisibilityContext(
+			const serialized = await serializePostsByIds(
 				db,
-				slice,
-				currentUserId,
-				null,
-				knownViewer,
-			);
-		res.json({
-			posts: await serializePostsBatch(
-				db,
-				slice,
+				ids,
 				currentUserId,
 				getPublicUrl(req),
 				knownViewer,
-				visibilityContext,
-			),
+			);
+			for (const post of serialized) {
+				if (post.scheduledAt ?? post.scheduled_at) continue;
+				collected.push(post);
+				if (collected.length >= limit + 1) break;
+			}
+			if (!result.has_more) {
+				exhausted = true;
+				break;
+			}
+			lastWindowCursor = typeof result.next_cursor === 'string' ? result.next_cursor : null;
+			if (lastWindowCursor) {
+				windowCursor = lastWindowCursor;
+				windowOffset = 0;
+				windowBeforeId = null;
+			} else if (Number.isInteger(result.next_cursor)) {
+				windowCursor = null;
+				windowOffset = 0;
+				windowBeforeId = result.next_cursor;
+			} else if (result.use_offset_pagination) {
+				windowCursor = null;
+				windowBeforeId = null;
+				windowOffset += ids.length;
+			} else {
+				exhausted = true;
+				break;
+			}
+		}
+		const slice = collected.slice(0, limit);
+		const has_more = collected.length > limit || scanCapped;
+		// 再開位置は返した末尾の投稿に置く。窓の途中で止まった場合も、
+		// 返していない表示可能分が次ページに現れる。
+		let nextCursor = null;
+		if (has_more) {
+			const lastReturned = slice[slice.length - 1];
+			nextCursor = (lastReturned ? encodePostCursor(lastReturned) : null)
+				|| lastWindowCursor;
+		}
+		res.json({
+			posts: slice,
 			has_more,
+			next_cursor: nextCursor,
 		});
 	} catch (err) {
 		console.error('[users] posts error:', err);
