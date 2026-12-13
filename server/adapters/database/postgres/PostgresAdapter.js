@@ -30,9 +30,7 @@ const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 const { buildTrendingTags } = require('../../../utils/trendingTags');
 const RoaringBitmap = require('../../../utils/roaringBitmap');
-const HyperLogLog = require('../../../utils/hyperLogLog');
 const RECENT_VIEWS_MAX = 1000;
-const VIEW_SAMPLE_SCALE = 100;
 const { isHashtagQuery, searchHashtagsInRows } = require('../../../utils/hashtagSearch');
 
 // アーカイブに失敗したポストを再試行対象から外す時間。
@@ -5667,15 +5665,18 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		return this._withTransaction(async (client) => {
 			const { rows: sketchRows } = await client.query(
-				'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = $1',
+				'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = $1',
 				[id],
 			);
 			const sketch = sketchRows[0] || null;
+			const viewCount = sketch?.view_bitmap
+				? RoaringBitmap.deserialize(sketch.view_bitmap).cardinality()
+				: 0;
 			const reactionCount = sketch?.reaction_bitmap
 				? RoaringBitmap.deserialize(sketch.reaction_bitmap).cardinality()
 				: 0;
-			const detailCount = sketch?.detail_hll
-				? Math.round(HyperLogLog.deserialize(sketch.detail_hll).estimate())
+			const detailCount = sketch?.detail_bitmap
+				? RoaringBitmap.deserialize(sketch.detail_bitmap).cardinality()
 				: 0;
 			const { rows } = await client.query(
 				`UPDATE posts
@@ -5683,11 +5684,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
 				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1),
-				     impression_reaction_count = $2,
-				     impression_detail_count = $3
+				     impression_view_count = $2,
+				     impression_reaction_count = $3,
+				     impression_detail_count = $4
 				 WHERE id = $1
 				 RETURNING *`,
-				[id, reactionCount, detailCount],
+				[id, viewCount, reactionCount, detailCount],
 			);
 			const post = normalizePostRow(rows[0] || null);
 			if (post) {
@@ -9426,20 +9428,6 @@ class PostgresAdapter extends DatabaseAdapter {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (!['view', 'reaction', 'detail'].includes(kind)
 			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
-		if (kind === 'view') {
-			const { rows } = await this.pool.query(
-				`UPDATE posts SET impression_view_count = impression_view_count + $2
-				 WHERE id = ANY($1::int[])
-				 RETURNING id`,
-				[ids, VIEW_SAMPLE_SCALE],
-			);
-			const recorded = rows.map((row) => Number(row.id));
-			for (const id of recorded) {
-				this._getPostMetricsCache()?.delete(id);
-				this._getPostCache()?.delete(id);
-			}
-			return recorded;
-		}
 		const recorded = await this._withTransaction(async (client) => {
 			const done = [];
 			for (const postId of ids) {
@@ -9449,33 +9437,35 @@ class PostgresAdapter extends DatabaseAdapter {
 				);
 				if (postRows.length === 0) continue;
 				const { rows: sketchRows } = await client.query(
-					'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = $1 FOR UPDATE',
+					'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = $1 FOR UPDATE',
 					[postId],
 				);
 				const sketch = sketchRows[0] || null;
-				const bitmap = sketch?.reaction_bitmap
+				const view = sketch?.view_bitmap
+					? RoaringBitmap.deserialize(sketch.view_bitmap)
+					: new RoaringBitmap();
+				const reaction = sketch?.reaction_bitmap
 					? RoaringBitmap.deserialize(sketch.reaction_bitmap)
 					: new RoaringBitmap();
-				const hll = sketch?.detail_hll
-					? HyperLogLog.deserialize(sketch.detail_hll)
-					: new HyperLogLog();
-				if (kind === 'reaction') bitmap.add(viewerId);
-				else hll.add(viewerId);
-				const reactionCount = bitmap.cardinality();
-				const detailCount = Math.round(hll.estimate());
+				const detail = sketch?.detail_bitmap
+					? RoaringBitmap.deserialize(sketch.detail_bitmap)
+					: new RoaringBitmap();
+				const bitmapByKind = { view, reaction, detail };
+				bitmapByKind[kind].add(viewerId);
 				await client.query(
 					`UPDATE posts
-					 SET impression_reaction_count = $2, impression_detail_count = $3
+					 SET impression_view_count = $2, impression_reaction_count = $3, impression_detail_count = $4
 					 WHERE id = $1`,
-					[postId, reactionCount, detailCount],
+					[postId, view.cardinality(), reaction.cardinality(), detail.cardinality()],
 				);
 				await client.query(
-					`INSERT INTO post_impression_sketches (post_id, reaction_bitmap, detail_hll)
-					 VALUES ($1, $2, $3)
+					`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
+					 VALUES ($1, $2, $3, $4)
 					 ON CONFLICT (post_id) DO UPDATE
-					 SET reaction_bitmap = EXCLUDED.reaction_bitmap,
-					     detail_hll = EXCLUDED.detail_hll`,
-					[postId, bitmap.serialize(), hll.serialize()],
+					 SET view_bitmap = EXCLUDED.view_bitmap,
+					     reaction_bitmap = EXCLUDED.reaction_bitmap,
+					     detail_bitmap = EXCLUDED.detail_bitmap`,
+					[postId, view.serialize(), reaction.serialize(), detail.serialize()],
 				);
 				done.push(postId);
 			}

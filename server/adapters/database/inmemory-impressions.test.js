@@ -12,11 +12,14 @@ async function setupPost() {
 	return { db, author, viewer, post };
 }
 
-test('view は 100 倍で数える', async () => {
+test('view は同じ利用者の重複を数えず、人数ちょうどになる', async () => {
 	const { db, viewer, post } = await setupPost();
 	await db.recordImpressions(viewer.id, [post.id], 'view');
+	await db.recordImpressions(viewer.id, [post.id], 'view');
+	const other = await db.createUser({ name: 'other' });
+	await db.recordImpressions(other.id, [post.id], 'view');
 	const counts = await db.getImpressionCounts(post.id);
-	assert.equal(counts.view, 100);
+	assert.equal(counts.view, 2);
 });
 
 test('reaction は同じ利用者の重複を数えない', async () => {
@@ -29,14 +32,17 @@ test('reaction は同じ利用者の重複を数えない', async () => {
 	assert.equal(counts.reaction, 2);
 });
 
-test('detail は 100 人の推定値が誤差の範囲に収まる', async () => {
+test('detail は 100 人をちょうど 100 と数える', async () => {
 	const { db, post } = await setupPost();
+	let firstViewerId = null;
 	for (let i = 0; i < 100; i += 1) {
 		const viewer = await db.createUser({ name: `viewer${i}` });
+		if (firstViewerId == null) firstViewerId = viewer.id;
 		await db.recordImpressions(viewer.id, [post.id], 'detail');
 	}
+	await db.recordImpressions(firstViewerId, [post.id], 'detail');
 	const counts = await db.getImpressionCounts(post.id);
-	assert.ok(Math.abs(counts.detail - 100) / 100 < 0.12, `detail ${counts.detail}`);
+	assert.equal(counts.detail, 100);
 });
 
 test('直近閲覧は上限 1000 件で古い分が刈られる', async () => {
@@ -64,13 +70,29 @@ test('直近閲覧は見直すと新しい側に残る', async () => {
 	assert.equal(viewed.has(21000), true);
 });
 
-test('監査は view を維持し、reaction と detail はスケッチから合わせる', async () => {
+test('見た投稿はおすすめで割り引かれて下がる', async () => {
+	const db = new InMemoryAdapter();
+	const author = await db.createUser({ name: 'author' });
+	const viewer = await db.createUser({ name: 'viewer' });
+	const older = await db.createPost({ userId: author.id, content: 'older' });
+	const newer = await db.createPost({ userId: author.id, content: 'newer' });
+	const before = await db.getRecommendedPostIds({ viewerId: viewer.id, limit: 10 });
+	assert.deepEqual(before.ids, [newer.id, older.id]);
+	// 表示の記録は view の数えと直近閲覧の両方へ残る。
+	await db.recordImpressions(viewer.id, [newer.id], 'view');
+	await db.recordRecentViews(viewer.id, [newer.id]);
+	const after = await db.getRecommendedPostIds({ viewerId: viewer.id, limit: 10 });
+	assert.deepEqual(after.ids, [older.id, newer.id]);
+});
+
+test('監査は 3 経路とも bitmap から数え直す', async () => {
 	const { db, viewer, post } = await setupPost();
 	await db.recordImpressions(viewer.id, [post.id], 'view');
 	await db.recordImpressions(viewer.id, [post.id], 'reaction');
+	await db.recordImpressions(viewer.id, [post.id], 'detail');
 	db.impressionCountsByPost.set(post.id, { view: 100, reaction: 999, detail: 999 });
 	const healed = await db.auditAndHealPostCounters(post.id);
-	assert.equal(healed.impression_view_count, 100);
+	assert.equal(healed.impression_view_count, 1);
 	assert.equal(healed.impression_reaction_count, 1);
-	assert.equal(healed.impression_detail_count, 0);
+	assert.equal(healed.impression_detail_count, 1);
 });

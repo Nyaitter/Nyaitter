@@ -6,7 +6,7 @@ const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedW
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
-import { RoaringBitmap, HyperLogLog } from './sketches.js';
+import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
 const { buildPostSearchSql } = postSearchQuery;
@@ -4620,39 +4620,29 @@ export default {
 					return json({ recorded: [] });
 				}
 				const recorded = [];
-				if (kind === 'view') {
-					const statements = ids.map((postId) => db.prepare(
-						'UPDATE posts SET impression_view_count = impression_view_count + 100 WHERE id = ?',
-					).bind(postId));
-					const results = await db.batch(statements);
-					ids.forEach((postId, index) => {
-						if ((results[index]?.meta?.changes || 0) > 0) recorded.push(postId);
-					});
-					return json({ recorded });
-				}
 				for (const postId of ids) {
 					const post = await db.prepare('SELECT 1 AS found FROM posts WHERE id = ? LIMIT 1').bind(postId).first();
 					if (!post) continue;
 					const sketch = await db.prepare(
-						'SELECT reaction_bitmap, detail_hll FROM post_impression_sketches WHERE post_id = ? LIMIT 1',
+						'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = ? LIMIT 1',
 					).bind(postId).first();
-					const bitmap = RoaringBitmap.deserialize(sketch?.reaction_bitmap);
-					const hll = HyperLogLog.deserialize(sketch?.detail_hll);
-					if (kind === 'reaction') bitmap.add(userId);
-					else hll.add(userId);
-					const reactionCount = bitmap.cardinality();
-					const detailCount = Math.round(hll.estimate());
+					const view = RoaringBitmap.deserialize(sketch?.view_bitmap);
+					const reaction = RoaringBitmap.deserialize(sketch?.reaction_bitmap);
+					const detail = RoaringBitmap.deserialize(sketch?.detail_bitmap);
+					const bitmapByKind = { view, reaction, detail };
+					bitmapByKind[kind].add(userId);
 					await db.batch([
 						db.prepare(
-							'UPDATE posts SET impression_reaction_count = ?, impression_detail_count = ? WHERE id = ?',
-						).bind(reactionCount, detailCount, postId),
+							'UPDATE posts SET impression_view_count = ?, impression_reaction_count = ?, impression_detail_count = ? WHERE id = ?',
+						).bind(view.cardinality(), reaction.cardinality(), detail.cardinality(), postId),
 						db.prepare(
-							`INSERT INTO post_impression_sketches (post_id, reaction_bitmap, detail_hll)
-							 VALUES (?, ?, ?)
+							`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
+							 VALUES (?, ?, ?, ?)
 							 ON CONFLICT(post_id) DO UPDATE
-							 SET reaction_bitmap = excluded.reaction_bitmap,
-							     detail_hll = excluded.detail_hll`,
-						).bind(postId, bitmap.serialize(), hll.serialize()),
+							 SET view_bitmap = excluded.view_bitmap,
+							     reaction_bitmap = excluded.reaction_bitmap,
+							     detail_bitmap = excluded.detail_bitmap`,
+						).bind(postId, view.serialize(), reaction.serialize(), detail.serialize()),
 					]);
 					recorded.push(postId);
 				}

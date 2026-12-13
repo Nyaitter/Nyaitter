@@ -16,9 +16,7 @@ const { buildTrendingTags } = require('../../utils/trendingTags');
 const { isHashtagQuery, searchHashtagsInRows } = require('../../utils/hashtagSearch');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const RoaringBitmap = require('../../utils/roaringBitmap');
-const HyperLogLog = require('../../utils/hyperLogLog');
 const RECENT_VIEWS_MAX = 1000;
-const VIEW_SAMPLE_SCALE = 100;
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
 
@@ -244,7 +242,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost = new Map();
 		this.starCountByPost = new Map();
 		this.repostCountByPost = new Map();
-		this.impressionSketches = new Map(); // postId -> { reaction: RoaringBitmap, detail: HyperLogLog }
+		this.impressionSketches = new Map(); // postId -> { view, reaction, detail: RoaringBitmap }
 		this.recentViews = new Map(); // userId -> Map(postId -> viewedAt), newest last
 		this.impressionCountsByPost = new Map(); // postId -> { view, reaction, detail }
 		this.likes = new Map(); // `${userId}:${postId}` -> true
@@ -4021,9 +4019,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			const sketch = this.impressionSketches.get(id);
 			const impressions = {
-				view: (this.impressionCountsByPost.get(id) || { view: 0 }).view,
+				view: sketch ? sketch.view.cardinality() : 0,
 				reaction: sketch ? sketch.reaction.cardinality() : 0,
-				detail: sketch ? Math.round(sketch.detail.estimate()) : 0,
+				detail: sketch ? sketch.detail.cardinality() : 0,
 			};
 
 			this.likeCountByPost.set(id, likes);
@@ -4083,23 +4081,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const recorded = [];
 			for (const postId of [...new Set((postIds || []).map(Number).filter(Number.isSafeInteger))]) {
 				if (postId <= 0 || !this.posts.has(postId)) continue;
-				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
-				if (kind === 'view') {
-					counts.view += VIEW_SAMPLE_SCALE;
-				} else {
-					let sketch = this.impressionSketches.get(postId);
-					if (!sketch) {
-						sketch = { reaction: new RoaringBitmap(), detail: new HyperLogLog() };
-						this.impressionSketches.set(postId, sketch);
-					}
-					if (kind === 'reaction') {
-						if (!sketch.reaction.add(viewerId)) continue;
-						counts.reaction = sketch.reaction.cardinality();
-					} else {
-						sketch.detail.add(viewerId);
-						counts.detail = Math.round(sketch.detail.estimate());
-					}
+				let sketch = this.impressionSketches.get(postId);
+				if (!sketch) {
+					sketch = { view: new RoaringBitmap(), reaction: new RoaringBitmap(), detail: new RoaringBitmap() };
+					this.impressionSketches.set(postId, sketch);
 				}
+				if (!sketch[kind].add(viewerId)) continue;
+				const counts = this.impressionCountsByPost.get(postId) || { view: 0, reaction: 0, detail: 0 };
+				counts[kind] = sketch[kind].cardinality();
 				this.impressionCountsByPost.set(postId, counts);
 				this._syncPostRowCounters(postId);
 				recorded.push(postId);
@@ -6853,6 +6842,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (Number.isFinite(score) && score < 0) authorTrustScores.set(authorId, Math.max(-50, score));
 			}
 
+			// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
+			// 直近閲覧を候補分だけ引く。失敗してもおすすめ自体は止めない。
+			let viewedPostIds = new Set();
+			if (normalizedViewerId != null && candidates.length > 0) {
+				try {
+					viewedPostIds = await this.getViewedPostIds(
+						normalizedViewerId,
+						candidates.map((post) => Number(post.id)),
+					);
+				} catch (_) {
+					viewedPostIds = new Set();
+				}
+			}
+
 			const scored = scoreRecommendedPosts(candidates, {
 				viewerId: normalizedViewerId,
 				keywordProfile: keywordAffinities,
@@ -6860,6 +6863,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				directFollows: directFollowIds,
 				extendedFollows: extendedFollowIds,
 				reactedPostIds,
+				viewedPostIds,
 				dislikedPostIds,
 				dislikedAuthorCounts,
 				negativeTagCounts,

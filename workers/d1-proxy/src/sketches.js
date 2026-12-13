@@ -1,8 +1,7 @@
-// Roaring bitmap と HyperLogLog の Worker 用の最小実装。
+// Roaring bitmap の Worker 用の最小実装。
 // 直列化の形はサーバー側と同じで、ビッグエンディアン。
 // Roaring はコンテナ数(u16)、コンテナごとに high(u16)、要素数-1(u16)、
 // 種別(u8)、配列なら low 値(u16)の並び、ビットマップなら 2048 個の u32。
-// HyperLogLog は p=8、レジスタ 256 バイト、ハッシュは splitmix32。
 
 const BITMAP_WORDS = 2048;
 const ARRAY_TO_BITMAP_THRESHOLD = 4096;
@@ -165,69 +164,5 @@ export class RoaringBitmap {
 			}
 		}
 		return bitmap;
-	}
-}
-
-function mulmod32(a, b) {
-	const aLo = a & 0xffff;
-	const aHi = a >>> 16;
-	const bLo = b & 0xffff;
-	const bHi = b >>> 16;
-	return (aLo * bLo + 65536 * (aLo * bHi + aHi * bLo)) % 4294967296;
-}
-
-export function hashUserId(userId) {
-	const value = Math.trunc(Number(userId)) % 4294967296;
-	let z = (value + 0x9e3779b9) % 4294967296;
-	z = mulmod32(z ^ (z >>> 16), 0x85ebca6b);
-	z = mulmod32(z ^ (z >>> 13), 0xc2b2ae35);
-	z ^= z >>> 16;
-	return z >>> 0;
-}
-
-const HLL_P = 8;
-const HLL_M = 1 << HLL_P;
-const HLL_ALPHA = 0.7213 / (1 + 1.079 / HLL_M);
-
-export class HyperLogLog {
-	constructor(registers) {
-		this.registers = registers instanceof Uint8Array && registers.length === HLL_M
-			? Uint8Array.from(registers)
-			: new Uint8Array(HLL_M);
-	}
-
-	add(userId) {
-		const hash = hashUserId(userId);
-		const register = hash >>> 24;
-		const rest = hash & 0xffffff;
-		const rank = rest === 0 ? 25 : Math.clz32(rest) - 7;
-		if (rank > this.registers[register]) this.registers[register] = rank;
-		return this;
-	}
-
-	estimate() {
-		let sum = 0;
-		let zeros = 0;
-		for (const register of this.registers) {
-			sum += 2 ** -register;
-			if (register === 0) zeros += 1;
-		}
-		let estimate = HLL_ALPHA * HLL_M * HLL_M / sum;
-		if (estimate <= 2.5 * HLL_M && zeros > 0) {
-			estimate = HLL_M * Math.log(HLL_M / zeros);
-		} else if (estimate > 4294967296 / 30) {
-			estimate = -4294967296 * Math.log(1 - estimate / 4294967296);
-		}
-		return estimate;
-	}
-
-	serialize() {
-		return Uint8Array.from(this.registers);
-	}
-
-	static deserialize(input) {
-		const bytes = toBytes(input);
-		if (bytes.length !== HLL_M) return new HyperLogLog();
-		return new HyperLogLog(bytes);
 	}
 }
