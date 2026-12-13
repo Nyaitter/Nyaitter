@@ -1204,6 +1204,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 				return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
 			}
 
+			// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは読まない。
+			async getForyouRelevanceProfile(userId) {
+				const id = Number(userId);
+				if (!Number.isInteger(id)) {
+					return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
+				}
+				const affinityMap = this.userKeywordAffinityByUser.get(id) || new Map();
+				const affinities = [...affinityMap.entries()].map(([keyword, value]) => ({
+					keyword,
+					score: Number(value?.score) || 0,
+					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
+				}));
+				const genreAffinityMap = this.userGenreAffinityByUser.get(id) || new Map();
+				const genreAffinities = [...genreAffinityMap.entries()].map(([genre, value]) => ({
+					genre,
+					score: Number(value?.score) || 0,
+					updated_at: new Date(value?.updatedAt || Date.now()).toISOString(),
+				}));
+				const user = this.users.get(id);
+				return {
+					affinities,
+					genreAffinities,
+					follows: [...(this.followingIdsByUser.get(id) || [])],
+					blockedAuthors: normalizeBlockList(user?.block, id),
+				};
+			}
+
 			async getUserRecommendationProfile(userId, options = {}) {
 				const id = Number(userId);
 				if (!Number.isInteger(id)) {

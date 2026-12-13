@@ -529,6 +529,17 @@ class DatabaseAdapter {
 		};
 	}
 
+	// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは使わない。
+	async getForyouRelevanceProfile(userId) {
+		const profile = await this.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
+		return {
+			follows: Array.isArray(profile?.follows) ? profile.follows : [],
+			affinities: Array.isArray(profile?.affinities) ? profile.affinities : [],
+			genreAffinities: Array.isArray(profile?.genreAffinities) ? profile.genreAffinities : [],
+			blockedAuthors: Array.isArray(profile?.blockedAuthors) ? profile.blockedAuthors : [],
+		};
+	}
+
 	async getProfilePostIds(params = {}) {
 		throw new Error('getProfilePostIds() must be implemented');
 	}

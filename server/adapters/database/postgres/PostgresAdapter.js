@@ -2269,6 +2269,43 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
+	// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは読まない。
+	async getForyouRelevanceProfile(userId) {
+		const id = Number(userId);
+		if (!Number.isSafeInteger(id) || id <= 0) {
+			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
+		}
+		const [followResult, affinityResult, genreAffinityResult, blockResult] = await Promise.all([
+			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
+			this.pool.query(
+				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			),
+			this.pool.query(
+				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
+				[id],
+			).catch(() => ({ rows: [] })),
+			this.pool.query(
+				'SELECT block FROM users WHERE id = $1 LIMIT 1',
+				[id],
+			).catch(() => ({ rows: [] })),
+		]);
+		return {
+			follows: (followResult.rows || []).map((row) => Number(row.following_id)),
+			affinities: (affinityResult.rows || []).map((row) => ({
+				keyword: row.keyword,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})),
+			genreAffinities: (genreAffinityResult.rows || []).map((row) => ({
+				genre: row.genre,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})),
+			blockedAuthors: normalizeBlockList(blockResult.rows?.[0]?.block, id),
+		};
+	}
+
 	async getUserStatus(userId) {
 		const { rows } = await this.pool.query(
 			'SELECT shadow FROM users WHERE id = $1',
