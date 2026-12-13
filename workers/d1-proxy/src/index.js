@@ -7779,6 +7779,7 @@ export default {
 				await db.prepare('DELETE FROM note_ratings WHERE note_id = ?').bind(noteId).run();
 				await db.prepare('DELETE FROM note_distribution WHERE note_id = ?').bind(noteId).run();
 				await db.prepare('DELETE FROM note_vote_admissions WHERE note_id = ?').bind(noteId).run();
+				await db.prepare('DELETE FROM note_creation_claims WHERE post_id=(SELECT post_id FROM community_notes WHERE id=?) AND user_id=(SELECT user_id FROM community_notes WHERE id=?)').bind(noteId,noteId).run();
 				const removed = await db.prepare('DELETE FROM community_notes WHERE id = ?').bind(noteId).run();
 				return json({ success: (removed.meta?.changes || 0) > 0 });
 			}

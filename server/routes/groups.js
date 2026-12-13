@@ -47,6 +47,8 @@ function getDb(req) {
 }
 
 const { createKeyedLock } = require('../utils/keyedLock');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const groupJoinLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // 参加状態・所有権・公開範囲の変更は、確認と更新の間に割り込まれると
 // 上限超過や不整合ができるため、グループ単位で直列化する。
@@ -750,7 +752,7 @@ router.post({
   path: '/:groupId/join',
   summary: 'グループへの参加・参加申請',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, groupJoinLimiter, async (req, res) => {
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;

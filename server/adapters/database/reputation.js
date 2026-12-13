@@ -80,6 +80,7 @@ function sqliteReputationStatements(db, scope, input, evaluation) {
       .bind(evaluation.status,evaluation.stage,evaluation.status,new Date().toISOString(),new Date().toISOString(),...args));
     statements.push(db.prepare(`UPDATE posts SET recommendation_penalty=MIN(1,?*(SELECT COUNT(*) FROM community_notes WHERE post_id=posts.id AND status='public')) WHERE id=(SELECT post_id FROM community_notes WHERE id=? AND rating_version=?)`)
       .bind(evaluation.penalty,...args));
+    if (evaluation.status==='deleted') statements.push(db.prepare('DELETE FROM note_creation_claims WHERE post_id=(SELECT post_id FROM community_notes WHERE id=? AND rating_version=?) AND user_id=(SELECT user_id FROM community_notes WHERE id=? AND rating_version=?)').bind(evaluation.noteId,evaluation.version,evaluation.noteId,evaluation.version));
     if (evaluation.status==='deleted') statements.push(db.prepare('DELETE FROM community_notes WHERE id=? AND rating_version=?').bind(...args));
   }
   return statements;
@@ -391,6 +392,7 @@ function installPostgres(Adapter) {
         await client.query(`UPDATE community_notes SET status=$2,stage=$3,published_at=CASE WHEN $2='public' THEN COALESCE(published_at,NOW()) ELSE published_at END,updated_at=NOW() WHERE id=$1`,[evaluation.noteId,evaluation.status,evaluation.stage]);
         await client.query(`UPDATE posts SET recommendation_penalty=LEAST(1::real,$2::real*(SELECT COUNT(*) FROM community_notes WHERE post_id=posts.id AND status='public')) WHERE id=(SELECT post_id FROM community_notes WHERE id=$1)`,[evaluation.noteId,evaluation.penalty]);
         if (evaluation.status==='deleted') {
+          await client.query('DELETE FROM note_creation_claims c USING community_notes n WHERE c.post_id=n.post_id AND c.user_id=n.user_id AND n.id=$1',[evaluation.noteId]);
           await client.query('DELETE FROM community_notes WHERE id=$1',[evaluation.noteId]);
         }
       }
