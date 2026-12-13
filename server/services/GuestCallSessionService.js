@@ -8,8 +8,12 @@ const sessions = new Map();
 const stageClientBans = new Map();
 const MAX_GUEST_SESSIONS = 10000;
 
-function banKey(stageId, clientKey) {
+function guestClientBanKey(stageId, clientKey) {
     return crypto.createHash('sha256').update(`${stageId}\n${clientKey}`).digest('hex');
+}
+
+function banKey(stageId, clientKey) {
+    return guestClientBanKey(stageId, clientKey);
 }
 
 function pruneBans(now = Date.now()) {
@@ -55,6 +59,7 @@ function revokeGuestCallSession(token) {
 }
 
 // 追放されたゲストは、同じ接続元から新しいセッションを作って戻れない。
+// 成功時は永続化に使う接続元キーを返す。
 function banGuestCallClient(stageId, guestId) {
     prune();
     let clientKey = null;
@@ -70,13 +75,14 @@ function banGuestCallClient(stageId, guestId) {
         const oldest = stageClientBans.keys().next().value;
         if (oldest !== undefined) stageClientBans.delete(oldest);
     }
-    stageClientBans.set(banKey(String(stageId), clientKey), Date.now() + SESSION_TTL_MS);
+    const key = banKey(String(stageId), clientKey);
+    stageClientBans.set(key, Date.now() + SESSION_TTL_MS);
     for (const [tokenHash, session] of sessions) {
         if (session.stageId === String(stageId) && session.clientKey === clientKey) {
             sessions.delete(tokenHash);
         }
     }
-    return true;
+    return key;
 }
 
-module.exports = { createGuestCallSession, getGuestCallSession, revokeGuestCallSession, banGuestCallClient, SESSION_TTL_MS };
+module.exports = { createGuestCallSession, getGuestCallSession, revokeGuestCallSession, banGuestCallClient, guestClientBanKey, SESSION_TTL_MS };

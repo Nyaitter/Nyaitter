@@ -33,12 +33,48 @@ function stageSettings(space) {
 function stagePayload(space) {
     const settings = stageSettings(space);
     if (!settings) return null;
+    // 追放・モデレーションは内部の保存だけで、参加者への表示には出さない。
+    const { banned_user_ids, banned_guest_keys, moderated_users, ...publicSettings } = settings;
     return {
         id: String(space.id), name: space.name, description: space.description,
         owner_id: Number(space.ownerId ?? space.owner_id), visibility: space.visibility,
         group_id: space.groupId ?? space.group_id ?? null,
-        ...settings,
+        ...publicSettings,
     };
+}
+
+// 追放・モデレーションは stage_settings に保存し、再起動や別プロセスでも効く。
+// ステージ終了時に消える。kick の文言「ステージ終了まで再参加できません」と同じ範囲。
+function stageBannedUserIds(settings) {
+    return Array.isArray(settings?.banned_user_ids)
+        ? [...new Set(settings.banned_user_ids.map(Number).filter(Number.isInteger))] : [];
+}
+function stageBannedGuestKeys(settings) {
+    return Array.isArray(settings?.banned_guest_keys)
+        ? [...new Set(settings.banned_guest_keys.map(String).filter(Boolean))] : [];
+}
+function stageModeratedUsers(settings) {
+    const value = settings?.moderated_users;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+function persistedModerationFor(settings, userId) {
+    const entry = stageModeratedUsers(settings)[String(userId)];
+    if (!entry || typeof entry !== 'object') return null;
+    return {
+        forceMuted: entry.muted === true,
+        forceCameraOff: entry.camera_off === true,
+        chatDisabled: entry.chat_disabled === true,
+    };
+}
+// 呼び出し側がステージロックを握っている前提で設定だけを書き換える。
+async function updateStageSettings(db, id, mutate) {
+    const space = await db.getSpaceById(id);
+    const settings = stageSettings(space);
+    if (!settings) return null;
+    const next = JSON.parse(JSON.stringify(settings));
+    mutate(next);
+    if (JSON.stringify(next) === JSON.stringify(settings)) return space;
+    return db.updateSpace(id, { stage_settings: JSON.stringify(next) });
 }
 
 // prefetchedGroupIds / prefetchedJoinedSpaceIds は「所属している」ことの
@@ -72,7 +108,7 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
         }
         if (joining && stage.status === 'ended') fail(409, 'このステージは終了しました。');
         return { kind, id, title: stage.name, owner_id: stage.owner_id,
-            role: isGuest ? 'audience' : stage.owner_id === numericUserId ? 'host' : (stage.speaker_ids || []).map(Number).includes(numericUserId) ? 'speaker' : 'audience', guest: isGuest, stage };
+            role: isGuest ? 'audience' : stage.owner_id === numericUserId ? 'host' : (stage.speaker_ids || []).map(Number).includes(numericUserId) ? 'speaker' : 'audience', guest: isGuest, stage, settings: stageSettings(space) };
     }
     if (kind === 'dm') {
         const dm = prefetchedDm !== undefined
@@ -102,7 +138,6 @@ class CallService {
         this.rosterCoalesce = new WeakMap();
         this.queues = new WeakMap();
         this._runJoinSerialized = createKeyedLock({ maxWaitersPerKey: 512 });
-        this.stageBans = new Map();
         this._runStageSerialized = createKeyedLock({ maxWaitersPerKey: 512 });
         this.stageAbsenceTimers = new Map();
         this.stageHostAbsentSince = new Map();
@@ -173,6 +208,7 @@ class CallService {
                     const updated = await this.getDb().updateSpace(id, { stage_settings: JSON.stringify({
                         ...settings, status: 'ended', ended_at: new Date(this.now()).toISOString(),
                         end_reason: 'host_absent', host_absent_since: null, host_absence_deadline: null,
+                        banned_user_ids: [], banned_guest_keys: [], moderated_users: {},
                     }) });
                     await this.refreshStageUnlocked(id, updated);
                 });
@@ -500,7 +536,6 @@ class CallService {
         if (!stage || stage.status === 'ended') {
             this.clearStageAbsence(id);
             this.stageHostAbsentSince.delete(String(id));
-            this.stageBans.delete(String(id));
             this.publish(key, { type: 'call:ended', message: stage ? 'このステージは終了しました。' : 'ステージが削除されました。' });
             this.rooms.delete(key);
             for (const [messageId, info] of this.chatMessages) if (info.key === key) this.chatMessages.delete(messageId);
@@ -526,6 +561,10 @@ class CallService {
                         ? (blockedParticipantIds.has(Number(uid)) ? new Set([stage.owner_id]) : new Set())
                         : null,
                 });
+                // 別プロセスで追放された参加者も、次回の再検証で退出させる。
+                if (typeof uid === 'number' && stageBannedUserIds(stageSettings(space)).includes(uid)) {
+                    fail(403, 'このステージのセッションから追放されています。');
+                }
                 return { uid, entry, info };
             } catch (error) {
                 return { uid, entry, error };
@@ -652,7 +691,7 @@ class CallService {
         const key = `${kind}:${id}`;
         const db = this.getDb();
         const info = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId });
-        if (kind === 'stage' && this.stageBans.get(String(id))?.has(String(userId))) fail(403, 'このステージのセッションから追放されています。');
+        if (kind === 'stage' && !info.guest && stageBannedUserIds(info.settings).includes(Number(userId))) fail(403, 'このステージのセッションから追放されています。');
         if (socket.readyState !== 1) return;
         if (message.type === 'call:watch' && info.stage?.status === 'live') message.type = 'call:join';
         if (message.type === 'call:watch') {
@@ -676,6 +715,16 @@ class CallService {
             const existing = currentRoom?.get(userId);
             if (existing?.socket === socket) {
                 const user = info.guest ? null : await db.getUserById(userId);
+                // 待機からの移行など、参加行が作り直されていない再参加では
+                // 保存済みのモデレーションを参加行へ戻す。
+                if (kind === 'stage' && !info.guest) {
+                    const persisted = persistedModerationFor(info.settings, userId);
+                    if (persisted) {
+                        existing.forceMuted = persisted.forceMuted;
+                        existing.forceCameraOff = persisted.forceCameraOff;
+                        existing.chatDisabled = persisted.chatDisabled;
+                    }
+                }
                 const next = {
                     role: info.role,
                     muted: info.role === 'audience' || existing.forceMuted || message.muted !== false,
@@ -738,10 +787,13 @@ class CallService {
             if (socket.readyState !== 1) return;
             if (!this.rooms.has(key)) this.rooms.set(key, new Map());
             const room = this.rooms.get(key);
+            const persisted = kind === 'stage' && !info.guest
+                ? persistedModerationFor(confirmed.settings, userId) : null;
             room.set(userId, { socket, user_id: userId, name: user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), guest: info.guest, guestStageId,
                 handle: user?.scid || user?.username || user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), nyaitterId: user?.nyaitter_id || user?.nyaitterId || user?.id || null, handleId: user?.handle_id || null, role: info.role,
-                muted: info.role === 'audience' || message.muted !== false,
-                camera: info.role !== 'audience' && Boolean(message.camera), transcriptionEnabled: false, chatDisabled: false, forceMuted: false, forceCameraOff: false });
+                muted: info.role === 'audience' || Boolean(persisted?.forceMuted) || message.muted !== false,
+                camera: info.role !== 'audience' && !persisted?.forceCameraOff && Boolean(message.camera), transcriptionEnabled: false,
+                chatDisabled: Boolean(persisted?.chatDisabled), forceMuted: Boolean(persisted?.forceMuted), forceCameraOff: Boolean(persisted?.forceCameraOff) });
             if (kind === 'stage') {
                 try { await this.syncStagePresence(id, await db.getSpaceById(id)); }
                 catch (error) { this.disconnectRoom(key, socket); throw error; }
@@ -803,10 +855,18 @@ class CallService {
             if (target === entry && action !== 'pin') fail(404, '対象ユーザーが見つかりません。');
             if (target.role === 'host' && action !== 'pin') fail(404, '対象ユーザーが見つかりません。');
             if (action === 'kick') {
-                let banned = this.stageBans.get(id);
-                if (!banned) this.stageBans.set(id, banned = new Set());
-                banned.add(targetId);
-                if (target.guest) banGuestCallClient(id, target.user_id);
+                const guestBanKey = target.guest ? banGuestCallClient(id, target.user_id) : false;
+                await updateStageSettings(db, id, (settings) => {
+                    if (!target.guest) {
+                        settings.banned_user_ids = [...new Set([...stageBannedUserIds(settings), Number(target.user_id)])];
+                    }
+                    if (guestBanKey) {
+                        settings.banned_guest_keys = [...new Set([...stageBannedGuestKeys(settings), guestBanKey])];
+                    }
+                    settings.speaker_ids = (settings.speaker_ids || []).map(Number)
+                        .filter((uid) => String(uid) !== targetId);
+                    delete stageModeratedUsers(settings)[String(target.user_id)];
+                });
                 this.send(target.socket, { type: 'call:kicked', room: key, message: 'ホストによりこのステージのセッションから退出させられました。ステージ終了まで再参加できません。' });
                 room.delete(target.user_id);
                 if (room.size) await this.publishRoster(key);
@@ -822,6 +882,21 @@ class CallService {
                 if (target.forceCameraOff) target.camera = false;
             }
             if (action === 'chat') target.chatDisabled = !target.chatDisabled;
+            if (['mute', 'camera', 'chat'].includes(action) && !target.guest) {
+                await updateStageSettings(db, id, (settings) => {
+                    const moderated = stageModeratedUsers(settings);
+                    const entry = {
+                        muted: Boolean(target.forceMuted),
+                        camera_off: Boolean(target.forceCameraOff),
+                        chat_disabled: Boolean(target.chatDisabled),
+                    };
+                    if (!entry.muted && !entry.camera_off && !entry.chat_disabled) {
+                        delete moderated[String(target.user_id)];
+                    } else {
+                        settings.moderated_users = { ...moderated, [String(target.user_id)]: entry };
+                    }
+                });
+            }
             if (action === 'pin') { target.forcePinned = !target.forcePinned; }
             if (action === 'promote') {
                 if (target.role !== 'audience') fail(400, 'リスナーのみ昇格できます。');
@@ -829,6 +904,17 @@ class CallService {
                 await updateStageSpeakers(this.getDb(), id, [...new Set([...speakerIds, target.user_id])]);
                 target.role = 'speaker'; target.muted = true; target.camera = false;
                 target.forceMuted = false; target.forceCameraOff = false;
+                // 昇格で解いたミュート・カメラオフは、再参加時の再適用からも外す。
+                await updateStageSettings(db, id, (settings) => {
+                    const moderated = stageModeratedUsers(settings);
+                    const entry = moderated[String(target.user_id)];
+                    if (!entry || typeof entry !== 'object') return;
+                    entry.muted = false;
+                    entry.camera_off = false;
+                    if (!entry.muted && !entry.camera_off && !entry.chat_disabled) {
+                        delete moderated[String(target.user_id)];
+                    }
+                });
             }
             if (action === 'demote') {
                 if (target.role !== 'speaker') fail(400, 'スピーカーのみ降格できます。');
