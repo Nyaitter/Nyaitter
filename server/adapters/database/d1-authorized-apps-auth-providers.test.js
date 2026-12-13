@@ -113,6 +113,20 @@ test('連携アプリの取得系は Postgres と同じ形で返す', async () =
   assert.equal(managerList[0].has_continuous_access, true);
 });
 
+test('continuous_access を外して再承認したら旧トークンは使えない', async () => {
+  const { adapter } = await createAdapter();
+  const rawToken = 'rawtoken97';
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+
+  await adapter.createAuthorizedApp(7, 'app1', 'apphash1', 'App One', null, ['profile', 'continuous_access'], 'tokid1', tokenHash);
+  const manager = new NyaitterAuthManager();
+  assert.ok(await manager.validateAccessToken(`nyauth_tokid1_${rawToken}`, adapter));
+
+  await adapter.createAuthorizedApp(7, 'app1', 'apphash1', 'App One', null, ['profile'], null, null);
+  assert.equal(await manager.validateAccessToken(`nyauth_tokid1_${rawToken}`, adapter), null);
+  assert.equal(await adapter.getAuthorizedAppByAccessTokenId('tokid1'), null);
+});
+
 test('getAuthProviderRecord と updateAuthProviderProfile が往復する', async () => {
   const { sqlite, adapter } = await createAdapter();
   sqlite.prepare("INSERT INTO users (id, name, auth_provider, external_id, external_profile, created_at) VALUES (7, 'Tester', 'passkey', NULL, NULL, '2026-01-01T00:00:00.000Z')").run();

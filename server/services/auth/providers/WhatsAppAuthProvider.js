@@ -91,7 +91,7 @@ class WhatsAppAuthProvider extends BaseAuthProvider {
     }
 
     const normalizedPhone = this.codeService.normalizePhone(phone);
-    const result = this.codeService.verifyCode(normalizedPhone, code, { consume: false, sessionToken: payload.session_token });
+    const result = this.codeService.verifyCode(normalizedPhone, code, { consume: true, sessionToken: payload.session_token });
     if (!result.success) {
       const err = new Error(result.reason || '認証コードの検証に失敗しました。');
       err.status = 400;

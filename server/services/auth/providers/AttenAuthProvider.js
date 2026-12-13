@@ -112,7 +112,7 @@ throw err;
 }
 }
 
-const result = this.codeService.verifyCode(attenId, code, { consume: false, sessionToken: payload.session_token});
+const result = this.codeService.verifyCode(attenId, code, { consume: true, sessionToken: payload.session_token});
 if (!result.success) {
 const err = new Error(result.reason || '認証コードの検証に失敗しました。');
 err.status = 400;
