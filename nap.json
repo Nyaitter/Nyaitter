@@ -2,7 +2,7 @@
   "composition": [
     {
       "name": "nyaitter/nyarkdown",
-      "version": "ff842cf9a5bd41c36a1796ac2521ea44ba8b14f5bc273c39fc322c9d6dd86057"
+      "version": "0bba67bc864d5ad58d002c40969b81a23b453d049901721f300352f9fb05e1ef"
     },
     {
       "name": "nyaxlab/atten.js",

@@ -857,7 +857,7 @@ function detectCodeLanguage(code) {
 // src/math.js
 function matchMathSpanAt(source, index) {
   if (source[index] !== "[" || isEscapedDecorationStart(source, index)) return null;
-  const open = /^\[([a-z]{1,8})\]/.exec(source.slice(index));
+  const open = /^\[([a-z]{1,8})\]/.exec(source.slice(index, index + 12));
   if (!open || resolveBracketTagName(open[1]) !== "math") return null;
   const innerStart = index + open[0].length;
   const closePattern = /\[\/([a-z]{0,8})\]/g;
@@ -1243,7 +1243,7 @@ function convertMathToMathML(source) {
 // src/draw.js
 function matchDrawSpanAt(source, index) {
   if (source[index] !== "[" || isEscapedDecorationStart(source, index)) return null;
-  const open = /^\[([a-z]{1,8})\]/.exec(source.slice(index));
+  const open = /^\[([a-z]{1,8})\]/.exec(source.slice(index, index + 12));
   if (!open || resolveBracketTagName(open[1]) !== "draw") return null;
   const innerStart = index + open[0].length;
   const closePattern = /\[\/([a-z]{0,8})\]/g;
@@ -1674,6 +1674,45 @@ function renderDrawSvg(source) {
   return builder.build();
 }
 
+// src/bracketClose.js
+function createBracketCloseIndex(source) {
+  const objectCloses = [];
+  const animateCloseByOpenEnd = /* @__PURE__ */ new Map();
+  const openStack = [];
+  const pattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/g;
+  let candidate;
+  while ((candidate = pattern.exec(source)) !== null) {
+    if (candidate[0].startsWith("[/")) {
+      if (isBracketCloseTagFor(candidate[1], "object")) {
+        objectCloses.push({ index: candidate.index, end: candidate.index + candidate[0].length });
+      }
+      if (candidate[1] && resolveBracketTagName(candidate[1]) === "animate" && openStack.length > 0) {
+        const openEnd = openStack.pop();
+        animateCloseByOpenEnd.set(openEnd, { index: candidate.index, end: candidate.index + candidate[0].length });
+      }
+      continue;
+    }
+    if (candidate[2] && resolveBracketTagName(candidate[2]) === "animate") {
+      openStack.push(candidate.index + candidate[0].length);
+    }
+  }
+  return {
+    findObjectClose(from) {
+      let low = 0;
+      let high = objectCloses.length;
+      while (low < high) {
+        const middle = low + high >> 1;
+        if (objectCloses[middle].index < from) low = middle + 1;
+        else high = middle;
+      }
+      return low < objectCloses.length ? objectCloses[low] : null;
+    },
+    findAnimateClose(from) {
+      return animateCloseByOpenEnd.get(from) ?? null;
+    }
+  };
+}
+
 // src/tipLayer.js
 var tipLayerElement = null;
 var tipLayerAnchor = null;
@@ -2100,7 +2139,7 @@ function renderInlineMarkdown(source, { renderText, renderLinkLabel, sanitizeUrl
         continue;
       }
       if (char === "[") {
-        const rest = source.slice(index);
+        const rest = source.slice(index, index + 2300);
         const footnoteMatch = /^\[\^([A-Za-z0-9_-]{1,32})\]/.exec(rest);
         if (footnoteMatch && renderFootnoteRef) {
           const rendered = renderFootnoteRef(footnoteMatch[1]);
@@ -2274,7 +2313,7 @@ function splitParagraphAtAttachments(text) {
       continue;
     }
     if (char === "[") {
-      const match = matchAttachElementAt(text.slice(index));
+      const match = matchAttachElementAt(text.slice(index, index + 64));
       if (match && resolveStandaloneTagName(match[1]) === "attach") {
         if (index > textStart) parts.push({ type: "text", value: text.slice(textStart, index) });
         parts.push({ type: "attach", value: match[0] });
@@ -3056,34 +3095,7 @@ function createNyarkDownRenderer(config = {}) {
       let index = 0;
       let inFence = false;
       const length = source.length;
-      const findObjectClose = (from) => {
-        const pattern = /\[\/([a-z]{0,8})\]/g;
-        pattern.lastIndex = from;
-        let candidate;
-        while ((candidate = pattern.exec(source)) !== null) {
-          if (isBracketCloseTagFor(candidate[1], "object")) {
-            return { index: candidate.index, end: candidate.index + candidate[0].length };
-          }
-        }
-        return null;
-      };
-      const findAnimateClose = (from) => {
-        const pattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/g;
-        pattern.lastIndex = from;
-        let depth = 1;
-        let candidate;
-        while ((candidate = pattern.exec(source)) !== null) {
-          if (candidate[0].startsWith("[/")) {
-            if (resolveBracketTagName(candidate[1]) === "animate") {
-              depth -= 1;
-              if (depth === 0) return { index: candidate.index, end: candidate.index + candidate[0].length };
-            }
-            continue;
-          }
-          if (candidate[2] && resolveBracketTagName(candidate[2]) === "animate") depth += 1;
-        }
-        return null;
-      };
+      const { findObjectClose, findAnimateClose } = createBracketCloseIndex(source);
       while (index < length) {
         const atLineStart = index === 0 || source[index - 1] === "\n";
         if (atLineStart && source.startsWith("```", index)) {
@@ -3112,7 +3124,7 @@ function createNyarkDownRenderer(config = {}) {
           index += 1;
           continue;
         }
-        const rest = source.slice(index);
+        const rest = source.slice(index, index + 256);
         const standalone = /^\[([a-z]{1,8})=([^\]\s]{1,40}?)\s*\/\]/.exec(rest);
         if (standalone && resolveBracketTagName(standalone[1]) === "object" && OBJ_ID_PATTERN4.test(standalone[2])) {
           constructs.push({ type: "ref", id: standalone[2], start: index, end: index + standalone[0].length });
@@ -3417,34 +3429,7 @@ function countEffectiveCharacters(input) {
     const length = inlineSource.length;
     const stepLimit = 1e3 + Math.min(length * 50, 5e4);
     let stepCount = 0;
-    const findObjectClose = (from) => {
-      const pattern = /\[\/([a-z]{0,8})\]/g;
-      pattern.lastIndex = from;
-      let candidate;
-      while ((candidate = pattern.exec(inlineSource)) !== null) {
-        if (isBracketCloseTagFor(candidate[1], "object")) {
-          return { index: candidate.index, end: candidate.index + candidate[0].length };
-        }
-      }
-      return null;
-    };
-    const findAnimateClose = (from) => {
-      const pattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/g;
-      pattern.lastIndex = from;
-      let depth = 1;
-      let candidate;
-      while ((candidate = pattern.exec(inlineSource)) !== null) {
-        if (candidate[0].startsWith("[/")) {
-          if (resolveBracketTagName(candidate[1]) === "animate") {
-            depth -= 1;
-            if (depth === 0) return { index: candidate.index, end: candidate.index + candidate[0].length };
-          }
-          continue;
-        }
-        if (candidate[2] && resolveBracketTagName(candidate[2]) === "animate") depth += 1;
-      }
-      return null;
-    };
+    const { findObjectClose, findAnimateClose } = createBracketCloseIndex(inlineSource);
     const parseSequence = (start, stopMarker, limit) => {
       let count = 0;
       let textStart = start;
@@ -3490,7 +3475,7 @@ function countEffectiveCharacters(input) {
           continue;
         }
         if (char === "[") {
-          const rest = inlineSource.slice(index);
+          const rest = inlineSource.slice(index, index + 2300);
           const footnoteMatch = /^\[\^([A-Za-z0-9_-]{1,32})\]/.exec(rest);
           if (footnoteMatch && footnoteDefs.has(footnoteMatch[1])) {
             flushText(index);
@@ -3937,7 +3922,7 @@ function walkInline(source, restore, footnoteLabels) {
         continue;
       }
       if (char === "[") {
-        const rest = source.slice(index);
+        const rest = source.slice(index, index + 2300);
         const footnoteMatch = /^\[\^([A-Za-z0-9_-]{1,32})\]/.exec(rest);
         if (footnoteMatch && footnoteLabels.has(footnoteMatch[1])) {
           flushText(index);
@@ -4098,34 +4083,7 @@ function extractAnimationConstructs(source) {
   let index = 0;
   let inFence = false;
   const length = source.length;
-  const findObjectClose = (from) => {
-    const pattern = /\[\/([a-z]{0,8})\]/g;
-    pattern.lastIndex = from;
-    let candidate;
-    while ((candidate = pattern.exec(source)) !== null) {
-      if (isBracketCloseTagFor(candidate[1], "object")) {
-        return { index: candidate.index, end: candidate.index + candidate[0].length };
-      }
-    }
-    return null;
-  };
-  const findAnimateClose = (from) => {
-    const pattern = /\[(?:\/([a-z]{0,8})|([a-z]{1,8})(?:=[^\]\r\n]{1,200})?)\]/g;
-    pattern.lastIndex = from;
-    let depth = 1;
-    let candidate;
-    while ((candidate = pattern.exec(source)) !== null) {
-      if (candidate[0].startsWith("[/")) {
-        if (resolveBracketTagName(candidate[1]) === "animate") {
-          depth -= 1;
-          if (depth === 0) return { index: candidate.index, end: candidate.index + candidate[0].length };
-        }
-        continue;
-      }
-      if (candidate[2] && resolveBracketTagName(candidate[2]) === "animate") depth += 1;
-    }
-    return null;
-  };
+  const { findObjectClose, findAnimateClose } = createBracketCloseIndex(source);
   while (index < length) {
     const atLineStart = index === 0 || source[index - 1] === "\n";
     if (atLineStart && source.startsWith("```", index)) {
@@ -4154,7 +4112,7 @@ function extractAnimationConstructs(source) {
       index += 1;
       continue;
     }
-    const rest = source.slice(index);
+    const rest = source.slice(index, index + 256);
     const standalone = /^\[([a-z]{1,8})=([^\]\s]{1,40}?)\s*\/\]/.exec(rest);
     if (standalone && resolveBracketTagName(standalone[1]) === "object" && OBJ_ID_PATTERN3.test(standalone[2])) {
       constructs.push({
