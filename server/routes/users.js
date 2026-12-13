@@ -1654,6 +1654,7 @@ router.get({
 		const knownViewer = req.user?.visibilityUser || null;
 		const subType = mode === 'posts' ? 'posts_only' : mode === 'replies' ? 'replies_only' : 'all';
 		// 候補IDをカーソルで辿り、可視性で落ちる分を差し引いてページを埋める。
+		// offset 指定は従来どおり表示可能な投稿の件数で数える。
 		// 走査量には上限を置き、上限では残りがあるものとして返す（前進保証）。
 		const MAX_SCAN = 5000;
 		const WINDOW_LIMIT = 100;
@@ -1661,8 +1662,9 @@ router.get({
 		let scannedRaw = 0;
 		let exhausted = false;
 		let scanCapped = false;
+		let skipRemaining = offset;
 		let windowCursor = rawCursor;
-		let windowOffset = offset;
+		let windowOffset = 0;
 		let windowBeforeId = null;
 		let lastWindowCursor = null;
 		while (collected.length < limit + 1 && !exhausted) {
@@ -1697,6 +1699,10 @@ router.get({
 			);
 			for (const post of serialized) {
 				if (post.scheduledAt ?? post.scheduled_at) continue;
+				if (skipRemaining > 0) {
+					skipRemaining -= 1;
+					continue;
+				}
 				collected.push(post);
 				if (collected.length >= limit + 1) break;
 			}

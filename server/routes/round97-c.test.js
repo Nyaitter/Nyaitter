@@ -52,7 +52,7 @@ function countCalls(db, method) {
 
 // --- 87: プロフィール投稿一覧 ---
 
-test('87: 深い offset でも投稿一覧は getProfilePostIds 1回で返る', async (t) => {
+test('87: 深い offset でも投稿一覧は getProfilePostIds の窓走査で返る', async (t) => {
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'profile87' });
   for (let i = 0; i < 5000; i += 1) {
@@ -62,6 +62,9 @@ test('87: 深い offset でも投稿一覧は getProfilePostIds 1回で返る', 
   const byProfile = countCalls(db, 'getProfilePostIds');
   const server = await startApp(db);
   t.after(() => server.close());
+  // offset は表示可能な投稿の件数で数えるため、深い位置では窓を辿る。
+  // 旧経路の getPostsByUserId による全行走査（offset=4900 で50回・5000行）は使わない。
+  const expectedWindows = { 0: 1, 3000: 31, 4900: 50 };
   for (const offset of [0, 3000, 4900]) {
     byUser.calls = 0;
     byProfile.calls = 0;
@@ -69,7 +72,7 @@ test('87: 深い offset でも投稿一覧は getProfilePostIds 1回で返る', 
     assert.equal(page.posts.length, 30);
     assert.equal(page.has_more, true);
     assert.equal(byUser.calls, 0, 'getPostsByUserId を使わないこと');
-    assert.equal(byProfile.calls, 1, `offset=${offset} は1窓で済むこと`);
+    assert.equal(byProfile.calls, expectedWindows[offset], `offset=${offset} は ID の窓走査で済むこと`);
   }
 });
 
@@ -110,15 +113,15 @@ test('87: カーソル遍歴と offset 遍歴が同じ表示内容に到達す�
   }
   assert.deepEqual(byCursor, expectedNewest);
 
-  // offset は /posts/page profile モードと同じく候補IDの件数で数えるため、
-  // 予約投稿をまたぐページ境界では重複が出る。カーソル遍歴は正確。
+  // offset は従来どおり表示可能な投稿の件数で数えるため、
+  // 予約投稿をまたいでもカーソル遍歴と offset 遍歴は同じ表示内容になる。
   const byOffset = [];
   for (let offset = 0; offset < 20; offset += 2) {
     const page = await get(server, `/users/${author.id}/posts?limit=2&offset=${offset}`, session.token);
     byOffset.push(...page.posts.map((p) => p.id));
     if (!page.has_more) break;
   }
-  assert.deepEqual(byOffset, [16, 14, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]);
+  assert.deepEqual(byOffset, byCursor);
   // 予約投稿はどちらの辿り方でも出ない。
   assert.ok(!byCursor.includes(scheduled.id));
   assert.ok(!byOffset.includes(scheduled.id));

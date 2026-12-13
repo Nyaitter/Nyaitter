@@ -3216,6 +3216,8 @@ class D1Adapter extends DatabaseAdapter {
 			cursor_id: filters?.cursor?.id || undefined,
 			since: filters?.since || undefined,
 		}), { cacheSeconds: 0 });
+		return Array.isArray(list) ? list : [];
+	}
 
 	async markNotificationAsRead(notificationId) {
 		return this._write(`/notifications/${requireId(notificationId, 'notificationId', 1)}/read`);
