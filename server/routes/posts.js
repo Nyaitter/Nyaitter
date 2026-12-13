@@ -24,6 +24,7 @@ const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
 	createPostVisibilityContext,
+	extendPostVisibilityContext,
 	filterViewablePosts,
 	filterDiscoverablePosts,
 	getFollowRelationshipSnapshot,
@@ -374,6 +375,7 @@ async function collectVisibleReplyPage({
 	const collected = [];
 	let hasMore = false;
 	let resume = null;
+	let visibilityContext = null;
 	// ページが窓の末尾でちょうど埋まった場合の再開位置。続きの表示可能な
 	// 返信が残っているかを確認する間だけ保持する。
 	let fillResume = null;
@@ -397,7 +399,10 @@ async function collectVisibleReplyPage({
 				(await db.getPostsByIds(ids)).filter(Boolean).map((post) => [Number(post.id), post]),
 			);
 			const orderedPosts = ids.map((id) => postsById.get(id)).filter(Boolean);
-			const chunkContext = await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+			visibilityContext = visibilityContext
+				? await extendPostVisibilityContext(db, visibilityContext, orderedPosts, viewerId, null, knownViewer)
+				: await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+			const chunkContext = visibilityContext;
 			// 返信一覧ではミュートした相手の返信を出さない。
 			const viewable = (await filterViewablePosts(db, orderedPosts, viewerId, chunkContext))
 				.filter((post) => !chunkContext.viewerMutedIds?.has(Number(post.userId ?? post.user_id)));
