@@ -1079,6 +1079,8 @@ async function serializePostsBatch(
 			knownViewer,
 		),
 	]);
+	// 呼び出し側が窓をまたいで使い回すため、拡張済みのコンテキストを返す。
+	if (options?.visibilityContextOut) options.visibilityContextOut.context = visibilityContext;
 	// 返信可否に要る「著者が閲覧者をフォローしているか」は、可視性判定で
 	// 取得済みの関係をそのまま使う。関係の一括取得が使えない場合だけ個別に確認する。
 	const authorsFollowingViewer = new Set();
@@ -1531,6 +1533,7 @@ async function serializePostsByIds(
 	publicUrl = null,
 	knownViewer = null,
 	knownVisibilityContext = null,
+	options = {},
 ) {
 	const posts = await fetchPostsByIds(db, postIds);
 	const byId = new Map(posts.map((post) => [Number(post.id), post]));
@@ -1542,6 +1545,7 @@ async function serializePostsByIds(
 		publicUrl,
 		knownViewer,
 		knownVisibilityContext,
+		options,
 	);
 }
 

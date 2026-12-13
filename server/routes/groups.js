@@ -191,12 +191,13 @@ async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId,
   const posts = [];
   let hasMore = false;
   let nextCursor = null;
+  const visibilityContextOut = { context: null };
 
   for (let windowIndex = 0; windowIndex < VISIBLE_MAX_WINDOWS; windowIndex += 1) {
     const isLastWindow = windowIndex === VISIBLE_MAX_WINDOWS - 1;
     const candidatePage = await fetchPage({ limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, cursor: windowCursor });
     const candidateIds = candidatePage.ids || [];
-    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser);
+    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser, visibilityContextOut.context, { visibilityContextOut });
     const visibleById = new Map(serialized.map((post) => [Number(post.id), post]));
     const visible = candidateIds.map((id) => visibleById.get(Number(id))).filter(Boolean);
     const remaining = visible.slice(skip);

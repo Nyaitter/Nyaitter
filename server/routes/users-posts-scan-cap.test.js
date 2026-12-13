@@ -42,7 +42,7 @@ function countFetches(db) {
   return state;
 }
 
-test('posts は全件が mode で落ちても走査が上限で止まり has_more を返す', async (t) => {
+test('posts は返信だけの大量投稿の後ろにある通常投稿にも届く', async (t) => {
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'prolific' });
   const parent = await db.createPost({ userId: author.id, content: 'parent', createdAt: new Date(BASE_TIME) });
@@ -59,8 +59,10 @@ test('posts は全件が mode で落ちても走査が上限で止まり has_mor
   const server = await startApp(db);
   t.after(() => server.close());
   const page = await get(server, `/users/${author.id}/posts?mode=posts&limit=30&offset=0`);
-  assert.deepEqual(page.posts, []);
-  assert.equal(page.has_more, true);
+  // 候補IDを直接辿るため、返信の山の後ろにある通常投稿（parent）にも届く。
+  // 走査上限で打ち切る旧挙動では parent は返らなかった。
+  assert.deepEqual(page.posts.map((p) => p.id), [parent.id]);
+  assert.equal(page.has_more, false);
   assert.ok(fetches.rows <= 5000, `走査行数が上限以下であること (actual: ${fetches.rows})`);
 });
 

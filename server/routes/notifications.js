@@ -12,6 +12,9 @@ const { canViewPost } = require('../utils/postVisibility');
 const {
 	createNotificationIfAllowed,
 } = require('../services/NotificationDeliveryService');
+const { encodeOpaqueCursor, decodeOpaqueCursor } = require('../utils/signedCursor');
+
+const NOTIFICATION_CURSOR_PREFIX = 'notif1.';
 
 const router = api.createRouter({
 	tag: 'notifications',
@@ -174,9 +177,24 @@ router.get({
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
-	const offset = parseInt(req.query.offset, 10) || 0;
+	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
 	const rawSince = req.query.since ? new Date(req.query.since) : null;
 	const since = rawSince && !Number.isNaN(rawSince.getTime()) ? rawSince : null;
+	let cursor = null;
+	if (rawCursor) {
+		const decoded = decodeOpaqueCursor(NOTIFICATION_CURSOR_PREFIX, rawCursor);
+		const cursorId = Number(decoded?.i);
+		const cursorCreatedAt = decoded?.c ? new Date(decoded.c) : null;
+		if (!decoded || !Number.isInteger(cursorId) || cursorId <= 0
+			|| !cursorCreatedAt || Number.isNaN(cursorCreatedAt.getTime())) {
+			return res.status(400).json({ error: 'Invalid cursor' });
+		}
+		if (!db.supportsNotificationCursor) {
+			return res.status(400).json({ error: 'カーソルによる取得はこのデータベース構成では利用できません' });
+		}
+		cursor = { createdAt: cursorCreatedAt.toISOString(), id: cursorId };
+	}
 
 	const filters = {};
 	if (req.query.types != null && String(req.query.types).trim() !== '') {
@@ -194,9 +212,17 @@ router.get({
 		}
 		filters.fromUserIds = fromUserIds;
 	}
+	if (cursor) {
+		filters.cursor = cursor;
+		if (since) filters.since = since.toISOString();
+	}
 
 	try {
-		let notifications = await db.getNotifications(userId, limit, offset, filters);
+		// 番兵を1件多く取り、続きの有無と次ページのカーソルを返す。
+		// offset 経路の初回からカーソルが取れるため、続きはカーソルで辿れる。
+		const rawNotifications = await db.getNotifications(userId, limit + 1, offset, filters);
+		const hasMore = rawNotifications.length > limit;
+		let notifications = rawNotifications.slice(0, limit);
 
 		if (since) {
 			notifications = notifications.filter(n => new Date(n.created_at || n.createdAt) > since);
@@ -207,9 +233,26 @@ router.get({
 			db.getUnreadNotificationCount(userId),
 		]);
 
+		// 再開位置は返した末尾の通知に置く。since で末尾が落ちた場合は
+		// 取得済みの末尾を置き、次ページで since の境界を越えて終わる。
+		const cursorSource = notifications.length > 0
+			? notifications[notifications.length - 1]
+			: (hasMore ? rawNotifications[rawNotifications.length - 1] : null);
+		let nextCursor = null;
+		if (hasMore && cursorSource) {
+			const cursorCreatedAt = new Date(cursorSource.created_at || cursorSource.createdAt);
+			if (!Number.isNaN(cursorCreatedAt.getTime()) && Number.isInteger(Number(cursorSource.id))) {
+				nextCursor = encodeOpaqueCursor(NOTIFICATION_CURSOR_PREFIX, {
+					c: cursorCreatedAt.toISOString(),
+					i: Number(cursorSource.id),
+				});
+			}
+		}
 		res.json({
 			notifications: serializedNotifications.filter(Boolean),
 			notification_unread_count: unreadCount,
+			has_more: hasMore,
+			next_cursor: nextCursor,
 		});
 	} catch (err) {
 		console.error('[notifications] list error:', err);

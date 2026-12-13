@@ -24,6 +24,7 @@ const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
 	createPostVisibilityContext,
+	extendPostVisibilityContext,
 	filterViewablePosts,
 	filterDiscoverablePosts,
 	getFollowRelationshipSnapshot,
@@ -374,6 +375,7 @@ async function collectVisibleReplyPage({
 	const collected = [];
 	let hasMore = false;
 	let resume = null;
+	let visibilityContext = null;
 	// ページが窓の末尾でちょうど埋まった場合の再開位置。続きの表示可能な
 	// 返信が残っているかを確認する間だけ保持する。
 	let fillResume = null;
@@ -397,7 +399,10 @@ async function collectVisibleReplyPage({
 				(await db.getPostsByIds(ids)).filter(Boolean).map((post) => [Number(post.id), post]),
 			);
 			const orderedPosts = ids.map((id) => postsById.get(id)).filter(Boolean);
-			const chunkContext = await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+			visibilityContext = visibilityContext
+				? await extendPostVisibilityContext(db, visibilityContext, orderedPosts, viewerId, null, knownViewer)
+				: await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+			const chunkContext = visibilityContext;
 			// 返信一覧ではミュートした相手の返信を出さない。
 			const viewable = (await filterViewablePosts(db, orderedPosts, viewerId, chunkContext))
 				.filter((post) => !chunkContext.viewerMutedIds?.has(Number(post.userId ?? post.user_id)));
@@ -1147,20 +1152,7 @@ router.get({
 				const subType = ['all', 'posts_only', 'replies_only'].includes(req.query.sub_type)
 					? req.query.sub_type
 					: 'all';
-				if (db.getProfilePostIds) {
-					result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor });
-				} else {
-					const posts = await db.getPostsByUserId(userId, offset + limit + 1, currentUserId);
-					const filtered = posts.filter((post) => (
-						(beforeId == null || Number(post.id) < beforeId) &&
-						(subType === 'posts_only' ? post.replyTo == null
-							: subType === 'replies_only' ? post.replyTo != null : true)
-					));
-					result = {
-						ids: filtered.slice(offset, offset + limit).map((post) => post.id),
-						has_more: filtered.length > offset + limit,
-					};
-				}
+				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor });
 				const pinId = safeParsePostId(req.query.pin_id);
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
@@ -1593,18 +1585,50 @@ router.get({
 			}).reverse(); // ルート親から直前親への昇順
 		} else {
 			ancestorPosts = [];
-			let currentParentId = root.replyTo ?? root.reply_id ?? root.reply_to;
+			// 参照の一括取得で数件ずつ辿る。1件ずつに戻るのは、一括取得が
+			// 空振りした場合だけにする。
+			const ancestorById = new Map();
 			const visitedParentIds = new Set([postId]);
-			while (currentParentId != null && ancestorPosts.length < 50) {
-				const numParentId = Number(currentParentId);
-				if (!Number.isInteger(numParentId) || numParentId <= 0 || visitedParentIds.has(numParentId)) {
+			let tipId = root.replyTo ?? root.reply_id ?? root.reply_to;
+			while (tipId != null && ancestorPosts.length < 50) {
+				const numTipId = Number(tipId);
+				if (!Number.isInteger(numTipId) || numTipId <= 0 || visitedParentIds.has(numTipId)) {
 					break;
 				}
-				visitedParentIds.add(numParentId);
-				const parentPost = await db.getPostById(numParentId);
+				let advanced = false;
+				if (typeof db.getPostReferencesByIds === 'function') {
+					let batch = [];
+					try {
+						batch = await db.getPostReferencesByIds([numTipId], 4) || [];
+					} catch (_) {
+						batch = [];
+					}
+					for (const post of batch) {
+						const batchId = Number(post?.id);
+						if (Number.isInteger(batchId) && batchId > 0) ancestorById.set(batchId, post);
+					}
+					let currentId = numTipId;
+					while (currentId != null && ancestorPosts.length < 50) {
+						const numCurrentId = Number(currentId);
+						if (!Number.isInteger(numCurrentId) || numCurrentId <= 0
+							|| visitedParentIds.has(numCurrentId)) {
+							break;
+						}
+						const currentPost = ancestorById.get(numCurrentId);
+						if (!currentPost) break;
+						visitedParentIds.add(numCurrentId);
+						ancestorPosts.unshift(currentPost); // ルート親から直前親への昇順
+						currentId = currentPost.replyTo ?? currentPost.reply_id ?? currentPost.reply_to;
+						advanced = true;
+					}
+					tipId = currentId;
+				}
+				if (advanced) continue;
+				visitedParentIds.add(numTipId);
+				const parentPost = await db.getPostById(numTipId);
 				if (!parentPost) break;
 				ancestorPosts.unshift(parentPost); // ルート親から直前親への昇順
-				currentParentId = parentPost.replyTo ?? parentPost.reply_id ?? parentPost.reply_to;
+				tipId = parentPost.replyTo ?? parentPost.reply_id ?? parentPost.reply_to;
 			}
 		}
 
