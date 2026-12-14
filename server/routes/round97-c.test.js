@@ -396,3 +396,38 @@ test('80: 先祖が50件を超えるスレッドは50件で止まる', async (t)
   assert.equal(thread.ancestors.length, 50);
   assert.deepEqual(thread.ancestors.map((p) => Number(p.id)), Array.from({ length: 50 }, (_, i) => i + 11));
 });
+
+test('107: Postgres のおすすめ候補取得は鍵・検索除外著者を候補クエリで除く', async () => {
+  const adapter = new PostgresAdapter({});
+  const calls = [];
+  adapter.pool = {
+    async query(sql, params) {
+      calls.push({ sql: String(sql), params: params || [] });
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  // 親和度チャンネルを走らせるためキーワード親和性を用意する。
+  adapter._affinityCache = new Map([[7, { profile: new Map([['猫', 5]]), expiresAt: Date.now() + 60000 }]]);
+  const page = await adapter.getRecommendedPostIds({ viewerId: 7, limit: 30 });
+  assert.deepEqual(page.ids, []);
+  // 主窓と親和度チャンネルは users 結合＋フォロー有無で可視性を絞る。
+  const visibilityCalls = calls.filter((c) => c.sql.includes('LEFT JOIN users u ON u.id = p.user_id')
+    && c.sql.includes('f.follower_id = $1'));
+  assert.equal(visibilityCalls.length, 2, '主窓と親和度チャンネルの2クエリに可視性除外があること');
+  for (const c of visibilityCalls) {
+    assert.equal(c.params[0], 7, '$1 が閲覧者 ID であること');
+    assert.ok(c.sql.includes('COALESCE(u.shadow, false)'), '検索除外著者を除くこと');
+    assert.ok(c.sql.includes('COALESCE(p.lock, false)'), '鍵投稿を除くこと');
+    assert.ok(c.sql.includes("(u.settings ->> 'lock')::boolean"), '鍵著者を除くこと');
+  }
+  // ゲストはフォロー判定なしで鍵・検索除外を除く。
+  calls.length = 0;
+  await adapter.getRecommendedPostIds({ viewerId: null, limit: 30 });
+  const guestCalls = calls.filter((c) => c.sql.includes('LEFT JOIN users u ON u.id = p.user_id'));
+  assert.ok(guestCalls.length >= 1, 'ゲストの候補クエリにも可視性除外があること');
+  for (const c of guestCalls) {
+    assert.ok(!c.sql.includes('f.follower_id'), 'ゲストの候補クエリにフォロー判定はないこと');
+    assert.ok(c.sql.includes('COALESCE(u.shadow, false)'), 'ゲストも検索除外著者を除くこと');
+  }
+});

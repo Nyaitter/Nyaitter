@@ -6789,6 +6789,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				const groupId = post.groupId ?? post.group_id ?? null;
 				if (groupId && !activeGroupIds.has(String(groupId))) continue;
+				// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
+				// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
+				const authorId = Number(post.userId ?? post.user_id);
+				if (authorId !== normalizedViewerId) {
+					const author = this.users.get(authorId);
+					const hidden = groupId
+						? Boolean(author?.shadow)
+						: Boolean(author?.shadow || author?.settings?.lock || post.lock);
+					if (hidden && (normalizedViewerId == null || !directFollowIds.has(authorId))) continue;
+				}
 				candidateSource.push(post);
 				if (candidateSource.length >= normalizedOffset + scoringBlockSize + 1) break;
 			}

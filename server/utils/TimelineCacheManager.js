@@ -2,6 +2,15 @@
 
 const { encodePostCursor } = require('./postCursor');
 
+// 件数だけを現地で書き換える対象。payload の形は経路で変わるため、
+// 存在する件数項目だけを書き換え、無い項目は作らない。
+const PAYLOAD_COUNT_KEYS = [
+	'like_count', 'likeCount',
+	'star_count', 'starCount',
+	'repost_count', 'repostCount',
+	'reply_count', 'replyCount',
+];
+
 /**
  * High-performance Timeline ID Cache Manager.
  * 
@@ -489,13 +498,37 @@ class TimelineCacheManager {
 		}
 	}
 
+	_patchPayloadCounts(payload, postId, metrics, keys) {
+		const visited = new Set();
+		const visit = (post) => {
+			if (!post || typeof post !== 'object' || visited.has(post)) return;
+			visited.add(post);
+			if (Number(post.id) === postId) {
+				for (const key of keys) {
+					if (Object.prototype.hasOwnProperty.call(post, key)) post[key] = metrics[key];
+				}
+			}
+			visit(post.reply_to_post);
+			visit(post.reposted_post);
+		};
+		for (const post of payload?.posts || []) visit(post);
+	}
+
 	updatePostMetrics(postId, metrics = {}) {
 		const normalizedId = Number(postId);
 		if (!Number.isInteger(normalizedId) || normalizedId <= 0) return;
-		// Payload entries hold fully serialized posts, so their metrics
-		// cannot be patched in place. Drop only entries that contain
-		// the post, including nested reply/repost targets.
-		this._deletePayloadEntriesIndexedAt(this.payloadPostIndex, normalizedId);
+		// Payload は全文シリアライズ済みだが、件数は現地で書き換える。
+		// 削除すると含まれる投稿への反応1件でページ全体が落ちる。
+		const patchableKeys = PAYLOAD_COUNT_KEYS.filter((key) => metrics[key] !== undefined);
+		if (patchableKeys.length > 0) {
+			const keys = this.payloadPostIndex.get(normalizedId);
+			if (keys) {
+				for (const key of [...keys]) {
+					const entry = this.cache.get(key);
+					if (entry?.payload) this._patchPayloadCounts(entry.payload, normalizedId, metrics, patchableKeys);
+				}
+			}
+		}
 		for (const [key, entry] of this._idsEntriesIndexedAt(this.idsPostIndex, normalizedId)) {
 			const cached = entry.postsById?.get(normalizedId);
 			if (cached) entry.postsById.set(normalizedId, { ...cached, ...metrics });

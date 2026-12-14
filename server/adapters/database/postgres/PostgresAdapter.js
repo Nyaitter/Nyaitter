@@ -6866,6 +6866,24 @@ class PostgresAdapter extends DatabaseAdapter {
 		const exclusionSql = excludedAuthorIds.length > 0
 			? ` AND p.user_id NOT IN (${excludedAuthorIds.join(',')})`
 			: '';
+		// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
+		// 未ログインはフォロー関係が無いため、鍵・検索除外の投稿は候補に入らない。
+		// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
+		// 著者行が無い投稿は判定材料が無いため残す。
+		const visibilityExclusionSql = validViewerId != null
+			? ` AND (
+				EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.user_id)
+				OR NOT (
+					COALESCE(u.shadow, false)
+					OR (p.group_id IS NULL AND (COALESCE(p.lock, false) OR COALESCE((u.settings ->> 'lock')::boolean, false)))
+				)
+			)`
+			: '';
+		const guestVisibilityExclusionSql = ` AND NOT (
+			COALESCE(u.shadow, false)
+			OR COALESCE(p.lock, false)
+			OR COALESCE((u.settings ->> 'lock')::boolean, false)
+		)`;
 
 		let query;
 		let params;
@@ -6879,11 +6897,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				          COALESCE(p.reply_count, 0)::int AS reply_count,
 				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
+				   LEFT JOIN users u ON u.id = p.user_id
 				   WHERE p.reply_to IS NULL AND p.user_id != $1
 				     AND (p.group_id IS NULL OR EXISTS (
 				       SELECT 1 FROM group_memberships gm
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				     ))${exclusionSql}
+				     ))${exclusionSql}${visibilityExclusionSql}
 				     AND (p.created_at < $2 OR (p.created_at = $2 AND p.id < $3))
 				   ORDER BY p.created_at DESC, p.id DESC
 				   LIMIT $4`;
@@ -6896,7 +6915,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				          COALESCE(p.reply_count, 0)::int AS reply_count,
 				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
-				   WHERE p.reply_to IS NULL AND p.user_id != $1 AND p.id < $2${exclusionSql}
+				   LEFT JOIN users u ON u.id = p.user_id
+				   WHERE p.reply_to IS NULL AND p.user_id != $1 AND p.id < $2${exclusionSql}${visibilityExclusionSql}
 				     AND (p.group_id IS NULL OR EXISTS (
 				       SELECT 1 FROM group_memberships gm
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
@@ -6912,7 +6932,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				          COALESCE(p.reply_count, 0)::int AS reply_count,
 				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 				   FROM posts p
-				   WHERE p.reply_to IS NULL AND p.user_id != $1${exclusionSql}
+				   LEFT JOIN users u ON u.id = p.user_id
+				   WHERE p.reply_to IS NULL AND p.user_id != $1${exclusionSql}${visibilityExclusionSql}
 				     AND (p.group_id IS NULL OR EXISTS (
 				       SELECT 1 FROM group_memberships gm
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
@@ -6929,7 +6950,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			          COALESCE(p.reply_count, 0)::int AS reply_count,
 			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
-			   WHERE p.group_id IS NULL AND p.reply_to IS NULL
+			   LEFT JOIN users u ON u.id = p.user_id
+			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
 			     AND (p.created_at < $1 OR (p.created_at = $1 AND p.id < $2))
 			   ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $3`;
@@ -6942,7 +6964,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			          COALESCE(p.reply_count, 0)::int AS reply_count,
 			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
-			   WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1
+			   LEFT JOIN users u ON u.id = p.user_id
+			   WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1${guestVisibilityExclusionSql}
 			   ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $2`;
 			params = [normalizedBeforeId, candidateLimit];
@@ -6954,7 +6977,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			          COALESCE(p.reply_count, 0)::int AS reply_count,
 			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 			   FROM posts p
-			   WHERE p.group_id IS NULL AND p.reply_to IS NULL
+			   LEFT JOIN users u ON u.id = p.user_id
+			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
 			   ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $1 OFFSET $2`;
 			params = [candidateLimit, normalizedOffset];
@@ -7058,11 +7082,12 @@ class PostgresAdapter extends DatabaseAdapter {
 					        COALESCE(p.reply_count, 0)::int AS reply_count,
 					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
 					 FROM posts p
+					 LEFT JOIN users u ON u.id = p.user_id
 					 WHERE p.reply_to IS NULL AND p.user_id != $1
 					   AND (p.group_id IS NULL OR EXISTS (
 					     SELECT 1 FROM group_memberships gm
 					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-					   ))${exclusionSql}
+					   ))${exclusionSql}${visibilityExclusionSql}
 					   AND p.created_at > NOW() - INTERVAL '90 days'`;
 			try {
 				// タグとジャンルの両方がある場合は分けて引いて合流する。

@@ -212,10 +212,8 @@ router.get({
 		}
 		filters.fromUserIds = fromUserIds;
 	}
-	if (cursor) {
-		filters.cursor = cursor;
-		if (since) filters.since = since.toISOString();
-	}
+	if (cursor) filters.cursor = cursor;
+	if (since) filters.since = since.toISOString();
 
 	try {
 		// 番兵を1件多く取り、続きの有無と次ページのカーソルを返す。
@@ -224,6 +222,7 @@ router.get({
 		const hasMore = rawNotifications.length > limit;
 		let notifications = rawNotifications.slice(0, limit);
 
+		// since に対応していない取得元があっても、ここで同じ境界で絞る。
 		if (since) {
 			notifications = notifications.filter(n => new Date(n.created_at || n.createdAt) > since);
 		}
