@@ -2230,6 +2230,7 @@ router.get({
 		let scanned = 0;
 		let sourceOffset = 0;
 		let sourceDone = false;
+		const visibilityContextOut = { context: null };
 		while (collected.length < limit && !sourceDone) {
 			if (scanned >= MAX_SCAN) break;
 			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
@@ -2241,7 +2242,7 @@ router.get({
 			if (chunkPosts.length < want) sourceDone = true;
 			if (chunkPosts.length === 0) break;
 			scanned += chunkPosts.length;
-			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null);
+			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut });
 			for (const quote of serialized) {
 				if (skipRemaining > 0) {
 					skipRemaining -= 1;
