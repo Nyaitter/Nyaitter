@@ -787,7 +787,7 @@ router.post({
             userId,
             type: 'group_join_request',
             fromUserId: req.user.id,
-            target: { kind: 'route', value: `#group/${group.id}/manage` },
+            target: { kind: 'route', value: `#group/${group.id}/manage/invites` },
             message: `「${group.name}」への参加申請が届いています。`,
           });
         } catch (error) {
