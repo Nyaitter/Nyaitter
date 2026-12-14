@@ -1,0 +1,88 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const { normalizeMentions } = require('./mentionText');
+
+async function makeDb() {
+  const db = new InMemoryAdapter();
+  const alice = await db.createUser({ name: 'Alice' });
+  const bob = await db.createUser({ name: 'Bob' });
+  await db.updateUserProfile(alice.id, { handle_id: 'alice' });
+  await db.updateUserProfile(bob.id, { handle_id: 'bob_1' });
+  return { db, alice, bob };
+}
+
+test('ハンドルのみのメンションを番号付きへ書き直す', async () => {
+  const { db, alice, bob } = await makeDb();
+  assert.equal(await normalizeMentions(`こんにちは @alice さん`, db), `こんにちは @${alice.id} さん`);
+  assert.equal(await normalizeMentions(`@bob_1 と @alice`, db), `@${bob.id} と @${alice.id}`);
+});
+
+test('番号のみのメンションを番号付きへ書き直す', async () => {
+  const { db, alice } = await makeDb();
+  assert.equal(await normalizeMentions(`見て #${alice.id}`, db), `見て @${alice.id}`);
+  assert.equal(await normalizeMentions(`#${alice.id} さんへ`, db), `@${alice.id} さんへ`);
+});
+
+test('表示形式のメンションは番号付きへまとめる', async () => {
+  const { db, alice } = await makeDb();
+  assert.equal(await normalizeMentions(`@alice#${alice.id} さん`, db), `@${alice.id} さん`);
+});
+
+test('存在しない宛先はそのまま残す', async () => {
+  const { db, alice } = await makeDb();
+  assert.equal(await normalizeMentions('@nobody さん', db), '@nobody さん');
+  assert.equal(await normalizeMentions('#999999 さん', db), '#999999 さん');
+  assert.equal(await normalizeMentions(`@nobody#${alice.id} さん`, db), `@${alice.id} さん`);
+  assert.equal(await normalizeMentions(`@alice#999999 さん`, db), `@${alice.id} さん`);
+});
+
+test('ハンドルと番号が別のユーザーを指す組み合わせはそのまま残す', async () => {
+  const { db, alice, bob } = await makeDb();
+  assert.equal(await normalizeMentions(`@alice#${bob.id} さん`, db), `@alice#${bob.id} さん`);
+});
+
+test('番号付きのメンションはそのままにする', async () => {
+  const { db, alice } = await makeDb();
+  assert.equal(await normalizeMentions(`@${alice.id} さん`, db), `@${alice.id} さん`);
+});
+
+test('コードと URL とメールアドレスの中身は触らない', async () => {
+  const { db, alice } = await makeDb();
+  assert.equal(
+    await normalizeMentions(`\`\`\`\n@alice #${alice.id}\n\`\`\`\n@alice`, db),
+    `\`\`\`\n@alice #${alice.id}\n\`\`\`\n@${alice.id}`,
+  );
+  assert.equal(await normalizeMentions(`\`@alice\` と @alice`, db), `\`@alice\` と @${alice.id}`);
+  assert.equal(
+    await normalizeMentions(`https://example.com/@alice#${alice.id} と @alice`, db),
+    `https://example.com/@alice#${alice.id} と @${alice.id}`,
+  );
+  assert.equal(await normalizeMentions(`mail@example.com と @alice`, db), `mail@example.com と @${alice.id}`);
+  assert.equal(await normalizeMentions(`\\@alice と @alice`, db), `\\@alice と @${alice.id}`);
+});
+
+test('普通のハッシュタグは触らない', async () => {
+  const { db, alice } = await makeDb();
+  assert.equal(await normalizeMentions(`#日常 と @alice`, db), `#日常 と @${alice.id}`);
+  assert.equal(await normalizeMentions(`#${alice.id}abc と @alice`, db), `#${alice.id}abc と @${alice.id}`);
+});
+
+test('解決できないときは本文をそのまま返す', async () => {
+  const { db, alice } = await makeDb();
+  const failingDb = { getUsersByHandleIds: async () => { throw new Error('down'); }, getUsersByIds: async () => { throw new Error('down'); } };
+  assert.equal(await normalizeMentions(`@alice #${alice.id}`, failingDb), `@alice #${alice.id}`);
+  assert.equal(await normalizeMentions('@alice', null), '@alice');
+  assert.equal(await normalizeMentions('', db), '');
+});
+
+test('一括取得が無いときは単件取得へ後退する', async () => {
+  const { db, alice } = await makeDb();
+  const singleOnlyDb = {
+    getUserByHandleId: (handle) => db.getUserByHandleId(handle),
+    getUserById: (id) => db.getUserById(id),
+  };
+  assert.equal(await normalizeMentions(`@alice #${alice.id}`, singleOnlyDb), `@${alice.id} @${alice.id}`);
+});

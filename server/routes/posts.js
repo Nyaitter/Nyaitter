@@ -10,6 +10,7 @@ const { requireAuth, optionalAuth } = require('../middleware/auth');
 const config = require('../config');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters, expandAbbreviatedTags, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
+const { normalizeMentions } = require('../utils/mentionText');
 const {
 	serializePost,
 	serializeReply,
@@ -728,7 +729,7 @@ router.post({
 	path: '/',
 	summary: '新規投稿の作成',
 	auth: 'required',
-}, requireAuth, postWriteLimiter, (req, res) => {
+}, requireAuth, postWriteLimiter, async (req, res) => {
 	const {
 		content,
 		attachments = [],
@@ -769,7 +770,15 @@ router.post({
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	const expandedContent = hasContent ? expandAbbreviatedTags(content) : content;
-	if (hasContent && !isWithinRange(countEffectiveCharacters(expandedContent), config.limits.postContentLength)) {
+	let normalizedContent = expandedContent;
+	if (hasContent) {
+		try {
+			normalizedContent = await normalizeMentions(expandedContent, getDbAdapter(req));
+		} catch (_) {
+			normalizedContent = expandedContent;
+		}
+	}
+	if (hasContent && !isWithinRange(countEffectiveCharacters(normalizedContent), config.limits.postContentLength)) {
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	if (!Array.isArray(attachments)) {
@@ -784,7 +793,7 @@ router.post({
 	try {
 		const context = createPostActionContext(req);
 		const actionId = queue.enqueue('create', () => processCreatePostAction(context, {
-			content: expandedContent,
+			content: normalizedContent,
 			attachments,
 			mask,
 			mask_reason,
@@ -2501,7 +2510,7 @@ router.put({
 	path: '/:id',
 	summary: '個別投稿の編集・更新',
 	auth: 'required',
-}, requireAuth, postWriteLimiter, (req, res) => {
+}, requireAuth, postWriteLimiter, async (req, res) => {
 	const postId = safeParsePostId(req.params.id);
 	const userId = req.user.id;
 
@@ -2518,7 +2527,13 @@ router.put({
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	const expandedContent = expandAbbreviatedTags(content);
-	if (!isWithinRange(countEffectiveCharacters(expandedContent), config.limits.postContentLength)) {
+	let normalizedContent = expandedContent;
+	try {
+		normalizedContent = await normalizeMentions(expandedContent, getDbAdapter(req));
+	} catch (_) {
+		normalizedContent = expandedContent;
+	}
+	if (!isWithinRange(countEffectiveCharacters(normalizedContent), config.limits.postContentLength)) {
 		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
 	}
 	if (attachments !== undefined) {
@@ -2544,7 +2559,7 @@ router.put({
 		const actionId = queue.enqueue('edit', () => processEditPostAction(context, {
 			postId,
 			userId,
-			content: expandedContent,
+			content: normalizedContent,
 			attachments,
 			mask,
 			mask_reason,
