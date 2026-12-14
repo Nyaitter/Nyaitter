@@ -399,3 +399,118 @@ test('保存が古いときは起動時にリフレッシュする', async (t) =
   assert.equal(saved.accessToken, 'refreshed-access');
   assert.equal(saved.refreshToken, 'refreshed-refresh');
 });
+
+test('設定なしで開始した後に設定を注入すると即時リフレッシュが走る', async (t) => {
+  const FreshService = freshAttenDmService();
+  const stateFile = tmpStateFile(t);
+  let refreshTotal = 0;
+  const service = new FreshService({
+    config: configWith('', ''),
+    stateFile,
+    clientFactory: (options) => {
+      const client = new FakeClient(options);
+      const refresh = client.refreshSession.bind(client);
+      client.refreshSession = async (...args) => { refreshTotal += 1; return refresh(...args); };
+      return client;
+    },
+    refreshIntervalMs: 60 * 60 * 1000,
+  });
+  t.after(() => service.stopAutoRefresh());
+  assert.equal(service.startAutoRefresh(), true);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(refreshTotal, 0);
+  service.setConfig(configWith('config-access', 'config-refresh'));
+  await waitFor(() => refreshTotal >= 1);
+  await waitFor(() => {
+    try {
+      return JSON.parse(fs.readFileSync(stateFile, 'utf8')).accessToken === 'refreshed-access';
+    } catch {
+      return false;
+    }
+  });
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(saved.accessToken, 'refreshed-access');
+  assert.equal(saved.refreshToken, 'refreshed-refresh');
+  assert.equal(typeof saved.updatedAt, 'number');
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(refreshTotal, 1);
+});
+
+test('設定の再注入ではタイマーが二重にならない', async (t) => {
+  const FreshService = freshAttenDmService();
+  const stateFile = tmpStateFile(t);
+  let refreshTotal = 0;
+  const service = new FreshService({
+    config: configWith('', ''),
+    stateFile,
+    clientFactory: (options) => {
+      const client = new FakeClient(options);
+      const refresh = client.refreshSession.bind(client);
+      client.refreshSession = async (...args) => { refreshTotal += 1; return refresh(...args); };
+      return client;
+    },
+    refreshIntervalMs: 60 * 60 * 1000,
+  });
+  t.after(() => service.stopAutoRefresh());
+  assert.equal(service.startAutoRefresh(), true);
+  service.setConfig(configWith('config-access', 'config-refresh'));
+  await waitFor(() => refreshTotal >= 1);
+  const timer = service._autoRefreshTimer;
+  assert.ok(timer);
+  service.setConfig(configWith('config-access', 'config-refresh'));
+  assert.equal(service._autoRefreshTimer, timer);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(refreshTotal, 1);
+});
+
+test('保存が新しいときは設定注入で即時リフレッシュしない', async (t) => {
+  const FreshService = freshAttenDmService();
+  const stateFile = tmpStateFile(t);
+  fs.writeFileSync(stateFile, JSON.stringify({ accessToken: 'saved-access', refreshToken: 'saved-refresh', updatedAt: Date.now() }), { mode: 0o600 });
+  let refreshTotal = 0;
+  const service = new FreshService({
+    config: configWith('', ''),
+    stateFile,
+    clientFactory: (options) => {
+      const client = new FakeClient(options);
+      const refresh = client.refreshSession.bind(client);
+      client.refreshSession = async (...args) => { refreshTotal += 1; return refresh(...args); };
+      return client;
+    },
+    refreshIntervalMs: 60 * 60 * 1000,
+  });
+  t.after(() => service.stopAutoRefresh());
+  assert.equal(service.startAutoRefresh(), true);
+  service.setConfig(configWith('config-access', 'config-refresh'));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(refreshTotal, 0);
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(saved.accessToken, 'saved-access');
+});
+
+test('設定を注入してから開始すると起動時に即時リフレッシュする', async (t) => {
+  const FreshService = freshAttenDmService();
+  const stateFile = tmpStateFile(t);
+  let refreshTotal = 0;
+  const service = new FreshService({
+    config: configWith('', ''),
+    stateFile,
+    clientFactory: (options) => {
+      const client = new FakeClient(options);
+      const refresh = client.refreshSession.bind(client);
+      client.refreshSession = async (...args) => { refreshTotal += 1; return refresh(...args); };
+      return client;
+    },
+    refreshIntervalMs: 60 * 60 * 1000,
+  });
+  t.after(() => service.stopAutoRefresh());
+  service.setConfig(configWith('config-access', 'config-refresh'));
+  await waitFor(() => refreshTotal >= 1);
+  await waitFor(() => {
+    try {
+      return JSON.parse(fs.readFileSync(stateFile, 'utf8')).accessToken === 'refreshed-access';
+    } catch {
+      return false;
+    }
+  });
+});
