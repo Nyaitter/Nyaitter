@@ -2,7 +2,41 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isCrawler, generatePostOgpTags, generatePostHtml } = require('./OgpService');
+const { isCrawler, generatePostOgpTags, generatePostHtml, renderDecoratedContentHtml } = require('./OgpService');
+
+test('OGP装飾: URL中のメンション・絵文字コードでリンクが壊れない', () => {
+	const url = 'https://example.com/@123';
+	const html = renderDecoratedContentHtml(`see ${url} ok`, 'https://example.com');
+	assert.ok(html.includes(`<a href="${url}"`), 'URLがそのままリンクになる');
+	assert.ok(!html.includes('#profile/123'), 'URLの中身がメンションに置き換わらない');
+	assert.equal((html.match(/<a /g) || []).length, 1, 'リンクは1つだけ');
+
+	const emojiHtml = renderDecoratedContentHtml('see https://example.com/_smile_ ok', 'https://example.com');
+	assert.ok(emojiHtml.includes('<a href="https://example.com/_smile_"'), '絵文字コード入りのURLがそのままリンクになる');
+	assert.ok(!emojiHtml.includes('emoji/smile.svg'), 'URLの中身が絵文字に置き換わらない');
+
+	const mdHtml = renderDecoratedContentHtml('[x](https://example.com/@123)', 'https://example.com');
+	assert.ok(mdHtml.includes('<a href="https://example.com/@123"'), 'MarkdownリンクのURLが壊れない');
+	assert.ok(!mdHtml.includes('#profile/123'), 'Markdownリンクの中身がメンションに置き換わらない');
+});
+
+test('OGP装飾: 通常のメンション・絵文字・ハッシュタグは従来どおり変換される', () => {
+	const html = renderDecoratedContentHtml('hi @123 and _smile_ #tag', 'https://example.com');
+	assert.ok(html.includes('#profile/123'), 'メンションがリンクになる');
+	assert.ok(html.includes('emoji/smile.svg'), '絵文字が画像になる');
+	assert.ok(html.includes('#explore?q=%23tag'), 'ハッシュタグがリンクになる');
+});
+
+test('OGP装飾: 偽のコードプレースホルダが本物の表示位置を奪わない', () => {
+	const html = renderDecoratedContentHtml('first \u0000CODEBLOCK0\u0000 then\n```\nREALCODE\n```', 'https://example.com');
+	assert.ok(html.indexOf('REALCODE') > html.indexOf('first'), '本物のコードブロックが偽物の後ろに表示される');
+	assert.ok(html.indexOf('<pre') > html.indexOf('CODEBLOCK0'), '偽物の位置に<pre>が入らない');
+	assert.ok(html.includes('\u0000CODEBLOCK0\u0000'), '偽物は文字として残る');
+
+	const inlineHtml = renderDecoratedContentHtml('first \u0000INLINECODE0\u0000 then `REAL` end', 'https://example.com');
+	assert.ok(inlineHtml.indexOf('REAL') > inlineHtml.indexOf('first'), '本物のインラインコードが偽物の後ろに表示される');
+	assert.ok(inlineHtml.indexOf('<code') > inlineHtml.indexOf('INLINECODE0'), '偽物の位置に<code>が入らない');
+});
 
 test('OGP: 対象年齢が付いた投稿は本文も添付も OGP に出ない', () => {
 	const post = {
