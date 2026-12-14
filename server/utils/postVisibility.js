@@ -280,6 +280,8 @@ async function createPostVisibilityContext(
 	const missingParentIds = replyToPostIds.filter((id) => !existingPostsById.has(id));
 
 	const hasGroupPosts = values.some((post) => Boolean(getPostGroupId(post)));
+	const shouldLoadGroupIds = hasGroupPosts && normalizedViewerId != null
+		&& (typeof db.getUserGroupIds === 'function' || typeof db.getUserGroups === 'function');
 	const [viewer, viewerRelationship, fetchedParents, activeGroupIds] = await Promise.all([
 		canReuseKnownViewer
 			? knownViewer
@@ -293,8 +295,7 @@ async function createPostVisibilityContext(
 				return [];
 			})
 			: [],
-		hasGroupPosts && normalizedViewerId != null
-			&& (typeof db.getUserGroupIds === 'function' || typeof db.getUserGroups === 'function')
+		shouldLoadGroupIds
 			? getAllActiveGroupIds(db, normalizedViewerId)
 				.catch((err) => {
 					console.warn('[postVisibility] group membership fallback:', err.message);
@@ -332,6 +333,7 @@ async function createPostVisibilityContext(
 		relationshipAuthorIds: new Set(authorIds.filter((id) => id !== normalizedViewerId)),
 		replyToAuthorIdsByReplyId,
 		activeGroupIds,
+		activeGroupIdsLoaded: shouldLoadGroupIds,
 	};
 }
 
@@ -353,7 +355,16 @@ async function extendPostVisibilityContext(
 	}
 
 	const values = (posts || []).filter(Boolean);
-	const resolvedAuthorsById = authorsById || await getAuthorsById(db, values);
+	const knownAuthorIds = new Set(
+		[...(visibilityContext.authorsById || []).keys()].map(Number),
+	);
+	// 既知の著者は取り直さない。埋め込み著者を持つ投稿も含め、
+	// 未知の著者の投稿だけを著者取得へ渡す。
+	const unknownAuthorPosts = values.filter((post) => {
+		const authorId = getPostAuthorId(post);
+		return authorId != null && !knownAuthorIds.has(authorId);
+	});
+	const resolvedAuthorsById = authorsById || await getAuthorsById(db, unknownAuthorPosts);
 	const mergedAuthorsById = new Map(visibilityContext.authorsById || []);
 	for (const [authorId, author] of resolvedAuthorsById) {
 		mergedAuthorsById.set(Number(authorId), author);
@@ -384,7 +395,13 @@ async function extendPostVisibilityContext(
 	}
 	const missingParentIds = replyToPostIds.filter((id) => !mergedReplyToAuthorIds.has(id));
 
-	const [additionalRelationships, fetchedParents] = await Promise.all([
+	// 追加の窓に初めてグループ投稿が現れたときだけ所属一覧を取る。
+	// 既に取った窓では引き継ぎ、取り直さない。
+	const needsGroupIds = values.some((post) => Boolean(getPostGroupId(post)))
+		&& normalizedViewerId != null
+		&& !visibilityContext.activeGroupIdsLoaded
+		&& (typeof db.getUserGroupIds === 'function' || typeof db.getUserGroups === 'function');
+	const [additionalRelationships, fetchedParents, fetchedGroupIds] = await Promise.all([
 		getViewerRelationship(
 			db,
 			normalizedViewerId,
@@ -396,6 +413,12 @@ async function extendPostVisibilityContext(
 				return [];
 			})
 			: [],
+		needsGroupIds
+			? getAllActiveGroupIds(db, normalizedViewerId).catch((err) => {
+				console.warn('[postVisibility] group membership fallback:', err.message);
+				return new Set();
+			})
+			: null,
 	]);
 
 	for (const authorId of missingRelationshipAuthorIds) knownRelationshipAuthorIds.add(authorId);
@@ -445,7 +468,8 @@ async function extendPostVisibilityContext(
 		]),
 		relationshipAuthorIds: knownRelationshipAuthorIds,
 		replyToAuthorIdsByReplyId: mergedReplyToAuthorIds,
-		activeGroupIds: new Set(visibilityContext.activeGroupIds || []),
+		activeGroupIds: fetchedGroupIds || new Set(visibilityContext.activeGroupIds || []),
+		activeGroupIdsLoaded: Boolean(visibilityContext.activeGroupIdsLoaded) || needsGroupIds,
 	};
 }
 
@@ -489,6 +513,7 @@ function mergePostVisibilityContexts(contexts) {
 		relationshipAuthorIds: union('relationshipAuthorIds'),
 		replyToAuthorIdsByReplyId,
 		activeGroupIds: union('activeGroupIds'),
+		activeGroupIdsLoaded: values.some((context) => context.activeGroupIdsLoaded),
 	};
 }
 

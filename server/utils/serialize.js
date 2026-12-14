@@ -1043,29 +1043,9 @@ async function serializePostsBatch(
 			.filter((id) => Number.isInteger(id) && id > 0 && id !== normalizedViewerId))]
 		: [];
 
-	const allPostIds = allPosts.map((p) => Number(p.id)).filter((id) => Number.isInteger(id) && id > 0);
-
-	const pollIds = [...new Set(allPosts.flatMap((p) => (Array.isArray(p.attachments) ? p.attachments : [])
-		.filter((a) => a && a.type === 'poll' && a.poll_id !== undefined)
-		.map((a) => String(a.poll_id))))];
-
-	const [additionalUsers, metrics, pollsById, rawNotesByPostId] = await Promise.all([
-		fetchUsersByIds(db, missingAuthorIds, { attachBadges: false }),
-		fetchPostMetrics(db, allPosts, currentUserId, knownViewer),
-		pollIds.length > 0 && typeof db.getPollsByIds === 'function' ? db.getPollsByIds(pollIds, currentUserId) : new Map(),
-		// コミュニティノートは投稿ごとの個別取得 (N+1) を避け、posts へ集約する。
-		// 取得失敗でタイムライン全体を落とさないよう、失敗時は空に倒す。
-		(normalizedViewerId != null && typeof db.listNotesByPostIds === 'function')
-			? db.listNotesByPostIds(allPostIds, normalizedViewerId).catch((error) => {
-				console.warn('[serialize] batch notes fetch fallback:', error.message);
-				return new Map();
-			})
-			: new Map(),
-	]);
-
+	const additionalUsers = await fetchUsersByIds(db, missingAuthorIds, { attachBadges: false });
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
 	// バッジ・ランク付与と可視性コンテキストの拡張は独立しているため重ねる。
 	// バッジとランクは著者全員分を1回に束ねて付与する。
 	const [, visibilityContext] = await Promise.all([
@@ -1081,6 +1061,30 @@ async function serializePostsBatch(
 	]);
 	// 呼び出し側が窓をまたいで使い回すため、拡張済みのコンテキストを返す。
 	if (options?.visibilityContextOut) options.visibilityContextOut.context = visibilityContext;
+	const visibleByPostId = new Map(allPosts.map((post) => [
+		Number(post.id),
+		canViewPostWithContext(post, visibilityContext),
+	]));
+	// メトリクス・投票・ノートは可視と判定された投稿だけを対象に取る。
+	// 可視性判定で落ちる投稿の分まで先に取らない。
+	const visiblePosts = allPosts.filter((post) => visibleByPostId.get(Number(post.id)));
+	const visiblePostIds = visiblePosts.map((p) => Number(p.id)).filter((id) => Number.isInteger(id) && id > 0);
+	const pollIds = [...new Set(visiblePosts.flatMap((p) => (Array.isArray(p.attachments) ? p.attachments : [])
+		.filter((a) => a && a.type === 'poll' && a.poll_id !== undefined)
+		.map((a) => String(a.poll_id))))];
+	const [metrics, pollsById, rawNotesByPostId] = await Promise.all([
+		visiblePosts.length > 0 ? fetchPostMetrics(db, visiblePosts, currentUserId, knownViewer) : [],
+		pollIds.length > 0 && typeof db.getPollsByIds === 'function' ? db.getPollsByIds(pollIds, currentUserId) : new Map(),
+		// コミュニティノートは投稿ごとの個別取得 (N+1) を避け、posts へ集約する。
+		// 取得失敗でタイムライン全体を落とさないよう、失敗時は空に倒す。
+		(normalizedViewerId != null && visiblePostIds.length > 0 && typeof db.listNotesByPostIds === 'function')
+			? db.listNotesByPostIds(visiblePostIds, normalizedViewerId).catch((error) => {
+				console.warn('[serialize] batch notes fetch fallback:', error.message);
+				return new Map();
+			})
+			: new Map(),
+	]);
+	const metricsByPostId = new Map(metrics.map((metric) => [Number(metric.post_id), metric]));
 	// 返信可否に要る「著者が閲覧者をフォローしているか」は、可視性判定で
 	// 取得済みの関係をそのまま使う。関係の一括取得が使えない場合だけ個別に確認する。
 	const authorsFollowingViewer = new Set();
@@ -1114,10 +1118,6 @@ async function serializePostsBatch(
 			// 取得できない場合は年齢不明として扱う。
 		}
 	}
-	const visibleByPostId = new Map(allPosts.map((post) => [
-		Number(post.id),
-		canViewPostWithContext(post, visibilityContext),
-	]));
 	// ノートの閲覧可否はノート一覧 API と同じ canRead / publicNote で判定する。
 	// 可視でない投稿についてはノートの存在自体を秘匿する。
 	const noteSummariesByPostId = new Map();
