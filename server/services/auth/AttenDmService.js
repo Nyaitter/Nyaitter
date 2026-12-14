@@ -19,6 +19,7 @@ class AttenDmService {
     this._clientInitialTokens = null;
     this._refreshIntervalMs = Number(refreshIntervalMs) > 0 ? Number(refreshIntervalMs) : AUTO_REFRESH_INTERVAL_MS;
     this._autoRefreshTimer = null;
+    this._autoRefreshAwaitingConfig = false;
     this._refreshing = null;
   }
 
@@ -181,21 +182,44 @@ class AttenDmService {
     this._autoRefreshTimer = timer;
   }
 
+  setConfig(config) {
+    this.config = config || {};
+    if (autoRefreshOwner !== this) {
+      this.startAutoRefresh();
+      return;
+    }
+    if (!this._autoRefreshAwaitingConfig) return;
+    const tokens = this._effectiveTokens();
+    if (!tokens.accessToken || !tokens.refreshToken) return;
+    if (this._autoRefreshTimer) {
+      clearTimeout(this._autoRefreshTimer);
+      this._autoRefreshTimer = null;
+    }
+    this._armAutoRefresh();
+  }
+
   startAutoRefresh() {
     if (this._autoRefreshTimer || (autoRefreshOwner && autoRefreshOwner !== this)) return false;
     autoRefreshOwner = this;
+    this._armAutoRefresh();
+    return true;
+  }
+
+  _armAutoRefresh() {
     const tokens = this._effectiveTokens();
     let delayMs = this._refreshIntervalMs;
     if (tokens.accessToken && tokens.refreshToken) {
+      this._autoRefreshAwaitingConfig = false;
       const ageMs = tokens.savedUpdatedAt ? Date.now() - tokens.savedUpdatedAt : Infinity;
       if (ageMs >= this._refreshIntervalMs) {
         void this._refreshOnce();
       } else if (tokens.savedUpdatedAt) {
         delayMs = this._refreshIntervalMs - ageMs;
       }
+    } else {
+      this._autoRefreshAwaitingConfig = true;
     }
     this._scheduleAutoRefresh(delayMs);
-    return true;
   }
 
   stopAutoRefresh() {

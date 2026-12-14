@@ -26,7 +26,7 @@ return config?.auth?.methods?.atten || {};
 
 isEnabled(config) {
 const method = this._methodConfig(config);
-this.dmService.config = config;
+this.dmService.setConfig(config);
 return Boolean(method.enabled && this.dmService.isConfigured());
 }
 
@@ -74,7 +74,7 @@ expiryMinutes: Number(method.codeExpiryMinutes) || 10,
 codeLength: Number(method.codeLength) || 6,
 });
 
-this.dmService.config = config;
+this.dmService.setConfig(config);
 try {
 await this.dmService.sendDirectMessages(attenId, ['ログイン認証コード:', code]);
 } catch (err) {
@@ -123,7 +123,7 @@ throw err;
 const providedName = payload.name? String(payload.name).trim(): null;
 let displayName = null;
 if (!providedName) {
-this.dmService.config = config;
+this.dmService.setConfig(config);
 displayName = await this.dmService.getDisplayName(attenId);
 }
 
