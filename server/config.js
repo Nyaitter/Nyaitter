@@ -1052,6 +1052,37 @@ const config = {
     ),
   },
 
+  idleIdReclamation: {
+    enabled: envBoolean('IDLE_ID_RECLAMATION_ENABLED', get('idleIdReclamation.enabled', false)),
+    inactiveDays: exactIntegerSetting(
+      'idle id reclamation inactive days',
+      ['IDLE_ID_RECLAMATION_INACTIVE_DAYS'],
+      ['idleIdReclamation.inactiveDays'],
+      30,
+      1,
+    ),
+    noEngagementDays: exactIntegerSetting(
+      'idle id reclamation no engagement days',
+      ['IDLE_ID_RECLAMATION_NO_ENGAGEMENT_DAYS'],
+      ['idleIdReclamation.noEngagementDays'],
+      15,
+      1,
+    ),
+    batchSize: exactIntegerSetting(
+      'idle id reclamation batch size',
+      ['IDLE_ID_RECLAMATION_BATCH_SIZE'],
+      ['idleIdReclamation.batchSize'],
+      20,
+      1,
+    ),
+    sweepIntervalMs: durationSetting(
+      'idle id reclamation sweep interval',
+      ['IDLE_ID_RECLAMATION_SWEEP_INTERVAL_MS'],
+      ['idleIdReclamation.sweepIntervalMs'],
+      '1440min',
+    ),
+  },
+
   dm: {
     e2eEnabled: envBoolean('DM_E2E_ENABLED', get('dm.e2eEnabled', true)),
   },

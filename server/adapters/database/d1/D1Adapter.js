@@ -1461,6 +1461,19 @@ class D1Adapter extends DatabaseAdapter {
 		return result === true || Boolean(result?.success);
 	}
 
+	async updateUserLastActiveAt(userId) {
+		const result = await this._write(`/users/${requireId(userId, 'userId')}/activity-touch`, {});
+		return result === true || Boolean(result?.success);
+	}
+
+	async findIdleAccountCandidates({ inactiveBefore, noEngagementBefore, batchSize = 20 } = {}) {
+		const rows = await this._write('/maintenance/idle-candidates', {
+			inactiveBefore, noEngagementBefore, batchSize,
+		});
+		if (!Array.isArray(rows)) return [];
+		return rows.map((row) => ({ id: Number(row.id), lastActivityAt: row.lastActivityAt || row.last_activity_at || null }));
+	}
+
 	async updateUserProfile(userId, profileData) {
 		return normalizeUser(await this._write(
 			`/users/${requireId(userId, 'userId')}/profile`,

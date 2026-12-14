@@ -115,7 +115,15 @@ async function getSessionPrincipal(req, token) {
 
 async function getAuthenticatedPrincipal(req) {
   if (req._principalPromise) return req._principalPromise;
-  req._principalPromise = resolveAuthenticatedPrincipal(req);
+  req._principalPromise = resolveAuthenticatedPrincipal(req).then((principal) => {
+    if (principal && !principal.guest) {
+      try {
+        const { touchUserActivity } = require('../services/IdleIdReclamation');
+        void touchUserActivity(req.app?.locals?.dbAdapter, principal.visibilityUser || { id: principal.id });
+      } catch {}
+    }
+    return principal;
+  });
   return req._principalPromise;
 }
 

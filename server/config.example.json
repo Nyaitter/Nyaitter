@@ -196,6 +196,13 @@
   "dm": {
     "e2eEnabled": true
   },
+  "idleIdReclamation": {
+    "enabled": false,
+    "inactiveDays": 30,
+    "noEngagementDays": 15,
+    "batchSize": 20,
+    "sweepIntervalMs": "1440min"
+  },
   "imageUpload": {
     "maxWidth": 0,
     "maxHeight": 0,

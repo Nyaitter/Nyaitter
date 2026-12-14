@@ -68,6 +68,7 @@ const { DecorationsService } = require('./services/DecorationsService');
 const { startPollExpirationScheduler } = require('./services/PollExpirationScheduler');
 const { startConnectInstanceSweeper } = require('./services/ConnectInstanceSweeper');
 const { startRetentionSweeper } = require('./services/RetentionSweeper');
+const { startIdleIdReclamation } = require('./services/IdleIdReclamation');
 const { startPostArchiveSweeper } = require('./services/PostArchiveSweeper');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
@@ -1141,6 +1142,7 @@ let moderationScheduler = null;
 let pollExpirationScheduler = null;
 let connectInstanceSweeper = null;
 let retentionSweeper = null;
+let idleIdReclamation = null;
 let postArchiveSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
@@ -1226,6 +1228,16 @@ async function startServer() {
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
     retentionSweeper = startRetentionSweeper(dbAdapter, { initialDelayMs: 5 * 60 * 1000 });
+    if (config.idleIdReclamation?.enabled) {
+        idleIdReclamation = startIdleIdReclamation(dbAdapter, {
+            inactiveDays: config.idleIdReclamation.inactiveDays,
+            noEngagementDays: config.idleIdReclamation.noEngagementDays,
+            batchSize: config.idleIdReclamation.batchSize,
+            intervalMs: config.idleIdReclamation.sweepIntervalMs,
+            reputationPolicy: config.reputation,
+            initialDelayMs: 15 * 60 * 1000,
+        });
+    }
     if (config.postArchive?.enabled && typeof dbAdapter.archiveColdPostBodies === 'function') {
         postArchiveSweeper = startPostArchiveSweeper(dbAdapter, {
             intervalMs: config.postArchive.sweepIntervalMs,
@@ -1360,6 +1372,8 @@ async function shutdown(signal) {
         scheduledPostPublisher = null;
         retentionSweeper?.stop();
         retentionSweeper = null;
+        idleIdReclamation?.stop();
+        idleIdReclamation = null;
         postArchiveSweeper?.stop();
         postArchiveSweeper = null;
         accountRecoveryScheduler?.stop();

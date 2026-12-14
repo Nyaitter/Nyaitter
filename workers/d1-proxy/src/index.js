@@ -1063,6 +1063,7 @@ function normalizeUserRow(row) {
 		age_source: row.age_source || null,
 		age_estimated_at: row.age_estimated_at || null,
 		age_samples: Math.max(0, Number(row.age_samples) || 0),
+		last_active_at: row.last_active_at || null,
 		created_at: row.created_at,
 	};
 }
@@ -2493,6 +2494,13 @@ export default {
 					return json(normalizeUserRow(await db.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first()));
 				}
 
+				if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/activity-touch$/)) {
+					const userId = Number(pathname.split('/')[2]);
+					const result = await db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?')
+						.bind(new Date().toISOString(), userId).run();
+					return json({ success: result.meta.changes > 0 });
+				}
+
 					if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/account\/attachments$/)) {
 						const userId = Number(pathname.split('/')[2]);
 						const { results } = await db.prepare('SELECT attachments FROM posts WHERE user_id = ?').bind(userId).all();
@@ -3606,6 +3614,53 @@ export default {
 					 AND NOT EXISTS (SELECT 1 FROM connect_participants WHERE instance_id = connect_instances.id AND role <> 'invited')`
 				).bind(cutoff).run();
 				return json({ deleted: Number(info?.meta?.changes || 0) });
+			}
+
+			if (method === 'POST' && pathname === '/maintenance/idle-candidates') {
+				const body = await request.json();
+				const inactiveBefore = String(body.inactiveBefore || '');
+				const noEngagementBefore = String(body.noEngagementBefore || '');
+				if (!inactiveBefore || !noEngagementBefore) return badRequest('Invalid cutoff');
+				const limit = Math.max(1, Math.min(Math.trunc(Number(body.batchSize)) || 20, 100));
+				const lastActivity = `COALESCE(u.last_active_at, (
+					SELECT MAX(t) FROM (
+						SELECT MAX(created_at) AS t FROM posts WHERE user_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM likes WHERE user_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM stars WHERE user_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM reposts WHERE user_id = u.id
+						UNION ALL SELECT MAX(sent_at) FROM dm_messages WHERE sender_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM sessions WHERE user_id = u.id
+					)
+				))`;
+				const { results } = await db.prepare(
+					`SELECT u.id, ${lastActivity} AS last_activity_at
+					 FROM users u
+					 WHERE NOT COALESCE(u.admin, 0)
+						 AND COALESCE(u."freeze", '') = ''
+						 AND u.account_operation IS NULL
+						 AND u.auth_provider <> 'nyaitter'
+						 AND ${lastActivity} < ?
+						 AND NOT EXISTS (
+							 SELECT 1 FROM likes l JOIN posts p ON p.id = l.post_id
+							 WHERE p.user_id = u.id AND l.created_at >= ?
+						 )
+						 AND NOT EXISTS (
+							 SELECT 1 FROM stars s JOIN posts p ON p.id = s.post_id
+							 WHERE p.user_id = u.id AND s.created_at >= ?
+						 )
+						 AND NOT EXISTS (
+							 SELECT 1 FROM reposts r JOIN posts p ON p.id = r.post_id
+							 WHERE p.user_id = u.id AND r.created_at >= ?
+						 )
+						 AND NOT EXISTS (
+							 SELECT 1 FROM posts r
+							 WHERE r.reply_to IN (SELECT id FROM posts WHERE user_id = u.id)
+								 AND r.created_at >= ?
+						 )
+					 ORDER BY last_activity_at ASC
+					 LIMIT ?`,
+				).bind(inactiveBefore, noEngagementBefore, noEngagementBefore, noEngagementBefore, noEngagementBefore, limit).all();
+				return json((results || []).map((row) => ({ id: Number(row.id), lastActivityAt: row.last_activity_at || null })));
 			}
 
 			if (method === 'POST' && pathname === '/maintenance/retention-sweep') {

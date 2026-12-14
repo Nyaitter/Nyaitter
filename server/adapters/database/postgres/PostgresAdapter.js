@@ -315,6 +315,7 @@ function normalizeUserRow(row) {
 		age_source: row.age_source || null,
 		age_estimated_at: toIsoString(row.age_estimated_at),
 		age_samples: Math.max(0, Number(row.age_samples) || 0),
+		last_active_at: toIsoString(row.last_active_at),
 		created_at: toIsoString(row.created_at),
 	};
 }
@@ -2477,6 +2478,59 @@ class PostgresAdapter extends DatabaseAdapter {
 		const user = normalizeUserRow(rows[0] || null);
 		this._setCachedUser(user);
 		return user;
+	}
+
+	async updateUserLastActiveAt(userId) {
+		await this.pool.query(
+			'UPDATE users SET last_active_at = NOW() WHERE id = $1',
+			[Number(userId)],
+		);
+		this._invalidateUserCache(userId);
+		return true;
+	}
+
+	async findIdleAccountCandidates({ inactiveBefore, noEngagementBefore, batchSize = 20 } = {}) {
+		const { rows } = await this.pool.query(
+			`SELECT u.id,
+					COALESCE(u.last_active_at, write_activity.last_activity_at) AS last_activity_at
+			 FROM users u
+			 LEFT JOIN LATERAL (
+				 SELECT MAX(t) AS last_activity_at FROM (
+					 SELECT MAX(created_at) AS t FROM posts WHERE user_id = u.id
+					 UNION ALL SELECT MAX(created_at) FROM likes WHERE user_id = u.id
+					 UNION ALL SELECT MAX(created_at) FROM stars WHERE user_id = u.id
+					 UNION ALL SELECT MAX(created_at) FROM reposts WHERE user_id = u.id
+					 UNION ALL SELECT MAX(sent_at) FROM dm_messages WHERE sender_id = u.id
+					 UNION ALL SELECT MAX(created_at) FROM sessions WHERE user_id = u.id
+				 ) s
+			 ) write_activity ON true
+			 WHERE NOT COALESCE(u.admin, false)
+				 AND COALESCE(u."freeze", '') = ''
+				 AND u.account_operation IS NULL
+				 AND u.auth_provider <> 'nyaitter'
+				 AND COALESCE(u.last_active_at, write_activity.last_activity_at) < $1
+				 AND NOT EXISTS (
+					 SELECT 1 FROM likes l JOIN posts p ON p.id = l.post_id
+					 WHERE p.user_id = u.id AND l.created_at >= $2
+				 )
+				 AND NOT EXISTS (
+					 SELECT 1 FROM stars s JOIN posts p ON p.id = s.post_id
+					 WHERE p.user_id = u.id AND s.created_at >= $2
+				 )
+				 AND NOT EXISTS (
+					 SELECT 1 FROM reposts r JOIN posts p ON p.id = r.post_id
+					 WHERE p.user_id = u.id AND r.created_at >= $2
+				 )
+				 AND NOT EXISTS (
+					 SELECT 1 FROM posts r
+					 WHERE r.reply_to IN (SELECT id FROM posts WHERE user_id = u.id)
+						 AND r.created_at >= $2
+				 )
+			 ORDER BY COALESCE(u.last_active_at, write_activity.last_activity_at) ASC
+			 LIMIT $3`,
+			[inactiveBefore, noEngagementBefore, batchSize],
+		);
+		return rows.map((row) => ({ id: Number(row.id), lastActivityAt: toIsoString(row.last_activity_at) }));
 	}
 
 	async deleteAccount(userId) {

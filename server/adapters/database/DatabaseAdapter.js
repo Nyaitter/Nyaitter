@@ -265,6 +265,12 @@ class DatabaseAdapter {
 	async deleteAccount(userId) {
 		throw new Error('deleteAccount() must be implemented');
 	}
+	async updateUserLastActiveAt(userId) {
+		throw new Error('updateUserLastActiveAt() must be implemented');
+	}
+	async findIdleAccountCandidates({ inactiveBefore, noEngagementBefore, batchSize = 20 } = {}) {
+		throw new Error('findIdleAccountCandidates() must be implemented');
+	}
 	async deleteUser(userId) {
 		return this.deleteAccount(userId);
 	}
