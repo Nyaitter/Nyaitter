@@ -7288,16 +7288,26 @@ export default {
 					: null;
 				const now = new Date().toISOString();
 
-				// 既存の投票を削除
-				await db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?').bind(poll.id, userId).run();
-
-				// 新規投票を挿入
-				for (const optId of optionIds) {
-					const voteId = Number(`${Date.now() % 1000000000}${Math.floor(Math.random() * 1000).toString().padStart(3, '0')}`);
-					await db.prepare(
-						'INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-					).bind(voteId, poll.id, userId, optId, optId === -1 ? otherText : null, now).run();
+				// D1Adapter が送る投票行 ID を使う。無ければ12桁の乱数で作る。
+				const sentVotes = Array.isArray(body.votes) ? body.votes : [];
+				const voteIdByOption = new Map();
+				for (const vote of sentVotes) {
+					const voteOptionId = Number(vote?.optionId);
+					const voteId = Number(vote?.id);
+					if (Number.isInteger(voteOptionId) && Number.isInteger(voteId) && voteId > 0) {
+						voteIdByOption.set(voteOptionId, voteId);
+					}
 				}
+				const voteIdFor = (optId) => voteIdByOption.get(optId)
+					?? 100000000000 + Math.floor(Math.random() * 900000000000);
+
+				// 削除と挿入を1つの batch にまとめる。分けると途中で他の投票が割り込み、票が合成・消失する。
+				await db.batch([
+					db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?').bind(poll.id, userId),
+					...optionIds.map((optId) => db.prepare(
+						'INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+					).bind(voteIdFor(optId), poll.id, userId, optId, optId === -1 ? otherText : null, now)),
+				]);
 
 				const aggregates = await fetchD1PollVoteAggregates(db, [poll.id], userId);
 				return json(formatD1PollRow(poll, aggregates.get(Number(poll.id)), userId));

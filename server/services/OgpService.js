@@ -6,6 +6,7 @@
  */
 
 const { extractViewContent } = require('../utils/viewContent');
+const crypto = require('node:crypto');
 
 const BOT_USER_AGENTS = [
 	'discordbot',
@@ -182,6 +183,16 @@ const NAMED_COLORS = new Set([
 	'fuchsia',
 ]);
 
+// 生成済みタグの中身には置換をかけない。リンクの中へ別のリンクが入るのを防ぐ。
+function replaceOutsideGeneratedTags(text, pattern, replacer) {
+	const source = `(?:<a\\b[^>]*>[\\s\\S]*?</a>|<[^>]*>)|(?:${pattern.source})`;
+	const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+	return String(text).replace(new RegExp(source, flags), (match, ...rest) => {
+		if (match.startsWith('<')) return match;
+		return replacer(match, ...rest);
+	});
+}
+
 /**
  * NyarkDown 及び Markdown の装飾を安全な HTML へ変換する。
  *
@@ -193,12 +204,17 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 	if (!content) return '';
 	let text = String(content);
 
+	// 描画ごとに変わる合言葉でコード片を保護する。本文中の偽物と被らない。
+	const placeholderNonce = crypto.randomBytes(8).toString('hex');
+	const codeBlockPlaceholder = (idx) => `\u0000CODEBLOCK${placeholderNonce}-${idx}\u0000`;
+	const inlineCodePlaceholder = (idx) => `\u0000INLINECODE${placeholderNonce}-${idx}\u0000`;
+
 	// 1. コードブロックの保護
 	const codeBlocks = [];
 	text = text.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
 		const idx = codeBlocks.length;
 		codeBlocks.push(`<pre style="background:#282c34;color:#abb2bf;padding:12px;border-radius:8px;overflow-x:auto;font-family:monospace;font-size:0.9em;margin:8px 0;"><code>${escapeHtml(code.trim())}</code></pre>`);
-		return `\u0000CODEBLOCK${idx}\u0000`;
+		return codeBlockPlaceholder(idx);
 	});
 
 	// 2. インラインコードの保護
@@ -206,7 +222,7 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 	text = text.replace(/`([^`\r\n]+)`/g, (_, code) => {
 		const idx = inlineCodes.length;
 		inlineCodes.push(`<code style="background:rgba(0,0,0,0.06);padding:2px 5px;border-radius:4px;font-family:monospace;font-size:0.9em;color:#e06c75;">${escapeHtml(code)}</code>`);
-		return `\u0000INLINECODE${idx}\u0000`;
+		return inlineCodePlaceholder(idx);
 	});
 
 	// 3. HTMLエスケープ
@@ -294,17 +310,17 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 	});
 
 	// メンション @123 または @name
-	text = text.replace(/@(\d+)/g, (_, userId) => {
+	text = replaceOutsideGeneratedTags(text, /@(\d+)/g, (_, userId) => {
 		return `<a href="${escapeHtml(publicUrl)}/#profile/${userId}" style="color:#79529c;font-weight:600;text-decoration:none;">@#${userId.padStart(4, '0')}</a>`;
 	});
 
 	// ハッシュタグ #tag
-	text = text.replace(/(?:^|\s)#([a-zA-Z0-9_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)/g, (match, tag) => {
+	text = replaceOutsideGeneratedTags(text, /(?:^|\s)#([a-zA-Z0-9_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+)/g, (match, tag) => {
 		return ` <a href="${escapeHtml(publicUrl)}/#explore?q=%23${encodeURIComponent(tag)}" style="color:#79529c;font-weight:500;text-decoration:none;">#${tag}</a>`;
 	});
 
 	// カスタム絵文字 _emoji_
-	text = text.replace(/_([A-Za-z0-9_-]{1,80})_/g, (_, emojiId) => {
+	text = replaceOutsideGeneratedTags(text, /_([A-Za-z0-9_-]{1,80})_/g, (_, emojiId) => {
 		return `<img src="${escapeHtml(publicUrl)}/emoji/${encodeURIComponent(emojiId)}.svg" alt="_${emojiId}_" style="height:1.2em;vertical-align:-0.2em;margin:0 0.05em;" onerror="this.outerHTML='_${emojiId}_'" />`;
 	});
 
@@ -330,10 +346,10 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 
 	// 9. 保護していたコードブロックとインラインコードの復元
 	inlineCodes.forEach((html, idx) => {
-		text = text.replace(`\u0000INLINECODE${idx}\u0000`, () => html);
+		text = text.replace(inlineCodePlaceholder(idx), () => html);
 	});
 	codeBlocks.forEach((html, idx) => {
-		text = text.replace(`\u0000CODEBLOCK${idx}\u0000`, () => html);
+		text = text.replace(codeBlockPlaceholder(idx), () => html);
 	});
 
 	return text;
