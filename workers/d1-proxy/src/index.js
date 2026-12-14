@@ -5052,14 +5052,18 @@ export default {
 					const scopeViewerId = Number.isSafeInteger(rawViewerId) && rawViewerId > 0 ? rawViewerId : -1;
 					const membershipExists = "(p.group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = p.group_id AND gm.user_id = ? AND gm.status = 'active'))";
 					const candidateHead = `${membershipExists} AND p.reply_to IS NULL AND p.user_id != ?`;
+					// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
+					// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
+					// 未ログインは -1 に正規化されており、フォロー判定は常に不成立になる。
+					const visibilityExclusion = ` AND (EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = p.user_id) OR NOT (COALESCE(u.shadow, 0) != 0 OR (p.group_id IS NULL AND (COALESCE(p.lock, 0) != 0 OR COALESCE(CASE WHEN json_valid(u.settings) THEN json_extract(u.settings, '$.lock') END, 0) NOT IN (0, 'false')))))`;
 					const viewerBindings = [scopeViewerId, scopeViewerId];
 					const candidateWhere = decodedCursor
-						? `${candidateHead} AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))`
-						: (beforeId != null ? `${candidateHead} AND p.id < ?` : candidateHead);
+						? `${candidateHead} AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))${visibilityExclusion}`
+						: (beforeId != null ? `${candidateHead} AND p.id < ?${visibilityExclusion}` : `${candidateHead}${visibilityExclusion}`);
 					const useOffset = !decodedCursor && beforeId == null;
 					const bindings = [...viewerBindings, ...(decodedCursor
-						? [decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, candidateLimit]
-						: (beforeId != null ? [beforeId, candidateLimit] : [candidateLimit, offset]))];
+						? [decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id]
+						: (beforeId != null ? [beforeId] : [])), scopeViewerId, ...(decodedCursor || beforeId != null ? [candidateLimit] : [candidateLimit, offset])];
 					const query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 							COALESCE(p.like_count, 0) AS like_count,
 							COALESCE(p.star_count, 0) AS star_count,
@@ -5067,6 +5071,7 @@ export default {
 							COALESCE(p.reply_count, 0) AS reply_count,
 							COALESCE(p.recommendation_penalty, 0) AS recommendation_penalty
 						FROM posts p
+						LEFT JOIN users u ON u.id = p.user_id
 						WHERE ${candidateWhere}
 						ORDER BY p.created_at DESC, p.id DESC
 						LIMIT ?${useOffset ? ' OFFSET ?' : ''}`;
@@ -6956,6 +6961,12 @@ export default {
 					conditions.push(`(from_user_id IN (${fromUserIds.map(() => '?').join(', ')})
 						OR EXISTS (SELECT 1 FROM json_each(actors) WHERE value IN (${fromUserIds.map(() => '?').join(', ')})))`);
 					binds.push(...fromUserIds, ...fromUserIds);
+				}
+				const sinceParam = url.searchParams.get('since');
+				const sinceDate = sinceParam ? new Date(sinceParam) : null;
+				if (sinceDate && !Number.isNaN(sinceDate.getTime())) {
+					conditions.push('created_at > ?');
+					binds.push(sinceDate.toISOString());
 				}
 				binds.push(limit, offset);
 

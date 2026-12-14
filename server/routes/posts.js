@@ -2394,13 +2394,14 @@ router.post({
 		const originalAuthor = visibilityContext?.authorsById?.get(
 			Number(original.userId ?? original.user_id),
 		) || null;
+		const repostCountBefore = (Number(original.repost_count ?? original.repostCount) || 0);
 		const repost = await db.repostPost(userId, postId, {
 			...original,
 			lock: isPrivatePost(original, originalAuthor),
 		});
 		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost, knownViewer);
-		const newRepostCount = (Number(original.repost_count ?? original.repostCount) || 0) + 1;
+		const newRepostCount = repostCountBefore + 1;
 		timelineCacheManager.updatePostMetrics(postId, {
 			repost_count: newRepostCount,
 			repostCount: newRepostCount,

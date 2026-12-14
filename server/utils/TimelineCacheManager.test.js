@@ -63,15 +63,51 @@ function post(id, authorId, extra = {}) {
   return { id, userid: authorId, author: { id: authorId }, content: `p${id}`, ...extra };
 }
 
-test('updatePostMetrics は対象投稿を含むペイロードだけを落とす', () => {
+test('updatePostMetrics は対象投稿を含むペイロードの件数を現地で書き換える', () => {
   timelineCacheManager.clear();
-  timelineCacheManager.setPayload('m:hit', payloadWith([post(11, 1)]), null, null);
-  timelineCacheManager.setPayload('m:miss', payloadWith([post(22, 2)]), null, null);
-  timelineCacheManager.setPayload('m:nested', payloadWith([post(33, 3, { reposted_post: post(11, 1) })]), null, null);
+  timelineCacheManager.setPayload('m:hit', payloadWith([post(11, 1, { like_count: 3 })]), null, null);
+  timelineCacheManager.setPayload('m:miss', payloadWith([post(22, 2, { like_count: 3 })]), null, null);
+  timelineCacheManager.setPayload('m:nested', payloadWith([post(33, 3, { like_count: 1, reposted_post: post(11, 1, { like_count: 2 }) })]), null, null);
   timelineCacheManager.updatePostMetrics(11, { like_count: 9 });
-  assert.equal(timelineCacheManager.getPayload('m:hit'), null);
-  assert.equal(timelineCacheManager.getPayload('m:nested'), null, '埋め込み先に含む場合も落とす');
-  assert.ok(timelineCacheManager.getPayload('m:miss'), '無関係なペイロードは残る');
+  assert.equal(timelineCacheManager.getPayload('m:hit').posts[0].like_count, 9);
+  assert.equal(timelineCacheManager.getPayload('m:nested').posts[0].reposted_post.like_count, 9);
+  assert.equal(timelineCacheManager.getPayload('m:nested').posts[0].like_count, 1, '対象外の投稿は変わらない');
+  assert.equal(timelineCacheManager.getPayload('m:miss').posts[0].like_count, 3, '無関係なペイロードは変わらない');
+  timelineCacheManager.clear();
+});
+
+test('updatePostMetrics はペイロードに無い件数項目を作らない', () => {
+  timelineCacheManager.clear();
+  timelineCacheManager.setPayload('m:light', payloadWith([
+    post(11, 1, { like_count: 3, reply_to_post: post(12, 2) }),
+  ]), null, null);
+  timelineCacheManager.updatePostMetrics(11, { like_count: 9, star_count: 4, repost_count: 5 });
+  const payload = timelineCacheManager.getPayload('m:light');
+  assert.equal(payload.posts[0].like_count, 9);
+  assert.equal(payload.posts[0].star_count, undefined);
+  assert.equal(payload.posts[0].repost_count, undefined);
+  timelineCacheManager.updatePostMetrics(12, { like_count: 7, reply_count: 2 });
+  assert.equal(timelineCacheManager.getPayload('m:light').posts[0].reply_to_post.like_count, undefined);
+  assert.equal(timelineCacheManager.getPayload('m:light').posts[0].reply_to_post.reply_count, undefined);
+  timelineCacheManager.clear();
+});
+
+test('updatePostMetrics は入れ子の返信先・引用の件数も書き換える', () => {
+  timelineCacheManager.clear();
+  timelineCacheManager.setPayload('m:both', payloadWith([
+    post(11, 1, {
+      like_count: 1,
+      reply_to_post: post(12, 2, { like_count: 2, reply_count: 3 }),
+      reposted_post: post(13, 3, { star_count: 4 }),
+    }),
+  ]), null, null);
+  timelineCacheManager.updatePostMetrics(12, { like_count: 8, reply_count: 6 });
+  timelineCacheManager.updatePostMetrics(13, { star_count: 9 });
+  const payload = timelineCacheManager.getPayload('m:both');
+  assert.equal(payload.posts[0].reply_to_post.like_count, 8);
+  assert.equal(payload.posts[0].reply_to_post.reply_count, 6);
+  assert.equal(payload.posts[0].reposted_post.star_count, 9);
+  assert.equal(payload.posts[0].like_count, 1);
   timelineCacheManager.clear();
 });
 
@@ -101,12 +137,12 @@ test('updatePostAuthor は著者の投稿を含むペイロードだけを落と
 
 test('同じキーの上書きで古い投稿への索引が残らない', () => {
   timelineCacheManager.clear();
-  timelineCacheManager.setPayload('k', payloadWith([post(11, 1)]), null, null);
-  timelineCacheManager.setPayload('k', payloadWith([post(22, 2)]), null, null);
+  timelineCacheManager.setPayload('k', payloadWith([post(11, 1, { like_count: 3 })]), null, null);
+  timelineCacheManager.setPayload('k', payloadWith([post(22, 2, { like_count: 3 })]), null, null);
   timelineCacheManager.updatePostMetrics(11, { like_count: 1 });
-  assert.ok(timelineCacheManager.getPayload('k'), '上書き前の投稿では落とさない');
+  assert.equal(timelineCacheManager.getPayload('k').posts[0].like_count, 3, '上書き前の投稿は書き換えない');
   timelineCacheManager.updatePostMetrics(22, { like_count: 1 });
-  assert.equal(timelineCacheManager.getPayload('k'), null);
+  assert.equal(timelineCacheManager.getPayload('k').posts[0].like_count, 1);
   timelineCacheManager.clear();
 });
 
