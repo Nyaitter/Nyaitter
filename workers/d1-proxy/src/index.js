@@ -3316,9 +3316,10 @@ export default {
 					`SELECT
 						(SELECT COUNT(*) FROM follows WHERE follower_id = ?) AS following_count,
 						(SELECT COUNT(*) FROM follows WHERE following_id = ?) AS follower_count,
-						(SELECT COUNT(*) FROM posts WHERE user_id = ?) AS post_count,
+						(SELECT COUNT(*) FROM posts WHERE user_id = ? AND scheduled_at IS NULL) AS post_count,
 						(SELECT COUNT(*) FROM posts
 						 WHERE user_id = ?
+						   AND scheduled_at IS NULL
 						   AND EXISTS (
 								SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
 								WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')

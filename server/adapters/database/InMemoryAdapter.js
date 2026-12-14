@@ -948,7 +948,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.postIdsNewest.unshift(postId);
 		if (!this.postIdsByUser.has(userId)) this.postIdsByUser.set(userId, []);
 		this.postIdsByUser.get(userId).unshift(postId);
-		if (!post.repostTo && !post.repost_to) {
+		if (!post.repostTo && !post.repost_to && !(post.scheduledAt ?? post.scheduled_at)) {
 			this.userPostCount.set(userId, (this.userPostCount.get(userId) || 0) + 1);
 		}
 		const groupId = post.groupId || post.group_id;
@@ -993,7 +993,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		removeId(this.postIdsNewest);
 		const userId = Number(post.userId);
 		removeId(this.postIdsByUser.get(userId));
-		if (!post.repostTo && !post.repost_to) {
+		if (!post.repostTo && !post.repost_to && !(post.scheduledAt ?? post.scheduled_at)) {
 			const currentPostCount = this.userPostCount.get(userId) || 0;
 			if (currentPostCount <= 1) this.userPostCount.delete(userId);
 			else this.userPostCount.set(userId, currentPostCount - 1);
@@ -6376,6 +6376,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		let count = 0;
 		for (const postId of postIds) {
 			const post = this.posts.get(postId);
+			if (post?.scheduledAt ?? post?.scheduled_at) continue;
 			if (!Array.isArray(post?.attachments)) continue;
 			const hasMedia = post.attachments.some((att) => {
 				const attType = att?.type || 'file';

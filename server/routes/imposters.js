@@ -28,6 +28,10 @@ const router = api.createRouter({
 });
 
 const { createKeyedLock } = require('../utils/keyedLock');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const imposterCreateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const imposterMemberAddLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const imposterMemberRemoveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const runImposterCreateSerialized = createKeyedLock();
 
@@ -105,7 +109,7 @@ router.post({
   path: '/',
   summary: '新規インポスターの作成',
   auth: 'session',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, imposterCreateLimiter, async (req, res) => {
   const db = getDbAdapter(req);
   const knownParent = req.user?.visibilityUser;
   const parent = knownParent && Number(knownParent.id) === Number(req.user.id)
@@ -154,7 +158,7 @@ router.post({
   path: '/:imposterId/members',
   summary: 'インポスターに共同運用メンバーを追加',
   auth: 'session',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireInteractiveSession, imposterMemberAddLimiter, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.body?.user_id);
   if (!imposterId || !memberId) {
@@ -254,7 +258,7 @@ router.delete({
   path: '/:imposterId/members/:memberId',
   summary: 'インポスターから共同運用メンバーを削除',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, async (req, res) => {
+}, requireAuthAllowFrozen, requireInteractiveSession, imposterMemberRemoveLimiter, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.params.memberId);
   if (!imposterId || !memberId) {

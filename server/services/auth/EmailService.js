@@ -11,7 +11,7 @@ class EmailService {
   constructor({ config = {}, maxPendingCodes = 1000 } = {}) {
     this.config = config;
     this.maxPendingCodes = Math.max(1, Number(maxPendingCodes) || 1000);
-    this.pendingCodes = new Map(); // normalizedEmail -> { codeHash, sessionTokenHash, expiresAt, attempts, lastSentAt }
+    this.pendingCodes = new Map(); // normalizedEmail -> { codeHash, sessionTokenHash, expiresAt, attempts, lastSentAt, exhausted }
     this.cleanupInterval = setInterval(() => this.cleanupExpired(), 60000);
     if (this.cleanupInterval.unref) this.cleanupInterval.unref();
   }
@@ -101,6 +101,12 @@ class EmailService {
       return { success: false, reason: '認証コードの有効期限が切れました。再発行してください。' };
     }
 
+    // 試行回数を使い切った記録は、有効期限まで残す。再発行の60秒待ちが
+    // 記録の削除で無効になるのを防ぐ。
+    if (record.exhausted) {
+      return { success: false, reason: '認証コードの試行回数を超過しました。再度発行してください。' };
+    }
+
     const sessionHash = Buffer.from(crypto.createHash('sha256').update(String(sessionToken || '')).digest('hex'));
     const expectedHash = Buffer.from(String(record.sessionTokenHash || ''));
     if (!sessionToken || sessionHash.length !== expectedHash.length || !crypto.timingSafeEqual(sessionHash, expectedHash)) {
@@ -109,7 +115,7 @@ class EmailService {
 
     record.attempts += 1;
     if (record.attempts > 5) {
-      this.pendingCodes.delete(normalized);
+      record.exhausted = true;
       return { success: false, reason: '認証コードの試行回数を超過しました。再度発行してください。' };
     }
 

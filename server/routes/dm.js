@@ -29,6 +29,9 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 // 送信だけでなく、会話の作成と会話鍵の保存も同じ枠で数える。
 // どちらも繰り返すと相手の画面と保存量を際限なく増やせるため。
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
+const dmAcceptLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const dmDeclineLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const dmLeaveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 const runDmCreateSerialized = createKeyedLock();
 const runDmKeyProveSerialized = createKeyedLock();
@@ -2484,7 +2487,7 @@ router.post({
 	path: '/:dmId/accept',
 	summary: 'DMグループ招待の受諾',
 	auth: 'required',
-}, requireAuth, requireDmKeyProof, async (req, res) => {
+}, requireAuth, requireDmKeyProof, dmAcceptLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const { dmId } = req.params;
 	const userId = req.user.id;
@@ -2515,7 +2518,7 @@ router.post({
 	path: '/:dmId/decline',
 	summary: 'DMグループ招待の拒否',
 	auth: 'required',
-}, requireAuth, requireDmKeyProof, async (req, res) => {
+}, requireAuth, requireDmKeyProof, dmDeclineLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const { dmId } = req.params;
 	const userId = req.user.id;
@@ -2579,7 +2582,7 @@ router.post({
 	path: '/:dmId/leave',
 	summary: 'DMグループからの脱退',
 	auth: 'required',
-}, requireAuth, requireDmKeyProof, async (req, res) => {
+}, requireAuth, requireDmKeyProof, dmLeaveLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
 	const dmId = req.params.dmId;
