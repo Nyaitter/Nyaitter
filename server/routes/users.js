@@ -15,6 +15,9 @@ const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
+	createPostVisibilityContext,
+	extendPostVisibilityContext,
+	canViewPost,
 	filterViewablePosts,
 	getFollowRelationshipSnapshot,
 	MAX_NG_WORDS,
@@ -970,15 +973,21 @@ function decodeMediaCursor(rawCursor) {
 	};
 }
 
-async function visibleMediaItems(db, mediaItems, viewerId) {
+async function visibleMediaItems(db, mediaItems, viewerId, visibilityContext = null, knownViewer = null) {
 	const mediaPostIds = [...new Set(mediaItems.map((item) => Number(item.post_id)).filter(Number.isInteger))];
 	const mediaPosts = typeof db.getPostsByIds === 'function'
 		? await db.getPostsByIds(mediaPostIds)
 		: [];
-	const viewablePostIds = new Set((await filterViewablePosts(db, mediaPosts, viewerId))
+	const context = visibilityContext
+		? await extendPostVisibilityContext(db, visibilityContext, mediaPosts, viewerId, null, knownViewer)
+		: await createPostVisibilityContext(db, mediaPosts, viewerId, null, knownViewer);
+	const viewablePostIds = new Set((await filterViewablePosts(db, mediaPosts, viewerId, context))
 		.filter((post) => !(post.scheduledAt ?? post.scheduled_at))
 		.map((post) => Number(post.id)));
-	return mediaItems.filter((item) => viewablePostIds.has(Number(item.post_id)));
+	return {
+		items: mediaItems.filter((item) => viewablePostIds.has(Number(item.post_id))),
+		visibilityContext: context,
+	};
 }
 
 router.get({
@@ -1015,13 +1024,22 @@ router.get({
 		const windowSize = Math.max(1, Math.min(limit * 2, 100));
 		const pageItems = [];
 		let nextCursor = null;
+		let visibilityContext = null;
 		for (let windowIndex = 0; windowIndex < MEDIA_MAX_WINDOWS; windowIndex += 1) {
 			const isLastWindow = windowIndex === MEDIA_MAX_WINDOWS - 1;
 			const windowStart = { cursor: windowCursor, offset: windowOffset };
 			const mediaResult = await db.getMediaPosts(userId, windowSize, windowOffset, type, { cursor: windowCursor, withNextCursor: true });
 			const mediaItems = Array.isArray(mediaResult) ? mediaResult : (mediaResult?.media_items || []);
 			const adapterNextCursor = mediaResult?.next_cursor || mediaItems?.next_cursor || null;
-			const visibleItems = await visibleMediaItems(db, mediaItems, req.user?.id || null);
+			const visible = await visibleMediaItems(
+				db,
+				mediaItems,
+				req.user?.id || null,
+				visibilityContext,
+				req.user?.visibilityUser || null,
+			);
+			visibilityContext = visible.visibilityContext;
+			const visibleItems = visible.items;
 			const remaining = visibleItems.slice(skipInWindow);
 			let consumedInWindow = skipInWindow;
 			let idx = 0;
@@ -1446,6 +1464,7 @@ router.get({
 		let sourceOffset = 0;
 		let sourceList = null;
 		let sourceDone = false;
+		const visibilityContextOut = { context: null };
 		while (collected.length <= limit && !sourceDone) {
 			if (scanned >= MAX_SCAN) {
 				// 走査上限では、残りがあるものとして返す（前進保証）。
@@ -1489,6 +1508,8 @@ router.get({
 				req.user?.id ?? null,
 				getPublicUrl(req),
 				req.user?.visibilityUser || null,
+				visibilityContextOut.context,
+				{ visibilityContextOut },
 			);
 			for (const post of serialized) {
 				if (skipRemaining > 0) {
@@ -1670,6 +1691,7 @@ router.get({
 		let windowOffset = 0;
 		let windowBeforeId = null;
 		let lastWindowCursor = null;
+		const visibilityContextOut = { context: null };
 		while (collected.length < limit + 1 && !exhausted) {
 			if (scannedRaw >= MAX_SCAN) {
 				scanCapped = true;
@@ -1699,6 +1721,8 @@ router.get({
 				currentUserId,
 				getPublicUrl(req),
 				knownViewer,
+				visibilityContextOut.context,
+				{ visibilityContextOut },
 			);
 			for (const post of serialized) {
 				if (post.scheduledAt ?? post.scheduled_at) continue;
@@ -1769,7 +1793,10 @@ router.get({
 			return res.json({ pin_id: null });
 		}
 		const pinId = await db.getPinnedPostId(userId);
-		res.json({ pin_id: pinId });
+		if (pinId == null) return res.json({ pin_id: null });
+		const post = await db.getPostById(pinId);
+		const canView = post && await canViewPost(db, post, req.user?.id ?? null, null, null, req.user?.visibilityUser || null);
+		res.json({ pin_id: canView ? pinId : null });
 	} catch (err) {
 		console.error('[users] pin error:', err);
 		res.status(500).json({ error: 'ピン留め取得に失敗しました' });

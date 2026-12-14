@@ -48,6 +48,12 @@ async function setup() {
     CREATE TABLE group_memberships (
       group_id TEXT, user_id INTEGER, status TEXT DEFAULT 'active'
     );
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY, shadow INTEGER DEFAULT 0, settings TEXT
+    );
+    CREATE TABLE follows (
+      follower_id INTEGER NOT NULL, following_id INTEGER NOT NULL, created_at TEXT
+    );
   `);
 
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
@@ -81,4 +87,47 @@ test('おすすめ候補に reply_count と recommendation_penalty が含まれ�
   assert.equal(candidate.repost_count, 5);
   assert.equal(candidate.reply_count, 7);
   assert.equal(candidate.recommendation_penalty, 0.5);
+});
+
+test('おすすめ候補は未フォローの鍵・検索除外著者を除き、フォロー中の鍵著者は残す', async () => {
+  const { sqlite, call } = await setup();
+  const insertUser = sqlite.prepare('INSERT INTO users (id, shadow, settings) VALUES (?, ?, ?)');
+  insertUser.run(2, 0, '{}');
+  insertUser.run(3, 1, '{}');
+  insertUser.run(4, 0, '{"lock":true}');
+  insertUser.run(5, 0, '{"lock":true}');
+  insertUser.run(6, 0, '{}');
+  sqlite.prepare('INSERT INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)')
+    .run(1, 5, '2026-12-01T00:00:00.000Z');
+  const insertPost = sqlite.prepare(`INSERT INTO posts
+    (id, user_id, content, tags, genres, created_at)
+    VALUES (?, ?, ?, '[]', '[]', ?)`);
+  insertPost.run(10, 2, 'public', '2026-12-01T00:00:00.000Z');
+  insertPost.run(11, 3, 'shadowed', '2026-12-01T00:01:00.000Z');
+  insertPost.run(12, 4, 'locked', '2026-12-01T00:02:00.000Z');
+  insertPost.run(13, 5, 'locked but followed', '2026-12-01T00:03:00.000Z');
+  insertPost.run(14, 6, 'locked post', '2026-12-01T00:04:00.000Z');
+  sqlite.prepare('UPDATE posts SET lock = 1 WHERE id = 14').run();
+
+  const res = await call('GET', '/posts/recommended/candidates?viewerId=1&limit=30');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.posts.map((post) => post.id), [13, 10]);
+});
+
+test('おすすめ候補は未ログインでも鍵・検索除外著者を除く', async () => {
+  const { sqlite, call } = await setup();
+  const insertUser = sqlite.prepare('INSERT INTO users (id, shadow, settings) VALUES (?, ?, ?)');
+  insertUser.run(2, 0, '{}');
+  insertUser.run(3, 1, '{}');
+  insertUser.run(4, 0, '{"lock":true}');
+  const insertPost = sqlite.prepare(`INSERT INTO posts
+    (id, user_id, content, tags, genres, created_at)
+    VALUES (?, ?, ?, '[]', '[]', ?)`);
+  insertPost.run(10, 2, 'public', '2026-12-01T00:00:00.000Z');
+  insertPost.run(11, 3, 'shadowed', '2026-12-01T00:01:00.000Z');
+  insertPost.run(12, 4, 'locked', '2026-12-01T00:02:00.000Z');
+
+  const res = await call('GET', '/posts/recommended/candidates?limit=30');
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.posts.map((post) => post.id), [10]);
 });

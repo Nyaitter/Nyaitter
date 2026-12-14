@@ -948,7 +948,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.postIdsNewest.unshift(postId);
 		if (!this.postIdsByUser.has(userId)) this.postIdsByUser.set(userId, []);
 		this.postIdsByUser.get(userId).unshift(postId);
-		if (!post.repostTo && !post.repost_to) {
+		if (!post.repostTo && !post.repost_to && !(post.scheduledAt ?? post.scheduled_at)) {
 			this.userPostCount.set(userId, (this.userPostCount.get(userId) || 0) + 1);
 		}
 		const groupId = post.groupId || post.group_id;
@@ -993,7 +993,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		removeId(this.postIdsNewest);
 		const userId = Number(post.userId);
 		removeId(this.postIdsByUser.get(userId));
-		if (!post.repostTo && !post.repost_to) {
+		if (!post.repostTo && !post.repost_to && !(post.scheduledAt ?? post.scheduled_at)) {
 			const currentPostCount = this.userPostCount.get(userId) || 0;
 			if (currentPostCount <= 1) this.userPostCount.delete(userId);
 			else this.userPostCount.set(userId, currentPostCount - 1);
@@ -1646,6 +1646,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			age_source: null,
 			age_estimated_at: null,
 			age_samples: 0,
+			last_active_at: null,
 			...(user || {}),
 		};
 		normalized.block = normalizeBlockList(normalized.block, normalized.id);
@@ -6375,6 +6376,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		let count = 0;
 		for (const postId of postIds) {
 			const post = this.posts.get(postId);
+			if (post?.scheduledAt ?? post?.scheduled_at) continue;
 			if (!Array.isArray(post?.attachments)) continue;
 			const hasMedia = post.attachments.some((att) => {
 				const attType = att?.type || 'file';
@@ -6788,6 +6790,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				const groupId = post.groupId ?? post.group_id ?? null;
 				if (groupId && !activeGroupIds.has(String(groupId))) continue;
+				// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
+				// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
+				const authorId = Number(post.userId ?? post.user_id);
+				if (authorId !== normalizedViewerId) {
+					const author = this.users.get(authorId);
+					const hidden = groupId
+						? Boolean(author?.shadow)
+						: Boolean(author?.shadow || author?.settings?.lock || post.lock);
+					if (hidden && (normalizedViewerId == null || !directFollowIds.has(authorId))) continue;
+				}
 				candidateSource.push(post);
 				if (candidateSource.length >= normalizedOffset + scoringBlockSize + 1) break;
 			}
@@ -7117,6 +7129,89 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!user || user.account_operation !== operation) return null;
 		user.account_operation = null;
 		return user;
+	}
+
+	async updateUserLastActiveAt(userId) {
+		const user = this.users.get(Number(userId));
+		if (!user) return false;
+		user.last_active_at = new Date().toISOString();
+		return true;
+	}
+
+	async findIdleAccountCandidates({ inactiveBefore, noEngagementBefore, batchSize = 20 } = {}) {
+		const inactiveMs = new Date(inactiveBefore).getTime();
+		const engagementMs = new Date(noEngagementBefore).getTime();
+		const timeOf = (value) => {
+			if (value == null || value === '') return null;
+			const ms = new Date(value).getTime();
+			return Number.isFinite(ms) ? ms : null;
+		};
+		const ownedPostIdsByUser = new Map();
+		for (const post of this.posts.values()) {
+			const owner = Number(post.userId);
+			if (!ownedPostIdsByUser.has(owner)) ownedPostIdsByUser.set(owner, new Set());
+			ownedPostIdsByUser.get(owner).add(Number(post.id));
+		}
+		const lastWriteByUser = new Map();
+		const noteWrite = (userId, value) => {
+			const ms = timeOf(value);
+			if (ms == null) return;
+			const prev = lastWriteByUser.get(Number(userId));
+			if (prev == null || ms > prev) lastWriteByUser.set(Number(userId), ms);
+		};
+		for (const post of this.posts.values()) noteWrite(post.userId, post.createdAt);
+		for (const [key, createdAt] of this.likes) {
+			const [userId] = key.split(':').map(Number);
+			noteWrite(userId, createdAt);
+		}
+		for (const [key, createdAt] of this.stars) {
+			const [userId] = key.split(':').map(Number);
+			noteWrite(userId, createdAt);
+		}
+		for (const [key, createdAt] of this.reposts) {
+			const [userId] = key.split(':').map(Number);
+			noteWrite(userId, createdAt);
+		}
+		for (const channel of this.dmChannels.values()) {
+			for (const message of channel.messages || []) {
+				noteWrite(message.senderId ?? message.sender_id ?? message.userid, message.createdAt);
+			}
+		}
+		for (const session of this.sessions.values()) noteWrite(session.userId, session.createdAt);
+		const engagedSince = new Set();
+		const markEngagement = (postId, value) => {
+			const ms = timeOf(value);
+			if (ms != null && ms >= engagementMs) engagedSince.add(Number(postId));
+		};
+		for (const [key, createdAt] of this.likes) {
+			const [, postId] = key.split(':').map(Number);
+			markEngagement(postId, createdAt);
+		}
+		for (const [key, createdAt] of this.stars) {
+			const [, postId] = key.split(':').map(Number);
+			markEngagement(postId, createdAt);
+		}
+		for (const [key, createdAt] of this.reposts) {
+			const [, postId] = key.split(':').map(Number);
+			markEngagement(postId, createdAt);
+		}
+		for (const post of this.posts.values()) {
+			const replyTo = post.replyTo ?? post.reply_to ?? null;
+			if (replyTo != null) markEngagement(replyTo, post.createdAt);
+		}
+		const candidates = [];
+		for (const user of this.users.values()) {
+			if (user.admin || (user.freeze ?? '') !== '' || user.account_operation
+				|| user.auth_provider === 'nyaitter') continue;
+			const lastActivity = timeOf(user.last_active_at)
+				?? lastWriteByUser.get(Number(user.id)) ?? null;
+			if (lastActivity == null || lastActivity >= inactiveMs) continue;
+			const owned = ownedPostIdsByUser.get(Number(user.id)) || new Set();
+			if ([...owned].some((postId) => engagedSince.has(postId))) continue;
+			candidates.push({ id: Number(user.id), lastActivityAt: new Date(lastActivity).toISOString() });
+		}
+		candidates.sort((a, b) => a.lastActivityAt.localeCompare(b.lastActivityAt));
+		return candidates.slice(0, batchSize);
 	}
 
 	async getAccountAttachmentKeys(userId) {

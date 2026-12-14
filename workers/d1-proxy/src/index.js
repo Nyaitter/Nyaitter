@@ -1063,6 +1063,7 @@ function normalizeUserRow(row) {
 		age_source: row.age_source || null,
 		age_estimated_at: row.age_estimated_at || null,
 		age_samples: Math.max(0, Number(row.age_samples) || 0),
+		last_active_at: row.last_active_at || null,
 		created_at: row.created_at,
 	};
 }
@@ -2493,6 +2494,13 @@ export default {
 					return json(normalizeUserRow(await db.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first()));
 				}
 
+				if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/activity-touch$/)) {
+					const userId = Number(pathname.split('/')[2]);
+					const result = await db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?')
+						.bind(new Date().toISOString(), userId).run();
+					return json({ success: result.meta.changes > 0 });
+				}
+
 					if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/account\/attachments$/)) {
 						const userId = Number(pathname.split('/')[2]);
 						const { results } = await db.prepare('SELECT attachments FROM posts WHERE user_id = ?').bind(userId).all();
@@ -3308,9 +3316,10 @@ export default {
 					`SELECT
 						(SELECT COUNT(*) FROM follows WHERE follower_id = ?) AS following_count,
 						(SELECT COUNT(*) FROM follows WHERE following_id = ?) AS follower_count,
-						(SELECT COUNT(*) FROM posts WHERE user_id = ?) AS post_count,
+						(SELECT COUNT(*) FROM posts WHERE user_id = ? AND scheduled_at IS NULL) AS post_count,
 						(SELECT COUNT(*) FROM posts
 						 WHERE user_id = ?
+						   AND scheduled_at IS NULL
 						   AND EXISTS (
 								SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
 								WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
@@ -3606,6 +3615,53 @@ export default {
 					 AND NOT EXISTS (SELECT 1 FROM connect_participants WHERE instance_id = connect_instances.id AND role <> 'invited')`
 				).bind(cutoff).run();
 				return json({ deleted: Number(info?.meta?.changes || 0) });
+			}
+
+			if (method === 'POST' && pathname === '/maintenance/idle-candidates') {
+				const body = await request.json();
+				const inactiveBefore = String(body.inactiveBefore || '');
+				const noEngagementBefore = String(body.noEngagementBefore || '');
+				if (!inactiveBefore || !noEngagementBefore) return badRequest('Invalid cutoff');
+				const limit = Math.max(1, Math.min(Math.trunc(Number(body.batchSize)) || 20, 100));
+				const lastActivity = `COALESCE(u.last_active_at, (
+					SELECT MAX(t) FROM (
+						SELECT MAX(created_at) AS t FROM posts WHERE user_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM likes WHERE user_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM stars WHERE user_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM reposts WHERE user_id = u.id
+						UNION ALL SELECT MAX(sent_at) FROM dm_messages WHERE sender_id = u.id
+						UNION ALL SELECT MAX(created_at) FROM sessions WHERE user_id = u.id
+					)
+				))`;
+				const { results } = await db.prepare(
+					`SELECT u.id, ${lastActivity} AS last_activity_at
+					 FROM users u
+					 WHERE NOT COALESCE(u.admin, 0)
+						 AND COALESCE(u."freeze", '') = ''
+						 AND u.account_operation IS NULL
+						 AND u.auth_provider <> 'nyaitter'
+						 AND ${lastActivity} < ?
+						 AND NOT EXISTS (
+							 SELECT 1 FROM likes l JOIN posts p ON p.id = l.post_id
+							 WHERE p.user_id = u.id AND l.created_at >= ?
+						 )
+						 AND NOT EXISTS (
+							 SELECT 1 FROM stars s JOIN posts p ON p.id = s.post_id
+							 WHERE p.user_id = u.id AND s.created_at >= ?
+						 )
+						 AND NOT EXISTS (
+							 SELECT 1 FROM reposts r JOIN posts p ON p.id = r.post_id
+							 WHERE p.user_id = u.id AND r.created_at >= ?
+						 )
+						 AND NOT EXISTS (
+							 SELECT 1 FROM posts r
+							 WHERE r.reply_to IN (SELECT id FROM posts WHERE user_id = u.id)
+								 AND r.created_at >= ?
+						 )
+					 ORDER BY last_activity_at ASC
+					 LIMIT ?`,
+				).bind(inactiveBefore, noEngagementBefore, noEngagementBefore, noEngagementBefore, noEngagementBefore, limit).all();
+				return json((results || []).map((row) => ({ id: Number(row.id), lastActivityAt: row.last_activity_at || null })));
 			}
 
 			if (method === 'POST' && pathname === '/maintenance/retention-sweep') {
@@ -4997,14 +5053,18 @@ export default {
 					const scopeViewerId = Number.isSafeInteger(rawViewerId) && rawViewerId > 0 ? rawViewerId : -1;
 					const membershipExists = "(p.group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = p.group_id AND gm.user_id = ? AND gm.status = 'active'))";
 					const candidateHead = `${membershipExists} AND p.reply_to IS NULL AND p.user_id != ?`;
+					// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
+					// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
+					// 未ログインは -1 に正規化されており、フォロー判定は常に不成立になる。
+					const visibilityExclusion = ` AND (EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = p.user_id) OR NOT (COALESCE(u.shadow, 0) != 0 OR (p.group_id IS NULL AND (COALESCE(p.lock, 0) != 0 OR COALESCE(CASE WHEN json_valid(u.settings) THEN json_extract(u.settings, '$.lock') END, 0) NOT IN (0, 'false')))))`;
 					const viewerBindings = [scopeViewerId, scopeViewerId];
 					const candidateWhere = decodedCursor
-						? `${candidateHead} AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))`
-						: (beforeId != null ? `${candidateHead} AND p.id < ?` : candidateHead);
+						? `${candidateHead} AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))${visibilityExclusion}`
+						: (beforeId != null ? `${candidateHead} AND p.id < ?${visibilityExclusion}` : `${candidateHead}${visibilityExclusion}`);
 					const useOffset = !decodedCursor && beforeId == null;
 					const bindings = [...viewerBindings, ...(decodedCursor
-						? [decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, candidateLimit]
-						: (beforeId != null ? [beforeId, candidateLimit] : [candidateLimit, offset]))];
+						? [decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id]
+						: (beforeId != null ? [beforeId] : [])), scopeViewerId, ...(decodedCursor || beforeId != null ? [candidateLimit] : [candidateLimit, offset])];
 					const query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 							COALESCE(p.like_count, 0) AS like_count,
 							COALESCE(p.star_count, 0) AS star_count,
@@ -5012,6 +5072,7 @@ export default {
 							COALESCE(p.reply_count, 0) AS reply_count,
 							COALESCE(p.recommendation_penalty, 0) AS recommendation_penalty
 						FROM posts p
+						LEFT JOIN users u ON u.id = p.user_id
 						WHERE ${candidateWhere}
 						ORDER BY p.created_at DESC, p.id DESC
 						LIMIT ?${useOffset ? ' OFFSET ?' : ''}`;
@@ -6902,6 +6963,12 @@ export default {
 						OR EXISTS (SELECT 1 FROM json_each(actors) WHERE value IN (${fromUserIds.map(() => '?').join(', ')})))`);
 					binds.push(...fromUserIds, ...fromUserIds);
 				}
+				const sinceParam = url.searchParams.get('since');
+				const sinceDate = sinceParam ? new Date(sinceParam) : null;
+				if (sinceDate && !Number.isNaN(sinceDate.getTime())) {
+					conditions.push('created_at > ?');
+					binds.push(sinceDate.toISOString());
+				}
 				binds.push(limit, offset);
 
 				const { results } = await db.prepare(
@@ -7233,16 +7300,26 @@ export default {
 					: null;
 				const now = new Date().toISOString();
 
-				// 既存の投票を削除
-				await db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?').bind(poll.id, userId).run();
-
-				// 新規投票を挿入
-				for (const optId of optionIds) {
-					const voteId = Number(`${Date.now() % 1000000000}${Math.floor(Math.random() * 1000).toString().padStart(3, '0')}`);
-					await db.prepare(
-						'INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-					).bind(voteId, poll.id, userId, optId, optId === -1 ? otherText : null, now).run();
+				// D1Adapter が送る投票行 ID を使う。無ければ12桁の乱数で作る。
+				const sentVotes = Array.isArray(body.votes) ? body.votes : [];
+				const voteIdByOption = new Map();
+				for (const vote of sentVotes) {
+					const voteOptionId = Number(vote?.optionId);
+					const voteId = Number(vote?.id);
+					if (Number.isInteger(voteOptionId) && Number.isInteger(voteId) && voteId > 0) {
+						voteIdByOption.set(voteOptionId, voteId);
+					}
 				}
+				const voteIdFor = (optId) => voteIdByOption.get(optId)
+					?? 100000000000 + Math.floor(Math.random() * 900000000000);
+
+				// 削除と挿入を1つの batch にまとめる。分けると途中で他の投票が割り込み、票が合成・消失する。
+				await db.batch([
+					db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?').bind(poll.id, userId),
+					...optionIds.map((optId) => db.prepare(
+						'INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+					).bind(voteIdFor(optId), poll.id, userId, optId, optId === -1 ? otherText : null, now)),
+				]);
 
 				const aggregates = await fetchD1PollVoteAggregates(db, [poll.id], userId);
 				return json(formatD1PollRow(poll, aggregates.get(Number(poll.id)), userId));

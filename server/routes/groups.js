@@ -49,6 +49,9 @@ function getDb(req) {
 const { createKeyedLock } = require('../utils/keyedLock');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const groupJoinLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const groupCreateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const groupBanLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const groupLeaveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
 // 参加状態・所有権・公開範囲の変更は、確認と更新の間に割り込まれると
 // 上限超過や不整合ができるため、グループ単位で直列化する。
@@ -414,7 +417,7 @@ router.post({
   path: '/',
   summary: '新規グループの作成',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, groupCreateLimiter, async (req, res) => {
   const db = getDb(req);
   const name = String(req.body?.name || '').trim();
   const description = String(req.body?.description || '').trim();
@@ -787,7 +790,7 @@ router.post({
             userId,
             type: 'group_join_request',
             fromUserId: req.user.id,
-            target: { kind: 'route', value: `#group/${group.id}/manage` },
+            target: { kind: 'route', value: `#group/${group.id}/manage/invites` },
             message: `「${group.name}」への参加申請が届いています。`,
           });
         } catch (error) {
@@ -813,7 +816,7 @@ router.post({
   path: '/:groupId/leave',
   summary: 'グループからの脱退',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, groupLeaveLimiter, async (req, res) => {
   try {
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
@@ -1153,7 +1156,7 @@ router.post({
   path: '/:groupId/members/:userId/ban',
   summary: 'グループメンバーの追放・禁止',
   auth: 'required',
-}, requireAuth, async (req, res) => {
+}, requireAuth, groupBanLimiter, async (req, res) => {
   const memberId = normalizeUserId(await resolveUserIdValue(getDb(req), req.params.userId));
   if (memberId == null) return res.status(400).json({ error: 'ユーザーIDが正しくありません。' });
   try {

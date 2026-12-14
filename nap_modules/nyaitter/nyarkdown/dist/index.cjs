@@ -4258,8 +4258,24 @@ function expandAbbreviatedTags(input) {
   }
   text += source.slice(cursor);
   let output = rewriteMainText(text);
-  for (const [token, replacement] of replacements) {
-    output = output.replaceAll(token, replacement);
+  if (replacements.size > 0) {
+    let rebuilt = "";
+    let searchFrom = 0;
+    let tokenStart = output.indexOf(tokenPrefix, searchFrom);
+    while (tokenStart !== -1) {
+      const tokenEnd = output.indexOf("\uE003", tokenStart + tokenPrefix.length);
+      if (tokenEnd === -1) break;
+      const token = output.slice(tokenStart, tokenEnd + 1);
+      const replacement = replacements.get(token);
+      if (replacement === void 0) {
+        searchFrom = tokenStart + tokenPrefix.length;
+      } else {
+        rebuilt += output.slice(searchFrom, tokenStart) + replacement;
+        searchFrom = tokenEnd + 1;
+      }
+      tokenStart = output.indexOf(tokenPrefix, searchFrom);
+    }
+    output = rebuilt + output.slice(searchFrom);
   }
   return output;
 }

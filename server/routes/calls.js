@@ -18,6 +18,8 @@ const guestSessionLimiter = createRateLimiter({
     windowMs: config.rateLimit?.authAttempt?.windowMs,
     max: config.rateLimit?.authAttempt?.max || 10,
 });
+const stageCreateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const stageUpdateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { publicDisplayRanks } = require('../utils/rankDisplay');
 
 const { createKeyedLock } = require('../utils/keyedLock');
@@ -166,7 +168,7 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
     res.json({ stages: page, has_more: hasMore });
 }));
 
-router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始・予約' }, requireAuth, wrap(async (req, res) => {
+router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始・予約' }, requireAuth, stageCreateLimiter, wrap(async (req, res) => {
     const v = req.body || {};
     const updated = await runStageCreateSerialized(String(req.user.id), async () => {
         if (await countNonEndedStagesByOwner(db(req), req.user.id) >= (config.limits?.spaceMaxCreatedPerUser ?? 20)) fail(403, '作成できるステージ数の上限に達しました。');
@@ -249,7 +251,7 @@ router.delete({ path: '/stages/guest-session', auth: 'optional', summary: 'ゲ�
     res.json({ ok: true });
 });
 
-router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの開始・終了・スピーカー招待' }, requireAuth, wrap(async (req, res) => {
+router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの開始・終了・スピーカー招待' }, requireAuth, stageUpdateLimiter, wrap(async (req, res) => {
     if (!normalizeSpaceId(req.params.id)) fail(404, 'ステージが見つかりません。');
     const newInviteIds = [];
     const updated = await req.app.locals.calls.updateStage(req.params.id, async (space, settings) => {

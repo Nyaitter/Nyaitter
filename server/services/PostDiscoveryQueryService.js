@@ -1,5 +1,6 @@
 const {
 	createPostVisibilityContext,
+	extendPostVisibilityContext,
 	filterDiscoverablePosts,
 	filterViewablePosts,
 } = require('../utils/postVisibility');
@@ -145,33 +146,13 @@ async function getDiscoverablePostPage({
 			lastCandidatePost = orderedPosts[orderedPosts.length - 1];
 		}
 
-		const candidateVisibilityContext = await createPostVisibilityContext(
-			db,
-			orderedPosts,
-			viewerId,
-			null,
-			knownViewer,
-		);
-		if (!visibilityContext) {
-			visibilityContext = candidateVisibilityContext;
-		} else {
-			for (const [authorId, author] of candidateVisibilityContext.authorsById) {
-				visibilityContext.authorsById.set(Number(authorId), author);
-			}
-			for (const authorId of candidateVisibilityContext.relationshipAuthorIds || []) {
-				visibilityContext.relationshipAuthorIds.add(authorId);
-			}
-			for (const authorId of candidateVisibilityContext.followingIds) {
-				visibilityContext.followingIds.add(authorId);
-			}
-			for (const authorId of candidateVisibilityContext.followerIds) {
-				visibilityContext.followerIds.add(authorId);
-			}
-			if (!visibilityContext.viewerMutedIds) visibilityContext.viewerMutedIds = new Set();
-			for (const authorId of candidateVisibilityContext.viewerMutedIds || []) {
-				visibilityContext.viewerMutedIds.add(authorId);
-			}
-		}
+		// 2チャンク目以降は既存のコンテキストを拡張する。
+		// 所属グループ一覧は閲覧者単位の不変量のため、拡張では取り直さない。
+		// 追加の窓に初めてグループ投稿が現れたときだけ、拡張側で一度だけ取る。
+		visibilityContext = visibilityContext
+			? await extendPostVisibilityContext(db, visibilityContext, orderedPosts, viewerId, null, knownViewer)
+			: await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+		const candidateVisibilityContext = visibilityContext;
 
 		const viewablePosts = await filterViewablePosts(
 			db,
