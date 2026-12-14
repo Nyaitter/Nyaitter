@@ -2442,6 +2442,9 @@ router.post({
 			// 全て外してから付け直すことで、操作後は表示分だけが残る。
 			const visiblePinId = await db.getPinnedPostId(userId);
 			const wasVisible = Number(visiblePinId) === postId;
+			if ((post.scheduledAt ?? post.scheduled_at) && !wasVisible) {
+				throw Object.assign(new Error('予約投稿はピン留めできません'), { statusCode: 400 });
+			}
 			let currentPinId = visiblePinId;
 			const removedPinIds = new Set();
 			while (currentPinId != null && !removedPinIds.has(Number(currentPinId))) {

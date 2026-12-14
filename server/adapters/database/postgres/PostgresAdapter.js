@@ -6019,6 +6019,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (post.replyTo) await client.query('UPDATE posts SET reply_count = reply_count + 1 WHERE id = $1', [post.replyTo]);
 			if (post.repostTo) await client.query('UPDATE posts SET repost_count = repost_count + 1 WHERE id = $1', [post.repostTo]);
 			this._getPostCache()?.delete(Number(postId));
+			this._invalidateProfileStatsCache(post.userId);
 			await this.enqueuePostEvent('post.created', { postId: Number(postId), userId: post.userId }, { postId: Number(postId), client });
 			return post;
 		});
@@ -11583,9 +11584,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
-				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL) AS post_count,
+				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NULL) AS post_count,
 				(WITH media_ids AS MATERIALIZED (
-					SELECT id FROM posts WHERE user_id = $1 AND (search_flags & 1) <> 0
+					SELECT id FROM posts WHERE user_id = $1 AND scheduled_at IS NULL AND (search_flags & 1) <> 0
 				 )
 				 SELECT COUNT(*)::int FROM media_ids m
 				 JOIN posts p ON p.id = m.id

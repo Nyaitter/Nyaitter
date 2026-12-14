@@ -54,6 +54,12 @@ function requireConnectScope(req, res, next) {
 
 const auth = [requireAuth, requireConnectScope];
 
+const { createRateLimiter } = require('../middleware/rateLimit');
+const connectCreateLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const connectJoinLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const connectLeaveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+const connectInviteLimiter = createRateLimiter(config.rateLimit.profileUpdate);
+
 const { createKeyedLock } = require('../utils/keyedLock');
 const runConnectInstanceSerialized = createKeyedLock();
 const runConnectCreateSerialized = createKeyedLock();
@@ -218,7 +224,7 @@ router.post({
   path: '/instances',
   summary: 'インスタンスの作成',
   auth: 'required',
-}, ...auth, async (req, res) => {
+}, ...auth, connectCreateLimiter, async (req, res) => {
   const name = String(req.body?.name || '').trim();
   const type = normalizeConnectType(req.body?.type);
   const limitPerHost = config.limits?.connectMaxInstancesPerHost ?? 20;
@@ -470,7 +476,7 @@ router.post({
   path: '/instances/:instanceId/join',
   summary: 'インスタンスへの参加',
   auth: 'required',
-}, ...auth, async (req, res) => {
+}, ...auth, connectJoinLimiter, async (req, res) => {
   try {
     const db = getDb(req);
     // 参加可否と上限の確認から登録までをインスタンス単位で直列化し、
@@ -525,7 +531,7 @@ router.post({
   path: '/instances/:instanceId/leave',
   summary: 'インスタンスからの退出',
   auth: 'required',
-}, ...auth, async (req, res) => {
+}, ...auth, connectLeaveLimiter, async (req, res) => {
   try {
     // 退出と Memory 書き込みの競合を防ぐため、削除までをインスタンス単位で直列化する。
     const lockKey = String(normalizeConnectInstanceId(req.params.instanceId) || req.params.instanceId);
@@ -558,7 +564,7 @@ router.post({
   path: '/instances/:instanceId/invites',
   summary: 'インスタンスへの招待',
   auth: 'required',
-}, ...auth, async (req, res) => {
+}, ...auth, connectInviteLimiter, async (req, res) => {
   try {
     const db = getDb(req);
     const instance = await getInstanceOrError(req);

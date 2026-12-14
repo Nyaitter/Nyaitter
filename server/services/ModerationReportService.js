@@ -1497,10 +1497,18 @@ class ModerationReportService {
       throw new Error('認証申請の判断が不正です');
     }
 
+    const applicantId = Number(application.reporterUserId);
+    if (decision === 'approved') {
+      const applicant = await this.db.getUserById(applicantId);
+      if (!applicant) throw new Error('認証申請対象のユーザーが見つかりません');
+      if (applicant.freeze) {
+        throw Object.assign(new Error('凍結中のアカウントは認証できません'), { statusCode: 400 });
+      }
+    }
+
     const claimed = await this.db.claimModerationReport(application.id, adminId, this.now().toISOString());
     if (!claimed) throw new Error('認証申請はすでに別の管理者により処理されています');
 
-    const applicantId = Number(application.reporterUserId);
     const action = decision === 'approved' ? 'verification_approve' : 'verification_reject';
     const resolved = await modLog.operation(this.db, 'admin', adminId, action, 'report', application.id, async () => {
       if (decision === 'approved') {

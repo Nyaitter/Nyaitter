@@ -15,6 +15,7 @@ const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
+	canViewPost,
 	filterViewablePosts,
 	getFollowRelationshipSnapshot,
 	MAX_NG_WORDS,
@@ -1769,7 +1770,10 @@ router.get({
 			return res.json({ pin_id: null });
 		}
 		const pinId = await db.getPinnedPostId(userId);
-		res.json({ pin_id: pinId });
+		if (pinId == null) return res.json({ pin_id: null });
+		const post = await db.getPostById(pinId);
+		const canView = post && await canViewPost(db, post, req.user?.id ?? null, null, null, req.user?.visibilityUser || null);
+		res.json({ pin_id: canView ? pinId : null });
 	} catch (err) {
 		console.error('[users] pin error:', err);
 		res.status(500).json({ error: 'ピン留め取得に失敗しました' });

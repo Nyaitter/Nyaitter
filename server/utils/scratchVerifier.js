@@ -7,7 +7,7 @@ const TARGET_PROJECT_ID = process.env.SCRATCH_PROJECT_ID || scratchConfig.verifi
 const PROJECT_OWNER_USERNAME = process.env.SCRATCH_PROJECT_OWNER || scratchConfig.verificationProjectOwner || '';
 
 // メモリ上に保存する一時的なコード
-// (username -> { code, expiresAt, sessionTokenHash })
+// (username -> { code, expiresAt, sessionTokenHash, lastSentAt })
 const pendingCodes = new Map();
 const MAX_PENDING_CODES = Math.max(
   1,
@@ -51,6 +51,15 @@ function generateVerificationCode(username) {
   const expiresAt = Date.now() + msPerMinute * expiryMins;
 
   const normalizedUsername = String(username || '').trim().toLowerCase();
+  const now = Date.now();
+  const existing = pendingCodes.get(normalizedUsername);
+  if (existing && existing.expiresAt > now && existing.lastSentAt && now - existing.lastSentAt < 60000) {
+    const remainingSeconds = Math.ceil((60000 - (now - existing.lastSentAt)) / 1000);
+    const err = new Error(`認証コードを再送信するには、あと${remainingSeconds}秒お待ちください。`);
+    err.status = 429;
+    err.code = 'rate_limit_exceeded';
+    throw err;
+  }
   if (pendingCodes.has(normalizedUsername)) discardExpiredCodes();
   else makeRoomForPendingCode();
   const sessionToken = crypto.randomBytes(32).toString('base64url');
@@ -58,6 +67,7 @@ function generateVerificationCode(username) {
     code,
     expiresAt,
     sessionTokenHash: crypto.createHash('sha256').update(sessionToken).digest('hex'),
+    lastSentAt: now,
   });
 
   return { code, sessionToken, expiresAt };
