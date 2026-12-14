@@ -9,6 +9,7 @@ constructor() {
 super();
 this.codeService = new AttenCodeService();
 this.dmService = new AttenDmService();
+this.dmService.startAutoRefresh();
 }
 
 get name() {
