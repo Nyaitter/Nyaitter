@@ -639,6 +639,7 @@ async function evaluate(noteId,db,audit=null) {
       }
       if (!applied) continue;
       if (audit) await require('./ModLogService').record(db,'admin',audit.adminId,'note_re_evaluate','note',noteId,'success');
+      for (const uid of new Set([note.userId,...events.map(e=>e.userId)])) await reputation.refreshStoredRank(db,uid);
       // 評価の確定後は配布・通知の失敗を評価自体の失敗にしない。
       if (status==='public') {
         const ids=[...new Set(snapshot.votes.map(r=>Number(r.userId)))];
@@ -697,6 +698,7 @@ async function deleteNote(db,note,{retract=false,adminId=null}={}) {
     throw new Error('評価が同時に変更されました。再度お試しください');
   }
   if (adminId != null) await require('./ModLogService').record(db,'admin',adminId,'delete_note','note',note.id,'success');
+  await reputation.refreshStoredRank(db,note.userId);
   await db.deleteNoteDistribution(note.id);
   await reputation.syncPostTrust(db,note.postId);
   invalidateTimelineNoteCache(note.postId);

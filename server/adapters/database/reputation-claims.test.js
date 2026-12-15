@@ -13,12 +13,36 @@ process.env.NOTE_EVALUATION_HMAC_SECRET = "x".repeat(40);
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
 const InMemoryAdapter = require('./InMemoryAdapter');
 const PostgresAdapter = require('./postgres/PostgresAdapter');
 const D1Adapter = require('./d1/D1Adapter');
 const notesService = require('../../services/CommunityNoteService');
 const reputation = require('../../services/ReputationService');
+
+function d1Binding(sqlite) {
+  return {
+    prepare(sql) {
+      let args = [];
+      return {
+        bind(...values) { args = values; return this; },
+        async run() {
+          const info = sqlite.prepare(sql).run(...args);
+          return { meta: { changes: info.changes, last_row_id: Number(info.lastInsertRowid) } };
+        },
+        async all() { return { results: sqlite.prepare(sql).all(...args) }; },
+        async first() { return sqlite.prepare(sql).get(...args) || null; },
+      };
+    },
+    async batch(statements) {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
+  };
+}
 
 function seedNegativeReasons(adapter) {
   // 独立票 11,12,13 と、独立集合に入らない関係者 98,99 の否定票。
@@ -112,6 +136,7 @@ test('G-1/G-2 evaluate: InMemory 実アダプタの claim 解放で却下通知�
     async getNoteVoteEvidence() { return evidence; },
     async listNoteDistributionsByNote() { return []; },
     async getReputationProfile() { return {}; },
+    async setStoredTrustRank() { return true; },
     async getTrustBasisProfile() { return { trust: { score: 0, successes: 0 } }; },
     async replaceReputationEvents(scope, events, evaluation = null) {
       if (evaluation) state.note.status = evaluation.status;
@@ -227,8 +252,9 @@ test('統合: reviewer outcome は trust ディメンションで確定し、旧
   const adapter = new InMemoryAdapter();
   adapter.users.set(11, { id: 11 });
   adapter.users.set(22, { id: 22 });
+  const today = new Date().toISOString().slice(0, 10);
   await adapter.replaceReputationEvents('note:5', [
-    { key: 'reviewer:11', userId: 11, dimension: 'trust', amount: 1, successes: 1, day: '2026-01-02', cap: null, metadata: { authorId: 22, ratedAt: '2026-01-02T00:00:00.000Z' } },
+    { key: 'reviewer:11', userId: 11, dimension: 'trust', amount: 1, successes: 1, day: today, cap: null, metadata: { authorId: 22, ratedAt: `${today}T00:00:00.000Z` } },
   ]);
   const profile = await adapter.getReputationProfile(11);
   assert.equal(profile.trust.score, 1);
@@ -243,11 +269,12 @@ test('統合: reviewer outcome は trust ディメンションで確定し、旧
 test('統合: basis は独立ゲートを満たさない note 由来の正の額を数えない', async () => {
   const adapter = new InMemoryAdapter();
   adapter.users.set(11, { id: 11 });
+  const today = new Date().toISOString().slice(0, 10);
   await adapter.replaceReputationEvents('note:7', [
-    { key: 'writer', userId: 11, dimension: 'trust', amount: 2, successes: 1, day: '2026-01-03', cap: null, metadata: { independentWriter: false } },
+    { key: 'writer', userId: 11, dimension: 'trust', amount: 2, successes: 1, day: today, cap: null, metadata: { independentWriter: false } },
   ]);
   await adapter.replaceReputationEvents('note:8', [
-    { key: 'writer', userId: 11, dimension: 'trust', amount: 3, successes: 1, day: '2026-01-04', cap: null, metadata: { independentWriter: true } },
+    { key: 'writer', userId: 11, dimension: 'trust', amount: 3, successes: 1, day: today, cap: null, metadata: { independentWriter: true } },
   ]);
   const full = await adapter.getReputationProfile(11);
   assert.equal(full.trust.score, 5);
@@ -344,7 +371,7 @@ test('TrustScore: 関係のある反応者はまとめて逓減する', async ()
   assert.ok(Math.abs(score - 10 / 3) < 1e-9, `同じかたまりの2件は証拠量 1+1/2（${score}）`);
 });
 
-test('TrustScore: 公開ノートは減点し、モデレーション済みの投稿は加点しない', async () => {
+test('TrustScore: 公開ノートの減点は加点と別に付き、モデレーション済みの投稿も加点する', async () => {
   const adapter = new InMemoryAdapter();
   const author = await trustUser(adapter);
   const noteAuthor = await trustUser(adapter);
@@ -353,19 +380,22 @@ test('TrustScore: 公開ノートは減点し、モデレーション済みの�
   await adapter.toggleLike(fan.id, post.id);
   await adapter.createNote({ postId: post.id, userId: noteAuthor.id, content: 'note', status: 'public' });
   await reputation.syncPostTrust(adapter, post.id);
-  assert.equal(await authorTrust(adapter, author.id), -3, '公開ノートがある投稿は反応があっても -3');
+  assert.equal(await authorTrust(adapter, author.id), -0.5, '公開ノートがある投稿は反応の加点 2.5 と減点 -3 が両方付く');
+  const penaltyEvents = await adapter.getReputationEvidence(author.id, 'post-trust-penalty:');
+  assert.equal(penaltyEvents.length, 1, '減点は post-trust-penalty 側に残る');
+  assert.equal(penaltyEvents[0].amount, -3);
 
   const adapter2 = new InMemoryAdapter();
   const author2 = await trustUser(adapter2);
   const post2 = await adapter2.createPost({ userId: author2.id, content: 'hello' });
   const fan2 = await trustUser(adapter2);
   await adapter2.toggleLike(fan2.id, post2.id);
-  await adapter2.replaceReputationEvents(`moderation-post:${post2.id}:seed`, [reputation.event('moderation', author2.id, 'trust', -1, 0, '2026-01-01')]);
+  await adapter2.replaceReputationEvents(`moderation-post:${post2.id}:seed`, [reputation.event('moderation', author2.id, 'trust', -1)]);
   await reputation.syncPostTrust(adapter2, post2.id);
-  assert.equal(await authorTrust(adapter2, author2.id), -1, 'モデレーションの記録だけが残り、投稿の加点は付かない');
+  assert.equal(await authorTrust(adapter2, author2.id), 1.5, 'モデレーションの記録 -1 に投稿の加点 2.5 が付く');
 });
 
-test('TrustScore: スコアの下限は-100で、下限の反応者は証拠に数えない', async () => {
+test('TrustScore: スコアの下限は-100で、下限の反応者も下限の重みで数える', async () => {
   const adapter = new InMemoryAdapter();
   const author = await trustUser(adapter);
   const post = await adapter.createPost({ userId: author.id, content: 'hello' });
@@ -374,13 +404,14 @@ test('TrustScore: スコアの下限は-100で、下限の反応者は証拠に�
   assert.equal(await authorTrust(adapter, floored.id), -100, 'スコアは-100で止まる');
   await adapter.toggleLike(floored.id, post.id);
   await reputation.syncPostTrust(adapter, post.id);
-  assert.equal(await authorTrust(adapter, author.id), 0, '下限の反応者の反応は証拠に数えない');
+  const flooredScore = await authorTrust(adapter, author.id);
+  assert.ok(Math.abs(flooredScore - 10 * 0.25 / 3.25) < 1e-9, `下限の反応者は重み 0.25 で証拠量 0.25（${flooredScore}）`);
 
   const half = await trustUser(adapter, { trust: -25 });
   await adapter.toggleLike(half.id, post.id);
   await reputation.syncPostTrust(adapter, post.id);
   const score = await authorTrust(adapter, author.id);
-  assert.ok(Math.abs(score - 10 / 7) < 1e-9, `-25 の反応者は重み 0.5 で証拠量 0.5（${score}）`);
+  assert.ok(Math.abs(score - 10 * 0.75 / 3.75) < 1e-9, `-25 の反応者は重み 0.5、下限の反応者は 0.25 で証拠量 0.75（${score}）`);
 });
 
 test('TrustScore: 反応が成立しない場合はゼロのまま壊れない', async () => {
@@ -400,4 +431,102 @@ test('TrustScore: 反応が成立しない場合はゼロのまま壊れない',
 
   await reputation.syncPostTrust(adapter, 999999);
   assert.ok(Number.isFinite(await authorTrust(adapter, author.id)), '存在しない投稿でも壊れない');
+});
+
+test('TrustScore: 古いイベントは指数減衰で薄まる', async () => {
+  const adapter = new InMemoryAdapter();
+  const user = await trustUser(adapter);
+  const today = new Date();
+  const old = new Date(today.getTime() - 180 * 86400000).toISOString().slice(0, 10);
+  await adapter.replaceReputationEvents(`seed:${user.id}`, [
+    reputation.event('old', user.id, 'trust', 10, 0, old),
+    reputation.event('new', user.id, 'trust', 10),
+  ]);
+  const score = await authorTrust(adapter, user.id);
+  assert.ok(Math.abs(score - (10 * Math.exp(-2) + 10)) < 1e-9, `180日前の 10 は ${10 * Math.exp(-2)} まで減衰する（${score}）`);
+  const basis = await adapter.getTrustBasisProfile(user.id);
+  assert.ok(Math.abs(basis.trust.score - (10 * Math.exp(-2) + 10)) < 1e-9, 'basis 側も同じ減衰');
+});
+
+test('TrustScore: Nuisance の保存ランクは -25 で留まり -20 で出る', async () => {
+  const adapter = new InMemoryAdapter();
+  const { trustRank } = require('../../utils/reputationPolicy');
+  const user = await trustUser(adapter);
+  await adapter.replaceReputationEvents(`seed:${user.id}`, [reputation.event('seed', user.id, 'trust', -35)]);
+  assert.equal(await reputation.refreshStoredRank(adapter, user.id), 'Nuisance');
+  assert.equal((await adapter.getReputationProfile(user.id)).trust.rank, 'Nuisance');
+  assert.equal(trustRank(await adapter.getReputationProfile(user.id), reputation.policy), 'Nuisance');
+
+  await adapter.replaceReputationEvents(`seed2:${user.id}`, [reputation.event('seed', user.id, 'trust', 10)]);
+  assert.equal(await reputation.refreshStoredRank(adapter, user.id), 'Nuisance', '-25 では Nuisance に留まる');
+  await adapter.replaceReputationEvents(`seed3:${user.id}`, [reputation.event('seed', user.id, 'trust', 5)]);
+  assert.equal(await reputation.refreshStoredRank(adapter, user.id), 'Neutral', '-20 で Neutral に戻る');
+  assert.equal((await adapter.getReputationProfile(user.id)).trust.rank, 'Neutral');
+});
+
+test('TrustScore: setTrustRank の往復で保存ランクも付いてくる', async () => {
+  const adapter = new InMemoryAdapter();
+  const { trustRank } = require('../../utils/reputationPolicy');
+  const user = await trustUser(adapter);
+  await adapter.replaceReputationEvents(`seed:${user.id}`, [reputation.event('seed', user.id, 'trust', -50)]);
+  await reputation.refreshStoredRank(adapter, user.id);
+  assert.equal(trustRank(await adapter.getReputationProfile(user.id), reputation.policy), 'Nuisance');
+
+  const toNeutral = await reputation.setTrustRank(adapter, user.id, 'Neutral');
+  assert.equal(toNeutral.rank, 'Neutral');
+  assert.equal((await adapter.getReputationProfile(user.id)).trust.rank, 'Neutral');
+
+  const toNuisance = await reputation.setTrustRank(adapter, user.id, 'Nuisance');
+  assert.equal(toNuisance.rank, 'Nuisance');
+  assert.equal((await adapter.getReputationProfile(user.id)).trust.rank, 'Nuisance');
+  assert.ok(toNuisance.score <= -30, 'Nuisance 帯のスコアに収まる');
+});
+
+test('TrustScore D1: 減衰したスコアと保存ランクが Worker 経由で返る', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE users (id INTEGER PRIMARY KEY, settings TEXT DEFAULT '{}', block TEXT DEFAULT '[]');
+    CREATE TABLE reputation_events (scope TEXT NOT NULL, event_key TEXT NOT NULL, user_id INTEGER NOT NULL, dimension TEXT NOT NULL, amount REAL NOT NULL, successes INTEGER NOT NULL DEFAULT 0, day TEXT NOT NULL, cap REAL NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(scope,event_key));
+    CREATE TABLE reputation_daily (user_id INTEGER NOT NULL, dimension TEXT NOT NULL, day TEXT NOT NULL, positive REAL NOT NULL DEFAULT 0, negative REAL NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, cap REAL NOT NULL, uncapped_positive REAL NOT NULL DEFAULT 0, uncapped_successes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,dimension,day));
+    CREATE TABLE reputation_profiles (user_id INTEGER NOT NULL, dimension TEXT NOT NULL, score REAL NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,dimension));
+    CREATE TABLE reputation_scopes(scope TEXT PRIMARY KEY, version INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE trust_ranks (user_id INTEGER PRIMARY KEY, rank TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+  `);
+  const today = new Date().toISOString().slice(0, 10);
+  const old = new Date(Date.now() - 180 * 86400000).toISOString().slice(0, 10);
+  sqlite.prepare('INSERT INTO users(id) VALUES(?)').run(11);
+  const insDaily = sqlite.prepare('INSERT INTO reputation_daily(user_id,dimension,day,positive,negative,successes,cap,uncapped_positive,uncapped_successes) VALUES(?,?,?,?,?,?,?,?,?)');
+  insDaily.run(11, 'trust', today, 10, 0, 1, -1, 10, 1);
+  insDaily.run(11, 'trust', old, 10, 0, 1, -1, 10, 1);
+  sqlite.prepare('INSERT INTO trust_ranks(user_id,rank) VALUES(?,?)').run(11, 'Nuisance');
+  const insEvent = sqlite.prepare('INSERT INTO reputation_events(scope,event_key,user_id,dimension,amount,successes,day,cap,metadata) VALUES(?,?,?,?,?,?,?,?,?)');
+  insEvent.run('seed:1', 'a', 11, 'trust', 10, 1, today, -1, '{}');
+  insEvent.run('seed:2', 'b', 11, 'trust', 10, 1, old, -1, '{}');
+
+  const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
+  const worker = (await import(workerUrl)).default;
+  const env = { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' };
+  async function call(method, requestPath, body) {
+    const response = await worker.fetch(new Request(`https://d1-proxy.test${requestPath}`, {
+      method, headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    }), env, {});
+    return { status: response.status, body: await response.json() };
+  }
+  // SQLite の julianday('now') は現在時刻の小数付きユリウス日なので、期待値も同じ分数で計算する。
+  const expected = 10 * Math.exp(-(Date.now() - Date.parse(today)) / 86400000 / 90)
+    + 10 * Math.exp(-(Date.now() - Date.parse(old)) / 86400000 / 90);
+  const profile = await call('GET', '/reputation/11');
+  assert.equal(profile.status, 200);
+  assert.ok(Math.abs(profile.body.trust.score - expected) < 1e-6, `減衰後のスコア（${profile.body.trust.score}）`);
+  assert.equal(profile.body.trust.rank, 'Nuisance');
+  const basis = await call('GET', '/reputation/11?trustBasis=1');
+  assert.ok(Math.abs(basis.body.trust.score - expected) < 1e-6, 'basis 側も同じ減衰');
+  const saved = await call('POST', '/reputation/stored-rank', { userId: 11, rank: 'Neutral' });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body, true);
+  const after = await call('GET', '/reputation/11');
+  assert.equal(after.body.trust.rank, 'Neutral');
+  const bad = await call('POST', '/reputation/stored-rank', { userId: 11, rank: 'bogus' });
+  assert.equal(bad.status, 400);
 });

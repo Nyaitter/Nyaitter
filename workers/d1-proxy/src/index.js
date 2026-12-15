@@ -7455,14 +7455,14 @@ export default {
 				const slots='SELECT value FROM json_each(?)'; const encoded=JSON.stringify(ids);
 				if (body.displayOnly === true) {
 					if (body.profilesOnly === true) {
-						const profiles = await db.prepare('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id IN (' + slots + ')').bind(encoded).all();
+						const profiles = await db.prepare(reputationStorage.reputationProfileQuery('sqlite',true)).bind(encoded).all();
 						const byUser = {};
 						for (const row of profiles.results) { byUser[row.user_id] ||= {}; Object.assign(byUser[row.user_id], reputationStorage.profileFromRows([row])); }
 						return json({ users: [], profiles: byUser });
 					}
 					const [users, profiles] = await db.batch([
 						db.prepare('SELECT id,settings FROM users WHERE id IN (' + slots + ')').bind(encoded),
-						db.prepare('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id IN (' + slots + ')').bind(encoded),
+						db.prepare(reputationStorage.reputationProfileQuery('sqlite',true)).bind(encoded),
 					]);
 					const byUser = {};
 					for (const row of profiles.results) { byUser[row.user_id] ||= {}; Object.assign(byUser[row.user_id], reputationStorage.profileFromRows([row])); }
@@ -7534,6 +7534,13 @@ export default {
 				const body=await request.json();
 				try {return json(await reportReputation.applySqlite(db,body.reportId,body));}
 				catch (error) {if ([400,404,409].includes(error.statusCode)) return json({error:error.message},error.statusCode);throw error;}
+			}
+			if (method === 'POST' && pathname === '/reputation/stored-rank') {
+				const body=await request.json();
+				const rank=String(body.rank||'');
+				if (!Number.isSafeInteger(Number(body.userId)) || Number(body.userId)<=0 || !['Trusted','Reliable','Credible','Neutral','Nuisance','Banned'].includes(rank)) return json({error:'invalid rank'},400);
+				await db.prepare('INSERT INTO trust_ranks(user_id,rank) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET rank=excluded.rank,updated_at=CURRENT_TIMESTAMP').bind(Number(body.userId),rank).run();
+				return json(true);
 			}
 			if (method === 'GET' && /^\/reputation\/\d+$/.test(pathname)) {
 				const excludeScope=url.searchParams.get('excludeScope');

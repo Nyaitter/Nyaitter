@@ -27,6 +27,7 @@ class DatabaseAdapter {
 	async removeHubPocketSet() { throw new Error('removeHubPocketSet not implemented'); }
 	async getHubPocketEmojiSets() { throw new Error('getHubPocketEmojiSets not implemented'); }
 	async getReputationProfile(userId, {excludeScope=null}={}) { throw new Error('getReputationProfile() must be implemented'); }
+	async setStoredTrustRank(userId, rank) { throw new Error('setStoredTrustRank() must be implemented'); }
 	async getTrustBasisProfile(userId, {excludeScope=null}={}) { throw new Error('getTrustBasisProfile() must be implemented'); }
 	async getNoteSelectionKeys(userIds) { throw new Error('getNoteSelectionKeys() must be implemented'); }
 	async getReputationContext(userIds) { throw new Error('getReputationContext() must be implemented'); }

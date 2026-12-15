@@ -6913,10 +6913,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 			const authorTrustScores = new Map();
-			for (const post of candidates) {
-				const authorId = Number(post.userId ?? post.user_id);
-				if (!Number.isSafeInteger(authorId) || authorTrustScores.has(authorId)) continue;
-				const score = Number(this.reputationProfiles?.get(authorId)?.trust?.score);
+			const authorIds = [...new Set(candidates.map((post) => Number(post.userId ?? post.user_id)).filter((id) => Number.isSafeInteger(id)))];
+			const authorProfiles = await this.getReputationProfiles(authorIds);
+			for (const authorId of authorIds) {
+				const score = Number(authorProfiles[authorId]?.trust?.score);
 				if (Number.isFinite(score) && score < 0) authorTrustScores.set(authorId, Math.max(-50, score));
 			}
 

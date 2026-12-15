@@ -46,6 +46,7 @@ function makeDb({ noteStatus = 'limited', votes = [], edges = [], reasons = [] }
     async getNoteVoteEvidence() { return evidence; },
     async listNoteDistributionsByNote() { return []; },
     async getReputationProfile() { return {}; },
+    async setStoredTrustRank() { return true; },
     async getTrustBasisProfile() { return { trust: { score: 0, successes: 0 } }; },
     async replaceReputationEvents(scope, events, evaluation = null) {
       if (evaluation && evaluation.version !== evidence.version) return false;

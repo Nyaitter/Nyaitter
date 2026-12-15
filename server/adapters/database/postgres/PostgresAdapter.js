@@ -18,6 +18,7 @@ const {
 } = require('../../../services/DataMigrationSql');
 const { normalizeSnapshot } = require('../../../services/DataMigrationService');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
+const { TRUST_DECAY_TAU_DAYS } = require('../../../utils/reputationPolicy');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
@@ -7258,7 +7259,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				try {
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 						const { rows: trustRows } = await this.pool.query(
-						'SELECT user_id, score FROM reputation_profiles WHERE dimension = $1 AND score < 0 AND user_id = ANY($2::int[])',
+						`SELECT user_id, score FROM (
+							SELECT user_id, SUM(EXP(-(CURRENT_DATE-day::date)/${TRUST_DECAY_TAU_DAYS}.0) * (CASE WHEN cap=-1 THEN positive ELSE LEAST(positive-uncapped_positive,cap)+uncapped_positive END+negative)) AS score
+							FROM reputation_daily WHERE dimension = $1 AND user_id = ANY($2::int[]) GROUP BY user_id
+						) s WHERE score < 0`,
 						['trust', authorIds],
 					);
 					authorTrustScores = new Map((trustRows || []).filter((row) => Number(row.score) < 0).map((row) => [Number(row.user_id), Math.max(-50, Number(row.score))]));

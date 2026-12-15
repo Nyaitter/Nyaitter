@@ -2,6 +2,15 @@
 
 const { parseFeatureAccess } = require('./featureAccess');
 
+// 信頼スコアの指数減衰の時定数（日）。全イベントの寄与は経過日数で減衰する。
+const TRUST_DECAY_TAU_DAYS = 90;
+
+function trustDecayFactor(day, now = new Date()) {
+  const ageMs = Date.parse(now.toISOString().slice(0, 10)) - Date.parse(day);
+  if (!Number.isFinite(ageMs)) return 1;
+  return Math.exp(-Math.max(0, ageMs) / 86400000 / TRUST_DECAY_TAU_DAYS);
+}
+
 const defaults = {
   featureAccess: {},
   notes: {
@@ -17,7 +26,7 @@ const defaults = {
     Reliable: { minScore: 500, rateMultiplier: 1.3, queuePriority: 2, disabledFeatures: [], publicRatioReduction: 0.04, dailyNotes: null, ratingWeight: 1.2, publicBonus: 0.5, noteVisibility: 0.5 },
     Credible: { minScore: 200, rateMultiplier: 1.1, queuePriority: 1, disabledFeatures: [], publicRatioReduction: 0.02, dailyNotes: null, ratingWeight: 1.1, publicBonus: 0.25, noteVisibility: 0.25 },
     Neutral: { minScore: 0, rateMultiplier: 1, queuePriority: 0, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
-    Nuisance: { minScore: -100, maxScore: -30, rateMultiplier: 1, queuePriority: -1, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
+    Nuisance: { minScore: -100, maxScore: -30, exitScore: -20, rateMultiplier: 1, queuePriority: -1, disabledFeatures: [], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
     Banned: { minScore: -1000001, rateMultiplier: 0.25, queuePriority: -3, disabledFeatures: ['write', 'notes', 'uploads'], publicRatioReduction: 0, dailyNotes: null, ratingWeight: 1, publicBonus: 0, noteVisibility: 0 },
   },
   positivePost: { award: 10, halfSaturation: 3, minAgeDays: 30, minTrust: 0 },
@@ -81,6 +90,7 @@ function buildPolicy(input = {}) {
   const ordered=['Trusted','Reliable','Credible','Neutral'];
   if (policy.trust.Neutral.minScore!==0 || ordered.some((rank,i)=>i && policy.trust[ordered[i-1]].minScore<=policy.trust[rank].minScore)) throw new Error('Trust thresholds must decrease through Neutral=0');
   if (!Number.isFinite(policy.trust.Nuisance.maxScore) || policy.trust.Nuisance.maxScore>=0 || policy.trust.Nuisance.maxScore<=policy.trust.Nuisance.minScore) throw new Error('Invalid nuisance threshold');
+  if (!Number.isFinite(policy.trust.Nuisance.exitScore) || policy.trust.Nuisance.exitScore<=policy.trust.Nuisance.maxScore || policy.trust.Nuisance.exitScore>=0 || policy.trust.Nuisance.exitScore<policy.trust.Nuisance.minScore) throw new Error('Invalid nuisance exit threshold');
   if (!Number.isFinite(policy.positivePost.award) || policy.positivePost.award<0 || policy.positivePost.award>10
     || !Number.isFinite(policy.positivePost.halfSaturation) || policy.positivePost.halfSaturation<=0 || policy.positivePost.halfSaturation>1000
     || !Number.isFinite(policy.positivePost.minAgeDays) || policy.positivePost.minAgeDays<0
@@ -93,10 +103,13 @@ function buildPolicy(input = {}) {
 function trustRank(profile, policy) {
   if (Number(profile?.ban?.score || 0) > 0) return 'Banned';
   const score = Number(profile?.trust?.score || 0);
+  const stored = profile?.trust?.rank;
+  const nuisance = policy.trust.Nuisance;
+  if (stored === 'Nuisance' && score < nuisance.exitScore) return 'Nuisance';
   const rank = ['Trusted', 'Reliable', 'Credible', 'Neutral'].find(r => score >= policy.trust[r].minScore);
   if (rank) return rank;
   if (policy.trust.Nuisance && score <= policy.trust.Nuisance.maxScore) return 'Nuisance';
   return 'Neutral';
 }
 
-module.exports = { buildPolicy, trustRank };
+module.exports = { buildPolicy, trustRank, TRUST_DECAY_TAU_DAYS, trustDecayFactor };
