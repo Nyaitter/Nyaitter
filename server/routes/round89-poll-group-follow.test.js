@@ -214,12 +214,12 @@ test('オーナーでない管理者は他管理者を降格して禁止でき�
   });
   assert.equal(deleteRole.status, 403);
 
-  // 通常メンバーの昇格と自分の降格は従来どおりできる。
+  // 通常メンバーの昇格はオーナーのみができる。自分の降格は従来どおりできる。
   const promote = await fetch(`${base}/groups/${group.id}/members/${member.id}`, {
     method: 'PATCH', headers: adminAHeaders,
     body: JSON.stringify({ role_id: adminRole.id }),
   });
-  assert.equal(promote.status, 200);
+  assert.equal(promote.status, 403);
   const selfDemote = await fetch(`${base}/groups/${group.id}/members/${adminA.id}`, {
     method: 'PATCH', headers: adminAHeaders,
     body: JSON.stringify({ role_id: memberRole.id }),
