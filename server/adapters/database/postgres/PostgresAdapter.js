@@ -11131,9 +11131,21 @@ class PostgresAdapter extends DatabaseAdapter {
 				return true;
 			}
 
+			let hostId = Number(rows[0].host_id);
+			if (hostId === Number(userId)) {
+				// ホストの退出では、残りの承認済みメンバーの先頭へ譲る。
+				// 承認済みメンバーが誰も残らなければ会話ごと消す。
+				const nextHost = members.find((id) => unread._accepted.includes(id));
+				if (nextHost === undefined) {
+					await client.query('DELETE FROM group_dms WHERE id = $1', [String(dmId)]);
+					return true;
+				}
+				hostId = nextHost;
+			}
+
 			await client.query(
-				'UPDATE group_dms SET member = $2::int[], unread = $3::jsonb WHERE id = $1',
-				[String(dmId), members, JSON.stringify(unread)],
+				'UPDATE group_dms SET member = $2::int[], unread = $3::jsonb, host_id = $4 WHERE id = $1',
+				[String(dmId), members, JSON.stringify(unread), hostId],
 			);
 			return true;
 		});

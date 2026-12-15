@@ -6523,7 +6523,25 @@ export default {
 				unread._accepted = accepted.filter((id) => id !== userId);
 				delete unread[String(userId)];
 
-				const result = await db.prepare('UPDATE group_dms SET member = ?, unread = ? WHERE id = ? AND host_id = ? AND member = ? AND unread IS ? AND state_version = ?').bind(JSON.stringify(members), JSON.stringify(unread), dmId, row.host_id, row.member, row.unread, row.state_version).run();
+				const casValues = [dmId, row.host_id, row.member, row.unread, row.state_version];
+				if (members.length === 0) {
+					// 最後の参加者が抜けたらルームごと消す。
+					const deleted = await db.prepare('DELETE FROM group_dms WHERE id = ? AND host_id = ? AND member = ? AND unread IS ? AND state_version = ?').bind(...casValues).run();
+					return json({ success: deleted.meta.changes > 0 });
+				}
+				let hostId = Number(row.host_id);
+				if (hostId === userId) {
+					// ホストの退出では、残りの承認済みメンバーの先頭へ譲る。
+					// 承認済みメンバーが誰も残らなければ会話ごと消す。
+					const nextHost = members.find((id) => unread._accepted.includes(id));
+					if (nextHost === undefined) {
+						const deleted = await db.prepare('DELETE FROM group_dms WHERE id = ? AND host_id = ? AND member = ? AND unread IS ? AND state_version = ?').bind(...casValues).run();
+						return json({ success: deleted.meta.changes > 0 });
+					}
+					hostId = nextHost;
+				}
+
+				const result = await db.prepare('UPDATE group_dms SET member = ?, unread = ?, host_id = ? WHERE id = ? AND host_id = ? AND member = ? AND unread IS ? AND state_version = ?').bind(JSON.stringify(members), JSON.stringify(unread), hostId, ...casValues).run();
 				return json({ success: result.meta.changes > 0 });
 			}
 

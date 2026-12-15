@@ -4894,6 +4894,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 			this.groupDms.delete(Number(dmId));
 			return true;
 		}
+		if (Number(dm.host_id) === Number(userId)) {
+			// ホストの退出では、残りの承認済みメンバーの先頭へ譲る。
+			// 承認済みメンバーが誰も残らなければ会話ごと消す。
+			const accepted = new Set((Array.isArray(dm.accepted) ? dm.accepted : dm.member).map(Number));
+			const nextHost = dm.member.map(Number).find((id) => accepted.has(id));
+			if (nextHost === undefined) {
+				for (const key of this.groupDmSendRequests.keys()) {
+					if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
+				}
+				this.groupDms.delete(Number(dmId));
+				return true;
+			}
+			dm.host_id = nextHost;
+		}
 		dm.state_version = (dm.state_version ?? 0) + 1;
 		this._addGroupDmMemberIndexes(dm);
 		return true;

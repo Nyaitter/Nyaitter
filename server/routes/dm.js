@@ -2199,9 +2199,10 @@ router.delete({
 		if (!dm) {
 			return res.status(404).json({ error: 'DM not found' });
 		}
-		if (dm.host_id !== userId) {
+		if (dm.host_id !== userId || !(dm.member || []).map(Number).includes(Number(userId))) {
 			// メンバーである非ホストには従来どおりホスト権限エラーを返し、
 			// 非メンバーには対象が無い場合と同じ応答で存在を推測させない。
+			// 退出したホストはメンバーでないため、ここで解散できない。
 			if ((dm.member || []).map(Number).includes(Number(userId))) {
 				return res.status(403).json({ error: 'Host only' });
 			}
@@ -2599,7 +2600,8 @@ router.post({
 		if (!await db.leaveGroupDm(dmId, userId, dmState(dm))) return res.status(409).json({ error: 'DM changed; reload and retry' });
         await req.app.locals.calls?.refreshDm(dmId);
 		// 最後の参加者の退出ではルーム自体が消えるため、退出イベントは残りにいる場合だけ追記する。
-		if (dm.member.length > 1) {
+		// ホストの退出で承認済みメンバーが誰も残らず会話が消えた場合も同じく追記しない。
+		if (dm.member.length > 1 && getAcceptedDmMemberIds(dm).some((id) => Number(id) !== Number(userId))) {
 			await appendSystemEvent(req, dmId, userId, `@${userId}が退出しました`, { full: false });
 		}
 		await publishDmUnreadCounts(req, [userId], dmId);
