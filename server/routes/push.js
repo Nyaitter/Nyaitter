@@ -1,6 +1,7 @@
 const api = require('../utils/ApiRegistry');
 const config = require('../config');
 const { isAllowedPushEndpoint } = require('../utils/pushEndpoint');
+const { verifyPushHandoff } = require('../utils/pushHandoff');
 const {
   requireAuth,
   extractToken,
@@ -86,6 +87,26 @@ router.get({
   res.json({
     ...publicConfig,
     subscription_count: subscriptionCount,
+  });
+});
+
+router.get({
+  path: '/handoff/verify',
+  summary: 'プッシュ引き継ぎの署名確認',
+  auth: 'session',
+}, requireAuth, requireSessionPrincipal, async (req, res) => {
+  // 引き継ぎは通知作成時に署名したものだけを受け付ける。
+  // 署名・期限・本人のいずれかが合わなければ参加前画面へ進めない。
+  const handoff = verifyPushHandoff(String(req.query.handoff || ''), { userId: req.user.id });
+  if (!handoff) {
+    return res.status(403).json({ error: 'Invalid push handoff' });
+  }
+  res.json({
+    valid: true,
+    dm_id: handoff.dmId,
+    type: handoff.type,
+    notification_id: handoff.notificationId,
+    expires_at: handoff.expiresAt,
   });
 });
 
