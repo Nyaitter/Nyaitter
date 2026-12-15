@@ -90,24 +90,29 @@ router.get({
   });
 });
 
-router.get({
+router.post({
   path: '/handoff/verify',
   summary: 'プッシュ引き継ぎの署名確認',
   auth: 'session',
 }, requireAuth, requireSessionPrincipal, async (req, res) => {
+  if (!isSameOriginRequest(req)) {
+    return res.status(403).json({ error: 'Cross-origin handoff verification requests are not allowed' });
+  }
+
   // 引き継ぎは通知作成時に署名したものだけを受け付ける。
   // 署名・期限・本人のいずれかが合わなければ参加前画面へ進めない。
-  const handoff = verifyPushHandoff(String(req.query.handoff || ''), { userId: req.user.id });
-  if (!handoff) {
+  const handoff = verifyPushHandoff({
+    userId: req.body?.user_id,
+    notificationId: req.body?.notification_id ?? null,
+    dmId: req.body?.target_id,
+    type: req.body?.type,
+    exp: req.body?.exp,
+    signature: req.body?.signature,
+  });
+  if (!handoff || handoff.userId !== Number(req.user.id)) {
     return res.status(403).json({ error: 'Invalid push handoff' });
   }
-  res.json({
-    valid: true,
-    dm_id: handoff.dmId,
-    type: handoff.type,
-    notification_id: handoff.notificationId,
-    expires_at: handoff.expiresAt,
-  });
+  res.json({ valid: true });
 });
 
 router.post({

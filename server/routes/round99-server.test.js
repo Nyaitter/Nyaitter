@@ -15,7 +15,7 @@ const SessionManager = require('../services/auth/SessionManager');
 const ConnectionManager = require('../services/realtime/ConnectionManager');
 const config = require('../config');
 const { csrfProtection } = require('../middleware/auth');
-const { createPushHandoff, verifyPushHandoff } = require('../utils/pushHandoff');
+const { signPushHandoff, verifyPushHandoff } = require('../utils/pushHandoff');
 
 config.dm.e2eEnabled = false;
 
@@ -190,28 +190,39 @@ test('111: Cookie 付き状態変更は Origin が無ければ 403 になる', a
 });
 
 test('99: プッシュ引き継ぎは署名付きで検証でき、改ざん・期限切れ・他人は通らない', async (t) => {
-  const token = createPushHandoff({ userId: 10, notificationId: 777, dmId: '42', type: 'dm_call' });
-  assert.ok(token);
-  const verified = verifyPushHandoff(token, { userId: 10 });
+  const fields = { userId: 10, notificationId: 777, dmId: '42', type: 'dm_call' };
+  const signed = signPushHandoff(fields);
+  assert.ok(signed);
+  assert.equal(typeof signed.signature, 'string');
+  assert.ok(Number.isInteger(signed.exp));
+  const verified = verifyPushHandoff({ ...fields, exp: signed.exp, signature: signed.signature });
   assert.equal(verified.dmId, '42');
   assert.equal(verified.type, 'dm_call');
-  assert.equal(verifyPushHandoff(token, { userId: 11 }), null);
-  assert.equal(verifyPushHandoff(`${token.slice(0, -2)}aa`, { userId: 10 }), null);
-  assert.equal(verifyPushHandoff(createPushHandoff({ userId: 10, notificationId: 777, dmId: '42', type: 'dm_call' }, -1000), { userId: 10 }), null);
-  assert.equal(verifyPushHandoff('garbage', { userId: 10 }), null);
+  assert.equal(verifyPushHandoff({ ...fields, userId: 11, exp: signed.exp, signature: signed.signature }), null);
+  assert.equal(verifyPushHandoff({ ...fields, exp: signed.exp, signature: `${signed.signature.slice(0, -2)}aa` }), null);
+  const expired = signPushHandoff(fields, -1000);
+  assert.equal(verifyPushHandoff({ ...fields, exp: expired.exp, signature: expired.signature }), null);
+  assert.equal(verifyPushHandoff({ ...fields, exp: signed.exp, signature: 'garbage' }), null);
 
   const db = new InMemoryAdapter();
   const { users, tokens } = await makeUsers(db, ['u', 'v']);
   const { server, base } = await listen(mount(db, ['/push', require('./push')]));
   t.after(() => server.close());
-  const good = createPushHandoff({ userId: users.u.id, notificationId: 777, dmId: '42', type: 'dm_call' });
-  const res = await fetch(`${base}/push/handoff/verify?handoff=${encodeURIComponent(good)}`, {
-    headers: { authorization: `Bearer ${tokens.u}` },
+  const good = signPushHandoff({ userId: users.u.id, notificationId: 777, dmId: '42', type: 'dm_call' });
+  const body = (signature, exp = good.exp) => ({
+    user_id: users.u.id, notification_id: 777, type: 'dm_call', target_id: '42', exp, signature,
   });
+  const post = (token, payload, extraHeaders = {}) => call(base, 'POST', '/push/handoff/verify', token, payload, { origin: base, ...extraHeaders });
+  const res = await post(tokens.u, body(good.signature));
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).dm_id, '42');
-  const wrong = await fetch(`${base}/push/handoff/verify?handoff=${encodeURIComponent(good)}`, {
-    headers: { authorization: `Bearer ${tokens.v}` },
-  });
-  assert.equal(wrong.status, 403);
+  assert.equal(res.body.valid, true);
+  assert.equal((await post(tokens.v, body(good.signature))).status, 403);
+  assert.equal((await post(tokens.u, body(`${good.signature.slice(0, -2)}aa`))).status, 403);
+  const expiredBody = signPushHandoff({ userId: users.u.id, notificationId: 777, dmId: '42', type: 'dm_call' }, -1000);
+  assert.equal((await post(tokens.u, body(expiredBody.signature, expiredBody.exp))).status, 403);
+  const others = signPushHandoff({ userId: users.v.id, notificationId: 777, dmId: '42', type: 'dm_call' });
+  assert.equal((await post(tokens.u, {
+    user_id: users.v.id, notification_id: 777, type: 'dm_call', target_id: '42', exp: others.exp, signature: others.signature,
+  })).status, 403);
+  assert.equal((await call(base, 'POST', '/push/handoff/verify', tokens.u, body(good.signature))).status, 403);
 });
