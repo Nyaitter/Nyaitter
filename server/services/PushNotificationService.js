@@ -1,15 +1,25 @@
 const webpush = require('web-push');
 const config = require('../config');
 const { isAllowedPushEndpoint, resolvePushEndpointAgent } = require('../utils/pushEndpoint');
+const { signPushHandoff } = require('../utils/pushHandoff');
 const { getApiPublicUrl } = require('../utils/nyaitterAddress');
 const { getNotificationText, getNotificationActionText, getNotificationBodyText, getNotificationTargetHash } = require('../utils/notification');
 const { isDmKeyProved } = require('../utils/dmKeyProof');
 
-function getPushNotificationUrl(notification) {
+function getPushNotificationUrl(notification, userId = null) {
   const isCall = notification?.type === 'dm_call' || notification?.type === 'group_call';
   if (isCall && notification?.target?.kind === 'dm') {
     const id = encodeURIComponent(String(notification.target.id));
-    return `/?push_open_type=dm_call&push_open_target=${id}#dm/${id}`;
+    const handoff = signPushHandoff({
+      userId,
+      notificationId: notification?.id ?? null,
+      dmId: String(notification.target.id),
+      type: notification.type,
+    });
+    const handoffParams = handoff
+      ? `&push_handoff_signature=${encodeURIComponent(handoff.signature)}&push_handoff_exp=${encodeURIComponent(String(handoff.exp))}`
+      : '';
+    return `/?push_open_type=dm_call&push_open_target=${id}${handoffParams}#dm/${id}`;
   }
   return getNotificationTargetHash(notification?.target, notification?.from?.id);
 }
@@ -69,7 +79,7 @@ class PushNotificationService {
       title: actionText.slice(0, 100),
       body: bodyText.slice(0, 200),
       tag: notification?.id ? `notification-${notification.id}` : 'notification',
-      url: getPushNotificationUrl(notification),
+      url: getPushNotificationUrl(notification, userId),
       user_id: userId,
       notification_id: notification?.id || null,
       icon: getPushIconUrl(notification, publicUrl),

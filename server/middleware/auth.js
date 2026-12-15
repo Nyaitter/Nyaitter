@@ -296,7 +296,8 @@ function isCsrfTrustedOrigin(origin) {
 
 function isSameOriginRequest(req) {
   const origin = req.headers.origin;
-  if (!origin) return true;
+  // Origin が無ければ同一オリジンと確認できない。
+  if (!origin) return false;
 
   const protocol = getRequestProtocol(req);
   const expectedOrigin = `${protocol}://${req.get('host')}`;
@@ -325,18 +326,8 @@ function csrfProtection(req, res, next) {
   const hasBrowserSession = Boolean(cookies.nyaitter_session || cookies.session || cookies.nyaitter_accounts);
   if (!hasBrowserSession) return next();
 
-  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-
-  // Originを伴わない要求はブラウザのクロスサイトPOSTでは通常発生しない。
-  // Sec-Fetch-Site が cross-site / same-site の場合は、Originが欠落していても
-  // CSRFとして拒否する。
-  if (!req.headers.origin && (fetchSite === 'cross-site' || fetchSite === 'same-site')) {
-    return res.status(403).json({ error: 'Cross-origin state-changing requests are not allowed' });
-  }
-
-  // 同一オリジン、またはCORSで明示的に許可したオリジンからのCookie付き状態変更要求は許可する。
-  // 許可したオリジンからのブラウザ要求は Sec-Fetch-Site: cross-site になるため、
-  // 信頼判定を先に行う。
+  // Origin の無い Cookie 付き状態変更は、同一オリジンと確認できないため拒否する。
+  // ブラウザの POST には Origin が必ず付く。
   if (isSameOriginRequest(req)) return next();
 
   // 信頼できないオリジンからCookieが同送される状態変更要求はCSRFとして拒否する。

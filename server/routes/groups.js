@@ -849,6 +849,9 @@ router.post({
     if (!group) return;
     const db = getDb(req);
     if (inviteeId === Number(req.user.id)) return res.status(400).json({ error: '自分自身を招待することはできません。' });
+    // 権限確認を存在確認より先に行い、非メンバーに招待先の有無を推測させない。
+    // 直列化区間の中でも同じ確認を繰り返し、降格との競合で古い権限が使われないようにする。
+    await requireGroupPermission(db, group, req.user.id, 'invite');
     if (!await db.getUserById(inviteeId)) return res.status(404).json({ error: 'ユーザーが見つかりません。' });
     if (await hasBlockRelationship(db, req.user.id, inviteeId)) {
       return res.status(403).json({ error: 'ブロック関係のあるユーザーは招待できません。' });
@@ -985,6 +988,12 @@ router.post({
         error.statusCode = 403;
         throw error;
       }
+      // 管理者を増やすのはオーナーのみ。非オーナーの admin 付きロール作成を塞ぐ。
+      if (!isOwner(group, req.user.id) && permissions.includes('admin')) {
+        const error = new Error('管理者ロールを作成できるのはオーナーのみです。');
+        error.statusCode = 403;
+        throw error;
+      }
       const roles = await getDb(req).getGroupRoles(group.id);
       if (roles.length >= roleLimit) return { limited: true };
       if (roles.some((role) => role.name.toLowerCase() === name.toLowerCase())) return { conflict: true };
@@ -1040,7 +1049,11 @@ router.patch({
       // ロールの権限を外して他管理者を降格する経路も塞ぐ。
       if (!isOwner(group, req.user.id) && fields.permissions !== undefined
         && Array.isArray(current.permissions) && current.permissions.includes('admin')
-        && !fields.permissions.includes('admin')) return { forbidden: true };
+        && !fields.permissions.includes('admin')) return { forbidden: 'remove' };
+      // 逆に admin を付け足して管理者を増やす経路も塞ぐ。
+      if (!isOwner(group, req.user.id) && fields.permissions !== undefined
+        && Array.isArray(current.permissions) && !current.permissions.includes('admin')
+        && fields.permissions.includes('admin')) return { forbidden: 'add' };
       if (fields.name !== undefined) {
         const roles = await db.getGroupRoles(group.id);
         if (roles.some((other) => other.id !== role.id && other.name.toLowerCase() === fields.name.toLowerCase())) return { conflict: true };
@@ -1049,7 +1062,9 @@ router.patch({
       return updated ? { updated } : { missing: true };
     });
     if (updateOutcome.missing) return res.status(404).json({ error: 'ロールが見つかりません。' });
-    if (updateOutcome.forbidden) return res.status(403).json({ error: '管理者権限を外せるのはオーナーのみです。' });
+    if (updateOutcome.forbidden === 'remove') return res.status(403).json({ error: '管理者権限を外せるのはオーナーのみです。' });
+    if (updateOutcome.forbidden === 'add') return res.status(403).json({ error: '管理者権限を付けられるのはオーナーのみです。' });
+    if (updateOutcome.forbidden) return res.status(403).json({ error: '管理者権限を変更できるのはオーナーのみです。' });
     if (updateOutcome.conflict) return res.status(409).json({ error: '同名のロールがすでにあります。' });
     res.json({ role: rolePayload(updateOutcome.updated) });
   } catch (error) {
@@ -1133,6 +1148,11 @@ router.patch({
     const role = roleId ? await db.getGroupRoleById(group.id, roleId) : null;
     if (!role) return res.status(400).json({ error: 'ロールが正しくありません。' });
     if (isDefaultOwnerRole(role)) return res.status(403).json({ error: 'オーナーロールは割り当てできません。' });
+    // 管理者を増やすのはオーナーのみ。admin 付きロールへの割当を塞ぐ。
+    if (!isOwner(group, req.user.id)
+      && Array.isArray(role.permissions) && role.permissions.includes('admin')) {
+      return res.status(403).json({ error: '管理者ロールを割り当てできるのはオーナーのみです。' });
+    }
     // 管理者を禁止できるのはオーナーのみのため、降格してから禁止する経路も塞ぐ。
     if (!isOwner(group, req.user.id) && memberId !== Number(req.user.id)
       && !(Array.isArray(role.permissions) && role.permissions.includes('admin'))) {

@@ -100,8 +100,10 @@ async function canAccessSpace(db, space, userId, membership) {
   if (!space) return false;
   // グループ公開のスペースは、参加行が残っていても現行のグループ資格を要求する。
   // 禁止・脱退した招待メンバーが詳細を見続けられないようにする。
+  // ただしスペースのオーナーは、グループを抜けた後も自分のスペースを開ける。
   if (String(space.visibility || 'public') === 'group') {
-    return isActiveGroupMember(db, space.groupId ?? space.group_id, userId);
+    return isSpaceOwner(space, userId)
+      || isActiveGroupMember(db, space.groupId ?? space.group_id, userId);
   }
   if (hasSpaceAccess(space, membership)) return true;
   return false;
