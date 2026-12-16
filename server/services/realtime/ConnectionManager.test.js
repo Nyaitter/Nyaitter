@@ -337,3 +337,33 @@ test('返信の合図は親ポストの購読者のうち著者を遮断・ミ�
   assert.equal(sockets[muter.id].sent.length, 0, '著者をミュートしている相手には届かない');
   assert.equal(sockets[normal.id].sent.length, 1, '通常の受信者には届く');
 });
+
+test('post_metrics はインプレッション平均と内訳と引用数を載せる', () => {
+  const manager = new ConnectionManager();
+  const socket = fakeSocket();
+  manager.register(99, socket);
+  manager.setPostSubscriptions(99, socket, [42]);
+
+  const delivered = manager.publishPostMetrics(42, {
+    like_count: 3,
+    impression_count: 10 / 3,
+    impression_view_count: 5,
+    impression_reaction_count: 3,
+    impression_detail_count: 2,
+    impression_raw_count: 12,
+    quote_count: 1,
+  });
+  assert.equal(delivered, 1);
+  assert.equal(socket.sent.length, 1);
+  assert.deepEqual(JSON.parse(socket.sent[0]), {
+    type: 'post_metrics',
+    post_id: 42,
+    like_count: 3,
+    impression_count: 3.33,
+    impression_view_count: 5,
+    impression_reaction_count: 3,
+    impression_detail_count: 2,
+    impression_raw_count: 12,
+    quote_count: 1,
+  });
+});

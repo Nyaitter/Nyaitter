@@ -114,6 +114,7 @@
       "Nuisance": {
         "minScore": 0,
         "maxScore": 0,
+        "exitScore": 0,
         "rateMultiplier": 0,
         "queuePriority": 0,
         "disabledFeatures": [],

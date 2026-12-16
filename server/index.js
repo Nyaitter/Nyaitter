@@ -248,6 +248,38 @@ const realtimeServer = new WebSocketServer({
     perMessageDeflate: false,
 });
 app.locals.realtime = realtimeConnections;
+// 生の表示回数の加算が終わったら、その値を購読中へ送る。反応の配信には
+// 生の値を載せないため、閲覧での変化はここからのみ届く。
+const { setRawImpressionsFlushedListener, averageEngagementCount } = require('./services/ImpressionService');
+setRawImpressionsFlushedListener(async (db, postIds) => {
+	const ids = [...new Set((postIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 100);
+	if (ids.length === 0) return;
+	try {
+		const metrics = typeof db.getPostMetricsBatch === 'function'
+			? await db.getPostMetricsBatch(ids)
+			: await Promise.all(ids.map(async (id) => {
+				const counts = await db.getImpressionCounts(id);
+				return { post_id: id, impression_view_count: counts.view, impression_reaction_count: counts.reaction, impression_detail_count: counts.detail, impression_raw_count: counts.raw };
+			}));
+		for (const metric of metrics || []) {
+			const postId = Number(metric?.post_id ?? metric?.postId);
+			if (!Number.isSafeInteger(postId) || postId <= 0) continue;
+			const view = Math.max(0, Number(metric.impression_view_count) || 0);
+			const reaction = Math.max(0, Number(metric.impression_reaction_count) || 0);
+			const detail = Math.max(0, Number(metric.impression_detail_count) || 0);
+			const raw = Math.max(0, Number(metric.impression_raw_count) || 0);
+			realtimeConnections.publishPostMetrics(postId, {
+				impression_count: averageEngagementCount(view, reaction, detail),
+				impression_view_count: view,
+				impression_reaction_count: reaction,
+				impression_detail_count: detail,
+				impression_raw_count: raw,
+			});
+		}
+	} catch (_) {
+		// 配信の失敗で表示を止めない。
+	}
+});
 const { CallService } = require('./services/CallService');
 const calls = new CallService(realtimeConnections, () => app.locals.dbAdapter);
 app.locals.calls = calls;

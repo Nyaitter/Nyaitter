@@ -18,6 +18,7 @@ const {
 } = require('../../../services/DataMigrationSql');
 const { normalizeSnapshot } = require('../../../services/DataMigrationService');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
+const { TRUST_DECAY_TAU_DAYS } = require('../../../utils/reputationPolicy');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
@@ -5908,6 +5909,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				COALESCE(p.impression_view_count, 0)::int AS impression_view_count,
 				COALESCE(p.impression_reaction_count, 0)::int AS impression_reaction_count,
 				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
+				COALESCE(p.impression_raw_count, 0)::int AS impression_raw_count,
 				${viewerReactionColumns}
 			   FROM posts p
 			   ${viewerReactionJoins}
@@ -5929,6 +5931,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					impression_view_count: Math.max(0, Number(row?.impression_view_count) || 0),
 					impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
 					impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
+					impression_raw_count: Math.max(0, Number(row?.impression_raw_count) || 0),
 					likedBy: [],
 					starredBy: [],
 					reactionStateReady: false,
@@ -7258,7 +7261,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				try {
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 						const { rows: trustRows } = await this.pool.query(
-						'SELECT user_id, score FROM reputation_profiles WHERE dimension = $1 AND score < 0 AND user_id = ANY($2::int[])',
+						`SELECT user_id, score FROM (
+							SELECT user_id, SUM(EXP(-(CURRENT_DATE-day::date)/${TRUST_DECAY_TAU_DAYS}.0) * (CASE WHEN cap=-1 THEN positive ELSE LEAST(positive-uncapped_positive,cap)+uncapped_positive END+negative)) AS score
+							FROM reputation_daily WHERE dimension = $1 AND user_id = ANY($2::int[]) GROUP BY user_id
+						) s WHERE score < 0`,
 						['trust', authorIds],
 					);
 					authorTrustScores = new Map((trustRows || []).filter((row) => Number(row.score) < 0).map((row) => [Number(row.user_id), Math.max(-50, Number(row.score))]));

@@ -1867,11 +1867,6 @@ router.post({
 	summary: 'Bot API トークンの新規発行',
 	auth: 'required',
 }, requireAuth, requireInteractiveSession, async (req, res) => {
-  // 切替済みセッションは共同運用者と区別できないため、メンバー削除後も
-  // 残る永続資格情報は発行させない。
-  if (isImposterRequest(req)) {
-    return res.status(403).json({ error: 'インポスターアカウントではBotトークンを発行できません。' });
-  }
   const { name } = req.body;
   const userId = req.user?.id;
   const db = getDbAdapter(req);
@@ -1908,9 +1903,6 @@ router.get({
 	summary: '発行済み Bot API トークン一覧の取得',
 	auth: 'required',
 }, requireAuth, requireInteractiveSession, async (req, res) => {
-  if (isImposterRequest(req)) {
-    return res.json({ tokens: [] });
-  }
   const userId = req.user?.id;
   const db = getDbAdapter(req);
   if (!userId) return res.status(401).json({ error: '認証が必要です' });
@@ -1926,9 +1918,6 @@ router.delete({
 	summary: 'Bot API トークンの削除',
 	auth: 'required',
 }, requireAuth, requireInteractiveSession, async (req, res) => {
-  if (isImposterRequest(req)) {
-    return res.status(403).json({ error: 'インポスターアカウントではBotトークンを削除できません。' });
-  }
   const userId = req.user?.id;
   const { tokenId } = req.params;
   const db = getDbAdapter(req);

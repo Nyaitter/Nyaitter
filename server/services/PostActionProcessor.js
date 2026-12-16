@@ -30,7 +30,9 @@ const {
   createNotificationsIfAllowed,
 } = require('./NotificationDeliveryService');
 const {
-  recordPostImpressionsInBackground,
+  getImpressionMetrics,
+  recordPostImpressions,
+  withoutRawImpressionCount,
 } = require('./ImpressionService');
 const {
   resolvePostingUserWithOrigin,
@@ -215,8 +217,18 @@ async function syncParentPostMetrics(context, post) {
         const metric = byId.get(targetId);
         if (!metric || metric[key] == null) continue;
         const count = Math.max(0, Number(metric[key]) || 0);
-        timelineCacheManager.updatePostMetrics(targetId, { [key]: count, [camelKey]: count });
-        context.realtime?.publishPostMetrics?.(targetId, { [key]: count });
+        const impressions = await getImpressionMetrics(context.db, targetId);
+        timelineCacheManager.updatePostMetrics(targetId, {
+          [key]: count,
+          [camelKey]: count,
+          ...(impressions.impression_count !== undefined
+            ? { impression_count: impressions.impression_count }
+            : {}),
+          ...(impressions.impression_raw_count !== undefined
+            ? { impression_raw_count: impressions.impression_raw_count }
+            : {}),
+        });
+        context.realtime?.publishPostMetrics?.(targetId, { [key]: count, ...withoutRawImpressionCount(impressions) });
       }
       return;
     }
@@ -655,7 +667,8 @@ async function processCreatePostAction(context, payload) {
   const repostTarget = repostTo ? relatedPosts.get(repostTo) : null;
 
   // 返信・リポスト・引用は、対象ポストへの反応として数える。
-  recordPostImpressionsInBackground(context.db, userId, 'reaction', [replyTarget, repostTarget].filter(Boolean));
+  // 親件数の送りで読む平均へ反映させるため、送る前に記録を終える。
+  const reactionRecord = recordPostImpressions(context.db, userId, 'reaction', [replyTarget, repostTarget].filter(Boolean));
 
   // @メンションと、実在ユーザーに一致する純粋数値ハッシュタグを同一の宛先集合として扱う。
   // 実在しない宛先へは通知を作れないため、数値IDは実在確認を通った分だけを残す。
@@ -779,6 +792,7 @@ async function processCreatePostAction(context, payload) {
   }
 
   timelineCacheManager.onPostCreated(post, postingUser);
+  await reactionRecord;
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
   await publishNewPostReply(context, post);

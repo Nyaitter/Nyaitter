@@ -1,5 +1,7 @@
 'use strict';
 
+const { TRUST_DECAY_TAU_DAYS } = require('./reputationPolicy');
+
 function noteIdFromScope(scope) {
   return /^note:[1-9]\d*$/.test(scope) ? Number(scope.slice(5)) : null;
 }
@@ -38,6 +40,7 @@ function trustBasisQuery(dialect) {
   const pg=dialect==='postgres';
   const user=pg?'$1':'?1'; const scope=pg?'$2::text':'?2'; const least=pg?'LEAST':'MIN';
   const independent=pg?"metadata::jsonb->'independentWriter'='true'::jsonb":"json_type(metadata,'$.independentWriter')='true'";
+  const decay=pg?`EXP(-(CURRENT_DATE-day::date)/${TRUST_DECAY_TAU_DAYS}.0)`:`EXP(-(julianday('now')-julianday(day))/${TRUST_DECAY_TAU_DAYS}.0)`;
   return `WITH daily AS (
     SELECT day,SUM(CASE WHEN amount>0 THEN amount ELSE 0 END) AS positive,
       SUM(CASE WHEN amount<0 THEN amount ELSE 0 END) AS negative,SUM(successes) AS successes,
@@ -47,7 +50,7 @@ function trustBasisQuery(dialect) {
     FROM reputation_events WHERE user_id=${user} AND dimension='trust' AND (${scope} IS NULL OR scope<>${scope})
       AND (amount<=0 OR scope NOT LIKE 'note:%' OR ${independent}) GROUP BY day
   ), totals AS (
-    SELECT (CASE WHEN cap=-1 THEN positive ELSE ${least}(positive-uncapped_positive,cap)+uncapped_positive END)+negative AS score,
+    SELECT ${decay}*((CASE WHEN cap=-1 THEN positive ELSE ${least}(positive-uncapped_positive,cap)+uncapped_positive END)+negative) AS score,
       CASE WHEN cap=-1 THEN successes ELSE ${least}(successes-uncapped_successes,${pg?'FLOOR(cap)':'CAST(cap AS INTEGER)'})+uncapped_successes END AS successes
     FROM daily
   ) SELECT 'trust' AS dimension,COALESCE(SUM(score),0) AS score,COALESCE(SUM(successes),0) AS successes,

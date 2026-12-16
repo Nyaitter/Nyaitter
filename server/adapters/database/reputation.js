@@ -1,6 +1,7 @@
 'use strict';
 
 const {noteIdFromScope,reviewerGroup,splitNoteEvents,compareCandidates,isTrustBasis,trustBasisQuery}=require('../../utils/noteReputation');
+const { TRUST_DECAY_TAU_DAYS, trustDecayFactor } = require('../../utils/reputationPolicy');
 
 function normalizeEvents(events) {
   if (!Array.isArray(events) || events.length > 1000) throw new Error('Invalid reputation events');
@@ -23,19 +24,27 @@ function profileFromRows(rows) {
   for (const r of rows || []) result[r.dimension] = { score: Number(r.score), successes: Number(r.successes), positiveDays: Number(r.positive_days || 0) };
   // 信頼スコアの下限は-100。保存上の合計がそれ未満でも、扱う値は-100で止める。
   if (result.trust) result.trust.score = Math.max(-100, result.trust.score);
+  const rankRow = (rows || []).find(r => r.trust_rank != null);
+  if (rankRow && result.trust) result.trust.rank = rankRow.trust_rank;
   return result;
 }
 
 function reputationProfileQuery(dialect, multiple = false, excludeScope = false) {
   if (!['postgres', 'sqlite'].includes(dialect)) throw new Error('Invalid reputation database dialect');
-  const least = dialect === 'postgres' ? 'LEAST' : 'MIN';
-  const positive = `CASE WHEN cap=-1 THEN positive ELSE ${least}(positive-uncapped_positive,cap)+uncapped_positive END`;
-  const successes = `CASE WHEN cap=-1 THEN successes ELSE ${least}(successes-uncapped_successes,${dialect === 'postgres' ? 'FLOOR(cap)' : 'CAST(cap AS INTEGER)'})+uncapped_successes END`;
+  const pg = dialect === 'postgres';
+  const least = pg ? 'LEAST' : 'MIN';
+  const capInt = pg ? 'FLOOR(cap)' : 'CAST(cap AS INTEGER)';
+  // 日単位の寄与は減衰させてから合計する。減衰は trust だけに掛ける。
+  const decayFor = dayExpr => pg
+    ? `CASE WHEN dimension='trust' THEN EXP(-(CURRENT_DATE-${dayExpr}::date)/${TRUST_DECAY_TAU_DAYS}.0) ELSE 1 END`
+    : `CASE WHEN dimension='trust' THEN EXP(-(julianday('now')-julianday(${dayExpr}))/${TRUST_DECAY_TAU_DAYS}.0) ELSE 1 END`;
   if (excludeScope) {
     if (multiple) throw new Error('Scope exclusion requires a single user');
-    const user = dialect === 'postgres' ? '$1' : '?1';
-    const scope = dialect === 'postgres' ? '$2' : '?2';
+    const user = pg ? '$1' : '?1';
+    const scope = pg ? '$2' : '?2';
     const sourceScope=dialect==='postgres'?"metadata::jsonb->>'sourceScope'":"json_extract(metadata,'$.sourceScope')";
+    const dayScore = `CASE WHEN cap=-1 THEN positive ELSE ${least}(positive-uncapped_positive,cap)+uncapped_positive END+negative`;
+    const daySuccesses = `CASE WHEN cap=-1 THEN successes ELSE ${least}(successes-uncapped_successes,${capInt})+uncapped_successes END`;
     return `WITH excluded AS (
       SELECT dimension,day,SUM(CASE WHEN amount>0 THEN amount ELSE 0 END) AS positive,
         SUM(CASE WHEN amount<0 THEN amount ELSE 0 END) AS negative,SUM(successes) AS successes,
@@ -43,24 +52,26 @@ function reputationProfileQuery(dialect, multiple = false, excludeScope = false)
         SUM(CASE WHEN cap=-1 THEN successes ELSE 0 END) AS uncapped_successes
       FROM reputation_events WHERE user_id=${user} AND (scope=${scope} OR (scope LIKE 'reviewer-outcome:%' AND ${sourceScope}=${scope})) GROUP BY dimension,day
     ), external_daily AS (
-      SELECT d.user_id,d.dimension,d.cap,d.positive-COALESCE(e.positive,0) AS positive,
+      SELECT d.user_id,d.dimension,d.day,d.cap,d.positive-COALESCE(e.positive,0) AS positive,
         d.negative-COALESCE(e.negative,0) AS negative,d.successes-COALESCE(e.successes,0) AS successes,
         d.uncapped_positive-COALESCE(e.uncapped_positive,0) AS uncapped_positive,
         d.uncapped_successes-COALESCE(e.uncapped_successes,0) AS uncapped_successes
       FROM reputation_daily d LEFT JOIN excluded e ON e.dimension=d.dimension AND e.day=d.day
       WHERE d.user_id=${user}
-    ) SELECT user_id,dimension,SUM((${positive})+negative) AS score,
-      SUM(${successes}) AS successes,
-      SUM(CASE WHEN positive>0 AND (${positive})+negative>0 THEN 1 ELSE 0 END) AS positive_days
-      FROM external_daily GROUP BY user_id,dimension`;
+    ) SELECT user_id,dimension,SUM(${decayFor('day')}*(${dayScore})) AS score,
+      SUM(${daySuccesses}) AS successes,
+      SUM(CASE WHEN positive>0 AND (${dayScore})>0 THEN 1 ELSE 0 END) AS positive_days,
+      MAX(t.rank) AS trust_rank
+      FROM external_daily LEFT JOIN trust_ranks t ON t.user_id=external_daily.user_id GROUP BY user_id,dimension`;
   }
-  const filter = dialect === 'postgres'
-    ? (multiple ? 'p.user_id=ANY($1::int[])' : 'p.user_id=$1')
-    : (multiple ? 'p.user_id IN (SELECT value FROM json_each(?))' : 'p.user_id=?');
-  return `SELECT p.user_id,p.dimension,p.score,p.successes,
-    (SELECT COUNT(*) FROM reputation_daily d WHERE d.user_id=p.user_id AND d.dimension=p.dimension
-      AND d.positive>0 AND (CASE WHEN d.cap=-1 THEN d.positive ELSE ${least}(d.positive-d.uncapped_positive,d.cap)+d.uncapped_positive END)+d.negative>0) AS positive_days
-    FROM reputation_profiles p WHERE ${filter}`;
+  const filter = pg
+    ? (multiple ? 'd.user_id=ANY($1::int[])' : 'd.user_id=$1')
+    : (multiple ? 'd.user_id IN (SELECT value FROM json_each(?))' : 'd.user_id=?');
+  const dayScore = `CASE WHEN d.cap=-1 THEN d.positive ELSE ${least}(d.positive-d.uncapped_positive,d.cap)+d.uncapped_positive END+d.negative`;
+  const daySuccesses = `CASE WHEN d.cap=-1 THEN d.successes ELSE ${least}(d.successes-d.uncapped_successes,${pg ? 'FLOOR(d.cap)' : 'CAST(d.cap AS INTEGER)'})+d.uncapped_successes END`;
+  return `SELECT d.user_id,d.dimension,SUM(${decayFor('d.day')}*(${dayScore})) AS score,SUM(${daySuccesses}) AS successes,
+    SUM(CASE WHEN d.positive>0 AND (${dayScore})>0 THEN 1 ELSE 0 END) AS positive_days,MAX(t.rank) AS trust_rank
+    FROM reputation_daily d LEFT JOIN trust_ranks t ON t.user_id=d.user_id WHERE ${filter} GROUP BY d.user_id,d.dimension`;
 }
 
 function sqliteReputationStatements(db, scope, input, evaluation) {
@@ -114,7 +125,7 @@ function installMemory(Adapter) {
   const floorTrustScore = profile => { if (profile?.trust) profile.trust.score = Math.max(-100, profile.trust.score); return profile; };
   Adapter.prototype.getReputationProfiles = async function(ids) {
     const profiles = {};
-    for (const id of ids) profiles[id] = floorTrustScore(structuredClone(this.reputationProfiles?.get(Number(id)) || {}));
+    for (const id of ids) profiles[id] = await this.getReputationProfile(id);
     return profiles;
   };
   Adapter.prototype.getReputationDisplayContext = async function(ids) {
@@ -140,7 +151,7 @@ function installMemory(Adapter) {
     const ownedNotes=[...this.communityNotes.values()].filter(n=>Number(n.userId)===uid || ownedPosts.includes(Number(n.postId)));
     const removed=await deleteAccount.call(this,userId);if (!removed) return removed;
     for (const note of ownedNotes) await this.deleteNote(note.id);
-    for (const [scope,events] of this.reputationEvents || []) await this.replaceReputationEvents(scope,events.filter(e=>e.userId!==uid && !ownedPosts.some(id=>scope===`post-trust:${id}`)).map(e=>({...e,metadata:JSON.parse(e.metadata)})));
+    for (const [scope,events] of this.reputationEvents || []) await this.replaceReputationEvents(scope,events.filter(e=>e.userId!==uid && !ownedPosts.some(id=>scope===`post-trust:${id}` || scope===`post-trust-penalty:${id}`)).map(e=>({...e,metadata:JSON.parse(e.metadata)})));
     this.reputationProfiles?.delete(uid);this.noteSelectionKeys?.delete(uid);
     this.noteCreationDaysByUser.delete(uid);
     for (const index of [this.likedUserIdsByPost,this.starredUserIdsByPost,this.noteRatingUsersByNote,this.noteDistributionUsersByNote]) for (const ids of index.values()) ids.delete(uid);
@@ -205,9 +216,9 @@ function installMemory(Adapter) {
   };
   Adapter.prototype.getReputationProfile = async function(userId,{excludeScope=null}={}) {
     const uid=Number(userId);
+    const dailyRows=new Map();
+    for (const [key,daily] of this.reputationDaily || []) if (key.startsWith(`${uid}:`)) dailyRows.set(key,{...daily});
     if (excludeScope!==null) {
-      const dailyRows=new Map();
-      for (const [key,daily] of this.reputationDaily || []) if (key.startsWith(`${uid}:`)) dailyRows.set(key,{...daily});
       const excluded=[...(this.reputationEvents?.get(excludeScope) || [])];
       for (const [scope,events] of this.reputationEvents || []) if (scope.startsWith('reviewer-outcome:')) excluded.push(...events.filter(e=>JSON.parse(e.metadata).sourceScope===excludeScope));
       for (const e of excluded) {
@@ -217,24 +228,26 @@ function installMemory(Adapter) {
         daily.positive-=Math.max(e.amount,0);daily.negative-=Math.min(e.amount,0);daily.successes-=e.successes;
         if (e.cap===-1) {daily.uncappedPositive=(daily.uncappedPositive || 0)-Math.max(e.amount,0);daily.uncappedSuccesses=(daily.uncappedSuccesses || 0)-e.successes;}
       }
-      const profile={};
-      for (const [key,daily] of dailyRows) {
-        const dimension=key.split(':')[1];
-        const total=profile[dimension] ||= {score:0,successes:0,positiveDays:0};
-        const score=scoreOf(daily);
-        total.score+=score;total.successes+=successesOf(daily);
-        if (daily.positive>0 && score>0) total.positiveDays++;
-      }
-      return floorTrustScore(profile);
     }
-    const profile=structuredClone(this.reputationProfiles?.get(uid) || {});
-    for (const total of Object.values(profile)) total.positiveDays=0;
-    for (const [key,daily] of this.reputationDaily || []) {
-      if (!key.startsWith(`${uid}:`) || daily.positive<=0 || scoreOf(daily)<=0) continue;
-      const dimension=key.split(':')[1];
-      if (profile[dimension]) profile[dimension].positiveDays++;
+    const profile={};
+    for (const [key,daily] of dailyRows) {
+      const [,dimension,day]=key.split(':');
+      const total=profile[dimension] ||= {score:0,successes:0,positiveDays:0};
+      const score=scoreOf(daily);
+      total.score+=dimension==='trust'?trustDecayFactor(day)*score:score;
+      total.successes+=successesOf(daily);
+      if (daily.positive>0 && score>0) total.positiveDays++;
     }
+    const storedRank=this.reputationProfiles?.get(uid)?.trust?.rank;
+    if (storedRank!=null) profile.trust={score:0,successes:0,positiveDays:0,...(profile.trust || {}),rank:storedRank};
     return floorTrustScore(profile);
+  };
+  Adapter.prototype.setStoredTrustRank = async function(userId, rank) {
+    this.reputationProfiles ||= new Map();
+    const uid=Number(userId);
+    const profile=this.reputationProfiles.get(uid) || {};
+    profile.trust={score:0,successes:0,...(profile.trust || {}),rank};
+    this.reputationProfiles.set(uid,profile);
   };
   Adapter.prototype.getTrustBasisProfile = async function(userId,{excludeScope=null}={}) {
     const days=new Map();
@@ -250,7 +263,7 @@ function installMemory(Adapter) {
       }
     }
     const trust={score:0,successes:0,positiveDays:0};
-    for (const row of days.values()) {const score=scoreOf(row);trust.score+=score;trust.successes+=successesOf(row);if (score>0) trust.positiveDays++;}
+    for (const [day,row] of days) {const score=scoreOf(row);trust.score+=trustDecayFactor(day)*score;trust.successes+=successesOf(row);if (score>0) trust.positiveDays++;}
     trust.score=Math.max(-100,trust.score);
     return {trust};
   };
@@ -318,10 +331,13 @@ function installMemory(Adapter) {
 function installPostgres(Adapter) {
   require('./reportReputation').installPostgres(Adapter);
   Adapter.prototype.getReputationProfiles = async function(ids) {
-    const { rows } = await this.pool.query('SELECT user_id,dimension,score,successes FROM reputation_profiles WHERE user_id=ANY($1::int[])', [ids]);
+    const { rows } = await this.pool.query(reputationProfileQuery('postgres', true), [ids]);
     const profiles = {};
     for (const row of rows) (profiles[Number(row.user_id)] ||= {})[row.dimension] = profileFromRows([row])[row.dimension];
     return profiles;
+  };
+  Adapter.prototype.setStoredTrustRank = async function(userId, rank) {
+    await this.pool.query('INSERT INTO trust_ranks(user_id,rank) VALUES($1,$2) ON CONFLICT(user_id) DO UPDATE SET rank=EXCLUDED.rank,updated_at=NOW()', [Number(userId), rank]);
   };
   Adapter.prototype.getReputationDisplayContext = async function(ids) {
     const [users, profiles] = await Promise.all([this.getUsersByIds(ids), this.getReputationProfiles(ids)]);
@@ -436,6 +452,9 @@ function installD1(Adapter) {
   Adapter.prototype.getReputationProfile = async function(userId,{excludeScope=null}={}) {
     const query=excludeScope===null?'':`?excludeScope=${encodeURIComponent(excludeScope)}`;
     return this._read(`/reputation/${Number(userId)}${query}`,{cacheSeconds:0});
+  };
+  Adapter.prototype.setStoredTrustRank = async function(userId, rank) {
+    return this._write('/reputation/stored-rank', { userId: Number(userId), rank });
   };
   Adapter.prototype.getTrustBasisProfile = async function(userId,{excludeScope=null}={}) {
     const query=excludeScope===null?'':`&excludeScope=${encodeURIComponent(excludeScope)}`;

@@ -16,6 +16,19 @@ const RAW_FLUSH_MS = 5000;
 const RAW_FLUSH_MAX_POSTS = 1000;
 const RAW_FLUSH_MAX_TOTAL = 5000;
 const rawPendingByDb = new WeakMap();
+// 生の表示回数の加算が終わったときに呼ぶ。閲覧での変化を購読中へ送るため。
+let rawFlushListener = null;
+function setRawImpressionsFlushedListener(listener) {
+	rawFlushListener = typeof listener === 'function' ? listener : null;
+}
+
+// 反応の配信に生の値を載せないための抜き出し。いいねでは生の値は変わらない。
+function withoutRawImpressionCount(metrics) {
+	if (!metrics || typeof metrics !== 'object') return metrics;
+	const copy = { ...metrics };
+	delete copy.impression_raw_count;
+	return copy;
+}
 
 function averageEngagementCount(view, reaction, detail) {
 	const average = ((Number(view) || 0) + (Number(reaction) || 0) + (Number(detail) || 0)) / 3;
@@ -110,6 +123,14 @@ async function flushRawImpressions(db) {
 		await db.addRawImpressions(ids, counts);
 	} catch (_) {
 		// 記録の失敗で表示を止めない。
+		return;
+	}
+	if (rawFlushListener) {
+		try {
+			await rawFlushListener(db, ids);
+		} catch (_) {
+			// 配信の失敗で記録を止めない。
+		}
 	}
 }
 
@@ -146,12 +167,39 @@ function recordRawImpressionsInBackground(db, targets) {
 	void recordRawImpressions(db, targets);
 }
 
+// post_metrics へ載せるインプレッション値。取得できない項目は省く。
+async function getImpressionMetrics(db, postId) {
+	const metrics = {};
+	try {
+		if (!db || typeof db.getImpressionCounts !== 'function') return metrics;
+		const counts = await db.getImpressionCounts(postId);
+		metrics.impression_count = averageEngagementCount(counts.view, counts.reaction, counts.detail);
+		metrics.impression_view_count = Math.max(0, Number(counts.view) || 0);
+		metrics.impression_reaction_count = Math.max(0, Number(counts.reaction) || 0);
+		metrics.impression_detail_count = Math.max(0, Number(counts.detail) || 0);
+		metrics.impression_raw_count = Math.max(0, Number(counts.raw) || 0);
+	} catch (_) {
+		return {};
+	}
+	try {
+		if (typeof db.getQuoteCount === 'function') {
+			metrics.quote_count = Math.max(0, Number(await db.getQuoteCount(postId)) || 0);
+		}
+	} catch (_) {
+		// 引用数は載せない。
+	}
+	return metrics;
+}
+
 module.exports = {
 	IMPRESSION_KINDS,
 	averageEngagementCount,
+	getImpressionMetrics,
 	recordPostImpressions,
 	recordPostImpressionsInBackground,
 	recordRawImpressions,
 	recordRawImpressionsInBackground,
 	flushRawImpressions,
+	setRawImpressionsFlushedListener,
+	withoutRawImpressionCount,
 };
