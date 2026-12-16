@@ -93,10 +93,14 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
         if (isGuest) {
             if (stage.visibility !== 'public' || !stage.allow_guest_join || guestStageId !== String(id)) fail(403, 'ゲスト参加は許可されていません。');
         } else {
-            if (stage.owner_id !== numericUserId && stage.visibility !== 'public') {
-                const allowed = stage.visibility === 'group'
-                    ? (prefetchedGroupIds?.has(String(stage.group_id)) || await isActiveGroupMember(db, stage.group_id, numericUserId))
-                    : (prefetchedJoinedSpaceIds?.has(String(id)) || Boolean(await db.getSpaceMember(id, numericUserId)));
+            // グループ限定ステージはホストも現行のグループ所属が要る。
+            // 禁止・脱退したホストのホスト権限はここで落とす。
+            if (stage.visibility === 'group') {
+                const allowed = prefetchedGroupIds?.has(String(stage.group_id))
+                    || await isActiveGroupMember(db, stage.group_id, numericUserId);
+                if (!allowed) fail(403, '参加権限がありません。');
+            } else if (stage.visibility !== 'public' && stage.owner_id !== numericUserId) {
+                const allowed = prefetchedJoinedSpaceIds?.has(String(id)) || Boolean(await db.getSpaceMember(id, numericUserId));
                 if (!allowed) fail(403, '参加権限がありません。');
             }
             if (stage.owner_id !== numericUserId) {

@@ -256,6 +256,11 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
     const newInviteIds = [];
     const updated = await req.app.locals.calls.updateStage(req.params.id, async (space, settings) => {
         if (Number(space.ownerId ?? space.owner_id) !== Number(req.user.id)) fail(403, 'ホストのみ操作できます。');
+        // グループ限定ステージはホストも現行のグループ所属が要る。
+        if (String(space.visibility || 'public') === 'group'
+            && !await isActiveGroupMember(db(req), space.groupId ?? space.group_id, req.user.id)) {
+            fail(403, '参加権限がありません。');
+        }
         // 退出中のホストは操作できない。再参加すれば従来どおり操作できる。
         if (settings.host_absent_since) fail(403, 'ホストが退出中のため操作できません。');
         if (req.body.status !== undefined) {

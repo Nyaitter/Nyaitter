@@ -196,3 +196,41 @@ test('131: 取得済みの元投稿を直列化へ渡すと再取得が省け、
   assert.deepEqual(stripImpressions(plain.wired.serialized), stripImpressions(plain.baseline.serialized));
   assert.equal(plain.wired.serialized[0].reposted_post?.content, 'original body 131');
 });
+
+test('132: 禁止・脱退したホストはグループ限定ステージのホスト権限を失い、ステージは残る', async () => {
+  const db = new InMemoryAdapter();
+  const { users, tokens } = await makeUsers(db, ['owner', 'host', 'member', 'host2']);
+  await makeGroup(db, users.owner, [users.host, users.member, users.host2]);
+  const { app, calls } = mountAll(db);
+  const { server, base } = await listen(app);
+  try {
+    const created = await call(base, 'POST', '/calls/stages', tokens.host, {
+      name: 'stage', visibility: 'group', group_id: GROUP_ID,
+    });
+    assert.equal(created.status, 201);
+    const stageId = created.body?.stage?.id;
+    const banned = await call(base, 'POST', `/groups/${GROUP_ID}/members/${users.host.id}/ban`, tokens.owner, {});
+    assert.equal(banned.status, 200);
+    const bannedGet = await call(base, 'GET', `/calls/stages/${stageId}`, tokens.host);
+    assert.equal(bannedGet.status, 403, '禁止されたホストは参加情報を開けない');
+    const bannedPatch = await call(base, 'PATCH', `/calls/stages/${stageId}`, tokens.host, { allow_guest_join: true });
+    assert.equal(bannedPatch.status, 403, '禁止されたホストは更新できない');
+    const memberGet = await call(base, 'GET', `/calls/stages/${stageId}`, tokens.member);
+    assert.equal(memberGet.status, 200, 'ステージ自体は残りメンバーは聴取できる');
+    assert.equal(memberGet.body.role, 'audience');
+    const ownerGet = await call(base, 'GET', `/calls/stages/${stageId}`, tokens.owner);
+    assert.equal(ownerGet.status, 200);
+    assert.equal(ownerGet.body.role, 'audience', 'オーナーはホストではない');
+
+    const created2 = await call(base, 'POST', '/calls/stages', tokens.host2, {
+      name: 'stage2', visibility: 'group', group_id: GROUP_ID,
+    });
+    assert.equal(created2.status, 201);
+    const stageId2 = created2.body?.stage?.id;
+    const left = await call(base, 'POST', `/groups/${GROUP_ID}/leave`, tokens.host2, {});
+    assert.equal(left.status, 200);
+    assert.equal((await call(base, 'GET', `/calls/stages/${stageId2}`, tokens.host2)).status, 403, '脱退したホストも参加情報を開けない');
+    assert.equal((await call(base, 'PATCH', `/calls/stages/${stageId2}`, tokens.host2, { allow_guest_join: true })).status, 403);
+    assert.equal((await call(base, 'GET', `/calls/stages/${stageId2}`, tokens.member)).status, 200, '脱退後もステージは残る');
+  } finally { server.close(); calls.dispose(); }
+});
