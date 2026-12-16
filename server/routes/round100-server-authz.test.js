@@ -284,3 +284,30 @@ test('133: ゲストの昇格は対象外になり、汚染された speaker_ids
     assert.deepEqual(stagePayload(await db.getSpaceById(space.id)).speaker_ids, []);
   } finally { svc.dispose(); }
 });
+
+test('134: スペースを抜けたスピーカーは speaker_ids から外れ、聴取はできるまま', async () => {
+  const db = new InMemoryAdapter();
+  const { users, tokens } = await makeUsers(db, ['owner', 'speaker', 'listener']);
+  const space = await db.createSpace({
+    ownerId: users.owner.id, name: 'stage', visibility: 'public',
+    stage_settings: JSON.stringify({ version: 1, status: 'live', speaker_ids: [users.speaker.id], allow_guest_join: false }),
+  });
+  await db.createSpaceMember({ spaceId: space.id, userId: users.speaker.id, role: 'member' });
+  await db.createSpaceMember({ spaceId: space.id, userId: users.listener.id, role: 'member' });
+  const { app, calls } = mountAll(db);
+  const { server, base } = await listen(app);
+  try {
+    const before = await call(base, 'GET', `/calls/stages/${space.id}`, tokens.speaker);
+    assert.equal(before.status, 200);
+    assert.equal(before.body.role, 'speaker');
+    const left = await call(base, 'POST', `/spaces/${space.id}/leave`, tokens.speaker, {});
+    assert.equal(left.status, 200);
+    assert.deepEqual((await stageSettings(db, space.id)).speaker_ids, []);
+    const after = await call(base, 'GET', `/calls/stages/${space.id}`, tokens.speaker);
+    assert.equal(after.status, 200, '公開ステージの聴取は塞がない');
+    assert.equal(after.body.role, 'audience');
+    // スピーカーでないメンバーの退出では speaker_ids は変わらない。
+    await call(base, 'POST', `/spaces/${space.id}/leave`, tokens.listener, {});
+    assert.deepEqual((await stageSettings(db, space.id)).speaker_ids, []);
+  } finally { server.close(); calls.dispose(); }
+});
