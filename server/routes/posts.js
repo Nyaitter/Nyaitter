@@ -16,6 +16,7 @@ const {
 	serializeReply,
 	serializePostsBatch,
 	serializePostsByIds,
+	fetchPostsByIds,
 } = require('../utils/serialize');
 const {
 	validateAttachmentReferences,
@@ -211,17 +212,21 @@ function getViewerNgWords(req) {
 }
 
 // 軽量なメトリクスAPIは投稿本体を返さないため、可視性検証だけを行う。
-async function getViewablePosts(db, postIds, viewerId = null, knownViewer = null) {
+// 呼び出し側で用意した可視性コンテキストと投稿一覧があれば使い回す。
+async function getViewablePosts(db, postIds, viewerId = null, knownViewer = null, knownVisibilityContext = null, knownPostsById = null) {
 	const uniqueIds = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
 	if (uniqueIds.length === 0) return [];
-	const posts = await db.getPostsByIds(uniqueIds);
-	const visibilityContext = await createPostVisibilityContext(
-		db,
-		posts,
-		viewerId,
-		null,
-		knownViewer,
-	);
+	const posts = knownPostsById
+		? uniqueIds.map((id) => knownPostsById.get(id)).filter(Boolean)
+		: await db.getPostsByIds(uniqueIds);
+	const visibilityContext = knownVisibilityContext
+		|| await createPostVisibilityContext(
+			db,
+			posts,
+			viewerId,
+			null,
+			knownViewer,
+		);
 	const viewable = await filterViewablePosts(db, posts, viewerId, visibilityContext);
 	const viewableById = new Map(viewable.map((post) => [Number(post.id), post]));
 	return uniqueIds.map((id) => viewableById.get(id)).filter(Boolean);
@@ -1446,10 +1451,19 @@ router.post({
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
+			// 投稿本体を一度だけ取得し、可視性コンテキストを全チャンクで使い回す。
+			// チャンクごとに作り直すと、閲覧者・関係・所属の取得が繰り返される。
+			const postsById = new Map(
+				(await fetchPostsByIds(db, postIds)).map((post) => [Number(post.id), post]),
+			);
+			const orderedPosts = postIds.map((id) => postsById.get(Number(id))).filter(Boolean);
+			const sharedVisibilityContext = orderedPosts.length > 0
+				? await createPostVisibilityContext(db, orderedPosts, currentUserId, null, knownViewer)
+				: null;
 			// 上限内の ID は全件処理する。取得は区切って進める。
 			const chunks = [];
-			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
-				chunks.push(postIds.slice(offset, offset + config.limits.postBatchSize));
+			for (let offset = 0; offset < orderedPosts.length; offset += config.limits.postBatchSize) {
+				chunks.push(orderedPosts.slice(offset, offset + config.limits.postBatchSize));
 			}
 			const chunkResults = new Array(chunks.length);
 			let nextChunk = 0;
@@ -1457,12 +1471,13 @@ router.post({
 				while (nextChunk < chunks.length) {
 					const index = nextChunk;
 					nextChunk += 1;
-					chunkResults[index] = await serializePostsByIds(
+					chunkResults[index] = await serializePostsBatch(
 						db,
 						chunks[index],
 						currentUserId,
 						getPublicUrl(req),
 						knownViewer,
+						sharedVisibilityContext,
 					);
 				}
 			}));
@@ -1490,6 +1505,14 @@ router.post({
 	try {
 			const currentUserId = req.user ? req.user.id : null;
 			const knownViewer = req.user?.visibilityUser || null;
+			// 投稿本体を一度だけ取得し、可視性コンテキストを全チャンクで使い回す。
+			const postsById = new Map(
+				(await fetchPostsByIds(db, postIds)).map((post) => [Number(post.id), post]),
+			);
+			const orderedPosts = postIds.map((id) => postsById.get(Number(id))).filter(Boolean);
+			const sharedVisibilityContext = orderedPosts.length > 0
+				? await createPostVisibilityContext(db, orderedPosts, currentUserId, null, knownViewer)
+				: null;
 			// 上限内の ID は全件処理する。取得は区切って並行に進め、並びは保つ。
 			const chunks = [];
 			for (let offset = 0; offset < postIds.length; offset += config.limits.postBatchSize) {
@@ -1506,6 +1529,8 @@ router.post({
 						chunks[index],
 						currentUserId,
 						knownViewer,
+						sharedVisibilityContext,
+						postsById,
 					);
 				}
 			}));
