@@ -52,6 +52,7 @@ const {
 	recordPostImpressions,
 	recordPostImpressionsInBackground,
 	recordRawImpressionsInBackground,
+	withoutRawImpressionCount,
 } = require('../services/ImpressionService');
 const path = require('path');
 const fs = require('fs');
@@ -715,9 +716,10 @@ function publishPostMetricsEvent(req, postId, metrics) {
 }
 
 // インプレッション平均つきで送る。反応の記録が済んでから読むこと。
+// 生の値は反応では変わらないため、配信には載せない。
 async function publishPostMetricsWithImpressions(req, db, postId, metrics) {
 	const impressions = await getImpressionMetrics(db, postId);
-	publishPostMetricsEvent(req, postId, { ...metrics, ...impressions });
+	publishPostMetricsEvent(req, postId, { ...metrics, ...withoutRawImpressionCount(impressions) });
 	return impressions;
 }
 
@@ -2427,7 +2429,7 @@ router.post({
 			repostCount: newRepostCount,
 			...impressionCountPatch(impressions),
 		});
-		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...impressions });
+		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...withoutRawImpressionCount(impressions) });
 		res.status(201).json({
 			success: true,
 			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),

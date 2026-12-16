@@ -16,6 +16,19 @@ const RAW_FLUSH_MS = 5000;
 const RAW_FLUSH_MAX_POSTS = 1000;
 const RAW_FLUSH_MAX_TOTAL = 5000;
 const rawPendingByDb = new WeakMap();
+// 生の表示回数の加算が終わったときに呼ぶ。閲覧での変化を購読中へ送るため。
+let rawFlushListener = null;
+function setRawImpressionsFlushedListener(listener) {
+	rawFlushListener = typeof listener === 'function' ? listener : null;
+}
+
+// 反応の配信に生の値を載せないための抜き出し。いいねでは生の値は変わらない。
+function withoutRawImpressionCount(metrics) {
+	if (!metrics || typeof metrics !== 'object') return metrics;
+	const copy = { ...metrics };
+	delete copy.impression_raw_count;
+	return copy;
+}
 
 function averageEngagementCount(view, reaction, detail) {
 	const average = ((Number(view) || 0) + (Number(reaction) || 0) + (Number(detail) || 0)) / 3;
@@ -110,6 +123,14 @@ async function flushRawImpressions(db) {
 		await db.addRawImpressions(ids, counts);
 	} catch (_) {
 		// 記録の失敗で表示を止めない。
+		return;
+	}
+	if (rawFlushListener) {
+		try {
+			await rawFlushListener(db, ids);
+		} catch (_) {
+			// 配信の失敗で記録を止めない。
+		}
 	}
 }
 
@@ -179,4 +200,6 @@ module.exports = {
 	recordRawImpressions,
 	recordRawImpressionsInBackground,
 	flushRawImpressions,
+	setRawImpressionsFlushedListener,
+	withoutRawImpressionCount,
 };

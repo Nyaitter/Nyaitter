@@ -32,6 +32,7 @@ const {
 const {
   getImpressionMetrics,
   recordPostImpressions,
+  withoutRawImpressionCount,
 } = require('./ImpressionService');
 const {
   resolvePostingUserWithOrigin,
@@ -227,7 +228,7 @@ async function syncParentPostMetrics(context, post) {
             ? { impression_raw_count: impressions.impression_raw_count }
             : {}),
         });
-        context.realtime?.publishPostMetrics?.(targetId, { [key]: count, ...impressions });
+        context.realtime?.publishPostMetrics?.(targetId, { [key]: count, ...withoutRawImpressionCount(impressions) });
       }
       return;
     }
