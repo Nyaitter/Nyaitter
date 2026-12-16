@@ -1,7 +1,9 @@
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
+import hashtagSearchUtil from '../../../server/utils/hashtagSearch.js';
 const { extractViewContent, EXTRACTION_VERSION } = viewContentUtil;
+const { isHashtagQuery, searchHashtagsInRows } = hashtagSearchUtil;
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
@@ -5806,6 +5808,49 @@ export default {
 				}
 
 				return json(trendsList);
+			}
+
+			if (method === 'GET' && pathname === '/posts/hashtags/search') {
+				const query = isHashtagQuery(String(url.searchParams.get('q') || ''));
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 10), 20));
+				const viewerId = Number(url.searchParams.get('viewerId') || 0);
+				if (!query) return json({ hashtags: [] });
+				// Postgres の searchHashtags と同じ窓・同じ除外条件。
+				// ブロック関係のある著者の投稿は数えない。
+				const blockClauses = viewerId > 0 ? `
+				   AND NOT EXISTS (
+					 SELECT 1 FROM users vu, json_each(vu.block)
+					 WHERE vu.id = ? AND (json_each.value = posts.user_id OR json_each.value = CAST(posts.user_id AS TEXT))
+				   )
+				   AND NOT EXISTS (
+					 SELECT 1 FROM users au, json_each(au.block)
+					 WHERE au.id = posts.user_id AND (json_each.value = ? OR json_each.value = CAST(? AS TEXT))
+				   )` : '';
+				const params = viewerId > 0 ? [viewerId, viewerId, String(viewerId)] : [];
+				const { results } = await db.prepare(
+					`SELECT user_id,
+						CASE WHEN view_content IS NOT NULL AND view_content <> ''
+						THEN view_content ELSE content END AS body,
+						(view_content IS NULL OR view_content = '') AS needs_extract
+					 FROM posts
+					 WHERE group_id IS NULL
+					   AND COALESCE(lock, 0) = 0
+					   AND COALESCE(mask, 0) = 0
+					   AND scheduled_at IS NULL
+					   AND NOT EXISTS (
+						 SELECT 1 FROM users
+						 WHERE users.id = posts.user_id
+						   AND (COALESCE(users.shadow, 0) != 0
+							 OR COALESCE(CASE WHEN json_valid(users.settings) THEN json_extract(users.settings, '$.lock') END, 0) NOT IN (0, 'false'))
+					   )${blockClauses}
+					   AND created_at >= datetime('now', '-30 days')
+					 ORDER BY created_at DESC LIMIT 2000`
+				).bind(...params).all();
+				const hashtags = searchHashtagsInRows((results || []).map((row) => ({
+					userId: row.user_id || 'anonymous',
+					content: row.needs_extract ? extractViewContent(row.body || '') : row.body,
+				})), query, limit);
+				return json({ hashtags });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/posts\/count$/)) {

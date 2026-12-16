@@ -9096,9 +9096,26 @@ class PostgresAdapter extends DatabaseAdapter {
 		})), limit, options);
 	}
 
-	async searchHashtags(prefix, limit = 10) {
+	async searchHashtags(prefix, limit = 10, viewerId = null) {
 		const query = isHashtagQuery(prefix);
 		if (!query) return [];
+		const viewer = Number(viewerId);
+		const hasViewer = Number.isInteger(viewer) && viewer > 0;
+		// ブロック関係のある著者の投稿は数えない。閲覧者が著者をブロック、
+		// 著者が閲覧者をブロック、どちらも対象。
+		const blockConditions = hasViewer ? `
+		   AND NOT EXISTS (
+			 SELECT 1 FROM users viewer_user
+			 WHERE viewer_user.id = $1
+			   AND (viewer_user."block" @> jsonb_build_array(posts.user_id)
+				 OR viewer_user."block" @> jsonb_build_array(posts.user_id::text))
+		   )
+		   AND NOT EXISTS (
+			 SELECT 1 FROM users author_user
+			 WHERE author_user.id = posts.user_id
+			   AND (author_user."block" @> $2::jsonb
+				 OR author_user."block" @> $3::jsonb)
+		   )` : '';
 		const { rows } = await this.pool.query(
 			`SELECT user_id,
 				CASE WHEN view_content IS NOT NULL AND view_content <> ''
@@ -9114,10 +9131,11 @@ class PostgresAdapter extends DatabaseAdapter {
 				 WHERE users.id = posts.user_id
 				   AND (COALESCE(users.shadow, false)
 					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
-			   )
+			   )${blockConditions}
 			   AND created_at >= NOW() - INTERVAL '30 days'
 			 ORDER BY created_at DESC
 			 LIMIT 2000`,
+			hasViewer ? [viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)])] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',

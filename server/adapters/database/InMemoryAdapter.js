@@ -7095,7 +7095,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return buildTrendingTags(rows, limit, options);
 	}
 
-	async searchHashtags(prefix, limit = 10) {
+	async searchHashtags(prefix, limit = 10, viewerId = null) {
 		const query = isHashtagQuery(prefix);
 		if (!query) return [];
 		const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
@@ -7107,8 +7107,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
 			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
-			const author = this.users.get(Number(post.userId ?? post.user_id));
+			const authorId = Number(post.userId ?? post.user_id);
+			const author = this.users.get(authorId);
 			if (author?.shadow || author?.settings?.lock) continue;
+			// ブロック関係のある著者の投稿は数えない。
+			if (viewerId != null) {
+				const viewer = this.users.get(Number(viewerId));
+				if (normalizeBlockList(viewer?.block, viewer?.id).includes(authorId)
+					|| normalizeBlockList(author?.block, author?.id).includes(Number(viewerId))) continue;
+			}
 			const createdAtTime = new Date(post.createdAt || post.created_at || 0).getTime();
 			if (createdAtTime && createdAtTime < thirtyDaysAgo) continue;
 			rows.push({

@@ -378,3 +378,26 @@ test('141: 鍵アカウントの関係一覧はフォロワーと本人だけに
     assert.equal(openRes.body.followers.length, 1);
   } finally { server.close(); calls.dispose(); }
 });
+
+test('142: ハッシュタグ検索はブロック関係のある著者の投稿を数えない', async () => {
+  const db = new InMemoryAdapter();
+  const { users, tokens } = await makeUsers(db, ['authorA', 'viewerB']);
+  await db.createPost({ userId: users.authorA.id, content: 'hello #zzqtag7x world' });
+  const { app, calls } = mountAll(db);
+  const { server, base } = await listen(app);
+  try {
+    const before = await call(base, 'GET', '/posts/hashtags/search?q=zzqtag', tokens.viewerB);
+    assert.equal(before.status, 200);
+    assert.deepEqual(before.body.hashtags, [{ tag_name: '#zzqtag7x', occurrence_count: 1 }]);
+    await db.toggleBlock(users.viewerB.id, users.authorA.id);
+    const afterBlock = await call(base, 'GET', '/posts/hashtags/search?q=zzqtag', tokens.viewerB);
+    assert.deepEqual(afterBlock.body.hashtags, [], '閲覧者が著者をブロックしたら出ない');
+    await db.toggleBlock(users.viewerB.id, users.authorA.id);
+    await db.toggleBlock(users.authorA.id, users.viewerB.id);
+    const afterBlockedBy = await call(base, 'GET', '/posts/hashtags/search?q=zzqtag', tokens.viewerB);
+    assert.deepEqual(afterBlockedBy.body.hashtags, [], '著者が閲覧者をブロックしても出ない');
+    // ゲストにはブロック関係がないので従来どおり出る。
+    const guest = await call(base, 'GET', '/posts/hashtags/search?q=zzqtag', null);
+    assert.equal(guest.body.hashtags.length, 1);
+  } finally { server.close(); calls.dispose(); }
+});

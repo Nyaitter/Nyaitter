@@ -2781,12 +2781,13 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(res) ? res : [];
 	}
 
-	async searchHashtags(prefix, limit = 10) {
+	async searchHashtags(prefix, limit = 10, viewerId = null) {
 		const query = isHashtagQuery(prefix);
 		if (!query) return [];
 		const res = await this._read(this._query('/posts/hashtags/search', {
 			q: query,
 			limit: this._limit(limit, 10, 20),
+			viewerId: viewerId == null ? 0 : Number(viewerId),
 		}), { cacheSeconds: 0 });
 		const hashtags = Array.isArray(res?.hashtags) ? res.hashtags : [];
 		return hashtags

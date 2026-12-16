@@ -1424,7 +1424,7 @@ router.get({
 	}
 
 	try {
-		const hashtags = await db.searchHashtags(query, limit);
+		const hashtags = await db.searchHashtags(query, limit, req.user?.id ?? null);
 		res.json({ hashtags });
 	} catch (err) {
 		console.error('[posts] hashtags-search error:', err);

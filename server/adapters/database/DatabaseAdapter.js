@@ -1016,7 +1016,7 @@ class DatabaseAdapter {
 		throw new Error('getTrendingHashtags() must be implemented');
 	}
 
-	async searchHashtags(prefix, limit = 10) {
+	async searchHashtags(prefix, limit = 10, viewerId = null) {
 		throw new Error('searchHashtags() must be implemented');
 	}
 
