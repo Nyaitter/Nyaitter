@@ -1,3 +1,7 @@
+'use strict';
+
+const { extractViewContent } = require('./viewContent');
+
 function invalid(message) {
     const error = new Error(message);
     error.statusCode = 400;
@@ -87,7 +91,8 @@ async function resolvePostSearchQuery(db, query) {
 
 function matchesPostSearch(post, search) {
     const content = String(post.content || '').toLowerCase();
-    const view = String(post.viewContent ?? post.view_content ?? '').toLowerCase();
+    // 表示本文が無い行は表示側と同じく本体から導く。単純検索と同じ扱い。
+    const view = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
     let tags = post.tags;
     if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch { tags = []; } }
     tags = Array.isArray(tags) ? tags.map(tag => String(tag).toLowerCase()) : [];

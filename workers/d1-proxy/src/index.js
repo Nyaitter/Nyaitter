@@ -4398,7 +4398,7 @@ export default {
 			if (method === 'GET' && pathname === '/posts/extraction/stale') {
 				const version = Math.max(0, Math.trunc(Number(url.searchParams.get('version'))) || 0);
 				const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 100));
-				const { results } = await db.prepare('SELECT id FROM posts WHERE extraction_version < ? ORDER BY id ASC LIMIT ?').bind(version, limit).all();
+				const { results } = await db.prepare('SELECT id FROM posts WHERE extraction_version < ? OR view_content IS NULL ORDER BY id ASC LIMIT ?').bind(version, limit).all();
 				return json((results || []).map((row) => Number(row.id)));
 			}
 			if (method === 'GET' && pathname === '/posts/scheduled/due') {

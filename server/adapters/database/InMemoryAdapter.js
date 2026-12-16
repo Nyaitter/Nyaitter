@@ -3885,7 +3885,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const version = Math.max(0, Math.trunc(Number(currentVersion)) || 0);
 		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
 		return [...this.posts.values()]
-			.filter((post) => (Math.max(0, Math.trunc(Number(post.extractionVersion ?? post.extraction_version)) || 0)) < version)
+			.filter((post) => (Math.max(0, Math.trunc(Number(post.extractionVersion ?? post.extraction_version)) || 0)) < version
+				|| (post.viewContent == null && post.view_content == null))
 			.map((post) => Number(post.id))
 			.sort((a, b) => a - b)
 			.slice(0, safeLimit);

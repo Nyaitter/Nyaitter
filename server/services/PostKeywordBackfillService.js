@@ -15,8 +15,11 @@ function extractionVersionOf(post) {
 }
 
 // 未生成か、検索・抽出の定義の版が古いポストが付け直しの対象。
+// 表示本文が無い行も対象にする。064 移行で版だけが付いた旧行が
+// 検索から漏れたまま補填されないのを防ぐ。
 function needsExtraction(post) {
   if (!post) return false;
+  if (post.viewContent == null && post.view_content == null) return true;
   if (post.tagsGeneratedAt == null && post.tags_generated_at == null) return true;
   return extractionVersionOf(post) < EXTRACTION_VERSION;
 }
