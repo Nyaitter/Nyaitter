@@ -2,7 +2,7 @@
 
 // 第81ラウンドC: プロトコル相対URLへのオープンリダイレクト、期限切れ
 // セッションの記憶済みアカウントキャッシュ残留、インポスター切替済み
-// セッションによる永続資格情報の発行とアカウント削除を防ぐ。
+// セッションによる連携許可とアカウント削除を防ぐ。
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
@@ -92,34 +92,39 @@ test('期限切れセッションは記憶済みアカウントのキャッシ�
   assert.deepEqual(after, []);
 });
 
-test('インポスター切替済みセッションではBotトークンと連携許可を作れない', async (t) => {
+test('インポスター切替済みセッションでもBotトークンを発行・一覧・削除できる', async (t) => {
   const ctx = await setup(t);
   const headers = {
     authorization: `Bearer ${ctx.imposterSession.token}`,
     'content-type': 'application/json',
   };
   const mint = await fetch(`${ctx.base}/auth/bot-tokens`, {
-    method: 'POST', headers, body: JSON.stringify({ name: 'editor-minted' }),
+    method: 'POST', headers, body: JSON.stringify({ name: 'imposter-minted' }),
   });
-  assert.equal(mint.status, 403);
+  assert.equal(mint.status, 200);
+  const minted = await mint.json();
+  assert.ok(minted.token);
 
   const list = await fetch(`${ctx.base}/auth/bot-tokens`, { headers });
   assert.equal(list.status, 200);
-  assert.deepEqual((await list.json()).tokens, []);
+  assert.deepEqual((await list.json()).tokens.map((token) => token.tokenId), [minted.tokenId]);
 
+  const removed = await fetch(`${ctx.base}/auth/bot-tokens/${minted.tokenId}`, {
+    method: 'DELETE', headers,
+  });
+  assert.equal(removed.status, 200);
+});
+
+test('インポスター切替済みセッションでは連携許可を承認できない', async (t) => {
+  const ctx = await setup(t);
+  const headers = {
+    authorization: `Bearer ${ctx.imposterSession.token}`,
+    'content-type': 'application/json',
+  };
   const approve = await fetch(`${ctx.base}/nyaitter-auth/approve`, {
     method: 'POST', headers, body: JSON.stringify({ request_id: 'missing' }),
   });
   assert.equal(approve.status, 403);
-
-  // 実アカウントのセッションでは従来どおり発行できる。
-  const ok = await fetch(`${ctx.base}/auth/bot-tokens`, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${ctx.parentSession.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ name: 'parent-minted' }),
-  });
-  assert.equal(ok.status, 200);
-  assert.ok((await ok.json()).token);
 });
 
 test('インポスター切替済みセッションではアカウントを削除できない', async (t) => {
