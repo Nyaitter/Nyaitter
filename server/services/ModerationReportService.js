@@ -1103,6 +1103,12 @@ class ModerationReportService {
       if (!updated) throw new Error('ポストの公開範囲を変更できませんでした');
       require('../utils/TimelineCacheManager').updatePost(updated);
       require('../utils/serialize').invalidateImmutablePostCache(postId);
+      // 見られなくなった投稿の購読を見直し、変更イベントの配信を止める。
+      try {
+        await this.realtime?.revalidatePostSubscriptions?.(postId, this.db, updated);
+      } catch (error) {
+        console.warn('[moderation] post subscription revalidation failed:', error.message);
+      }
       applied.maskPost = normalizedActions.maskPost;
       applied.makePrivate = normalizedActions.makePrivate;
     }

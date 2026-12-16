@@ -433,3 +433,62 @@ test('143: ゲストの詳細閲覧の繰り返しは生の表示回数を水増
     assert.equal(activity3.body.impressions.raw, 2);
   } finally { server.close(); calls.dispose(); }
 });
+
+test('144: 運営処分・対象年齢付与・鍵付き親への返信で購読が見直される', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const reporter = await db.createUser({ name: 'reporter' });
+  const admin = await db.createUser({ name: 'admin', admin: true });
+  const post = await db.createPost({ userId: author.id, content: 'hello 144' });
+  const manager = new ConnectionManager();
+  const socket = fakeSocket();
+  manager.register(viewer.id, socket);
+  manager.setPostSubscriptions(viewer.id, socket, [post.id]);
+  const { ModerationReportService } = require('../services/ModerationReportService');
+  const { AutoModerationService } = require('../services/AutoModerationService');
+  const modService = new ModerationReportService({ dbAdapter: db, realtime: manager });
+  manager.publishPostMetrics(post.id, { like_count: 1 });
+  assert.equal(sentOfType(socket, 'post_metrics').length, 1);
+  const report = await modService.createReport({
+    reporterUserId: reporter.id, targetKind: 'post', targetId: post.id, description: '問題のあるポストです',
+  });
+  await modService.resolveReport({
+    reportId: report.id, adminId: admin.id, actions: { makePrivate: true },
+  });
+  manager.publishPostMetrics(post.id, { like_count: 2 });
+  manager.publishPostUpdated(post.id);
+  assert.equal(sentOfType(socket, 'post_metrics').length, 1, 'makePrivate 後の変更イベントは届かない');
+  assert.equal(sentOfType(socket, 'post_updated').length, 0);
+
+  // 対象年齢付与: 若年閲覧者は見られなくなり、未検証閲覧者はクッション付きで見られるまま。
+  const post2 = await db.createPost({ userId: author.id, content: 'hello 144b' });
+  const young = await db.createUser({ name: 'young' });
+  await db.updateUserAgeEstimate(young.id, { ageEstimate: 15 });
+  const socketYoung = fakeSocket();
+  manager.register(young.id, socketYoung);
+  manager.setPostSubscriptions(young.id, socketYoung, [post2.id]);
+  const socket2 = fakeSocket();
+  manager.register(viewer.id, socket2);
+  manager.setPostSubscriptions(viewer.id, socket2, [post2.id]);
+  const autoService = new AutoModerationService({
+    dbAdapter: db, storageAdapter: {}, realtime: manager,
+    moderationConfig: { mode: 'v2', enabled: true, ageRatingActions: true },
+  });
+  manager.publishPostMetrics(post2.id, { like_count: 1 });
+  assert.equal(await autoService._applyAgeRating(post2, { ageRating: 18, reason: 'Sexual content: explicit depiction' }), true);
+  manager.publishPostMetrics(post2.id, { like_count: 2 });
+  assert.equal(sentOfType(socketYoung, 'post_metrics').length, 1, '若年閲覧者には年齢付与後の変更イベントは届かない');
+  assert.equal(sentOfType(socket2, 'post_metrics').length, 2, '未検証閲覧者はクッション付きで見られるため購読が残る');
+  autoService.stop();
+
+  // 鍵付きの親ポストの購読者へ返信イベントは届かない。
+  const parent = await db.createPost({ userId: author.id, content: 'parent 144' });
+  const socket3 = fakeSocket();
+  manager.register(viewer.id, socket3);
+  manager.setPostSubscriptions(viewer.id, socket3, [parent.id]);
+  await db.updatePost(parent.id, { lock: true });
+  const reply = await db.createPost({ userId: author.id, content: 'reply 144', replyTo: parent.id });
+  assert.equal(await manager.publishPostReply(parent.id, reply, db), 0);
+  assert.equal(sentOfType(socket3, 'post_reply').length, 0);
+});

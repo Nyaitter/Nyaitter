@@ -1034,6 +1034,15 @@ class ConnectionManager {
     const authorId = Number(replyPost?.userId ?? replyPost?.user_id ?? replyPost?.userid);
     if (!Number.isInteger(normalizedParentId) || normalizedParentId < 1) return 0;
     if (!Number.isInteger(replyId) || replyId < 1) return 0;
+    // 親が見られなくなっていたら先に購読を見直す。鍵・グループの
+    // 変更が返信の配信に反映される。
+    if (dbAdapter) {
+      try {
+        await this.revalidatePostSubscriptions(normalizedParentId, dbAdapter);
+      } catch (error) {
+        console.warn('[realtime] post subscription revalidation failed:', error.message);
+      }
+    }
     const excludedUserIds = await this._excludedRecipientIds(
       dbAdapter,
       authorId,
