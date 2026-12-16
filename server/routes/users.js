@@ -10,6 +10,8 @@ const {
 	updateUserBriefCache,
 	serializePublicProfile,
 	serializePostsByIds,
+	serializePostsBatch,
+	fetchPostsByIds,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
@@ -1727,15 +1729,27 @@ router.get({
 				exhausted = true;
 				break;
 			}
-			const serialized = await serializePostsByIds(
-				db,
-				ids,
-				currentUserId,
-				getPublicUrl(req),
-				knownViewer,
-				visibilityContextOut.context,
-				{ visibilityContextOut },
+			// 可視性で落ちる投稿の分まで直列化しないよう、窓の投稿を先に可視性で絞る。
+			// 直列化と同じ判定を使うため、返す投稿は変わらない。
+			const windowPostsById = new Map(
+				(await fetchPostsByIds(db, ids)).map((post) => [Number(post.id), post]),
 			);
+			const orderedWindowPosts = ids.map((id) => windowPostsById.get(id)).filter(Boolean);
+			visibilityContextOut.context = visibilityContextOut.context
+				? await extendPostVisibilityContext(db, visibilityContextOut.context, orderedWindowPosts, currentUserId, null, knownViewer)
+				: await createPostVisibilityContext(db, orderedWindowPosts, currentUserId, null, knownViewer);
+			const viewableWindowPosts = await filterViewablePosts(db, orderedWindowPosts, currentUserId, visibilityContextOut.context);
+			const serialized = viewableWindowPosts.length > 0
+				? await serializePostsBatch(
+					db,
+					viewableWindowPosts,
+					currentUserId,
+					getPublicUrl(req),
+					knownViewer,
+					visibilityContextOut.context,
+					{ visibilityContextOut },
+				)
+				: [];
 			for (const post of serialized) {
 				if (post.scheduledAt ?? post.scheduled_at) continue;
 				if (skipRemaining > 0) {

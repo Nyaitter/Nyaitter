@@ -1597,4 +1597,5 @@ module.exports = {
 	serializeReply,
 	serializePostsBatch,
 	serializePostsByIds,
+	fetchPostsByIds,
 };
