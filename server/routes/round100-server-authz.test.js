@@ -342,3 +342,39 @@ test('138: グループ限定ステージにグループ非メンバーを招待
     assert.equal(publicCreate.status, 201);
   } finally { server.close(); calls.dispose(); }
 });
+
+test('141: 鍵アカウントの関係一覧はフォロワーと本人だけに見え、鍵が公開設定より優先する', async () => {
+  const db = new InMemoryAdapter();
+  const locked = await db.createUser({ name: 'locked', settings: { lock: true, show_follow: true, show_follower: true } });
+  const follower = await db.createUser({ name: 'follower' });
+  const other = await db.createUser({ name: 'other' });
+  const nonFollower = await db.createUser({ name: 'nonfollower' });
+  await db.toggleFollow(follower.id, locked.id);
+  await db.toggleFollow(locked.id, follower.id);
+  await db.toggleFollow(locked.id, other.id);
+  const followerToken = await tokenFor(db, follower.id);
+  const nonFollowerToken = await tokenFor(db, nonFollower.id);
+  const lockedToken = await tokenFor(db, locked.id);
+  const { app, calls } = mountAll(db);
+  const { server, base } = await listen(app);
+  try {
+    for (const section of ['followers', 'following', 'friends']) {
+      assert.equal((await call(base, 'GET', `/users/${locked.id}/${section}`, nonFollowerToken)).status, 403, `非フォロワーの ${section} は見えない`);
+      assert.equal((await call(base, 'GET', `/users/${locked.id}/${section}`, null)).status, 403, `ゲストの ${section} は見えない`);
+      assert.equal((await call(base, 'GET', `/users/${locked.id}/${section}`, lockedToken)).status, 200, `本人の ${section} は見える`);
+    }
+    const followerFollowers = await call(base, 'GET', `/users/${locked.id}/followers`, followerToken);
+    assert.equal(followerFollowers.status, 200);
+    assert.equal(followerFollowers.body.followers.length, 1);
+    const followerFollowing = await call(base, 'GET', `/users/${locked.id}/following`, followerToken);
+    assert.equal(followerFollowing.body.following.length, 2);
+    const followerFriends = await call(base, 'GET', `/users/${locked.id}/friends`, followerToken);
+    assert.equal(followerFriends.body.friends.length, 1);
+    // 鍵でないアカウントは変わらない。
+    const open = await db.createUser({ name: 'open', settings: { show_follow: true } });
+    await db.toggleFollow(follower.id, open.id);
+    const openRes = await call(base, 'GET', `/users/${open.id}/followers`, nonFollowerToken);
+    assert.equal(openRes.status, 200);
+    assert.equal(openRes.body.followers.length, 1);
+  } finally { server.close(); calls.dispose(); }
+});

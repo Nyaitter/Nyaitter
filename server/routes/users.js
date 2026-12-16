@@ -458,6 +458,15 @@ function sendPrivateProfileSection(res, section) {
 	});
 }
 
+// 鍵アカウントの関係一覧はフォロワーと本人のみ。鍵が show_* より優先する。
+async function isLockedRelationshipListVisible(db, target, viewerId) {
+	if (viewerId != null && Number(viewerId) === Number(target?.id)) return true;
+	if (!target?.settings?.lock) return true;
+	if (viewerId == null) return false;
+	const { followingIds } = await getFollowRelationshipSnapshot(db, viewerId, [target.id]);
+	return followingIds.has(Number(target.id));
+}
+
 // 既定アイコンはクライアント側の素材のため、API の相対パスではなく
 // フロントの公開 URL で返す。API の配信元には置いていない。
 function redirectToDefaultIcon(req, res) {
@@ -1550,6 +1559,7 @@ router.get({
 		const target = await db.getUserById(userId);
 		if (!target) return res.status(404).json({ error: 'User not found' });
 		if (!isProfileSectionVisible(target, req.user?.id ?? null, 'followers', req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, 'followers');
+		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) return sendPrivateProfileSection(res, 'followers');
 		const result = await db.getFollowers(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
@@ -1591,6 +1601,7 @@ router.get({
 		const target = await db.getUserById(userId);
 		if (!target) return res.status(404).json({ error: 'User not found' });
 		if (!isProfileSectionVisible(target, req.user?.id ?? null, 'following', req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, 'following');
+		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) return sendPrivateProfileSection(res, 'following');
 		const result = await db.getFollowing(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
@@ -1635,6 +1646,7 @@ router.get({
 		const viewer = req.user?.visibilityUser || req.user;
 		if (!isProfileSectionVisible(target, viewerId, 'following', viewer)
 			|| !isProfileSectionVisible(target, viewerId, 'followers', viewer)) return sendPrivateProfileSection(res, 'friends');
+		if (!await isLockedRelationshipListVisible(db, target, viewerId)) return sendPrivateProfileSection(res, 'friends');
 		const result = await db.getFriends(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
