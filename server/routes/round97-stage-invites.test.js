@@ -95,12 +95,18 @@ test('候補75: グループ禁止ユーザーはステージ作成の招待対�
   assert.equal(speakerRes.status, 403, speakerRes.text);
 });
 
-test('候補75: グループ非メンバーへの招待は禁止判定で弾かない', async (t) => {
+// 138（第100ラウンド）で、グループ限定ステージの招待・スピーカーは
+// 現行のグループ所属が要るようになった。非メンバーの招待は禁止判定
+// ではなく所属確認で弾く。旧仕様（201）を固定していた候補75の
+// テストは、138の仕様へ更新する。
+test('候補75/138: グループ非メンバーへの招待は所属確認で弾く', async (t) => {
   const ctx = await setup();
   t.after(() => { ctx.server.close(); ctx.app.locals.calls.dispose(); });
   const ownerToken = await ctx.tokenFor(ctx.owner.id);
   const res = await createGroupStage(ctx, ownerToken, { invite_ids: [ctx.stranger.id, ctx.plain.id] });
-  assert.equal(res.status, 201, res.text);
+  assert.equal(res.status, 403, res.text);
+  const speakerRes = await createGroupStage(ctx, ownerToken, { speaker_ids: [ctx.stranger.id] });
+  assert.equal(speakerRes.status, 403, speakerRes.text);
 });
 
 test('候補75: 公開ステージではグループ禁止は招待を弾かない', async (t) => {
