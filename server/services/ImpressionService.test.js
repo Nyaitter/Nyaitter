@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+	getImpressionMetrics,
 	recordPostImpressions,
 	recordRawImpressions,
 	flushRawImpressions,
@@ -55,4 +56,26 @@ test('生の表示回数は短時間分をまとめて件数付きで加算す�
 	assert.equal(calls.length, 0);
 	await flushRawImpressions(db);
 	assert.deepEqual(calls, [[[910004, 910005], [2, 1]]]);
+});
+
+test('getImpressionMetrics は平均と内訳と引用数を返す', async () => {
+	const db = {
+		getImpressionCounts: async () => ({ view: 5, reaction: 3, detail: 2, raw: 12 }),
+		getQuoteCount: async () => 1,
+	};
+	assert.deepEqual(await getImpressionMetrics(db, 910001), {
+		impression_count: 3.33,
+		impression_view_count: 5,
+		impression_reaction_count: 3,
+		impression_detail_count: 2,
+		impression_raw_count: 12,
+		quote_count: 1,
+	});
+});
+
+test('getImpressionMetrics は取得できない項目を省く', async () => {
+	const db = {
+		getImpressionCounts: async () => { throw new Error('down'); },
+	};
+	assert.deepEqual(await getImpressionMetrics(db, 910001), {});
 });

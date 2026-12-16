@@ -9,6 +9,7 @@ const PAYLOAD_COUNT_KEYS = [
 	'star_count', 'starCount',
 	'repost_count', 'repostCount',
 	'reply_count', 'replyCount',
+	'impression_count',
 ];
 
 /**

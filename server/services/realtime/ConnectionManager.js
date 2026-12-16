@@ -994,6 +994,14 @@ class ConnectionManager {
       const value = Number(metrics[key]);
       if (Number.isFinite(value)) payload[key] = Math.max(0, Math.trunc(value));
     }
+    const impression = Number(metrics.impression_count);
+    if (Number.isFinite(impression)) {
+      payload.impression_count = Math.round(Math.max(0, impression) * 100) / 100;
+    }
+    for (const key of ['impression_view_count', 'impression_reaction_count', 'impression_detail_count', 'impression_raw_count', 'quote_count']) {
+      const value = Number(metrics[key]);
+      if (Number.isFinite(value)) payload[key] = Math.max(0, Math.trunc(value));
+    }
     if (Object.keys(payload).length <= 2) return 0;
     return this._sendToPostSubscribers(normalizedPostId, payload);
   }

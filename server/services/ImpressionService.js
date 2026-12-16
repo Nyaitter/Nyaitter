@@ -146,9 +146,34 @@ function recordRawImpressionsInBackground(db, targets) {
 	void recordRawImpressions(db, targets);
 }
 
+// post_metrics へ載せるインプレッション値。取得できない項目は省く。
+async function getImpressionMetrics(db, postId) {
+	const metrics = {};
+	try {
+		if (!db || typeof db.getImpressionCounts !== 'function') return metrics;
+		const counts = await db.getImpressionCounts(postId);
+		metrics.impression_count = averageEngagementCount(counts.view, counts.reaction, counts.detail);
+		metrics.impression_view_count = Math.max(0, Number(counts.view) || 0);
+		metrics.impression_reaction_count = Math.max(0, Number(counts.reaction) || 0);
+		metrics.impression_detail_count = Math.max(0, Number(counts.detail) || 0);
+		metrics.impression_raw_count = Math.max(0, Number(counts.raw) || 0);
+	} catch (_) {
+		return {};
+	}
+	try {
+		if (typeof db.getQuoteCount === 'function') {
+			metrics.quote_count = Math.max(0, Number(await db.getQuoteCount(postId)) || 0);
+		}
+	} catch (_) {
+		// 引用数は載せない。
+	}
+	return metrics;
+}
+
 module.exports = {
 	IMPRESSION_KINDS,
 	averageEngagementCount,
+	getImpressionMetrics,
 	recordPostImpressions,
 	recordPostImpressionsInBackground,
 	recordRawImpressions,

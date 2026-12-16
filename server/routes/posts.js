@@ -48,6 +48,8 @@ const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { distributeTimelineInBackground } = require('../services/CommunityNoteService');
 const {
 	averageEngagementCount,
+	getImpressionMetrics,
+	recordPostImpressions,
 	recordPostImpressionsInBackground,
 	recordRawImpressionsInBackground,
 } = require('../services/ImpressionService');
@@ -710,6 +712,19 @@ function publishPostMetricsEvent(req, postId, metrics) {
 	} catch (error) {
 		console.warn('[posts] metrics realtime delivery failed:', error.message);
 	}
+}
+
+// インプレッション平均つきで送る。反応の記録が済んでから読むこと。
+async function publishPostMetricsWithImpressions(req, db, postId, metrics) {
+	const impressions = await getImpressionMetrics(db, postId);
+	publishPostMetricsEvent(req, postId, { ...metrics, ...impressions });
+	return impressions;
+}
+
+function impressionCountPatch(impressions) {
+	return impressions.impression_count !== undefined
+		? { impression_count: impressions.impression_count }
+		: {};
 }
 
 function createPostActionContext(req) {
@@ -1958,10 +1973,10 @@ router.post({
 				const freshPost = await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser);
 				if (!freshPost) return null;
 				const result = await postService.toggleLike(userId, postId);
-				publishPostMetricsEvent(req, postId, { like_count: result.count });
 				if (result.liked) {
-					recordPostImpressionsInBackground(db, userId, 'reaction', [freshPost]);
+					await recordPostImpressions(db, userId, 'reaction', [freshPost]);
 				}
+				await publishPostMetricsWithImpressions(req, db, postId, { like_count: result.count });
 				if (result.liked && freshPost.userId !== userId) {
 					await createNotificationIfAllowed(db, {
 						userId: freshPost.userId,
@@ -1974,14 +1989,15 @@ router.post({
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, liked: !currentlyLiked, count: Math.max(0, count + (currentlyLiked ? -1 : 1)), updated_likes: null });
 		}
 		const result = await postService.toggleLike(userId, postId);
-		publishPostMetricsEvent(req, postId, { like_count: result.count });
+		if (result.liked) {
+			await recordPostImpressions(db, userId, 'reaction', [post]);
+		}
+		const impressions = await publishPostMetricsWithImpressions(req, db, postId, { like_count: result.count });
 		timelineCacheManager.updatePostMetrics(postId, {
 			like_count: result.count,
 			likeCount: result.count,
+			...impressionCountPatch(impressions),
 		});
-		if (result.liked) {
-			recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
-		}
 
 		if (result.liked) {
 			if (post.userId !== userId) {
@@ -2049,23 +2065,24 @@ router.post({
 				const freshPost = await getViewablePostForReaction(db, postId, userId, req.user?.visibilityUser);
 				if (!freshPost) return null;
 				const result = await postService.toggleStar(userId, postId);
-				publishPostMetricsEvent(req, postId, { star_count: result.count });
 				if (result.starred) {
-					recordPostImpressionsInBackground(db, userId, 'reaction', [freshPost]);
+					await recordPostImpressions(db, userId, 'reaction', [freshPost]);
 				}
+				await publishPostMetricsWithImpressions(req, db, postId, { star_count: result.count });
 				return result;
 			}, req.trustPolicy);
 			return res.status(202).json({ success: true, queued: true, action_id: actionId, starred: !currentlyStarred, count: Math.max(0, count + (currentlyStarred ? -1 : 1)), updated_stars: null });
 		}
 		const result = await postService.toggleStar(userId, postId);
-		publishPostMetricsEvent(req, postId, { star_count: result.count });
+		if (result.starred) {
+			await recordPostImpressions(db, userId, 'reaction', [post]);
+		}
+		const impressions = await publishPostMetricsWithImpressions(req, db, postId, { star_count: result.count });
 		timelineCacheManager.updatePostMetrics(postId, {
 			star_count: result.count,
 			starCount: result.count,
+			...impressionCountPatch(impressions),
 		});
-		if (result.starred) {
-			recordPostImpressionsInBackground(db, userId, 'reaction', [post]);
-		}
 
 		res.json({
 			success: true,
@@ -2400,14 +2417,16 @@ router.post({
 			...original,
 			lock: isPrivatePost(original, originalAuthor),
 		});
-		recordPostImpressionsInBackground(db, userId, 'reaction', [original]);
+		await recordPostImpressions(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost, knownViewer);
 		const newRepostCount = repostCountBefore + 1;
+		const impressions = await getImpressionMetrics(db, postId);
 		timelineCacheManager.updatePostMetrics(postId, {
 			repost_count: newRepostCount,
 			repostCount: newRepostCount,
+			...impressionCountPatch(impressions),
 		});
-		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount });
+		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...impressions });
 		res.status(201).json({
 			success: true,
 			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),
