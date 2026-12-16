@@ -64,9 +64,15 @@ async function getDiscoverablePostPage({
 	// 候補は表示件数に余裕分と番兵を足した分だけ取得し、非公開・ブロック等で
 	// 足りない場合だけ次のチャンクを追加取得する。余裕分が指定されない経路と
 	// 深いオフセットでは、チャンク上限の中で届くよう従来の2倍を保つ。
-	const candidateLimit = candidateSlack != null && normalizedOffset <= normalizedLimit * 4
+	let candidateLimit = candidateSlack != null && normalizedOffset <= normalizedLimit * 4
 		? Math.min(100, normalizedLimit + 1 + Math.max(0, Number(candidateSlack) || 0))
 		: Math.min(100, normalizedLimit * 2 + 1);
+	// おすすめは要求する件数から採点窓の広さが決まるため、窓を広げると
+	// 採点対象そのものが変わる。余裕分が指定される経路（タイムライン・検索）は
+	// 候補が作成日時の固定順で返るため、窓を広げても先頭からの延長にしかならず、
+	// 返す順序は変わらない。表示に落ちる分が多いチャンクの後だけ窓を広げる。
+	const allowChunkGrowth = candidateSlack != null;
+	let growNextChunk = false;
 	let candidateOffset = 0;
 	let candidateBeforeId = decodedCursor ? null : normalizedBeforeId;
 	let candidateCursor = decodedCursor;
@@ -84,6 +90,10 @@ async function getDiscoverablePostPage({
 
 	while (chunkAttempts < MAX_CHUNK_ATTEMPTS) {
 		chunkAttempts += 1;
+		if (growNextChunk) {
+			candidateLimit = Math.min(100, candidateLimit * 2);
+			growNextChunk = false;
+		}
 		const candidatePage = await fetchCandidatePage({
 			limit: candidateLimit,
 			offset: candidateOffset,
@@ -107,6 +117,7 @@ async function getDiscoverablePostPage({
 				: candidateOffset + (candidateIds.length > 0 ? candidateIds.length : candidateLimit);
 
 		if (candidateIds.length === 0) {
+			if (allowChunkGrowth) growNextChunk = true;
 			if (!candidatePage?.has_more) break;
 			if (candidateCursor) {
 				const nextCursor = typeof candidatePage?.next_cursor === 'string'
@@ -170,6 +181,7 @@ async function getDiscoverablePostPage({
 			{ ngWords, includeJoinedGroups, prefetchedPosts },
 		);
 
+		const collectedBeforeChunk = collectedPosts.length;
 		for (const post of discoverablePosts) {
 			if (visibleOffset < normalizedOffset) {
 				visibleOffset += 1;
@@ -186,6 +198,14 @@ async function getDiscoverablePostPage({
 
 		// チャンク内に表示できるポストがなくなった場合、has_moreがあれば次チャンクから取得を継続
 		if (!candidatePage?.has_more) break;
+
+		// 表示に落ちる分が多いチャンクの後は、次の窓を広げて往復を減らす。
+		// 収穫が候補の半分に満たないか、集めた件数が増えなかった場合だけ広げる。
+		if (allowChunkGrowth
+			&& (discoverablePosts.length * 2 < candidateIds.length
+				|| collectedPosts.length === collectedBeforeChunk)) {
+			growNextChunk = true;
+		}
 
 		if (candidateCursor) {
 			const nextCursor = typeof candidatePage?.next_cursor === 'string'
