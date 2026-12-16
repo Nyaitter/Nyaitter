@@ -36,6 +36,7 @@ const {
 } = require('../utils/postVisibility');
 const {
 	getDiscoverablePostPage,
+	RESUME_CURSOR_PREFIX,
 } = require('../services/PostDiscoveryQueryService');
 const {
 	createNotificationIfAllowed,
@@ -72,7 +73,7 @@ const router = api.createRouter({
 const { createRateLimiter } = require('../middleware/rateLimit');
 const postWriteLimiter = createRateLimiter(config.rateLimit.postWrite);
 const { createKeyedLock } = require('../utils/keyedLock');
-const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
+const { encodeSignedCursor, decodeSignedCursor, decodeOpaqueCursor } = require('../utils/signedCursor');
 // 固定投稿は1件だけ表示されるため、ピン操作をユーザー単位で直列化し、
 // 同時操作で表示されないピンが積み上がらないようにする。
 const runPinUpdateSerialized = createKeyedLock();
@@ -343,6 +344,7 @@ async function getThreadReplyPostIds(db, postId, limit, offset) {
 
 const REPLY_PAGE_CURSOR_PREFIX = 'prep1.';
 const THREAD_PAGE_CURSOR_PREFIX = 'pthr1.';
+const RELATED_CURSOR_PREFIX = 'rel1.';
 const REPLY_PAGE_MAX_WINDOWS = 20;
 
 function encodeReplyPageCursor(prefix, state) {
@@ -359,6 +361,33 @@ function decodeReplyPageCursor(prefix, rawCursor) {
 		skipRemaining: Math.max(0, Number(parsed.s) || 0),
 		order: typeof parsed.r === 'string' && parsed.r ? parsed.r : null,
 	};
+}
+
+// 関連一覧の再開位置はスコア×3・作成日時・IDの三つ組。共通層が返す
+// カーソルは投稿カーソルか、塊上限での再開用トークンのどちらか。
+function decodeRelatedCursor(rawCursor) {
+	const parsed = decodeSignedCursor(RELATED_CURSOR_PREFIX, rawCursor);
+	if (!parsed) return null;
+	const score = Number(parsed.s);
+	const id = Number(parsed.i);
+	if (!Number.isInteger(score) || score < 0 || !Number.isInteger(id) || id <= 0) return null;
+	const time = new Date(parsed.c).getTime();
+	if (Number.isNaN(time)) return null;
+	return { s: score, c: new Date(time).toISOString(), i: id };
+}
+
+function encodeRelatedCursor(serviceCursor) {
+	if (!serviceCursor) return null;
+	const opaque = decodeOpaqueCursor(RESUME_CURSOR_PREFIX, serviceCursor);
+	if (opaque) {
+		if (!Number.isInteger(opaque.p) || !Number.isInteger(opaque.i) || opaque.i <= 0) return null;
+		const time = new Date(opaque.c).getTime();
+		if (Number.isNaN(time)) return null;
+		return encodeSignedCursor(RELATED_CURSOR_PREFIX, { s: opaque.p, c: new Date(time).toISOString(), i: opaque.i });
+	}
+	const post = decodePostCursor(serviceCursor);
+	if (!post || !Number.isInteger(post.position)) return null;
+	return encodeSignedCursor(RELATED_CURSOR_PREFIX, { s: post.position, c: post.createdAt, i: post.id });
 }
 
 // 返信一覧は表示可能な返信を基準にページングする。取得窓を順に辿り、
@@ -1582,23 +1611,43 @@ router.get({
 			const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 			const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 			const resumed = rawCursor ? decodeReplyPageCursor(THREAD_PAGE_CURSOR_PREFIX, rawCursor) : null;
+			// order を指定すると、一覧の先頭ページも同じ並び順・カーソルで返す。
+			// 返信窓は枝組み立て用に深さ優先のまま残し、先頭ページと重なる
+			// 投稿は replies から除いて二重に送らない。
+			const listOrder = req.query.order == null
+				? null
+				: (['popular', 'related'].includes(req.query.order) ? req.query.order : 'latest');
+			const listLimit = Math.min(Math.max(parseInt(req.query.list_limit, 10) || 20, 1), 100);
 			const rootPromise = db.getPostById(postId);
 			const ancestorsPromise = typeof db.getPostAncestors === 'function'
 				? db.getPostAncestors(postId, 50).catch(() => null)
 				: Promise.resolve(null);
-			const replyPage = await collectVisibleReplyPage({
-				db,
-				viewerId: currentUserId,
-				knownViewer,
-				limit,
-				startOffset: resumed ? resumed.offset : 0,
-				startSkipInWindow: resumed ? resumed.skipInWindow : 0,
-				skipRemaining: resumed ? resumed.skipRemaining : offset,
-				fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset }) => {
-					const windowPage = await getThreadReplyPostIds(db, postId, chunkLimit, chunkOffset);
-					return { ids: windowPage?.ids || [], has_more: Boolean(windowPage?.has_more) };
-				},
-			});
+			const listPagePromise = listOrder
+				? collectVisibleReplyPage({
+					db,
+					viewerId: currentUserId,
+					knownViewer,
+					limit: listLimit,
+					fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
+						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder }),
+				})
+				: Promise.resolve(null);
+			const [replyPage, listPage] = await Promise.all([
+				collectVisibleReplyPage({
+					db,
+					viewerId: currentUserId,
+					knownViewer,
+					limit,
+					startOffset: resumed ? resumed.offset : 0,
+					startSkipInWindow: resumed ? resumed.skipInWindow : 0,
+					skipRemaining: resumed ? resumed.skipRemaining : offset,
+					fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset }) => {
+						const windowPage = await getThreadReplyPostIds(db, postId, chunkLimit, chunkOffset);
+						return { ids: windowPage?.ids || [], has_more: Boolean(windowPage?.has_more) };
+					},
+				}),
+				listPagePromise,
+			]);
 			const root = await rootPromise;
 			const orderedReplyPosts = replyPage.posts;
 			const replyNextCursor = replyPage.has_more && replyPage.resume
@@ -1606,6 +1655,16 @@ router.get({
 					o: replyPage.resume.offset,
 					n: replyPage.resume.skipInWindow,
 					s: replyPage.resume.skipRemaining,
+				})
+				: null;
+			const listPostIds = new Set((listPage?.posts || []).map((post) => Number(post.id)));
+			const listNextCursor = listPage?.has_more && listPage?.resume
+				? encodeReplyPageCursor(REPLY_PAGE_CURSOR_PREFIX, {
+					c: listPage.resume.cursor,
+					o: listPage.resume.offset,
+					n: listPage.resume.skipInWindow,
+					s: listPage.resume.skipRemaining,
+					r: listOrder,
 				})
 				: null;
 
@@ -1698,7 +1757,10 @@ router.get({
 			}
 		}
 
-		const postsToSerialize = [...ancestorPosts, root, ...orderedReplyPosts];
+		const postsToSerialize = [...new Map(
+			[...ancestorPosts, root, ...orderedReplyPosts, ...(listPage?.posts || [])]
+				.map((post) => [Number(post.id), post]),
+		).values()];
 		const serializedPosts = await serializePostsBatch(
 			db,
 			postsToSerialize,
@@ -1715,6 +1777,10 @@ router.get({
 			.filter(Boolean);
 		const mainPost = serializedById.get(Number(root.id)) || null;
 		const serializedReplies = orderedReplyPosts
+			.filter((post) => !listPostIds.has(Number(post.id)))
+			.map((post) => serializedById.get(Number(post.id)))
+			.filter(Boolean);
+		const serializedListPage = (listPage?.posts || [])
 			.map((post) => serializedById.get(Number(post.id)))
 			.filter(Boolean);
 
@@ -1726,6 +1792,15 @@ router.get({
 			post: mainPost,
 			ancestors: serializedAncestors,
 			replies: serializedReplies,
+			...(listPage ? {
+				list_page: {
+					posts: serializedListPage,
+					has_more: listPage.has_more,
+					next_cursor: listNextCursor,
+					order: listOrder,
+					limit: listLimit,
+				},
+			} : {}),
 			has_more: replyPage.has_more,
 			next_cursor: replyNextCursor,
 			offset,
@@ -1942,17 +2017,33 @@ router.get({
 		}
 		const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
 		const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+		const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+		const relatedCursor = rawCursor ? decodeRelatedCursor(rawCursor) : null;
+		if (rawCursor && !relatedCursor) {
+			return res.status(400).json({ error: 'Invalid cursor' });
+		}
+		// カーソル付きか先頭ページはキーセットで進み、途中からの
+		// offset 指定だけが従来の位置指定になる。
+		const keysetMode = Boolean(relatedCursor) || offset === 0;
 		const page = await getDiscoverablePostPage({
 			db,
 			viewerId: currentUserId,
 			knownViewer,
 			limit,
 			offset,
+			cursor: relatedCursor
+				? encodePostCursor({ created_at: relatedCursor.c, id: relatedCursor.i }, relatedCursor.s)
+				: null,
+			keyset: keysetMode,
 			ngWords: getViewerNgWords(req),
-			fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset }) => db.getRelatedPostIds({
+			fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset, cursor: candidateCursor, cursorCreatedAt, cursorId }) => db.getRelatedPostIds({
 				postId,
 				limit: candidateLimit,
 				offset: candidateOffset,
+				cursor: candidateCursor,
+				cursorCreatedAt,
+				cursorId,
+				keyset: keysetMode,
 			}),
 		});
 		const posts = await serializePostsBatch(
@@ -1967,6 +2058,7 @@ router.get({
 		res.json({
 			posts,
 			has_more: page.has_more,
+			next_cursor: page.has_more ? encodeRelatedCursor(page.next_cursor) : null,
 			offset,
 			limit,
 		});

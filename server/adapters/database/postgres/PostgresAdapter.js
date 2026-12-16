@@ -7599,12 +7599,22 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+	async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
 		const normalizedPostId = Number(postId);
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const normalizedOffset = Math.max(0, Number(offset) || 0);
 		const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
 		if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+		const decodedCursor = typeof cursor === 'string' && cursor.trim()
+			? decodePostCursor(cursor.trim())
+			: null;
+		const cursorScore = Number.isInteger(decodedCursor?.position) ? decodedCursor.position : null;
+		const cursorTime = cursorScore != null ? new Date(decodedCursor.createdAt).getTime() : NaN;
+		const cursorId = cursorScore != null && !Number.isNaN(cursorTime)
+			&& Number.isInteger(decodedCursor.id) && decodedCursor.id > 0
+			? decodedCursor.id
+			: null;
+		const keysetMode = keyset === true || cursorId != null;
 
 		const { rows: targetRows } = await this.pool.query(
 			'SELECT tags, genres, reply_to FROM posts WHERE id = $1 LIMIT 1',
@@ -7630,7 +7640,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 証明できない場合は候補を GIN インデックスで絞る従来の取得へ戻る。
 		let rows = null;
 		const want = normalizedOffset + normalizedLimit + 1;
-		if (want <= 16384 && await this._relatedScanReady()) {
+		if (!keysetMode && want <= 16384 && await this._relatedScanReady()) {
 			const maxBonus = targetTags.length * 4 + targetGenreIds.length * 2;
 			const sumSql = '((COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)))';
 			const bucketSql = `(${sumSql} / 100)`;
@@ -7743,7 +7753,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 		}
 		if (!rows) {
-			const values = [normalizedPostId, targetTags, normalizedLimit + 1, normalizedOffset, genreProbes];
+			const hasKeysetCursor = keysetMode && cursorId != null;
+			const values = hasKeysetCursor
+				? [normalizedPostId, targetTags, normalizedLimit + 1, 0, genreProbes,
+					cursorScore, new Date(cursorTime).toISOString(), cursorId]
+				: [normalizedPostId, targetTags, normalizedLimit + 1, keysetMode ? 0 : normalizedOffset, genreProbes];
 			// スコアは候補を絞る段階で計算し、タグとジャンルの本体は
 			// 候補の保持へ持ち込まない。候補の実体化は、順序走査で
 			// 全件にタグ判定を掛ける計画へ化けないために残す。
@@ -7768,7 +7782,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					)
 				  )
 			)
-			SELECT c.id
+			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}
 			FROM candidates c
 			WHERE c.repost_to IS NULL
 			   OR (
@@ -7785,12 +7799,31 @@ class PostgresAdapter extends DatabaseAdapter {
 					SELECT 1 FROM up WHERE up.id = $1
 				)
 			   )
+			${hasKeysetCursor ? 'AND (c.related_score, c.created_at, c.id) < ($6, $7, $8)' : ''}
 			ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
 			LIMIT $3 OFFSET $4`,
 				values,
 			));
 		}
 		const pageRows = rows.slice(0, normalizedLimit);
+		if (keysetMode) {
+			const tiers = {};
+			for (const row of pageRows) tiers[Number(row.id)] = Number(row.related_score);
+			const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+			return {
+				ids: pageRows.map((row) => Number(row.id)),
+				has_more: rows.length > normalizedLimit,
+				next_cursor: rows.length > normalizedLimit && lastRow
+					? (encodePostCursor(
+						{ id: Number(lastRow.id), created_at: lastRow.created_at },
+						Number(lastRow.related_score),
+					) || null)
+					: null,
+				next_offset: null,
+				use_offset_pagination: false,
+				tiers,
+			};
+		}
 		return {
 			ids: pageRows.map((row) => Number(row.id)),
 			has_more: rows.length > normalizedLimit,

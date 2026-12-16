@@ -5109,6 +5109,13 @@ export default {
 					const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 30), 1), 100);
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
 					const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: offset, use_offset_pagination: true };
+					const relatedCursor = decodePostCursor(url.searchParams.get('cursor'));
+					const cursorScore = Number.isInteger(relatedCursor?.position) ? relatedCursor.position : null;
+					const cursorTime = cursorScore != null ? new Date(relatedCursor.createdAt).getTime() : NaN;
+					const cursorId = cursorScore != null && !Number.isNaN(cursorTime)
+						&& Number.isInteger(relatedCursor.id) && relatedCursor.id > 0
+						? relatedCursor.id
+						: null;
 					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(relatedPostId).first();
 					if (!targetRow) return json(emptyPage);
 					const targetTags = normalizePostTags(targetRow.tags);
@@ -5116,6 +5123,10 @@ export default {
 					if (targetTags.length === 0 && targetGenreIds.length === 0) return json(emptyPage);
 					const targetTagsJson = JSON.stringify(targetTags);
 					const targetGenreIdsJson = JSON.stringify(targetGenreIds);
+					const keysetSql = cursorId != null ? 'WHERE (score3, created_at, id) < (?, ?, ?)' : '';
+					const keysetBinds = cursorId != null
+						? [cursorScore, new Date(cursorTime).toISOString(), cursorId]
+						: [];
 					// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
 					const { results } = await db.prepare(
 						`WITH RECURSIVE thread_ids(id) AS (
@@ -5133,34 +5144,45 @@ export default {
 							UNION
 							SELECT id FROM ancestor_ids
 						)
-						SELECT p.id,
-							(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
-							(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres
-						FROM posts p
-						WHERE p.reply_to IS NULL
-						  AND p.id NOT IN (SELECT id FROM excluded_ids)
-						  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
-						  AND (
-							EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
-							OR (
-								json_array_length(?) = 0
-								AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
+						SELECT id, created_at, score3 FROM (
+							SELECT id, created_at, ((shared_tags * 2 + shared_genres) * 6 + impression_sum) AS score3 FROM (
+								SELECT p.id,
+									strftime('%Y-%m-%dT%H:%M:%fZ', p.created_at) AS created_at,
+									(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
+									(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres,
+									(COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) AS impression_sum
+								FROM posts p
+								WHERE p.reply_to IS NULL
+								  AND p.id NOT IN (SELECT id FROM excluded_ids)
+								  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+								  AND (
+									EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
+									OR (
+										json_array_length(?) = 0
+										AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
+									)
+								  )
 							)
-						  )
-						ORDER BY ((shared_tags * 2 + shared_genres) * 2
-							+ (p.impression_view_count + p.impression_reaction_count + p.impression_detail_count) / 3.0) DESC,
-							p.created_at DESC, p.id DESC
+						)
+						${keysetSql}
+						ORDER BY score3 DESC, created_at DESC, id DESC
 						LIMIT ? OFFSET ?`
-					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, limit + 1, offset).all();
+					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, ...keysetBinds, limit + 1, offset).all();
 					const rows = results || [];
 					const pageRows = rows.slice(0, limit);
 					const ids = pageRows.map((row) => Number(row.id));
+					const tiers = {};
+					for (const row of pageRows) tiers[Number(row.id)] = Number(row.score3);
+					const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
 					return json({
 						ids,
 						has_more: rows.length > limit,
-						next_cursor: null,
+						next_cursor: rows.length > limit && lastRow
+							? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }, Number(lastRow.score3))
+							: null,
 						next_offset: offset + ids.length,
 						use_offset_pagination: true,
+						tiers,
 					});
 				}
 

@@ -2671,18 +2671,39 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
-	async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+	async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
 		const normalizedPostId = Number(postId);
 		const normalizedLimit = this._limit(limit, 30);
 		const normalizedOffset = this._offset(offset);
 		const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: normalizedOffset, use_offset_pagination: true };
 		if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
+		const decodedCursor = typeof cursor === 'string' && cursor.trim()
+			? decodePostCursor(cursor.trim())
+			: null;
+		const keysetMode = keyset === true || (decodedCursor != null && Number.isInteger(decodedCursor.position));
 		const page = await this._read(this._query(`/posts/${normalizedPostId}/related`, {
 			limit: normalizedLimit,
-			offset: normalizedOffset,
+			offset: keysetMode ? 0 : normalizedOffset,
+			cursor: decodedCursor ? encodePostCursor(decodedCursor) : null,
 		}), { cacheSeconds: 0 });
 		if (!page) return emptyPage;
 		const ids = (Array.isArray(page.ids) ? page.ids : []).map(Number).filter(Number.isSafeInteger);
+		if (keysetMode) {
+			const tiers = {};
+			if (page.tiers && typeof page.tiers === 'object') {
+				for (const [id, tier] of Object.entries(page.tiers)) {
+					if (Number.isInteger(Number(tier))) tiers[Number(id)] = Number(tier);
+				}
+			}
+			return {
+				ids,
+				has_more: page.has_more === true,
+				next_cursor: typeof page.next_cursor === 'string' ? page.next_cursor : null,
+				next_offset: null,
+				use_offset_pagination: false,
+				tiers,
+			};
+		}
 		return {
 			ids,
 			has_more: page.has_more === true,

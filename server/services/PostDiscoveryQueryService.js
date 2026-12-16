@@ -25,6 +25,7 @@ const MAX_CHUNK_ATTEMPTS = 20;
  * は、この共通層で一貫して適用する。
  * `offset` は可視な投稿に対するオフセットなので、非表示候補や
  * 表示可能ポストが0件のチャンクをまたいで必要件数に達するまでアダプターへ追加問い合わせを行う。
+ * `keyset` が真のときは、候補取得元が返すカーソルで次の塊へ進む。
  */
 async function getDiscoverablePostPage({
 	db,
@@ -39,6 +40,7 @@ async function getDiscoverablePostPage({
 	order = 'latest',
 	candidateSlack = null,
 	fetchCandidatePage,
+	keyset = false,
 }) {
 	if (typeof fetchCandidatePage !== 'function') {
 		throw new Error('fetchCandidatePage is required');
@@ -119,6 +121,14 @@ async function getDiscoverablePostPage({
 		if (candidateIds.length === 0) {
 			if (allowChunkGrowth) growNextChunk = true;
 			if (!candidatePage?.has_more) break;
+			if (keyset) {
+				const adapterCursor = typeof candidatePage?.next_cursor === 'string'
+					? decodePostCursor(candidatePage.next_cursor)
+					: null;
+				if (!adapterCursor) break;
+				candidateCursor = adapterCursor;
+				continue;
+			}
 			if (candidateCursor) {
 				const nextCursor = typeof candidatePage?.next_cursor === 'string'
 					? decodePostCursor(candidatePage.next_cursor)
@@ -207,7 +217,13 @@ async function getDiscoverablePostPage({
 			growNextChunk = true;
 		}
 
-		if (candidateCursor) {
+		if (keyset) {
+			const adapterCursor = typeof candidatePage?.next_cursor === 'string'
+				? decodePostCursor(candidatePage.next_cursor)
+				: null;
+			if (!adapterCursor) break;
+			candidateCursor = adapterCursor;
+		} else if (candidateCursor) {
 			const nextCursor = typeof candidatePage?.next_cursor === 'string'
 				? decodePostCursor(candidatePage.next_cursor)
 				: null;
@@ -269,4 +285,5 @@ async function getDiscoverablePostPage({
 
 module.exports = {
 	getDiscoverablePostPage,
+	RESUME_CURSOR_PREFIX,
 };

@@ -6587,7 +6587,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 		
-			async getRelatedPostIds({ postId, limit = 30, offset = 0 } = {}) {
+			async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
 			const normalizedPostId = Number(postId);
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -6595,6 +6595,18 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (!Number.isSafeInteger(normalizedPostId) || normalizedPostId <= 0) return emptyPage;
 			const target = this.posts.get(normalizedPostId);
 			if (!target) return emptyPage;
+			const decodedCursor = typeof cursor === 'string' && cursor.trim()
+				? decodePostCursor(cursor.trim())
+				: null;
+			const cursorScore = Number.isInteger(decodedCursor?.position) ? decodedCursor.position : null;
+			const cursorTime = cursorScore != null
+				? new Date(decodedCursor.createdAt).getTime()
+				: NaN;
+			const cursorId = cursorScore != null && !Number.isNaN(cursorTime)
+				&& Number.isInteger(decodedCursor.id) && decodedCursor.id > 0
+				? decodedCursor.id
+				: null;
+			const keysetMode = keyset === true || cursorId != null;
 			const tagSetOf = (post) => new Set((Array.isArray(post?.tags) ? post.tags : [])
 				.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
 				.filter((tag) => tag.length > 0 && tag.length <= 48));
@@ -6642,15 +6654,37 @@ class InMemoryAdapter extends DatabaseAdapter {
 				for (const genreId of genreIdSetOf(post)) if (targetGenreIds.has(genreId)) sharedGenres += 1;
 				if (sharedTags === 0 && !(targetTags.size === 0 && sharedGenres > 0)) continue;
 				const counts = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
-				const engagement = (counts.view + counts.reaction + counts.detail) / 3;
 				scored.push({
 					id,
-					// 関係性と平均関与ユーザー数のバランスで並べる。
-					score: (sharedTags * 2 + sharedGenres) * 2 + engagement,
+					// 関係性と関与数の合計を3倍した整数で並べる。浮動小数にしない。
+					score3: (sharedTags * 2 + sharedGenres) * 6 + counts.view + counts.reaction + counts.detail,
 					createdAt: new Date(post.createdAt || post.created_at || 0).getTime(),
 				});
 			}
-			scored.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || b.id - a.id);
+			scored.sort((a, b) => b.score3 - a.score3 || b.createdAt - a.createdAt || b.id - a.id);
+			if (keysetMode) {
+				const afterCursor = cursorId == null
+					? scored
+					: scored.filter((entry) => entry.score3 < cursorScore
+						|| (entry.score3 === cursorScore
+							&& (entry.createdAt < cursorTime
+								|| (entry.createdAt === cursorTime && entry.id < cursorId))));
+				const window = afterCursor.slice(0, normalizedLimit + 1);
+				const page = window.slice(0, normalizedLimit);
+				const lastEntry = page.length > 0 ? page[page.length - 1] : null;
+				const tiers = {};
+				for (const entry of page) tiers[entry.id] = entry.score3;
+				return {
+					ids: page.map((entry) => entry.id),
+					has_more: window.length > normalizedLimit,
+					next_cursor: window.length > normalizedLimit && lastEntry
+						? (encodePostCursor({ id: lastEntry.id, createdAt: lastEntry.createdAt }, lastEntry.score3) || null)
+						: null,
+					next_offset: null,
+					use_offset_pagination: false,
+					tiers,
+				};
+			}
 			const page = scored.slice(normalizedOffset, normalizedOffset + normalizedLimit);
 			return {
 				ids: page.map((entry) => entry.id),
