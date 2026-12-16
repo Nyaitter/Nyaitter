@@ -370,9 +370,10 @@ async function collectVisibleReplyPage({
 	startSkipInWindow = 0,
 	skipRemaining: initialSkipRemaining = 0,
 }) {
-	const chunkSize = initialSkipRemaining > limit
-		? Math.min(100, Math.max(limit * 2 + 1, 1))
-		: Math.min(100, Math.max(limit + 1 + Math.ceil(limit / 4), 1));
+	// 返信の窓は広めに取る。可視性で落ちる分が多い投稿では、狭い窓だと
+	// 取得の往復だけが増える。窓の幅は取得件数の上限だけで決まるため、
+	// 再開位置（窓の開始位置と窓内の消費済み件数）の意味は変わらない。
+	const chunkSize = Math.min(100, Math.max(limit * 4 + 1, 1));
 	let windowCursor = startCursor;
 	let windowOffset = startOffset;
 	let skipInWindow = startSkipInWindow;
