@@ -40,7 +40,15 @@ function stagePayload(space) {
         owner_id: Number(space.ownerId ?? space.owner_id), visibility: space.visibility,
         group_id: space.groupId ?? space.group_id ?? null,
         ...publicSettings,
+        // 過去に混じった null 等の汚染値は表示に出さない。
+        speaker_ids: normalizeSpeakerIds(publicSettings.speaker_ids),
     };
+}
+
+// speaker_ids は正の整数のユーザーIDだけを保つ。ゲスト鍵や null・
+// NaN が混じると JSON 化で null になり、役割判定を汚染するため落とす。
+function normalizeSpeakerIds(value) {
+    return [...new Set((Array.isArray(value) ? value : []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
 }
 
 // 追放・モデレーションは stage_settings に保存し、再起動や別プロセスでも効く。
@@ -867,7 +875,7 @@ class CallService {
                     if (guestBanKey) {
                         settings.banned_guest_keys = [...new Set([...stageBannedGuestKeys(settings), guestBanKey])];
                     }
-                    settings.speaker_ids = (settings.speaker_ids || []).map(Number)
+                    settings.speaker_ids = normalizeSpeakerIds(settings.speaker_ids)
                         .filter((uid) => String(uid) !== targetId);
                     delete stageModeratedUsers(settings)[String(target.user_id)];
                 });
@@ -903,6 +911,7 @@ class CallService {
             }
             if (action === 'pin') { target.forcePinned = !target.forcePinned; }
             if (action === 'promote') {
+                if (target.guest) fail(404, '対象ユーザーが見つかりません。');
                 if (target.role !== 'audience') fail(400, 'リスナーのみ昇格できます。');
                 const speakerIds = await stageSpeakerIds(this.getDb(), id);
                 await updateStageSpeakers(this.getDb(), id, [...new Set([...speakerIds, target.user_id])]);
@@ -921,6 +930,7 @@ class CallService {
                 });
             }
             if (action === 'demote') {
+                if (target.guest) fail(404, '対象ユーザーが見つかりません。');
                 if (target.role !== 'speaker') fail(400, 'スピーカーのみ降格できます。');
                 const speakerIds = await stageSpeakerIds(this.getDb(), id);
                 await updateStageSpeakers(this.getDb(), id, speakerIds.filter(uid => String(uid) !== String(target.user_id)));
@@ -1004,13 +1014,13 @@ class CallService {
 async function stageSpeakerIds(db, id) {
     const space = await db.getSpaceById(id);
     const settings = stageSettings(space);
-    return Array.isArray(settings?.speaker_ids) ? settings.speaker_ids.map(Number) : [];
+    return normalizeSpeakerIds(settings?.speaker_ids);
 }
 async function updateStageSpeakers(db, id, speakerIds) {
     const space = await db.getSpaceById(id);
     const settings = stageSettings(space);
     if (!settings) return;
-    settings.speaker_ids = [...new Set(speakerIds.map(Number))];
+    settings.speaker_ids = normalizeSpeakerIds(speakerIds);
     await db.updateSpace(id, { stage_settings: JSON.stringify(settings) });
 }
 

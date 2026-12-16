@@ -234,3 +234,53 @@ test('132: 禁止・脱退したホストはグループ限定ステージのホ
     assert.equal((await call(base, 'GET', `/calls/stages/${stageId2}`, tokens.member)).status, 200, '脱退後もステージは残る');
   } finally { server.close(); calls.dispose(); }
 });
+
+test('133: ゲストの昇格は対象外になり、汚染された speaker_ids は読み戻し時に除く', async () => {
+  const db = new InMemoryAdapter();
+  const { users } = await makeUsers(db, ['owner', 'member']);
+  const space = await db.createSpace({
+    ownerId: users.owner.id, name: 'stage', visibility: 'public',
+    stage_settings: JSON.stringify({ version: 1, status: 'live', speaker_ids: [], allow_guest_join: true }),
+  });
+  const realtime = new ConnectionManager();
+  const svc = new CallService(realtime, () => db, { recover: false });
+  try {
+    const hostSocket = fakeSocket();
+    await svc.handle(hostSocket, users.owner.id, { type: 'call:join', kind: 'stage', id: space.id });
+    const guestId = `guest:${crypto.randomUUID()}`;
+    const guestSocket = fakeSocket();
+    await svc.handle(guestSocket, guestId, { type: 'call:join', kind: 'stage', id: space.id }, String(space.id));
+    assert.equal(sentOfType(guestSocket, 'call:joined')[0]?.role, 'audience');
+    await svc.handle(hostSocket, users.owner.id, {
+      type: 'call:moderate', kind: 'stage', id: space.id, action: 'promote', target: guestId,
+    });
+    assert.deepEqual((await stageSettings(db, space.id)).speaker_ids, [], 'ゲスト昇格で speaker_ids を汚染しない');
+    assert.ok(sentOfType(hostSocket, 'call:error').some((m) => m.message === '対象ユーザーが見つかりません。'));
+    // ゲストの kick・mute は従来どおり動く。
+    await svc.handle(hostSocket, users.owner.id, {
+      type: 'call:moderate', kind: 'stage', id: space.id, action: 'mute', target: guestId,
+    });
+    const errorsBeforeKick = sentOfType(hostSocket, 'call:error').length;
+    await svc.handle(hostSocket, users.owner.id, {
+      type: 'call:moderate', kind: 'stage', id: space.id, action: 'kick', target: guestId,
+    });
+    assert.equal(sentOfType(hostSocket, 'call:error').length, errorsBeforeKick, 'kick 自体は成功する');
+    await svc.handle(hostSocket, users.owner.id, {
+      type: 'call:moderate', kind: 'stage', id: space.id, action: 'mute', target: guestId,
+    });
+    assert.ok(sentOfType(hostSocket, 'call:error').some((m) => m.message === '対象ユーザーが見つかりません。'), 'kick 後のゲストは部屋にいない');
+    // 正の対照: ログイン中の聴取者は昇格できる。
+    const memberSocket = fakeSocket();
+    await svc.handle(memberSocket, users.member.id, { type: 'call:join', kind: 'stage', id: space.id });
+    await svc.handle(hostSocket, users.owner.id, {
+      type: 'call:moderate', kind: 'stage', id: space.id, action: 'promote', target: String(users.member.id),
+    });
+    assert.deepEqual((await stageSettings(db, space.id)).speaker_ids, [Number(users.member.id)]);
+    // 既に汚染された [null] の読み戻し。
+    await db.updateSpace(space.id, {
+      stage_settings: JSON.stringify({ version: 1, status: 'live', speaker_ids: [null], allow_guest_join: true }),
+    });
+    const { stagePayload } = require('../services/CallService');
+    assert.deepEqual(stagePayload(await db.getSpaceById(space.id)).speaker_ids, []);
+  } finally { svc.dispose(); }
+});
