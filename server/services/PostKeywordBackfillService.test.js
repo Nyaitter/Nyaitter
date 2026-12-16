@@ -140,6 +140,10 @@ test('付け直し済みの投稿の失敗記録は enqueue で掃除される',
   post.extraction_version = EXTRACTION_VERSION;
   post.tagsGeneratedAt = new Date().toISOString();
   post.genres = ['日常'];
+  // 補完済みの投稿は表示本文も埋まっている。view_content が無い行は
+  // 130 の補填対象で、補完済みとしては扱わない。
+  post.viewContent = 'x';
+  post.view_content = 'x';
   assert.equal(service.enqueue(db, post), false);
   assert.equal(service.failuresByPostId.size, 0);
 });
