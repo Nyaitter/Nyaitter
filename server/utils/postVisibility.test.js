@@ -107,3 +107,25 @@ test('フォロー関係とミュートは一括取得1回で集約する', asyn
   assert.deepEqual([...context.followerIds].sort((a, b) => a - b), [100, 101]);
   assert.deepEqual([...context.viewerMutedIds], [102]);
 });
+
+test('返信先の著者はコンテキスト作成・拡張の1回の取得に含まれる', async () => {
+  let authorCalls = 0;
+  const parent = { id: 50, userId: 200, content: '親投稿' };
+  const db = fakeDb();
+  db.getPostAuthorsByIds = async (ids) => {
+    authorCalls += 1;
+    return ids.map((id) => ({ id: Number(id), block: [], settings: {} })).filter(Boolean);
+  };
+  db.getPostsByIds = async (ids) => (
+    ids.map(Number).includes(parent.id) ? [parent] : []
+  );
+  const first = [{ id: 1, userId: 100, content: '本文' }];
+  const base = await createPostVisibilityContext(db, first, VIEWER.id);
+  assert.equal(authorCalls, 1);
+  assert.equal(base.authorsById.has(100), true);
+  const reply = [{ id: 2, userId: 100, content: '返信', replyTo: parent.id }];
+  const extended = await extendPostVisibilityContext(db, base, reply, VIEWER.id);
+  assert.equal(authorCalls, 2);
+  assert.equal(extended.authorsById.has(200), true);
+  assert.equal(canViewPostWithContext(reply[0], extended), true);
+});

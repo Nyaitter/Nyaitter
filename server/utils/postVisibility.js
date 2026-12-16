@@ -258,7 +258,6 @@ async function createPostVisibilityContext(
 ) {
 	const values = (posts || []).filter(Boolean);
 	const normalizedViewerId = normalizeUserId(viewerId);
-	const resolvedAuthorsById = authorsById || await getAuthorsById(db, values);
 	const authorIds = [...new Set(values
 		.map(getPostAuthorId)
 		.filter((id) => id != null))];
@@ -303,6 +302,10 @@ async function createPostVisibilityContext(
 				})
 			: new Set(),
 	]);
+
+	// 返信先の著者も直列化で要るため、著者は返信先の取得後にまとめて1回で取る。
+	const resolvedAuthorsById = authorsById
+		|| await getAuthorsById(db, [...values, ...(fetchedParents || [])]);
 
 	const replyToAuthorIdsByReplyId = new Map();
 	for (const post of values) {
@@ -364,11 +367,6 @@ async function extendPostVisibilityContext(
 		const authorId = getPostAuthorId(post);
 		return authorId != null && !knownAuthorIds.has(authorId);
 	});
-	const resolvedAuthorsById = authorsById || await getAuthorsById(db, unknownAuthorPosts);
-	const mergedAuthorsById = new Map(visibilityContext.authorsById || []);
-	for (const [authorId, author] of resolvedAuthorsById) {
-		mergedAuthorsById.set(Number(authorId), author);
-	}
 
 	const authorIds = [...new Set(values
 		.map(getPostAuthorId)
@@ -420,6 +418,14 @@ async function extendPostVisibilityContext(
 			})
 			: null,
 	]);
+
+	// 返信先の著者も直列化で要るため、著者は返信先の取得後にまとめて1回で取る。
+	const resolvedAuthorsById = authorsById
+		|| await getAuthorsById(db, [...unknownAuthorPosts, ...(fetchedParents || [])]);
+	const mergedAuthorsById = new Map(visibilityContext.authorsById || []);
+	for (const [authorId, author] of resolvedAuthorsById) {
+		mergedAuthorsById.set(Number(authorId), author);
+	}
 
 	for (const authorId of missingRelationshipAuthorIds) knownRelationshipAuthorIds.add(authorId);
 	for (const parent of fetchedParents || []) {
