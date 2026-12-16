@@ -132,3 +132,67 @@ test('130: view_content が NULL でも高度検索で見つかり、補填ス�
   assert.equal(Number(healed.extraction_version), 1);
   assert.deepEqual((await db.searchPostIds('"unique130word"', 30, 0, null, null, { searchFilters })).ids, [Number(post.id)]);
 });
+
+function stripImpressions(value) {
+  if (Array.isArray(value)) return value.map(stripImpressions);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (key.startsWith('impression_')) continue;
+      out[key] = stripImpressions(val);
+    }
+    return out;
+  }
+  return value;
+}
+
+test('131: 取得済みの元投稿を直列化へ渡すと再取得が省け、直列化結果は変わらない', async () => {
+  const { filterDiscoverablePosts } = require('../utils/postVisibility');
+  const { serializePostsBatch } = require('../utils/serialize');
+  async function runOnce(db, users, byId, pageIds, viewerId, usePrefetch) {
+    let getPostsByIdsCalls = 0;
+    let getPostReferencesByIdsCalls = 0;
+    const origGetPostsByIds = db.getPostsByIds.bind(db);
+    const origGetRefs = db.getPostReferencesByIds.bind(db);
+    db.getPostsByIds = async (...args) => { getPostsByIdsCalls += 1; return origGetPostsByIds(...args); };
+    db.getPostReferencesByIds = async (...args) => { getPostReferencesByIdsCalls += 1; return origGetRefs(...args); };
+    try {
+      const page = pageIds.map((key) => byId[key]);
+      const prefetchedPosts = usePrefetch ? new Map() : null;
+      const discoverable = await filterDiscoverablePosts(
+        db, page, viewerId, null, prefetchedPosts ? { prefetchedPosts } : {},
+      );
+      const serialized = await serializePostsBatch(
+        db, discoverable, viewerId, 'http://localhost', null, null,
+        prefetchedPosts ? { prefetchedPosts } : {},
+      );
+      return { getPostsByIdsCalls, getPostReferencesByIdsCalls, serialized };
+    } finally {
+      db.getPostsByIds = origGetPostsByIds;
+      db.getPostReferencesByIds = origGetRefs;
+    }
+  }
+  async function fixture(pageIds) {
+    const db = new InMemoryAdapter();
+    const { users } = await makeUsers(db, ['author', 'reposter', 'viewer', 'viewer2']);
+    const original = await db.createPost({ userId: users.author.id, content: 'original body 131' });
+    const chain = await db.createPost({ userId: users.author.id, content: 'chain root 131', repostTo: original.id });
+    const repost = await db.createPost({ userId: users.reposter.id, content: '', repostTo: chain.id });
+    const plainRepost = await db.createPost({ userId: users.reposter.id, content: '', repostTo: original.id });
+    const reply = await db.createPost({ userId: users.author.id, content: 'reply 131', replyTo: original.id });
+    const byId = { original, chain, repost, plainRepost, reply };
+    // 同一DB・閲覧者を変えて2回走らせ、記録副作用を分ける。
+    const baseline = await runOnce(db, users, byId, pageIds, users.viewer.id, false);
+    const wired = await runOnce(db, users, byId, pageIds, users.viewer2.id, true);
+    return { baseline, wired };
+  }
+  const chain = await fixture(['repost', 'reply']);
+  assert.equal(chain.baseline.getPostReferencesByIdsCalls, 1);
+  assert.equal(chain.wired.getPostReferencesByIdsCalls, 1, '返信先だけを取り直す');
+  assert.deepEqual(stripImpressions(chain.wired.serialized), stripImpressions(chain.baseline.serialized));
+  const plain = await fixture(['plainRepost']);
+  assert.equal(plain.baseline.getPostReferencesByIdsCalls, 1);
+  assert.equal(plain.wired.getPostReferencesByIdsCalls, 0, '元投稿の再取得が要らない');
+  assert.deepEqual(stripImpressions(plain.wired.serialized), stripImpressions(plain.baseline.serialized));
+  assert.equal(plain.wired.serialized[0].reposted_post?.content, 'original body 131');
+});

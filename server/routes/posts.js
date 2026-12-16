@@ -511,6 +511,8 @@ async function collectMergedSearchPage({
 	const target = remainingSkip + limit;
 	let taken = 0;
 	const emitted = [];
+	// 可視性判定で取得済みの元投稿は、直列化での再取得を省く。
+	const prefetchedPosts = new Map();
 	const sources = {
 		p: { fetchCursor: startCursor.p, responseCursor: startCursor.p, done: false, processedTotal: 0, fetchedAny: false },
 		g: { fetchCursor: startCursor.g, responseCursor: startCursor.g, done: viewerId == null || typeof db.searchGroupPostIds !== 'function', processedTotal: 0, fetchedAny: false },
@@ -545,6 +547,9 @@ async function collectMergedSearchPage({
 		const candidates = [];
 		if (page) {
 			const tiers = page.post_tiers || {};
+			if (page.prefetchedPosts instanceof Map) {
+				for (const [id, post] of page.prefetchedPosts) prefetchedPosts.set(id, post);
+			}
 			for (const post of page.posts || []) {
 				candidates.push({
 					source: 'p',
@@ -563,7 +568,7 @@ async function collectMergedSearchPage({
 			try {
 				const visibilityContext = await createPostVisibilityContext(db, visibleGroupPosts, viewerId);
 				visibleGroupPosts = await filterViewablePosts(db, visibleGroupPosts, viewerId, visibilityContext);
-				visibleGroupPosts = await filterDiscoverablePosts(db, visibleGroupPosts, viewerId, visibilityContext, { ngWords, includeJoinedGroups: true });
+				visibleGroupPosts = await filterDiscoverablePosts(db, visibleGroupPosts, viewerId, visibilityContext, { ngWords, includeJoinedGroups: true, prefetchedPosts });
 			} catch (_) {
 				visibleGroupPosts = [];
 			}
@@ -661,13 +666,13 @@ async function collectMergedSearchPage({
 		byContext.get(key).push(candidate.post);
 	}
 	for (const [visibilityContext, posts] of byContext) {
-		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext);
+		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const groupEmitted = emitted.filter((c) => c.source === 'g');
 	if (groupEmitted.length > 0) {
 		// 候補収集時に取得済みの本体をそのまま直列化し、再取得の往復を避ける。
-		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer);
+		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const posts = [];
@@ -930,12 +935,13 @@ router.get({
 					currentUserId,
 					visibilityContext,
 				);
+			const prefetchedPosts = new Map();
 			const discoverablePosts = await filterDiscoverablePosts(
 				db,
 				viewablePosts,
 				currentUserId,
 				visibilityContext,
-				{ ngWords: getViewerNgWords(req) },
+				{ ngWords: getViewerNgWords(req), prefetchedPosts },
 			);
 			const hydrated = await serializePostsBatch(
 				db,
@@ -944,6 +950,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
+				{ prefetchedPosts },
 			);
 			if (!req.user) {
 				res.set('Cache-Control', 'public, max-age=30, s-maxage=30, stale-while-revalidate=60');
@@ -1224,12 +1231,13 @@ router.get({
 		// 発見可能性フィルタはここで明示的に適用する（通常経路は取得時に適用済み）。
 		if (fromRingBuffer && Array.isArray(result.ids) && result.ids.length > 0) {
 			const ringPosts = await db.getPostsByIds(result.ids);
+			const ringPrefetchedPosts = new Map();
 			const discoverableRingPosts = await filterDiscoverablePosts(
 				db,
 				ringPosts,
 				currentUserId,
 				null,
-				{ ngWords, includeJoinedGroups: tab === 'all' },
+				{ ngWords, includeJoinedGroups: tab === 'all', prefetchedPosts: ringPrefetchedPosts },
 			);
 			const discoverableIds = new Set(discoverableRingPosts.map((post) => Number(post.id)));
 			// 通常はリングバッファ側のカーソルを引き継ぐ。カーソルが無い経路では
@@ -1241,6 +1249,7 @@ router.get({
 				...result,
 				ids: result.ids.filter((id) => discoverableIds.has(Number(id))),
 				posts: discoverableRingPosts,
+				prefetchedPosts: ringPrefetchedPosts,
 				next_cursor: pageEndCursor,
 			};
 		}
@@ -1273,6 +1282,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					result.visibilityContext || null,
+					{ prefetchedPosts: result.prefetchedPosts },
 				)
 				: await serializePostsByIds(
 					db,
@@ -1280,6 +1290,8 @@ router.get({
 					currentUserId,
 					getPublicUrl(req),
 					knownViewer,
+					null,
+					{ prefetchedPosts: result.prefetchedPosts },
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
@@ -1921,6 +1933,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			page.visibilityContext,
+			{ prefetchedPosts: page.prefetchedPosts },
 		);
 		res.json({
 			posts,

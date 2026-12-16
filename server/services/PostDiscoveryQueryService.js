@@ -73,6 +73,8 @@ async function getDiscoverablePostPage({
 	let visibleOffset = 0;
 	const collectedPosts = [];
 	const postTiers = {};
+	// 可視性判定で取得済みの元投稿は、直列化での再取得を省くため返す。
+	const prefetchedPosts = new Map();
 	let hasMore = false;
 	let requiresOffsetPagination = false;
 	let visibilityContext = null;
@@ -165,7 +167,7 @@ async function getDiscoverablePostPage({
 			viewablePosts,
 			viewerId,
 			candidateVisibilityContext,
-			{ ngWords, includeJoinedGroups },
+			{ ngWords, includeJoinedGroups, prefetchedPosts },
 		);
 
 		for (const post of discoverablePosts) {
@@ -238,6 +240,7 @@ async function getDiscoverablePostPage({
 		posts,
 		post_tiers: postTiers,
 		visibilityContext,
+		prefetchedPosts,
 		has_more: effectiveHasMore,
 		use_offset_pagination: requiresOffsetPagination,
 		next_cursor: nextCursor,

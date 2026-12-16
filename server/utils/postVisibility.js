@@ -718,7 +718,7 @@ function getPostSearchText(post) {
  * 検索除外ユーザーの投稿を発見可能な一覧へ載せるか判定する。
  * ngWords が指定されている場合は、ポストのテキスト内にNGワードが含まれていれば除外する。
  */
-async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityContext = null, { ngWords = null, includeJoinedGroups = false } = {}) {
+async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityContext = null, { ngWords = null, includeJoinedGroups = false, prefetchedPosts = null } = {}) {
 	const values = (posts || []).filter(Boolean);
 	const context = visibilityContext || await createPostVisibilityContext(db, values, viewerId);
 	const activeNgWords = ngWords instanceof Set ? ngWords : normalizeNgWords(ngWords);
@@ -740,6 +740,10 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 		try {
 			const originals = (await db.getPostsByIds(repostTargetIds)) || [];
 			if (originals.length > 0) {
+				// 取得済みの元投稿は呼び出し側へ渡し、直列化での再取得を省く。
+				if (prefetchedPosts instanceof Map) {
+					for (const original of originals) prefetchedPosts.set(Number(original.id), original);
+				}
 				const originalAuthors = await getAuthorsById(db, originals);
 				const originalAuthorIds = [...new Set(originals
 					.map((post) => getPostAuthorId(post))
