@@ -311,3 +311,34 @@ test('134: スペースを抜けたスピーカーは speaker_ids から外れ�
     assert.deepEqual((await stageSettings(db, space.id)).speaker_ids, []);
   } finally { server.close(); calls.dispose(); }
 });
+
+test('138: グループ限定ステージにグループ非メンバーを招待・スピーカーにできない', async () => {
+  const db = new InMemoryAdapter();
+  const { users, tokens } = await makeUsers(db, ['owner', 'host', 'member', 'outsider']);
+  await makeGroup(db, users.owner, [users.host, users.member]);
+  const { app, calls } = mountAll(db);
+  const { server, base } = await listen(app);
+  try {
+    const outsiderCreate = await call(base, 'POST', '/calls/stages', tokens.host, {
+      name: 'stage', visibility: 'group', group_id: GROUP_ID,
+      invite_ids: [users.outsider.id], speaker_ids: [users.outsider.id],
+    });
+    assert.equal(outsiderCreate.status, 403, '非メンバーの招待・スピーカー指定は作れない');
+    const memberCreate = await call(base, 'POST', '/calls/stages', tokens.host, {
+      name: 'stage', visibility: 'group', group_id: GROUP_ID,
+      invite_ids: [users.member.id], speaker_ids: [users.member.id],
+    });
+    assert.equal(memberCreate.status, 201, 'メンバーなら作れる');
+    const stageId = memberCreate.body?.stage?.id;
+    const outsiderPatch = await call(base, 'PATCH', `/calls/stages/${stageId}`, tokens.host, {
+      speaker_ids: [users.member.id, users.outsider.id],
+    });
+    assert.equal(outsiderPatch.status, 403, '更新で非メンバーをスピーカーに追加できない');
+    assert.ok(!(await stageSettings(db, stageId)).speaker_ids.map(Number).includes(Number(users.outsider.id)));
+    // 公開ステージには非メンバーを招待できるまま。
+    const publicCreate = await call(base, 'POST', '/calls/stages', tokens.host, {
+      name: 'public', visibility: 'public', invite_ids: [users.outsider.id],
+    });
+    assert.equal(publicCreate.status, 201);
+  } finally { server.close(); calls.dispose(); }
+});
