@@ -729,6 +729,7 @@ async function fillImpressionCounts(db, metrics) {
 		metric.impression_view_count == null
 		|| metric.impression_reaction_count == null
 		|| metric.impression_detail_count == null
+		|| metric.impression_raw_count == null
 	));
 	if (missing && typeof db.getPostMetricsBatch === 'function') {
 		try {
@@ -741,6 +742,7 @@ async function fillImpressionCounts(db, metrics) {
 					if (metric.impression_view_count == null) metric.impression_view_count = Math.max(0, Number(row.impression_view_count) || 0);
 					if (metric.impression_reaction_count == null) metric.impression_reaction_count = Math.max(0, Number(row.impression_reaction_count) || 0);
 					if (metric.impression_detail_count == null) metric.impression_detail_count = Math.max(0, Number(row.impression_detail_count) || 0);
+					if (metric.impression_raw_count == null && row.impression_raw_count != null) metric.impression_raw_count = Math.max(0, Number(row.impression_raw_count) || 0);
 				}
 			}
 		} catch (_) {
@@ -751,6 +753,7 @@ async function fillImpressionCounts(db, metrics) {
 		metric.impression_view_count = Math.max(0, Number(metric.impression_view_count) || 0);
 		metric.impression_reaction_count = Math.max(0, Number(metric.impression_reaction_count) || 0);
 		metric.impression_detail_count = Math.max(0, Number(metric.impression_detail_count) || 0);
+		metric.impression_raw_count = Math.max(0, Number(metric.impression_raw_count) || 0);
 	}
 	return metrics;
 }
@@ -837,6 +840,7 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 				impression_view_count: inlineImpressionCount(post, 'impression_view_count', 'impressionViewCount'),
 				impression_reaction_count: inlineImpressionCount(post, 'impression_reaction_count', 'impressionReactionCount'),
 				impression_detail_count: inlineImpressionCount(post, 'impression_detail_count', 'impressionDetailCount'),
+				impression_raw_count: inlineImpressionCount(post, 'impression_raw_count', 'impressionRawCount'),
 				liked_by_me: currentUserId != null
 					? (hasInlineViewerReaction ? Boolean(post.liked_by_me) : viewerReactions instanceof Map ? Boolean(reaction?.liked_by_me) : likedSet.has(postId))
 					: false,
@@ -868,6 +872,7 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 			impression_view_count: Math.max(0, Number(impressions?.view) || 0),
 			impression_reaction_count: Math.max(0, Number(impressions?.reaction) || 0),
 			impression_detail_count: Math.max(0, Number(impressions?.detail) || 0),
+			impression_raw_count: Math.max(0, Number(impressions?.raw) || 0),
 			liked_by_me: currentUserId != null && db.hasUserLikedPost
 				? await db.hasUserLikedPost(currentUserId, postId)
 				: false,
@@ -1396,6 +1401,7 @@ async function serializePostsBatch(
 				metric.impression_reaction_count,
 				metric.impression_detail_count,
 			),
+			impression_raw_count: Number(metric.impression_raw_count || 0),
 			liked_by_me: !!metric.liked_by_me,
 			starred_by_me: !!metric.starred_by_me,
 			// コミュニティノート公開時の推薦スコア減衰。キャッシュ対象外の値なので

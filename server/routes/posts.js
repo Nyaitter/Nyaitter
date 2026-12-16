@@ -722,9 +722,10 @@ async function publishPostMetricsWithImpressions(req, db, postId, metrics) {
 }
 
 function impressionCountPatch(impressions) {
-	return impressions.impression_count !== undefined
-		? { impression_count: impressions.impression_count }
-		: {};
+	const patch = {};
+	if (impressions.impression_count !== undefined) patch.impression_count = impressions.impression_count;
+	if (impressions.impression_raw_count !== undefined) patch.impression_raw_count = impressions.impression_raw_count;
+	return patch;
 }
 
 function createPostActionContext(req) {

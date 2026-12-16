@@ -5909,6 +5909,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				COALESCE(p.impression_view_count, 0)::int AS impression_view_count,
 				COALESCE(p.impression_reaction_count, 0)::int AS impression_reaction_count,
 				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
+				COALESCE(p.impression_raw_count, 0)::int AS impression_raw_count,
 				${viewerReactionColumns}
 			   FROM posts p
 			   ${viewerReactionJoins}
@@ -5930,6 +5931,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					impression_view_count: Math.max(0, Number(row?.impression_view_count) || 0),
 					impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
 					impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
+					impression_raw_count: Math.max(0, Number(row?.impression_raw_count) || 0),
 					likedBy: [],
 					starredBy: [],
 					reactionStateReady: false,

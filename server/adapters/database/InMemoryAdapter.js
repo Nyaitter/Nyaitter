@@ -4088,6 +4088,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const ids = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
 			return ids.map((id) => {
 				const impressions = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+				const post = this.posts.get(id);
 				return {
 					post_id: id,
 					like_count: this.likeCountByPost.get(id) || 0,
@@ -4097,6 +4098,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					impression_view_count: impressions.view,
 					impression_reaction_count: impressions.reaction,
 					impression_detail_count: impressions.detail,
+					impression_raw_count: Number(post?.impression_raw_count ?? post?.impressionRawCount) || 0,
 					liked_by_me: currentUserId != null && this.likes.has(`${Number(currentUserId)}:${id}`),
 					starred_by_me: currentUserId != null && this.stars.has(`${Number(currentUserId)}:${id}`),
 				};

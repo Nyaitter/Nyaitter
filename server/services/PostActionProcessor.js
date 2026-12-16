@@ -223,6 +223,9 @@ async function syncParentPostMetrics(context, post) {
           ...(impressions.impression_count !== undefined
             ? { impression_count: impressions.impression_count }
             : {}),
+          ...(impressions.impression_raw_count !== undefined
+            ? { impression_raw_count: impressions.impression_raw_count }
+            : {}),
         });
         context.realtime?.publishPostMetrics?.(targetId, { [key]: count, ...impressions });
       }
