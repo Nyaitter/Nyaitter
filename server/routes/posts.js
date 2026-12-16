@@ -60,6 +60,7 @@ const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../service
 const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { isHashtagQuery } = require('../utils/hashtagSearch');
+const { getClientIp } = require('../utils/clientIp');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -1725,7 +1726,9 @@ router.post({
 		if (!post || !(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
-		recordRawImpressionsInBackground(db, [post]);
+		// 詳細閲覧の生の表示回数は、同じ閲覧者の繰り返しを10分間1回に数える。
+		const viewerKey = currentUserId ? `user:${currentUserId}` : `guest:${getClientIp(req) || 'unknown'}`;
+		recordRawImpressionsInBackground(db, [post], viewerKey);
 		if (currentUserId) {
 			recordPostImpressionsInBackground(db, currentUserId, 'detail', [post]);
 		}

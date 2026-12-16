@@ -134,19 +134,38 @@ async function flushRawImpressions(db) {
 	}
 }
 
-// 生の表示回数は識別も重複排除もせず、表示のたびに数える。
-// 加算は短時間分をまとめるため、反映は最大で RAW_FLUSH_MS 遅れる。
-async function recordRawImpressions(db, targets) {
+// 生の表示回数は識別しない参考値のため、同じ表示の繰り返しは
+// まとめて1回の加算にする。呼び出し側が viewerKey を渡した場合は、
+// その鍵と投稿ごとに RECORDED_TTL_MS の間は1回だけ数える。
+const rawRecordedUntilByKey = new Map();
+async function recordRawImpressions(db, targets, viewerKey = null) {
 	try {
 		if (!db || typeof db.addRawImpressions !== 'function') return;
 		const ids = normalizeRawTargetIds(targets);
 		if (ids.length === 0) return;
+		let freshIds = ids;
+		if (viewerKey != null && String(viewerKey)) {
+			const now = Date.now();
+			freshIds = [];
+			for (const id of ids) {
+				const key = `raw:${viewerKey}:${id}`;
+				const until = rawRecordedUntilByKey.get(key);
+				if (until && until > now) continue;
+				if (rawRecordedUntilByKey.size >= RECORDED_MAX) {
+					const oldestKey = rawRecordedUntilByKey.keys().next().value;
+					if (oldestKey !== undefined) rawRecordedUntilByKey.delete(oldestKey);
+				}
+				rawRecordedUntilByKey.set(key, now + RECORDED_TTL_MS);
+				freshIds.push(id);
+			}
+			if (freshIds.length === 0) return;
+		}
 		let pending = rawPendingByDb.get(db);
 		if (!pending) {
 			pending = { counts: new Map(), total: 0, timer: null };
 			rawPendingByDb.set(db, pending);
 		}
-		for (const id of ids) {
+		for (const id of freshIds) {
 			pending.counts.set(id, (pending.counts.get(id) || 0) + 1);
 			pending.total += 1;
 		}
@@ -163,8 +182,8 @@ async function recordRawImpressions(db, targets) {
 	}
 }
 
-function recordRawImpressionsInBackground(db, targets) {
-	void recordRawImpressions(db, targets);
+function recordRawImpressionsInBackground(db, targets, viewerKey = null) {
+	void recordRawImpressions(db, targets, viewerKey);
 }
 
 // post_metrics へ載せるインプレッション値。取得できない項目は省く。
