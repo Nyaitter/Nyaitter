@@ -66,6 +66,11 @@ async function assertNoBannedGroupTargets(database, groupId, userIds) {
     const banned = await Promise.all(userIds.map((uid) => isBannedGroupMember(database, groupId, uid)));
     if (banned.some(Boolean)) fail(403, 'グループから禁止されたユーザーは招待できません。');
 }
+async function assertActiveGroupMembers(database, groupId, userIds) {
+    if (!groupId || !userIds.length) return;
+    const memberFlags = await Promise.all(userIds.map((uid) => isActiveGroupMember(database, groupId, uid)));
+    if (memberFlags.some((flag) => !flag)) fail(403, 'グループのメンバーでないユーザーは招待できません。');
+}
 async function notifyStageInvites(database, userIds, fromUserId, stageId) {
     const targets = [...new Set(userIds)].filter((uid) => uid !== fromUserId);
     if (!targets.length) return;
@@ -194,6 +199,7 @@ router.post({ path: '/stages', auth: 'required', summary: 'ステージを開始
         }
         if (visibility === 'group') {
             await assertNoBannedGroupTargets(db(req), groupId, [...inviteIds, ...speakers]);
+            await assertActiveGroupMembers(db(req), groupId, [...inviteIds, ...speakers]);
         }
         const memberCap = Number(config.limits?.spaceMaxMembers) || 1000;
         if ([...new Set([...inviteIds, ...speakers])].filter((uid) => uid !== req.user.id).length > memberCap) {
@@ -256,6 +262,11 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
     const newInviteIds = [];
     const updated = await req.app.locals.calls.updateStage(req.params.id, async (space, settings) => {
         if (Number(space.ownerId ?? space.owner_id) !== Number(req.user.id)) fail(403, 'ホストのみ操作できます。');
+        // グループ限定ステージはホストも現行のグループ所属が要る。
+        if (String(space.visibility || 'public') === 'group'
+            && !await isActiveGroupMember(db(req), space.groupId ?? space.group_id, req.user.id)) {
+            fail(403, '参加権限がありません。');
+        }
         // 退出中のホストは操作できない。再参加すれば従来どおり操作できる。
         if (settings.host_absent_since) fail(403, 'ホストが退出中のため操作できません。');
         if (req.body.status !== undefined) {
@@ -292,6 +303,7 @@ router.patch({ path: '/stages/:id', auth: 'required', summary: 'ステージの�
         }
         if (String(space.visibility || 'public') === 'group') {
             await assertNoBannedGroupTargets(db(req), space.groupId ?? space.group_id, newTargetIds);
+            await assertActiveGroupMembers(db(req), space.groupId ?? space.group_id, newTargetIds);
         }
         // 招待し直した相手のステージ追放は解く。ホストが明示で招き直す操作が解除の経路。
         if (newTargetIds.length > 0 && Array.isArray(settings.banned_user_ids) && settings.banned_user_ids.length > 0) {

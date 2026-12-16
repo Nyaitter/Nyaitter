@@ -10,6 +10,8 @@ const {
 	updateUserBriefCache,
 	serializePublicProfile,
 	serializePostsByIds,
+	serializePostsBatch,
+	fetchPostsByIds,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
@@ -456,6 +458,15 @@ function sendPrivateProfileSection(res, section) {
 		visibility: 'private',
 		section,
 	});
+}
+
+// 鍵アカウントの関係一覧はフォロワーと本人のみ。鍵が show_* より優先する。
+async function isLockedRelationshipListVisible(db, target, viewerId) {
+	if (viewerId != null && Number(viewerId) === Number(target?.id)) return true;
+	if (!target?.settings?.lock) return true;
+	if (viewerId == null) return false;
+	const { followingIds } = await getFollowRelationshipSnapshot(db, viewerId, [target.id]);
+	return followingIds.has(Number(target.id));
 }
 
 // 既定アイコンはクライアント側の素材のため、API の相対パスではなく
@@ -1550,6 +1561,7 @@ router.get({
 		const target = await db.getUserById(userId);
 		if (!target) return res.status(404).json({ error: 'User not found' });
 		if (!isProfileSectionVisible(target, req.user?.id ?? null, 'followers', req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, 'followers');
+		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) return sendPrivateProfileSection(res, 'followers');
 		const result = await db.getFollowers(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
@@ -1591,6 +1603,7 @@ router.get({
 		const target = await db.getUserById(userId);
 		if (!target) return res.status(404).json({ error: 'User not found' });
 		if (!isProfileSectionVisible(target, req.user?.id ?? null, 'following', req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, 'following');
+		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) return sendPrivateProfileSection(res, 'following');
 		const result = await db.getFollowing(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
@@ -1635,6 +1648,7 @@ router.get({
 		const viewer = req.user?.visibilityUser || req.user;
 		if (!isProfileSectionVisible(target, viewerId, 'following', viewer)
 			|| !isProfileSectionVisible(target, viewerId, 'followers', viewer)) return sendPrivateProfileSection(res, 'friends');
+		if (!await isLockedRelationshipListVisible(db, target, viewerId)) return sendPrivateProfileSection(res, 'friends');
 		const result = await db.getFriends(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
 		const users = Array.isArray(result) ? result : (result?.users || []);
 		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
@@ -1715,15 +1729,27 @@ router.get({
 				exhausted = true;
 				break;
 			}
-			const serialized = await serializePostsByIds(
-				db,
-				ids,
-				currentUserId,
-				getPublicUrl(req),
-				knownViewer,
-				visibilityContextOut.context,
-				{ visibilityContextOut },
+			// 可視性で落ちる投稿の分まで直列化しないよう、窓の投稿を先に可視性で絞る。
+			// 直列化と同じ判定を使うため、返す投稿は変わらない。
+			const windowPostsById = new Map(
+				(await fetchPostsByIds(db, ids)).map((post) => [Number(post.id), post]),
 			);
+			const orderedWindowPosts = ids.map((id) => windowPostsById.get(id)).filter(Boolean);
+			visibilityContextOut.context = visibilityContextOut.context
+				? await extendPostVisibilityContext(db, visibilityContextOut.context, orderedWindowPosts, currentUserId, null, knownViewer)
+				: await createPostVisibilityContext(db, orderedWindowPosts, currentUserId, null, knownViewer);
+			const viewableWindowPosts = await filterViewablePosts(db, orderedWindowPosts, currentUserId, visibilityContextOut.context);
+			const serialized = viewableWindowPosts.length > 0
+				? await serializePostsBatch(
+					db,
+					viewableWindowPosts,
+					currentUserId,
+					getPublicUrl(req),
+					knownViewer,
+					visibilityContextOut.context,
+					{ visibilityContextOut },
+				)
+				: [];
 			for (const post of serialized) {
 				if (post.scheduledAt ?? post.scheduled_at) continue;
 				if (skipRemaining > 0) {

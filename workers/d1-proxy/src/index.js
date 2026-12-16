@@ -1,7 +1,9 @@
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
+import hashtagSearchUtil from '../../../server/utils/hashtagSearch.js';
 const { extractViewContent, EXTRACTION_VERSION } = viewContentUtil;
+const { isHashtagQuery, searchHashtagsInRows } = hashtagSearchUtil;
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
@@ -4398,7 +4400,7 @@ export default {
 			if (method === 'GET' && pathname === '/posts/extraction/stale') {
 				const version = Math.max(0, Math.trunc(Number(url.searchParams.get('version'))) || 0);
 				const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 100));
-				const { results } = await db.prepare('SELECT id FROM posts WHERE extraction_version < ? ORDER BY id ASC LIMIT ?').bind(version, limit).all();
+				const { results } = await db.prepare('SELECT id FROM posts WHERE extraction_version < ? OR view_content IS NULL ORDER BY id ASC LIMIT ?').bind(version, limit).all();
 				return json((results || []).map((row) => Number(row.id)));
 			}
 			if (method === 'GET' && pathname === '/posts/scheduled/due') {
@@ -5107,6 +5109,13 @@ export default {
 					const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 30), 1), 100);
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
 					const emptyPage = { ids: [], has_more: false, next_cursor: null, next_offset: offset, use_offset_pagination: true };
+					const relatedCursor = decodePostCursor(url.searchParams.get('cursor'));
+					const cursorScore = Number.isInteger(relatedCursor?.position) ? relatedCursor.position : null;
+					const cursorTime = cursorScore != null ? new Date(relatedCursor.createdAt).getTime() : NaN;
+					const cursorId = cursorScore != null && !Number.isNaN(cursorTime)
+						&& Number.isInteger(relatedCursor.id) && relatedCursor.id > 0
+						? relatedCursor.id
+						: null;
 					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(relatedPostId).first();
 					if (!targetRow) return json(emptyPage);
 					const targetTags = normalizePostTags(targetRow.tags);
@@ -5114,6 +5123,10 @@ export default {
 					if (targetTags.length === 0 && targetGenreIds.length === 0) return json(emptyPage);
 					const targetTagsJson = JSON.stringify(targetTags);
 					const targetGenreIdsJson = JSON.stringify(targetGenreIds);
+					const keysetSql = cursorId != null ? 'WHERE (score3, created_at, id) < (?, ?, ?)' : '';
+					const keysetBinds = cursorId != null
+						? [cursorScore, new Date(cursorTime).toISOString(), cursorId]
+						: [];
 					// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
 					const { results } = await db.prepare(
 						`WITH RECURSIVE thread_ids(id) AS (
@@ -5131,34 +5144,45 @@ export default {
 							UNION
 							SELECT id FROM ancestor_ids
 						)
-						SELECT p.id,
-							(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
-							(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres
-						FROM posts p
-						WHERE p.reply_to IS NULL
-						  AND p.id NOT IN (SELECT id FROM excluded_ids)
-						  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
-						  AND (
-							EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
-							OR (
-								json_array_length(?) = 0
-								AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
+						SELECT id, created_at, score3 FROM (
+							SELECT id, created_at, ((shared_tags * 2 + shared_genres) * 6 + impression_sum) AS score3 FROM (
+								SELECT p.id,
+									strftime('%Y-%m-%dT%H:%M:%fZ', p.created_at) AS created_at,
+									(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
+									(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres,
+									(COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) AS impression_sum
+								FROM posts p
+								WHERE p.reply_to IS NULL
+								  AND p.id NOT IN (SELECT id FROM excluded_ids)
+								  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
+								  AND (
+									EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
+									OR (
+										json_array_length(?) = 0
+										AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
+									)
+								  )
 							)
-						  )
-						ORDER BY ((shared_tags * 2 + shared_genres) * 2
-							+ (p.impression_view_count + p.impression_reaction_count + p.impression_detail_count) / 3.0) DESC,
-							p.created_at DESC, p.id DESC
+						)
+						${keysetSql}
+						ORDER BY score3 DESC, created_at DESC, id DESC
 						LIMIT ? OFFSET ?`
-					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, limit + 1, offset).all();
+					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, ...keysetBinds, limit + 1, offset).all();
 					const rows = results || [];
 					const pageRows = rows.slice(0, limit);
 					const ids = pageRows.map((row) => Number(row.id));
+					const tiers = {};
+					for (const row of pageRows) tiers[Number(row.id)] = Number(row.score3);
+					const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
 					return json({
 						ids,
 						has_more: rows.length > limit,
-						next_cursor: null,
+						next_cursor: rows.length > limit && lastRow
+							? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }, Number(lastRow.score3))
+							: null,
 						next_offset: offset + ids.length,
 						use_offset_pagination: true,
+						tiers,
 					});
 				}
 
@@ -5806,6 +5830,49 @@ export default {
 				}
 
 				return json(trendsList);
+			}
+
+			if (method === 'GET' && pathname === '/posts/hashtags/search') {
+				const query = isHashtagQuery(String(url.searchParams.get('q') || ''));
+				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 10), 20));
+				const viewerId = Number(url.searchParams.get('viewerId') || 0);
+				if (!query) return json({ hashtags: [] });
+				// Postgres の searchHashtags と同じ窓・同じ除外条件。
+				// ブロック関係のある著者の投稿は数えない。
+				const blockClauses = viewerId > 0 ? `
+				   AND NOT EXISTS (
+					 SELECT 1 FROM users vu, json_each(vu.block)
+					 WHERE vu.id = ? AND (json_each.value = posts.user_id OR json_each.value = CAST(posts.user_id AS TEXT))
+				   )
+				   AND NOT EXISTS (
+					 SELECT 1 FROM users au, json_each(au.block)
+					 WHERE au.id = posts.user_id AND (json_each.value = ? OR json_each.value = CAST(? AS TEXT))
+				   )` : '';
+				const params = viewerId > 0 ? [viewerId, viewerId, String(viewerId)] : [];
+				const { results } = await db.prepare(
+					`SELECT user_id,
+						CASE WHEN view_content IS NOT NULL AND view_content <> ''
+						THEN view_content ELSE content END AS body,
+						(view_content IS NULL OR view_content = '') AS needs_extract
+					 FROM posts
+					 WHERE group_id IS NULL
+					   AND COALESCE(lock, 0) = 0
+					   AND COALESCE(mask, 0) = 0
+					   AND scheduled_at IS NULL
+					   AND NOT EXISTS (
+						 SELECT 1 FROM users
+						 WHERE users.id = posts.user_id
+						   AND (COALESCE(users.shadow, 0) != 0
+							 OR COALESCE(CASE WHEN json_valid(users.settings) THEN json_extract(users.settings, '$.lock') END, 0) NOT IN (0, 'false'))
+					   )${blockClauses}
+					   AND created_at >= datetime('now', '-30 days')
+					 ORDER BY created_at DESC LIMIT 2000`
+				).bind(...params).all();
+				const hashtags = searchHashtagsInRows((results || []).map((row) => ({
+					userId: row.user_id || 'anonymous',
+					content: row.needs_extract ? extractViewContent(row.body || '') : row.body,
+				})), query, limit);
+				return json({ hashtags });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/posts\/count$/)) {

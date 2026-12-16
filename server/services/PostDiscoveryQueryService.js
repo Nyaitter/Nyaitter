@@ -25,6 +25,7 @@ const MAX_CHUNK_ATTEMPTS = 20;
  * は、この共通層で一貫して適用する。
  * `offset` は可視な投稿に対するオフセットなので、非表示候補や
  * 表示可能ポストが0件のチャンクをまたいで必要件数に達するまでアダプターへ追加問い合わせを行う。
+ * `keyset` が真のときは、候補取得元が返すカーソルで次の塊へ進む。
  */
 async function getDiscoverablePostPage({
 	db,
@@ -39,6 +40,7 @@ async function getDiscoverablePostPage({
 	order = 'latest',
 	candidateSlack = null,
 	fetchCandidatePage,
+	keyset = false,
 }) {
 	if (typeof fetchCandidatePage !== 'function') {
 		throw new Error('fetchCandidatePage is required');
@@ -64,15 +66,23 @@ async function getDiscoverablePostPage({
 	// 候補は表示件数に余裕分と番兵を足した分だけ取得し、非公開・ブロック等で
 	// 足りない場合だけ次のチャンクを追加取得する。余裕分が指定されない経路と
 	// 深いオフセットでは、チャンク上限の中で届くよう従来の2倍を保つ。
-	const candidateLimit = candidateSlack != null && normalizedOffset <= normalizedLimit * 4
+	let candidateLimit = candidateSlack != null && normalizedOffset <= normalizedLimit * 4
 		? Math.min(100, normalizedLimit + 1 + Math.max(0, Number(candidateSlack) || 0))
 		: Math.min(100, normalizedLimit * 2 + 1);
+	// おすすめは要求する件数から採点窓の広さが決まるため、窓を広げると
+	// 採点対象そのものが変わる。余裕分が指定される経路（タイムライン・検索）は
+	// 候補が作成日時の固定順で返るため、窓を広げても先頭からの延長にしかならず、
+	// 返す順序は変わらない。表示に落ちる分が多いチャンクの後だけ窓を広げる。
+	const allowChunkGrowth = candidateSlack != null;
+	let growNextChunk = false;
 	let candidateOffset = 0;
 	let candidateBeforeId = decodedCursor ? null : normalizedBeforeId;
 	let candidateCursor = decodedCursor;
 	let visibleOffset = 0;
 	const collectedPosts = [];
 	const postTiers = {};
+	// 可視性判定で取得済みの元投稿は、直列化での再取得を省くため返す。
+	const prefetchedPosts = new Map();
 	let hasMore = false;
 	let requiresOffsetPagination = false;
 	let visibilityContext = null;
@@ -82,6 +92,10 @@ async function getDiscoverablePostPage({
 
 	while (chunkAttempts < MAX_CHUNK_ATTEMPTS) {
 		chunkAttempts += 1;
+		if (growNextChunk) {
+			candidateLimit = Math.min(100, candidateLimit * 2);
+			growNextChunk = false;
+		}
 		const candidatePage = await fetchCandidatePage({
 			limit: candidateLimit,
 			offset: candidateOffset,
@@ -105,7 +119,16 @@ async function getDiscoverablePostPage({
 				: candidateOffset + (candidateIds.length > 0 ? candidateIds.length : candidateLimit);
 
 		if (candidateIds.length === 0) {
+			if (allowChunkGrowth) growNextChunk = true;
 			if (!candidatePage?.has_more) break;
+			if (keyset) {
+				const adapterCursor = typeof candidatePage?.next_cursor === 'string'
+					? decodePostCursor(candidatePage.next_cursor)
+					: null;
+				if (!adapterCursor) break;
+				candidateCursor = adapterCursor;
+				continue;
+			}
 			if (candidateCursor) {
 				const nextCursor = typeof candidatePage?.next_cursor === 'string'
 					? decodePostCursor(candidatePage.next_cursor)
@@ -165,9 +188,10 @@ async function getDiscoverablePostPage({
 			viewablePosts,
 			viewerId,
 			candidateVisibilityContext,
-			{ ngWords, includeJoinedGroups },
+			{ ngWords, includeJoinedGroups, prefetchedPosts },
 		);
 
+		const collectedBeforeChunk = collectedPosts.length;
 		for (const post of discoverablePosts) {
 			if (visibleOffset < normalizedOffset) {
 				visibleOffset += 1;
@@ -185,7 +209,21 @@ async function getDiscoverablePostPage({
 		// チャンク内に表示できるポストがなくなった場合、has_moreがあれば次チャンクから取得を継続
 		if (!candidatePage?.has_more) break;
 
-		if (candidateCursor) {
+		// 表示に落ちる分が多いチャンクの後は、次の窓を広げて往復を減らす。
+		// 収穫が候補の半分に満たないか、集めた件数が増えなかった場合だけ広げる。
+		if (allowChunkGrowth
+			&& (discoverablePosts.length * 2 < candidateIds.length
+				|| collectedPosts.length === collectedBeforeChunk)) {
+			growNextChunk = true;
+		}
+
+		if (keyset) {
+			const adapterCursor = typeof candidatePage?.next_cursor === 'string'
+				? decodePostCursor(candidatePage.next_cursor)
+				: null;
+			if (!adapterCursor) break;
+			candidateCursor = adapterCursor;
+		} else if (candidateCursor) {
 			const nextCursor = typeof candidatePage?.next_cursor === 'string'
 				? decodePostCursor(candidatePage.next_cursor)
 				: null;
@@ -238,6 +276,7 @@ async function getDiscoverablePostPage({
 		posts,
 		post_tiers: postTiers,
 		visibilityContext,
+		prefetchedPosts,
 		has_more: effectiveHasMore,
 		use_offset_pagination: requiresOffsetPagination,
 		next_cursor: nextCursor,
@@ -246,4 +285,5 @@ async function getDiscoverablePostPage({
 
 module.exports = {
 	getDiscoverablePostPage,
+	RESUME_CURSOR_PREFIX,
 };

@@ -1208,6 +1208,7 @@ const autoModerationService = new AutoModerationService({
     storageAdapter,
     moderationConfig: config.autoMod,
     ageVerifyConfig: config.ageVerify,
+    realtime: realtimeConnections,
 });
 const translationService = new TranslationService({
     dbAdapter,

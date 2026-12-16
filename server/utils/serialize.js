@@ -933,7 +933,8 @@ async function serializePostsBatch(
 
 	// ルート投稿は呼び出し元がすでに取得済みなので再取得しない。
 	// 返信・引用先だけを関連投稿APIへ渡し、通常のタイムラインで
-	// 同じ投稿本体を二重取得するWorker/DB往復を避ける。
+	// 同じ投稿本体を二重取得するWorker/DB往復を避ける。呼び出し元が
+	// 可視性判定で取得済みの元投稿を渡した場合は、それも再取得しない。
 	const referenceIds = [];
 	for (const post of initialPosts) {
 		const repostTo = post.repostTo ?? post.repost_to;
@@ -945,19 +946,44 @@ async function serializePostsBatch(
 			if (embId && !postsById.has(embId)) referenceIds.push(embId);
 		}
 	}
+	const prefetchedPosts = options?.prefetchedPosts;
+	const normalizedReferenceIds = [...new Set(referenceIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+	if (prefetchedPosts instanceof Map) {
+		for (const id of normalizedReferenceIds) {
+			const prefetched = prefetchedPosts.get(id);
+			if (prefetched) postsById.set(id, prefetched);
+		}
+	}
+	const missingReferenceIds = normalizedReferenceIds.filter((id) => !postsById.has(id));
+	// 取得済みの元投稿の連鎖先は、深さ1の展開で要る分だけ取り直す。
+	// 未取得分として取り直すものと重なる分は、そちらで深さ1まで取れる。
+	const seededChainIds = [];
+	if (prefetchedPosts instanceof Map) {
+		for (const id of normalizedReferenceIds) {
+			if (!prefetchedPosts.has(id)) continue;
+			const seeded = postsById.get(id);
+			for (const target of [seeded?.repostTo ?? seeded?.repost_to, seeded?.replyTo ?? seeded?.reply_to]) {
+				const targetId = Number(target);
+				if (Number.isInteger(targetId) && targetId > 0 && !postsById.has(targetId) && !missingReferenceIds.includes(targetId)) seededChainIds.push(targetId);
+			}
+		}
+	}
 
-	if (referenceIds.length === 0) {
+	if (missingReferenceIds.length === 0 && seededChainIds.length === 0) {
 		loadedReferences = true;
 	} else if (typeof db.getPostReferencesByIds === 'function') {
 		try {
-			const references = await db.getPostReferencesByIds(
-				[...new Set(referenceIds.map(Number).filter((id) => Number.isInteger(id) && id > 0))],
-				1,
-			);
-			if (Array.isArray(references)) {
-				for (const post of references) postsById.set(Number(post.id), post);
-				loadedReferences = true;
+			const references = [];
+			if (missingReferenceIds.length > 0) {
+				const fetched = await db.getPostReferencesByIds(missingReferenceIds, 1);
+				if (Array.isArray(fetched)) references.push(...fetched);
 			}
+			if (seededChainIds.length > 0) {
+				const chained = await db.getPostReferencesByIds([...new Set(seededChainIds)], 0);
+				if (Array.isArray(chained)) references.push(...chained);
+			}
+			for (const post of references) postsById.set(Number(post.id), post);
+			loadedReferences = true;
 		} catch (error) {
 			// 一括参照取得に失敗したら、続く段階的な取得へ後退する。
 			console.warn('[serialize] batch post reference fallback:', error.message);
@@ -1571,4 +1597,5 @@ module.exports = {
 	serializeReply,
 	serializePostsBatch,
 	serializePostsByIds,
+	fetchPostsByIds,
 };

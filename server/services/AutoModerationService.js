@@ -163,9 +163,10 @@ function getImageMimeType(attachment, sourceContentType) {
 }
 
 class AutoModerationService {
-  constructor({ dbAdapter, storageAdapter, moderationConfig = {}, ageVerifyConfig = {}, aiService }) {
+  constructor({ dbAdapter, storageAdapter, moderationConfig = {}, ageVerifyConfig = {}, aiService, realtime = null }) {
     this.db = dbAdapter;
     this.storage = storageAdapter;
+    this.realtime = realtime;
     this.config = moderationConfig;
     this.ageVerify = ageVerifyConfig || {};
     this.ai = aiService || getAiService();
@@ -389,6 +390,12 @@ class AutoModerationService {
       if (updated) {
         require('../utils/TimelineCacheManager').updatePost(updated);
         require('../utils/serialize').invalidateImmutablePostCache(post.id);
+        // 見られなくなった投稿の購読を見直し、変更イベントの配信を止める。
+        try {
+          await this.realtime?.revalidatePostSubscriptions?.(post.id, this.db, updated);
+        } catch (error) {
+          console.warn('[automod] post subscription revalidation failed:', error.message);
+        }
         acted = true;
         await modLog.operation(this.db, 'automod', null, 'auto_notice', 'user', Number(post.userId), () => createNotificationIfAllowed(this.db, {
           userId: Number(post.userId),
@@ -494,6 +501,12 @@ class AutoModerationService {
     if (!updated) return false;
     require('../utils/TimelineCacheManager').updatePost(updated);
     require('../utils/serialize').invalidateImmutablePostCache(post.id);
+    // 対象年齢が付いて見られなくなった投稿の購読を見直す。
+    try {
+      await this.realtime?.revalidatePostSubscriptions?.(post.id, this.db, updated);
+    } catch (error) {
+      console.warn('[automod] post subscription revalidation failed:', error.message);
+    }
     return true;
   }
 
