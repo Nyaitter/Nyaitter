@@ -131,6 +131,46 @@ test('thread は order=latest でも list_page を返す', async (t) => {
   );
 });
 
+test('直下返信が1件でも子孫を返し、一覧とは別のカーソルで続けられる', async (t) => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const responder = await db.createUser({ name: 'responder' });
+  const locked = await db.createUser({ name: 'locked', settings: { lock: true } });
+  let step = 0;
+  const create = (userId, replyTo) => db.createPost({
+    userId, replyTo, content: 'reply', createdAt: new Date(BASE_TIME + ++step * 1000),
+  });
+  const a = await create(author.id, null);
+  const b = await create(responder.id, a.id);
+  const c = await create(author.id, b.id);
+  const d = await create(responder.id, c.id);
+  await create(locked.id, c.id);
+
+  const server = await startApp(db);
+  t.after(() => server.close());
+  const replyEdges = (page) => page.replies.map((post) => [post.id, post.reply_id, post.author.id]);
+
+  const full = await get(server, `/posts/${a.id}/thread?order=related&list_limit=20`);
+  assert.deepEqual(full.list_page.posts.map(({ id }) => id), [b.id]);
+  assert.deepEqual(replyEdges(full), [[c.id, b.id, author.id], [d.id, c.id, responder.id]]);
+  assert.equal(full.has_more, false);
+
+  const first = await get(server, `/posts/${a.id}/thread?order=related&list_limit=20&limit=2`);
+  assert.deepEqual(replyEdges(first), [[c.id, b.id, author.id]]);
+  assert.equal(first.list_page.has_more, false);
+  assert.equal(first.list_page.next_cursor, null);
+  assert.equal(first.has_more, true);
+  assert.ok(first.next_cursor);
+
+  const next = await get(server, `/posts/${a.id}/thread?limit=2&cursor=${encodeURIComponent(first.next_cursor)}`);
+  assert.deepEqual(replyEdges(next), [[d.id, c.id, responder.id]]);
+  assert.equal(next.has_more, false);
+
+  const child = await get(server, `/posts/${b.id}/thread?order=related&list_limit=20`);
+  assert.deepEqual(child.list_page.posts.map(({ id }) => id), [c.id]);
+  assert.deepEqual(replyEdges(child), [[d.id, c.id, responder.id]]);
+});
+
 test('related はカーソルで全ページに欠け・重複なく到達できる', async (t) => {
   const { db, root, related } = await setupRelated({ count: 45 });
   const server = await startApp(db);
