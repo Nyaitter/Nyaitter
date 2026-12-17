@@ -136,8 +136,10 @@ test('147: 鍵アカウントのプロフィールは不可視の窓を直列化
 	assert.equal(res.status, 200);
 	assert.deepEqual(res.body.posts, []);
 	assert.equal(res.body.has_more, false);
-	assert.equal(counts.getProfilePostIds, 3);
-	assert.equal(counts.getPostsByIds, 3);
+	// 鍵投稿はアダプタ段階で除外されるため、窓の取得は1回で済み、
+	// 不可視の投稿の直列化は起きない。
+	assert.equal(counts.getProfilePostIds, 1);
+	assert.equal(counts.getPostsByIds, 0);
 	assert.equal(counts.getReputationProfiles, 0);
 	assert.equal(counts.getUsersGroupBadgesBatch, 0);
 });
