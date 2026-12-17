@@ -133,6 +133,7 @@ httpServer.keepAliveTimeout = 65000;
 httpServer.headersTimeout = 66000;
 
 let userFilesServer = null;
+let userFilesApp = null;
 const configuredUploadDir = config.storage?.local?.uploadDir || './uploads';
 const uploadsDir = path.isAbsolute(configuredUploadDir)
     ? configuredUploadDir
@@ -239,8 +240,9 @@ async function resizedIconUpload(req, res, next) {
 }
 
 if (userFilesEndpoint && !userFilesPort) {
-    app.use(userFilesEndpoint, resizedIconUpload);
-    app.use(userFilesEndpoint, express.static(uploadsDir, userFilesStaticOptions));
+    app.use(userFilesMountPath, require('./routes/uploads').serveLegacyAttachment);
+    app.use(userFilesMountPath, resizedIconUpload);
+    app.use(userFilesMountPath, express.static(uploadsDir, userFilesStaticOptions));
 }
 
 const realtimeConnections = new ConnectionManager();
@@ -1099,8 +1101,9 @@ if (hasStaticPage) {
 // ── User Files Serving ─────────────────────────────────────────────────────────
 // 専用ポートでは別Expressアプリにのみ公開し、通常ポートでは上でAPIルートより先に登録済み。
 if (userFilesEndpoint && userFilesPort) {
-    const userFilesApp = express();
+    userFilesApp = express();
     userFilesApp.disable('x-powered-by');
+    userFilesApp.use(userFilesMountPath, require('./routes/uploads').serveLegacyAttachment);
     userFilesApp.use(userFilesMountPath, resizedIconUpload);
     userFilesApp.use(userFilesMountPath, express.static(uploadsDir, userFilesStaticOptions));
     userFilesServer = http.createServer(userFilesApp);
@@ -1213,6 +1216,7 @@ async function startServer() {
     }
     app.locals.dbAdapter = dbAdapter;
     app.locals.storageAdapter = storageAdapter;
+    if (userFilesApp) Object.assign(userFilesApp.locals, { dbAdapter, storageAdapter });
     const userFileEndpoint = config.userFiles?.endpoint || null;
     const shareUrl = getShareUrl();
     const turnstileSiteKey = config.turnstile?.siteKey || '';

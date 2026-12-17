@@ -1,0 +1,200 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { mkdtemp, rm } = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { DatabaseSync } = require('node:sqlite');
+const express = require('express');
+const config = require('../config');
+const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const LocalStorageAdapter = require('../adapters/storage/local/LocalStorageAdapter');
+const R2StorageAdapter = require('../adapters/storage/r2/R2StorageAdapter');
+const D1Adapter = require('../adapters/database/d1/D1Adapter');
+const SessionManager = require('../services/auth/SessionManager');
+const uploads = require('./uploads');
+
+async function setup(t) {
+  const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'nyaitter-media-'));
+  const storage = new LocalStorageAdapter({ uploadDir, publicEndpoint: '/files' });
+  const db = new InMemoryAdapter();
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.locals.storageAdapter = storage;
+  app.use('/files', uploads.serveLegacyAttachment, express.static(uploadDir));
+  app.use('/uploads', uploads);
+  const server = await new Promise((resolve) => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await rm(uploadDir, { recursive: true, force: true });
+  });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const fileUrl = (key) => `${origin}/uploads/file?file_id=${encodeURIComponent(key)}`;
+  const session = (id) => new SessionManager({ dbAdapter: db }).createSession(id, {});
+  const auth = (value) => ({ cookie: `nyaitter_session=${value.token}` });
+  return { db, storage, origin, fileUrl, session, auth };
+}
+
+test('公開添付の通常 URL と旧 URL は同じ権限・Range ルールを使う', async (t) => {
+  const { db, storage, origin, fileUrl, session, auth } = await setup(t);
+  const owner = await db.createUser({ name: 'owner' });
+  const key = `attachments/${owner.id}/clip.mp4`;
+  await storage.uploadToId({ key, file: Buffer.from('fixture media') });
+  assert.equal(await storage.getPublicUrl(key), null);
+  const post = await db.createPost({ userId: owner.id, content: 'public post', attachments: [{ id: 'clip', key }] });
+
+  const partial = await fetch(fileUrl(key), { headers: { range: 'bytes=0-6' } });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('content-type'), 'video/mp4');
+  assert.equal(partial.headers.get('content-range'), 'bytes 0-6/13');
+  assert.equal(partial.headers.get('cache-control'), 'public, no-cache, must-revalidate');
+  assert.match(partial.headers.get('content-security-policy'), /^sandbox;/);
+  assert.equal(await partial.text(), 'fixture');
+
+  const head = await fetch(fileUrl(key), { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), '13');
+  assert.equal(await head.text(), '');
+  const legacy = `${origin}/files/${key}`;
+  assert.equal(await (await fetch(legacy)).text(), 'fixture media');
+
+  const outside = await fetch(fileUrl(key), { headers: { range: 'bytes=15-' } });
+  assert.equal(outside.status, 416);
+  assert.equal(outside.headers.get('content-range'), 'bytes */13');
+  await db.updatePost(post.id, { lock: true });
+  for (const url of [fileUrl(key), legacy]) {
+    const noLongerPublic = await fetch(url);
+    assert.equal(noLongerPublic.status, 403);
+    assert.equal(noLongerPublic.headers.get('cache-control'), 'private, no-store');
+    await noLongerPublic.text();
+  }
+  const authenticated = await fetch(fileUrl(key), { headers: auth(await session(owner.id)) });
+  assert.equal(authenticated.headers.get('cache-control'), 'private, no-store');
+  assert.equal(await authenticated.text(), 'fixture media');
+});
+
+test('DM の添付は承認済みの参加者と通常のキー証明で取得できる', async (t) => {
+  const { db, storage, fileUrl, session, auth } = await setup(t);
+  const previous = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = true;
+  t.after(() => { config.dm.e2eEnabled = previous; });
+  const sender = await db.createUser({ name: 'sender' });
+  const member = await db.createUser({ name: 'member' });
+  const invited = await db.createUser({ name: 'invited' });
+  const key = `attachments/${sender.id}/sample.nye`;
+  await storage.uploadToId({ key, file: Buffer.from('encrypted file fixture') });
+  const dm = await db.createGroupDm({ hostId: sender.id, member: [sender.id, member.id, invited.id] });
+  await db.updateGroupDm(dm.id, { accepted: [sender.id, member.id] });
+  await db.appendToGroupDm(dm.id, {
+    id: 'msg', type: 'user', userid: sender.id,
+    attachments: [{ id: key, e2e: { v: 1, kv: 1 } }],
+  }, sender.id);
+
+  const memberSession = await session(member.id);
+  const version = await db.setDmKeyMaterial(member.id, {
+    wrappedPrivateKey: 'fixture', salt: 'fixture', challenge: 'fixture', verifier: 'fixture',
+  });
+  const request = () => fetch(fileUrl(key), { headers: { ...auth(memberSession), range: 'bytes=0-8' } });
+  const unproved = await request();
+  assert.equal(unproved.status, 403);
+  await unproved.text();
+  await db.markDmProved(member.id, SessionManager.hashToken(memberSession.token), version);
+  const partial = await request();
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('cache-control'), 'private, no-store');
+  assert.equal(partial.headers.get('content-type'), 'application/octet-stream');
+  assert.equal(await partial.text(), 'encrypted');
+
+  const pending = await fetch(fileUrl(key), { headers: auth(await session(invited.id)) });
+  assert.equal(pending.status, 403);
+  await pending.text();
+  await db.createPost({ userId: sender.id, content: 'public copy', attachments: [{ id: 'copy', key }] });
+  const shared = await fetch(fileUrl(key));
+  assert.equal(shared.status, 200);
+  await shared.arrayBuffer();
+});
+
+test('R2 の Range と HEAD は保存先で処理し、添付キーを直接公開しない', async () => {
+  const adapter = new R2StorageAdapter({ bucket: 'fixture', publicDomain: 'https://assets.example.test' });
+  const commands = [];
+  adapter._send = async (command) => {
+    commands.push(command);
+    return command.constructor.name === 'HeadObjectCommand'
+      ? { ContentLength: 12, ContentType: 'audio/mpeg' }
+      : { Body: new Response('fixture').body, ContentLength: 7, ContentType: 'audio/mpeg', ContentRange: 'bytes 0-6/12' };
+  };
+  const key = 'attachments/12/audio.mp3';
+  assert.equal(await adapter.getPublicUrl(key), null);
+  assert.deepEqual(await adapter.openRead(key, { head: true }), { stream: null, contentType: 'audio/mpeg', length: 12 });
+  const ranged = await adapter.openRead(key, { range: { start: 0, end: 6 } });
+  assert.equal(ranged.contentRange, 'bytes 0-6/12');
+  assert.equal(await new Response(ranged.stream).text(), 'fixture');
+  assert.deepEqual(commands.map((cmd) => [cmd.constructor.name, cmd.input.Range]), [
+    ['HeadObjectCommand', undefined], ['GetObjectCommand', 'bytes=0-6'],
+  ]);
+});
+
+test('D1 Worker は投稿・DM・グループの添付参照を各範囲の判定に必要な情報とともに返す', async (t) => {
+  const worker = (await import('../../workers/d1-proxy/src/index.js')).default;
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE posts (id INTEGER, user_id INTEGER, attachments TEXT);
+    CREATE TABLE group_dms (id TEXT, member TEXT, unread TEXT, post TEXT);
+    CREATE TABLE groups (id TEXT, owner_id INTEGER, visibility TEXT, icon_data TEXT, header_image TEXT, deleted_at TEXT);
+  `);
+  const key = 'attachments/12/photo.png';
+  sqlite.prepare('INSERT INTO posts VALUES (1, 12, ?)').run(JSON.stringify([{ id: 'photo', key }]));
+  sqlite.prepare('INSERT INTO group_dms VALUES (?, ?, ?, ?)').run(
+    'fixture-dm', '[12,13,14]', '{"_accepted":[12,13]}',
+    JSON.stringify([{ id: 'fixture-message', userid: 12, attachments: [{ id: key }] }]),
+  );
+  sqlite.prepare('INSERT INTO groups VALUES (?, 12, ?, ?, NULL, NULL)').run('fixture-group', 'private', key);
+  const env = {
+    AUTH_TOKEN: 'fixture-worker-token',
+    DB: {
+      prepare(sql) {
+        const statement = sqlite.prepare(sql);
+        return { bind(...values) { return { async all() { return { results: statement.all(...values) }; } }; } };
+      },
+    },
+  };
+  const adapter = new D1Adapter({
+    workerUrl: 'https://worker.example.test',
+    authToken: env.AUTH_TOKEN,
+    fetch: (url, init) => worker.fetch(new Request(url, init), env, {}),
+  });
+  const postAndGroup = await adapter.findAttachmentReferences(key, { includeDms: false, includeGroups: true });
+  assert.deepEqual(postAndGroup.posts.map((post) => [post.id, post.userId]), [[1, 12]]);
+  assert.deepEqual(postAndGroup.groups.map((group) => [group.id, group.visibility]), [['fixture-group', 'private']]);
+  assert.deepEqual(postAndGroup.groupDms, []);
+  const dm = await adapter.findAttachmentReferences(key, { includePosts: false });
+  assert.deepEqual(dm.groupDms, [{ id: 'fixture-dm', member: [12, 13, 14], accepted: [12, 13], authorIds: [12] }]);
+  assert.deepEqual(dm.posts, []);
+});
+
+test('同じ保存先にあるプロフィール画像とグループ画像は指定元の権限に従う', async (t) => {
+  const { db, storage, fileUrl, session, auth } = await setup(t);
+  const owner = await db.createUser({ name: 'owner' });
+  const member = await db.createUser({ name: 'member' });
+  const profile = `attachments/${owner.id}/profile.png`;
+  const banner = `attachments/${owner.id}/banner.png`;
+  for (const key of [profile, banner]) await storage.uploadToId({ key, file: Buffer.from('image fixture') });
+  await db.updateUserProfile(owner.id, { icon_data: profile });
+  const group = await db.createGroup({ id: 'group-demo', ownerId: owner.id, name: 'group', visibility: 'private', headerImage: banner });
+  await db.createGroupMembership({ groupId: group.id, userId: member.id, status: 'active' });
+  const response = await fetch(fileUrl(profile));
+  assert.equal(response.status, 200);
+  await response.text();
+  const guest = await fetch(fileUrl(banner));
+  assert.equal(guest.status, 403);
+  await guest.text();
+  const permitted = await fetch(fileUrl(banner), { headers: auth(await session(member.id)) });
+  assert.equal(permitted.status, 200);
+  assert.equal(permitted.headers.get('cache-control'), 'private, no-store');
+  await permitted.text();
+});

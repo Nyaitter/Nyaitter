@@ -422,11 +422,9 @@ class DatabaseAdapter {
 			throw new Error('getPostById() must be implemented');
 		}
 
-	// 添付ファイルの保存先キーから、そのファイルを参照する投稿と
-	// グループDMを引く。プレビュー／ダウンロードの認可判定に使う。
-	// 対応していないアダプタでは null を返し、呼び出し側は所有者のみ許可する。
-	// 返すのは参照する投稿（最大10件）とグループDM（最大10件、id・member・accepted のみ）。
-	async findAttachmentReferences(storageKey) {
+	// 添付キーを参照する投稿と、DMの現メンバー・承認済みメンバー・一致するメッセージの著者。
+	// 判定に対応しない場合の null は「参照なし」ではなく「確認不能」。
+	async findAttachmentReferences(storageKey, options = {}) {
 		return null;
 	}
 

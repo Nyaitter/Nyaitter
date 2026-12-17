@@ -5532,54 +5532,62 @@ class PostgresAdapter extends DatabaseAdapter {
 		return post;
 	}
 
-	async findAttachmentReferences(storageKey) {
+	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
 		const key = String(storageKey || '');
-		if (!key) return { posts: [], groupDms: [] };
-		const { rows } = await this.pool.query(
-			`SELECT ${postRowColumns('p')} FROM posts p
-			 WHERE p.attachments @> $1::jsonb OR p.attachments @> $2::jsonb
-			 LIMIT 10`,
-			[JSON.stringify([{ key }]), JSON.stringify([{ id: key }])],
-		);
-		const posts = rows.map((row) => normalizePostRow(row)).filter(Boolean);
-		// DM の添付はメッセージ JSON の中に key または id で入る。
-		// キー自体を LIKE で探すのではなく、添付参照の形で探す。
-		const escaped = escapeLikePattern(key);
-		const keyPattern = `%\"key\":\"${escaped}\"%`;
-		const idPattern = `%\"id\":\"${escaped}\"%`;
-		let dmRows = [];
-		if (await this._groupDmMessagesTableReady(this.pool)) {
-			({ rows: dmRows } = await this.pool.query(
-				`SELECT g.id, g.member, g.unread FROM group_dms g
-				 WHERE EXISTS (
-				   SELECT 1 FROM group_dm_messages m
-				   WHERE m.dm_id = g.id
-				     AND (m.body::text LIKE $1 ESCAPE '\\' OR m.body::text LIKE $2 ESCAPE '\\')
-				 )
+		if (!key) return { posts: [], groupDms: [], groups: [] };
+		const patterns = [JSON.stringify([{ key }]), JSON.stringify([{ id: key }])];
+		let posts = [];
+		if (includePosts) {
+			const { rows } = await this.pool.query(
+				`SELECT ${postRowColumns('p')} FROM posts p
+				 WHERE p.attachments @> $1::jsonb OR p.attachments @> $2::jsonb
 				 LIMIT 10`,
-				[keyPattern, idPattern],
-			));
-		} else {
-			({ rows: dmRows } = await this.pool.query(
-				`SELECT id, member, unread FROM group_dms
-				 WHERE post::text LIKE $1 ESCAPE '\\' OR post::text LIKE $2 ESCAPE '\\'
-				 LIMIT 10`,
-				[keyPattern, idPattern],
-			));
+				patterns,
+			);
+			posts = rows.map((row) => normalizePostRow(row)).filter(Boolean);
 		}
-		const groupDms = dmRows.map((row) => {
+		let groups = [];
+		if (includeGroups) {
+			const { rows } = await this.pool.query(
+				`SELECT id, owner_id, visibility, deleted_at FROM groups
+				 WHERE icon_data = $1 OR header_image = $1 LIMIT 10`,
+				[key],
+			);
+			groups = rows.map(({ id, owner_id, visibility, deleted_at }) => ({ id, ownerId: owner_id, visibility, deletedAt: deleted_at }));
+		}
+		if (!includeDms) return { posts, groupDms: [], groups };
+		const usesMessageTable = await this._groupDmMessagesTableReady(this.pool);
+		const messages = usesMessageTable ? 'group_dm_messages m'
+			: "jsonb_array_elements(CASE WHEN jsonb_typeof(g.post) = 'array' THEN g.post ELSE '[]'::jsonb END) m(body)";
+		const { rows } = await this.pool.query(
+			`SELECT g.id, g.member, g.unread, matches.author_ids FROM group_dms g
+			 CROSS JOIN LATERAL (
+			   SELECT COUNT(*) AS hits, array_agg(DISTINCT m.body->>'userid') FILTER (
+			     WHERE COALESCE(m.body->>'deleted', 'false') NOT IN ('true','1')
+			       AND NULLIF(m.body->>'deleted_at', '') IS NULL
+			   ) AS author_ids
+			   FROM ${messages}
+			   WHERE (m.body->'attachments' @> $1::jsonb OR m.body->'attachments' @> $2::jsonb)
+			     ${usesMessageTable ? 'AND m.dm_id = g.id' : ''}
+			 ) matches
+			 WHERE matches.hits > 0
+			 LIMIT 10`,
+			patterns,
+		);
+		const groupDms = rows.map((row) => {
 			const member = parseJsonSafe(row.member, []);
 			const memberList = Array.isArray(member) ? member.map(Number).filter(Number.isInteger) : [];
 			const unread = parseJsonSafe(row.unread, {});
 			return {
 				id: String(row.id),
 				member: memberList,
-				accepted: Array.isArray(unread?._accepted)
-					? unread._accepted.map(Number).filter(Number.isInteger)
+				accepted: Object.hasOwn(unread || {}, '_accepted')
+					? (Array.isArray(unread._accepted) ? unread._accepted.map(Number).filter(Number.isInteger) : [])
 					: memberList,
+				authorIds: (row.author_ids || []).filter((id) => id != null).map(Number).filter(Number.isSafeInteger),
 			};
 		});
-		return { posts, groupDms };
+		return { posts, groupDms, groups };
 	}
 
 	// ID 指定でポスト本体と著者を引く。著者を結合すると、取得件数が多い場合に

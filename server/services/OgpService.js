@@ -7,6 +7,8 @@
 
 const { extractViewContent } = require('../utils/viewContent');
 const crypto = require('node:crypto');
+const config = require('../config');
+const { attachmentFileUrl, normalizePublicUrl } = require('../utils/nyaitterAddress');
 
 const BOT_USER_AGENTS = [
 	'discordbot',
@@ -148,7 +150,9 @@ function extractMediaAttachments(attachments, publicUrl) {
 		if (typeof att === 'string') {
 			rawUrl = att;
 		} else {
-			rawUrl = att.key ? `/user_files/${encodeURIComponent(att.key)}` : null;
+			rawUrl = att.key
+				? attachmentFileUrl(att.key, normalizePublicUrl(config.server?.publicUrl) || publicUrl)
+				: null;
 		}
 		const fullUrl = resolveMediaUrl(rawUrl, publicUrl);
 		if (!fullUrl) continue;

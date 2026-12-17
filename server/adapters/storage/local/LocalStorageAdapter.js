@@ -7,7 +7,9 @@ const {
   getOriginalFileNameFromStorageKey,
   normalizeFolder,
   normalizeStorageKey,
+  CONTENT_TYPE_EXTENSIONS,
 } = require('../safeStoragePath');
+const { resolveByteRange } = require('../../../utils/fileRange');
 
 const IMAGE_CONTENT_TYPES_BY_EXTENSION = new Map([
   ['.jpg', 'image/jpeg'],
@@ -16,6 +18,9 @@ const IMAGE_CONTENT_TYPES_BY_EXTENSION = new Map([
   ['.gif', 'image/gif'],
   ['.webp', 'image/webp'],
 ]);
+const CONTENT_TYPES_BY_EXTENSION = new Map(
+  [...CONTENT_TYPE_EXTENSIONS].map(([type, ext]) => [ext, type]).concat([...IMAGE_CONTENT_TYPES_BY_EXTENSION]),
+);
 
 class LocalStorageAdapter extends StorageAdapter {
   constructor(options = {}) {
@@ -27,7 +32,8 @@ class LocalStorageAdapter extends StorageAdapter {
   }
 
   _getPublicUrl(normalizedKey) {
-    return this.publicEndpoint ? `${this.publicEndpoint}/${normalizedKey}` : null;
+    return this.publicEndpoint && !normalizedKey.startsWith('attachments/')
+      ? `${this.publicEndpoint}/${normalizedKey}` : null;
   }
 
   async _ensureDir(dir) {
@@ -104,6 +110,27 @@ class LocalStorageAdapter extends StorageAdapter {
       buffer,
       contentType: IMAGE_CONTENT_TYPES_BY_EXTENSION.get(path.extname(normalizedKey).toLowerCase()) || null,
     };
+  }
+
+  async openRead(fileId, { head = false, range = null } = {}) {
+    const { normalizedKey, resolvedPath } = this._resolveStorageKey(fileId);
+    const file = await fs.open(resolvedPath, 'r');
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile()) throw Object.assign(new Error('File not found'), { code: 'ENOENT' });
+      const selection = resolveByteRange(head ? null : range, stat.size);
+      const length = selection ? selection.end - selection.start + 1 : stat.size;
+      const contentType = CONTENT_TYPES_BY_EXTENSION.get(path.extname(normalizedKey).toLowerCase());
+      if (head || length === 0) {
+        await file.close();
+        return { stream: null, contentType, length };
+      }
+      const options = selection && { start: selection.start, end: selection.end };
+      return { stream: file.createReadStream(options || {}), contentType, length, contentRange: selection?.contentRange };
+    } catch (error) {
+      await file.close().catch(() => {});
+      throw error;
+    }
   }
 
   async copy(sourceFileId, destinationFileId) {

@@ -10,6 +10,7 @@ const express = require('express');
 const sharp = require('sharp');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
+const config = require('../config');
 const uploadsRouter = require('./uploads');
 
 async function pngBuffer() {
@@ -89,7 +90,7 @@ test('公開投稿の添付はゲストにも従来どおり見える', async (t
   assert.deepEqual(await fetchBoth(base, key), { preview: 200, download: 200 });
   const publicPreview = await fetch(`${base}/uploads/preview?file_id=${encodeURIComponent(key)}`);
   await publicPreview.arrayBuffer();
-  assert.equal(publicPreview.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(publicPreview.headers.get('cache-control'), 'public, no-cache, must-revalidate');
 });
 
 test('鍵付き投稿の添付は投稿者と相互フォローだけが見られる', async (t) => {
@@ -143,6 +144,9 @@ test('編集で外した添付は所有者以外に取得できない', async (t
 });
 
 test('DMの添付は参加者だけが見られる', async (t) => {
+  const e2eEnabled = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = false;
+  t.after(() => { config.dm.e2eEnabled = e2eEnabled; });
   const png = await pngBuffer();
   const storage = memoryStorage(png);
   const { db, base } = await setup(t, storage);
