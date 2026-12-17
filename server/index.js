@@ -296,6 +296,8 @@ applyTrustProxy(app);
 app.use(httpCompression);
 // CORS はボディパーサーより前に置く。JSON 不正や容量超過でパーサーが
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
+const mcp = process.env.NYAITTER_MCP_ENABLED === 'true' ? require('./mcp') : null;
+if (mcp) app.all(apiPath('/mcp'), mcp.createGate());
 app.use(connectCors);
 app.use(flexibleCors);
 // パーサーより前段の接続元単位の上限。不正なボディで弾かれる要求は後段の
@@ -799,6 +801,10 @@ for (const [resourcePath, router] of restRoutes) {
 }
 
 app.use(apiPath('/auth'), require('./routes/auth'));
+if (mcp) {
+    const { operations } = require('./mcp/catalog');
+    app.post(apiPath('/mcp'), ...mcp.createEndpoint({ apiPath, operations }));
+}
 
 // ── Root oEmbed Endpoint ───────────────────────────────────────────────────────
 app.use('/api/oembed', require('./routes/oembed'));

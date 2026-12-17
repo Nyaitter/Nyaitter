@@ -14,4 +14,5 @@ Nyaitter Server の設定ガイド一覧です。
 | AI サービスを登録する | [AI プロバイダー設定ガイド](./ai-providers.md) |
 | 投稿を AI で自動チェックする | [AutoMod 設定ガイド](./automod.md) |
 | 外部アプリや別サーバーと連携する | [NyaitterAuth ガイド](./nyaitter-auth.md) |
+| AI エージェントから Nyaitter を使う | [Nyaitter MCP の接続と設定](./mcp.md) |
 | 公開前の最終確認をする | [本番公開前チェックリスト](./production-checklist.md) |

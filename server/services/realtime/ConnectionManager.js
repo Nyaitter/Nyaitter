@@ -1,6 +1,7 @@
 const {
   getVisibleDmUnreadCount,
 } = require('../DmVisibilityService');
+const InboxWakeups = require('./InboxWakeups');
 const { buildAffinityProfile } = require('../../utils/recommendation');
 const { canViewPostWithContext, createPostVisibilityContext, isPrivatePost } = require('../../utils/postVisibility');
 const { findMuterIds } = require('../../utils/muteRelationship');
@@ -37,6 +38,7 @@ function requiredScopesForEvent(eventType) {
 class ConnectionManager {
   constructor() {
     this.connectionsByUser = new Map();
+    this.inboxWakeups = new InboxWakeups();
     // 生のセッショントークンを保持せず、Push購読に保存されている値と同じハッシュだけを紐付ける。
     this.sessionHashBySocket = new WeakMap();
     this.principalBySocket = new WeakMap(); // socket -> { tokenType, scopes, group }
@@ -651,6 +653,7 @@ class ConnectionManager {
   }
 
   async publishNewNotification(userId, notification, dbAdapter) {
+    this.inboxWakeups.notify(userId, 'notifications');
     const unreadCount = await dbAdapter.getUnreadNotificationCount(userId);
     // notification_newに未読数を含める。クライアントは同イベントだけで
     // 通知一覧とバッジを更新できるため、同一値の二重配信を避ける。
@@ -680,6 +683,7 @@ class ConnectionManager {
   }
 
   async publishDmUnreadCount(userId, dbAdapter, dmId = null) {
+    if (dmId) this.inboxWakeups.notify(userId, 'dm', String(dmId));
     const unreadCount = await getVisibleDmUnreadCount(dbAdapter, userId);
     this.sendToUser(userId, {
       type: 'dm_unread_count',
@@ -1635,6 +1639,7 @@ class ConnectionManager {
   }
 
   closeAll(code = 1001, reason = 'Server shutting down') {
+    this.inboxWakeups.closeAll();
     this.stopHeartbeat();
     for (const sockets of this.connectionsByUser.values()) {
       for (const socket of sockets) {
