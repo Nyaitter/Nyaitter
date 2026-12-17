@@ -2458,7 +2458,7 @@ export default {
 
 				const placeholders = ids.map(() => '?').join(', ');
 				const columns = body.projection === 'post_author'
-					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, reward_badges, block, shadow'
+					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, reward_badges, block, shadow, created_at'
 					: '*';
 				const { results } = await db.prepare(
 					`SELECT ${columns} FROM users WHERE id IN (${placeholders})`
@@ -2681,6 +2681,63 @@ export default {
 				await db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run();
 				const row = await db.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first();
 				return json(normalizeUserRow(row));
+			}
+
+			if (pathname.startsWith('/github-contributor/')) {
+				if (method === 'GET' && /^\/github-contributor\/links\/\d+$/.test(pathname)) {
+					const userId = Number(pathname.split('/').at(-1));
+					const { results } = await db.prepare(
+						`SELECT p.provider_user_id AS actorId, c.eligible, c.checked_at AS checkedAt, c.retry_after AS retryAfter
+						 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
+						 WHERE p.provider = 'github' AND p.user_id = ?`).bind(userId).all();
+					return json((results || []).map(row => ({ ...row, eligible: row.eligible === 1 })));
+				}
+				if (method === 'GET' && pathname === '/github-contributor/due') {
+					const now = Number(url.searchParams.get('now'));
+					const cutoff = Number(url.searchParams.get('cutoff'));
+					if (!Number.isSafeInteger(cutoff) || cutoff < 1 || !Number.isSafeInteger(now) || now < cutoff) return badRequest('Invalid time');
+					return json(await db.prepare(
+						`SELECT p.provider_user_id AS actorId, p.user_id AS userId
+						 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
+						 WHERE p.provider = 'github' AND p.provider_user_id NOT GLOB '*[^0-9]*'
+						 AND length(p.provider_user_id) BETWEEN 1 AND 20 AND p.provider_user_id NOT LIKE '0%'
+						 AND COALESCE(c.retry_after, 0) <= ? AND COALESCE(c.checked_at, 0) <= ?
+						 ORDER BY c.checked_at ASC, p.id ASC LIMIT 1`).bind(now, cutoff).first());
+				}
+				if (method === 'POST' && pathname === '/github-contributor/flags') {
+					const { userIds, cutoff } = await request.json();
+					if (!Array.isArray(userIds) || !Number.isSafeInteger(cutoff)
+						|| userIds.some(id => !Number.isSafeInteger(id) || id < 1) || userIds.length > 500) return badRequest('Invalid contributor lookup');
+					if (!userIds.length) return json([]);
+					// D1 のバインドパラメータ上限を超えないよう JSON 配列を一件で渡す。
+					const { results } = await db.prepare(
+						`SELECT DISTINCT p.user_id FROM user_auth_providers p JOIN github_contributor_checks c
+						 ON c.actor_id = p.provider_user_id WHERE p.provider = 'github'
+						 AND p.user_id IN (SELECT value FROM json_each(?)) AND c.eligible = 1 AND c.checked_at > ?`
+					).bind(JSON.stringify(userIds), cutoff).all();
+					return json((results || []).map(row => Number(row.user_id)));
+				}
+				if (method === 'POST' && ['/github-contributor/claim', '/github-contributor/finish'].includes(pathname)) {
+					const { actorId, now, cutoff, lease, eligible } = await request.json();
+					if (typeof actorId !== 'string' || !/^[1-9]\d{0,19}$/.test(actorId)
+						|| !Number.isSafeInteger(now) || !Number.isSafeInteger(lease) || now < 1 || lease < 1) {
+						return badRequest('Invalid contributor check');
+					}
+					if (pathname.endsWith('/claim')) {
+						if (!Number.isSafeInteger(cutoff) || cutoff > now || lease <= now) return badRequest('Invalid contributor check');
+						const result = await db.prepare(
+							`INSERT INTO github_contributor_checks(actor_id, retry_after) VALUES(?,?)
+							 ON CONFLICT(actor_id) DO UPDATE SET retry_after = excluded.retry_after
+							 WHERE github_contributor_checks.retry_after <= ?
+							 AND COALESCE(github_contributor_checks.checked_at, 0) <= ?`
+						).bind(actorId, lease, now, cutoff).run();
+						return json({ lease: Number(result.meta?.changes || 0) > 0 ? lease : null });
+					}
+					if (typeof eligible !== 'boolean') return badRequest('Invalid contributor check');
+					await db.prepare('UPDATE github_contributor_checks SET eligible=?, checked_at=?, retry_after=0 WHERE actor_id=? AND retry_after=?')
+						.bind(Number(eligible), now, actorId, lease).run();
+					return json({ ok: true });
+				}
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/auth-providers$/)) {

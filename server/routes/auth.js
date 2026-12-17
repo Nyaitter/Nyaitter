@@ -42,6 +42,8 @@ const {
   isUnknownLoginProtectionEnabled,
 } = require('../services/auth/LoginSecurityService');
 const AuthService = require('../services/auth/AuthService');
+const { createContributorBadgeService } = require('../services/ContributorBadgeService');
+const { invalidateUserBriefCache } = require('../utils/serialize');
 const {
   generateDeviceLoginCode,
   hashDeviceLoginCode,
@@ -63,6 +65,30 @@ const router = api.createRouter({
 	description: "認証・セッション・ログインセキュリティ API",
 });
 const authService = new AuthService({ registry: authProviderRegistry, config });
+const contributor = createContributorBadgeService({ config });
+
+function githubLinkBinding(req, provider) {
+  if (provider !== 'github') return undefined;
+  if (!req.user.sessionTokenHash) throw Object.assign(new Error('ログイン済み端末で再試行してください。'), { status: 403 });
+  return `${req.user.id}:${req.user.sessionTokenHash}`;
+}
+
+async function contributorStatus(req, res, refresh = false) {
+  res.set('Cache-Control', 'no-store, private');
+  if (isImposterRequest(req)) return res.status(403).json({ error: 'インポスターアカウントでは利用できません。' });
+  try {
+    return res.json(await contributor.getStatus(getDbAdapter(req), req.user.id, { refresh, manual: refresh }));
+  } catch (error) {
+    return sendAuthError(res, error, 'GitHub の貢献状況を取得できませんでした。');
+  }
+}
+
+router.get({
+  path: '/contributor-badge', summary: '自分の Contributor バッジの状態', auth: 'required',
+}, requireAuth, requireInteractiveSession, (req, res) => contributorStatus(req, res));
+router.post({
+  path: '/contributor-badge/refresh', summary: 'GitHub の貢献状況を再確認', auth: 'required',
+}, requireAuth, requireInteractiveSession, (req, res) => contributorStatus(req, res, true));
 
 function getDbAdapter(req) {
   return req.app.locals.dbAdapter;
@@ -477,6 +503,7 @@ router.post({
   try {
     const initiate = payload => authService.initiate(provider, req, payload, {
       config,
+      oauthLinkBinding: githubLinkBinding(req, provider),
       verifyTurnstile: verifyTurnstileToken,
     });
     const data = Object.hasOwn(req.body || {}, 'extension_request_id')
@@ -505,8 +532,14 @@ router.post({
     const result = await authService.linkProvider(provider, req.user.id, req, req.body, {
       config,
       db,
+      oauthLinkBinding: githubLinkBinding(req, provider),
       verifyTurnstile: verifyTurnstileToken,
     });
+    if (provider === 'github') {
+      invalidateUserBriefCache(req.user.id);
+      contributor.getStatus(db, req.user.id, { refresh: true }).catch(error =>
+        console.warn('[contributor-badge] Could not check new link:', error.name));
+    }
     res.json({
       success: true,
       message: '認証方法の紐づけが完了しました。',
@@ -534,6 +567,7 @@ router.delete({
   const db = getDbAdapter(req);
   try {
     await authService.unlinkProvider(provider, req.user.id, db, providerUserId);
+    if (provider === 'github') invalidateUserBriefCache(req.user.id);
     res.json({
       success: true,
       message: '認証方法の連携を解除しました。',
@@ -1952,3 +1986,5 @@ router.delete({
 });
 
 module.exports = router;
+
+module.exports.contributorBadgeService = contributor;

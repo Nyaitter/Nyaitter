@@ -71,6 +71,7 @@ const { containsProtectedStatus } = require('../utils/protectedStatus');
 const { actualRanks, displayRanks, displayOptions, validateDisplaySettings, ownDisplaySettings } = require('../utils/rankDisplay');
 const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isBadgeGroup, validateBadgeSelection, mergeBadgeSelection } = require('../utils/accountBadges');
+const { attachContributorBadges, BADGE_ID: CONTRIBUTOR_ID } = require('../services/ContributorBadgeService');
 const { hasAppScope } = require('../utils/appScope');
 
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
@@ -2010,6 +2011,9 @@ async function updateOwnProfile(req, res) {
 		if (selected !== undefined || legacyChange) {
 			const needGroups = legacyChange || (Array.isArray(selected) && selected.some(id => typeof id === 'string' && id.startsWith('role:group:')));
 			const groups = needGroups ? (await fetchSelfBadgeGroups(db, userId)).filter(isBadgeGroup) : [];
+			if (Array.isArray(selected) && selected.includes(CONTRIBUTOR_ID)) {
+				await attachContributorBadges(db, [current], config);
+			}
 			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups);
 			if (error) errors.push(error);
 			else if (!errors.length) mergeBadgeSelection(nextSettings, settingsObject, groups);

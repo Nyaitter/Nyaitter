@@ -186,6 +186,10 @@ class OAuth2ProviderBase extends BaseAuthProvider {
     return tenant ? this.tokenUrl.replace('{tenant}', encodeURIComponent(tenant)) : this.tokenUrl;
   }
 
+  _authorizationScope(context) {
+    return this.scope;
+  }
+
   async initiate(req, payload = {}, context = {}) {
     const { config, verifyTurnstile } = context;
     if (config?.turnstile?.enabled && typeof verifyTurnstile === 'function') {
@@ -209,6 +213,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       n: nonce,
       r: redirectUri,
       b: this._browserBinding(req),
+      l: context.oauthLinkBinding || null,
       exp: Date.now() + STATE_TTL_MS,
     }, config);
 
@@ -216,7 +221,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       client_id: String(method.clientId),
       redirect_uri: redirectUri,
       response_type: 'code',
-      scope: this.scope,
+      scope: this._authorizationScope(context),
       state,
       nonce,
       code_challenge: challenge,
@@ -354,7 +359,7 @@ class OAuth2ProviderBase extends BaseAuthProvider {
 
     if (payload.pending_token) {
       const pending = this._open(payload.pending_token, config);
-      if (!pending || pending.t !== 'pending' || !pending.identity
+      if (context.oauthLinkBinding || !pending || pending.t !== 'pending' || !pending.identity
         || (pending.b && pending.b !== this._browserBinding(req))) {
         const err = new Error('認証の続行情報が無効か期限切れです。もう一度ログインしてください。');
         err.status = 400;
@@ -383,7 +388,8 @@ class OAuth2ProviderBase extends BaseAuthProvider {
     }
 
     const statePayload = this._open(payload.state, config);
-    if (!statePayload || statePayload.p !== this.name || !statePayload.v || !statePayload.r) {
+    if (!statePayload || statePayload.p !== this.name || !statePayload.v || !statePayload.r
+        || (statePayload.l || null) !== (context.oauthLinkBinding || null)) {
       const err = new Error('認証の状態を確認できませんでした。もう一度ログインしてください。');
       err.status = 400;
       err.code = 'oauth_state_invalid';

@@ -261,6 +261,7 @@
         }
       },
       "github": {
+        "contributorBadge": true,
         "enabled": false,
         "clientId": "",
         "clientSecret": "",

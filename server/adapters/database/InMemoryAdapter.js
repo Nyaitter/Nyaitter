@@ -1437,6 +1437,48 @@ class InMemoryAdapter extends DatabaseAdapter {
 			: null;
 	}
 
+	_getGithubContributorChecks() {
+		if (!this.githubContributorChecks) this.githubContributorChecks = new Map();
+		return this.githubContributorChecks;
+	}
+
+	async getGithubContributorFlags(userIds, cutoff) {
+		const list = await Promise.all(userIds.map(async id =>
+			(await this.getGithubContributorLinks(id)).some(row => row.eligible === true && row.checkedAt > cutoff) ? Number(id) : null));
+		return list.filter(id => id != null);
+	}
+
+	async getGithubContributorLinks(userId) {
+		const records = await this.getUserAuthProviders(userId);
+		const checks = this._getGithubContributorChecks();
+		return records.filter(record => record.provider === 'github' && record.id)
+			.map(record => ({ actorId: String(record.providerUserId), ...checks.get(String(record.providerUserId)) }));
+	}
+
+	async getDueGithubContributor(cutoff, now) {
+		let best = null;
+		for (const userId of this.users.keys()) {
+			for (const row of await this.getGithubContributorLinks(userId)) {
+				if (!/^[1-9]\d{0,19}$/.test(row.actorId) || (row.retryAfter || 0) > now || (row.checkedAt || 0) > cutoff) continue;
+				if (!best || (row.checkedAt || 0) < (best.checkedAt || 0)) best = { ...row, userId };
+			}
+		}
+		return best;
+	}
+
+	async claimGithubContributorCheck(actorId, now, cutoff, lease) {
+		const checks = this._getGithubContributorChecks();
+		const existing = checks.get(actorId);
+		if ((existing?.retryAfter || 0) > now || (existing?.checkedAt || 0) > cutoff) return null;
+		checks.set(actorId, { ...existing, retryAfter: lease });
+		return lease;
+	}
+
+	async finishGithubContributorCheck(actorId, lease, eligible, now) {
+		const checks = this._getGithubContributorChecks();
+		if (checks.get(actorId)?.retryAfter === lease) checks.set(actorId, { eligible, checkedAt: now, retryAfter: 0 });
+	}
+
 	async getUserAuthProviders(userId) {
 		const targetId = Number(userId);
 		const user = this.users.get(targetId);

@@ -61,9 +61,9 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 274);
+  assert.equal(registered.size, 276);
   assert.equal(allowed.size, 154);
-  assert.deepEqual(counts, { credentials: 56, e2eeKeys: 13, interactive: 17, moderation: 24, media: 7, externalFetch: 1, registry: 2 });
+  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 17, moderation: 24, media: 7, externalFetch: 1, registry: 2 });
 });
 
 test('unique operations define all placeholders, no unknown types or duplicate fields', () => {

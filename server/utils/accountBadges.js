@@ -1,6 +1,11 @@
 'use strict';
 
 const { postGroupBadges } = require('./groupBadgeDisplay');
+const { BADGE_ID: CONTRIBUTOR_ID, hasContributor } = require('../services/ContributorBadgeService');
+const CONTRIBUTOR = Object.freeze({
+	id: CONTRIBUTOR_ID, type: 'role', name: 'Contributor', description: 'Nyaitterの開発に貢献',
+});
+const { accountTenureBadge } = require('./accountTenureBadge');
 
 const ADMIN = Object.freeze({ id: 'role:admin', type: 'role', name: '運営' });
 const VERIFIED = Object.freeze({ id: 'role:verified', type: 'role', name: '認証済み' });
@@ -27,6 +32,7 @@ function availableBadges(user, groups) {
 	const badges = [];
 	if (user.admin === true) badges.push(ADMIN);
 	if (user.verify === true) badges.push(VERIFIED);
+	if (hasContributor(user)) badges.push(CONTRIBUTOR);
 	for (const group of groups) {
 		const icon = group.icon_data || group.iconData;
 		if (group.id == null || !icon) continue;
@@ -43,13 +49,15 @@ function availableBadges(user, groups) {
 			}
 		}
 	}
+	const tenure = accountTenureBadge(user.created_at ?? user.createdAt);
+	if (tenure) badges.push(tenure);
 	return badges;
 }
 
 function badgeFields(user, groups, self = false) {
 	const available = availableBadges(user, groups);
 	const byId = new Map(available.map(badge => [badge.id, badge]));
-	const roles = available.filter(b => b.type === 'role' && !b.scope).map(b => b.id);
+	const roles = available.filter(b => b.type === 'role' && !b.scope && b.id !== CONTRIBUTOR_ID).map(b => b.id);
 	const selected = user.settings?.display_badges;
 	const ids = Array.isArray(selected)
 		? selected

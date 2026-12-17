@@ -22,6 +22,10 @@ class GithubAuthProvider extends OAuth2ProviderBase {
     return 'GitHub';
   }
 
+  _authorizationScope(context) {
+    return context.oauthLinkBinding ? 'read:user' : this.scope;
+  }
+
   async _fetchUserInfo(accessToken, idToken, statePayload, config) {
     let user = null;
     try {
@@ -34,12 +38,15 @@ class GithubAuthProvider extends OAuth2ProviderBase {
       user = null;
     }
 
-    if (!user || user.id == null) {
+    if (!user || !Number.isSafeInteger(user.id) || user.id <= 0 || user.type !== 'User') {
       const err = new Error('認証プロバイダーからユーザー情報を取得できませんでした。');
       err.status = 400;
       err.code = 'oauth_userinfo_failed';
       throw err;
     }
+
+    // 連携ではログイン用メールを取得せず、GitHub が返した本人 ID のみを使う。
+    if (statePayload?.l) return { externalId: String(user.id), email: '' };
 
     // GitHub はメールアドレスを公開設定にしていないと /user に含めないため、
     // 確認済みの主メールを /user/emails から取得する。

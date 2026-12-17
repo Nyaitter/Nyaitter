@@ -1150,6 +1150,7 @@ let idleIdReclamation = null;
 let postArchiveSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
+let contributorBadgeTimer = null;
 let postExtractionSweep = null;
 let postEventOutbox = null;
 
@@ -1256,6 +1257,14 @@ async function startServer() {
     });
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
+    const contributor = require('./routes/auth').contributorBadgeService;
+    if (contributor.isEnabled()) {
+        contributorBadgeTimer = setInterval(() => {
+            contributor.checkNext(dbAdapter).catch(err =>
+                console.warn('[contributor-badge] Recheck failed:', err.name));
+        }, 60_000);
+        contributorBadgeTimer.unref();
+    }
     operatorControl = await startOperatorControlServer({
         dbAdapter,
         shutdown,
@@ -1371,6 +1380,7 @@ async function shutdown(signal) {
     forceExitTimeout.unref();
 
     try {
+        clearInterval(contributorBadgeTimer);
         moderationScheduler?.stop();
         moderationScheduler = null;
         pollExpirationScheduler?.stop();

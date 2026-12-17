@@ -175,3 +175,15 @@ test('D1 の初ポストは予約公開時に一度だけ付与され、削除�
     INSERT INTO posts(user_id) VALUES (1); DELETE FROM posts;`);
   assert.deepEqual((await search()).reward_badges, ['reward:first_post']);
 });
+
+test('D1 の投稿者略歴でも登録時刻が欠けず、継続バッジを表示できる', async () => {
+  const { sqlite, call } = await setup();
+  const createdAt = '2020-01-31 15:30:22';
+  sqlite.prepare('INSERT INTO users(id,name,handle,created_at,settings) VALUES (?,?,?,?,?)')
+    .run(1, 'Alice', 'alice', createdAt, JSON.stringify({ display_badges: ['reward:months_with_nyaitter'] }));
+  const result = await call('POST', '/users/batch', { ids: [1], projection: 'post_author' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body[0].created_at, createdAt);
+  const { serializeUserBrief } = require('../../utils/serialize');
+  assert.ok(serializeUserBrief(result.body[0]).badges[0].months >= 1);
+});

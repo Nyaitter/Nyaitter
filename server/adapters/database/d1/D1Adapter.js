@@ -1155,6 +1155,30 @@ class D1Adapter extends DatabaseAdapter {
 
 	// user_auth_providers を正とし、users 行にしか無い scid/primary 相当も
 	// 紐づけ情報として合成して返す。
+	async getGithubContributorFlags(userIds, cutoff) {
+		const ids = this._normalizeIds(userIds, { fieldName: 'userId' });
+		if (!ids.length) return [];
+		return this._fetchBatched(ids, (chunk) => this._read('/github-contributor/flags', {
+			body: { userIds: chunk, cutoff }, cacheSeconds: 0,
+		}));
+	}
+
+	async getGithubContributorLinks(userId) {
+		return this._read(`/github-contributor/links/${requireId(userId, 'userId')}`, { cacheSeconds: 0 });
+	}
+
+	async getDueGithubContributor(cutoff, now) {
+		return this._read(this._query('/github-contributor/due', { cutoff, now }), { cacheSeconds: 0 });
+	}
+
+	async claimGithubContributorCheck(actorId, now, cutoff, lease) {
+		return (await this._write('/github-contributor/claim', { actorId, now, cutoff, lease })).lease ?? null;
+	}
+
+	async finishGithubContributorCheck(actorId, lease, eligible, now) {
+		await this._write('/github-contributor/finish', { actorId, lease, eligible, now });
+	}
+
 	async getUserAuthProviders(userId) {
 		const targetId = requireId(userId, 'userId');
 		const user = await this.getUserById(targetId);

@@ -1,6 +1,7 @@
 'use strict';
 
 const { defaultRegistry } = require('./AuthProviderRegistry');
+const { enabled: contributorEnabled } = require('../ContributorBadgeService');
 
 class AuthService {
   constructor({ registry = defaultRegistry, config } = {}) {
@@ -35,7 +36,8 @@ class AuthService {
     }
 
     const cfg = context.config || this.config;
-    if (!provider.isEnabled(cfg, req)) {
+    if (!provider.isEnabled(cfg, req)
+      && !(providerName === 'github' && context.oauthLinkBinding && contributorEnabled(cfg))) {
       const err = new Error(`この認証方式は無効化されています: ${providerName}`);
       err.status = 403;
       err.code = 'auth_provider_disabled';
@@ -157,7 +159,8 @@ class AuthService {
     }
 
     const cfg = context.config || this.config;
-    if (!provider.isEnabled(cfg, req)) {
+    if (!provider.isEnabled(cfg, req)
+      && !(providerName === 'github' && context.oauthLinkBinding && contributorEnabled(cfg))) {
       const err = new Error(`この認証方式は無効化されています: ${providerName}`);
       err.status = 403;
       err.code = 'auth_provider_disabled';

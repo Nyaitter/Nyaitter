@@ -201,3 +201,48 @@ test('返信可否は可視性判定の関係を使い、投票なしでは投�
   assert.equal(pollCalls, 0);
   assert.equal(snapshotCalls, 1);
 });
+
+test('継続月数は UTC の登録時刻を基準にし、月末と閏日を正しく扱う', () => {
+  const { accountTenureBadge } = require('./accountTenureBadge');
+  const from = '2024-01-31T22:36:47.890Z';
+  const at = (date, createdAt = from) => accountTenureBadge(createdAt, Date.parse(date));
+  assert.equal(at('2024-02-29T22:36:47.889Z'), null);
+  assert.deepEqual(at('2024-02-29T22:36:47.890Z'), {
+    id: 'reward:months_with_nyaitter', type: 'reward', name: '1 Month with Nyaitter', months: 1,
+  });
+  assert.equal(at('2024-03-30T23:59:59.999Z').months, 1);
+  assert.equal(at('2024-03-31T22:36:47.890Z').name, '2 Months with Nyaitter');
+  assert.equal(at('2025-02-28T22:36:47.890Z', '2025-01-31 22:36:47.890').months, 1);
+  assert.equal(at('2025-02-28T22:36:47.890Z', '2025-02-01T07:36:47.890+09:00').months, 1);
+  assert.equal(at('2025-02-28T22:36:47.890Z', new Date('2024-02-29T22:36:47.890Z')).months, 12);
+  assert.equal(at('2024-01-01T00:00:00Z', null), null);
+  assert.equal(at('2024-01-01T00:00:00Z', 'invalid'), null);
+  assert.equal(at('2024-01-01T00:00:00Z'), null);
+});
+
+test('装着した Nyaitter 継続バッジは同じ ID のまま更新され、未来の実績は装着できない', async (t) => {
+  const { serializeUser, serializeUserBrief } = require('./serialize');
+  const { validateBadgeSelection } = require('./accountBadges');
+  const id = 'reward:months_with_nyaitter';
+  const start = Date.parse('2026-01-31T13:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+
+  const db = new InMemoryAdapter();
+  const user = await db.createUser({ name: 'monthtest' });
+  assert.ok(validateBadgeSelection([id], user, []));
+  assert.ok(!(await serializeUser(db, user, user.id)).available_badges.some(b => b.id === id));
+
+  t.mock.timers.setTime(Date.parse('2026-02-28T13:00:00Z'));
+  assert.equal(validateBadgeSelection([id], user, []), null);
+  const own = await serializeUser(db, user, user.id);
+  assert.equal(own.available_badges.find(b => b.id === id).months, 1);
+  assert.ok(!own.default_badges.includes(id));
+  assert.deepEqual((await serializePublicProfile(db, user)).badges, []);
+  await db.updateUserProfile(user.id, { settings: { display_badges: [id] } });
+  assert.equal(serializeUserBrief(user).badges[0].name, '1 Month with Nyaitter');
+
+  t.mock.timers.setTime(Date.parse('2026-03-31T13:00:00Z'));
+  assert.equal((await serializePublicProfile(db, user)).badges[0].name, '2 Months with Nyaitter');
+  assert.deepEqual((await serializeUser(db, user, user.id)).settings.display_badges, [id]);
+  assert.deepEqual(user.reward_badges || [], []);
+});

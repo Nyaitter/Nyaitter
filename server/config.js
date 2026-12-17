@@ -1279,6 +1279,7 @@ const config = {
 	        ).trim() || 'common',
 	      },
 	      github: {
+	        contributorBadge: envBoolean('NYAITTER_CONTRIBUTOR_BADGE_ENABLED', get('auth.methods.github.contributorBadge', true)),
 	        enabled: envBoolean(
 	          'AUTH_METHOD_GITHUB_ENABLED',
 	          envBoolean('AUTH_GITHUB_ENABLED', get('auth.methods.github.enabled', false)),
