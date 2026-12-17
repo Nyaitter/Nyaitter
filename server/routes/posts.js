@@ -1235,7 +1235,7 @@ router.get({
 				const subType = ['all', 'posts_only', 'replies_only'].includes(req.query.sub_type)
 					? req.query.sub_type
 					: 'all';
-				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor });
+				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor, viewerId: currentUserId });
 				const pinId = safeParsePostId(req.query.pin_id);
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
@@ -1643,7 +1643,7 @@ router.get({
 					knownViewer,
 					limit: listLimit,
 					fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
-						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder }),
+						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder, viewerId: currentUserId }),
 				})
 				: Promise.resolve(null);
 			const [replyPage, listPage] = await Promise.all([
@@ -1964,7 +1964,7 @@ router.get({
 			startSkipInWindow: useResume ? resumed.skipInWindow : 0,
 			skipRemaining: useResume ? resumed.skipRemaining : offset,
 			fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
-				db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order }),
+				db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order, viewerId: currentUserId }),
 		});
 		const root = await rootPromise;
 		if (!root) {
@@ -2404,7 +2404,7 @@ router.get({
 			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
 			// シリアライズまで走る。
 			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit - collected.length);
-			const chunk = await db.getQuotesOfPost(postId, want, sourceOffset);
+			const chunk = await db.getQuotesOfPost(postId, want, sourceOffset, { viewerId: currentUserId });
 			const chunkPosts = Array.isArray(chunk) ? chunk : [];
 			sourceOffset += chunkPosts.length;
 			if (chunkPosts.length < want) sourceDone = true;
@@ -2459,7 +2459,7 @@ router.get({
 		while (collected.length < limit && !sourceDone) {
 			if (scanned >= MAX_SCAN) break;
 			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit - collected.length);
-			const chunk = await db.getRepostsOfPost(postId, want, sourceOffset);
+			const chunk = await db.getRepostsOfPost(postId, want, sourceOffset, { viewerId: currentUserId });
 			const rows = Array.isArray(chunk) ? chunk : [];
 			sourceOffset += rows.length;
 			if (rows.length < want) sourceDone = true;

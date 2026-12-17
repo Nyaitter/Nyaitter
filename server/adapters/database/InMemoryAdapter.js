@@ -3168,7 +3168,71 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { ids, has_more: window.length > safeLimit, next_cursor: nextCursor };
 	}
 
-	async getGroupPostIds(groupId, { limit = 30, offset = 0, beforeId = null, authorId = null, subType = 'posts_only', order = 'latest', cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	// 閲覧者に見えない投稿かどうか。JS 側の可視性判定が最終判断として残るため、
+	// ここでは JS が必ず落とすものだけを落とす。
+	// flags: block, locked（相互フォロー・返信先著者・本人は残す。グループ投稿には適用しない）,
+	// scheduled, shadow（フォロー外のみ）, muted, groupMember, excludeViewerPosts
+	_isPostHiddenFromViewerForList(post, viewerId, flags = {}) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer <= 0) return false;
+		const hasFlag = flags.block || flags.locked || flags.scheduled || flags.shadow
+			|| flags.muted || flags.groupMember || flags.excludeViewerPosts;
+		if (!hasFlag) return false;
+		const authorId = Number(post.userId ?? post.user_id);
+		const viewerUser = this.users.get(viewer);
+		const author = this.users.get(authorId);
+		if (flags.excludeViewerPosts && authorId === viewer) return true;
+		if (flags.block && authorId !== viewer) {
+			if (normalizeBlockList(viewerUser?.block, viewerUser?.id).includes(authorId)
+				|| normalizeBlockList(author?.block, author?.id).includes(viewer)) return true;
+		}
+		if (flags.scheduled && (post.scheduledAt ?? post.scheduled_at) && authorId !== viewer) return true;
+		if (flags.shadow && authorId !== viewer && author?.shadow
+			&& !this.follows.has(`${viewer}:${authorId}`)) return true;
+		if (flags.muted && authorId !== viewer) {
+			const mutedIds = this.userMutes.get(viewer);
+			if (mutedIds && mutedIds.has(authorId)) return true;
+		}
+		if (flags.groupMember) {
+			const groupId = post.groupId ?? post.group_id;
+			if (groupId != null
+				&& this.groupMemberships.get(this._groupMemberKey(groupId, viewer))?.status !== 'active') return true;
+		}
+		if (flags.locked) {
+			const groupId = post.groupId ?? post.group_id;
+			if (groupId == null && authorId !== viewer && (post.lock || author?.settings?.lock)) {
+				const mutual = this.follows.has(`${viewer}:${authorId}`)
+					&& this.follows.has(`${authorId}:${viewer}`);
+				if (!mutual) {
+					const replyTo = post.replyTo ?? post.reply_to;
+					if (replyTo == null) return true;
+					const parent = this.posts.get(Number(replyTo));
+					if (Number(parent?.userId ?? parent?.user_id) !== viewer) return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// 閲覧者に見せないリポスターかどうか。経路のリポスター判定と同じ。
+	_isUserHiddenFromViewerForList(user, viewerId) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer <= 0) return false;
+		const userId = Number(user.id);
+		if (userId === viewer) return false;
+		const viewerUser = this.users.get(viewer);
+		if (normalizeBlockList(viewerUser?.block, viewerUser?.id).includes(userId)
+			|| normalizeBlockList(user?.block, user?.id).includes(viewer)) return true;
+		if (user?.settings?.lock) {
+			const mutual = this.follows.has(`${viewer}:${userId}`)
+				&& this.follows.has(`${userId}:${viewer}`);
+			if (!mutual) return true;
+		}
+		if (user?.shadow && !this.follows.has(`${viewer}:${userId}`)) return true;
+		return false;
+	}
+
+	async getGroupPostIds(groupId, { limit = 30, offset = 0, beforeId = null, authorId = null, subType = 'posts_only', order = 'latest', cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null, excludeViewerPosts = false } = {}) {
 		const normalizedAuthorId = authorId == null || authorId === ''
 			? null
 			: (Number.isInteger(Number(authorId)) && Number(authorId) >= 0 ? Number(authorId) : null);
@@ -3185,12 +3249,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 		return this._groupPostResult(sourceIds, limit, offset, beforeId, (post) =>
 			(replyOnly ? post.replyTo != null : post.replyTo == null)
-			&& (normalizedAuthorId == null || Number(post.userId) === normalizedAuthorId), { cursor, cursorCreatedAt, cursorId });
+			&& (normalizedAuthorId == null || Number(post.userId) === normalizedAuthorId)
+			&& !this._isPostHiddenFromViewerForList(post, viewerId,
+				{ block: true, scheduled: true, excludeViewerPosts: Boolean(excludeViewerPosts) }), { cursor, cursorCreatedAt, cursorId });
 	}
 
-	async getGroupAnnouncementPostIds(groupId, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	async getGroupAnnouncementPostIds(groupId, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null } = {}) {
 		const sourceIds = this.groupAnnouncementPostIdsByGroup.get(String(groupId)) || [];
-		return this._groupPostResult(sourceIds, limit, offset, beforeId, (post) => Boolean(post.groupAnnouncement || post.group_announcement), { cursor, cursorCreatedAt, cursorId });
+		return this._groupPostResult(sourceIds, limit, offset, beforeId, (post) => Boolean(post.groupAnnouncement || post.group_announcement)
+			&& !this._isPostHiddenFromViewerForList(post, viewerId, { block: true, scheduled: true }), { cursor, cursorCreatedAt, cursorId });
 	}
 
 	async searchGroupPostIds(userId, query, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, searchFilters = null } = {}) {
@@ -3201,6 +3268,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
 			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
+			!this._isPostHiddenFromViewerForList(post, userId, { block: true, shadow: true, scheduled: true }) &&
 			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		// 他アダプタと同じく新しい順で窓を切る。
 		posts.sort((a, b) => {
@@ -5624,7 +5692,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	// 反応したユーザーの一覧は、他のアダプタと同じく反応時刻の新しい順で返す。
-	_reactionUserPage(source, postId, limit, offset, timeField) {
+	_reactionUserPage(source, postId, limit, offset, timeField, filterUser = null) {
 		const pIdNum = Number(postId);
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
@@ -5634,6 +5702,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (pId !== pIdNum) continue;
 			const user = this.users.get(uId);
 			if (!user) continue;
+			if (filterUser && filterUser(user)) continue;
 			const at = typeof value === 'string' && value ? value : null;
 			entries.push({ user, at });
 		}
@@ -5651,8 +5720,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getRepostsOfPost(postId, limit = 50, offset = 0) {
-		return this._reactionUserPage(this.reposts, postId, limit, offset, 'reposted_at');
+	async getRepostsOfPost(postId, limit = 50, offset = 0, options = {}) {
+		return this._reactionUserPage(this.reposts, postId, limit, offset, 'reposted_at',
+			(user) => this._isUserHiddenFromViewerForList(user, options?.viewerId));
 	}
 
 	async getLikesOfPost(postId, limit = 50, offset = 0) {
@@ -5663,11 +5733,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._reactionUserPage(this.stars, postId, limit, 0, 'starred_at');
 	}
 
-	async getQuotesOfPost(postId, limit = 50, offset = 0) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0, options = {}) {
 		const pIdNum = Number(postId);
 		const result = [];
 		for (const post of this.posts.values()) {
 			if (Number(post.repostTo || post.repost_to) === pIdNum && post.content) {
+				if (this._isPostHiddenFromViewerForList(post, options?.viewerId,
+					{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
 				result.push(post);
 			}
 		}
@@ -6295,7 +6367,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 		async getLikeIds(userId, options = {}) {
-			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse()
+				.filter((postId) => {
+					const post = this.posts.get(Number(postId));
+					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
+						{ block: true, locked: true, scheduled: true, groupMember: true });
+				});
 			const limit = Number(options?.limit);
 			if (Number.isSafeInteger(limit) && limit > 0) {
 				const offset = Number(options?.offset);
@@ -6305,7 +6382,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async getStarIds(userId, options = {}) {
-			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse()
+				.filter((postId) => {
+					const post = this.posts.get(Number(postId));
+					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
+						{ block: true, locked: true, scheduled: true, groupMember: true });
+				});
 			const limit = Number(options?.limit);
 			if (Number.isSafeInteger(limit) && limit > 0) {
 				const offset = Number(options?.offset);
@@ -6510,6 +6592,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const items = [];
 		for (const post of userPosts) {
 			if (!Array.isArray(post.attachments)) continue;
+			if (this._isPostHiddenFromViewerForList(post, options?.viewerId,
+				{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
 			const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 			for (let position = 0; position < post.attachments.length; position++) {
 				const att = post.attachments[position];
@@ -6575,7 +6659,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 
 			const replyIds = this.replyIdsByParent.get(Number(parentPostId)) || [];
-			let candidatePosts = replyIds.map((id) => this.posts.get(Number(id))).filter(Boolean);
+			let candidatePosts = replyIds.map((id) => this.posts.get(Number(id))).filter(Boolean)
+				.filter((post) => !this._isPostHiddenFromViewerForList(post, options?.viewerId,
+					{ block: true, locked: true, scheduled: true, groupMember: true, muted: true }));
 
 			if (options?.order === 'popular') {
 				const impressionAvg = (post) => {
@@ -6783,7 +6869,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
-		async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+		async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const decodedCursor = cursorCreatedAt && cursorId
@@ -6800,6 +6886,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const matched = sourceIds.filter((id) => {
 				const post = this.posts.get(id);
 				if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) return false;
+				if (this._isPostHiddenFromViewerForList(post, viewerId, { block: true, locked: true, scheduled: true })) return false;
 				if (decodedCursor) {
 					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 					if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) return false;

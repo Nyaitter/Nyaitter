@@ -114,6 +114,7 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
     const isLastWindow = windowIndex === RECOMMENDED_MAX_WINDOWS - 1;
     const candidatePage = await db.getGroupPostIds(groupId, {
       limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, authorId, subType, cursor: windowCursor, order,
+      viewerId, excludeViewerPosts: true,
     });
     const candidatePosts = await db.getPostsByIds(candidatePage.ids || []);
     const rankedIds = (candidatePosts || [])
@@ -1325,8 +1326,8 @@ router.get({
       return res.json({ posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
     }
     const fetchPage = mode === 'announcements'
-      ? (windowParams) => getDb(req).getGroupAnnouncementPostIds(group.id, windowParams)
-      : (windowParams) => getDb(req).getGroupPostIds(group.id, { ...windowParams, authorId, subType, order });
+      ? (windowParams) => getDb(req).getGroupAnnouncementPostIds(group.id, { ...windowParams, viewerId: req.user.id })
+      : (windowParams) => getDb(req).getGroupPostIds(group.id, { ...windowParams, authorId, subType, order, viewerId: req.user.id });
     page = await getVisibleGroupPostPage(getDb(req), fetchPage, {
       limit, offset, beforeId, rawCursor,
       viewerId: req.user.id, publicUrl: getPublicUrl(req), visibilityUser: req.user.visibilityUser || null,
