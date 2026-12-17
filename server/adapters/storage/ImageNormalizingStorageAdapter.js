@@ -108,13 +108,22 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     return this.storageAdapter.createUploadTarget(params);
   }
 
+  setAttachmentWriteGuard(guard) {
+    this.attachmentWriteGuard = guard;
+  }
+
+  _writeToId(params) {
+    const write = () => this.storageAdapter.uploadToId(params);
+    return this.attachmentWriteGuard ? this.attachmentWriteGuard(params.key || params.id, write) : write();
+  }
+
   async uploadToId(params) {
     const normalizedParams = await normalizeUploadImage(params, this.imageOptions);
     const userFolder = getUserStorageFolder(normalizedParams.folder)
       || getUserStorageFolderFromKey(normalizedParams.key || normalizedParams.id);
     const fileSize = getFileSize(normalizedParams.file);
     if (!userFolder || fileSize == null || typeof this.storageAdapter.getUsage !== 'function') {
-      return withImageDimensions(await this.storageAdapter.uploadToId(normalizedParams), normalizedParams);
+      return withImageDimensions(await this._writeToId(normalizedParams), normalizedParams);
     }
 
     const poolFolders = await this._resolvePoolFolders(userFolder);
@@ -127,7 +136,7 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
       if (usedBytes - replacedBytes + fileSize > this.userQuotaBytes) {
         throw new StorageQuotaExceededError(this.userQuotaBytes, usedBytes - replacedBytes, fileSize);
       }
-      return this.storageAdapter.uploadToId(normalizedParams);
+      return this._writeToId(normalizedParams);
     });
     return withImageDimensions(result, normalizedParams);
   }

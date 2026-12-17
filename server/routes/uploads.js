@@ -577,6 +577,7 @@ router.delete({
 
 module.exports = router;
 module.exports.clearPreviewCache = clearPreviewCache;
+module.exports.invalidatePreview = invalidatePreview;
 module.exports.uploadSizeLimitBytes = uploadSizeLimitBytes;
 module.exports.maxFileUploadSizeBytes = maxFileUploadSizeBytes;
 

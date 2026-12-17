@@ -1217,6 +1217,7 @@ app.locals.postKeywordBackfillService = postKeywordBackfillService;
 
 async function startServer() {
     await dbAdapter.connect();
+    await dbAdapter.attachmentCleanup?.start(storageAdapter, require('./routes/uploads').invalidatePreview);
     if (dbAdapter.constructor.prototype.claimPostEvents !== DatabaseAdapter.prototype.claimPostEvents) {
         postEventOutbox.start();
     }
@@ -1376,6 +1377,7 @@ async function shutdown(signal) {
         pollExpirationScheduler = null;
         scheduledPostPublisher?.stop();
         scheduledPostPublisher = null;
+        dbAdapter.attachmentCleanup?.stop();
         retentionSweeper?.stop();
         retentionSweeper = null;
         idleIdReclamation?.stop();

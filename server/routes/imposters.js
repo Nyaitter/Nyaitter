@@ -315,7 +315,7 @@ router.delete({
 
       deletionStarted = Boolean(await db.beginAccountOperation(imposter.id, 'deleting'));
       if (!deletionStarted) return res.status(409).json({ error: 'インポスターは別のアカウント操作中です。しばらく待って再試行してください。' });
-      const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
+      const attachmentKeys = db.attachmentCleanup ? [] : await db.getAccountAttachmentKeys(imposter.id);
       req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Imposter account deletion');
       await db.invalidateAllSessions(imposter.id);
       SessionManager.notifySessionsInvalidated();

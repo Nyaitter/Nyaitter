@@ -41,7 +41,9 @@ const runDmKeyProveSerialized = createKeyedLock();
 const runDmKeyMaterialSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
-	return req.app.locals.dbAdapter;
+	const { dbAdapter, storageAdapter } = req.app.locals;
+	dbAdapter.attachmentCleanup?.useStorage?.(storageAdapter);
+	return dbAdapter;
 }
 
 // 鍵素材と一覧プレビューはHTTPキャッシュに残さない

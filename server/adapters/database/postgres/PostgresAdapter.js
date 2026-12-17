@@ -5,6 +5,7 @@ const { buildPostSearchSql } = require('../../../utils/postSearchQuery');
 const { Pool } = require('pg');
 const crypto = require('crypto');
 const DatabaseAdapter = require('../DatabaseAdapter');
+const { AttachmentCleanup, trackRemoval } = require('./AttachmentCleanup');
 const { formatFollowPage } = require('../followPage');
 const {
 	formatNyaitterId,
@@ -1128,6 +1129,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 	constructor(options = {}) {
 		super();
+		this.attachmentCleanup = new AttachmentCleanup(this);
 		this.config = options;
 		this.pool = null;
 		this.transactionRetries = Math.max(
@@ -2566,6 +2568,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			if (!userRows[0]) return false;
 
+			await trackRemoval(client);
 			await client.query('DELETE FROM post_age_estimates WHERE user_id = $1 OR post_id IN (SELECT id FROM posts WHERE user_id = $1)', [userId]);
 			const { rows: postRows } = await client.query('SELECT id, reply_to, repost_to FROM posts WHERE user_id = $1', [userId]);
 			const postIds = postRows.map((row) => Number(row.id));
@@ -3629,6 +3632,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				await client.query('DELETE FROM stars WHERE post_id = ANY($1::int[])', [postIds]);
 				await client.query('DELETE FROM reposts WHERE post_id = ANY($1::int[])', [postIds]);
 				await client.query('DELETE FROM pinned_posts WHERE post_id = ANY($1::int[])', [postIds]);
+				await trackRemoval(client);
 				await client.query('DELETE FROM posts WHERE id = ANY($1::int[])', [postIds]);
 				for (const pId of postIds) {
 					this._getPostCache()?.delete(pId);
@@ -6153,6 +6157,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 			const existing = existingResult.rows[0];
 			if (!existing) return null;
+			if (fields.attachments !== undefined) await trackRemoval(client);
 			const updateValues = [...values, Number(postId)];
 			const { rows } = await client.query(
 				`UPDATE posts SET ${sets.join(', ')} WHERE id = $${updateValues.length} RETURNING *`,
@@ -6225,6 +6230,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			await client.query('DELETE FROM stars WHERE post_id = $1', [targetId]);
 			await client.query('DELETE FROM reposts WHERE post_id = $1', [targetId]);
 			await client.query('DELETE FROM pinned_posts WHERE post_id = $1', [targetId]);
+			await trackRemoval(client);
 			const result = await client.query('DELETE FROM posts WHERE id = $1', [targetId]);
 			if (result.rowCount > 0 && userId) {
 				this._invalidateProfileStatsCache(userId);
@@ -6283,6 +6289,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			await client.query('DELETE FROM stars WHERE post_id = $1', [Number(postId)]);
 			await client.query('DELETE FROM reposts WHERE post_id = $1', [Number(postId)]);
 			await client.query('DELETE FROM pinned_posts WHERE post_id = $1', [Number(postId)]);
+			await trackRemoval(client);
 			const result = await client.query('DELETE FROM posts WHERE id = $1', [Number(postId)]);
 			if (result.rowCount > 0 && authorId) {
 				this._invalidateProfileStatsCache(authorId);
@@ -10832,6 +10839,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				values,
 			);
 			if (updatedRows[0] && updates.post !== undefined) {
+				await trackRemoval(client);
 				await this._syncGroupDmMessages(client, dmId, updates.post);
 			}
 			return updatedRows;
@@ -10956,6 +10964,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (msgRows.length !== 1) return { error: 'not_found' };
 			const target = msgRows[0];
 			if (!target.body || target.body.type !== 'user' || Number(target.body.userid) !== Number(userId)) return { error: 'not_found' };
+			await trackRemoval(client);
 			await client.query('DELETE FROM group_dm_messages WHERE dm_id = $1 AND seq = $2', [String(dmId), target.seq]);
 			await client.query(
 				`UPDATE group_dm_messages SET body = body - 'reply_to'
@@ -11210,7 +11219,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(Number(expectedState.host_id), expectedState.member, JSON.stringify(expectedState.accepted), String(expectedState.state_version));
 			condition = " AND host_id = $2 AND member = $3::int[] AND COALESCE(unread->'_accepted', to_jsonb(member)) = $4::jsonb AND state_version = $5::bigint";
 		}
-		const { rowCount } = await this.pool.query(`DELETE FROM group_dms WHERE id = $1${condition}`, values);
+		const { rowCount } = await this._withTransaction(async (client) => {
+			await trackRemoval(client);
+			return client.query(`DELETE FROM group_dms WHERE id = $1${condition}`, values);
+		});
 		this._clearGroupDmReadCache();
 		return rowCount > 0;
 	}
@@ -11230,6 +11242,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			delete unread[String(userId)];
 
 			if (members.length === 0) {
+				await trackRemoval(client);
 				// 最後の参加者が抜けたらルームごと消す。メッセージは外部キーで連動削除される。
 				await client.query('DELETE FROM group_dms WHERE id = $1', [String(dmId)]);
 				return true;
@@ -11241,6 +11254,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 承認済みメンバーが誰も残らなければ会話ごと消す。
 				const nextHost = members.find((id) => unread._accepted.includes(id));
 				if (nextHost === undefined) {
+					await trackRemoval(client);
 					await client.query('DELETE FROM group_dms WHERE id = $1', [String(dmId)]);
 					return true;
 				}

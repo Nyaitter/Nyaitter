@@ -4,6 +4,7 @@ const DatabaseAdapter = require('./DatabaseAdapter');
 const { formatFollowPage } = require('./followPage');
 const config = require('../../config');
 const crypto = require('crypto');
+const MemoryAttachmentCleanup = require('./MemoryAttachmentCleanup');
 const {
 	formatNyaitterId,
 } = require('../../utils/nyaitterAddress');
@@ -87,12 +88,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return (this.hubEmojiSets || []).filter((entry) => wanted.has(entry.id)).map((record) => structuredClone(record));
 	}
 	async createHubEmojiSet(record) {
+		this.attachmentCleanup.check(record);
 		(this.hubEmojiSets ||= []);
 		if (this.hubEmojiSets.some((entry) => entry.id === record.id)) throw new Error('Hub emoji set ID conflict');
 		this.hubEmojiSets.push(structuredClone(record));
 		return structuredClone(record);
 	}
 	async updateHubEmojiSet(record) {
+		this.attachmentCleanup.check(record);
 		const index = (this.hubEmojiSets || []).findIndex((entry) => entry.id === record.id);
 		if (index < 0) return null;
 		this.hubEmojiSets[index] = structuredClone(record);
@@ -207,6 +210,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 	constructor() {
 		super();
+		this.attachmentCleanup = new MemoryAttachmentCleanup(this);
 		this.users = new Map(); // id -> user
 		this.retiredUserIds = new Set();
 		this.postAgeEstimates = new Map(); // postId -> { post_id, user_id, band, created_at }
@@ -1657,6 +1661,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createUser(userData) {
+		this.attachmentCleanup.check(userData);
 		const id = this._allocateUserId();
 		const handle = formatNyaitterId(id);
 
@@ -2584,6 +2589,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createGroup(groupData) {
+		this.attachmentCleanup.check(groupData);
 		const now = groupData.createdAt || new Date().toISOString();
 		const group = { id: String(groupData.id || Date.now()), ownerId: Number(groupData.ownerId ?? groupData.owner_id), name: String(groupData.name || ''),
 			description: String(groupData.description || ''), iconData: groupData.iconData ?? groupData.icon_data ?? null, headerImage: groupData.headerImage ?? groupData.header_image ?? null,
@@ -2598,6 +2604,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async updateGroup(groupId, fields) {
+		this.attachmentCleanup.check(fields);
 		const group = this.groups.get(String(groupId));
 		if (!group || group.deletedAt) return null;
 		if (fields.name !== undefined) group.name = String(fields.name);
@@ -3141,6 +3148,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createSpace(spaceData) {
+		this.attachmentCleanup.check(spaceData);
 		const id = String(spaceData.id || crypto.randomUUID());
 		const now = spaceData.createdAt ? new Date(spaceData.createdAt).toISOString() : new Date().toISOString();
 		const space = {
@@ -3165,6 +3173,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async updateSpace(spaceId, fields) {
+		this.attachmentCleanup.check(fields);
 		const space = this.spaces.get(String(spaceId));
 		if (!space) return null;
 		if (fields.name !== undefined) space.name = String(fields.name).trim();
@@ -3781,6 +3790,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createPost(postData) {
+		this.attachmentCleanup.check(postData);
 		const id = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0
 			? Number(postData.id)
 			: this.nextPostId++;
@@ -4204,6 +4214,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const post = this.posts.get(postId);
 		if (!post) return null;
+		this.attachmentCleanup.check(fields);
+		const previous = fields.attachments === undefined ? null : { userId: post.userId, attachments: post.attachments };
 		const previousTags = Array.isArray(post.tags) ? [...post.tags] : [];
 		const previousGenres = normalizePostGenres(post.genres);
 			if (fields.content !== undefined) {
@@ -4247,6 +4259,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._adjustUserGenreAffinitiesForGenres(post.userId, previousGenres, -1);
 				this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 			}
+			if (previous) await this.attachmentCleanup.release([previous]);
 			return post;
 
 	}
@@ -4729,6 +4742,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			|| JSON.stringify(dm.member) !== JSON.stringify(expectedState.member)
 			|| JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expectedState.accepted))) return null;
 
+		this.attachmentCleanup.check(updates);
+		const previous = updates.post !== undefined ? dm.post : null;
 		if (updates.title !== undefined) dm.title = updates.title;
 		if (updates.icon_data !== undefined) dm.icon_data = updates.icon_data == null ? null : String(updates.icon_data);
 		if (updates.member !== undefined) {
@@ -4747,6 +4762,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (updates.time !== undefined) dm.time = updates.time;
 
 		if (['title', 'member', 'accepted', 'host_id', 'post', 'time', 'icon_data'].some((key) => updates[key] !== undefined)) dm.state_version = (dm.state_version ?? 0) + 1;
+		if (previous) await this.attachmentCleanup.release(previous.filter((message) => message?.type === 'user'));
 		return this._serializeGroupDm(dm, dm.host_id);
 	}
 
@@ -4789,6 +4805,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return rest;
 		});
 		dm.state_version = (dm.state_version ?? 0) + 1;
+		await this.attachmentCleanup.release([target]);
 		return { success: true };
 	}
 
@@ -4803,6 +4820,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				return { ...this._serializeGroupDm(dm, senderId), idempotencyReplay: structuredClone(previous.message) };
 			}
 		}
+		this.attachmentCleanup.check(message);
 		if (options) {
 			const expected = options.expectedState;
 			if (!expected || !dm.member.map(Number).includes(Number(senderId)) || String(dm.state_version ?? 0) !== String(expected.state_version) || Number(dm.host_id) !== Number(expected.host_id) || JSON.stringify(dm.member) !== JSON.stringify(expected.member) || JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expected.accepted)) return null;
@@ -4879,7 +4897,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		for (const key of this.groupDmSendRequests.keys()) {
 			if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
 		}
-		return this.groupDms.delete(normalizedDmId);
+		this.groupDms.delete(normalizedDmId);
+		await this.attachmentCleanup.release((dm.post || []).filter((message) => message?.type === 'user'));
+		return true;
 	}
 
 	async leaveGroupDm(dmId, userId, expectedState = undefined) {
@@ -4899,6 +4919,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
 			}
 			this.groupDms.delete(Number(dmId));
+			await this.attachmentCleanup.release((dm.post || []).filter((message) => message?.type === 'user'));
 			return true;
 		}
 		if (Number(dm.host_id) === Number(userId)) {
@@ -4911,6 +4932,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
 				}
 				this.groupDms.delete(Number(dmId));
+				await this.attachmentCleanup.release((dm.post || []).filter((message) => message?.type === 'user'));
 				return true;
 			}
 			dm.host_id = nextHost;
@@ -5339,6 +5361,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		this._removePostFeedbackForPost(postId);
 
+		await this.attachmentCleanup.release([post]);
 		return true;
 	}
 
@@ -5385,8 +5408,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		this._removePostFeedbackForPost(postId);
 
-		// Note: Attachment cleanup should be handled at route level with storageAdapter
-
+		await this.attachmentCleanup.release([post]);
 		return true;
 	}
 
@@ -5792,6 +5814,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async createModerationReport(reportData) {
+			this.attachmentCleanup.check(reportData.targetSnapshot, true);
 			const now = reportData.createdAt ? new Date(reportData.createdAt) : new Date();
 			const report = {
 				id: this.nextModerationReportId++,
@@ -5847,6 +5870,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async updateModerationReportSnapshot(reportId, targetSnapshot) {
+			this.attachmentCleanup.check(targetSnapshot, true);
 			const report = this.moderationReports.get(Number(reportId));
 			if (!report) return null;
 			report.targetSnapshot = JSON.parse(JSON.stringify(targetSnapshot || {}));
@@ -6090,6 +6114,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async updateUserProfile(userId, profileData) {
+		this.attachmentCleanup.check(profileData);
 		const user = this.users.get(userId);
 		if (!user) return null;
 
@@ -7251,6 +7276,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const user = this.users.get(normalizedUserId);
 		if (!user || user.account_operation !== 'deleting') return false;
 
+		const detachedDmMessages = [];
 		const ownedPostIds = new Set([...this.posts.values()]
 			.filter((post) => Number(post.userId) === normalizedUserId)
 			.map((post) => Number(post.id)));
@@ -7281,6 +7307,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Array.isArray(dm.accepted)) dm.accepted = dm.accepted.filter((id) => Number(id) !== normalizedUserId);
 			if (Array.isArray(dm.unread?._accepted)) dm.unread._accepted = dm.unread._accepted.filter((id) => Number(id) !== normalizedUserId);
 			dm.state_version = (dm.state_version ?? 0) + 1;
+			for (const msg of dm.post || []) {
+				if (msg?.type === 'user' && (!dm.member.length || Number(msg.userid) === normalizedUserId)) detachedDmMessages.push(msg);
+			}
 			dm.post = (dm.post || []).filter((message) => Number(message?.userid) !== normalizedUserId);
 			delete dm.unread?.[String(normalizedUserId)];
 			if (dm.member.length === 0) this.groupDms.delete(dmId);
@@ -7344,6 +7373,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (user.nyaitter_address) this.nyaitterAddressToId.delete(user.nyaitter_address);
 		this.users.delete(normalizedUserId);
 		this.retiredUserIds.add(normalizedUserId);
+		await this.attachmentCleanup.release(detachedDmMessages);
 		return true;
 	}
 

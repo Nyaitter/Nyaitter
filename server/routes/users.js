@@ -205,7 +205,7 @@ async function deleteOwnedImposterAccounts(req, db, storage, parentId) {
 		if (!started) throw new Error(`Imposter account operation could not be started: ${imposter.id}`);
 		try {
 			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account deletion');
-			const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
+			const attachmentKeys = db.attachmentCleanup ? [] : await db.getAccountAttachmentKeys(imposter.id);
 			await db.invalidateAllSessions(imposter.id);
 			SessionManager.notifySessionsInvalidated();
 			const deleted = await db.deleteAccount(imposter.id);
@@ -1895,7 +1895,7 @@ router.delete({
 			await db.invalidateAllSessions(imposter.id);
 			SessionManager.notifySessionsInvalidated();
 		}
-		const attachmentKeys = await db.getAccountAttachmentKeys(req.user.id);
+		const attachmentKeys = db.attachmentCleanup ? [] : await db.getAccountAttachmentKeys(req.user.id);
 		await db.invalidateAllSessions(req.user.id);
 		SessionManager.notifySessionsInvalidated();
 		const deleted = await db.deleteAccount(req.user.id);
