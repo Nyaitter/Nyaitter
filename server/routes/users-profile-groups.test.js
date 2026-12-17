@@ -149,7 +149,7 @@ test('バッジの装着は本人の資格に限り、公開範囲・権限・�
   const post = await db.createPost({ userId: user.id, content: 'first' });
   await db.deletePost(post.id, user.id);
   const equipped = await put({ display_badges: ['reward:first_post', 'role:group:g10', 'role:verified'] });
-  assert.deepEqual(ids(equipped.badges), ['role:group:g10', 'role:verified', 'reward:first_post']);
+  assert.deepEqual(ids(equipped.badges), ['reward:first_post', 'role:group:g10', 'role:verified']);
   assert.deepEqual(equipped.settings.display_group_badges, ['g10']);
   assert.equal(equipped.admin, true);
   const visible = await profile();

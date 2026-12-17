@@ -21,13 +21,14 @@ const TABLE_SPECS = Object.freeze([
   {
     table: 'users',
     columns: ['id', 'scid', 'name', 'handle', 'handle_id', 'nyaitter_address', 'auth_provider', 'provider_domain', 'external_id',
-      'external_profile', 'uuid', 'settings', 'bio', 'header_image', 'icon_data', 'verify', 'freeze', 'admin',
+      'external_profile', 'uuid', 'settings', 'reward_badges', 'bio', 'header_image', 'icon_data', 'verify', 'freeze', 'admin',
       'admin_request_excluded', 'shadow', 'block', 'account_operation', 'created_at',
       'age_estimate', 'age_source', 'age_estimated_at', 'age_samples'],
-    json: ['external_profile', 'settings', 'block'],
+    json: ['external_profile', 'settings', 'block', 'reward_badges'],
     booleans: ['verify', 'admin', 'admin_request_excluded', 'shadow'],
     integers: ['id', 'age_estimate', 'age_samples'],
     dates: ['created_at', 'age_estimated_at'],
+    optionalColumns: ['reward_badges'],
   },
   {
     table: 'retired_user_ids',
@@ -443,6 +444,7 @@ const INSERT_ORDER = Object.freeze([
 
 // 移行対象外。理由を必ず持つ（「黙って落ちる」を防ぐためスナップショットに記録する）。
 const EXCLUDED_TABLES = Object.freeze([
+  { table: 'operator_reward_badge_actions', reason: 'サーバー内の監査記録。操作の再実行を防ぐため移行せず、現在の状態のみ users.reward_badges で運搬する' },
   {
     table: 'post_events',
     reason: '非同期処理の一時キュー。移行先で再生成されるため運搬しない（D1 ではトリガーが投入時に作るので、移行後に空にする）',

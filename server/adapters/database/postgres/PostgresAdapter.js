@@ -936,6 +936,23 @@ const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (u
 
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
+	async findOperatorRewardBadges(query) {
+		const { rows } = await this.pool.query(
+			'SELECT id, name, summary, flavor FROM extension_badges WHERE id = $1 OR name = $1 ORDER BY (id = $1) DESC LIMIT 2', [query]);
+		return rows;
+	}
+
+	async applyOperatorRewardBadge(row) {
+		const { rowCount } = await this.pool.query(
+			`INSERT INTO operator_reward_badge_actions (id, user_id, badge_id, operation, actor, award)
+			 SELECT $1, u.id, $3, $4, $5, $6::jsonb FROM users u
+			 WHERE u.id = $2 AND u.account_operation IS NULL AND u.reward_badges = $7::jsonb
+			 AND date_trunc('milliseconds', u.created_at) IS NOT DISTINCT FROM $8::timestamptz FOR UPDATE`,
+			[row.id, row.userId, row.badgeId, row.operation, row.actor, row.award == null ? null : JSON.stringify(row.award), JSON.stringify(row.expected), row.createdAt]);
+		if (rowCount) this._invalidateUserCache(row.userId);
+		return rowCount === 1;
+	}
+
 	async createExtensionBadge({ id, name, keyId, summary = '所定の条件を達成したユーザー', flavor = null }) {
 		const { rows } = await this.pool.query(
 			`INSERT INTO extension_badges (id, name, created_by, summary, flavor) VALUES ($1, $2, $3, $4, $5)
@@ -951,6 +968,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			`INSERT INTO extension_badge_grants (badge_id, user_id, granted_by)
 			 SELECT b.id, u.id, $3 FROM extension_badges b, users u
 			 WHERE b.id = $1 AND u.id = $2 AND u.account_operation IS NULL
+			   AND NOT (u.reward_badges @> jsonb_build_array(jsonb_build_object('revoked_reward', b.id)))
+			 FOR UPDATE OF u
 			 ON CONFLICT (badge_id, user_id) DO UPDATE SET badge_id = excluded.badge_id
 			 RETURNING badge_id`, [id, userId, keyId]);
 		this._invalidateUserCache(userId);
@@ -12017,7 +12036,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const event = rewardBadgeNotification(userId, badge);
 		await this.pool.query(
 			`WITH earned AS (
-				INSERT INTO reward_tenure_notification_progress(user_id, months) VALUES ($1, $2)
+				INSERT INTO reward_tenure_notification_progress(user_id, months)
+				SELECT u.id, $2 FROM users u WHERE u.id = $1
+				AND NOT (u.reward_badges @> '[{"revoked_reward":"reward:months_with_nyaitter"}]'::jsonb) FOR UPDATE
 				ON CONFLICT(user_id) DO UPDATE SET months = EXCLUDED.months
 				WHERE reward_tenure_notification_progress.months < EXCLUDED.months RETURNING user_id
 			)

@@ -268,3 +268,20 @@ test('公開バッジにタイトルと説明を出し、公開されていな�
   assert.equal(profile.badges[3].name, '初ポスト');
   assert.equal(profile.badges[3].flavor, '初めての一歩、大きな一歩');
 });
+
+
+test('種類に関係なく保存済みの装着順を保ち、重複や資格を失ったバッジだけ除く', () => {
+  const { badgeFields } = require('./accountBadges');
+  const user = {
+    admin: true,
+    verify: false,
+    reward_badges: ['reward:first_post'],
+    settings: { display_badges: ['role:verified', 'role:group:g1', 'reward:first_post', 'role:admin', 'role:group:g1', 'unknown'] },
+  };
+  const groups = [{ id: 'g1', name: '公開グループ', icon_data: 'data:image/png;base64,iVBORw0KGgo=' }];
+  const ids = ['role:group:g1', 'reward:first_post', 'role:admin'];
+  assert.deepEqual(badgeFields(user, groups).badges.map(b => b.id), ids);
+  assert.deepEqual(badgeFields(user, groups, true).badges.map(b => b.id), ids);
+  assert.deepEqual(badgeFields(user, []).badges.map(b => b.id), ['reward:first_post', 'role:admin']);
+  assert.deepEqual(badgeFields({ ...user, settings: {} }, groups).badges.map(b => b.id), ['role:admin', 'role:group:g1']);
+});

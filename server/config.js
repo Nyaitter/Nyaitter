@@ -426,6 +426,10 @@ const config = {
     maintenanceMode: envBoolean('NYAITTER_MAINTENANCE_MODE', get('server.maintenanceMode', false)),
   },
 
+  badges: {
+    nyaxUserEnabled: envBoolean('NYAITTER_NYAX_USER_BADGE_ENABLED', get('badges.nyaxUserEnabled', false)),
+  },
+
   userFiles: {
     // 未指定時はAPIエンドポイント配下で配信する。空文字の明示指定だけが配信無効化を表す。
     endpoint: normalizeUserFilesEndpoint(

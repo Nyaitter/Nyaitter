@@ -1,6 +1,6 @@
 'use strict';
 
-const ID = 'reward:months_with_nyaitter';
+const { TENURE_REWARD_ID: ID } = require('./rewardBadgeState');
 
 function accountRegistrationDate(value) {
 	if (value instanceof Date) return value;

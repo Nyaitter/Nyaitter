@@ -1,4 +1,7 @@
 {
+  "badges": {
+    "nyaxUserEnabled": false
+  },
   "ai": {
     "providers": [
       {

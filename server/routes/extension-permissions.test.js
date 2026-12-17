@@ -109,7 +109,7 @@ test('カスタム実績は役割とは独立。発行元・ユーザー・権�
   assert.equal((await call(path, creator.key, { ...badge, flavor: '不可\u202e' })).status, 400);
   assert.equal((await call(path, creator.key, { ...badge, name: '変更', title: '変更' })).status, 409);
   const award = (badge_id, user_id) => call(path + '/grant', grant.key, { badge_id, user_id });
-  for (const id of ['role:admin', 'role:verified', 'reward:first_post', 'reward:custom:other:event']) {
+  for (const id of ['role:admin', 'role:verified', 'reward:first_post', 'reward:nyax_user', 'reward:custom:other:event']) {
     assert.equal((await award(id, user.id)).status, 403);
   }
   assert.equal((await award(created.id, other.id)).status, 403);

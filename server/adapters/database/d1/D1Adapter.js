@@ -392,6 +392,16 @@ function mapModerationReport(row) {
 }
 
 class D1Adapter extends DatabaseAdapter {
+	async findOperatorRewardBadges(query) {
+		return this._request('/extension/badges/operator-lookup', { method: 'POST', body: { query } });
+	}
+
+	async applyOperatorRewardBadge(row) {
+		const result = await this._write('/extension/badges/operator-action', row);
+		if (result) this._invalidateReadCache('/users/' + row.userId);
+		return result;
+	}
+
 	async createExtensionBadge(row) {
 		return this._write('/extension/badges', row);
 	}

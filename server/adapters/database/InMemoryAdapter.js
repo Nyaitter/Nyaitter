@@ -1,5 +1,7 @@
+const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
+const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
-const { awardPublishedPost, DEFAULT_REWARD_SUMMARY } = require('../../utils/accountBadges');
+const { FIRST_POST, awardPublishedPost, DEFAULT_REWARD_SUMMARY } = require('../../utils/accountBadges');
 const { rewardBadgeNotification } = require('../../utils/rewardBadgeNotification');
 const DatabaseAdapter = require('./DatabaseAdapter');
 const { formatFollowPage } = require('./followPage');
@@ -57,6 +59,29 @@ function pageHubRecords(records, filters = {}) {
 
 class InMemoryAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
+	async findOperatorRewardBadges(query) {
+		return [...(this.extensionBadges || [])]
+			.filter(([id, badge]) => id === query || badge.name === query)
+			.sort(([a], [b]) => Number(b === query) - Number(a === query))
+			.slice(0, 2).map(([id, { name, summary, flavor }]) => ({ id, name, summary, flavor }));
+	}
+
+	async applyOperatorRewardBadge({ id, userId, badgeId, operation, actor, award, expected, createdAt }) {
+		const user = this.users.get(userId);
+		const rewards = user?.reward_badges || [];
+		if (!user || user.account_operation || JSON.stringify(rewards) !== JSON.stringify(expected)
+			|| String(user.created_at ?? user.createdAt ?? null) !== String(createdAt)) return false;
+		user.reward_badges = rewards.filter(b => b !== badgeId && b?.id !== badgeId && b?.revoked_reward !== badgeId);
+		if (operation === 'revoke') user.reward_badges.push({ revoked_reward: badgeId });
+		else if (award) user.reward_badges.push(award);
+		this.operatorRewardBadgeActions ??= [];
+		this.operatorRewardBadgeActions.push({ id, userId, badgeId, operation, actor, createdAt: new Date() });
+		if (award) await this.createNotification(rewardBadgeNotification(userId, { id: badgeId, name:
+			badgeId === FIRST_POST.id ? FIRST_POST.title : badgeId === NYAX_USER_BADGE.id ? NYAX_USER_BADGE.title : award.name,
+		}));
+		return true;
+	}
+
 	async createExtensionBadge({ id, name, keyId, summary = DEFAULT_REWARD_SUMMARY, flavor = null }) {
 		this.extensionBadges ??= new Map();
 		const existing = this.extensionBadges.get(id);
@@ -68,7 +93,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async grantExtensionBadge({ id, userId, keyId }) {
 		const badge = this.extensionBadges?.get(id);
 		const user = this.users.get(userId);
-		if (!badge || !user || user.account_operation) return false;
+		if (!badge || !user || user.account_operation || isRewardRevoked(user, id)) return false;
 		user.reward_badges ??= [];
 		if (!user.reward_badges.some(b => b?.id === id)) {
 			this.extensionBadgeGrants ??= [];
@@ -5677,7 +5702,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async recordTenureBadgeNotification(userId, badge) {
-		if ((this.rewardTenureNotifications.get(userId) || 0) >= badge.months) return;
+		if (isRewardRevoked(this.users.get(userId), TENURE_REWARD_ID) || (this.rewardTenureNotifications.get(userId) || 0) >= badge.months) return;
 		this.rewardTenureNotifications.set(userId, badge.months);
 		await this.createNotification(rewardBadgeNotification(userId, badge));
 	}

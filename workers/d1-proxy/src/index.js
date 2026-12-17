@@ -1431,6 +1431,21 @@ export default {
 		const method = request.method;
 
 					try {
+				if (method === 'POST' && pathname === '/extension/badges/operator-lookup') {
+					const { query } = await request.json();
+					const { results } = await db.prepare('SELECT id, name, summary, flavor FROM extension_badges WHERE id = ? OR name = ? ORDER BY (id = ?) DESC LIMIT 2')
+						.bind(query, query, query).all();
+					return json(results);
+				}
+				if (method === 'POST' && pathname === '/extension/badges/operator-action') {
+					const row = await request.json();
+					const result = await db.prepare(`INSERT INTO operator_reward_badge_actions(id,user_id,badge_id,operation,actor,award)
+						SELECT ?, u.id, ?, ?, ?, ? FROM users u
+						WHERE u.id = ? AND u.account_operation IS NULL AND json(u.reward_badges) = json(?) AND u.created_at IS ?`)
+						.bind(row.id, row.badgeId, row.operation, row.actor, row.award == null ? null : JSON.stringify(row.award),
+							row.userId, JSON.stringify(row.expected), row.createdAt).run();
+					return json(result.meta.changes === 1);
+				}
 				if (method === 'POST' && pathname === '/extension/badges') {
 					const { id, name, keyId, summary = '所定の条件を達成したユーザー', flavor = null } = await request.json();
 					return json(await db.prepare(`INSERT INTO extension_badges (id, name, created_by, summary, flavor) VALUES (?, ?, ?, ?, ?)
@@ -1443,7 +1458,9 @@ export default {
 					const { id, userId, keyId } = await request.json();
 					const row = await db.prepare(`INSERT INTO extension_badge_grants (badge_id, user_id, granted_by)
 						SELECT b.id, u.id, ? FROM extension_badges b, users u
-						WHERE b.id = ? AND u.id = ? AND u.account_operation IS NULL
+						WHERE b.id = ? AND u.id = ? AND u.account_operation IS NULL AND NOT EXISTS (
+							SELECT 1 FROM json_each(u.reward_badges)
+							WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.revoked_reward') END = b.id)
 						ON CONFLICT (badge_id, user_id) DO UPDATE SET badge_id = excluded.badge_id
 						RETURNING badge_id`).bind(keyId, id, userId).first();
 					return json(Boolean(row));
@@ -7123,9 +7140,12 @@ export default {
 				if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isSafeInteger(months) || months < 1 || (months >= 12 && months % 12 !== 0)) {
 					return badRequest('Invalid badge progress');
 				}
-				await db.prepare(`INSERT INTO reward_tenure_notification_progress (user_id, months) VALUES (?, ?)
+				await db.prepare(`INSERT INTO reward_tenure_notification_progress (user_id, months)
+					SELECT u.id, ? FROM users u WHERE u.id = ? AND NOT EXISTS (
+						SELECT 1 FROM json_each(u.reward_badges)
+						WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.revoked_reward') END = 'reward:months_with_nyaitter')
 					ON CONFLICT(user_id) DO UPDATE SET months = excluded.months WHERE months < excluded.months`)
-					.bind(userId, months).run();
+					.bind(months, userId).run();
 				return json({ ok: true });
 			}
 			if (method === 'POST' && pathname === '/notifications') {

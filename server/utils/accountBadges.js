@@ -6,7 +6,10 @@ const CONTRIBUTOR = Object.freeze({
 	id: CONTRIBUTOR_ID, type: 'role', name: 'Contributor', title: 'Contributor', description: 'Nyaitterの開発に貢献',
 	flavor: '塵も積もればなんとやら、少しでも貢献しよう', summary: '「Nyaitter」プロジェクトに貢献したユーザー',
 });
+const { TENURE_REWARD_ID, isRewardRevoked } = require('./rewardBadgeState');
 const { accountTenureBadge } = require('./accountTenureBadge');
+const { NYAX_USER_BADGE, nyaxUserBadgeEnabled, hasNyaxUserBadge } = require('./nyaxUserBadge');
+const config = require('../config');
 
 const ADMIN = Object.freeze({
 	id: 'role:admin', type: 'role', name: '運営', title: 'NyaitterTeam',
@@ -22,6 +25,16 @@ const FIRST_POST = Object.freeze({
 });
 const DEFAULT_REWARD_SUMMARY = '所定の条件を達成したユーザー';
 const REWARDS = [FIRST_POST];
+const TENURE_CATALOG = Object.freeze({ id: TENURE_REWARD_ID, type: 'reward', name: 'Months with Nyaitter', title: 'Months with Nyaitter' });
+
+function tenureRewardDetails(user) {
+	const tenure = accountTenureBadge(user.created_at ?? user.createdAt);
+	return tenure && {
+		...tenure, title: tenure.name,
+		flavor: '盛んに活動しても、放置しても、時間は同じだけ過ぎて行く',
+		summary: `${tenure.years ? tenure.years + '年間' : tenure.months + 'カ月間'}Nyaitterコミュニティに参加した`,
+	};
+}
 const GROUP_PREFIX = 'role:group:';
 
 function isCustomRewardId(id) {
@@ -31,7 +44,7 @@ function isCustomRewardId(id) {
 function validRewardName(name) {
 	return typeof name === 'string' && name.length > 0 && name.length <= 64 && name === name.trim()
 		&& !/[<>\p{Cc}\p{Cf}]/u.test(name)
-		&& ![ADMIN, VERIFIED, CONTRIBUTOR, FIRST_POST].some(b => [b.name, b.title].includes(name.normalize('NFKC')));
+		&& ![ADMIN, VERIFIED, CONTRIBUTOR, FIRST_POST, NYAX_USER_BADGE].some(b => [b.name, b.title].includes(name.normalize('NFKC')));
 }
 
 function validRewardDetail(value, maxLength = 240) {
@@ -76,13 +89,10 @@ function availableBadges(user, groups) {
 			}
 		}
 	}
-	const tenure = accountTenureBadge(user.created_at ?? user.createdAt);
-	if (tenure) badges.push({
-		...tenure, title: tenure.name,
-		flavor: '盛んに活動しても、放置しても、時間は同じだけ過ぎて行く',
-		summary: `${tenure.years ? tenure.years + '年間' : tenure.months + 'カ月間'}Nyaitterコミュニティに参加した`,
-	});
-	return badges;
+	if (nyaxUserBadgeEnabled(config) && hasNyaxUserBadge(user)) badges.push(NYAX_USER_BADGE);
+	const tenure = tenureRewardDetails(user);
+	if (tenure) badges.push(tenure);
+	return badges.filter(b => b.type !== 'reward' || !isRewardRevoked(user, b.id));
 }
 
 function badgeFields(user, groups, self = false) {
@@ -93,9 +103,8 @@ function badgeFields(user, groups, self = false) {
 	const ids = Array.isArray(selected)
 		? selected
 		: [...roles, ...postGroupBadges({ group_badges: groups, settings: user.settings }).map(g => GROUP_PREFIX + g.id)];
-	// 選択は希望表示順であって資格ではない。毎回、有効なものだけを種類ごとに並べる。
-	const equipped = [...new Set(ids)].map(id => byId.get(id)).filter(Boolean);
-	const badges = [...equipped.filter(b => b.type === 'role'), ...equipped.filter(b => b.type === 'reward')];
+	// 装着順を維持し、所持していないバッジと重複を除く。
+	const badges = [...new Set(ids)].map(id => byId.get(id)).filter(Boolean);
 	if (!self) return { badges };
 	return {
 		badges,
@@ -132,7 +141,7 @@ function mergeBadgeSelection(next, incoming, groups) {
 }
 
 function awardPublishedPost(user, post) {
-	if (!user || user.shadow || user.freeze || user.settings?.lock || post.lock || post.groupId != null
+	if (!user || isRewardRevoked(user, FIRST_POST.id) || user.shadow || user.freeze || user.settings?.lock || post.lock || post.groupId != null
 		|| post.replyTo != null || post.repostTo != null || post.scheduledAt != null) return;
 	if (!user.reward_badges) user.reward_badges = [];
 	if (user.reward_badges.includes(FIRST_POST.id)) return null;
@@ -140,4 +149,4 @@ function awardPublishedPost(user, post) {
 	return FIRST_POST;
 }
 
-module.exports = { isCustomRewardId, validRewardName, validRewardDetail, customRewardDetails, DEFAULT_REWARD_SUMMARY, badgeFields, isBadgeGroup, legacyGroupBadges, validateBadgeSelection, mergeBadgeSelection, awardPublishedPost };
+module.exports = { FIRST_POST, TENURE_CATALOG, tenureRewardDetails, isCustomRewardId, validRewardName, validRewardDetail, customRewardDetails, DEFAULT_REWARD_SUMMARY, badgeFields, isBadgeGroup, legacyGroupBadges, validateBadgeSelection, mergeBadgeSelection, awardPublishedPost };

@@ -1,5 +1,6 @@
 'use strict';
 
+const { TENURE_REWARD_ID, isRewardRevoked } = require('./rewardBadgeState');
 const { accountTenureBadge } = require('./accountTenureBadge');
 
 const epochs = new WeakMap();
@@ -18,7 +19,7 @@ function rewardBadgeNotification(userId, badge) {
 }
 
 async function checkOwnTenureNotification(db, viewerUser) {
-	if (!viewerUser || viewerUser.account_operation || typeof db.recordTenureBadgeNotification !== 'function') return;
+	if (!viewerUser || isRewardRevoked(viewerUser, TENURE_REWARD_ID) || viewerUser.account_operation || typeof db.recordTenureBadgeNotification !== 'function') return;
 	const registered = viewerUser.created_at ?? viewerUser.createdAt;
 	const badge = accountTenureBadge(registered);
 	if (!badge) return;

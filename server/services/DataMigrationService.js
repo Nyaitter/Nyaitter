@@ -106,6 +106,7 @@ function normalizeRow(table, input) {
       external_profile: parseJson(value.external_profile, null),
       uuid: value.uuid || null,
       settings: parseJson(value.settings, {}),
+      ...(value.reward_badges != null ? { reward_badges: parseJson(value.reward_badges, []) } : {}),
       bio: String(value.bio ?? value.me ?? ''),
       header_image: value.header_image || null,
       icon_data: value.icon_data || null,

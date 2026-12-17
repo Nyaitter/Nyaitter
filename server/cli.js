@@ -40,6 +40,9 @@ nscli — Nyaitter ローカル管理CLI
     nscli  maintenance enable
     nscli  maintenance disable
     nscli  maintenance status
+  nscli reward-badge grant   '<#ユーザーID>' '<実績バッジ名またはID>' [--apply]
+  nscli reward-badge revoke  '<#ユーザーID>' '<実績バッジ名またはID>' [--apply]
+  nscli nyax-user grant     '<#ユーザーID>' [--apply]
   nscli extension-key create --name <拡張名> --scope nyaitter-auth --redirect-origin <URL> [--output <保存先>]
   nscli extension-key create --name <拡張名> --scope <権限> --issuer <発行元> --expires-at <ISO時刻> [--target-user <ID>] [--provider <認証方法>]
   nscli extension-key list
@@ -230,6 +233,28 @@ async function main(argv) {
     const [group, command, argument] = argv;
     if (!group || group === '--help' || group === '-h' || group === 'help') {
         printUsage();
+        return;
+    }
+
+    if (group === 'reward-badge' || group === 'nyax-user') {
+        const nyax = group === 'nyax-user';
+        const badge = nyax ? 'reward:nyax_user' : argv[3];
+        const flags = argv.slice(nyax ? 3 : 4);
+        const id = /^#(?:0|[1-9]\d*)$/.test(argument || '') ? parseUserId(argument) : null;
+        if (id == null || !badge || badge.startsWith('--') ||
+            !['grant', 'revoke'].includes(command) || (nyax && command !== 'grant') ||
+            flags.length > 1 || (flags.length === 1 && flags[0] !== '--apply')) {
+            throw new Error("操作、引用符で囲んだユーザーID（例: '#1234'）、バッジ名またはIDを指定してください。");
+        }
+        const result = await requestOperatorCommand({
+            action: 'reward-badge', userId: id, badge, operation: command, apply: flags.length === 1,
+        });
+        if (!result?.ok) throw new Error(result?.error || '実績バッジを操作できません。');
+        const operation = command === 'grant' ? '付与' : '取り消し';
+        const subject = `#${result.userId} 「${result.badge.title}」 (${result.badge.id})`;
+        if (!result.changed) console.log(`${subject}: 変更なし`);
+        else if (result.applied) console.log(`${subject}: ${command === 'grant' ? '付与しました。' : '取り消しました。'}`);
+        else console.log(`${subject}: ${operation}予定。実行するには --apply を追加してください。`);
         return;
     }
 
