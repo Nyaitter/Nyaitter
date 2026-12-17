@@ -10,8 +10,7 @@ const { authenticateKey } = require('../ExtensionKeyService');
 const { MAX_SCAN } = require('../../utils/boundedUniqueList');
 const { claimLastUsedWrite } = require('../../utils/lastUsedWriteThrottle');
 
-const DATA_DIR = path.resolve(__dirname, '../../data');
-const PENDING_STORE_FILE = path.join(DATA_DIR, 'nyaitter-auth-pending.json');
+const PENDING_STORE_FILE = path.resolve(__dirname, '../../data/nyaitter-auth-pending.json');
 const MAX_PENDING_REQUESTS = 2000;
 // 承認済みコードも保留リクエストと同じ総量で区切る。リクエストは
 // 承認のたびに補充できるため、コード側に上限がないと保存先が膨らむ。
@@ -260,9 +259,13 @@ class NyaitterAuthManager {
 
   static _pendingStoreKey = null;
 
+  static _pendingStoreFile() {
+    return PENDING_STORE_FILE;
+  }
+
   static _pendingStoreFileKey() {
     try {
-      const stat = fs.statSync(PENDING_STORE_FILE, { bigint: true });
+      const stat = fs.statSync(NyaitterAuthManager._pendingStoreFile(), { bigint: true });
       return `${stat.ino}:${stat.mtimeNs}:${stat.size}`;
     } catch (_) {
       return null;
@@ -281,7 +284,7 @@ class NyaitterAuthManager {
       if (fileKey === NyaitterAuthManager._pendingStoreKey) return;
       NyaitterAuthManager._pendingStoreKey = fileKey;
       if (Number(fileKey.split(':')[2]) > MAX_PENDING_STORE_BYTES) return;
-      const raw = fs.readFileSync(PENDING_STORE_FILE, 'utf8');
+      const raw = fs.readFileSync(NyaitterAuthManager._pendingStoreFile(), 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         const now = Date.now();
@@ -309,13 +312,15 @@ class NyaitterAuthManager {
 
   static _savePendingStore() {
     try {
-      if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+      const file = NyaitterAuthManager._pendingStoreFile();
+      const dir = path.dirname(file);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       const data = {
         requests: Array.from(NyaitterAuthManager.pendingRequests.values()),
         codes: Array.from(NyaitterAuthManager.pendingCodes.values()),
       };
-      fs.writeFileSync(PENDING_STORE_FILE, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
-      fs.chmodSync(PENDING_STORE_FILE, 0o600);
+      fs.writeFileSync(file, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(file, 0o600);
       NyaitterAuthManager._pendingStoreKey = NyaitterAuthManager._pendingStoreFileKey();
     } catch (_) {
       // ストアを保存できない環境でもリクエスト処理は継続する。

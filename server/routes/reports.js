@@ -3,6 +3,7 @@ const { requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const config = require('../config');
 const { resolveUserIdValue } = require('../utils/nyaitterAddress');
+const { createPostVisibilityContext, canViewPostWithContext } = require('../utils/postVisibility');
 
 const router = api.createRouter({
   tag: 'reports',
@@ -90,7 +91,7 @@ function cloneSnapshot(value) {
     try {
       return JSON.parse(JSON.stringify(value));
     } catch (_) {
-      return value;
+      return {};
     }
   }
 }
@@ -112,19 +113,62 @@ async function loadReportForHandler(req, res) {
     res.status(404).json({ error: '通報が見つかりません' });
     return null;
   }
-  const isGroupReport = report.targetSnapshot?.post?.groupId != null;
-  const isAssignee = Number(report.assignedAdminId) === Number(req.user.id);
-  if (!isAssignee && (isGroupReport || !isSiteAdmin(req.user))) {
+  const isAssignee = report.assignedAdminId != null && Number(report.assignedAdminId) === Number(req.user.id);
+  const groupId = report.targetSnapshot?.post?.groupId;
+  const allowed = groupId != null
+    ? (isAssignee && await service.canHandleGroupReport(groupId, req.user.id))
+    : isSiteAdmin(req.user);
+  if (!allowed) {
     res.status(403).json({ error: 'このリクエストを対応する権限がありません' });
     return null;
   }
   return { service, report };
 }
 
-function serializeReport(report, viewer = null) {
+async function reportSnapshotsForViewer(db, reports, viewer) {
+  const snapshots = reports.map((report) => cloneSnapshot(report?.targetSnapshot || report?.target_snapshot || {}));
+  const relatedPostIds = new Set();
+  for (const snapshot of snapshots) {
+    const post = snapshot.post;
+    if (post?.groupId == null) continue;
+    for (const part of [post.reply_to_post, post.reposted_post]) {
+      const id = Number(part?.id);
+      if (Number.isSafeInteger(id) && id > 0) relatedPostIds.add(id);
+    }
+  }
+  const visibleIds = new Set();
+  if (relatedPostIds.size) {
+    try {
+      const posts = (await db.getPostsByIds([...relatedPostIds])).filter(Boolean);
+      const visibility = await createPostVisibilityContext(db, posts, viewer.id, null, viewer.visibilityUser);
+      for (const post of posts) {
+        if (canViewPostWithContext(post, visibility)) visibleIds.add(Number(post.id));
+      }
+    } catch (error) {
+      console.warn('[reports] related post visibility unavailable:', error.message);
+    }
+  }
+
+  for (const snapshot of snapshots) {
+    if (!isSiteAdmin(viewer)) stripSnapshotUserSecrets(snapshot);
+    const post = snapshot.post;
+    if (post?.groupId == null) continue;
+    if ((post.reply_id != null || post.reply_to_post)
+      && !visibleIds.has(Number(post.reply_to_post?.id))) {
+      post.reply_id = null;
+      post.reply_to_post = null;
+    }
+    if ((post.repost_to != null || post.reposted_post)
+      && !visibleIds.has(Number(post.reposted_post?.id))) {
+      post.repost_to = null;
+      post.reposted_post = null;
+    }
+  }
+  return snapshots;
+}
+
+function serializeReport(report, snapshot) {
   if (!report) return null;
-  const snapshot = cloneSnapshot(report.targetSnapshot || report.target_snapshot || {});
-  if (!isSiteAdmin(viewer)) stripSnapshotUserSecrets(snapshot);
   return {
     ...serializeReportBrief(report),
     reporter_id: report.reporterUserId ?? report.reporter_id ?? null,
@@ -140,6 +184,19 @@ function serializeReport(report, viewer = null) {
     resolution: report.resolution || null,
     resolved_at: report.resolvedAt || report.resolved_at || null,
   };
+}
+
+async function serializeReportsForHandler(req, reports) {
+  const snapshots = await reportSnapshotsForViewer(req.app.locals.dbAdapter, reports, req.user);
+  return reports.map((report, index) => serializeReport(report, snapshots[index]));
+}
+
+async function mutationReportForHandler(req, report) {
+  if (!report) return report;
+  const [snapshot] = await reportSnapshotsForViewer(req.app.locals.dbAdapter, [report], req.user);
+  const result = { ...report, targetSnapshot: snapshot };
+  if (Object.hasOwn(result, 'target_snapshot')) result.target_snapshot = snapshot;
+  return result;
 }
 
 router.post({
@@ -205,7 +262,7 @@ router.get({
     const targetKind = req.query.target_kind || req.query.targetKind || null;
     const groupId = req.query.group_id ?? req.query.groupId ?? null;
     const reports = await service.listReports({ status, limit, offset, adminId: req.user.id, targetKind, groupId });
-    res.json({ reports: reports.map((report) => serializeReport(report, req.user)) });
+    res.json({ reports: await serializeReportsForHandler(req, reports) });
   } catch (error) {
     console.error('[reports] list error:', error);
     res.status(500).json({ error: '通報一覧の取得に失敗しました' });
@@ -226,7 +283,7 @@ router.get({
     const targetKind = req.query.target_kind || req.query.targetKind || null;
     const groupId = req.query.group_id ?? req.query.groupId ?? null;
     const reports = await service.listReports({ status, limit, offset, adminId: req.user.id, targetKind, groupId });
-    res.json({ reports: reports.map((report) => serializeReport(report, req.user)) });
+    res.json({ reports: await serializeReportsForHandler(req, reports) });
   } catch (error) {
     console.error('[reports] list assigned error:', error);
     res.status(500).json({ error: '割り当てられた通報一覧の取得に失敗しました' });
@@ -284,7 +341,8 @@ router.get({
     if (typeof service.getTargetState === 'function') {
       targetState = await service.getTargetState(report);
     }
-    res.json({ report: { ...serializeReport(report, req.user), target_state: targetState } });
+    const [serialized] = await serializeReportsForHandler(req, [report]);
+    res.json({ report: { ...serialized, target_state: targetState } });
   } catch (error) {
     console.error('[reports] get error:', error);
     res.status(500).json({ error: '通報詳細の取得に失敗しました' });
@@ -303,7 +361,7 @@ router.patch({
     const { status, note, action } = req.body || {};
     const updated = await service.updateReportStatus(report.id, { status, note, action, moderatorId: req.user.id });
 
-    res.json({ success: true, report: updated });
+    res.json({ success: true, report: await mutationReportForHandler(req, updated) });
   } catch (error) {
     console.error('[reports] update error:', error);
     res.status(error.statusCode || 500).json({ error: (error.statusCode && error.statusCode < 500) ? error.message : '通報の更新に失敗しました' });
@@ -333,7 +391,7 @@ router.post({
       resolved = await service.resolveReport({ reportId, adminId: req.user.id, actions });
     }
 
-    res.json({ success: true, report: resolved });
+    res.json({ success: true, report: await mutationReportForHandler(req, resolved) });
   } catch (error) {
     console.error('[reports] resolve error:', error);
     res.status(error.statusCode || 500).json({ error: (error.statusCode && error.statusCode < 500) ? error.message : '通報の処理に失敗しました' });
@@ -366,7 +424,8 @@ router.post({
     } else {
       return res.status(400).json({ error: '対象を指定してください' });
     }
-    res.json({ success: true, report: serializeReport(resolved, req.user) });
+    const [serialized] = await serializeReportsForHandler(req, [resolved]);
+    res.json({ success: true, report: serialized });
   } catch (error) {
     console.error('[reports] direct moderation error:', error);
     res.status(error.statusCode || 500).json({ error: (error.statusCode && error.statusCode < 500) ? error.message : 'モデレートに失敗しました' });
@@ -383,7 +442,8 @@ router.post({
     if (!loaded) return;
     const { service, report } = loaded;
     const updated = await service.undoResolution({ reportId: report.id, adminId: req.user.id });
-    res.json({ success: true, report: { ...serializeReport(updated, req.user), target_state: typeof service.getTargetState === 'function' ? await service.getTargetState(updated) : null } });
+    const [serialized] = await serializeReportsForHandler(req, [updated]);
+    res.json({ success: true, report: { ...serialized, target_state: typeof service.getTargetState === 'function' ? await service.getTargetState(updated) : null } });
   } catch (error) {
     console.error('[reports] undo error:', error);
     res.status(error.statusCode || 500).json({ error: (error.statusCode && error.statusCode < 500) ? error.message : '対応の取り消しに失敗しました' });

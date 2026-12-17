@@ -9,6 +9,7 @@ const {
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const StorageAdapter = require('../StorageAdapter');
+const { forEachWithConcurrency } = require('../../../utils/boundedAsync');
 const crypto = require('crypto');
 const {
   createStorageFileName,
@@ -255,16 +256,7 @@ class R2StorageAdapter extends StorageAdapter {
 
     // Cloudflare R2ではDeleteObjectsが未実装のため、単体DeleteObjectを使う。
     // ただし直列化せず、負荷を限定したワーカープールで往復待ち時間を短縮する。
-    let nextIndex = 0;
-    const workerCount = Math.min(this.deleteConcurrency, keys.length);
-    const worker = async () => {
-      while (nextIndex < keys.length) {
-        const key = keys[nextIndex];
-        nextIndex += 1;
-        await this.delete(key);
-      }
-    };
-    await Promise.all(Array.from({ length: workerCount }, worker));
+    await forEachWithConcurrency(keys, this.deleteConcurrency, (key) => this.delete(key));
   }
 
   _getFolderPrefix(folder) {

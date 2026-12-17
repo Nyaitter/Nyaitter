@@ -48,6 +48,7 @@ const {
     requestId,
     applyTrustProxy,
     requestLogger,
+    sendRequestError,
     httpCompression,
     compressedStatic,
 } = require('./middleware/system');
@@ -1108,22 +1109,7 @@ if (userFilesEndpoint && userFilesPort) {
 let shareServer = null;
 
 // ── Error & 404 Handlers ───────────────────────────────────────────────────────
-app.use((err, req, res, next) => {
-    if (res.headersSent) return next(err);
-    console.error('[server] Unhandled error:', err);
-
-    const status = Number.isInteger(err.status) ? err.status
-        : Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode
-        : 500;
-    const isDev = process.env.NODE_ENV === 'development';
-
-    res.status(status).json({
-        error: err.name || 'Internal Server Error',
-        message: isDev ? err.message : 'An unexpected error occurred',
-        ...(isDev && { stack: err.stack }),
-        requestId: req.id || undefined,
-    });
-});
+app.use(sendRequestError);
 
 if (API_ENDPOINT !== '/') {
     app.use(API_ENDPOINT, (req, res) => {

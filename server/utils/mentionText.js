@@ -1,5 +1,7 @@
 'use strict';
 
+const { forEachWithConcurrency } = require('./boundedAsync');
+
 const NUMERIC_HASHTAG_REGEX = /#(\d+)(?=$|[<>\/@#\s])/g;
 const MENTION_HANDLE_PATTERN = /@([A-Za-z0-9._~!$()*,-]{1,32})/y;
 const NUMERIC_HASHTAG_PATTERN = new RegExp(NUMERIC_HASHTAG_REGEX.source, 'y');
@@ -146,16 +148,10 @@ async function resolveHandleIds(db, handles) {
     }
   }
   if (typeof db.getUserByHandleId === 'function') {
-    let nextIndex = 0;
-    const workers = Array.from({ length: Math.min(8, unique.length) }, async () => {
-      while (nextIndex < unique.length) {
-        const handle = unique[nextIndex];
-        nextIndex += 1;
-        const user = await db.getUserByHandleId(handle).catch(() => null);
-        if (user) fill([user]);
-      }
+    await forEachWithConcurrency(unique, 8, async (handle) => {
+      const user = await db.getUserByHandleId(handle).catch(() => null);
+      if (user) fill([user]);
     });
-    await Promise.all(workers);
   }
   return map;
 }
@@ -178,16 +174,10 @@ async function resolveExistingIds(db, ids) {
   }
   if (typeof db.getUserById === 'function') {
     const missing = unique.filter((id) => !found.has(id));
-    let nextIndex = 0;
-    const workers = Array.from({ length: Math.min(8, missing.length) }, async () => {
-      while (nextIndex < missing.length) {
-        const id = missing[nextIndex];
-        nextIndex += 1;
-        const user = await db.getUserById(id).catch(() => null);
-        if (user && Number.isSafeInteger(Number(user.id))) found.add(Number(user.id));
-      }
+    await forEachWithConcurrency(missing, 8, async (id) => {
+      const user = await db.getUserById(id).catch(() => null);
+      if (user && Number.isSafeInteger(Number(user.id))) found.add(Number(user.id));
     });
-    await Promise.all(workers);
   }
   return found;
 }

@@ -1,3 +1,4 @@
+const { startFixedSweep } = require('./periodicSweep');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const config = require('../config');
 const { trustRank } = require('../utils/reputationPolicy');
@@ -118,19 +119,11 @@ function startScheduledPostPublisher(
   realtimeConnections,
   { intervalMs = 15 * 1000, logger = console, autoStart = true, retryDelayMs = RETRY_DELAY_MS } = {},
 ) {
-  let running = false;
   // 投稿単位の失敗記録。繰り返し失敗する投稿は retryAfter まで再試行せず、
   // その分だけ走査窓を広げて後続の予約投稿を先に公開する。
   const failuresByPostId = new Map();
 
-  const run = async () => {
-    if (
-      running
-      || typeof dbAdapter?.getDueScheduledPosts !== 'function'
-      || typeof dbAdapter?.publishScheduledPost !== 'function'
-    ) return;
-
-    running = true;
+  return startFixedSweep(async () => {
     try {
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
@@ -203,19 +196,12 @@ function startScheduledPostPublisher(
       }
     } catch (error) {
       logger.error?.('[scheduled-posts] publish sweep failed:', error.message);
-    } finally {
-      running = false;
     }
-  };
-
-  if (autoStart) void run();
-  const timer = setInterval(() => void run(), intervalMs);
-  timer.unref?.();
-
-  return {
-    run,
-    stop: () => clearInterval(timer),
-  };
+  }, {
+    intervalMs, autoStart,
+    canRun: () => typeof dbAdapter?.getDueScheduledPosts === 'function'
+      && typeof dbAdapter?.publishScheduledPost === 'function',
+  });
 }
 
 module.exports = { startScheduledPostPublisher };

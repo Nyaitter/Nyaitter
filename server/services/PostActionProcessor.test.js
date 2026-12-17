@@ -265,3 +265,28 @@ test('委譲者はまだ公開されていない予約投稿を取り消せる',
   );
   assert.ok(await db.getPostById(published.id));
 });
+
+test('数値メンションの一括取得が失敗しても、単件確認できた宛先へは通知する', async () => {
+  const { db, author, actor } = await setup();
+  const unknownId = 30000;
+  const getBatch = db.getUsersByIds.bind(db);
+  const getOne = db.getUserById.bind(db);
+  const checked = new Set();
+  db.getUsersByIds = async (ids) => {
+    if (ids.includes(unknownId)) throw new Error('unavailable');
+    return getBatch(ids);
+  };
+  db.getUserById = async (id, options) => {
+    checked.add(Number(id));
+    if (Number(id) === unknownId) throw new Error('unavailable');
+    return getOne(id, options);
+  };
+
+  await processCreatePostAction(makeContext(db, actor.id), {
+    content: `@${author.id} @${unknownId}`,
+  });
+  assert.ok(checked.has(author.id));
+  assert.ok(checked.has(unknownId));
+  const notifications = await settleNotifications(db, author.id, 1);
+  assert.equal(notifications.filter(({ type }) => type === 'mention').length, 1);
+});

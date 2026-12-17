@@ -64,11 +64,19 @@ async function legacyReport(setupData, group, viewerHeaders) {
 
 test('グループモデレーターへの通報詳細では過去分の検索除外状態と凍結理由が出ない', async (t) => {
   const data = await setup(t);
-  const report = await legacyReport(data, data.ownerGroup, await data.headersFor(data.owner.id));
+  const headers = await data.headersFor(data.owner.id);
+  const report = await legacyReport(data, data.ownerGroup, headers);
   assert.equal(report.target_snapshot.post.author.shadow, undefined);
   assert.equal(report.target_snapshot.post.author.freeze, undefined);
   assert.equal(report.target_snapshot.subjectUser.shadow, undefined);
   assert.equal(report.target_snapshot.subjectUser.freeze, undefined);
+  const result = await fetch(`${data.base}/reports/${report.id}/resolve`, {
+    method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}',
+  });
+  assert.equal(result.status, 200);
+  const resolved = (await result.json()).report;
+  assert.equal(resolved.targetSnapshot.post.author.shadow, undefined);
+  assert.equal(resolved.targetSnapshot.subjectUser.freeze, undefined);
 });
 
 test('サイト管理者への通報詳細では過去分の検索除外状態と凍結理由が出る', async (t) => {
@@ -78,4 +86,55 @@ test('サイト管理者への通報詳細では過去分の検索除外状態�
   assert.equal(report.target_snapshot.post.author.freeze, '凍結理由');
   assert.equal(report.target_snapshot.subjectUser.shadow, true);
   assert.equal(report.target_snapshot.subjectUser.freeze, '凍結理由');
+});
+
+test('グループ担当の詳細・一覧・集計は現在の所属権限を反映する', async (t) => {
+  const data = await setup(t);
+  const { base, db, owner, ownerGroup, author, headersFor, service, reporter } = data;
+  const moderator = await db.createUser({ name: 'moderator' });
+  const roles = await db.getGroupRoles(ownerGroup.id);
+  const adminRole = roles.find((role) => role.name === 'admin');
+  const memberRole = roles.find((role) => role.name === 'member');
+  await db.createGroupMembership({ groupId: ownerGroup.id, userId: moderator.id, roleId: adminRole.id, status: 'active' });
+  const post = await db.createPost({ userId: author.id, content: 'group post', groupId: ownerGroup.id });
+  const report = await service.createReport({ reporterUserId: reporter.id, targetKind: 'post', targetId: post.id });
+  await db.assignModerationReport(report.id, { adminId: moderator.id, groupModerator: true });
+  const headers = await headersFor(moderator.id);
+
+  assert.equal((await fetch(`${base}/reports/${report.id}`, { headers })).status, 200);
+  const listBefore = await (await fetch(`${base}/reports/assigned`, { headers })).json();
+  assert.deepEqual(listBefore.reports.map((row) => row.id), [report.id]);
+  const countsBefore = await (await fetch(`${base}/reports/assigned/summary`, { headers })).json();
+  assert.equal(countsBefore.summary.by_group[ownerGroup.id], 1);
+
+  await db.updateGroupMembership(ownerGroup.id, moderator.id, { roleId: memberRole.id });
+  const detail = await fetch(`${base}/reports/${report.id}`, { headers });
+  assert.equal(detail.status, 403);
+  const list = await (await fetch(`${base}/reports/assigned`, { headers })).json();
+  assert.deepEqual(list.reports, []);
+  const counts = await (await fetch(`${base}/reports/assigned/summary`, { headers })).json();
+  assert.deepEqual(counts.summary, { total: 0, by_target_kind: {}, by_group: {} });
+  const ownerHeaders = await headersFor(owner.id);
+  assert.equal((await fetch(`${base}/reports/${report.id}`, { headers: ownerHeaders })).status, 403);
+});
+
+test('グループ通報は、担当者に見える関連投稿と対象の証拠だけを表示する', async (t) => {
+  const data = await setup(t);
+  const { db, author, owner, reporter, ownerGroup, adminGroup, service, base, headersFor } = data;
+  const publicPost = await db.createPost({ userId: author.id, content: 'public context' });
+  const otherPost = await db.createPost({ userId: author.id, content: 'other group context', groupId: adminGroup.id });
+  const target = await db.createPost({
+    userId: author.id, content: 'evidence', groupId: ownerGroup.id,
+    replyTo: publicPost.id, repostTo: otherPost.id,
+  });
+  const report = await service.createReport({ reporterUserId: reporter.id, targetKind: 'post', targetId: target.id });
+  const headers = await headersFor(owner.id);
+  const detail = await fetch(`${base}/reports/${report.id}`, { headers });
+  assert.equal(detail.status, 200);
+  const evidence = (await detail.json()).report.target_snapshot.post;
+  assert.equal(evidence.content, 'evidence');
+  assert.equal(evidence.reply_to_post.id, publicPost.id);
+  assert.equal(evidence.repost_to, null);
+  assert.equal(evidence.reposted_post, null);
+  assert.equal((await service.getReportById(report.id)).targetSnapshot.post.reposted_post.id, otherPost.id);
 });

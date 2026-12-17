@@ -5850,6 +5850,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return this._copyModerationReport(report);
 		}
 
+		_canReadAssignedModerationReport(report, adminId) {
+			if (report.assignedAdminId == null || Number(report.assignedAdminId) !== Number(adminId)) return false;
+			const actor = this.users.get(Number(adminId));
+			if (!actor || actor.freeze) return false;
+			const groupId = report.targetSnapshot?.post?.groupId;
+			if (groupId == null) return actor.admin === true;
+			const group = this.groups.get(String(groupId));
+			if (!group || group.deletedAt) return false;
+			const membership = this.groupMemberships.get(this._groupMemberKey(groupId, Number(adminId)));
+			const role = membership?.roleId != null ? this.groupRoles.get(String(membership.roleId)) : null;
+			const { hasPermission } = require('../../services/GroupService');
+			return hasPermission(group, membership, role?.groupId === String(groupId) ? role : null, 'admin');
+		}
+
 		async listModerationReportsForAdmin(adminId, options = {}) {
 			const status = options.status || 'assigned';
 			const limit = Math.max(1, Math.min(Number(options.limit) || 50, 100));
@@ -5857,7 +5871,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const targetKind = options.targetKind ? String(options.targetKind) : null;
 			const groupId = options.groupId != null ? String(options.groupId) : null;
 			return [...this.moderationReports.values()]
-				.filter((report) => Number(report.assignedAdminId) === Number(adminId))
+				.filter((report) => this._canReadAssignedModerationReport(report, adminId))
 				.filter((report) => !status || report.status === status)
 				.filter((report) => !targetKind || String(report.targetKind || '') === targetKind)
 				.filter((report) => groupId === null || String(report.targetSnapshot?.post?.groupId ?? '') === groupId)
@@ -5872,7 +5886,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const byGroup = {};
 			let total = 0;
 			for (const report of this.moderationReports.values()) {
-				if (Number(report.assignedAdminId) !== Number(adminId)) continue;
+				if (!this._canReadAssignedModerationReport(report, adminId)) continue;
 				if (status && report.status !== status) continue;
 				total++;
 				const kind = String(report.targetKind || '');

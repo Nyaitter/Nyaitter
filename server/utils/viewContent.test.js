@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { extractViewContent } = require('./viewContent');
+const { protectTranslationMarkup } = require('./translationMarkup');
 
 const GOLDEN_CASES = [
   ['[color=red]赤い文字[/color]と通常文', '赤い文字と通常文'],
@@ -83,4 +84,46 @@ test('extractViewContent は繰り返し呼んでも同じ結果を返す', () =
   }
   assert.equal(extractViewContent(null), '');
   assert.equal(extractViewContent(''), '');
+});
+
+test('抽出と翻訳で構文の認識をそろえつつ、本文と保護範囲は用途別に保つ', () => {
+  const cases = [
+    [
+      String.raw`\[size=2]文字 \\[size=2]表示[/size] \_cat_ [s=2]曖昧[/s]`,
+      String.raw`[size=2]文字 \表示 _cat_ [s=2]曖昧[/s]`,
+      String.raw`\[size=2]文字 \\{ND0}表示{ND1} \_cat_ [s=2]曖昧[/s]`,
+    ],
+    [
+      '先 `inline [color=red]` [[二重]] [リンク](https://example.test/guide) _cat_',
+      '先  二重 リンク',
+      '先 {ND0} {ND1} [リンク{ND2} {ND3}',
+    ],
+    [
+      '前\n```text\n[math]1+2[/math]\n```\n後 _cat_ word_cat_',
+      '前\n\n後  word_cat_',
+      '前\n{ND0}\n後 {ND1} word_cat_',
+    ],
+    [
+      '前 [ruby=よみ]漢字[/ru] と [tip=説明]表示[/ti] 後',
+      '前 漢字 と 表示 後',
+      '前 {ND0} と {ND1} 後',
+    ],
+    [
+      '脚注[^memo]です。\n[^memo]: 本文 [math]x[/math] [draw]line[/draw]',
+      '脚注です。\n\n本文',
+      '脚注{ND0}です。\n{ND1}: 本文 {ND2} {ND3}',
+    ],
+    [
+      '[m]数式[/] [d=普通]表示[/d] [draw]line[/dr] [tip=1]外[tip=2]内[/tip]後[/tip]',
+      '[d=普通]表示[/d]  外内後',
+      '{ND0} [d=普通]表示[/d] {ND1} {ND2}外{ND3}後{ND4}',
+    ],
+  ];
+
+  for (const [source, visible, protectedText] of cases) {
+    assert.equal(extractViewContent(source), visible);
+    const translation = protectTranslationMarkup(source);
+    assert.equal(translation.text, protectedText);
+    assert.equal(translation.restore(protectedText), source);
+  }
 });

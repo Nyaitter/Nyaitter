@@ -61,6 +61,26 @@ function requestLogger(req, res, next) {
   next();
 }
 
+function sendRequestError(err, req, res, next) {
+  if (res.headersSent) return next(err);
+  const status = Number.isInteger(err.status) ? err.status
+    : Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode
+    : 500;
+  // 入力解析エラーには認証情報などを含む受信本文が入ることがある。
+  if (Object.hasOwn(err, 'body')) {
+    console.warn('[server] Request body rejected:', status);
+  } else {
+    console.error('[server] Unhandled error:', err);
+  }
+  const isDev = process.env.NODE_ENV === 'development';
+  return res.status(status).json({
+    error: err.name || 'Internal Server Error',
+    message: isDev ? err.message : 'An unexpected error occurred',
+    ...(isDev && { stack: err.stack }),
+    requestId: req.id || undefined,
+  });
+}
+
 const zlib = require('zlib');
 
 // Vary は既存の指定を消さずに足す。消すと共有キャッシュが
@@ -279,6 +299,7 @@ module.exports = {
   requestId,
   applyTrustProxy,
   requestLogger,
+  sendRequestError,
   httpCompression,
   compressedStatic,
 };

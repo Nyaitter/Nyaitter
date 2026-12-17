@@ -2,61 +2,11 @@
 
 const { resolveBracketTagName, resolveStandaloneTagName } = require('./nyarkdown');
 
-const FOOTNOTE_PATTERN = /^\[\^([A-Za-z0-9_-]{1,32})\]/;
-const ALERT_PATTERN = /^\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i;
-const LINK_PATTERN = /^\[([^\]\r\n]{1,200})\]\((https?:\/\/[^\s<>"']{1,2048})\)/;
-const ATTACH_PATTERN = /^\[([a-z]{1,6})=([^\]\s]{1,32}?)(?:\s*\/)?\]/i;
-const OBJECT_PLACEMENT_PATTERN = /^\[([a-z]{1,8})=([^\]\s]{1,40}?)\s*\/\]/i;
-const RUBY_PATTERN = /^\[([a-z]{1,6})=([^\]\r\n]{1,100})\]([^\[\r\n]{1,200})\[\/([a-z]{0,6})\]/i;
-const TAG_OPEN_PATTERN = /^\[([a-z]{1,8})(?:=([^\]\r\n]{1,200}))?\]/i;
-const TAG_CLOSE_PATTERN = /^\[\/([a-z]{0,8})\]/i;
-const EMOJI_PATTERN = /^_([A-Za-z0-9_-]{1,80}(?::[A-Za-z0-9_-]{1,80})?)_/;
-const ESCAPABLE_CHARS = new Set(['\\', '`', '*', '_', '[', ']', '{', '}', '(', ')', '#', '+', '-', '.', '!', '~', '^', '=', '|', '>', '/']);
-
-// 直前のバックスラッシュが奇数個なら、その位置はエスケープされている。
-function isEscapedStart(source, index) {
-  let count = 0;
-  for (let i = index - 1; i >= 0 && source[i] === '\\'; i -= 1) count += 1;
-  return count % 2 === 1;
-}
-
-// 閉じタグ名が対象タグを閉じるか。空の名前は全てを閉じる専用コードとして扱う。
-function isCloseTagFor(closeName, tagName) {
-  if (!closeName) return true;
-  return resolveBracketTagName(closeName) === tagName;
-}
-
-// [tip] の閉じタグまでの終端。入れ子と改行を含む場合は対象にしない。
-function findTipEnd(source, innerStart) {
-  const pattern = /\[\/([a-z]{0,6})\]/gi;
-  pattern.lastIndex = innerStart;
-  let candidate;
-  while ((candidate = pattern.exec(source)) !== null) {
-    if (candidate.index - innerStart > 1000) return -1;
-    if (!isCloseTagFor(candidate[1], 'tip')) continue;
-    const inner = source.slice(innerStart, candidate.index);
-    if (inner.length < 1 || inner.includes('\n')) return -1;
-    for (const open of inner.matchAll(/\[([a-z]{1,6})=[^\]\r\n]{1,100}\]/gi)) {
-      if (resolveBracketTagName(open[1]) === 'tip') return -1;
-    }
-    return candidate.index + candidate[0].length;
-  }
-  return -1;
-}
-
-// [math] や [draw] の閉じタグまでの終端。閉じタグとして扱える範囲はライブラリと同じ。
-function findCloseTagEnd(source, from, tagName, limit) {
-  const pattern = /\[\/([a-z]{0,8})\]/gi;
-  pattern.lastIndex = from;
-  let candidate;
-  while ((candidate = pattern.exec(source)) !== null) {
-    if (candidate.index - from > limit) return -1;
-    if (!candidate[1] || resolveBracketTagName(candidate[1]) === tagName) {
-      return candidate.index + candidate[0].length;
-    }
-  }
-  return -1;
-}
+const {
+  FOOTNOTE_AT, ALERT_AT, LINK_AT, ATTACH_AT, OBJECT_PLACEMENT_AT,
+  RUBY_AT, TAG_OPEN_AT, TAG_CLOSE_AT, EMOJI_AT, ESCAPABLE_CHARS,
+  matchAt, isEscapedStart, closesTag, findTip, findCloseTagEnd, findFenceEnd, findInlineCodeEnd, findDoubleBracket,
+} = require('./nyarkdownSyntax');
 
 // [animate] の閉じタグまでの終端。入れ子は深さで数える。
 function findAnimateEnd(source, from) {
@@ -73,22 +23,6 @@ function findAnimateEnd(source, from) {
       continue;
     }
     if (candidate[2] && resolveBracketTagName(candidate[2]) === 'animate') depth += 1;
-  }
-  return -1;
-}
-
-// コードフェンスの終端（閉じフェンス行の末尾）。閉じなければ -1。
-function findFenceEnd(source, start) {
-  const openLineEnd = source.indexOf('\n', start);
-  const openLine = source.slice(start, openLineEnd === -1 ? source.length : openLineEnd);
-  if (!/^```[^`\r\n]*$/.test(openLine)) return -1;
-  let pos = openLineEnd === -1 ? source.length : openLineEnd + 1;
-  while (pos < source.length) {
-    const lineEnd = source.indexOf('\n', pos);
-    const line = source.slice(pos, lineEnd === -1 ? source.length : lineEnd);
-    if (/^```\s*$/.test(line)) return lineEnd === -1 ? source.length : lineEnd;
-    if (lineEnd === -1) return -1;
-    pos = lineEnd + 1;
   }
   return -1;
 }
@@ -118,79 +52,72 @@ function findProtectedSpans(source) {
     }
 
     if (char === '`') {
-      const close = source.indexOf('`', index + 1);
-      if (close !== -1) {
-        const content = source.slice(index + 1, close);
-        if (content.length >= 1 && content.length <= 500 && !content.includes('\n')) {
-          addSpan(index, close + 1);
-          index = close + 1;
-          continue;
-        }
+      const end = findInlineCodeEnd(source, index);
+      if (end !== -1) {
+        addSpan(index, end);
+        index = end;
+        continue;
       }
       index += 1;
       continue;
     }
 
     if (char === '[' && source[index + 1] === '[') {
-      const close = source.indexOf(']]', index + 2);
-      if (close !== -1) {
-        const content = source.slice(index + 2, close);
-        if (content.length >= 1 && content.length <= 100 && !content.includes(']') && !content.includes('\n')) {
-          addSpan(index, close + 2);
-          index = close + 2;
-          continue;
-        }
+      const bracket = findDoubleBracket(source, index);
+      if (bracket) {
+        addSpan(index, bracket.end);
+        index = bracket.end;
+        continue;
       }
       index += 1;
       continue;
     }
 
     if (char === '[' && !isEscapedStart(source, index)) {
-      const rest = source.slice(index);
-      let match = FOOTNOTE_PATTERN.exec(rest);
+      let match = matchAt(FOOTNOTE_AT, source, index);
       if (match) {
         addSpan(index, index + match[0].length);
         index += match[0].length;
         continue;
       }
-      match = ALERT_PATTERN.exec(rest);
+      match = matchAt(ALERT_AT, source, index);
       if (match) {
         addSpan(index, index + match[0].length);
         index += match[0].length;
         continue;
       }
-      match = LINK_PATTERN.exec(rest);
+      match = matchAt(LINK_AT, source, index);
       if (match) {
         // リンクはラベルだけを翻訳対象にし、URL 部分を保護する。
         addSpan(index + 1 + match[1].length, index + match[0].length);
         index += match[0].length;
         continue;
       }
-      match = ATTACH_PATTERN.exec(rest);
+      match = matchAt(ATTACH_AT, source, index);
       if (match && resolveStandaloneTagName(match[1]) === 'attach') {
         addSpan(index, index + match[0].length);
         index += match[0].length;
         continue;
       }
-      match = OBJECT_PLACEMENT_PATTERN.exec(rest);
+      match = matchAt(OBJECT_PLACEMENT_AT, source, index);
       if (match && resolveBracketTagName(match[1]) === 'object') {
         addSpan(index, index + match[0].length);
         index += match[0].length;
         continue;
       }
       // ルビは読みと本文が対なので、本文ごと丸ごと保護する。
-      match = RUBY_PATTERN.exec(rest);
-      if (match && resolveBracketTagName(match[1]) === 'ruby' && isCloseTagFor(match[4], 'ruby')) {
+      match = matchAt(RUBY_AT, source, index);
+      if (match && resolveBracketTagName(match[1]) === 'ruby' && closesTag(match[4], 'ruby', resolveBracketTagName)) {
         addSpan(index, index + match[0].length);
         index += match[0].length;
         continue;
       }
-      match = TAG_OPEN_PATTERN.exec(rest);
+      match = matchAt(TAG_OPEN_AT, source, index);
       if (match) {
         const resolved = resolveBracketTagName(match[1]);
         // 中身が表示テキストでないコードは、閉じタグまで丸ごと保護する。
         if (resolved === 'math' && match[2] === undefined) {
-          const end = findCloseTagEnd(source, index + match[0].length, 'math', 1000);
+          const end = findCloseTagEnd(source, index + match[0].length, 'math', 1000, resolveBracketTagName);
           if (end !== -1) {
             addSpan(index, end);
             index = end;
@@ -198,7 +125,7 @@ function findProtectedSpans(source) {
           }
         }
         if (resolved === 'draw' && match[2] === undefined) {
-          const end = findCloseTagEnd(source, index + match[0].length, 'draw', 8000);
+          const end = findCloseTagEnd(source, index + match[0].length, 'draw', 8000, resolveBracketTagName);
           if (end !== -1) {
             addSpan(index, end);
             index = end;
@@ -215,10 +142,10 @@ function findProtectedSpans(source) {
         }
         // tip は説明と本文が対なので、本文ごと丸ごと保護する。
         if (resolved === 'tip' && match[2] !== undefined) {
-          const end = findTipEnd(source, index + match[0].length);
-          if (end !== -1) {
-            addSpan(index, end);
-            index = end;
+          const tip = findTip(source, index + match[0].length, resolveBracketTagName);
+          if (tip) {
+            addSpan(index, tip.end);
+            index = tip.end;
             continue;
           }
         }
@@ -228,7 +155,7 @@ function findProtectedSpans(source) {
           continue;
         }
       }
-      match = TAG_CLOSE_PATTERN.exec(rest);
+      match = matchAt(TAG_CLOSE_AT, source, index);
       if (match && (!match[1] || resolveBracketTagName(match[1]))) {
         addSpan(index, index + match[0].length);
         index += match[0].length;
@@ -241,7 +168,7 @@ function findProtectedSpans(source) {
     if (char === '_') {
       const prev = index === 0 ? '' : source[index - 1];
       if (!/[A-Za-z0-9_]/.test(prev)) {
-        const match = EMOJI_PATTERN.exec(source.slice(index));
+        const match = matchAt(EMOJI_AT, source, index);
         if (match) {
           addSpan(index, index + match[0].length);
           index += match[0].length;

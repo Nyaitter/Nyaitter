@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { equalBase64UrlSignature } = require('./compareSignature');
 
 // プッシュ通知から通話の参加前画面へ渡す引き継ぎに署名を付ける。
 // 鍵は環境変数で固定でき、未指定時はプロセスごとの乱数を使う。
@@ -54,8 +55,7 @@ function verifyPushHandoff({ userId, notificationId = null, dmId, type, exp, sig
   if (!handoff) return null;
   if (Date.now() > handoff.exp) return null;
   const expected = signFields(handoff);
-  if (signature.length !== expected.length
-    || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+  if (!equalBase64UrlSignature(signature, expected)) {
     return null;
   }
   return {
