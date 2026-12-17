@@ -30,7 +30,6 @@ let carolId;
 let aliceToken;
 let bobToken;
 let carolToken;
-let currentAnswer;
 
 before(async () => {
   config.dm.e2eEnabled = true;
@@ -68,20 +67,10 @@ async function call(method, path, token, body) {
   return { status: res.status, data };
 }
 
-async function markReauthenticated(token) {
-  const session = await db.getSessionByToken(SessionManager.hashToken(token));
-  await db.setDmReauthenticatedUntil(
-    session.userId,
-    SessionManager.hashToken(token),
-    new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-  );
-}
-
 async function saveMaterial(token, seed) {
-  await markReauthenticated(token);
   const issued = await call('POST', '/dm/keys/challenge/answer', token, {});
   assert.equal(issued.status, 200);
-  currentAnswer = issued.data.answer;
+  assert.ok(issued.data.answer);
   return call('POST', '/dm/keys/setup', token, material(seed));
 }
 

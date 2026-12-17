@@ -41,6 +41,23 @@ const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
 
+const ASSIGNED_REPORT_ACCESS_SQL = `EXISTS (
+  SELECT 1 FROM users u
+  WHERE u.id = r.assigned_admin_id AND COALESCE(u.freeze, '') = ''
+    AND CASE WHEN r.target_snapshot->'post'->>'groupId' IS NULL THEN u.admin = TRUE
+      ELSE EXISTS (
+        SELECT 1 FROM group_memberships gm
+        JOIN groups g ON g.id = gm.group_id AND g.deleted_at IS NULL
+        LEFT JOIN group_roles gr ON gr.id = gm.role_id AND gr.group_id = gm.group_id
+        WHERE gm.user_id = u.id AND gm.status = 'active'
+          AND g.id::text = r.target_snapshot->'post'->>'groupId'
+          AND (g.owner_id = u.id OR (
+            NOT (gr.is_system AND gr.name = 'owner') AND gr.permissions ? 'admin'
+          ))
+      )
+    END
+)`;
+
 // migration 032 で追加した集約カラムが未作成の DB かどうか。
 // コードだけ先にデプロイされた環境でも DM 一覧を 500 にしないための判定。
 function isMissingGroupDmSummaryColumn(error) {
@@ -12249,8 +12266,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const targetKind = options.targetKind ? String(options.targetKind) : null;
 		const groupId = options.groupId != null ? String(options.groupId) : null;
 		const { rows } = await this.pool.query(
-			`SELECT * FROM moderation_reports
+			`SELECT r.* FROM moderation_reports r
 			 WHERE assigned_admin_id = $1
+			   AND ${ASSIGNED_REPORT_ACCESS_SQL}
 			   AND ($2::text IS NULL OR status = $2)
 			   AND ($5::text IS NULL OR target_kind = $5)
 			   AND ($6::text IS NULL OR COALESCE(target_snapshot->'post'->>'groupId', '') = $6)
@@ -12265,8 +12283,9 @@ class PostgresAdapter extends DatabaseAdapter {
 		const status = options.status || 'assigned';
 		const { rows } = await this.pool.query(
 			`SELECT target_kind, COALESCE(target_snapshot->'post'->>'groupId', '') AS group_id, COUNT(*)::int AS total
-			 FROM moderation_reports
+			 FROM moderation_reports r
 			 WHERE assigned_admin_id = $1 AND ($2::text IS NULL OR status = $2)
+			   AND ${ASSIGNED_REPORT_ACCESS_SQL}
 			 GROUP BY target_kind, group_id`,
 			[Number(adminId), status || null],
 		);

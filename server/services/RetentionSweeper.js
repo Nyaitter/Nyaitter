@@ -1,5 +1,7 @@
 'use strict';
 
+const { startFixedSweep } = require('./periodicSweep');
+
 // 保持期間を過ぎた一過性の記録を定期的に削除する。
 const MOD_LOG_RETRY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MOD_LOG_SUCCESS_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
@@ -25,11 +27,7 @@ function startRetentionSweeper(
   dbAdapter,
   { intervalMs = 24 * 60 * 60 * 1000, batchSize = 1000, logger = console, autoStart = true, initialDelayMs = 0 } = {},
 ) {
-  let running = false;
-
-  const run = async () => {
-    if (running || !dbAdapter || typeof dbAdapter.deleteExpiredRetentionRows !== 'function') return;
-    running = true;
+  return startFixedSweep(async () => {
     try {
       const now = Date.now();
       const deleted = await dbAdapter.deleteExpiredRetentionRows({
@@ -58,31 +56,11 @@ function startRetentionSweeper(
       }
     } catch (error) {
       logger.error?.('[retention] sweep failed:', error.message);
-    } finally {
-      running = false;
     }
-  };
-
-  // 滞留量に比例して重くなるため、初回だけ起動直後の混雑を避けて遅らせる。
-  let initialTimer = null;
-  if (autoStart) {
-    if (initialDelayMs > 0) {
-      initialTimer = setTimeout(() => void run(), initialDelayMs);
-      initialTimer.unref?.();
-    } else {
-      void run();
-    }
-  }
-  const timer = setInterval(() => void run(), intervalMs);
-  timer.unref?.();
-
-  return {
-    run,
-    stop: () => {
-      if (initialTimer) clearTimeout(initialTimer);
-      clearInterval(timer);
-    },
-  };
+  }, {
+    intervalMs, initialDelayMs, autoStart,
+    canRun: () => typeof dbAdapter?.deleteExpiredRetentionRows === 'function',
+  });
 }
 
 module.exports = { startRetentionSweeper };

@@ -1,5 +1,6 @@
 'use strict';
 
+const { forEachWithConcurrency } = require('../utils/boundedAsync');
 const PostService = require('./PostService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 const { extractPostKeywords } = require('./PostKeywordService');
@@ -186,16 +187,10 @@ async function fetchExistingUserIds(db, ids) {
     .filter((id) => Number.isSafeInteger(id) && id > 0));
   const missing = unique.filter((id) => !found.has(id));
   if (missing.length > 0 && batchFailed && typeof db.getUserById === 'function') {
-    let nextIndex = 0;
-    const workers = Array.from({ length: Math.min(8, missing.length) }, async () => {
-      while (nextIndex < missing.length) {
-        const id = missing[nextIndex];
-        nextIndex += 1;
-        const user = await db.getUserById(id).catch(() => null);
-        if (user && Number.isSafeInteger(Number(user.id))) found.add(Number(user.id));
-      }
+    await forEachWithConcurrency(missing, 8, async (id) => {
+      const user = await db.getUserById(id).catch(() => null);
+      if (user && Number.isSafeInteger(Number(user.id))) found.add(Number(user.id));
     });
-    await Promise.all(workers);
   }
   return found;
 }

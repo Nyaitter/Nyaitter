@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { equalBase64UrlSignature } = require('./compareSignature');
 
 // offset を内包する再開カーソルは、発行したものだけを受け付けるよう署名する。
 // 鍵は環境変数で固定でき、未指定時はプロセスごとの乱数を使う。
@@ -30,8 +31,7 @@ function decodeSignedCursor(prefixes, rawCursor) {
   const payload = body.slice(0, separator);
   const signature = body.slice(separator + 1);
   const expected = sign(prefix, payload);
-  if (signature.length !== expected.length
-    || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+  if (!equalBase64UrlSignature(signature, expected)) {
     return null;
   }
   try {

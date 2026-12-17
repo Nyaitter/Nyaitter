@@ -6,7 +6,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
+const { createNotificationIfAllowed, createNotificationsIfAllowed } = require('./NotificationDeliveryService');
 
 test('クライアント作成通知の繰り返しは抑制窓の間は一度だけ作成される', async () => {
   const db = new InMemoryAdapter();
@@ -36,4 +36,34 @@ test('クライアント作成通知の繰り返しは抑制窓の間は一度�
     message: 'test mention changed',
   });
   assert.ok(changed, '文面が変われば作成される');
+});
+
+test('通知の一括作成は並行数を制限し、完了順が違っても入力順で返す', async (t) => {
+  const ids = [1, 2, 3, 4];
+  const pending = ids.map(() => Promise.withResolvers());
+  const started = [];
+  const db = {
+    async createNotification({ userId }) {
+      started.push(userId);
+      return pending[userId - 1].promise;
+    },
+  };
+  t.mock.method(console, 'warn', () => {});
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  const batch = createNotificationsIfAllowed(db, ids.map((userId) => ({
+    userId, type: 'poll_ended', fromUserId: null,
+  })), { concurrency: 2 });
+
+  assert.deepEqual(started, [1, 2]);
+  pending[1].resolve({ id: 20 });
+  await tick();
+  assert.deepEqual(started, [1, 2, 3]);
+  pending[2].reject(new Error('unavailable'));
+  await tick();
+  assert.deepEqual(started, [1, 2, 3, 4]);
+  pending[3].resolve({ id: 40 });
+  pending[0].resolve({ id: 10 });
+
+  assert.deepEqual(await batch, [{ id: 10 }, { id: 20 }, null, { id: 40 }]);
 });

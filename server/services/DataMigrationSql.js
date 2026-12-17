@@ -17,7 +17,9 @@ const {
 const { createNdjsonWriter, scanNdjsonSnapshot } = require('./DataMigrationStream');
 const { orderDeletions, tablesToClear } = require('./DataMigrationOrder');
 const fs = require('fs');
+const os = require('node:os');
 const path = require('path');
+const { createPrivateTemporaryFile } = require('../utils/privateOutputFile');
 
 // JSON(B) 列は PostgreSQL へは文字列で渡してキャストする。
 const JSON_COLUMNS = new Set([
@@ -477,9 +479,9 @@ async function exportPostgresSnapshotToFile(pool, adapterName, filePath) {
       }
       counts[table] = count;
     }
+    await client.query('COMMIT');
     await writer.finish();
     writer = null;
-    await client.query('COMMIT');
     return {
       filePath,
       source_adapter: sourceAdapter,
@@ -540,10 +542,12 @@ async function importPostgresSnapshotFromFile(pool, filePath, { replace = false 
     tables: {},
     table_counts: counts,
   };
-  const client = await pool.connect();
-  const refsPath = `${filePath}.post-refs.tmp`;
+  const refs = await createPrivateTemporaryFile(os.tmpdir());
+  const refsPath = refs.temporaryPath;
+  let client;
   let plan;
   try {
+    client = await pool.connect();
     await client.query('BEGIN');
     plan = await planPostgresImport(client, normalized);
     plan.reset = await resetPostgresDestination(client, plan);
@@ -569,7 +573,7 @@ async function importPostgresSnapshotFromFile(pool, filePath, { replace = false 
           if (row.reply_to != null || row.repost_to != null) {
             refsChunk += `${JSON.stringify([row.id, row.reply_to ?? null, row.repost_to ?? null])}\n`;
             if (refsChunk.length >= 1024 * 1024) {
-              fs.appendFileSync(refsPath, refsChunk);
+              fs.appendFileSync(refsPath, refsChunk, { mode: 0o600 });
               refsChunk = '';
             }
           }
@@ -582,7 +586,7 @@ async function importPostgresSnapshotFromFile(pool, filePath, { replace = false 
     });
     await flush();
     if (refsChunk) {
-      fs.appendFileSync(refsPath, refsChunk);
+      fs.appendFileSync(refsPath, refsChunk, { mode: 0o600 });
       refsChunk = '';
     }
     if (fs.existsSync(refsPath)) {
@@ -606,11 +610,11 @@ async function importPostgresSnapshotFromFile(pool, filePath, { replace = false 
     await recomputeDerivedColumns(client, plan.clientColumns);
     await client.query('COMMIT');
   } catch (error) {
-    try { await client.query('ROLLBACK'); } catch (_) {}
+    try { await client?.query('ROLLBACK'); } catch (_) {}
     throw error;
   } finally {
-    client.release();
-    await fs.promises.unlink(refsPath).catch(() => {});
+    client?.release();
+    await refs.discard();
   }
   await resetIdentitySequences(pool);
   const imported = Object.fromEntries(TABLES.map((table) => [

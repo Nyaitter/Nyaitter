@@ -14,6 +14,7 @@ const {
   transferableColumns,
 } = require('./DataMigrationSchema');
 const { normalizePostGenres } = require('./PostGenreService');
+const { createPrivateOutputFile } = require('../utils/privateOutputFile');
 
 // バージョン2: スナップショットが「どのテーブルを実際に含むか」を tables_present で明示する。
 // バージョン1: 旧形式。テーブルの欠落が「空」なのか「未対応」なのか区別できない。
@@ -791,10 +792,14 @@ function createAdapter(adapterName, prefix) {
 }
 
 async function writeSnapshot(filePath, snapshot) {
-  const target = path.resolve(filePath);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, `${JSON.stringify(snapshot)}\n`, { mode: 0o600 });
-  return target;
+  const output = await createPrivateOutputFile(filePath);
+  try {
+    await fs.writeFile(output.temporaryPath, `${JSON.stringify(snapshot)}\n`, { flag: 'wx', mode: 0o600 });
+    await output.publish();
+    return output.targetPath;
+  } finally {
+    await output.discard();
+  }
 }
 
 async function readSnapshot(filePath) {

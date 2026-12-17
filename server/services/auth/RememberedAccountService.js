@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const SessionManager = require('./SessionManager');
 const config = require('../../config');
 const { getRequestProtocol } = require('../../utils/nyaitterAddress');
+const { equalBase64UrlSignature } = require('../../utils/compareSignature');
 
 const REMEMBERED_ACCOUNTS_COOKIE = 'nyaitter_accounts';
 const MAX_REMEMBERED_ACCOUNTS = config.auth.maxRememberedAccounts;
@@ -35,7 +36,7 @@ function readRememberedAccounts(req) {
   const payload = value.slice(0, separator);
   const signature = value.slice(separator + 1);
   const expectedSignature = signRememberedAccounts(payload);
-  if (signature.length !== expectedSignature.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
+  if (!equalBase64UrlSignature(signature, expectedSignature)) {
     return [];
   }
   try {

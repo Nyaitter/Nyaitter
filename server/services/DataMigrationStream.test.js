@@ -5,14 +5,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { TABLES } = require('./DataMigrationService');
+const { TABLES, writeSnapshot } = require('./DataMigrationService');
 const { TABLE_COLUMNS } = require('./DataMigrationSchema');
 const {
   exportPostgresSnapshotToFile,
   importPostgresSnapshotFromFile,
   summarizeNdjsonSnapshotFile,
 } = require('./DataMigrationSql');
-const { collectNdjsonSnapshot } = require('./DataMigrationStream');
+const { collectNdjsonSnapshot, createNdjsonWriter } = require('./DataMigrationStream');
 
 function schemaRows() {
   const rows = [];
@@ -156,4 +156,54 @@ test('行指向インポートも replace=true が必須', async () => {
     importPostgresSnapshotFromFile(pool, '/nonexistent/snapshot.ndjson', { replace: false }),
     /replace=true/,
   );
+});
+
+test('同じ出力先の JSON と NDJSON を入れ替えても新しいファイルは私的なまま', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'private-snapshot-'));
+  try {
+    const json = path.join(directory, 'snapshot.json');
+    const ndjson = path.join(directory, 'snapshot.ndjson');
+    for (const file of [json, ndjson]) {
+      fs.writeFileSync(file, 'previous backup\n');
+      if (process.platform !== 'win32') fs.chmodSync(file, 0o644);
+    }
+    await writeSnapshot(json, { version: 2 });
+    assert.equal(fs.readFileSync(json, 'utf8'), '{"version":2}\n');
+    const writer = await createNdjsonWriter(ndjson);
+    await writer.writeHeader({ version: 3 });
+    assert.equal(fs.readFileSync(ndjson, 'utf8'), 'previous backup\n');
+    await writer.writeRow('users', { id: 1, name: 'fixture' });
+    await writer.finish();
+    assert.deepEqual((await collectNdjsonSnapshot(ndjson)).tables.users, [{ id: 1, name: 'fixture' }]);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(json).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(ndjson).mode & 0o777, 0o600);
+    }
+    assert.deepEqual(fs.readdirSync(directory).sort(), ['snapshot.json', 'snapshot.ndjson']);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('行指向エクスポートが完了できなければ既存のバックアップを保持する', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'aborted-snapshot-'));
+  try {
+    const file = path.join(directory, 'snapshot.ndjson');
+    fs.writeFileSync(file, 'previous backup\n', { mode: 0o600 });
+    const pool = fakePool({ users: [{ id: 1, name: 'fixture' }] }, {});
+    const fakeConnect = pool.connect.bind(pool);
+    pool.connect = async () => {
+      const client = await fakeConnect();
+      const fakeQuery = client.query.bind(client);
+      client.query = (query, params) => query === 'COMMIT'
+        ? Promise.reject(new Error('fixture database disconnected'))
+        : fakeQuery(query, params);
+      return client;
+    };
+    await assert.rejects(exportPostgresSnapshotToFile(pool, 'postgres', file), /fixture database disconnected/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'previous backup\n');
+    assert.deepEqual(fs.readdirSync(directory), ['snapshot.ndjson']);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

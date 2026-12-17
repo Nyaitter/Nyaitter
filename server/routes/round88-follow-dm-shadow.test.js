@@ -8,7 +8,7 @@ const { test } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
-const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const { NyaitterAuthManager } = require('../services/auth/fixtures/nyaitterAuth');
 const config = require('../config');
 const { serializeUser } = require('../utils/serialize');
 

@@ -12,39 +12,24 @@ const fs = require('node:fs');
 const path = require('node:path');
 const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
 const PostgresAdapter = require('../../adapters/database/postgres/PostgresAdapter');
-const NyaitterAuthManager = require('./NyaitterAuthManager');
+const { NyaitterAuthManager, directory, resetStore } = require('./fixtures/nyaitterAuth');
 const { createKey, revokeKey } = require('../ExtensionKeyService');
 
-const STORE_FILE = path.resolve(__dirname, '../../data/nyaitter-auth-pending.json');
-const EXT_KEYS_FILE = path.resolve(__dirname, '../../data/round97-test-extension-keys.json');
-let savedStore = null;
-let storeExisted = false;
-
-function resetStore() {
-  NyaitterAuthManager.pendingRequests.clear();
-  NyaitterAuthManager.pendingCodes.clear();
-  try { fs.unlinkSync(STORE_FILE); } catch (_) { /* 無ければ何もしない */ }
-}
+const EXT_KEYS_FILE = path.join(directory, 'extension-keys.json');
+const previousKeysFile = process.env.NYAITTER_EXTENSION_KEYS_FILE;
 
 before(() => {
-  storeExisted = fs.existsSync(STORE_FILE);
-  if (storeExisted) savedStore = fs.readFileSync(STORE_FILE, 'utf8');
-  process.env.NYAITTER_EXTENSION_KEYS_FILE = 'data/round97-test-extension-keys.json';
+  process.env.NYAITTER_EXTENSION_KEYS_FILE = EXT_KEYS_FILE;
 });
 
 after(() => {
-  resetStore();
-  if (storeExisted) {
-    fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
-    fs.writeFileSync(STORE_FILE, savedStore, 'utf8');
-  }
-  try { fs.unlinkSync(EXT_KEYS_FILE); } catch (_) { /* 無ければ何もしない */ }
-  delete process.env.NYAITTER_EXTENSION_KEYS_FILE;
+  if (previousKeysFile === undefined) delete process.env.NYAITTER_EXTENSION_KEYS_FILE;
+  else process.env.NYAITTER_EXTENSION_KEYS_FILE = previousKeysFile;
 });
 
 beforeEach(() => {
   resetStore();
-  try { fs.unlinkSync(EXT_KEYS_FILE); } catch (_) { /* 無ければ何もしない */ }
+  fs.rmSync(EXT_KEYS_FILE, { force: true });
 });
 
 async function makeUser(db) {

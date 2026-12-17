@@ -4,34 +4,13 @@
 // 承認済み認証コードの総量、リアルタイム購読集合の上限。
 
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const dns = require('node:dns').promises;
-const { test, before, after } = require('node:test');
+const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const { ModerationReportService } = require('../services/ModerationReportService');
 const { EmbeddedMailServer } = require('../services/mail/EmbeddedMailServer');
-const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const { NyaitterAuthManager, resetStore } = require('../services/auth/fixtures/nyaitterAuth');
 const ConnectionManager = require('../services/realtime/ConnectionManager');
-
-const STORE_FILE = path.resolve(__dirname, '../data/nyaitter-auth-pending.json');
-let savedStore = null;
-let storeExisted = false;
-
-before(() => {
-  storeExisted = fs.existsSync(STORE_FILE);
-  if (storeExisted) savedStore = fs.readFileSync(STORE_FILE, 'utf8');
-});
-
-after(() => {
-  NyaitterAuthManager.pendingRequests.clear();
-  NyaitterAuthManager.pendingCodes.clear();
-  try { fs.unlinkSync(STORE_FILE); } catch (_) { /* 無ければ何もしない */ }
-  if (storeExisted) {
-    fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
-    fs.writeFileSync(STORE_FILE, savedStore, 'utf8');
-  }
-});
 
 async function reportSetup() {
   const db = new InMemoryAdapter();
@@ -118,9 +97,7 @@ test('MX直接配信の試行先は重複を除いて上限までに収まる', 
 });
 
 test('承認済み認証コードが上限に達したら新規承認だけを断り、リクエストは残る', async () => {
-  NyaitterAuthManager.pendingRequests.clear();
-  NyaitterAuthManager.pendingCodes.clear();
-  try { fs.unlinkSync(STORE_FILE); } catch (_) { /* 無ければ何もしない */ }
+  resetStore();
   const capture = [];
   const db = {
     async getUserById(id) { return { id, name: 'tester', handle_id: 'tester', settings: {} }; },

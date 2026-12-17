@@ -5,6 +5,7 @@ const modLog = require('./ModLogService');
 const { normalizeMaskReason } = require('../utils/maskReason');
 const { createKeyedLock } = require('../utils/keyedLock');
 const { canViewPost } = require('../utils/postVisibility');
+const { resolveGroupMembership, hasPermission } = require('./GroupService');
 
 const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
 const STRING_TARGET_KINDS = new Set(['dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
@@ -740,6 +741,13 @@ class ModerationReportService {
       ? memberIds.map((userId) => usersById.get(Number(userId)) || null)
       : await Promise.all(memberIds.map((userId) => this.db.getUserById(userId).catch(() => null)));
     return memberIds.filter((userId, index) => fetched[index] && !fetched[index].freeze);
+  }
+
+  async canHandleGroupReport(groupId, userId) {
+    const group = await this.db.getGroupById(groupId);
+    if (!group || group.deletedAt || group.deleted_at) return false;
+    const { membership, role } = await resolveGroupMembership(this.db, group, userId);
+    return hasPermission(group, membership, role, 'admin');
   }
 
   // 処分の実行時に担当者の現行資格を再確認する。管理者剥奪やグループの
