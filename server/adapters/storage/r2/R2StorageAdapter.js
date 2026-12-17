@@ -5,6 +5,7 @@ const {
   PutObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -19,6 +20,7 @@ const {
   normalizeContentType,
   CONTENT_TYPE_EXTENSIONS,
 } = require('../safeStoragePath');
+const { rangeNotSatisfiable } = require('../../../utils/fileRange');
 
 function getSafeServingContentType(value) {
   const type = normalizeContentType(value);
@@ -72,7 +74,11 @@ class R2StorageAdapter extends StorageAdapter {
   }
 
   _getPublicUrlForKey(key) {
-    return this.publicBaseUrl ? `${this.publicBaseUrl}/${key}` : null;
+    return this.publicBaseUrl && !key.startsWith('attachments/') ? `${this.publicBaseUrl}/${key}` : null;
+  }
+
+  _cacheControlForKey(key) {
+    return key.startsWith('attachments/') ? 'private, no-store' : (this.cacheControl || undefined);
   }
 
   _isRetryable(error) {
@@ -174,7 +180,7 @@ class R2StorageAdapter extends StorageAdapter {
         Key: targetKey,
         Body: file,
         ContentType: getSafeServingContentType(contentType),
-        CacheControl: this.cacheControl || undefined,
+        CacheControl: this._cacheControlForKey(targetKey),
       }),
       // 読み込みストリームは失敗後に先頭から再利用できないため、再試行は
       { retry: Buffer.isBuffer(file) || file instanceof Uint8Array },
@@ -197,6 +203,7 @@ class R2StorageAdapter extends StorageAdapter {
 
   async getPublicUrl(fileId) {
     const key = normalizeStorageKey(fileId);
+    if (key.startsWith('attachments/')) return null;
     const publicUrl = this._getPublicUrlForKey(key);
     if (publicUrl) return publicUrl;
 
@@ -230,6 +237,27 @@ class R2StorageAdapter extends StorageAdapter {
     };
   }
 
+  async openRead(fileId, { head = false, range = null } = {}) {
+    const params = { Bucket: this.bucket, Key: normalizeStorageKey(fileId) };
+    if (head) {
+      const result = await this._send(new HeadObjectCommand(params));
+      return { stream: null, contentType: result.ContentType, length: result.ContentLength };
+    }
+    const rangeHeader = range ? `bytes=${range.start ?? ''}-${range.end ?? ''}` : undefined;
+    let result;
+    try {
+      result = await this._send(new GetObjectCommand({ ...params, Range: rangeHeader }));
+    } catch (error) {
+      if (Number(error?.$metadata?.httpStatusCode) !== 416 && error?.name !== 'InvalidRange') throw error;
+      const meta = await this._send(new HeadObjectCommand(params));
+      throw rangeNotSatisfiable(meta.ContentLength);
+    }
+    return {
+      stream: result.Body, contentType: result.ContentType, length: result.ContentLength,
+      contentRange: result.ContentRange,
+    };
+  }
+
   async copy(sourceFileId, destinationFileId) {
     const sourceKey = normalizeStorageKey(sourceFileId);
     const destinationKey = normalizeStorageKey(destinationFileId);
@@ -241,7 +269,7 @@ class R2StorageAdapter extends StorageAdapter {
       ContentType: getSafeServingContentType(source.contentType),
       CacheControl: destinationKey.startsWith('moderation-reports/')
         ? 'private, no-store'
-        : (this.cacheControl || undefined),
+        : this._cacheControlForKey(destinationKey),
     }));
     return {
       id: destinationKey,
@@ -309,7 +337,7 @@ class R2StorageAdapter extends StorageAdapter {
       Bucket: this.bucket,
       Key: normalizedKey,
       ContentType: getSafeServingContentType(contentType),
-      CacheControl: this.cacheControl || undefined,
+      CacheControl: this._cacheControlForKey(normalizedKey),
     });
 
     const uploadUrl = await this._getSignedUrlCached(

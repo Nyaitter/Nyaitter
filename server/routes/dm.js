@@ -15,7 +15,7 @@ const { countEffectiveCharacters, exceedsUnclosedAnimateLowerBound } = require('
 const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
 const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
-const { isDmKeyProved, isDmKeyGatePassed } = require('../utils/dmKeyProof');
+const { isDmKeyProved, dmKeyProofSubject: principalDmKeyProofSubject, hasDmKeyAccess } = require('../utils/dmKeyProof');
 const { deliverDmEvent } = require('../utils/dmDelivery');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 
@@ -59,11 +59,7 @@ function requireInteractiveSession(req, res, next) {
 // 証明状態・失敗回数・ロックを分ける主体キー。セッションはトークンの
 // ハッシュ、BotはトークンIDのハッシュで、生のトークンは使わない。
 function dmKeyProofSubject(req) {
-	if (req.user?.tokenType === 'session') return req.user.sessionTokenHash || null;
-	if (req.user?.tokenType === 'bot' && req.user.botTokenId) {
-		return `bot:${crypto.createHash('sha256').update(String(req.user.botTokenId)).digest('hex')}`;
-	}
-	return null;
+	return principalDmKeyProofSubject(req.user);
 }
 
 // 鍵の取得と証明は対話セッションとBotトークンに限る。
@@ -140,14 +136,7 @@ async function dmKeyActuallyProved(db, req, knownMaterial = null) {
 // メッセージAPIのゲート。対話セッションは未設定でも通さない。
 // Botと連携アプリは未設定のアカウントだけ通し、設定済みなら証明が要る。
 async function dmKeyProved(db, req, knownMaterial = null) {
-	if (req.user?.tokenType === 'session') {
-		return dmKeyActuallyProved(db, req, knownMaterial);
-	}
-	if (knownMaterial) {
-		if (!knownMaterial.wrapped_private_key) return true;
-		return dmKeyActuallyProved(db, req, knownMaterial);
-	}
-	return isDmKeyGatePassed(db, req.user.id, dmKeyProofSubject(req), { allowUnconfigured: true });
+	return hasDmKeyAccess(db, req.user, knownMaterial);
 }
 
 function dmKeyAnswerHash(answer) {

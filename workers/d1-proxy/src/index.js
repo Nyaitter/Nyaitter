@@ -4418,6 +4418,57 @@ export default {
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
 			}
 
+			if (method === 'POST' && pathname === '/attachment-references') {
+				const { key, includePosts, includeDms, includeGroups } = await request.json();
+				if (typeof key !== 'string' || !/^attachments\/\d+\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(key)) {
+					return badRequest('Invalid attachment key');
+				}
+				let posts = [];
+				let groupDms = [];
+				let groups = [];
+				if (includePosts !== false) {
+					const { results } = await db.prepare(
+						`SELECT p.* FROM posts p WHERE EXISTS (
+						   SELECT 1 FROM json_each(CASE WHEN json_valid(p.attachments) THEN p.attachments ELSE '[]' END) a
+						   WHERE a.type = 'object'
+						   AND (a.value ->> '$.key' = ? OR a.value ->> '$.id' = ?)
+						 ) LIMIT 10`,
+					).bind(key, key).all();
+					posts = (results || []).map(normalizePostRow);
+				}
+				if (includeDms !== false) {
+					const { results } = await db.prepare(
+						`SELECT g.id, g.member, g.unread,
+						   json_group_array(DISTINCT m.value ->> '$.userid')
+						     FILTER (WHERE COALESCE(m.value ->> '$.deleted', 0) NOT IN (1, 'true')
+						       AND NULLIF(m.value ->> '$.deleted_at', '') IS NULL) AS author_ids
+						 FROM group_dms g JOIN json_each(CASE WHEN json_valid(g.post) THEN g.post ELSE '[]' END) m
+						   ON m.type = 'object'
+						 WHERE EXISTS (
+						   SELECT 1 FROM json_each(m.value -> '$.attachments') a WHERE a.type = 'object'
+						   AND (a.value ->> '$.key' = ? OR a.value ->> '$.id' = ?)
+						 ) GROUP BY g.id LIMIT 10`,
+					).bind(key, key).all();
+					groupDms = (results || []).map((row) => {
+						const { id, member, unread } = normalizeGroupDmRow(row);
+						const explicit = Object.hasOwn(unread || {}, '_accepted');
+						return {
+							id, member,
+							accepted: explicit ? (Array.isArray(unread._accepted) ? unread._accepted : []) : member,
+							authorIds: parseJsonSafe(row.author_ids, []).filter((id) => id != null).map(Number).filter(Number.isSafeInteger),
+						};
+					});
+				}
+				if (includeGroups === true) {
+					const { results } = await db.prepare(
+						`SELECT id, owner_id, visibility, deleted_at FROM groups
+						 WHERE icon_data = ? OR header_image = ? LIMIT 10`,
+					).bind(key, key).all();
+					groups = (results || []).map(({ id, owner_id, visibility, deleted_at }) => ({ id, ownerId: owner_id, visibility, deletedAt: deleted_at }));
+				}
+				return json({ posts, groupDms, groups });
+			}
+
 			if (method === 'GET' && pathname === '/posts/extraction/stale') {
 				const version = Math.max(0, Math.trunc(Number(url.searchParams.get('version'))) || 0);
 				const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit')) || 100));

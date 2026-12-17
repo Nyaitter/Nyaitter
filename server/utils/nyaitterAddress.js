@@ -102,6 +102,11 @@ function getApiPublicUrl(req = null) {
   return getPublicUrl(req);
 }
 
+function attachmentFileUrl(fileId, base) {
+  const endpoint = String(config.server?.apiEndpoint || '/').replace(/^\/+|\/+$/g, '');
+  return `${String(base || '').replace(/\/+$/, '')}${endpoint ? '/' + endpoint : ''}/uploads/file?file_id=${encodeURIComponent(fileId)}`;
+}
+
 function getFrontendUrl(req = null) {
   return normalizePublicUrl(config.frontendUrl) || getPublicUrl(req);
 }
@@ -209,6 +214,7 @@ module.exports = {
   getPublicUrl,
   getRequestProtocol,
   getApiPublicUrl,
+  attachmentFileUrl,
   getFrontendUrl,
   getShareUrl,
   getPostShareUrl,

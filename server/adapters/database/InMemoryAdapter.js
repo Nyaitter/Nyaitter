@@ -7202,11 +7202,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return [...keys];
 	}
 
-	async findAttachmentReferences(storageKey) {
+	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
 		const key = String(storageKey || '');
-		if (!key) return { posts: [], groupDms: [] };
+		if (!key) return { posts: [], groupDms: [], groups: [] };
 		const posts = [];
-		for (const post of this.posts.values()) {
+		for (const post of includePosts ? this.posts.values() : []) {
 			if (!Array.isArray(post?.attachments)) continue;
 			if (!post.attachments.some((attachment) => attachment
 				&& (attachment.key === key || attachment.id === key))) continue;
@@ -7214,12 +7214,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (posts.length >= 10) break;
 		}
 		const groupDms = [];
-		for (const dm of this.groupDms.values()) {
+		for (const dm of includeDms ? this.groupDms.values() : []) {
 			const messages = Array.isArray(dm?.post) ? dm.post : [];
-			const hit = messages.some((message) => Array.isArray(message?.attachments)
+			const hits = messages.filter((message) => Array.isArray(message?.attachments)
 				&& message.attachments.some((attachment) => attachment
 					&& (attachment.key === key || attachment.id === key)));
-			if (!hit) continue;
+			if (!hits.length) continue;
 			groupDms.push({
 				id: dm.id,
 				member: (dm.member || []).map(Number),
@@ -7228,10 +7228,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 					: (Array.isArray(dm.unread?._accepted)
 						? dm.unread._accepted.map(Number)
 						: (dm.member || []).map(Number)),
+				authorIds: [...new Set(hits
+					.filter((message) => !message.deleted && !message.deleted_at && message.userid != null)
+					.map((message) => Number(message.userid)))],
 			});
 			if (groupDms.length >= 10) break;
 		}
-		return { posts, groupDms };
+		const groups = [];
+		for (const group of includeGroups ? this.groups.values() : []) {
+			if (group.iconData !== key && group.headerImage !== key) continue;
+			groups.push({ id: group.id, ownerId: group.ownerId, visibility: group.visibility, deletedAt: group.deletedAt });
+			if (groups.length >= 10) break;
+		}
+		return { posts, groupDms, groups };
 	}
 
 	async deleteAccount(userId) {

@@ -53,6 +53,16 @@ class CompositeStorageAdapter extends StorageAdapter {
     }
   }
 
+  async openRead(fileId, options) {
+    try {
+      return await this.primary.openRead(fileId, options);
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.name !== 'NoSuchKey'
+        && Number(error?.$metadata?.httpStatusCode) !== 404) throw error;
+      return this.fallback.openRead(fileId, options);
+    }
+  }
+
   async copy(sourceFileId, destinationFileId) {
     const source = await this.read(sourceFileId);
     return this.primary.uploadToId({

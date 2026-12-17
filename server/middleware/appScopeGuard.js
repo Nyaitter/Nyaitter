@@ -56,9 +56,9 @@ function requiredScopesFor(resourcePath, method, rawRequestPath) {
   const requestPath = normalizeRequestPath(rawRequestPath);
   const isReadMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
 
-  // 添付の公開取得はトークンの有無によらず従来どおり公開する。
-  if (resourcePath === 'uploads' && method === 'GET'
-    && (requestPath === '/preview' || requestPath === '/download')) {
+  // 添付の読み取りは公開状態と参照元の閲覧スコープで判定する。
+  if (resourcePath === 'uploads' && (method === 'GET' || method === 'HEAD')
+    && (requestPath === '/file' || requestPath === '/preview' || requestPath === '/download')) {
     return null;
   }
   // 投稿配下のノートは投稿ではなくノートのスコープで判定する。

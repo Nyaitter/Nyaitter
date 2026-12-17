@@ -1,15 +1,21 @@
 const api = require('../utils/ApiRegistry');
 const express = require('express');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 
 let sharpModule = null;
 function loadSharp() {
 	if (!sharpModule) sharpModule = require('sharp');
 	return sharpModule;
 }
-const { requireAuth, optionalAuth } = require('../middleware/auth');
-const { canViewPost } = require('../utils/postVisibility');
+const { requireAuth, optionalAuth, apiCachePolicy } = require('../middleware/auth');
+const { authorizeAttachmentAccess } = require('../utils/attachmentAccess');
+const { parseByteRange, resolveByteRange } = require('../utils/fileRange');
+const { attachmentFileUrl, getApiPublicUrl } = require('../utils/nyaitterAddress');
 const config = require('../config');
 const {
+	CONTENT_TYPE_EXTENSIONS,
 	getOriginalFileNameFromStorageKey,
 	isDirectUploadKey,
 	isOwnedAttachmentKey,
@@ -113,58 +119,32 @@ function getStorageAdapter(req) {
 	return req.app.locals.storageAdapter;
 }
 
-// attachments/<所有者ID>/... の形から所有者を引く。形が違うキーは null。
-function ownerIdFromAttachmentKey(fileId) {
-	const parts = String(fileId || '').split('/');
-	if (parts.length !== 3 || parts[0] !== 'attachments') return null;
-	const id = Number(parts[1]);
-	return Number.isInteger(id) && id > 0 ? id : null;
-}
+const PUBLIC_ATTACHMENT_CACHE = 'public, no-cache, must-revalidate';
+const PRIVATE_ATTACHMENT_CACHE = 'private, no-store';
+const FILE_CSP = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 
-function isAcceptedDmMember(dm, userId) {
-	if (!dm || userId == null) return false;
-	const accepted = Array.isArray(dm.accepted)
-		? dm.accepted
-		: (dm.unread && Array.isArray(dm.unread._accepted) ? dm.unread._accepted : dm.member);
-	return (Array.isArray(accepted) ? accepted : []).map(Number).includes(Number(userId));
-}
-
-// 添付の閲覧可否。公開投稿の添付はゲストにも見える。
-// 逆引きできないファイルは所有者だけが取得できる。
-// isPublic はゲストにも見える添付かどうかで、プレビューのキャッシュ可否に使う。
-async function authorizeAttachmentAccess(req, fileId) {
-	const db = req.app.locals.dbAdapter;
-	const viewerId = req.user?.id != null ? Number(req.user.id) : null;
-	const ownerId = ownerIdFromAttachmentKey(fileId);
-	if (viewerId != null && ownerId != null && viewerId === ownerId) {
-		return { allowed: true, isPublic: false };
-	}
-	let references = null;
+function attachmentKey(value) {
+	if (typeof value !== 'string') return null;
 	try {
-		references = typeof db?.findAttachmentReferences === 'function'
-			? await db.findAttachmentReferences(fileId)
-			: null;
+		const key = normalizeStorageKey(value);
+		return /^attachments\/\d+\/[^/]+$/.test(key) ? key : null;
 	} catch (_) {
-		references = null;
+		return null;
 	}
-	if (!references) return { allowed: false, isPublic: false };
-	let allowed = false;
-	let isPublic = false;
-	for (const post of references.posts || []) {
-		if (!isPublic && await canViewPost(db, post, null)) isPublic = true;
-		if (!allowed && viewerId != null && await canViewPost(db, post, viewerId)) allowed = true;
-		if (allowed && isPublic) break;
-	}
-	if (viewerId == null) allowed = isPublic;
-	if (!allowed) {
-		for (const dm of references.groupDms || []) {
-			if (isAcceptedDmMember(dm, viewerId)) {
-				allowed = true;
-				break;
-			}
-		}
-	}
-	return { allowed, isPublic };
+}
+
+function secureUploadResult(req, result) {
+	const key = attachmentKey(result?.key || result?.id);
+	return key ? { ...result, url: attachmentFileUrl(key, getApiPublicUrl(req)) } : result;
+}
+
+function filePolicyHeaders(res) {
+	res.set({
+		'Cache-Control': PRIVATE_ATTACHMENT_CACHE,
+		'X-Content-Type-Options': 'nosniff',
+		'Content-Security-Policy': FILE_CSP,
+	});
+	res.vary(['Cookie', 'Authorization', 'X-Api-Key']);
 }
 
 function decodeBase64File(value) {
@@ -208,17 +188,14 @@ router.post({
 			if (!isDirectUploadKey(normalizedReplaceId, uploadUser.id)) {
 				return res.status(403).json({ error: 'You can only replace your own attachments' });
 			}
-			const url = typeof storage.getPublicUrl === 'function'
-				? await storage.getPublicUrl(normalizedReplaceId)
-				: null;
-			return res.json({ id: normalizedReplaceId, url, key: normalizedReplaceId, replaced: true });
+			return res.json(secureUploadResult(req, { id: normalizedReplaceId, key: normalizedReplaceId, replaced: true }));
 		}
 		const target = storage.createUploadTarget({
 			fileName,
 			contentType: /^image\//i.test(String(contentType || '')) ? 'image/webp' : contentType,
 			folder: `attachments/${uploadUser.id}`,
 		});
-		return res.json({ id: target.id, url: target.url, key: target.key });
+		return res.json(secureUploadResult(req, { id: target.id, key: target.key }));
 	} catch (error) {
 		if (!error.statusCode) console.error('[uploads] direct upload error:', error);
 		return res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'アップロードに失敗しました' });
@@ -261,7 +238,7 @@ router.put({
 			fileName: uploadId.split('/').pop(),
 		});
 		invalidatePreview(uploadId);
-		return res.json(result);
+		return res.json(secureUploadResult(req, result));
 	} catch (error) {
 		if (error?.code === 'STORAGE_QUOTA_EXCEEDED') {
 			return res.status(413).json({
@@ -280,25 +257,16 @@ router.get({
 	summary: '添付画像ファイルのサムネイル取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
+	filePolicyHeaders(res);
 	const storage = getStorageAdapter(req);
 	if (!storage || typeof storage.read !== 'function') {
 		return res.status(501).json({ error: 'Storage adapter not available' });
 	}
 
-	let fileId;
-	try {
-		fileId = normalizeStorageKey(req.query.file_id);
-	} catch (_) {
-		return res.status(400).json({ error: 'Invalid file_id' });
-	}
-	if (!fileId.startsWith('attachments/')) {
-		return res.status(404).json({ error: 'Preview not found' });
-	}
-
-	const access = await authorizeAttachmentAccess(req, fileId);
-	if (!access.allowed) {
-		return res.status(403).json({ error: 'Preview not found' });
-	}
+	const fileId = attachmentKey(req.query.file_id);
+	if (!fileId) return res.status(400).json({ error: 'Invalid file_id' });
+	const access = await authorizeAttachmentAccess(req.app.locals.dbAdapter, fileId, req.user);
+	if (!access.allowed) return res.status(403).json({ error: 'Preview not found' });
 
 	try {
 		let preview = access.isPublic ? getCachedPreview(fileId) : null;
@@ -338,7 +306,7 @@ router.get({
 			'Content-Type': 'image/webp',
 			// 同じIDのファイルは置き換えと削除ができるため、長く固定しない。
 			// 非公開の添付は共有キャッシュに残さない。
-			'Cache-Control': access.isPublic ? 'public, max-age=300' : 'private, no-store',
+			'Cache-Control': access.isPublic ? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
 			'X-Content-Type-Options': 'nosniff',
 		});
 		res.send(preview);
@@ -357,54 +325,95 @@ router.get({
 	}
 });
 
+async function openAttachment(storage, fileId, options) {
+	if (typeof storage.openRead === 'function') return storage.openRead(fileId, options);
+	const file = await storage.read(fileId);
+	if (!Buffer.isBuffer(file?.buffer)) return null;
+	const selection = resolveByteRange(options.range, file.buffer.length);
+	const buffer = selection ? file.buffer.subarray(selection.start, selection.end + 1) : file.buffer;
+	return {
+		stream: options.head ? null : Readable.from(buffer),
+		length: buffer.length, contentType: file.contentType, contentRange: selection?.contentRange,
+	};
+}
+
+function serveAttachment({ download = false } = {}) {
+	return async (req, res) => {
+		filePolicyHeaders(res);
+		const storage = getStorageAdapter(req);
+		if (!storage || typeof storage.read !== 'function' && typeof storage.openRead !== 'function') {
+			return res.status(501).json({ error: 'Storage adapter not available' });
+		}
+		const fileId = attachmentKey(req.legacyAttachmentFileId ?? req.query.file_id);
+		if (!fileId) return res.status(400).json({ error: 'Invalid file_id' });
+		const access = await authorizeAttachmentAccess(req.app.locals.dbAdapter, fileId, req.user);
+		if (!access.allowed) return res.status(403).json({ error: 'File not found' });
+
+		try {
+			const head = req.method === 'HEAD';
+			const range = head || req.headers['if-range'] ? null : parseByteRange(req.headers.range);
+			const file = await openAttachment(storage, fileId, { head, range });
+			if (!file || !head && file.length !== 0 && !file.stream) {
+				return res.status(404).json({ error: 'File not found' });
+			}
+			const declaredType = normalizeContentType(file.contentType);
+			const type = CONTENT_TYPE_EXTENSIONS.has(declaredType) ? declaredType : 'application/octet-stream';
+			const disposition = download || !/^(?:image|audio|video)\//.test(type) ? 'attachment' : 'inline';
+			const fileName = getOriginalFileNameFromStorageKey(fileId);
+			const asciiFileName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '_');
+			res.set({
+				'Cache-Control': access.isPublic ? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
+				'Content-Type': type,
+				'Content-Disposition': `${disposition}; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+				'Accept-Ranges': 'bytes',
+			});
+			if (Number.isSafeInteger(file.length)) res.set('Content-Length', String(file.length));
+			if (file.contentRange) res.status(206).set('Content-Range', file.contentRange);
+			if (head || !file.stream) return res.end();
+			await pipeline(file.stream, res);
+		} catch (error) {
+			if (res.headersSent || res.destroyed) return;
+			if (error.statusCode === 416) {
+				if (Number.isSafeInteger(error.size)) res.set('Content-Range', `bytes */${error.size}`);
+				return res.status(416).end();
+			}
+			if (error.code !== 'ENOENT' && error.name !== 'NoSuchKey') {
+				console.warn('[uploads] media read failed:', error.code || error.name);
+			}
+			return res.status(404).json({ error: 'File not found' });
+		}
+	};
+}
+
+const serveInline = serveAttachment();
+
+router.get({
+	path: '/file',
+	summary: '添付ファイルの表示',
+	auth: 'optional',
+}, optionalAuth, serveInline);
+
 router.get({
 	path: '/download',
 	summary: '添付ファイルのダウンロード',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
-	const storage = getStorageAdapter(req);
-	if (!storage || typeof storage.read !== 'function') {
-		return res.status(501).json({ error: 'Storage adapter not available' });
-	}
+}, optionalAuth, serveAttachment({ download: true }));
 
-	let fileId;
+// 旧配信URLの添付だけは静的配信せず、同じ権限判定を通す。
+function serveLegacyAttachment(req, res, next) {
+	if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+	let relative;
 	try {
-		fileId = normalizeStorageKey(req.query.file_id);
+		relative = path.posix.normalize('/' + decodeURIComponent(req.path).replace(/\\/g, '/')).slice(1);
 	} catch (_) {
-		return res.status(400).json({ error: 'Invalid file_id' });
+		return next();
 	}
-	if (!fileId.startsWith('attachments/')) {
-		return res.status(404).json({ error: 'File not found' });
-	}
-
-	const access = await authorizeAttachmentAccess(req, fileId);
-	if (!access.allowed) {
-		return res.status(403).json({ error: 'File not found' });
-	}
-
-	try {
-		const file = await storage.read(fileId);
-		if (!file?.buffer) {
-			return res.status(404).json({ error: 'File not found' });
-		}
-		const fileName = getOriginalFileNameFromStorageKey(fileId);
-		const asciiFileName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '_');
-		res.set({
-			'Content-Type': normalizeContentType(file.contentType),
-			'Content-Disposition': `attachment; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
-			'Content-Length': file.buffer.length,
-			...(access.isPublic ? {} : { 'Cache-Control': 'private, no-store' }),
-			'X-Content-Type-Options': 'nosniff',
-		});
-		return res.send(file.buffer);
-	} catch (err) {
-		if (err?.code === 'ENOENT' || err?.name === 'NoSuchKey') {
-			return res.status(404).json({ error: 'File not found' });
-		}
-		console.warn('[uploads] download error:', err.message);
-		return res.status(404).json({ error: 'File not found' });
-	}
-});
+	const firstSegment = relative.split('/', 1)[0];
+	const folder = process.platform === 'win32' ? firstSegment.replace(/[. ]+$/, '') : firstSegment;
+	if (folder.toLowerCase() !== 'attachments') return next();
+	req.legacyAttachmentFileId = relative;
+	return apiCachePolicy(req, res, () => optionalAuth(req, res, () => serveInline(req, res)));
+}
 
 router.post({
 	path: '/',
@@ -455,7 +464,7 @@ router.post({
 			contentType: normalizedContentType,
 			folder: `attachments/${uploadUser.id}`,
 		});
-		res.json(result);
+		res.json(secureUploadResult(req, result));
 	} catch (err) {
 		console.error('[uploads] upload error:', err);
 		if (err?.code === 'STORAGE_QUOTA_EXCEEDED') {
@@ -570,3 +579,5 @@ module.exports = router;
 module.exports.clearPreviewCache = clearPreviewCache;
 module.exports.uploadSizeLimitBytes = uploadSizeLimitBytes;
 module.exports.maxFileUploadSizeBytes = maxFileUploadSizeBytes;
+
+module.exports.serveLegacyAttachment = serveLegacyAttachment;

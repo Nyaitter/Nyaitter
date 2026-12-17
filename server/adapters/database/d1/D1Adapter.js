@@ -2249,6 +2249,14 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizePost(post);
 	}
 
+	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
+		const result = await this._read('/attachment-references', {
+			body: { key: storageKey, includePosts, includeDms, includeGroups }, cacheSeconds: 0,
+		});
+		if (!Array.isArray(result?.posts) || !Array.isArray(result.groupDms) || !Array.isArray(result.groups)) return null;
+		return { posts: result.posts.map(normalizePost).filter(Boolean), groupDms: result.groupDms, groups: result.groups };
+	}
+
 	async getPostsByIds(postIds) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return [];
