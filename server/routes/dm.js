@@ -2377,6 +2377,9 @@ router.post({
 		if (!dm.member.includes(userId)) {
 			return res.status(403).json({ error: 'Forbidden' });
 		}
+		if ((await getBlockedDmMemberIds(db, userId, dm.member || [])).size > 0) {
+			return res.status(403).json({ error: 'ブロック関係のあるメンバーがいます' });
+		}
 
 		let msg;
 		try {
@@ -2493,6 +2496,9 @@ router.post({
 		const accepted = getAcceptedDmMemberIds(dm);
 		if (!dm.member.includes(Number(userId))) return res.status(403).json({ error: 'Forbidden' });
 		const newlyJoined = !accepted.includes(Number(userId));
+		if (newlyJoined && (await getBlockedDmMemberIds(db, userId, dm.member || [])).size > 0) {
+			return res.status(403).json({ error: 'ブロック関係のあるメンバーがいます' });
+		}
 		if (newlyJoined) accepted.push(Number(userId));
 		let updated = dm;
 		if (newlyJoined) {

@@ -641,9 +641,7 @@ async function fetchD1PollVoteAggregates(db, pollIds, currentUserId = null) {
 		const aggregate = aggregates.get(Number(row.poll_id));
 		if (!aggregate || !row.other_text) continue;
 		aggregate.otherVotes.push({
-			user_id: Number(row.user_id),
 			text: row.other_text,
-			created_at: row.created_at,
 		});
 	}
 	for (const row of myRes?.results || []) {
@@ -2418,7 +2416,7 @@ export default {
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 				const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
 				const excludeSearchExcluded = url.searchParams.get('excludeSearchExcluded') === 'true';
-				const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0)' : '';
+				const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = \'\')' : '';
 				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 				const digits = q.replace(/^#/, '').replace(/\D/g, '');
 				const fetchLimit = limit + 1;
@@ -2498,8 +2496,8 @@ export default {
 				const excludedRaw = url.searchParams.get('excludedUserId');
 				const excludedId = excludedRaw != null && Number.isSafeInteger(Number(excludedRaw)) ? Number(excludedRaw) : null;
 				const stmt = excludedId != null
-					? db.prepare("SELECT * FROM users WHERE id <> ? AND (shadow IS NULL OR shadow = 0) AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
-					: db.prepare("SELECT * FROM users WHERE (shadow IS NULL OR shadow = 0) AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
+					? db.prepare("SELECT * FROM users WHERE id <> ? AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
+					: db.prepare("SELECT * FROM users WHERE (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
 				const { results } = await stmt.all();
 				return json((results || []).map(normalizeUserRow));
 			}
@@ -3963,6 +3961,7 @@ export default {
 				if (body.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(Array.isArray(body.tags) ? body.tags.map(String) : [])); }
 				if (body.memory !== undefined) { sets.push('memory = ?'); values.push(body.memory ?? null); }
 				if (body.maxParticipants !== undefined || body.max_participants !== undefined) { sets.push('max_participants = ?'); values.push(body.maxParticipants ?? body.max_participants ?? null); }
+				if (body.hostId !== undefined || body.host_id !== undefined) { sets.push('host_id = ?'); values.push(Number(body.hostId ?? body.host_id)); }
 				if (sets.length === 0) return badRequest('No instance fields');
 				sets.push('updated_at = ?');
 				values.push(new Date().toISOString(), instanceId);
@@ -7401,24 +7400,24 @@ export default {
 				if (type === 'followers') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(f.follower_id) AS follower_count
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY follower_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(p.id) AS post_count
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.like_count), 0) AS like_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.star_count), 0) AS star_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY star_count DESC, u.id ASC LIMIT ?`;
 				} else {
 					return badRequest('Invalid ranking type');
@@ -7440,20 +7439,20 @@ export default {
 					sql = `SELECT rank, follower_count FROM (
 						   SELECT u.id, COUNT(f.follower_id) AS follower_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(f.follower_id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT rank, post_count FROM (
 						   SELECT u.id, COUNT(p.id) AS post_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(p.id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT rank, like_count FROM (
 						   SELECT u.id, COALESCE(SUM(p.like_count), 0) AS like_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.like_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'stars') {
@@ -7461,7 +7460,7 @@ export default {
 						   SELECT u.id, COALESCE(SUM(p.star_count), 0) AS star_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.star_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else {

@@ -541,6 +541,25 @@ class CallService {
         await Promise.all(ids.map((id) => this.refreshStage(id).catch(() => {})));
     }
 
+    async removeGroupStageSpeakers(groupId, userIds) {
+        const targets = [...new Set((userIds || []).map(Number)
+            .filter((id) => Number.isSafeInteger(id) && id > 0))];
+        if (targets.length === 0) return;
+        const db = this.getDb();
+        for (let offset = 0; ; offset += 100) {
+            const spaces = await db.listSpaces({ groupIds: [groupId], includePrivate: true, limit: 100, offset });
+            if (!spaces || spaces.length === 0) break;
+            for (const space of spaces) {
+                await this.updateStage(space.id, (stageSpace, settings) => {
+                    settings.speaker_ids = (settings.speaker_ids || []).map(Number)
+                        .filter((uid) => Number.isSafeInteger(uid) && uid > 0 && !targets.includes(uid));
+                    return settings;
+                }).catch(() => {});
+            }
+            if (spaces.length < 100) break;
+        }
+    }
+
     async refreshStageUnlocked(id, space = undefined) {
         const key = `stage:${id}`;
         if (space === undefined) space = await this.getDb().getSpaceById(id);

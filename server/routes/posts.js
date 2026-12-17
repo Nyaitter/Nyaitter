@@ -1883,6 +1883,10 @@ router.get({
 				return res.send(html);
 			} else if (req.accepts(['html', 'json']) === 'html') {
 				// Human visitor in web browser: HTTP 302 redirect directly to SPA post hash
+				// クローラー向けと同じく、見られない投稿は秘匿する。
+				if (!(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
+					return res.status(404).json({ error: 'Post not found' });
+				}
 				return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
 			}
 		}

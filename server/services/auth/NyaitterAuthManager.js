@@ -843,7 +843,7 @@ class NyaitterAuthManager {
     };
   }
 
-  async denyAuthorization(requestId) {
+  async denyAuthorization(requestId, userId = null) {
     NyaitterAuthManager._sweepExpired();
 
     const requestData = NyaitterAuthManager.pendingRequests.get(String(requestId));
@@ -851,6 +851,17 @@ class NyaitterAuthManager {
       const err = new Error('認証リクエストが見つかりません。');
       err.status = 404;
       throw err;
+    }
+
+    if (userId != null) {
+      if (requestData.boundUserId && Number(requestData.boundUserId) !== Number(userId)) {
+        const err = new Error('認証リクエストが見つかりません。');
+        err.status = 404;
+        throw err;
+      }
+      if (!requestData.boundUserId) {
+        requestData.boundUserId = Number(userId);
+      }
     }
 
     NyaitterAuthManager.pendingRequests.delete(requestId);

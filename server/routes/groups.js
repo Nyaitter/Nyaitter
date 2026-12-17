@@ -32,6 +32,8 @@ const {
   isDefaultOwnerRole,
 } = require('../services/GroupService');
 
+const { transferConnectHostIfNeeded } = require('../services/ConnectService');
+
 const api = require('../utils/ApiRegistry');
 const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
@@ -305,6 +307,23 @@ async function getGroupOr404(req, res) {
   }
   return group;
 }
+// 非公開グループは、参加中のメンバー、所有者、招待中の人だけが扱える。
+// 詳細取得と同じ規則を他の経路にも適用し、存在を秘匿する。
+async function assertPrivateGroupVisible(req, group) {
+	if (group.visibility !== 'private') return true;
+	const viewerId = req.user?.id ?? null;
+	if (viewerId == null) return false;
+	const db = getDb(req);
+	const membership = await db.getGroupMembership(group.id, viewerId);
+	if (membership?.status === 'active') return true;
+	if (isOwner(group, viewerId)) return true;
+	if (membership?.status === 'banned') return false;
+	const invites = await db.getGroupInvites({
+		groupId: group.id, inviteeId: viewerId, status: 'pending', limit: 1,
+	});
+	return invites.length > 0;
+}
+
 
 async function listGroupInvitePermissionUserIds(db, group) {
   return db.getGroupMemberIdsWithPermission(group.id, 'invite');
@@ -358,6 +377,7 @@ async function removeGroupConnectParticipants(req, groupId, userIds) {
         if (String(instance.groupId ?? instance.group_id ?? '') !== String(groupId)) continue;
         req.app?.locals?.realtime?.leaveConnect?.(userId, instance.id);
         await db.deleteConnectParticipant(instance.id, userId).catch(() => false);
+        await transferConnectHostIfNeeded(db, instance.id, userId).catch(() => null);
         await db.updateConnectInstanceParticipantCount(instance.id).catch(() => null);
         req.app?.locals?.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${userId}`);
       }
@@ -655,6 +675,7 @@ router.patch({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     await requireGroupPermission(getDb(req), group, req.user.id, 'profile');
     const fields = {};
     if (req.body?.name !== undefined) fields.name = String(req.body.name).trim();
@@ -703,6 +724,7 @@ router.post({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     if (!isOwner(group, req.user.id)) return res.status(403).json({ error: 'オーナー権限を移譲できるのは現在のオーナーのみです。' });
     if (newOwnerId === Number(req.user.id)) return res.status(400).json({ error: '自分自身へオーナー権限を移譲することはできません。' });
     const db = getDb(req);
@@ -733,6 +755,7 @@ router.delete({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     if (!isOwner(group, req.user.id)) return res.status(403).json({ error: 'グループを削除できるのはオーナーのみです。' });
     const realtime = req.app?.locals?.realtime;
     const subscribedGroupPostIds = realtime && typeof realtime.getSubscribedGroupPostIds === 'function'
@@ -760,6 +783,7 @@ router.post({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     // 状態確認から作成までをグループ単位で直列化し、判定は最新状態で読む。
     return await runGroupWriteSerialized(String(group.id), async () => {
@@ -768,6 +792,9 @@ router.post({
     const existing = await db.getGroupMembership(group.id, req.user.id);
     if (existing?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, req.user.id)) return res.status(403).json({ error: 'このグループへの参加は禁止されています。' });
     if (existing?.status === 'active') return res.json({ membership: membershipPayload(existing), joined: true });
+    if (await hasBlockRelationship(db, req.user.id, Number(group.ownerId ?? group.owner_id))) {
+      return res.status(403).json({ error: 'ブロック関係のあるグループには参加できません。' });
+    }
     // 非公開グループへの参加は招待の受諾でのみ成立する。
     if (!['open', 'invite', 'open_invite'].includes(freshGroup.visibility)) {
       return res.status(403).json({ error: 'このグループは招待された人のみ参加できます。' });
@@ -821,6 +848,7 @@ router.post({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     if (isOwner(group, req.user.id)) return res.status(409).json({ error: 'オーナーはオーナー権限を移譲してから退出してください。' });
     const membership = await getDb(req).getGroupMembership(group.id, req.user.id);
     if (!membership || membership.status !== 'active') return res.status(404).json({ error: '参加状態が見つかりません。' });
@@ -828,6 +856,7 @@ router.post({
     revalidateGroupPostSubscriptions(req, group.id);
     timelineCacheManager.invalidateViewerEntries(req.user.id);
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
+    await req.app?.locals?.calls?.removeGroupStageSpeakers(group.id, [req.user.id]);
     await removeGroupConnectParticipants(req, group.id, [req.user.id]);
     invalidateUserBriefCache(req.user.id);
     res.json({ success: true, membership: membershipPayload(updated) });
@@ -847,6 +876,7 @@ router.post({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     if (inviteeId === Number(req.user.id)) return res.status(400).json({ error: '自分自身を招待することはできません。' });
     // 権限確認を存在確認より先に行い、非メンバーに招待先の有無を推測させない。
@@ -899,6 +929,7 @@ router.get({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     await requireGroupPermission(getDb(req), group, req.user.id, 'invite');
     const requests = await getDb(req).getGroupJoinRequests({
       groupId: group.id,
@@ -922,6 +953,7 @@ router.post({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     // 応答の確定とメンバーシップ作成をグループ単位で直列化し、申請は中で読み直す。
     // 権限判定も同じ区間の中で行い、降格と応答の競合で古い権限が使われないようにする。
@@ -934,6 +966,9 @@ router.post({
       const existingMembership = await db.getGroupMembership(group.id, applicantId);
       if (existingMembership?.status === 'banned' || await isIdentityBannedFromGroup(db, group.id, applicantId)) {
         return res.status(403).json({ error: 'このユーザーはグループへの参加を禁止されています。' });
+      }
+      if (await hasBlockRelationship(db, applicantId, Number(group.ownerId ?? group.owner_id))) {
+        return res.status(403).json({ error: 'ブロック関係のあるユーザーは参加できません。' });
       }
       if (existingMembership?.status !== 'active') {
         const freshGroup = await db.getGroupById(group.id);
@@ -960,6 +995,7 @@ router.get({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     await requireActiveMembership(getDb(req), group, req.user.id);
     res.json({ roles: (await getDb(req).getGroupRoles(group.id)).filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) });
   } catch (error) {
@@ -979,6 +1015,7 @@ router.post({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const roleLimit = Number(config.limits.groupMaxRolesPerGroup) || 100;
     const roleOutcome = await runGroupWriteSerialized(String(group.id), async () => {
       // 権限判定は直列化区間の中で行い、降格と作成の競合で古い権限が使われないようにする。
@@ -1018,6 +1055,7 @@ router.patch({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     const role = await db.getGroupRoleById(group.id, req.params.roleId);
     if (!role) return res.status(404).json({ error: 'ロールが見つかりません。' });
@@ -1081,6 +1119,7 @@ router.delete({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     const state = await requireActiveMembership(db, group, req.user.id);
     if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'ロールを管理する権限がありません。' });
@@ -1108,6 +1147,7 @@ router.get({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const requestedStatus = String(req.query.status || 'active');
     if (!['active', 'pending', 'invited', 'banned'].includes(requestedStatus)) {
       return res.status(400).json({ error: 'メンバー状態が正しくありません。' });
@@ -1138,6 +1178,7 @@ router.patch({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     const state = await requireActiveMembership(db, group, req.user.id);
     if (!isAdmin(group, state.membership, state.role)) return res.status(403).json({ error: 'メンバーを管理する権限がありません。' });
@@ -1183,6 +1224,7 @@ router.post({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     await requireGroupPermission(db, group, req.user.id, 'ban');
     if (isOwner(group, memberId)) return res.status(403).json({ error: 'オーナーを追放することはできません。' });
@@ -1234,6 +1276,7 @@ router.post({
       if (identityId !== memberId) timelineCacheManager.invalidateViewerEntries(identityId);
     }
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
+    await req.app?.locals?.calls?.removeGroupStageSpeakers(group.id, [...identityIds]);
     await removeGroupConnectParticipants(req, group.id, [...identityIds]);
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
@@ -1254,6 +1297,7 @@ router.post({
     return await withGroupWrite(req, async () => {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const db = getDb(req);
     await requireGroupPermission(db, group, req.user.id, 'ban');
     const membership = await db.getGroupMembership(group.id, memberId);
@@ -1292,6 +1336,7 @@ router.get({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
+    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
     await requireActiveMembership(getDb(req), group, req.user.id);
     const limit = normalizeLimit(req.query.limit, 30, 100);
     const beforeId = normalizePostId(req.query.before_id);

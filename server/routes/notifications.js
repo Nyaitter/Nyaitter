@@ -32,6 +32,23 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 	if (SERVER_GENERATED_TYPES.has(type)) {
 		return { error: 'この通知タイプは送信できません。' };
 	}
+
+	// DM の受諾済みメンバー。窓メタにも accepted が入る。
+	function acceptedDmMemberIds(dm) {
+		const raw = dm?.accepted
+			?? (dm?.unread && Object.prototype.hasOwnProperty.call(dm.unread, '_accepted') ? dm.unread._accepted : undefined)
+			?? dm?.member;
+		if (!Array.isArray(raw)) return [];
+		return raw
+			.map((member) => (member && typeof member === 'object' ? (member.id ?? member.user_id ?? member.userId) : member))
+			.map(Number)
+			.filter((id) => Number.isInteger(id) && id >= 0);
+	}
+
+	function dmHistoryHas(dm, content) {
+		return (dm?.post || []).some((message) => message?.type === 'system'
+			&& String(message.content || '') === content);
+	}
 	if (!target || !['post', 'dm'].includes(target.kind)) {
 		return { error: 'この通知タイプには投稿またはDMの対象が必要です。' };
 	}
@@ -92,8 +109,11 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 	const isMember = (id) => members.includes(Number(id));
 
 	if (type === 'dm_invite') {
-		if (!isMember(senderId) || !isMember(recipientId)) {
-			return { error: 'DM招待通知はメンバー同士のみ送信できます。' };
+		if (Number(dm.host_id) !== Number(senderId)) {
+			return { error: 'DM招待通知はホストのみ送信できます。' };
+		}
+		if (!isMember(recipientId) || acceptedDmMemberIds(dm).includes(Number(recipientId))) {
+			return { error: 'DM招待通知は招待待ちのメンバーにのみ送信できます。' };
 		}
 		return null;
 	}
@@ -101,11 +121,23 @@ async function validateClientNotification(db, senderId, recipientId, type, targe
 		if (Number(dm.host_id) !== Number(senderId) || isMember(recipientId)) {
 			return { error: 'DM退会通知はホストが退会メンバーにのみ送信できます。' };
 		}
+		const history = typeof db.getGroupDm === 'function' ? await db.getGroupDm(target.id) : null;
+		const joined = dmHistoryHas(history, `@${recipientId}が参加しました`);
+		const left = dmHistoryHas(history, `@${recipientId}が退出しました`);
+		const kicked = (history?.post || []).some((message) => message?.type === 'system'
+			&& String(message.content || '').endsWith(`が@${recipientId}を退出させました`));
+		if (!joined && !left && !kicked) {
+			return { error: 'DM退会通知は参加したことのあるメンバーにのみ送信できます。' };
+		}
 		return null;
 	}
 	if (type === 'dm_host_transfer') {
 		if (Number(dm.host_id) !== Number(recipientId) || !isMember(senderId)) {
 			return { error: '権限譲渡通知は新しいホストにのみ送信できます。' };
+		}
+		const history = typeof db.getGroupDm === 'function' ? await db.getGroupDm(target.id) : null;
+		if (!dmHistoryHas(history, `@${senderId}がホスト権限を@${recipientId}に委譲しました`)) {
+			return { error: '権限譲渡の記録がありません。' };
 		}
 		return null;
 	}
@@ -147,7 +179,7 @@ router.post({
 
 	if (type === 'badge_earned') return res.status(403).json({ error: 'この通知タイプは送信できません。' });
 	const normalizedTarget = normalizeTarget(target);
-	if (!req.user.admin) {
+	if (!(req.user.admin && type === 'admin_notice')) {
 		const validation = await validateClientNotification(db, senderId, recipientId, type, normalizedTarget);
 		if (validation?.error) {
 			return res.status(403).json({ error: validation.error });

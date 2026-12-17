@@ -222,8 +222,12 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
     let info;
     if (req.user) info = await authorizeRoom(db(req), 'stage', req.params.id, req.user.id);
     else {
-        const stage = stagePayload(await db(req).getSpaceById(req.params.id));
-        if (!stage || stage.visibility !== 'public') fail(403, 'このステージはゲスト参加できません。');
+        const space = await db(req).getSpaceById(req.params.id);
+        const stage = stagePayload(space);
+        if (!stage || stage.visibility !== 'public' || !stage.allow_guest_join || stage.status === 'ended') fail(403, 'このステージはゲスト参加できません。');
+        if ((stageSettings(space)?.banned_guest_keys || []).includes(guestClientBanKey(stage.id, getClientIp(req)))) {
+            fail(403, 'このステージはゲスト参加できません。');
+        }
         info = { id: stage.id, stage, role: 'audience' };
     }
     // 退出中のホストはホスト扱いしない。猶予中の再参加は従来どおりホストに戻る。

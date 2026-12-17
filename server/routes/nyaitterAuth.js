@@ -3,7 +3,7 @@
 const api = require('../utils/ApiRegistry');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const { createLinkRequest } = require('../services/auth/ExtensionLinkRequests');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
 const { requireAppScope } = require('../utils/appScope');
@@ -113,7 +113,7 @@ router.get({
   path: '/requests/:requestId',
   summary: '認証リクエストの詳細取得',
   auth: 'optional',
-}, async (req, res) => {
+}, optionalAuth, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const currentUserId = req.user?.id || null;
@@ -223,8 +223,8 @@ router.get({
 router.post({
   path: '/deny',
   summary: 'ユーザーによるアプリ連携リクエストの拒否',
-  auth: 'none',
-}, async (req, res) => {
+  auth: 'required',
+}, requireAuth, async (req, res) => {
   try {
     const { request_id } = req.body;
     if (!request_id) {
@@ -235,7 +235,7 @@ router.post({
     }
 
     const manager = getAuthManager(req);
-    const result = await manager.denyAuthorization(request_id);
+    const result = await manager.denyAuthorization(request_id, req.user.id);
     return res.json(result);
   } catch (error) {
     return sendNyaitterAuthError(res, error, '認証の拒否処理に失敗しました。');

@@ -939,6 +939,15 @@ router.get({
 				following_count: 0,
 			});
 		}
+		const target = await db.getUserById(userId);
+		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) {
+			return res.json({
+				post_count: 0,
+				media_count: 0,
+				follower_count: 0,
+				following_count: 0,
+			});
+		}
 		if (typeof db.getPublicProfileStats === 'function') {
 			const stats = await db.getPublicProfileStats(userId);
 			return res.json({
@@ -1462,6 +1471,7 @@ router.get({
 			return sendPrivateProfileSection(res, section);
 		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
+		if (!await isLockedRelationshipListVisible(db, user, req.user?.id ?? null)) return sendPrivateProfileSection(res, section);
 		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
 		// 表示可能なものだけを数えてページを組み立てる。
 		const fetchIds = section === 'likes'

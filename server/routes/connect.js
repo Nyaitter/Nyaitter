@@ -19,6 +19,7 @@ const {
   requireConnectHost,
   assertCanJoinConnectInstance,
   canJoinConnectInstance,
+  transferConnectHostIfNeeded,
 } = require('../services/ConnectService');
 const { isActiveGroupMember } = require('../services/SpaceService');
 const { assertPostingUserWritable } = require('../services/auth/PostAsUserService');
@@ -190,8 +191,22 @@ router.get({
   auth: 'required',
 }, ...auth, async (req, res) => {
   const iceServers = Array.isArray(config.spaces?.iceServers) ? config.spaces.iceServers : [];
+  const db = getDb(req);
+  let participating = false;
+  if (typeof db.listUserConnectInstances === 'function') {
+    for (let offset = 0; !participating; offset += 100) {
+      const instances = await db.listUserConnectInstances(req.user.id, { limit: 100, offset }).catch(() => []);
+      if (!instances || instances.length === 0) break;
+      participating = instances.some((instance) => (instance.participant?.role ?? '') !== 'invited');
+      if (instances.length < 100) break;
+    }
+  }
+  // TURN の資格情報は、参加中のインスタンスがある呼び出しにだけ渡す。
+  const visibleIceServers = participating
+    ? iceServers
+    : iceServers.map((entry) => ({ urls: entry.urls }));
   res.json({
-    ice_servers: iceServers,
+    ice_servers: visibleIceServers,
     ice_transport_policy: config.spaces?.iceTransportPolicy || 'all',
     bundle_policy: config.spaces?.bundlePolicy || 'max-bundle',
     rtcp_mux_policy: config.spaces?.rtcpMuxPolicy || 'require',
@@ -543,6 +558,7 @@ router.post({
       req.app.locals.invalidateRealtimeMembership?.(`connect-participant:${instance.id}:${req.user.id}`);
       if (removed) {
         await db.updateConnectInstanceParticipantCount(instance.id);
+        await transferConnectHostIfNeeded(db, instance.id, req.user.id);
       }
       return { removed, instanceId: instance.id };
     });
