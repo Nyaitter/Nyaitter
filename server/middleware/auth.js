@@ -60,6 +60,23 @@ function parseCookies(req) {
   return cookies;
 }
 
+function hasSessionCookie(req) {
+  const cookies = parseCookies(req);
+  return Object.hasOwn(cookies, 'nyaitter_session') || Object.hasOwn(cookies, 'session')
+    || Object.hasOwn(cookies, 'nyaitter_accounts') || Object.hasOwn(cookies, 'nyaitter_stage_guest');
+}
+
+function apiCachePolicy(req, res, next) {
+  res.vary('Cookie');
+  res.vary('Authorization');
+  res.vary('X-Api-Key');
+  // ランキングなど、閲覧者に依存しない応答だけ各経路で公開に変更する。
+  if (req.headers.authorization || req.headers['x-api-key'] || hasSessionCookie(req)) {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
+  return next();
+}
+
 function extractToken(req) {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -285,23 +302,16 @@ function isCorsOriginAllowed(origin) {
   );
 }
 
-// CSRF の信頼は CORS の許可範囲と分ける。'*' や allowUnknownClient は
-// 「どのオリジンでもよい」という指定であり、Cookie 付き状態変更を許す
-// 信頼先にはならない。信頼できるのは明示列挙されたオリジンだけとする。
-function isCsrfTrustedOrigin(origin) {
-  if (!origin) return false;
-  const allowedOrigins = config.cors?.allowedOrigins || [];
-  return allowedOrigins.includes(origin);
+// 公開 API の許可（*、allowUnknownClient）と Cookie の信頼先を分ける。
+function isExplicitClientOrigin(origin) {
+  return Boolean(origin && origin !== '*' && config.cors?.allowedOrigins?.includes(origin));
 }
 
-function isSameOriginRequest(req) {
+function isServerOrigin(req) {
   const origin = req.headers.origin;
-  // Origin が無ければ同一オリジンと確認できない。
-  if (!origin) return false;
-
-  const protocol = getRequestProtocol(req);
-  const expectedOrigin = `${protocol}://${req.get('host')}`;
-  if (origin === expectedOrigin) return true;
+  if (!origin || origin === 'null') return false;
+  const host = req.headers.host || req.get?.('host');
+  if (host && origin === `${getRequestProtocol(req)}://${host}`) return true;
 
   if (config.federation?.publicUrl) {
     try {
@@ -311,20 +321,30 @@ function isSameOriginRequest(req) {
     }
   }
 
-  // npm run devでは開発用認証バイパスと全オリジンCORSを同時に有効化するため、
-  // Cookie付きの状態変更要求もオリジンで拒否しない。
-  if (isDevelopmentCorsMode()) return true;
-  return config.cors?.credentials === true && isCsrfTrustedOrigin(origin);
+  return false;
+}
+
+function isSameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  return isServerOrigin(req) || isDevelopmentCorsMode()
+    || (config.cors?.credentials === true && isExplicitClientOrigin(origin));
+}
+
+function isAllowedRealtimeOrigin(req, port) {
+  const origin = req.headers.origin;
+  // ブラウザ以外のクライアントは Origin を送らない場合がある。
+  if (!origin || isServerOrigin(req) || isExplicitClientOrigin(origin)) return true;
+  const openClient = config.cors?.allowUnknownClient === true
+    || origin === `http://localhost:${port}` || origin === `http://127.0.0.1:${port}`;
+  return openClient && (isDevelopmentCorsMode() || !hasSessionCookie(req));
 }
 
 function csrfProtection(req, res, next) {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
     return next();
   }
-  const cookies = parseCookies(req);
-  // extractToken が受け付ける Cookie はすべて対象にする。
-  const hasBrowserSession = Boolean(cookies.nyaitter_session || cookies.session || cookies.nyaitter_accounts);
-  if (!hasBrowserSession) return next();
+  if (!hasSessionCookie(req)) return next();
 
   // Origin の無い Cookie 付き状態変更は、同一オリジンと確認できないため拒否する。
   // ブラウザの POST には Origin が必ず付く。
@@ -341,10 +361,10 @@ function flexibleCors(req, res, next) {
     origin && (isCorsOriginAllowed(origin) || origin === defaultPortOrigin),
   );
 
+  res.vary('Origin');
   if (originAllowed) {
     res.header('Access-Control-Allow-Origin', origin);
-    res.vary('Origin');
-    if (config.cors?.credentials === true) {
+    if (config.cors?.credentials === true && isSameOriginRequest(req)) {
       res.header('Access-Control-Allow-Credentials', 'true');
     }
   }
@@ -423,6 +443,7 @@ module.exports = {
   requireAuth,
   requireAuthAllowFrozen,
   optionalAuth,
+  apiCachePolicy,
   csrfProtection,
   flexibleCors,
   connectCors,
@@ -430,6 +451,7 @@ module.exports = {
   getAuthenticatedPrincipal,
   extractToken,
   isSameOriginRequest,
+  isAllowedRealtimeOrigin,
   isCorsOriginAllowed,
   buildContentSecurityPolicy,
 };
