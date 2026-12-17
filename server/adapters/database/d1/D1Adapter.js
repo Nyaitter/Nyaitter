@@ -1611,42 +1611,8 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
-	async getFollowing(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const raw = await this._read(this._query(`/users/${requireId(userId, 'userId')}/following`, {
-			limit: this._limit(limit, 100, 500),
-			offset: this._offset(offset),
-			cursor: cursor || undefined,
-			withNextCursor: withNextCursor ? 'true' : undefined,
-		}), { cacheSeconds: 0 });
-		if (withNextCursor && raw && typeof raw === 'object' && !Array.isArray(raw)) {
-			return {
-				users: Array.isArray(raw.users) ? raw.users : [],
-				has_more: !!raw.has_more,
-				next_cursor: raw.next_cursor || null,
-			};
-		}
-		return Array.isArray(raw) ? raw : (raw?.users || []);
-	}
-
-	async getFollowers(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const raw = await this._read(this._query(`/users/${requireId(userId, 'userId')}/followers`, {
-			limit: this._limit(limit, 100, 500),
-			offset: this._offset(offset),
-			cursor: cursor || undefined,
-			withNextCursor: withNextCursor ? 'true' : undefined,
-		}), { cacheSeconds: 0 });
-		if (withNextCursor && raw && typeof raw === 'object' && !Array.isArray(raw)) {
-			return {
-				users: Array.isArray(raw.users) ? raw.users : [],
-				has_more: !!raw.has_more,
-				next_cursor: raw.next_cursor || null,
-			};
-		}
-		return Array.isArray(raw) ? raw : (raw?.users || []);
-	}
-
-	async getFriends(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const raw = await this._read(this._query(`/users/${requireId(userId, 'userId')}/friends`, {
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+		const raw = await this._read(this._query(`/users/${requireId(userId, 'userId')}/${section}`, {
 			limit: this._limit(limit, 100, 500),
 			offset: this._offset(offset),
 			cursor: cursor || undefined,

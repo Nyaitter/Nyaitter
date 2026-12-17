@@ -35,12 +35,14 @@ if (config.server.maintenanceMode) {
 const { createDatabaseAdapter, createStorageAdapter } = require('./adapters');
 const DatabaseAdapter = require('./adapters/database/DatabaseAdapter');
 const {
+    apiCachePolicy,
     csrfProtection,
     flexibleCors,
     connectCors,
     securityHeaders,
     getAuthenticatedPrincipal,
     extractToken,
+    isAllowedRealtimeOrigin,
 } = require('./middleware/auth');
 const {
     requestId,
@@ -79,7 +81,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, getRequestProtocol, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -326,12 +328,7 @@ app.use(
 app.use(API_ENDPOINT, requestId);
 app.use(API_ENDPOINT, sdkVersionContext);
 app.use(securityHeaders);
-// API の応答はログイン状態で変わるため、共有キャッシュに区別させる。
-app.use(API_ENDPOINT, (req, res, next) => {
-    res.vary('Cookie');
-    res.vary('Authorization');
-    next();
-});
+app.use(API_ENDPOINT, apiCachePolicy);
 app.use(API_ENDPOINT, csrfProtection);
 const healthPaths = new Set([apiPath('/health'), apiPath('/ready')]);
 app.use(API_ENDPOINT, (req, res, next) => {
@@ -365,17 +362,6 @@ if (config.apiDocs?.enabled) {
 }
 
 // ── WebSocket Realtime Handling ────────────────────────────────────────────────
-const allowedOriginsSet = new Set(config.cors.allowedOrigins || []);
-allowedOriginsSet.add(`http://localhost:${PORT}`);
-allowedOriginsSet.add(`http://127.0.0.1:${PORT}`);
-if (config.federation?.publicUrl) {
-    try {
-        allowedOriginsSet.add(new URL(config.federation.publicUrl).origin);
-    } catch (_) {
-        // 不正な publicUrl は許可オリジンに追加しない。
-    }
-}
-
 const wsUpgradeRateLimiter = createWsUpgradeRateLimiter();
 // 資格情報がある試行は資格情報ごとに数え、接続元は緩い上限だけを掛ける。
 // 前段プロキシ配下で全利用者が同じ接続元に見えても止まらない。
@@ -390,15 +376,6 @@ function checkWsUpgradeRateLimit(request, clientIp) {
     const credentialAllowed = wsUpgradeRateLimiter.check(`cred:${digest.slice(0, 32)}`);
     const ipAllowed = wsUpgradeRateLimiter.check(`ip:${clientIp}`, 1200);
     return credentialAllowed && ipAllowed;
-}
-
-function isAllowedRealtimeOrigin(request) {
-    const origin = request.headers.origin;
-    if (!origin) return true;
-
-    const protocol = getRequestProtocol(request);
-    const sameOrigin = request.headers.host && origin === `${protocol}://${request.headers.host}`;
-    return sameOrigin || config.cors?.allowUnknownClient === true || allowedOriginsSet.has(origin);
 }
 
 function rejectRealtimeUpgrade(socket, status, message) {
@@ -427,7 +404,7 @@ async function handleRealtimeUpgrade(request, socket, head) {
     if (!checkWsUpgradeRateLimit(request, clientIp)) {
         return rejectRealtimeUpgrade(socket, 429, 'Too Many Requests');
     }
-    if (!isAllowedRealtimeOrigin(request)) {
+    if (!isAllowedRealtimeOrigin(request, PORT)) {
         return rejectRealtimeUpgrade(socket, 403, 'Forbidden');
     }
 

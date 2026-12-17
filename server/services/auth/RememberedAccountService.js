@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const SessionManager = require('./SessionManager');
 const config = require('../../config');
+const { getRequestProtocol } = require('../../utils/nyaitterAddress');
 
 const REMEMBERED_ACCOUNTS_COOKIE = 'nyaitter_accounts';
 const MAX_REMEMBERED_ACCOUNTS = config.auth.maxRememberedAccounts;
@@ -68,7 +69,7 @@ function setRememberedAccountsCookie(res, accounts) {
   const isProduction = (process.env.NODE_ENV || 'development') === 'production';
   res.cookie(REMEMBERED_ACCOUNTS_COOKIE, `${payload}.${signRememberedAccounts(payload)}`, {
     httpOnly: true,
-    secure: isProduction,
+    secure: isProduction || getRequestProtocol(res.req) === 'https',
     sameSite: 'lax',
     path: '/',
     maxAge: 30 * 24 * 60 * 60 * 1000,
