@@ -8947,12 +8947,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		// 子が1件だけの鎖は、親ごとに問い合わせると鎖の長さだけ往復する。
 		// 鎖の続きをまとめて辿り、各親の子リストとして保持する。最後の
 		// 親の子リストは保持せず、実際に辿るときに取る。
+		// 開始IDは posts.id の列型に合わせる。行が消えていても、子が
+		// 残っていれば辿れるように、ID自体は失わない。
 		const fetchSpine = async (startId) => {
 			fetchQueries += 1;
 			const cap = Math.min(4096, want - ids.length);
 			const { rows } = await this.pool.query(
 				`WITH RECURSIVE spine(id, depth) AS (
-					SELECT $1::int, 0
+					SELECT COALESCE((SELECT id FROM posts WHERE id = $1), $1), 0
 					UNION ALL
 					SELECT nxt.id, s.depth + 1
 					FROM spine s

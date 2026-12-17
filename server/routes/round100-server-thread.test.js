@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
 const postsRouter = require('./posts');
 
 const BASE_TIME = Date.UTC(2026, 0, 1, 0, 0, 0);
@@ -169,6 +170,74 @@ test('直下返信が1件でも子孫を返し、一覧とは別のカーソル�
   const child = await get(server, `/posts/${b.id}/thread?order=related&list_limit=20`);
   assert.deepEqual(child.list_page.posts.map(({ id }) => id), [c.id]);
   assert.deepEqual(replyEdges(child), [[d.id, c.id, responder.id]]);
+});
+
+test('投稿ID列が bigint でも、4段の鎖とその先の分岐を先頭から取得できる', async (t) => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const responder = await db.createUser({ name: 'responder' });
+  const locked = await db.createUser({ name: 'locked', settings: { lock: true } });
+  const children = new Map();
+  let step = 0;
+  const create = async (userId, parent = null) => {
+    const replyTo = parent?.id ?? null;
+    const post = await db.createPost({
+      userId, replyTo, content: 'reply', createdAt: new Date(BASE_TIME + ++step * 1000),
+    });
+    if (parent) {
+      if (!children.has(replyTo)) children.set(replyTo, []);
+      children.get(replyTo).push(post.id);
+    }
+    return post;
+  };
+  const a = await create(author.id);
+  const b = await create(responder.id, a);
+  const c = await create(author.id, b);
+  const d = await create(responder.id, c);
+  const e = await create(author.id, d);
+  const f = await create(responder.id, e);
+  const g = await create(author.id, f);
+  const h = await create(author.id, f);
+  await create(locked.id, f);
+
+  const postgres = new PostgresAdapter({});
+  const spineStarts = [];
+  postgres.pool = { async query(sql, args) {
+    if (sql.includes('WITH RECURSIVE spine')) {
+      if (sql.includes('$1::int, 0')) {
+        throw Object.assign(new Error('Recursive query returns mismatched int and bigint columns'), { code: '42804' });
+      }
+      assert.match(sql, /SELECT COALESCE\(\(SELECT id FROM posts WHERE id = \$1\), \$1\), 0/);
+      const [startId, depth] = args;
+      spineStarts.push(startId);
+      const rows = [{ id: String(startId) }];
+      let current = startId;
+      while (rows.length <= depth && (children.get(current) || []).length === 1) {
+        current = children.get(current)[0];
+        rows.push({ id: String(current) });
+      }
+      return { rows };
+    }
+    assert.match(sql, /unnest/);
+    const [parentIds, limit] = args;
+    return { rows: parentIds.flatMap((reply_to) =>
+      (children.get(reply_to) || []).slice(0, limit).map((id) => ({ reply_to, id }))) };
+  } };
+  db.getThreadReplyPostIds = postgres.getThreadReplyPostIds.bind(postgres);
+
+  const server = await startApp(db);
+  t.after(() => server.close());
+  const edges = (page) => page.replies.map((post) => [post.id, post.reply_id]);
+  const childPage = await get(server, `/posts/${b.id}/thread?order=related`);
+  assert.deepEqual(edges(childPage), [[d.id, c.id], [e.id, d.id], [f.id, e.id], [g.id, f.id], [h.id, f.id]]);
+  assert.deepEqual(spineStarts, []);
+
+  const rootPage = await get(server, `/posts/${a.id}/thread?order=related`);
+  assert.deepEqual(rootPage.list_page.posts.map(({ id }) => id), [b.id]);
+  assert.equal(rootPage.list_page.has_more, false);
+  assert.equal(rootPage.has_more, false);
+  assert.deepEqual(edges(rootPage), [[c.id, b.id], ...edges(childPage)]);
+  assert.deepEqual(spineStarts, [e.id]);
 });
 
 test('related はカーソルで全ページに欠け・重複なく到達できる', async (t) => {
