@@ -43,6 +43,20 @@ function getCachedUserRanking(db, type, userId) {
   return getRankingCache(db).get(`me:${type}:${userId}`, () => db.getUserRanking(type, userId));
 }
 
+// アダプタが対応していれば、4部門を1回の取得・同じスナップショットにする。
+async function getCachedUserRankings(db, userId) {
+  if (typeof db.getUserRankings === 'function') {
+    return getRankingCache(db).get(`me:${userId}`, () => db.getUserRankings(userId));
+  }
+  const [followers, posts, likes, stars] = await Promise.all([
+    getCachedUserRanking(db, 'followers', userId),
+    getCachedUserRanking(db, 'posts', userId),
+    getCachedUserRanking(db, 'likes', userId),
+    getCachedUserRanking(db, 'stars', userId),
+  ]);
+  return { followers, posts, likes, stars };
+}
+
 const RANKING_CACHE_CONTROL = 'public, max-age=30, s-maxage=30, stale-while-revalidate=60';
 
 const VALID_RANKING_TYPES = new Set(['followers', 'posts', 'likes', 'stars']);
@@ -56,12 +70,7 @@ router.get({
   const userId = req.user.id;
 
   try {
-    const [followers, posts, likes, stars] = await Promise.all([
-      getCachedUserRanking(db, 'followers', userId),
-      getCachedUserRanking(db, 'posts', userId),
-      getCachedUserRanking(db, 'likes', userId),
-      getCachedUserRanking(db, 'stars', userId),
-    ]);
+    const { followers, posts, likes, stars } = await getCachedUserRankings(db, userId);
 
     res.set('Cache-Control', 'private, no-store');
     res.json({

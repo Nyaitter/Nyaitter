@@ -196,6 +196,51 @@ test('ランキング: Postgres も同じ結果になる', { skip: !PG_URL }, as
   }
 });
 
+test('ランキング: Postgres の一括取得は対象、同点、対象外、自分の件数を変えない', { skip: !PG_URL }, async () => {
+  const db = await buildPg();
+  try {
+    await db.pool.query(`
+      INSERT INTO users (id, name, shadow, auth_provider) VALUES
+        (5, 'shadow', true, 'local'),
+        (6, 'imposter', false, 'imposter'),
+        (7, 'zero', NULL, NULL);
+      INSERT INTO follows VALUES (1, 5), (2, 5), (3, 5), (1, 6), (2, 6), (3, 6);
+      INSERT INTO posts (id, user_id, content, like_count, star_count) VALUES
+        (501, 5, 'excluded', 12, 3),
+        (601, 6, 'excluded', 10, 4);
+    `);
+    for (const id of [1, 2, 3, 4, 5, 6, 7, 999999]) {
+      const separate = await Promise.all(Object.keys(FIELD).map(async (type) => (
+        [type, await db.getUserRanking(type, id)]
+      )));
+      assert.deepEqual(await db.getUserRankings(id), Object.fromEntries(separate));
+    }
+  } finally {
+    await db.pool.end();
+  }
+});
+
+test('ランキング: Postgres の自分の順位を1回で取得する', async () => {
+  const PostgresAdapter = require('./postgres/PostgresAdapter');
+  const db = new PostgresAdapter({});
+  const calls = [];
+  db.pool = { query: async (sql, args) => {
+    calls.push({ sql, args });
+    return { rows: [{
+      follower_count: 7, post_count: 3, like_count: 8, star_count: 0,
+      follower_rank: 1, post_rank: 2, like_rank: 1, star_rank: 3,
+    }] };
+  } };
+
+  assert.deepEqual(await db.getUserRankings(9), {
+    followers: { rank: 1, follower_count: 7 }, posts: { rank: 2, post_count: 3 },
+    likes: { rank: 1, like_count: 8 }, stars: { rank: 3, star_count: 0 },
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, [9]);
+  assert.equal((calls[0].sql.match(/FROM posts/g) || []).length, 2, '自分と比較対象でそれぞれ1回だけ走査する');
+});
+
 test('トレンド: Postgres でも年齢と予約投稿の情報が残る', { skip: !PG_URL }, async () => {
   const db = await buildPg();
   try {
