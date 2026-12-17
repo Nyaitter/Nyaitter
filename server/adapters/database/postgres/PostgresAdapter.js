@@ -12356,6 +12356,22 @@ class PostgresAdapter extends DatabaseAdapter {
 		return Number(rows[0]?.count || 0);
 	}
 
+	// 未読数を宛先ごとに1往復ずつ取らないための一括版。単体の条件式と同じ。
+	async getUnreadNotificationCounts(userIds) {
+		const ids = [...new Set((userIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+		const counts = new Map(ids.map((id) => [id, 0]));
+		if (ids.length === 0) return counts;
+		const { rows } = await this.pool.query(
+			`SELECT n.user_id, COUNT(*)::int as count FROM notifications n
+			 WHERE n.user_id = ANY($1::int[]) AND n.read = false
+			   AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = n.user_id AND m.muted_user_id = n.from_user_id)
+			 GROUP BY n.user_id`,
+			[ids],
+		);
+		for (const row of rows) counts.set(Number(row.user_id), Number(row.count || 0));
+		return counts;
+	}
+
 	// ==================== Moderation Reports ====================
 
 	async createModerationReport(reportData) {
@@ -13003,19 +13019,21 @@ class PostgresAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getUserPostSubscribers(authorUserId) {
+	async getUserPostSubscribers(authorUserId, { modes = null } = {}) {
 		const authorKey = String(authorUserId);
+		// 投稿の内容で決まる mode だけを DB 側で絞る。未指定時は従来どおり全 mode。
+		const wantedModes = Array.isArray(modes) && modes.length > 0
+			? modes.filter((mode) => ['important', 'media', 'all'].includes(mode))
+			: ['important', 'media', 'all'];
+		if (wantedModes.length === 0) return [];
+		const conditions = wantedModes.map((_, index) => `(settings->'user_notifications') @> $${index + 2}::jsonb`);
 		const { rows } = await this.pool.query(
 			`SELECT id, settings->'user_notifications'->>$1 AS mode
 			 FROM users
-			 WHERE (settings->'user_notifications') @> $2::jsonb
-			    OR (settings->'user_notifications') @> $3::jsonb
-			    OR (settings->'user_notifications') @> $4::jsonb`,
+			 WHERE ${conditions.join(' OR ')}`,
 			[
 				authorKey,
-				JSON.stringify({ [authorKey]: 'important' }),
-				JSON.stringify({ [authorKey]: 'media' }),
-				JSON.stringify({ [authorKey]: 'all' }),
+				...wantedModes.map((mode) => JSON.stringify({ [authorKey]: mode })),
 			],
 		);
 		return rows.map((r) => ({

@@ -117,7 +117,7 @@ const RETRY_DELAY_MS = 60 * 60 * 1000;
 function startScheduledPostPublisher(
   dbAdapter,
   realtimeConnections,
-  { intervalMs = 15 * 1000, logger = console, autoStart = true, retryDelayMs = RETRY_DELAY_MS } = {},
+  { intervalMs = 15 * 1000, logger = console, autoStart = true, retryDelayMs = RETRY_DELAY_MS, postActionQueue = null } = {},
 ) {
   // 投稿単位の失敗記録。繰り返し失敗する投稿は retryAfter まで再試行せず、
   // その分だけ走査窓を広げて後続の予約投稿を先に公開する。
@@ -138,6 +138,9 @@ function startScheduledPostPublisher(
         if (!Number.isSafeInteger(postId) || postId <= 0) continue;
         const failure = failuresByPostId.get(postId);
         if (failure && failure.retryAfter > Date.now()) continue;
+        // 削除ジョブが待機中または実行中の予約投稿は公開しない。
+        // 削除が終われば次回以降の走査で対象から外れる。
+        if (postActionQueue?.hasPendingDelete?.(postId)) continue;
 
         let publishedPost = null;
         try {

@@ -116,6 +116,25 @@ function parseBulkPostIds(req, res) {
 	return postIds;
 }
 
+const hashtagSearchCaches = new WeakMap();
+const HASHTAG_SEARCH_MAX_ENTRIES = 500;
+
+// ハッシュタグ検索はトレンドタグと同じ短時間キャッシュで包む。
+// 結果は閲覧者のブロック関係で変わるため、鍵に閲覧者を含める。
+function getCachedHashtagSearch(db, query, limit, viewerId) {
+	let cache = hashtagSearchCaches.get(db);
+	if (!cache) {
+		cache = new RefreshAheadCache({
+			freshMs: TRENDING_FRESH_MS,
+			staleMs: TRENDING_STALE_MS,
+			maxEntries: HASHTAG_SEARCH_MAX_ENTRIES,
+		});
+		hashtagSearchCaches.set(db, cache);
+	}
+	const viewerKey = viewerId != null ? String(viewerId) : 'guest';
+	return cache.get(`hashtag-search:${viewerKey}:${limit}:${query}`, () => db.searchHashtags(query, limit, viewerId ?? null));
+}
+
 const trendingHashtagsCaches = new WeakMap();
 
 function getCachedTrendingHashtags(db, limit, type) {
@@ -900,18 +919,18 @@ router.get({
 			order: ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest',
 		});
 
-		let enriched = await serializePostsBatch(
+		// since_id の絞りは直列化の前に行う。/page 経路と同じ形。
+		const sinceFilteredPosts = rawSinceId != null
+			? discoveredPosts.filter((post) => Number(post?.id) > rawSinceId)
+			: discoveredPosts;
+		const enriched = await serializePostsBatch(
 			db,
-			discoveredPosts,
+			sinceFilteredPosts,
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
 			visibilityContext,
 		);
-
-		if (rawSinceId != null) {
-			enriched = enriched.filter((p) => Number(p.id) > rawSinceId);
-		}
 
 		if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
@@ -1455,7 +1474,7 @@ router.get({
 	}
 
 	try {
-		const hashtags = await db.searchHashtags(query, limit, req.user?.id ?? null);
+		const hashtags = await getCachedHashtagSearch(db, query, limit, req.user?.id ?? null);
 		res.json({ hashtags });
 	} catch (err) {
 		console.error('[posts] hashtags-search error:', err);
@@ -2251,7 +2270,7 @@ router.delete({
 		const actionId = queue.enqueue('delete', () => processDeletePostAction(
 			context,
 			{ postId, userId },
-		), req.trustPolicy);
+		), req.trustPolicy, { postId });
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
 		return res.status(error.statusCode || 503).json({ error: error.message });
@@ -2282,7 +2301,7 @@ router.delete({
 		const actionId = queue.enqueue('admin-delete', () => processDeletePostAction(
 			context,
 			{ postId, userId, admin: true },
-		), req.trustPolicy);
+		), req.trustPolicy, { postId });
 
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {

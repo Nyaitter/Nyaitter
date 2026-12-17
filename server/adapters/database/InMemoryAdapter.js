@@ -5935,6 +5935,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 				.length;
 		}
 
+		async getUnreadNotificationCounts(userIds) {
+			const counts = new Map();
+			for (const userId of [...new Set((userIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))]) {
+				counts.set(userId, await this.getUnreadNotificationCount(userId));
+			}
+			return counts;
+		}
+
 		_copyModerationReport(report) {
 			if (!report) return null;
 			return {
@@ -7528,14 +7536,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return sorted.slice(offset, offset + limit);
 	}
 
-	async getUserPostSubscribers(authorUserId) {
+	async getUserPostSubscribers(authorUserId, { modes = null } = {}) {
 		const targetIdStr = String(authorUserId);
+		const wantedModes = Array.isArray(modes) && modes.length > 0
+			? new Set(modes.filter((mode) => ['important', 'media', 'all'].includes(mode)))
+			: new Set(['important', 'media', 'all']);
 		const subscribers = [];
 		for (const user of this.users.values()) {
 			const userNotifications = user.settings?.user_notifications;
 			if (userNotifications && typeof userNotifications === 'object') {
 				const mode = userNotifications[targetIdStr];
-				if (mode && ['important', 'media', 'all'].includes(mode)) {
+				if (mode && wantedModes.has(mode)) {
 					subscribers.push({ userId: Number(user.id), mode });
 				}
 			}

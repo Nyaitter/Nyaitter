@@ -652,9 +652,11 @@ class ConnectionManager {
     return unreadCount;
   }
 
-  async publishNewNotification(userId, notification, dbAdapter) {
+  async publishNewNotification(userId, notification, dbAdapter, knownUnreadCount = null) {
     this.inboxWakeups.notify(userId, 'notifications');
-    const unreadCount = await dbAdapter.getUnreadNotificationCount(userId);
+    const unreadCount = Number.isFinite(knownUnreadCount)
+      ? knownUnreadCount
+      : await dbAdapter.getUnreadNotificationCount(userId);
     // notification_newに未読数を含める。クライアントは同イベントだけで
     // 通知一覧とバッジを更新できるため、同一値の二重配信を避ける。
     this.sendToUser(userId, {

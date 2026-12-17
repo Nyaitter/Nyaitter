@@ -13,13 +13,20 @@ class PostActionQueue {
     this.activeWorkers = 0;
     this.stopped = false;
     this.nextSequence = 0;
+    // 削除待ちの投稿 ID。発行スイープはこの集合に入っている投稿を公開しない。
+    this.pendingDeletePostIds = new Set();
   }
 
   get length() {
     return this.pending;
   }
 
-  enqueue(type, run, policy = null) {
+  // 削除ジョブが待機中または実行中の投稿かを返す。
+  hasPendingDelete(postId) {
+    return this.pendingDeletePostIds.has(Number(postId));
+  }
+
+  enqueue(type, run, policy = null, meta = null) {
     if (this.stopped) {
       const error = new Error('Post action queue is unavailable');
       error.statusCode = 503;
@@ -39,7 +46,11 @@ class PostActionQueue {
     const enqueuedAt = Date.now();
     if (enqueuedAt < this.lastEnqueuedAt) this.clockReversed = true;
     this.lastEnqueuedAt = enqueuedAt;
-    this.queues[priority + 5].jobs.push({ actionId, type: String(type || 'post'), run, priority, enqueuedAt, sequence: this.nextSequence++ });
+    const jobType = String(type || 'post');
+    const deletePostId = (jobType === 'delete' || jobType === 'admin-delete')
+      && Number.isSafeInteger(Number(meta?.postId)) ? Number(meta.postId) : null;
+    if (deletePostId != null) this.pendingDeletePostIds.add(deletePostId);
+    this.queues[priority + 5].jobs.push({ actionId, type: jobType, run, priority, enqueuedAt, sequence: this.nextSequence++, deletePostId });
     this.pending += 1;
     this._dispatch();
     return actionId;
@@ -52,6 +63,7 @@ class PostActionQueue {
       queue.head = 0;
     }
     this.pending = 0;
+    this.pendingDeletePostIds.clear();
   }
 
   _dispatch() {
@@ -102,6 +114,7 @@ class PostActionQueue {
         error.message,
       );
     } finally {
+      if (job.deletePostId != null) this.pendingDeletePostIds.delete(job.deletePostId);
       this.activeWorkers = Math.max(0, this.activeWorkers - 1);
       if (!this.stopped && this.pending > 0) {
         this._dispatch();
