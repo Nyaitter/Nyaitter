@@ -684,17 +684,21 @@ async function processCreatePostAction(context, payload) {
   }
 
   if (groupAnnouncement && group) {
-    notificationTasks.push(notifyGroupAnnouncement(context, group, post, groupMemberIds));
+    // 全メンバー ID を渡すと1回の通知作成に全員分が入るため、渡さず
+    // ページ単位で処理する。宛先チェック用の集合は上で作ったものを使う。
+    notificationTasks.push(notifyGroupAnnouncement(context, group, post));
   }
 
   // 購読者通知
   if (!replyTo && !isSimpleRepost && typeof context.db.getUserPostSubscribers === 'function') {
     try {
-      const subscribers = await context.db.getUserPostSubscribers(userId);
+      const hasHeading = /(?:^|\n)#{1,6}\s+\S/.test(content);
+      const hasMedia = Array.isArray(processedAttachments) && processedAttachments.length > 0;
+      const wantedModes = ['all'];
+      if (hasHeading) wantedModes.push('important');
+      if (hasMedia) wantedModes.push('media');
+      const subscribers = await context.db.getUserPostSubscribers(userId, { modes: wantedModes });
       if (Array.isArray(subscribers) && subscribers.length > 0) {
-        const hasHeading = /(?:^|\n)#{1,6}\s+\S/.test(content);
-        const hasMedia = Array.isArray(processedAttachments) && processedAttachments.length > 0;
-
         for (const sub of subscribers) {
           const subId = Number(sub?.userId ?? sub?.user_id ?? sub?.id);
           const mode = sub?.mode;

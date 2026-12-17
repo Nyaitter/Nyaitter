@@ -72,13 +72,12 @@ test('候補79: 返信一覧は窓をまたいで関係の取得を繰り返さ�
   t.after(() => server.close());
   const expected = [...visibleIds].reverse();
 
-  // 1ページ目は窓4回（鍵返信だけの窓3回＋公開返信の窓1回）を辿る。
-  // 関係の取得は新規の著者分だけになる: 鍵著者の窓1回、公開著者3人の窓1回、
-  // 返信の直列化で1回の計3回。窓ごとに作り直すと5回になる。
+  // 1ページ目は窓1回（鍵返信はアダプタ段階で除外され、公開返信の窓だけを辿る）。
+  // 関係の取得は新規の著者分だけになる: 公開著者3人の窓1回、返信の直列化で1回の計2回。
   const page1 = await getJson(server, `/posts/${root.id}/replies?limit=2&offset=0`, session.token);
   assert.deepEqual(page1.replies.map((p) => p.id), expected.slice(0, 2));
   assert.equal(page1.has_more, true);
-  assert.equal(counts.getViewerRelationshipSnapshot, 3);
+  assert.equal(counts.getViewerRelationshipSnapshot, 2);
 
   const seen = [...page1.replies.map((p) => p.id)];
   let cursor = page1.next_cursor;
@@ -117,15 +116,15 @@ test('候補90: グループ投稿一覧は窓をまたいで関係と参加状�
   t.after(() => server.close());
   const expected = [...visibleIds].reverse();
 
-  // 1ページ目は窓4回（ブロック著者だけの窓3回＋見える投稿の窓1回）を辿る。
-  // 関係は新規の著者分だけ、参加状態は最初の窓だけの計2回・1回になる。
-  // 窓ごとに作り直すと各4回になる。著者の取得も新規分だけの2回になる。
+  // 1ページ目は窓1回（ブロック著者の投稿はアダプタ段階で除外され、見える投稿の窓だけを辿る）。
+  // 関係は新規の著者分だけ、参加状態は最初の窓だけの計1回・1回になる。
+  // 著者の取得も新規分だけの1回になる。
   const page1 = await getJson(server, `/groups/${GROUP_ID}/posts?limit=3`, session.token);
   assert.deepEqual(page1.posts.map((p) => p.id), expected.slice(0, 3));
   assert.equal(page1.has_next, true);
-  assert.equal(counts.getViewerRelationshipSnapshot, 2);
+  assert.equal(counts.getViewerRelationshipSnapshot, 1);
   assert.equal(counts.getUserGroupIds, 1);
-  assert.equal(counts.getPostAuthorsByIds, 2);
+  assert.equal(counts.getPostAuthorsByIds, 1);
 
   const seen = [...page1.posts.map((p) => p.id)];
   let cursor = page1.next_cursor;

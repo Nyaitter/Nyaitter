@@ -114,6 +114,7 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
     const isLastWindow = windowIndex === RECOMMENDED_MAX_WINDOWS - 1;
     const candidatePage = await db.getGroupPostIds(groupId, {
       limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, authorId, subType, cursor: windowCursor, order,
+      viewerId, excludeViewerPosts: true,
     });
     const candidatePosts = await db.getPostsByIds(candidatePage.ids || []);
     const rankedIds = (candidatePosts || [])
@@ -321,15 +322,27 @@ async function cancelPendingGroupInvites(db, groupId, userId) {
 }
 
 // 参加状態の変更で、見られなくなったグループポストとタイムラインの購読を外す。
-function revalidateGroupPostSubscriptions(req, groupId, knownPostIds = null) {
+// 投稿購読の見直しは従来どおり後追いで行う。ストリームの見直しだけ、
+// 離脱・禁止・禁止解除では応答を返す前に待ち、直後の投稿合図が届かないようにする。
+async function revalidateGroupPostSubscriptions(req, groupId, knownPostIds = null, { awaitStream = false } = {}) {
   const realtime = req.app?.locals?.realtime;
-  if (!realtime) return;
+  if (!realtime) return 0;
   if (typeof realtime.revalidateGroupPostSubscriptions === 'function') {
     Promise.resolve(realtime.revalidateGroupPostSubscriptions(groupId, getDb(req), knownPostIds)).catch(() => {});
   }
-  if (typeof realtime.revalidateGroupStreamSubscriptions === 'function') {
-    Promise.resolve(realtime.revalidateGroupStreamSubscriptions(groupId, getDb(req))).catch(() => {});
+  if (typeof realtime.revalidateGroupStreamSubscriptions !== 'function') return 0;
+  const streamPromise = Promise.resolve(realtime.revalidateGroupStreamSubscriptions(groupId, getDb(req))).catch(() => 0);
+  if (!awaitStream) {
+    streamPromise.catch(() => {});
+    return 0;
   }
+  return streamPromise;
+}
+
+// グループの参加状態が変わった利用者は、グループ公開スペースの資格確認を
+// 取り直す。キャッシュに残った真値で退出直後のボイス参加が通らないようにする。
+function invalidateSpaceGroupMembership(req) {
+  req.app?.locals?.invalidateRealtimeMembershipByPrefix?.('space-group-member:');
 }
 
 // 禁止は人格単位で効く。親や共同運用者が禁止されていればインポスターでも参加できない。
@@ -825,7 +838,8 @@ router.post({
     const membership = await getDb(req).getGroupMembership(group.id, req.user.id);
     if (!membership || membership.status !== 'active') return res.status(404).json({ error: '参加状態が見つかりません。' });
     const updated = await getDb(req).updateGroupMembership(group.id, req.user.id, { status: 'pending', roleId: null, joinedAt: null });
-    revalidateGroupPostSubscriptions(req, group.id);
+    await revalidateGroupPostSubscriptions(req, group.id, null, { awaitStream: true });
+    invalidateSpaceGroupMembership(req);
     timelineCacheManager.invalidateViewerEntries(req.user.id);
     await req.app?.locals?.calls?.refreshStagesForGroup(group.id);
     await removeGroupConnectParticipants(req, group.id, [req.user.id]);
@@ -1228,7 +1242,8 @@ router.post({
     }
     await cancelPendingGroupJoinRequests(db, group.id, memberId);
     await cancelPendingGroupInvites(db, group.id, memberId);
-    revalidateGroupPostSubscriptions(req, group.id);
+    await revalidateGroupPostSubscriptions(req, group.id, null, { awaitStream: true });
+    invalidateSpaceGroupMembership(req);
     timelineCacheManager.invalidateViewerEntries(memberId);
     for (const identityId of identityIds) {
       if (identityId !== memberId) timelineCacheManager.invalidateViewerEntries(identityId);
@@ -1275,7 +1290,7 @@ router.post({
       await db.updateGroupMembership(group.id, identityId, { status: 'pending', roleId: null, joinedAt: null });
       invalidateUserBriefCache(identityId);
     }
-    revalidateGroupPostSubscriptions(req, group.id);
+    await revalidateGroupPostSubscriptions(req, group.id, null, { awaitStream: true });
     invalidateUserBriefCache(memberId);
     res.json({ membership: membershipPayload(updated) });
     });
@@ -1311,8 +1326,8 @@ router.get({
       return res.json({ posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
     }
     const fetchPage = mode === 'announcements'
-      ? (windowParams) => getDb(req).getGroupAnnouncementPostIds(group.id, windowParams)
-      : (windowParams) => getDb(req).getGroupPostIds(group.id, { ...windowParams, authorId, subType, order });
+      ? (windowParams) => getDb(req).getGroupAnnouncementPostIds(group.id, { ...windowParams, viewerId: req.user.id })
+      : (windowParams) => getDb(req).getGroupPostIds(group.id, { ...windowParams, authorId, subType, order, viewerId: req.user.id });
     page = await getVisibleGroupPostPage(getDb(req), fetchPage, {
       limit, offset, beforeId, rawCursor,
       viewerId: req.user.id, publicUrl: getPublicUrl(req), visibilityUser: req.user.visibilityUser || null,

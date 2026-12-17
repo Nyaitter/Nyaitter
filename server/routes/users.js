@@ -1041,7 +1041,7 @@ router.get({
 		for (let windowIndex = 0; windowIndex < MEDIA_MAX_WINDOWS; windowIndex += 1) {
 			const isLastWindow = windowIndex === MEDIA_MAX_WINDOWS - 1;
 			const windowStart = { cursor: windowCursor, offset: windowOffset };
-			const mediaResult = await db.getMediaPosts(userId, windowSize, windowOffset, type, { cursor: windowCursor, withNextCursor: true });
+			const mediaResult = await db.getMediaPosts(userId, windowSize, windowOffset, type, { cursor: windowCursor, withNextCursor: true, viewerId: req.user?.id || null });
 			const mediaItems = Array.isArray(mediaResult) ? mediaResult : (mediaResult?.media_items || []);
 			const adapterNextCursor = mediaResult?.next_cursor || mediaItems?.next_cursor || null;
 			const visible = await visibleMediaItems(
@@ -1493,7 +1493,7 @@ router.get({
 				sourceOffset += chunkIds.length;
 				if (sourceOffset >= sourceList.length) sourceDone = true;
 			} else {
-				const fetched = await fetchIds({ limit: want, offset: sourceOffset });
+				const fetched = await fetchIds({ limit: want, offset: sourceOffset, viewerId: req.user?.id || null });
 				const fetchedIds = Array.isArray(fetched) ? fetched : [];
 				if (fetchedIds.length > want) {
 					// ページ取得に対応しないアダプタは全件を返すため、受け取った一覧をソースとして辿る。
@@ -1722,6 +1722,7 @@ router.get({
 				offset: windowOffset,
 				beforeId: windowBeforeId,
 				cursor: windowCursor,
+				viewerId: req.user?.id || null,
 			});
 			const ids = Array.isArray(result?.ids)
 				? result.ids.map(Number).filter(Number.isInteger)

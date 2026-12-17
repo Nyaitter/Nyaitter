@@ -1255,7 +1255,7 @@ async function startServer() {
     postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter, {
         initialDelayMs: 60 * 1000,
     });
-    scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
+    scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections, { postActionQueue });
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     const contributor = require('./routes/auth').contributorBadgeService;
     if (contributor.isEnabled()) {
