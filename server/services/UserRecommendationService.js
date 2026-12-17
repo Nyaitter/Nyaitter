@@ -39,7 +39,7 @@ async function getFallbackUsers(db, limit) {
 	if (typeof db.getRecommendedUsers !== 'function') return [];
 	const users = await db.getRecommendedUsers(limit, null);
 	return (Array.isArray(users) ? users : [])
-		.filter((user) => user && !user.shadow && user.auth_provider !== 'imposter')
+		.filter((user) => user && !user.shadow && !user.freeze && user.auth_provider !== 'imposter')
 		.slice(0, limit);
 }
 
@@ -90,7 +90,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	const candidates = [];
 	for (const [authorId, posts] of postsByAuthor.entries()) {
 		const user = usersById.get(authorId);
-		if (!user || user.shadow || user.auth_provider === 'imposter') continue;
+		if (!user || user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 		if (normalizeBlockList(user.block, user.id).includes(parsedViewerId)) continue;
 		candidates.push({ user, posts: posts.slice(0, MAX_CANDIDATE_POSTS) });
 	}

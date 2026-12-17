@@ -932,7 +932,7 @@ function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) 
 	return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', values };
 }
 
-const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')";
+const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (COALESCE(u.freeze, '') = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')";
 
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
@@ -1630,6 +1630,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				const settings = cached.settings || {};
 				resultById.set(id, {
 					id,
+					lock: Boolean(settings.lock),
 					settings: {
 						presence_status: settings.presence_status,
 						presence_text: settings.presence_text,
@@ -1648,6 +1649,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				const settings = parseJsonSafe(row.settings, {});
 				resultById.set(Number(row.id), {
 					id: Number(row.id),
+					lock: Boolean(settings.lock),
 					settings: {
 						presence_status: settings.presence_status,
 						presence_text: settings.presence_text,
@@ -2166,7 +2168,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
 		}
 		sql += `)`;
-		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false)`;
+		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false) AND (COALESCE(freeze, '') = '')`;
 
 		if (targetId != null) {
 			values.push(targetId);
@@ -2271,7 +2273,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getRecommendedUsers(limit = 3, excludedUserId = null) {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const values = [normalizedLimit];
-		const conditions = ["(shadow IS NULL OR shadow = false)", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
+		const conditions = ["(shadow IS NULL OR shadow = false)", "(COALESCE(freeze, '') = '')", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
 		if (excludedUserId != null && Number.isSafeInteger(Number(excludedUserId))) {
 			conditions.push(`id <> $${values.push(Number(excludedUserId))}`);
 		}
@@ -4842,6 +4844,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			name: 'name', ref: 'ref', type: 'type',
 			groupId: 'group_id', group_id: 'group_id',
 			tags: 'tags', memory: 'memory',
+			hostId: 'host_id', host_id: 'host_id',
 			maxParticipants: 'max_participants', max_participants: 'max_participants',
 		};
 		const sets = [];
@@ -4854,7 +4857,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				values.push(JSON.stringify(Array.isArray(fields[key]) ? fields[key].map(String) : []));
 				sets.push(`tags = $${values.length}::jsonb`);
 			} else {
-				values.push(column === 'max_participants' ? (fields[key] == null ? null : Number(fields[key])) : fields[key]);
+				values.push((column === 'max_participants' || column === 'host_id') ? (fields[key] == null ? null : Number(fields[key])) : fields[key]);
 				sets.push(`${column} = $${values.length}`);
 			}
 		}
@@ -13190,7 +13193,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const optId = Number(vote.option_id);
 			voteCounts.set(optId, (voteCounts.get(optId) || 0) + 1);
 			if (optId === -1 && vote.other_text) {
-				otherVotes.push({ text: String(vote.other_text), userId: vUserId });
+				otherVotes.push({ text: String(vote.other_text) });
 			}
 			if (validUserId && vUserId === validUserId) {
 				myVotes.push(optId);
@@ -13313,7 +13316,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const vUserId = String(row.user_id);
 			const optId = Number(row.option_id);
 			if (optId === -1 && row.other_text) {
-				agg.otherVotes.push({ text: String(row.other_text), userId: vUserId });
+				agg.otherVotes.push({ text: String(row.other_text) });
 			}
 			if (validUserId && vUserId === validUserId) {
 				agg.myVotes.push(optId);
@@ -13338,7 +13341,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			for (const id of missingOtherIds) aggregates.get(id).otherVotes = [];
 			for (const row of rows) {
 				const agg = aggregates.get(String(row.poll_id));
-				if (agg) agg.otherVotes.push({ text: String(row.other_text), userId: String(row.user_id) });
+				if (agg) agg.otherVotes.push({ text: String(row.other_text) });
 			}
 		}
 		return aggregates;

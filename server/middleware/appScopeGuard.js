@@ -143,6 +143,7 @@ function requiredScopesFor(resourcePath, method, rawRequestPath) {
     }
     if (resourcePath === 'notes' && requestPath === '/bulk') return policy.read;
     if (resourcePath === 'users' && requestPath === '/presence') return policy.read;
+    if (resourcePath === 'hub' && requestPath === '/emoji-sets/lookup') return policy.read;
   }
   return isReadMethod ? policy.read : policy.write;
 }

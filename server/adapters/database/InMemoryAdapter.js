@@ -1853,7 +1853,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const results = [];
 
 		for (const user of this.users.values()) {
-			if (excludeSearchExcluded && user.shadow) continue;
+			if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
 			const nyaitterId = formatNyaitterId(
 				user.auth_provider === 'nyaitter' && user.external_id != null
 					? user.external_id
@@ -1916,6 +1916,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const settings = user.settings || {};
 			results.push({
 				id: Number(user.id),
+				lock: Boolean(settings.lock),
 				settings: {
 					presence_status: settings.presence_status,
 					presence_text: settings.presence_text,
@@ -1979,7 +1980,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const excludedId = excludedUserId != null ? Number(excludedUserId) : null;
 		return Array.from(this.users.values())
-			.filter((user) => user && !user.shadow && user.auth_provider !== 'imposter'
+			.filter((user) => user && !user.shadow && !user.freeze && user.auth_provider !== 'imposter'
 				&& (excludedId == null || Number(user.id) !== excludedId))
 			.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0)
 				|| Number(a.id) - Number(b.id))
@@ -3640,6 +3641,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (fields.memory !== undefined) instance.memory = fields.memory ?? null;
 		if (fields.maxParticipants !== undefined || fields.max_participants !== undefined) {
 			instance.maxParticipants = fields.maxParticipants ?? fields.max_participants ?? null;
+		}
+		if (fields.hostId !== undefined || fields.host_id !== undefined) {
+			instance.hostId = Number(fields.hostId ?? fields.host_id);
 		}
 		instance.updatedAt = new Date().toISOString();
 		return this._cloneConnectInstance(instance);
@@ -6489,7 +6493,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const rows = [];
 		for (const user of this.users.values()) {
-			if (user.shadow || user.auth_provider === 'imposter') continue;
+			if (user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			let value = 0;
 			if (type === 'followers') value = (this.followerIdsByUser.get(uid) || new Set()).size;
@@ -6534,12 +6538,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		else myValue = reactionMap.get(targetId) || 0;
 
 		const target = this.users.get(targetId);
-		if (target.shadow || target.auth_provider === 'imposter') {
+		if (target.shadow || target.freeze || target.auth_provider === 'imposter') {
 			return { rank: null, [metricField]: myValue };
 		}
 		let higherCount = 0;
 		for (const user of this.users.values()) {
-			if (user.shadow || user.auth_provider === 'imposter') continue;
+			if (user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			if (uid === targetId) continue;
 			let userValue = 0;
@@ -7664,7 +7668,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (optId === -1 && vote.other_text) {
 				otherVotes.push({
 					text: String(vote.other_text),
-					userId: vUserId,
 				});
 			}
 

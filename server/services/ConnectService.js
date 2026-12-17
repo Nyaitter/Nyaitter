@@ -154,6 +154,43 @@ async function canJoinConnectInstance(db, instance, userId, existingParticipant 
   return (await connectJoinDenial(db, instance, userId, existingParticipant)) === null;
 }
 
+// ホストが抜けたら、残っている参加者のうち最も早く参加した人へホストを移す。
+// 残っている参加者がいなければインスタンスごと消す。ホスト以外が抜けるときは何もしない。
+async function transferConnectHostIfNeeded(db, instanceId, leavingUserId) {
+  const instance = await db.getConnectInstanceById(instanceId);
+  if (!instance || !isConnectHost(instance, leavingUserId)) {
+    return { transferred: false, deleted: false };
+  }
+  const leavingId = Number(leavingUserId);
+  let nextHost = null;
+  for (let offset = 0; nextHost == null; offset += 200) {
+    const page = typeof db.listConnectParticipants === 'function'
+      ? await db.listConnectParticipants(instanceId, { limit: 200, offset })
+      : [];
+    if (!page || page.length === 0) break;
+    nextHost = page.find((participant) => {
+      const participantId = Number(participant.userId ?? participant.user_id);
+      return participantId !== leavingId && (participant.role || '') !== 'invited';
+    }) || null;
+    if (page.length < 200) break;
+  }
+  if (!nextHost) {
+    await db.deleteConnectInstance(instanceId);
+    return { transferred: false, deleted: true };
+  }
+  const nextHostId = Number(nextHost.userId ?? nextHost.user_id);
+  await db.updateConnectInstance(instanceId, { hostId: nextHostId });
+  if (typeof db.createConnectParticipant === 'function') {
+    await db.createConnectParticipant({
+      instanceId,
+      userId: nextHostId,
+      role: 'host',
+      joinedAt: nextHost.joinedAt ?? nextHost.joined_at,
+    });
+  }
+  return { transferred: true, deleted: false, hostId: nextHostId };
+}
+
 module.exports = {
   CONNECT_TYPES,
   CONNECT_PARTICIPANT_ROLES,
@@ -172,4 +209,5 @@ module.exports = {
   requireConnectHost,
   assertCanJoinConnectInstance,
   canJoinConnectInstance,
+  transferConnectHostIfNeeded,
 };

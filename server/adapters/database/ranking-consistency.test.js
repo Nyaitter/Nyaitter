@@ -73,7 +73,7 @@ function d1Binding(sqlite) {
 async function buildWorker() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
-    CREATE TABLE users (id INTEGER PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow INTEGER DEFAULT 0, auth_provider TEXT);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow INTEGER DEFAULT 0, auth_provider TEXT, freeze TEXT);
     CREATE TABLE follows (follower_id INTEGER, following_id INTEGER);
     CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, group_id TEXT, like_count INTEGER NOT NULL DEFAULT 0, star_count INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE likes (user_id INTEGER, post_id INTEGER);

@@ -71,7 +71,7 @@ test('投票実行は票を全件取得せず集計で返す', async () => {
   assert.equal(result.total_votes, 3);
   assert.equal(result.options[0].votes_count, 2);
   assert.deepEqual(result.my_votes, [1]);
-  assert.deepEqual(result.other_votes, [{ text: 'x', userId: '5' }]);
+  assert.deepEqual(result.other_votes, [{ text: 'x' }]);
   assert.ok(!calls.some((sql) => sql.includes('SELECT * FROM poll_votes')), calls.join('\n'));
 });
 

@@ -225,6 +225,13 @@ router.put({
 		if (!isDirectUploadKey(uploadId, uploadUser.id)) {
 			return res.status(403).json({ error: 'You can only upload to your own attachments' });
 		}
+		const db = req.app.locals.dbAdapter;
+		if (typeof db?.findAttachmentReferences === 'function') {
+			const references = await db.findAttachmentReferences(uploadId, { includePosts: true, includeDms: true, includeGroups: false });
+			if (references && ((references.posts || []).length > 0 || (references.groupDms || []).length > 0)) {
+				return res.status(409).json({ error: '使用中のファイルは上書きできません' });
+			}
+		}
 		if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
 			return res.status(400).json({ error: 'File body is required' });
 		}
@@ -560,6 +567,15 @@ router.delete({
 				return res.status(400).json({
 					error: `A maximum of ${config.limits.fileDeleteBatchSize} files can be deleted per request`,
 				});
+			}
+		}
+		const db = req.app.locals.dbAdapter;
+		if (typeof db?.findAttachmentReferences === 'function') {
+			for (const fileId of uniqueFileIds) {
+				const references = await db.findAttachmentReferences(fileId, { includePosts: true, includeDms: true, includeGroups: true });
+				if (references && ((references.posts || []).length > 0 || (references.groupDms || []).length > 0 || (references.groups || []).length > 0)) {
+					return res.status(409).json({ error: '使用中のファイルは削除できません' });
+				}
 			}
 		}
 		if (typeof storage.deleteMany === 'function') {
