@@ -331,15 +331,9 @@ async function getDiscoverableModePage(
 }
 
 async function getThreadReplyPostIds(db, postId, limit, offset) {
-	if (typeof db.getThreadReplyPostIds === 'function') {
-		try {
-			return await db.getThreadReplyPostIds(postId, limit, offset);
-		} catch (error) {
-			// ネスト返信の取得に失敗したら、直下返信の取得へ後退する。
-			console.warn('[posts] nested reply query fallback:', error.message);
-		}
-	}
-	return db.getReplyPostIds(postId, limit, offset);
+	return typeof db.getThreadReplyPostIds === 'function'
+		? db.getThreadReplyPostIds(postId, limit, offset)
+		: db.getReplyPostIds(postId, limit, offset);
 }
 
 const REPLY_PAGE_CURSOR_PREFIX = 'prep1.';

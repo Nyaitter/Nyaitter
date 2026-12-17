@@ -5,6 +5,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const express = require('express');
+const DatabaseAdapter = require('../adapters/database/DatabaseAdapter');
+const D1Adapter = require('../adapters/database/d1/D1Adapter');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
 const postsRouter = require('./posts');
@@ -238,6 +240,67 @@ test('投稿ID列が bigint でも、4段の鎖とその先の分岐を先頭か
   assert.equal(rootPage.has_more, false);
   assert.deepEqual(edges(rootPage), [[c.id, b.id], ...edges(childPage)]);
   assert.deepEqual(spineStarts, [e.id]);
+});
+
+test('スレッド走査エラーを直下返信だけの正常完了として返さない', async (t) => {
+  const { db, root } = await setupThread({ directCount: 1 });
+  db.getThreadReplyPostIds = async () => { throw new Error('Nested query unavailable'); };
+  const getDirect = db.getReplyPostIds.bind(db);
+  let recursiveFallbacks = 0;
+  db.getReplyPostIds = (id, limit, offset, options) => {
+    if (options == null) recursiveFallbacks += 1;
+    return getDirect(id, limit, offset, options);
+  };
+
+  const server = await startApp(db);
+  t.after(() => server.close());
+  const failed = await get(server, `/posts/${root.id}/thread?order=related`, 500);
+  assert.deepEqual(failed, { error: '投稿スレッドの取得に失敗しました' });
+  assert.equal(recursiveFallbacks, 0);
+});
+
+test('スレッド走査を実装しないアダプタは直下返信を返せる', async (t) => {
+  const { db, root, direct } = await setupThread({ directCount: 1 });
+  const server = await startApp(db);
+  t.after(() => server.close());
+  for (const capability of [undefined, DatabaseAdapter.prototype.getThreadReplyPostIds]) {
+    db.getThreadReplyPostIds = capability;
+    const page = await get(server, `/posts/${root.id}/thread`);
+    assert.deepEqual(page.replies.map(({ id }) => id), [direct[0].id]);
+  }
+});
+
+test('D1 は現行 Worker のツリーを使い、旧 Worker の経路404だけ直下へ切り替える', async () => {
+  const calls = [];
+  let threadStatus = 200;
+  let threadBody = { ids: [2, 3], has_more: false };
+  const db = new D1Adapter({
+    workerUrl: 'https://worker.test',
+    authToken: 'fixture',
+    retryAttempts: 0,
+    fetch: async (url) => {
+      const path = new URL(url).pathname;
+      calls.push(path);
+      if (path.endsWith('/thread-reply-ids')) {
+        return Response.json(threadBody, { status: threadStatus });
+      }
+      assert.equal(path, '/posts/1/reply-ids');
+      return Response.json({ ids: [2], has_more: false });
+    },
+  });
+
+  assert.deepEqual(await db.getThreadReplyPostIds(1), { ids: [2, 3], has_more: false });
+  assert.deepEqual(calls.splice(0), ['/posts/1/thread-reply-ids']);
+  threadStatus = 404;
+  assert.deepEqual(await db.getThreadReplyPostIds(1), { ids: [2], has_more: false });
+  assert.deepEqual(calls.splice(0), ['/posts/1/thread-reply-ids', '/posts/1/reply-ids']);
+  threadStatus = 500;
+  await assert.rejects(db.getThreadReplyPostIds(1), { status: 500 });
+  assert.deepEqual(calls.splice(0), ['/posts/1/thread-reply-ids']);
+  threadStatus = 200;
+  threadBody = {};
+  await assert.rejects(db.getThreadReplyPostIds(1), /Invalid D1 thread reply page/);
+  assert.deepEqual(calls, ['/posts/1/thread-reply-ids']);
 });
 
 test('related はカーソルで全ページに欠け・重複なく到達できる', async (t) => {

@@ -2744,9 +2744,19 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
-		return this._read(this._query(`/posts/${requireId(parentPostId, 'parentPostId', 1)}/thread-reply-ids`, {
-			limit: this._limit(limit, 50, 500), offset: this._offset(offset),
-		}), { cacheSeconds: 0 });
+		try {
+			const page = await this._read(this._query(`/posts/${requireId(parentPostId, 'parentPostId', 1)}/thread-reply-ids`, {
+				limit: this._limit(limit, 50, 500), offset: this._offset(offset),
+			}), { cacheSeconds: 0 });
+			if (!Array.isArray(page?.ids) || typeof page?.has_more !== 'boolean') {
+				throw new Error('Invalid D1 thread reply page');
+			}
+			return page;
+		} catch (error) {
+			// 現行 Worker は空のスレッドにも 200 を返す。404 は経路を持たない旧版との互換用。
+			if (error?.status !== 404) throw error;
+			return this.getReplyPostIds(parentPostId, limit, offset);
+		}
 	}
 
 	async getPostDetail(id, currentUserId = null) {
