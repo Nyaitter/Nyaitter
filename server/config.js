@@ -426,6 +426,10 @@ const config = {
     maintenanceMode: envBoolean('NYAITTER_MAINTENANCE_MODE', get('server.maintenanceMode', false)),
   },
 
+  badges: {
+    nyaxUserEnabled: envBoolean('NYAITTER_NYAX_USER_BADGE_ENABLED', get('badges.nyaxUserEnabled', false)),
+  },
+
   userFiles: {
     // 未指定時はAPIエンドポイント配下で配信する。空文字の明示指定だけが配信無効化を表す。
     endpoint: normalizeUserFilesEndpoint(
@@ -1279,6 +1283,7 @@ const config = {
 	        ).trim() || 'common',
 	      },
 	      github: {
+	        contributorBadge: envBoolean('NYAITTER_CONTRIBUTOR_BADGE_ENABLED', get('auth.methods.github.contributorBadge', true)),
 	        enabled: envBoolean(
 	          'AUTH_METHOD_GITHUB_ENABLED',
 	          envBoolean('AUTH_GITHUB_ENABLED', get('auth.methods.github.enabled', false)),

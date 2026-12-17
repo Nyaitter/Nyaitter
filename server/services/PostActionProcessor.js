@@ -11,7 +11,6 @@ const {
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const {
-  isOwnedAttachmentKey,
   normalizeContentType,
 } = require('../adapters/storage/safeStoragePath');
 const {
@@ -100,64 +99,6 @@ function pruneIdempotencyCache(now = Date.now()) {
 
 const idempotencyPruner = setInterval(pruneIdempotencyCache, 30000);
 idempotencyPruner.unref();
-
-function getAttachmentStorageKeys(attachments) {
-  let parsed = attachments;
-  if (typeof parsed === 'string') {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch (_) {
-      parsed = null;
-    }
-  }
-  if (!Array.isArray(parsed)) return [];
-  return [...new Set(parsed
-    .map((attachment) => attachment && (attachment.key || null))
-    .filter((key) => typeof key === 'string' && key.length > 0))];
-}
-
-async function deleteStoredAttachments(storage, attachments, context, authorId) {
-  const keys = getAttachmentStorageKeys(attachments)
-    .filter((key) => isOwnedAttachmentKey(key, authorId));
-  if (keys.length === 0 || !storage) return;
-  try {
-    if (typeof storage.deleteMany === 'function') {
-      await storage.deleteMany(keys);
-    } else if (typeof storage.delete === 'function') {
-      await Promise.all(keys.map((key) => storage.delete(key)));
-    }
-  } catch (error) {
-    console.warn(
-      `[post-actions] Failed to delete ${keys.length} attachment(s) during ${context}:`,
-      error.message,
-    );
-  }
-}
-
-// 編集で外れた添付のうち、他の投稿から参照されていないものだけ実体を消す。
-// 参照確認が取れない場合は消さずに残す。
-async function deleteRemovedAttachments(context, previousAttachmentKeys, nextAttachments, authorId) {
-  const nextKeys = new Set(getAttachmentStorageKeys(nextAttachments));
-  const removedKeys = (Array.isArray(previousAttachmentKeys) ? previousAttachmentKeys : [])
-    .filter((key) => !nextKeys.has(key));
-  if (removedKeys.length === 0 || !context.storage) return;
-  if (typeof context.db?.getAccountAttachmentKeys !== 'function') return;
-  let remainingKeys;
-  try {
-    remainingKeys = new Set(await context.db.getAccountAttachmentKeys(authorId));
-  } catch (error) {
-    console.warn('[post-actions] Failed to check attachment references during post edit:', error.message);
-    return;
-  }
-  const orphanKeys = removedKeys.filter((key) => !remainingKeys.has(key));
-  if (orphanKeys.length === 0) return;
-  await deleteStoredAttachments(
-    context.storage,
-    orphanKeys.map((key) => ({ key })),
-    'post edit',
-    authorId,
-  );
-}
 
 async function notifyPostAction(context, { userId, type, fromUserId, postId }) {
   if (Number(userId) === Number(fromUserId)) return;
@@ -743,17 +684,21 @@ async function processCreatePostAction(context, payload) {
   }
 
   if (groupAnnouncement && group) {
-    notificationTasks.push(notifyGroupAnnouncement(context, group, post, groupMemberIds));
+    // 全メンバー ID を渡すと1回の通知作成に全員分が入るため、渡さず
+    // ページ単位で処理する。宛先チェック用の集合は上で作ったものを使う。
+    notificationTasks.push(notifyGroupAnnouncement(context, group, post));
   }
 
   // 購読者通知
   if (!replyTo && !isSimpleRepost && typeof context.db.getUserPostSubscribers === 'function') {
     try {
-      const subscribers = await context.db.getUserPostSubscribers(userId);
+      const hasHeading = /(?:^|\n)#{1,6}\s+\S/.test(content);
+      const hasMedia = Array.isArray(processedAttachments) && processedAttachments.length > 0;
+      const wantedModes = ['all'];
+      if (hasHeading) wantedModes.push('important');
+      if (hasMedia) wantedModes.push('media');
+      const subscribers = await context.db.getUserPostSubscribers(userId, { modes: wantedModes });
       if (Array.isArray(subscribers) && subscribers.length > 0) {
-        const hasHeading = /(?:^|\n)#{1,6}\s+\S/.test(content);
-        const hasMedia = Array.isArray(processedAttachments) && processedAttachments.length > 0;
-
         for (const sub of subscribers) {
           const subId = Number(sub?.userId ?? sub?.user_id ?? sub?.id);
           const mode = sub?.mode;
@@ -831,6 +776,7 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   }
   const notesToDelete=await context.db.listNotesByPost(postId);
 
+  context.db.attachmentCleanup?.useStorage?.(context.storage);
   const success = admin
     ? await require('./ModLogService').operation(context.db, 'admin', userId, 'delete_post', 'post', postId, () => context.db.adminDeletePost(postId), 'failure')
     : await context.db.deletePost(postId, effectiveOwnerId);
@@ -847,12 +793,6 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
     console.warn('[post-actions] post subscription revalidation failed:', error.message);
   }
   await syncParentPostMetrics(context, postToDelete);
-  await deleteStoredAttachments(
-    context.storage,
-    postToDelete.attachments,
-    admin ? 'admin post deletion' : 'post deletion',
-    postToDelete.userId ?? postToDelete.user_id,
-  );
 }
 
 async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl }) {
@@ -967,9 +907,7 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     updatePayload.replyControl = replyControl;
   }
 
-  // 更新は保存中の行を直接書き換える場合があるため、編集前の添付キーは
-  // ここで控えておく。
-  const previousAttachmentKeys = getAttachmentStorageKeys(post.attachments);
+  context.db.attachmentCleanup?.useStorage?.(context.storage);
   let updated;
   try {
     updated = await context.db.updatePost(postId, updatePayload);
@@ -977,8 +915,6 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     await postService.deleteUploadedKeys(uploadedAttachmentKeys);
     throw error;
   }
-  // 編集で外れた添付は、他投稿からの参照が無いものだけ実体も消す。
-  await deleteRemovedAttachments(context, previousAttachmentKeys, finalAttachments, userId);
   if (keywordsDeferred) enqueueKeywordBackfill(context, postId);
   await require('./ReputationService').syncPostTrust(context.db,postId);
   invalidateImmutablePostCache(postId);

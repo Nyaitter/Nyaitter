@@ -116,6 +116,25 @@ function parseBulkPostIds(req, res) {
 	return postIds;
 }
 
+const hashtagSearchCaches = new WeakMap();
+const HASHTAG_SEARCH_MAX_ENTRIES = 500;
+
+// ハッシュタグ検索はトレンドタグと同じ短時間キャッシュで包む。
+// 結果は閲覧者のブロック関係で変わるため、鍵に閲覧者を含める。
+function getCachedHashtagSearch(db, query, limit, viewerId) {
+	let cache = hashtagSearchCaches.get(db);
+	if (!cache) {
+		cache = new RefreshAheadCache({
+			freshMs: TRENDING_FRESH_MS,
+			staleMs: TRENDING_STALE_MS,
+			maxEntries: HASHTAG_SEARCH_MAX_ENTRIES,
+		});
+		hashtagSearchCaches.set(db, cache);
+	}
+	const viewerKey = viewerId != null ? String(viewerId) : 'guest';
+	return cache.get(`hashtag-search:${viewerKey}:${limit}:${query}`, () => db.searchHashtags(query, limit, viewerId ?? null));
+}
+
 const trendingHashtagsCaches = new WeakMap();
 
 function getCachedTrendingHashtags(db, limit, type) {
@@ -331,15 +350,9 @@ async function getDiscoverableModePage(
 }
 
 async function getThreadReplyPostIds(db, postId, limit, offset) {
-	if (typeof db.getThreadReplyPostIds === 'function') {
-		try {
-			return await db.getThreadReplyPostIds(postId, limit, offset);
-		} catch (error) {
-			// ネスト返信の取得に失敗したら、直下返信の取得へ後退する。
-			console.warn('[posts] nested reply query fallback:', error.message);
-		}
-	}
-	return db.getReplyPostIds(postId, limit, offset);
+	return typeof db.getThreadReplyPostIds === 'function'
+		? db.getThreadReplyPostIds(postId, limit, offset)
+		: db.getReplyPostIds(postId, limit, offset);
 }
 
 const REPLY_PAGE_CURSOR_PREFIX = 'prep1.';
@@ -906,18 +919,18 @@ router.get({
 			order: ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest',
 		});
 
-		let enriched = await serializePostsBatch(
+		// since_id の絞りは直列化の前に行う。/page 経路と同じ形。
+		const sinceFilteredPosts = rawSinceId != null
+			? discoveredPosts.filter((post) => Number(post?.id) > rawSinceId)
+			: discoveredPosts;
+		const enriched = await serializePostsBatch(
 			db,
-			discoveredPosts,
+			sinceFilteredPosts,
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
 			visibilityContext,
 		);
-
-		if (rawSinceId != null) {
-			enriched = enriched.filter((p) => Number(p.id) > rawSinceId);
-		}
 
 		if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
@@ -1222,7 +1235,7 @@ router.get({
 				const subType = ['all', 'posts_only', 'replies_only'].includes(req.query.sub_type)
 					? req.query.sub_type
 					: 'all';
-				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor });
+				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor, viewerId: currentUserId });
 				const pinId = safeParsePostId(req.query.pin_id);
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
@@ -1346,6 +1359,7 @@ router.get({
 					icon_data: user.icon_data || null,
 					admin: !!user.admin,
 					verify: !!user.verify,
+					badges: user.badges || [],
 					group_badges: user.group_badges || [],
 					post_group_badges: user.post_group_badges || postGroupBadges(user),
 					display_ranks: user.display_ranks || null,
@@ -1460,7 +1474,7 @@ router.get({
 	}
 
 	try {
-		const hashtags = await db.searchHashtags(query, limit, req.user?.id ?? null);
+		const hashtags = await getCachedHashtagSearch(db, query, limit, req.user?.id ?? null);
 		res.json({ hashtags });
 	} catch (err) {
 		console.error('[posts] hashtags-search error:', err);
@@ -1629,7 +1643,7 @@ router.get({
 					knownViewer,
 					limit: listLimit,
 					fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
-						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder }),
+						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder, viewerId: currentUserId }),
 				})
 				: Promise.resolve(null);
 			const [replyPage, listPage] = await Promise.all([
@@ -1888,6 +1902,10 @@ router.get({
 				return res.send(html);
 			} else if (req.accepts(['html', 'json']) === 'html') {
 				// Human visitor in web browser: HTTP 302 redirect directly to SPA post hash
+				// クローラー向けと同じく、見られない投稿は秘匿する。
+				if (!(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
+					return res.status(404).json({ error: 'Post not found' });
+				}
 				return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
 			}
 		}
@@ -1950,7 +1968,7 @@ router.get({
 			startSkipInWindow: useResume ? resumed.skipInWindow : 0,
 			skipRemaining: useResume ? resumed.skipRemaining : offset,
 			fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
-				db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order }),
+				db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order, viewerId: currentUserId }),
 		});
 		const root = await rootPromise;
 		if (!root) {
@@ -2256,7 +2274,7 @@ router.delete({
 		const actionId = queue.enqueue('delete', () => processDeletePostAction(
 			context,
 			{ postId, userId },
-		), req.trustPolicy);
+		), req.trustPolicy, { postId });
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
 		return res.status(error.statusCode || 503).json({ error: error.message });
@@ -2287,7 +2305,7 @@ router.delete({
 		const actionId = queue.enqueue('admin-delete', () => processDeletePostAction(
 			context,
 			{ postId, userId, admin: true },
-		), req.trustPolicy);
+		), req.trustPolicy, { postId });
 
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
@@ -2390,7 +2408,7 @@ router.get({
 			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
 			// シリアライズまで走る。
 			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit - collected.length);
-			const chunk = await db.getQuotesOfPost(postId, want, sourceOffset);
+			const chunk = await db.getQuotesOfPost(postId, want, sourceOffset, { viewerId: currentUserId });
 			const chunkPosts = Array.isArray(chunk) ? chunk : [];
 			sourceOffset += chunkPosts.length;
 			if (chunkPosts.length < want) sourceDone = true;
@@ -2445,7 +2463,7 @@ router.get({
 		while (collected.length < limit && !sourceDone) {
 			if (scanned >= MAX_SCAN) break;
 			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit - collected.length);
-			const chunk = await db.getRepostsOfPost(postId, want, sourceOffset);
+			const chunk = await db.getRepostsOfPost(postId, want, sourceOffset, { viewerId: currentUserId });
 			const rows = Array.isArray(chunk) ? chunk : [];
 			sourceOffset += rows.length;
 			if (rows.length < want) sourceDone = true;

@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { readResponseJson } = require('../utils/boundedResponse');
 const SessionManager = require('../services/auth/SessionManager');
+const { describeLinkRequest, initiateRequestedLink } = require('../services/auth/ExtensionLinkRequests');
 const BotTokenManager = require('../services/auth/BotTokenManager');
 const {
   getCookieValue,
@@ -15,6 +16,7 @@ const { requireAuth, requireAuthAllowFrozen, optionalAuth } = require('../middle
 const config = require('../config');
 const { isWithinRange } = require('../utils/settingFormats');
 const { serializeUser } = require('../utils/serialize');
+const { checkOwnTenureNotification } = require('../utils/rewardBadgeNotification');
 const { getClientIp } = require('../utils/clientIp');
 const { requireAppScope } = require('../utils/appScope');
 const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
@@ -41,6 +43,8 @@ const {
   isUnknownLoginProtectionEnabled,
 } = require('../services/auth/LoginSecurityService');
 const AuthService = require('../services/auth/AuthService');
+const { createContributorBadgeService } = require('../services/ContributorBadgeService');
+const { invalidateUserBriefCache } = require('../utils/serialize');
 const {
   generateDeviceLoginCode,
   hashDeviceLoginCode,
@@ -62,6 +66,40 @@ const router = api.createRouter({
 	description: "認証・セッション・ログインセキュリティ API",
 });
 const authService = new AuthService({ registry: authProviderRegistry, config });
+const contributor = createContributorBadgeService({ config });
+
+function githubPurpose(req, provider) {
+  if (provider !== 'github') return undefined;
+  const value = req.body?.purpose;
+  if (value == null || value === 'application') return 'application';
+  if (value === 'login') return 'login';
+  throw Object.assign(new Error('GitHub の連携用途が無効です。'), { status: 400 });
+}
+
+function githubLinkBinding(req, provider) {
+  if (provider !== 'github') return undefined;
+  if (!req.user.sessionTokenHash) throw Object.assign(new Error('ログイン済み端末で再試行してください。'), { status: 403 });
+  // バッジ・旧クライアントのフローは互換を保ち、ログイン設定は用途まで state に結び付ける。
+  const suffix = githubPurpose(req, provider) === 'login' ? ':login' : '';
+  return `${req.user.id}:${req.user.sessionTokenHash}${suffix}`;
+}
+
+async function contributorStatus(req, res, refresh = false) {
+  res.set('Cache-Control', 'no-store, private');
+  if (isImposterRequest(req)) return res.status(403).json({ error: 'インポスターアカウントでは利用できません。' });
+  try {
+    return res.json(await contributor.getStatus(getDbAdapter(req), req.user.id, { refresh, manual: refresh }));
+  } catch (error) {
+    return sendAuthError(res, error, 'GitHub の貢献状況を取得できませんでした。');
+  }
+}
+
+router.get({
+  path: '/contributor-badge', summary: '自分の Contributor バッジの状態', auth: 'required',
+}, requireAuth, requireInteractiveSession, (req, res) => contributorStatus(req, res));
+router.post({
+  path: '/contributor-badge/refresh', summary: 'GitHub の貢献状況を再確認', auth: 'required',
+}, requireAuth, requireInteractiveSession, (req, res) => contributorStatus(req, res, true));
 
 function getDbAdapter(req) {
   return req.app.locals.dbAdapter;
@@ -438,12 +476,25 @@ router.get({
   }
   const db = getDbAdapter(req);
   try {
-    const providers = await authService.getLinkedProviders(req.user.id, db);
+    const providers = await authService.getLinkedProviders(req.user.id, db, req);
     res.json({
       linked_providers: providers,
     });
   } catch (error) {
     sendAuthError(res, error, '連携済み認証方式の取得に失敗しました。');
+  }
+});
+
+router.get({
+  path: '/link-requests/:requestId',
+  summary: 'ログイン方法の追加依頼を確認',
+  auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    return res.json(await describeLinkRequest(req, req.params.requestId));
+  } catch (error) {
+    return sendAuthError(res, error, '連携リクエストを確認できません。');
   }
 });
 
@@ -461,10 +512,14 @@ router.post({
   }
   const provider = String(req.params.provider || '').toLowerCase();
   try {
-    const data = await authService.initiate(provider, req, req.body, {
+    const initiate = payload => authService.initiate(provider, req, payload, {
       config,
+      oauthLinkBinding: githubLinkBinding(req, provider),
+      githubPurpose: githubPurpose(req, provider),
       verifyTurnstile: verifyTurnstileToken,
     });
+    const data = Object.hasOwn(req.body || {}, 'extension_request_id')
+      ? await initiateRequestedLink(req, provider, initiate) : await initiate(req.body);
     res.json(data);
   } catch (error) {
     sendAuthError(res, error, '認証の開始に失敗しました。');
@@ -489,8 +544,15 @@ router.post({
     const result = await authService.linkProvider(provider, req.user.id, req, req.body, {
       config,
       db,
+      oauthLinkBinding: githubLinkBinding(req, provider),
+      githubPurpose: githubPurpose(req, provider),
       verifyTurnstile: verifyTurnstileToken,
     });
+    if (provider === 'github') {
+      invalidateUserBriefCache(req.user.id);
+      contributor.getStatus(db, req.user.id, { refresh: true }).catch(error =>
+        console.warn('[contributor-badge] Could not check new link:', error.name));
+    }
     res.json({
       success: true,
       message: '認証方法の紐づけが完了しました。',
@@ -517,7 +579,8 @@ router.delete({
   const providerUserId = req.body?.provider_user_id || req.query?.provider_user_id || null;
   const db = getDbAdapter(req);
   try {
-    await authService.unlinkProvider(provider, req.user.id, db, providerUserId);
+    await authService.unlinkProvider(provider, req.user.id, db, providerUserId, req, { githubPurpose: githubPurpose(req, provider) });
+    if (provider === 'github') invalidateUserBriefCache(req.user.id);
     res.json({
       success: true,
       message: '認証方法の連携を解除しました。',
@@ -652,6 +715,9 @@ router.get({
   // 最小情報だけなので、そのままシリアライズするとプロフィールと設定が欠落する。
   const user = req.user?.visibilityUser || await db.getUserById(req.user.id);
   if (!user) return res.status(401).json({ error: 'Authentication required' });
+  if (req.user.tokenType === 'session') {
+    await checkOwnTenureNotification(db, user).catch(err => console.error('[notifications] badge check failed:', err.message));
+  }
 
   // 設定・リアクション・プロフィールを含む本人専用の状態は、ETagの304や
   // ブラウザキャッシュから古い値を再利用させない。
@@ -1936,3 +2002,5 @@ router.delete({
 });
 
 module.exports = router;
+
+module.exports.contributorBadgeService = contributor;

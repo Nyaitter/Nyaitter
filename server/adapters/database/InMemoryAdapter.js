@@ -1,8 +1,13 @@
+const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
+const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
+const { FIRST_POST, awardPublishedPost, DEFAULT_REWARD_SUMMARY } = require('../../utils/accountBadges');
+const { rewardBadgeNotification } = require('../../utils/rewardBadgeNotification');
 const DatabaseAdapter = require('./DatabaseAdapter');
 const { formatFollowPage } = require('./followPage');
 const config = require('../../config');
 const crypto = require('crypto');
+const MemoryAttachmentCleanup = require('./MemoryAttachmentCleanup');
 const {
 	formatNyaitterId,
 } = require('../../utils/nyaitterAddress');
@@ -54,6 +59,79 @@ function pageHubRecords(records, filters = {}) {
 
 class InMemoryAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
+	async findOperatorRewardBadges(query) {
+		return [...(this.extensionBadges || [])]
+			.filter(([id, badge]) => id === query || badge.name === query)
+			.sort(([a], [b]) => Number(b === query) - Number(a === query))
+			.slice(0, 2).map(([id, { name, summary, flavor }]) => ({ id, name, summary, flavor }));
+	}
+
+	async applyOperatorRewardBadge({ id, userId, badgeId, operation, actor, award, expected, createdAt }) {
+		const user = this.users.get(userId);
+		const rewards = user?.reward_badges || [];
+		if (!user || user.account_operation || JSON.stringify(rewards) !== JSON.stringify(expected)
+			|| String(user.created_at ?? user.createdAt ?? null) !== String(createdAt)) return false;
+		user.reward_badges = rewards.filter(b => b !== badgeId && b?.id !== badgeId && b?.revoked_reward !== badgeId);
+		if (operation === 'revoke') user.reward_badges.push({ revoked_reward: badgeId });
+		else if (award) user.reward_badges.push(award);
+		this.operatorRewardBadgeActions ??= [];
+		this.operatorRewardBadgeActions.push({ id, userId, badgeId, operation, actor, createdAt: new Date() });
+		if (award) await this.createNotification(rewardBadgeNotification(userId, { id: badgeId, name:
+			badgeId === FIRST_POST.id ? FIRST_POST.title : badgeId === NYAX_USER_BADGE.id ? NYAX_USER_BADGE.title : award.name,
+		}));
+		return true;
+	}
+
+	async createExtensionBadge({ id, name, keyId, summary = DEFAULT_REWARD_SUMMARY, flavor = null }) {
+		this.extensionBadges ??= new Map();
+		const existing = this.extensionBadges.get(id);
+		if (existing && (existing.name !== name || existing.summary !== summary || existing.flavor !== flavor)) return null;
+		if (!existing) this.extensionBadges.set(id, { name, summary, flavor, createdBy: keyId, createdAt: new Date() });
+		return { id, name, summary, flavor };
+	}
+
+	async grantExtensionBadge({ id, userId, keyId }) {
+		const badge = this.extensionBadges?.get(id);
+		const user = this.users.get(userId);
+		if (!badge || !user || user.account_operation || isRewardRevoked(user, id)) return false;
+		user.reward_badges ??= [];
+		if (!user.reward_badges.some(b => b?.id === id)) {
+			this.extensionBadgeGrants ??= [];
+			this.extensionBadgeGrants.push({ id, userId, grantedBy: keyId, grantedAt: new Date() });
+			user.reward_badges.push({
+				id, type: 'reward', name: badge.name, summary: badge.summary, ...(badge.flavor ? { flavor: badge.flavor } : {}),
+			});
+			await this.createNotification(rewardBadgeNotification(userId, { id, name: badge.name }));
+		}
+		return true;
+	}
+
+	async createExtensionLinkRequest(row) {
+		this.extensionLinkRequests ??= new Map();
+		this.extensionLinkRequests.set(row.id, { ...row, created_at: new Date() });
+	}
+
+	_pendingExtensionLink(id, userId) {
+		const row = this.extensionLinkRequests?.get(id);
+		return row?.user_id === userId && !row.consumed_at && Date.parse(row.expires_at) > Date.now() ? row : null;
+	}
+
+	async getExtensionLinkRequest(id, userId) {
+		return this._pendingExtensionLink(id, userId);
+	}
+
+	async consumeExtensionLinkRequest(id, userId) {
+		const row = this._pendingExtensionLink(id, userId);
+		if (!row) return false;
+		row.consumed_at = new Date();
+		return true;
+	}
+
+	async releaseExtensionLinkRequest(id, userId) {
+		const row = this.extensionLinkRequests?.get(id);
+		if (row?.user_id === userId) row.consumed_at = null;
+	}
+
 	async createModLog(input) {
 		const m = require('./modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		(this.modLogs ||= []);
@@ -86,12 +164,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return (this.hubEmojiSets || []).filter((entry) => wanted.has(entry.id)).map((record) => structuredClone(record));
 	}
 	async createHubEmojiSet(record) {
+		this.attachmentCleanup.check(record);
 		(this.hubEmojiSets ||= []);
 		if (this.hubEmojiSets.some((entry) => entry.id === record.id)) throw new Error('Hub emoji set ID conflict');
 		this.hubEmojiSets.push(structuredClone(record));
 		return structuredClone(record);
 	}
 	async updateHubEmojiSet(record) {
+		this.attachmentCleanup.check(record);
 		const index = (this.hubEmojiSets || []).findIndex((entry) => entry.id === record.id);
 		if (index < 0) return null;
 		this.hubEmojiSets[index] = structuredClone(record);
@@ -206,6 +286,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 	constructor() {
 		super();
+		this.rewardBadgeNotificationEpoch = new Date();
+		this.rewardTenureNotifications = new Map();
+		this.attachmentCleanup = new MemoryAttachmentCleanup(this);
 		this.users = new Map(); // id -> user
 		this.retiredUserIds = new Set();
 		this.postAgeEstimates = new Map(); // postId -> { post_id, user_id, band, created_at }
@@ -1385,6 +1468,48 @@ class InMemoryAdapter extends DatabaseAdapter {
 			: null;
 	}
 
+	_getGithubContributorChecks() {
+		if (!this.githubContributorChecks) this.githubContributorChecks = new Map();
+		return this.githubContributorChecks;
+	}
+
+	async getGithubContributorFlags(userIds, cutoff) {
+		const list = await Promise.all(userIds.map(async id =>
+			(await this.getGithubContributorLinks(id)).some(row => row.eligible === true && row.checkedAt > cutoff) ? Number(id) : null));
+		return list.filter(id => id != null);
+	}
+
+	async getGithubContributorLinks(userId) {
+		const records = await this.getUserAuthProviders(userId);
+		const checks = this._getGithubContributorChecks();
+		return records.filter(record => record.provider === 'github' && record.id && record.providerProfile?.githubApplication !== false)
+			.map(record => ({ actorId: String(record.providerUserId), ...checks.get(String(record.providerUserId)) }));
+	}
+
+	async getDueGithubContributor(cutoff, now) {
+		let best = null;
+		for (const userId of this.users.keys()) {
+			for (const row of await this.getGithubContributorLinks(userId)) {
+				if (!/^[1-9]\d{0,19}$/.test(row.actorId) || (row.retryAfter || 0) > now || (row.checkedAt || 0) > cutoff) continue;
+				if (!best || (row.checkedAt || 0) < (best.checkedAt || 0)) best = { ...row, userId };
+			}
+		}
+		return best;
+	}
+
+	async claimGithubContributorCheck(actorId, now, cutoff, lease) {
+		const checks = this._getGithubContributorChecks();
+		const existing = checks.get(actorId);
+		if ((existing?.retryAfter || 0) > now || (existing?.checkedAt || 0) > cutoff) return null;
+		checks.set(actorId, { ...existing, retryAfter: lease });
+		return lease;
+	}
+
+	async finishGithubContributorCheck(actorId, lease, eligible, now) {
+		const checks = this._getGithubContributorChecks();
+		if (checks.get(actorId)?.retryAfter === lease) checks.set(actorId, { eligible, checkedAt: now, retryAfter: 0 });
+	}
+
 	async getUserAuthProviders(userId) {
 		const targetId = Number(userId);
 		const user = this.users.get(targetId);
@@ -1656,6 +1781,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createUser(userData) {
+		this.attachmentCleanup.check(userData);
 		const id = this._allocateUserId();
 		const handle = formatNyaitterId(id);
 
@@ -1727,7 +1853,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const results = [];
 
 		for (const user of this.users.values()) {
-			if (excludeSearchExcluded && user.shadow) continue;
+			if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
 			const nyaitterId = formatNyaitterId(
 				user.auth_provider === 'nyaitter' && user.external_id != null
 					? user.external_id
@@ -1790,6 +1916,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const settings = user.settings || {};
 			results.push({
 				id: Number(user.id),
+				lock: Boolean(settings.lock),
 				settings: {
 					presence_status: settings.presence_status,
 					presence_text: settings.presence_text,
@@ -1853,7 +1980,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const excludedId = excludedUserId != null ? Number(excludedUserId) : null;
 		return Array.from(this.users.values())
-			.filter((user) => user && !user.shadow && user.auth_provider !== 'imposter'
+			.filter((user) => user && !user.shadow && !user.freeze && user.auth_provider !== 'imposter'
 				&& (excludedId == null || Number(user.id) !== excludedId))
 			.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0)
 				|| Number(a.id) - Number(b.id))
@@ -2583,6 +2710,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createGroup(groupData) {
+		this.attachmentCleanup.check(groupData);
 		const now = groupData.createdAt || new Date().toISOString();
 		const group = { id: String(groupData.id || Date.now()), ownerId: Number(groupData.ownerId ?? groupData.owner_id), name: String(groupData.name || ''),
 			description: String(groupData.description || ''), iconData: groupData.iconData ?? groupData.icon_data ?? null, headerImage: groupData.headerImage ?? groupData.header_image ?? null,
@@ -2597,6 +2725,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async updateGroup(groupId, fields) {
+		this.attachmentCleanup.check(fields);
 		const group = this.groups.get(String(groupId));
 		if (!group || group.deletedAt) return null;
 		if (fields.name !== undefined) group.name = String(fields.name);
@@ -2740,6 +2869,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					id: String(group.id),
 					name: String(group.name || ''),
 					icon_data: group.iconData || group.icon_data,
+					...(group.description ? { badge_summary: group.description } : {}),
 				}));
 			result.set(userId, activeGroupsWithIcons);
 		}
@@ -2758,6 +2888,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				icon_data: group.iconData ?? group.icon_data ?? null,
 				iconData: group.iconData ?? group.icon_data ?? null,
 				visibility: group.visibility,
+				...((group.visibility === 'open' || group.visibility === 'open_invite') && group.description ? { badge_summary: group.description } : {}),
 			}));
 	}
 
@@ -3038,7 +3169,71 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { ids, has_more: window.length > safeLimit, next_cursor: nextCursor };
 	}
 
-	async getGroupPostIds(groupId, { limit = 30, offset = 0, beforeId = null, authorId = null, subType = 'posts_only', order = 'latest', cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	// 閲覧者に見えない投稿かどうか。JS 側の可視性判定が最終判断として残るため、
+	// ここでは JS が必ず落とすものだけを落とす。
+	// flags: block, locked（相互フォロー・返信先著者・本人は残す。グループ投稿には適用しない）,
+	// scheduled, shadow（フォロー外のみ）, muted, groupMember, excludeViewerPosts
+	_isPostHiddenFromViewerForList(post, viewerId, flags = {}) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer <= 0) return false;
+		const hasFlag = flags.block || flags.locked || flags.scheduled || flags.shadow
+			|| flags.muted || flags.groupMember || flags.excludeViewerPosts;
+		if (!hasFlag) return false;
+		const authorId = Number(post.userId ?? post.user_id);
+		const viewerUser = this.users.get(viewer);
+		const author = this.users.get(authorId);
+		if (flags.excludeViewerPosts && authorId === viewer) return true;
+		if (flags.block && authorId !== viewer) {
+			if (normalizeBlockList(viewerUser?.block, viewerUser?.id).includes(authorId)
+				|| normalizeBlockList(author?.block, author?.id).includes(viewer)) return true;
+		}
+		if (flags.scheduled && (post.scheduledAt ?? post.scheduled_at) && authorId !== viewer) return true;
+		if (flags.shadow && authorId !== viewer && author?.shadow
+			&& !this.follows.has(`${viewer}:${authorId}`)) return true;
+		if (flags.muted && authorId !== viewer) {
+			const mutedIds = this.userMutes.get(viewer);
+			if (mutedIds && mutedIds.has(authorId)) return true;
+		}
+		if (flags.groupMember) {
+			const groupId = post.groupId ?? post.group_id;
+			if (groupId != null
+				&& this.groupMemberships.get(this._groupMemberKey(groupId, viewer))?.status !== 'active') return true;
+		}
+		if (flags.locked) {
+			const groupId = post.groupId ?? post.group_id;
+			if (groupId == null && authorId !== viewer && (post.lock || author?.settings?.lock)) {
+				const mutual = this.follows.has(`${viewer}:${authorId}`)
+					&& this.follows.has(`${authorId}:${viewer}`);
+				if (!mutual) {
+					const replyTo = post.replyTo ?? post.reply_to;
+					if (replyTo == null) return true;
+					const parent = this.posts.get(Number(replyTo));
+					if (Number(parent?.userId ?? parent?.user_id) !== viewer) return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// 閲覧者に見せないリポスターかどうか。経路のリポスター判定と同じ。
+	_isUserHiddenFromViewerForList(user, viewerId) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer <= 0) return false;
+		const userId = Number(user.id);
+		if (userId === viewer) return false;
+		const viewerUser = this.users.get(viewer);
+		if (normalizeBlockList(viewerUser?.block, viewerUser?.id).includes(userId)
+			|| normalizeBlockList(user?.block, user?.id).includes(viewer)) return true;
+		if (user?.settings?.lock) {
+			const mutual = this.follows.has(`${viewer}:${userId}`)
+				&& this.follows.has(`${userId}:${viewer}`);
+			if (!mutual) return true;
+		}
+		if (user?.shadow && !this.follows.has(`${viewer}:${userId}`)) return true;
+		return false;
+	}
+
+	async getGroupPostIds(groupId, { limit = 30, offset = 0, beforeId = null, authorId = null, subType = 'posts_only', order = 'latest', cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null, excludeViewerPosts = false } = {}) {
 		const normalizedAuthorId = authorId == null || authorId === ''
 			? null
 			: (Number.isInteger(Number(authorId)) && Number(authorId) >= 0 ? Number(authorId) : null);
@@ -3055,12 +3250,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 		return this._groupPostResult(sourceIds, limit, offset, beforeId, (post) =>
 			(replyOnly ? post.replyTo != null : post.replyTo == null)
-			&& (normalizedAuthorId == null || Number(post.userId) === normalizedAuthorId), { cursor, cursorCreatedAt, cursorId });
+			&& (normalizedAuthorId == null || Number(post.userId) === normalizedAuthorId)
+			&& !this._isPostHiddenFromViewerForList(post, viewerId,
+				{ block: true, scheduled: true, excludeViewerPosts: Boolean(excludeViewerPosts) }), { cursor, cursorCreatedAt, cursorId });
 	}
 
-	async getGroupAnnouncementPostIds(groupId, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	async getGroupAnnouncementPostIds(groupId, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null } = {}) {
 		const sourceIds = this.groupAnnouncementPostIdsByGroup.get(String(groupId)) || [];
-		return this._groupPostResult(sourceIds, limit, offset, beforeId, (post) => Boolean(post.groupAnnouncement || post.group_announcement), { cursor, cursorCreatedAt, cursorId });
+		return this._groupPostResult(sourceIds, limit, offset, beforeId, (post) => Boolean(post.groupAnnouncement || post.group_announcement)
+			&& !this._isPostHiddenFromViewerForList(post, viewerId, { block: true, scheduled: true }), { cursor, cursorCreatedAt, cursorId });
 	}
 
 	async searchGroupPostIds(userId, query, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, searchFilters = null } = {}) {
@@ -3071,6 +3269,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
 			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
+			!this._isPostHiddenFromViewerForList(post, userId, { block: true, shadow: true, scheduled: true }) &&
 			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		// 他アダプタと同じく新しい順で窓を切る。
 		posts.sort((a, b) => {
@@ -3140,6 +3339,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createSpace(spaceData) {
+		this.attachmentCleanup.check(spaceData);
 		const id = String(spaceData.id || crypto.randomUUID());
 		const now = spaceData.createdAt ? new Date(spaceData.createdAt).toISOString() : new Date().toISOString();
 		const space = {
@@ -3164,6 +3364,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async updateSpace(spaceId, fields) {
+		this.attachmentCleanup.check(fields);
 		const space = this.spaces.get(String(spaceId));
 		if (!space) return null;
 		if (fields.name !== undefined) space.name = String(fields.name).trim();
@@ -3440,6 +3641,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (fields.memory !== undefined) instance.memory = fields.memory ?? null;
 		if (fields.maxParticipants !== undefined || fields.max_participants !== undefined) {
 			instance.maxParticipants = fields.maxParticipants ?? fields.max_participants ?? null;
+		}
+		if (fields.hostId !== undefined || fields.host_id !== undefined) {
+			instance.hostId = Number(fields.hostId ?? fields.host_id);
 		}
 		instance.updatedAt = new Date().toISOString();
 		return this._cloneConnectInstance(instance);
@@ -3780,6 +3984,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createPost(postData) {
+		this.attachmentCleanup.check(postData);
 		const id = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0
 			? Number(postData.id)
 			: this.nextPostId++;
@@ -3847,6 +4052,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			createdAt: now,
 		};
 		this.posts.set(id, post);
+		const reward = awardPublishedPost(this.users.get(Number(post.userId)), post);
+		if (reward) await this.createNotification(rewardBadgeNotification(Number(post.userId), { ...reward, name: reward.title }));
 		this._addPostIndexes(post);
 		if (normalizedRepostTo && !post.scheduledAt) {
 			this._registerRepost(post.userId, normalizedRepostTo, post.createdAt);
@@ -3899,6 +4106,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this._removePostIndexes(post);
 		post.createdAt = post.scheduledAt;
 		post.scheduledAt = null;
+		const reward = awardPublishedPost(this.users.get(Number(post.userId)), post);
+		if (reward) await this.createNotification(rewardBadgeNotification(Number(post.userId), { ...reward, name: reward.title }));
 		this._addPostIndexes(post);
 		// postIdsNewest は createdAt の新しい順。打刻が予約時刻になるため、先頭でなく時刻どおりの位置へ入れ直す。
 		const ids = this.postIdsNewest;
@@ -4201,6 +4410,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const post = this.posts.get(postId);
 		if (!post) return null;
+		this.attachmentCleanup.check(fields);
+		const previous = fields.attachments === undefined ? null : { userId: post.userId, attachments: post.attachments };
 		const previousTags = Array.isArray(post.tags) ? [...post.tags] : [];
 		const previousGenres = normalizePostGenres(post.genres);
 			if (fields.content !== undefined) {
@@ -4244,6 +4455,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this._adjustUserGenreAffinitiesForGenres(post.userId, previousGenres, -1);
 				this._adjustUserGenreAffinitiesForGenres(post.userId, post.genres, 1);
 			}
+			if (previous) await this.attachmentCleanup.release([previous]);
 			return post;
 
 	}
@@ -4294,7 +4506,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 						header_image: author.header_image || null,
 						verify: Boolean(author.verify),
 						admin: Boolean(author.admin),
-						group_badges: Array.isArray(author.group_badges) ? author.group_badges : [],
+						reward_badges: author.reward_badges || [],
 						settings: author.settings || {},
 						block: Array.isArray(author.block) ? author.block : [],
 						created_at: author.created_at,
@@ -4726,6 +4938,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			|| JSON.stringify(dm.member) !== JSON.stringify(expectedState.member)
 			|| JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expectedState.accepted))) return null;
 
+		this.attachmentCleanup.check(updates);
+		const previous = updates.post !== undefined ? dm.post : null;
 		if (updates.title !== undefined) dm.title = updates.title;
 		if (updates.icon_data !== undefined) dm.icon_data = updates.icon_data == null ? null : String(updates.icon_data);
 		if (updates.member !== undefined) {
@@ -4744,6 +4958,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (updates.time !== undefined) dm.time = updates.time;
 
 		if (['title', 'member', 'accepted', 'host_id', 'post', 'time', 'icon_data'].some((key) => updates[key] !== undefined)) dm.state_version = (dm.state_version ?? 0) + 1;
+		if (previous) await this.attachmentCleanup.release(previous.filter((message) => message?.type === 'user'));
 		return this._serializeGroupDm(dm, dm.host_id);
 	}
 
@@ -4786,6 +5001,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return rest;
 		});
 		dm.state_version = (dm.state_version ?? 0) + 1;
+		await this.attachmentCleanup.release([target]);
 		return { success: true };
 	}
 
@@ -4800,6 +5016,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				return { ...this._serializeGroupDm(dm, senderId), idempotencyReplay: structuredClone(previous.message) };
 			}
 		}
+		this.attachmentCleanup.check(message);
 		if (options) {
 			const expected = options.expectedState;
 			if (!expected || !dm.member.map(Number).includes(Number(senderId)) || String(dm.state_version ?? 0) !== String(expected.state_version) || Number(dm.host_id) !== Number(expected.host_id) || JSON.stringify(dm.member) !== JSON.stringify(expected.member) || JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expected.accepted)) return null;
@@ -4876,7 +5093,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		for (const key of this.groupDmSendRequests.keys()) {
 			if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
 		}
-		return this.groupDms.delete(normalizedDmId);
+		this.groupDms.delete(normalizedDmId);
+		await this.attachmentCleanup.release((dm.post || []).filter((message) => message?.type === 'user'));
+		return true;
 	}
 
 	async leaveGroupDm(dmId, userId, expectedState = undefined) {
@@ -4896,6 +5115,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
 			}
 			this.groupDms.delete(Number(dmId));
+			await this.attachmentCleanup.release((dm.post || []).filter((message) => message?.type === 'user'));
 			return true;
 		}
 		if (Number(dm.host_id) === Number(userId)) {
@@ -4908,6 +5128,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					if (JSON.parse(key)[0] === String(dmId)) this.groupDmSendRequests.delete(key);
 				}
 				this.groupDms.delete(Number(dmId));
+				await this.attachmentCleanup.release((dm.post || []).filter((message) => message?.type === 'user'));
 				return true;
 			}
 			dm.host_id = nextHost;
@@ -5336,6 +5557,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		this._removePostFeedbackForPost(postId);
 
+		await this.attachmentCleanup.release([post]);
 		return true;
 	}
 
@@ -5382,8 +5604,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		this._removePostFeedbackForPost(postId);
 
-		// Note: Attachment cleanup should be handled at route level with storageAdapter
-
+		await this.attachmentCleanup.release([post]);
 		return true;
 	}
 
@@ -5475,7 +5696,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	// 反応したユーザーの一覧は、他のアダプタと同じく反応時刻の新しい順で返す。
-	_reactionUserPage(source, postId, limit, offset, timeField) {
+	_reactionUserPage(source, postId, limit, offset, timeField, filterUser = null) {
 		const pIdNum = Number(postId);
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(Number(offset) || 0, 0);
@@ -5485,6 +5706,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (pId !== pIdNum) continue;
 			const user = this.users.get(uId);
 			if (!user) continue;
+			if (filterUser && filterUser(user)) continue;
 			const at = typeof value === 'string' && value ? value : null;
 			entries.push({ user, at });
 		}
@@ -5502,8 +5724,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}));
 	}
 
-	async getRepostsOfPost(postId, limit = 50, offset = 0) {
-		return this._reactionUserPage(this.reposts, postId, limit, offset, 'reposted_at');
+	async getRepostsOfPost(postId, limit = 50, offset = 0, options = {}) {
+		return this._reactionUserPage(this.reposts, postId, limit, offset, 'reposted_at',
+			(user) => this._isUserHiddenFromViewerForList(user, options?.viewerId));
 	}
 
 	async getLikesOfPost(postId, limit = 50, offset = 0) {
@@ -5514,11 +5737,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._reactionUserPage(this.stars, postId, limit, 0, 'starred_at');
 	}
 
-	async getQuotesOfPost(postId, limit = 50, offset = 0) {
+	async getQuotesOfPost(postId, limit = 50, offset = 0, options = {}) {
 		const pIdNum = Number(postId);
 		const result = [];
 		for (const post of this.posts.values()) {
 			if (Number(post.repostTo || post.repost_to) === pIdNum && post.content) {
+				if (this._isPostHiddenFromViewerForList(post, options?.viewerId,
+					{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
 				result.push(post);
 			}
 		}
@@ -5546,6 +5771,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async getRepostCount(postId) {
 		return this.getRepostCountForPost(postId);
+	}
+
+	async getRewardBadgeNotificationEpoch() {
+		return this.rewardBadgeNotificationEpoch;
+	}
+
+	async recordTenureBadgeNotification(userId, badge) {
+		if (isRewardRevoked(this.users.get(userId), TENURE_REWARD_ID) || (this.rewardTenureNotifications.get(userId) || 0) >= badge.months) return;
+		this.rewardTenureNotifications.set(userId, badge.months);
+		await this.createNotification(rewardBadgeNotification(userId, badge));
 	}
 
 		async createNotification(notificationData) {
@@ -5616,7 +5851,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				type: notificationData.type,
 				fromUserId: fromUserId != null ? Number(fromUserId) : null,
 				from_user_id: fromUserId != null ? Number(fromUserId) : null,
-				target,
+				target: notificationData.type === 'badge_earned' && target ? { ...target, badge: notificationData.target.badge } : target,
 				actors,
 				actorCount,
 				actor_count: actorCount,
@@ -5776,6 +6011,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 				.length;
 		}
 
+		async getUnreadNotificationCounts(userIds) {
+			const counts = new Map();
+			for (const userId of [...new Set((userIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))]) {
+				counts.set(userId, await this.getUnreadNotificationCount(userId));
+			}
+			return counts;
+		}
+
 		_copyModerationReport(report) {
 			if (!report) return null;
 			return {
@@ -5789,6 +6032,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async createModerationReport(reportData) {
+			this.attachmentCleanup.check(reportData.targetSnapshot, true);
 			const now = reportData.createdAt ? new Date(reportData.createdAt) : new Date();
 			const report = {
 				id: this.nextModerationReportId++,
@@ -5844,6 +6088,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async updateModerationReportSnapshot(reportId, targetSnapshot) {
+			this.attachmentCleanup.check(targetSnapshot, true);
 			const report = this.moderationReports.get(Number(reportId));
 			if (!report) return null;
 			report.targetSnapshot = JSON.parse(JSON.stringify(targetSnapshot || {}));
@@ -6087,6 +6332,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async updateUserProfile(userId, profileData) {
+		this.attachmentCleanup.check(profileData);
 		const user = this.users.get(userId);
 		if (!user) return null;
 
@@ -6125,7 +6371,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 		async getLikeIds(userId, options = {}) {
-			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse()
+				.filter((postId) => {
+					const post = this.posts.get(Number(postId));
+					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
+						{ block: true, locked: true, scheduled: true, groupMember: true });
+				});
 			const limit = Number(options?.limit);
 			if (Number.isSafeInteger(limit) && limit > 0) {
 				const offset = Number(options?.offset);
@@ -6135,7 +6386,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async getStarIds(userId, options = {}) {
-			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse();
+			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse()
+				.filter((postId) => {
+					const post = this.posts.get(Number(postId));
+					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
+						{ block: true, locked: true, scheduled: true, groupMember: true });
+				});
 			const limit = Number(options?.limit);
 			if (Number.isSafeInteger(limit) && limit > 0) {
 				const offset = Number(options?.offset);
@@ -6237,7 +6493,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const rows = [];
 		for (const user of this.users.values()) {
-			if (user.shadow || user.auth_provider === 'imposter') continue;
+			if (user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			let value = 0;
 			if (type === 'followers') value = (this.followerIdsByUser.get(uid) || new Set()).size;
@@ -6282,12 +6538,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		else myValue = reactionMap.get(targetId) || 0;
 
 		const target = this.users.get(targetId);
-		if (target.shadow || target.auth_provider === 'imposter') {
+		if (target.shadow || target.freeze || target.auth_provider === 'imposter') {
 			return { rank: null, [metricField]: myValue };
 		}
 		let higherCount = 0;
 		for (const user of this.users.values()) {
-			if (user.shadow || user.auth_provider === 'imposter') continue;
+			if (user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			if (uid === targetId) continue;
 			let userValue = 0;
@@ -6340,6 +6596,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const items = [];
 		for (const post of userPosts) {
 			if (!Array.isArray(post.attachments)) continue;
+			if (this._isPostHiddenFromViewerForList(post, options?.viewerId,
+				{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
 			const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 			for (let position = 0; position < post.attachments.length; position++) {
 				const att = post.attachments[position];
@@ -6405,7 +6663,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 
 			const replyIds = this.replyIdsByParent.get(Number(parentPostId)) || [];
-			let candidatePosts = replyIds.map((id) => this.posts.get(Number(id))).filter(Boolean);
+			let candidatePosts = replyIds.map((id) => this.posts.get(Number(id))).filter(Boolean)
+				.filter((post) => !this._isPostHiddenFromViewerForList(post, options?.viewerId,
+					{ block: true, locked: true, scheduled: true, groupMember: true, muted: true }));
 
 			if (options?.order === 'popular') {
 				const impressionAvg = (post) => {
@@ -6613,7 +6873,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
-		async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+		async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const decodedCursor = cursorCreatedAt && cursorId
@@ -6630,6 +6890,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const matched = sourceIds.filter((id) => {
 				const post = this.posts.get(id);
 				if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) return false;
+				if (this._isPostHiddenFromViewerForList(post, viewerId, { block: true, locked: true, scheduled: true })) return false;
 				if (decodedCursor) {
 					const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 					if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) return false;
@@ -7248,6 +7509,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const user = this.users.get(normalizedUserId);
 		if (!user || user.account_operation !== 'deleting') return false;
 
+		const detachedDmMessages = [];
 		const ownedPostIds = new Set([...this.posts.values()]
 			.filter((post) => Number(post.userId) === normalizedUserId)
 			.map((post) => Number(post.id)));
@@ -7278,6 +7540,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Array.isArray(dm.accepted)) dm.accepted = dm.accepted.filter((id) => Number(id) !== normalizedUserId);
 			if (Array.isArray(dm.unread?._accepted)) dm.unread._accepted = dm.unread._accepted.filter((id) => Number(id) !== normalizedUserId);
 			dm.state_version = (dm.state_version ?? 0) + 1;
+			for (const msg of dm.post || []) {
+				if (msg?.type === 'user' && (!dm.member.length || Number(msg.userid) === normalizedUserId)) detachedDmMessages.push(msg);
+			}
 			dm.post = (dm.post || []).filter((message) => Number(message?.userid) !== normalizedUserId);
 			delete dm.unread?.[String(normalizedUserId)];
 			if (dm.member.length === 0) this.groupDms.delete(dmId);
@@ -7307,6 +7572,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		this.notifications.delete(normalizedUserId);
+		this.rewardTenureNotifications.delete(normalizedUserId);
 		for (const [id, notification] of this.notificationsById.entries()) {
 			if (Number(notification.userId) === normalizedUserId) this.notificationsById.delete(id);
 		}
@@ -7341,6 +7607,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (user.nyaitter_address) this.nyaitterAddressToId.delete(user.nyaitter_address);
 		this.users.delete(normalizedUserId);
 		this.retiredUserIds.add(normalizedUserId);
+		await this.attachmentCleanup.release(detachedDmMessages);
 		return true;
 	}
 
@@ -7360,14 +7627,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return sorted.slice(offset, offset + limit);
 	}
 
-	async getUserPostSubscribers(authorUserId) {
+	async getUserPostSubscribers(authorUserId, { modes = null } = {}) {
 		const targetIdStr = String(authorUserId);
+		const wantedModes = Array.isArray(modes) && modes.length > 0
+			? new Set(modes.filter((mode) => ['important', 'media', 'all'].includes(mode)))
+			: new Set(['important', 'media', 'all']);
 		const subscribers = [];
 		for (const user of this.users.values()) {
 			const userNotifications = user.settings?.user_notifications;
 			if (userNotifications && typeof userNotifications === 'object') {
 				const mode = userNotifications[targetIdStr];
-				if (mode && ['important', 'media', 'all'].includes(mode)) {
+				if (mode && wantedModes.has(mode)) {
 					subscribers.push({ userId: Number(user.id), mode });
 				}
 			}
@@ -7398,7 +7668,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (optId === -1 && vote.other_text) {
 				otherVotes.push({
 					text: String(vote.other_text),
-					userId: vUserId,
 				});
 			}
 

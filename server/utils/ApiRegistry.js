@@ -2,6 +2,10 @@
 
 const express = require('express');
 
+// 内部呼び出しは許可した API 定義に実際に到達したときだけ通す。
+// Express が同じ形の別経路を先に解決した場合も、その処理は実行しない。
+const endpointGuard = Symbol('endpointGuard');
+
 // 非同期ハンドラの例外をエラーハンドラへ渡す。渡さないと応答が返らないまま
 // 接続が残るため、登録時に一律で包む。
 function wrapHandler(handler) {
@@ -269,7 +273,10 @@ class ApiRegistry {
         spec.fullPath = `${cleanBasePath}${spec.path}`.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
 
         registry.registerEndpoint(spec);
-        return expressRouter[httpMethod.toLowerCase()](spec.path, ...handlers.map(wrapHandler));
+        return expressRouter[httpMethod.toLowerCase()](spec.path, (req, res, next) => {
+          if (!req[endpointGuard]) return next();
+          return req[endpointGuard](spec, res, next);
+        }, ...handlers.map(wrapHandler));
       };
     };
 
@@ -300,3 +307,4 @@ const defaultRegistry = new ApiRegistry();
 
 module.exports = defaultRegistry;
 module.exports.ApiRegistry = ApiRegistry;
+module.exports.endpointGuard = endpointGuard;

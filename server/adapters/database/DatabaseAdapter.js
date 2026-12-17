@@ -497,7 +497,7 @@ class DatabaseAdapter {
 	}
 
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
-		throw new Error('getThreadReplyPostIds() must be implemented');
+		return this.getReplyPostIds(parentPostId, limit, offset);
 	}
 
 	async getTimelinePostIds(params = {}) {

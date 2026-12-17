@@ -1,7 +1,7 @@
 'use strict';
 
 // Connect のホスト退出と凍結アカウントの参加の回帰テスト。
-// 54: 退出したホストは hostId が残っていても PATCH・削除ができない。
+// 173: ホスト退出時は残存メンバー最先頭へホストが移り、残存がなければインスタンスが消える。
 // 60: 凍結中のアカウントは REST の join で参加記録を作れない。
 
 const assert = require('node:assert/strict');
@@ -41,7 +41,7 @@ async function setup(t) {
   return { db, host, member, frozen, instance, base, headersFor };
 }
 
-test('退出したホストはインスタンスの変更と削除ができない', async (t) => {
+test('ホスト退出時は残存メンバー最先頭へホストが移る', async (t) => {
   const { db, host, member, instance, base, headersFor } = await setup(t);
   const hostHeaders = await headersFor(host.id);
   const memberHeaders = await headersFor(member.id);
@@ -59,24 +59,38 @@ test('退出したホストはインスタンスの変更と削除ができな�
   assert.equal((await leave.json()).removed, true);
   assert.equal(await db.getConnectParticipant(instance.id, host.id), null);
 
-  const rename = await fetch(`${base}/connect/instances/${instance.id}`, {
-    method: 'PATCH', headers: hostHeaders, body: JSON.stringify({ name: 'after' }),
-  });
-  assert.equal(rename.status, 403, await rename.clone().text());
   const stored = await db.getConnectInstanceById(instance.id);
-  assert.equal(stored.name, 'before');
+  assert.ok(stored);
+  assert.equal(Number(stored.hostId ?? stored.host_id), Number(member.id));
+  const memberParticipant = await db.getConnectParticipant(instance.id, member.id);
+  assert.equal(memberParticipant.role, 'host');
 
-  const remove = await fetch(`${base}/connect/instances/${instance.id}`, {
-    method: 'DELETE', headers: hostHeaders,
+  // 移譲を受けたメンバーはホスト操作ができる。
+  const rename = await fetch(`${base}/connect/instances/${instance.id}`, {
+    method: 'PATCH', headers: memberHeaders, body: JSON.stringify({ name: 'after' }),
   });
-  assert.equal(remove.status, 403, await remove.clone().text());
-  assert.ok(await db.getConnectInstanceById(instance.id));
+  assert.equal(rename.status, 200, await rename.clone().text());
+  assert.equal((await db.getConnectInstanceById(instance.id)).name, 'after');
 
-  // 参加中のメンバーもホスト操作はできないことの対照。
-  const memberRename = await fetch(`${base}/connect/instances/${instance.id}`, {
-    method: 'PATCH', headers: memberHeaders, body: JSON.stringify({ name: 'member' }),
+  // 退出した旧ホストはホスト操作ができない。
+  const oldHostRename = await fetch(`${base}/connect/instances/${instance.id}`, {
+    method: 'PATCH', headers: hostHeaders, body: JSON.stringify({ name: 'old-host' }),
   });
-  assert.equal(memberRename.status, 403);
+  assert.equal(oldHostRename.status, 403);
+});
+
+test('ホスト退出時に残存メンバーがいなければインスタンスが消える', async (t) => {
+  const { db, host, base, headersFor } = await setup(t);
+  const solo = await db.createConnectInstance({ hostId: host.id, name: 'solo', type: 'public' });
+  await db.createConnectParticipant({ instanceId: solo.id, userId: host.id, role: 'host' });
+  const hostHeaders = await headersFor(host.id);
+
+  const leave = await fetch(`${base}/connect/instances/${solo.id}/leave`, {
+    method: 'POST', headers: hostHeaders,
+  });
+  assert.equal(leave.status, 200, await leave.clone().text());
+  assert.equal((await leave.json()).removed, true);
+  assert.equal(await db.getConnectInstanceById(solo.id), null);
 });
 
 test('凍結中のアカウントは join で参加記録を作れない', async (t) => {

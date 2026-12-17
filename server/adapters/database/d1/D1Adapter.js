@@ -392,6 +392,42 @@ function mapModerationReport(row) {
 }
 
 class D1Adapter extends DatabaseAdapter {
+	async findOperatorRewardBadges(query) {
+		return this._request('/extension/badges/operator-lookup', { method: 'POST', body: { query } });
+	}
+
+	async applyOperatorRewardBadge(row) {
+		const result = await this._write('/extension/badges/operator-action', row);
+		if (result) this._invalidateReadCache('/users/' + row.userId);
+		return result;
+	}
+
+	async createExtensionBadge(row) {
+		return this._write('/extension/badges', row);
+	}
+
+	async grantExtensionBadge(row) {
+		const result = await this._write('/extension/badges/grant', row);
+		this._invalidateReadCache('/users/' + row.userId);
+		return result;
+	}
+
+	async createExtensionLinkRequest(row) {
+		await this._write('/extension/link-requests', row);
+	}
+
+	async getExtensionLinkRequest(id, userId) {
+		return this._request('/extension/link-requests/get', { method: 'POST', body: { id, userId } });
+	}
+
+	async consumeExtensionLinkRequest(id, userId) {
+		return this._write('/extension/link-requests/consume', { id, userId });
+	}
+
+	async releaseExtensionLinkRequest(id, userId) {
+		await this._write('/extension/link-requests/release', { id, userId });
+	}
+
 	async createModLog(input) {
 		const m = require('../modLogs');
 		// Keep the same primary key across a retried request: D1 may have committed
@@ -1129,6 +1165,30 @@ class D1Adapter extends DatabaseAdapter {
 
 	// user_auth_providers を正とし、users 行にしか無い scid/primary 相当も
 	// 紐づけ情報として合成して返す。
+	async getGithubContributorFlags(userIds, cutoff) {
+		const ids = this._normalizeIds(userIds, { fieldName: 'userId' });
+		if (!ids.length) return [];
+		return this._fetchBatched(ids, (chunk) => this._read('/github-contributor/flags', {
+			body: { userIds: chunk, cutoff }, cacheSeconds: 0,
+		}));
+	}
+
+	async getGithubContributorLinks(userId) {
+		return this._read(`/github-contributor/links/${requireId(userId, 'userId')}`, { cacheSeconds: 0 });
+	}
+
+	async getDueGithubContributor(cutoff, now) {
+		return this._read(this._query('/github-contributor/due', { cutoff, now }), { cacheSeconds: 0 });
+	}
+
+	async claimGithubContributorCheck(actorId, now, cutoff, lease) {
+		return (await this._write('/github-contributor/claim', { actorId, now, cutoff, lease })).lease ?? null;
+	}
+
+	async finishGithubContributorCheck(actorId, lease, eligible, now) {
+		await this._write('/github-contributor/finish', { actorId, lease, eligible, now });
+	}
+
 	async getUserAuthProviders(userId) {
 		const targetId = requireId(userId, 'userId');
 		const user = await this.getUserById(targetId);
@@ -1744,6 +1804,7 @@ class D1Adapter extends DatabaseAdapter {
 			icon_data: row.icon_data ?? row.iconData ?? null,
 			iconData: row.icon_data ?? row.iconData ?? null,
 			visibility: row.visibility,
+			...(row.badge_summary ? { badge_summary: row.badge_summary } : {}),
 		})) : [];
 	}
 
@@ -2744,9 +2805,19 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getThreadReplyPostIds(parentPostId, limit = 50, offset = 0) {
-		return this._read(this._query(`/posts/${requireId(parentPostId, 'parentPostId', 1)}/thread-reply-ids`, {
-			limit: this._limit(limit, 50, 500), offset: this._offset(offset),
-		}), { cacheSeconds: 0 });
+		try {
+			const page = await this._read(this._query(`/posts/${requireId(parentPostId, 'parentPostId', 1)}/thread-reply-ids`, {
+				limit: this._limit(limit, 50, 500), offset: this._offset(offset),
+			}), { cacheSeconds: 0 });
+			if (!Array.isArray(page?.ids) || typeof page?.has_more !== 'boolean') {
+				throw new Error('Invalid D1 thread reply page');
+			}
+			return page;
+		} catch (error) {
+			// 現行 Worker は空のスレッドにも 200 を返す。404 は経路を持たない旧版との互換用。
+			if (error?.status !== 404) throw error;
+			return this.getReplyPostIds(parentPostId, limit, offset);
+		}
 	}
 
 	async getPostDetail(id, currentUserId = null) {
@@ -3204,6 +3275,14 @@ class D1Adapter extends DatabaseAdapter {
 			createdBy: options.createdBy == null ? null : Number(options.createdBy),
 		});
 		return result?.created === true;
+	}
+
+	async getRewardBadgeNotificationEpoch() {
+		return (await this._read('/rewards/notification-epoch', { cacheSeconds: 0 }))?.started_at;
+	}
+
+	async recordTenureBadgeNotification(userId, badge) {
+		await this._write('/rewards/tenure-notification', { userId: requireId(userId, 'userId'), months: badge.months });
 	}
 
 	async createNotification(notificationData) {

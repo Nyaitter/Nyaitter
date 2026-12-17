@@ -142,13 +142,24 @@ async function publishNotifications(db, entries, { fromUsers = null, targetPosts
 	}
 
 	const { realtime, pushService } = deliveryContext;
-	for (let index = 0; index < validEntries.length; index += 1) {
+	// 未読数は宛先ごとに1往復ずつ取らず、対応するアダプタでは1回でまとめて取る。
+	// 対応しないアダプタでは従来どおり宛先ごとの取得に後退する。
+	const recipientIds = validEntries.map((entry) => entry.recipientId).filter((id) => id != null);
+	const unreadCounts = typeof db?.getUnreadNotificationCounts === 'function'
+		? await db.getUnreadNotificationCounts(recipientIds).catch(() => null)
+		: null;
+	// 宛先ごとに逐次 await すると未読数 COUNT が宛先数に比例する。
+	// 宛先が違えば配信順は問わないため、並行度を付けて配信する。
+	await mapWithConcurrency(validEntries, BATCH_CONCURRENCY, async (entry, index) => {
 		const structured = structuredList[index];
-		const recipientId = validEntries[index].recipientId;
-		if (!structured || recipientId == null) continue;
+		const recipientId = entry.recipientId;
+		if (!structured || recipientId == null) return;
 		if (realtime?.publishNewNotification) {
 			try {
-				await realtime.publishNewNotification(recipientId, structured, db);
+				const knownUnreadCount = unreadCounts instanceof Map && unreadCounts.has(Number(recipientId))
+					? unreadCounts.get(Number(recipientId))
+					: undefined;
+				await realtime.publishNewNotification(recipientId, structured, db, knownUnreadCount);
 			} catch (error) {
 				console.warn('[notifications] realtime delivery failed:', error.message);
 			}
@@ -157,7 +168,7 @@ async function publishNotifications(db, entries, { fromUsers = null, targetPosts
 			void pushService.sendNotificationToUser(recipientId, structured)
 				.catch((error) => console.warn('[notifications] push delivery failed:', error.message));
 		}
-	}
+	});
 }
 
 /**

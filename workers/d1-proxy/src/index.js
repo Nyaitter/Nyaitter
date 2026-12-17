@@ -641,9 +641,7 @@ async function fetchD1PollVoteAggregates(db, pollIds, currentUserId = null) {
 		const aggregate = aggregates.get(Number(row.poll_id));
 		if (!aggregate || !row.other_text) continue;
 		aggregate.otherVotes.push({
-			user_id: Number(row.user_id),
 			text: row.other_text,
-			created_at: row.created_at,
 		});
 	}
 	for (const row of myRes?.results || []) {
@@ -1051,6 +1049,7 @@ function normalizeUserRow(row) {
 		external_profile: parseJsonSafe(row.external_profile, null),
 		uuid: row.uuid || null,
 		settings: parseJsonSafe(row.settings, {}),
+		reward_badges: parseJsonSafe(row.reward_badges, []),
 		bio: row.bio || '',
 		me: row.bio || '',
 		header_image: row.header_image || null,
@@ -1254,6 +1253,7 @@ function normalizePostRow(row) {
 				admin: row.author_admin,
 				shadow: row.author_shadow,
 				settings: row.author_settings,
+				reward_badges: row.author_reward_badges,
 				block: row.author_block,
 				created_at: row.author_created_at,
 			})
@@ -1429,6 +1429,62 @@ export default {
 		const method = request.method;
 
 					try {
+				if (method === 'POST' && pathname === '/extension/badges/operator-lookup') {
+					const { query } = await request.json();
+					const { results } = await db.prepare('SELECT id, name, summary, flavor FROM extension_badges WHERE id = ? OR name = ? ORDER BY (id = ?) DESC LIMIT 2')
+						.bind(query, query, query).all();
+					return json(results);
+				}
+				if (method === 'POST' && pathname === '/extension/badges/operator-action') {
+					const row = await request.json();
+					const result = await db.prepare(`INSERT INTO operator_reward_badge_actions(id,user_id,badge_id,operation,actor,award)
+						SELECT ?, u.id, ?, ?, ?, ? FROM users u
+						WHERE u.id = ? AND u.account_operation IS NULL AND json(u.reward_badges) = json(?) AND u.created_at IS ?`)
+						.bind(row.id, row.badgeId, row.operation, row.actor, row.award == null ? null : JSON.stringify(row.award),
+							row.userId, JSON.stringify(row.expected), row.createdAt).run();
+					return json(result.meta.changes === 1);
+				}
+				if (method === 'POST' && pathname === '/extension/badges') {
+					const { id, name, keyId, summary = '所定の条件を達成したユーザー', flavor = null } = await request.json();
+					return json(await db.prepare(`INSERT INTO extension_badges (id, name, created_by, summary, flavor) VALUES (?, ?, ?, ?, ?)
+						ON CONFLICT (id) DO UPDATE SET id = excluded.id
+						WHERE extension_badges.name = excluded.name AND extension_badges.summary = excluded.summary
+						  AND extension_badges.flavor IS excluded.flavor
+						RETURNING id, name, summary, flavor`).bind(id, name, keyId, summary, flavor).first());
+				}
+				if (method === 'POST' && pathname === '/extension/badges/grant') {
+					const { id, userId, keyId } = await request.json();
+					const row = await db.prepare(`INSERT INTO extension_badge_grants (badge_id, user_id, granted_by)
+						SELECT b.id, u.id, ? FROM extension_badges b, users u
+						WHERE b.id = ? AND u.id = ? AND u.account_operation IS NULL AND NOT EXISTS (
+							SELECT 1 FROM json_each(u.reward_badges)
+							WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.revoked_reward') END = b.id)
+						ON CONFLICT (badge_id, user_id) DO UPDATE SET badge_id = excluded.badge_id
+						RETURNING badge_id`).bind(keyId, id, userId).first();
+					return json(Boolean(row));
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests') {
+					const row = await request.json();
+					await db.prepare(`INSERT INTO extension_link_requests (id, user_id, provider, actor, access_token_id, expires_at)
+						VALUES (?, ?, ?, ?, ?, ?)`).bind(row.id, row.user_id, row.provider, row.actor, row.access_token_id, row.expires_at).run();
+					return json(true);
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests/get') {
+					const { id, userId } = await request.json();
+					return json(await db.prepare(`SELECT * FROM extension_link_requests WHERE id = ? AND user_id = ?
+						AND consumed_at IS NULL AND julianday(expires_at) > julianday('now')`).bind(id, userId).first());
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests/consume') {
+					const { id, userId } = await request.json();
+					const result = await db.prepare(`UPDATE extension_link_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+						AND consumed_at IS NULL AND julianday(expires_at) > julianday('now')`).bind(id, userId).run();
+					return json(result.meta.changes === 1);
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests/release') {
+					const { id, userId } = await request.json();
+					await db.prepare('UPDATE extension_link_requests SET consumed_at = NULL WHERE id = ? AND user_id = ?').bind(id, userId).run();
+					return json(true);
+				}
 				if (method === 'POST' && pathname === '/mod-logs') {
 					let row; try { row = modLogs.normalizeRecord(await request.json(), crypto.randomUUID()); } catch (_) { return badRequest('Invalid mod log'); }
 					const inserted = await db.prepare('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(row.id, row.createdAt, row.actorType, row.actorId, row.action, row.targetType, row.targetId, row.result).first();
@@ -2360,7 +2416,7 @@ export default {
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 				const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
 				const excludeSearchExcluded = url.searchParams.get('excludeSearchExcluded') === 'true';
-				const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0)' : '';
+				const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = \'\')' : '';
 				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 				const digits = q.replace(/^#/, '').replace(/\D/g, '');
 				const fetchLimit = limit + 1;
@@ -2368,7 +2424,7 @@ export default {
 				let query;
 				let bindings;
 				if (decodedCursor) {
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE id > ?${searchExcludedCondition} AND (
 						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
@@ -2381,7 +2437,7 @@ export default {
 					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
 				} else {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE (LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
@@ -2419,7 +2475,7 @@ export default {
 
 				const placeholders = ids.map(() => '?').join(', ');
 				const columns = body.projection === 'post_author'
-					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, block, shadow'
+					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, reward_badges, block, shadow, created_at'
 					: '*';
 				const { results } = await db.prepare(
 					`SELECT ${columns} FROM users WHERE id IN (${placeholders})`
@@ -2440,8 +2496,8 @@ export default {
 				const excludedRaw = url.searchParams.get('excludedUserId');
 				const excludedId = excludedRaw != null && Number.isSafeInteger(Number(excludedRaw)) ? Number(excludedRaw) : null;
 				const stmt = excludedId != null
-					? db.prepare("SELECT * FROM users WHERE id <> ? AND (shadow IS NULL OR shadow = 0) AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
-					: db.prepare("SELECT * FROM users WHERE (shadow IS NULL OR shadow = 0) AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
+					? db.prepare("SELECT * FROM users WHERE id <> ? AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
+					: db.prepare("SELECT * FROM users WHERE (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
 				const { results } = await stmt.all();
 				return json((results || []).map(normalizeUserRow));
 			}
@@ -2642,6 +2698,63 @@ export default {
 				await db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).bind(...values).run();
 				const row = await db.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first();
 				return json(normalizeUserRow(row));
+			}
+
+			if (pathname.startsWith('/github-contributor/')) {
+				if (method === 'GET' && /^\/github-contributor\/links\/\d+$/.test(pathname)) {
+					const userId = Number(pathname.split('/').at(-1));
+					const { results } = await db.prepare(
+						`SELECT p.provider_user_id AS actorId, c.eligible, c.checked_at AS checkedAt, c.retry_after AS retryAfter
+						 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
+						 WHERE p.provider = 'github' AND COALESCE(json_extract(p.provider_profile, '$.githubApplication'), 1) != 0 AND p.user_id = ?`).bind(userId).all();
+					return json((results || []).map(row => ({ ...row, eligible: row.eligible === 1 })));
+				}
+				if (method === 'GET' && pathname === '/github-contributor/due') {
+					const now = Number(url.searchParams.get('now'));
+					const cutoff = Number(url.searchParams.get('cutoff'));
+					if (!Number.isSafeInteger(cutoff) || cutoff < 1 || !Number.isSafeInteger(now) || now < cutoff) return badRequest('Invalid time');
+					return json(await db.prepare(
+						`SELECT p.provider_user_id AS actorId, p.user_id AS userId
+						 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
+						 WHERE p.provider = 'github' AND COALESCE(json_extract(p.provider_profile, '$.githubApplication'), 1) != 0 AND p.provider_user_id NOT GLOB '*[^0-9]*'
+						 AND length(p.provider_user_id) BETWEEN 1 AND 20 AND p.provider_user_id NOT LIKE '0%'
+						 AND COALESCE(c.retry_after, 0) <= ? AND COALESCE(c.checked_at, 0) <= ?
+						 ORDER BY c.checked_at ASC, p.id ASC LIMIT 1`).bind(now, cutoff).first());
+				}
+				if (method === 'POST' && pathname === '/github-contributor/flags') {
+					const { userIds, cutoff } = await request.json();
+					if (!Array.isArray(userIds) || !Number.isSafeInteger(cutoff)
+						|| userIds.some(id => !Number.isSafeInteger(id) || id < 1) || userIds.length > 500) return badRequest('Invalid contributor lookup');
+					if (!userIds.length) return json([]);
+					// D1 のバインドパラメータ上限を超えないよう JSON 配列を一件で渡す。
+					const { results } = await db.prepare(
+						`SELECT DISTINCT p.user_id FROM user_auth_providers p JOIN github_contributor_checks c
+						 ON c.actor_id = p.provider_user_id WHERE p.provider = 'github' AND COALESCE(json_extract(p.provider_profile, '$.githubApplication'), 1) != 0
+						 AND p.user_id IN (SELECT value FROM json_each(?)) AND c.eligible = 1 AND c.checked_at > ?`
+					).bind(JSON.stringify(userIds), cutoff).all();
+					return json((results || []).map(row => Number(row.user_id)));
+				}
+				if (method === 'POST' && ['/github-contributor/claim', '/github-contributor/finish'].includes(pathname)) {
+					const { actorId, now, cutoff, lease, eligible } = await request.json();
+					if (typeof actorId !== 'string' || !/^[1-9]\d{0,19}$/.test(actorId)
+						|| !Number.isSafeInteger(now) || !Number.isSafeInteger(lease) || now < 1 || lease < 1) {
+						return badRequest('Invalid contributor check');
+					}
+					if (pathname.endsWith('/claim')) {
+						if (!Number.isSafeInteger(cutoff) || cutoff > now || lease <= now) return badRequest('Invalid contributor check');
+						const result = await db.prepare(
+							`INSERT INTO github_contributor_checks(actor_id, retry_after) VALUES(?,?)
+							 ON CONFLICT(actor_id) DO UPDATE SET retry_after = excluded.retry_after
+							 WHERE github_contributor_checks.retry_after <= ?
+							 AND COALESCE(github_contributor_checks.checked_at, 0) <= ?`
+						).bind(actorId, lease, now, cutoff).run();
+						return json({ lease: Number(result.meta?.changes || 0) > 0 ? lease : null });
+					}
+					if (typeof eligible !== 'boolean') return badRequest('Invalid contributor check');
+					await db.prepare('UPDATE github_contributor_checks SET eligible=?, checked_at=?, retry_after=0 WHERE actor_id=? AND retry_after=?')
+						.bind(Number(eligible), now, actorId, lease).run();
+					return json({ ok: true });
+				}
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/auth-providers$/)) {
@@ -3371,7 +3484,7 @@ export default {
 				if (userIds.length === 0) return json({ badges: {} });
 				const placeholders = userIds.map(() => '?').join(',');
 				const query = `
-					SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data, gm.joined_at
+					SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data, gm.joined_at, g.description AS badge_summary
 					FROM group_memberships gm
 					JOIN groups g ON g.id = gm.group_id
 					WHERE gm.user_id IN (${placeholders})
@@ -3393,6 +3506,7 @@ export default {
 							id: String(row.group_id),
 							name: row.name || '',
 							icon_data: row.icon_data,
+							...(row.badge_summary ? { badge_summary: row.badge_summary } : {}),
 						});
 					}
 				}
@@ -3525,10 +3639,11 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-badges-self$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare(`SELECT g.id AS id, g.name AS name, g.icon_data AS icon_data, g.visibility AS visibility
+				const { results } = await db.prepare(`SELECT g.id AS id, g.name AS name, g.icon_data AS icon_data, g.visibility AS visibility,
+					CASE WHEN g.visibility IN ('open', 'open_invite') THEN g.description END AS badge_summary
 					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND g.deleted_at IS NULL
 					ORDER BY gm.joined_at DESC, g.created_at DESC`).bind(userId).all();
-				return json((results || []).map((row) => ({ id: row.id, name: row.name || '', icon_data: row.icon_data, iconData: row.icon_data, visibility: row.visibility })));
+				return json((results || []).map((row) => ({ id: row.id, name: row.name || '', icon_data: row.icon_data, iconData: row.icon_data, visibility: row.visibility, ...(row.badge_summary ? { badge_summary: row.badge_summary } : {}) })));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
@@ -3846,6 +3961,7 @@ export default {
 				if (body.tags !== undefined) { sets.push('tags = ?'); values.push(JSON.stringify(Array.isArray(body.tags) ? body.tags.map(String) : [])); }
 				if (body.memory !== undefined) { sets.push('memory = ?'); values.push(body.memory ?? null); }
 				if (body.maxParticipants !== undefined || body.max_participants !== undefined) { sets.push('max_participants = ?'); values.push(body.maxParticipants ?? body.max_participants ?? null); }
+				if (body.hostId !== undefined || body.host_id !== undefined) { sets.push('host_id = ?'); values.push(Number(body.hostId ?? body.host_id)); }
 				if (sets.length === 0) return badRequest('No instance fields');
 				sets.push('updated_at = ?');
 				values.push(new Date().toISOString(), instanceId);
@@ -4201,7 +4317,7 @@ export default {
 					db.prepare('SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(userId),
 					db.prepare('SELECT * FROM notifications WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id) ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, userId, notifLimit),
 					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId),
-					db.prepare(`SELECT g.id, g.name, g.icon_data
+					db.prepare(`SELECT g.id, g.name, g.icon_data, g.description AS badge_summary
 						FROM group_memberships gm
 						JOIN groups g ON g.id = gm.group_id
 						WHERE gm.user_id = ? AND gm.status = 'active'
@@ -4241,6 +4357,7 @@ export default {
 						id: String(gb.id),
 						name: String(gb.name || ''),
 						icon_data: gb.icon_data,
+						...(gb.badge_summary ? { badge_summary: gb.badge_summary } : {}),
 					})),
 					notifications,
 				});
@@ -5646,7 +5763,7 @@ export default {
 						author.header_image AS author_header_image,
 						author.verify AS author_verify,
 						author.admin AS author_admin,
-						author.settings AS author_settings,
+						author.settings AS author_settings, author.reward_badges AS author_reward_badges,
 						author.block AS author_block,
 						author.created_at AS author_created_at, author.shadow AS author_shadow,
 						COALESCE((SELECT COUNT(*) FROM likes WHERE post_id = p.id), 0) AS like_count,
@@ -7014,6 +7131,22 @@ export default {
 				return json({ created });
 			}
 
+			if (method === 'GET' && pathname === '/rewards/notification-epoch') {
+				return json(await db.prepare('SELECT started_at FROM reward_badge_notification_epoch WHERE id = 1').first());
+			}
+			if (method === 'POST' && pathname === '/rewards/tenure-notification') {
+				const { userId, months } = await request.json();
+				if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isSafeInteger(months) || months < 1 || (months >= 12 && months % 12 !== 0)) {
+					return badRequest('Invalid badge progress');
+				}
+				await db.prepare(`INSERT INTO reward_tenure_notification_progress (user_id, months)
+					SELECT u.id, ? FROM users u WHERE u.id = ? AND NOT EXISTS (
+						SELECT 1 FROM json_each(u.reward_badges)
+						WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.revoked_reward') END = 'reward:months_with_nyaitter')
+					ON CONFLICT(user_id) DO UPDATE SET months = excluded.months WHERE months < excluded.months`)
+					.bind(months, userId).run();
+				return json({ ok: true });
+			}
 			if (method === 'POST' && pathname === '/notifications') {
 				const body = await request.json();
 				const userId = Number(body.userId);
@@ -7267,24 +7400,24 @@ export default {
 				if (type === 'followers') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(f.follower_id) AS follower_count
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY follower_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(p.id) AS post_count
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.like_count), 0) AS like_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.star_count), 0) AS star_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY star_count DESC, u.id ASC LIMIT ?`;
 				} else {
 					return badRequest('Invalid ranking type');
@@ -7306,20 +7439,20 @@ export default {
 					sql = `SELECT rank, follower_count FROM (
 						   SELECT u.id, COUNT(f.follower_id) AS follower_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(f.follower_id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT rank, post_count FROM (
 						   SELECT u.id, COUNT(p.id) AS post_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(p.id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT rank, like_count FROM (
 						   SELECT u.id, COALESCE(SUM(p.like_count), 0) AS like_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.like_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'stars') {
@@ -7327,7 +7460,7 @@ export default {
 						   SELECT u.id, COALESCE(SUM(p.star_count), 0) AS star_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.star_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else {

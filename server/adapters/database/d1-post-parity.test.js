@@ -56,6 +56,7 @@ async function setup() {
   `);
   sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
 
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0061_account_badges.sql'), 'utf8'));
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
   const env = { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' };
@@ -161,4 +162,28 @@ test('/users/search で追加列の値が通常・カーソル両経路で流れ
   assert.equal(second.age_source, 'manual');
   assert.equal(second.age_estimated_at, '2026-02-01T00:00:00.000Z');
   assert.equal(second.age_samples, 5);
+});
+
+test('D1 の初ポストは予約公開時に一度だけ付与され、削除後も検索結果のユーザー行に残る', async () => {
+  const { sqlite, call } = await setup();
+  sqlite.exec(`INSERT INTO users(id,name,handle) VALUES (1,'Alice','alice');
+    INSERT INTO posts(user_id,lock) VALUES (1,1);
+    INSERT INTO posts(user_id,scheduled_at) VALUES (1,'2030-01-01');`);
+  const search = async () => (await call('GET', '/users/search?q=ali&limit=1&withNextCursor=true')).body.users[0];
+  assert.deepEqual((await search()).reward_badges, []);
+  sqlite.exec(`UPDATE posts SET scheduled_at = NULL WHERE scheduled_at IS NOT NULL;
+    INSERT INTO posts(user_id) VALUES (1); DELETE FROM posts;`);
+  assert.deepEqual((await search()).reward_badges, ['reward:first_post']);
+});
+
+test('D1 の投稿者略歴でも登録時刻が欠けず、継続バッジを表示できる', async () => {
+  const { sqlite, call } = await setup();
+  const createdAt = '2020-01-31 15:30:22';
+  sqlite.prepare('INSERT INTO users(id,name,handle,created_at,settings) VALUES (?,?,?,?,?)')
+    .run(1, 'Alice', 'alice', createdAt, JSON.stringify({ display_badges: ['reward:months_with_nyaitter'] }));
+  const result = await call('POST', '/users/batch', { ids: [1], projection: 'post_author' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body[0].created_at, createdAt);
+  const { serializeUserBrief } = require('../../utils/serialize');
+  assert.ok(serializeUserBrief(result.body[0]).badges[0].months >= 1);
 });

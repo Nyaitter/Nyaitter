@@ -1,4 +1,7 @@
 {
+  "badges": {
+    "nyaxUserEnabled": false
+  },
   "ai": {
     "providers": [
       {
@@ -261,6 +264,7 @@
         }
       },
       "github": {
+        "contributorBadge": true,
         "enabled": false,
         "clientId": "",
         "clientSecret": "",

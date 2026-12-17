@@ -621,6 +621,11 @@ class TimelineCacheManager {
 		}
 	}
 
+	invalidateAuthorPayloads(userId = null) {
+		const ids = userId == null ? this.payloadAuthorIndex.keys() : [Number(userId)];
+		for (const id of ids) this._deletePayloadEntriesIndexedAt(this.payloadAuthorIndex, id);
+	}
+
 	updatePostAuthor(userId, authorPatch = {}) {
 		const targetUserId = Number(userId);
 		if (!Number.isInteger(targetUserId) || targetUserId <= 0 || !authorPatch) return;

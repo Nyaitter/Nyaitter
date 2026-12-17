@@ -296,6 +296,8 @@ applyTrustProxy(app);
 app.use(httpCompression);
 // CORS はボディパーサーより前に置く。JSON 不正や容量超過でパーサーが
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
+const mcp = process.env.NYAITTER_MCP_ENABLED === 'true' ? require('./mcp') : null;
+if (mcp) app.all(apiPath('/mcp'), mcp.createGate());
 app.use(connectCors);
 app.use(flexibleCors);
 // パーサーより前段の接続元単位の上限。不正なボディで弾かれる要求は後段の
@@ -799,6 +801,10 @@ for (const [resourcePath, router] of restRoutes) {
 }
 
 app.use(apiPath('/auth'), require('./routes/auth'));
+if (mcp) {
+    const { operations } = require('./mcp/catalog');
+    app.post(apiPath('/mcp'), ...mcp.createEndpoint({ apiPath, operations }));
+}
 
 // ── Root oEmbed Endpoint ───────────────────────────────────────────────────────
 app.use('/api/oembed', require('./routes/oembed'));
@@ -1144,6 +1150,7 @@ let idleIdReclamation = null;
 let postArchiveSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
+let contributorBadgeTimer = null;
 let postExtractionSweep = null;
 let postEventOutbox = null;
 
@@ -1211,6 +1218,7 @@ app.locals.postKeywordBackfillService = postKeywordBackfillService;
 
 async function startServer() {
     await dbAdapter.connect();
+    await dbAdapter.attachmentCleanup?.start(storageAdapter, require('./routes/uploads').invalidatePreview);
     if (dbAdapter.constructor.prototype.claimPostEvents !== DatabaseAdapter.prototype.claimPostEvents) {
         postEventOutbox.start();
     }
@@ -1247,8 +1255,16 @@ async function startServer() {
     postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter, {
         initialDelayMs: 60 * 1000,
     });
-    scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections);
+    scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections, { postActionQueue });
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
+    const contributor = require('./routes/auth').contributorBadgeService;
+    if (contributor.isEnabled()) {
+        contributorBadgeTimer = setInterval(() => {
+            contributor.checkNext(dbAdapter).catch(err =>
+                console.warn('[contributor-badge] Recheck failed:', err.name));
+        }, 60_000);
+        contributorBadgeTimer.unref();
+    }
     operatorControl = await startOperatorControlServer({
         dbAdapter,
         shutdown,
@@ -1364,12 +1380,14 @@ async function shutdown(signal) {
     forceExitTimeout.unref();
 
     try {
+        clearInterval(contributorBadgeTimer);
         moderationScheduler?.stop();
         moderationScheduler = null;
         pollExpirationScheduler?.stop();
         pollExpirationScheduler = null;
         scheduledPostPublisher?.stop();
         scheduledPostPublisher = null;
+        dbAdapter.attachmentCleanup?.stop();
         retentionSweeper?.stop();
         retentionSweeper = null;
         idleIdReclamation?.stop();

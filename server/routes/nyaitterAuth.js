@@ -2,7 +2,8 @@
 
 const api = require('../utils/ApiRegistry');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
-const { requireAuth } = require('../middleware/auth');
+const { createLinkRequest } = require('../services/auth/ExtensionLinkRequests');
+const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
 const { requireAppScope } = require('../utils/appScope');
@@ -79,6 +80,19 @@ function sendNyaitterAuthError(res, error, fallbackMessage, { includeCode = fals
   });
 }
 
+router.post({
+  path: '/login-methods/requests',
+  summary: '許可した本人へのログイン方法追加リクエスト',
+  auth: 'required',
+}, initiateLimiter, requireAuth, rejectImposterSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    return res.json(await createLinkRequest(req));
+  } catch (error) {
+    return sendNyaitterAuthError(res, error, '連携リクエストの作成に失敗しました。', { includeCode: true });
+  }
+});
+
 // 1. Initiate authorization request (called by external app with its API credentials)
 router.post({
   path: '/initiate',
@@ -99,7 +113,7 @@ router.get({
   path: '/requests/:requestId',
   summary: '認証リクエストの詳細取得',
   auth: 'optional',
-}, async (req, res) => {
+}, optionalAuth, async (req, res) => {
   try {
     const manager = getAuthManager(req);
     const currentUserId = req.user?.id || null;
@@ -136,10 +150,11 @@ router.post({
       req.user.id,
       granted_scopes,
       req.app.locals.dbAdapter,
+      req.body.confirmed_sensitive_scopes,
     );
     return res.json(result);
   } catch (error) {
-    return sendNyaitterAuthError(res, error, '認証の承認に失敗しました。');
+    return sendNyaitterAuthError(res, error, '認証の承認に失敗しました。', { includeCode: true });
   }
 });
 
@@ -208,8 +223,8 @@ router.get({
 router.post({
   path: '/deny',
   summary: 'ユーザーによるアプリ連携リクエストの拒否',
-  auth: 'none',
-}, async (req, res) => {
+  auth: 'required',
+}, requireAuth, async (req, res) => {
   try {
     const { request_id } = req.body;
     if (!request_id) {
@@ -220,7 +235,7 @@ router.post({
     }
 
     const manager = getAuthManager(req);
-    const result = await manager.denyAuthorization(request_id);
+    const result = await manager.denyAuthorization(request_id, req.user.id);
     return res.json(result);
   } catch (error) {
     return sendNyaitterAuthError(res, error, '認証の拒否処理に失敗しました。');

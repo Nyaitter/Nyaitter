@@ -1,5 +1,6 @@
 const config = require('../config');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
+const { getFollowRelationshipSnapshot } = require('../utils/postVisibility');
 
 const PRESENCE_STATUSES = new Set(['online', 'afk', 'dnd', 'private']);
 
@@ -16,12 +17,14 @@ async function getPresenceForUsers(db, realtime, userIds, viewerId = null) {
 		.filter((id) => Number.isSafeInteger(id) && id > 0))];
 	const result = {};
 	if (ids.length === 0) return result;
-	const [users, blockedIds] = await Promise.all([
+	const [users, blockedIds, followSnapshot] = await Promise.all([
 		typeof db.getUsersPresenceByIds === 'function'
 			? db.getUsersPresenceByIds(ids)
 			: db.getUsersByIds(ids),
 		viewerId == null ? new Set() : findBlockedTargetIds(db, viewerId, ids),
+		viewerId == null ? { followingIds: [] } : getFollowRelationshipSnapshot(db, viewerId, ids),
 	]);
+	const followingIds = new Set([...(followSnapshot?.followingIds || [])].map(Number));
 	const byId = new Map((users || []).map((user) => [Number(user.id), user]));
 	const states = typeof realtime?.getPresenceStates === 'function'
 		? realtime.getPresenceStates(ids, config.presence.afkThresholdMs)
@@ -38,6 +41,9 @@ async function getPresenceForUsers(db, realtime, userIds, viewerId = null) {
 		else if (status === 'online') displayState = realState;
 		else displayState = status;
 		if (status === 'private' || blockedIds.has(id)) {
+			result[id] = { state: 'offline' };
+		} else if ((user.lock === true || settings.lock === true)
+			&& (viewerId == null || Number(viewerId) !== id) && !followingIds.has(id)) {
 			result[id] = { state: 'offline' };
 		} else {
 			result[id] = { state: displayState, text };

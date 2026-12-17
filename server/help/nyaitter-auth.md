@@ -27,6 +27,17 @@
 
 `offline_access` は `continuous_access` の別名です。`read:profile` などの読み替え用の別名も使えます。
 
+## ログイン方法の追加を依頼する
+
+`login-methods:request` は、サーバー管理者が `auth.nyaitterAuth.registeredClients` に名前・APIトークンのハッシュ・同じ HTTPS 発行元の戻り先を登録したアプリだけが要求できます。登録した戻り先URLと完全に一致するURLを使います。
+
+1. `initiate` で `continuous_access` と `login-methods:request` を要求します。利用者は発行元と注意書きを確認し、許可しないまま通常の連携を続けることもできます。
+2. 両方を選択し、追加の確認に同意した場合だけ、承認画面から `approve` に `granted_scopes` とあわせて `confirmed_sensitive_scopes: ["login-methods:request"]` を送ります。自動承認や設定画面からの追加はできません。
+3. 取得したアクセストークンで `POST /server/nyaitter-auth/login-methods/requests` に `{"provider":"email"}` などの認証方法を送ります。対象者は許可した本人だけです。
+4. 返された `consent_url` を本人に案内します。本人がログインから5分以内に追加を確認し、連携する認証方法で認証を完了すると追加されます。
+
+この許可で他のユーザーへのバッジ付与や、本人の承認なしでログイン方法を変更することはできません。
+
 ## API
 
 `/server/api/` と `/server/` のどちらのプレフィックスでも呼び出せます。

@@ -110,12 +110,6 @@ function attachmentSourceKey(attachment) {
   return null;
 }
 
-function attachmentKeys(attachments) {
-  return [...new Set(parseAttachments(attachments)
-    .map((attachment) => attachmentSourceKey(attachment))
-    .filter((key) => typeof key === 'string' && key.length > 0))];
-}
-
 function safeCopyFileName(sourceKey, index) {
   const base = String(sourceKey || '').split('/').pop() || 'file';
   const safe = base.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 100) || 'file';
@@ -126,6 +120,7 @@ class ModerationReportService {
   constructor({ dbAdapter, storageAdapter = null, now = () => new Date(), config: serviceConfig = null, realtime = null } = {}) {
     this.db = dbAdapter;
     this.storage = storageAdapter;
+    dbAdapter?.attachmentCleanup?.useStorage?.(storageAdapter);
     this.realtime = realtime;
     this.now = now;
     this.descriptionMaxLength = serviceConfig?.descriptionMaxLength || config.moderation?.descriptionMaxLength || REPORT_DESCRIPTION_MAX_LENGTH;
@@ -1064,7 +1059,6 @@ class ModerationReportService {
       }
       if (post && await modLog.operation(this.db, 'admin', adminId, 'delete_post', 'post', postId, () => this.db.adminDeletePost(postId))) {
         await require('./ReputationService').cancelPostEvents(this.db,postId,notesToDelete);
-        await this._deletePostAttachments(post.attachments, post.userId ?? post.user_id);
         require('../utils/TimelineCacheManager').onPostDeleted(postId);
         require('../utils/serialize').invalidateImmutablePostCache(postId);
         applied.deletePost = true;
@@ -1549,21 +1543,6 @@ class ModerationReportService {
       target: { kind: 'route', value: '#notifications' },
     }));
     return resolved;
-  }
-
-  async _deletePostAttachments(attachments, authorId) {
-    const prefix = `attachments/${Number(authorId)}/`;
-    const keys = attachmentKeys(attachments).filter((key) => key.startsWith(prefix));
-    if (keys.length === 0 || !this.storage) return;
-    try {
-      if (typeof this.storage.deleteMany === 'function') {
-        await this.storage.deleteMany(keys);
-      } else if (typeof this.storage.delete === 'function') {
-        await Promise.all(keys.map((key) => this.storage.delete(key)));
-      }
-    } catch (error) {
-      console.warn('[moderation] post attachment cleanup failed:', error.message);
-    }
   }
 }
 

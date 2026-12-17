@@ -51,7 +51,7 @@ test('非公開グループへ招待なしでは参加できず、詳細も返�
   const join = await fetch(`${base}/groups/${group.id}/join`, {
     method: 'POST', headers: outsiderHeaders, body: '{}',
   });
-  assert.equal(join.status, 403);
+  assert.equal(join.status, 404);
   const membership = await db.getGroupMembership(group.id, outsider.id);
   assert.notEqual(membership?.status, 'active');
 

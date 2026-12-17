@@ -31,6 +31,7 @@ const NOTIFICATION_TYPES = new Set([
   'verification_approved',
   'verification_rejected',
   'poll_ended',
+  'badge_earned',
   'community_note',
   'note_rate',
 ]);
@@ -201,7 +202,7 @@ function normalizeNotificationRecord(notification) {
   if (!notification || typeof notification !== 'object') return null;
   const type = NOTIFICATION_TYPES.has(notification.type) ? notification.type : 'admin_notice';
   const fromUserId = notification.fromUserId ?? notification.from_user_id ?? null;
-  const normalizedFromUserId = Number.isInteger(Number(fromUserId)) ? Number(fromUserId) : null;
+  const normalizedFromUserId = fromUserId != null && Number.isInteger(Number(fromUserId)) ? Number(fromUserId) : null;
   let actors = normalizeNotificationActors(notification.actors);
   let actorCount = Number(notification.actorCount ?? notification.actor_count);
   if (type === 'like') {
@@ -211,7 +212,13 @@ function normalizeNotificationRecord(notification) {
     actorCount = actors.length;
   }
   const userId = notification.userId ?? notification.user_id ?? null;
+  const award = type === 'badge_earned' ? notification.target?.badge : null;
   return {
+    ...(typeof award?.id === 'string' && typeof award?.name === 'string' ? {
+      badge_id: award.id,
+      badge_name: award.name,
+      ...(Number.isSafeInteger(award.months) && award.months > 0 ? { badge_months: award.months, ...(award.months >= 12 ? { badge_years: Math.floor(award.months / 12) } : {}) } : {}),
+    } : {}),
     id: Number(notification.id),
     userId: Number.isInteger(Number(userId)) && userId != null ? Number(userId) : null,
     type,

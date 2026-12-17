@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { writeSnapshot, readSnapshot } = require('../services/DataMigrationService');
 const modLog = require('../services/ModLogService');
+const { operatorRewardBadge } = require('../services/OperatorRewardBadges');
 const { invalidateUserBriefCache } = require('./serialize');
 const timelineCacheManager = require('./TimelineCacheManager');
 
@@ -138,6 +139,15 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
       const updated = await modLog.operation(dbAdapter, 'operator', null, command.excluded ? 'exclude_admin_requests' : 'include_admin_requests', 'user', userId, () => dbAdapter.setAdminRequestExcluded(userId, command.excluded), 'failure');
       if (!updated) return { ok: false, error: `Admin #${userId} was not found` };
       return { ok: true, user: { id: Number(updated.id), excluded: Boolean(updated.admin_request_excluded) } };
+    }
+
+    if (command.action === 'reward-badge') {
+      const result = await operatorRewardBadge(dbAdapter, command);
+      if (result.ok && result.changed && result.applied) {
+        invalidateUserBriefCache(result.userId);
+        timelineCacheManager.invalidateAuthorEntries(result.userId);
+      }
+      return result;
     }
 
     if (command.action === 'set-verify') {
@@ -550,6 +560,7 @@ function requestOperatorCommand(command, { timeoutMs = 3000, socketPath = getOpe
 }
 
 module.exports = {
+  createCommandHandler,
   getOperatorSocketPath,
   resolveOperatorDataPath,
   parseUserId,

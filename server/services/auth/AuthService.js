@@ -1,6 +1,16 @@
 'use strict';
 
 const { defaultRegistry } = require('./AuthProviderRegistry');
+const { createKeyedLock } = require('../../utils/keyedLock');
+
+const runUnlink = createKeyedLock();
+const { githubLoginAssociation, githubApplicationAssociation, githubPrimary } = require('./githubAssociation');
+
+function permitsGithubLink(provider, cfg, req, context) {
+  if (!context.oauthLinkBinding) return false;
+  return context.githubPurpose === 'login' ? provider.isEnabled(cfg, req) : contributorEnabled(cfg);
+}
+const { enabled: contributorEnabled } = require('../ContributorBadgeService');
 
 class AuthService {
   constructor({ registry = defaultRegistry, config } = {}) {
@@ -35,7 +45,9 @@ class AuthService {
     }
 
     const cfg = context.config || this.config;
-    if (!provider.isEnabled(cfg, req)) {
+    if (providerName === 'github' && context.oauthLinkBinding
+      ? !permitsGithubLink(provider, cfg, req, context)
+      : !provider.isEnabled(cfg, req)) {
       const err = new Error(`この認証方式は無効化されています: ${providerName}`);
       err.status = 403;
       err.code = 'auth_provider_disabled';
@@ -103,7 +115,7 @@ class AuthService {
    * @param {object} db
    * @returns {Promise<object[]>}
    */
-  async getLinkedProviders(userId, db) {
+  async getLinkedProviders(userId, db, req = null) {
     if (!db) {
       return [];
     }
@@ -126,11 +138,14 @@ class AuthService {
     }
     return providers.map((p) => {
       const providerInstance = this.registry.getProvider(p.provider);
+      const canSignIn = Boolean(providerInstance?.isEnabled(this.config, req))
+        && (p.provider !== 'github' || githubLoginAssociation(p.providerProfile, user, p.providerUserId));
       return {
         id: p.id,
         provider: p.provider,
         providerDisplayName: providerInstance?.displayName || p.provider,
-        canCreateAccount: Boolean(providerInstance?.canCreateAccount),
+        canSignIn,
+        canCreateAccount: canSignIn && Boolean(providerInstance.canCreateAccount),
         providerUserId: p.providerUserId,
         isPrimary: Boolean(p.isPrimary),
         linkedAt: p.createdAt || p.created_at,
@@ -157,7 +172,9 @@ class AuthService {
     }
 
     const cfg = context.config || this.config;
-    if (!provider.isEnabled(cfg, req)) {
+    if (providerName === 'github' && context.oauthLinkBinding
+      ? !permitsGithubLink(provider, cfg, req, context)
+      : !provider.isEnabled(cfg, req)) {
       const err = new Error(`この認証方式は無効化されています: ${providerName}`);
       err.status = 403;
       err.code = 'auth_provider_disabled';
@@ -184,12 +201,23 @@ class AuthService {
     const providerUserId = identity.externalId || identity.scid;
 
     provider.consumeVerification?.(authResult);
-    const record = await db.linkAuthProvider(
-      userId,
-      identity.authProvider || providerName,
-      providerUserId,
-      profile || {},
-    );
+    const record = providerName === 'github'
+      ? await runUnlink(String(userId), async () => {
+        const current = await db.getAuthProviderRecord('github', providerUserId);
+        if (current && Number(current.userId) !== Number(userId)) {
+          throw Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), { status: 409 });
+        }
+        const user = await db.getUserById(userId);
+        const saved = current?.providerProfile || {};
+        const githubLogin = context.githubPurpose === 'login' || githubLoginAssociation(saved, user, providerUserId);
+        const githubApplication = context.githubPurpose !== 'login' || Boolean(current && githubApplicationAssociation(saved));
+        return db.linkAuthProvider(userId, 'github', providerUserId, {
+          ...saved,
+          // GitHub の安定 ID と用途だけを保持する。OAuth トークンは保存しない。
+          sub: String(providerUserId), githubLogin, githubApplication,
+        });
+      })
+      : await db.linkAuthProvider(userId, identity.authProvider || providerName, providerUserId, profile || {});
 
     return {
       success: true,
@@ -211,20 +239,61 @@ class AuthService {
    * @param {string|null} [providerUserId]
    * @returns {Promise<object>}
    */
-  async unlinkProvider(providerName, userId, db, providerUserId = null) {
+  async unlinkProvider(providerName, userId, db, providerUserId = null, req = null, { githubPurpose = 'application' } = {}) {
+    return runUnlink(String(userId), () =>
+      this._unlinkProvider(providerName, userId, db, providerUserId, req, githubPurpose));
+  }
+
+  async _unlinkProvider(providerName, userId, db, providerUserId, req, githubPurpose) {
     if (!db || typeof db.unlinkAuthProvider !== 'function') {
       throw new Error('Database adapter does not support unlinking auth providers');
     }
+    if (providerName === 'github') {
+      const user = await db.getUserById(userId);
+      const entries = (await db.getUserAuthProviders(userId)).filter(p => p.provider === 'github'
+        && (providerUserId == null || String(p.providerUserId) === String(providerUserId)));
+      for (const entry of entries) {
+        const actor = entry.providerUserId;
+        const existing = entry.providerProfile || {};
+        const login = githubLoginAssociation(existing, user, actor);
+        const application = githubApplicationAssociation(existing);
+        if (githubPurpose === 'login' && !login || githubPurpose === 'application' && !application) continue;
+        if (githubPurpose === 'login') {
+          if (githubPrimary(user, actor)) {
+            throw Object.assign(new Error('アカウントの基本ログイン方法はこの画面から解除できません。'), { status: 400 });
+          }
+          await this._assertCanRemoveProvider('github', userId, db, actor, req);
+        }
+        const keepLogin = githubPurpose !== 'login' && login;
+        const keepApp = githubPurpose !== 'application' && application;
+        if (keepLogin || keepApp) {
+          await db.linkAuthProvider(userId, 'github', actor, {
+            ...existing, githubLogin: keepLogin, githubApplication: keepApp,
+          });
+        } else {
+          await db.unlinkAuthProvider(userId, 'github', actor);
+        }
+      }
+      return { success: true };
+    }
+    if (!await this._assertCanRemoveProvider(providerName, userId, db, providerUserId, req)) {
+      return { success: true, deleted: false };
+    }
+    return db.unlinkAuthProvider(userId, providerName, providerUserId);
+  }
 
+  async _assertCanRemoveProvider(providerName, userId, db, providerUserId, req) {
     // アカウントを作成できる認証方法は最低1つ残す。
     // 作成できる方法のアイデンティティが外れると、同じアイデンティティで
     // アカウントを作り直せてしまうため。
-    const linked = await this.getLinkedProviders(userId, db);
+    const linked = await this.getLinkedProviders(userId, db, req);
     const targetName = String(providerName).toLowerCase();
     const isTarget = (p) => String(p.provider).toLowerCase() === targetName
       && (providerUserId == null
         || String(p.providerUserId).toLowerCase() === String(providerUserId).toLowerCase());
     const removed = linked.filter(isTarget);
+    // 一致しない削除要求は、旧方式の Scratch ID も変更しない。
+    if (removed.length === 0) return false;
     const remaining = linked.filter((p) => !isTarget(p));
     if (removed.some((p) => p.canCreateAccount)
       && !remaining.some((p) => p.canCreateAccount)) {
@@ -234,7 +303,14 @@ class AuthService {
       throw err;
     }
 
-    return await db.unlinkAuthProvider(userId, providerName, providerUserId);
+    if (removed.some((p) => p.canSignIn) && !remaining.some((p) => p.canSignIn)) {
+      const err = new Error('利用できるログイン方法を最低1つ残してください。');
+      err.status = 400;
+      err.code = 'cannot_unlink_last_provider';
+      throw err;
+    }
+
+    return true;
   }
 }
 

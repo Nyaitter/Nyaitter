@@ -7,7 +7,6 @@ const {
 	serializeUserBrief,
 	attachGroupBadgesToUsers,
 	invalidateUserBriefCache,
-	updateUserBriefCache,
 	serializePublicProfile,
 	serializePostsByIds,
 	serializePostsBatch,
@@ -71,6 +70,8 @@ const reputation = require('../services/ReputationService');
 const { containsProtectedStatus } = require('../utils/protectedStatus');
 const { actualRanks, displayRanks, displayOptions, validateDisplaySettings, ownDisplaySettings } = require('../utils/rankDisplay');
 const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
+const { isBadgeGroup, validateBadgeSelection, mergeBadgeSelection } = require('../utils/accountBadges');
+const { attachContributorBadges, BADGE_ID: CONTRIBUTOR_ID } = require('../services/ContributorBadgeService');
 const { hasAppScope } = require('../utils/appScope');
 
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
@@ -205,7 +206,7 @@ async function deleteOwnedImposterAccounts(req, db, storage, parentId) {
 		if (!started) throw new Error(`Imposter account operation could not be started: ${imposter.id}`);
 		try {
 			req.app.locals.realtime?.closeUser?.(imposter.id, 1012, 'Parent account deletion');
-			const attachmentKeys = await db.getAccountAttachmentKeys(imposter.id);
+			const attachmentKeys = db.attachmentCleanup ? [] : await db.getAccountAttachmentKeys(imposter.id);
 			await db.invalidateAllSessions(imposter.id);
 			SessionManager.notifySessionsInvalidated();
 			const deleted = await db.deleteAccount(imposter.id);
@@ -795,6 +796,7 @@ router.get({
 				getPublicUrl(req),
 				viewerUser,
 				targetGroups,
+				req.user?.tokenType !== 'app',
 			);
 		})();
 		profilePromise.catch(() => {});
@@ -937,6 +939,15 @@ router.get({
 				following_count: 0,
 			});
 		}
+		const target = await db.getUserById(userId);
+		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) {
+			return res.json({
+				post_count: 0,
+				media_count: 0,
+				follower_count: 0,
+				following_count: 0,
+			});
+		}
 		if (typeof db.getPublicProfileStats === 'function') {
 			const stats = await db.getPublicProfileStats(userId);
 			return res.json({
@@ -1039,7 +1050,7 @@ router.get({
 		for (let windowIndex = 0; windowIndex < MEDIA_MAX_WINDOWS; windowIndex += 1) {
 			const isLastWindow = windowIndex === MEDIA_MAX_WINDOWS - 1;
 			const windowStart = { cursor: windowCursor, offset: windowOffset };
-			const mediaResult = await db.getMediaPosts(userId, windowSize, windowOffset, type, { cursor: windowCursor, withNextCursor: true });
+			const mediaResult = await db.getMediaPosts(userId, windowSize, windowOffset, type, { cursor: windowCursor, withNextCursor: true, viewerId: req.user?.id || null });
 			const mediaItems = Array.isArray(mediaResult) ? mediaResult : (mediaResult?.media_items || []);
 			const adapterNextCursor = mediaResult?.next_cursor || mediaItems?.next_cursor || null;
 			const visible = await visibleMediaItems(
@@ -1460,6 +1471,7 @@ router.get({
 			return sendPrivateProfileSection(res, section);
 		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
+		if (!await isLockedRelationshipListVisible(db, user, req.user?.id ?? null)) return sendPrivateProfileSection(res, section);
 		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
 		// 表示可能なものだけを数えてページを組み立てる。
 		const fetchIds = section === 'likes'
@@ -1491,7 +1503,7 @@ router.get({
 				sourceOffset += chunkIds.length;
 				if (sourceOffset >= sourceList.length) sourceDone = true;
 			} else {
-				const fetched = await fetchIds({ limit: want, offset: sourceOffset });
+				const fetched = await fetchIds({ limit: want, offset: sourceOffset, viewerId: req.user?.id || null });
 				const fetchedIds = Array.isArray(fetched) ? fetched : [];
 				if (fetchedIds.length > want) {
 					// ページ取得に対応しないアダプタは全件を返すため、受け取った一覧をソースとして辿る。
@@ -1720,6 +1732,7 @@ router.get({
 				offset: windowOffset,
 				beforeId: windowBeforeId,
 				cursor: windowCursor,
+				viewerId: req.user?.id || null,
 			});
 			const ids = Array.isArray(result?.ids)
 				? result.ids.map(Number).filter(Number.isInteger)
@@ -1894,7 +1907,7 @@ router.delete({
 			await db.invalidateAllSessions(imposter.id);
 			SessionManager.notifySessionsInvalidated();
 		}
-		const attachmentKeys = await db.getAccountAttachmentKeys(req.user.id);
+		const attachmentKeys = db.attachmentCleanup ? [] : await db.getAccountAttachmentKeys(req.user.id);
 		await db.invalidateAllSessions(req.user.id);
 		SessionManager.notifySessionsInvalidated();
 		const deleted = await db.deleteAccount(req.user.id);
@@ -1998,11 +2011,24 @@ async function updateOwnProfile(req, res) {
 				errors.push(`NGワードは最大${MAX_NG_WORDS}件までです`);
 			}
 		}
-		if (settingsObject.display_group_badges !== undefined) {
+		if (settingsObject.display_badges === undefined && settingsObject.display_group_badges !== undefined) {
 			const badgeError = validateDisplayGroupBadges(settingsObject.display_group_badges);
 			if (badgeError) errors.push(badgeError);
 		}
 		nextSettings = { ...current?.settings, ...settingsObject };
+		const selected = settingsObject.display_badges;
+		const legacyChange = selected === undefined && settingsObject.display_group_badges !== undefined
+			&& Array.isArray(current?.settings?.display_badges);
+		if (selected !== undefined || legacyChange) {
+			const needGroups = legacyChange || (Array.isArray(selected) && selected.some(id => typeof id === 'string' && id.startsWith('role:group:')));
+			const groups = needGroups ? (await fetchSelfBadgeGroups(db, userId)).filter(isBadgeGroup) : [];
+			if (Array.isArray(selected) && selected.includes(CONTRIBUTOR_ID)) {
+				await attachContributorBadges(db, [current], config);
+			}
+			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups);
+			if (error) errors.push(error);
+			else if (!errors.length) mergeBadgeSelection(nextSettings, settingsObject, groups);
+		}
 		if (settingsObject.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settingsObject.display_ranks };
 		// imposter はインポスター管理経路だけで書き換える。プロフィール更新では
 		// 自己申告も消去もできないよう、保存済みの値を常に引き継ぐ。
@@ -2061,7 +2087,6 @@ async function updateOwnProfile(req, res) {
 			return res.status(404).json({ error: 'User not found' });
 		}
 		invalidateUserBriefCache(userId);
-		updateUserBriefCache(updated, getPublicUrl(req));
 		if (previousBlock) {
 			const nextBlock = normalizeBlockList(updated.block, userId);
 			const changedTargetIds = [
@@ -2085,6 +2110,7 @@ async function updateOwnProfile(req, res) {
 			bio: updated.bio || updated.me || '',
 			icon_data: updated.icon_data,
 			header_image: updated.header_image,
+			...(settings !== undefined ? { settings: updated.settings, reward_badges: updated.reward_badges } : {}),
 		});
 		res.json({
 			user: await serializeUser(db, updated, userId, getPublicUrl(req)),
@@ -2145,7 +2171,6 @@ router.put({
 			req.app.locals.realtime?.closeUser?.(userId, 1012, 'Account frozen');
 		}
 		invalidateUserBriefCache(userId);
-		updateUserBriefCache(updated, getPublicUrl(req));
 		timelineCacheManager.updatePostAuthor(userId, {
 			verify: updated.verify,
 			admin: updated.admin,

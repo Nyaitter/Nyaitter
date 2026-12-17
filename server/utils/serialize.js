@@ -18,7 +18,15 @@ const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { isMuting } = require('./muteRelationship');
 const { publicSettings, publicProfileSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
-const { postGroupBadges } = require('./groupBadgeDisplay');
+const { postGroupBadges, publicGroupBadge } = require('./groupBadgeDisplay');
+const { badgeFields, isBadgeGroup, legacyGroupBadges } = require('./accountBadges');
+const timelineCacheManager = require('./TimelineCacheManager');
+const { attachContributorBadges } = require('../services/ContributorBadgeService');
+const badgeConfig = require('../config');
+
+function attachBadgeDisplayContext(db, users) {
+	return Promise.all([attachDisplayRanks(db, users), attachContributorBadges(db, users, badgeConfig)]);
+}
 const { computeAgePenalty, isAgeFeaturesActive } = require('../services/AgeEstimateService');
 const { isAdmin, isAnyGroupAdmin, resolveGroupMembership } = require('../services/GroupService');
 const {
@@ -63,21 +71,17 @@ function ageFieldsForPost(post, authorId, viewerUser, viewerId, ageDisplay = nul
 	};
 }
 
-const USER_BRIEF_CACHE_LIMIT = 5000;
-const userBriefCache = new Map();
-
 function invalidateUserBriefCache(userId) {
 	invalidateUserReactions(userId);
 	if (userId == null) return;
 	const id = Number(userId);
-	userBriefCache.delete(`${id}:public`);
-	userBriefCache.delete(`${id}:admin`);
+	timelineCacheManager.invalidateAuthorPayloads(id);
 	userGroupBadgesCache.delete(id);
 }
 
 function clearUserBriefCache() {
 	invalidateUserReactions();
-	userBriefCache.clear();
+	timelineCacheManager.invalidateAuthorPayloads();
 	userGroupBadgesCache.clear();
 }
 
@@ -90,14 +94,6 @@ function invalidateImmutablePostCache(postId) {
 	immutablePostCache.delete(id);
 }
 
-function updateUserBriefCache(user, publicUrl = null) {
-	if (!user || user.id == null) return;
-	const id = Number(user.id);
-	if (!Number.isSafeInteger(id) || id <= 0) return;
-	serializeUserBrief(user, publicUrl, { includeSearchExclusion: false });
-	serializeUserBrief(user, publicUrl, { includeSearchExclusion: true });
-}
-
 function clearImmutablePostCache() {
 	immutablePostCache.clear();
 }
@@ -105,27 +101,16 @@ function clearImmutablePostCache() {
 function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = false, includeGroupBadges = true } = {}) {
 	if (!user) return null;
 	const id = Number(user.id);
-	const userBadges = Array.isArray(user.group_badges) && user.group_badges.length > 0
-		? user.group_badges
-		: (Array.isArray(user.groupBadges) && user.groupBadges.length > 0 ? user.groupBadges : null);
+	const userBadges = Array.isArray(user.group_badges) ? user.group_badges
+		: (Array.isArray(user.groupBadges) ? user.groupBadges : null);
 
-	const cacheKey = `${id}:${includeSearchExclusion ? 'admin' : 'public'}`;
-	const cached = includeGroupBadges && Number.isSafeInteger(id) && id > 0 ? userBriefCache.get(cacheKey) : null;
 	const groupCacheEntry = Number.isSafeInteger(id) && id > 0 ? userGroupBadgesCache.get(id) : null;
-	const groupCacheBadges = groupCacheEntry && groupCacheEntry.expiresAt > Date.now() ? groupCacheEntry.badges : null;
+	// 明示された空配列は脱退などによる資格喪失。古いバッジで補完しない。
+	const effectiveBadges = includeGroupBadges
+		? userBadges ?? (groupCacheEntry?.expiresAt > Date.now() ? groupCacheEntry.badges : [])
+		: [];
 
-	let effectiveBadges = [];
-	if (userBadges !== null && userBadges.length > 0) {
-		effectiveBadges = userBadges;
-	} else if (Array.isArray(groupCacheBadges) && groupCacheBadges.length > 0) {
-		effectiveBadges = groupCacheBadges;
-	} else if (Array.isArray(cached?.group_badges) && cached.group_badges.length > 0) {
-		effectiveBadges = cached.group_badges;
-	} else if (userBadges !== null) {
-		effectiveBadges = userBadges;
-	}
-
-	const brief = {
+	return {
 		id: user.id,
 		nyaitter_id: getUserNyaitterId(user),
 		handle_id: user.handle_id || null,
@@ -135,23 +120,14 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 		admin: Boolean(user.admin),
 		verify: Boolean(user.verify),
 		is_imposter: Boolean(user.settings?.imposter?.parent_id),
+		...badgeFields(user, effectiveBadges),
 		...(includeGroupBadges ? {
-			group_badges: effectiveBadges,
+			group_badges: legacyGroupBadges(user, effectiveBadges),
 			post_group_badges: postGroupBadges({ group_badges: effectiveBadges, settings: user.settings }),
 		} : {}),
 		display_ranks: publicDisplayRanks(user),
 		...(includeSearchExclusion ? { shadow: !!user.shadow } : {}),
 	};
-
-	if (includeGroupBadges && Number.isSafeInteger(id) && id > 0) {
-		if (userBriefCache.size >= USER_BRIEF_CACHE_LIMIT) {
-			const oldestKey = userBriefCache.keys().next().value;
-			if (oldestKey !== undefined) userBriefCache.delete(oldestKey);
-		}
-		userBriefCache.set(cacheKey, brief);
-	}
-
-	return brief;
 }
 
 // バッジの一括取得は「バッジ無し」も確定結果として返すため、空でも
@@ -159,7 +135,7 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 async function resolveUserGroupBadges(db, userId, initialBadges, { cacheInitial = false } = {}) {
 	const id = Number(userId);
 	if (Array.isArray(initialBadges)) {
-		if (cacheInitial && initialBadges.length > 0 && Number.isSafeInteger(id)) {
+		if (cacheInitial && Number.isSafeInteger(id)) {
 			userGroupBadgesCache.set(id, { badges: initialBadges, expiresAt: Date.now() + BADGES_CACHE_TTL_MS });
 			pruneUserGroupBadgesCache();
 		}
@@ -183,11 +159,12 @@ async function resolveUserGroupBadges(db, userId, initialBadges, { cacheInitial 
 		try {
 			const groups = await db.getUserGroups(id, { status: 'active', limit: 100 });
 			badges = (groups || [])
-				.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
+				.filter(isBadgeGroup)
 				.map((g) => ({
 					id: String(g.id),
 					name: String(g.name || ''),
 					icon_data: g.icon_data || g.iconData,
+					...(g.description ? { badge_summary: g.description } : {}),
 				}));
 		} catch (_) {
 			badges = [];
@@ -250,7 +227,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	// バッジとランクの付与は対象ポストの可視性判定と独立しているため重ねる。
 	const light = isLightPayload();
 	const badgesPromise = light
-		? attachDisplayRanks(db, Array.from(fromUsersById.values()))
+		? attachBadgeDisplayContext(db, Array.from(fromUsersById.values()))
 		: attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
 	badgesPromise.catch(() => {});
 	const targetPostsById = new Map(preloadedPostsById);
@@ -322,6 +299,12 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				actor_count: notification.actorCount,
 			}
 			: {}),
+		...(notification.type === 'badge_earned' ? {
+			badge_id: notification.badge_id,
+			badge_name: notification.badge_name,
+			...(notification.badge_months ? { badge_months: notification.badge_months } : {}),
+			...(notification.badge_years ? { badge_years: notification.badge_years } : {}),
+		} : {}),
 		target: notification.target,
 		target_post: notification.target?.kind === 'post'
 			? (targetPostFor.get(`${(notification.userId ?? options.viewerId) == null ? 'guest' : Number(notification.userId ?? options.viewerId)}:${Number(notification.target.id)}`) ?? null)
@@ -341,7 +324,7 @@ async function serializeNotification(db, notification, publicUrl = null) {
 async function serializeUser(db, user, viewerId = null, publicUrl = null, { includeSearchExclusion = false } = {}) {
 	if (!user) return null;
 	// ランクとグループ管理者判定は bootstrap 取得と独立しているため、先に始めて重ねる。
-	const ranksPromise = attachDisplayRanks(db, [user]);
+	const ranksPromise = attachBadgeDisplayContext(db, [user]);
 	ranksPromise.catch(() => {});
 	const id = user.id;
 	const isSelf = viewerId != null && Number(viewerId) === Number(id);
@@ -399,12 +382,19 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null, { incl
 
 	const groupModerator = await groupModeratorPromise;
 
-	const initialGroupBadges = Array.isArray(user.group_badges)
-		? user.group_badges
-		: (Array.isArray(accountState?.group_badges) ? accountState.group_badges : null);
+	const initialGroupBadges = Array.isArray(accountState?.group_badges)
+		? accountState.group_badges
+		: (Array.isArray(user.group_badges) ? user.group_badges : null);
 	const groupBadges = await resolveUserGroupBadges(db, id, initialGroupBadges, { cacheInitial: true });
 	await ranksPromise;
-
+	const fields = badgeFields(user, groupBadges, isSelf);
+	const settings = isSelf
+		? { ...publicSettings(user.settings || {}), ...ownDisplaySettingsForUser(user) }
+		: publicProfileSettings(user.settings || {});
+	if (Array.isArray(settings.display_badges)) settings.display_badges = fields.badges.map(b => b.id);
+	if (Array.isArray(settings.display_group_badges)) {
+		settings.display_group_badges = fields.badges.filter(b => b.scope === 'group').map(b => b.group_id);
+	}
 	return {
 		id: user.id,
 		nyaitter_id: getUserNyaitterId(user),
@@ -416,9 +406,8 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null, { incl
 		icon_data: user.icon_data || null,
 		icon_available: Boolean(user.icon_data),
 		header_image: user.header_image || null,
-		settings: isSelf
-			? { ...publicSettings(user.settings || {}), ...ownDisplaySettingsForUser(user) }
-			: publicProfileSettings(user.settings || {}),
+		settings,
+		...fields,
 		display_ranks: publicDisplayRanks(user),
 		block: isSelf ? (Array.isArray(user.block) ? user.block : []) : [],
 		mute: isSelf ? await mutePromise : [],
@@ -437,7 +426,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null, { incl
 		like: isSelf || user.settings?.show_like ? like : [],
 		star: isSelf || user.settings?.show_star ? star : [],
 		pin,
-		group_badges: groupBadges || [],
+		group_badges: isSelf ? groupBadges.map(publicGroupBadge) : legacyGroupBadges(user, groupBadges),
 		post_group_badges: postGroupBadges({ group_badges: groupBadges || [], settings: user.settings }),
 		created_at: user.created_at || user.createdAt || null,
 	};
@@ -450,10 +439,11 @@ async function serializePublicProfile(
 	publicUrl = null,
 	viewerUser = null,
 	knownGroups = null,
+	includeBadgeInventory = true,
 ) {
 	if (!user) return null;
 	// ランクとフォロー関係は閲覧者・統計の取得と独立しているため、先に始めて重ねる。
-	const ranksPromise = attachDisplayRanks(db, [user]);
+	const ranksPromise = attachBadgeDisplayContext(db, [user]);
 	ranksPromise.catch(() => {});
 	const isSelf = viewerId != null && Number(viewerId) === Number(user.id);
 	const followSnapshotPromise = viewerId != null && !isSelf
@@ -521,7 +511,7 @@ async function serializePublicProfile(
 	if (Array.isArray(resolvedKnownGroups)) {
 		badgesFromKnownGroups = true;
 		groupBadges = resolvedKnownGroups
-			.filter((g) => isSelf || ((g.visibility === 'open' || g.visibility === 'open_invite') && Boolean(g.icon_data || g.iconData)))
+			.filter((g) => isSelf || isBadgeGroup(g))
 			.map((g) => ({
 				id: String(g.id),
 				name: String(g.name || ''),
@@ -544,11 +534,12 @@ async function serializePublicProfile(
 		icon_data: user.icon_data || null,
 		icon_available: Boolean(user.icon_data),
 		account_state: user.freeze ? 'frozen' : 'active',
+		...badgeFields(user, badgesFromKnownGroups ? resolvedKnownGroups.filter(isBadgeGroup) : groupBadges, isSelf && includeBadgeInventory),
 		display_ranks: publicDisplayRanks(user),
 		admin: !!user.admin,
 		verify: !!user.verify,
 		is_imposter: !!user.settings?.imposter?.parent_id,
-		group_badges: groupBadges || [],
+		group_badges: isSelf ? groupBadges.map(publicGroupBadge) : legacyGroupBadges(user, groupBadges),
 		...(viewer?.admin ? { shadow: !!user.shadow } : {}),
 		visibility,
 		...(followsViewer !== null ? { follows_viewer: followsViewer } : {}),
@@ -590,7 +581,7 @@ function pruneUserGroupBadgesCache(now = Date.now()) {
 async function attachGroupBadgesToUsers(db, users) {
 	if (!Array.isArray(users) || users.length === 0) return users;
 	// ランク取得とバッジ取得は独立しているため、直列に待たず重ねる。
-	const ranksPromise = attachDisplayRanks(db, users);
+	const ranksPromise = attachBadgeDisplayContext(db, users);
 	ranksPromise.catch(() => {});
 	const now = Date.now();
 	const ids = [...new Set(users.map((u) => Number(u?.id)).filter(Number.isInteger))];
@@ -600,15 +591,9 @@ async function attachGroupBadgesToUsers(db, users) {
 	}
 
 	const missingIds = [];
-	const badgesMap = new Map();
-
 	for (const uid of ids) {
 		const cached = userGroupBadgesCache.get(uid);
-		if (cached && cached.expiresAt > now) {
-			badgesMap.set(uid, cached.badges);
-		} else {
-			missingIds.push(uid);
-		}
+		if (!cached || cached.expiresAt <= now) missingIds.push(uid);
 	}
 
 	if (missingIds.length > 0) {
@@ -624,11 +609,12 @@ async function attachGroupBadgesToUsers(db, users) {
 				try {
 					const groups = await db.getUserGroups(uid, { status: 'active', limit: 100 });
 					const badges = (groups || [])
-						.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
+						.filter(isBadgeGroup)
 						.map((g) => ({
 							id: String(g.id),
 							name: String(g.name || ''),
 							icon_data: g.icon_data || g.iconData,
+							...(g.description ? { badge_summary: g.description } : {}),
 						}));
 					fetchedMap.set(uid, badges);
 				} catch (_) {
@@ -640,20 +626,12 @@ async function attachGroupBadgesToUsers(db, users) {
 		for (const uid of missingIds) {
 			const badges = (fetchedMap instanceof Map ? fetchedMap.get(uid) : fetchedMap?.[uid]) || [];
 			userGroupBadgesCache.set(uid, { badges, expiresAt: now + BADGES_CACHE_TTL_MS });
-			badgesMap.set(uid, badges);
 		}
 		pruneUserGroupBadgesCache(now);
 	}
 
+	// DBのユーザー行には書き込まない。所属を更新した直後に古い値が残るため。
 	await ranksPromise;
-	for (const user of users) {
-		if (!user) continue;
-		const uid = Number(user.id);
-		const badges = badgesMap.get(uid);
-		user.group_badges = Array.isArray(badges)
-			? badges
-			: (Array.isArray(user.group_badges) ? user.group_badges : []);
-	}
 	return users;
 }
 
@@ -1586,7 +1564,6 @@ module.exports = {
 	serializeUserBrief,
 	attachGroupBadgesToUsers,
 	invalidateUserBriefCache,
-	updateUserBriefCache,
 	clearUserBriefCache,
 	invalidateImmutablePostCache,
 	clearImmutablePostCache,

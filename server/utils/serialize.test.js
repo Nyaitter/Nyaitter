@@ -76,6 +76,7 @@ async function notificationFixture() {
 function stripBadgeKeys(value) {
   if (Array.isArray(value)) return value.map(stripBadgeKeys);
   if (value && typeof value === 'object') {
+    if (Array.isArray(value.badges)) value = { ...value, badges: value.badges.filter(b => b.scope !== 'group') };
     return Object.fromEntries(Object.entries(value)
       .filter(([key]) => key !== 'group_badges' && key !== 'post_group_badges')
       .map(([key, entry]) => [key, stripBadgeKeys(entry)]));
@@ -83,7 +84,7 @@ function stripBadgeKeys(value) {
   return value;
 }
 
-test('通知の軽量形はバッジ2キーだけが省かれ、バッジ取得自体も行われない', async () => {
+test('通知の軽量形はグループバッジだけが省かれ、バッジ取得自体も行われない', async () => {
   const { db, notifications } = await notificationFixture();
   let badgeFetches = 0;
   const original = db.getUsersGroupBadgesBatch.bind(db);
@@ -99,7 +100,7 @@ test('通知の軽量形はバッジ2キーだけが省かれ、バッジ取得�
   clearUserBriefCache();
   const light = await withSdkVersion('0.3.0', () => serializeNotifications(db, notifications));
   assert.equal(badgeFetches, 0);
-  // brief 部分の差分はバッジ2キーの除去と actors の件数上限だけ
+  // brief 部分の差分はグループバッジの除去と actors の件数上限だけ
   // （target_post はポスト側の軽量形で別途変わる）。
   assert.deepEqual(stripBadgeKeys(full[0].from), light[0].from);
   assert.equal(light[0].actors.length, 2);
@@ -199,4 +200,88 @@ test('返信可否は可視性判定の関係を使い、投票なしでは投�
   assert.equal(serialized.can_reply, true);
   assert.equal(pollCalls, 0);
   assert.equal(snapshotCalls, 1);
+});
+
+test('継続月数は UTC の登録時刻を基準にし、月末と閏日を正しく扱う', () => {
+  const { accountTenureBadge } = require('./accountTenureBadge');
+  const from = '2024-01-31T22:36:47.890Z';
+  const at = (date, createdAt = from) => accountTenureBadge(createdAt, Date.parse(date));
+  assert.equal(at('2024-02-29T22:36:47.889Z'), null);
+  assert.deepEqual(at('2024-02-29T22:36:47.890Z'), {
+    id: 'reward:months_with_nyaitter', type: 'reward', name: '1 Month with Nyaitter', unit: 'month', months: 1,
+  });
+  assert.equal(at('2024-03-30T23:59:59.999Z').months, 1);
+  assert.equal(at('2024-03-31T22:36:47.890Z').name, '2 Months with Nyaitter');
+  assert.equal(at('2025-02-28T22:36:47.890Z', '2025-01-31 22:36:47.890').months, 1);
+  assert.equal(at('2025-02-28T22:36:47.890Z', '2025-02-01T07:36:47.890+09:00').months, 1);
+  assert.deepEqual(at('2025-02-28T22:36:47.890Z', new Date('2024-02-29T22:36:47.890Z')), {
+    id: 'reward:months_with_nyaitter', type: 'reward', name: '1 Year with Nyaitter', unit: 'year', months: 12, years: 1,
+  });
+  assert.equal(at('2025-04-30T22:36:47.890Z', from).name, '1 Year with Nyaitter');
+  assert.equal(at('2026-01-31T22:36:47.890Z', from).name, '2 Years with Nyaitter');
+  assert.equal(at('2024-01-01T00:00:00Z', null), null);
+  assert.equal(at('2024-01-01T00:00:00Z', 'invalid'), null);
+  assert.equal(at('2024-01-01T00:00:00Z'), null);
+});
+
+test('装着した Nyaitter 継続バッジは同じ ID のまま更新され、未来の実績は装着できない', async (t) => {
+  const { serializeUser, serializeUserBrief } = require('./serialize');
+  const { validateBadgeSelection } = require('./accountBadges');
+  const id = 'reward:months_with_nyaitter';
+  const start = Date.parse('2026-01-31T13:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+
+  const db = new InMemoryAdapter();
+  const user = await db.createUser({ name: 'monthtest' });
+  assert.ok(validateBadgeSelection([id], user, []));
+  assert.ok(!(await serializeUser(db, user, user.id)).available_badges.some(b => b.id === id));
+
+  t.mock.timers.setTime(Date.parse('2026-02-28T13:00:00Z'));
+  assert.equal(validateBadgeSelection([id], user, []), null);
+  const own = await serializeUser(db, user, user.id);
+  assert.equal(own.available_badges.find(b => b.id === id).months, 1);
+  assert.ok(!own.default_badges.includes(id));
+  assert.deepEqual((await serializePublicProfile(db, user)).badges, []);
+  await db.updateUserProfile(user.id, { settings: { display_badges: [id] } });
+  assert.equal(serializeUserBrief(user).badges[0].name, '1 Month with Nyaitter');
+
+  t.mock.timers.setTime(Date.parse('2026-03-31T13:00:00Z'));
+  assert.equal((await serializePublicProfile(db, user)).badges[0].name, '2 Months with Nyaitter');
+  assert.deepEqual((await serializeUser(db, user, user.id)).settings.display_badges, [id]);
+  assert.deepEqual(user.reward_badges || [], []);
+});
+
+test('公開バッジにタイトルと説明を出し、公開されていないグループの説明は混ぜない', async () => {
+  const { db, user } = await fixture();
+  await db.updateGroup('g-open', { description: '公開の活動紹介' });
+  await db.updateGroup('g-priv', { description: '非公開の活動紹介' });
+  user.admin = true;
+  user.verify = true;
+  user.reward_badges = ['reward:first_post'];
+  user.settings = { display_badges: ['role:admin', 'role:verified', 'role:group:g-open', 'reward:first_post'] };
+  clearUserBriefCache();
+  const profile = await serializePublicProfile(db, user);
+  assert.deepEqual(profile.badges.map(b => b.title), ['NyaitterTeam', 'Verified', 'open-group', '_Poster_']);
+  assert.equal(profile.badges[2].summary, '公開の活動紹介');
+  assert.ok(!JSON.stringify(profile).includes('非公開の活動紹介'));
+  assert.ok(!Object.hasOwn(profile.group_badges[0], 'badge_summary'));
+  assert.equal(profile.badges[3].name, '初ポスト');
+  assert.equal(profile.badges[3].flavor, '初めての一歩、大きな一歩');
+});
+
+
+test('種類に関係なく保存済みの装着順を保ち、重複や資格を失ったバッジだけ除く', () => {
+  const { badgeFields } = require('./accountBadges');
+  const user = {
+    admin: true,
+    verify: false,
+    reward_badges: ['reward:first_post'],
+    settings: { display_badges: ['role:verified', 'role:group:g1', 'reward:first_post', 'role:admin', 'role:group:g1', 'unknown'] },
+  };
+  const groups = [{ id: 'g1', name: '公開グループ', icon_data: 'data:image/png;base64,iVBORw0KGgo=' }];
+  const ids = ['role:group:g1', 'reward:first_post', 'role:admin'];
+  assert.deepEqual(badgeFields(user, groups).badges.map(b => b.id), ids);
+  assert.deepEqual(badgeFields(user, groups, true).badges.map(b => b.id), ids);
+  assert.deepEqual(badgeFields(user, []).badges.map(b => b.id), ['reward:first_post', 'role:admin']);
+  assert.deepEqual(badgeFields({ ...user, settings: {} }, groups).badges.map(b => b.id), ['role:admin', 'role:group:g1']);
 });

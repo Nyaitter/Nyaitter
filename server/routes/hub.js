@@ -247,8 +247,12 @@ router.get({
 	summary: 'CustomEmojiセットの取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
-	const set = await hub.getEmojiSet(req.app.locals.dbAdapter, req.params.setId);
+	const db = req.app.locals.dbAdapter;
+	const set = await hub.getEmojiSet(db, req.params.setId);
 	if (!set) return res.status(404).json({ error: 'セットが見つかりません' });
+	if (!await hub.isHubRecordVisibleToViewer(db, set, req.user?.id)) {
+		return res.status(404).json({ error: 'セットが見つかりません' });
+	}
 	res.json({ set: hub.publicEmojiSet(set, req.user?.id) });
 });
 
@@ -337,7 +341,13 @@ router.post({
 	summary: 'CustomEmojiセットのいいね切り替え',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
-	const set = await hub.toggleEmojiSetLike(req.app.locals.dbAdapter, req.params.setId, req.user.id);
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getEmojiSet(db, req.params.setId);
+	if (!existing) return res.status(404).json({ error: 'セットが見つかりません' });
+	if (!await hub.isHubRecordVisibleToViewer(db, existing, req.user.id)) {
+		return res.status(404).json({ error: 'セットが見つかりません' });
+	}
+	const set = await hub.toggleEmojiSetLike(db, req.params.setId, req.user.id);
 	if (!set) return res.status(404).json({ error: 'セットが見つかりません' });
 	res.json({ set: hub.publicEmojiSet(set, req.user.id) });
 });
@@ -347,8 +357,12 @@ router.get({
 	summary: 'CustomEmoji画像の取得',
 	auth: 'none',
 }, async (req, res) => {
-	const found = await hub.findEmoji(req.app.locals.dbAdapter, req.params.setId, req.params.emojiId);
+	const db = req.app.locals.dbAdapter;
+	const found = await hub.findEmoji(db, req.params.setId, req.params.emojiId);
 	if (!found) return res.status(404).json({ error: '絵文字が見つかりません' });
+	if (!await hub.isHubRecordVisibleToViewer(db, found.set, null)) {
+		return res.status(404).json({ error: '絵文字が見つかりません' });
+	}
 	const storage = req.app.locals.storageAdapter;
 	if (!storage || typeof storage.read !== 'function') {
 		return res.status(501).json({ error: 'Storage adapter not available' });
@@ -394,8 +408,12 @@ router.get({
 	summary: 'テーマの取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
-	const theme = await hub.getTheme(req.app.locals.dbAdapter, req.params.themeId);
+	const db = req.app.locals.dbAdapter;
+	const theme = await hub.getTheme(db, req.params.themeId);
 	if (!theme) return res.status(404).json({ error: 'テーマが見つかりません' });
+	if (!await hub.isHubRecordVisibleToViewer(db, theme, req.user?.id)) {
+		return res.status(404).json({ error: 'テーマが見つかりません' });
+	}
 	res.json({ theme: hub.publicTheme(theme, req.user?.id) });
 });
 
@@ -499,7 +517,13 @@ router.post({
 	summary: 'テーマのいいね切り替え',
 	auth: 'required',
 }, requireAuth, async (req, res) => {
-	const theme = await hub.toggleThemeLike(req.app.locals.dbAdapter, req.params.themeId, req.user.id);
+	const db = req.app.locals.dbAdapter;
+	const existing = await hub.getTheme(db, req.params.themeId);
+	if (!existing) return res.status(404).json({ error: 'テーマが見つかりません' });
+	if (!await hub.isHubRecordVisibleToViewer(db, existing, req.user.id)) {
+		return res.status(404).json({ error: 'テーマが見つかりません' });
+	}
+	const theme = await hub.toggleThemeLike(db, req.params.themeId, req.user.id);
 	if (!theme) return res.status(404).json({ error: 'テーマが見つかりません' });
 	res.json({ theme: hub.publicTheme(theme, req.user.id) });
 });

@@ -28,7 +28,7 @@ function d1Binding(sqlite) {
 test('group-badges-self は選別なしで参加順にバッジ項目を返す', async () => {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
-    CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT, icon_data TEXT, visibility TEXT, deleted_at TEXT, created_at TEXT);
+    CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT, description TEXT, icon_data TEXT, visibility TEXT, deleted_at TEXT, created_at TEXT);
     CREATE TABLE group_memberships (group_id TEXT, user_id INTEGER, status TEXT, joined_at TEXT);
   `);
   const insertGroup = sqlite.prepare('INSERT INTO groups (id, name, icon_data, visibility, deleted_at, created_at) VALUES (?, ?, ?, ?, ?, ?)');

@@ -1,4 +1,41 @@
 const { createKeyedLock } = require('../utils/keyedLock');
+const { findBlockedTargetIds } = require('../utils/blockRelationship');
+
+// 凍結・検索除外の作者、閲覧者とブロック関係にある作者の記録は、
+// 作者本人以外には見せない。
+async function filterVisibleHubRecords(db, records, viewerId) {
+	const list = (records || []).filter(Boolean);
+	if (list.length === 0) return [];
+	const viewer = viewerId != null ? Number(viewerId) : null;
+	const ownerIds = [...new Set(list.map((record) => Number(record.ownerId))
+		.filter((id) => Number.isSafeInteger(id) && id > 0))];
+	const others = ownerIds.filter((id) => id !== viewer);
+	let ownersById = new Map();
+	if (others.length > 0) {
+		const users = typeof db.getUsersByIds === 'function'
+			? await db.getUsersByIds(others).catch(() => [])
+			: await Promise.all(others.map((id) => db.getUserById(id).catch(() => null)));
+		ownersById = new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]));
+	}
+	let blockedIds = new Set();
+	if (viewer != null && others.length > 0) {
+		blockedIds = await findBlockedTargetIds(db, viewer, others).catch(() => new Set());
+	}
+	return list.filter((record) => {
+		const ownerId = Number(record.ownerId);
+		if (viewer != null && ownerId === viewer) return true;
+		const owner = ownersById.get(ownerId);
+		if (!owner) return true;
+		if (owner.freeze || owner.shadow) return false;
+		if (blockedIds.has(ownerId)) return false;
+		return true;
+	});
+}
+
+async function isHubRecordVisibleToViewer(db, record, viewerId) {
+	if (!record) return false;
+	return (await filterVisibleHubRecords(db, [record], viewerId)).length > 0;
+}
 
 // 記録全体の読み替えで更新するため、いいね・編集・削除を対象単位で
 // 直列化し、同時操作で片方の変更が消えないようにする。
@@ -48,7 +85,8 @@ function publicTheme(theme, viewerId) {
 
 async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById, limit, offset } = {}) {
 	const { items, hasMore } = await db.getHubEmojiSets({ ownerId, likedById, query, sort, limit, offset });
-	return { items: items.map((set) => publicEmojiSet(set, viewerId)), hasMore };
+	const visible = await filterVisibleHubRecords(db, items, viewerId);
+	return { items: visible.map((set) => publicEmojiSet(set, viewerId)), hasMore };
 }
 
 async function getEmojiSetsByIds(db, ids, viewerId) {
@@ -57,7 +95,9 @@ async function getEmojiSetsByIds(db, ids, viewerId) {
 		? await db.getHubEmojiSetsByIds(list)
 		: await Promise.all(list.map((id) => db.getHubEmojiSet(id)));
 	const byId = new Map((records || []).filter(Boolean).map((set) => [set.id, set]));
-	return list.map((id) => byId.get(id)).filter(Boolean).map((set) => publicEmojiSet(set, viewerId));
+	const ordered = list.map((id) => byId.get(id)).filter(Boolean);
+	const visible = await filterVisibleHubRecords(db, ordered, viewerId);
+	return visible.map((set) => publicEmojiSet(set, viewerId));
 }
 
 async function getEmojiSet(db, setId) {
@@ -135,7 +175,8 @@ async function toggleLike(getOne, update, id, userId) {
 
 async function listThemes(db, { sort, query, viewerId, ownerId, likedById, limit, offset } = {}) {
 	const { items, hasMore } = await db.getHubThemes({ ownerId, likedById, query, sort, limit, offset });
-	return { items: items.map((theme) => publicTheme(theme, viewerId)), hasMore };
+	const visible = await filterVisibleHubRecords(db, items, viewerId);
+	return { items: visible.map((theme) => publicTheme(theme, viewerId)), hasMore };
 }
 
 async function getTheme(db, themeId) {
@@ -211,6 +252,8 @@ module.exports = {
 	listEmojiSets,
 	getEmojiSetsByIds,
 	getEmojiSet,
+	filterVisibleHubRecords,
+	isHubRecordVisibleToViewer,
 	createEmojiSet,
 	updateEmojiSet,
 	deleteEmojiSet,
