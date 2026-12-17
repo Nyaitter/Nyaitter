@@ -1,5 +1,6 @@
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
 const DatabaseAdapter = require('./DatabaseAdapter');
+const { formatFollowPage } = require('./followPage');
 const config = require('../../config');
 const crypto = require('crypto');
 const {
@@ -5257,132 +5258,35 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getFollowing(userId, limit = config.limits.followingPageSize, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const targetUserId = Number(userId);
-		const ids = this.followingIdsByUser.get(targetUserId) || new Set();
-		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
-		const targetCreatedAt = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
-		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
-
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+		const uid = Number(userId);
+		const incoming = section === 'followers';
+		const mutual = section === 'friends';
+		const ids = (incoming ? this.followerIdsByUser : this.followingIdsByUser).get(uid);
+		const followers = mutual ? this.followerIdsByUser.get(uid) : null;
+		const epoch = new Date(0).toISOString();
 		const records = [];
-		for (const followingId of ids) {
-			const key = `${targetUserId}:${followingId}`;
-			const createdAt = this.follows.get(key) || new Date(0).toISOString();
-			records.push({ id: followingId, createdAt });
-		}
-		records.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt) || b.id - a.id);
-
-		const matched = [];
-		for (const rec of records) {
-			if (decodedCursor && targetCreatedAt != null && targetId != null) {
-				const recTime = new Date(rec.createdAt).getTime();
-				if (recTime > targetCreatedAt) continue;
-				if (recTime === targetCreatedAt && rec.id >= targetId) continue;
+		for (const id of ids || []) {
+			if (mutual && !followers?.has(id)) continue;
+			const key = incoming ? `${id}:${uid}` : `${uid}:${id}`;
+			let createdAt = this.follows.get(key) || epoch;
+			if (mutual) {
+				const backAt = this.follows.get(`${id}:${uid}`) || epoch;
+				createdAt = createdAt > backAt ? createdAt : backAt;
 			}
-			matched.push(rec);
+			records.push({ id, follow_created_at: createdAt, time: new Date(createdAt).getTime() });
 		}
+		records.sort((a, b) => b.time - a.time || b.id - a.id);
 
-		const safeOffset = decodedCursor ? 0 : Math.max(0, Number(offset) || 0);
-		const safeLimit = Math.max(1, Number(limit) || config.limits.followingPageSize);
-		const window = matched.slice(safeOffset, safeOffset + safeLimit + 1);
-		const pageRecords = window.slice(0, safeLimit);
-		const users = pageRecords.map((r) => this.users.get(r.id)).filter(Boolean);
-		const hasMore = window.length > safeLimit;
-		const lastRecord = pageRecords.length > 0 ? pageRecords[pageRecords.length - 1] : null;
-		const nextCursor = hasMore && lastRecord
-			? encodePostCursor({ id: lastRecord.id, created_at: lastRecord.createdAt })
-			: null;
-
-		if (withNextCursor) {
-			return { users, has_more: hasMore, next_cursor: nextCursor };
-		}
-		return users;
-	}
-
-	async getFollowers(userId, limit = config.limits.followingPageSize, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const targetUserId = Number(userId);
-		const ids = this.followerIdsByUser.get(targetUserId) || new Set();
-		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
-		const targetCreatedAt = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
-		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
-
-		const records = [];
-		for (const followerId of ids) {
-			const key = `${followerId}:${targetUserId}`;
-			const createdAt = this.follows.get(key) || new Date(0).toISOString();
-			records.push({ id: followerId, createdAt });
-		}
-		records.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt) || b.id - a.id);
-
-		const matched = [];
-		for (const rec of records) {
-			if (decodedCursor && targetCreatedAt != null && targetId != null) {
-				const recTime = new Date(rec.createdAt).getTime();
-				if (recTime > targetCreatedAt) continue;
-				if (recTime === targetCreatedAt && rec.id >= targetId) continue;
-			}
-			matched.push(rec);
-		}
-
-		const safeOffset = decodedCursor ? 0 : Math.max(0, Number(offset) || 0);
-		const safeLimit = Math.max(1, Number(limit) || config.limits.followingPageSize);
-		const window = matched.slice(safeOffset, safeOffset + safeLimit + 1);
-		const pageRecords = window.slice(0, safeLimit);
-		const users = pageRecords.map((r) => this.users.get(r.id)).filter(Boolean);
-		const hasMore = window.length > safeLimit;
-		const lastRecord = pageRecords.length > 0 ? pageRecords[pageRecords.length - 1] : null;
-		const nextCursor = hasMore && lastRecord
-			? encodePostCursor({ id: lastRecord.id, created_at: lastRecord.createdAt })
-			: null;
-
-		if (withNextCursor) {
-			return { users, has_more: hasMore, next_cursor: nextCursor };
-		}
-		return users;
-	}
-
-	async getFriends(userId, limit = config.limits.followingPageSize, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const targetUserId = Number(userId);
-		const followingIds = this.followingIdsByUser.get(targetUserId) || new Set();
-		const followerIds = this.followerIdsByUser.get(targetUserId) || new Set();
-		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
-		const targetCreatedAt = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
-		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
-
-		const records = [];
-		for (const friendId of followingIds) {
-			if (!followerIds.has(friendId)) continue;
-			const forwardAt = this.follows.get(`${targetUserId}:${friendId}`) || new Date(0).toISOString();
-			const backAt = this.follows.get(`${friendId}:${targetUserId}`) || new Date(0).toISOString();
-			records.push({ id: friendId, createdAt: forwardAt > backAt ? forwardAt : backAt });
-		}
-		records.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt) || b.id - a.id);
-
-		const matched = [];
-		for (const rec of records) {
-			if (decodedCursor && targetCreatedAt != null && targetId != null) {
-				const recTime = new Date(rec.createdAt).getTime();
-				if (recTime > targetCreatedAt) continue;
-				if (recTime === targetCreatedAt && rec.id >= targetId) continue;
-			}
-			matched.push(rec);
-		}
-
-		const safeOffset = decodedCursor ? 0 : Math.max(0, Number(offset) || 0);
-		const safeLimit = Math.max(1, Number(limit) || config.limits.followingPageSize);
-		const window = matched.slice(safeOffset, safeOffset + safeLimit + 1);
-		const pageRecords = window.slice(0, safeLimit);
-		const users = pageRecords.map((r) => this.users.get(r.id)).filter(Boolean);
-		const hasMore = window.length > safeLimit;
-		const lastRecord = pageRecords.length > 0 ? pageRecords[pageRecords.length - 1] : null;
-		const nextCursor = hasMore && lastRecord
-			? encodePostCursor({ id: lastRecord.id, created_at: lastRecord.createdAt })
-			: null;
-
-		if (withNextCursor) {
-			return { users, has_more: hasMore, next_cursor: nextCursor };
-		}
-		return users;
+		const decoded = decodePostCursor(cursor);
+		const cutoff = decoded ? new Date(decoded.createdAt).getTime() : null;
+		const matched = decoded
+			? records.filter(({ time, id }) => !(time > cutoff || (time === cutoff && id >= decoded.id)))
+			: records;
+		const start = decoded ? 0 : Math.max(0, Number(offset) || 0);
+		const size = Math.max(1, Number(limit) || config.limits.followingPageSize);
+		const rows = matched.slice(start, start + size + 1);
+		return formatFollowPage(rows, size, withNextCursor, ({ id }) => this.users.get(id));
 	}
 
 	async deletePost(postId, userId) {

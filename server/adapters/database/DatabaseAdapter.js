@@ -812,20 +812,23 @@ class DatabaseAdapter {
 		throw new Error('getPublicProfileStats() must be implemented');
 	}
 
-	
-	async getFollowing(userId, limit = 100, offset = 0, options = {}) {
-		throw new Error('getFollowing() must be implemented');
+	async getFollowing(userId, limit, offset = 0, options = {}) {
+		return this._getFollowPage('following', userId, limit, offset, options);
 	}
 
-	async getFollowers(userId, limit = 100, offset = 0, options = {}) {
-		throw new Error('getFollowers() must be implemented');
+	async getFollowers(userId, limit, offset = 0, options = {}) {
+		return this._getFollowPage('followers', userId, limit, offset, options);
 	}
 
-	async getFriends(userId, limit = 100, offset = 0, options = {}) {
-		throw new Error('getFriends() must be implemented');
+	async getFriends(userId, limit, offset = 0, options = {}) {
+		return this._getFollowPage('friends', userId, limit, offset, options);
 	}
 
-	
+	async _getFollowPage(section) {
+		const method = { following: 'getFollowing', followers: 'getFollowers', friends: 'getFriends' }[section];
+		throw new Error(`${method}() must be implemented`);
+	}
+
 	async deletePost(postId, userId) {
 		throw new Error('deletePost() must be implemented');
 	}

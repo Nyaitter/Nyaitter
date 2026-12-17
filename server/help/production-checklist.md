@@ -10,7 +10,7 @@
 - [ ] `NODE_ENV=production` と `PUBLIC_URL`（公開する HTTPS URL）を設定した。
 - [ ] リバースプロキシの背後で動かす場合は `TRUST_PROXY=true` を設定した。直接公開する場合は設定しない。
 - [ ] 外部に直接公開しない構成では、待ち受け先を `HOST=127.0.0.1` または `NYAITTER_BIND=127.0.0.1:3000` にした。
-- [ ] `NYAITTER_CORS_ALLOWED_ORIGINS` に、公開する画面のオリジンだけを指定した。
+- [ ] 別のオリジンで画面を公開する場合、`NYAITTER_CORS_ALLOWED_ORIGINS` に信頼する画面のオリジンを個別に指定した。Cookie を使う API 通信には `NYAITTER_CORS_CREDENTIALS=true` も必要。`*` や `ARROW_UNKNOWN_CLIENT=true` だけでは、Cookie を使った API 通信や WebSocket 接続はできない。
 - [ ] `npm run check:config` でエラーが出ない。
 - [ ] サーバーを再起動し、ログイン、投稿、画像表示を確認した。
 

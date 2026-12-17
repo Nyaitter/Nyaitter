@@ -5,6 +5,7 @@ const { buildPostSearchSql } = require('../../../utils/postSearchQuery');
 const { Pool } = require('pg');
 const crypto = require('crypto');
 const DatabaseAdapter = require('../DatabaseAdapter');
+const { formatFollowPage } = require('../followPage');
 const {
 	formatNyaitterId,
 } = require('../../../utils/nyaitterAddress');
@@ -11728,147 +11729,37 @@ class PostgresAdapter extends DatabaseAdapter {
 		return stats;
 	}
 
-	async getFollowing(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
-		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
-		const fetchLimit = safeLimit + 1;
-		let query;
-		let params;
-
-		if (decodedCursor) {
-			query = `WITH top_ids AS (
-				SELECT following_id AS user_id, created_at AS follow_created_at FROM follows
-				WHERE follower_id = $1 AND (created_at < $2 OR (created_at = $2 AND following_id < $3))
-				ORDER BY created_at DESC, following_id DESC
-				LIMIT $4
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+		const size = Math.min(Math.max(Number(limit) || 100, 1), 500);
+		const decoded = decodePostCursor(cursor);
+		const incoming = section === 'followers';
+		const mutual = section === 'friends';
+		const owner = incoming ? 'f.following_id' : 'f.follower_id';
+		const peer = incoming ? 'f.follower_id' : 'f.following_id';
+		const time = mutual ? 'GREATEST(f.created_at, r.created_at)' : 'f.created_at';
+		const reverseJoin = mutual
+			? 'JOIN follows r ON r.follower_id = f.following_id AND r.following_id = f.follower_id'
+			: '';
+		const afterCursor = decoded
+			? `AND (${time} < $2 OR (${time} = $2 AND ${peer} < $3))`
+			: '';
+		const params = decoded
+			? [Number(userId), decoded.createdAt, decoded.id, size + 1]
+			: [Number(userId), size + 1, Math.max(Number(offset) || 0, 0)];
+		const { rows } = await this.pool.query(
+			`WITH top_ids AS (
+				SELECT ${peer} AS user_id, ${time} AS follow_created_at
+				FROM follows f ${reverseJoin}
+				WHERE ${owner} = $1 ${afterCursor}
+				ORDER BY follow_created_at DESC, ${peer} DESC
+				${decoded ? 'LIMIT $4' : 'LIMIT $2 OFFSET $3'}
 			)
 			SELECT u.*, t.follow_created_at FROM top_ids t
 			JOIN users u ON u.id = t.user_id
-			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
-			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
-		} else {
-			const safeOffset = Math.max(Number(offset) || 0, 0);
-			query = `WITH top_ids AS (
-				SELECT following_id AS user_id, created_at AS follow_created_at FROM follows
-				WHERE follower_id = $1
-				ORDER BY created_at DESC, following_id DESC
-				LIMIT $2 OFFSET $3
-			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
-			JOIN users u ON u.id = t.user_id
-			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
-			params = [Number(userId), fetchLimit, safeOffset];
-		}
-
-		const { rows } = await this.pool.query(query, params);
-		const hasMore = rows.length > safeLimit;
-		const slice = rows.slice(0, safeLimit);
-		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-		const nextCursor = hasMore && lastRow
-			? encodePostCursor({ id: lastRow.id, created_at: lastRow.follow_created_at })
-			: null;
-		const users = slice.map(normalizeUserRow);
-
-		if (withNextCursor) {
-			return { users, has_more: hasMore, next_cursor: nextCursor };
-		}
-		return users;
-	}
-
-	async getFollowers(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
-		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
-		const fetchLimit = safeLimit + 1;
-		let query;
-		let params;
-
-		if (decodedCursor) {
-			query = `WITH top_ids AS (
-				SELECT follower_id AS user_id, created_at AS follow_created_at FROM follows
-				WHERE following_id = $1 AND (created_at < $2 OR (created_at = $2 AND follower_id < $3))
-				ORDER BY created_at DESC, follower_id DESC
-				LIMIT $4
-			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
-			JOIN users u ON u.id = t.user_id
-			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
-			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
-		} else {
-			const safeOffset = Math.max(Number(offset) || 0, 0);
-			query = `WITH top_ids AS (
-				SELECT follower_id AS user_id, created_at AS follow_created_at FROM follows
-				WHERE following_id = $1
-				ORDER BY created_at DESC, follower_id DESC
-				LIMIT $2 OFFSET $3
-			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
-			JOIN users u ON u.id = t.user_id
-			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
-			params = [Number(userId), fetchLimit, safeOffset];
-		}
-
-		const { rows } = await this.pool.query(query, params);
-		const hasMore = rows.length > safeLimit;
-		const slice = rows.slice(0, safeLimit);
-		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-		const nextCursor = hasMore && lastRow
-			? encodePostCursor({ id: lastRow.id, created_at: lastRow.follow_created_at })
-			: null;
-		const users = slice.map(normalizeUserRow);
-
-		if (withNextCursor) {
-			return { users, has_more: hasMore, next_cursor: nextCursor };
-		}
-		return users;
-	}
-
-	async getFriends(userId, limit = 100, offset = 0, { cursor = null, withNextCursor = false } = {}) {
-		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
-		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
-		const fetchLimit = safeLimit + 1;
-		let query;
-		let params;
-
-		if (decodedCursor) {
-			query = `WITH top_ids AS (
-				SELECT f1.following_id AS user_id, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
-				JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
-				WHERE f1.follower_id = $1 AND (GREATEST(f1.created_at, f2.created_at) < $2 OR (GREATEST(f1.created_at, f2.created_at) = $2 AND f1.following_id < $3))
-				ORDER BY follow_created_at DESC, f1.following_id DESC
-				LIMIT $4
-			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
-			JOIN users u ON u.id = t.user_id
-			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
-			params = [Number(userId), decodedCursor.createdAt, decodedCursor.id, fetchLimit];
-		} else {
-			const safeOffset = Math.max(Number(offset) || 0, 0);
-			query = `WITH top_ids AS (
-				SELECT f1.following_id AS user_id, GREATEST(f1.created_at, f2.created_at) AS follow_created_at FROM follows f1
-				JOIN follows f2 ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
-				WHERE f1.follower_id = $1
-				ORDER BY follow_created_at DESC, f1.following_id DESC
-				LIMIT $2 OFFSET $3
-			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
-			JOIN users u ON u.id = t.user_id
-			ORDER BY t.follow_created_at DESC, t.user_id DESC`;
-			params = [Number(userId), fetchLimit, safeOffset];
-		}
-
-		const { rows } = await this.pool.query(query, params);
-		const hasMore = rows.length > safeLimit;
-		const slice = rows.slice(0, safeLimit);
-		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-		const nextCursor = hasMore && lastRow
-			? encodePostCursor({ id: lastRow.id, created_at: lastRow.follow_created_at })
-			: null;
-		const users = slice.map(normalizeUserRow);
-
-		if (withNextCursor) {
-			return { users, has_more: hasMore, next_cursor: nextCursor };
-		}
-		return users;
+			ORDER BY t.follow_created_at DESC, t.user_id DESC`,
+			params,
+		);
+		return formatFollowPage(rows, size, withNextCursor, normalizeUserRow);
 	}
 
 	async getFollowIds(userId) {

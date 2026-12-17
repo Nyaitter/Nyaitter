@@ -278,7 +278,7 @@ function inspect() {
             'error',
             'CORS_CREDENTIALS_NO_EXPLICIT_ORIGIN',
             '資格情報付きCORSが有効ですが、明示的に列挙された許可オリジンがありません。',
-            'Cookie を使う Client のオリジンを NYAITTER_CORS_ALLOWED_ORIGINS または cors.allowedOrigins に個別に設定してください。ワイルドカードや不明なクライアントの許可だけでは、Cookie 付きの状態変更要求を受け付けません。',
+            'Cookie を使う Client のオリジンを NYAITTER_CORS_ALLOWED_ORIGINS または cors.allowedOrigins に個別に設定してください。ワイルドカードや不明なクライアントの許可だけでは、Cookie 付きの通信を許可しません。',
         );
     }
 
