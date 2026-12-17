@@ -26,11 +26,17 @@ function accountTenureBadge(createdAt, now = Date.now()) {
 	if (anniversary.getTime() > now) months -= 1;
 	if (months < 1) return null;
 
+	const years = Math.floor(months / 12);
+	const unit = years ? 'year' : 'month';
+	const value = years || months;
+	const label = years ? (years === 1 ? 'Year' : 'Years') : (months === 1 ? 'Month' : 'Months');
 	return {
 		id: ID,
 		type: 'reward',
-		name: `${months} ${months === 1 ? 'Month' : 'Months'} with Nyaitter`,
+		name: `${value} ${label} with Nyaitter`,
+		unit,
 		months,
+		...(years ? { years } : {}),
 	};
 }
 

@@ -1,15 +1,26 @@
 'use strict';
 
-const { postGroupBadges } = require('./groupBadgeDisplay');
+const { postGroupBadges, publicGroupBadge } = require('./groupBadgeDisplay');
 const { BADGE_ID: CONTRIBUTOR_ID, hasContributor } = require('../services/ContributorBadgeService');
 const CONTRIBUTOR = Object.freeze({
-	id: CONTRIBUTOR_ID, type: 'role', name: 'Contributor', description: 'Nyaitterの開発に貢献',
+	id: CONTRIBUTOR_ID, type: 'role', name: 'Contributor', title: 'Contributor', description: 'Nyaitterの開発に貢献',
+	flavor: '塵も積もればなんとやら、少しでも貢献しよう', summary: '「Nyaitter」プロジェクトに貢献したユーザー',
 });
 const { accountTenureBadge } = require('./accountTenureBadge');
 
-const ADMIN = Object.freeze({ id: 'role:admin', type: 'role', name: '運営' });
-const VERIFIED = Object.freeze({ id: 'role:verified', type: 'role', name: '認証済み' });
-const FIRST_POST = Object.freeze({ id: 'reward:first_post', type: 'reward', name: '初ポスト' });
+const ADMIN = Object.freeze({
+	id: 'role:admin', type: 'role', name: '運営', title: 'NyaitterTeam',
+	flavor: '金色に輝くこのバッジは、果たして効果があるのだろうか?', summary: 'このNyaitterインスタンスの運営チーム',
+});
+const VERIFIED = Object.freeze({
+	id: 'role:verified', type: 'role', name: '認証済み', title: 'Verified',
+	flavor: '何を認証してるのかは分からないが、認証済みなんだ', summary: 'Nyaitterコミュニティに貢献したユーザー',
+});
+const FIRST_POST = Object.freeze({
+	id: 'reward:first_post', type: 'reward', name: '初ポスト', title: '_Poster_',
+	flavor: '初めての一歩、大きな一歩', summary: '初めて公開ポストした',
+});
+const DEFAULT_REWARD_SUMMARY = '所定の条件を達成したユーザー';
 const REWARDS = [FIRST_POST];
 const GROUP_PREFIX = 'role:group:';
 
@@ -19,7 +30,21 @@ function isCustomRewardId(id) {
 
 function validRewardName(name) {
 	return typeof name === 'string' && name.length > 0 && name.length <= 64 && name === name.trim()
-		&& !/[<>\p{Cc}\p{Cf}]/u.test(name) && ![ADMIN, VERIFIED, FIRST_POST].some(b => b.name === name.normalize('NFKC'));
+		&& !/[<>\p{Cc}\p{Cf}]/u.test(name)
+		&& ![ADMIN, VERIFIED, CONTRIBUTOR, FIRST_POST].some(b => [b.name, b.title].includes(name.normalize('NFKC')));
+}
+
+function validRewardDetail(value, maxLength = 240) {
+	return typeof value === 'string' && value.length > 0 && value.length <= maxLength && value === value.trim()
+		&& !/[<>\p{Cc}\p{Cf}]/u.test(value);
+}
+
+function customRewardDetails({ id, name, summary, flavor }) {
+	return {
+		id, name, title: name, type: 'reward',
+		summary: validRewardDetail(summary) ? summary : DEFAULT_REWARD_SUMMARY,
+		...(validRewardDetail(flavor) ? { flavor } : {}),
+	};
 }
 
 function isBadgeGroup(group) {
@@ -36,21 +61,27 @@ function availableBadges(user, groups) {
 	for (const group of groups) {
 		const icon = group.icon_data || group.iconData;
 		if (group.id == null || !icon) continue;
+		const summary = String(group.badge_summary || group.description || '').trim();
 		badges.push({
 			id: GROUP_PREFIX + group.id, type: 'role', scope: 'group', group_id: String(group.id),
-			name: String(group.name || ''), icon_data: icon,
+			name: String(group.name || ''), title: String(group.name || ''), icon_data: icon,
+			...(summary ? { summary } : {}),
 		});
 	}
 	if (Array.isArray(user.reward_badges)) {
 		for (const reward of REWARDS) if (user.reward_badges.includes(reward.id)) badges.push(reward);
 		for (const reward of user.reward_badges) {
 			if (reward?.type === 'reward' && isCustomRewardId(reward.id) && validRewardName(reward.name)) {
-				badges.push({ id: reward.id, type: 'reward', name: reward.name });
+				badges.push(customRewardDetails(reward));
 			}
 		}
 	}
 	const tenure = accountTenureBadge(user.created_at ?? user.createdAt);
-	if (tenure) badges.push(tenure);
+	if (tenure) badges.push({
+		...tenure, title: tenure.name,
+		flavor: '盛んに活動しても、放置しても、時間は同じだけ過ぎて行く',
+		summary: `${tenure.years ? tenure.years + '年間' : tenure.months + 'カ月間'}Nyaitterコミュニティに参加した`,
+	});
 	return badges;
 }
 
@@ -76,7 +107,7 @@ function badgeFields(user, groups, self = false) {
 function legacyGroupBadges(user, groups) {
 	return Array.isArray(user.settings?.display_badges)
 		? postGroupBadges({ group_badges: groups, settings: user.settings })
-		: groups;
+		: groups.map(publicGroupBadge);
 }
 
 function validateBadgeSelection(value, user, groups) {
@@ -104,7 +135,9 @@ function awardPublishedPost(user, post) {
 	if (!user || user.shadow || user.freeze || user.settings?.lock || post.lock || post.groupId != null
 		|| post.replyTo != null || post.repostTo != null || post.scheduledAt != null) return;
 	if (!user.reward_badges) user.reward_badges = [];
-	if (!user.reward_badges.includes(FIRST_POST.id)) user.reward_badges.push(FIRST_POST.id);
+	if (user.reward_badges.includes(FIRST_POST.id)) return null;
+	user.reward_badges.push(FIRST_POST.id);
+	return FIRST_POST;
 }
 
-module.exports = { isCustomRewardId, validRewardName, badgeFields, isBadgeGroup, legacyGroupBadges, validateBadgeSelection, mergeBadgeSelection, awardPublishedPost };
+module.exports = { isCustomRewardId, validRewardName, validRewardDetail, customRewardDetails, DEFAULT_REWARD_SUMMARY, badgeFields, isBadgeGroup, legacyGroupBadges, validateBadgeSelection, mergeBadgeSelection, awardPublishedPost };

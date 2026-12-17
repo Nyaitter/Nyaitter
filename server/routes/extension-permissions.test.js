@@ -93,7 +93,7 @@ test('ローカルCLIのみで権限・対象・有効期限を指定。台帳�
 
 test('カスタム実績は役割とは独立。発行元・ユーザー・権限を限定し、同時付与でも一件だけ', async () => {
   const path = '/internal/extensions/badges';
-  const badge = { slug: 'event', name: '参加賞' };
+  const badge = { slug: 'event', name: '参加賞', title: '参加賞', summary: 'イベントへ参加した', flavor: 'その日を忘れない' };
   const ordinary = await createKey({ name: 'ordinary', redirectOrigins: ['https://example.test'] });
   const creator = await createKey({ ...extension, scopes: ['badges:create'] });
   const grant = await createKey({ ...extension, scopes: ['badges:grant'], targetUsers: [user.id] });
@@ -103,9 +103,11 @@ test('カスタム実績は役割とは独立。発行元・ユーザー・権�
   assert.equal((await call(path, creator.key, { ...badge, type: 'role' })).status, 400);
   assert.equal((await call(path, creator.key, { ...badge, name: '運営' })).status, 400);
   const created = (await call(path, creator.key, badge)).data;
-  assert.deepEqual(created, { id: 'reward:custom:events:event', name: '参加賞', type: 'reward' });
+  assert.deepEqual(created, { id: 'reward:custom:events:event', name: '参加賞', type: 'reward', title: badge.title, summary: badge.summary, flavor: badge.flavor });
   assert.deepEqual((await call(path, creator.key, badge)).data, created);
-  assert.equal((await call(path, creator.key, { ...badge, name: '変更' })).status, 409);
+  assert.equal((await call(path, creator.key, { ...badge, summary: '<b>不正</b>' })).status, 400);
+  assert.equal((await call(path, creator.key, { ...badge, flavor: '不可\u202e' })).status, 400);
+  assert.equal((await call(path, creator.key, { ...badge, name: '変更', title: '変更' })).status, 409);
   const award = (badge_id, user_id) => call(path + '/grant', grant.key, { badge_id, user_id });
   for (const id of ['role:admin', 'role:verified', 'reward:first_post', 'reward:custom:other:event']) {
     assert.equal((await award(id, user.id)).status, 403);

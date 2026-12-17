@@ -1,5 +1,5 @@
 const express = require('express');
-const { isCustomRewardId, validRewardName } = require('../utils/accountBadges');
+const { isCustomRewardId, validRewardName, validRewardDetail, customRewardDetails, DEFAULT_REWARD_SUMMARY } = require('../utils/accountBadges');
 const { createLinkRequest } = require('../services/auth/ExtensionLinkRequests');
 const { LOGIN_REQUEST } = require('../services/auth/sensitiveScopes');
 const { authenticateKey } = require('../services/ExtensionKeyService');
@@ -40,15 +40,17 @@ function reject(status, message) {
 }
 
 router.post('/badges', initiateLimiter, privileged('badges:create', async (req, key, db) => {
-  const { slug, name } = req.body || {};
+  const { slug, title, name = title, summary = DEFAULT_REWARD_SUMMARY, flavor } = req.body || {};
   if (typeof slug !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(slug) ||
-      !validRewardName(name) || Object.keys(req.body).some(field => !['slug', 'name'].includes(field))) {
-    reject(400, 'バッジの識別子と表示名を確認してください。');
+      !validRewardName(name) || (title !== undefined && title !== name)
+      || !validRewardDetail(summary) || (flavor != null && flavor !== '' && !validRewardDetail(flavor))
+      || Object.keys(req.body).some(field => !['slug', 'name', 'title', 'summary', 'flavor'].includes(field))) {
+    reject(400, 'バッジの識別子・タイトル・説明文を確認してください。');
   }
   const id = 'reward:custom:' + key.issuer + ':' + slug;
-  const badge = await db.createExtensionBadge({ id, name, keyId: key.id });
+  const badge = await db.createExtensionBadge({ id, name, keyId: key.id, summary, flavor: flavor || null });
   if (!badge) reject(409, 'このバッジの識別子は既に使われています。');
-  return { id: badge.id, name: badge.name, type: 'reward' };
+  return customRewardDetails(badge);
 }));
 
 router.post('/badges/grant', initiateLimiter, privileged('badges:grant', async (req, key, db) => {

@@ -1,3 +1,4 @@
+const { rewardBadgeNotification } = require('../../../utils/rewardBadgeNotification');
 'use strict';
 
 const { buildPostSearchSql } = require('../../../utils/postSearchQuery');
@@ -935,11 +936,13 @@ const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (u
 
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
-	async createExtensionBadge({ id, name, keyId }) {
+	async createExtensionBadge({ id, name, keyId, summary = '所定の条件を達成したユーザー', flavor = null }) {
 		const { rows } = await this.pool.query(
-			`INSERT INTO extension_badges (id, name, created_by) VALUES ($1, $2, $3)
-			 ON CONFLICT (id) DO UPDATE SET id = excluded.id WHERE extension_badges.name = excluded.name
-			 RETURNING id, name`, [id, name, keyId]);
+			`INSERT INTO extension_badges (id, name, created_by, summary, flavor) VALUES ($1, $2, $3, $4, $5)
+			 ON CONFLICT (id) DO UPDATE SET id = excluded.id
+			 WHERE extension_badges.name = excluded.name AND extension_badges.summary = excluded.summary
+			 AND extension_badges.flavor IS NOT DISTINCT FROM excluded.flavor
+			 RETURNING id, name, summary, flavor`, [id, name, keyId, summary, flavor]);
 		return rows[0] || null;
 	}
 
@@ -3915,7 +3918,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (missingIds.length === 0) return result;
 
 		const { rows } = await this.pool.query(
-			`SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data
+			`SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data, g.description AS badge_summary
 			FROM group_memberships gm
 			JOIN groups g ON g.id = gm.group_id
 			WHERE gm.user_id = ANY($1::int[])
@@ -3938,6 +3941,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				id: String(row.group_id),
 				name: String(row.name || ''),
 				icon_data: row.icon_data,
+				...(row.badge_summary ? { badge_summary: row.badge_summary } : {}),
 			});
 			result.set(userId, list);
 		}
@@ -3950,7 +3954,8 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 本人向けバッジ用に、所属グループのバッジ項目だけを返す。公開範囲とアイコンの選別はしない。
 	async getSelfGroupBadges(userId) {
 		const { rows } = await this.pool.query(
-			`SELECT g.id, g.name, g.icon_data, g.visibility
+			`SELECT g.id, g.name, g.icon_data, g.visibility,
+				CASE WHEN g.visibility IN ('open', 'open_invite') THEN g.description END AS badge_summary
 			FROM group_memberships gm
 			JOIN groups g ON g.id = gm.group_id
 			WHERE gm.user_id = $1 AND gm.status = 'active' AND g.deleted_at IS NULL
@@ -3963,6 +3968,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			icon_data: row.icon_data,
 			iconData: row.icon_data,
 			visibility: row.visibility,
+			...(row.badge_summary ? { badge_summary: row.badge_summary } : {}),
 		}));
 	}
 
@@ -11839,9 +11845,9 @@ class PostgresAdapter extends DatabaseAdapter {
 						)) AS media_count,
 				(SELECT post_id FROM pinned_posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1) AS pinned_post_id,
 				COALESCE((
-					SELECT jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data))
+					SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data, 'badge_summary', NULLIF(g.badge_summary, ''))))
 					FROM (
-						SELECT g.id, g.name, g.icon_data
+						SELECT g.id, g.name, g.icon_data, g.description AS badge_summary
 						FROM group_memberships gm
 						JOIN groups g ON g.id = gm.group_id
 						WHERE gm.user_id = $1 AND gm.status = 'active'
@@ -12001,6 +12007,24 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// ==================== Notifications ====================
+
+	async getRewardBadgeNotificationEpoch() {
+		const { rows } = await this.pool.query('SELECT started_at FROM reward_badge_notification_epoch WHERE id = 1');
+		return rows[0]?.started_at;
+	}
+
+	async recordTenureBadgeNotification(userId, badge) {
+		const event = rewardBadgeNotification(userId, badge);
+		await this.pool.query(
+			`WITH earned AS (
+				INSERT INTO reward_tenure_notification_progress(user_id, months) VALUES ($1, $2)
+				ON CONFLICT(user_id) DO UPDATE SET months = EXCLUDED.months
+				WHERE reward_tenure_notification_progress.months < EXCLUDED.months RETURNING user_id
+			)
+			INSERT INTO notifications(user_id, type, message, target)
+			SELECT user_id, 'badge_earned', $3, $4::jsonb FROM earned`,
+			[Number(userId), badge.months, event.message, JSON.stringify(event.target)]);
+	}
 
 	async createNotification(notificationData) {
 		const target = normalizeTarget(notificationData.target, {
@@ -12737,7 +12761,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				[targetId],
 			).then((result) => Math.max(0, Number(result.rows[0]?.count) || 0)),
 			this.pool.query(
-				`SELECT g.id, g.name, g.icon_data
+				`SELECT g.id, g.name, g.icon_data, g.description AS badge_summary
 				 FROM group_memberships gm
 				 JOIN groups g ON g.id = gm.group_id
 				 WHERE gm.user_id = $1 AND gm.status = 'active'
@@ -12773,6 +12797,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				id: String(gb.id),
 				name: String(gb.name || ''),
 				icon_data: gb.icon_data,
+				...(gb.badge_summary ? { badge_summary: gb.badge_summary } : {}),
 			})),
 			notifications: notificationRows.map((r) => ({
 				id: Number(r.id),

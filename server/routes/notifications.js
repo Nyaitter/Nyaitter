@@ -3,6 +3,7 @@ const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const config = require('../config');
 const { NOTIFICATION_TYPES, normalizeTarget } = require('../utils/notification');
+const { checkOwnTenureNotification } = require('../utils/rewardBadgeNotification');
 const {
 	serializeNotification,
 	serializeNotifications,
@@ -25,7 +26,7 @@ const router = api.createRouter({
 const notificationLimiter = createRateLimiter(config.rateLimit.notification);
 
 // サーバー側イベントで自動生成される通知タイプ。クライアントからは作成できない。
-const SERVER_GENERATED_TYPES = new Set(['post', 'like', 'star', 'follow', 'repost', 'reply', 'login_approval', 'group_invite', 'group_join_request', 'group_announcement', 'dm_call', 'group_call', 'stage_invite']);
+const SERVER_GENERATED_TYPES = new Set(['post', 'like', 'star', 'follow', 'repost', 'reply', 'login_approval', 'group_invite', 'group_join_request', 'group_announcement', 'dm_call', 'group_call', 'stage_invite', 'badge_earned']);
 
 async function validateClientNotification(db, senderId, recipientId, type, target) {
 	if (SERVER_GENERATED_TYPES.has(type)) {
@@ -144,6 +145,7 @@ router.post({
 		return res.status(400).json({ error: `Invalid notification type: ${type}` });
 	}
 
+	if (type === 'badge_earned') return res.status(403).json({ error: 'この通知タイプは送信できません。' });
 	const normalizedTarget = normalizeTarget(target);
 	if (!req.user.admin) {
 		const validation = await validateClientNotification(db, senderId, recipientId, type, normalizedTarget);
@@ -216,6 +218,10 @@ router.get({
 	if (since) filters.since = since.toISOString();
 
 	try {
+		if (req.user.tokenType === 'session' && !cursor && offset === 0) {
+			await checkOwnTenureNotification(db, req.user.visibilityUser)
+				.catch(err => console.error('[notifications] badge check failed:', err.message));
+		}
 		// 番兵を1件多く取り、続きの有無と次ページのカーソルを返す。
 		// offset 経路の初回からカーソルが取れるため、続きはカーソルで辿れる。
 		const rawNotifications = await db.getNotifications(userId, limit + 1, offset, filters);

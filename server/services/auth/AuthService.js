@@ -1,6 +1,9 @@
 'use strict';
 
 const { defaultRegistry } = require('./AuthProviderRegistry');
+const { createKeyedLock } = require('../../utils/keyedLock');
+
+const runUnlink = createKeyedLock();
 const { enabled: contributorEnabled } = require('../ContributorBadgeService');
 
 class AuthService {
@@ -105,7 +108,7 @@ class AuthService {
    * @param {object} db
    * @returns {Promise<object[]>}
    */
-  async getLinkedProviders(userId, db) {
+  async getLinkedProviders(userId, db, req = null) {
     if (!db) {
       return [];
     }
@@ -128,11 +131,13 @@ class AuthService {
     }
     return providers.map((p) => {
       const providerInstance = this.registry.getProvider(p.provider);
+      const canSignIn = Boolean(providerInstance?.isEnabled(this.config, req));
       return {
         id: p.id,
         provider: p.provider,
         providerDisplayName: providerInstance?.displayName || p.provider,
-        canCreateAccount: Boolean(providerInstance?.canCreateAccount),
+        canSignIn,
+        canCreateAccount: canSignIn && Boolean(providerInstance.canCreateAccount),
         providerUserId: p.providerUserId,
         isPrimary: Boolean(p.isPrimary),
         linkedAt: p.createdAt || p.created_at,
@@ -214,7 +219,11 @@ class AuthService {
    * @param {string|null} [providerUserId]
    * @returns {Promise<object>}
    */
-  async unlinkProvider(providerName, userId, db, providerUserId = null) {
+  async unlinkProvider(providerName, userId, db, providerUserId = null, req = null) {
+    return runUnlink(String(userId), () => this._unlinkProvider(providerName, userId, db, providerUserId, req));
+  }
+
+  async _unlinkProvider(providerName, userId, db, providerUserId, req) {
     if (!db || typeof db.unlinkAuthProvider !== 'function') {
       throw new Error('Database adapter does not support unlinking auth providers');
     }
@@ -222,12 +231,14 @@ class AuthService {
     // アカウントを作成できる認証方法は最低1つ残す。
     // 作成できる方法のアイデンティティが外れると、同じアイデンティティで
     // アカウントを作り直せてしまうため。
-    const linked = await this.getLinkedProviders(userId, db);
+    const linked = await this.getLinkedProviders(userId, db, req);
     const targetName = String(providerName).toLowerCase();
     const isTarget = (p) => String(p.provider).toLowerCase() === targetName
       && (providerUserId == null
         || String(p.providerUserId).toLowerCase() === String(providerUserId).toLowerCase());
     const removed = linked.filter(isTarget);
+    // 一致しない削除要求は、旧方式の Scratch ID も変更しない。
+    if (removed.length === 0) return { success: true, deleted: false };
     const remaining = linked.filter((p) => !isTarget(p));
     if (removed.some((p) => p.canCreateAccount)
       && !remaining.some((p) => p.canCreateAccount)) {
@@ -237,7 +248,14 @@ class AuthService {
       throw err;
     }
 
-    return await db.unlinkAuthProvider(userId, providerName, providerUserId);
+    if (removed.some((p) => p.canSignIn) && !remaining.some((p) => p.canSignIn)) {
+      const err = new Error('利用できるログイン方法を最低1つ残してください。');
+      err.status = 400;
+      err.code = 'cannot_unlink_last_provider';
+      throw err;
+    }
+
+    return db.unlinkAuthProvider(userId, providerName, providerUserId);
   }
 }
 

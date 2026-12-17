@@ -1794,6 +1794,7 @@ class D1Adapter extends DatabaseAdapter {
 			icon_data: row.icon_data ?? row.iconData ?? null,
 			iconData: row.icon_data ?? row.iconData ?? null,
 			visibility: row.visibility,
+			...(row.badge_summary ? { badge_summary: row.badge_summary } : {}),
 		})) : [];
 	}
 
@@ -3264,6 +3265,14 @@ class D1Adapter extends DatabaseAdapter {
 			createdBy: options.createdBy == null ? null : Number(options.createdBy),
 		});
 		return result?.created === true;
+	}
+
+	async getRewardBadgeNotificationEpoch() {
+		return (await this._read('/rewards/notification-epoch', { cacheSeconds: 0 }))?.started_at;
+	}
+
+	async recordTenureBadgeNotification(userId, badge) {
+		await this._write('/rewards/tenure-notification', { userId: requireId(userId, 'userId'), months: badge.months });
 	}
 
 	async createNotification(notificationData) {

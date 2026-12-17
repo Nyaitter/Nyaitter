@@ -1,5 +1,6 @@
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
-const { awardPublishedPost } = require('../../utils/accountBadges');
+const { awardPublishedPost, DEFAULT_REWARD_SUMMARY } = require('../../utils/accountBadges');
+const { rewardBadgeNotification } = require('../../utils/rewardBadgeNotification');
 const DatabaseAdapter = require('./DatabaseAdapter');
 const { formatFollowPage } = require('./followPage');
 const config = require('../../config');
@@ -56,12 +57,12 @@ function pageHubRecords(records, filters = {}) {
 
 class InMemoryAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
-	async createExtensionBadge({ id, name, keyId }) {
+	async createExtensionBadge({ id, name, keyId, summary = DEFAULT_REWARD_SUMMARY, flavor = null }) {
 		this.extensionBadges ??= new Map();
 		const existing = this.extensionBadges.get(id);
-		if (existing && existing.name !== name) return null;
-		if (!existing) this.extensionBadges.set(id, { name, createdBy: keyId, createdAt: new Date() });
-		return { id, name };
+		if (existing && (existing.name !== name || existing.summary !== summary || existing.flavor !== flavor)) return null;
+		if (!existing) this.extensionBadges.set(id, { name, summary, flavor, createdBy: keyId, createdAt: new Date() });
+		return { id, name, summary, flavor };
 	}
 
 	async grantExtensionBadge({ id, userId, keyId }) {
@@ -72,7 +73,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!user.reward_badges.some(b => b?.id === id)) {
 			this.extensionBadgeGrants ??= [];
 			this.extensionBadgeGrants.push({ id, userId, grantedBy: keyId, grantedAt: new Date() });
-			user.reward_badges.push({ id, type: 'reward', name: badge.name });
+			user.reward_badges.push({
+				id, type: 'reward', name: badge.name, summary: badge.summary, ...(badge.flavor ? { flavor: badge.flavor } : {}),
+			});
+			await this.createNotification(rewardBadgeNotification(userId, { id, name: badge.name }));
 		}
 		return true;
 	}
@@ -257,6 +261,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 	constructor() {
 		super();
+		this.rewardBadgeNotificationEpoch = new Date();
+		this.rewardTenureNotifications = new Map();
 		this.attachmentCleanup = new MemoryAttachmentCleanup(this);
 		this.users = new Map(); // id -> user
 		this.retiredUserIds = new Set();
@@ -2837,6 +2843,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					id: String(group.id),
 					name: String(group.name || ''),
 					icon_data: group.iconData || group.icon_data,
+					...(group.description ? { badge_summary: group.description } : {}),
 				}));
 			result.set(userId, activeGroupsWithIcons);
 		}
@@ -2855,6 +2862,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				icon_data: group.iconData ?? group.icon_data ?? null,
 				iconData: group.iconData ?? group.icon_data ?? null,
 				visibility: group.visibility,
+				...((group.visibility === 'open' || group.visibility === 'open_invite') && group.description ? { badge_summary: group.description } : {}),
 			}));
 	}
 
@@ -3947,7 +3955,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			createdAt: now,
 		};
 		this.posts.set(id, post);
-		awardPublishedPost(this.users.get(Number(post.userId)), post);
+		const reward = awardPublishedPost(this.users.get(Number(post.userId)), post);
+		if (reward) await this.createNotification(rewardBadgeNotification(Number(post.userId), { ...reward, name: reward.title }));
 		this._addPostIndexes(post);
 		if (normalizedRepostTo && !post.scheduledAt) {
 			this._registerRepost(post.userId, normalizedRepostTo, post.createdAt);
@@ -4000,7 +4009,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this._removePostIndexes(post);
 		post.createdAt = post.scheduledAt;
 		post.scheduledAt = null;
-		awardPublishedPost(this.users.get(Number(post.userId)), post);
+		const reward = awardPublishedPost(this.users.get(Number(post.userId)), post);
+		if (reward) await this.createNotification(rewardBadgeNotification(Number(post.userId), { ...reward, name: reward.title }));
 		this._addPostIndexes(post);
 		// postIdsNewest は createdAt の新しい順。打刻が予約時刻になるため、先頭でなく時刻どおりの位置へ入れ直す。
 		const ids = this.postIdsNewest;
@@ -5662,6 +5672,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this.getRepostCountForPost(postId);
 	}
 
+	async getRewardBadgeNotificationEpoch() {
+		return this.rewardBadgeNotificationEpoch;
+	}
+
+	async recordTenureBadgeNotification(userId, badge) {
+		if ((this.rewardTenureNotifications.get(userId) || 0) >= badge.months) return;
+		this.rewardTenureNotifications.set(userId, badge.months);
+		await this.createNotification(rewardBadgeNotification(userId, badge));
+	}
+
 		async createNotification(notificationData) {
 			const hasExplicitId = notificationData.id != null && Number.isSafeInteger(Number(notificationData.id)) && Number(notificationData.id) > 0;
 			const userId = Number(notificationData.userId);
@@ -5730,7 +5750,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				type: notificationData.type,
 				fromUserId: fromUserId != null ? Number(fromUserId) : null,
 				from_user_id: fromUserId != null ? Number(fromUserId) : null,
-				target,
+				target: notificationData.type === 'badge_earned' && target ? { ...target, badge: notificationData.target.badge } : target,
 				actors,
 				actorCount,
 				actor_count: actorCount,
@@ -7428,6 +7448,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 		}
 		this.notifications.delete(normalizedUserId);
+		this.rewardTenureNotifications.delete(normalizedUserId);
 		for (const [id, notification] of this.notificationsById.entries()) {
 			if (Number(notification.userId) === normalizedUserId) this.notificationsById.delete(id);
 		}

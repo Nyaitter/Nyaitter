@@ -1432,10 +1432,12 @@ export default {
 
 					try {
 				if (method === 'POST' && pathname === '/extension/badges') {
-					const { id, name, keyId } = await request.json();
-					return json(await db.prepare(`INSERT INTO extension_badges (id, name, created_by) VALUES (?, ?, ?)
-						ON CONFLICT (id) DO UPDATE SET id = excluded.id WHERE extension_badges.name = excluded.name
-						RETURNING id, name`).bind(id, name, keyId).first());
+					const { id, name, keyId, summary = '所定の条件を達成したユーザー', flavor = null } = await request.json();
+					return json(await db.prepare(`INSERT INTO extension_badges (id, name, created_by, summary, flavor) VALUES (?, ?, ?, ?, ?)
+						ON CONFLICT (id) DO UPDATE SET id = excluded.id
+						WHERE extension_badges.name = excluded.name AND extension_badges.summary = excluded.summary
+						  AND extension_badges.flavor IS excluded.flavor
+						RETURNING id, name, summary, flavor`).bind(id, name, keyId, summary, flavor).first());
 				}
 				if (method === 'POST' && pathname === '/extension/badges/grant') {
 					const { id, userId, keyId } = await request.json();
@@ -3467,7 +3469,7 @@ export default {
 				if (userIds.length === 0) return json({ badges: {} });
 				const placeholders = userIds.map(() => '?').join(',');
 				const query = `
-					SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data, gm.joined_at
+					SELECT gm.user_id, g.id AS group_id, g.name, g.icon_data, gm.joined_at, g.description AS badge_summary
 					FROM group_memberships gm
 					JOIN groups g ON g.id = gm.group_id
 					WHERE gm.user_id IN (${placeholders})
@@ -3489,6 +3491,7 @@ export default {
 							id: String(row.group_id),
 							name: row.name || '',
 							icon_data: row.icon_data,
+							...(row.badge_summary ? { badge_summary: row.badge_summary } : {}),
 						});
 					}
 				}
@@ -3621,10 +3624,11 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-badges-self$/)) {
 				const userId = Number(pathname.split('/')[2]);
-				const { results } = await db.prepare(`SELECT g.id AS id, g.name AS name, g.icon_data AS icon_data, g.visibility AS visibility
+				const { results } = await db.prepare(`SELECT g.id AS id, g.name AS name, g.icon_data AS icon_data, g.visibility AS visibility,
+					CASE WHEN g.visibility IN ('open', 'open_invite') THEN g.description END AS badge_summary
 					FROM group_memberships gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND g.deleted_at IS NULL
 					ORDER BY gm.joined_at DESC, g.created_at DESC`).bind(userId).all();
-				return json((results || []).map((row) => ({ id: row.id, name: row.name || '', icon_data: row.icon_data, iconData: row.icon_data, visibility: row.visibility })));
+				return json((results || []).map((row) => ({ id: row.id, name: row.name || '', icon_data: row.icon_data, iconData: row.icon_data, visibility: row.visibility, ...(row.badge_summary ? { badge_summary: row.badge_summary } : {}) })));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
@@ -4297,7 +4301,7 @@ export default {
 					db.prepare('SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(userId),
 					db.prepare('SELECT * FROM notifications WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id) ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, userId, notifLimit),
 					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId),
-					db.prepare(`SELECT g.id, g.name, g.icon_data
+					db.prepare(`SELECT g.id, g.name, g.icon_data, g.description AS badge_summary
 						FROM group_memberships gm
 						JOIN groups g ON g.id = gm.group_id
 						WHERE gm.user_id = ? AND gm.status = 'active'
@@ -4337,6 +4341,7 @@ export default {
 						id: String(gb.id),
 						name: String(gb.name || ''),
 						icon_data: gb.icon_data,
+						...(gb.badge_summary ? { badge_summary: gb.badge_summary } : {}),
 					})),
 					notifications,
 				});
@@ -7110,6 +7115,19 @@ export default {
 				return json({ created });
 			}
 
+			if (method === 'GET' && pathname === '/rewards/notification-epoch') {
+				return json(await db.prepare('SELECT started_at FROM reward_badge_notification_epoch WHERE id = 1').first());
+			}
+			if (method === 'POST' && pathname === '/rewards/tenure-notification') {
+				const { userId, months } = await request.json();
+				if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isSafeInteger(months) || months < 1 || (months >= 12 && months % 12 !== 0)) {
+					return badRequest('Invalid badge progress');
+				}
+				await db.prepare(`INSERT INTO reward_tenure_notification_progress (user_id, months) VALUES (?, ?)
+					ON CONFLICT(user_id) DO UPDATE SET months = excluded.months WHERE months < excluded.months`)
+					.bind(userId, months).run();
+				return json({ ok: true });
+			}
 			if (method === 'POST' && pathname === '/notifications') {
 				const body = await request.json();
 				const userId = Number(body.userId);

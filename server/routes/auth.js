@@ -16,6 +16,7 @@ const { requireAuth, requireAuthAllowFrozen, optionalAuth } = require('../middle
 const config = require('../config');
 const { isWithinRange } = require('../utils/settingFormats');
 const { serializeUser } = require('../utils/serialize');
+const { checkOwnTenureNotification } = require('../utils/rewardBadgeNotification');
 const { getClientIp } = require('../utils/clientIp');
 const { requireAppScope } = require('../utils/appScope');
 const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
@@ -465,7 +466,7 @@ router.get({
   }
   const db = getDbAdapter(req);
   try {
-    const providers = await authService.getLinkedProviders(req.user.id, db);
+    const providers = await authService.getLinkedProviders(req.user.id, db, req);
     res.json({
       linked_providers: providers,
     });
@@ -566,7 +567,7 @@ router.delete({
   const providerUserId = req.body?.provider_user_id || req.query?.provider_user_id || null;
   const db = getDbAdapter(req);
   try {
-    await authService.unlinkProvider(provider, req.user.id, db, providerUserId);
+    await authService.unlinkProvider(provider, req.user.id, db, providerUserId, req);
     if (provider === 'github') invalidateUserBriefCache(req.user.id);
     res.json({
       success: true,
@@ -702,6 +703,9 @@ router.get({
   // 最小情報だけなので、そのままシリアライズするとプロフィールと設定が欠落する。
   const user = req.user?.visibilityUser || await db.getUserById(req.user.id);
   if (!user) return res.status(401).json({ error: 'Authentication required' });
+  if (req.user.tokenType === 'session') {
+    await checkOwnTenureNotification(db, user).catch(err => console.error('[notifications] badge check failed:', err.message));
+  }
 
   // 設定・リアクション・プロフィールを含む本人専用の状態は、ETagの304や
   // ブラウザキャッシュから古い値を再利用させない。

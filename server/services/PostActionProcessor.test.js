@@ -36,7 +36,7 @@ function rememberedCookie(token, userId) {
 async function settleNotifications(db, userId, expectedCount, timeoutMs = 3000) {
   const start = Date.now();
   for (;;) {
-    const list = await db.getNotifications(userId, 50, 0);
+    const list = (await db.getNotifications(userId, 50, 0)).filter(n => n.type !== 'badge_earned');
     if (list.length >= expectedCount) return list;
     if (Date.now() - start > timeoutMs) return list;
     await new Promise((resolve) => setTimeout(resolve, 25));
@@ -60,7 +60,7 @@ test('引用ポストでは元投稿の作者へ通知が作られない', async
   assert.equal(Number(quote.repostTo ?? quote.repost_to), Number(original.id));
   assert.ok(quote.content, '引用ポストの本文が保存されていること');
   await settleNotifications(db, author.id, 1, 500);
-  const notifications = await db.getNotifications(author.id, 50, 0);
+  const notifications = (await db.getNotifications(author.id, 50, 0)).filter(n => n.type !== 'badge_earned');
   assert.equal(notifications.length, 0, '引用では通知が作られないこと');
 });
 

@@ -131,3 +131,33 @@ test('対話セッションではBotトークンの発行とNyaitterAuthの承�
   assert.equal(approved.data.success, true);
   assert.ok(approved.data.code);
 });
+
+test('連携専用の GitHub は利用可能なログイン方法として数えない', async t => {
+  const methods = require('../config').auth.methods;
+  const originalScratch = methods.scratch;
+  methods.scratch = { ...originalScratch, enabled: true };
+  t.after(() => { methods.scratch = originalScratch; });
+  const restore = { ...methods.github };
+  Object.assign(methods.github, { enabled: false, clientId: 'fixture-id', clientSecret: 'fixture-secret' });
+  t.after(() => Object.assign(methods.github, restore));
+
+  const scid = 'link_only_github';
+  const user = await db.createUser({ scid, name: 'Linked', auth_provider: 'scratch' });
+  await db.linkAuthProvider(user.id, 'github', '56789', {});
+  const { token } = await new SessionManager({ dbAdapter: db }).createSession(user.id);
+  const linked = (await call('GET', '/auth/linked-providers', token)).data.linked_providers;
+  assert.deepEqual(linked.map(p => [p.provider, p.canSignIn, p.canCreateAccount]).sort(), [
+    ['github', false, false], ['scratch', true, true],
+  ]);
+
+  const refused = await call('DELETE', '/auth/link/scratch', token, { provider_user_id: scid });
+  assert.equal(refused.status, 400);
+  assert.equal(refused.data.code, 'cannot_unlink_last_signup_provider');
+  assert.equal((await db.getUserById(user.id)).scid, scid);
+  assert.ok(await db.findUserByAuthProvider('github', '56789'));
+
+  const removed = await call('DELETE', '/auth/link/github', token, { provider_user_id: '56789' });
+  assert.equal(removed.status, 200);
+  assert.equal(await db.findUserByAuthProvider('github', '56789'), null);
+  assert.equal((await db.getUserById(user.id)).scid, scid);
+});

@@ -18,7 +18,7 @@ const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { isMuting } = require('./muteRelationship');
 const { publicSettings, publicProfileSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
-const { postGroupBadges } = require('./groupBadgeDisplay');
+const { postGroupBadges, publicGroupBadge } = require('./groupBadgeDisplay');
 const { badgeFields, isBadgeGroup, legacyGroupBadges } = require('./accountBadges');
 const timelineCacheManager = require('./TimelineCacheManager');
 const { attachContributorBadges } = require('../services/ContributorBadgeService');
@@ -164,6 +164,7 @@ async function resolveUserGroupBadges(db, userId, initialBadges, { cacheInitial 
 					id: String(g.id),
 					name: String(g.name || ''),
 					icon_data: g.icon_data || g.iconData,
+					...(g.description ? { badge_summary: g.description } : {}),
 				}));
 		} catch (_) {
 			badges = [];
@@ -298,6 +299,12 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				actor_count: notification.actorCount,
 			}
 			: {}),
+		...(notification.type === 'badge_earned' ? {
+			badge_id: notification.badge_id,
+			badge_name: notification.badge_name,
+			...(notification.badge_months ? { badge_months: notification.badge_months } : {}),
+			...(notification.badge_years ? { badge_years: notification.badge_years } : {}),
+		} : {}),
 		target: notification.target,
 		target_post: notification.target?.kind === 'post'
 			? (targetPostFor.get(`${(notification.userId ?? options.viewerId) == null ? 'guest' : Number(notification.userId ?? options.viewerId)}:${Number(notification.target.id)}`) ?? null)
@@ -419,7 +426,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null, { incl
 		like: isSelf || user.settings?.show_like ? like : [],
 		star: isSelf || user.settings?.show_star ? star : [],
 		pin,
-		group_badges: isSelf ? groupBadges : legacyGroupBadges(user, groupBadges),
+		group_badges: isSelf ? groupBadges.map(publicGroupBadge) : legacyGroupBadges(user, groupBadges),
 		post_group_badges: postGroupBadges({ group_badges: groupBadges || [], settings: user.settings }),
 		created_at: user.created_at || user.createdAt || null,
 	};
@@ -532,7 +539,7 @@ async function serializePublicProfile(
 		admin: !!user.admin,
 		verify: !!user.verify,
 		is_imposter: !!user.settings?.imposter?.parent_id,
-		group_badges: isSelf ? groupBadges : legacyGroupBadges(user, groupBadges),
+		group_badges: isSelf ? groupBadges.map(publicGroupBadge) : legacyGroupBadges(user, groupBadges),
 		...(viewer?.admin ? { shadow: !!user.shadow } : {}),
 		visibility,
 		...(followsViewer !== null ? { follows_viewer: followsViewer } : {}),
@@ -607,6 +614,7 @@ async function attachGroupBadgesToUsers(db, users) {
 							id: String(g.id),
 							name: String(g.name || ''),
 							icon_data: g.icon_data || g.iconData,
+							...(g.description ? { badge_summary: g.description } : {}),
 						}));
 					fetchedMap.set(uid, badges);
 				} catch (_) {

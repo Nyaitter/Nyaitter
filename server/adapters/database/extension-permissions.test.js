@@ -20,7 +20,7 @@ const fixture = `
 const sql = name => readFileSync(join(__dirname, name), 'utf8');
 
 async function exercise(db, read) {
-  const badge = { id: 'reward:custom:events:launch', name: '記念', keyId: 'event-issuer' };
+  const badge = { id: 'reward:custom:events:launch', name: '記念', keyId: 'event-issuer', summary: '参加の記念', flavor: 'よくできました' };
   assert.equal((await db.createExtensionBadge(badge)).name, badge.name);
   assert.equal((await db.createExtensionBadge({ ...badge, keyId: 'new-key' })).name, badge.name);
   assert.equal(await db.createExtensionBadge({ ...badge, name: '別のバッジ' }), null);
@@ -35,7 +35,7 @@ async function exercise(db, read) {
   assert.deepEqual({ ...audit[0] }, { badge_id: badge.id, user_id: 123, granted_by: grant.keyId });
   const raw = (await read('SELECT reward_badges FROM users WHERE id = 123'))[0].reward_badges;
   assert.deepEqual(typeof raw === 'string' ? JSON.parse(raw) : raw,
-    ['reward:first_post', { id: badge.id, type: 'reward', name: badge.name }]);
+    ['reward:first_post', { id: badge.id, type: 'reward', name: badge.name, summary: badge.summary, flavor: badge.flavor }]);
   const row = { id: randomUUID(), user_id: 123, provider: 'email', actor: 'extension:test',
     access_token_id: null, expires_at: new Date(Date.now() + 60000).toISOString() };
   await db.createExtensionLinkRequest(row);
@@ -59,6 +59,7 @@ test('D1: 既存実績とカスタム実績を保持し、承認は本人のみ�
   sqlite.exec(fixture);
   sqlite.exec(sql('../../../workers/d1-proxy/migrations/0061_account_badges.sql'));
   sqlite.exec(sql('../../../workers/d1-proxy/migrations/0063_extension_permissions.sql'));
+  sqlite.exec(sql('../../../workers/d1-proxy/migrations/0066_badge_details.sql'));
   const worker = (await import('../../../workers/d1-proxy/src/index.js')).default;
   const env = {
     AUTH_TOKEN: 'fixture',
@@ -96,5 +97,6 @@ test('PostgreSQL: 既存実績とカスタム実績を保持し、承認は本�
     await db.pool.query(fixture);
     await db.pool.query(sql('../../migrations/104_account_badges.sql'));
     await db.pool.query(sql('../../migrations/106_extension_permissions.sql'));
+    await db.pool.query(sql('../../migrations/109_badge_details.sql'));
     await exercise(db, async query => (await db.pool.query(query)).rows);
   });
