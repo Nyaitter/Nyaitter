@@ -151,6 +151,10 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     return this.storageAdapter.read(fileId);
   }
 
+  async openRead(fileId, options) {
+    return this.storageAdapter.openRead(fileId, options);
+  }
+
   async copy(sourceFileId, destinationFileId) {
     return this.storageAdapter.copy(sourceFileId, destinationFileId);
   }
