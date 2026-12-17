@@ -41,6 +41,7 @@ nscli — Nyaitter ローカル管理CLI
     nscli  maintenance disable
     nscli  maintenance status
   nscli extension-key create --name <拡張名> --scope nyaitter-auth --redirect-origin <URL> [--output <保存先>]
+  nscli extension-key create --name <拡張名> --scope <権限> --issuer <発行元> --expires-at <ISO時刻> [--target-user <ID>] [--provider <認証方法>]
   nscli extension-key list
   nscli extension-key revoke <キーID>
 
@@ -250,7 +251,7 @@ async function main(argv) {
     if (group === 'extension-key') {
         const service = require('./services/ExtensionKeyService');
         if (command === 'create') {
-            const options = { redirectOrigins: [] };
+            const options = { redirectOrigins: [], targetUsers: [], providers: [] };
             for (let index = 2; index < argv.length; index++) {
                 const flag = argv[index];
                 const value = argv[++index];
@@ -258,6 +259,14 @@ async function main(argv) {
                 if (flag === '--name') options.name = value;
                 else if (flag === '--scope' || flag === '--scopes') options.scopes = value.split(',').map(scope => scope.trim()).filter(Boolean);
                 else if (flag === '--redirect-origin') options.redirectOrigins.push(value);
+                else if (flag === '--issuer') options.issuer = value;
+                else if (flag === '--expires-at') options.expiresAt = value;
+                else if (flag === '--target-user') {
+                    const id = parseUserId(value);
+                    if (id == null) throw new Error('ユーザーIDを指定してください。');
+                    options.targetUsers.push(id);
+                }
+                else if (flag === '--provider') options.providers.push(value);
                 else if (flag === '--output') options.outputPath = path.resolve(value);
                 else throw new Error(`未対応のオプション: ${flag}`);
             }
@@ -270,7 +279,8 @@ async function main(argv) {
         if (command === 'list') {
             console.table((await service.listKeys()).map(key => ({
                 id: key.id, name: key.name, scopes: key.scopes.join(','),
-                status: key.revokedAt ? 'revoked' : 'active', redirectOrigins: key.redirectOrigins.join(','),
+                issuer: key.issuer, expiresAt: key.expiresAt, targetUsers: key.targetUsers?.join(','), providers: key.providers?.join(','),
+                status: key.revokedAt ? 'revoked' : Date.parse(key.expiresAt) <= Date.now() ? 'expired' : 'active', redirectOrigins: key.redirectOrigins.join(','),
             })));
             return;
         }

@@ -1,4 +1,7 @@
 const express = require('express');
+const { isCustomRewardId, validRewardName } = require('../utils/accountBadges');
+const { createLinkRequest } = require('../services/auth/ExtensionLinkRequests');
+const { LOGIN_REQUEST } = require('../services/auth/sensitiveScopes');
 const { authenticateKey } = require('../services/ExtensionKeyService');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
@@ -14,6 +17,50 @@ const initiateLimiter = createRateLimiter({
 });
 
 const router = express.Router();
+
+function privileged(scope, handler) {
+  return async function (req, res) {
+    res.setHeader('Cache-Control', 'no-store');
+    let key;
+    try {
+      key = await authenticateKey(req.get('x-nyaitter-extension-key'), scope);
+      if (!key) return res.status(401).json({ error: '無効な拡張キー、または許可されていない権限です。' });
+      const result = await handler(req, key, req.app.locals.dbAdapter);
+      return res.json(result);
+    } catch (error) {
+      if (key) console.warn('[extensions]', { actor: key.id, action: scope, result: 'denied', status: error.status || 503 });
+      if (!Number.isInteger(error.status) || error.status >= 500) return res.status(503).json({ error: '拡張機能を利用できません。' });
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
+  };
+}
+
+function reject(status, message) {
+  throw Object.assign(new Error(message), { status });
+}
+
+router.post('/badges', initiateLimiter, privileged('badges:create', async (req, key, db) => {
+  const { slug, name } = req.body || {};
+  if (typeof slug !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(slug) ||
+      !validRewardName(name) || Object.keys(req.body).some(field => !['slug', 'name'].includes(field))) {
+    reject(400, 'バッジの識別子と表示名を確認してください。');
+  }
+  const id = 'reward:custom:' + key.issuer + ':' + slug;
+  const badge = await db.createExtensionBadge({ id, name, keyId: key.id });
+  if (!badge) reject(409, 'このバッジの識別子は既に使われています。');
+  return { id: badge.id, name: badge.name, type: 'reward' };
+}));
+
+router.post('/badges/grant', initiateLimiter, privileged('badges:grant', async (req, key, db) => {
+  const { badge_id: id, user_id: userId } = req.body || {};
+  if (typeof id !== 'string' || !id.startsWith('reward:custom:' + key.issuer + ':') ||
+      !isCustomRewardId(id) || !key.targetUsers.includes(userId)) reject(403, '許可されていないバッジまたはユーザーです。');
+  if (Object.keys(req.body).some(field => !['badge_id', 'user_id'].includes(field))) reject(400, 'リクエストの項目が正しくありません。');
+  if (!await db.grantExtensionBadge({ id, userId, keyId: key.id })) reject(404, 'バッジまたはユーザーが見つかりません。');
+  return { success: true };
+}));
+
+router.post('/login-methods/requests', initiateLimiter, privileged(LOGIN_REQUEST, createLinkRequest));
 
 router.use(async (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');

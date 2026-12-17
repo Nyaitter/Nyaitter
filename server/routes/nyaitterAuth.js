@@ -2,6 +2,7 @@
 
 const api = require('../utils/ApiRegistry');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const { createLinkRequest } = require('../services/auth/ExtensionLinkRequests');
 const { requireAuth } = require('../middleware/auth');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const config = require('../config');
@@ -79,6 +80,19 @@ function sendNyaitterAuthError(res, error, fallbackMessage, { includeCode = fals
   });
 }
 
+router.post({
+  path: '/login-methods/requests',
+  summary: '許可した本人へのログイン方法追加リクエスト',
+  auth: 'required',
+}, initiateLimiter, requireAuth, rejectImposterSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    return res.json(await createLinkRequest(req));
+  } catch (error) {
+    return sendNyaitterAuthError(res, error, '連携リクエストの作成に失敗しました。', { includeCode: true });
+  }
+});
+
 // 1. Initiate authorization request (called by external app with its API credentials)
 router.post({
   path: '/initiate',
@@ -136,10 +150,11 @@ router.post({
       req.user.id,
       granted_scopes,
       req.app.locals.dbAdapter,
+      req.body.confirmed_sensitive_scopes,
     );
     return res.json(result);
   } catch (error) {
-    return sendNyaitterAuthError(res, error, '認証の承認に失敗しました。');
+    return sendNyaitterAuthError(res, error, '認証の承認に失敗しました。', { includeCode: true });
   }
 });
 

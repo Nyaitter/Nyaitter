@@ -392,6 +392,32 @@ function mapModerationReport(row) {
 }
 
 class D1Adapter extends DatabaseAdapter {
+	async createExtensionBadge(row) {
+		return this._write('/extension/badges', row);
+	}
+
+	async grantExtensionBadge(row) {
+		const result = await this._write('/extension/badges/grant', row);
+		this._invalidateReadCache('/users/' + row.userId);
+		return result;
+	}
+
+	async createExtensionLinkRequest(row) {
+		await this._write('/extension/link-requests', row);
+	}
+
+	async getExtensionLinkRequest(id, userId) {
+		return this._request('/extension/link-requests/get', { method: 'POST', body: { id, userId } });
+	}
+
+	async consumeExtensionLinkRequest(id, userId) {
+		return this._write('/extension/link-requests/consume', { id, userId });
+	}
+
+	async releaseExtensionLinkRequest(id, userId) {
+		await this._write('/extension/link-requests/release', { id, userId });
+	}
+
 	async createModLog(input) {
 		const m = require('../modLogs');
 		// Keep the same primary key across a retried request: D1 may have committed

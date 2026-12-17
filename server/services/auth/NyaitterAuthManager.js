@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const config = require('../../config');
 const { getPublicUrl } = require('../../utils/nyaitterAddress');
 const { createKeyedLock } = require('../../utils/keyedLock');
+const { LOGIN_REQUEST, SENSITIVE_WARNING, registeredPublisher, requireConfirmation, denyConfirmation } = require('./sensitiveScopes');
 const { authenticateKey } = require('../ExtensionKeyService');
 const { MAX_SCAN } = require('../../utils/boundedUniqueList');
 const { claimLastUsedWrite } = require('../../utils/lastUsedWriteThrottle');
@@ -86,6 +87,13 @@ function redirectAllowedByList(redirectUri, allowlist) {
 }
 
 const STANDARD_SCOPES = {
+  [LOGIN_REQUEST]: {
+    id: LOGIN_REQUEST,
+    name: 'ログイン方法の追加をリクエスト',
+    description: 'あなたにログイン方法の追加を依頼できます。追加するには、別途あなたの確認と認証が必要です。',
+    sensitive: true,
+    defaultRequired: false,
+  },
   'profile:read': {
     id: 'profile:read',
     name: '基本情報の閲覧',
@@ -391,6 +399,7 @@ class NyaitterAuthManager {
         name: std.name,
         description: std.description || '',
         required: Boolean(std.defaultRequired),
+        ...(std.sensitive ? { sensitive: true } : {}),
       });
     }
 
@@ -535,6 +544,14 @@ class NyaitterAuthManager {
         throw err;
       }
     }
+    let publisher;
+    if (scopes.some(s => s.sensitive)) {
+      const registered = registeredPublisher(config, appId, appTokenHash, redirectUri);
+      if (!registered || !scopes.some(s => s.scope === 'continuous_access')) denyConfirmation();
+      publisher = registered.publisher;
+      name = registered.name;
+      iconUrl = registered.icon;
+    }
     const requestId = 'req_' + crypto.randomBytes(24).toString('hex');
     const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes TTL
 
@@ -546,6 +563,7 @@ class NyaitterAuthManager {
       iconUrl: iconUrl ? String(iconUrl) : null,
       redirectUri,
       scopes,
+      publisher,
       state,
       codeChallenge: codeChallenge || null,
       boundUserId: null,
@@ -620,7 +638,8 @@ class NyaitterAuthManager {
       ? requestedScopes.filter((s) => !existingScopes.includes(s.scope))
       : requestedScopes;
     const hasScopeChanges = alreadyAuthorized && newScopes.length > 0;
-    const canPassThrough = alreadyAuthorized && newScopes.length === 0;
+    const sensitive = requestedScopes.some(s => s.scope === LOGIN_REQUEST);
+    const canPassThrough = alreadyAuthorized && newScopes.length === 0 && !sensitive;
 
     return {
       request_id: requestData.requestId,
@@ -630,6 +649,7 @@ class NyaitterAuthManager {
       icon_url: requestData.iconUrl,
       redirect_uri: requestData.redirectUri,
       scopes: requestData.scopes,
+      ...(sensitive ? { publisher: requestData.publisher, sensitive_warning: SENSITIVE_WARNING } : {}),
       state: requestData.state,
       already_authorized: alreadyAuthorized,
       existing_scopes: existingScopes,
@@ -661,11 +681,11 @@ class NyaitterAuthManager {
     return { granted: false, scopes: [] };
   }
 
-  async approveAuthorization(requestId, userId, grantedScopes = [], db = this.db) {
-    return runApproveSerialized(String(userId), () => this._approveAuthorization(requestId, userId, grantedScopes, db));
+  async approveAuthorization(requestId, userId, grantedScopes = [], db = this.db, confirmed = []) {
+    return runApproveSerialized(String(userId), () => this._approveAuthorization(requestId, userId, grantedScopes, db, confirmed));
   }
 
-  async _approveAuthorization(requestId, userId, grantedScopes = [], db = this.db) {
+  async _approveAuthorization(requestId, userId, grantedScopes = [], db = this.db, confirmed = []) {
     NyaitterAuthManager._sweepExpired();
 
     const requestData = NyaitterAuthManager.pendingRequests.get(String(requestId));
@@ -697,6 +717,13 @@ class NyaitterAuthManager {
     const grantedSet = new Set(
       (Array.isArray(grantedScopes) ? grantedScopes : []).filter((s) => requestedScopeIds.has(s)),
     );
+
+    if (grantedSet.has(LOGIN_REQUEST)) {
+      const registered = registeredPublisher(config, requestData.appId, requestData.appTokenHash, requestData.redirectUri);
+      if (!registered || registered.publisher !== requestData.publisher || registered.name !== requestData.name ||
+          !grantedSet.has('continuous_access')) denyConfirmation();
+      requireConfirmation(confirmed);
+    }
 
     // Ensure all required scopes are granted
     for (const s of requestedScopes) {
@@ -1015,6 +1042,10 @@ class NyaitterAuthManager {
       .filter((scope) => typeof scope === 'string' && Object.hasOwn(STANDARD_SCOPES, scope)))];
     const hasContinuousAccess = scopes.includes('continuous_access') || scopes.includes('offline_access');
 
+    if (scopes.includes(LOGIN_REQUEST) &&
+        (!existing.scopes?.includes(LOGIN_REQUEST) || !existing.accessTokenId || !scopes.includes('continuous_access'))) {
+      denyConfirmation();
+    }
     let accessTokenId = existing.accessTokenId;
     let accessTokenHash = existing.accessTokenHash;
     let fullAccessToken = null;

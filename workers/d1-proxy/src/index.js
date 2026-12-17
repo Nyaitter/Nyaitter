@@ -1431,6 +1431,43 @@ export default {
 		const method = request.method;
 
 					try {
+				if (method === 'POST' && pathname === '/extension/badges') {
+					const { id, name, keyId } = await request.json();
+					return json(await db.prepare(`INSERT INTO extension_badges (id, name, created_by) VALUES (?, ?, ?)
+						ON CONFLICT (id) DO UPDATE SET id = excluded.id WHERE extension_badges.name = excluded.name
+						RETURNING id, name`).bind(id, name, keyId).first());
+				}
+				if (method === 'POST' && pathname === '/extension/badges/grant') {
+					const { id, userId, keyId } = await request.json();
+					const row = await db.prepare(`INSERT INTO extension_badge_grants (badge_id, user_id, granted_by)
+						SELECT b.id, u.id, ? FROM extension_badges b, users u
+						WHERE b.id = ? AND u.id = ? AND u.account_operation IS NULL
+						ON CONFLICT (badge_id, user_id) DO UPDATE SET badge_id = excluded.badge_id
+						RETURNING badge_id`).bind(keyId, id, userId).first();
+					return json(Boolean(row));
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests') {
+					const row = await request.json();
+					await db.prepare(`INSERT INTO extension_link_requests (id, user_id, provider, actor, access_token_id, expires_at)
+						VALUES (?, ?, ?, ?, ?, ?)`).bind(row.id, row.user_id, row.provider, row.actor, row.access_token_id, row.expires_at).run();
+					return json(true);
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests/get') {
+					const { id, userId } = await request.json();
+					return json(await db.prepare(`SELECT * FROM extension_link_requests WHERE id = ? AND user_id = ?
+						AND consumed_at IS NULL AND julianday(expires_at) > julianday('now')`).bind(id, userId).first());
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests/consume') {
+					const { id, userId } = await request.json();
+					const result = await db.prepare(`UPDATE extension_link_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?
+						AND consumed_at IS NULL AND julianday(expires_at) > julianday('now')`).bind(id, userId).run();
+					return json(result.meta.changes === 1);
+				}
+				if (method === 'POST' && pathname === '/extension/link-requests/release') {
+					const { id, userId } = await request.json();
+					await db.prepare('UPDATE extension_link_requests SET consumed_at = NULL WHERE id = ? AND user_id = ?').bind(id, userId).run();
+					return json(true);
+				}
 				if (method === 'POST' && pathname === '/mod-logs') {
 					let row; try { row = modLogs.normalizeRecord(await request.json(), crypto.randomUUID()); } catch (_) { return badRequest('Invalid mod log'); }
 					const inserted = await db.prepare('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING RETURNING id').bind(row.id, row.createdAt, row.actorType, row.actorId, row.action, row.targetType, row.targetId, row.result).first();

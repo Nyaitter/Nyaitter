@@ -56,6 +56,53 @@ function pageHubRecords(records, filters = {}) {
 
 class InMemoryAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
+	async createExtensionBadge({ id, name, keyId }) {
+		this.extensionBadges ??= new Map();
+		const existing = this.extensionBadges.get(id);
+		if (existing && existing.name !== name) return null;
+		if (!existing) this.extensionBadges.set(id, { name, createdBy: keyId, createdAt: new Date() });
+		return { id, name };
+	}
+
+	async grantExtensionBadge({ id, userId, keyId }) {
+		const badge = this.extensionBadges?.get(id);
+		const user = this.users.get(userId);
+		if (!badge || !user || user.account_operation) return false;
+		user.reward_badges ??= [];
+		if (!user.reward_badges.some(b => b?.id === id)) {
+			this.extensionBadgeGrants ??= [];
+			this.extensionBadgeGrants.push({ id, userId, grantedBy: keyId, grantedAt: new Date() });
+			user.reward_badges.push({ id, type: 'reward', name: badge.name });
+		}
+		return true;
+	}
+
+	async createExtensionLinkRequest(row) {
+		this.extensionLinkRequests ??= new Map();
+		this.extensionLinkRequests.set(row.id, { ...row, created_at: new Date() });
+	}
+
+	_pendingExtensionLink(id, userId) {
+		const row = this.extensionLinkRequests?.get(id);
+		return row?.user_id === userId && !row.consumed_at && Date.parse(row.expires_at) > Date.now() ? row : null;
+	}
+
+	async getExtensionLinkRequest(id, userId) {
+		return this._pendingExtensionLink(id, userId);
+	}
+
+	async consumeExtensionLinkRequest(id, userId) {
+		const row = this._pendingExtensionLink(id, userId);
+		if (!row) return false;
+		row.consumed_at = new Date();
+		return true;
+	}
+
+	async releaseExtensionLinkRequest(id, userId) {
+		const row = this.extensionLinkRequests?.get(id);
+		if (row?.user_id === userId) row.consumed_at = null;
+	}
+
 	async createModLog(input) {
 		const m = require('./modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		(this.modLogs ||= []);

@@ -3,7 +3,23 @@ const path = require('path');
 const crypto = require('crypto');
 
 const DEFAULT_PATH = path.resolve(__dirname, '../data/secrets/extension-keys.json');
-const SUPPORTED_SCOPES = new Set(['nyaitter-auth']);
+const { LOGIN_REQUEST, isLinkProvider } = require('./auth/sensitiveScopes');
+const PRIVILEGED_SCOPES = new Set(['badges:create', 'badges:grant', LOGIN_REQUEST]);
+const SUPPORTED_SCOPES = new Set(['nyaitter-auth', ...PRIVILEGED_SCOPES]);
+
+function provisionPrivileges(scopes, { issuer, targetUsers = [], providers = [], expiresAt } = {}) {
+  if (!scopes.some(scope => PRIVILEGED_SCOPES.has(scope))) return {};
+  if (typeof issuer !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(issuer)) throw new Error('Specify --issuer');
+  if (typeof expiresAt !== 'string' || !/T.*(Z|[+-]\d\d:\d\d)$/.test(expiresAt) || !(Date.parse(expiresAt) > Date.now())) {
+    throw new Error('Specify a future --expires-at with a time zone');
+  }
+  const targeted = scopes.includes('badges:grant') || scopes.includes(LOGIN_REQUEST);
+  if (!Array.isArray(targetUsers) || targeted !== (targetUsers.length > 0) ||
+      targetUsers.some(id => !Number.isSafeInteger(id) || id < 0 || id > 2147483647)) throw new Error('Check --target-user');
+  if (!Array.isArray(providers) || scopes.includes(LOGIN_REQUEST) !== (providers.length > 0) ||
+      providers.some(name => !isLinkProvider(name))) throw new Error('Check --provider');
+  return { issuer, targetUsers: [...new Set(targetUsers)], providers: [...new Set(providers)], expiresAt: new Date(expiresAt).toISOString() };
+}
 
 function registryPath() {
   return process.env.NYAITTER_EXTENSION_KEYS_FILE ? path.resolve(__dirname, '..', process.env.NYAITTER_EXTENSION_KEYS_FILE) : DEFAULT_PATH;
@@ -63,17 +79,18 @@ function normalizeOrigins(values) {
   }))];
 }
 
-async function createKey({ name, scopes = ['nyaitter-auth'], redirectOrigins = [], outputPath } = {}) {
+async function createKey({ name, scopes = ['nyaitter-auth'], redirectOrigins = [], outputPath, ...permissions } = {}) {
   name = String(name || '').trim();
   if (!name || name.length > 100 || /[\x00-\x1f]/.test(name)) throw new Error('Specify an extension name of up to 100 characters');
   scopes = [...new Set(scopes)];
-  if (!scopes.length || scopes.some(scope => !SUPPORTED_SCOPES.has(scope))) throw new Error('Supported extension scope: nyaitter-auth');
+  if (!scopes.length || scopes.some(scope => !SUPPORTED_SCOPES.has(scope))) throw new Error('Unsupported extension scope');
+  const privileges = provisionPrivileges(scopes, permissions);
   redirectOrigins = normalizeOrigins(redirectOrigins);
   if (scopes.includes('nyaitter-auth') && !redirectOrigins.length) throw new Error('NyaitterAuth requires --redirect-origin');
   const id = crypto.randomBytes(16).toString('hex');
   const secret = crypto.randomBytes(32).toString('hex');
   const key = `nyext_${id}_${secret}`;
-  const record = { id, name, scopes, redirectOrigins, secretHash: crypto.createHash('sha256').update(secret).digest('hex'), createdAt: new Date().toISOString(), revokedAt: null };
+  const record = { id, name, scopes, ...privileges, redirectOrigins, secretHash: crypto.createHash('sha256').update(secret).digest('hex'), createdAt: new Date().toISOString(), revokedAt: null };
   let written = false;
   try {
     if (outputPath) {
@@ -102,15 +119,29 @@ async function revokeKey(id) {
   });
 }
 
+async function activeKey(id, scope) {
+  if (!SUPPORTED_SCOPES.has(scope)) return null;
+  const record = (await readRegistry()).keys.find(value => value.id === id);
+  if (!record || record.revokedAt || !Array.isArray(record.scopes) || !record.scopes.includes(scope)) return null;
+  if ((record.expiresAt || PRIVILEGED_SCOPES.has(scope)) && !(Date.parse(record.expiresAt) > Date.now())) return null;
+  if (PRIVILEGED_SCOPES.has(scope)) provisionPrivileges(record.scopes, record);
+  return record;
+}
+
+async function lookupActiveKey(id, scope) {
+  const record = await activeKey(id, scope);
+  return record && publicKey(record);
+}
+
 async function authenticateKey(key, scope) {
   const match = /^nyext_([a-f0-9]{32})_([a-f0-9]{64})$/.exec(String(key || ''));
   if (!match) return null;
-  const record = (await readRegistry()).keys.find(value => value.id === match[1]);
-  if (!record || record.revokedAt || !record.scopes.includes(scope)) return null;
+  const record = await activeKey(match[1], scope);
+  if (!record) return null;
   const expected = Buffer.from(record.secretHash, 'hex');
   const actual = crypto.createHash('sha256').update(match[2]).digest();
   if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) return null;
   return publicKey(record);
 }
 
-module.exports = { createKey, listKeys, revokeKey, authenticateKey };
+module.exports = { createKey, listKeys, revokeKey, authenticateKey, lookupActiveKey };

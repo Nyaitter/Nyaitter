@@ -2,6 +2,7 @@ const express = require('express');
 const crypto = require('crypto');
 const { readResponseJson } = require('../utils/boundedResponse');
 const SessionManager = require('../services/auth/SessionManager');
+const { describeLinkRequest, initiateRequestedLink } = require('../services/auth/ExtensionLinkRequests');
 const BotTokenManager = require('../services/auth/BotTokenManager');
 const {
   getCookieValue,
@@ -447,6 +448,19 @@ router.get({
   }
 });
 
+router.get({
+  path: '/link-requests/:requestId',
+  summary: 'ログイン方法の追加依頼を確認',
+  auth: 'required',
+}, requireAuth, requireInteractiveSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    return res.json(await describeLinkRequest(req, req.params.requestId));
+  } catch (error) {
+    return sendAuthError(res, error, '連携リクエストを確認できません。');
+  }
+});
+
 /**
  * POST /server/auth/link/:provider/initiate
  * 既存アカウントへの新しい認証プロバイダー紐づけ認証を開始
@@ -461,10 +475,12 @@ router.post({
   }
   const provider = String(req.params.provider || '').toLowerCase();
   try {
-    const data = await authService.initiate(provider, req, req.body, {
+    const initiate = payload => authService.initiate(provider, req, payload, {
       config,
       verifyTurnstile: verifyTurnstileToken,
     });
+    const data = Object.hasOwn(req.body || {}, 'extension_request_id')
+      ? await initiateRequestedLink(req, provider, initiate) : await initiate(req.body);
     res.json(data);
   } catch (error) {
     sendAuthError(res, error, '認証の開始に失敗しました。');

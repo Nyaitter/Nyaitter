@@ -8,6 +8,15 @@ const FIRST_POST = Object.freeze({ id: 'reward:first_post', type: 'reward', name
 const REWARDS = [FIRST_POST];
 const GROUP_PREFIX = 'role:group:';
 
+function isCustomRewardId(id) {
+	return typeof id === 'string' && /^reward:custom:[a-z][a-z0-9_-]{0,31}:[a-z][a-z0-9_-]{0,31}$/.test(id);
+}
+
+function validRewardName(name) {
+	return typeof name === 'string' && name.length > 0 && name.length <= 64 && name === name.trim()
+		&& !/[<>\p{Cc}\p{Cf}]/u.test(name) && ![ADMIN, VERIFIED, FIRST_POST].some(b => b.name === name.normalize('NFKC'));
+}
+
 function isBadgeGroup(group) {
 	return group?.id != null && Boolean(group.icon_data || group.iconData)
 		&& (group.visibility === 'open' || group.visibility === 'open_invite');
@@ -28,6 +37,11 @@ function availableBadges(user, groups) {
 	}
 	if (Array.isArray(user.reward_badges)) {
 		for (const reward of REWARDS) if (user.reward_badges.includes(reward.id)) badges.push(reward);
+		for (const reward of user.reward_badges) {
+			if (reward?.type === 'reward' && isCustomRewardId(reward.id) && validRewardName(reward.name)) {
+				badges.push({ id: reward.id, type: 'reward', name: reward.name });
+			}
+		}
 	}
 	return badges;
 }
@@ -85,4 +99,4 @@ function awardPublishedPost(user, post) {
 	if (!user.reward_badges.includes(FIRST_POST.id)) user.reward_badges.push(FIRST_POST.id);
 }
 
-module.exports = { badgeFields, isBadgeGroup, legacyGroupBadges, validateBadgeSelection, mergeBadgeSelection, awardPublishedPost };
+module.exports = { isCustomRewardId, validRewardName, badgeFields, isBadgeGroup, legacyGroupBadges, validateBadgeSelection, mergeBadgeSelection, awardPublishedPost };

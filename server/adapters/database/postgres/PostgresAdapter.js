@@ -935,6 +935,52 @@ const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (u
 
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
+	async createExtensionBadge({ id, name, keyId }) {
+		const { rows } = await this.pool.query(
+			`INSERT INTO extension_badges (id, name, created_by) VALUES ($1, $2, $3)
+			 ON CONFLICT (id) DO UPDATE SET id = excluded.id WHERE extension_badges.name = excluded.name
+			 RETURNING id, name`, [id, name, keyId]);
+		return rows[0] || null;
+	}
+
+	async grantExtensionBadge({ id, userId, keyId }) {
+		const { rows } = await this.pool.query(
+			`INSERT INTO extension_badge_grants (badge_id, user_id, granted_by)
+			 SELECT b.id, u.id, $3 FROM extension_badges b, users u
+			 WHERE b.id = $1 AND u.id = $2 AND u.account_operation IS NULL
+			 ON CONFLICT (badge_id, user_id) DO UPDATE SET badge_id = excluded.badge_id
+			 RETURNING badge_id`, [id, userId, keyId]);
+		this._invalidateUserCache(userId);
+		return Boolean(rows[0]);
+	}
+
+	async createExtensionLinkRequest(row) {
+		await this.pool.query(
+			`INSERT INTO extension_link_requests (id, user_id, provider, actor, access_token_id, expires_at)
+			 VALUES ($1,$2,$3,$4,$5,$6)`,
+			[row.id, row.user_id, row.provider, row.actor, row.access_token_id, row.expires_at]);
+	}
+
+	async getExtensionLinkRequest(id, userId) {
+		const { rows } = await this.pool.query(
+			`SELECT * FROM extension_link_requests WHERE id = $1 AND user_id = $2
+			 AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP`, [id, userId]);
+		return rows[0] || null;
+	}
+
+	async consumeExtensionLinkRequest(id, userId) {
+		const { rowCount } = await this.pool.query(
+			`UPDATE extension_link_requests SET consumed_at = CURRENT_TIMESTAMP WHERE id = $1 AND user_id = $2
+			 AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP`, [id, userId]);
+		return rowCount === 1;
+	}
+
+	async releaseExtensionLinkRequest(id, userId) {
+		await this.pool.query(
+			'UPDATE extension_link_requests SET consumed_at = NULL WHERE id = $1 AND user_id = $2',
+			[id, userId]);
+	}
+
 	async createModLog(input) {
 		const m = require('../modLogs'); const row = m.normalizeRecord(input, crypto.randomUUID());
 		const inserted = await this.pool.query('INSERT INTO mod_logs (id, created_at, actor_type, actor_id, action, target_type, target_id, result) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING RETURNING id', [row.id,row.createdAt,row.actorType,row.actorId,row.action,row.targetType,row.targetId,row.result]);
