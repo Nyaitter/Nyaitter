@@ -320,6 +320,7 @@ function normalizeUserRow(row) {
 		external_profile: parseJsonSafe(row.external_profile, null),
 		uuid: row.uuid || null,
 		settings: parseJsonSafe(row.settings, {}),
+		reward_badges: parseJsonSafe(row.reward_badges, []),
 		bio: row.bio || '',
 		me: row.me ?? row.bio ?? '',
 		header_image: row.header_image || null,
@@ -446,6 +447,7 @@ function normalizePostRow(row) {
 			bio: row.author_bio,
 			header_image: row.author_header_image,
 			settings: row.author_settings,
+			reward_badges: row.author_reward_badges,
 			block: row.author_block,
 			verify: row.author_verify,
 			admin: row.author_admin,
@@ -1409,6 +1411,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			verify: user.verify,
 			admin: user.admin,
 			settings: user.settings,
+			reward_badges: user.reward_badges,
 			block: user.block,
 			shadow: user.shadow,
 			created_at: user.created_at,
@@ -1661,7 +1664,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		for (let offset = 0; offset < missingIds.length; offset += 500) {
 			const { rows } = await this.pool.query(
 				`SELECT id, auth_provider, external_id, name, scid, handle, handle_id,
-				        icon_data, bio, header_image, verify, admin, settings, block, shadow, created_at
+				        icon_data, bio, header_image, verify, admin, settings, reward_badges, block, shadow, created_at
 				 FROM users WHERE id = ANY($1::int[])`,
 				[missingIds.slice(offset, offset + 500)],
 			);
@@ -3599,6 +3602,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		if (rows[0]) {
 			this._groupBadgesCache?.clear();
+			this._invalidateProfileStatsCache();
 		}
 		return normalizeGroupRow(rows[0] || null);
 	}
@@ -3633,6 +3637,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 
 			this._groupBadgesCache?.clear();
+			this._invalidateProfileStatsCache();
 			return normalizeGroupRow(rows[0]);
 		});
 	}
@@ -4047,6 +4052,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				String(membershipData.status || 'active'), joinedAt, now],
 		);
 		this._groupBadgesCache?.delete(Number(membershipData.userId));
+		this._invalidateProfileStatsCache(membershipData.userId);
 		return normalizeGroupMembershipRow(rows[0] || null);
 	}
 
@@ -4067,6 +4073,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			`UPDATE group_memberships SET ${sets.join(', ')} WHERE group_id = $${values.length - 1} AND user_id = $${values.length} RETURNING *`, values,
 		);
 		this._groupBadgesCache?.delete(Number(userId));
+		this._invalidateProfileStatsCache(userId);
 		return normalizeGroupMembershipRow(rows[0] || null);
 	}
 
@@ -5054,6 +5061,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 		if (createdPost?.userId) {
 			this._invalidateProfileStatsCache(createdPost.userId);
+			this._invalidateNewReward(createdPost);
 		}
 		return createdPost;
 	}
@@ -5520,7 +5528,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (cached) return cached;
 
 		const { rows } = await this.pool.query(
-			`SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
+			`SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.reward_badges AS author_reward_badges, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
 			 FROM posts p
 			 LEFT JOIN users u ON u.id = p.user_id
 			 WHERE p.id = $1`,
@@ -5625,7 +5633,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		for (let offset = 0; offset < missingAuthorIds.length; offset += 500) {
 			const { rows: authorRows } = await this.pool.query(
 				`SELECT id, name, scid, handle, handle_id, icon_data, bio, header_image,
-				        verify, admin, settings, block, created_at, shadow
+				        verify, admin, settings, reward_badges, block, created_at, shadow
 				 FROM users WHERE id = ANY($1::int[])`,
 				[missingAuthorIds.slice(offset, offset + 500)],
 			);
@@ -5647,6 +5655,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			row.author_verify = author?.verify ?? null;
 			row.author_admin = author?.admin ?? null;
 			row.author_settings = author?.settings ?? null;
+			row.author_reward_badges = author?.reward_badges ?? null;
 			row.author_block = author?.block ?? null;
 			row.author_created_at = author?.created_at ?? null;
 			row.author_shadow = author?.shadow ?? null;
@@ -5710,7 +5719,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   JOIN ancestors a ON p.id = a.post_id
 			   WHERE p.reply_to IS NOT NULL AND a.anc_depth < $2
 			 )
-			 SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
+			 SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.reward_badges AS author_reward_badges, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
 			 FROM posts p
 			 JOIN ancestors a ON p.id = a.post_id
 			 LEFT JOIN users u ON u.id = p.user_id
@@ -6042,8 +6051,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map((row) => Number(row.id));
 	}
 
+	_invalidateNewReward(post) {
+		if (!post || post.scheduledAt || post.lock || post.groupId || post.replyTo || post.repostTo) return;
+		const cached = this._userCache?.get(Number(post.userId)) || this._authorCache?.get(Number(post.userId));
+		if (cached && !cached.reward_badges?.includes('reward:first_post')) this._invalidateUserCache(post.userId);
+	}
+
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
-		return this._withTransaction(async client => {
+		const published = await this._withTransaction(async client => {
 			const { rows } = await client.query('UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = $1 AND scheduled_at IS NOT NULL AND scheduled_at <= $2 RETURNING *', [Number(postId), now]);
 			const post = normalizePostRow(rows[0]);
 			if (!post) return null;
@@ -6054,6 +6069,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			await this.enqueuePostEvent('post.created', { postId: Number(postId), userId: post.userId }, { postId: Number(postId), client });
 			return post;
 		});
+		this._invalidateNewReward(published);
+		return published;
 	}
 
 	async updatePost(postId, fields) {
@@ -6388,7 +6405,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		const exclusionSql = excludedAuthorIds.size > 0
 			? ` AND user_id NOT IN (${[...excludedAuthorIds].join(',')})`
 			: '';
-		const authorSelect = `u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow`;
+		const authorSelect = `u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.reward_badges AS author_reward_badges, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow`;
 		const outerSelect = validViewerId == null
 			? `${postRowColumns('p')}, ${authorSelect}`
 			: `${postRowColumns('p')}, ${authorSelect},
@@ -9037,7 +9054,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				author.header_image AS author_header_image,
 				author.verify AS author_verify,
 				author.admin AS author_admin,
-				author.settings AS author_settings,
+				author.settings AS author_settings, author.reward_badges AS author_reward_badges,
 				author.block AS author_block,
 				author.created_at AS author_created_at, author.shadow AS author_shadow,
 				parent.id AS parent_id,
@@ -12046,7 +12063,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					LIMIT $${values.length - 1} OFFSET $${values.length}
 				 )
 				 SELECT n.*,
-				        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.block AS from_user_block, u.created_at AS from_user_created_at,
+				        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.admin AS from_user_admin, u.verify AS from_user_verify, u.reward_badges AS from_user_reward_badges, u.block AS from_user_block, u.created_at AS from_user_created_at,
 				        p.id AS target_post_id, p.content AS target_post_content, p.view_content AS target_post_view_content, p.created_at AS target_post_created_at
 				 FROM top_ids t
 				 JOIN notifications n ON n.id = t.id
@@ -12065,6 +12082,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				handle: r.from_user_handle,
 				icon_data: r.from_user_icon_data,
 				settings: r.from_user_settings,
+				admin: r.from_user_admin,
+				verify: r.from_user_verify,
+				reward_badges: r.from_user_reward_badges,
 				block: r.from_user_block,
 				created_at: toIsoString(r.from_user_created_at),
 			} : null;

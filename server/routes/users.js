@@ -7,7 +7,6 @@ const {
 	serializeUserBrief,
 	attachGroupBadgesToUsers,
 	invalidateUserBriefCache,
-	updateUserBriefCache,
 	serializePublicProfile,
 	serializePostsByIds,
 	serializePostsBatch,
@@ -71,6 +70,7 @@ const reputation = require('../services/ReputationService');
 const { containsProtectedStatus } = require('../utils/protectedStatus');
 const { actualRanks, displayRanks, displayOptions, validateDisplaySettings, ownDisplaySettings } = require('../utils/rankDisplay');
 const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
+const { isBadgeGroup, validateBadgeSelection, mergeBadgeSelection } = require('../utils/accountBadges');
 const { hasAppScope } = require('../utils/appScope');
 
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
@@ -795,6 +795,7 @@ router.get({
 				getPublicUrl(req),
 				viewerUser,
 				targetGroups,
+				req.user?.tokenType !== 'app',
 			);
 		})();
 		profilePromise.catch(() => {});
@@ -1998,11 +1999,21 @@ async function updateOwnProfile(req, res) {
 				errors.push(`NGワードは最大${MAX_NG_WORDS}件までです`);
 			}
 		}
-		if (settingsObject.display_group_badges !== undefined) {
+		if (settingsObject.display_badges === undefined && settingsObject.display_group_badges !== undefined) {
 			const badgeError = validateDisplayGroupBadges(settingsObject.display_group_badges);
 			if (badgeError) errors.push(badgeError);
 		}
 		nextSettings = { ...current?.settings, ...settingsObject };
+		const selected = settingsObject.display_badges;
+		const legacyChange = selected === undefined && settingsObject.display_group_badges !== undefined
+			&& Array.isArray(current?.settings?.display_badges);
+		if (selected !== undefined || legacyChange) {
+			const needGroups = legacyChange || (Array.isArray(selected) && selected.some(id => typeof id === 'string' && id.startsWith('role:group:')));
+			const groups = needGroups ? (await fetchSelfBadgeGroups(db, userId)).filter(isBadgeGroup) : [];
+			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups);
+			if (error) errors.push(error);
+			else if (!errors.length) mergeBadgeSelection(nextSettings, settingsObject, groups);
+		}
 		if (settingsObject.display_ranks !== undefined) nextSettings.display_ranks = { ...current?.settings?.display_ranks, ...settingsObject.display_ranks };
 		// imposter はインポスター管理経路だけで書き換える。プロフィール更新では
 		// 自己申告も消去もできないよう、保存済みの値を常に引き継ぐ。
@@ -2061,7 +2072,6 @@ async function updateOwnProfile(req, res) {
 			return res.status(404).json({ error: 'User not found' });
 		}
 		invalidateUserBriefCache(userId);
-		updateUserBriefCache(updated, getPublicUrl(req));
 		if (previousBlock) {
 			const nextBlock = normalizeBlockList(updated.block, userId);
 			const changedTargetIds = [
@@ -2085,6 +2095,7 @@ async function updateOwnProfile(req, res) {
 			bio: updated.bio || updated.me || '',
 			icon_data: updated.icon_data,
 			header_image: updated.header_image,
+			...(settings !== undefined ? { settings: updated.settings, reward_badges: updated.reward_badges } : {}),
 		});
 		res.json({
 			user: await serializeUser(db, updated, userId, getPublicUrl(req)),
@@ -2145,7 +2156,6 @@ router.put({
 			req.app.locals.realtime?.closeUser?.(userId, 1012, 'Account frozen');
 		}
 		invalidateUserBriefCache(userId);
-		updateUserBriefCache(updated, getPublicUrl(req));
 		timelineCacheManager.updatePostAuthor(userId, {
 			verify: updated.verify,
 			admin: updated.admin,

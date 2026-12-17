@@ -9,7 +9,8 @@ const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const config = require('../config');
 const { MAX_SCAN } = require('../utils/boundedUniqueList');
-const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
+const { publicDisplayRanks } = require('../utils/rankDisplay');
+const { attachGroupBadgesToUsers, serializeUserBrief } = require('../utils/serialize');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
 const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
@@ -342,6 +343,7 @@ function serializeDmMember(user) {
 		scid: user.scid || null,
 		icon_data: user.icon_data || null,
 		display_ranks: publicDisplayRanks(user),
+		badges: serializeUserBrief(user).badges,
 	};
 }
 
@@ -351,7 +353,7 @@ async function appendSystemEvent(req, dmId, actorId, content, { full = true } = 
 	const appended = await db.appendToGroupDm(dmId, message, Number(actorId));
 	if (!appended) throw new Error('DM system event could not be saved');
 	const actor = await db.getUserById(actorId);
-	await attachDisplayRanks(db, [actor]);
+	await attachGroupBadgesToUsers(db, [actor]);
 	await publishDmMessage(req, appended.member || [], dmId, message, actor ? serializeDmMember(actor) : null, getAcceptedDmMemberIds(appended));
 	await publishDmUnreadCounts(req, appended.member || [], dmId);
 	if (!full) return appended;
@@ -398,7 +400,7 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			usersFetchSucceeded = false;
 		}
 	}
-	await attachDisplayRanks(db, users);
+	await attachGroupBadgesToUsers(db, users);
 	const usersById = usersFetchSucceeded
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
@@ -1222,7 +1224,7 @@ async function buildDmWindowPayload(db, meta, userId, { messageLimit = null, mes
 			usersFetchSucceeded = false;
 		}
 	}
-	await attachDisplayRanks(db, users);
+	await attachGroupBadgesToUsers(db, users);
 	const usersById = usersFetchSucceeded
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
@@ -2407,7 +2409,7 @@ router.post({
 		}
 
 		const sender = await db.getUserById(userId);
-		await attachDisplayRanks(db, [sender]);
+		await attachGroupBadgesToUsers(db, [sender]);
 		// 返信先の判定に要るのはメンバーと返信先の著者だけ。全履歴の著者ID列は読まない。
 		let replyTarget;
 		if (msg.reply_to !== undefined) {

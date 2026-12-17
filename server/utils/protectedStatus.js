@@ -3,7 +3,8 @@
 function protectedKey(key) {
   const name = String(key);
   const camelBase = name.charAt(0).toLowerCase() + name.slice(1);
-  return /^(?:trust|writer|reviewer|reputation|note_rank|note_affirmative_score|note_max_per_day|note_min_public_threshold|score|scores|successes|weight|rank)(?:$|_|[A-Z])/.test(camelBase)
+  return /^(?:badges|available_badges|default_badges|reward_badges|role_badges|badge_grants)$/.test(camelBase)
+    || /^(?:trust|writer|reviewer|reputation|note_rank|note_affirmative_score|note_max_per_day|note_min_public_threshold|score|scores|successes|weight|rank)(?:$|_|[A-Z])/.test(camelBase)
     || /^(?:trust|writer|reviewer|reputation|note)(?:Score|Rank|Weight|MaxPerDay|MinPublicThreshold)$/.test(camelBase)
     || /^(?:trust|writer|reviewer|reputation|note)(?:score|rank|weight|maxperday|minpublicthreshold)$/.test(camelBase);
 }

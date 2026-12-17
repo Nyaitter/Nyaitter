@@ -1051,6 +1051,7 @@ function normalizeUserRow(row) {
 		external_profile: parseJsonSafe(row.external_profile, null),
 		uuid: row.uuid || null,
 		settings: parseJsonSafe(row.settings, {}),
+		reward_badges: parseJsonSafe(row.reward_badges, []),
 		bio: row.bio || '',
 		me: row.bio || '',
 		header_image: row.header_image || null,
@@ -1254,6 +1255,7 @@ function normalizePostRow(row) {
 				admin: row.author_admin,
 				shadow: row.author_shadow,
 				settings: row.author_settings,
+				reward_badges: row.author_reward_badges,
 				block: row.author_block,
 				created_at: row.author_created_at,
 			})
@@ -2368,7 +2370,7 @@ export default {
 				let query;
 				let bindings;
 				if (decodedCursor) {
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE id > ?${searchExcludedCondition} AND (
 						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
@@ -2381,7 +2383,7 @@ export default {
 					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
 				} else {
 					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
+					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE (LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
@@ -2419,7 +2421,7 @@ export default {
 
 				const placeholders = ids.map(() => '?').join(', ');
 				const columns = body.projection === 'post_author'
-					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, block, shadow'
+					? 'id, auth_provider, external_id, name, scid, handle_id, icon_data, bio, header_image, verify, admin, settings, reward_badges, block, shadow'
 					: '*';
 				const { results } = await db.prepare(
 					`SELECT ${columns} FROM users WHERE id IN (${placeholders})`
@@ -5646,7 +5648,7 @@ export default {
 						author.header_image AS author_header_image,
 						author.verify AS author_verify,
 						author.admin AS author_admin,
-						author.settings AS author_settings,
+						author.settings AS author_settings, author.reward_badges AS author_reward_badges,
 						author.block AS author_block,
 						author.created_at AS author_created_at, author.shadow AS author_shadow,
 						COALESCE((SELECT COUNT(*) FROM likes WHERE post_id = p.id), 0) AS like_count,

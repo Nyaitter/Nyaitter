@@ -76,6 +76,7 @@ async function notificationFixture() {
 function stripBadgeKeys(value) {
   if (Array.isArray(value)) return value.map(stripBadgeKeys);
   if (value && typeof value === 'object') {
+    if (Array.isArray(value.badges)) value = { ...value, badges: value.badges.filter(b => b.scope !== 'group') };
     return Object.fromEntries(Object.entries(value)
       .filter(([key]) => key !== 'group_badges' && key !== 'post_group_badges')
       .map(([key, entry]) => [key, stripBadgeKeys(entry)]));
@@ -83,7 +84,7 @@ function stripBadgeKeys(value) {
   return value;
 }
 
-test('通知の軽量形はバッジ2キーだけが省かれ、バッジ取得自体も行われない', async () => {
+test('通知の軽量形はグループバッジだけが省かれ、バッジ取得自体も行われない', async () => {
   const { db, notifications } = await notificationFixture();
   let badgeFetches = 0;
   const original = db.getUsersGroupBadgesBatch.bind(db);
@@ -99,7 +100,7 @@ test('通知の軽量形はバッジ2キーだけが省かれ、バッジ取得�
   clearUserBriefCache();
   const light = await withSdkVersion('0.3.0', () => serializeNotifications(db, notifications));
   assert.equal(badgeFetches, 0);
-  // brief 部分の差分はバッジ2キーの除去と actors の件数上限だけ
+  // brief 部分の差分はグループバッジの除去と actors の件数上限だけ
   // （target_post はポスト側の軽量形で別途変わる）。
   assert.deepEqual(stripBadgeKeys(full[0].from), light[0].from);
   assert.equal(light[0].actors.length, 2);

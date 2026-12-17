@@ -1,4 +1,5 @@
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
+const { awardPublishedPost } = require('../../utils/accountBadges');
 const DatabaseAdapter = require('./DatabaseAdapter');
 const { formatFollowPage } = require('./followPage');
 const config = require('../../config');
@@ -3847,6 +3848,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			createdAt: now,
 		};
 		this.posts.set(id, post);
+		awardPublishedPost(this.users.get(Number(post.userId)), post);
 		this._addPostIndexes(post);
 		if (normalizedRepostTo && !post.scheduledAt) {
 			this._registerRepost(post.userId, normalizedRepostTo, post.createdAt);
@@ -3899,6 +3901,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this._removePostIndexes(post);
 		post.createdAt = post.scheduledAt;
 		post.scheduledAt = null;
+		awardPublishedPost(this.users.get(Number(post.userId)), post);
 		this._addPostIndexes(post);
 		// postIdsNewest は createdAt の新しい順。打刻が予約時刻になるため、先頭でなく時刻どおりの位置へ入れ直す。
 		const ids = this.postIdsNewest;
@@ -4294,7 +4297,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 						header_image: author.header_image || null,
 						verify: Boolean(author.verify),
 						admin: Boolean(author.admin),
-						group_badges: Array.isArray(author.group_badges) ? author.group_badges : [],
+						reward_badges: author.reward_badges || [],
 						settings: author.settings || {},
 						block: Array.isArray(author.block) ? author.block : [],
 						created_at: author.created_at,

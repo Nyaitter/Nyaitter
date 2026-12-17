@@ -2,9 +2,8 @@
 
 const api = require('../utils/ApiRegistry');
 const config = require('../config');
-const { attachDisplayRanks } = require('../utils/rankDisplay');
 const { requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
-const { serializeUserBrief, invalidateUserBriefCache } = require('../utils/serialize');
+const { attachGroupBadgesToUsers, serializeUserBrief, invalidateUserBriefCache } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const SessionManager = require('../services/auth/SessionManager');
@@ -89,7 +88,7 @@ router.get({
   const db = getDbAdapter(req);
   try {
     const imposters = await listAccessibleImposters(db, req.user.id);
-    await attachDisplayRanks(db, imposters);
+    await attachGroupBadgesToUsers(db, imposters);
     res.json({
       imposters: imposters.map((imposter) => serializeImposter(
         imposter,
@@ -144,7 +143,7 @@ router.post({
       return res.status(409).json({ error: `インポスターは最大${config.limits.impostersPerParent}件まで作成できます。` });
     }
     const imposter = outcome.imposter;
-    await attachDisplayRanks(db, [imposter]);
+    await attachGroupBadgesToUsers(db, [imposter]);
     res.status(201).json({
       imposter: serializeImposter(imposter, parent.id, getPublicUrl(req)),
     });
@@ -204,7 +203,7 @@ router.post({
           imposter: toImposterSettings(metadata.parent_id, members),
         },
       });
-      await attachDisplayRanks(db, [updated]);
+      await attachGroupBadgesToUsers(db, [updated]);
       res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
     });
   } catch (error) {
@@ -245,7 +244,7 @@ router.patch({
           imposter: toImposterSettings(metadata.parent_id, members),
         },
       });
-      await attachDisplayRanks(db, [updated]);
+      await attachGroupBadgesToUsers(db, [updated]);
       res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
     });
   } catch (error) {
@@ -285,7 +284,7 @@ router.delete({
         await db.invalidateAllSessions(imposter.id);
         SessionManager.notifySessionsInvalidated();
       }
-      await attachDisplayRanks(db, [updated]);
+      await attachGroupBadgesToUsers(db, [updated]);
       res.json({ imposter: serializeImposter(updated, req.user.id, getPublicUrl(req)) });
     });
   } catch (error) {

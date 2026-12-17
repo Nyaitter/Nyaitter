@@ -24,8 +24,7 @@ const { isActiveGroupMember } = require('../services/SpaceService');
 const { assertPostingUserWritable } = require('../services/auth/PostAsUserService');
 const { hasFeatureAccess } = require('../utils/featureAccess');
 const { trustRank } = require('../utils/reputationPolicy');
-const { serializeUserBrief } = require('../utils/serialize');
-const { attachDisplayRanks } = require('../utils/rankDisplay');
+const { attachGroupBadgesToUsers, serializeUserBrief } = require('../utils/serialize');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
 
@@ -324,7 +323,7 @@ router.get({
     }
     const participants = await listAllConnectParticipants(db, instance.id);
     const users = await db.getUsersByIds(participants.map((p) => p.userId ?? p.user_id));
-    await attachDisplayRanks(db, users || []);
+    await attachGroupBadgesToUsers(db, users || []);
     const usersById = new Map((users || []).map((user) => [Number(user.id), serializeUserBrief(user, getPublicUrl(req))]));
     const connectedIds = new Set((req.app.locals.realtime?.getConnectRoster?.(instance.id) || []).map((entry) => Number(entry.user_id)));
     res.json({

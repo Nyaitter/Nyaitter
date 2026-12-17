@@ -1340,6 +1340,7 @@ router.get({
 					icon_data: user.icon_data || null,
 					admin: !!user.admin,
 					verify: !!user.verify,
+					badges: user.badges || [],
 					group_badges: user.group_badges || [],
 					post_group_badges: user.post_group_badges || postGroupBadges(user),
 					display_ranks: user.display_ranks || null,
