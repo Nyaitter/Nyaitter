@@ -192,7 +192,7 @@ test('連携・照合・装着・解除を本人の設定経路で完結でき�
   const connection = (await db.getUserAuthProviders(owner.id)).find(p => p.provider === 'github');
   assert.equal(connection.providerUserId, '41');
   assert.ok(!JSON.stringify(connection).includes('test-oauth-token'));
-  assert.equal(connection.providerProfile.email, '');
+  assert.equal(connection.providerProfile.email, undefined);
   const profile = async () => (await call('/users/' + owner.id, 'GET', null, { accept: 'application/json' })).user;
   assert.deepEqual((await profile()).badges, []);
   const { user: me } = await call('/auth/me');

@@ -2708,7 +2708,7 @@ export default {
 					const { results } = await db.prepare(
 						`SELECT p.provider_user_id AS actorId, c.eligible, c.checked_at AS checkedAt, c.retry_after AS retryAfter
 						 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
-						 WHERE p.provider = 'github' AND p.user_id = ?`).bind(userId).all();
+						 WHERE p.provider = 'github' AND COALESCE(json_extract(p.provider_profile, '$.githubApplication'), 1) != 0 AND p.user_id = ?`).bind(userId).all();
 					return json((results || []).map(row => ({ ...row, eligible: row.eligible === 1 })));
 				}
 				if (method === 'GET' && pathname === '/github-contributor/due') {
@@ -2718,7 +2718,7 @@ export default {
 					return json(await db.prepare(
 						`SELECT p.provider_user_id AS actorId, p.user_id AS userId
 						 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
-						 WHERE p.provider = 'github' AND p.provider_user_id NOT GLOB '*[^0-9]*'
+						 WHERE p.provider = 'github' AND COALESCE(json_extract(p.provider_profile, '$.githubApplication'), 1) != 0 AND p.provider_user_id NOT GLOB '*[^0-9]*'
 						 AND length(p.provider_user_id) BETWEEN 1 AND 20 AND p.provider_user_id NOT LIKE '0%'
 						 AND COALESCE(c.retry_after, 0) <= ? AND COALESCE(c.checked_at, 0) <= ?
 						 ORDER BY c.checked_at ASC, p.id ASC LIMIT 1`).bind(now, cutoff).first());
@@ -2731,7 +2731,7 @@ export default {
 					// D1 のバインドパラメータ上限を超えないよう JSON 配列を一件で渡す。
 					const { results } = await db.prepare(
 						`SELECT DISTINCT p.user_id FROM user_auth_providers p JOIN github_contributor_checks c
-						 ON c.actor_id = p.provider_user_id WHERE p.provider = 'github'
+						 ON c.actor_id = p.provider_user_id WHERE p.provider = 'github' AND COALESCE(json_extract(p.provider_profile, '$.githubApplication'), 1) != 0
 						 AND p.user_id IN (SELECT value FROM json_each(?)) AND c.eligible = 1 AND c.checked_at > ?`
 					).bind(JSON.stringify(userIds), cutoff).all();
 					return json((results || []).map(row => Number(row.user_id)));

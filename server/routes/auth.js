@@ -68,10 +68,20 @@ const router = api.createRouter({
 const authService = new AuthService({ registry: authProviderRegistry, config });
 const contributor = createContributorBadgeService({ config });
 
+function githubPurpose(req, provider) {
+  if (provider !== 'github') return undefined;
+  const value = req.body?.purpose;
+  if (value == null || value === 'application') return 'application';
+  if (value === 'login') return 'login';
+  throw Object.assign(new Error('GitHub の連携用途が無効です。'), { status: 400 });
+}
+
 function githubLinkBinding(req, provider) {
   if (provider !== 'github') return undefined;
   if (!req.user.sessionTokenHash) throw Object.assign(new Error('ログイン済み端末で再試行してください。'), { status: 403 });
-  return `${req.user.id}:${req.user.sessionTokenHash}`;
+  // バッジ・旧クライアントのフローは互換を保ち、ログイン設定は用途まで state に結び付ける。
+  const suffix = githubPurpose(req, provider) === 'login' ? ':login' : '';
+  return `${req.user.id}:${req.user.sessionTokenHash}${suffix}`;
 }
 
 async function contributorStatus(req, res, refresh = false) {
@@ -505,6 +515,7 @@ router.post({
     const initiate = payload => authService.initiate(provider, req, payload, {
       config,
       oauthLinkBinding: githubLinkBinding(req, provider),
+      githubPurpose: githubPurpose(req, provider),
       verifyTurnstile: verifyTurnstileToken,
     });
     const data = Object.hasOwn(req.body || {}, 'extension_request_id')
@@ -534,6 +545,7 @@ router.post({
       config,
       db,
       oauthLinkBinding: githubLinkBinding(req, provider),
+      githubPurpose: githubPurpose(req, provider),
       verifyTurnstile: verifyTurnstileToken,
     });
     if (provider === 'github') {
@@ -567,7 +579,7 @@ router.delete({
   const providerUserId = req.body?.provider_user_id || req.query?.provider_user_id || null;
   const db = getDbAdapter(req);
   try {
-    await authService.unlinkProvider(provider, req.user.id, db, providerUserId, req);
+    await authService.unlinkProvider(provider, req.user.id, db, providerUserId, req, { githubPurpose: githubPurpose(req, provider) });
     if (provider === 'github') invalidateUserBriefCache(req.user.id);
     res.json({
       success: true,

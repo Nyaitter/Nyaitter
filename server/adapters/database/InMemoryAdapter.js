@@ -1482,7 +1482,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async getGithubContributorLinks(userId) {
 		const records = await this.getUserAuthProviders(userId);
 		const checks = this._getGithubContributorChecks();
-		return records.filter(record => record.provider === 'github' && record.id)
+		return records.filter(record => record.provider === 'github' && record.id && record.providerProfile?.githubApplication !== false)
 			.map(record => ({ actorId: String(record.providerUserId), ...checks.get(String(record.providerUserId)) }));
 	}
 

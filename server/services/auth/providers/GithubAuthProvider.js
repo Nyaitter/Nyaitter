@@ -1,6 +1,7 @@
 'use strict';
 
 const OAuth2ProviderBase = require('./OAuth2ProviderBase');
+const { githubLoginAssociation } = require('../githubAssociation');
 const { readResponseJson } = require('../../../utils/boundedResponse');
 
 class GithubAuthProvider extends OAuth2ProviderBase {
@@ -24,6 +25,28 @@ class GithubAuthProvider extends OAuth2ProviderBase {
 
   _authorizationScope(context) {
     return context.oauthLinkBinding ? 'read:user' : this.scope;
+  }
+
+  async resolveUser(db, authResult, context = {}) {
+    const actor = authResult.identity?.externalId;
+    const existing = await this._findExistingUser(db, 'github', actor);
+    if (existing) {
+      const record = typeof db.getAuthProviderRecord === 'function'
+        ? await db.getAuthProviderRecord('github', actor) : null;
+      if ((record && Number(record.userId) !== Number(existing.id))
+        || !githubLoginAssociation(record?.providerProfile, existing, actor)) {
+        throw Object.assign(new Error('このGitHubアカウントはログイン方法として追加されていません。'), {
+          status: 403, code: 'github_login_not_linked',
+        });
+      }
+      return existing;
+    }
+    if (!this.isSignupAllowed(context.config, context.req)) {
+      throw Object.assign(new Error('このGitHubアカウントはログイン方法として追加されていません。'), {
+        status: 403, code: 'github_login_not_linked',
+      });
+    }
+    return super.resolveUser(db, authResult, context);
   }
 
   async _fetchUserInfo(accessToken, idToken, statePayload, config) {

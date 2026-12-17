@@ -1795,7 +1795,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getGithubContributorFlags(userIds, cutoff) {
 		const { rows } = await this.pool.query(
 			`SELECT DISTINCT p.user_id FROM user_auth_providers p JOIN github_contributor_checks c
-			 ON c.actor_id = p.provider_user_id WHERE p.provider = 'github' AND p.user_id = ANY($1::int[])
+			 ON c.actor_id = p.provider_user_id WHERE p.provider = 'github' AND COALESCE(p.provider_profile->>'githubApplication','true') <> 'false' AND p.user_id = ANY($1::int[])
 			 AND c.eligible AND c.checked_at > $2`, [userIds, cutoff]);
 		return rows.map(row => Number(row.user_id));
 	}
@@ -1804,14 +1804,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		return (await this.pool.query(
 			`SELECT p.provider_user_id AS "actorId", c.eligible, c.checked_at AS "checkedAt", c.retry_after AS "retryAfter"
 			 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
-			 WHERE p.provider = 'github' AND p.user_id = $1`, [userId])).rows;
+			 WHERE p.provider = 'github' AND COALESCE(p.provider_profile->>'githubApplication','true') <> 'false' AND p.user_id = $1`, [userId])).rows;
 	}
 
 	async getDueGithubContributor(cutoff, now) {
 		return (await this.pool.query(
 			`SELECT p.provider_user_id AS "actorId", p.user_id AS "userId"
 			 FROM user_auth_providers p LEFT JOIN github_contributor_checks c ON c.actor_id = p.provider_user_id
-			 WHERE p.provider = 'github' AND p.provider_user_id ~ '^[1-9][0-9]{0,19}$'
+			 WHERE p.provider = 'github' AND COALESCE(p.provider_profile->>'githubApplication','true') <> 'false' AND p.provider_user_id ~ '^[1-9][0-9]{0,19}$'
 			 AND COALESCE(c.retry_after, 0) <= $2 AND COALESCE(c.checked_at, 0) <= $1
 			 ORDER BY c.checked_at NULLS FIRST, p.id LIMIT 1`, [cutoff, now])).rows[0] || null;
 	}
@@ -1978,10 +1978,16 @@ class PostgresAdapter extends DatabaseAdapter {
 			`INSERT INTO user_auth_providers (user_id, provider, provider_user_id, provider_profile, created_at)
 			 VALUES ($1, $2, $3, $4::jsonb, NOW())
 			 ON CONFLICT (provider, provider_user_id) DO UPDATE SET provider_profile = EXCLUDED.provider_profile
+			 WHERE user_auth_providers.user_id = EXCLUDED.user_id
 			 RETURNING id, user_id AS "userId", provider, provider_user_id AS "providerUserId", provider_profile AS "providerProfile", created_at AS "createdAt"`,
 			[targetId, normProvider, normUserId, profileJson],
 		);
 
+		if (!rows.length) {
+			throw Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), {
+				status: 409, code: 'auth_provider_already_linked',
+			});
+		}
 		if (normProvider === 'scratch') {
 			await this.pool.query(
 				'UPDATE users SET scid = COALESCE(scid, $1) WHERE id = $2',
