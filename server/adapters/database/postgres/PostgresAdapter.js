@@ -928,6 +928,8 @@ function hubListFilter({ ownerId = null, likedById = null, query = null } = {}) 
 	return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', values };
 }
 
+const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')";
+
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
 	async createModLog(input) {
@@ -12693,8 +12695,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT u.id AS user_id, pu.cnt AS cnt
 				FROM users u
 				JOIN LATERAL (${this._rankingCountSql(type, 'u.id')}) pu ON TRUE
-				WHERE (u.shadow IS NULL OR u.shadow = false)
-					AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+				WHERE ${RANKING_ELIGIBLE_USER_SQL}
 				ORDER BY cnt DESC, u.id ASC
 				LIMIT $1
 			)
@@ -12722,8 +12723,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				SELECT u.id, pu.cnt AS cnt
 				FROM users u
 				JOIN LATERAL (${this._rankingCountSql(type, 'u.id')}) pu ON TRUE
-				WHERE (u.shadow IS NULL OR u.shadow = false)
-					AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+				WHERE ${RANKING_ELIGIBLE_USER_SQL}
 			)
 			SELECT cnt,
 				(SELECT COUNT(*)::int FROM scored s
@@ -12740,6 +12740,55 @@ class PostgresAdapter extends DatabaseAdapter {
 			return { rank: null, [metricField]: Number(own.rows[0]?.cnt || 0) };
 		}
 		return { rank: Number(rows[0].rank), [metricField]: Number(rows[0].cnt) };
+	}
+
+	async getUserRankings(userId) {
+		// 投稿数・いいね・スターを同じ索引走査で数え、4つの順位を一度に比較する。
+		const { rows: [row] } = await this.pool.query(
+			`WITH target AS (
+				SELECT $1::int AS id,
+					EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND ${RANKING_ELIGIBLE_USER_SQL}) AS ranked
+			)
+			SELECT mine_f.follower_count, mine_p.post_count, mine_p.like_count, mine_p.star_count,
+				ranks.follower_rank, ranks.post_rank, ranks.like_rank, ranks.star_rank
+			FROM target
+			CROSS JOIN LATERAL (
+				SELECT COUNT(*)::int AS follower_count FROM follows WHERE following_id = target.id
+			) mine_f
+			CROSS JOIN LATERAL (
+				SELECT COUNT(*)::int AS post_count, COALESCE(SUM(like_count), 0)::int AS like_count,
+					COALESCE(SUM(star_count), 0)::int AS star_count
+				FROM posts WHERE user_id = target.id
+			) mine_p
+			LEFT JOIN LATERAL (
+				SELECT
+					COUNT(*) FILTER (WHERE f.follower_count > mine_f.follower_count
+						OR (f.follower_count = mine_f.follower_count AND u.id < target.id))::int + 1 AS follower_rank,
+					COUNT(*) FILTER (WHERE p.post_count > mine_p.post_count
+						OR (p.post_count = mine_p.post_count AND u.id < target.id))::int + 1 AS post_rank,
+					COUNT(*) FILTER (WHERE p.like_count > mine_p.like_count
+						OR (p.like_count = mine_p.like_count AND u.id < target.id))::int + 1 AS like_rank,
+					COUNT(*) FILTER (WHERE p.star_count > mine_p.star_count
+						OR (p.star_count = mine_p.star_count AND u.id < target.id))::int + 1 AS star_rank
+				FROM users u
+				CROSS JOIN LATERAL (
+					SELECT COUNT(*)::int AS follower_count FROM follows WHERE following_id = u.id
+				) f
+				CROSS JOIN LATERAL (
+					SELECT COUNT(*)::int AS post_count, COALESCE(SUM(like_count), 0)::int AS like_count,
+						COALESCE(SUM(star_count), 0)::int AS star_count
+					FROM posts WHERE user_id = u.id
+				) p
+				WHERE target.ranked AND u.id <> target.id AND ${RANKING_ELIGIBLE_USER_SQL}
+			) ranks ON target.ranked`,
+			[Number(userId)],
+		);
+		return {
+			followers: { rank: row.follower_rank, follower_count: row.follower_count },
+			posts: { rank: row.post_rank, post_count: row.post_count },
+			likes: { rank: row.like_rank, like_count: row.like_count },
+			stars: { rank: row.star_rank, star_count: row.star_count },
+		};
 	}
 
 	// ==================== Logs ====================

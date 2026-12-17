@@ -116,3 +116,69 @@ test('ランキングに検索除外とインポスターを出さず、順位�
   assert.equal(shadowMine.rank, null);
   assert.equal(shadowMine.follower_count, 2);
 });
+
+test('ランキングの HTTP 応答は同点の順、除外、0件、および利用者ごとのキャッシュを保つ', async (t) => {
+  const db = new InMemoryAdapter();
+  const [a, b] = await Promise.all([
+    db.createUser({ name: 'first' }),
+    db.createUser({ name: 'second' }),
+  ]).then((users) => users.sort((left, right) => left.id - right.id));
+  const excluded = await db.createUser({ name: 'excluded' });
+  db.users.get(excluded.id).shadow = true;
+  await db.toggleFollow(a.id, excluded.id);
+  await db.toggleFollow(b.id, excluded.id);
+  const routes = require('./ranking');
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.use('/ranking', routes);
+  const server = await new Promise((resolve) => {
+    const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/ranking`;
+  const getSingle = db.getUserRanking.bind(db);
+  let singles = 0;
+  db.getUserRanking = (type, id) => {
+    singles += 1;
+    return getSingle(type, id);
+  };
+
+  const expected = (rank, followerCount = 0) => ({
+    followers: { rank, follower_count: followerCount },
+    posts: { rank, post_count: 0 },
+    likes: { rank, like_count: 0 },
+    stars: { rank, star_count: 0 },
+  });
+  const forUser = async (headers) => {
+    const response = await fetch(`${base}/me`, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    return response.json();
+  };
+
+  const headerA = await sessionHeaders(db, a.id);
+  const headerB = await sessionHeaders(db, b.id);
+  const headerExcluded = await sessionHeaders(db, excluded.id);
+  assert.deepEqual(await forUser(headerA), expected(1));
+  assert.deepEqual(await forUser(headerA), expected(1));
+  assert.equal(singles, 4, '同じユーザーの2回目は DB に問い合わせない');
+
+  const calls = [];
+  db.getUserRankings = async (id) => {
+    calls.push(id);
+    await new Promise((resolve) => setImmediate(resolve));
+    const types = ['followers', 'posts', 'likes', 'stars'];
+    return Object.fromEntries(await Promise.all(types.map(async (type) => [type, await getSingle(type, id)])));
+  };
+
+  assert.deepEqual(await Promise.all([forUser(headerB), forUser(headerB)]), [expected(2), expected(2)]);
+  assert.deepEqual(await forUser(headerExcluded), expected(null, 2));
+  assert.deepEqual(await forUser(headerB), expected(2));
+  assert.deepEqual(calls, [b.id, excluded.id], '取得はユーザーごとに集約し、同時要求でも重複しない');
+  assert.equal(singles, 4, '一括取得に対応するアダプタは従来の個別取得を使わない');
+
+  const list = await fetch(`${base}/followers?limit=1`);
+  assert.equal(list.status, 200);
+  assert.match(list.headers.get('cache-control'), /^public/);
+  assert.deepEqual((await list.json()).data.map(({ rank, user_id }) => [rank, user_id]), [[1, a.id]]);
+});
