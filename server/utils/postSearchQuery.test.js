@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
 const { parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql } = require('./postSearchQuery');
 
 const makePost = (overrides = {}) => ({
@@ -105,10 +106,15 @@ test('既存の演算子は従来どおり使える', () => {
 });
 
 test('SQL は AND を別々の絞り込み条件にする', () => {
-	const values = [];
-	const { clauses } = buildPostSearchSql(parsePostSearchQuery('猫 写真'), { values });
-	assert.equal(clauses.length, 2);
-	assert.equal(values.length, 6);
+	const search = parsePostSearchQuery('猫 写真');
+	const pg = buildPostSearchSql(search);
+	assert.equal(pg.clauses.length, 2);
+	assert.deepEqual(pg.values, ['%猫%', '%写真%']);
+	assert.deepEqual(pg.clauses.map(clause => clause.match(/\$\d+/g)), [['$1', '$1'], ['$2', '$2']]);
+
+	const sqlite = buildPostSearchSql(search, { dialect: 'sqlite' });
+	assert.equal(sqlite.clauses.length, 2);
+	assert.deepEqual(sqlite.values, ['%猫%', '%猫%', '%写真%', '%写真%']);
 });
 
 test('SQL は OR を1つの条件にまとめる', () => {
@@ -117,14 +123,50 @@ test('SQL は OR を1つの条件にまとめる', () => {
 		const { clauses } = buildPostSearchSql(parsePostSearchQuery('猫 写真 OR 犬'), { dialect, values });
 		assert.equal(clauses.length, 1);
 		assert.match(clauses[0], /\) OR \(/);
-		assert.equal(values.length, 9);
+		assert.deepEqual(values, dialect === 'postgres'
+			? ['%猫%', '%写真%', '%犬%']
+			: ['%猫%', '%猫%', '%写真%', '%写真%', '%犬%', '%犬%']);
 	}
 });
 
-test('SQL のエイリアス指定は OR のまとまりにも付く', () => {
-	const values = [];
-	const { clauses } = buildPostSearchSql(parsePostSearchQuery('猫 OR 犬'), { values, alias: 'p' });
-	assert.equal(clauses.length, 1);
-	assert.ok(clauses[0].includes('p.content'));
-	assert.ok(clauses[0].includes('p.view_content'));
+test('Postgres は表示本文とタグに同じ引数を使い、OR の両側にエイリアスを付ける', () => {
+	const search = parsePostSearchQuery('NEKO OR cat_100%');
+	const pattern = buildPostSearchSql(search, { values: [7], alias: 'p' });
+	assert.equal(pattern.clauses.length, 1);
+	assert.deepEqual(pattern.values, [7, '%neko%', '%cat\\_100\\%%']);
+	assert.deepEqual(pattern.clauses[0].match(/p\.\w+ ILIKE \$\d+/g), [
+		'p.view_content ILIKE $2', 'p.tags_search_text ILIKE $2',
+		'p.view_content ILIKE $3', 'p.tags_search_text ILIKE $3',
+	]);
+
+	const position = buildPostSearchSql(search, { values: [7], alias: 'p', textForm: 'position' });
+	assert.equal(position.clauses.length, 1);
+	assert.deepEqual(position.values, [7, 'neko', 'cat_100%']);
+	assert.deepEqual(position.clauses[0].match(/\$\d+ in p\.\w+/g), [
+		'$2 in p.view_content_lower', '$2 in p.tags_search_text_lower',
+		'$3 in p.view_content_lower', '$3 in p.tags_search_text_lower',
+	]);
+});
+
+test('SQLite は表示本文とタグをまたぐ AND を OR より先に判定する', t => {
+	const db = new DatabaseSync(':memory:');
+	t.after(() => db.close());
+	db.exec(`
+		CREATE TABLE posts (id INTEGER, content TEXT, view_content TEXT, tags TEXT);
+		INSERT INTO posts VALUES
+			(1, '猫', '猫', '["写真"]'),
+			(2, '猫', '猫', '[]'),
+			(3, '写真', '写真', '[]'),
+			(4, '犬', '犬', '[]'),
+			(5, '', NULL, '["犬"]'),
+			(6, '犬', '鳥', '[]');
+	`);
+
+	const ids = query => {
+		const { clauses, values } = buildPostSearchSql(parsePostSearchQuery(query), { dialect: 'sqlite', alias: 'p' });
+		return db.prepare(`SELECT p.id FROM posts p WHERE ${clauses.join(' AND ')} ORDER BY p.id`)
+			.all(...values).map(row => row.id);
+	};
+	assert.deepEqual(ids('猫 写真'), [1]);
+	assert.deepEqual(ids('猫 写真 OR 犬'), [1, 4, 5]);
 });

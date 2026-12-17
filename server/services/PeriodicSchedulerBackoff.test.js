@@ -178,3 +178,44 @@ test('抽出スイープは初回遅延を指定すると即時実行しない',
   sweep.stop();
   assert.equal(timers.length, 0);
 });
+
+test('バックオフ中の重複実行を防ぎ、処理中に停止したらタイマーを戻さない', async (t) => {
+  const { timers, setTimer, clearTimer } = fakeTimers();
+  const { promise, resolve } = Promise.withResolvers();
+  let calls = 0;
+  const sweeper = startConnectInstanceSweeper({
+    async deleteEmptyConnectInstancesBefore() {
+      calls += 1;
+      return promise;
+    },
+  }, { logger, setTimer, clearTimer });
+  t.after(() => sweeper.stop());
+
+  assert.equal(calls, 1);
+  await sweeper.run();
+  assert.equal(calls, 1);
+  assert.equal(timers.length, 0);
+
+  sweeper.stop();
+  resolve(0);
+  await flush();
+  assert.equal(timers.length, 0);
+  await sweeper.run();
+  assert.equal(calls, 2);
+  assert.equal(timers.length, 0);
+});
+
+test('バックオフの自動起動を無効にすると手動実行後もタイマーを作らない', async (t) => {
+  const { timers, setTimer, clearTimer } = fakeTimers();
+  let calls = 0;
+  const sweep = startPostExtractionSweep({
+    async sweep() { calls += 1; return 0; },
+  }, {}, { autoStart: false, logger, setTimer, clearTimer });
+  t.after(() => sweep.stop());
+
+  assert.equal(calls, 0);
+  assert.equal(timers.length, 0);
+  await sweep.run();
+  assert.equal(calls, 1);
+  assert.equal(timers.length, 0);
+});

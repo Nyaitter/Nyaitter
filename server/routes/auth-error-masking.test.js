@@ -9,7 +9,7 @@ const { test, before, after } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
-const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const { NyaitterAuthManager } = require('../services/auth/fixtures/nyaitterAuth');
 const authRouter = require('./auth');
 const nyaitterAuthRouter = require('./nyaitterAuth');
 

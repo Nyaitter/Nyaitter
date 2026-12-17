@@ -1360,6 +1360,25 @@ function normalizeGroupDmRow(row, viewerId = null) {
 	return res;
 }
 
+const ASSIGNED_REPORT_ACCESS_SQL = `EXISTS (
+  SELECT 1 FROM users u
+  WHERE u.id = r.assigned_admin_id AND COALESCE(u.freeze, '') = ''
+    AND CASE WHEN json_extract(r.target_snapshot, '$.post.groupId') IS NULL THEN u.admin = 1
+      ELSE EXISTS (
+        SELECT 1 FROM group_memberships gm
+        JOIN groups g ON g.id = gm.group_id AND g.deleted_at IS NULL
+        LEFT JOIN group_roles gr ON gr.id = gm.role_id AND gr.group_id = gm.group_id
+        WHERE gm.user_id = u.id AND gm.status = 'active'
+          AND g.id = CAST(json_extract(r.target_snapshot, '$.post.groupId') AS TEXT)
+          AND (g.owner_id = u.id OR (
+            NOT (gr.is_system = 1 AND gr.name = 'owner')
+            AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(gr.permissions)
+              THEN gr.permissions ELSE '[]' END) WHERE value = 'admin')
+          ))
+      )
+    END
+)`;
+
 function normalizeModerationReportRow(row) {
 	if (!row) return null;
 	return {
@@ -2934,7 +2953,8 @@ export default {
 					const status = url.searchParams.get('status') || 'assigned';
 					const { results } = await db.prepare(
 						`SELECT target_kind, COALESCE(json_extract(target_snapshot, '$.post.groupId'), '') AS group_id, COUNT(*) AS total
-						 FROM moderation_reports WHERE assigned_admin_id = ? AND (? = '' OR status = ?) GROUP BY target_kind, group_id`
+						 FROM moderation_reports r WHERE assigned_admin_id = ? AND (? = '' OR status = ?)
+						 AND ${ASSIGNED_REPORT_ACCESS_SQL} GROUP BY target_kind, group_id`
 					).bind(adminId, status, status).all();
 					const by_target_kind = {}; const by_group = {}; let total = 0;
 					for (const row of results || []) { const n = Number(row.total || 0); total += n; by_target_kind[row.target_kind || ''] = (by_target_kind[row.target_kind || ''] || 0) + n; const g = String(row.group_id ?? ''); by_group[g] = (by_group[g] || 0) + n; }
@@ -2960,8 +2980,9 @@ export default {
 					const hasGroupId = url.searchParams.has('groupId');
 					const groupId = url.searchParams.get('groupId') || '';
 					const { results } = await db.prepare(
-						`SELECT * FROM moderation_reports
+						`SELECT r.* FROM moderation_reports r
 						 WHERE assigned_admin_id = ? AND (? = '' OR status = ?)
+						 AND ${ASSIGNED_REPORT_ACCESS_SQL}
 						 AND (? = '' OR target_kind = ?)
 						 AND (? = 0 OR COALESCE(CAST(json_extract(target_snapshot, '$.post.groupId') AS TEXT), '') = ?)
 						 ORDER BY COALESCE(assigned_at, created_at) DESC, id DESC LIMIT ? OFFSET ?`

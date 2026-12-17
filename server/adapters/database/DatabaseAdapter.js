@@ -1,3 +1,5 @@
+const { forEachWithConcurrency } = require('../../utils/boundedAsync');
+
 /**
  * @typedef {Object} QueryOptions
  * @property {number} [limit]
@@ -124,16 +126,10 @@ class DatabaseAdapter {
 			.map((handle) => String(handle || '').trim())
 			.filter(Boolean))];
 		const users = [];
-		let nextIndex = 0;
-		const workers = Array.from({ length: Math.min(8, handles.length) }, async () => {
-			while (nextIndex < handles.length) {
-				const handle = handles[nextIndex];
-				nextIndex += 1;
-				const user = await this.getUserByHandleId(handle).catch(() => null);
-				if (user) users.push(user);
-			}
+		await forEachWithConcurrency(handles, 8, async (handle) => {
+			const user = await this.getUserByHandleId(handle).catch(() => null);
+			if (user) users.push(user);
 		});
-		await Promise.all(workers);
 		return users;
 	}
 

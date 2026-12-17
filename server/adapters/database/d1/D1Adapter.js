@@ -588,8 +588,9 @@ class D1Adapter extends DatabaseAdapter {
 					signal: controller.signal,
 				});
 				if (!response || !response.ok) {
-					const text = response ? (await response.text()).slice(0, 500) : '';
-					const error = new Error(`D1 Worker error: ${response?.status || 0}${text ? ` ${text}` : ''}`);
+					// エラー本文をログに渡さず、受信も打ち切る。
+					void response?.body?.cancel?.().catch(() => {});
+					const error = new Error(`D1 Worker error: ${response?.status || 0}`);
 					error.status = response?.status;
 					throw error;
 				}

@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const DatabaseAdapter = require('../adapters/database/DatabaseAdapter');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const { normalizeMentions } = require('./mentionText');
 
@@ -85,4 +86,46 @@ test('一括取得が無いときは単件取得へ後退する', async () => {
     getUserById: (id) => db.getUserById(id),
   };
   assert.equal(await normalizeMentions(`@alice #${alice.id}`, singleOnlyDb), `@${alice.id} @${alice.id}`);
+});
+
+test('単件取得で失敗した宛先だけ残し、他のメンションは解決する', async () => {
+  const handles = [];
+  const numbers = [];
+  const db = {
+    async getUsersByHandleIds() { throw new Error('unavailable'); },
+    async getUsersByIds() { throw new Error('unavailable'); },
+    async getUserByHandleId(handle) {
+      handles.push(handle);
+      if (handle === 'offline') throw new Error('unavailable');
+      return { handle_id: handle, id: 3 };
+    },
+    async getUserById(id) {
+      numbers.push(id);
+      if (id === 5) throw new Error('unavailable');
+      return { id };
+    },
+  };
+  assert.equal(await normalizeMentions('@alice @offline #5 #4 @alice #4', db), '@3 @offline #5 @4 @3 @4');
+  assert.deepEqual(handles, ['alice', 'offline']);
+  assert.deepEqual(numbers, [5, 4]);
+});
+
+test('ハンドルの単件取得は重複を除き、同時に8件まで完了順に集める', async () => {
+  const db = new DatabaseAdapter();
+  const handles = Array.from({ length: 10 }, (_, index) => `user${index}`);
+  const pending = Promise.withResolvers();
+  const started = [];
+  db.getUserByHandleId = async (handle) => {
+    started.push(handle);
+    if (handle === handles[0]) await pending.promise;
+    if (handle === handles[1]) throw new Error('unavailable');
+    return { handle_id: handle };
+  };
+  const lookup = db.getUsersByHandleIds([...handles, handles[0]]);
+  assert.deepEqual(started, handles.slice(0, 8));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(started, handles);
+  pending.resolve();
+
+  assert.deepEqual((await lookup).map((user) => user.handle_id), [...handles.slice(2), handles[0]]);
 });

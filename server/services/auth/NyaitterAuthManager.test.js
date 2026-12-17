@@ -4,37 +4,11 @@
 // 消費済みコードはストアの再読み込みで復活してはならず、スコープはサーバー側の定義だけが使われる。
 
 const assert = require('node:assert/strict');
-const { test, before, after, beforeEach } = require('node:test');
+const { test, beforeEach } = require('node:test');
 const fs = require('node:fs');
-const path = require('node:path');
-const NyaitterAuthManager = require('./NyaitterAuthManager');
+const { NyaitterAuthManager, storeFile: STORE_FILE, clearMemory, resetStore } = require('./fixtures/nyaitterAuth');
 
-const STORE_FILE = path.resolve(__dirname, '../../data/nyaitter-auth-pending.json');
-let savedStore = null;
-let storeExisted = false;
-
-function resetStore() {
-  NyaitterAuthManager.pendingRequests.clear();
-  NyaitterAuthManager.pendingCodes.clear();
-  try { fs.unlinkSync(STORE_FILE); } catch (_) { /* 無ければ何もしない */ }
-}
-
-before(() => {
-  storeExisted = fs.existsSync(STORE_FILE);
-  if (storeExisted) savedStore = fs.readFileSync(STORE_FILE, 'utf8');
-});
-
-after(() => {
-  resetStore();
-  if (storeExisted) {
-    fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
-    fs.writeFileSync(STORE_FILE, savedStore, 'utf8');
-  }
-});
-
-beforeEach(() => {
-  resetStore();
-});
+beforeEach(resetStore);
 
 function fakeDb(capture = []) {
   return {
@@ -105,8 +79,7 @@ test('認可コードは消費が永続化され、再読み込みしても再�
   assert.ok(first.access_token);
 
   // 保存済みストアだけが残る状態（再起動相当）にして、同じコードをもう一度使う。
-  NyaitterAuthManager.pendingRequests.clear();
-  NyaitterAuthManager.pendingCodes.clear();
+  clearMemory();
   await assert.rejects(
     () => m.exchangeCodeForToken({ app_id: 'app-1', api_token: 'token-1', code: approved.code }, db),
     (err) => err.status === 400,
@@ -119,8 +92,7 @@ test('拒否した認可リクエストは再読み込みしても復活しな�
   const m = manager([]);
   const created = await m.createAuthorizationRequest({ ...BASE_PARAMS, scopes: ['profile:read'] }, null);
   await m.denyAuthorization(created.request_id);
-  NyaitterAuthManager.pendingRequests.clear();
-  NyaitterAuthManager.pendingCodes.clear();
+  clearMemory();
   await assert.rejects(
     () => m.getAuthorizationRequest(created.request_id, null, fakeDb()),
     (err) => err.status === 404,
@@ -244,7 +216,6 @@ test('保存済みストアの読み込みでも保持件数の上限を超え�
     requests: Array.from({ length: 2001 }, (_, i) => ({ requestId: `req_${i}`, expiresAt })),
     codes: Array.from({ length: 2001 }, (_, i) => ({ code: `code_${i}`, expiresAt })),
   };
-  fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
   fs.writeFileSync(STORE_FILE, JSON.stringify(data), 'utf8');
   NyaitterAuthManager._pendingStoreKey = null;
   NyaitterAuthManager._loadPendingStore();

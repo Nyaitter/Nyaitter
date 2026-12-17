@@ -2,8 +2,10 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
-const fsp = require('fs/promises');
 const readline = require('readline');
+const { once } = require('node:events');
+const { finished } = require('node:stream/promises');
+const { createPrivateOutputFile } = require('../utils/privateOutputFile');
 
 // スナップショット v3 の行指向形式。1行目がヘッダー、続く行が
 // { table, row }、最終行が { checksum }。チェックサムは最終行より前の
@@ -15,11 +17,17 @@ function isNdjsonHeader(value) {
 }
 
 async function createNdjsonWriter(filePath) {
-  await fsp.mkdir(require('path').dirname(filePath), { recursive: true });
-  const stream = fs.createWriteStream(filePath, { mode: 0o600 });
+  const output = await createPrivateOutputFile(filePath);
+  const stream = fs.createWriteStream(output.temporaryPath, { flags: 'wx', mode: 0o600 });
   const hash = crypto.createHash('sha256');
   let failure = null;
   stream.on('error', (error) => { failure = error; });
+  try {
+    await once(stream, 'open');
+  } catch (error) {
+    await output.discard();
+    throw error;
+  }
 
   async function writeLine(value) {
     if (failure) throw failure;
@@ -42,14 +50,18 @@ async function createNdjsonWriter(filePath) {
     async finish() {
       if (failure) throw failure;
       const checksum = hash.digest('hex');
-      await new Promise((resolve, reject) => {
-        stream.end(`${JSON.stringify({ checksum })}\n`, (error) => (error ? reject(error) : resolve()));
-      });
-      if (failure) throw failure;
+      const closed = finished(stream, { cleanup: true });
+      stream.end(`${JSON.stringify({ checksum })}\n`);
+      await closed;
+      await output.publish();
+      await output.discard();
       return checksum;
     },
     async abort() {
+      const closed = finished(stream, { cleanup: true }).catch(() => {});
       stream.destroy();
+      await closed;
+      await output.discard();
     },
   };
 }

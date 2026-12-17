@@ -1,5 +1,6 @@
 'use strict';
 
+const { startBackoffSweep } = require('./periodicSweep');
 const { extractPostKeywords } = require('./PostKeywordService');
 const { classifyPostGenres, normalizePostGenres } = require('./PostGenreService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
@@ -187,67 +188,22 @@ class PostKeywordBackfillService {
 function startPostExtractionSweep(
   postKeywordBackfillService,
   dbAdapter,
-  {
-    intervalMs = 60 * 1000,
-    maxIntervalMs = 10 * 60 * 1000,
-    batchSize = 100,
-    logger = console,
-    autoStart = true,
-    initialDelayMs = 0,
-    setTimer = setTimeout,
-    clearTimer = clearTimeout,
-  } = {},
+  options = {},
 ) {
-  const baseIntervalMs = Math.max(1, Number(intervalMs) || 60 * 1000);
-  const maxMs = Math.max(baseIntervalMs, Number(maxIntervalMs) || 10 * 60 * 1000);
-  let currentIntervalMs = baseIntervalMs;
-  let running = false;
-  let stopped = false;
-  let timer = null;
-
-  const schedule = () => {
-    if (stopped || !autoStart) return;
-    if (timer) clearTimer(timer);
-    timer = setTimer(() => void run(), currentIntervalMs);
-    timer.unref?.();
-  };
-
-  const run = async () => {
-    if (running || !postKeywordBackfillService || !dbAdapter) return;
-    running = true;
-    let active = false;
+  const { batchSize = 100, logger = console, initialDelayMs = 0 } = options;
+  return startBackoffSweep(async (markActive) => {
     try {
       const enqueued = await postKeywordBackfillService.sweep(dbAdapter, { limit: batchSize });
-      active = Number(enqueued) > 0;
+      if (Number(enqueued) > 0) markActive();
     } catch (error) {
       logger.error?.('[post-keywords] extraction sweep failed:', error.message);
-    } finally {
-      running = false;
     }
-    currentIntervalMs = active
-      ? baseIntervalMs
-      : Math.min(maxMs, currentIntervalMs * 2);
-    schedule();
-  };
-
-  if (autoStart) {
-    const delayMs = Math.max(0, Number(initialDelayMs) || 0);
-    if (delayMs > 0) {
-      timer = setTimer(() => void run(), delayMs);
-      timer.unref?.();
-    } else {
-      void run();
-    }
-  }
-
-  return {
-    run,
-    stop: () => {
-      stopped = true;
-      if (timer) clearTimer(timer);
-      timer = null;
-    },
-  };
+  }, options, {
+    defaultIntervalMs: 60 * 1000,
+    defaultMaxIntervalMs: 10 * 60 * 1000,
+    initialDelayMs,
+    canRun: () => !!postKeywordBackfillService && !!dbAdapter,
+  });
 }
 
 module.exports = PostKeywordBackfillService;

@@ -1,5 +1,7 @@
 'use strict';
 
+const { startFixedSweep } = require('./periodicSweep');
+
 // 放置された ID を回収する定期処理。既定では無効。
 const { trustRank } = require('../utils/reputationPolicy');
 
@@ -48,17 +50,11 @@ function startIdleIdReclamation(
     initialDelayMs = 0,
   } = {},
 ) {
-  let running = false;
-
-  const run = async () => {
-    if (running || !dbAdapter || typeof dbAdapter.findIdleAccountCandidates !== 'function') {
-      return { reclaimed: [] };
-    }
+  return startFixedSweep(async () => {
     if (!reputationPolicy || typeof dbAdapter.getTrustBasisProfile !== 'function') {
       logger.error?.('[idle-id] reputation policy is missing; skipping sweep');
       return { reclaimed: [] };
     }
-    running = true;
     try {
       const now = Date.now();
       const inactiveBefore = new Date(now - inactiveDays * 24 * 60 * 60 * 1000).toISOString();
@@ -86,30 +82,12 @@ function startIdleIdReclamation(
     } catch (error) {
       logger.error?.('[idle-id] sweep failed:', error.message);
       return { reclaimed: [] };
-    } finally {
-      running = false;
     }
-  };
-
-  let initialTimer = null;
-  if (autoStart) {
-    if (initialDelayMs > 0) {
-      initialTimer = setTimeout(() => void run(), initialDelayMs);
-      initialTimer.unref?.();
-    } else {
-      void run();
-    }
-  }
-  const timer = setInterval(() => void run(), intervalMs);
-  timer.unref?.();
-
-  return {
-    run,
-    stop: () => {
-      if (initialTimer) clearTimeout(initialTimer);
-      clearInterval(timer);
-    },
-  };
+  }, {
+    intervalMs, initialDelayMs, autoStart,
+    canRun: () => typeof dbAdapter?.findIdleAccountCandidates === 'function',
+    onSkip: () => ({ reclaimed: [] }),
+  });
 }
 
 module.exports = { startIdleIdReclamation, touchUserActivity, RECLAIMABLE_RANKS };

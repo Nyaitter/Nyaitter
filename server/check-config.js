@@ -441,6 +441,13 @@ function inspect() {
                 'D1を選択していますが、有効なD1_WORKER_URLがありません。',
                 'D1_WORKER_URL にD1プロキシWorkerのHTTPS URLを設定してください。',
             );
+        } else if (isProduction && new URL(workerUrl).protocol !== 'https:') {
+            addIssue(
+                'error',
+                'D1_WORKER_URL_HTTPS_REQUIRED',
+                '本番環境で D1 プロキシに接続するには HTTPS が必要です。',
+                'D1_WORKER_URL または database.d1.workerUrl に HTTPS URL を設定してください。',
+            );
         }
         if (!isNonEmptyString(token)) {
             addIssue(

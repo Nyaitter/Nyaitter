@@ -151,3 +151,35 @@ test('保持スイーパーの初回実行は遅延でき、停止で初回も�
   await new Promise((resolve) => setTimeout(resolve, 140));
   assert.equal(calls, 1);
 });
+
+test('固定間隔スイープは初回を無効にしても周期で実行し、重複処理をしない', async (t) => {
+  const { startPostArchiveSweeper } = require('./PostArchiveSweeper');
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+
+  const { promise, resolve } = Promise.withResolvers();
+  let calls = 0;
+  const sweeper = startPostArchiveSweeper({
+    async archiveColdPostBodies() {
+      calls += 1;
+      if (calls === 1) return promise;
+      return { archived: 0 };
+    },
+  }, { autoStart: false, intervalMs: 100, logger: {} });
+  t.after(() => sweeper.stop());
+
+  assert.equal(calls, 0);
+  const run = sweeper.run();
+  t.mock.timers.tick(300);
+  assert.equal(calls, 1);
+  assert.deepEqual(await sweeper.run(), { archived: 0 });
+
+  resolve({ archived: 2 });
+  assert.deepEqual(await run, { archived: 2 });
+  assert.equal(calls, 2);
+  t.mock.timers.tick(100);
+  assert.equal(calls, 3);
+
+  sweeper.stop();
+  t.mock.timers.tick(300);
+  assert.equal(calls, 3);
+});

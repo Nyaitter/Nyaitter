@@ -9,7 +9,7 @@ const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
-const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const { NyaitterAuthManager } = require('../services/auth/fixtures/nyaitterAuth');
 const { createAppScopeGuard, requiredScopesFor } = require('../middleware/appScopeGuard');
 const { ModerationReportService } = require('../services/ModerationReportService');
 
