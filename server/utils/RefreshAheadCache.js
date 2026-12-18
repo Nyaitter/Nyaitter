@@ -17,6 +17,8 @@ class RefreshAheadCache {
 		this.staleMs = Math.max(this.freshMs, Number(staleMs) || this.freshMs);
 		this.maxEntries = Math.max(1, Number(maxEntries) || 1000);
 		this.entries = new Map();
+		// A lower bound on settled expiry times; deletions can only make it conservative.
+		this._pruneNotBefore = Infinity;
 	}
 
 	get(key, loader) {
@@ -71,11 +73,13 @@ class RefreshAheadCache {
 
 	_set(key, value) {
 		const now = Date.now();
+		const staleUntil = now + this.staleMs;
+		this._pruneNotBefore = Math.min(this._pruneNotBefore, staleUntil);
 		this.entries.set(key, {
 			value,
 			hasValue: true,
 			freshUntil: now + this.freshMs,
-			staleUntil: now + this.staleMs,
+			staleUntil,
 			refreshing: false,
 		});
 	}
@@ -86,12 +90,19 @@ class RefreshAheadCache {
 
 	clear() {
 		this.entries.clear();
+		this._pruneNotBefore = Infinity;
 	}
 
 	_prune(now) {
+		if (now < this._pruneNotBefore) return;
+
+		let nextExpiry = Infinity;
 		for (const [key, entry] of this.entries) {
-			if (!entry.promise && entry.staleUntil <= now) this.entries.delete(key);
+			if (entry.promise) continue;
+			if (entry.staleUntil <= now) this.entries.delete(key);
+			else nextExpiry = Math.min(nextExpiry, entry.staleUntil);
 		}
+		this._pruneNotBefore = nextExpiry;
 	}
 }
 
