@@ -9,6 +9,8 @@ const { test } = require('node:test');
 
 const D1Adapter = require('./d1/D1Adapter');
 const NyaitterAuthManager = require('../../services/auth/NyaitterAuthManager');
+const { getUserNyaitterId } = require('../../utils/nyaitterAddress');
+const { encodePostCursor } = require('../../utils/postCursor');
 
 // D1 の連携アプリ取得が Postgres と同じ camelCase の形で返ることと、
 // 認証プロバイダ記録の取得・更新が往復することを固定する。
@@ -36,7 +38,9 @@ async function createAdapter() {
       nyaitter_address TEXT, auth_provider TEXT, provider_domain TEXT, external_id TEXT,
       external_profile TEXT, uuid TEXT, settings TEXT, bio TEXT, header_image TEXT, icon_data TEXT,
       verify INTEGER, admin INTEGER, admin_request_excluded INTEGER, freeze TEXT, shadow INTEGER,
-      block TEXT, age_estimate REAL, age_source TEXT, age_estimated_at TEXT, age_samples INTEGER, created_at TEXT);
+      block TEXT, age_estimate REAL, age_source TEXT, age_estimated_at TEXT, age_samples INTEGER, created_at TEXT,
+      reward_badges TEXT, account_operation TEXT);
+    CREATE TABLE retired_user_ids (id INTEGER PRIMARY KEY);
     CREATE TABLE user_auth_providers (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, provider TEXT,
       provider_user_id TEXT, provider_profile TEXT, created_at TEXT);
     CREATE TABLE authorized_apps (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, app_id TEXT,
@@ -46,14 +50,13 @@ async function createAdapter() {
   `);
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
-  const env = { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' };
-  const adapter = new D1Adapter({
-    workerUrl: 'https://d1-proxy.test',
-    authToken: 'test-token',
-    fetch: (url, opts = {}) => worker.fetch(new Request(url, opts), env, {}),
-  });
+  const workerUrlBase = 'https://d1-proxy.test';
+  const authToken = 'test-token';
+  const env = { DB: d1Binding(sqlite), AUTH_TOKEN: authToken };
+  const fetchWorker = (url, opts = {}) => worker.fetch(new Request(new URL(url, workerUrlBase), opts), env, {});
+  const adapter = new D1Adapter({ workerUrl: workerUrlBase, authToken, fetch: fetchWorker });
   await adapter.connect();
-  return { sqlite, adapter };
+  return { sqlite, adapter, fetchWorker, authToken };
 }
 
 const AUTHORIZED_APP_KEYS = [
@@ -173,4 +176,50 @@ test('scid だけのユーザーは getAuthProviderRecord の対象にならな�
   const { sqlite, adapter } = await createAdapter();
   sqlite.prepare("INSERT INTO users (id, name, scid, auth_provider, created_at) VALUES (9, 'ScidOnly', 'scratchy', 'local', '2026-01-01T00:00:00.000Z')").run();
   assert.equal(await adapter.getAuthProviderRecord('scratch', 'scratchy'), null);
+});
+
+
+test('D1 stores local display handles, reads older placeholders, and preserves numeric, local and import handles', async t => {
+  const { sqlite, adapter, fetchWorker, authToken } = await createAdapter();
+  t.after(() => sqlite.close());
+  const allocatedIds = [1250, 2250, 3250, 4250];
+  t.mock.method(Math, 'random', () => allocatedIds.shift() / 10000);
+  sqlite.prepare(`INSERT INTO users (id, name, handle, handle_id, auth_provider, provider_domain, external_id)
+    VALUES (13, 'Existing federated member', '#0000', 'existing-member', 'nyaitter', 'old.example.test', 'old.example.test:42')`).run();
+  const first = await adapter.createUser({ name: 'New remote member', auth_provider: 'nyaitter',
+    provider_domain: 'new.example.test', external_id: 'new.example.test:42' });
+  const expected = `#${String(first.id).padStart(4, '0')}`;
+  assert.equal(first.handle, expected);
+  assert.notEqual(first.id, 13);
+  assert.equal(first.external_id, 'new.example.test:42');
+  assert.equal(sqlite.prepare('SELECT handle FROM users WHERE id = ?').get(first.id).handle, expected);
+  assert.equal((await adapter.findUserByAuthProvider('nyaitter', 'new.example.test:42')).id, first.id);
+  assert.ok((await adapter.searchUsers(expected)).some(user => user.id === first.id && user.handle === expected));
+
+  const existing = await adapter.findUserByAuthProvider('nyaitter', 'old.example.test:42');
+  assert.equal(existing.handle, '#0013');
+  assert.equal(existing.handle_id, 'existing-member');
+  assert.equal(existing.external_id, 'old.example.test:42');
+  assert.equal(sqlite.prepare('SELECT handle FROM users WHERE id = 13').get().handle, '#0000');
+  assert.deepEqual((await adapter.searchUsers('#0013')).map(user => user.id), [13]);
+  const cursor = encodePostCursor({ id: 1, created_at: new Date(0).toISOString() });
+  assert.deepEqual((await adapter.searchUsers('#0013', 20, 0, { cursor })).map(user => user.id), [13]);
+  assert.ok(!(await adapter.searchUsers('#0000')).some(user => user.id === 13));
+
+  const legacy = await adapter.createUser({ name: 'Legacy member', auth_provider: 'nyaitter',
+    provider_domain: 'legacy.example.test', external_id: '42' });
+  const local = await adapter.createUser({ name: 'Local member' });
+  assert.equal(legacy.handle, '#0042');
+  assert.equal(getUserNyaitterId(legacy), '#0042');
+  assert.equal(local.handle, `#${String(local.id).padStart(4, '0')}`);
+
+  const imported = await fetchWorker('/users/external', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${authToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ providerDomain: 'import.example.test', externalId: '56' }),
+  });
+  assert.equal(imported.status, 200);
+  const importedUser = await imported.json();
+  assert.equal(importedUser.handle, '#0056');
+  assert.equal(importedUser.nyaitter_address, '#56@import.example.test');
 });

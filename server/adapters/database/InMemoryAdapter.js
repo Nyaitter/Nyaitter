@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const MemoryAttachmentCleanup = require('./MemoryAttachmentCleanup');
 const {
 	formatNyaitterId,
+	getUserNyaitterId,
 } = require('../../utils/nyaitterAddress');
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
@@ -1854,11 +1855,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		for (const user of this.users.values()) {
 			if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
-			const nyaitterId = formatNyaitterId(
-				user.auth_provider === 'nyaitter' && user.external_id != null
-					? user.external_id
-					: user.id,
-			).toLowerCase();
+			const nyaitterId = getUserNyaitterId(user);
 			const scid = String(user.scid || '').toLowerCase();
 			const handleId = String(user.handle_id || '').toLowerCase();
 			const name = String(user.name || '').toLowerCase();

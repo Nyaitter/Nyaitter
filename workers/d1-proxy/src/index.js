@@ -1,9 +1,11 @@
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
+import nyaitterId from '../../../server/utils/nyaitterId.js';
 import hashtagSearchUtil from '../../../server/utils/hashtagSearch.js';
 const { extractViewContent, EXTRACTION_VERSION } = viewContentUtil;
 const { isHashtagQuery, searchHashtagsInRows } = hashtagSearchUtil;
+const { isNamespacedNyaitterId, selectNyaitterId } = nyaitterId;
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
@@ -1035,13 +1037,14 @@ function normalizeBlockList(value, ownerUserId = null) {
 
 function normalizeUserRow(row) {
 	if (!row) return null;
+	const hasPlaceholderHandle = row.handle === '#0000' && isNamespacedNyaitterId(row.auth_provider, row.external_id);
 	return {
 		id: row.id,
 		account_operation: row.account_operation || null,
 		scid: row.scid || null,
 		handle_id: row.handle_id || null,
 		name: row.name || '',
-		handle: row.handle || formatNyaitterId(row.id),
+		handle: row.handle && !hasPlaceholderHandle ? row.handle : formatNyaitterId(row.id),
 		nyaitter_address: row.nyaitter_address || null,
 		auth_provider: row.auth_provider || 'local',
 		provider_domain: row.provider_domain || null,
@@ -2377,9 +2380,7 @@ export default {
 						const id = Math.floor(Math.random() * (10 ** digits));
 						const retired = await db.prepare('SELECT 1 FROM retired_user_ids WHERE id = ? LIMIT 1').bind(id).first();
 						if (retired) continue;
-						const handle = provider === 'nyaitter' && userData.external_id != null
-							? formatNyaitterId(userData.external_id)
-							: formatNyaitterId(id);
+						const handle = formatNyaitterId(selectNyaitterId(id, provider, userData.external_id));
 
 					const address = userData.nyaitter_address || null;
 					const now = new Date().toISOString();
@@ -2420,6 +2421,9 @@ export default {
 				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
 				const digits = q.replace(/^#/, '').replace(/\D/g, '');
 				const fetchLimit = limit + 1;
+				const displayHandle = `CASE WHEN auth_provider = 'nyaitter' AND instr(external_id, ':') > 0
+					AND COALESCE(handle, '') IN ('', '#0000') THEN printf('#%04d', id)
+					ELSE COALESCE(handle, '') END`;
 
 				let query;
 				let bindings;
@@ -2428,7 +2432,7 @@ export default {
 						 FROM users
 						 WHERE id > ?${searchExcludedCondition} AND (
 						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
-						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(${displayHandle}) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
 						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
@@ -2440,7 +2444,7 @@ export default {
 					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
 						 FROM users
 						 WHERE (LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
-						    OR LOWER(COALESCE(handle, '')) LIKE ? ESCAPE '\\'
+						    OR LOWER(${displayHandle}) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
 						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
 						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\')${searchExcludedCondition}

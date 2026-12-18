@@ -7,6 +7,9 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { Pool } = require('pg');
 const PostgresAdapter = require('./postgres/PostgresAdapter');
+const NyaitterAuthProvider = require('../../services/auth/providers/NyaitterAuthProvider');
+const { generateSignupInvite, hashSignupInvite } = require('../../services/auth/RegistrationInvites');
+const { formatNyaitterId, getUserNyaitterId } = require('../../utils/nyaitterAddress');
 
 const port = Number(process.env.NYAITTER_TEST_PG_PORT);
 const digest = (label) => crypto.createHash('sha256').update(label).digest('hex');
@@ -151,4 +154,42 @@ test('PostgreSQL saves provider identity with the invited user and rolls back a 
   assert.deepEqual(link, { user_id: user.id, provider_user_id: user.scid, provider_profile: { display: 'test profile' } });
   assert.ok(await db.createUserWithSignupInvite({ name: 'different identity' }, digest(labels[rejected])));
   assert.equal((await db.pool.query('SELECT COUNT(*)::int AS count FROM users')).rows[0].count, 2);
+});
+
+
+test('PostgreSQL uses local display handles for verified federated signups with and without an invite', { skip: !port }, async t => {
+  const db = await openDb(t);
+  await db.pool.query(migration('051_user_handle_id.sql'));
+  const provider = new NyaitterAuthProvider();
+  function resolve(domain, context) {
+    return provider.resolveUser(db, {
+      identity: { authProvider: 'nyaitter', externalId: `${domain}:42`,
+        providerDomain: domain, name: domain },
+      profile: { name: domain },
+    }, context);
+  }
+
+  const open = await resolve('first.example.test', { config: {} });
+  const invite = generateSignupInvite();
+  const codeHash = hashSignupInvite(invite);
+  await db.issueSignupInvite({ codeHash, issuerUserId: null, expiresInSeconds: 600 });
+  const invited = await resolve('second.example.test', {
+    config: { auth: { signupInvites: { required: true } } }, payload: { invite_code: invite },
+  });
+  assert.notEqual(open.id, invited.id);
+  for (const user of [open, invited]) {
+    const expected = `#${String(user.id).padStart(4, '0')}`;
+    assert.equal(user.handle, expected);
+    assert.equal(getUserNyaitterId(user), expected);
+    assert.equal(user.external_id, `${user.provider_domain}:42`);
+    assert.equal((await resolve(user.provider_domain, { config: {} })).id, user.id);
+    assert.ok((await db.searchUsers(expected)).some(match => match.id === user.id && match.handle === expected));
+  }
+
+  const legacy = await db.createUser({ name: 'Legacy member', auth_provider: 'nyaitter',
+    external_id: '42', provider_domain: 'legacy.example.test' });
+  assert.equal(legacy.handle, '#0042');
+  assert.equal(getUserNyaitterId(legacy), '#0042');
+  assert.equal((await resolve('legacy.example.test', { config: {} })).id, legacy.id);
+  assert.throws(() => formatNyaitterId('first.example.test:42'), /non-negative integer/);
 });

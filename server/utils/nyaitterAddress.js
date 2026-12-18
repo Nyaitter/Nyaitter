@@ -1,5 +1,6 @@
 const config = require('../config');
 const { hasTrustedProxyPeer } = require('./clientIp');
+const { selectNyaitterId } = require('./nyaitterId');
 
 const DEFAULT_PORTS = new Map([
   ['http:', '80'],
@@ -187,11 +188,7 @@ function toLocalRedirectPath(value) {
 
 function getUserNyaitterId(user) {
 	if (!user) return null;
-	return formatNyaitterId(
-		user.auth_provider === 'nyaitter' && user.external_id != null
-			? user.external_id
-			: user.id,
-	);
+	return formatNyaitterId(selectNyaitterId(user.id, user.auth_provider, user.external_id));
 }
 
 // HandleIDは英数字と一部の記号で作る変更可能なID。空白と、URLやメンションの

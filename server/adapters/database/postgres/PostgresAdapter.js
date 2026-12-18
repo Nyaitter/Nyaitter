@@ -11,6 +11,7 @@ const { formatFollowPage } = require('../followPage');
 const {
 	formatNyaitterId,
 } = require('../../../utils/nyaitterAddress');
+const { selectNyaitterId } = require('../../../utils/nyaitterId');
 const appConfig = require('../../../config');
 const MemoryBoundedCache = require('../../../utils/MemoryBoundedCache');
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../../utils/notification');
@@ -2234,9 +2235,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const id = crypto.randomInt(1, 10 ** digits);
 			const { rows: retiredRows } = await client.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
 			if (retiredRows.length > 0) continue;
-			const handle = provider === 'nyaitter' && userData.external_id != null
-				? formatNyaitterId(userData.external_id)
-				: formatNyaitterId(id);
+			const handle = formatNyaitterId(selectNyaitterId(id, provider, userData.external_id));
 
 			const address = userData.nyaitter_address || null;
 			if (inTransaction) await client.query('SAVEPOINT signup_user_id');

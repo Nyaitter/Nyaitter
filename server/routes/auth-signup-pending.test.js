@@ -1,7 +1,10 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { once } = require('node:events');
+const { EventEmitter, once } = require('node:events');
+const dns = require('node:dns').promises;
+const https = require('node:https');
+const { Readable } = require('node:stream');
 const { test } = require('node:test');
 const express = require('express');
 const config = require('../config');
@@ -10,6 +13,7 @@ const { defaultRegistry } = require('../services/auth/AuthProviderRegistry');
 const { generateSignupInvite, hashSignupInvite } = require('../services/auth/RegistrationInvites');
 const { TTL_MS } = require('../services/auth/PendingSignups');
 const authRouter = require('./auth');
+const usersRouter = require('./users');
 
 async function setup(t, { required = true, allowSignup = true } = {}) {
   const { auth, turnstile } = config;
@@ -42,6 +46,7 @@ async function setup(t, { required = true, allowSignup = true } = {}) {
   app.locals.dbAdapter = db;
   app.use(express.json());
   app.use('/server/auth', authRouter);
+  app.use('/server/users', usersRouter);
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
@@ -54,7 +59,11 @@ async function setup(t, { required = true, allowSignup = true } = {}) {
     });
     return { status: res.status, headers: res.headers, data: await res.json() };
   };
-  return { db, verify, attempted, validInvite };
+  const read = async (path, cookie) => {
+    const res = await fetch(new URL(path, base), { headers: cookie ? { cookie } : {} });
+    return { status: res.status, data: await res.json() };
+  };
+  return { db, verify, read, attempted, validInvite };
 }
 
 function emailProof(email) {
@@ -330,4 +339,62 @@ test('a verified but unlinked passkey does not get a signup continuation', async
   assert.equal(result.data.code, 'user_not_found');
   assert.equal(result.data.signup_pending_token, undefined);
   assert.equal(attempted.length, 0);
+});
+
+
+test('federated login, account, profile, and search use the numeric local display ID', async t => {
+  const { db, verify, read } = await setup(t, { required: false });
+  const domains = ['first.example.test', 'second.example.test'];
+  t.mock.method(dns, 'lookup', async hostname => {
+    assert.ok(domains.includes(hostname));
+    return [{ address: '93.184.215.14', family: 4 }];
+  });
+  t.mock.method(https, 'request', (options, onResponse) => {
+    assert.equal(options.path, '/server/auth/nyaitter-auth/token');
+    assert.ok(domains.includes(options.hostname));
+    const req = new EventEmitter();
+    req.write = () => {};
+    req.end = () => {
+      const user = { id: 42, name: options.hostname };
+      const res = Readable.from([Buffer.from(JSON.stringify({ success: true, user }))]);
+      res.statusCode = 200;
+      onResponse(res);
+    };
+    return req;
+  });
+
+  // A previously registered account and a new account share the remote ID, not the local identity.
+  const existing = await db.createUser({ name: 'Existing member', auth_provider: 'nyaitter',
+    external_id: `${domains[0]}:42`, provider_domain: domains[0] });
+  await db.updateUserProfile(existing.id, { handle_id: 'existing-member' });
+  const login = domain => verify('nyaitter', { code: 'fixture-proof', server_url: `https://${domain}` });
+  for (const domain of domains) {
+    const response = await login(domain);
+    assert.equal(response.status, 200, JSON.stringify(response.data));
+    const { id, nyaitter_id, handle_id } = response.data.user;
+    assert.equal(nyaitter_id, `#${String(id).padStart(4, '0')}`);
+    assert.equal(response.data.user.handle, nyaitter_id);
+    if (domain === domains[0]) {
+      assert.equal(id, existing.id);
+      assert.equal(handle_id, 'existing-member');
+    } else {
+      assert.notEqual(id, existing.id);
+      assert.equal(handle_id, null);
+    }
+    assert.equal((await login(domain)).data.user.id, id);
+    assert.equal((await db.getUserById(id)).external_id, `${domain}:42`);
+
+    const self = await read('/server/auth/me', proofCookie(response));
+    const profile = await read(`/server/users/${id}`);
+    const search = await read(`/server/users/search?q=${encodeURIComponent(nyaitter_id)}`);
+    assert.equal(self.status, 200, JSON.stringify(self.data));
+    assert.equal(profile.status, 200, JSON.stringify(profile.data));
+    assert.equal(search.status, 200, JSON.stringify(search.data));
+    for (const user of [self.data.user, profile.data.user, search.data.users.find(user => user.id === id)]) {
+      assert.equal(user.nyaitter_id, nyaitter_id);
+      assert.equal(user.handle_id, handle_id);
+      assert.equal(user.external_id, undefined);
+    }
+    assert.equal(self.data.user.handle, handle_id || nyaitter_id);
+  }
 });
