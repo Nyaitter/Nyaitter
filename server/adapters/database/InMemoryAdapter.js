@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const MemoryAttachmentCleanup = require('./MemoryAttachmentCleanup');
 const {
 	formatNyaitterId,
+	getUserNyaitterId,
 } = require('../../utils/nyaitterAddress');
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
@@ -517,7 +518,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 					}))
 				)),
 				polls: [...new Map([...this.polls.values()].map((poll) => [String(poll.id), poll])).values()],
-				poll_votes: [...new Map([...this.pollVotes.values()].map((vote) => [String(vote.id), vote])).values()],
+				// poll_votes は投票ごとの一覧から集める。差し替え済みの古い行は含めない。
+				poll_votes: [...new Map([...this.pollVoteIdsByPoll.values()]
+					.flatMap((ids) => [...ids])
+					.map((id) => this.pollVotes.get(id))
+					.filter(Boolean)
+					.map((vote) => [String(vote.id), vote])).values()],
 				authorized_apps: [...this.authorizedApps.values()],
 		};
 		return createSnapshot('memory', rows);
@@ -1854,11 +1860,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		for (const user of this.users.values()) {
 			if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
-			const nyaitterId = formatNyaitterId(
-				user.auth_provider === 'nyaitter' && user.external_id != null
-					? user.external_id
-					: user.id,
-			).toLowerCase();
+			const nyaitterId = getUserNyaitterId(user);
 			const scid = String(user.scid || '').toLowerCase();
 			const handleId = String(user.handle_id || '').toLowerCase();
 			const name = String(user.name || '').toLowerCase();
@@ -6765,7 +6767,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 		
-			async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
+			async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false, viewerId = null } = {}) {
 			const normalizedPostId = Number(postId);
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -6824,6 +6826,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const id = Number(post.id);
 				if (excluded.has(id)) continue;
 				if ((post.replyTo ?? post.reply_to ?? null) != null) continue;
+				if (this._isPostHiddenFromViewerForList(post, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true })) continue;
 				const repostTo = post.repostTo ?? post.repost_to ?? null;
 				if (repostTo != null && excluded.has(Number(repostTo))) continue;
 				let sharedTags = 0;
@@ -7195,7 +7199,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			});
 		}
 
-		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
+		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
 			if (!options.searchFilters && (!query || query.trim().length === 0)) return { ids: [], has_more: false, next_cursor: null };
 			const q = query.toLowerCase().trim();
 			const normalizedLimit = Math.max(1, Number(limit) || 30);
@@ -7207,6 +7211,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 				? Number(beforeId)
 				: null;
 			const normalizedOffset = normalizedBeforeId == null && !decodedCursor ? Math.max(0, Number(offset) || 0) : 0;
+			const isHiddenFromViewer = (post) => this._isPostHiddenFromViewerForList(post, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
 
 			if (options.searchFilters) {
 				const matched = [];
@@ -7218,6 +7224,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
 					}
 					if (!matchesPostSearch(post, options.searchFilters)) continue;
+					if (isHiddenFromViewer(post)) continue;
 					matched.push(id);
 					if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
 				}
@@ -7246,6 +7253,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			for (const id of this.postIdsNewest) {
 				const post = this.posts.get(id);
 				if (!post || post.groupId || post.group_id || (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)) continue;
+				if (isHiddenFromViewer(post)) continue;
 				const targetText = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
 				const tags = Array.isArray(post.tags) ? post.tags : [];
 				let tier = -1;
@@ -7826,7 +7834,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const v = this.pollVotes.get(vId);
 			if (v && String(v.user_id) === String(uId)) {
 				voteIds.delete(vId);
+				// 同じ投票行は数値キーと文字列キーの両方で入っている。
 				this.pollVotes.delete(vId);
+				this.pollVotes.delete(String(vId));
+				const numericVoteId = Number(vId);
+				if (Number.isSafeInteger(numericVoteId)) this.pollVotes.delete(numericVoteId);
 			}
 		}
 

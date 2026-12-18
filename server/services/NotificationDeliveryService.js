@@ -29,21 +29,22 @@ const recentRepeatNotifications = new Map();
 
 function claimRepeatNotification(notificationData) {
 	const type = String(notificationData?.type || '');
-	if (!REPEAT_SUPPRESSED_TYPES.has(type)) return true;
+	if (!REPEAT_SUPPRESSED_TYPES.has(type)) return null;
 	const recipientId = normalizeUserId(notificationData?.userId);
 	const senderId = normalizeUserId(notificationData?.fromUserId);
-	if (recipientId == null || senderId == null || recipientId === senderId) return true;
+	if (recipientId == null || senderId == null || recipientId === senderId) return null;
 	const target = notificationData?.target
 		? `${notificationData.target.kind || ''}:${notificationData.target.id ?? notificationData.target.value ?? ''}`
 		: '';
 	const key = `${recipientId}|${type}|${senderId}|${target}|${notificationData?.message || ''}`;
 	const now = Date.now();
 	const previous = recentRepeatNotifications.get(key);
-	if (previous != null && now - previous < REPEAT_SUPPRESSION_WINDOW_MS) return false;
+	if (previous && now - previous.at < REPEAT_SUPPRESSION_WINDOW_MS) return false;
+	const claim = { key, at: now };
 	recentRepeatNotifications.delete(key);
-	recentRepeatNotifications.set(key, now);
+	recentRepeatNotifications.set(key, claim);
 	if (recentRepeatNotifications.size > MAX_REPEAT_SUPPRESSION_KEYS) {
-		for (const [candidate, at] of recentRepeatNotifications) {
+		for (const [candidate, { at }] of recentRepeatNotifications) {
 			if (recentRepeatNotifications.size <= MAX_REPEAT_SUPPRESSION_KEYS) break;
 			if (now - at >= REPEAT_SUPPRESSION_WINDOW_MS) recentRepeatNotifications.delete(candidate);
 		}
@@ -51,7 +52,13 @@ function claimRepeatNotification(notificationData) {
 			recentRepeatNotifications.delete(recentRepeatNotifications.keys().next().value);
 		}
 	}
-	return true;
+	return claim;
+}
+
+function releaseRepeatNotification(claim) {
+	if (claim && recentRepeatNotifications.get(claim.key) === claim) {
+		recentRepeatNotifications.delete(claim.key);
+	}
 }
 
 // 通知の配信先（リアルタイム接続・Web Push）は起動時に一度だけ設定する。
@@ -101,22 +108,28 @@ async function publishNotification(db, userId, notification) {
  * bypassBlockCheck は運営からの通知など、ブロック関係に関わらず必ず届ける場合に使う。
  */
 async function createNotificationIfAllowed(db, notificationData, { bypassBlockCheck = false } = {}) {
-	if (!claimRepeatNotification(notificationData)) return null;
+	const claim = claimRepeatNotification(notificationData);
+	if (claim === false) return null;
 	const recipientId = normalizeUserId(notificationData?.userId);
 	const senderId = normalizeUserId(notificationData?.fromUserId);
-	if (!bypassBlockCheck && recipientId != null && senderId != null && recipientId !== senderId) {
-		const [blocked, muted, sender] = await Promise.all([
-			hasBlockRelationship(db, recipientId, senderId),
-			isMuting(db, recipientId, senderId).catch(() => false),
-			db.getUserById(senderId),
-		]);
-		if (blocked || muted) {
-			return null;
-		}
+	try {
+		if (!bypassBlockCheck && recipientId != null && senderId != null && recipientId !== senderId) {
+			const [blocked, muted, sender] = await Promise.all([
+				hasBlockRelationship(db, recipientId, senderId),
+				isMuting(db, recipientId, senderId).catch(() => false),
+				db.getUserById(senderId),
+			]);
+			if (blocked || muted) {
+				return null;
+			}
 
-		if (sender?.shadow && !(await db.isFollowing(recipientId, senderId))) {
-			return null;
+			if (sender?.shadow && !(await db.isFollowing(recipientId, senderId))) {
+				return null;
+			}
 		}
+	} catch (error) {
+		releaseRepeatNotification(claim);
+		throw error;
 	}
 	const notification = await db.createNotification(notificationData);
 	await publishNotification(db, recipientId, notification);
@@ -184,58 +197,81 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 } = {}) {
 	const items = Array.isArray(notificationDataList) ? notificationDataList : [];
 	if (items.length === 0) return [];
-	const senderCache = new Map();
-	const getSender = (senderId) => {
-		if (!senderCache.has(senderId)) senderCache.set(senderId, db.getUserById(senderId));
-		return senderCache.get(senderId);
-	};
-
-	// ブロック判定は送信者ごとにまとめ、対象ユーザー群を1回で取得する。
-	const eligibleIndexes = new Set(items
-		.map((item, index) => (claimRepeatNotification(item) ? index : null))
-		.filter((index) => index != null));
+	const pending = new Map();
+	items.forEach((item, index) => {
+		const claim = claimRepeatNotification(item);
+		if (claim !== false) pending.set(index, claim);
+	});
+	if (pending.size === 0) return new Array(items.length).fill(null);
 	if (!bypassBlockCheck) {
 		const indexesBySender = new Map();
-		items.forEach((notificationData, index) => {
+		for (const index of pending.keys()) {
+			const notificationData = items[index];
 			const recipientId = normalizeUserId(notificationData?.userId);
 			const senderId = normalizeUserId(notificationData?.fromUserId);
-			if (recipientId == null || senderId == null || recipientId === senderId) return;
+			if (recipientId == null || senderId == null || recipientId === senderId) continue;
 			if (!indexesBySender.has(senderId)) indexesBySender.set(senderId, []);
 			indexesBySender.get(senderId).push(index);
-		});
-		for (const [senderId, indexes] of indexesBySender) {
-			const recipientIds = indexes.map((index) => normalizeUserId(items[index]?.userId));
-			const [blockedIds, muterIds, sender] = await Promise.all([
-				findBlockedTargetIds(db, senderId, recipientIds),
-				findMuterIds(db, senderId, recipientIds).catch(() => new Set()),
-				getSender(senderId),
-			]);
-			const shadowBlocked = sender?.shadow
-				? await mapWithConcurrency(indexes, concurrency, async (index) => (
-					(await db.isFollowing(normalizeUserId(items[index]?.userId), senderId)) ? null : index
-				))
-				: [];
-			for (const index of indexes) {
-				const recipientId = normalizeUserId(items[index]?.userId);
-				if (blockedIds.has(recipientId) || muterIds.has(recipientId)) eligibleIndexes.delete(index);
+		}
+		try {
+			for (const [senderId, indexes] of indexesBySender) {
+				const recipientIds = indexes.map((index) => normalizeUserId(items[index]?.userId));
+				const [blockedIds, muterIds, sender] = await Promise.all([
+					findBlockedTargetIds(db, senderId, recipientIds),
+					findMuterIds(db, senderId, recipientIds).catch(() => new Set()),
+					db.getUserById(senderId),
+				]);
+				const shadowBlocked = sender?.shadow
+					? await mapWithConcurrency(indexes, concurrency, async (index) => (
+						(await db.isFollowing(normalizeUserId(items[index]?.userId), senderId)) ? null : index
+					))
+					: [];
+				for (const [position, index] of indexes.entries()) {
+					const recipientId = recipientIds[position];
+					if (blockedIds.has(recipientId) || muterIds.has(recipientId)) pending.delete(index);
+				}
+				for (const index of shadowBlocked) {
+					if (index != null) pending.delete(index);
+				}
 			}
-			for (const index of shadowBlocked) {
-				if (index != null) eligibleIndexes.delete(index);
-			}
+		} catch (error) {
+			// 確認済みの配信拒否は pending から除いてある。保存前の失敗分だけ抑制を解除する。
+			for (const claim of pending.values()) releaseRepeatNotification(claim);
+			throw error;
 		}
 	}
 
-	const created = await mapWithConcurrency(items, concurrency, async (notificationData, index) => {
-		if (!eligibleIndexes.has(index)) return null;
-		const recipientId = normalizeUserId(notificationData?.userId);
+	let created;
+	if (typeof db?.createNotifications === 'function') {
+		const pendingIndexes = [...pending.keys()];
+		const pendingItems = pendingIndexes.map((index) => items[index]);
+		let batchResults = null;
 		try {
-			const notification = await db.createNotification(notificationData);
-			return { recipientId, notification };
+			batchResults = await db.createNotifications(pendingItems);
 		} catch (error) {
-			console.warn('[notifications] notification creation failed:', error.message);
-			return null;
+			console.warn('[notifications] notification batch creation failed:', error.message);
 		}
-	});
+		const byIndex = new Map();
+		pendingIndexes.forEach((index, position) => {
+			const notification = Array.isArray(batchResults) ? batchResults[position] : null;
+			byIndex.set(index, notification
+				? { recipientId: normalizeUserId(items[index]?.userId), notification }
+				: null);
+		});
+		created = items.map((_, index) => (pending.has(index) ? (byIndex.get(index) || null) : null));
+	} else {
+		created = await mapWithConcurrency(items, concurrency, async (notificationData, index) => {
+			if (!pending.has(index)) return null;
+			const recipientId = normalizeUserId(notificationData?.userId);
+			try {
+				const notification = await db.createNotification(notificationData);
+				return { recipientId, notification };
+			} catch (error) {
+				console.warn('[notifications] notification creation failed:', error.message);
+				return null;
+			}
+		});
+	}
 
 	await publishNotifications(db, created.filter(Boolean), { fromUsers, targetPosts });
 	return created.map((entry) => entry?.notification || null);

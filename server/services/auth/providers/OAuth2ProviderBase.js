@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const BaseAuthProvider = require('./BaseAuthProvider');
+const { isInviteRequired } = require('../RegistrationInvites');
 const { getPublicUrl } = require('../../../utils/nyaitterAddress');
 const { readResponseJson } = require('../../../utils/boundedResponse');
 
@@ -442,10 +443,23 @@ class OAuth2ProviderBase extends BaseAuthProvider {
   }
 
   async resolveUser(db, authResult, context = {}) {
+    if (isInviteRequired(context.config) || context.registrationOnly) {
+      return super.resolveUser(db, authResult, { ...context, requireProvidedName: true });
+    }
+
     const { identity, profile } = authResult;
     const providerName = identity.authProvider || this.name;
     const providerUserId = identity.externalId || identity.scid;
     const providedName = String(context.payload?.name || context.payload?.username || '').trim();
+
+    const pending = () => context.payload?.pending_token || this._seal({
+      p: this.name,
+      t: 'pending',
+      identity,
+      profile: profile || null,
+      b: this._browserBinding(context.req),
+      exp: Date.now() + PENDING_TTL_MS,
+    }, context.config || {});
 
     if (providedName) {
       authResult.identity = { ...identity, name: providedName };
@@ -455,19 +469,12 @@ class OAuth2ProviderBase extends BaseAuthProvider {
         const err = new Error('ユーザー名を設定してください。');
         err.status = 400;
         err.code = 'username_required';
-        err.pendingToken = this._seal({
-          p: this.name,
-          t: 'pending',
-          identity,
-          profile: profile || null,
-          b: this._browserBinding(context.req),
-          exp: Date.now() + PENDING_TTL_MS,
-        }, context.config || {});
+        err.pendingToken = pending();
         throw err;
       }
     }
 
-    return await super.resolveUser(db, authResult, {
+    return super.resolveUser(db, authResult, {
       ...context,
       payload: { ...(context.payload || {}), name: providedName || undefined },
     });

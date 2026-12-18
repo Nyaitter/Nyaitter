@@ -21,7 +21,7 @@ const {
 const {
 	validateAttachmentReferences,
 } = require('../utils/attachments');
-const { getPublicUrl, getFrontendUrl, isShareRequest } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
@@ -571,6 +571,13 @@ async function collectMergedSearchPage({
 	let hasNext = false;
 
 	for (let round = 0; round < SEARCH_MERGE_MAX_ROUNDS; round += 1) {
+		// スキップ中は取得窓を広げる。深い offset を limit ずつ辿ると
+		// ラウンド数が offset に比例するため、残りのスキップ分を
+		// 1回の取得で進める。源ごとの offset 指定ではマージ後の
+		// 並びが崩れるため、窓を広げて先頭から辿る形を保つ。
+		const fetchLimit = remainingSkip > 0
+			? Math.min(100, remainingSkip + limit)
+			: limit;
 		const [page, groupPage] = await Promise.all([
 			sources.p.done
 				? Promise.resolve(null)
@@ -579,7 +586,7 @@ async function collectMergedSearchPage({
 					query,
 					viewerId,
 					knownViewer,
-					limit,
+					limit: fetchLimit,
 					offset: 0,
 					beforeId: pBeforeId,
 					cursor: sources.p.fetchCursor,
@@ -587,7 +594,7 @@ async function collectMergedSearchPage({
 					searchFilters,
 				}),
 			viewerId != null && !sources.g.done && typeof db.searchGroupPostIds === 'function'
-				? db.searchGroupPostIds(viewerId, query, { limit, offset: 0, beforeId: gBeforeId, cursor: sources.g.fetchCursor, searchFilters })
+				? db.searchGroupPostIds(viewerId, query, { limit: fetchLimit, offset: 0, beforeId: gBeforeId, cursor: sources.g.fetchCursor, searchFilters })
 				: Promise.resolve(null),
 		]);
 		pBeforeId = null;
@@ -1897,7 +1904,10 @@ router.get({
 				const author = await db.getUserById(post.userId ?? post.user_id);
 				const publicUrl = getPublicUrl(req);
 				const frontendUrl = getFrontendUrl(req);
-				const html = generatePostHtml({ post, author, publicUrl, frontendUrl });
+				const html = generatePostHtml({
+					post, author, publicUrl, frontendUrl,
+					oembedBaseUrl: getOembedBaseUrl(req),
+				});
 				res.setHeader('Content-Type', 'text/html; charset=utf-8');
 				return res.send(html);
 			} else if (req.accepts(['html', 'json']) === 'html') {
@@ -2062,6 +2072,7 @@ router.get({
 				cursorCreatedAt,
 				cursorId,
 				keyset: keysetMode,
+				viewerId: currentUserId,
 			}),
 		});
 		const posts = await serializePostsBatch(

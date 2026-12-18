@@ -183,3 +183,55 @@ test('固定間隔スイープは初回を無効にしても周期で実行し�
   t.mock.timers.tick(300);
   assert.equal(calls, 3);
 });
+
+test('保持期限切れ行の掃除が失敗しても、いいね集計の期限切れを処理する', async (t) => {
+  const { startRetentionSweeper } = require('./RetentionSweeper');
+  const events = [];
+  const sweeper = startRetentionSweeper({
+    async deleteExpiredRetentionRows() {
+      events.push(['delete']);
+      throw new Error('retention rows unavailable');
+    },
+    async expireLikeTotals() { events.push(['expire']); },
+  }, { autoStart: false, logger: { error: (...args) => events.push(args) } });
+  t.after(() => sweeper.stop());
+
+  await sweeper.run();
+  assert.deepEqual(events, [
+    ['delete'],
+    ['[retention] sweep failed:', 'retention rows unavailable'],
+    ['expire'],
+  ]);
+});
+
+test('いいね集計の失敗は別に記録し、実行中は重複せず、次回は両方を処理する', async (t) => {
+  const { startRetentionSweeper } = require('./RetentionSweeper');
+  const events = [];
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let expiryCalls = 0;
+  const sweeper = startRetentionSweeper({
+    async deleteExpiredRetentionRows() { events.push(['delete']); return {}; },
+    async expireLikeTotals() {
+      events.push(['expire']);
+      if (++expiryCalls === 1) {
+        started.resolve();
+        await pending.promise;
+      }
+    },
+  }, { autoStart: false, logger: { error: (...args) => events.push(args) } });
+  t.after(() => sweeper.stop());
+
+  const running = sweeper.run();
+  await started.promise;
+  await sweeper.run();
+  assert.deepEqual(events, [['delete'], ['expire']]);
+  pending.reject(new Error('like totals unavailable'));
+  await running;
+  await sweeper.run();
+  assert.deepEqual(events, [
+    ['delete'], ['expire'],
+    ['[retention] like totals expiry failed:', 'like totals unavailable'],
+    ['delete'], ['expire'],
+  ]);
+});

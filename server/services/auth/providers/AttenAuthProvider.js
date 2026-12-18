@@ -163,7 +163,7 @@ throw fallback;
 }
 throw err;
 }
-if (authResult?.identity?.externalId) {
+if (!context.registrationOnly && authResult?.identity?.externalId) {
 this.codeService.consumeCode(authResult.identity.externalId);
 }
 return user;

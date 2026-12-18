@@ -2,6 +2,8 @@
 
 const { defaultRegistry } = require('./AuthProviderRegistry');
 const { createKeyedLock } = require('../../utils/keyedLock');
+const { isInviteRequired, isSignupInviteError } = require('./RegistrationInvites');
+const { PendingSignups, invalidSignup, signupUnavailable } = require('./PendingSignups');
 
 const runUnlink = createKeyedLock();
 const { githubLoginAssociation, githubApplicationAssociation, githubPrimary } = require('./githubAssociation');
@@ -16,6 +18,7 @@ class AuthService {
   constructor({ registry = defaultRegistry, config } = {}) {
     this.registry = registry;
     this.config = config;
+    this.pendingSignups = new PendingSignups();
   }
 
   /**
@@ -78,6 +81,12 @@ class AuthService {
     }
 
     const cfg = context.config || this.config;
+    const db = context.db || req?.app?.locals?.dbAdapter;
+    const resolveContext = { ...context, config: cfg, req, payload: context.payload || payload };
+    if (Object.hasOwn(payload || {}, 'signup_pending_token')) {
+      return this._continueSignup(provider, db, payload, resolveContext);
+    }
+
     if (!provider.isEnabled(cfg, req)) {
       const err = new Error(`この認証方式は無効化されています: ${providerName}`);
       err.status = 403;
@@ -86,8 +95,7 @@ class AuthService {
     }
 
     const authResult = await provider.verify(req, payload, {
-      config: cfg,
-      ...context,
+      ...context, config: cfg,
     });
 
     if (!authResult || authResult.success !== true) {
@@ -95,18 +103,60 @@ class AuthService {
       err.status = 400;
       throw err;
     }
+    if (!db) throw new Error('Database adapter is required to resolve user');
 
-    const db = context.db || req.app?.locals?.dbAdapter;
-    if (!db) {
-      throw new Error('Database adapter is required to resolve user');
+    try {
+      const user = await provider.resolveUser(db, authResult, resolveContext);
+      return { user, authResult };
+    } catch (error) {
+      if (resolveContext.signupBrowserBinding && this._canContinueSignup(provider, resolveContext)
+        && (isSignupInviteError(error) || (error.code === 'username_required' && error.signupNameRequired === true))) {
+        if (typeof db.createUserWithSignupInvite !== 'function') throw signupUnavailable();
+        const browser = resolveContext.signupBrowserBinding();
+        const submittedName = !error.signupNameRequired
+          ? (resolveContext.payload?.name || resolveContext.payload?.username) : undefined;
+        error.signupPendingToken = this.pendingSignups.issue(provider.name, browser.value, authResult, submittedName);
+        browser.refresh();
+      }
+      throw error;
     }
+  }
 
-    const user = await provider.resolveUser(db, authResult, {
-      config: cfg,
-      ...context,
-    });
+  _canContinueSignup(provider, { config, req }) {
+    return isInviteRequired(config) && provider.canContinueSignup
+      && provider.isEnabled(config, req) && provider.isSignupAllowed(config, req);
+  }
 
-    return { user, authResult };
+  async _continueSignup(provider, db, payload, context) {
+    const token = payload.signup_pending_token;
+    const pending = this.pendingSignups.take(provider.name, context.signupBrowserBinding?.().value, token);
+    const assertCurrent = () => {
+      pending.assertCurrent();
+      if (!this._canContinueSignup(provider, context)) throw invalidSignup();
+    };
+    let retry = false;
+    try {
+      assertCurrent();
+      if (typeof db?.createUserWithSignupInvite !== 'function') throw signupUnavailable();
+      const user = await provider.resolveUser(db, pending.authResult, {
+        ...context,
+        registrationOnly: { assertCurrent },
+        payload: {
+          invite_code: payload.invite_code,
+          name: typeof payload.name === 'string' && payload.name.trim() ? payload.name : pending.name,
+        },
+      });
+      return { user, authResult: pending.authResult };
+    } catch (error) {
+      if (isSignupInviteError(error) || (error.code === 'username_required' && error.signupNameRequired === true)) {
+        assertCurrent();
+        retry = true;
+        error.signupPendingToken = token;
+      }
+      throw error;
+    } finally {
+      pending.finish(retry);
+    }
   }
 
   /**

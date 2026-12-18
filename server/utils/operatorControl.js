@@ -97,7 +97,7 @@ function writeResponse(socket, payload) {
   socket.end(`${JSON.stringify(payload)}\n`);
 }
 
-function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} }) {
+function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {}, signupInvites }) {
   return async (command) => {
     if (!command || typeof command !== 'object' || Array.isArray(command)) {
       return { ok: false, error: 'Invalid operator command' };
@@ -139,6 +139,16 @@ function createCommandHandler({ dbAdapter, shutdown, getStatus, managers = {} })
       const updated = await modLog.operation(dbAdapter, 'operator', null, command.excluded ? 'exclude_admin_requests' : 'include_admin_requests', 'user', userId, () => dbAdapter.setAdminRequestExcluded(userId, command.excluded), 'failure');
       if (!updated) return { ok: false, error: `Admin #${userId} was not found` };
       return { ok: true, user: { id: Number(updated.id), excluded: Boolean(updated.admin_request_excluded) } };
+    }
+
+    if (command.action === 'create-signup-invite') {
+      const { issueSignupInvite } = require('../services/auth/SignupInviteIssuance');
+      try {
+        return { ok: true, ...await issueSignupInvite(dbAdapter, signupInvites, null) };
+      } catch (error) {
+        return { ok: false, error: error?.code === 'invite_issuance_disabled'
+          ? error.code : 'invite_issuance_unavailable' };
+      }
     }
 
     if (command.action === 'reward-badge') {
@@ -458,11 +468,11 @@ async function removeStaleSocket(socketPath) {
   }
 }
 
-async function startOperatorControlServer({ dbAdapter, shutdown, getStatus, managers = {} }) {
+async function startOperatorControlServer({ dbAdapter, shutdown, getStatus, managers = {}, signupInvites }) {
   const socketPath = getOperatorSocketPath();
   await ensureOperatorSocketDir(socketPath);
   await removeStaleSocket(socketPath);
-  const handleCommand = createCommandHandler({ dbAdapter, shutdown, getStatus, managers });
+  const handleCommand = createCommandHandler({ dbAdapter, shutdown, getStatus, managers, signupInvites });
 
   // クライアントは要求送信後に書込み側だけを閉じる。非同期操作の完了応答を返すため半閉接続を許可する。
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {

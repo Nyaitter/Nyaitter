@@ -1,5 +1,6 @@
 const config = require('../config');
 const { hasTrustedProxyPeer } = require('./clientIp');
+const { selectNyaitterId } = require('./nyaitterId');
 
 const DEFAULT_PORTS = new Map([
   ['http:', '80'],
@@ -92,14 +93,22 @@ function getPublicUrl(req = null) {
   return `http://localhost:${port}`;
 }
 
-function getApiPublicUrl(req = null) {
-  const configured = normalizePublicUrl(
+function getConfiguredApiPublicUrl() {
+  return normalizePublicUrl(
     config.server?.publicUrl ||
     process.env.NYAITTER_API_PUBLIC_URL ||
     process.env.NYAITTER_API_URL
   );
-  if (configured) return configured;
-  return getPublicUrl(req);
+}
+
+function getApiPublicUrl(req = null) {
+  return getConfiguredApiPublicUrl() || getPublicUrl(req);
+}
+
+// 共有用のリスナーにも /api/oembed があるので、API の公開 URL が
+// 未設定のときはフロントエンドではなく共有 URL にディスカバリを向ける。
+function getOembedBaseUrl(req = null) {
+  return getConfiguredApiPublicUrl() || getShareUrl(req);
 }
 
 function attachmentFileUrl(fileId, base) {
@@ -147,12 +156,17 @@ function getShareUrl(req = null) {
 // 後方互換: 旧名 getPostShareUrl は共有URLの取得にそのまま使える。
 const getPostShareUrl = getShareUrl;
 
+// Express が実際に待ち受ける共有ポート。ゲート有効時、公開ポートは
+// ゲート自身が使うため、bind と要求の識別はどちらも内部ポートを使う。
+function getShareListenPort() {
+  return Number(config.restartGate?.enabled ? config.restartGate.shareInternalPort : config.sharePort) || null;
+}
+
 // 共有URL経由のリクエストかどうか。共有ポートが設定されていればポートで判定し、
 // なければ共有URLのホストとリクエストのホストが一致するかで判定する。
 function isShareRequest(req) {
-  const sharePort = Number(config.sharePort) || null;
-  if (sharePort) {
-    return Number(req?.socket?.localPort) === sharePort;
+  if (config.sharePort) {
+    return Number(req?.socket?.localPort) === getShareListenPort();
   }
   try {
     const shareHost = new URL(getShareUrl(req)).host;
@@ -174,11 +188,7 @@ function toLocalRedirectPath(value) {
 
 function getUserNyaitterId(user) {
 	if (!user) return null;
-	return formatNyaitterId(
-		user.auth_provider === 'nyaitter' && user.external_id != null
-			? user.external_id
-			: user.id,
-	);
+	return formatNyaitterId(selectNyaitterId(user.id, user.auth_provider, user.external_id));
 }
 
 // HandleIDは英数字と一部の記号で作る変更可能なID。空白と、URLやメンションの
@@ -214,10 +224,12 @@ module.exports = {
   getPublicUrl,
   getRequestProtocol,
   getApiPublicUrl,
+  getOembedBaseUrl,
   attachmentFileUrl,
   getFrontendUrl,
   getShareUrl,
   getPostShareUrl,
+  getShareListenPort,
   isShareRequest,
   getUserNyaitterId,
   normalizePublicUrl,

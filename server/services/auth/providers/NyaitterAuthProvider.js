@@ -1,5 +1,7 @@
 'use strict';
 
+const { createRegistrationUser, isInviteRequired, resolveExistingUser } = require('../RegistrationInvites');
+
 const BaseAuthProvider = require('./BaseAuthProvider');
 const NyaitterAuthManager = require('../NyaitterAuthManager');
 const { getPublicUrl } = require('../../../utils/nyaitterAddress');
@@ -30,6 +32,11 @@ class NyaitterAuthProvider extends BaseAuthProvider {
   // 他サーバーのアカウントに依存するため、新規作成の起点にはならない。
   get canCreateAccount() {
     return false;
+  }
+
+  // 外部アカウントを認証済みなら、許可されたサーバーで新規登録を続けられる。
+  get canContinueSignup() {
+    return true;
   }
 
   isEnabled(config, req = null) {
@@ -237,13 +244,13 @@ class NyaitterAuthProvider extends BaseAuthProvider {
     // 1. Check if user is linked by auth provider and ID
     if (typeof db.findUserByAuthProvider === 'function') {
       const existing = await db.findUserByAuthProvider(providerName, providerUserId);
-      if (existing) return existing;
+      if (existing) return resolveExistingUser(existing, context);
 
       // 修飾前のIDで作られた記録は、認証先サーバーが一致する場合に限って照合する。
       const separator = providerUserId.indexOf(':');
       if (providerDomain && separator > 0) {
         const legacy = await db.findUserByAuthProvider(providerName, providerUserId.slice(separator + 1));
-        if (legacy && legacy.provider_domain === providerDomain) return legacy;
+        if (legacy && legacy.provider_domain === providerDomain) return resolveExistingUser(legacy, context);
       }
     }
 
@@ -258,7 +265,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       throw err;
     }
 
-    const newUser = await db.createUser({
+    const newUser = await createRegistrationUser(db, {
       scid: null,
       name: identity.name,
       auth_provider: providerName,
@@ -268,9 +275,9 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       icon_data: profile?.icon_data || null,
       me: profile?.me || null,
       header_image: profile?.header_image || null,
-    });
+    }, context, { provider: providerName, providerUserId, profile });
 
-    if (typeof db.linkAuthProvider === 'function') {
+    if (!isInviteRequired(context.config) && typeof db.linkAuthProvider === 'function') {
       try {
         await db.linkAuthProvider(newUser.id, providerName, providerUserId, profile || {});
       } catch (_) {}

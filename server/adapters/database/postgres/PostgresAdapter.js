@@ -11,6 +11,7 @@ const { formatFollowPage } = require('../followPage');
 const {
 	formatNyaitterId,
 } = require('../../../utils/nyaitterAddress');
+const { selectNyaitterId } = require('../../../utils/nyaitterId');
 const appConfig = require('../../../config');
 const MemoryBoundedCache = require('../../../utils/MemoryBoundedCache');
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../../utils/notification');
@@ -24,6 +25,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/
 const { TRUST_DECAY_TAU_DAYS } = require('../../../utils/reputationPolicy');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
+const { isImposter } = require('../../../services/ImposterService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
 const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/PostBodyArchive');
@@ -42,6 +44,20 @@ const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
 
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
+
+function isSignupInviteHash(value) {
+	return typeof value === 'string' && value.length === 64 && /^[0-9a-f]+$/.test(value);
+}
+
+function signupInviteIssueError(code, details = {}) {
+	return Object.assign(new Error(code), { code, ...details });
+}
+
+function authProviderAlreadyLinkedError() {
+	return Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), {
+		status: 409, code: 'auth_provider_already_linked',
+	});
+}
 
 const ASSIGNED_REPORT_ACCESS_SQL = `EXISTS (
   SELECT 1 FROM users u
@@ -1969,10 +1985,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const existingUser = await this.findUserByAuthProvider(normProvider, normUserId);
 		if (existingUser && existingUser.id !== targetId) {
-			const err = new Error('この認証情報は既に他のアカウントに紐付けられています。');
-			err.status = 409;
-			err.code = 'auth_provider_already_linked';
-			throw err;
+			throw authProviderAlreadyLinkedError();
 		}
 
 		const profileJson = JSON.stringify(providerProfile || {});
@@ -1986,9 +1999,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 
 		if (!rows.length) {
-			throw Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), {
-				status: 409, code: 'auth_provider_already_linked',
-			});
+			throw authProviderAlreadyLinkedError();
 		}
 		if (normProvider === 'scratch') {
 			await this.pool.query(
@@ -2101,24 +2112,135 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async createUser(userData) {
+		const user = await this._insertUser(userData, this.pool);
+		if (user) this._setCachedUser(user);
+		return user;
+	}
+
+	async issueSignupInvite({ codeHash, issuerUserId, expiresInSeconds, verifiedLimit = 3 }) {
+		if (!isSignupInviteHash(codeHash)) throw new TypeError('Invalid signup invite hash');
+		if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 1) {
+			throw new TypeError('Invalid signup invite expiry');
+		}
+		if (!Number.isSafeInteger(verifiedLimit) || verifiedLimit < 0) {
+			throw new TypeError('Invalid verified signup invite limit');
+		}
+		const issuerId = issuerUserId === null ? null : Number(issuerUserId);
+		if (issuerId !== null && (
+			!['number', 'string'].includes(typeof issuerUserId)
+			|| !Number.isInteger(issuerId) || issuerId < 1 || issuerId > 2147483647
+		)) {
+			throw signupInviteIssueError('invite_issue_forbidden');
+		}
+
+		return this._withTransaction(async (client) => {
+			if (issuerId !== null) {
+				// ロック待機中に確定した発行も、次の照会で数える。
+				await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+				const { rows: [issuer] } = await client.query(
+					`SELECT admin, verify, "freeze", account_operation, auth_provider, settings
+					 FROM users WHERE id = $1 FOR NO KEY UPDATE`,
+					[issuerId],
+				);
+				if (!issuer || issuer.freeze || issuer.account_operation || isImposter(issuer)
+					|| (!issuer.admin && !issuer.verify)) {
+					throw signupInviteIssueError('invite_issue_forbidden');
+				}
+				if (!issuer.admin) {
+					if (verifiedLimit === 0) throw signupInviteIssueError('invite_issue_limit');
+					const { rows: [blocked] } = await client.query(
+						`SELECT CEIL(EXTRACT(EPOCH FROM issued_at + INTERVAL '24 hours' - statement_timestamp()))::int
+						        AS "retryAfterSeconds"
+						 FROM signup_invites
+						 WHERE issuer_user_id = $1 AND issued_at > statement_timestamp() - INTERVAL '24 hours'
+						 ORDER BY issued_at DESC OFFSET ($2::bigint - 1) LIMIT 1`,
+						[issuerId, verifiedLimit],
+					);
+					if (blocked) throw signupInviteIssueError('invite_issue_limit', blocked);
+				}
+			}
+			const { rows: [invite] } = await client.query(
+				`INSERT INTO signup_invites (code_hash, issuer_user_id, issued_at, expires_at)
+				 VALUES ($1, $2, statement_timestamp(), statement_timestamp() + $3::double precision * INTERVAL '1 second')
+				 ON CONFLICT (code_hash) DO NOTHING RETURNING expires_at`,
+				[codeHash, issuerId, expiresInSeconds],
+			);
+			if (!invite) throw signupInviteIssueError('invite_code_conflict');
+			return { expiresAt: toIsoString(invite.expires_at) };
+		});
+	}
+
+	async createUserWithSignupInvite(userData, codeHash, initialAuthProvider = null) {
+		if (!isSignupInviteHash(codeHash)) return null;
+		const user = await this._withTransaction(async (client) => {
+			await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+			const { rowCount: available } = await client.query(
+				`SELECT 1 FROM signup_invites WHERE code_hash = $1 AND redeemed_at IS NULL FOR UPDATE`,
+				[codeHash],
+			);
+			if (!available) return null;
+			// 有効期限はロックの取得後に確認する。
+			const { rowCount: claimed } = await client.query(
+				`UPDATE signup_invites SET redeemed_at = statement_timestamp()
+				 WHERE code_hash = $1 AND expires_at > statement_timestamp()`,
+				[codeHash],
+			);
+			if (!claimed) return null;
+			if (!initialAuthProvider) return this._insertUser(userData, client, true);
+			return this._insertSignupUserWithProvider(client, userData, initialAuthProvider);
+		});
+		if (user) this._setCachedUser(user);
+		return user;
+	}
+
+	async _insertSignupUserWithProvider(client, userData, { provider, providerUserId, profile }) {
+		const providerName = String(provider || '').toLowerCase();
+		const userId = String(providerUserId ?? '').trim();
+		if (!providerName || !userId) throw new TypeError('Invalid initial auth provider');
+		const lookupId = userId.toLowerCase();
+
+		// 同じ認証情報を別の招待で同時登録する場合も、大文字小文字を区別しない。
+		await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+			JSON.stringify(['signup-invite-provider', providerName, lookupId]),
+		]);
+		const { rowCount: exists } = await client.query(
+			`SELECT 1 FROM user_auth_providers WHERE LOWER(provider) = $1 AND LOWER(provider_user_id) = $2
+			 UNION ALL
+			 SELECT 1 FROM users WHERE (auth_provider = $1 AND external_id = $3)
+			    OR ($1 IN ('scratch', 'local') AND LOWER(scid) = LOWER($3))
+			 LIMIT 1`,
+			[providerName, lookupId, userId],
+		);
+		if (exists) throw authProviderAlreadyLinkedError();
+		const signupData = providerName === 'scratch' && !userData.scid ? { ...userData, scid: userId } : userData;
+		const user = await this._insertUser(signupData, client, true);
+		const { rowCount: linked } = await client.query(
+			`INSERT INTO user_auth_providers (user_id, provider, provider_user_id, provider_profile, created_at)
+			 VALUES ($1, $2, $3, $4::jsonb, NOW()) ON CONFLICT (provider, provider_user_id) DO NOTHING`,
+			[user.id, providerName, userId, JSON.stringify(profile || {})],
+		);
+		if (!linked) throw authProviderAlreadyLinkedError();
+		return user;
+	}
+
+	async _insertUser(userData, client, inTransaction = false) {
 		const provider = userData.auth_provider || 'local';
 		const now = new Date().toISOString();
 
-		const countResult = await this.pool.query('SELECT COUNT(*)::bigint AS count FROM users');
+		const countResult = await client.query('SELECT COUNT(*)::bigint AS count FROM users');
 		const count = Number(countResult.rows[0].count);
 		const digits = Math.max(4, String(Math.max(count, 1)).length);
 
 		for (let attempt = 0; attempt < 20; attempt += 1) {
 			const id = crypto.randomInt(1, 10 ** digits);
-			const { rows: retiredRows } = await this.pool.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
+			const { rows: retiredRows } = await client.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
 			if (retiredRows.length > 0) continue;
-			const handle = provider === 'nyaitter' && userData.external_id != null
-				? formatNyaitterId(userData.external_id)
-				: formatNyaitterId(id);
+			const handle = formatNyaitterId(selectNyaitterId(id, provider, userData.external_id));
 
 			const address = userData.nyaitter_address || null;
+			if (inTransaction) await client.query('SAVEPOINT signup_user_id');
 			try {
-				const { rows } = await this.pool.query(
+				const { rows } = await client.query(
 					`INSERT INTO users (id, scid, name, handle, nyaitter_address, auth_provider, provider_domain, external_id, external_profile, uuid, settings, "block", bio, header_image, icon_data, created_at)
 					 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16) RETURNING *`,
 					[
@@ -2140,12 +2262,17 @@ class PostgresAdapter extends DatabaseAdapter {
 						now,
 					],
 				);
-				const user = normalizeUserRow(rows[0]);
-				if (user) this._setCachedUser(user);
-				return user;
+				if (inTransaction) {
+					if (!rows[0]) throw new Error('Signup user was not created');
+					await client.query('RELEASE SAVEPOINT signup_user_id');
+				}
+				return normalizeUserRow(rows[0]);
 			} catch (error) {
-				if (error.code === '23505') continue;
-				throw error;
+				if (error.code !== '23505') throw error;
+				if (inTransaction) {
+					await client.query('ROLLBACK TO SAVEPOINT signup_user_id');
+					await client.query('RELEASE SAVEPOINT signup_user_id');
+				}
 			}
 		}
 		throw new Error('Could not allocate a unique Nyaitter ID');
@@ -4330,14 +4457,24 @@ class PostgresAdapter extends DatabaseAdapter {
 		const vs = values.length;
 		const parts = [];
 		if (flags.block) {
-			parts.push(`(${a}user_id = $${v} OR (NOT EXISTS (
-				SELECT 1 FROM users viewer_user WHERE viewer_user.id = $${v}
-				  AND (viewer_user."block" @> jsonb_build_array(${a}user_id)
-				    OR viewer_user."block" @> jsonb_build_array(${a}user_id::text))
-			) AND NOT EXISTS (
-				SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
-				  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
-			)))`);
+			if (Array.isArray(flags.viewerBlockIds)) {
+				values.push([...flags.viewerBlockIds]);
+				const vb = values.length;
+				parts.push(`(${a}user_id = $${v} OR (NOT (${a}user_id = ANY($${vb}::int[]))
+					AND NOT EXISTS (
+						SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+						  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+					)))`);
+			} else {
+				parts.push(`(${a}user_id = $${v} OR (NOT EXISTS (
+					SELECT 1 FROM users viewer_user WHERE viewer_user.id = $${v}
+					  AND (viewer_user."block" @> jsonb_build_array(${a}user_id)
+						OR viewer_user."block" @> jsonb_build_array(${a}user_id::text))
+				) AND NOT EXISTS (
+					SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+					  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+				)))`);
+			}
 		}
 		if (flags.locked) {
 			parts.push(`(${a}group_id IS NOT NULL OR ${a}user_id = $${v}
@@ -6572,6 +6709,20 @@ class PostgresAdapter extends DatabaseAdapter {
 	// タイムライン候補の段階で除く著者（閲覧者がブロック／ミュートした相手）。
 	// 下流の可視性判定でも必ず落ちるため、候補から除いても表示は変わらない。
 	// getRecommendedPostIds と同じく 300 件で有界化し、60 秒キャッシュする。
+	// 閲覧者のブロック一覧を1回だけ取る。返信一覧の閲覧者除外は
+	// 一覧を ANY() 引数で渡し、走査行ごとの jsonb 包含判定を避ける。
+	async _getViewerBlockIds(validViewerId) {
+		if (validViewerId == null) return null;
+		if (!this._viewerBlockIdsCache) this._viewerBlockIdsCache = new Map();
+		const cached = this._viewerBlockIdsCache.get(validViewerId);
+		if (cached && cached.expiresAt > Date.now()) return cached.ids;
+		const viewer = await this.getUserById(validViewerId).catch(() => null);
+		const ids = Array.isArray(viewer?.block) ? [...viewer.block] : [];
+		if (this._viewerBlockIdsCache.size >= 2000) this._viewerBlockIdsCache.clear();
+		this._viewerBlockIdsCache.set(validViewerId, { ids, expiresAt: Date.now() + 60000 });
+		return ids;
+	}
+
 	async _getTimelineExcludedAuthorIds(validViewerId) {
 		if (validViewerId == null) return new Set();
 		if (!this._blockCache) this._blockCache = new Map();
@@ -6793,6 +6944,7 @@ class PostgresAdapter extends DatabaseAdapter {
 									  AND (created_at, id) > ($${extraCutoffIdx}, $${extraCutoffIdx + 1})
 									ORDER BY created_at DESC, id DESC LIMIT ${maxExtra} OFFSET ${perAuthor}
 								) p ON TRUE
+								ORDER BY p.created_at DESC, p.id DESC LIMIT ${pageLimit}
 							)
 							${outerFromTopIds}`,
 							extraValues,
@@ -7862,7 +8014,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
+	async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false, viewerId = null } = {}) {
 		const normalizedPostId = Number(postId);
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -7940,13 +8092,15 @@ class PostgresAdapter extends DatabaseAdapter {
 					batchValues.push(cursor.bucket, cursor.createdAt, cursor.id);
 					cursorSql = ` AND (${bucketSql}, p.created_at, p.id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
 				}
+				const viewerClause = this._viewerPostExclusionSql('p', batchValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
 				const { rows: batch } = await this.pool.query(
 					`SELECT p.id, p.created_at, p.repost_to,
 						${sumSql} AS impression_sum,
 						${candidateSql} AS is_candidate,
 						CASE WHEN ${candidateSql} THEN ${batchScoreSql} ELSE 0 END AS related_score
 					FROM posts p
-					WHERE p.reply_to IS NULL AND ${bucketSql} > 0${cursorSql}
+					WHERE p.reply_to IS NULL AND ${bucketSql} > 0${viewerClause ? ` AND ${viewerClause}` : ''}${cursorSql}
 					ORDER BY ${bucketSql} DESC, p.created_at DESC, p.id DESC
 					LIMIT $${limitIdx}`,
 					batchValues,
@@ -8025,6 +8179,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 候補の保持へ持ち込まない。候補の実体化は、順序走査で
 			// 全件にタグ判定を掛ける計画へ化けないために残す。
 			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
+			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -8044,6 +8200,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						AND p.genres @> ANY($5::jsonb[])
 					)
 				  )
+				  ${viewerClause ? `AND ${viewerClause}` : ''}
 			)
 			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}
 			FROM candidates c
@@ -8618,7 +8775,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 	}
 
-	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
+	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
 		const q = String(query || '').trim();
 		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
@@ -8637,7 +8794,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				: null;
 			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
 			return this._searchSimplePostIds(q, {
-				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier,
+				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
 			});
 		}
 
@@ -8660,6 +8817,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				values.push(normalizedOffset);
 				offsetSql = ` OFFSET $${values.length}`;
 			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) clauses.push(viewerClause);
 			return {
 				sql: `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
@@ -8690,11 +8850,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 30秒だけ保持して繰り返しの検索で引き直さない。
 	async _searchSimplePostIds(q, options) {
 		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
-		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier } = options;
+		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId } = options;
 		const key = [
 			q, normalizedLimit, normalizedOffset, normalizedBeforeId ?? '',
 			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
 			cursorTier ?? '',
+			viewerId ?? '',
 		].join('\n');
 		const cached = this._simpleSearchCache.get(key);
 		if (cached && cached.expiresAt > Date.now()) {
@@ -8714,7 +8875,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
@@ -8761,11 +8922,23 @@ class PostgresAdapter extends DatabaseAdapter {
 				candidateValues.push(...values.slice(1));
 				if (decodedCursor) candidateClauses.push(`(created_at, id) < ($${queryIdx + 1}, $${queryIdx + 2})`);
 				else if (normalizedBeforeId != null) candidateClauses.push(`id < $${queryIdx + 1}`);
+				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
+				const candidateOffsetIdx = candidateValues.length;
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
 				candidate = {
 					mode: substring ? 'substring' : 'spaced',
-					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateValues.length - (offsetSql ? 1 : 0)}${offsetSql ? ` OFFSET $${candidateValues.length}` : ''}`,
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 				};
+			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) {
+				clauses.push(viewerClause);
+				orderedClauses.push(viewerClause);
+				orderedValues.push(...values.slice(values.length - 3));
 			}
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
@@ -8818,6 +8991,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				orderedWhere.push(`id < $${values.length}`);
 			}
 			values.push(need);
+			const limitIdx = values.length;
 			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
 			// 候補確認プラン。段の語が全て対象の場合だけ候補条件を足す。
 			// 候補は段の語の部分文字列か、trigram を作れない語では文字間に 0 を
@@ -8851,16 +9025,27 @@ class PostgresAdapter extends DatabaseAdapter {
 				} else if (!decodedCursor && normalizedBeforeId != null) {
 					candidateWhere.push(`id < $${patternCount + wordCount + 1}`);
 				}
+				const candidateLimitIdx = candidateValues.length;
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
 				candidate = {
 					mode: useSpaced ? 'spaced' : 'substring',
-					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateValues.length}`,
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
 					values: candidateValues,
 				};
 			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) {
+				where.push(viewerClause);
+				orderedWhere.push(viewerClause);
+				orderedValues.push(...values.slice(values.length - 3));
+			}
 			const rows = await this._runSimpleSearchQuery(
-				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				values,
-				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				orderedValues,
 				candidate,
 				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(need)}`,
@@ -8926,6 +9111,13 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getReplyPostIds(parentPostId, limit = 50, offset = 0, options = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		const parsedViewerId = Number(options?.viewerId);
+		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		const viewerBlockIds = await this._getViewerBlockIds(validViewerId);
+		const viewerFlags = {
+			block: true, locked: true, scheduled: true, groupMember: true, muted: true,
+			...(viewerBlockIds != null ? { viewerBlockIds } : {}),
+		};
 		if (options?.order === 'related') {
 			// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -8947,7 +9139,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 共通分が無い場合は関与数の合計の降順と一致する。
 				const values = [parentId];
 				const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
-					{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+					viewerFlags);
 				({ rows } = await this.pool.query(
 					`SELECT p.id, p.created_at FROM posts p WHERE p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 					 ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
@@ -8969,7 +9161,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					batchStep = Math.min(8192, batchStep * 2);
 					const values = [parentId, batchSize];
 					const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
-						{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+						viewerFlags);
 					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
 					let cursorSql = '';
 					if (cursor) {
@@ -9033,7 +9225,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 絞り切れない場合は全返信を採点する。
 				const values = [parentId];
 				const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
-					{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+					viewerFlags);
 				const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
 				values.push(normalizedLimit + 1, normalizedOffset);
 				({ rows } = await this.pool.query(
@@ -9057,7 +9249,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
 			const values = [Number(parentPostId)];
 			const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
-				{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+				viewerFlags);
 			const { rows } = await this.pool.query(
 				`SELECT id, created_at FROM posts WHERE reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 				 ORDER BY (COALESCE(impression_view_count, 0) + COALESCE(impression_reaction_count, 0) + COALESCE(impression_detail_count, 0)) DESC,
@@ -9081,7 +9273,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (decodedCursor) {
 		const values = [Number(parentPostId), decodedCursor.createdAt, decodedCursor.id];
 		const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
-			{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+			viewerFlags);
 		const { rows } = await this.pool.query(
 			`SELECT id, created_at FROM posts
 			 WHERE reply_to = $1 AND (created_at, id) < ($2, $3)${viewerClause ? ' AND ' + viewerClause : ''}
@@ -9104,7 +9296,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	const normalizedOffset = Math.max(0, Number(offset) || 0);
 	const values = [Number(parentPostId)];
 	const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
-		{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+		viewerFlags);
 	const { rows } = await this.pool.query(
 		`SELECT id, created_at FROM posts WHERE reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 		 ORDER BY created_at DESC, id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
@@ -12188,6 +12380,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async createNotification(notificationData) {
+		return this._createNotificationWithClient(this.pool, notificationData);
+	}
+
+	// 通知を1件作る。queryable が pool なら従来どおりの単発書き込み、
+	// トランザクション中の client ならそのトランザクション内で書く。
+	async _createNotificationWithClient(queryable, notificationData) {
 		const target = normalizeTarget(notificationData.target, {
 			postId: notificationData.postId,
 			open: notificationData.open,
@@ -12221,7 +12419,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// いいね通知は同じポストへの既存の行に集約する。
 		if (!hasExplicitId && type === 'like' && postId != null && fromUserId != null) {
-			const { rows: existingRows } = await this.pool.query(
+			const { rows: existingRows } = await queryable.query(
 				`SELECT * FROM notifications
 				 WHERE user_id = $1 AND type = 'like' AND post_id = $2
 				 ORDER BY created_at DESC, id DESC
@@ -12239,7 +12437,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					previousCount,
 					fromUserId,
 				);
-				const { rows } = await this.pool.query(
+				const { rows } = await queryable.query(
 					`UPDATE notifications
 					 SET from_user_id = $2, actors = $3::jsonb, actor_count = $4,
 					     read = false, clicked = false, created_at = $5
@@ -12288,10 +12486,39 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(Number(notificationData.id));
 		}
 
-		const { rows } = await this.pool.query(insertQuery, values);
+		const { rows } = await queryable.query(insertQuery, values);
 		const row = rows[0];
 		if (!row) return null;
 		return mapRow(row);
+	}
+
+	// 通知をまとめて1トランザクションで作る。件ごとの失敗はその件だけを
+	// 落とし、残りは作る。like の集約も同一トランザクション内で行う。
+	// 対応しないアダプタではサービス側が従来の1件ずつの作成に後退する。
+	async createNotifications(notificationDataList) {
+		const items = Array.isArray(notificationDataList) ? notificationDataList : [];
+		if (items.length === 0) return [];
+		return this._withTransaction(async (client) => {
+			const results = [];
+			for (let index = 0; index < items.length; index += 1) {
+				const savepoint = `r102_n${index}`;
+				await client.query(`SAVEPOINT ${savepoint}`);
+				try {
+					results.push(await this._createNotificationWithClient(client, items[index]));
+				} catch (error) {
+					try {
+						await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+						await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+					} catch (_) {
+						throw error;
+					}
+					results.push(null);
+					continue;
+				}
+				// 成功した分の SAVEPOINT は COMMIT 時にまとめて解放される。
+			}
+			return results;
+		});
 	}
 
 	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {
@@ -12416,6 +12643,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			[Number(notificationId)],
 		);
 		return { success: true };
+	}
+
+	async markNotificationAsReadAndClicked(notificationId) {
+		await this.pool.query(
+			`UPDATE notifications SET read = true, clicked = true
+			 WHERE id = $1 AND (read IS NOT TRUE OR clicked IS NOT TRUE)`,
+			[Number(notificationId)],
+		);
 	}
 
 	async getNotificationById(notificationId) {
@@ -13483,14 +13718,16 @@ class PostgresAdapter extends DatabaseAdapter {
 
 			// 新規投票を挿入
 			const now = new Date().toISOString();
-			for (const optId of targetOptionIds) {
-				const voteId = crypto.randomInt(100000000000, 999999999999);
-				await client.query(
-					`INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at)
-					 VALUES ($1, $2, $3, $4, $5, $6)`,
-					[voteId, poll.id, Number(uId) || uId, optId, optId === -1 ? sanitizedOtherText : null, now],
-				);
-			}
+			const voteIds = targetOptionIds.map(() => crypto.randomInt(100000000000, 999999999999));
+			await client.query(
+				`INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at)
+				 SELECT votes.id, $2::text, $3::integer, votes.option_id,
+				        CASE WHEN votes.option_id = -1 THEN $5::text ELSE NULL END,
+				        $6::timestamptz
+				 FROM unnest($1::text[], $4::integer[]) WITH ORDINALITY AS votes(id, option_id, position)
+				 ORDER BY votes.position`,
+				[voteIds, poll.id, Number(uId) || uId, targetOptionIds, sanitizedOtherText, now],
+			);
 
 			const aggregates = await this._fetchPollAggregates([poll], uId, client);
 			return this._formatPollWithAggregates(poll, aggregates.get(String(poll.id)));

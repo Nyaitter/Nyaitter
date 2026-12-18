@@ -82,7 +82,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -765,6 +765,7 @@ const restRoutes = [
     ['reports', require('./routes/reports')],
     ['appeals', require('./routes/appeals')],
     ['verification-applications', require('./routes/verificationApplications')],
+    ['signup-invites', require('./routes/signupInvites')],
     ['push', require('./routes/push')],
     ['rules', require('./routes/rules')],
     ['rule', require('./routes/rules')],
@@ -991,6 +992,7 @@ if (hasStaticPage) {
                                     author,
                                     publicUrl,
                                     frontendUrl: getFrontendUrl(req),
+                                    oembedBaseUrl: getOembedBaseUrl(req),
                                 });
                                 res.setHeader('Content-Type', 'text/html; charset=utf-8');
                                 return res.send(html);
@@ -1030,6 +1032,7 @@ if (hasStaticPage) {
                                 group,
                                 publicUrl,
                                 frontendUrl,
+                                oembedBaseUrl: getOembedBaseUrl(req),
                                 shareUrl: `${shareBase}/groups/${encodeURIComponent(group.id)}`,
                             });
                             res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1050,6 +1053,7 @@ if (hasStaticPage) {
                             host: result.host,
                             publicUrl,
                             frontendUrl,
+                            oembedBaseUrl: getOembedBaseUrl(req),
                             shareUrl: `${shareBase}/stages/${encodeURIComponent(result.stage.id)}`,
                         });
                         res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1267,6 +1271,7 @@ async function startServer() {
     }
     operatorControl = await startOperatorControlServer({
         dbAdapter,
+        signupInvites: config.auth.signupInvites,
         shutdown,
         getStatus: () => ({
             pid: process.pid,
@@ -1313,9 +1318,7 @@ async function startServer() {
             });
         }
 
-        const sharePort = config.restartGate?.enabled
-            ? (config.restartGate.shareInternalPort || null)
-            : (config.sharePort ? Number(config.sharePort) : null);
+        const sharePort = getShareListenPort();
         if (sharePort && sharePort !== PORT && Number.isInteger(sharePort) && sharePort > 0) {
             shareServer = http.createServer(app);
             shareServer.once('error', (error) => {

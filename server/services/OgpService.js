@@ -359,7 +359,11 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 	return text;
 }
 
-function generatePostOgpTags({ post, author, publicUrl }) {
+function getOembedDiscoveryUrl(baseUrl, targetUrl) {
+	return `${baseUrl.replace(/\/+$/, '')}/api/oembed?url=${encodeURIComponent(targetUrl)}`;
+}
+
+function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUrl }) {
 	const authorName = author?.name || 'Unknown User';
 	const userDisplayId = formatUserDisplayId(author);
 	const title = userDisplayId ? `${authorName} (${userDisplayId}) on Nyaitter` : `${authorName} on Nyaitter`;
@@ -398,7 +402,7 @@ function generatePostOgpTags({ post, author, publicUrl }) {
 	}
 
 	const themeColor = '#79529c';
-	const oEmbedUrl = `${publicUrl}/api/oembed?url=${encodeURIComponent(postUrl)}`;
+	const oEmbedUrl = getOembedDiscoveryUrl(oembedBaseUrl, postUrl);
 
 	let videoTags = '';
 	if (firstVideo) {
@@ -535,8 +539,8 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	return json;
 }
 
-function generatePostHtml({ post, author, publicUrl, frontendUrl = null }) {
-	const ogpTags = generatePostOgpTags({ post, author, publicUrl });
+function generatePostHtml({ post, author, publicUrl, oembedBaseUrl = publicUrl, frontendUrl = null }) {
+	const ogpTags = generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl });
 	const authorName = author?.name || 'Unknown User';
 	const userDisplayId = formatUserDisplayId(author);
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
@@ -665,9 +669,9 @@ function groupImageUrl(group, publicUrl) {
 	return resolveMediaUrl(raw, publicUrl);
 }
 
-function generateEntityOgpTags({ title, description, imageUrl, shareUrl, publicUrl }) {
+function generateEntityOgpTags({ title, description, imageUrl, shareUrl, publicUrl, oembedBaseUrl = publicUrl }) {
 	const image = imageUrl || `${publicUrl}/logo.png`;
-	const oEmbedUrl = `${publicUrl}/api/oembed?url=${encodeURIComponent(shareUrl)}`;
+	const oEmbedUrl = getOembedDiscoveryUrl(oembedBaseUrl, shareUrl);
 	return `
     <title>${escapeHtml(title)}</title>
     <meta name="description" content="${escapeHtml(description)}" />
@@ -693,7 +697,7 @@ function generateEntityOgpTags({ title, description, imageUrl, shareUrl, publicU
 `;
 }
 
-function generateGroupOgpTags({ group, publicUrl, shareUrl }) {
+function generateGroupOgpTags({ group, publicUrl, shareUrl, oembedBaseUrl }) {
 	const name = group?.name || 'グループ';
 	const title = `${name} - Nyaitter`;
 	const description = truncateDescription(group?.description, 'Nyaitterのグループ');
@@ -704,10 +708,11 @@ function generateGroupOgpTags({ group, publicUrl, shareUrl }) {
 		imageUrl: groupImageUrl(group, publicUrl),
 		shareUrl: url,
 		publicUrl,
+		oembedBaseUrl,
 	});
 }
 
-function generateStageOgpTags({ stage, host, publicUrl, shareUrl }) {
+function generateStageOgpTags({ stage, host, publicUrl, shareUrl, oembedBaseUrl }) {
 	const name = stage?.name || 'ステージ';
 	const title = `${name} - Nyaitter ステージ`;
 	const description = truncateDescription(
@@ -721,6 +726,7 @@ function generateStageOgpTags({ stage, host, publicUrl, shareUrl }) {
 		imageUrl: resolveAuthorAvatar(host, publicUrl),
 		shareUrl: url,
 		publicUrl,
+		oembedBaseUrl,
 	});
 }
 
@@ -761,12 +767,12 @@ function generateEntityHtml({ ogpTags, heading, meta, description, imageUrl, tar
 </html>`;
 }
 
-function generateGroupHtml({ group, publicUrl, frontendUrl = null, shareUrl = null }) {
+function generateGroupHtml({ group, publicUrl, frontendUrl = null, shareUrl = null, oembedBaseUrl }) {
 	const name = group?.name || 'グループ';
 	const url = (shareUrl || `${publicUrl}/groups/${encodeURIComponent(group?.id ?? '')}`).replace(/\/+$/, '');
 	const targetUrl = `${String(frontendUrl || publicUrl).replace(/\/+$/, '')}/#group/${encodeURIComponent(group?.id ?? '')}`;
 	return generateEntityHtml({
-		ogpTags: generateGroupOgpTags({ group, publicUrl, shareUrl: url }),
+		ogpTags: generateGroupOgpTags({ group, publicUrl, shareUrl: url, oembedBaseUrl }),
 		heading: name,
 		meta: GROUP_VISIBILITY_LABELS[group?.visibility] || '公開',
 		description: truncateDescription(group?.description, '説明はありません。', 1000),
@@ -775,13 +781,13 @@ function generateGroupHtml({ group, publicUrl, frontendUrl = null, shareUrl = nu
 	});
 }
 
-function generateStageHtml({ stage, host, publicUrl, frontendUrl = null, shareUrl = null }) {
+function generateStageHtml({ stage, host, publicUrl, frontendUrl = null, shareUrl = null, oembedBaseUrl }) {
 	const name = stage?.name || 'ステージ';
 	const url = (shareUrl || `${publicUrl}/stages/${encodeURIComponent(stage?.id ?? '')}`).replace(/\/+$/, '');
 	const targetUrl = `${String(frontendUrl || publicUrl).replace(/\/+$/, '')}/#stage/${encodeURIComponent(stage?.id ?? '')}`;
 	const hostName = host?.name || 'ホスト';
 	return generateEntityHtml({
-		ogpTags: generateStageOgpTags({ stage, host, publicUrl, shareUrl: url }),
+		ogpTags: generateStageOgpTags({ stage, host, publicUrl, shareUrl: url, oembedBaseUrl }),
 		heading: name,
 		meta: STAGE_STATUS_LABELS[stage?.status] || 'ステージ',
 		description: truncateDescription(stage?.description, `${hostName}が配信するNyaitterのステージ`, 1000),

@@ -604,6 +604,10 @@ router.post({
       }
       if (existing?.status !== 'active') {
         const group = await db.getGroupById(groupId);
+        // オーナーとのブロック関係があると受諾できない。招待は残し、ブロック解除後の受諾を妨げない。
+        if (group && await hasBlockRelationship(db, req.user.id, Number(group.ownerId ?? group.owner_id))) {
+          return res.status(403).json({ error: 'ブロック関係のあるグループには参加できません。' });
+        }
         if (group) await assertMembershipCapacity(req, group, req.user.id);
         const memberRole = await getDefaultMemberRoleOrThrow(db, groupId);
         await db.createGroupMembership({ groupId, userId: req.user.id, roleId: memberRole.id, status: 'active', joinedAt: new Date().toISOString() });

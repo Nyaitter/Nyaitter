@@ -1,5 +1,9 @@
 'use strict';
 
+const {
+  createRegistrationUser, getSignupInviteHash, isInviteRequired, isSignupInviteError, resolveExistingUser,
+} = require('../RegistrationInvites');
+
 const { createKeyedLock } = require('../../../utils/keyedLock');
 
 // 同じ外部identityの初回ログインが同時に走ると、存在確認と作成の間に
@@ -31,6 +35,10 @@ class BaseAuthProvider {
   // この認証方法だけで新規アカウントを作成できるかどうか。
   get canCreateAccount() {
     return true;
+  }
+
+  get canContinueSignup() {
+    return this.canCreateAccount;
   }
 
   /**
@@ -138,15 +146,15 @@ class BaseAuthProvider {
     // 1. Try finding by linked auth provider
     if (typeof db.findUserByAuthProvider === 'function') {
       const existingUser = await db.findUserByAuthProvider(providerName, providerUserId);
-      if (existingUser) return existingUser;
+      if (existingUser) return resolveExistingUser(existingUser, context);
     } else {
       if (identity.scid) {
         const existingUser = await db.getUserByScid(identity.scid);
-        if (existingUser) return existingUser;
+        if (existingUser) return resolveExistingUser(existingUser, context);
       }
       if (identity.externalId != null && typeof db.getUserByExternalId === 'function') {
         const existingUser = await db.getUserByExternalId(providerName, identity.externalId);
-        if (existingUser) return existingUser;
+        if (existingUser) return resolveExistingUser(existingUser, context);
       }
     }
 
@@ -161,13 +169,17 @@ class BaseAuthProvider {
 
     // 3. Resolve username for new user account
     let finalUserName = '';
+    let nameError;
+    const inviteRequired = isInviteRequired(cfg);
     const isPublicHandleProvider = providerName === 'scratch' || providerName === 'nyaitter' || providerName === 'atten';
+    const requestedName = context.payload?.name || context.payload?.username || context.name;
 
     if (isPublicHandleProvider) {
-      finalUserName = String(identity.name || identity.scid || '').trim();
+      const canRename = providerName === 'atten' && context.registrationOnly;
+      finalUserName = String((canRename && requestedName) || identity.name || identity.scid || '').trim();
     } else {
       // For email, passkey, etc., require explicit user-provided username to protect privacy
-      const providedName = String(context.payload?.name || context.payload?.username || context.name || identity.name || '').trim();
+      const providedName = String(requestedName || (!context.requireProvidedName && identity.name) || '').trim();
       const isFallbackOrEmail = !providedName
         || providedName === String(identity.externalId)
         || providedName.includes('@')
@@ -175,33 +187,44 @@ class BaseAuthProvider {
         || providedName === 'Passkey User';
 
       if (isFallbackOrEmail) {
-        const err = new Error('ユーザー名を設定してください。');
-        err.status = 400;
-        err.code = 'username_required';
-        throw err;
+        nameError = Object.assign(new Error('ユーザー名を設定してください。'), {
+          status: 400, code: 'username_required',
+        });
+      } else {
+        finalUserName = providedName;
       }
-      finalUserName = providedName;
     }
 
     const maxNameLen = cfg.limits?.userNameLength?.max || 50;
     if (finalUserName.length > maxNameLen) {
-      const err = new Error(`ユーザー名は${maxNameLen}文字以内で入力してください。`);
-      err.status = 400;
-      throw err;
+      nameError = Object.assign(new Error(`ユーザー名は${maxNameLen}文字以内で入力してください。`), { status: 400 });
+      if (inviteRequired && (!isPublicHandleProvider || providerName === 'atten')) nameError.code = 'username_required';
+    }
+    if (nameError) {
+      if (inviteRequired && nameError.code === 'username_required') {
+        try {
+          getSignupInviteHash(context);
+        } catch (error) {
+          if (isSignupInviteError(error)) error.signupNameRequired = true;
+          throw error;
+        }
+        nameError.signupNameRequired = true;
+      }
+      throw nameError;
     }
 
     // 4. Create new user
-    const newUser = await db.createUser({
+    const newUser = await createRegistrationUser(db, {
       scid: identity.scid || null,
       name: finalUserName,
       auth_provider: providerName,
       external_id: identity.externalId != null ? String(identity.externalId) : null,
       provider_domain: identity.providerDomain || null,
       external_profile: profile || null,
-    });
+    }, context, { provider: providerName, providerUserId, profile });
 
     // 5. Link initial auth provider
-    if (typeof db.linkAuthProvider === 'function') {
+    if (!isInviteRequired(context.config) && typeof db.linkAuthProvider === 'function') {
       try {
         await db.linkAuthProvider(newUser.id, providerName, providerUserId, profile || {});
       } catch (e) {

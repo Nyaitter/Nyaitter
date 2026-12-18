@@ -1095,6 +1095,13 @@ const config = {
 
 	  auth: {
 	    sessionExpiryDays: get('auth.sessionExpiryDays', 30),
+	    signupInvites: {
+	      required: envBoolean('NYAITTER_SIGNUP_INVITE_REQUIRED', get('auth.signupInvites.required', false)),
+	      expiresInSeconds: exactIntegerSetting('signup invite TTL in seconds',
+	        ['NYAITTER_SIGNUP_INVITE_TTL_SECONDS'], ['auth.signupInvites.expiresInSeconds'], 604800, 60),
+	      verifiedLimit: exactIntegerSetting('verified user signup invites per 24 hours',
+	        ['NYAITTER_SIGNUP_INVITE_VERIFIED_LIMIT'], ['auth.signupInvites.verifiedLimit'], 3, 1),
+	    },
 	    verificationCodeExpiryMinutes: get('auth.verificationCodeExpiryMinutes', 15),
 	    botTokenPrefix: get('auth.botTokenPrefix', 'bot_'),
 	    sessionTokenBytes: get('auth.sessionTokenBytes', 32),
