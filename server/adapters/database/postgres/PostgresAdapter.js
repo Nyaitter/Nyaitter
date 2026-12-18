@@ -12349,6 +12349,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async createNotification(notificationData) {
+		return this._createNotificationWithClient(this.pool, notificationData);
+	}
+
+	// 通知を1件作る。queryable が pool なら従来どおりの単発書き込み、
+	// トランザクション中の client ならそのトランザクション内で書く。
+	async _createNotificationWithClient(queryable, notificationData) {
 		const target = normalizeTarget(notificationData.target, {
 			postId: notificationData.postId,
 			open: notificationData.open,
@@ -12382,7 +12388,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		// いいね通知は同じポストへの既存の行に集約する。
 		if (!hasExplicitId && type === 'like' && postId != null && fromUserId != null) {
-			const { rows: existingRows } = await this.pool.query(
+			const { rows: existingRows } = await queryable.query(
 				`SELECT * FROM notifications
 				 WHERE user_id = $1 AND type = 'like' AND post_id = $2
 				 ORDER BY created_at DESC, id DESC
@@ -12400,7 +12406,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					previousCount,
 					fromUserId,
 				);
-				const { rows } = await this.pool.query(
+				const { rows } = await queryable.query(
 					`UPDATE notifications
 					 SET from_user_id = $2, actors = $3::jsonb, actor_count = $4,
 					     read = false, clicked = false, created_at = $5
@@ -12449,10 +12455,39 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(Number(notificationData.id));
 		}
 
-		const { rows } = await this.pool.query(insertQuery, values);
+		const { rows } = await queryable.query(insertQuery, values);
 		const row = rows[0];
 		if (!row) return null;
 		return mapRow(row);
+	}
+
+	// 通知をまとめて1トランザクションで作る。件ごとの失敗はその件だけを
+	// 落とし、残りは作る。like の集約も同一トランザクション内で行う。
+	// 対応しないアダプタではサービス側が従来の1件ずつの作成に後退する。
+	async createNotifications(notificationDataList) {
+		const items = Array.isArray(notificationDataList) ? notificationDataList : [];
+		if (items.length === 0) return [];
+		return this._withTransaction(async (client) => {
+			const results = [];
+			for (let index = 0; index < items.length; index += 1) {
+				const savepoint = `r102_n${index}`;
+				await client.query(`SAVEPOINT ${savepoint}`);
+				try {
+					results.push(await this._createNotificationWithClient(client, items[index]));
+				} catch (error) {
+					try {
+						await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+						await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+					} catch (_) {
+						throw error;
+					}
+					results.push(null);
+					continue;
+				}
+				await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+			}
+			return results;
+		});
 	}
 
 	async getNotifications(userId, limit = 50, offset = 0, filters = {}) {

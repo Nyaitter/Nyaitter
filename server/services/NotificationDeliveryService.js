@@ -241,17 +241,37 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 		}
 	}
 
-	const created = await mapWithConcurrency(items, concurrency, async (notificationData, index) => {
-		if (!pending.has(index)) return null;
-		const recipientId = normalizeUserId(notificationData?.userId);
+	let created;
+	if (typeof db?.createNotifications === 'function') {
+		const pendingIndexes = [...pending.keys()];
+		const pendingItems = pendingIndexes.map((index) => items[index]);
+		let batchResults = null;
 		try {
-			const notification = await db.createNotification(notificationData);
-			return { recipientId, notification };
+			batchResults = await db.createNotifications(pendingItems);
 		} catch (error) {
-			console.warn('[notifications] notification creation failed:', error.message);
-			return null;
+			console.warn('[notifications] notification batch creation failed:', error.message);
 		}
-	});
+		const byIndex = new Map();
+		pendingIndexes.forEach((index, position) => {
+			const notification = Array.isArray(batchResults) ? batchResults[position] : null;
+			byIndex.set(index, notification
+				? { recipientId: normalizeUserId(items[index]?.userId), notification }
+				: null);
+		});
+		created = items.map((_, index) => (pending.has(index) ? (byIndex.get(index) || null) : null));
+	} else {
+		created = await mapWithConcurrency(items, concurrency, async (notificationData, index) => {
+			if (!pending.has(index)) return null;
+			const recipientId = normalizeUserId(notificationData?.userId);
+			try {
+				const notification = await db.createNotification(notificationData);
+				return { recipientId, notification };
+			} catch (error) {
+				console.warn('[notifications] notification creation failed:', error.message);
+				return null;
+			}
+		});
+	}
 
 	await publishNotifications(db, created.filter(Boolean), { fromUsers, targetPosts });
 	return created.map((entry) => entry?.notification || null);

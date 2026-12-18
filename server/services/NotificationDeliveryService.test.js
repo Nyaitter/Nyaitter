@@ -294,3 +294,47 @@ test('normal client notification can retry after a preflight read fails before P
   assert.deepEqual(await send(), { status: 200, body: { success: true, notification: null } });
   assert.equal(await count(), 1);
 });
+
+test('一括作成に対応するアダプタでは作成フェーズを1回の呼び出しにまとめる', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  const calls = [];
+  const db = {
+    async getUsersBlockListsByIds(ids) { return ids.map(id => ({ id })); },
+    async getUserById(id) { return { id }; },
+    async findMuterIds() { return []; },
+    async createNotifications(list) {
+      calls.push(list.map((item) => item.userId));
+      return list.map((item, i) => (i === 1 ? null : { ...item, id: 100 + i }));
+    },
+    async createNotification(item) { throw new Error('must not fall back to single creates'); },
+  };
+  const batch = [
+    mentionTo(2011, 2012),
+    mentionTo(2011, 2013),
+    mentionTo(2011, 2014),
+  ];
+  const created = await createNotificationsIfAllowed(db, batch, { bypassBlockCheck: true });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], [2012, 2013, 2014]);
+  assert.equal(created[0]?.id, 100);
+  assert.equal(created[1], null);
+  assert.equal(created[2]?.id, 102);
+
+  // 抑制済みの件はバッチ呼び出しへ渡さない。
+  calls.length = 0;
+  assert.deepEqual(await createNotificationsIfAllowed(db, [batch[0], mentionTo(2011, 2015)], { bypassBlockCheck: true }),
+    [null, { ...mentionTo(2011, 2015), id: 100 }]);
+  assert.deepEqual(calls, [[2015]]);
+});
+
+test('一括作成の呼び出し自体が失敗しても1件ずつの再書き込みはしない', async (t) => {
+  t.mock.method(console, 'warn', () => {});
+  let batchCalls = 0;
+  const db = {
+    async createNotifications() { batchCalls += 1; throw new Error('batch unavailable'); },
+    async createNotification(item) { throw new Error('must not retry single creates'); },
+  };
+  const batch = [mentionTo(2021, 2022), mentionTo(2021, 2023)];
+  assert.deepEqual(await createNotificationsIfAllowed(db, batch, { bypassBlockCheck: true }), [null, null]);
+  assert.equal(batchCalls, 1);
+});
