@@ -4457,14 +4457,24 @@ class PostgresAdapter extends DatabaseAdapter {
 		const vs = values.length;
 		const parts = [];
 		if (flags.block) {
-			parts.push(`(${a}user_id = $${v} OR (NOT EXISTS (
-				SELECT 1 FROM users viewer_user WHERE viewer_user.id = $${v}
-				  AND (viewer_user."block" @> jsonb_build_array(${a}user_id)
-				    OR viewer_user."block" @> jsonb_build_array(${a}user_id::text))
-			) AND NOT EXISTS (
-				SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
-				  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
-			)))`);
+			if (Array.isArray(flags.viewerBlockIds)) {
+				values.push([...flags.viewerBlockIds]);
+				const vb = values.length;
+				parts.push(`(${a}user_id = $${v} OR (NOT (${a}user_id = ANY($${vb}::int[]))
+					AND NOT EXISTS (
+						SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+						  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+					)))`);
+			} else {
+				parts.push(`(${a}user_id = $${v} OR (NOT EXISTS (
+					SELECT 1 FROM users viewer_user WHERE viewer_user.id = $${v}
+					  AND (viewer_user."block" @> jsonb_build_array(${a}user_id)
+						OR viewer_user."block" @> jsonb_build_array(${a}user_id::text))
+				) AND NOT EXISTS (
+					SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+					  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+				)))`);
+			}
 		}
 		if (flags.locked) {
 			parts.push(`(${a}group_id IS NOT NULL OR ${a}user_id = $${v}
@@ -6699,6 +6709,20 @@ class PostgresAdapter extends DatabaseAdapter {
 	// タイムライン候補の段階で除く著者（閲覧者がブロック／ミュートした相手）。
 	// 下流の可視性判定でも必ず落ちるため、候補から除いても表示は変わらない。
 	// getRecommendedPostIds と同じく 300 件で有界化し、60 秒キャッシュする。
+	// 閲覧者のブロック一覧を1回だけ取る。返信一覧の閲覧者除外は
+	// 一覧を ANY() 引数で渡し、走査行ごとの jsonb 包含判定を避ける。
+	async _getViewerBlockIds(validViewerId) {
+		if (validViewerId == null) return null;
+		if (!this._viewerBlockIdsCache) this._viewerBlockIdsCache = new Map();
+		const cached = this._viewerBlockIdsCache.get(validViewerId);
+		if (cached && cached.expiresAt > Date.now()) return cached.ids;
+		const viewer = await this.getUserById(validViewerId).catch(() => null);
+		const ids = Array.isArray(viewer?.block) ? [...viewer.block] : [];
+		if (this._viewerBlockIdsCache.size >= 2000) this._viewerBlockIdsCache.clear();
+		this._viewerBlockIdsCache.set(validViewerId, { ids, expiresAt: Date.now() + 60000 });
+		return ids;
+	}
+
 	async _getTimelineExcludedAuthorIds(validViewerId) {
 		if (validViewerId == null) return new Set();
 		if (!this._blockCache) this._blockCache = new Map();
@@ -9087,6 +9111,13 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async getReplyPostIds(parentPostId, limit = 50, offset = 0, options = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+		const parsedViewerId = Number(options?.viewerId);
+		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		const viewerBlockIds = await this._getViewerBlockIds(validViewerId);
+		const viewerFlags = {
+			block: true, locked: true, scheduled: true, groupMember: true, muted: true,
+			...(viewerBlockIds != null ? { viewerBlockIds } : {}),
+		};
 		if (options?.order === 'related') {
 			// 関連順は、対象ポストとの共通タグ・ジャンルによる関係性と平均関与ユーザー数のバランスで並べる。
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -9108,7 +9139,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 共通分が無い場合は関与数の合計の降順と一致する。
 				const values = [parentId];
 				const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
-					{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+					viewerFlags);
 				({ rows } = await this.pool.query(
 					`SELECT p.id, p.created_at FROM posts p WHERE p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 					 ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
@@ -9130,7 +9161,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					batchStep = Math.min(8192, batchStep * 2);
 					const values = [parentId, batchSize];
 					const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
-						{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+						viewerFlags);
 					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
 					let cursorSql = '';
 					if (cursor) {
@@ -9194,7 +9225,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				// 絞り切れない場合は全返信を採点する。
 				const values = [parentId];
 				const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
-					{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+					viewerFlags);
 				const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
 				values.push(normalizedLimit + 1, normalizedOffset);
 				({ rows } = await this.pool.query(
@@ -9218,7 +9249,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
 			const values = [Number(parentPostId)];
 			const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
-				{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+				viewerFlags);
 			const { rows } = await this.pool.query(
 				`SELECT id, created_at FROM posts WHERE reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 				 ORDER BY (COALESCE(impression_view_count, 0) + COALESCE(impression_reaction_count, 0) + COALESCE(impression_detail_count, 0)) DESC,
@@ -9242,7 +9273,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (decodedCursor) {
 		const values = [Number(parentPostId), decodedCursor.createdAt, decodedCursor.id];
 		const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
-			{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+			viewerFlags);
 		const { rows } = await this.pool.query(
 			`SELECT id, created_at FROM posts
 			 WHERE reply_to = $1 AND (created_at, id) < ($2, $3)${viewerClause ? ' AND ' + viewerClause : ''}
@@ -9265,7 +9296,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	const normalizedOffset = Math.max(0, Number(offset) || 0);
 	const values = [Number(parentPostId)];
 	const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
-		{ block: true, locked: true, scheduled: true, groupMember: true, muted: true });
+		viewerFlags);
 	const { rows } = await this.pool.query(
 		`SELECT id, created_at FROM posts WHERE reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 		 ORDER BY created_at DESC, id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
