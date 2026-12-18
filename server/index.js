@@ -82,7 +82,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -991,6 +991,7 @@ if (hasStaticPage) {
                                     author,
                                     publicUrl,
                                     frontendUrl: getFrontendUrl(req),
+                                    oembedBaseUrl: getOembedBaseUrl(req),
                                 });
                                 res.setHeader('Content-Type', 'text/html; charset=utf-8');
                                 return res.send(html);
@@ -1030,6 +1031,7 @@ if (hasStaticPage) {
                                 group,
                                 publicUrl,
                                 frontendUrl,
+                                oembedBaseUrl: getOembedBaseUrl(req),
                                 shareUrl: `${shareBase}/groups/${encodeURIComponent(group.id)}`,
                             });
                             res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -1050,6 +1052,7 @@ if (hasStaticPage) {
                             host: result.host,
                             publicUrl,
                             frontendUrl,
+                            oembedBaseUrl: getOembedBaseUrl(req),
                             shareUrl: `${shareBase}/stages/${encodeURIComponent(result.stage.id)}`,
                         });
                         res.setHeader('Content-Type', 'text/html; charset=utf-8');

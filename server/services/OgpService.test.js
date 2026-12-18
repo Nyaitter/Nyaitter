@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isCrawler, generatePostOgpTags, generatePostHtml, renderDecoratedContentHtml } = require('./OgpService');
+const { isCrawler, generatePostOgpTags, generatePostHtml, generateGroupHtml, generateStageHtml, renderDecoratedContentHtml } = require('./OgpService');
 
 test('OGP装飾: URL中のメンション・絵文字コードでリンクが壊れない', () => {
 	const url = 'https://example.com/@123';
@@ -85,4 +85,42 @@ test('isCrawler: プレビュー取得・検索クローラーはクローラー
 	// 検索クローラーはブラウザ署名を持つUAでもクローラーとして扱う
 	assert.equal(isCrawler('Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'), true);
 	assert.equal(isCrawler('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15 (Applebot/0.1; +http://www.apple.com/go/applebot)'), true);
+});
+
+test('oEmbed の発見先だけを API に向け、共有 URL と画像はそのまま', () => {
+	const publicUrl = 'https://client.example';
+	const oembedBaseUrl = 'https://api.example/base/';
+	const cases = [
+		{
+			html: generatePostHtml({
+				post: { id: 42, attachments: ['/files/post.png'] },
+				publicUrl, oembedBaseUrl,
+			}),
+			canonical: publicUrl + '/posts/42',
+			image: publicUrl + '/files/post.png',
+		},
+		{
+			html: generateGroupHtml({
+				group: { id: 'g', header_image: '/files/group.png' },
+				shareUrl: 'https://link.example/groups/g', publicUrl, oembedBaseUrl,
+			}),
+			canonical: 'https://link.example/groups/g',
+			image: publicUrl + '/files/group.png',
+		},
+		{
+			html: generateStageHtml({
+				stage: { id: 's' }, host: { icon_data: '/files/host.png' },
+				shareUrl: 'https://link.example/stages/s', publicUrl, oembedBaseUrl,
+			}),
+			canonical: 'https://link.example/stages/s',
+			image: publicUrl + '/files/host.png',
+		},
+	];
+	for (const { html, canonical, image } of cases) {
+		const discovery = new URL(/type="application\/json\+oembed" href="([^"]+)"/.exec(html)?.[1]);
+		assert.equal(discovery.origin + discovery.pathname, 'https://api.example/base/api/oembed');
+		assert.equal(discovery.searchParams.get('url'), canonical);
+		assert.ok(html.includes(`property="og:url" content="${canonical}"`));
+		assert.ok(html.includes(`property="og:image" content="${image}"`));
+	}
 });

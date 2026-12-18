@@ -21,7 +21,7 @@ const {
 const {
 	validateAttachmentReferences,
 } = require('../utils/attachments');
-const { getPublicUrl, getFrontendUrl, isShareRequest } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
@@ -1897,7 +1897,10 @@ router.get({
 				const author = await db.getUserById(post.userId ?? post.user_id);
 				const publicUrl = getPublicUrl(req);
 				const frontendUrl = getFrontendUrl(req);
-				const html = generatePostHtml({ post, author, publicUrl, frontendUrl });
+				const html = generatePostHtml({
+					post, author, publicUrl, frontendUrl,
+					oembedBaseUrl: getOembedBaseUrl(req),
+				});
 				res.setHeader('Content-Type', 'text/html; charset=utf-8');
 				return res.send(html);
 			} else if (req.accepts(['html', 'json']) === 'html') {

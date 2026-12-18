@@ -20,11 +20,12 @@ async function listen(app, t) {
 }
 
 test('共有リンクはゲート転送後でも公開投稿を埋め込み、API は JSON のまま', async t => {
-  const saved = { sharePort: config.sharePort, restartGate: config.restartGate, frontendUrl: config.frontendUrl };
-  const oldPrefix = config.server.apiEndpoint;
-  t.after(() => { Object.assign(config, saved); config.server.apiEndpoint = oldPrefix; });
-  config.server.apiEndpoint = '/';
+  const { server, client, frontendUrl, sharePort, shareUrl, restartGate } = config;
+  const saved = { server, client, frontendUrl, sharePort, shareUrl, restartGate };
+  config.server = { ...config.server, apiEndpoint: '/' };
+  config.client = { ...config.client, publicUrl: 'https://client.example' };
   config.frontendUrl = 'https://client.example';
+  t.after(() => Object.assign(config, saved));
 
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'Alice' });
@@ -46,6 +47,8 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
   t.after(() => gate.close());
   const ingress = gate.states[0].server.address().port;
   config.sharePort = ingress;
+  config.server.publicUrl = 'http://127.0.0.1:' + api;
+  config.shareUrl = 'http://127.0.0.1:' + ingress;
   config.restartGate = { enabled: true, shareInternalPort: share };
   assert.equal(getShareListenPort(), share);
   assert.equal(isShareRequest({socket: {localPort: ingress}}), false);
@@ -61,7 +64,24 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
   assert.match(preview.headers.get('content-type'), /^text\/html/);
   const html = await preview.text();
   assert.match(html, /property="og:description" content="public fixture"/);
-  assert.match(html, /application\/json\+oembed/);
+  const discovery = /type="application\/json\+oembed" href="([^"]+)"/;
+  const discoveryUrl = new URL(discovery.exec(html)?.[1]);
+  assert.equal(discoveryUrl.origin, config.server.publicUrl);
+  assert.equal(discoveryUrl.pathname, '/api/oembed');
+  assert.equal(discoveryUrl.searchParams.get('url'), config.client.publicUrl + postPath);
+  const metadata = await fetch(discoveryUrl, { headers: { connection: 'close' } });
+  assert.equal(metadata.status, 200);
+  const embed = await metadata.json();
+  assert.equal(embed.version, '1.0');
+  assert.equal(embed.provider_url, config.client.publicUrl);
+
+  // 設定に有効な API 公開 URL がない場合は、同じ共有経路から取得できる。
+  config.server.publicUrl = 'unconfigured';
+  const viaShare = await read(ingress, postPath, bot, '*/*');
+  const viaShareUrl = new URL(discovery.exec(await viaShare.text())?.[1]);
+  assert.equal(viaShareUrl.origin, config.shareUrl);
+  const viaShareMetadata = await fetch(viaShareUrl, { headers: { connection: 'close' } });
+  assert.deepEqual(await viaShareMetadata.json(), embed);
 
   const browser = await read(ingress, postPath, 'Mozilla/5.0', 'text/html');
   assert.equal(browser.status, 302);
@@ -73,9 +93,6 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
     assert.match(res.headers.get('content-type'), /^application\/json/);
     assert.equal((await res.json()).post.id, post.id);
   }
-  const metadata = await read(ingress, '/api/oembed?url=' + encodeURIComponent('https://link.example' + postPath), bot, '*/*');
-  assert.equal(metadata.status, 200);
-  assert.equal((await metadata.json()).version, '1.0');
   for (const ua of [bot, 'Mozilla/5.0']) {
     const denied = await read(ingress, '/posts/' + privatePost.id, ua, 'text/html');
     assert.equal(denied.status, 404);

@@ -92,14 +92,22 @@ function getPublicUrl(req = null) {
   return `http://localhost:${port}`;
 }
 
-function getApiPublicUrl(req = null) {
-  const configured = normalizePublicUrl(
+function getConfiguredApiPublicUrl() {
+  return normalizePublicUrl(
     config.server?.publicUrl ||
     process.env.NYAITTER_API_PUBLIC_URL ||
     process.env.NYAITTER_API_URL
   );
-  if (configured) return configured;
-  return getPublicUrl(req);
+}
+
+function getApiPublicUrl(req = null) {
+  return getConfiguredApiPublicUrl() || getPublicUrl(req);
+}
+
+// 共有用のリスナーにも /api/oembed があるので、API の公開 URL が
+// 未設定のときはフロントエンドではなく共有 URL にディスカバリを向ける。
+function getOembedBaseUrl(req = null) {
+  return getConfiguredApiPublicUrl() || getShareUrl(req);
 }
 
 function attachmentFileUrl(fileId, base) {
@@ -219,6 +227,7 @@ module.exports = {
   getPublicUrl,
   getRequestProtocol,
   getApiPublicUrl,
+  getOembedBaseUrl,
   attachmentFileUrl,
   getFrontendUrl,
   getShareUrl,
