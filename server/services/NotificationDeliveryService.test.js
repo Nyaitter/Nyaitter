@@ -129,3 +129,168 @@ test('一括通知を再送しても抑制窓の期限は延びない', async (t
   now += 1;
   assert.deepEqual(await send(), [value]);
 });
+
+const mentionTo = (sender, recipient, postId = 1) => ({
+  userId: recipient, type: 'mention', fromUserId: sender, target: { kind: 'post', id: postId },
+});
+
+function fixture() {
+  const records = [];
+  const db = {
+    async getUsersBlockListsByIds(ids) { return ids.map(id => ({ id })); },
+    async getUserById(id) { return { id }; },
+    async findMuterIds() { return []; },
+    async createNotification(item) { records.push(item); return item; },
+  };
+  return { db, records };
+}
+
+test('preflight exception allows later retry but suppresses concurrent duplicates', async () => {
+  const { db, records } = fixture();
+  const item = mentionTo(1011, 1012);
+  const pending = Promise.withResolvers();
+  db.getUserById = () => pending.promise;
+  const first = createNotificationIfAllowed(db, item);
+  const failed = assert.rejects(first, /profile temporarily unavailable/);
+  assert.equal(await createNotificationIfAllowed(db, item), null);
+  pending.reject(new Error('profile temporarily unavailable'));
+  await failed;
+  assert.deepEqual(records, []);
+
+  db.getUserById = async id => ({ id });
+  assert.deepEqual(await Promise.all([
+    createNotificationIfAllowed(db, item), createNotificationIfAllowed(db, item),
+  ]), [item, null]);
+  assert.deepEqual(records, [item]);
+});
+
+test('batch preflight exception releases unwritten claims, not prior claims or resolved denials', async () => {
+  const { db, records } = fixture();
+  const old = mentionTo(1021, 1022);
+  const first = mentionTo(1021, 1023);
+  const blocked = mentionTo(1021, 1024);
+  const last = mentionTo(1025, 1026);
+  let unavailable = true;
+  db.getUsersBlockListsByIds = async ids => ids.map(id => ({ id, block: unavailable && id === 1024 ? [1021] : [] }));
+  db.getUserById = async id => {
+    if (unavailable && id === 1025) throw new Error('second sender temporarily unavailable');
+    return { id };
+  };
+  assert.equal(await createNotificationIfAllowed(db, old), old);
+  const batch = [old, first, blocked, last, first];
+  await assert.rejects(createNotificationsIfAllowed(db, batch), /second sender temporarily unavailable/);
+  assert.deepEqual(records, [old]);
+
+  unavailable = false;
+  assert.deepEqual(await createNotificationsIfAllowed(db, batch), [null, first, null, last, null]);
+  assert.deepEqual(records, [old, first, last]);
+});
+
+test('a failed old preflight cannot release a newer reservation for its key', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const batchFirst of [false, true]) {
+    const { db, records } = fixture();
+    const item = mentionTo(1031, 1032, batchFirst ? 2 : 1);
+    const pending = Promise.withResolvers();
+    db.getUserById = () => pending.promise;
+    const first = batchFirst
+      ? createNotificationsIfAllowed(db, [item])
+      : createNotificationIfAllowed(db, item);
+    const failed = assert.rejects(first, /late preflight failure/);
+    now += 10 * 60 * 1000;
+    db.getUserById = async id => ({ id });
+    assert.equal(await createNotificationIfAllowed(db, item), item);
+    pending.reject(new Error('late preflight failure'));
+    await failed;
+    assert.deepEqual(await createNotificationsIfAllowed(db, [item]), [null]);
+    assert.deepEqual(records, [item]);
+  }
+});
+
+test('storage response loss does not release suppression or attempt a second write', async t => {
+  t.mock.method(console, 'warn', () => {});
+  for (const batchFirst of [false, true]) {
+    const { db, records } = fixture();
+    const item = mentionTo(1041, 1042, batchFirst ? 2 : 1);
+    db.createNotification = async value => {
+      records.push(value);
+      throw new Error('storage reply lost');
+    };
+    if (batchFirst) {
+      assert.deepEqual(await createNotificationsIfAllowed(db, [item]), [null]);
+    } else {
+      await assert.rejects(createNotificationIfAllowed(db, item), /storage reply lost/);
+    }
+    assert.deepEqual(await createNotificationsIfAllowed(db, [item]), [null]);
+    assert.equal(await createNotificationIfAllowed(db, item), null);
+    assert.deepEqual(records, [item]);
+  }
+});
+
+test('normal client notification can retry after a preflight read fails before PostgreSQL write', {
+  skip: !Number(process.env.NYAITTER_TEST_PG_PORT),
+}, async t => {
+  const express = require('express');
+  const { Client } = require('pg');
+  const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
+  const SessionManager = require('./auth/SessionManager');
+  const router = require('../routes/notifications');
+
+  const pg = new Client({ host: '127.0.0.1', port: Number(process.env.NYAITTER_TEST_PG_PORT), user: 'test', database: 'postgres' });
+  await pg.connect();
+  t.after(() => pg.end());
+  await pg.query(`CREATE TEMP TABLE notifications (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, user_id integer NOT NULL,
+    type text NOT NULL, from_user_id integer, post_id integer, target jsonb, message text,
+    read boolean, clicked boolean, created_at timestamptz, actors jsonb, actor_count integer
+  )`);
+  const persistence = new PostgresAdapter();
+  persistence.pool = pg;
+  const db = new InMemoryAdapter();
+  db.createNotification = persistence.createNotification.bind(persistence);
+  const sender = await db.createUser({ name: 'DM host' });
+  const invited = await db.createUser({ name: 'Pending invitee' });
+  const dm = await db.createGroupDm({ hostId: sender.id, member: [sender.id, invited.id], accepted: [sender.id] });
+  const { token } = await new SessionManager({ dbAdapter: db }).createSession(sender.id, {});
+
+  let unavailable = true;
+  for (const method of ['getUsersBlockListsByIds', 'getUsersByIds', 'getUserById']) {
+    const load = db[method]?.bind(db);
+    if (!load) continue;
+    db[method] = async (ids, ...rest) => {
+      if (unavailable && (Array.isArray(ids) ? ids.includes(invited.id) : ids === invited.id)) {
+        throw new Error('test preflight read failed before store');
+      }
+      return load(ids, ...rest);
+    };
+  }
+  const app = express();
+  app.use(express.json());
+  app.locals.dbAdapter = db;
+  app.use('/notifications', router);
+  const server = await new Promise(resolve => {
+    const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.mock.method(console, 'error', () => {});
+  const send = async () => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/notifications`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ recipient_id: invited.id, type: 'dm_invite', target: { kind: 'dm', id: dm.id } }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const count = async () => (await pg.query('SELECT count(*)::integer AS n FROM notifications')).rows[0].n;
+  assert.deepEqual(await send(), { status: 500, body: { error: '通知の作成に失敗しました' } });
+  assert.equal(await count(), 0);
+
+  unavailable = false;
+  const response = await send();
+  assert.equal(response.status, 200);
+  assert.equal(response.body.notification?.type, 'dm_invite');
+  assert.equal(await count(), 1);
+  assert.deepEqual(await send(), { status: 200, body: { success: true, notification: null } });
+  assert.equal(await count(), 1);
+});
