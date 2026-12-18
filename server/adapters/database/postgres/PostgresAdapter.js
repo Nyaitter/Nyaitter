@@ -8751,7 +8751,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 	}
 
-	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, _viewerId = null, options = {}) {
+	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
 		const q = String(query || '').trim();
 		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
@@ -8770,7 +8770,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				: null;
 			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
 			return this._searchSimplePostIds(q, {
-				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier,
+				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
 			});
 		}
 
@@ -8793,6 +8793,9 @@ class PostgresAdapter extends DatabaseAdapter {
 				values.push(normalizedOffset);
 				offsetSql = ` OFFSET $${values.length}`;
 			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) clauses.push(viewerClause);
 			return {
 				sql: `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
@@ -8823,11 +8826,12 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 30秒だけ保持して繰り返しの検索で引き直さない。
 	async _searchSimplePostIds(q, options) {
 		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
-		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier } = options;
+		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId } = options;
 		const key = [
 			q, normalizedLimit, normalizedOffset, normalizedBeforeId ?? '',
 			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
 			cursorTier ?? '',
+			viewerId ?? '',
 		].join('\n');
 		const cached = this._simpleSearchCache.get(key);
 		if (cached && cached.expiresAt > Date.now()) {
@@ -8847,7 +8851,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier }) {
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
@@ -8894,11 +8898,23 @@ class PostgresAdapter extends DatabaseAdapter {
 				candidateValues.push(...values.slice(1));
 				if (decodedCursor) candidateClauses.push(`(created_at, id) < ($${queryIdx + 1}, $${queryIdx + 2})`);
 				else if (normalizedBeforeId != null) candidateClauses.push(`id < $${queryIdx + 1}`);
+				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
+				const candidateOffsetIdx = candidateValues.length;
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
 				candidate = {
 					mode: substring ? 'substring' : 'spaced',
-					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateValues.length - (offsetSql ? 1 : 0)}${offsetSql ? ` OFFSET $${candidateValues.length}` : ''}`,
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 				};
+			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) {
+				clauses.push(viewerClause);
+				orderedClauses.push(viewerClause);
+				orderedValues.push(...values.slice(values.length - 3));
 			}
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
@@ -8951,6 +8967,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				orderedWhere.push(`id < $${values.length}`);
 			}
 			values.push(need);
+			const limitIdx = values.length;
 			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
 			// 候補確認プラン。段の語が全て対象の場合だけ候補条件を足す。
 			// 候補は段の語の部分文字列か、trigram を作れない語では文字間に 0 を
@@ -8984,16 +9001,27 @@ class PostgresAdapter extends DatabaseAdapter {
 				} else if (!decodedCursor && normalizedBeforeId != null) {
 					candidateWhere.push(`id < $${patternCount + wordCount + 1}`);
 				}
+				const candidateLimitIdx = candidateValues.length;
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
 				candidate = {
 					mode: useSpaced ? 'spaced' : 'substring',
-					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateValues.length}`,
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
 					values: candidateValues,
 				};
 			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) {
+				where.push(viewerClause);
+				orderedWhere.push(viewerClause);
+				orderedValues.push(...values.slice(values.length - 3));
+			}
 			const rows = await this._runSimpleSearchQuery(
-				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				values,
-				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${values.length}`,
+				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				orderedValues,
 				candidate,
 				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(need)}`,
