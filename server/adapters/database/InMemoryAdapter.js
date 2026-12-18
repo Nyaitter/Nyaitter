@@ -518,7 +518,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 					}))
 				)),
 				polls: [...new Map([...this.polls.values()].map((poll) => [String(poll.id), poll])).values()],
-				poll_votes: [...new Map([...this.pollVotes.values()].map((vote) => [String(vote.id), vote])).values()],
+				// poll_votes は投票ごとの一覧から集める。差し替え済みの古い行は含めない。
+				poll_votes: [...new Map([...this.pollVoteIdsByPoll.values()]
+					.flatMap((ids) => [...ids])
+					.map((id) => this.pollVotes.get(id))
+					.filter(Boolean)
+					.map((vote) => [String(vote.id), vote])).values()],
 				authorized_apps: [...this.authorizedApps.values()],
 		};
 		return createSnapshot('memory', rows);
@@ -7823,7 +7828,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const v = this.pollVotes.get(vId);
 			if (v && String(v.user_id) === String(uId)) {
 				voteIds.delete(vId);
+				// 同じ投票行は数値キーと文字列キーの両方で入っている。
 				this.pollVotes.delete(vId);
+				this.pollVotes.delete(String(vId));
+				const numericVoteId = Number(vId);
+				if (Number.isSafeInteger(numericVoteId)) this.pollVotes.delete(numericVoteId);
 			}
 		}
 

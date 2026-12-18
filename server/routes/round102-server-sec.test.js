@@ -1,7 +1,7 @@
 'use strict';
 
 // 第102ラウンド（サーバー認可・正確性）の回帰テスト。InMemory + 実ルーター。
-// 201: ブロック成立後のグループ招待の受諾。
+// 201: ブロック成立後のグループ招待の受諾。209: 投票差し替え時の旧投票行の残存。
 // 206・210 は先送りのためコード変更なし（報告書参照）。
 
 const assert = require('node:assert/strict');
@@ -148,4 +148,84 @@ test('201: ブロックがなければ受諾でき、すでに参加済みなら
   blockUser(db, users.owner.id, users.y.id);
   const accept2 = await call(base, 'POST', `/groups/invites/${invite2.body.invite.id}/respond`, tokens.y, { decision: 'accept' });
   assert.equal(accept2.status, 200, JSON.stringify(accept2.body));
+});
+
+test('209: 投票の差し替えがスナップショット往復で復活しない', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const voter = await db.createUser({ name: 'voter' });
+  const post = await db.createPost({ userId: author.id, content: 'poll post' });
+  const poll = await db.createPoll({
+    postId: post.id, userId: author.id, title: 'q', options: ['a', 'b'],
+  });
+  await db.votePoll({ pollId: poll.id, userId: voter.id, optionIds: [1] });
+  const replaced = await db.votePoll({ pollId: poll.id, userId: voter.id, optionIds: [2] });
+  assert.equal(replaced.total_votes, 1);
+  assert.deepEqual(replaced.my_votes, [2]);
+
+  const snap = await db.exportDataSnapshot();
+  const snapVotes = snap.tables.poll_votes.filter((row) => String(row.user_id) === String(voter.id));
+  assert.equal(snapVotes.length, 1);
+  assert.equal(snapVotes[0].option_id, 2);
+
+  const restored = new InMemoryAdapter();
+  await restored.importDataSnapshot(snap, { replace: true });
+  const after = await restored.getPollById(poll.id, voter.id);
+  assert.equal(after.total_votes, 1);
+  assert.deepEqual(after.my_votes, [2]);
+});
+
+test('209: 復元後の差し替えも旧投票を残さない', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const voter = await db.createUser({ name: 'voter' });
+  const post = await db.createPost({ userId: author.id, content: 'poll post' });
+  const poll = await db.createPoll({
+    postId: post.id, userId: author.id, title: 'q', options: ['a', 'b'],
+  });
+  await db.votePoll({ pollId: poll.id, userId: voter.id, optionIds: [1] });
+  const snap = await db.exportDataSnapshot();
+
+  const restored = new InMemoryAdapter();
+  await restored.importDataSnapshot(snap, { replace: true });
+  const replaced = await restored.votePoll({ pollId: poll.id, userId: voter.id, optionIds: [2] });
+  assert.equal(replaced.total_votes, 1);
+  assert.deepEqual(replaced.my_votes, [2]);
+
+  const snap2 = await restored.exportDataSnapshot();
+  const snapVotes = snap2.tables.poll_votes.filter((row) => String(row.user_id) === String(voter.id));
+  assert.equal(snapVotes.length, 1);
+  assert.equal(snapVotes[0].option_id, 2);
+
+  const restored2 = new InMemoryAdapter();
+  await restored2.importDataSnapshot(snap2, { replace: true });
+  const after = await restored2.getPollById(poll.id, voter.id);
+  assert.equal(after.total_votes, 1);
+  assert.deepEqual(after.my_votes, [2]);
+});
+
+test('209: スナップショットは一覧にない古い投票行を含まない', async () => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const voter = await db.createUser({ name: 'voter' });
+  const post = await db.createPost({ userId: author.id, content: 'poll post' });
+  const poll = await db.createPoll({
+    postId: post.id, userId: author.id, title: 'q', options: ['a', 'b'],
+  });
+  await db.votePoll({ pollId: poll.id, userId: voter.id, optionIds: [2] });
+  // 修正前に残った古い行を模して、一覧に載せず投票表だけに置く。
+  const orphanId = 999999999999;
+  const orphan = {
+    id: orphanId, poll_id: String(poll.id), user_id: String(voter.id),
+    option_id: 1, other_text: null, created_at: new Date().toISOString(),
+  };
+  db.pollVotes.set(orphanId, orphan);
+  db.pollVotes.set(String(orphanId), orphan);
+
+  const live = await db.getPollById(poll.id, voter.id);
+  assert.equal(live.total_votes, 1);
+  const snap = await db.exportDataSnapshot();
+  const snapVotes = snap.tables.poll_votes.filter((row) => String(row.user_id) === String(voter.id));
+  assert.equal(snapVotes.length, 1);
+  assert.equal(snapVotes[0].option_id, 2);
 });
