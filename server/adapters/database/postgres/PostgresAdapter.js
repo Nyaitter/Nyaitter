@@ -6920,6 +6920,7 @@ class PostgresAdapter extends DatabaseAdapter {
 									  AND (created_at, id) > ($${extraCutoffIdx}, $${extraCutoffIdx + 1})
 									ORDER BY created_at DESC, id DESC LIMIT ${maxExtra} OFFSET ${perAuthor}
 								) p ON TRUE
+								ORDER BY p.created_at DESC, p.id DESC LIMIT ${pageLimit}
 							)
 							${outerFromTopIds}`,
 							extraValues,
