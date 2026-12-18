@@ -597,18 +597,26 @@ async function attachGroupBadgesToUsers(db, users) {
 	}
 
 	if (missingIds.length > 0) {
-		let fetchedMap = new Map();
+		let fetchedMap = null;
+		let authoritativeBatch = false;
 		if (typeof db.getUsersGroupBadgesBatch === 'function') {
 			try {
-				fetchedMap = await db.getUsersGroupBadgesBatch(missingIds);
+				const result = await db.getUsersGroupBadgesBatch(missingIds);
+				const prototype = result && typeof result === 'object' ? Object.getPrototypeOf(result) : undefined;
+				if (result instanceof Map || prototype === Object.prototype || prototype === null) {
+					fetchedMap = result;
+					authoritativeBatch = true;
+				}
 			} catch (_) {
-				// 一括取得に失敗したら空のまま進む。
+				// 未確認の空結果を保存しない。
 			}
 		} else if (typeof db.getUserGroups === 'function') {
+			fetchedMap = new Map();
 			await Promise.all(missingIds.map(async (uid) => {
 				try {
 					const groups = await db.getUserGroups(uid, { status: 'active', limit: 100 });
-					const badges = (groups || [])
+					if (!Array.isArray(groups)) return;
+					const badges = groups
 						.filter(isBadgeGroup)
 						.map((g) => ({
 							id: String(g.id),
@@ -618,16 +626,19 @@ async function attachGroupBadgesToUsers(db, users) {
 						}));
 					fetchedMap.set(uid, badges);
 				} catch (_) {
-					// 1ユーザー分のバッジ取得失敗は空のまま進む。
+					// 取得できた利用者だけ保存する。
 				}
 			}));
 		}
 
-		for (const uid of missingIds) {
-			const badges = (fetchedMap instanceof Map ? fetchedMap.get(uid) : fetchedMap?.[uid]) || [];
-			userGroupBadgesCache.set(uid, { badges, expiresAt: now + BADGES_CACHE_TTL_MS });
+		if (fetchedMap) {
+			for (const uid of missingIds) {
+				const badges = fetchedMap instanceof Map ? fetchedMap.get(uid) : fetchedMap[uid];
+				if (!authoritativeBatch && !badges) continue;
+				userGroupBadgesCache.set(uid, { badges: badges || [], expiresAt: now + BADGES_CACHE_TTL_MS });
+			}
+			pruneUserGroupBadgesCache(now);
 		}
-		pruneUserGroupBadgesCache(now);
 	}
 
 	// DBのユーザー行には書き込まない。所属を更新した直後に古い値が残るため。

@@ -285,3 +285,31 @@ test('種類に関係なく保存済みの装着順を保ち、重複や資格�
   assert.deepEqual(badgeFields(user, []).badges.map(b => b.id), ['reward:first_post', 'role:admin']);
   assert.deepEqual(badgeFields({ ...user, settings: {} }, groups).badges.map(b => b.id), ['role:admin', 'role:group:g1']);
 });
+
+test('ユーザー検索は一時的なバッジ取得失敗をキャッシュせず、確認済みの空はキャッシュする', async (t) => {
+  const { db } = await fixture();
+  clearUserBriefCache();
+  db.users.set(3, { id: 3, name: 'target-empty', handle_id: 'target-empty' });
+  const read = db.getUsersGroupBadgesBatch.bind(db);
+  let reads = 0;
+  db.getUsersGroupBadgesBatch = async (ids) => {
+    if (++reads === 1) throw new Error('test fetch failed');
+    return read(ids);
+  };
+  const app = require('express')();
+  app.locals.dbAdapter = db;
+  app.use('/users', require('../routes/users'));
+  const server = await new Promise(resolve => {
+    const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  for (let i = 0; i < 3; i++) {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/users/search?q=target`);
+    assert.equal(res.status, 200);
+    const { users } = await res.json();
+    const byId = new Map(users.map(u => [u.id, u.group_badges.map(b => b.name)]));
+    assert.deepEqual(byId.get(2), i === 0 ? [] : ['open-group']);
+    assert.deepEqual(byId.get(3), []);
+    assert.equal(reads, i === 0 ? 1 : 2);
+  }
+});
