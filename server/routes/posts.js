@@ -2065,6 +2065,7 @@ router.get({
 				cursorCreatedAt,
 				cursorId,
 				keyset: keysetMode,
+				viewerId: currentUserId,
 			}),
 		});
 		const posts = await serializePostsBatch(

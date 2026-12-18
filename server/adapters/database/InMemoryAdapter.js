@@ -6762,7 +6762,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 		
-			async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
+			async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false, viewerId = null } = {}) {
 			const normalizedPostId = Number(postId);
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -6821,6 +6821,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const id = Number(post.id);
 				if (excluded.has(id)) continue;
 				if ((post.replyTo ?? post.reply_to ?? null) != null) continue;
+				if (this._isPostHiddenFromViewerForList(post, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true })) continue;
 				const repostTo = post.repostTo ?? post.repost_to ?? null;
 				if (repostTo != null && excluded.has(Number(repostTo))) continue;
 				let sharedTags = 0;

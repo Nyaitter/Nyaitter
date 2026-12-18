@@ -7990,7 +7990,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false } = {}) {
+	async getRelatedPostIds({ postId, limit = 30, offset = 0, cursor = null, keyset = false, viewerId = null } = {}) {
 		const normalizedPostId = Number(postId);
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const normalizedOffset = Math.max(0, Number(offset) || 0);
@@ -8068,13 +8068,15 @@ class PostgresAdapter extends DatabaseAdapter {
 					batchValues.push(cursor.bucket, cursor.createdAt, cursor.id);
 					cursorSql = ` AND (${bucketSql}, p.created_at, p.id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
 				}
+				const viewerClause = this._viewerPostExclusionSql('p', batchValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
 				const { rows: batch } = await this.pool.query(
 					`SELECT p.id, p.created_at, p.repost_to,
 						${sumSql} AS impression_sum,
 						${candidateSql} AS is_candidate,
 						CASE WHEN ${candidateSql} THEN ${batchScoreSql} ELSE 0 END AS related_score
 					FROM posts p
-					WHERE p.reply_to IS NULL AND ${bucketSql} > 0${cursorSql}
+					WHERE p.reply_to IS NULL AND ${bucketSql} > 0${viewerClause ? ` AND ${viewerClause}` : ''}${cursorSql}
 					ORDER BY ${bucketSql} DESC, p.created_at DESC, p.id DESC
 					LIMIT $${limitIdx}`,
 					batchValues,
@@ -8153,6 +8155,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 候補の保持へ持ち込まない。候補の実体化は、順序走査で
 			// 全件にタグ判定を掛ける計画へ化けないために残す。
 			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
+			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -8172,6 +8176,7 @@ class PostgresAdapter extends DatabaseAdapter {
 						AND p.genres @> ANY($5::jsonb[])
 					)
 				  )
+				  ${viewerClause ? `AND ${viewerClause}` : ''}
 			)
 			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}
 			FROM candidates c
