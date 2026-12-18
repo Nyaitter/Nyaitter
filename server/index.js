@@ -82,7 +82,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { warmUpTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -1313,9 +1313,7 @@ async function startServer() {
             });
         }
 
-        const sharePort = config.restartGate?.enabled
-            ? (config.restartGate.shareInternalPort || null)
-            : (config.sharePort ? Number(config.sharePort) : null);
+        const sharePort = getShareListenPort();
         if (sharePort && sharePort !== PORT && Number.isInteger(sharePort) && sharePort > 0) {
             shareServer = http.createServer(app);
             shareServer.once('error', (error) => {

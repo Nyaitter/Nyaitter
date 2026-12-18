@@ -147,12 +147,17 @@ function getShareUrl(req = null) {
 // 後方互換: 旧名 getPostShareUrl は共有URLの取得にそのまま使える。
 const getPostShareUrl = getShareUrl;
 
+// Express が実際に待ち受ける共有ポート。ゲート有効時、公開ポートは
+// ゲート自身が使うため、bind と要求の識別はどちらも内部ポートを使う。
+function getShareListenPort() {
+  return Number(config.restartGate?.enabled ? config.restartGate.shareInternalPort : config.sharePort) || null;
+}
+
 // 共有URL経由のリクエストかどうか。共有ポートが設定されていればポートで判定し、
 // なければ共有URLのホストとリクエストのホストが一致するかで判定する。
 function isShareRequest(req) {
-  const sharePort = Number(config.sharePort) || null;
-  if (sharePort) {
-    return Number(req?.socket?.localPort) === sharePort;
+  if (config.sharePort) {
+    return Number(req?.socket?.localPort) === getShareListenPort();
   }
   try {
     const shareHost = new URL(getShareUrl(req)).host;
@@ -218,6 +223,7 @@ module.exports = {
   getFrontendUrl,
   getShareUrl,
   getPostShareUrl,
+  getShareListenPort,
   isShareRequest,
   getUserNyaitterId,
   normalizePublicUrl,
