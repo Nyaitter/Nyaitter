@@ -13618,14 +13618,16 @@ class PostgresAdapter extends DatabaseAdapter {
 
 			// 新規投票を挿入
 			const now = new Date().toISOString();
-			for (const optId of targetOptionIds) {
-				const voteId = crypto.randomInt(100000000000, 999999999999);
-				await client.query(
-					`INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at)
-					 VALUES ($1, $2, $3, $4, $5, $6)`,
-					[voteId, poll.id, Number(uId) || uId, optId, optId === -1 ? sanitizedOtherText : null, now],
-				);
-			}
+			const voteIds = targetOptionIds.map(() => crypto.randomInt(100000000000, 999999999999));
+			await client.query(
+				`INSERT INTO poll_votes (id, poll_id, user_id, option_id, other_text, created_at)
+				 SELECT votes.id, $2::text, $3::integer, votes.option_id,
+				        CASE WHEN votes.option_id = -1 THEN $5::text ELSE NULL END,
+				        $6::timestamptz
+				 FROM unnest($1::text[], $4::integer[]) WITH ORDINALITY AS votes(id, option_id, position)
+				 ORDER BY votes.position`,
+				[voteIds, poll.id, Number(uId) || uId, targetOptionIds, sanitizedOtherText, now],
+			);
 
 			const aggregates = await this._fetchPollAggregates([poll], uId, client);
 			return this._formatPollWithAggregates(poll, aggregates.get(String(poll.id)));
