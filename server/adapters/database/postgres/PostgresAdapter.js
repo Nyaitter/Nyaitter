@@ -12545,6 +12545,14 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { success: true };
 	}
 
+	async markNotificationAsReadAndClicked(notificationId) {
+		await this.pool.query(
+			`UPDATE notifications SET read = true, clicked = true
+			 WHERE id = $1 AND (read IS NOT TRUE OR clicked IS NOT TRUE)`,
+			[Number(notificationId)],
+		);
+	}
+
 	async getNotificationById(notificationId) {
 		const { rows } = await this.pool.query(
 			'SELECT * FROM notifications WHERE id = $1',

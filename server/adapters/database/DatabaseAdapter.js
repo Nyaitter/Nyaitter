@@ -879,6 +879,13 @@ class DatabaseAdapter {
 	}
 
 	
+	async markNotificationAsReadAndClicked(notificationId) {
+		await Promise.all([
+			this.markNotificationAsRead(notificationId),
+			this.markNotificationAsClicked(notificationId),
+		]);
+	}
+
 	async getNotificationById(notificationId) {
 		throw new Error('getNotificationById() must be implemented');
 	}
