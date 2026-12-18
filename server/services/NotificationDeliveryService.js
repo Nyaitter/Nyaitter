@@ -194,15 +194,18 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 	const eligibleIndexes = new Set(items
 		.map((item, index) => (claimRepeatNotification(item) ? index : null))
 		.filter((index) => index != null));
+	// 抑制済みの通知は保存も配信もしない。残った宛先だけを通常どおり照合する。
+	if (eligibleIndexes.size === 0) return new Array(items.length).fill(null);
 	if (!bypassBlockCheck) {
 		const indexesBySender = new Map();
-		items.forEach((notificationData, index) => {
+		for (const index of eligibleIndexes) {
+			const notificationData = items[index];
 			const recipientId = normalizeUserId(notificationData?.userId);
 			const senderId = normalizeUserId(notificationData?.fromUserId);
-			if (recipientId == null || senderId == null || recipientId === senderId) return;
+			if (recipientId == null || senderId == null || recipientId === senderId) continue;
 			if (!indexesBySender.has(senderId)) indexesBySender.set(senderId, []);
 			indexesBySender.get(senderId).push(index);
-		});
+		}
 		for (const [senderId, indexes] of indexesBySender) {
 			const recipientIds = indexes.map((index) => normalizeUserId(items[index]?.userId));
 			const [blockedIds, muterIds, sender] = await Promise.all([

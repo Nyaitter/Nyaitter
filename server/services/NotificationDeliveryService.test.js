@@ -67,3 +67,65 @@ test('通知の一括作成は並行数を制限し、完了順が違っても�
 
   assert.deepEqual(await batch, [{ id: 10 }, { id: 20 }, null, { id: 40 }]);
 });
+
+test('重複通知を照会せず、新しい通知にだけ元の配信条件を適用する', async () => {
+  const checked = [], created = [];
+  const db = {
+    async getUsersBlockListsByIds(ids) {
+      checked.push(['block', ...ids]);
+      return ids.map(id => ({ id, block: id === 814 ? [801] : [] }));
+    },
+    async findMuterIds(sender, ids) {
+      checked.push(['mute', sender, ...ids]);
+      return ids.filter(id => id === 813);
+    },
+    async getUserById(id) { checked.push(['sender', id]); return { id, shadow: true }; },
+    async isFollowing(to, from) { checked.push(['follow', to, from]); return to !== 815; },
+    async createNotification(n) { created.push(n); return n; },
+  };
+  const mention = (to, id = 501) => ({ userId: to, type: 'mention', fromUserId: 801, target: { kind: 'post', id } });
+  const old = mention(811);
+  await createNotificationsIfAllowed(db, [old]);
+  checked.length = 0;
+  assert.deepEqual(await createNotificationsIfAllowed(db, [old, old]), [null, null]);
+  assert.deepEqual(checked, []);
+
+  const fresh = mention(812), newPost = mention(811, 502);
+  const mixed = [old, fresh, fresh, mention(813), mention(814), mention(815), newPost];
+  assert.deepEqual(await createNotificationsIfAllowed(db, mixed), [null, fresh, null, null, null, null, newPost]);
+  assert.deepEqual(checked.filter(([what]) => what === 'follow').map(([, to]) => to), [812, 813, 814, 815, 811]);
+  assert.deepEqual(created, [old, fresh, newPost]);
+});
+
+test('並行した再送は元の通知を待たず、配信条件も重ねて照会しない', async () => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const ids = [], writes = [];
+  const db = {
+    async getUserById(id) { ids.push(id); started.resolve(); await release.promise; return { id }; },
+    async getUsersBlockListsByIds(list) { return list.map(id => ({ id })); },
+    async findMuterIds() { return []; },
+    async createNotification(n) { writes.push(n); return n; },
+  };
+  const one = { userId: 856, fromUserId: 855, type: 'mention', target: { kind: 'post', id: 333 } };
+  const first = createNotificationsIfAllowed(db, [one]);
+  await started.promise;
+  const second = createNotificationsIfAllowed(db, [one]);
+  // 未解放の初回と同じDB照会を開始していないことを検証する。
+  try { assert.deepEqual(ids, [855]); } finally { release.resolve(); }
+  assert.deepEqual(await first, [one]);
+  assert.deepEqual(await second, [null]);
+  assert.deepEqual(writes, [one]);
+});
+
+test('一括通知を再送しても抑制窓の期限は延びない', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const value = { userId: 999, fromUserId: 998, type: 'mention', target: { kind: 'post', id: 992 } };
+  const db = { async createNotification(n) { return n; } };
+  const send = () => createNotificationsIfAllowed(db, [value], { bypassBlockCheck: true });
+  assert.deepEqual(await send(), [value]);
+  now += 10 * 60 * 1000 - 1;
+  assert.deepEqual(await send(), [null]);
+  now += 1;
+  assert.deepEqual(await send(), [value]);
+});
