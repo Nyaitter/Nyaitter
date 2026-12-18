@@ -64,36 +64,19 @@ test('optional mode leaves ordinary signup unchanged; invite cannot enable a dis
   })), { code: 'signup_disabled', status: 403 });
 });
 
-test('OAuth invite rejection preserves one verified continuation without extending it', async () => {
+test('OAuth does not issue an ordinary pending login token from an invited signup', async () => {
   const Google = require('./providers/GoogleAuthProvider');
   const provider = new Google();
   const cfg = { auth: {
     signupInvites: { required: true },
     methods: { google: { enabled: true, clientId: 'fixture', clientSecret: 'isolated-test-secret' } },
   } };
-  const db = {
-    findUserByAuthProvider: async () => null,
-    createUserWithSignupInvite: async (_data, digest) => digest === allowed ? known : null,
-  };
-  const validCode = generateSignupInvite();
-  const allowed = hashSignupInvite(validCode);
-  const req = { ip: '127.0.0.1', headers: { 'user-agent': 'Browser fixture' }, get(name) { return this.headers[name.toLowerCase()]; } };
+  const db = { findUserByAuthProvider: async () => null };
   const verified = { success: true, identity: { authProvider: 'google', externalId: 'fixture', name: 'Name' } };
-  let pending;
-  await assert.rejects(provider.resolveUser(db, verified, { config: cfg, payload: { name: 'Name' }, req }), err => {
-    assert.equal(err.code, 'signup_invite_required');
-    pending = err.pendingToken;
-    return typeof pending === 'string';
-  });
-  const viaPending = await provider.verify(req, { pending_token: pending }, { config: cfg });
-  await assert.rejects(provider.resolveUser(db, viaPending, {
-    config: cfg, req, payload: { pending_token: pending, name: 'Name', invite_code: generateSignupInvite() },
-  }), err => {
-    assert.equal(err.code, 'signup_invite_invalid');
-    assert.equal(err.pendingToken, pending);
+  await assert.rejects(provider.resolveUser(db, verified, { config: cfg, payload: {} }), error => {
+    assert.equal(error.code, 'signup_invite_required');
+    assert.equal(error.signupNameRequired, true);
+    assert.equal(error.pendingToken, undefined);
     return true;
   });
-  assert.equal(await provider.resolveUser(db, viaPending, {
-    config: cfg, req, payload: { pending_token: pending, name: 'Name', invite_code: validCode },
-  }), known);
 });

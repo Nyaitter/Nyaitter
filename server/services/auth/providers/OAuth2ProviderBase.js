@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const BaseAuthProvider = require('./BaseAuthProvider');
+const { isInviteRequired } = require('../RegistrationInvites');
 const { getPublicUrl } = require('../../../utils/nyaitterAddress');
 const { readResponseJson } = require('../../../utils/boundedResponse');
 
@@ -442,6 +443,10 @@ class OAuth2ProviderBase extends BaseAuthProvider {
   }
 
   async resolveUser(db, authResult, context = {}) {
+    if (isInviteRequired(context.config) || context.registrationOnly) {
+      return super.resolveUser(db, authResult, { ...context, requireProvidedName: true });
+    }
+
     const { identity, profile } = authResult;
     const providerName = identity.authProvider || this.name;
     const providerUserId = identity.externalId || identity.scid;
@@ -469,17 +474,10 @@ class OAuth2ProviderBase extends BaseAuthProvider {
       }
     }
 
-    try {
-      return await super.resolveUser(db, authResult, {
-        ...context,
-        payload: { ...(context.payload || {}), name: providedName || undefined },
-      });
-    } catch (error) {
-      if (['signup_invite_required', 'signup_invite_invalid'].includes(error.code)) {
-        error.pendingToken = pending();
-      }
-      throw error;
-    }
+    return super.resolveUser(db, authResult, {
+      ...context,
+      payload: { ...(context.payload || {}), name: providedName || undefined },
+    });
   }
 }
 

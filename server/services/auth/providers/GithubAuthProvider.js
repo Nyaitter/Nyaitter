@@ -1,6 +1,7 @@
 'use strict';
 
 const OAuth2ProviderBase = require('./OAuth2ProviderBase');
+const { resolveExistingUser } = require('../RegistrationInvites');
 const { githubLoginAssociation } = require('../githubAssociation');
 const { readResponseJson } = require('../../../utils/boundedResponse');
 
@@ -39,7 +40,7 @@ class GithubAuthProvider extends OAuth2ProviderBase {
           status: 403, code: 'github_login_not_linked',
         });
       }
-      return existing;
+      return resolveExistingUser(existing, context);
     }
     if (!this.isSignupAllowed(context.config, context.req)) {
       throw Object.assign(new Error('このGitHubアカウントはログイン方法として追加されていません。'), {

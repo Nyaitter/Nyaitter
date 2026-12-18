@@ -44,6 +44,7 @@ const {
 } = require('../services/auth/LoginSecurityService');
 const AuthService = require('../services/auth/AuthService');
 const { isInviteRequired, createRegistrationUser } = require('../services/auth/RegistrationInvites');
+const { TTL_MS: SIGNUP_TTL_MS, isSignupToken, makeSignupToken } = require('../services/auth/PendingSignups');
 const { createContributorBadgeService } = require('../services/ContributorBadgeService');
 const { invalidateUserBriefCache } = require('../utils/serialize');
 const {
@@ -108,14 +109,30 @@ function getDbAdapter(req) {
 
 // ステータスを持つエラーは利用者向けに用意されたものとして内容を返し、
 // それ以外の内部エラーは内容を出さず、サーバー側の記録だけに残す。
-function sendAuthError(res, error, fallbackMessage, { includePendingToken = false } = {}) {
+function sendAuthError(res, error, fallbackMessage, { includePendingToken = false, includeSignupToken = false } = {}) {
   const hasStatus = Number.isInteger(error?.status);
   if (!hasStatus) console.error('[auth] unexpected error:', error);
+  const signup = includeSignupToken && hasStatus && error.signupPendingToken;
+  if (signup) res.set('Cache-Control', 'no-store, private');
   res.status(hasStatus ? error.status : 500).json({
     error: hasStatus ? (error.message || fallbackMessage) : fallbackMessage,
     code: hasStatus ? (error.code || undefined) : undefined,
-    ...(includePendingToken && error?.pendingToken ? { pending_token: error.pendingToken } : {}),
+    ...(signup ? { signup_pending_token: signup, signup_name_required: error.signupNameRequired === true } : {}),
+    ...(!signup && includePendingToken && error?.pendingToken ? { pending_token: error.pendingToken } : {}),
   });
+}
+
+function signupBrowserBinding(req, res) {
+  const secure = process.env.NODE_ENV === 'production' || getRequestProtocol(req) === 'https';
+  const cookieName = secure ? '__Host-nyaitter_signup' : 'nyaitter_signup';
+  const existing = getCookieValue(req, cookieName);
+  const value = isSignupToken(existing) ? existing : makeSignupToken();
+  return {
+    value,
+    refresh: () => res.cookie(cookieName, value, {
+      httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: SIGNUP_TTL_MS,
+    }),
+  };
 }
 
 function isValidScratchUsername(username) {
@@ -432,24 +449,27 @@ router.post({
   }
 });
 
-/**
- * POST /server/auth/:provider/verify
- * 任意の認証プロバイダーの検証とログイン処理
- */
-router.post({
-	path: '/:provider/verify',
-	summary: '外部認証プロバイダーによるログイン完了検証',
-	auth: 'none',
-}, async (req, res) => {
-  const provider = String(req.params.provider || '').toLowerCase();
-  const db = getDbAdapter(req);
+function verifyPayload(provider, body) {
+  if (provider !== 'scratch') return body;
+  if (Object.hasOwn(body || {}, 'signup_pending_token')) {
+    return { signup_pending_token: body.signup_pending_token, invite_code: body.invite_code, name: body.name };
+  }
+  return {
+    username: body?.username,
+    code: body?.code,
+    session_token: body?.session_token,
+    turnstile_token: body?.turnstile_token,
+    invite_code: body?.invite_code,
+  };
+}
+
+async function verifyLoginProvider(req, res, provider) {
   try {
-    const { user } = await authService.verifyAndResolveUser(provider, req, req.body, {
+    const { user } = await authService.verifyAndResolveUser(provider, req, verifyPayload(provider, req.body), {
       config,
-      db,
-      payload: req.body,
-      req,
+      db: getDbAdapter(req),
       verifyTurnstile: verifyTurnstileToken,
+      signupBrowserBinding: () => signupBrowserBinding(req, res),
     });
 
     const result = await beginProtectedLogin(req, res, user, provider);
@@ -458,9 +478,19 @@ router.post({
     }
     return sendLoginResult(req, res, user, result);
   } catch (error) {
-    sendAuthError(res, error, '認証に失敗しました。', { includePendingToken: true });
+    sendAuthError(res, error, '認証に失敗しました。', { includePendingToken: true, includeSignupToken: true });
   }
-});
+}
+
+/**
+ * POST /server/auth/:provider/verify
+ * 任意の認証プロバイダーの検証とログイン処理
+ */
+router.post({
+	path: '/:provider/verify',
+	summary: '外部認証プロバイダーによるログイン完了検証',
+	auth: 'none',
+}, (req, res) => verifyLoginProvider(req, res, String(req.params.provider || '').toLowerCase()));
 
 /**
  * GET /server/auth/linked-providers
@@ -614,31 +644,7 @@ router.post({
 	path: '/scratch/verify',
 	summary: 'Scratch 認証コードの検証とログイン',
 	auth: 'none',
-}, async (req, res) => {
-  const db = getDbAdapter(req);
-  try {
-    const { user } = await authService.verifyAndResolveUser('scratch', req, {
-      username: req.body?.username,
-      code: req.body?.code,
-      session_token: req.body?.session_token,
-      turnstile_token: req.body?.turnstile_token,
-    }, {
-      config,
-      db,
-      payload: req.body,
-      req,
-      verifyTurnstile: verifyTurnstileToken,
-    });
-
-    const result = await beginProtectedLogin(req, res, user, 'scratch');
-    if (result.kind === 'authenticated') {
-      console.log(`[auth] Scratch認証成功: ${user.scid || user.name} (userId=${user.id})`);
-    }
-    return sendLoginResult(req, res, user, result);
-  } catch (error) {
-    sendAuthError(res, error, '認証に失敗しました。');
-  }
-});
+}, (req, res) => verifyLoginProvider(req, res, 'scratch'));
 
 /**
  * POST /server/auth/login-approvals/:approvalId/poll

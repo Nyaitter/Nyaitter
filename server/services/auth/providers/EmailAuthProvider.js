@@ -123,7 +123,7 @@ class EmailAuthProvider extends BaseAuthProvider {
 
   async resolveUser(db, authResult, context = {}) {
     const user = await super.resolveUser(db, authResult, context);
-    if (authResult?.identity?.externalId) {
+    if (!context.registrationOnly && authResult?.identity?.externalId) {
       this.emailService.consumeCode(authResult.identity.externalId);
     }
     return user;
