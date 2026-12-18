@@ -31,6 +31,7 @@ nscli — Nyaitter ローカル管理CLI
   nscli  verify grant <#ユーザーID>
   nscli  verify revoke <#ユーザーID>
   nscli  verify list
+  nscli  invite create
   nscli  trust show <#ユーザーID>
   nscli  trust rank <#ユーザーID> <ランク名> [high|medium|low]
   nscli  server start
@@ -338,6 +339,16 @@ async function main(argv) {
             await setAdministrator(argument, false);
             return;
         }
+    }
+
+    if (group === 'invite' && command === 'create') {
+        if (argv.length !== 2) throw new Error('使い方: nscli invite create');
+        const response = await requestOperatorCommand({ action: 'create-signup-invite' });
+        if (!response?.ok) throw new Error(response?.error === 'invite_issuance_disabled'
+            ? '招待制が無効です。'
+            : '招待コードを発行できませんでした。');
+        console.log(`招待コード: ${response.code}\n有効期限: ${response.expiresAt}`);
+        return;
     }
 
     if (group === 'verify') {

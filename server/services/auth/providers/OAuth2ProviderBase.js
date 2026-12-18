@@ -447,6 +447,15 @@ class OAuth2ProviderBase extends BaseAuthProvider {
     const providerUserId = identity.externalId || identity.scid;
     const providedName = String(context.payload?.name || context.payload?.username || '').trim();
 
+    const pending = () => context.payload?.pending_token || this._seal({
+      p: this.name,
+      t: 'pending',
+      identity,
+      profile: profile || null,
+      b: this._browserBinding(context.req),
+      exp: Date.now() + PENDING_TTL_MS,
+    }, context.config || {});
+
     if (providedName) {
       authResult.identity = { ...identity, name: providedName };
     } else {
@@ -455,22 +464,22 @@ class OAuth2ProviderBase extends BaseAuthProvider {
         const err = new Error('ユーザー名を設定してください。');
         err.status = 400;
         err.code = 'username_required';
-        err.pendingToken = this._seal({
-          p: this.name,
-          t: 'pending',
-          identity,
-          profile: profile || null,
-          b: this._browserBinding(context.req),
-          exp: Date.now() + PENDING_TTL_MS,
-        }, context.config || {});
+        err.pendingToken = pending();
         throw err;
       }
     }
 
-    return await super.resolveUser(db, authResult, {
-      ...context,
-      payload: { ...(context.payload || {}), name: providedName || undefined },
-    });
+    try {
+      return await super.resolveUser(db, authResult, {
+        ...context,
+        payload: { ...(context.payload || {}), name: providedName || undefined },
+      });
+    } catch (error) {
+      if (['signup_invite_required', 'signup_invite_invalid'].includes(error.code)) {
+        error.pendingToken = pending();
+      }
+      throw error;
+    }
   }
 }
 

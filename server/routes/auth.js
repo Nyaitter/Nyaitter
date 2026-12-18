@@ -43,6 +43,7 @@ const {
   isUnknownLoginProtectionEnabled,
 } = require('../services/auth/LoginSecurityService');
 const AuthService = require('../services/auth/AuthService');
+const { isInviteRequired, createRegistrationUser } = require('../services/auth/RegistrationInvites');
 const { createContributorBadgeService } = require('../services/ContributorBadgeService');
 const { invalidateUserBriefCache } = require('../utils/serialize');
 const {
@@ -407,7 +408,7 @@ router.get({
       type: 'device',
     });
   }
-  res.json({ providers });
+  res.json({ providers, inviteRequired: isInviteRequired(config) });
 });
 
 /**
@@ -1916,11 +1917,11 @@ router.post({
 
   let user = await db.getUserByScid(username);
   if (!user) {
-    user = await db.createUser({
-      scid: username,
-      name: username,
-      auth_provider: 'local',
-    });
+    try {
+      user = await createRegistrationUser(db, { scid: username, name: username, auth_provider: 'local' }, { config, payload: req.body });
+    } catch (error) {
+      return sendAuthError(res, error, 'アカウントを作成できませんでした。');
+    }
   }
 
   const result = await beginProtectedLogin(req, res, user, 'local');

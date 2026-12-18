@@ -24,6 +24,7 @@ const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/
 const { TRUST_DECAY_TAU_DAYS } = require('../../../utils/reputationPolicy');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
+const { isImposter } = require('../../../services/ImposterService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../../utils/viewContent');
 const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { PostBodyArchiveStore, BLOCK_MAX_POSTS } = require('../../../services/PostBodyArchive');
@@ -42,6 +43,20 @@ const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
 
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
+
+function isSignupInviteHash(value) {
+	return typeof value === 'string' && value.length === 64 && /^[0-9a-f]+$/.test(value);
+}
+
+function signupInviteIssueError(code, details = {}) {
+	return Object.assign(new Error(code), { code, ...details });
+}
+
+function authProviderAlreadyLinkedError() {
+	return Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), {
+		status: 409, code: 'auth_provider_already_linked',
+	});
+}
 
 const ASSIGNED_REPORT_ACCESS_SQL = `EXISTS (
   SELECT 1 FROM users u
@@ -1969,10 +1984,7 @@ class PostgresAdapter extends DatabaseAdapter {
 
 		const existingUser = await this.findUserByAuthProvider(normProvider, normUserId);
 		if (existingUser && existingUser.id !== targetId) {
-			const err = new Error('この認証情報は既に他のアカウントに紐付けられています。');
-			err.status = 409;
-			err.code = 'auth_provider_already_linked';
-			throw err;
+			throw authProviderAlreadyLinkedError();
 		}
 
 		const profileJson = JSON.stringify(providerProfile || {});
@@ -1986,9 +1998,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 
 		if (!rows.length) {
-			throw Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), {
-				status: 409, code: 'auth_provider_already_linked',
-			});
+			throw authProviderAlreadyLinkedError();
 		}
 		if (normProvider === 'scratch') {
 			await this.pool.query(
@@ -2101,24 +2111,137 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async createUser(userData) {
+		const user = await this._insertUser(userData, this.pool);
+		if (user) this._setCachedUser(user);
+		return user;
+	}
+
+	async issueSignupInvite({ codeHash, issuerUserId, expiresInSeconds, verifiedLimit = 3 }) {
+		if (!isSignupInviteHash(codeHash)) throw new TypeError('Invalid signup invite hash');
+		if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 1) {
+			throw new TypeError('Invalid signup invite expiry');
+		}
+		if (!Number.isSafeInteger(verifiedLimit) || verifiedLimit < 0) {
+			throw new TypeError('Invalid verified signup invite limit');
+		}
+		const issuerId = issuerUserId === null ? null : Number(issuerUserId);
+		if (issuerId !== null && (
+			!['number', 'string'].includes(typeof issuerUserId)
+			|| !Number.isInteger(issuerId) || issuerId < 1 || issuerId > 2147483647
+		)) {
+			throw signupInviteIssueError('invite_issue_forbidden');
+		}
+
+		return this._withTransaction(async (client) => {
+			if (issuerId !== null) {
+				// ロック待機中に確定した発行も、次の照会で数える。
+				await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+				const { rows: [issuer] } = await client.query(
+					`SELECT admin, verify, "freeze", account_operation, auth_provider, settings
+					 FROM users WHERE id = $1 FOR NO KEY UPDATE`,
+					[issuerId],
+				);
+				if (!issuer || issuer.freeze || issuer.account_operation || isImposter(issuer)
+					|| (!issuer.admin && !issuer.verify)) {
+					throw signupInviteIssueError('invite_issue_forbidden');
+				}
+				if (!issuer.admin) {
+					if (verifiedLimit === 0) throw signupInviteIssueError('invite_issue_limit');
+					const { rows: [blocked] } = await client.query(
+						`SELECT CEIL(EXTRACT(EPOCH FROM issued_at + INTERVAL '24 hours' - statement_timestamp()))::int
+						        AS "retryAfterSeconds"
+						 FROM signup_invites
+						 WHERE issuer_user_id = $1 AND issued_at > statement_timestamp() - INTERVAL '24 hours'
+						 ORDER BY issued_at DESC OFFSET ($2::bigint - 1) LIMIT 1`,
+						[issuerId, verifiedLimit],
+					);
+					if (blocked) throw signupInviteIssueError('invite_issue_limit', blocked);
+				}
+			}
+			const { rows: [invite] } = await client.query(
+				`INSERT INTO signup_invites (code_hash, issuer_user_id, issued_at, expires_at)
+				 VALUES ($1, $2, statement_timestamp(), statement_timestamp() + $3::double precision * INTERVAL '1 second')
+				 ON CONFLICT (code_hash) DO NOTHING RETURNING expires_at`,
+				[codeHash, issuerId, expiresInSeconds],
+			);
+			if (!invite) throw signupInviteIssueError('invite_code_conflict');
+			return { expiresAt: toIsoString(invite.expires_at) };
+		});
+	}
+
+	async createUserWithSignupInvite(userData, codeHash, initialAuthProvider = null) {
+		if (!isSignupInviteHash(codeHash)) return null;
+		const user = await this._withTransaction(async (client) => {
+			await client.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+			const { rowCount: available } = await client.query(
+				`SELECT 1 FROM signup_invites WHERE code_hash = $1 AND redeemed_at IS NULL FOR UPDATE`,
+				[codeHash],
+			);
+			if (!available) return null;
+			// 有効期限はロックの取得後に確認する。
+			const { rowCount: claimed } = await client.query(
+				`UPDATE signup_invites SET redeemed_at = statement_timestamp()
+				 WHERE code_hash = $1 AND expires_at > statement_timestamp()`,
+				[codeHash],
+			);
+			if (!claimed) return null;
+			if (!initialAuthProvider) return this._insertUser(userData, client, true);
+			return this._insertSignupUserWithProvider(client, userData, initialAuthProvider);
+		});
+		if (user) this._setCachedUser(user);
+		return user;
+	}
+
+	async _insertSignupUserWithProvider(client, userData, { provider, providerUserId, profile }) {
+		const providerName = String(provider || '').toLowerCase();
+		const userId = String(providerUserId ?? '').trim();
+		if (!providerName || !userId) throw new TypeError('Invalid initial auth provider');
+		const lookupId = userId.toLowerCase();
+
+		// 同じ認証情報を別の招待で同時登録する場合も、大文字小文字を区別しない。
+		await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+			JSON.stringify(['signup-invite-provider', providerName, lookupId]),
+		]);
+		const { rowCount: exists } = await client.query(
+			`SELECT 1 FROM user_auth_providers WHERE LOWER(provider) = $1 AND LOWER(provider_user_id) = $2
+			 UNION ALL
+			 SELECT 1 FROM users WHERE (auth_provider = $1 AND external_id = $3)
+			    OR ($1 IN ('scratch', 'local') AND LOWER(scid) = LOWER($3))
+			 LIMIT 1`,
+			[providerName, lookupId, userId],
+		);
+		if (exists) throw authProviderAlreadyLinkedError();
+		const signupData = providerName === 'scratch' && !userData.scid ? { ...userData, scid: userId } : userData;
+		const user = await this._insertUser(signupData, client, true);
+		const { rowCount: linked } = await client.query(
+			`INSERT INTO user_auth_providers (user_id, provider, provider_user_id, provider_profile, created_at)
+			 VALUES ($1, $2, $3, $4::jsonb, NOW()) ON CONFLICT (provider, provider_user_id) DO NOTHING`,
+			[user.id, providerName, userId, JSON.stringify(profile || {})],
+		);
+		if (!linked) throw authProviderAlreadyLinkedError();
+		return user;
+	}
+
+	async _insertUser(userData, client, inTransaction = false) {
 		const provider = userData.auth_provider || 'local';
 		const now = new Date().toISOString();
 
-		const countResult = await this.pool.query('SELECT COUNT(*)::bigint AS count FROM users');
+		const countResult = await client.query('SELECT COUNT(*)::bigint AS count FROM users');
 		const count = Number(countResult.rows[0].count);
 		const digits = Math.max(4, String(Math.max(count, 1)).length);
 
 		for (let attempt = 0; attempt < 20; attempt += 1) {
 			const id = crypto.randomInt(1, 10 ** digits);
-			const { rows: retiredRows } = await this.pool.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
+			const { rows: retiredRows } = await client.query('SELECT 1 FROM retired_user_ids WHERE id = $1', [id]);
 			if (retiredRows.length > 0) continue;
 			const handle = provider === 'nyaitter' && userData.external_id != null
 				? formatNyaitterId(userData.external_id)
 				: formatNyaitterId(id);
 
 			const address = userData.nyaitter_address || null;
+			if (inTransaction) await client.query('SAVEPOINT signup_user_id');
 			try {
-				const { rows } = await this.pool.query(
+				const { rows } = await client.query(
 					`INSERT INTO users (id, scid, name, handle, nyaitter_address, auth_provider, provider_domain, external_id, external_profile, uuid, settings, "block", bio, header_image, icon_data, created_at)
 					 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12::jsonb, $13, $14, $15, $16) RETURNING *`,
 					[
@@ -2140,12 +2263,17 @@ class PostgresAdapter extends DatabaseAdapter {
 						now,
 					],
 				);
-				const user = normalizeUserRow(rows[0]);
-				if (user) this._setCachedUser(user);
-				return user;
+				if (inTransaction) {
+					if (!rows[0]) throw new Error('Signup user was not created');
+					await client.query('RELEASE SAVEPOINT signup_user_id');
+				}
+				return normalizeUserRow(rows[0]);
 			} catch (error) {
-				if (error.code === '23505') continue;
-				throw error;
+				if (error.code !== '23505') throw error;
+				if (inTransaction) {
+					await client.query('ROLLBACK TO SAVEPOINT signup_user_id');
+					await client.query('RELEASE SAVEPOINT signup_user_id');
+				}
 			}
 		}
 		throw new Error('Could not allocate a unique Nyaitter ID');

@@ -1,5 +1,8 @@
 'use strict';
 
+const { createRegistrationUser, isInviteRequired } = require('../RegistrationInvites');
+
+
 const { createKeyedLock } = require('../../../utils/keyedLock');
 
 // 同じ外部identityの初回ログインが同時に走ると、存在確認と作成の間に
@@ -191,17 +194,17 @@ class BaseAuthProvider {
     }
 
     // 4. Create new user
-    const newUser = await db.createUser({
+    const newUser = await createRegistrationUser(db, {
       scid: identity.scid || null,
       name: finalUserName,
       auth_provider: providerName,
       external_id: identity.externalId != null ? String(identity.externalId) : null,
       provider_domain: identity.providerDomain || null,
       external_profile: profile || null,
-    });
+    }, context, { provider: providerName, providerUserId, profile });
 
     // 5. Link initial auth provider
-    if (typeof db.linkAuthProvider === 'function') {
+    if (!isInviteRequired(context.config) && typeof db.linkAuthProvider === 'function') {
       try {
         await db.linkAuthProvider(newUser.id, providerName, providerUserId, profile || {});
       } catch (e) {

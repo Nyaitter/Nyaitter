@@ -765,6 +765,7 @@ const restRoutes = [
     ['reports', require('./routes/reports')],
     ['appeals', require('./routes/appeals')],
     ['verification-applications', require('./routes/verificationApplications')],
+    ['signup-invites', require('./routes/signupInvites')],
     ['push', require('./routes/push')],
     ['rules', require('./routes/rules')],
     ['rule', require('./routes/rules')],
@@ -1270,6 +1271,7 @@ async function startServer() {
     }
     operatorControl = await startOperatorControlServer({
         dbAdapter,
+        signupInvites: config.auth.signupInvites,
         shutdown,
         getStatus: () => ({
             pid: process.pid,

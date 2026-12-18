@@ -222,6 +222,7 @@
     "maxImages": 0
   },
   "auth": {
+    "signupInvites": { "required": false, "expiresInSeconds": 604800, "verifiedLimit": 3 },
     "sessionExpiryDays": 0,
     "verificationCodeExpiryMinutes": 0,
     "botTokenPrefix": "",

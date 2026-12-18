@@ -1,5 +1,7 @@
 'use strict';
 
+const { createRegistrationUser, isInviteRequired } = require('../RegistrationInvites');
+
 const BaseAuthProvider = require('./BaseAuthProvider');
 const NyaitterAuthManager = require('../NyaitterAuthManager');
 const { getPublicUrl } = require('../../../utils/nyaitterAddress');
@@ -258,7 +260,7 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       throw err;
     }
 
-    const newUser = await db.createUser({
+    const newUser = await createRegistrationUser(db, {
       scid: null,
       name: identity.name,
       auth_provider: providerName,
@@ -268,9 +270,9 @@ class NyaitterAuthProvider extends BaseAuthProvider {
       icon_data: profile?.icon_data || null,
       me: profile?.me || null,
       header_image: profile?.header_image || null,
-    });
+    }, context, { provider: providerName, providerUserId, profile });
 
-    if (typeof db.linkAuthProvider === 'function') {
+    if (!isInviteRequired(context.config) && typeof db.linkAuthProvider === 'function') {
       try {
         await db.linkAuthProvider(newUser.id, providerName, providerUserId, profile || {});
       } catch (_) {}
