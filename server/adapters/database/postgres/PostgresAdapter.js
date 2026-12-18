@@ -12515,7 +12515,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					results.push(null);
 					continue;
 				}
-				await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+				// 成功した分の SAVEPOINT は COMMIT 時にまとめて解放される。
 			}
 			return results;
 		});
