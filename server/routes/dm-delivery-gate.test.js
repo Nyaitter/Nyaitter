@@ -198,3 +198,76 @@ test('暗号化が無効な間は平文も全セッションに届く', async ()
   assert.equal(dmMessages(carolSocket).length, 1);
   assert.equal(dmMessages(carolSocket)[0].message.content, '無効時の平文');
 });
+
+test('typing event is ephemeral, checks accepted members and sends only to interactive sessions', async (t) => {
+  const { randomUUID } = require('node:crypto');
+  const before = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = false;
+  t.after(() => { config.dm.e2eEnabled = before; });
+  const dm = await db.createGroupDm({
+    hostId: aliceId, member: [aliceId, bobId, carolId], accepted: [aliceId, bobId], title: 'typing-fixture',
+  });
+  const alice = fakeSocket(), bob = fakeSocket(), bobBot = fakeSocket(), pending = fakeSocket();
+  realtime.register(aliceId, alice, SessionManager.hashToken(aliceToken));
+  realtime.register(bobId, bob, SessionManager.hashToken(bobToken));
+  realtime.register(bobId, bobBot, 'bot:typing-fixture');
+  realtime.register(carolId, pending, SessionManager.hashToken(carolToken));
+  const stream_id = randomUUID();
+  const path = `/dm/${dm.id}/typing`;
+  const events = socket => socket.received.filter(event => event.type === 'dm_typing');
+  const beforeMessages = (await db.getGroupDm(dm.id)).post;
+  assert.equal((await call('POST', path, carolToken, { active: true, stream_id, seq: 1, preview: 'pending fixture' })).status, 403);
+  assert.equal((await call('POST', path, aliceToken, { active: true, stream_id, seq: 2, preview: 'not yet sent' })).status, 204);
+  assert.equal(events(bob)[0].preview, 'not yet sent');
+  assert.equal(events(bob)[0].user_id, aliceId);
+  for (const socket of [alice, bobBot, pending]) assert.equal(events(socket).length, 0);
+  assert.equal((await call('POST', path, aliceToken, { active: false, stream_id, seq: 3, preview: 'must be dropped' })).status, 204);
+  assert.equal(events(bob)[1].active, false);
+  assert.equal(events(bob)[1].preview, undefined);
+  assert.deepEqual((await db.getGroupDm(dm.id)).post, beforeMessages);
+});
+
+test('typing in encrypted rooms never forwards plaintext, and a verified encrypted envelope is relayed', async () => {
+  const dm = await db.createGroupDm({ hostId: aliceId, member: [aliceId, bobId], accepted: [aliceId, bobId], title: 'sealed-live-typing' });
+  const entry = (userId, seed) => ({
+    user_id: userId, wrapped_key: b64('w', 80), wrapper_public_key: b64('W', 100), recipient_public_key: b64(seed, 100),
+  });
+  assert.equal((await call('POST', `/dm/${dm.id}/keys`, aliceToken, { version: 1, entries: [entry(aliceId, 'A'), entry(bobId, 'B')] })).status, 200);
+  const bob = fakeSocket(), unproved = fakeSocket();
+  realtime.register(bobId, bob, SessionManager.hashToken(bobToken));
+  realtime.register(bobId, unproved, SessionManager.hashToken(bobSecondToken));
+  const stream_id = crypto.randomUUID();
+  const e2e = { v: 2, kv: 1, iv: b64('i', 16), data: b64('d', 100) };
+  const path = `/dm/${dm.id}/typing`;
+  assert.equal((await call('POST', path, aliceToken, { active: true, stream_id, seq: 1, preview: 'plaintext must not leave' })).status, 204);
+  assert.equal((await call('POST', path, aliceToken, { active: true, stream_id, seq: 2, preview: 'not passed', e2e })).status, 204);
+  const events = bob.received.filter(event => event.type === 'dm_typing');
+  assert.equal(events.length, 2);
+  assert.ok(events.every(event => !Object.hasOwn(event, 'preview')));
+  assert.equal(events[0].e2e, undefined);
+  assert.deepEqual(events[1].e2e, e2e);
+  assert.equal(unproved.received.filter(event => event.type === 'dm_typing').length, 0);
+});
+
+test('typing-only and disabled account settings cap preview delivery on the server', async (t) => {
+  const before = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = false;
+  t.after(() => { config.dm.e2eEnabled = before; });
+  const sessions = new SessionManager({ dbAdapter: db });
+  const dmSessions = [];
+  for (const mode of ['typing', 'none']) {
+    const actor = await db.createUser({ name: `privacy-${mode}`, settings: { dm_realtime_send: mode } });
+    const token = (await sessions.createSession(actor.id, {})).token;
+    const dm = await db.createGroupDm({ hostId: actor.id, member: [actor.id, bobId], accepted: [actor.id, bobId], title: mode });
+    dmSessions.push([dm.id, token]);
+  }
+  const socket = fakeSocket();
+  realtime.register(bobId, socket, SessionManager.hashToken(bobToken));
+  for (const [id, token] of dmSessions) {
+    const r = await call('POST', `/dm/${id}/typing`, token, { active: true, stream_id: crypto.randomUUID(), seq: 1, preview: 'not permitted' });
+    assert.equal(r.status, 204);
+  }
+  const events = socket.received.filter(event => event.type === 'dm_typing');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].preview, undefined);
+});

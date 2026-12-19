@@ -30,6 +30,7 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 // 送信だけでなく、会話の作成と会話鍵の保存も同じ枠で数える。
 // どちらも繰り返すと相手の画面と保存量を際限なく増やせるため。
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
+const dmTypingLimiter = createRateLimiter({ category: 'dmTyping', max: 75, windowMs: 60000 });
 const dmAcceptLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const dmDeclineLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const dmLeaveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
@@ -973,6 +974,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		member: dm.member.slice(),
 		is_accepted: !isPending,
 		is_pending: isPending,
+		...(!isPending && { typing_preview: config.dm.e2eEnabled ? 'encrypted' : 'plaintext' }),
 		host_id: dm.host_id,
 		...(dm.state_version == null ? {} : { state_version: String(dm.state_version) }),
 		created_at: dm.created_at || dm.createdAt || dm.time || null,
@@ -1200,6 +1202,7 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 		member: meta.member.slice(),
 		is_accepted: !isPending,
 		is_pending: isPending,
+		...(!isPending && { typing_preview: config.dm.e2eEnabled ? 'encrypted' : 'plaintext' }),
 		host_id: meta.host_id,
 		...(meta.state_version == null ? {} : { state_version: String(meta.state_version) }),
 		created_at: meta.created_at || meta.createdAt || meta.time || null,
@@ -1883,6 +1886,81 @@ router.post({
 	} catch (err) {
 		console.error('[dm] create error:', err);
 		res.status(500).json({ error: 'DM 作成に失敗しました' });
+	}
+});
+
+function dmTypingMode(settings) {
+	const mode = settings?.dm_realtime_send;
+	return mode === undefined ? 'content' : ['content', 'typing'].includes(mode) ? mode : 'none';
+}
+
+// Ephemeral typing: no history entry, cache, notification, push, or outbox.
+router.post({
+	path: '/:dmId/typing',
+	summary: 'DMの入力中状態を一時配信',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, requireDmKeyProof, dmTypingLimiter, dmNoStore, async (req, res) => {
+	const { active, stream_id: streamId, seq } = req.body || {};
+	if (typeof active !== 'boolean' || typeof streamId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(streamId)
+		|| !Number.isSafeInteger(seq) || seq < 1) {
+		return res.status(400).json({ error: 'Invalid typing update' });
+	}
+	const userId = Number(req.user.id);
+	const mode = dmTypingMode(req.user.visibilityUser?.settings);
+	if (active && mode === 'none') return res.status(204).end();
+
+	const db = getDbAdapter(req);
+	const realtime = req.app.locals.realtime;
+	try {
+		const dm = await getDmMeta(db, req.params.dmId);
+		const members = new Set(normalizeDmMemberIds(dm?.member));
+		const accepted = [...new Set(getAcceptedDmMemberIds(dm))].filter(id => members.has(id));
+		if (!members.has(userId) || !accepted.includes(userId)) return res.status(403).json({ error: 'Forbidden' });
+		if (dm.maximum_protection_enabled === true || !realtime?.getSessionKeys || !realtime?.sendToUserSessions) {
+			return res.status(204).end();
+		}
+		const sessions = new Map();
+		for (const recipient of accepted) {
+			if (recipient === userId) continue;
+			const keys = realtime.getSessionKeys(recipient).filter(key => typeof key === 'string' && /^[A-Za-z0-9_-]{43}$/i.test(key));
+			if (keys.length) sessions.set(recipient, keys);
+		}
+		const recipients = [...sessions.keys()];
+		if (!recipients.length) return res.status(204).end();
+		const [blocked, muted, muters] = await Promise.all([
+			getBlockedDmMemberIds(db, userId, recipients),
+			findMutedTargetIds(db, userId, recipients),
+			findMuterIds(db, userId, recipients),
+		]);
+		const event = {
+			type: 'dm_typing', dm_id: String(dm.id ?? req.params.dmId), user_id: userId,
+			active, stream_id: streamId, seq, expires_at: Date.now() + 4000,
+		};
+		if (active && mode === 'content') {
+			if (config.dm.e2eEnabled && req.body?.e2e != null) {
+				try {
+					const sealed = validatedDmE2eEnvelope(req.body.e2e);
+					if (sealed.data.length <= 1536) {
+						const state = await db.getDmConversationKeyCurrent(req.params.dmId);
+						const keyed = new Set((state?.member_ids || []).map(Number));
+						if (sealed.kv === state?.current_version && keyed.size === members.size
+							&& [...members].every(id => keyed.has(id))) event.e2e = sealed;
+					}
+				} catch (_) { /* Only send the typing status when the encrypted preview cannot be accepted. */ }
+			} else if (!config.dm.e2eEnabled && typeof req.body?.preview === 'string' && req.body.preview.length <= 480) {
+				event.preview = req.body.preview;
+			}
+		}
+		await Promise.all(recipients.filter(id => !blocked.has(id) && !muted.has(id) && !muters.has(id)).map(async (id) => {
+			const eligible = await Promise.all(sessions.get(id).map(async (key) =>
+				!config.dm.e2eEnabled || await isDmKeyProved(db, id, key) ? key : null));
+			const allowed = new Set(eligible.filter(Boolean));
+			if (allowed.size) realtime.sendToUserSessions(id, allowed, event);
+		}));
+		return res.status(204).end();
+	} catch (_) {
+		// Never place drafts into error or access logs.
+		return res.status(503).json({ error: 'Typing delivery unavailable' });
 	}
 });
 
