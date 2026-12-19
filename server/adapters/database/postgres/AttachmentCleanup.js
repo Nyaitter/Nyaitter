@@ -73,6 +73,10 @@ class AttachmentCleanup {
       const owner = /^attachments\/(\d+)\/[^/]+$/.exec(key)?.[1];
       if (!owner || !isOwnedAttachmentKey(key, owner)) throw new Error('Invalid cleanup candidate');
       // 行ロックの取得後、新しいスナップショットで全ての参照元を確認する。
+      // 参照確認は式に対する GIN 索引で引く形だが、計画は一致行数を
+      // 多く見積もり全走査を選ぶため、ここでは全走査を止める。
+      // 対象の表は小さく、索引のない経路は従来どおり全走査になる。
+      await client.query('SET LOCAL enable_seqscan = off');
       const refs = await client.query('SELECT ny_asset_referenced($1) AS used', [key]);
       if (refs.rows[0]?.used !== false) {
         await client.query("UPDATE attachment_cleanup SET state = 'held', storage_key = NULL WHERE fingerprint = $1", [fingerprint]);
