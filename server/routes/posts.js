@@ -524,7 +524,7 @@ async function collectVisibleReplyPage({
 		skipInWindow = 0;
 	}
 
-	return { posts: collected, has_more: hasMore, resume };
+	return { posts: collected, has_more: hasMore, resume, visibilityContext };
 }
 
 const SEARCH_MERGE_CURSOR_PREFIX = 'srch1.';
@@ -1814,8 +1814,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
-			null,
-			{ impressionSkipPostId: postId },
+			replyPage.visibilityContext || listPage?.visibilityContext || null,
+			{ impressionSkipPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
 		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
@@ -2024,6 +2024,8 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		res.json({
+			page.visibilityContext || null,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 			replies: orderedReplyPosts
 				.map((post) => serializedById.get(Number(post.id)))
 				.filter(Boolean),
