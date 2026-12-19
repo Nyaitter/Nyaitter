@@ -8806,7 +8806,9 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async orderedSearchWindow(options) {
-		const { sql, values } = orderedSearchSql(options, 'postgres');
+		const { sql, values } = orderedSearchSql(options, 'postgres', (params) => this._viewerPostExclusionSql(
+			'p', params, options.viewerId, { block: true, locked: true, scheduled: true, groupMember: true },
+		));
 		const { rows } = await this.pool.query(sql, values);
 		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 		const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];

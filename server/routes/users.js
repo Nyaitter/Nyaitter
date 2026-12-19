@@ -75,6 +75,7 @@ const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isBadgeGroup, validateBadgeSelection, mergeBadgeSelection } = require('../utils/accountBadges');
 const { attachContributorBadges, BADGE_ID: CONTRIBUTOR_ID } = require('../services/ContributorBadgeService');
 const { hasAppScope } = require('../utils/appScope');
+const { searchProfileReactionPosts } = require('../services/OrderedPostSearch');
 
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
 	try {
@@ -1461,6 +1462,17 @@ router.get({
 	summary: 'ユーザーがいいね/スターした投稿一覧取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
+	if (req.query.q != null && typeof req.query.q !== 'string') {
+		res.set('Cache-Control', 'private, no-store');
+		return res.status(400).json({ error: 'Invalid search query' });
+	}
+	const query = req.query.q?.trim() || '';
+	if (query) {
+		res.set('Cache-Control', 'private, no-store');
+		let passed = false;
+		await searchLimiter(req, res, () => { passed = true; });
+		if (!passed) return;
+	}
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 	const section = req.params.section;
@@ -1479,6 +1491,25 @@ router.get({
 		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
 		if (!await isLockedRelationshipListVisible(db, user, req.user?.id ?? null)) return sendPrivateProfileSection(res, section);
+		if (query) {
+			if (!Number.isSafeInteger(offset) || limit < 1 || (req.query.cursor != null && typeof req.query.cursor !== 'string')) {
+				return res.status(400).json({ error: 'Invalid profile search page' });
+			}
+			if (typeof db.orderedSearchWindow !== 'function') {
+				return res.status(503).json({ error: '現在この検索条件を利用できません' });
+			}
+			const viewerId = req.user?.id ?? null;
+			const knownViewer = req.user?.visibilityUser || null;
+			const result = await searchProfileReactionPosts(db, {
+				ownerId: userId, section, viewerId, knownViewer, query, limit, offset,
+				cursor: req.query.cursor || null,
+			});
+			const posts = await serializePostsBatch(
+				db, result.posts, viewerId, getPublicUrl(req), knownViewer, result.visibilityContext,
+				{ viewerKey: viewerKeyForRequest(req, viewerId) },
+			);
+			return res.json({ posts, has_more: result.has_more, next_cursor: result.next_cursor });
+		}
 		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
 		// 表示可能なものだけを数えてページを組み立てる。
 		const fetchIds = section === 'likes'
@@ -1556,6 +1587,8 @@ router.get({
 			has_more: hasMore,
 		});
 	} catch (err) {
+		if (query && err.statusCode === 400) return res.status(400).json({ error: err.message });
+		if (query && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		console.error(`[users] ${section} error:`, err);
 		res.status(500).json({ error: 'プロフィール投稿の取得に失敗しました' });
 	}

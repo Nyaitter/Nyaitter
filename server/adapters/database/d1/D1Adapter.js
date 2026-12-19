@@ -2768,7 +2768,9 @@ class D1Adapter extends DatabaseAdapter {
 	async orderedSearchWindow(options) {
 		let window;
 		try {
-			window = await this._read('/posts/search/window', { body: options, cacheSeconds: 0 });
+			// A worker too old to understand this scope must fail closed, not run global search.
+			const path = options.profileReaction ? '/posts/search/profile-reactions/window' : '/posts/search/window';
+			window = await this._read(path, { body: options, cacheSeconds: 0 });
 		} catch (error) {
 			if (error.status !== 404) throw error;
 		}

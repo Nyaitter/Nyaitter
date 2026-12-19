@@ -215,3 +215,35 @@ test('検索窓はSQLite日時とISO日時を同じ時系列にまとめ、本�
   assert.deepEqual((await w({phase:'related',oldest:false})).body.points.map(p=>[p.id,p.match]),[[50,false],[7,true]]);
   assert.equal((await w({viewerId:null})).status,400);
 });
+
+test('D1 profile reaction search has a distinct worker contract, owner scope, and advancing reaction cursor', async () => {
+  const { sqlite, call } = await setup();
+  sqlite.exec(`
+    CREATE TABLE likes(user_id INTEGER,post_id INTEGER,created_at TEXT,PRIMARY KEY(user_id,post_id));
+    CREATE TABLE stars(user_id INTEGER,post_id INTEGER,created_at TEXT,PRIMARY KEY(user_id,post_id));
+    INSERT INTO posts(id,user_id,created_at,content,tags,group_id) VALUES
+      (1,2,'2026-01-07','猫 MOON','[]',NULL), (2,2,'2026-01-06','猫 moon','[]','group'),
+      (3,2,'2026-01-05','猫 moon','[]',NULL), (4,2,'2026-01-04','unmatched','[]',NULL),
+      (5,2,'2026-01-03','猫 moon','[]',NULL);
+    INSERT INTO likes VALUES(9,1,NULL),(9,2,'2026-02-04T00:00:00Z'),(9,3,'2026-02-04 00:00:00'),
+      (9,4,'2026-02-05'),(1,5,'2026-02-06');
+    INSERT INTO stars VALUES(9,5,'2026-02-04');
+  `);
+  const opts = { limit:2, viewerId:1, query:'猫 moon', phase:'direct', profileReaction:{ ownerId:9, section:'likes' } };
+  const search = options => call('POST','/posts/search/profile-reactions/window', options);
+  const one = await search(opts);
+  assert.equal(one.status,200,JSON.stringify(one.body));
+  assert.deepEqual(one.body.points.map(x=>[x.id,x.match]),[[4,false],[3,true]]);
+  assert.equal(one.body.more,true);
+  const two = await search({ ...opts, after:one.body.points[1], limit:1 });
+  assert.deepEqual(two.body.points.map(x=>[x.id,x.match]),[[2,true]]);
+  assert.equal(two.body.more,true);
+  const three = await search({ ...opts, after:two.body.points[0], limit:1 });
+  assert.deepEqual(three.body,{points:[{id:1,at:null,match:true}],more:false});
+  const four = await search({ ...opts, after:three.body.points[0] });
+  assert.deepEqual(four.body,{points:[],more:false});
+  const stars = await search({ ...opts, profileReaction:{ownerId:9,section:'stars'} });
+  assert.deepEqual(stars.body.points.map(x=>x.id),[5]);
+  assert.equal((await search({ ...opts, profileReaction:undefined })).status,400);
+  assert.equal((await call('POST','/posts/search/window', opts)).status,400);
+});

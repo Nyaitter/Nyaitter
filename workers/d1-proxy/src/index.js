@@ -5502,8 +5502,14 @@ export default {
 				});
 			}
 
-			if (method === 'POST' && pathname === '/posts/search/window') {
+			if (method === 'POST' && ['/posts/search/window', '/posts/search/profile-reactions/window'].includes(pathname)) {
 				const options = await request.json();
+				const profileWindow = pathname === '/posts/search/profile-reactions/window';
+				if (profileWindow !== Boolean(options?.profileReaction)) return badRequest('Invalid search window');
+				if (profileWindow) {
+					try { orderedWindowUtil.reactionTable(options.profileReaction); }
+					catch { return badRequest('Invalid search window'); }
+				}
 				if (!Number.isInteger(options?.limit) || options.limit < 1 || options.limit > orderedWindowUtil.MAX_WINDOW
 					|| ((options.liked || options.bookmarked) && !(Number.isSafeInteger(options.viewerId) && options.viewerId > 0))) {
 					return badRequest('Invalid search window');

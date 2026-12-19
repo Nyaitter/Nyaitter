@@ -1,4 +1,4 @@
-const { classifySearchWindow } = require('../../utils/orderedSearchWindow');
+const { classifySearchWindow, reactionTable } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
 const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
@@ -7201,7 +7201,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async orderedSearchWindow(options) {
-			const { oldest, after, liked, bookmarked, viewerId, beforeId, sinceId, limit } = options;
+			const { oldest, after, liked, bookmarked, viewerId, beforeId, sinceId, limit, profileReaction } = options;
+			if (profileReaction) {
+				const isLike = reactionTable(profileReaction) === 'likes';
+				const idSet = (isLike ? this.likedPostIdsByUser : this.starredPostIdsByUser).get(profileReaction.ownerId) || [];
+				const reactions = isLike ? this.likes : this.stars;
+				const epoch = '1970-01-01T00:00:00.000Z';
+				const rows = [];
+				for (const id of idSet) {
+					const post = this.posts.get(id);
+					if (!post || this._isPostHiddenFromViewerForList(post, viewerId,
+						{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
+					const search_at = reactions.get(`${profileReaction.ownerId}:${id}`) || epoch;
+					if (after && (search_at > after.at || (search_at === after.at && id >= after.id))) continue;
+					rows.push({ ...post, search_at });
+				}
+				rows.sort((a, b) => (a.search_at === b.search_at ? b.id - a.id : (a.search_at < b.search_at ? 1 : -1)));
+				return classifySearchWindow(rows, options);
+			}
 			const rows = [];
 			const time = id => new Date(this.posts.get(id).createdAt ?? this.posts.get(id).created_at).getTime();
 			const ids = this.orderedSearchIds ||= [...this.posts.keys()].sort((a, b) => time(b) - time(a) || b - a);
