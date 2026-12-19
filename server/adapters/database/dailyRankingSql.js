@@ -74,23 +74,26 @@ function live(pg, posts) {
 function readSql(pg, scope) {
   const posts=scope==='posts',{join,where}=live(pg,posts);
   const metric=parameter(pg,1),viewer=parameter(pg,2);
-  const fields=`e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,e.post_id,${posts?'substr(COALESCE(NULLIF(p.view_content,\'\'),p.content,\'\'),1,240)':'CAST(NULL AS TEXT)'} AS content`;
+  const snippet=posts ? "substr(COALESCE(NULLIF(p.view_content,''),p.content,''),1,240)" : 'CAST(NULL AS TEXT)';
+  const fields=`e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,e.post_id,${snippet} AS content`;
   const match=`e.scope='${posts?'posts':'users'}' AND e.metric=${metric}`;
   return `WITH days AS (SELECT * FROM daily_ranking_days
       WHERE (${metric}<>'aneus' OR build_id LIKE '${ANEUS_BUILD_PREFIX}%')
         AND (${metric}<>'aneus_rate' OR build_id LIKE '${RATE_BUILD_PREFIX}%') ORDER BY day DESC LIMIT 7),
     latest AS (SELECT MAX(day) AS day FROM days),
-    best AS (SELECT d.day,d.as_of,
+    best AS (SELECT d.day,d.as_of,d.day=(SELECT day FROM latest) AS is_latest,
       (SELECT e.rank FROM daily_ranking_entries e ${join} WHERE e.day=d.day AND ${match}
        AND e.user_id=${viewer} AND ${where} ORDER BY e.rank LIMIT 1) AS my_rank FROM days d)
     SELECT 'top' AS kind,d.day,d.as_of,${fields} FROM daily_ranking_entries e
     JOIN latest l ON l.day=e.day JOIN days d ON d.day=e.day ${join}
     WHERE ${match} AND e.rank <= 10 AND ${where}
     UNION ALL
-    SELECT 'own' AS kind,b.day,b.as_of,e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,
-      e.post_id,${posts?"substr(COALESCE(NULLIF(p.view_content,''),p.content,''),1,240)":'CAST(NULL AS TEXT)'} AS content
+    SELECT 'own' AS kind,b.day,b.as_of,e.rank,e.score,e.user_id,u.name,u.scid,u.handle_id,u.icon_data,
+      e.post_id,CASE WHEN b.is_latest THEN ${snippet} END AS content
     FROM best b LEFT JOIN daily_ranking_entries e ON e.day=b.day AND ${match} AND e.rank=b.my_rank
-    LEFT JOIN users u ON u.id=e.user_id ${posts?'LEFT JOIN posts p ON p.id=e.post_id':''}`;
+    -- Older days feed only the rank/score chart. The live checks inside best still apply to every day.
+    LEFT JOIN users u ON u.id=CASE WHEN b.is_latest THEN e.user_id END
+    ${posts?'LEFT JOIN posts p ON p.id=CASE WHEN b.is_latest THEN e.post_id END':''}`;
 }
 function podiumSql(pg) {
   return ['users','posts'].map(s=>{

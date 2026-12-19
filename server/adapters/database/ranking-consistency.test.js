@@ -162,7 +162,7 @@ async function buildPg() {
   await db.connect();
   await db.pool.query(`
     DROP TABLE IF EXISTS likes, stars, reposts, follows, posts, users;
-    CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow BOOLEAN DEFAULT false, auth_provider TEXT);
+    CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow BOOLEAN DEFAULT false, auth_provider TEXT, "freeze" TEXT);
     CREATE TABLE follows (follower_id INT, following_id INT);
     CREATE TABLE posts (id INT PRIMARY KEY, user_id INT, content TEXT, view_content TEXT, attachments JSONB DEFAULT '[]', mask BOOLEAN DEFAULT false, mask_reason TEXT, language TEXT, lock BOOLEAN DEFAULT false, age_rating INT DEFAULT 0, announcement BOOLEAN DEFAULT false, group_id TEXT, group_announcement BOOLEAN DEFAULT false, reply_to INT, repost_to INT, tags JSONB DEFAULT '[]', genres JSONB DEFAULT '[]', tags_generated_at TIMESTAMPTZ, extraction_version INT DEFAULT 0, reply_control TEXT DEFAULT 'everyone', like_count INT DEFAULT 0, star_count INT DEFAULT 0, repost_count INT DEFAULT 0, reply_count INT DEFAULT 0, impression_view_count INT DEFAULT 0, impression_reaction_count INT DEFAULT 0, impression_detail_count INT DEFAULT 0, impression_raw_count INT DEFAULT 0, recommendation_penalty FLOAT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), scheduled_at TIMESTAMPTZ);
     CREATE TABLE likes (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
@@ -204,12 +204,16 @@ test('ランキング: Postgres の一括取得は対象、同点、対象外、
         (5, 'shadow', true, 'local'),
         (6, 'imposter', false, 'imposter'),
         (7, 'zero', NULL, NULL);
+      INSERT INTO users (id,name,"freeze") VALUES (8,'frozen','synthetic');
       INSERT INTO follows VALUES (1, 5), (2, 5), (3, 5), (1, 6), (2, 6), (3, 6);
       INSERT INTO posts (id, user_id, content, like_count, star_count) VALUES
         (501, 5, 'excluded', 12, 3),
-        (601, 6, 'excluded', 10, 4);
+        (601, 6, 'excluded', 10, 4),
+        (801, 8, 'excluded', 70, 9);
     `);
-    for (const id of [1, 2, 3, 4, 5, 6, 7, 999999]) {
+    assert.ok(!(await db.getRanking('likes',50)).some(r=>r.user_id===8));
+    assert.deepEqual(await db.getUserRanking('likes',8),{rank:null,like_count:70});
+    for (const id of [1, 2, 3, 4, 5, 6, 7, 8, 999999]) {
       const separate = await Promise.all(Object.keys(FIELD).map(async (type) => (
         [type, await db.getUserRanking(type, id)]
       )));

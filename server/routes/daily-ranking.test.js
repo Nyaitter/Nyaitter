@@ -215,6 +215,46 @@ async function postgresFixture(t) {
   const db=new Postgres({connectionString:uri});db.pool=pg;
   return {db,pg};
 }
+// Raw adapter rows carry presentation data for the latest card, not for the six older chart points.
+async function assertHistoryProjection(db,exec,build) {
+  const viewer={id:1}, days=['2026-05-08','2026-05-09','2026-05-10'];
+  await exec("UPDATE users SET icon_data='fixture://avatar' WHERE id=1");
+  await build(days[0]);await build(days[1]);
+  for(const scope of ['users','posts']) {
+    const rows=await db.readDailyRanking(scope,'aneus_rate',1);
+    const own=rows.filter(r=>r.kind==='own').sort((a,b)=>a.day.localeCompare(b.day));
+    assert.equal(own.length,2);
+    assert.equal(own[0].rank,own[1].rank);assert.equal(own[0].score,own[1].score);
+    assert.ok(['name','scid','handle_id','icon_data','content'].every(k=>own[0][k]===null));
+    assert.equal(own[1].icon_data,'fixture://avatar');assert.equal(own[1].name,'User1');
+    assert.equal(rows.find(r=>r.kind==='top' && Number(r.user_id)===1).icon_data,'fixture://avatar');
+    if(scope==='posts')assert.equal(own[1].content,'sample');
+  }
+  // No ranking for the viewer on the latest day must not promote an older card to "me".
+  await exec("UPDATE posts SET impression_view_count=0 WHERE id=101");await build(days[2]);
+  for(const scope of ['users','posts']) {
+    const r=await readBoard(db,scope,'aneus_rate',viewer);
+    assert.equal(r.me,null);assert.deepEqual(r.history.map(p=>p.score),scope==='users'?[60,60,null]:[50,50,null]);
+  }
+  // A historical post is still revalidated against the current visibility of its parent.
+  await exec("UPDATE posts SET reply_to=115 WHERE id=101");
+  const hidden=await readBoard(db,'posts','aneus_rate',viewer);
+  assert.ok(hidden.history.every(p=>p.score===null && p.rank===null));
+}
+test('D1: ranking history returns only chart values from older eligible dates',async t=>{
+  const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());sql.exec(schema(false)+migration+seed());
+  const db={readDailyRanking(s,m,id){return sql.prepare(queries.readSql(false,s)).all({'1':m,'2':id});}};
+  await assertHistoryProjection(db,q=>sql.exec(q),day=>{
+    const token=queries.RATE_BUILD_PREFIX+day;
+    sql.prepare('INSERT INTO daily_ranking_days VALUES(?,?,?)').run(day,day+'T00:00:00Z',token);
+    sql.prepare(queries.snapshotSql(false)).run({'1':day,'2':token});
+  });
+});
+test('PostgreSQL: ranking history returns only chart values from older eligible dates',{skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
+  const {db,pg}=await postgresFixture(t);
+  await assertHistoryProjection(db,q=>pg.query(q),day=>db.refreshDailyRanking(day,day+'T00:00:00Z','2026-05-04'));
+});
+
 test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes, duplicate builds and best historical post', {skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
   const {db,pg}=await postgresFixture(t);
   for (let i=1;i<=8;i++) {
