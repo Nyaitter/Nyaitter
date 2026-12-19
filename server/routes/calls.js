@@ -2,6 +2,7 @@
 
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { denyGuestBrowsing } = require('../middleware/guestBrowsing');
 const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner, isActiveGroupMember, isBannedGroupMember } = require('../services/SpaceService');
 const { authorizeRoom, stagePayload, stageSettings, fail } = require('../services/CallService');
 const { createNotificationsIfAllowed } = require('../services/NotificationDeliveryService');
@@ -239,6 +240,7 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
 
 router.post({ path: '/stages/:id/guest-session', auth: 'optional', summary: 'ゲスト通話セッションを作成' }, optionalAuth, guestSessionLimiter, wrap(async (req, res) => {
     if (req.user) fail(400, 'ログイン中のユーザーはゲスト参加を使えません。');
+    if (config.server.guestBrowsingDisabled) return denyGuestBrowsing(res);
     if (!require('../utils/featureAccess').hasFeatureAccess(config.reputation, 'Neutral', ['write', 'call'])) fail(403, '現在のアカウント状態ではこの機能を利用できません');
     if (!normalizeSpaceId(req.params.id)) fail(404, 'ステージが見つかりません。');
     const space = await db(req).getSpaceById(req.params.id);

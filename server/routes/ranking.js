@@ -1,6 +1,7 @@
 const api = require('../utils/ApiRegistry');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { requireAuth } = require('../middleware/auth');
+const config = require('../config');
 const { requireAppScope } = require('../utils/appScope');
 
 const router = api.createRouter({
@@ -101,7 +102,7 @@ router.get({
   try {
     const rows = await getCachedRanking(db, type, limit);
     const data = rows.map((row, index) => ({ rank: index + 1, ...row }));
-    res.set('Cache-Control', RANKING_CACHE_CONTROL);
+    if (!config.server.guestBrowsingDisabled) res.set('Cache-Control', RANKING_CACHE_CONTROL);
     res.json({ data });
   } catch (err) {
     console.error('[ranking] list error:', err);

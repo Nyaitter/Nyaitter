@@ -7,6 +7,7 @@ const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserSe
 const { applyUserReactionsToPayload } = require('../utils/UserReactionCache');
 const { extractViewContent } = require('../utils/viewContent');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
 const config = require('../config');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters, expandAbbreviatedTags, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
@@ -1493,7 +1494,7 @@ router.post({
 	path: '/hydrate',
 	summary: '投稿IDリストから投稿オブジェクトを一括生成',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postIds = parseBulkPostIds(req, res);
 	if (!postIds) return;
@@ -1547,7 +1548,7 @@ router.post({
 	path: '/metrics',
 	summary: '投稿IDリストのメトリクス一括取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postIds = parseBulkPostIds(req, res);
 	if (!postIds) return;
@@ -1837,7 +1838,7 @@ router.post({
 	path: '/:id/detail-view',
 	summary: '投稿の詳細閲覧の記録',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	if (!postId) return res.status(400).json({ error: 'Invalid post id' });

@@ -55,6 +55,7 @@ const {
 const { createRateLimiter, generalLimiter, authLimiter, authAttemptLimiter, isAuthAttemptPath, getClientIp } = require('./middleware/rateLimit');
 const { APP_RESOURCE_SCOPES, createAppScopeGuard, createAppDenyGuard } = require('./middleware/appScopeGuard');
 const healthLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
+const { requireSignedInForBrowsingGet } = require('./middleware/guestBrowsing');
 const { normalizePaginationParams } = require('./middleware/pagination');
 const { sdkVersionContext } = require('./utils/sdkVersion');
 const ByteBoundedCache = require('./utils/byteBoundedCache');
@@ -422,6 +423,7 @@ async function handleRealtimeUpgrade(request, socket, head) {
         return rejectRealtimeUpgrade(socket, 500, 'Internal Server Error');
     }
     if (!principal) {
+        if (config.server.guestBrowsingDisabled) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
         const guestToken = String(request.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('nyaitter_stage_guest='))?.slice('nyaitter_stage_guest='.length);
         const guest = getGuestCallSession(guestToken);
         if (!guest) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
@@ -742,6 +744,30 @@ app.get(apiPath('/ready'), healthLimiter, async (req, res) => {
 });
 
 // ── REST Routes ────────────────────────────────────────────────────────────────
+function redirectToClient(req, res, target) {
+    res.set('Cache-Control', 'private, no-store');
+    return res.redirect(302, `${getFrontendUrl(req)}/#${target}`);
+}
+
+function redirectRestrictedShare(req, res, next) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (!isShareRequest(req)) return next();
+    if (!config.sharePort && (req.headers.authorization || req.headers['x-api-key']
+        || req.headers.accept?.includes('application/json'))) return next();
+    const postMatch = req.path.match(/^(?:\/page)?(?:\/@[^/]+)?\/posts?\/(\d+)\/?$/i);
+    const postId = Number(postMatch?.[1] ?? (req.path === '/' ? req.query.post : null));
+    const entity = req.path.match(/^(?:\/page)?\/(groups?|stages?|spaces?)\/([^/]+)\/?$/i);
+    const dest = Number.isSafeInteger(postId) && postId > 0
+        ? `post/${postId}`
+        : entity && `${/^group/i.test(entity[1]) ? 'group' : 'stage'}/${encodeURIComponent(entity[2].toLowerCase())}`;
+    if (!dest) return next();
+    return redirectToClient(req, res, dest);
+}
+
+if (config.server.guestBrowsingDisabled && (config.sharePort || config.shareUrl)) {
+    app.use(redirectRestrictedShare);
+}
+
 const restRoutes = [
     ['', require('./routes/status')],
     ['posts', require('./routes/posts')],
@@ -790,8 +816,15 @@ for (const resourcePath of ['translate', 'decorations', 'reports', 'appeals', 'u
 app.use(apiPath('/notes'), appScopeGuards.notes);
 app.use(apiPath('/api/notes'), appScopeGuards.notes);
 
+const signedInBrowsingResources = new Set([
+    'posts', 'polls', 'users', 'groups', 'spaces', 'calls', 'ranking', 'url-cards',
+]);
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';
+    if (config.server.guestBrowsingDisabled && signedInBrowsingResources.has(resourcePath)) {
+        app.use(apiPath(resourceSuffix), requireSignedInForBrowsingGet);
+        app.use(apiPath(`/api${resourceSuffix}`), requireSignedInForBrowsingGet);
+    }
     const scopeGuard = appScopeGuards[resourcePath];
     if (scopeGuard) {
         app.use(apiPath(resourceSuffix), scopeGuard);
@@ -805,6 +838,10 @@ app.use(apiPath('/auth'), require('./routes/auth'));
 if (mcp) {
     const { operations } = require('./mcp/catalog');
     app.post(apiPath('/mcp'), ...mcp.createEndpoint({ apiPath, operations }));
+}
+
+if (config.server.guestBrowsingDisabled && !config.sharePort && !config.shareUrl) {
+    app.use(redirectRestrictedShare);
 }
 
 // ── Root oEmbed Endpoint ───────────────────────────────────────────────────────
@@ -976,6 +1013,7 @@ if (hasStaticPage) {
         }
 
         if (targetPostId && Number.isInteger(targetPostId) && targetPostId > 0 && isShareRequest(req)) {
+            if (config.server.guestBrowsingDisabled) return redirectToClient(req, res, `post/${targetPostId}`);
             return (async () => {
                 try {
                     const db = app.locals.dbAdapter;

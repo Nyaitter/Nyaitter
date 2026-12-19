@@ -1,5 +1,6 @@
 const express = require('express');
 const { optionalAuth, requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
+const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
 const crypto = require('crypto');
 const config = require('../config');
 const {
@@ -354,7 +355,7 @@ async function buildIconVariant(buffer, contentType) {
 
 async function sendStoredIcon(req, res, fileId) {
 	const sendEntry = (entry) => {
-		res.setHeader('Cache-Control', 'public, max-age=21600, stale-while-revalidate=86400');
+		if (!config.server.guestBrowsingDisabled) res.setHeader('Cache-Control', 'public, max-age=21600, stale-while-revalidate=86400');
 		res.setHeader('Content-Type', entry.contentType);
 		res.setHeader('X-Content-Type-Options', 'nosniff');
 		res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
@@ -898,7 +899,7 @@ router.post({
 	path: '/presence',
 	summary: '複数ユーザーのアクティブステータス取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	try {
 		const db = getDbAdapter(req);
 		const userIds = Array.isArray(req.body?.user_ids) ? req.body.user_ids : [];

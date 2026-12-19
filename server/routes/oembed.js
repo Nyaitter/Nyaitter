@@ -9,6 +9,7 @@ const {
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const { parseEmbedTarget, getPublicGroup, getPublicStage } = require('../services/EmbedService');
 const { canViewPost } = require('../utils/postVisibility');
+const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
 
 const router = api.createRouter({
 	tag: 'oembed',
@@ -20,7 +21,7 @@ router.get({
 	path: '/',
 	summary: '投稿 URL からの oEmbed 埋め込みメタデータ取得',
 	auth: 'none',
-}, async (req, res) => {
+}, requireSignedInForBrowsing, async (req, res) => {
 	const rawUrl = req.query.url;
 	if (!rawUrl || typeof rawUrl !== 'string') {
 		return res.status(400).json({ error: 'url query parameter is required' });

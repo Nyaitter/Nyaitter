@@ -10,6 +10,7 @@ function loadSharp() {
 	return sharpModule;
 }
 const { requireAuth, optionalAuth, apiCachePolicy } = require('../middleware/auth');
+const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
 const { authorizeAttachmentAccess } = require('../utils/attachmentAccess');
 const { parseByteRange, resolveByteRange } = require('../utils/fileRange');
 const { attachmentFileUrl, getApiPublicUrl } = require('../utils/nyaitterAddress');
@@ -263,7 +264,7 @@ router.get({
 	path: '/preview',
 	summary: '添付画像ファイルのサムネイル取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	filePolicyHeaders(res);
 	const storage = getStorageAdapter(req);
 	if (!storage || typeof storage.read !== 'function') {
@@ -313,7 +314,7 @@ router.get({
 			'Content-Type': 'image/webp',
 			// 同じIDのファイルは置き換えと削除ができるため、長く固定しない。
 			// 非公開の添付は共有キャッシュに残さない。
-			'Cache-Control': access.isPublic ? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
+			'Cache-Control': access.isPublic && !config.server.guestBrowsingDisabled ? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
 			'X-Content-Type-Options': 'nosniff',
 		});
 		res.send(preview);
@@ -369,7 +370,8 @@ function serveAttachment({ download = false } = {}) {
 			const fileName = getOriginalFileNameFromStorageKey(fileId);
 			const asciiFileName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '_');
 			res.set({
-				'Cache-Control': access.isPublic ? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
+				'Cache-Control': access.isPublic && (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
+					? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
 				'Content-Type': type,
 				'Content-Disposition': `${disposition}; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
 				'Accept-Ranges': 'bytes',
@@ -398,13 +400,13 @@ router.get({
 	path: '/file',
 	summary: '添付ファイルの表示',
 	auth: 'optional',
-}, optionalAuth, serveInline);
+}, requireSignedInForBrowsing, optionalAuth, serveInline);
 
 router.get({
 	path: '/download',
 	summary: '添付ファイルのダウンロード',
 	auth: 'optional',
-}, optionalAuth, serveAttachment({ download: true }));
+}, requireSignedInForBrowsing, optionalAuth, serveAttachment({ download: true }));
 
 // 旧配信URLの添付だけは静的配信せず、同じ権限判定を通す。
 function serveLegacyAttachment(req, res, next) {

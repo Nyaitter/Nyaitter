@@ -423,6 +423,7 @@ const config = {
       ['server.publicUrl', 'server.publicApiUrl'],
       '',
     ),
+    guestBrowsingDisabled: envBoolean('GUEST_BROWSING_DISABLED', get('server.guestBrowsingDisabled', false)),
     maintenanceMode: envBoolean('NYAITTER_MAINTENANCE_MODE', get('server.maintenanceMode', false)),
   },
 
