@@ -10,6 +10,7 @@ const { TENURE_REWARD_ID, isRewardRevoked } = require('./rewardBadgeState');
 const { accountTenureBadge } = require('./accountTenureBadge');
 const { NYAX_USER_BADGE, nyaxUserBadgeEnabled, hasNyaxUserBadge } = require('./nyaxUserBadge');
 const config = require('../config');
+const { rankingRoleBadges } = require('../services/RankingRoleBadges');
 
 const ADMIN = Object.freeze({
 	id: 'role:admin', type: 'role', name: '運営', title: 'NyaitterTeam',
@@ -66,11 +67,12 @@ function isBadgeGroup(group) {
 }
 
 // 所属判定済みの公開グループのみを渡す。所属・権限そのものは保存しない。
-function availableBadges(user, groups) {
+function availableBadges(user, groups, db) {
 	const badges = [];
 	if (user.admin === true) badges.push(ADMIN);
 	if (user.verify === true) badges.push(VERIFIED);
 	if (hasContributor(user)) badges.push(CONTRIBUTOR);
+	badges.push(...rankingRoleBadges(db, user));
 	for (const group of groups) {
 		const icon = group.icon_data || group.iconData;
 		if (group.id == null || !icon) continue;
@@ -95,8 +97,8 @@ function availableBadges(user, groups) {
 	return badges.filter(b => b.type !== 'reward' || !isRewardRevoked(user, b.id));
 }
 
-function badgeFields(user, groups, self = false) {
-	const available = availableBadges(user, groups);
+function badgeFields(user, groups, self = false, db = null) {
+	const available = availableBadges(user, groups, db);
 	const byId = new Map(available.map(badge => [badge.id, badge]));
 	const roles = available.filter(b => b.type === 'role' && !b.scope && b.id !== CONTRIBUTOR_ID).map(b => b.id);
 	const selected = user.settings?.display_badges;
@@ -119,10 +121,10 @@ function legacyGroupBadges(user, groups) {
 		: groups.map(publicGroupBadge);
 }
 
-function validateBadgeSelection(value, user, groups) {
+function validateBadgeSelection(value, user, groups, db = null) {
 	if (value === null) return null;
 	if (!Array.isArray(value) || new Set(value).size !== value.length) return '表示するバッジの指定が正しくありません';
-	const ids = new Set(availableBadges(user, groups).map(b => b.id));
+	const ids = new Set(availableBadges(user, groups, db).map(b => b.id));
 	if (value.some(id => !ids.has(id))) return '所持していないバッジは装着できません';
 	return null;
 }

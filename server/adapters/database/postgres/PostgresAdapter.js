@@ -13304,6 +13304,35 @@ class PostgresAdapter extends DatabaseAdapter {
 		return countByType[type] || null;
 	}
 
+	async refreshDailyRanking(day,asOf,cutoff) {
+		const client=await this.pool.connect();
+		try {
+			await client.query('BEGIN');
+			const claim=await client.query('SELECT pg_try_advisory_xact_lock(1314473050,113) AS held');
+			if (!claim.rows[0].held) { await client.query('ROLLBACK'); return false; }
+			const buildId=require('node:crypto').randomUUID();
+			const inserted=await client.query('INSERT INTO daily_ranking_days(day,as_of,build_id) VALUES ($1,$2,$3) ON CONFLICT(day) DO NOTHING',[day,asOf,buildId]);
+			if (inserted.rowCount) {
+				await client.query("SET LOCAL statement_timeout TO '90s'");
+				await client.query(require('../dailyRankingSql').snapshotSql(true),[day,buildId]);
+				await client.query('DELETE FROM daily_ranking_days WHERE day < $1',[cutoff]);
+			}
+			await client.query('COMMIT');
+			return true;
+		} catch(err) {
+			await client.query('ROLLBACK').catch(()=>{});
+			throw err;
+		} finally { client.release(); }
+	}
+
+	async readDailyRanking(scope,metric,id) {
+		return (await this.pool.query(require('../dailyRankingSql').readSql(true,scope),[metric,id])).rows;
+	}
+
+	async getDailyRankingMedalists() {
+		return (await this.pool.query(require('../dailyRankingSql').podiumSql(true))).rows;
+	}
+
 	async getRanking(type, limit = 50) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const metricField = { followers: 'follower_count', posts: 'post_count', likes: 'like_count', stars: 'star_count' }[type];

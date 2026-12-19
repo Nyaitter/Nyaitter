@@ -1,0 +1,84 @@
+'use strict';
+
+const metrics = { users: ['followers', 'posts', 'likes', 'impressions'], posts: ['likes', 'replies', 'impressions'] };
+function validBoard(scope, metric) { return Object.hasOwn(metrics, scope) && metrics[scope].includes(metric); }
+function parameter(pg, n) { return (pg ? '$' : '?') + n; }
+function profileSetting(pg, alias, key) {
+  return pg ? `${alias}.settings->>'${key}'` : `json_extract(${alias}.settings, '$.${key}')`;
+}
+function publicUser(pg, u) {
+  return `NOT COALESCE(${u}.shadow,FALSE) AND COALESCE(${u}.freeze,'')=''
+    AND COALESCE(${u}.auth_provider,'') <> 'imposter' AND ${u}.account_operation IS NULL
+    AND COALESCE(CAST(${profileSetting(pg,u,'lock')} AS TEXT),'false') IN ('false','0')`;
+}
+function publicPost(p) {
+  return `${p}.group_id IS NULL AND NOT COALESCE(${p}.mask,FALSE) AND NOT ${p}.lock
+    AND COALESCE(${p}.age_rating,0)=0 AND ${p}.scheduled_at IS NULL`;
+}
+function snapshotSql(pg) {
+  const day = parameter(pg,1), token = parameter(pg,2);
+  // Eligible metadata only: no body, attachment, or user profile in the materialized set.
+  return `WITH eligible AS MATERIALIZED (SELECT u.id FROM users u WHERE ${publicUser(pg,'u')}),
+    candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,p.impression_raw_count
+      FROM posts p JOIN eligible e ON e.id=p.user_id WHERE ${publicPost('p')}),
+    visible AS MATERIALIZED (SELECT c.* FROM candidate c
+      WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate r WHERE r.id=c.repost_to))
+        AND (c.reply_to IS NULL OR EXISTS(SELECT 1 FROM candidate r WHERE r.id=c.reply_to))),
+    replies AS (SELECT reply_to, count(*) AS n FROM visible WHERE reply_to IS NOT NULL GROUP BY reply_to),
+    followers AS (SELECT following_id, count(*) AS n FROM follows GROUP BY following_id),
+    totals AS (SELECT user_id, count(CASE WHEN reply_to IS NULL THEN 1 END) AS posts,
+      sum(like_count) AS likes,sum(impression_raw_count) AS impressions FROM visible GROUP BY user_id),
+    userscores AS MATERIALIZED (SELECT e.id,COALESCE(f.n,0) AS followers,COALESCE(t.posts,0) AS posts,
+      COALESCE(t.likes,0) AS likes,COALESCE(t.impressions,0) AS impressions FROM eligible e
+      LEFT JOIN totals t ON t.user_id=e.id LEFT JOIN followers f ON f.following_id=e.id),
+    postscores AS MATERIALIZED (SELECT v.id,v.user_id,COALESCE(v.like_count,0) AS likes,
+      COALESCE(r.n,0) AS replies,COALESCE(v.impression_raw_count,0) AS impressions
+      FROM visible v LEFT JOIN replies r ON r.reply_to=v.id),
+    scores AS (${Object.entries(metrics).flatMap(([scope, ms])=>ms.map(m=>
+      `SELECT '${scope}' AS scope,'${m}' AS metric,id AS entity_id,${scope==='users'?'id':'user_id'} AS user_id,
+        ${scope==='users'?'CAST(NULL AS INTEGER)':'id'} AS post_id,${m} AS score FROM ${scope==='users'?'userscores':'postscores'}`
+    )).join(' UNION ALL ')}),
+    ranked AS (SELECT s.*,ROW_NUMBER() OVER (PARTITION BY scope,metric ORDER BY score DESC,entity_id) AS pos FROM scores s),
+    kept AS (SELECT r.*,MIN(pos) OVER (PARTITION BY scope,metric,user_id) AS best FROM ranked r)
+    INSERT INTO daily_ranking_entries(day,scope,metric,rank,score,entity_id,user_id,post_id)
+    SELECT ${day},scope,metric,pos,score,entity_id,user_id,post_id
+    FROM kept WHERE (scope='users' OR pos<=10 OR pos=best) AND EXISTS(SELECT 1 FROM daily_ranking_days WHERE day=${day} AND build_id=${token})`;
+}
+
+// Always recheck the current subject before exposing a cached ranking. No post or user text is snapshotted.
+function live(pg, posts) {
+  const join = ' JOIN users u ON u.id=e.user_id ' +
+    (posts ? 'JOIN posts p ON p.id=e.post_id AND p.user_id=e.user_id ' : '');
+  const where = publicUser(pg,'u') + (!posts?'':` AND ${publicPost('p')} AND ${['reply_to','repost_to'].map(k=>
+    `(p.${k} IS NULL OR EXISTS(SELECT 1 FROM posts parent JOIN users pa ON pa.id=parent.user_id
+      WHERE parent.id=p.${k} AND ${publicUser(pg,'pa')} AND ${publicPost('parent')}))`
+  ).join(' AND ')}`);
+  return { join,where };
+}
+function readSql(pg, scope) {
+  const posts=scope==='posts',{join,where}=live(pg,posts);
+  const metric=parameter(pg,1),viewer=parameter(pg,2);
+  const fields=`e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,e.post_id,${posts?'substr(COALESCE(NULLIF(p.view_content,\'\'),p.content,\'\'),1,240)':'CAST(NULL AS TEXT)'} AS content`;
+  const match=`e.scope='${posts?'posts':'users'}' AND e.metric=${metric}`;
+  return `WITH days AS (SELECT * FROM daily_ranking_days ORDER BY day DESC LIMIT 7),
+    latest AS (SELECT MAX(day) AS day FROM days),
+    best AS (SELECT d.day,d.as_of,
+      (SELECT e.rank FROM daily_ranking_entries e ${join} WHERE e.day=d.day AND ${match}
+       AND e.user_id=${viewer} AND ${where} ORDER BY e.rank LIMIT 1) AS my_rank FROM days d)
+    SELECT 'top' AS kind,d.day,d.as_of,${fields} FROM daily_ranking_entries e
+    JOIN latest l ON l.day=e.day JOIN days d ON d.day=e.day ${join}
+    WHERE ${match} AND e.rank <= 10 AND ${where}
+    UNION ALL
+    SELECT 'own' AS kind,b.day,b.as_of,e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,
+      e.post_id,${posts?"substr(COALESCE(NULLIF(p.view_content,''),p.content,''),1,240)":'CAST(NULL AS TEXT)'} AS content
+    FROM best b LEFT JOIN daily_ranking_entries e ON e.day=b.day AND ${match} AND e.rank=b.my_rank
+    LEFT JOIN users u ON u.id=e.user_id ${posts?'LEFT JOIN posts p ON p.id=e.post_id':''}`;
+}
+function podiumSql(pg) {
+  return ['users','posts'].map(s=>{
+    const {join,where}=live(pg,s==='posts');
+    return `SELECT e.scope,e.metric,e.rank,e.user_id FROM daily_ranking_entries e ${join}
+      WHERE e.day=(SELECT MAX(day) FROM daily_ranking_days) AND e.scope='${s}' AND e.rank<=3 AND ${where}`;
+  }).join(' UNION ALL ');
+}
+module.exports = { metrics,validBoard,snapshotSql,readSql,podiumSql };

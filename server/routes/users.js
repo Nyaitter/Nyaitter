@@ -101,7 +101,7 @@ router.get({
 		const slice = muteIds.map((id) => usersById.get(Number(id))).filter(Boolean);
 		await attachGroupBadgesToUsers(db, slice);
 		res.json({
-			mutes: slice.map((user) => serializeUserCard(user, getPublicUrl(req))),
+			mutes: slice.map((user) => serializeUserCard(user, getPublicUrl(req), { db })),
 		});
 	} catch (err) {
 		console.error('[users] mutes error:', err);
@@ -123,7 +123,7 @@ router.get({
 		const slice = blockIds.map((id) => usersById.get(Number(id))).filter(Boolean);
 		await attachGroupBadgesToUsers(db, slice);
 		res.json({
-			blocks: slice.map((user) => serializeUserCard(user, getPublicUrl(req))),
+			blocks: slice.map((user) => serializeUserCard(user, getPublicUrl(req), { db })),
 		});
 	} catch (err) {
 		console.error('[users] blocks error:', err);
@@ -421,9 +421,9 @@ async function loadStoredIconEntry(req, fileId) {
 	}
 }
 
-function serializeUserCard(user, publicUrl, { includeSearchExclusion = false, followsViewer = null } = {}) {
+function serializeUserCard(user, publicUrl, { includeSearchExclusion = false, followsViewer = null, db = null } = {}) {
 	return {
-		...serializeUserBrief(user, publicUrl, { includeSearchExclusion }),
+		...serializeUserBrief(user, publicUrl, { includeSearchExclusion, db }),
 		me: user.me || user.bio || '',
 		header_image: user.header_image || null,
 		created_at: user.created_at || user.createdAt || null,
@@ -656,6 +656,7 @@ router.get({
 		]);
 		res.json({
 			users: slice.map((user) => serializeUserCard(user, getPublicUrl(req), {
+				db,
 				includeSearchExclusion: Boolean(req.user?.admin),
 				followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
 			})),
@@ -682,6 +683,7 @@ router.get({
 		const selected = await getRecommendedUsers(db, viewerId, 3);
 		await attachGroupBadgesToUsers(db, selected);
 		res.json({ users: selected.map((user) => serializeUserCard(user, getPublicUrl(req), {
+			db,
 			includeSearchExclusion: Boolean(req.user?.admin),
 		})) });
 	} catch (err) {
@@ -886,6 +888,7 @@ router.get({
 			includeRelationship ? viewerFollowerIdSet(db, req.user?.id ?? null, users) : null,
 		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
+			db,
 			includeSearchExclusion: Boolean(req.user?.admin),
 			followsViewer: includeRelationship && followerIds ? followerIds.has(Number(user.id)) : null,
 		})) });
@@ -1589,6 +1592,7 @@ router.get({
 		]);
 		res.json({
 			followers: slice.map((u) => serializeUserCard(u, null, {
+				db,
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
 			})),
 			has_more: hasMore,
@@ -1631,6 +1635,7 @@ router.get({
 		]);
 		res.json({
 			following: slice.map((u) => serializeUserCard(u, null, {
+				db,
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
 			})),
 			has_more: hasMore,
@@ -1676,6 +1681,7 @@ router.get({
 		]);
 		res.json({
 			friends: slice.map((u) => serializeUserCard(u, null, {
+				db,
 				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
 			})),
 			has_more: hasMore,
@@ -2029,7 +2035,7 @@ async function updateOwnProfile(req, res) {
 			if (Array.isArray(selected) && selected.includes(CONTRIBUTOR_ID)) {
 				await attachContributorBadges(db, [current], config);
 			}
-			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups);
+			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups, db);
 			if (error) errors.push(error);
 			else if (!errors.length) mergeBadgeSelection(nextSettings, settingsObject, groups);
 		}

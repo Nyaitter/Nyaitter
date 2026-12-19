@@ -444,6 +444,8 @@ const INSERT_ORDER = Object.freeze([
 
 // 移行対象外。理由を必ず持つ（「黙って落ちる」を防ぐためスナップショットに記録する）。
 const EXCLUDED_TABLES = Object.freeze([
+  { table: 'daily_ranking_days', reason: '日次の集計時刻。移行先のサーバーで集計する' },
+  { table: 'daily_ranking_entries', reason: '日次ランキング。移行先の公開範囲とデータで集計する' },
   { table: 'operator_reward_badge_actions', reason: 'サーバー内の監査記録。操作の再実行を防ぐため移行せず、現在の状態のみ users.reward_badges で運搬する' },
   {
     table: 'post_events',

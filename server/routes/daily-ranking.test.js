@@ -1,0 +1,189 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'), path=require('node:path');
+const {randomUUID}=require('node:crypto');
+const express=require('express');
+const {Pool}=require('pg');
+const {DatabaseSync}=require('node:sqlite');
+const route=require('./ranking');
+const {readBoard,startDailyRankings}=require('../services/DailyRankings');
+const queries=require('../adapters/database/dailyRankingSql');
+const Memory=require('../adapters/database/InMemoryAdapter');
+const Postgres=require('../adapters/database/postgres/PostgresAdapter');
+const Session=require('../services/auth/SessionManager');
+const migration=fs.readFileSync(path.join(__dirname,'../migrations/113_daily_rankings.sql'),'utf8');
+const asOf='2026-05-10T13:03:22.100Z';
+async function http(t,db) {
+  const app=express(); app.locals.dbAdapter=db; app.use('/ranking',route);
+  const server=await new Promise((r,j)=>{const s=app.listen(0,'127.0.0.1',()=>r(s));s.once('error',j);});
+  t.after(()=>new Promise(r=>server.close(r)));
+  return (board,token)=>fetch('http://127.0.0.1:'+server.address().port+'/ranking/daily/'+board,{headers:token ? {Authorization:'Bearer '+token}:{}});
+}
+
+test('daily HTTP: guest, readiness, scopes, 7 boards, both block directions, mute, independent current post visibility',async t=>{
+  const db=new Memory(),accounts=[];
+  for(let i=0;i<5;i++)accounts.push(await db.createUser({name:'u'+i}));
+  const ids=accounts.map(a=>a.id),[a,b,c,d,e]=ids;
+  const get=await http(t,db);
+  const token=(await new Session({dbAdapter:db}).createSession(a,{})).token;
+  assert.equal((await get('users/likes')).status,401);
+  const empty=await get('users/likes',token);assert.equal(empty.status,503);assert.equal((await empty.json()).code,'RANKING_NOT_READY');
+  assert.equal((await get('posts/followers',token)).status,400);
+  const p=await db.createPost({userId:b,content:'visible'});p.like_count=5;p.impression_raw_count=21;
+  const mine=await db.createPost({userId:a,content:'mine'});mine.like_count=2;mine.impression_raw_count=13;
+  await db.createPost({userId:a,replyTo:p.id,content:'public reply'});
+  for(const flags of [{mask:true},{lock:true},{groupId:'group'},{scheduledAt:'2099-01-02'},{ageRating:18}]) {
+    const hidden=await db.createPost({userId:b,replyTo:p.id,content:'excluded',...flags});hidden.impression_raw_count=999;
+  }
+  await db.toggleFollow(c,b);
+  await db.refreshDailyRanking('2026-05-10',asOf,'2026-05-04');
+  for(const [scope,metrics] of Object.entries(queries.metrics))for(const m of metrics) {
+    const res=await get(scope+'/'+m,token);assert.equal(res.status,200);assert.equal(res.headers.get('cache-control'),'private, no-store');
+    const r=await res.json();assert.equal(r.asOf,asOf);assert.equal(r.history.length,1);assert.equal(r.me.user.id,a);
+    assert.deepEqual(r.history[0],{asOf,rank:r.me.rank,score:r.me.score});
+    if(scope==='posts'&&m==='replies') assert.deepEqual([r.top[0].score,r.top[0].post.id],[1,p.id]);
+    if(scope==='users'&&m==='posts') assert.equal(r.me.score,1);
+    if(m==='impressions') assert.equal(r.me.score,13);
+  }
+  db.users.get(b).block=[a]; db.users.get(a).block=[c]; await db.toggleMute(a,d);
+  const ranked=await (await get('users/likes',token)).json();
+  assert.deepEqual(new Set(ranked.top.map(r=>r.user.id)),new Set([a,e]));
+  db.users.get(b).block=[]; db.users.get(b).freeze='test';
+  assert.ok(!(await (await get('posts/likes',token)).json()).top.some(r=>r.user.id===b));
+  db.users.get(a).settings.lock=true;
+  assert.equal((await (await get('posts/likes',token)).json()).me,null);
+});
+test('scheduler starts immediately, uses the UTC day (09 JST) not 24h from startup, retries contested snapshots, stops',async()=>{
+  const times=[],dates=[];let next,clock=Date.parse('2026-05-10T23:59:59Z'),ready=false;
+  const db={async refreshDailyRanking(...args){dates.push(args);return ready;},async getDailyRankingMedalists(){return [];}};
+  const runner=startDailyRankings(db,{now:()=>clock,setTimer(fn,ms){next=fn;times.push(ms);return 1;},clearTimer(){}});
+  assert.equal(times.at(-1),1); await next();assert.equal(times.at(-1),60000);
+  clock+=61000;ready=true;await next();assert.deepEqual(dates.at(-1),['2026-05-11','2026-05-11T00:01:00.000Z','2026-05-05']);
+  assert.equal(times.at(-1),86340000); runner.stop();await next();assert.equal(dates.length,2);
+});
+
+test('a refresh crossing the scheduled boundary immediately catches up',async()=>{
+  const times=[];let next,clock=Date.parse('2026-05-10T23:59:59Z');
+  const db={async refreshDailyRanking(){clock+=2000;return true;},async getDailyRankingMedalists(){return [];}};
+  const runner=startDailyRankings(db,{now:()=>clock,setTimer(fn,ms){next=fn;times.push(ms);return 1;},clearTimer(){}});
+  await next(); assert.equal(times.at(-1),1);
+  await next(); assert.equal(times.at(-1),86397000);runner.stop();
+});
+
+function schema(pg) {
+  return `CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT,scid TEXT,handle_id TEXT,icon_data TEXT,"freeze" TEXT,shadow BOOLEAN DEFAULT FALSE,auth_provider TEXT,account_operation TEXT,settings ${pg?'JSONB':'TEXT'} DEFAULT '{}',block ${pg?'JSONB':'TEXT'} DEFAULT '[]');
+    CREATE TABLE posts(id INTEGER PRIMARY KEY,user_id INTEGER,content TEXT,view_content TEXT,group_id TEXT,mask BOOLEAN DEFAULT FALSE,lock BOOLEAN DEFAULT FALSE,age_rating INTEGER DEFAULT 0,scheduled_at TEXT,reply_to INTEGER,repost_to INTEGER,like_count INTEGER DEFAULT 0,impression_raw_count INTEGER DEFAULT 0);
+    CREATE TABLE follows(follower_id INTEGER,following_id INTEGER);
+    CREATE TABLE user_mutes(user_id INTEGER,muted_user_id INTEGER);
+    CREATE TABLE sessions(token TEXT PRIMARY KEY,user_id INTEGER,session_id TEXT,ip_hash TEXT,ip_masked TEXT,user_agent TEXT,expires_at ${pg?'TIMESTAMPTZ':'TEXT'});
+    CREATE TABLE reputation_daily(user_id INTEGER,dimension TEXT,day TEXT,positive REAL,negative REAL,uncapped_positive REAL,uncapped_successes INTEGER,successes INTEGER,cap REAL);
+    CREATE TABLE trust_ranks(user_id INTEGER,rank TEXT);`;
+}
+function seed() {
+  return `INSERT INTO users(id,name) VALUES ${Array.from({length:16},(_,i)=>'('+[i+1,"'User"+(i+1)+"'"]+')')};
+  UPDATE users SET \"freeze\"='test' WHERE id=14;
+  UPDATE users SET settings='{"lock":true}' WHERE id=15;
+  UPDATE users SET shadow=TRUE WHERE id=16;
+  INSERT INTO posts(id,user_id,content,like_count,impression_raw_count) VALUES ${Array.from({length:16},(_,i)=>'('+[101+i,i+1,"'sample'",20-i,30+i]+')')};
+  INSERT INTO posts(id,user_id,content,like_count,impression_raw_count) VALUES(200,1,'tie',20,40),(201,1,'low',1,1);
+  INSERT INTO posts(id,user_id,content,reply_to,like_count) VALUES(202,2,'reply',101,0);
+  INSERT INTO posts(id,user_id,content,reply_to,group_id,like_count) VALUES(203,13,'excluded',101,'private',999);
+  INSERT INTO posts(id,user_id,content,reply_to,mask,like_count) VALUES(204,13,'excluded',101,TRUE,999);
+  INSERT INTO posts(id,user_id,content,reply_to,lock,like_count) VALUES(205,13,'excluded',101,TRUE,999);
+  INSERT INTO posts(id,user_id,content,reply_to,scheduled_at,like_count) VALUES(206,13,'excluded',101,'2099-01-01',999);
+  INSERT INTO follows(follower_id,following_id) VALUES(1,2),(2,1),(3,1);`;
+}
+async function assertResults(db) {
+  const board=async (scope,metric,id)=>readBoard(db,scope,metric,{id});
+  let r=await board('posts','likes',13);
+  assert.equal(r.top.length,10);
+  assert.deepEqual(r.top.slice(0,2).map(x=>[x.post.id,x.rank,x.score]),[[101,1,20],[200,2,20]]);
+  assert.deepEqual([r.me.post.id,r.me.score,r.me.rank],[113,8,14]);
+  assert.equal((await board('users','posts',2)).me.score,1);
+  assert.equal((await board('users','likes',1)).me.score,41);
+  assert.equal((await board('users','impressions',1)).me.score,71);
+  assert.equal((await board('posts','replies',1)).me.score,1);
+  assert.equal((await board('users','followers',1)).me.score,2);
+  for(const id of [14,15,16])assert.equal((await board('users','likes',id)).me,null);
+}
+test('D1 ranking SQL: SQLite snapshot, tie order, invisible data, own below tenth, duplicate builder',async()=>{
+  const sql=new DatabaseSync(':memory:');sql.exec(schema(false)+migration+seed());
+  sql.prepare('INSERT INTO daily_ranking_days VALUES(?,?,?)').run('2026-05-10',asOf,'a');
+  function named(a,b){return {'1':a,'2':b};}
+  sql.prepare(queries.snapshotSql(false)).run(named('2026-05-10','a'));
+  sql.prepare(queries.snapshotSql(false)).run(named('2026-05-10','competing-claim'));
+  const db={
+    async readDailyRanking(s,m,id){return sql.prepare(queries.readSql(false,s)).all(named(m,id));},
+    async getUsersByIds(ids){return ids.map(id=>({id,block:[]}));}
+  };
+  await assertResults(db);
+  assert.equal(sql.prepare(queries.podiumSql(false)).all().length,21);
+  sql.close();
+});
+
+test('D1: authenticated worker refresh, read and podium routes use an atomic SQLite batch',async()=>{
+  const worker=(await import('../../workers/d1-proxy/src/index.js')).default;
+  const sql=new DatabaseSync(':memory:');sql.exec(schema(false)+migration+seed());
+  function statement(query){
+    const stmt=sql.prepare(query); let args=[];
+    const make=()=>/\?\d/.test(query)?[Object.fromEntries(args.map((v,i)=>[String(i+1),v]))]:args;
+    return {bind(...vals){args=vals;return this;},run(){return stmt.run(...make());},
+      first(){return stmt.get(...make());},all(){return {results:stmt.all(...make())};}};
+  }
+  const env={AUTH_TOKEN:'synthetic-d1',DB:{prepare:statement,batch(qs){sql.exec('BEGIN');try{
+    const out=qs.map(q=>q.run());sql.exec('COMMIT');return out;}catch(e){sql.exec('ROLLBACK');throw e;}}}};
+  function req(path,body){return worker.fetch(new Request('https://worker.test/daily-ranking/'+path,
+    {method:body?'POST':'GET',headers:{Authorization:'Bearer synthetic-d1'},body:body?JSON.stringify(body):undefined}),env,{});}
+  for(let i=0;i<2;i++)assert.equal((await req('refresh',{day:'2026-05-10',asOf,cutoff:'2026-05-04'})).status,200);
+  const r=await req('board?scope=posts&metric=likes&id=13');
+  assert.equal(r.status,200); assert.equal((await r.json()).find(x=>x.kind==='own').rank,14);
+  assert.equal((await (await req('podium')).json()).length,21);sql.close();
+});
+
+test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes, duplicate builds and best historical post', {skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
+  const uri=process.env.DAILY_RANKING_TEST_PG_URL;
+  // Never use or overwrite the caller's existing tables.
+  const temp='nyaitter_rank_test_'+randomUUID().replaceAll('-','');
+  const setup=new Pool({connectionString:uri,max:1});
+  await setup.query('CREATE SCHEMA '+temp);
+  const pg=new Pool({connectionString:uri,options:'-c search_path='+temp,max:4});
+  t.after(async()=>{await pg.end();await setup.query('DROP SCHEMA '+temp+' CASCADE');await setup.end();});
+  await pg.query(schema(true)+migration+seed());
+  const db=new Postgres({connectionString:uri});db.pool=pg;
+  for (let i=1;i<=8;i++) {
+    const day='2026-05-'+String(i).padStart(2,'0');
+    const cutoff=new Date(Date.parse(day)-6*86400000).toISOString().slice(0,10);
+    await db.refreshDailyRanking(day,day+'T00:00:00.000Z',cutoff);
+  }
+  await assertResults(db);
+  const before=await db.readDailyRanking('posts','likes',13);
+  assert.equal(before.filter(r=>r.kind==='own').length,7);
+  const last=before.find(r=>r.kind==='top'&&r.rank===1);
+  await pg.query('UPDATE posts SET like_count=500 WHERE id=113');
+  assert.equal(await db.refreshDailyRanking('2026-05-08','2026-05-08T20:00:00Z','2026-05-02'),true);
+  assert.equal((await db.readDailyRanking('posts','likes',13)).find(r=>r.kind==='top'&&r.rank===1).score,last.score);
+  const get=await http(t,db), token='local-test-'+randomUUID();
+  await pg.query("INSERT INTO sessions(token,user_id,session_id,expires_at) VALUES($1,13,'synthetic',NOW()+interval '1 hour')",[Session.hashToken(token)]);
+  const res=await get('posts/likes',token);
+  assert.equal(res.status,200);const r=await res.json();assert.equal(r.me.rank,14);assert.equal(r.history.length,7);
+  await pg.query('UPDATE posts SET lock=TRUE WHERE id=113');
+  const hidden=await (await get('posts/likes',token)).json();assert.equal(hidden.me,null);assert.ok(hidden.history.every(h=>h.rank===null));
+  await pg.query("UPDATE users SET \"freeze\"='test' WHERE id=1");
+  const current=await (await get('posts/likes',token)).json();
+  assert.ok(current.top.every(r=>r.user.id!==1));
+  assert.ok((await db.getDailyRankingMedalists()).every(r=>r.user_id!==1));
+  // Verify on a many-post/few-user population that retention follows active users, not post count.
+  await pg.query("INSERT INTO posts(id,user_id,content,like_count) SELECT n+1000,(n%12)+1,'fixture',n%40 FROM generate_series(1,10000) n");
+  await pg.query('ANALYZE posts; ANALYZE users');
+  const began=performance.now();
+  await db.refreshDailyRanking('2026-05-09','2026-05-09T00:00:00Z','2026-05-03');
+  const ms=Math.round(performance.now()-began);
+  const n=Number((await pg.query("SELECT count(*) n FROM daily_ranking_entries WHERE day='2026-05-09' AND scope='posts'")).rows[0].n);
+  assert.ok(n<=3*(16+10)); t.diagnostic('10k synthetic posts: '+ms+' ms aggregate, '+n+' stored post-ranking rows');
+  assert.ok((await db.readDailyRanking('posts','likes',13)).length<=17);
+  const locked=await pg.connect();
+  try {await locked.query('BEGIN');await locked.query('SELECT pg_advisory_xact_lock(1314473050,113)');
+    assert.equal(await db.refreshDailyRanking('2026-05-09','2026-05-09T01:00:00Z','2026-05-03'),false);
+  } finally {await locked.query('ROLLBACK');locked.release();}
+});

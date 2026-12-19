@@ -6477,6 +6477,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return counts;
 	}
 
+	async refreshDailyRanking(day,asOf,cutoff) { return require('./MemoryDailyRankings').refresh(this,day,asOf,cutoff); }
+	async readDailyRanking(scope,metric,id) { return require('./MemoryDailyRankings').read(this,scope,metric,id); }
+	async getDailyRankingMedalists() { return require('./MemoryDailyRankings').podium(this); }
+
 	async getRanking(type, limit = 50) {
 		const fieldByType = {
 			followers: 'follower_count',

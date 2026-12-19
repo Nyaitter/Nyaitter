@@ -1191,6 +1191,7 @@ let operatorControl = null;
 let moderationScheduler = null;
 let pollExpirationScheduler = null;
 let connectInstanceSweeper = null;
+let dailyRankings = null;
 let retentionSweeper = null;
 let idleIdReclamation = null;
 let postArchiveSweeper = null;
@@ -1281,6 +1282,7 @@ async function startServer() {
         ttlMs: config.limits?.connectEmptyInstanceTtlMs ?? 60 * 60 * 1000,
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
+    dailyRankings = require('./services/DailyRankings').startDailyRankings(dbAdapter);
     retentionSweeper = startRetentionSweeper(dbAdapter, { initialDelayMs: 5 * 60 * 1000 });
     if (config.idleIdReclamation?.enabled) {
         idleIdReclamation = startIdleIdReclamation(dbAdapter, {
@@ -1433,6 +1435,7 @@ async function shutdown(signal) {
         scheduledPostPublisher?.stop();
         scheduledPostPublisher = null;
         dbAdapter.attachmentCleanup?.stop();
+        dailyRankings?.stop();
         retentionSweeper?.stop();
         retentionSweeper = null;
         idleIdReclamation?.stop();

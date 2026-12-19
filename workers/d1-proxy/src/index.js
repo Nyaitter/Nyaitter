@@ -1,3 +1,4 @@
+import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.js';
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
@@ -7408,6 +7409,30 @@ export default {
 				const endpoint = String(body.endpoint);
 				const res = await db.prepare('DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?').bind(userId, endpoint).run();
 				return json({ success: res.meta.changes > 0 });
+			}
+
+			if (method === 'POST' && pathname === '/daily-ranking/refresh') {
+				const {day,asOf,cutoff}=await request.json();
+				if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Number.isFinite(Date.parse(asOf))
+					|| new Date(asOf).toISOString().slice(0,10)!==day
+					|| new Date(Date.parse(asOf)-6*86400000).toISOString().slice(0,10)!==cutoff) return badRequest('Invalid ranking day');
+				if (!await db.prepare('SELECT 1 FROM daily_ranking_days WHERE day=?').bind(day).first()) {
+					const buildId=crypto.randomUUID();
+					await db.batch([
+						db.prepare('INSERT INTO daily_ranking_days(day,as_of,build_id) VALUES (?,?,?) ON CONFLICT(day) DO NOTHING').bind(day,asOf,buildId),
+						db.prepare(dailyRankingSql.snapshotSql(false)).bind(day,buildId),
+						db.prepare('DELETE FROM daily_ranking_days WHERE day<?').bind(cutoff),
+					]);
+				}
+				return json({success:true});
+			}
+			if (method === 'GET' && pathname === '/daily-ranking/board') {
+				const scope=url.searchParams.get('scope'), metric=url.searchParams.get('metric'), id=Number(url.searchParams.get('id'));
+				if (!dailyRankingSql.validBoard(scope,metric) || !Number.isSafeInteger(id) || id<0) return badRequest('Invalid ranking');
+				return json((await db.prepare(dailyRankingSql.readSql(false,scope)).bind(metric,id).all()).results);
+			}
+			if (method === 'GET' && pathname === '/daily-ranking/podium') {
+				return json((await db.prepare(dailyRankingSql.podiumSql(false)).all()).results);
 			}
 
 			if (method === 'GET' && pathname.startsWith('/ranking/')) {

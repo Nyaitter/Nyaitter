@@ -3524,6 +3524,14 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
+	async refreshDailyRanking(day,asOf,cutoff) {
+		await this._write('/daily-ranking/refresh',{day,asOf,cutoff}); return true;
+	}
+	async readDailyRanking(scope,metric,id) {
+		return this._read(this._query('/daily-ranking/board',{scope,metric,id}),{cacheSeconds:0});
+	}
+	async getDailyRankingMedalists() { return this._read('/daily-ranking/podium',{cacheSeconds:0}); }
+
 	async getRanking(type, limit = 50) {
 		const list = await this._read(this._query(`/ranking/${encodeURIComponent(String(type))}`, {
 			limit: this._limit(limit, 50, 100),
