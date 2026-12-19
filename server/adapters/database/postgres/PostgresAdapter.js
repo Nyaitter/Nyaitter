@@ -10173,7 +10173,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				 JOIN posts p ON p.id = wanted.id
 				 LEFT JOIN post_impression_sketches s ON s.post_id = p.id
 				 ORDER BY wanted.id
-				 FOR UPDATE OF s`,
+				 FOR UPDATE OF p`,
 				[sortedIds],
 			);
 			if (existingRows.length === 0) return [];
