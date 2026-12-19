@@ -8205,7 +8205,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			)
 			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}
 			FROM candidates c
-			WHERE c.repost_to IS NULL
+			WHERE (c.repost_to IS NULL
 			   OR (
 				c.repost_to <> $1
 				AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
@@ -8219,7 +8219,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					)
 					SELECT 1 FROM up WHERE up.id = $1
 				)
-			   )
+			   ))
 			${hasKeysetCursor ? 'AND (c.related_score, c.created_at, c.id) < ($6, $7, $8)' : ''}
 			ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
 			LIMIT $3 OFFSET $4`,
