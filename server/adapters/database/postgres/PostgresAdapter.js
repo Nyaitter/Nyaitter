@@ -7468,6 +7468,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (followIds.length === 0) return [];
 			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
+				// 著者ごとに新しい順で引く。全体の上位に入る投稿は、
+				// その著者の上位にも必ず入るため、結果は変わらない。
 				const { rows } = await this.pool.query(
 					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
@@ -7475,10 +7477,21 @@ class PostgresAdapter extends DatabaseAdapter {
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
 					        COALESCE(p.reply_count, 0)::int AS reply_count,
 					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					 FROM posts p
-					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
-					   AND p.user_id = ANY($1::int[])
-					   AND p.created_at > NOW() - INTERVAL '30 days'
+					 FROM unnest($1::int[]) AS f(user_id)
+					 JOIN LATERAL (
+					   SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					          COALESCE(p.like_count, 0)::int AS like_count,
+					          COALESCE(p.star_count, 0)::int AS star_count,
+					          COALESCE(p.repost_count, 0)::int AS repost_count,
+					          COALESCE(p.reply_count, 0)::int AS reply_count,
+					          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					   FROM posts p
+					   WHERE p.group_id IS NULL AND p.reply_to IS NULL
+					     AND p.user_id = f.user_id
+					     AND p.created_at > NOW() - INTERVAL '30 days'
+					   ORDER BY p.created_at DESC, p.id DESC
+					   LIMIT $2
+					 ) p ON true
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $2`,
 					[followIds, followLimit],
@@ -7518,7 +7531,8 @@ class PostgresAdapter extends DatabaseAdapter {
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
 					        COALESCE(p.reply_count, 0)::int AS reply_count,
 					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					 FROM posts p
+					 FROM matched m
+					 JOIN posts p ON p.id = m.id
 					 LEFT JOIN users u ON u.id = p.user_id
 					 WHERE p.reply_to IS NULL AND p.user_id != $1
 					   AND (p.group_id IS NULL OR EXISTS (
@@ -7526,6 +7540,15 @@ class PostgresAdapter extends DatabaseAdapter {
 					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
 					   ))${exclusionSql}${visibilityExclusionSql}
 					   AND p.created_at > NOW() - INTERVAL '90 days'`;
+			// 一致する投稿をまず GIN 索引で集め、可視性の判定はその後に掛ける。
+			// 取得上限を中に入れないため、集める集合は従来と変わらない。
+			const channelBranch = (matchClause) => `WITH matched AS MATERIALIZED (
+					SELECT p.id FROM posts p
+					WHERE p.reply_to IS NULL
+					  AND p.created_at > NOW() - INTERVAL '90 days'
+					  AND (${matchClause})
+				)
+				${channelSelect}`;
 			try {
 				// タグとジャンルの両方がある場合は分けて引いて合流する。
 				// 1つの取得で両方の判定を全候補に掛けるより軽く、
@@ -7534,18 +7557,17 @@ class PostgresAdapter extends DatabaseAdapter {
 				const query = matchClauses.length > 1
 					? `SELECT * FROM (
 					     SELECT DISTINCT ON (id) * FROM (
-					       (${channelSelect} AND (${matchClauses[0]})
+					       (${channelBranch(matchClauses[0])}
 					        ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitParam})
 					       UNION ALL
-					       (${channelSelect} AND (${matchClauses[1]})
+					       (${channelBranch(matchClauses[1])}
 					        ORDER BY p.created_at DESC, p.id DESC LIMIT $${limitParam})
 					     ) merged
 					     ORDER BY id, created_at DESC
 					   ) deduped
 					   ORDER BY created_at DESC, id DESC
 					   LIMIT $${limitParam}`
-					: `${channelSelect}
-					   AND (${matchClauses.join(' OR ')})
+					: `${channelBranch(matchClauses[0])}
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $${limitParam}`;
 				const { rows } = await this.pool.query(query, channelParams);
