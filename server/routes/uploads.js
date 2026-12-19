@@ -360,7 +360,9 @@ function serveAttachment({ download = false } = {}) {
 		try {
 			const head = req.method === 'HEAD';
 			const range = head || req.headers['if-range'] ? null : parseByteRange(req.headers.range);
+			const openStart = performance.now();
 			const file = await openAttachment(storage, fileId, { head, range });
+			const openMs = Math.round(performance.now() - openStart);
 			if (!file || !head && file.length !== 0 && !file.stream) {
 				return res.status(404).json({ error: 'File not found' });
 			}
@@ -378,6 +380,7 @@ function serveAttachment({ download = false } = {}) {
 			});
 			if (Number.isSafeInteger(file.length)) res.set('Content-Length', String(file.length));
 			if (file.contentRange) res.status(206).set('Content-Range', file.contentRange);
+			res.append('Server-Timing', `media-open;dur=${openMs}`);
 			if (head || !file.stream) return res.end();
 			await pipeline(file.stream, res);
 		} catch (error) {
