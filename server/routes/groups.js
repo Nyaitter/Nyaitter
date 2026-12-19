@@ -7,6 +7,7 @@ const express = require('express');
 const config = require('../config');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { serializePostsByIds, attachGroupBadgesToUsers, serializeUserBrief, invalidateUserBriefCache, clearUserBriefCache } = require('../utils/serialize');
+const { viewerKeyForRequest } = require('../utils/clientIp');
 const { getPublicUrl , resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 const { resolvePostingUser } = require('../services/auth/PostAsUserService');
@@ -186,7 +187,7 @@ function decodeVisibleCursor(rawCursor) {
 
 // 候補ページを辿り、閲覧者に表示できる投稿だけを数えてページを組み立てる。
 // 並びが latest 以外ではアダプタがカーソルを返さないため、窓の前進は候補の消費件数で管理する。
-async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId, rawCursor, viewerId, publicUrl, visibilityUser, order = 'latest' }) {
+async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId, rawCursor, viewerId, publicUrl, visibilityUser, order = 'latest', viewerKey = null }) {
   const windowSize = Math.min(limit * 4, 100);
   const useOffsetAdvance = order !== 'latest';
   const resumed = decodeVisibleCursor(rawCursor);
@@ -203,7 +204,7 @@ async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId,
     const isLastWindow = windowIndex === VISIBLE_MAX_WINDOWS - 1;
     const candidatePage = await fetchPage({ limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, cursor: windowCursor });
     const candidateIds = candidatePage.ids || [];
-    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser, visibilityContextOut.context, { visibilityContextOut });
+    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser, visibilityContextOut.context, { visibilityContextOut, viewerKey });
     const visibleById = new Map(serialized.map((post) => [Number(post.id), post]));
     const visible = candidateIds.map((id) => visibleById.get(Number(id))).filter(Boolean);
     const remaining = visible.slice(skip);
@@ -1371,7 +1372,7 @@ router.get({
       page = await getRecommendedGroupPostPage(getDb(req), group.id, {
         limit, offset, beforeId, authorId, subType, rawCursor, viewerId: req.user.id, order,
       });
-      const posts = await serializePostsByIds(getDb(req), page.ids || [], req.user.id, getPublicUrl(req), req.user.visibilityUser || null);
+      const posts = await serializePostsByIds(getDb(req), page.ids || [], req.user.id, getPublicUrl(req), req.user.visibilityUser || null, null, { viewerKey: viewerKeyForRequest(req, req.user.id) });
       return res.json({ posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
     }
     const fetchPage = mode === 'announcements'
@@ -1381,6 +1382,7 @@ router.get({
       limit, offset, beforeId, rawCursor,
       viewerId: req.user.id, publicUrl: getPublicUrl(req), visibilityUser: req.user.visibilityUser || null,
       order: mode === 'announcements' ? 'latest' : order,
+      viewerKey: viewerKeyForRequest(req, req.user.id),
     });
     res.json({ posts: page.posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
   } catch (error) {

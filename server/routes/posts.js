@@ -64,7 +64,7 @@ const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../service
 const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { isHashtagQuery } = require('../utils/hashtagSearch');
-const { getClientIp } = require('../utils/clientIp');
+const { getClientIp, viewerKeyForRequest } = require('../utils/clientIp');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -558,6 +558,7 @@ async function collectMergedSearchPage({
 	beforeId = null,
 	cursor = null,
 	ngWords = null,
+	viewerKey = null,
 }) {
 	const resumed = decodeSearchMergeCursor(cursor);
 	const startCursor = {
@@ -730,13 +731,13 @@ async function collectMergedSearchPage({
 		byContext.get(key).push(candidate.post);
 	}
 	for (const [visibilityContext, posts] of byContext) {
-		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts });
+		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const groupEmitted = emitted.filter((c) => c.source === 'g');
 	if (groupEmitted.length > 0) {
 		// 候補収集時に取得済みの本体をそのまま直列化し、再取得の往復を避ける。
-		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts });
+		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const posts = [];
@@ -945,6 +946,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			visibilityContext,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 
 		if (!req.user) {
@@ -1014,7 +1016,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
-				{ prefetchedPosts },
+				{ prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			if (!req.user) {
 				res.set('Cache-Control', 'public, max-age=30, s-maxage=30, stale-while-revalidate=60');
@@ -1077,6 +1079,7 @@ router.get({
 					beforeId: mergeResumed ? null : beforeId,
 					cursor: mergeResumed ? rawQueryCursor : rawCursor,
 					ngWords: getViewerNgWords(req),
+					viewerKey: viewerKeyForRequest(req, currentUserId),
 				});
 			};
 			let searchResult;
@@ -1138,6 +1141,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
+				{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 			res.json({ posts, has_next: has_more, next_cursor });
@@ -1363,7 +1367,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					result.visibilityContext || null,
-					{ prefetchedPosts: result.prefetchedPosts },
+					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				)
 				: await serializePostsByIds(
 					db,
@@ -1372,7 +1376,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					null,
-					{ prefetchedPosts: result.prefetchedPosts },
+					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
@@ -1554,6 +1558,7 @@ router.post({
 						getPublicUrl(req),
 						knownViewer,
 						sharedVisibilityContext,
+						{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 					);
 				}
 			}));
@@ -1724,6 +1729,8 @@ router.get({
 					currentUserId,
 					getPublicUrl(req),
 					knownViewer,
+					null,
+					{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 				if (replies.length === 0) {
 					return res.status(404).json({ error: 'Post not found' });
@@ -1953,7 +1960,7 @@ router.get({
 			0,
 			getPublicUrl(req),
 			knownViewer,
-			{ impressionDetailPostId: postId },
+			{ impressionDetailPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -2017,6 +2024,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
+			page.visibilityContext || null,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
 		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
@@ -2024,8 +2033,6 @@ router.get({
 			return res.status(404).json({ error: 'Post not found' });
 		}
 		res.json({
-			page.visibilityContext || null,
-			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 			replies: orderedReplyPosts
 				.map((post) => serializedById.get(Number(post.id)))
 				.filter(Boolean),
@@ -2110,7 +2117,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			page.visibilityContext,
-			{ prefetchedPosts: page.prefetchedPosts },
+			{ prefetchedPosts: page.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		res.json({
 			posts,
@@ -2453,7 +2460,7 @@ router.get({
 			if (chunkPosts.length < want) sourceDone = true;
 			if (chunkPosts.length === 0) break;
 			scanned += chunkPosts.length;
-			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut });
+			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut, viewerKey: viewerKeyForRequest(req, currentUserId) });
 			for (const quote of serialized) {
 				if (skipRemaining > 0) {
 					skipRemaining -= 1;
@@ -2623,7 +2630,7 @@ router.post({
 		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...withoutRawImpressionCount(impressions) });
 		res.status(201).json({
 			success: true,
-			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),
+			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext, viewerKey: viewerKeyForRequest(req, userId) }),
 		});
 	} catch (err) {
 		if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {

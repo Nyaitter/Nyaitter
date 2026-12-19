@@ -187,4 +187,9 @@ function rateLimitIpKey(value) {
   return `${groups.join(':')}::/64`;
 }
 
-module.exports = { getClientIp, hasTrustedProxyPeer, isTrustedProxyPeer, normalizeIpAddress, rateLimitIpKey };
+// 表示回数の重複排除に使う閲覧者鍵。詳細経路と同じ形にする。
+function viewerKeyForRequest(req, userId) {
+  return userId ? `user:${userId}` : `guest:${getClientIp(req) || 'unknown'}`;
+}
+
+module.exports = { getClientIp, hasTrustedProxyPeer, isTrustedProxyPeer, normalizeIpAddress, rateLimitIpKey, viewerKeyForRequest };
