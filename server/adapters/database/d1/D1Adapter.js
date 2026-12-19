@@ -2765,6 +2765,19 @@ class D1Adapter extends DatabaseAdapter {
 		}), { cacheSeconds: 0 });
 	}
 
+	async orderedSearchWindow(options) {
+		let window;
+		try {
+			window = await this._read('/posts/search/window', { body: options, cacheSeconds: 0 });
+		} catch (error) {
+			if (error.status !== 404) throw error;
+		}
+		if (!Array.isArray(window?.points) || typeof window.more !== 'boolean') {
+			throw Object.assign(new Error('D1 worker does not support ordered search windows'), { statusCode: 503 });
+		}
+		return window;
+	}
+
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
 		const cursor = options?.cursor || null;
 		const cursorCreatedAt = options?.cursorCreatedAt || null;

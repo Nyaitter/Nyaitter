@@ -68,3 +68,15 @@ test('D1 は一時エラーを再試行し、大きな成功応答も従来ど�
   assert.deepEqual(await adapter._read('/migration/snapshot', { cacheSeconds: 0 }), payload);
   assert.equal(requests, 2);
 });
+
+test('未対応の検索ワーカーを未絞り込み結果にフォールバックさせない', async () => {
+  for (const response of [new Response(null,{status:404}), Response.json({ids:[1],has_more:false})]) {
+    const calls = [];
+    const adapter = new D1Adapter({ workerUrl:'https://worker.example.test', fetch:async (url, init) => {
+      calls.push([new URL(url).pathname, init.method]);
+      return response;
+    }});
+    await assert.rejects(adapter.orderedSearchWindow({query:'',liked:true,viewerId:1,limit:10}), {statusCode:503});
+    assert.deepEqual(calls,[['/posts/search/window','POST']]);
+  }
+});

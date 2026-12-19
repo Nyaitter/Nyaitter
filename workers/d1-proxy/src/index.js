@@ -1,3 +1,4 @@
+import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
@@ -5498,6 +5499,19 @@ export default {
 					has_more: rows.length > limit,
 					next_cursor: nextCursor,
 				});
+			}
+
+			if (method === 'POST' && pathname === '/posts/search/window') {
+				const options = await request.json();
+				if (!Number.isInteger(options?.limit) || options.limit < 1 || options.limit > orderedWindowUtil.MAX_WINDOW
+					|| ((options.liked || options.bookmarked) && !(Number.isSafeInteger(options.viewerId) && options.viewerId > 0))) {
+					return badRequest('Invalid search window');
+				}
+				const { sql, values } = orderedWindowUtil.orderedSearchSql(options, 'sqlite');
+				const { results } = await db.prepare(sql).bind(...values).all();
+				const needsRelated = options.query && !options.filters && options.phase !== 'direct';
+				const related = needsRelated ? findRelatedWords(await getWorkerTagRelations(db), options.query) : [];
+				return json(orderedWindowUtil.classifySearchWindow(results || [], options, related));
 			}
 
 			if (method === 'GET' && pathname === '/posts/search/ids') {

@@ -65,7 +65,7 @@ async function run(t, enabled, apiPrefix) {
     const cookie=login.headers.getSetCookie().find(s=>s.startsWith('nyaitter_session=')).split(';',1)[0];
     const token=decodeURIComponent(cookie.slice(cookie.indexOf('=')+1));
     const getEmbed='/oembed?url='+encodeURIComponent('https://client.example.test/posts/123');
-    const paths=[p+'/posts/123',p+'/api/posts/123',p+'/posts?tab=all',p+'/users/'+user.id,p+'/ranking/followers',p+'/calls/stages',p+'/uploads/file?file_id=fixture',p+'/uploads/preview?file_id=fixture',p+'/uploads/download?file_id=fixture',getEmbed,'/api'+getEmbed];
+    const paths=[p+'/posts/123',p+'/api/posts/123',p+'/posts/page?mode=search&order=oldest',p+'/posts?tab=all',p+'/users/'+user.id,p+'/ranking/followers',p+'/calls/stages',p+'/uploads/file?file_id=fixture',p+'/uploads/preview?file_id=fixture',p+'/uploads/download?file_id=fixture',getEmbed,'/api'+getEmbed];
     for(const endpoint of paths){
       const response=await req(endpoint);
       if(enabled){

@@ -1,3 +1,4 @@
+const { classifySearchWindow, orderedSearchSql } = require('../../../utils/orderedSearchWindow');
 const { rewardBadgeNotification } = require('../../../utils/rewardBadgeNotification');
 'use strict';
 
@@ -8773,6 +8774,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			const plainFailure = failures.find((failure) => failure.mode === 'plain');
 			throw (plainFailure || failures[0] || error).error || error;
 		}
+	}
+
+	async orderedSearchWindow(options) {
+		const { sql, values } = orderedSearchSql(options, 'postgres');
+		const { rows } = await this.pool.query(sql, values);
+		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
+		const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
+		return classifySearchWindow(rows, options, related);
 	}
 
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {

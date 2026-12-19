@@ -1,3 +1,4 @@
+const { orderedPostSearch, SEARCH_PAGE_PREFIX } = require('../services/OrderedPostSearch');
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
 const { postGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isLightPayload } = require('../utils/sdkVersion');
@@ -1172,6 +1173,17 @@ router.get({
 	const pinIdParam = req.query.pin_id || req.query.pinId || '';
 	const idsParam = req.query.ids || '';
 	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
+	const liked = req.query.liked === '1';
+	const bookmarked = req.query.bookmarked === '1';
+	const searchCursor = req.query.cursor ?? req.query.before_id;
+	const scopedSearch = mode === 'search' && (liked || bookmarked || req.query.order != null
+		|| (typeof searchCursor === 'string' && searchCursor.startsWith(SEARCH_PAGE_PREFIX)));
+	if (scopedSearch) {
+		res.set('Cache-Control', 'private, no-store');
+		if (!Number.isSafeInteger(offset)) return res.status(400).json({ error: 'Invalid search offset' });
+		if ((liked || bookmarked) && !currentUserId) return res.status(401).json({ error: 'Login required' });
+		if (req.query.order != null && req.query.order !== order) return res.status(400).json({ error: 'Invalid search order' });
+	}
 	// 検索語などに区切り文字が含まれても境界がずれないよう、キー全体を構造化する。
 	const cacheKey = JSON.stringify([
 		mode, tab, order, String(req.query.q || ''), String(userIdParam), String(subTypeParam),
@@ -1188,12 +1200,12 @@ router.get({
 		subType: subTypeParam,
 		viewerId: currentUserId,
 	};
-	const cachedPayload = timelineCacheManager.getPayload(cacheKey);
+	const cachedPayload = !scopedSearch && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
 		return res.json(await applyUserReactionsToPayload(db,cachedPayload,currentUserId));
 	}
-	const cachedResult = timelineCacheManager.getIds(cacheKey);
+	const cachedResult = !scopedSearch && timelineCacheManager.getIds(cacheKey);
 
 	try {
 		let result;
@@ -1218,7 +1230,13 @@ router.get({
 		}
 
 		if (!result) {
-			if (isDiscoverableMode) {
+			if (scopedSearch) {
+				result = await orderedPostSearch(db, {
+					viewerId: currentUserId, knownViewer, ngWords, query: String(req.query.q || '').trim(),
+					order, liked, bookmarked, limit, offset, beforeId, sinceId: rawSinceId,
+					cursor: searchCursor && !/^\d+$/.test(searchCursor) ? searchCursor : null,
+				});
+			} else if (isDiscoverableMode) {
 				result = await getDiscoverableModePage(db, {
 					mode,
 					tab,
@@ -1383,11 +1401,11 @@ router.get({
 
 		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || req.query.stream === '1';
 		if (isNdjson) {
-			timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
+			if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
 				'Content-Type': 'application/x-ndjson; charset=utf-8',
 				'Transfer-Encoding': 'chunked',
-				'Cache-Control': 'no-cache',
+				'Cache-Control': scopedSearch ? 'private, no-store' : 'no-cache',
 			});
 			res.write(JSON.stringify({ type: 'meta', meta: payload.meta, has_more: payload.has_more, next_cursor: payload.next_cursor, context: payload.context }) + '\n');
 			for (const post of posts) {
@@ -1398,11 +1416,12 @@ router.get({
 
 		// 応答本文は一度だけ文字列化し、キャッシュのバイト数としても再利用する。
 		const body = JSON.stringify(payload);
-		timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
+		if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
 		res.set('Content-Type', 'application/json; charset=utf-8');
 		return res.send(body);
 	} catch (err) {
 		console.error('[posts] page error:', err);
+		if (scopedSearch && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		res.status(err.statusCode === 400 ? 400 : 500).json({ error: err.statusCode === 400 ? err.message : '投稿ページの取得に失敗しました' });
 	}
 });

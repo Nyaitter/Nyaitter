@@ -187,3 +187,31 @@ test('D1 の投稿者略歴でも登録時刻が欠けず、継続バッジを�
   const { serializeUserBrief } = require('../../utils/serialize');
   assert.ok(serializeUserBrief(result.body[0]).badges[0].months >= 1);
 });
+
+test('検索窓はSQLite日時とISO日時を同じ時系列にまとめ、本人の反応を先に絞る', async t => {
+  const {sqlite, call} = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`CREATE TABLE likes(user_id INTEGER,post_id INTEGER);
+    CREATE TABLE stars(user_id INTEGER,post_id INTEGER);
+    INSERT INTO posts(id,user_id,created_at,content,tags) VALUES
+      (50,2,'2030-01-01 18:00:00','orange','[]'), (2,2,'2030-01-01T08:00:00Z','orange','[]'),
+      (7,2,'2030-01-01T18:00:00Z','orangg','[]'), (9,2,'2030-01-01T18:00:00Z','orange','[]');
+    INSERT INTO likes VALUES(1,2),(1,7),(1,9),(1,50);
+    INSERT INTO stars VALUES(1,2),(1,7),(1,50),(3,9);`);
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0069_post_search_time.sql'), 'utf8'));
+  const {orderedSearchSql} = require('../../utils/orderedSearchWindow');
+  const plan = orderedSearchSql({limit:2,liked:true,viewerId:1}, 'sqlite');
+  const details = sqlite.prepare('EXPLAIN QUERY PLAN ' + plan.sql).all(...plan.values).map(row=>row.detail).join(' ');
+  assert.match(details, /idx_posts_search_utc/);
+  assert.doesNotMatch(details, /TEMP B-TREE/);
+  const w = opts => call('POST','/posts/search/window',{
+    limit:2,viewerId:1,liked:true,bookmarked:true,oldest:true,query:'orange',phase:'all',...opts
+  });
+  const a = await w({});
+  assert.equal(a.status,200,JSON.stringify(a.body));
+  assert.deepEqual(a.body.points.map(p=>[p.id,p.match]), [[2,true],[7,true]]); assert.ok(a.body.more);
+  assert.deepEqual((await w({after:a.body.points[1]})).body.points.map(p=>p.id),[50]);
+  assert.deepEqual((await w({phase:'direct',oldest:false})).body.points.map(p=>[p.id,p.match]),[[50,true],[7,false]]);
+  assert.deepEqual((await w({phase:'related',oldest:false})).body.points.map(p=>[p.id,p.match]),[[50,false],[7,true]]);
+  assert.equal((await w({viewerId:null})).status,400);
+});
