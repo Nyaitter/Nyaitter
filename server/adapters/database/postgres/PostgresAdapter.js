@@ -13311,7 +13311,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const claim=await client.query('SELECT pg_try_advisory_xact_lock(1314473050,113) AS held');
 			if (!claim.rows[0].held) { await client.query('ROLLBACK'); return false; }
 			const ranking=require('../dailyRankingSql');
-			const buildId=ranking.ANEUS_BUILD_PREFIX+require('node:crypto').randomUUID();
+			const buildId=ranking.RATE_BUILD_PREFIX+require('node:crypto').randomUUID();
 			const inserted=await client.query('INSERT INTO daily_ranking_days(day,as_of,build_id) VALUES ($1,$2,$3) ON CONFLICT(day) DO NOTHING',[day,asOf,buildId]);
 			if (inserted.rowCount) {
 				await client.query("SET LOCAL statement_timeout TO '90s'");

@@ -8,22 +8,26 @@ function refresh(db,day,asOf,cutoff) {
   db.dailyRankingDays ||= new Map();
   if(db.dailyRankingDays.has(day)) return true;
   const users=[...db.users.values()].filter(publicUser).map(u=>({id:u.id,user_id:u.id,
-    followers:db.followerIdsByUser.get(u.id)?.size || 0,posts:0,likes:0,impressions:0,engagements:0,engagementPosts:0,aneus:0}));
+    followers:db.followerIdsByUser.get(u.id)?.size || 0,posts:0,likes:0,impressions:0,engagements:0,engagementPosts:0,aneus:0,reach:0,actions:0,aneus_rate:null}));
   const byUser=new Map(users.map(u=>[u.id,u]));
   const posts=[...db.posts.values()].filter(p=>visiblePost(db,p)).map(p=>{
     const u=byUser.get(p.userId),likes=p.like_count||0,impressions=p.impression_raw_count||0;
-    const engagements=(Number(p.impression_view_count)||0)+(Number(p.impression_reaction_count)||0)+(Number(p.impression_detail_count)||0);
+    const reach=Number(p.impression_view_count)||0;
+    const actions=(Number(p.impression_reaction_count)||0)+(Number(p.impression_detail_count)||0);
+    const engagements=reach+actions;
+    u.reach+=reach; u.actions+=actions;
     u.engagements+=engagements; u.engagementPosts++;
     if(p.replyTo==null) u.posts++;
     u.likes+=likes; u.impressions+=impressions;
-    return {id:p.id,user_id:u.id,post_id:p.id,likes,replies:0,impressions,aneus:Math.round(engagements*100/3),replyTo:p.replyTo};
+    return {id:p.id,user_id:u.id,post_id:p.id,likes,replies:0,impressions,aneus:Math.round(engagements*100/3),aneus_rate:reach>0?Math.round(actions*5000/reach):null,replyTo:p.replyTo};
   });
   for(const u of users) if(u.engagementPosts) u.aneus=Math.round(u.engagements*100/(3*u.engagementPosts));
+  for(const u of users) if(u.reach>0) u.aneus_rate=Math.round(u.actions*5000/u.reach);
   const byPost=new Map(posts.map(p=>[p.id,p]));
   for(const p of posts) if(byPost.has(p.replyTo)) byPost.get(p.replyTo).replies++;
   const boards={};
   for(const [scope, rows] of Object.entries({users,posts})) for(const metric of metrics[scope]) {
-    const ordered=[...rows].sort((a,b)=>b[metric]-a[metric] || a.id-b.id).map((r,i)=>({
+    const ordered=rows.filter(r=>r[metric]!=null).sort((a,b)=>b[metric]-a[metric] || a.id-b.id).map((r,i)=>({
       rank:i+1,score:r[metric],user_id:r.user_id,post_id:r.post_id ?? null,
       userBorn:db.users.get(r.user_id).createdAt ?? db.users.get(r.user_id).created_at,
       postBorn:r.post_id==null?null:db.posts.get(r.post_id).createdAt}));

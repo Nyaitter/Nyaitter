@@ -7417,7 +7417,7 @@ export default {
 					|| new Date(asOf).toISOString().slice(0,10)!==day
 					|| new Date(Date.parse(asOf)-6*86400000).toISOString().slice(0,10)!==cutoff) return badRequest('Invalid ranking day');
 				if (!await db.prepare('SELECT 1 FROM daily_ranking_days WHERE day=?').bind(day).first()) {
-					const buildId=dailyRankingSql.ANEUS_BUILD_PREFIX+crypto.randomUUID();
+					const buildId=dailyRankingSql.RATE_BUILD_PREFIX+crypto.randomUUID();
 					await db.batch([
 						db.prepare('INSERT INTO daily_ranking_days(day,as_of,build_id) VALUES (?,?,?) ON CONFLICT(day) DO NOTHING').bind(day,asOf,buildId),
 						db.prepare(dailyRankingSql.snapshotSql(false)).bind(day,buildId),

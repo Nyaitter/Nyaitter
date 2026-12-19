@@ -1,10 +1,15 @@
 'use strict';
 
-const metrics = { users: ['followers', 'posts', 'likes', 'impressions', 'aneus'], posts: ['likes', 'replies', 'impressions', 'aneus'] };
+const metrics = { users: ['followers', 'posts', 'likes', 'impressions', 'aneus', 'aneus_rate'], posts: ['likes', 'replies', 'impressions', 'aneus', 'aneus_rate'] };
 // Prefix identifies snapshots that actually measured ANEUs, even on an empty site.
 const ANEUS_BUILD_PREFIX = 'aneus:';
+const RATE_BUILD_PREFIX = ANEUS_BUILD_PREFIX+'rate:';
 function engagementCents(pg, encounters, posts) {
   return `CAST(ROUND(CAST(${encounters} AS ${pg?'NUMERIC':'REAL'}) * 100 / (3.0 * ${posts})) AS BIGINT)`;
+}
+function rateCents(pg, actions, reach) {
+  // Basis points preserve two decimal places in the displayed percentage.
+  return `CAST(ROUND(CAST(${actions} AS ${pg?'NUMERIC':'REAL'}) * 5000 / NULLIF(${reach},0)) AS BIGINT)`;
 }
 function validBoard(scope, metric) { return Object.hasOwn(metrics, scope) && metrics[scope].includes(metric); }
 function parameter(pg, n) { return (pg ? '$' : '?') + n; }
@@ -25,8 +30,8 @@ function snapshotSql(pg) {
   // Eligible metadata only: no body, attachment, or user profile in the materialized set.
   return `WITH eligible AS MATERIALIZED (SELECT u.id FROM users u WHERE ${publicUser(pg,'u')}),
     candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,p.impression_raw_count,
-      (CAST(COALESCE(p.impression_view_count,0) AS BIGINT) + COALESCE(p.impression_reaction_count,0) +
-        COALESCE(p.impression_detail_count,0)) AS engagements
+      COALESCE(p.impression_view_count,0) AS reach,
+      (CAST(COALESCE(p.impression_reaction_count,0) AS BIGINT) + COALESCE(p.impression_detail_count,0)) AS actions
       FROM posts p JOIN eligible e ON e.id=p.user_id WHERE ${publicPost('p')}),
     visible AS MATERIALIZED (SELECT c.* FROM candidate c
       WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate r WHERE r.id=c.repost_to))
@@ -35,17 +40,19 @@ function snapshotSql(pg) {
     followers AS (SELECT following_id, count(*) AS n FROM follows GROUP BY following_id),
     totals AS (SELECT user_id, count(CASE WHEN reply_to IS NULL THEN 1 END) AS posts,
       sum(like_count) AS likes,sum(impression_raw_count) AS impressions,
-      ${engagementCents(pg,'sum(engagements)','count(*)')} AS aneus FROM visible GROUP BY user_id),
+      ${engagementCents(pg,'sum(reach+actions)','count(*)')} AS aneus,
+      ${rateCents(pg,'sum(actions)','sum(reach)')} AS aneus_rate FROM visible GROUP BY user_id),
     userscores AS MATERIALIZED (SELECT e.id,COALESCE(f.n,0) AS followers,COALESCE(t.posts,0) AS posts,
-      COALESCE(t.likes,0) AS likes,COALESCE(t.impressions,0) AS impressions,COALESCE(t.aneus,0) AS aneus FROM eligible e
+      COALESCE(t.likes,0) AS likes,COALESCE(t.impressions,0) AS impressions,COALESCE(t.aneus,0) AS aneus,t.aneus_rate FROM eligible e
       LEFT JOIN totals t ON t.user_id=e.id LEFT JOIN followers f ON f.following_id=e.id),
     postscores AS MATERIALIZED (SELECT v.id,v.user_id,COALESCE(v.like_count,0) AS likes,
       COALESCE(r.n,0) AS replies,COALESCE(v.impression_raw_count,0) AS impressions,
-      ${engagementCents(pg,'v.engagements','1')} AS aneus
+      ${engagementCents(pg,'v.reach+v.actions','1')} AS aneus,
+      ${rateCents(pg,'v.actions','v.reach')} AS aneus_rate
       FROM visible v LEFT JOIN replies r ON r.reply_to=v.id),
     scores AS (${Object.entries(metrics).flatMap(([scope, ms])=>ms.map(m=>
       `SELECT '${scope}' AS scope,'${m}' AS metric,id AS entity_id,${scope==='users'?'id':'user_id'} AS user_id,
-        ${scope==='users'?'CAST(NULL AS INTEGER)':'id'} AS post_id,${m} AS score FROM ${scope==='users'?'userscores':'postscores'}`
+        ${scope==='users'?'CAST(NULL AS INTEGER)':'id'} AS post_id,${m} AS score FROM ${scope==='users'?'userscores':'postscores'}${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}`
     )).join(' UNION ALL ')}),
     ranked AS (SELECT s.*,ROW_NUMBER() OVER (PARTITION BY scope,metric ORDER BY score DESC,entity_id) AS pos FROM scores s),
     kept AS (SELECT r.*,MIN(pos) OVER (PARTITION BY scope,metric,user_id) AS best FROM ranked r)
@@ -70,7 +77,8 @@ function readSql(pg, scope) {
   const fields=`e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,e.post_id,${posts?'substr(COALESCE(NULLIF(p.view_content,\'\'),p.content,\'\'),1,240)':'CAST(NULL AS TEXT)'} AS content`;
   const match=`e.scope='${posts?'posts':'users'}' AND e.metric=${metric}`;
   return `WITH days AS (SELECT * FROM daily_ranking_days
-      WHERE (${metric}<>'aneus' OR build_id LIKE '${ANEUS_BUILD_PREFIX}%') ORDER BY day DESC LIMIT 7),
+      WHERE (${metric}<>'aneus' OR build_id LIKE '${ANEUS_BUILD_PREFIX}%')
+        AND (${metric}<>'aneus_rate' OR build_id LIKE '${RATE_BUILD_PREFIX}%') ORDER BY day DESC LIMIT 7),
     latest AS (SELECT MAX(day) AS day FROM days),
     best AS (SELECT d.day,d.as_of,
       (SELECT e.rank FROM daily_ranking_entries e ${join} WHERE e.day=d.day AND ${match}
@@ -91,4 +99,4 @@ function podiumSql(pg) {
       WHERE e.day=(SELECT MAX(day) FROM daily_ranking_days) AND e.scope='${s}' AND e.rank<=3 AND ${where}`;
   }).join(' UNION ALL ');
 }
-module.exports = { ANEUS_BUILD_PREFIX, metrics,validBoard,snapshotSql,readSql,podiumSql };
+module.exports = { ANEUS_BUILD_PREFIX, RATE_BUILD_PREFIX, metrics,validBoard,snapshotSql,readSql,podiumSql };

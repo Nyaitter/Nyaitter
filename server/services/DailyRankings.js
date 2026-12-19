@@ -8,7 +8,7 @@ const DAY = 86_400_000;
 const PODIUM_CHECK_MS = 120_000;
 const dayOf = date => new Date(date).toISOString().slice(0,10);
 
-const displayScore = (metric, score) => Number(score) / (metric === 'aneus' ? 100 : 1);
+const displayScore = (metric, score) => Number(score) / (metric === 'aneus' || metric === 'aneus_rate' ? 100 : 1);
 
 function entry(r,metric) {
   if (r.rank == null || r.user_id == null) return null;
