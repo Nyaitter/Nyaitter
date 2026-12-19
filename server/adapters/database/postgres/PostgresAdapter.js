@@ -9621,14 +9621,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		const viewer = Number(viewerId);
 		const hasViewer = Number.isInteger(viewer) && viewer > 0;
 		// ブロック関係のある著者の投稿は数えない。閲覧者が著者をブロック、
-		// 著者が閲覧者をブロック、どちらも対象。
+		// 著者が閲覧者をブロック、どちらも対象。閲覧者側の判定は
+		// ブロック一覧を一度だけ取って ANY 形にする。
+		const viewerBlockIds = hasViewer ? await this._getViewerBlockIds(viewer) : null;
 		const blockConditions = hasViewer ? `
-		   AND NOT EXISTS (
-			 SELECT 1 FROM users viewer_user
-			 WHERE viewer_user.id = $1
-			   AND (viewer_user."block" @> jsonb_build_array(posts.user_id)
-				 OR viewer_user."block" @> jsonb_build_array(posts.user_id::text))
-		   )
+		   AND NOT (posts.user_id = ANY($4::int[]))
 		   AND NOT EXISTS (
 			 SELECT 1 FROM users author_user
 			 WHERE author_user.id = posts.user_id
@@ -9654,7 +9651,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   AND created_at >= NOW() - INTERVAL '30 days'
 			 ORDER BY created_at DESC
 			 LIMIT 2000`,
-			hasViewer ? [viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)])] : [],
+			hasViewer ? [viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds || []] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
