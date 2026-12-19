@@ -2296,7 +2296,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
 		}
 		sql += `)`;
-		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false) AND (COALESCE(freeze, '') = '')`;
+		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false) AND (COALESCE("freeze", '') = '')`;
 
 		if (targetId != null) {
 			values.push(targetId);
@@ -2401,7 +2401,7 @@ class PostgresAdapter extends DatabaseAdapter {
 	async getRecommendedUsers(limit = 3, excludedUserId = null) {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const values = [normalizedLimit];
-		const conditions = ["(shadow IS NULL OR shadow = false)", "(COALESCE(freeze, '') = '')", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
+		const conditions = ["(shadow IS NULL OR shadow = false)", "(COALESCE(\"freeze\", '') = '')", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
 		if (excludedUserId != null && Number.isSafeInteger(Number(excludedUserId))) {
 			conditions.push(`id <> $${values.push(Number(excludedUserId))}`);
 		}
@@ -11517,13 +11517,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (options) {
 				const expected = options.expectedState;
 				if (!expected || !members.includes(Number(senderId)) || String(row.state_version) !== String(expected.state_version) || Number(row.host_id) !== Number(expected.host_id) || JSON.stringify(members) !== JSON.stringify(expected.member) || JSON.stringify(accepted) !== JSON.stringify(expected.accepted)) return null;
-				if (!accepted.includes(Number(senderId))) {
-					if (!options.joinEvent) return null;
-					unread._accepted = [...accepted, Number(senderId)];
-				} else if (options.joinEvent) return null;
+				if (!accepted.includes(Number(senderId))) return null;
 			}
 			const time = message.time ? toIsoString(message.time) : new Date().toISOString();
-			const appended = options?.joinEvent ? [options.joinEvent, message] : [message];
+			const appended = [message];
 			const { rows: seqRows } = await client.query(
 				'SELECT COALESCE(MAX(seq), -1) AS max_seq FROM group_dm_messages WHERE dm_id = $1',
 				[String(dmId)],
@@ -11586,14 +11583,10 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (options) {
 				const expected = options.expectedState;
 				if (!expected || !members.includes(Number(senderId)) || String(row.state_version) !== String(expected.state_version) || Number(row.host_id) !== Number(expected.host_id) || JSON.stringify(members) !== JSON.stringify(expected.member) || JSON.stringify(accepted) !== JSON.stringify(expected.accepted)) return null;
-				if (!accepted.includes(Number(senderId))) {
-					if (!options.joinEvent) return null;
-					unread._accepted = [...accepted, Number(senderId)];
-				} else if (options.joinEvent) return null;
+				if (!accepted.includes(Number(senderId))) return null;
 			}
 			const time = message.time ? toIsoString(message.time) : new Date().toISOString();
 			const posts = Array.isArray(row.post) ? row.post : parseJsonSafe(row.post, []);
-			if (options?.joinEvent) posts.push(options.joinEvent);
 			posts.push(message);
 
 		if (senderId !== null) {
@@ -11602,7 +11595,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					const normalizedMemberId = Number(memberId);
 					if (normalizedMemberId === Number(senderId)) continue;
 					const key = String(normalizedMemberId);
-					unread[key] = Number(unread[key] || 0) + (options?.joinEvent ? 2 : 1);
+					unread[key] = Number(unread[key] || 0) + 1;
 				}
 			}
 
@@ -11615,11 +11608,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				     unread = $3::jsonb
 				 WHERE id = $4
 				 RETURNING *`,
-				[JSON.stringify(posts), time, JSON.stringify(unread), String(dmId), options?.joinEvent ? 2 : 1],
+				[JSON.stringify(posts), time, JSON.stringify(unread), String(dmId), 1],
 			);
 			if (rows[0]) {
-				const appendedCount = options?.joinEvent ? 2 : 1;
-				await this._appendGroupDmMessages(client, dmId, posts.length - appendedCount, posts.slice(posts.length - appendedCount));
+				await this._appendGroupDmMessages(client, dmId, posts.length - 1, posts.slice(posts.length - 1));
 			}
 			if (options?.requestId != null) {
 				await client.query('INSERT INTO group_dm_send_requests (dm_id, sender_id, request_id, request_hash, response_message) VALUES ($1, $2, $3, $4, $5::jsonb)', [String(dmId), Number(senderId), options.requestId, options.requestHash, JSON.stringify(message)]);
@@ -13520,30 +13512,28 @@ class PostgresAdapter extends DatabaseAdapter {
 		const otherVisibleIds = pollRows
 			.filter((r) => Boolean(r.expires_at && new Date(r.expires_at) <= new Date()) || Boolean(r.closed) || Boolean(r.show_results_before_voting))
 			.map((r) => String(r.id));
-		const [countRows, totalRows, detailRows] = await Promise.all([
-			queryable.query(
-				`SELECT poll_id::text AS poll_id, option_id, COUNT(*)::int AS count
-				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
-				 GROUP BY poll_id, option_id`,
-				[ids],
-			).then((r) => r.rows),
-			queryable.query(
-				`SELECT poll_id::text AS poll_id, COUNT(*)::int AS total_votes,
-				 COUNT(DISTINCT user_id)::int AS total_voters
-				 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
-				 GROUP BY poll_id`,
-				[ids],
-			).then((r) => r.rows),
-			queryable.query(
-				`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
-				 FROM poll_votes
-				 WHERE poll_id::text = ANY($1::text[])
-				 AND ((poll_id::text = ANY($3::text[]) AND option_id = -1 AND other_text IS NOT NULL AND other_text <> '')
-				   OR ($2::text IS NOT NULL AND user_id::text = $2::text))
-				 ORDER BY ctid`,
-				[ids, validUserId, otherVisibleIds],
-			).then((r) => r.rows),
-		]);
+		const countRows = await queryable.query(
+			`SELECT poll_id::text AS poll_id, option_id, COUNT(*)::int AS count
+			 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
+			 GROUP BY poll_id, option_id`,
+			[ids],
+		).then((r) => r.rows);
+		const totalRows = await queryable.query(
+			`SELECT poll_id::text AS poll_id, COUNT(*)::int AS total_votes,
+			 COUNT(DISTINCT user_id)::int AS total_voters
+			 FROM poll_votes WHERE poll_id::text = ANY($1::text[])
+			 GROUP BY poll_id`,
+			[ids],
+		).then((r) => r.rows);
+		const detailRows = await queryable.query(
+			`SELECT poll_id::text AS poll_id, user_id, option_id, other_text
+			 FROM poll_votes
+			 WHERE poll_id::text = ANY($1::text[])
+			 AND ((poll_id::text = ANY($3::text[]) AND option_id = -1 AND other_text IS NOT NULL AND other_text <> '')
+			   OR ($2::text IS NOT NULL AND user_id::text = $2::text))
+			 ORDER BY ctid`,
+			[ids, validUserId, otherVisibleIds],
+		).then((r) => r.rows);
 		for (const row of countRows) {
 			const agg = aggregates.get(String(row.poll_id));
 			if (agg) agg.voteCounts.set(Number(row.option_id), Number(row.count) || 0);

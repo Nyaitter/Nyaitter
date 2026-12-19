@@ -2455,6 +2455,9 @@ router.post({
 		if (!dm.member.includes(userId)) {
 			return res.status(403).json({ error: 'Forbidden' });
 		}
+		if (!getAcceptedDmMemberIds(dm).includes(Number(userId))) {
+			return res.status(403).json({ error: 'DM invitation must be accepted' });
+		}
 		if ((await getBlockedDmMemberIds(db, userId, dm.member || [])).size > 0) {
 			return res.status(403).json({ error: 'ブロック関係のあるメンバーがいます' });
 		}
@@ -2518,11 +2521,9 @@ router.post({
 				return res.status(400).json({ error: 'Reply target is unavailable' });
 			}
 		}
-		const newlyJoined = !getAcceptedDmMemberIds(dm).includes(Number(userId));
-		const joinEvent = newlyJoined ? { id: crypto.randomUUID(), type: 'system', userid: Number(userId), content: `@${userId}が参加しました`, created_at: new Date().toISOString() } : null;
 		const requestPayload = { content: msg.content, ...(msg.e2e ? { e2e: msg.e2e } : {}), ...(msg.attachments ? { attachments: msg.attachments } : {}), ...(msg.reply_to !== undefined ? { reply_to: msg.reply_to } : {}) };
 		const requestHash = requestId === undefined ? undefined : crypto.createHash('sha256').update(JSON.stringify(canonicalDmValue(requestPayload))).digest('hex');
-		const updated = await db.appendToGroupDm(dmId, msg, userId, { expectedState: dmState(dm), joinEvent, ...(requestId === undefined ? {} : { requestId: requestId.toLowerCase(), requestHash }) });
+		const updated = await db.appendToGroupDm(dmId, msg, userId, { expectedState: dmState(dm), ...(requestId === undefined ? {} : { requestId: requestId.toLowerCase(), requestHash }) });
 		if (!updated) return res.status(409).json({ error: 'DM changed; reload and retry' });
 		if (updated.idempotencyConflict) return res.status(409).json({ error: 'request_id was already used for a different message' });
 		// 送信応答の会話部分は、取得経路と同じ窓形（直近分＋has_more_messages）で返す。
@@ -2537,11 +2538,10 @@ router.post({
 		};
 		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: updated.idempotencyReplay });
 		try {
-			if (joinEvent) await publishDmMessage(req, updated.member || [], dmId, joinEvent, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
 			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
 			await publishDmUnreadCounts(
 				req,
-				(updated.member || []).filter((memberId) => newlyJoined || Number(memberId) !== Number(userId)),
+				(updated.member || []).filter((memberId) => Number(memberId) !== Number(userId)),
 				dmId,
 			);
 		} catch (error) {

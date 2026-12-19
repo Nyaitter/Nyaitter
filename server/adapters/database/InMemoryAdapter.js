@@ -4175,7 +4175,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async processPostCreatedEvent() {}
 
 			async getPostById(id) {
-			return this.posts.get(id) || null;
+			return this.posts.get(Number(id)) || null;
 		}
 
 		async getPostsByIds(postIds) {
@@ -5026,12 +5026,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const expected = options.expectedState;
 			if (!expected || !dm.member.map(Number).includes(Number(senderId)) || String(dm.state_version ?? 0) !== String(expected.state_version) || Number(dm.host_id) !== Number(expected.host_id) || JSON.stringify(dm.member) !== JSON.stringify(expected.member) || JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expected.accepted)) return null;
 			const accepted = dm.accepted ?? dm.member;
-			if (!accepted.map(Number).includes(Number(senderId))) {
-				if (!options.joinEvent) return null;
-				dm.accepted = [...accepted, Number(senderId)];
-				dm.post = dm.post || [];
-				dm.post.push(options.joinEvent);
-			} else if (options.joinEvent) return null;
+			if (!accepted.map(Number).includes(Number(senderId))) return null;
 		}
 
 		dm.post = dm.post || [];
@@ -5051,9 +5046,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			for (const memberId of dm.member) {
 				if (memberId !== senderId) {
-					const increment = options?.joinEvent ? 2 : 1;
-					dm.unread[memberId] = (dm.unread[memberId] || 0) + increment;
-					this.groupDmUnreadTotalByMember.set(memberId, (this.groupDmUnreadTotalByMember.get(memberId) || 0) + increment);
+					dm.unread[memberId] = (dm.unread[memberId] || 0) + 1;
+					this.groupDmUnreadTotalByMember.set(memberId, (this.groupDmUnreadTotalByMember.get(memberId) || 0) + 1);
 				}
 			}
 		}
