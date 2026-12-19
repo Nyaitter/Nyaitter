@@ -8,14 +8,17 @@ function refresh(db,day,asOf,cutoff) {
   db.dailyRankingDays ||= new Map();
   if(db.dailyRankingDays.has(day)) return true;
   const users=[...db.users.values()].filter(publicUser).map(u=>({id:u.id,user_id:u.id,
-    followers:db.followerIdsByUser.get(u.id)?.size || 0,posts:0,likes:0,impressions:0}));
+    followers:db.followerIdsByUser.get(u.id)?.size || 0,posts:0,likes:0,impressions:0,engagements:0,engagementPosts:0,aneus:0}));
   const byUser=new Map(users.map(u=>[u.id,u]));
   const posts=[...db.posts.values()].filter(p=>visiblePost(db,p)).map(p=>{
     const u=byUser.get(p.userId),likes=p.like_count||0,impressions=p.impression_raw_count||0;
+    const engagements=(Number(p.impression_view_count)||0)+(Number(p.impression_reaction_count)||0)+(Number(p.impression_detail_count)||0);
+    u.engagements+=engagements; u.engagementPosts++;
     if(p.replyTo==null) u.posts++;
     u.likes+=likes; u.impressions+=impressions;
-    return {id:p.id,user_id:u.id,post_id:p.id,likes,replies:0,impressions,replyTo:p.replyTo};
+    return {id:p.id,user_id:u.id,post_id:p.id,likes,replies:0,impressions,aneus:Math.round(engagements*100/3),replyTo:p.replyTo};
   });
+  for(const u of users) if(u.engagementPosts) u.aneus=Math.round(u.engagements*100/(3*u.engagementPosts));
   const byPost=new Map(posts.map(p=>[p.id,p]));
   for(const p of posts) if(byPost.has(p.replyTo)) byPost.get(p.replyTo).replies++;
   const boards={};
@@ -48,6 +51,7 @@ function read(db,scope,metric,viewerId) {
   const rows=[];
   for(const [day,{asOf,boards}] of days) {
     const b=boards[scope+'/'+metric];
+    if(!b) continue;
     const own=(b.own.get(viewerId)||[]).map(e=>row(db,e)).find(Boolean);
     rows.push({kind:'own',day,as_of:asOf,...own});
     if(day===days.at(-1)[0]) for(const e of b.top) {

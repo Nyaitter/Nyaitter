@@ -12,11 +12,13 @@ const LABELS = Object.freeze({
     posts: 'ユーザー・ポスト',
     likes: 'ユーザー・被いいね',
     impressions: 'ユーザー・被インプレッション',
+    aneus: 'ユーザー・ANEUs',
   }),
   posts: Object.freeze({
     likes: 'ポスト・いいね',
     replies: 'ポスト・返信',
     impressions: 'ポスト・インプレッション',
+    aneus: 'ポスト・ANEUs',
   }),
 });
 const byPlace = new Map();

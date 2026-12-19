@@ -1,6 +1,11 @@
 'use strict';
 
-const metrics = { users: ['followers', 'posts', 'likes', 'impressions'], posts: ['likes', 'replies', 'impressions'] };
+const metrics = { users: ['followers', 'posts', 'likes', 'impressions', 'aneus'], posts: ['likes', 'replies', 'impressions', 'aneus'] };
+// Prefix identifies snapshots that actually measured ANEUs, even on an empty site.
+const ANEUS_BUILD_PREFIX = 'aneus:';
+function engagementCents(pg, encounters, posts) {
+  return `CAST(ROUND(CAST(${encounters} AS ${pg?'NUMERIC':'REAL'}) * 100 / (3.0 * ${posts})) AS BIGINT)`;
+}
 function validBoard(scope, metric) { return Object.hasOwn(metrics, scope) && metrics[scope].includes(metric); }
 function parameter(pg, n) { return (pg ? '$' : '?') + n; }
 function profileSetting(pg, alias, key) {
@@ -19,7 +24,9 @@ function snapshotSql(pg) {
   const day = parameter(pg,1), token = parameter(pg,2);
   // Eligible metadata only: no body, attachment, or user profile in the materialized set.
   return `WITH eligible AS MATERIALIZED (SELECT u.id FROM users u WHERE ${publicUser(pg,'u')}),
-    candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,p.impression_raw_count
+    candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,p.impression_raw_count,
+      (CAST(COALESCE(p.impression_view_count,0) AS BIGINT) + COALESCE(p.impression_reaction_count,0) +
+        COALESCE(p.impression_detail_count,0)) AS engagements
       FROM posts p JOIN eligible e ON e.id=p.user_id WHERE ${publicPost('p')}),
     visible AS MATERIALIZED (SELECT c.* FROM candidate c
       WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate r WHERE r.id=c.repost_to))
@@ -27,12 +34,14 @@ function snapshotSql(pg) {
     replies AS (SELECT reply_to, count(*) AS n FROM visible WHERE reply_to IS NOT NULL GROUP BY reply_to),
     followers AS (SELECT following_id, count(*) AS n FROM follows GROUP BY following_id),
     totals AS (SELECT user_id, count(CASE WHEN reply_to IS NULL THEN 1 END) AS posts,
-      sum(like_count) AS likes,sum(impression_raw_count) AS impressions FROM visible GROUP BY user_id),
+      sum(like_count) AS likes,sum(impression_raw_count) AS impressions,
+      ${engagementCents(pg,'sum(engagements)','count(*)')} AS aneus FROM visible GROUP BY user_id),
     userscores AS MATERIALIZED (SELECT e.id,COALESCE(f.n,0) AS followers,COALESCE(t.posts,0) AS posts,
-      COALESCE(t.likes,0) AS likes,COALESCE(t.impressions,0) AS impressions FROM eligible e
+      COALESCE(t.likes,0) AS likes,COALESCE(t.impressions,0) AS impressions,COALESCE(t.aneus,0) AS aneus FROM eligible e
       LEFT JOIN totals t ON t.user_id=e.id LEFT JOIN followers f ON f.following_id=e.id),
     postscores AS MATERIALIZED (SELECT v.id,v.user_id,COALESCE(v.like_count,0) AS likes,
-      COALESCE(r.n,0) AS replies,COALESCE(v.impression_raw_count,0) AS impressions
+      COALESCE(r.n,0) AS replies,COALESCE(v.impression_raw_count,0) AS impressions,
+      ${engagementCents(pg,'v.engagements','1')} AS aneus
       FROM visible v LEFT JOIN replies r ON r.reply_to=v.id),
     scores AS (${Object.entries(metrics).flatMap(([scope, ms])=>ms.map(m=>
       `SELECT '${scope}' AS scope,'${m}' AS metric,id AS entity_id,${scope==='users'?'id':'user_id'} AS user_id,
@@ -60,7 +69,8 @@ function readSql(pg, scope) {
   const metric=parameter(pg,1),viewer=parameter(pg,2);
   const fields=`e.rank,e.score,u.id AS user_id,u.name,u.scid,u.handle_id,u.icon_data,e.post_id,${posts?'substr(COALESCE(NULLIF(p.view_content,\'\'),p.content,\'\'),1,240)':'CAST(NULL AS TEXT)'} AS content`;
   const match=`e.scope='${posts?'posts':'users'}' AND e.metric=${metric}`;
-  return `WITH days AS (SELECT * FROM daily_ranking_days ORDER BY day DESC LIMIT 7),
+  return `WITH days AS (SELECT * FROM daily_ranking_days
+      WHERE (${metric}<>'aneus' OR build_id LIKE '${ANEUS_BUILD_PREFIX}%') ORDER BY day DESC LIMIT 7),
     latest AS (SELECT MAX(day) AS day FROM days),
     best AS (SELECT d.day,d.as_of,
       (SELECT e.rank FROM daily_ranking_entries e ${join} WHERE e.day=d.day AND ${match}
@@ -81,4 +91,4 @@ function podiumSql(pg) {
       WHERE e.day=(SELECT MAX(day) FROM daily_ranking_days) AND e.scope='${s}' AND e.rank<=3 AND ${where}`;
   }).join(' UNION ALL ');
 }
-module.exports = { metrics,validBoard,snapshotSql,readSql,podiumSql };
+module.exports = { ANEUS_BUILD_PREFIX, metrics,validBoard,snapshotSql,readSql,podiumSql };

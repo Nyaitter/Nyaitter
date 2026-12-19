@@ -106,3 +106,14 @@ test('authenticated profile inventory and equipment use the same live podium', a
   assert.ok(!ids((await call('/auth/me', { headers: ah })).user.available_badges).includes(followers));
   await call('/users/me', equip(bh));
 });
+
+test('both ANEUs podiums grant existing-style role badges',()=>{
+  const db={},user={id:222};
+  replaceRankingPodium(db,[
+    {scope:'users',metric:'aneus',rank:2,userId:user.id},
+    {scope:'posts',metric:'aneus',rank:1,userId:user.id},
+  ],()=>{});
+  assert.deepEqual(rankingRoleBadges(db,user).map(b=>[b.id,b.type]),[
+    ['role:ranking:posts:aneus:1','role'],['role:ranking:users:aneus:2','role'],
+  ]);
+});
