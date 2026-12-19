@@ -146,6 +146,7 @@
     "port": 0,
     "jsonBodyLimit": "",
     "trustProxy": false,
+    "guestBrowsingDisabled": false,
     "apiEndpoint": ""
   },
   "restartGate": {

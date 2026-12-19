@@ -1461,7 +1461,7 @@ function recordSerializedImpressions(db, serializedPosts, currentUserId, options
 		}
 	}
 	if (allTargets.length > 0) {
-		recordRawImpressionsInBackground(db, allTargets);
+		recordRawImpressionsInBackground(db, allTargets, options?.viewerKey ?? null);
 	}
 	const viewerId = Number(currentUserId);
 	if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return;

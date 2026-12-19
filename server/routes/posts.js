@@ -1,3 +1,4 @@
+const { orderedPostSearch, SEARCH_PAGE_PREFIX } = require('../services/OrderedPostSearch');
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
 const { postGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isLightPayload } = require('../utils/sdkVersion');
@@ -7,6 +8,7 @@ const { assertAuthenticatedUserAccess } = require('../services/auth/PostAsUserSe
 const { applyUserReactionsToPayload } = require('../utils/UserReactionCache');
 const { extractViewContent } = require('../utils/viewContent');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
+const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
 const config = require('../config');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters, expandAbbreviatedTags, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
@@ -62,7 +64,7 @@ const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../service
 const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { isHashtagQuery } = require('../utils/hashtagSearch');
-const { getClientIp } = require('../utils/clientIp');
+const { getClientIp, viewerKeyForRequest } = require('../utils/clientIp');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -421,6 +423,12 @@ async function collectVisibleReplyPage({
 	// 取得の往復だけが増える。窓の幅は取得件数の上限だけで決まるため、
 	// 再開位置（窓の開始位置と窓内の消費済み件数）の意味は変わらない。
 	const chunkSize = Math.min(100, Math.max(limit * 4 + 1, 1));
+	// 深い offset では、飛ばす分だけで窓を使い切ってページが途切れる。
+	// 飛ばす件数から要る窓数の目安を出し、落ちる分の余裕を付けて上限を緩める。
+	// 絶対上限は 100 窓とし、深い offset の要求1件あたりの仕事量を有界にする。
+	const maxWindows = initialSkipRemaining > 0
+		? Math.min(100, REPLY_PAGE_MAX_WINDOWS + Math.ceil(initialSkipRemaining / chunkSize) * 2 + 2)
+		: REPLY_PAGE_MAX_WINDOWS;
 	let windowCursor = startCursor;
 	let windowOffset = startOffset;
 	let skipInWindow = startSkipInWindow;
@@ -433,8 +441,8 @@ async function collectVisibleReplyPage({
 	// 返信が残っているかを確認する間だけ保持する。
 	let fillResume = null;
 
-	for (let windowIndex = 0; windowIndex < REPLY_PAGE_MAX_WINDOWS; windowIndex += 1) {
-		const isLastWindow = windowIndex === REPLY_PAGE_MAX_WINDOWS - 1;
+	for (let windowIndex = 0; windowIndex < maxWindows; windowIndex += 1) {
+		const isLastWindow = windowIndex === maxWindows - 1;
 		const windowStart = { cursor: windowCursor, offset: windowOffset };
 		const page = await fetchWindow({ limit: chunkSize, offset: windowOffset, cursor: windowCursor });
 		const ids = [...new Set((Array.isArray(page?.ids) ? page.ids : []).map(Number).filter(Number.isInteger))];
@@ -516,7 +524,7 @@ async function collectVisibleReplyPage({
 		skipInWindow = 0;
 	}
 
-	return { posts: collected, has_more: hasMore, resume };
+	return { posts: collected, has_more: hasMore, resume, visibilityContext };
 }
 
 const SEARCH_MERGE_CURSOR_PREFIX = 'srch1.';
@@ -550,6 +558,7 @@ async function collectMergedSearchPage({
 	beforeId = null,
 	cursor = null,
 	ngWords = null,
+	viewerKey = null,
 }) {
 	const resumed = decodeSearchMergeCursor(cursor);
 	const startCursor = {
@@ -722,13 +731,13 @@ async function collectMergedSearchPage({
 		byContext.get(key).push(candidate.post);
 	}
 	for (const [visibilityContext, posts] of byContext) {
-		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts });
+		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const groupEmitted = emitted.filter((c) => c.source === 'g');
 	if (groupEmitted.length > 0) {
 		// 候補収集時に取得済みの本体をそのまま直列化し、再取得の往復を避ける。
-		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts });
+		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const posts = [];
@@ -937,6 +946,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			visibilityContext,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 
 		if (!req.user) {
@@ -1006,7 +1016,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
-				{ prefetchedPosts },
+				{ prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			if (!req.user) {
 				res.set('Cache-Control', 'public, max-age=30, s-maxage=30, stale-while-revalidate=60');
@@ -1069,6 +1079,7 @@ router.get({
 					beforeId: mergeResumed ? null : beforeId,
 					cursor: mergeResumed ? rawQueryCursor : rawCursor,
 					ngWords: getViewerNgWords(req),
+					viewerKey: viewerKeyForRequest(req, currentUserId),
 				});
 			};
 			let searchResult;
@@ -1130,6 +1141,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
+				{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 			res.json({ posts, has_next: has_more, next_cursor });
@@ -1171,6 +1183,17 @@ router.get({
 	const pinIdParam = req.query.pin_id || req.query.pinId || '';
 	const idsParam = req.query.ids || '';
 	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
+	const liked = req.query.liked === '1';
+	const bookmarked = req.query.bookmarked === '1';
+	const searchCursor = req.query.cursor ?? req.query.before_id;
+	const scopedSearch = mode === 'search' && (liked || bookmarked || req.query.order != null
+		|| (typeof searchCursor === 'string' && searchCursor.startsWith(SEARCH_PAGE_PREFIX)));
+	if (scopedSearch) {
+		res.set('Cache-Control', 'private, no-store');
+		if (!Number.isSafeInteger(offset)) return res.status(400).json({ error: 'Invalid search offset' });
+		if ((liked || bookmarked) && !currentUserId) return res.status(401).json({ error: 'Login required' });
+		if (req.query.order != null && req.query.order !== order) return res.status(400).json({ error: 'Invalid search order' });
+	}
 	// 検索語などに区切り文字が含まれても境界がずれないよう、キー全体を構造化する。
 	const cacheKey = JSON.stringify([
 		mode, tab, order, String(req.query.q || ''), String(userIdParam), String(subTypeParam),
@@ -1187,12 +1210,12 @@ router.get({
 		subType: subTypeParam,
 		viewerId: currentUserId,
 	};
-	const cachedPayload = timelineCacheManager.getPayload(cacheKey);
+	const cachedPayload = !scopedSearch && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
 		return res.json(await applyUserReactionsToPayload(db,cachedPayload,currentUserId));
 	}
-	const cachedResult = timelineCacheManager.getIds(cacheKey);
+	const cachedResult = !scopedSearch && timelineCacheManager.getIds(cacheKey);
 
 	try {
 		let result;
@@ -1217,7 +1240,13 @@ router.get({
 		}
 
 		if (!result) {
-			if (isDiscoverableMode) {
+			if (scopedSearch) {
+				result = await orderedPostSearch(db, {
+					viewerId: currentUserId, knownViewer, ngWords, query: String(req.query.q || '').trim(),
+					order, liked, bookmarked, limit, offset, beforeId, sinceId: rawSinceId,
+					cursor: searchCursor && !/^\d+$/.test(searchCursor) ? searchCursor : null,
+				});
+			} else if (isDiscoverableMode) {
 				result = await getDiscoverableModePage(db, {
 					mode,
 					tab,
@@ -1338,7 +1367,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					result.visibilityContext || null,
-					{ prefetchedPosts: result.prefetchedPosts },
+					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				)
 				: await serializePostsByIds(
 					db,
@@ -1347,7 +1376,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					null,
-					{ prefetchedPosts: result.prefetchedPosts },
+					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
@@ -1382,11 +1411,11 @@ router.get({
 
 		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || req.query.stream === '1';
 		if (isNdjson) {
-			timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
+			if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
 				'Content-Type': 'application/x-ndjson; charset=utf-8',
 				'Transfer-Encoding': 'chunked',
-				'Cache-Control': 'no-cache',
+				'Cache-Control': scopedSearch ? 'private, no-store' : 'no-cache',
 			});
 			res.write(JSON.stringify({ type: 'meta', meta: payload.meta, has_more: payload.has_more, next_cursor: payload.next_cursor, context: payload.context }) + '\n');
 			for (const post of posts) {
@@ -1397,11 +1426,12 @@ router.get({
 
 		// 応答本文は一度だけ文字列化し、キャッシュのバイト数としても再利用する。
 		const body = JSON.stringify(payload);
-		timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
+		if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
 		res.set('Content-Type', 'application/json; charset=utf-8');
 		return res.send(body);
 	} catch (err) {
 		console.error('[posts] page error:', err);
+		if (scopedSearch && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		res.status(err.statusCode === 400 ? 400 : 500).json({ error: err.statusCode === 400 ? err.message : '投稿ページの取得に失敗しました' });
 	}
 });
@@ -1493,7 +1523,7 @@ router.post({
 	path: '/hydrate',
 	summary: '投稿IDリストから投稿オブジェクトを一括生成',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postIds = parseBulkPostIds(req, res);
 	if (!postIds) return;
@@ -1528,6 +1558,7 @@ router.post({
 						getPublicUrl(req),
 						knownViewer,
 						sharedVisibilityContext,
+						{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 					);
 				}
 			}));
@@ -1547,7 +1578,7 @@ router.post({
 	path: '/metrics',
 	summary: '投稿IDリストのメトリクス一括取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postIds = parseBulkPostIds(req, res);
 	if (!postIds) return;
@@ -1698,6 +1729,8 @@ router.get({
 					currentUserId,
 					getPublicUrl(req),
 					knownViewer,
+					null,
+					{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 				if (replies.length === 0) {
 					return res.status(404).json({ error: 'Post not found' });
@@ -1788,8 +1821,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
-			null,
-			{ impressionSkipPostId: postId },
+			replyPage.visibilityContext || listPage?.visibilityContext || null,
+			{ impressionSkipPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
 		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
@@ -1837,7 +1870,7 @@ router.post({
 	path: '/:id/detail-view',
 	summary: '投稿の詳細閲覧の記録',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, requireSignedInForBrowsing, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	if (!postId) return res.status(400).json({ error: 'Invalid post id' });
@@ -1927,7 +1960,7 @@ router.get({
 			0,
 			getPublicUrl(req),
 			knownViewer,
-			{ impressionDetailPostId: postId },
+			{ impressionDetailPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -1991,6 +2024,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
+			page.visibilityContext || null,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
 		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
@@ -2082,7 +2117,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			page.visibilityContext,
-			{ prefetchedPosts: page.prefetchedPosts },
+			{ prefetchedPosts: page.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		res.json({
 			posts,
@@ -2425,7 +2460,7 @@ router.get({
 			if (chunkPosts.length < want) sourceDone = true;
 			if (chunkPosts.length === 0) break;
 			scanned += chunkPosts.length;
-			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut });
+			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut, viewerKey: viewerKeyForRequest(req, currentUserId) });
 			for (const quote of serialized) {
 				if (skipRemaining > 0) {
 					skipRemaining -= 1;
@@ -2595,7 +2630,7 @@ router.post({
 		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...withoutRawImpressionCount(impressions) });
 		res.status(201).json({
 			success: true,
-			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),
+			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext, viewerKey: viewerKeyForRequest(req, userId) }),
 		});
 	} catch (err) {
 		if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {

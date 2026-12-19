@@ -30,6 +30,7 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 // 送信だけでなく、会話の作成と会話鍵の保存も同じ枠で数える。
 // どちらも繰り返すと相手の画面と保存量を際限なく増やせるため。
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
+const dmTypingLimiter = createRateLimiter({ category: 'dmTyping', max: 75, windowMs: 60000 });
 const dmAcceptLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const dmDeclineLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const dmLeaveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
@@ -407,18 +408,12 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
 	const rankMembers = await rankMembersPromise;
-	const mutedMemberIds = includePosts
-		? new Set()
-		: await findMutedTargetIds(db, userId, memberIds).catch(() => new Set());
-	const visibleDms = includePosts
-		? (dms || [])
-		: (dms || []).filter((dm) => {
-			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
-			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
-		});
+	// 未読著者は退出済みの送信者も含む。ミュート判定の対象は
+	// メンバー・未読著者・一覧に出るメッセージの著者の和集合とし、
+	// 一覧全体で一度だけ取る。DM ごとの呼び出しはしない。
 	let unreadAuthorsByDm = new Map();
 	if (!includePosts && typeof db.getGroupDmVisibilityDataForUser === 'function'
-		&& visibleDms.some((dm) => Number(dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0) > 0)) {
+		&& (dms || []).some((dm) => Number(dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0) > 0)) {
 		try {
 			const visibility = await db.getGroupDmVisibilityDataForUser(userId);
 			unreadAuthorsByDm = new Map((visibility || []).map((entry) => [String(entry.id), entry.unread_author_ids || []]));
@@ -426,6 +421,19 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			// 未読著者が取れない場合は従来の判定で返す。
 		}
 	}
+	const mutedMemberIds = includePosts
+		? new Set()
+		: await findMutedTargetIds(db, userId, [...new Set([
+			...memberIds,
+			...[...unreadAuthorsByDm.values()].flat(),
+			...(dms || []).flatMap((dm) => (dm.post || []).map((message) => message?.userid)),
+		])]).catch(() => new Set());
+	const visibleDms = includePosts
+		? (dms || [])
+		: (dms || []).filter((dm) => {
+			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
+			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
+		});
 	const records = await Promise.all(
 		visibleDms.map(async (dm) => {
 			let source = dm;
@@ -454,6 +462,10 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 				messageBefore,
 				usersById,
 				blockedMemberIds,
+				// 全履歴へ差し替えた場合は著者が増えるため、一覧全体の
+				// 集合では足りず、DM ごとの判定に任せる。詳細表示では
+				// 一覧全体の集合を取らないため、そちらも DM ごとの判定にする。
+				mutedMemberIds: !includePosts && source === dm ? mutedMemberIds : null,
 				iconMemberIds: rankMembers
 					? rankMembers((source.member || []).filter((id) => Number(id) !== Number(userId)), 3)
 					: undefined,
@@ -904,7 +916,7 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false, unreadAuthorIds = [] } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, mutedMemberIds: providedMutedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false, unreadAuthorIds = [] } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
 	const authorIds = [...rawMessages.map((message) => Number(message?.userid)), ...(unreadAuthorIds || []).map(Number)].filter(Number.isInteger);
@@ -912,7 +924,13 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		? new Set([...providedBlockedMemberIds].map(Number))
 		: await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
 	// ミュートした相手のメッセージも表示しない。未読数と件数の扱いはブロックと同じ。
-	for (const mutedId of await findMutedTargetIds(db, userId, [...(dm.member || []), ...authorIds]).catch(() => new Set())) {
+	// 一覧全体の集合が渡された場合は、この DM の対象だけに絞って使う。
+	// 他の DM の分まで混ぜると件数・未読数の扱いが変わるため、絞り込みが要る。
+	const muteTargets = [...(dm.member || []), ...authorIds].map(Number);
+	const mutedIds = providedMutedMemberIds
+		? new Set(muteTargets.filter((id) => providedMutedMemberIds.has(id)))
+		: await findMutedTargetIds(db, userId, muteTargets).catch(() => new Set());
+	for (const mutedId of mutedIds) {
 		blockedMemberIds.add(mutedId);
 	}
 	const totalRawCount = rawMessages.length;
@@ -973,6 +991,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		member: dm.member.slice(),
 		is_accepted: !isPending,
 		is_pending: isPending,
+		...(!isPending && { typing_preview: config.dm.e2eEnabled ? 'encrypted' : 'plaintext' }),
 		host_id: dm.host_id,
 		...(dm.state_version == null ? {} : { state_version: String(dm.state_version) }),
 		created_at: dm.created_at || dm.createdAt || dm.time || null,
@@ -1200,6 +1219,7 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 		member: meta.member.slice(),
 		is_accepted: !isPending,
 		is_pending: isPending,
+		...(!isPending && { typing_preview: config.dm.e2eEnabled ? 'encrypted' : 'plaintext' }),
 		host_id: meta.host_id,
 		...(meta.state_version == null ? {} : { state_version: String(meta.state_version) }),
 		created_at: meta.created_at || meta.createdAt || meta.time || null,
@@ -1886,6 +1906,81 @@ router.post({
 	}
 });
 
+function dmTypingMode(settings) {
+	const mode = settings?.dm_realtime_send;
+	return mode === undefined ? 'content' : ['content', 'typing'].includes(mode) ? mode : 'none';
+}
+
+// Ephemeral typing: no history entry, cache, notification, push, or outbox.
+router.post({
+	path: '/:dmId/typing',
+	summary: 'DMの入力中状態を一時配信',
+	auth: 'required',
+}, requireAuth, requireInteractiveSession, requireDmKeyProof, dmTypingLimiter, dmNoStore, async (req, res) => {
+	const { active, stream_id: streamId, seq } = req.body || {};
+	if (typeof active !== 'boolean' || typeof streamId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(streamId)
+		|| !Number.isSafeInteger(seq) || seq < 1) {
+		return res.status(400).json({ error: 'Invalid typing update' });
+	}
+	const userId = Number(req.user.id);
+	const mode = dmTypingMode(req.user.visibilityUser?.settings);
+	if (active && mode === 'none') return res.status(204).end();
+
+	const db = getDbAdapter(req);
+	const realtime = req.app.locals.realtime;
+	try {
+		const dm = await getDmMeta(db, req.params.dmId);
+		const members = new Set(normalizeDmMemberIds(dm?.member));
+		const accepted = [...new Set(getAcceptedDmMemberIds(dm))].filter(id => members.has(id));
+		if (!members.has(userId) || !accepted.includes(userId)) return res.status(403).json({ error: 'Forbidden' });
+		if (dm.maximum_protection_enabled === true || !realtime?.getSessionKeys || !realtime?.sendToUserSessions) {
+			return res.status(204).end();
+		}
+		const sessions = new Map();
+		for (const recipient of accepted) {
+			if (recipient === userId) continue;
+			const keys = realtime.getSessionKeys(recipient).filter(key => typeof key === 'string' && /^[A-Za-z0-9_-]{43}$/i.test(key));
+			if (keys.length) sessions.set(recipient, keys);
+		}
+		const recipients = [...sessions.keys()];
+		if (!recipients.length) return res.status(204).end();
+		const [blocked, muted, muters] = await Promise.all([
+			getBlockedDmMemberIds(db, userId, recipients),
+			findMutedTargetIds(db, userId, recipients),
+			findMuterIds(db, userId, recipients),
+		]);
+		const event = {
+			type: 'dm_typing', dm_id: String(dm.id ?? req.params.dmId), user_id: userId,
+			active, stream_id: streamId, seq, expires_at: Date.now() + 4000,
+		};
+		if (active && mode === 'content') {
+			if (config.dm.e2eEnabled && req.body?.e2e != null) {
+				try {
+					const sealed = validatedDmE2eEnvelope(req.body.e2e);
+					if (sealed.data.length <= 1536) {
+						const state = await db.getDmConversationKeyCurrent(req.params.dmId);
+						const keyed = new Set((state?.member_ids || []).map(Number));
+						if (sealed.kv === state?.current_version && keyed.size === members.size
+							&& [...members].every(id => keyed.has(id))) event.e2e = sealed;
+					}
+				} catch (_) { /* Only send the typing status when the encrypted preview cannot be accepted. */ }
+			} else if (!config.dm.e2eEnabled && typeof req.body?.preview === 'string' && req.body.preview.length <= 480) {
+				event.preview = req.body.preview;
+			}
+		}
+		await Promise.all(recipients.filter(id => !blocked.has(id) && !muted.has(id) && !muters.has(id)).map(async (id) => {
+			const eligible = await Promise.all(sessions.get(id).map(async (key) =>
+				!config.dm.e2eEnabled || await isDmKeyProved(db, id, key) ? key : null));
+			const allowed = new Set(eligible.filter(Boolean));
+			if (allowed.size) realtime.sendToUserSessions(id, allowed, event);
+		}));
+		return res.status(204).end();
+	} catch (_) {
+		// Never place drafts into error or access logs.
+		return res.status(503).json({ error: 'Typing delivery unavailable' });
+	}
+});
+
 router.get({
 	path: '/:dmId',
 	summary: 'DMグループの詳細とメッセージ一覧の取得',
@@ -2377,6 +2472,9 @@ router.post({
 		if (!dm.member.includes(userId)) {
 			return res.status(403).json({ error: 'Forbidden' });
 		}
+		if (!getAcceptedDmMemberIds(dm).includes(Number(userId))) {
+			return res.status(403).json({ error: 'DM invitation must be accepted' });
+		}
 		if ((await getBlockedDmMemberIds(db, userId, dm.member || [])).size > 0) {
 			return res.status(403).json({ error: 'ブロック関係のあるメンバーがいます' });
 		}
@@ -2440,11 +2538,9 @@ router.post({
 				return res.status(400).json({ error: 'Reply target is unavailable' });
 			}
 		}
-		const newlyJoined = !getAcceptedDmMemberIds(dm).includes(Number(userId));
-		const joinEvent = newlyJoined ? { id: crypto.randomUUID(), type: 'system', userid: Number(userId), content: `@${userId}が参加しました`, created_at: new Date().toISOString() } : null;
 		const requestPayload = { content: msg.content, ...(msg.e2e ? { e2e: msg.e2e } : {}), ...(msg.attachments ? { attachments: msg.attachments } : {}), ...(msg.reply_to !== undefined ? { reply_to: msg.reply_to } : {}) };
 		const requestHash = requestId === undefined ? undefined : crypto.createHash('sha256').update(JSON.stringify(canonicalDmValue(requestPayload))).digest('hex');
-		const updated = await db.appendToGroupDm(dmId, msg, userId, { expectedState: dmState(dm), joinEvent, ...(requestId === undefined ? {} : { requestId: requestId.toLowerCase(), requestHash }) });
+		const updated = await db.appendToGroupDm(dmId, msg, userId, { expectedState: dmState(dm), ...(requestId === undefined ? {} : { requestId: requestId.toLowerCase(), requestHash }) });
 		if (!updated) return res.status(409).json({ error: 'DM changed; reload and retry' });
 		if (updated.idempotencyConflict) return res.status(409).json({ error: 'request_id was already used for a different message' });
 		// 送信応答の会話部分は、取得経路と同じ窓形（直近分＋has_more_messages）で返す。
@@ -2459,11 +2555,10 @@ router.post({
 		};
 		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: updated.idempotencyReplay });
 		try {
-			if (joinEvent) await publishDmMessage(req, updated.member || [], dmId, joinEvent, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
 			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
 			await publishDmUnreadCounts(
 				req,
-				(updated.member || []).filter((memberId) => newlyJoined || Number(memberId) !== Number(userId)),
+				(updated.member || []).filter((memberId) => Number(memberId) !== Number(userId)),
 				dmId,
 			);
 		} catch (error) {

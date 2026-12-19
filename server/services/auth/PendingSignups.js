@@ -55,11 +55,20 @@ class PendingSignups {
     if (identity.authProvider !== provider || !(identity.externalId || identity.scid)) throw signupUnavailable();
     const profile = authResult.profile ? pickFields(authResult.profile, profileFields[provider], 8192) : null;
 
+    // 同一身元の保留記録は1件だけ持つ。再検証では古い記録を置き換える。
+    const identityKey = `${provider}\0${identity.externalId || identity.scid}`;
+    for (const [key, existing] of this.records) {
+      if (existing.identityKey === identityKey) {
+        clearTimeout(existing.timer);
+        this.records.delete(key);
+      }
+    }
     if (this.records.size >= MAX_PENDING) throw signupUnavailable();
     const token = makeSignupToken();
     const key = digest(token);
     const record = {
       provider,
+      identityKey,
       bindingHash: digest(browserBinding),
       authResult: { success: true, identity, profile },
       name: typeof name === 'string' && name.length <= 1024 ? name : undefined,

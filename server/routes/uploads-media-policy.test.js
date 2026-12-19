@@ -11,6 +11,7 @@ const config = require('../config');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const LocalStorageAdapter = require('../adapters/storage/local/LocalStorageAdapter');
 const R2StorageAdapter = require('../adapters/storage/r2/R2StorageAdapter');
+const CompositeStorageAdapter = require('../adapters/storage/composite/CompositeStorageAdapter');
 const D1Adapter = require('../adapters/database/d1/D1Adapter');
 const SessionManager = require('../services/auth/SessionManager');
 const uploads = require('./uploads');
@@ -36,7 +37,7 @@ async function setup(t) {
   const fileUrl = (key) => `${origin}/uploads/file?file_id=${encodeURIComponent(key)}`;
   const session = (id) => new SessionManager({ dbAdapter: db }).createSession(id, {});
   const auth = (value) => ({ cookie: `nyaitter_session=${value.token}` });
-  return { db, storage, origin, fileUrl, session, auth };
+  return { app, db, storage, origin, fileUrl, session, auth };
 }
 
 test('公開添付の通常 URL と旧 URL は同じ権限・Range ルールを使う', async (t) => {
@@ -75,6 +76,46 @@ test('公開添付の通常 URL と旧 URL は同じ権限・Range ルールを�
   const authenticated = await fetch(fileUrl(key), { headers: auth(await session(owner.id)) });
   assert.equal(authenticated.headers.get('cache-control'), 'private, no-store');
   assert.equal(await authenticated.text(), 'fixture media');
+});
+
+test('添付の取得は保存先を開いた時間だけを成功応答に載せる', async (t) => {
+  const { db, storage, origin, fileUrl } = await setup(t);
+  const owner = await db.createUser({ name: 'media-timing' });
+  const key = `attachments/${owner.id}/fixture.txt`;
+  await storage.uploadToId({ key, file: Buffer.from('fixture') });
+  await db.createPost({ userId: owner.id, content: 'fixture', attachments: [{ key }] });
+
+  const original = storage.openRead.bind(storage);
+  let opens = 0;
+  storage.openRead = async (...args) => {
+    opens++;
+    await new Promise(resolve => setTimeout(resolve, 24));
+    return original(...args);
+  };
+
+  for (const [url, options, status, body] of [
+    [fileUrl(key), {}, 200, 'fixture'],
+    [fileUrl(key), { method: 'HEAD' }, 200, ''],
+    [fileUrl(key), { headers: { range: 'bytes=1-3' } }, 206, 'ixt'],
+    [origin + '/uploads/download?file_id=' + encodeURIComponent(key), {}, 200, 'fixture'],
+    [origin + '/files/' + key, {}, 200, 'fixture'],
+  ]) {
+    const response = await fetch(url, options);
+    assert.equal(response.status, status);
+    const timing = /^media-open;dur=(\d+)$/.exec(response.headers.get('server-timing'));
+    assert.ok(timing && Number(timing[1]) >= 20, 'storage-open latency only, with no file or user details');
+    assert.equal(await response.text(), body);
+  }
+  assert.equal(opens, 5);
+  const invalidRange = await fetch(fileUrl(key), { headers: { range: 'bytes=999-' } });
+  assert.equal(invalidRange.status, 416);
+  assert.equal(invalidRange.headers.get('server-timing'), null);
+  await invalidRange.arrayBuffer();
+  const unreferenced = await fetch(fileUrl(`attachments/${owner.id}/unreferenced.txt`));
+  assert.equal(unreferenced.status, 403);
+  assert.equal(unreferenced.headers.get('server-timing'), null);
+  await unreferenced.arrayBuffer();
+  assert.equal(opens, 6);
 });
 
 test('DM の添付は承認済みの参加者と通常のキー証明で取得できる', async (t) => {
@@ -197,4 +238,30 @@ test('同じ保存先にあるプロフィール画像とグループ画像は�
   assert.equal(permitted.status, 200);
   assert.equal(permitted.headers.get('cache-control'), 'private, no-store');
   await permitted.text();
+});
+
+test('ストレージ画面はローカルを容量の正とし、R2 の後続ページと同名ファイルを既存の規則でまとめる', async (t) => {
+  const { app, db, storage, origin, session, auth } = await setup(t);
+  const owner = await db.createUser({ name: 'inventory-owner' });
+  const folder = `attachments/${owner.id}`;
+  const key = `${folder}/local.bin`;
+  await storage.uploadToId({ key, file: Buffer.from('local bytes') });
+  const remote = Object.create(R2StorageAdapter.prototype);
+  const calls = [];
+  remote.bucket = 'fixture';
+  remote._send = async ({ input }) => {
+    calls.push(input.ContinuationToken || 'first');
+    assert.equal(input.Prefix, folder + '/');
+    if (!input.ContinuationToken) {
+      return { Contents: [{ Key: key, Size: 999, LastModified: '2099-01-01' }], IsTruncated: true, NextContinuationToken: 'more' };
+    }
+    return { Contents: [{ Key: folder + '/remote.bin', Size: 400, LastModified: '2000-01-01' }] };
+  };
+  app.locals.storageAdapter = new CompositeStorageAdapter({ primary: storage, fallback: remote });
+  const response = await fetch(origin + '/uploads/storage', { headers: auth(await session(owner.id)) });
+  assert.equal(response.status, 200);
+  const { used_bytes, files } = await response.json();
+  assert.equal(used_bytes, 11);
+  assert.deepEqual(files.map(f => [f.id, f.size]), [[key, 11], [folder + '/remote.bin', 400]]);
+  assert.deepEqual(calls, ['first', 'more']);
 });

@@ -425,7 +425,11 @@ router.get({
       type: 'device',
     });
   }
-  res.json({ providers, inviteRequired: isInviteRequired(config) });
+  res.json({
+    providers,
+    inviteRequired: isInviteRequired(config),
+    guestBrowsingAllowed: !config.server.guestBrowsingDisabled,
+  });
 });
 
 /**

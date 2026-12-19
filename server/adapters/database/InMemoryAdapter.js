@@ -1,3 +1,4 @@
+const { classifySearchWindow } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
 const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
 const { matchesPostSearch } = require('../../utils/postSearchQuery');
@@ -1032,6 +1033,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 		_addPostIndexes(post) {
+		this.orderedSearchIds = null;
 			if (!post || !Number.isInteger(Number(post.id))) return;
 		const postId = Number(post.id);
 		const userId = Number(post.userId);
@@ -1074,6 +1076,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	_removePostIndexes(post) {
+		this.orderedSearchIds = null;
 		if (!post || !Number.isInteger(Number(post.id))) return;
 		const postId = Number(post.id);
 		const removeId = (items) => {
@@ -4172,7 +4175,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async processPostCreatedEvent() {}
 
 			async getPostById(id) {
-			return this.posts.get(id) || null;
+			return this.posts.get(Number(id)) || null;
 		}
 
 		async getPostsByIds(postIds) {
@@ -5023,12 +5026,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const expected = options.expectedState;
 			if (!expected || !dm.member.map(Number).includes(Number(senderId)) || String(dm.state_version ?? 0) !== String(expected.state_version) || Number(dm.host_id) !== Number(expected.host_id) || JSON.stringify(dm.member) !== JSON.stringify(expected.member) || JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expected.accepted)) return null;
 			const accepted = dm.accepted ?? dm.member;
-			if (!accepted.map(Number).includes(Number(senderId))) {
-				if (!options.joinEvent) return null;
-				dm.accepted = [...accepted, Number(senderId)];
-				dm.post = dm.post || [];
-				dm.post.push(options.joinEvent);
-			} else if (options.joinEvent) return null;
+			if (!accepted.map(Number).includes(Number(senderId))) return null;
 		}
 
 		dm.post = dm.post || [];
@@ -5048,9 +5046,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			for (const memberId of dm.member) {
 				if (memberId !== senderId) {
-					const increment = options?.joinEvent ? 2 : 1;
-					dm.unread[memberId] = (dm.unread[memberId] || 0) + increment;
-					this.groupDmUnreadTotalByMember.set(memberId, (this.groupDmUnreadTotalByMember.get(memberId) || 0) + increment);
+					dm.unread[memberId] = (dm.unread[memberId] || 0) + 1;
+					this.groupDmUnreadTotalByMember.set(memberId, (this.groupDmUnreadTotalByMember.get(memberId) || 0) + 1);
 				}
 			}
 		}
@@ -7197,6 +7194,38 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				return tagArrays;
 			});
+		}
+
+		async orderedSearchWindow(options) {
+			const { oldest, after, liked, bookmarked, viewerId, beforeId, sinceId, limit } = options;
+			const rows = [];
+			const time = id => new Date(this.posts.get(id).createdAt ?? this.posts.get(id).created_at).getTime();
+			const ids = this.orderedSearchIds ||= [...this.posts.keys()].sort((a, b) => time(b) - time(a) || b - a);
+			const cursorTime = after ? new Date(after.at).getTime() : 0;
+			const step = oldest ? -1 : 1;
+			let start = oldest ? ids.length - 1 : 0;
+			if (after) {
+				let lo = 0, hi = ids.length;
+				while (lo < hi) {
+					const mid = (lo + hi) >>> 1;
+					const cmp = time(ids[mid]) - cursorTime || ids[mid] - after.id;
+					if (cmp > 0 || (!oldest && cmp === 0)) lo = mid + 1;
+					else hi = mid;
+				}
+				start = oldest ? lo - 1 : lo;
+			}
+			for (let i = start; i >= 0 && i < ids.length; i += step) {
+				const id = Number(ids[i]);
+				const p = this.posts.get(id);
+				if (!p || p.groupId || p.group_id || (beforeId && id >= beforeId) || (sinceId && id <= sinceId)) continue;
+				const key = viewerId + ':' + id;
+				if ((liked && !this.likes.has(key)) || (bookmarked && !this.stars.has(key))) continue;
+				rows.push(p);
+				if (rows.length > limit) break;
+			}
+			const needsRelated = options.query && !options.filters && options.phase !== 'direct';
+			const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
+			return classifySearchWindow(rows, options, related);
 		}
 
 		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
