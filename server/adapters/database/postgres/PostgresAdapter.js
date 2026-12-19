@@ -4496,9 +4496,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			) OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $${v} AND f.following_id = ${a}user_id))`);
 		}
 		if (flags.muted) {
-			parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
-				SELECT 1 FROM user_mutes m WHERE m.user_id = $${v} AND m.muted_user_id = ${a}user_id
-			))`);
+			if (Array.isArray(flags.viewerMuteIds)) {
+				values.push([...flags.viewerMuteIds]);
+				const vm = values.length;
+				parts.push(`(${a}user_id = $${v} OR NOT (${a}user_id = ANY($${vm}::int[])))`);
+			} else {
+				parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
+					SELECT 1 FROM user_mutes m WHERE m.user_id = $${v} AND m.muted_user_id = ${a}user_id
+				))`);
+			}
 		}
 		if (flags.groupMember) {
 			parts.push(`(${a}group_id IS NULL OR EXISTS (
@@ -6724,6 +6730,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		return ids;
 	}
 
+	async _getViewerMuteIds(validViewerId) {
+		if (validViewerId == null) return null;
+		if (!this._viewerMuteIdsCache) this._viewerMuteIdsCache = new Map();
+		const cached = this._viewerMuteIdsCache.get(validViewerId);
+		if (cached && cached.expiresAt > Date.now()) return cached.ids;
+		const ids = await this.getMuteIds(validViewerId).catch(() => []);
+		if (this._viewerMuteIdsCache.size >= 2000) this._viewerMuteIdsCache.clear();
+		this._viewerMuteIdsCache.set(validViewerId, { ids, expiresAt: Date.now() + 60000 });
+		return ids;
+	}
+
 	async _getTimelineExcludedAuthorIds(validViewerId) {
 		if (validViewerId == null) return new Set();
 		if (!this._blockCache) this._blockCache = new Map();
@@ -8031,6 +8048,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			? decodedCursor.id
 			: null;
 		const keysetMode = keyset === true || cursorId != null;
+		// 閲覧者のブロック・ミュート一覧は一度だけ取り、走査行ごとの
+		// 判定にしない。取得は60秒キャッシュの裏にある。
+		const parsedViewerId = Number(viewerId);
+		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		const [viewerBlockIds, viewerMuteIds] = validViewerId != null
+			? await Promise.all([this._getViewerBlockIds(validViewerId), this._getViewerMuteIds(validViewerId)])
+			: [null, null];
+		const viewerFlags = {
+			block: true, locked: true, scheduled: true, shadow: true, muted: true,
+			...(viewerBlockIds != null ? { viewerBlockIds } : {}),
+			...(viewerMuteIds != null ? { viewerMuteIds } : {}),
+		};
 
 		const { rows: targetRows } = await this.pool.query(
 			'SELECT tags, genres, reply_to FROM posts WHERE id = $1 LIMIT 1',
@@ -8094,7 +8123,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					cursorSql = ` AND (${bucketSql}, p.created_at, p.id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
 				}
 				const viewerClause = this._viewerPostExclusionSql('p', batchValues, viewerId,
-					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+					viewerFlags);
 				const { rows: batch } = await this.pool.query(
 					`SELECT p.id, p.created_at, p.repost_to,
 						${sumSql} AS impression_sum,
@@ -8181,7 +8210,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 全件にタグ判定を掛ける計画へ化けないために残す。
 			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
 			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				viewerFlags);
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
