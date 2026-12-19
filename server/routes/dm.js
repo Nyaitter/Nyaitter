@@ -408,18 +408,12 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 		? new Map((users || []).filter(Boolean).map((user) => [Number(user.id), user]))
 		: null;
 	const rankMembers = await rankMembersPromise;
-	const mutedMemberIds = includePosts
-		? new Set()
-		: await findMutedTargetIds(db, userId, memberIds).catch(() => new Set());
-	const visibleDms = includePosts
-		? (dms || [])
-		: (dms || []).filter((dm) => {
-			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
-			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
-		});
+	// 未読著者は退出済みの送信者も含む。ミュート判定の対象は
+	// メンバー・未読著者・一覧に出るメッセージの著者の和集合とし、
+	// 一覧全体で一度だけ取る。DM ごとの呼び出しはしない。
 	let unreadAuthorsByDm = new Map();
 	if (!includePosts && typeof db.getGroupDmVisibilityDataForUser === 'function'
-		&& visibleDms.some((dm) => Number(dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0) > 0)) {
+		&& (dms || []).some((dm) => Number(dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0) > 0)) {
 		try {
 			const visibility = await db.getGroupDmVisibilityDataForUser(userId);
 			unreadAuthorsByDm = new Map((visibility || []).map((entry) => [String(entry.id), entry.unread_author_ids || []]));
@@ -427,6 +421,19 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			// 未読著者が取れない場合は従来の判定で返す。
 		}
 	}
+	const mutedMemberIds = includePosts
+		? new Set()
+		: await findMutedTargetIds(db, userId, [...new Set([
+			...memberIds,
+			...[...unreadAuthorsByDm.values()].flat(),
+			...(dms || []).flatMap((dm) => (dm.post || []).map((message) => message?.userid)),
+		])]).catch(() => new Set());
+	const visibleDms = includePosts
+		? (dms || [])
+		: (dms || []).filter((dm) => {
+			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
+			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
+		});
 	const records = await Promise.all(
 		visibleDms.map(async (dm) => {
 			let source = dm;
@@ -455,6 +462,10 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 				messageBefore,
 				usersById,
 				blockedMemberIds,
+				// 全履歴へ差し替えた場合は著者が増えるため、一覧全体の
+				// 集合では足りず、DM ごとの判定に任せる。詳細表示では
+				// 一覧全体の集合を取らないため、そちらも DM ごとの判定にする。
+				mutedMemberIds: !includePosts && source === dm ? mutedMemberIds : null,
 				iconMemberIds: rankMembers
 					? rankMembers((source.member || []).filter((id) => Number(id) !== Number(userId)), 3)
 					: undefined,
@@ -905,7 +916,7 @@ function getAcceptedDmMemberIds(dm) {
 	return normalizeDmMemberIds(dm?.member);
 }
 
-async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false, unreadAuthorIds = [] } = {}) {
+async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById = null, blockedMemberIds: providedBlockedMemberIds = null, mutedMemberIds: providedMutedMemberIds = null, iconMemberIds = undefined, messageLimit = null, messageBefore = null, hideLatestContent = false, unreadAuthorIds = [] } = {}) {
 	const rawMessages = dm.post ? dm.post.slice() : [];
 	// 退出済みの送信者も履歴には残る。現在のメンバーだけで判定すると再び見えてしまう。
 	const authorIds = [...rawMessages.map((message) => Number(message?.userid)), ...(unreadAuthorIds || []).map(Number)].filter(Number.isInteger);
@@ -913,7 +924,13 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 		? new Set([...providedBlockedMemberIds].map(Number))
 		: await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
 	// ミュートした相手のメッセージも表示しない。未読数と件数の扱いはブロックと同じ。
-	for (const mutedId of await findMutedTargetIds(db, userId, [...(dm.member || []), ...authorIds]).catch(() => new Set())) {
+	// 一覧全体の集合が渡された場合は、この DM の対象だけに絞って使う。
+	// 他の DM の分まで混ぜると件数・未読数の扱いが変わるため、絞り込みが要る。
+	const muteTargets = [...(dm.member || []), ...authorIds].map(Number);
+	const mutedIds = providedMutedMemberIds
+		? new Set(muteTargets.filter((id) => providedMutedMemberIds.has(id)))
+		: await findMutedTargetIds(db, userId, muteTargets).catch(() => new Set());
+	for (const mutedId of mutedIds) {
 		blockedMemberIds.add(mutedId);
 	}
 	const totalRawCount = rawMessages.length;
