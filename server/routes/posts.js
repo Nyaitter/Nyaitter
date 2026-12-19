@@ -423,6 +423,12 @@ async function collectVisibleReplyPage({
 	// 取得の往復だけが増える。窓の幅は取得件数の上限だけで決まるため、
 	// 再開位置（窓の開始位置と窓内の消費済み件数）の意味は変わらない。
 	const chunkSize = Math.min(100, Math.max(limit * 4 + 1, 1));
+	// 深い offset では、飛ばす分だけで窓を使い切ってページが途切れる。
+	// 飛ばす件数から要る窓数の目安を出し、落ちる分の余裕を付けて上限を緩める。
+	// 絶対上限は 100 窓とし、深い offset の要求1件あたりの仕事量を有界にする。
+	const maxWindows = initialSkipRemaining > 0
+		? Math.min(100, REPLY_PAGE_MAX_WINDOWS + Math.ceil(initialSkipRemaining / chunkSize) * 2 + 2)
+		: REPLY_PAGE_MAX_WINDOWS;
 	let windowCursor = startCursor;
 	let windowOffset = startOffset;
 	let skipInWindow = startSkipInWindow;
@@ -435,8 +441,8 @@ async function collectVisibleReplyPage({
 	// 返信が残っているかを確認する間だけ保持する。
 	let fillResume = null;
 
-	for (let windowIndex = 0; windowIndex < REPLY_PAGE_MAX_WINDOWS; windowIndex += 1) {
-		const isLastWindow = windowIndex === REPLY_PAGE_MAX_WINDOWS - 1;
+	for (let windowIndex = 0; windowIndex < maxWindows; windowIndex += 1) {
+		const isLastWindow = windowIndex === maxWindows - 1;
 		const windowStart = { cursor: windowCursor, offset: windowOffset };
 		const page = await fetchWindow({ limit: chunkSize, offset: windowOffset, cursor: windowCursor });
 		const ids = [...new Set((Array.isArray(page?.ids) ? page.ids : []).map(Number).filter(Number.isInteger))];
