@@ -5,6 +5,7 @@ const { replaceRankingPodium } = require('./RankingRoleBadges');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const { findMutedTargetIds } = require('../utils/muteRelationship');
 const DAY = 86_400_000;
+const PODIUM_CHECK_MS = 120_000;
 const dayOf = date => new Date(date).toISOString().slice(0,10);
 
 const displayScore = (metric, score) => Number(score) / (metric === 'aneus' ? 100 : 1);
@@ -28,30 +29,43 @@ async function readBoard(db,scope,metric,viewer) {
 }
 
 function startDailyRankings(db,{now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout,initialDelay=0}={}) {
-  let timer,stopped=false,active=false;
+  const watchesSnapshots=typeof db.getDailyRankingVersion==='function';
+  let timer,stopped=false,active=false,builtDay=null,appliedVersion=null;
   function schedule(ms) {
     if(stopped) return;
     timer=setTimer(tick,Math.max(1,ms)); timer.unref?.();
+  }
+  async function syncPodium() {
+    const version=watchesSnapshots ? await db.getDailyRankingVersion() : undefined;
+    if(stopped || (watchesSnapshots && version===appliedVersion)) return;
+    const podium=version===null ? [] : await db.getDailyRankingMedalists();
+    // Never pair the rows of one committed snapshot with another version.
+    if(watchesSnapshots && !stopped && version!==await db.getDailyRankingVersion()) return;
+    if(stopped) return;
+    replaceRankingPodium(db,podium.map(r=>({scope:r.scope,metric:r.metric,rank:Number(r.rank),userId:Number(r.user_id)})));
+    appliedVersion=version;
   }
   async function tick(){
     if(active || stopped) return;
     active=true;
     let retry=false;
-    const start=now();
+    const start=now(),day=dayOf(start);
     try {
-      const done=await db.refreshDailyRanking(dayOf(start),new Date(start).toISOString(),dayOf(start-6*DAY));
-      // A competing server keeps its previous podium until the new snapshot commits.
-      if(done===false) retry=true;
-      else {
-        const podium=await db.getDailyRankingMedalists();
-        replaceRankingPodium(db,podium.map(r=>({scope:r.scope,metric:r.metric,rank:Number(r.rank),userId:Number(r.user_id)})));
+      if(builtDay!==day) {
+        const done=await db.refreshDailyRanking(day,new Date(start).toISOString(),dayOf(start-6*DAY));
+        if(done===false) { retry=true; return; }
+        builtDay=day;
       }
+      if(!stopped) await syncPodium();
     } catch(err) {
       retry=true;
       console.warn('[daily-ranking] refresh:',err.code || err.name);
     } finally {
       active=false;
-      const t=now(); schedule(retry?60_000:dayOf(t)!==dayOf(start)?1:DAY-t%DAY);
+      const t=now(),untilBoundary=dayOf(t)!==day ? 1 : DAY-t%DAY;
+      const next=watchesSnapshots ? Math.min(untilBoundary,retry?60_000:PODIUM_CHECK_MS)
+        : retry ? 60_000 : untilBoundary;
+      schedule(next);
     }
   }
   schedule(initialDelay);

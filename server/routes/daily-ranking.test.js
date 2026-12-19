@@ -12,6 +12,7 @@ const queries=require('../adapters/database/dailyRankingSql');
 const Memory=require('../adapters/database/InMemoryAdapter');
 const Postgres=require('../adapters/database/postgres/PostgresAdapter');
 const Session=require('../services/auth/SessionManager');
+const {serializeUserBrief}=require('../utils/serialize');
 const migration=fs.readFileSync(path.join(__dirname,'../migrations/113_daily_rankings.sql'),'utf8');
 const asOf='2026-05-10T13:03:22.100Z';
 async function http(t,db) {
@@ -70,6 +71,47 @@ test('a refresh crossing the scheduled boundary immediately catches up',async()=
   const runner=startDailyRankings(db,{now:()=>clock,setTimer(fn,ms){next=fn;times.push(ms);return 1;},clearTimer(){}});
   await next(); assert.equal(times.at(-1),1);
   await next(); assert.equal(times.at(-1),86397000);runner.stop();
+});
+
+function manualScheduler(t,db,initialTime) {
+  let clock=Date.parse(initialTime),callback,delay;
+  const timer=startDailyRankings(db,{now:()=>clock,setTimer(fn,ms){callback=fn;delay=ms;return 1;},clearTimer(){}});
+  t.after(()=>timer.stop());
+  return {stop:()=>timer.stop(),get delay(){return delay;},tick(){clock+=delay;return callback();}};
+}
+const firstFollowerBadge=(db,id)=>serializeUserBrief({id,settings:{}},null,{db}).badges
+  .some(b=>b.id==='role:ranking:users:followers:1');
+
+test('a failed or interrupted podium read does not lose a generation or overwrite the last good badges',async t=>{
+  let version='A',owner=1,onRead;
+  const db={async refreshDailyRanking(){return true;},async getDailyRankingVersion(){return version;},
+    async getDailyRankingMedalists(){
+      const rows=[{scope:'users',metric:'followers',rank:1,user_id:owner}];
+      if(onRead) await onRead();return rows;
+    }};
+  const runner=manualScheduler(t,db,'2026-05-10T10:00:00Z');
+  await runner.tick();assert.equal(firstFollowerBadge(db,1),true);
+  version='B';owner=2;
+  onRead=()=>{throw new Error('synthetic podium unavailable');};
+  await runner.tick();assert.equal(firstFollowerBadge(db,1),true);assert.equal(runner.delay,60_000);
+  onRead=()=>{version='C';owner=3;}; // Another atomic replacement while B's rows are in flight.
+  await runner.tick();assert.equal(firstFollowerBadge(db,1),true);assert.equal(firstFollowerBadge(db,2),false);
+  onRead=null;await runner.tick();assert.equal(firstFollowerBadge(db,2),false);assert.equal(firstFollowerBadge(db,3),true);
+  let resume;
+  version='D';owner=4;onRead=()=>new Promise(resolve=>{resume=resolve;});
+  const pending=runner.tick();await new Promise(resolve=>setImmediate(resolve));
+  runner.stop();resume();await pending;
+  assert.equal(firstFollowerBadge(db,3),true);assert.equal(firstFollowerBadge(db,4),false);
+});
+
+test('a metadata check crossing midnight never delays the next daily build',async t=>{
+  let clock=Date.parse('2026-05-10T23:57:59Z'),next,delay,crossBoundary=false;const days=[];
+  const db={async refreshDailyRanking(day){days.push(day);return true;},async getDailyRankingMedalists(){return [];},
+    async getDailyRankingVersion(){if(crossBoundary){clock+=2_000;crossBoundary=false;}return days.at(-1);}};
+  const runner=startDailyRankings(db,{now:()=>clock,setTimer(fn,ms){next=fn;delay=ms;return 1;},clearTimer(){}});
+  t.after(()=>runner.stop());await next();assert.equal(delay,120_000);
+  crossBoundary=true;clock+=delay;await next();assert.equal(delay,1);
+  clock+=delay;await next();assert.deepEqual(days,['2026-05-10','2026-05-11']);
 });
 
 function schema(pg) {
@@ -157,7 +199,7 @@ test('D1: authenticated worker refresh, read and podium routes use an atomic SQL
   assert.equal((await (await req('podium')).json()).length,27);sql.close();
 });
 
-test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes, duplicate builds and best historical post', {skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
+async function postgresFixture(t) {
   const uri=process.env.DAILY_RANKING_TEST_PG_URL;
   // Never use or overwrite the caller's existing tables.
   const temp='nyaitter_rank_test_'+randomUUID().replaceAll('-','');
@@ -167,6 +209,10 @@ test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes,
   t.after(async()=>{await pg.end();await setup.query('DROP SCHEMA '+temp+' CASCADE');await setup.end();});
   await pg.query(schema(true)+migration+seed());
   const db=new Postgres({connectionString:uri});db.pool=pg;
+  return {db,pg};
+}
+test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes, duplicate builds and best historical post', {skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
+  const {db,pg}=await postgresFixture(t);
   for (let i=1;i<=8;i++) {
     const day='2026-05-'+String(i).padStart(2,'0');
     const cutoff=new Date(Date.parse(day)-6*86400000).toISOString().slice(0,10);
@@ -202,6 +248,38 @@ test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes,
   try {await locked.query('BEGIN');await locked.query('SELECT pg_advisory_xact_lock(1314473050,113)');
     assert.equal(await db.refreshDailyRanking('2026-05-09','2026-05-09T01:00:00Z','2026-05-03'),false);
   } finally {await locked.query('ROLLBACK');locked.release();}
+});
+
+test('PostgreSQL: an atomic same-day rebuild moves badges in the running server without another aggregate', {skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
+  const {db,pg}=await postgresFixture(t),day='2026-05-10';
+  assert.equal(await db.getDailyRankingVersion(),null);
+  const aggregate=t.mock.method(db,'refreshDailyRanking'),podium=t.mock.method(db,'getDailyRankingMedalists');
+  const runner=manualScheduler(t,db,day+'T12:00:00Z');
+  await runner.tick();
+  assert.equal(firstFollowerBadge(db,1),true);
+  const original=await db.getDailyRankingVersion();
+  const writer=await pg.connect();
+  try {
+    await writer.query('BEGIN');
+    await writer.query('INSERT INTO follows(follower_id,following_id) VALUES(2,13),(3,13),(4,13)');
+    const next=queries.ANEUS_BUILD_PREFIX+randomUUID();
+    await writer.query('UPDATE daily_ranking_days SET build_id=$2 WHERE day=$1',[day,next]);
+    await writer.query('DELETE FROM daily_ranking_entries WHERE day=$1',[day]);
+    await writer.query(queries.snapshotSql(true),[day,next]);
+    await runner.tick(); // Other connections cannot see the uncommitted replacement.
+    assert.equal(await db.getDailyRankingVersion(),original);assert.equal(firstFollowerBadge(db,1),true);
+    assert.equal(podium.mock.callCount(),1);
+    await writer.query('COMMIT');
+  } catch(err) {await writer.query('ROLLBACK');throw err;} finally {writer.release();}
+  assert.notEqual(await db.getDailyRankingVersion(),original);
+  assert.equal(runner.delay,120_000);await runner.tick();
+  assert.equal(firstFollowerBadge(db,1),false);assert.equal(firstFollowerBadge(db,13),true);
+  await runner.tick();assert.equal(podium.mock.callCount(),2);assert.equal(aggregate.mock.callCount(),1);
+  // A completed empty snapshot must revoke the previous winners, not preserve them.
+  await pg.query(`BEGIN; UPDATE daily_ranking_days SET build_id='aneus:empty' WHERE day='2026-05-10';
+    DELETE FROM daily_ranking_entries WHERE day='2026-05-10'; COMMIT`);
+  await runner.tick();assert.equal(firstFollowerBadge(db,13),false);
+  await runner.tick();assert.equal(podium.mock.callCount(),3);assert.equal(aggregate.mock.callCount(),1);
 });
 
 test('an older SQL snapshot cannot accidentally publish empty ANEUs or hide existing boards',async()=>{

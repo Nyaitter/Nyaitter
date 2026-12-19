@@ -13330,6 +13330,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		return (await this.pool.query(require('../dailyRankingSql').readSql(true,scope),[metric,id])).rows;
 	}
 
+	async getDailyRankingVersion() {
+		const {rows:[head]}=await this.pool.query('SELECT day,build_id FROM daily_ranking_days ORDER BY day DESC LIMIT 1');
+		return head ? `${head.day}/${head.build_id}` : null;
+	}
+
 	async getDailyRankingMedalists() {
 		return (await this.pool.query(require('../dailyRankingSql').podiumSql(true))).rows;
 	}
