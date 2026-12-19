@@ -64,7 +64,7 @@ const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../service
 const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { isHashtagQuery } = require('../utils/hashtagSearch');
-const { getClientIp } = require('../utils/clientIp');
+const { getClientIp, viewerKeyForRequest } = require('../utils/clientIp');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -423,6 +423,12 @@ async function collectVisibleReplyPage({
 	// 取得の往復だけが増える。窓の幅は取得件数の上限だけで決まるため、
 	// 再開位置（窓の開始位置と窓内の消費済み件数）の意味は変わらない。
 	const chunkSize = Math.min(100, Math.max(limit * 4 + 1, 1));
+	// 深い offset では、飛ばす分だけで窓を使い切ってページが途切れる。
+	// 飛ばす件数から要る窓数の目安を出し、落ちる分の余裕を付けて上限を緩める。
+	// 絶対上限は 100 窓とし、深い offset の要求1件あたりの仕事量を有界にする。
+	const maxWindows = initialSkipRemaining > 0
+		? Math.min(100, REPLY_PAGE_MAX_WINDOWS + Math.ceil(initialSkipRemaining / chunkSize) * 2 + 2)
+		: REPLY_PAGE_MAX_WINDOWS;
 	let windowCursor = startCursor;
 	let windowOffset = startOffset;
 	let skipInWindow = startSkipInWindow;
@@ -435,8 +441,8 @@ async function collectVisibleReplyPage({
 	// 返信が残っているかを確認する間だけ保持する。
 	let fillResume = null;
 
-	for (let windowIndex = 0; windowIndex < REPLY_PAGE_MAX_WINDOWS; windowIndex += 1) {
-		const isLastWindow = windowIndex === REPLY_PAGE_MAX_WINDOWS - 1;
+	for (let windowIndex = 0; windowIndex < maxWindows; windowIndex += 1) {
+		const isLastWindow = windowIndex === maxWindows - 1;
 		const windowStart = { cursor: windowCursor, offset: windowOffset };
 		const page = await fetchWindow({ limit: chunkSize, offset: windowOffset, cursor: windowCursor });
 		const ids = [...new Set((Array.isArray(page?.ids) ? page.ids : []).map(Number).filter(Number.isInteger))];
@@ -518,7 +524,7 @@ async function collectVisibleReplyPage({
 		skipInWindow = 0;
 	}
 
-	return { posts: collected, has_more: hasMore, resume };
+	return { posts: collected, has_more: hasMore, resume, visibilityContext };
 }
 
 const SEARCH_MERGE_CURSOR_PREFIX = 'srch1.';
@@ -552,6 +558,7 @@ async function collectMergedSearchPage({
 	beforeId = null,
 	cursor = null,
 	ngWords = null,
+	viewerKey = null,
 }) {
 	const resumed = decodeSearchMergeCursor(cursor);
 	const startCursor = {
@@ -724,13 +731,13 @@ async function collectMergedSearchPage({
 		byContext.get(key).push(candidate.post);
 	}
 	for (const [visibilityContext, posts] of byContext) {
-		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts });
+		const serialized = await serializePostsBatch(db, posts, viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const groupEmitted = emitted.filter((c) => c.source === 'g');
 	if (groupEmitted.length > 0) {
 		// 候補収集時に取得済みの本体をそのまま直列化し、再取得の往復を避ける。
-		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts });
+		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const posts = [];
@@ -939,6 +946,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			visibilityContext,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 
 		if (!req.user) {
@@ -1008,7 +1016,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
-				{ prefetchedPosts },
+				{ prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			if (!req.user) {
 				res.set('Cache-Control', 'public, max-age=30, s-maxage=30, stale-while-revalidate=60');
@@ -1071,6 +1079,7 @@ router.get({
 					beforeId: mergeResumed ? null : beforeId,
 					cursor: mergeResumed ? rawQueryCursor : rawCursor,
 					ngWords: getViewerNgWords(req),
+					viewerKey: viewerKeyForRequest(req, currentUserId),
 				});
 			};
 			let searchResult;
@@ -1132,6 +1141,7 @@ router.get({
 				getPublicUrl(req),
 				knownViewer,
 				visibilityContext,
+				{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 			res.json({ posts, has_next: has_more, next_cursor });
@@ -1357,7 +1367,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					result.visibilityContext || null,
-					{ prefetchedPosts: result.prefetchedPosts },
+					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				)
 				: await serializePostsByIds(
 					db,
@@ -1366,7 +1376,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					null,
-					{ prefetchedPosts: result.prefetchedPosts },
+					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
@@ -1548,6 +1558,7 @@ router.post({
 						getPublicUrl(req),
 						knownViewer,
 						sharedVisibilityContext,
+						{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 					);
 				}
 			}));
@@ -1718,6 +1729,8 @@ router.get({
 					currentUserId,
 					getPublicUrl(req),
 					knownViewer,
+					null,
+					{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 				if (replies.length === 0) {
 					return res.status(404).json({ error: 'Post not found' });
@@ -1808,8 +1821,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
-			null,
-			{ impressionSkipPostId: postId },
+			replyPage.visibilityContext || listPage?.visibilityContext || null,
+			{ impressionSkipPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
 		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
@@ -1947,7 +1960,7 @@ router.get({
 			0,
 			getPublicUrl(req),
 			knownViewer,
-			{ impressionDetailPostId: postId },
+			{ impressionDetailPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -2011,6 +2024,8 @@ router.get({
 			currentUserId,
 			getPublicUrl(req),
 			knownViewer,
+			page.visibilityContext || null,
+			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		// 見えない投稿は結果から落ちるため、位置ではなくIDで対応付ける。
 		const serializedById = new Map(serializedPosts.map((post) => [Number(post.id), post]));
@@ -2102,7 +2117,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			page.visibilityContext,
-			{ prefetchedPosts: page.prefetchedPosts },
+			{ prefetchedPosts: page.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		res.json({
 			posts,
@@ -2445,7 +2460,7 @@ router.get({
 			if (chunkPosts.length < want) sourceDone = true;
 			if (chunkPosts.length === 0) break;
 			scanned += chunkPosts.length;
-			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut });
+			const serialized = await serializePostsBatch(db, chunkPosts, currentUserId, getPublicUrl(req), req.user?.visibilityUser || null, visibilityContextOut.context, { visibilityContextOut, viewerKey: viewerKeyForRequest(req, currentUserId) });
 			for (const quote of serialized) {
 				if (skipRemaining > 0) {
 					skipRemaining -= 1;
@@ -2615,7 +2630,7 @@ router.post({
 		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...withoutRawImpressionCount(impressions) });
 		res.status(201).json({
 			success: true,
-			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext }),
+			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext, viewerKey: viewerKeyForRequest(req, userId) }),
 		});
 	} catch (err) {
 		if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {

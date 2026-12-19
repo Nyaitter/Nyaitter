@@ -13,6 +13,7 @@ const {
 	serializePostsBatch,
 	fetchPostsByIds,
 } = require('../utils/serialize');
+const { viewerKeyForRequest } = require('../utils/clientIp');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
@@ -1156,6 +1157,8 @@ router.get({
 			req.user.id,
 			getPublicUrl(req),
 			req.user?.visibilityUser || null,
+			null,
+			{ viewerKey: viewerKeyForRequest(req, req.user.id) },
 		);
 		res.json({ posts, has_more: hasMore });
 	} catch (err) {
@@ -1533,7 +1536,7 @@ router.get({
 				getPublicUrl(req),
 				req.user?.visibilityUser || null,
 				visibilityContextOut.context,
-				{ visibilityContextOut },
+				{ visibilityContextOut, viewerKey: viewerKeyForRequest(req, req.user?.id ?? null) },
 			);
 			for (const post of serialized) {
 				if (skipRemaining > 0) {
@@ -1761,7 +1764,7 @@ router.get({
 					getPublicUrl(req),
 					knownViewer,
 					visibilityContextOut.context,
-					{ visibilityContextOut },
+					{ visibilityContextOut, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				)
 				: [];
 			for (const post of serialized) {

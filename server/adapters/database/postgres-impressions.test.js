@@ -4,6 +4,8 @@
 // 実 DB の代わりにクエリを記録するクライアントで、3経路とも Roaring bitmap で
 // 正確に数えること、直近閲覧の維持、監査での bitmap からの数え直しが
 // 想定した形で発行されることを固定する。
+// 表示記録は投稿ごとではなく一度の呼び出しでまとめ、取得・件数更新・
+// スケッチ upsert を各1文にする。
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
@@ -31,24 +33,47 @@ function recordingAdapter(handler) {
 }
 
 function sketchStore() {
-	let sketch = null;
+	const sketches = new Map();
 	return {
-		get() { return sketch; },
+		get(postId) {
+			const s = sketches.get(postId);
+			return s ? { view: s.view, reaction: s.reaction, detail: s.detail } : null;
+		},
 		handler(sql, params) {
-			if (sql.startsWith('SELECT 1 FROM posts')) return { rows: [{ '?column?': 1 }], rowCount: 1 };
-			if (sql.includes('FROM post_impression_sketches WHERE post_id')) {
-				return sketch
-					? { rows: [{ view_bitmap: sketch.view, reaction_bitmap: sketch.reaction, detail_bitmap: sketch.detail }], rowCount: 1 }
-					: { rows: [], rowCount: 0 };
-			}
 			if (sql.includes('INSERT INTO post_impression_sketches')) {
-				sketch = { view: params[1], reaction: params[2], detail: params[3] };
-				return { rows: [], rowCount: 1 };
+				(params[0] || []).forEach((id, i) => {
+					sketches.set(id, { view: params[1][i], reaction: params[2][i], detail: params[3][i] });
+				});
+				return { rows: [], rowCount: (params[0] || []).length };
+			}
+			if (sql.includes('FROM unnest(') && sql.includes('post_impression_sketches')) {
+				return {
+					rows: (params[0] || []).map((id) => {
+						const s = sketches.get(id);
+						return {
+							id,
+							view_bitmap: s ? s.view : null,
+							reaction_bitmap: s ? s.reaction : null,
+							detail_bitmap: s ? s.detail : null,
+						};
+					}),
+					rowCount: (params[0] || []).length,
+				};
 			}
 			if (sql.includes('UPDATE posts')) return { rows: [], rowCount: 1 };
 			return null;
 		},
 	};
+}
+
+// まとめた件数更新のうち、指定した投稿の最後の値を返す。
+// 種別は view=1、reaction=2、detail=3。
+function lastCountFor(calls, postId, kindIndex) {
+	const updates = calls.filter((c) => c.sql.includes('UPDATE posts')
+		&& Array.isArray(c.params[0]) && c.params[0].includes(postId));
+	const last = updates.pop();
+	if (!last) return undefined;
+	return last.params[kindIndex][last.params[0].indexOf(postId)];
 }
 
 test('view は同じ利用者の重複を数えず、人数ちょうどになる', async () => {
@@ -57,12 +82,12 @@ test('view は同じ利用者の重複を数えず、人数ちょうどになる
 	await adapter.recordImpressions(7, [11, 12], 'view');
 	await adapter.recordImpressions(7, [11, 12], 'view');
 	await adapter.recordImpressions(8, [11], 'view');
-	const updates = calls.filter((c) => c.sql.includes('UPDATE posts'));
-	const lastFor11 = updates.filter((c) => c.params[0] === 11).pop();
-	assert.deepEqual(lastFor11.params, [11, 2, 0, 0]);
-	const lastFor12 = updates.filter((c) => c.params[0] === 12).pop();
-	assert.deepEqual(lastFor12.params, [12, 1, 0, 0]);
-	assert.equal(RoaringBitmap.deserialize(store.get().view).cardinality(), 2);
+	assert.equal(lastCountFor(calls, 11, 1), 2);
+	assert.equal(lastCountFor(calls, 12, 1), 1);
+	assert.equal(RoaringBitmap.deserialize(store.get(11).view).cardinality(), 2);
+	assert.equal(RoaringBitmap.deserialize(store.get(12).view).cardinality(), 1);
+	// 3回の呼び出しで件数更新は3文だけ（投稿ごとではない）。
+	assert.equal(calls.filter((c) => c.sql.includes('UPDATE posts')).length, 3);
 });
 
 test('reaction は同じ利用者の重複を数えず、スケッチに残す', async () => {
@@ -71,12 +96,11 @@ test('reaction は同じ利用者の重複を数えず、スケッチに残す',
 	await adapter.recordImpressions(7, [21], 'reaction');
 	await adapter.recordImpressions(7, [21], 'reaction');
 	await adapter.recordImpressions(8, [21], 'reaction');
-	const bitmap = RoaringBitmap.deserialize(store.get().reaction);
+	const bitmap = RoaringBitmap.deserialize(store.get(21).reaction);
 	assert.equal(bitmap.cardinality(), 2);
 	assert.equal(bitmap.has(7), true);
 	assert.equal(bitmap.has(8), true);
-	const update = calls.filter((c) => c.sql.includes('UPDATE posts')).pop();
-	assert.deepEqual(update.params, [21, 0, 2, 0]);
+	assert.equal(lastCountFor(calls, 21, 2), 2);
 });
 
 test('detail は 100 人をちょうど 100 と数える', async () => {
@@ -86,9 +110,8 @@ test('detail は 100 人をちょうど 100 と数える', async () => {
 		await adapter.recordImpressions(userId, [31], 'detail');
 	}
 	await adapter.recordImpressions(1, [31], 'detail');
-	assert.equal(RoaringBitmap.deserialize(store.get().detail).cardinality(), 100);
-	const update = calls.filter((c) => c.sql.includes('UPDATE posts')).pop();
-	assert.deepEqual(update.params, [31, 0, 0, 100]);
+	assert.equal(RoaringBitmap.deserialize(store.get(31).detail).cardinality(), 100);
+	assert.equal(lastCountFor(calls, 31, 3), 100);
 });
 
 test('直近閲覧は upsert し、上限 1000 件で刈る', async () => {

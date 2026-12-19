@@ -4496,9 +4496,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			) OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $${v} AND f.following_id = ${a}user_id))`);
 		}
 		if (flags.muted) {
-			parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
-				SELECT 1 FROM user_mutes m WHERE m.user_id = $${v} AND m.muted_user_id = ${a}user_id
-			))`);
+			if (Array.isArray(flags.viewerMuteIds)) {
+				values.push([...flags.viewerMuteIds]);
+				const vm = values.length;
+				parts.push(`(${a}user_id = $${v} OR NOT (${a}user_id = ANY($${vm}::int[])))`);
+			} else {
+				parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
+					SELECT 1 FROM user_mutes m WHERE m.user_id = $${v} AND m.muted_user_id = ${a}user_id
+				))`);
+			}
 		}
 		if (flags.groupMember) {
 			parts.push(`(${a}group_id IS NULL OR EXISTS (
@@ -6724,6 +6730,17 @@ class PostgresAdapter extends DatabaseAdapter {
 		return ids;
 	}
 
+	async _getViewerMuteIds(validViewerId) {
+		if (validViewerId == null) return null;
+		if (!this._viewerMuteIdsCache) this._viewerMuteIdsCache = new Map();
+		const cached = this._viewerMuteIdsCache.get(validViewerId);
+		if (cached && cached.expiresAt > Date.now()) return cached.ids;
+		const ids = await this.getMuteIds(validViewerId).catch(() => []);
+		if (this._viewerMuteIdsCache.size >= 2000) this._viewerMuteIdsCache.clear();
+		this._viewerMuteIdsCache.set(validViewerId, { ids, expiresAt: Date.now() + 60000 });
+		return ids;
+	}
+
 	async _getTimelineExcludedAuthorIds(validViewerId) {
 		if (validViewerId == null) return new Set();
 		if (!this._blockCache) this._blockCache = new Map();
@@ -8031,6 +8048,18 @@ class PostgresAdapter extends DatabaseAdapter {
 			? decodedCursor.id
 			: null;
 		const keysetMode = keyset === true || cursorId != null;
+		// 閲覧者のブロック・ミュート一覧は一度だけ取り、走査行ごとの
+		// 判定にしない。取得は60秒キャッシュの裏にある。
+		const parsedViewerId = Number(viewerId);
+		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		const [viewerBlockIds, viewerMuteIds] = validViewerId != null
+			? await Promise.all([this._getViewerBlockIds(validViewerId), this._getViewerMuteIds(validViewerId)])
+			: [null, null];
+		const viewerFlags = {
+			block: true, locked: true, scheduled: true, shadow: true, muted: true,
+			...(viewerBlockIds != null ? { viewerBlockIds } : {}),
+			...(viewerMuteIds != null ? { viewerMuteIds } : {}),
+		};
 
 		const { rows: targetRows } = await this.pool.query(
 			'SELECT tags, genres, reply_to FROM posts WHERE id = $1 LIMIT 1',
@@ -8094,7 +8123,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					cursorSql = ` AND (${bucketSql}, p.created_at, p.id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
 				}
 				const viewerClause = this._viewerPostExclusionSql('p', batchValues, viewerId,
-					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+					viewerFlags);
 				const { rows: batch } = await this.pool.query(
 					`SELECT p.id, p.created_at, p.repost_to,
 						${sumSql} AS impression_sum,
@@ -8181,7 +8210,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 全件にタグ判定を掛ける計画へ化けないために残す。
 			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
 			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				viewerFlags);
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -8205,7 +8234,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			)
 			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}
 			FROM candidates c
-			WHERE c.repost_to IS NULL
+			WHERE (c.repost_to IS NULL
 			   OR (
 				c.repost_to <> $1
 				AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
@@ -8219,7 +8248,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					)
 					SELECT 1 FROM up WHERE up.id = $1
 				)
-			   )
+			   ))
 			${hasKeysetCursor ? 'AND (c.related_score, c.created_at, c.id) < ($6, $7, $8)' : ''}
 			ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
 			LIMIT $3 OFFSET $4`,
@@ -9621,19 +9650,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		const viewer = Number(viewerId);
 		const hasViewer = Number.isInteger(viewer) && viewer > 0;
 		// ブロック関係のある著者の投稿は数えない。閲覧者が著者をブロック、
-		// 著者が閲覧者をブロック、どちらも対象。
+		// 著者が閲覧者をブロック、どちらも対象。閲覧者側の判定は
+		// ブロック一覧を一度だけ取って ANY 形にする。
+		const viewerBlockIds = hasViewer ? await this._getViewerBlockIds(viewer) : null;
 		const blockConditions = hasViewer ? `
-		   AND NOT EXISTS (
-			 SELECT 1 FROM users viewer_user
-			 WHERE viewer_user.id = $1
-			   AND (viewer_user."block" @> jsonb_build_array(posts.user_id)
-				 OR viewer_user."block" @> jsonb_build_array(posts.user_id::text))
-		   )
+		   AND NOT (posts.user_id = ANY($3::int[]))
 		   AND NOT EXISTS (
 			 SELECT 1 FROM users author_user
 			 WHERE author_user.id = posts.user_id
-			   AND (author_user."block" @> $2::jsonb
-				 OR author_user."block" @> $3::jsonb)
+			   AND (author_user."block" @> $1::jsonb
+				 OR author_user."block" @> $2::jsonb)
 		   )` : '';
 		const { rows } = await this.pool.query(
 			`SELECT user_id,
@@ -9654,7 +9680,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   AND created_at >= NOW() - INTERVAL '30 days'
 			 ORDER BY created_at DESC
 			 LIMIT 2000`,
-			hasViewer ? [viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)])] : [],
+			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds || []] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
@@ -10137,47 +10163,72 @@ class PostgresAdapter extends DatabaseAdapter {
 		if (!['view', 'reaction', 'detail'].includes(kind)
 			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
 		const recorded = await this._withTransaction(async (client) => {
-			const done = [];
-			for (const postId of ids) {
-				const { rows: postRows } = await client.query(
-					'SELECT 1 FROM posts WHERE id = $1',
-					[postId],
-				);
-				if (postRows.length === 0) continue;
-				const { rows: sketchRows } = await client.query(
-					'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = $1 FOR UPDATE',
-					[postId],
-				);
-				const sketch = sketchRows[0] || null;
-				const view = sketch?.view_bitmap
-					? RoaringBitmap.deserialize(sketch.view_bitmap)
+			// 存在する投稿とそのスケッチ行を一度に取り、行ロックも
+			// ID 順にそろえて取る。存在しない投稿にはスケッチ行を作らない。
+			// 件数の更新とスケッチの upsert も unnest で各1文にまとめる。
+			const sortedIds = [...ids].sort((a, b) => a - b);
+			const { rows: existingRows } = await client.query(
+				`SELECT p.id, s.view_bitmap, s.reaction_bitmap, s.detail_bitmap
+				 FROM unnest($1::int[]) WITH ORDINALITY AS wanted(id, ord)
+				 JOIN posts p ON p.id = wanted.id
+				 LEFT JOIN post_impression_sketches s ON s.post_id = p.id
+				 ORDER BY wanted.id
+				 FOR UPDATE OF p`,
+				[sortedIds],
+			);
+			if (existingRows.length === 0) return [];
+			const postIdsOut = [];
+			const viewCounts = [];
+			const reactionCounts = [];
+			const detailCounts = [];
+			const sketchIds = [];
+			const viewBitmaps = [];
+			const reactionBitmaps = [];
+			const detailBitmaps = [];
+			for (const row of existingRows) {
+				const postId = Number(row.id);
+				const view = row.view_bitmap
+					? RoaringBitmap.deserialize(row.view_bitmap)
 					: new RoaringBitmap();
-				const reaction = sketch?.reaction_bitmap
-					? RoaringBitmap.deserialize(sketch.reaction_bitmap)
+				const reaction = row.reaction_bitmap
+					? RoaringBitmap.deserialize(row.reaction_bitmap)
 					: new RoaringBitmap();
-				const detail = sketch?.detail_bitmap
-					? RoaringBitmap.deserialize(sketch.detail_bitmap)
+				const detail = row.detail_bitmap
+					? RoaringBitmap.deserialize(row.detail_bitmap)
 					: new RoaringBitmap();
 				const bitmapByKind = { view, reaction, detail };
 				bitmapByKind[kind].add(viewerId);
-				await client.query(
-					`UPDATE posts
-					 SET impression_view_count = $2, impression_reaction_count = $3, impression_detail_count = $4
-					 WHERE id = $1`,
-					[postId, view.cardinality(), reaction.cardinality(), detail.cardinality()],
-				);
-				await client.query(
-					`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
-					 VALUES ($1, $2, $3, $4)
-					 ON CONFLICT (post_id) DO UPDATE
-					 SET view_bitmap = EXCLUDED.view_bitmap,
-					     reaction_bitmap = EXCLUDED.reaction_bitmap,
-					     detail_bitmap = EXCLUDED.detail_bitmap`,
-					[postId, view.serialize(), reaction.serialize(), detail.serialize()],
-				);
-				done.push(postId);
+				postIdsOut.push(postId);
+				viewCounts.push(view.cardinality());
+				reactionCounts.push(reaction.cardinality());
+				detailCounts.push(detail.cardinality());
+				sketchIds.push(postId);
+				viewBitmaps.push(view.serialize());
+				reactionBitmaps.push(reaction.serialize());
+				detailBitmaps.push(detail.serialize());
 			}
-			return done;
+			await client.query(
+				`UPDATE posts p
+				 SET impression_view_count = d.view_count,
+				     impression_reaction_count = d.reaction_count,
+				     impression_detail_count = d.detail_count
+				 FROM unnest($1::int[], $2::int[], $3::int[], $4::int[])
+				   AS d(id, view_count, reaction_count, detail_count)
+				 WHERE p.id = d.id`,
+				[postIdsOut, viewCounts, reactionCounts, detailCounts],
+			);
+			await client.query(
+				`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
+				 SELECT * FROM unnest($1::int[], $2::bytea[], $3::bytea[], $4::bytea[])
+				 ON CONFLICT (post_id) DO UPDATE
+				 SET view_bitmap = EXCLUDED.view_bitmap,
+				     reaction_bitmap = EXCLUDED.reaction_bitmap,
+				     detail_bitmap = EXCLUDED.detail_bitmap`,
+				[sketchIds, viewBitmaps, reactionBitmaps, detailBitmaps],
+			);
+			// 返す順序は従来どおり呼び出し側の入力順にする。
+			const existing = new Set(postIdsOut);
+			return ids.filter((id) => existing.has(id));
 		});
 		for (const id of recorded) {
 			this._getPostMetricsCache()?.delete(id);
