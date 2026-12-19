@@ -291,9 +291,8 @@ class R2StorageAdapter extends StorageAdapter {
     return `${normalizeFolder(folder)}/`;
   }
 
-  async _listObjects(folder) {
+  async *_listObjectPages(folder) {
     const prefix = this._getFolderPrefix(folder);
-    const objects = [];
     let continuationToken = undefined;
     do {
       const page = await this._send(new ListObjectsV2Command({
@@ -302,32 +301,43 @@ class R2StorageAdapter extends StorageAdapter {
         ContinuationToken: continuationToken,
         MaxKeys: 1000,
       }));
-      objects.push(...(Array.isArray(page.Contents) ? page.Contents : []));
       continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+      yield Array.isArray(page.Contents) ? page.Contents : [];
     } while (continuationToken);
-    return objects;
   }
 
   async getUsage(folder) {
-    const objects = await this._listObjects(folder);
-    return objects.reduce((total, object) => total + Math.max(0, Number(object.Size) || 0), 0);
+    let total = 0;
+    for await (const page of this._listObjectPages(folder)) {
+      for (const object of page) total += Math.max(0, Number(object.Size) || 0);
+    }
+    return total;
   }
 
   async listFiles(folder, { limit = 500, offset = 0 } = {}) {
     const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
-    const prefix = this._getFolderPrefix(folder);
-    const objects = await this._listObjects(folder);
-    return objects
-      .filter((object) => object.Key && !String(object.Key).endsWith('/'))
-      .map((object) => ({
-        id: normalizeStorageKey(object.Key),
-        name: getOriginalFileNameFromStorageKey(object.Key),
-        size: Math.max(0, Number(object.Size) || 0),
-        updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
-      }))
-      .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')))
-      .slice(safeOffset, safeOffset + maxItems);
+    const window = safeOffset + maxItems;
+    const newestFirst = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''));
+    const files = [];
+    for await (const page of this._listObjectPages(folder)) {
+      for (const object of page) {
+        if (!object.Key || String(object.Key).endsWith('/')) continue;
+        files.push({
+          id: normalizeStorageKey(object.Key),
+          name: getOriginalFileNameFromStorageKey(object.Key),
+          size: Math.max(0, Number(object.Size) || 0),
+          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
+        });
+      }
+      // 後のページで順位が上がることはないので、要求範囲より古い行は保持しない。
+      // 安定ソートにより更新日時が等しい行は R2 の元の順番を保つ。
+      if (files.length >= window * 2) {
+        files.sort(newestFirst);
+        files.length = window;
+      }
+    }
+    return files.sort(newestFirst).slice(safeOffset, window);
   }
 
   async getSignedUploadUrl(key, contentType, expiresInSeconds = 3600) {

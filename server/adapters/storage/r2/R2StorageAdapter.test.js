@@ -27,3 +27,59 @@ test('R2 の一括削除は並行数を守り、失敗を返しても他のワ�
   assert.deepEqual(started, keys);
   pending[2].resolve();
 });
+
+function pagedListing(pages) {
+  const adapter = Object.create(R2StorageAdapter.prototype);
+  const requests = [];
+  adapter.bucket = 'fixture';
+  adapter._send = async (command) => {
+    const { Bucket, Prefix, ContinuationToken, MaxKeys } = command.input;
+    assert.equal(command.constructor.name, 'ListObjectsV2Command');
+    assert.deepEqual([Bucket, Prefix, MaxKeys], ['fixture', 'attachments/7/', 1000]);
+    const index = ContinuationToken == null ? 0 : Number(ContinuationToken);
+    requests.push(index);
+    assert.ok(index < pages.length);
+    return { Contents: pages[index], IsTruncated: index < pages.length - 1, NextContinuationToken: String(index + 1) };
+  };
+  return { adapter, requests };
+}
+
+test('R2 容量は次のページ取得前に集計し、空ページ・フォルダマーカーも従来と同じ容量に数える', async () => {
+  let reads = 0;
+  const first = [{ get Size() { reads++; return '24'; } }, { Key: 'attachments/7/dir/', Size: 8 }];
+  const { adapter, requests } = pagedListing([first, undefined, [{ Size: -10 }, { Size: 'invalid' }, { Size: 5 }]]);
+  const send = adapter._send;
+  adapter._send = (command) => {
+    if (command.input.ContinuationToken) assert.equal(reads, 1);
+    return send(command);
+  };
+  assert.equal(await adapter.getUsage('attachments/7'), 37);
+  assert.deepEqual(requests, [0, 1, 2]);
+});
+
+test('R2 の複数ページ一覧は同時刻の順序・offset・上限を全件安定ソートと一致させる', async () => {
+  const items = Array.from({ length: 6247 }, (_, i) => ({
+    Key: 'attachments/7/' + (i % 199 === 0 ? 'dir/' : i + '.bin'),
+    LastModified: i % 23 === 0 ? null : new Date(Date.UTC(2025, 6, i % 9 + 1)),
+    Size: i % 5,
+  }));
+  const pages = Array.from({ length: Math.ceil(items.length / 1000) }, (_, i) => items.slice(i * 1000, (i + 1) * 1000));
+  const expected = items.filter(x => !x.Key.endsWith('/')).map(x => ({
+    id: x.Key, name: x.Key.split('/').at(-1), size: x.Size, updatedAt: x.LastModified?.toISOString() || null,
+  })).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  for (const [offset, limit] of [[0, 1000], [0, 1], [9, 20], [100, 900], [2150, 600], [6200, 100], [8000, 50]]) {
+    const { adapter, requests } = pagedListing(pages);
+    assert.deepEqual(await adapter.listFiles('attachments/7', { limit, offset }), expected.slice(offset, offset + limit));
+    assert.deepEqual(requests, [0, 1, 2, 3, 4, 5, 6]);
+  }
+});
+
+test('R2 は後続ページの失敗を部分的な一覧・容量として返さない', async () => {
+  const failure = new Error('fixture page unavailable');
+  for (const method of ['getUsage', 'listFiles']) {
+    const { adapter } = pagedListing([[{ Key: 'attachments/7/x.bin', Size: 1 }], []]);
+    const send = adapter._send;
+    adapter._send = (command) => command.input.ContinuationToken ? Promise.reject(failure) : send(command);
+    await assert.rejects(adapter[method]('attachments/7'), e => e === failure);
+  }
+});

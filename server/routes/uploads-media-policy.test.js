@@ -11,6 +11,7 @@ const config = require('../config');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const LocalStorageAdapter = require('../adapters/storage/local/LocalStorageAdapter');
 const R2StorageAdapter = require('../adapters/storage/r2/R2StorageAdapter');
+const CompositeStorageAdapter = require('../adapters/storage/composite/CompositeStorageAdapter');
 const D1Adapter = require('../adapters/database/d1/D1Adapter');
 const SessionManager = require('../services/auth/SessionManager');
 const uploads = require('./uploads');
@@ -36,7 +37,7 @@ async function setup(t) {
   const fileUrl = (key) => `${origin}/uploads/file?file_id=${encodeURIComponent(key)}`;
   const session = (id) => new SessionManager({ dbAdapter: db }).createSession(id, {});
   const auth = (value) => ({ cookie: `nyaitter_session=${value.token}` });
-  return { db, storage, origin, fileUrl, session, auth };
+  return { app, db, storage, origin, fileUrl, session, auth };
 }
 
 test('公開添付の通常 URL と旧 URL は同じ権限・Range ルールを使う', async (t) => {
@@ -197,4 +198,30 @@ test('同じ保存先にあるプロフィール画像とグループ画像は�
   assert.equal(permitted.status, 200);
   assert.equal(permitted.headers.get('cache-control'), 'private, no-store');
   await permitted.text();
+});
+
+test('ストレージ画面はローカルを容量の正とし、R2 の後続ページと同名ファイルを既存の規則でまとめる', async (t) => {
+  const { app, db, storage, origin, session, auth } = await setup(t);
+  const owner = await db.createUser({ name: 'inventory-owner' });
+  const folder = `attachments/${owner.id}`;
+  const key = `${folder}/local.bin`;
+  await storage.uploadToId({ key, file: Buffer.from('local bytes') });
+  const remote = Object.create(R2StorageAdapter.prototype);
+  const calls = [];
+  remote.bucket = 'fixture';
+  remote._send = async ({ input }) => {
+    calls.push(input.ContinuationToken || 'first');
+    assert.equal(input.Prefix, folder + '/');
+    if (!input.ContinuationToken) {
+      return { Contents: [{ Key: key, Size: 999, LastModified: '2099-01-01' }], IsTruncated: true, NextContinuationToken: 'more' };
+    }
+    return { Contents: [{ Key: folder + '/remote.bin', Size: 400, LastModified: '2000-01-01' }] };
+  };
+  app.locals.storageAdapter = new CompositeStorageAdapter({ primary: storage, fallback: remote });
+  const response = await fetch(origin + '/uploads/storage', { headers: auth(await session(owner.id)) });
+  assert.equal(response.status, 200);
+  const { used_bytes, files } = await response.json();
+  assert.equal(used_bytes, 11);
+  assert.deepEqual(files.map(f => [f.id, f.size]), [[key, 11], [folder + '/remote.bin', 400]]);
+  assert.deepEqual(calls, ['first', 'more']);
 });
