@@ -3,8 +3,9 @@
 // Buffer を持つ項目を総バイト数で抑える LRU キャッシュ。
 // 同じキーへの再設定では古い分を差し引いてから数える。
 class ByteBoundedCache {
-  constructor({ maxBytes }) {
+  constructor({ maxBytes, maxEntries = Infinity }) {
     this.maxBytes = Math.max(1, Number(maxBytes) || 1);
+    this.maxEntries = Math.max(1, Math.floor(Number(maxEntries)) || 1);
     this.entries = new Map();
     this.bytes = 0;
   }
@@ -25,7 +26,7 @@ class ByteBoundedCache {
     }
     this.entries.set(key, entry);
     this.bytes += entry.buffer.length;
-    while (this.bytes > this.maxBytes && this.entries.size > 1) {
+    while (this.entries.size > 1 && (this.bytes > this.maxBytes || this.entries.size > this.maxEntries)) {
       const oldestKey = this.entries.keys().next().value;
       const oldest = this.entries.get(oldestKey);
       this.entries.delete(oldestKey);

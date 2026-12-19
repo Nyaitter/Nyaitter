@@ -170,7 +170,8 @@ const userFilesStaticOptions = {
 // avatar-heavy pages do not download multi-megabyte originals. Anything
 // that is not a resizable still image (GIF/SVG/small/animated) falls
 // through to the static handler and is served exactly as before.
-const iconUploadVariantCache = new ByteBoundedCache({ maxBytes: 24 * 1024 * 1024 });
+const iconUploadVariantCache = new ByteBoundedCache({ maxBytes: 24 * 1024 * 1024, maxEntries: 4096 });
+const USE_ORIGINAL_ICON = { buffer: Buffer.alloc(0) };
 const pendingIconUploadVariants = new Map();
 const ICON_UPLOAD_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.avif': 'image/avif' };
 
@@ -208,13 +209,17 @@ async function resizedIconUpload(req, res, next) {
     try {
         const stat = await fs.promises.stat(filePath);
         if (!stat.isFile()) return next();
-        const cacheKey = `${rel}|${stat.size}|${Math.round(stat.mtimeMs)}`;
+        const cacheKey = `${rel}|${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeMs}|${stat.ctimeMs}`;
         let entry = iconUploadVariantCache.get(cacheKey);
         if (!entry) {
             // 同じアイコンへの同時要求で生成を重ねない。
             let pending = pendingIconUploadVariants.get(cacheKey);
             if (!pending) {
-                pending = buildIconUploadVariant(filePath, contentType);
+                pending = buildIconUploadVariant(filePath, contentType).then((variant) => {
+                    const outcome = variant || USE_ORIGINAL_ICON;
+                    iconUploadVariantCache.set(cacheKey, outcome);
+                    return outcome;
+                });
                 pendingIconUploadVariants.set(cacheKey, pending);
                 pending.finally(() => {
                     if (pendingIconUploadVariants.get(cacheKey) === pending) {
@@ -223,9 +228,8 @@ async function resizedIconUpload(req, res, next) {
                 }).catch(() => {});
             }
             entry = await pending;
-            if (!entry) return next();
-            iconUploadVariantCache.set(cacheKey, entry);
         }
+        if (entry === USE_ORIGINAL_ICON) return next();
         const etag = entry.etag;
         res.setHeader('Cache-Control', 'public, max-age=86400');
         res.setHeader('Content-Type', contentType);
