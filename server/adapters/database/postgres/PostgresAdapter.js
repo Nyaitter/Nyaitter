@@ -9676,12 +9676,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		// ブロック一覧を一度だけ取って ANY 形にする。
 		const viewerBlockIds = hasViewer ? await this._getViewerBlockIds(viewer) : null;
 		const blockConditions = hasViewer ? `
-		   AND NOT (posts.user_id = ANY($4::int[]))
+		   AND NOT (posts.user_id = ANY($3::int[]))
 		   AND NOT EXISTS (
 			 SELECT 1 FROM users author_user
 			 WHERE author_user.id = posts.user_id
-			   AND (author_user."block" @> $2::jsonb
-				 OR author_user."block" @> $3::jsonb)
+			   AND (author_user."block" @> $1::jsonb
+				 OR author_user."block" @> $2::jsonb)
 		   )` : '';
 		const { rows } = await this.pool.query(
 			`SELECT user_id,
@@ -9702,7 +9702,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   AND created_at >= NOW() - INTERVAL '30 days'
 			 ORDER BY created_at DESC
 			 LIMIT 2000`,
-			hasViewer ? [viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds || []] : [],
+			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds || []] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
