@@ -25,6 +25,10 @@ function omission(ep) {
   const key = ep.method + ' ' + p;
   if ((p.startsWith('/auth/') && p !== '/auth/me') || p.startsWith('/nyaitter-auth/')
     || p.startsWith('/users/me/account') || p === '/users/logs' || p === '/connect/ice-servers') return 'credentials';
+  // Typing carries ephemeral draft/presence events and requires an interactive session.
+  if (key === 'POST /dm/:dmId/typing') return 'interactive';
+  // A daily board returns viewer history; post boards have an additional posts:read guard.
+  if (key === 'GET /ranking/daily/:scope/:metric') return 'personalRanking';
   if (/^\/dm\/(?::dmId\/)?keys(?:\/|$)/.test(p)) return 'e2eeKeys';
   if (['session', 'frozen_session'].includes(ep.auth) || p.endsWith('/guest-session')
     || ['DELETE /dm/:dmId', 'DELETE /groups/:groupId', 'POST /groups/:groupId/transfer-owner'].includes(key)) return 'interactive';
@@ -61,9 +65,9 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 276);
+  assert.equal(registered.size, 280);
   assert.equal(allowed.size, 154);
-  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 17, moderation: 24, media: 7, externalFetch: 1, registry: 2 });
+  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 20, personalRanking: 1, moderation: 24, media: 7, externalFetch: 1, registry: 2 });
 });
 
 test('unique operations define all placeholders, no unknown types or duplicate fields', () => {
@@ -135,4 +139,13 @@ test('representative tools describe the actual REST request shapes', () => {
   assert.equal(opById.get('users_likes').path, '/users/:userId/likes');
   assert.equal(opById.get('users_stars').path, '/users/:userId/stars');
   assert.equal(opById.get('users_stars').registryPath, opById.get('users_likes').registryPath);
+  for (const id of ['users_likes', 'users_stars', 'users_followers', 'users_following', 'users_friends']) {
+    const op = opById.get(id);
+    assert.equal(op.access, 'read');
+    for (const name of ['q', 'cursor']) {
+      const field = op.query.find(field => field.name === name);
+      assert.equal(field.type, 'string');
+      assert.equal(field.required, false);
+    }
+  }
 });

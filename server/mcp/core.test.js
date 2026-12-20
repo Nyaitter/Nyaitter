@@ -43,6 +43,7 @@ async function fixture(t, env = {}, prefix = '/server') {
     res.json({ removed: req.params.id });
   });
   app.use(apiPath('/posts'), createAppScopeGuard('posts'), posts);
+  app.use(apiPath('/users'), createAppScopeGuard('users'), require('../routes/users'));
   app.use(apiPath('/notifications'), createAppScopeGuard('notifications'), require('../routes/notifications'));
   app.use(apiPath('/auth'), require('../routes/auth'));
   app.use(prefix || '/', require('../routes/status'));
@@ -112,6 +113,51 @@ test('explicit group policies, confirmation, selector checks and return filterin
   assert.deepEqual((await call(client, 'read', search)).data, { q: 'ねこ & 空', limit: '3', items: [] });
   assert.equal((await call(client, 'read', { operation: 'posts_search', query: { q: 'abc', offset: 12001 } }, true)).status, 400);
   assert.equal((await call(client, 'read', { operation: 'posts_search', query: { unknown: 'abc' } }, true)).code, 'INVALID_INPUT');
+});
+
+test('MCP profile search uses the existing filtered and paginated REST reads', async t => {
+  const { connect, db, owner: viewer } = await fixture(t);
+  const profile = await db.createUser({ name: 'Public fixture', settings: {
+    show_like: true, show_star: true, show_follow: true, show_follower: true,
+  } });
+  const match = await db.createUser({ name: '猫 match' });
+  const noise = await db.createUser({ name: 'Unrelated' });
+  for (const other of [match, noise]) {
+    await db.toggleFollow(profile.id, other.id);
+    await db.toggleFollow(other.id, profile.id);
+  }
+  const posts = [];
+  for (const content of ['猫 first', '無関係', '猫 second']) {
+    const post = await db.createPost({ userId: match.id, content });
+    posts.push(post);
+    await db.toggleLike(profile.id, post.id);
+    await db.toggleStar(profile.id, post.id);
+  }
+  const client = await connect();
+  for (const section of ['followers', 'following', 'friends']) {
+    const args = { operation: 'users_' + section, params: { userId: profile.id }, query: { q: '猫' } };
+    const { data } = await call(client, 'read', args);
+    assert.equal(data.search_applied, true);
+    assert.deepEqual(data[section].map(user => Number(user.id)), [Number(match.id)]);
+    const noFilter = await call(client, 'read', { ...args, query: {} });
+    assert.equal(noFilter.data[section].length, 2);
+  }
+  const likesList = t.mock.method(db, 'getLikeIds');
+  const starsList = t.mock.method(db, 'getStarIds');
+  for (const section of ['likes', 'stars']) {
+    const args = { operation: 'users_' + section, params: { userId: profile.id }, query: { q: '猫', limit: 1 } };
+    const first = (await call(client, 'read', args)).data;
+    assert.equal(first.posts.length, 1);
+    assert.equal(first.has_more, true);
+    assert.ok(first.next_cursor);
+    const second = (await call(client, 'read', { ...args, query: { ...args.query, cursor: first.next_cursor } })).data;
+    assert.deepEqual(new Set([...first.posts, ...second.posts].map(post => Number(post.id))),
+      new Set([Number(posts[0].id), Number(posts[2].id)]));
+    assert.equal(second.has_more, false);
+  }
+  assert.equal(likesList.mock.callCount(), 0);
+  assert.equal(starsList.mock.callCount(), 0);
+  assert.notEqual(viewer.id, profile.id);
 });
 
 test('scoped app identities do not inherit Bot privileges', async t => {
