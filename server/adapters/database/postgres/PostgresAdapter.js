@@ -8,7 +8,7 @@ const { Pool } = require('pg');
 const crypto = require('crypto');
 const DatabaseAdapter = require('../DatabaseAdapter');
 const { AttachmentCleanup, trackRemoval } = require('./AttachmentCleanup');
-const { formatFollowPage } = require('../followPage');
+const { formatFollowPage, decodeFollowSearchCursor } = require('../followPage');
 const {
 	formatNyaitterId,
 } = require('../../../utils/nyaitterAddress');
@@ -12285,9 +12285,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		return stats;
 	}
 
-	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor, terms = [] }) {
 		const size = Math.min(Math.max(Number(limit) || 100, 1), 500);
-		const decoded = decodePostCursor(cursor);
+		const filtered = terms.length > 0;
+		const decoded = filtered ? decodeFollowSearchCursor(cursor) : decodePostCursor(cursor);
 		const incoming = section === 'followers';
 		const mutual = section === 'friends';
 		const owner = incoming ? 'f.following_id' : 'f.follower_id';
@@ -12296,26 +12297,49 @@ class PostgresAdapter extends DatabaseAdapter {
 		const reverseJoin = mutual
 			? 'JOIN follows r ON r.follower_id = f.following_id AND r.following_id = f.follower_id'
 			: '';
-		const afterCursor = decoded
-			? `AND (${time} < $2 OR (${time} = $2 AND ${peer} < $3))`
+		const afterCursor = decoded && filtered && decoded.createdAt === null
+			? `AND ($2::timestamptz IS NULL AND ((${time} IS NULL AND ${peer} < $3) OR ${time} IS NOT NULL))`
+			: decoded ? `AND (${time} < $2 OR (${time} = $2 AND ${peer} < $3))`
 			: '';
 		const params = decoded
 			? [Number(userId), decoded.createdAt, decoded.id, size + 1]
 			: [Number(userId), size + 1, Math.max(Number(offset) || 0, 0)];
+		// Only inspect cards belonging to this owner's indexed relationship edges.
+		// OFFSET 0 keeps the correlated lookup keyed by PK even for absent/common terms.
+		let cardJoin = '', cardFilter = '';
+		if (filtered) {
+			params.push(terms);
+			cardJoin = `JOIN LATERAL (
+				SELECT p.name, p.handle_id, p.bio,
+					CASE WHEN p.auth_provider = 'nyaitter' AND p.external_id IS NOT NULL AND strpos(p.external_id, ':') = 0
+						THEN CASE WHEN btrim(p.external_id) ~ '^[+]?[0-9]+([.]0*)?$'
+								THEN COALESCE(NULLIF(ltrim(split_part(btrim(p.external_id), '.', 1), '+0'), ''), '0')
+								WHEN btrim(p.external_id) = '' THEN '0' END
+						ELSE p.id::text END AS tag
+				FROM users p WHERE p.id = ${peer} OFFSET 0
+			) card ON true`;
+			const displayId = `concat(CASE WHEN card.handle_id <> '' THEN '@' || card.handle_id END,
+				'#', lpad(card.tag, GREATEST(4, length(card.tag)), '0'))`;
+			cardFilter = `AND (length(card.tag) < 16 OR (length(card.tag) = 16 AND card.tag COLLATE "C" <= '9007199254740991'))
+				AND NOT EXISTS (SELECT 1 FROM unnest($${params.length}::text[]) AS needle(term)
+				WHERE strpos(lower(normalize(concat_ws(' ', card.name, card.handle_id, ${displayId}, card.bio), NFKC)), needle.term) = 0)`;
+		}
 		const { rows } = await this.pool.query(
 			`WITH top_ids AS (
 				SELECT ${peer} AS user_id, ${time} AS follow_created_at
-				FROM follows f ${reverseJoin}
-				WHERE ${owner} = $1 ${afterCursor}
+				FROM follows f ${reverseJoin} ${cardJoin}
+				WHERE ${owner} = $1 ${afterCursor} ${cardFilter}
 				ORDER BY follow_created_at DESC, ${peer} DESC
 				${decoded ? 'LIMIT $4' : 'LIMIT $2 OFFSET $3'}
 			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
+			SELECT u.*, t.follow_created_at
+				${filtered ? `, to_char(t.follow_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS follow_cursor_time` : ''}
+			FROM top_ids t
 			JOIN users u ON u.id = t.user_id
 			ORDER BY t.follow_created_at DESC, t.user_id DESC`,
 			params,
 		);
-		return formatFollowPage(rows, size, withNextCursor, normalizeUserRow);
+		return formatFollowPage(rows, size, withNextCursor, normalizeUserRow, filtered);
 	}
 
 	async getFollowIds(userId) {

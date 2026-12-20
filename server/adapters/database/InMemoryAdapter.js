@@ -5,7 +5,7 @@ const { matchesPostSearch } = require('../../utils/postSearchQuery');
 const { FIRST_POST, awardPublishedPost, DEFAULT_REWARD_SUMMARY } = require('../../utils/accountBadges');
 const { rewardBadgeNotification } = require('../../utils/rewardBadgeNotification');
 const DatabaseAdapter = require('./DatabaseAdapter');
-const { formatFollowPage } = require('./followPage');
+const { formatFollowPage, matchesFollowCard, decodeFollowSearchCursor } = require('./followPage');
 const config = require('../../config');
 const crypto = require('crypto');
 const MemoryAttachmentCleanup = require('./MemoryAttachmentCleanup');
@@ -5478,7 +5478,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor, terms = [] }) {
 		const uid = Number(userId);
 		const incoming = section === 'followers';
 		const mutual = section === 'friends';
@@ -5488,6 +5488,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const records = [];
 		for (const id of ids || []) {
 			if (mutual && !followers?.has(id)) continue;
+			if (terms.length && !matchesFollowCard(this.users.get(id), terms)) continue;
 			const key = incoming ? `${id}:${uid}` : `${uid}:${id}`;
 			let createdAt = this.follows.get(key) || epoch;
 			if (mutual) {
@@ -5498,7 +5499,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		records.sort((a, b) => b.time - a.time || b.id - a.id);
 
-		const decoded = decodePostCursor(cursor);
+		const decoded = terms.length ? decodeFollowSearchCursor(cursor) : decodePostCursor(cursor);
 		const cutoff = decoded ? new Date(decoded.createdAt).getTime() : null;
 		const matched = decoded
 			? records.filter(({ time, id }) => !(time > cutoff || (time === cutoff && id >= decoded.id)))
@@ -5506,7 +5507,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const start = decoded ? 0 : Math.max(0, Number(offset) || 0);
 		const size = Math.max(1, Number(limit) || config.limits.followingPageSize);
 		const rows = matched.slice(start, start + size + 1);
-		return formatFollowPage(rows, size, withNextCursor, ({ id }) => this.users.get(id));
+		return formatFollowPage(rows, size, withNextCursor, ({ id }) => this.users.get(id), terms.length > 0);
 	}
 
 	async deletePost(postId, userId) {

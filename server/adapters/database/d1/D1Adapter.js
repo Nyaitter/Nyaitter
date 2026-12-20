@@ -1672,7 +1672,9 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
-	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor, terms = [] }) {
+		// The current worker ignores q. Never substitute an unfiltered page.
+		if (terms.length) throw Object.assign(new Error('Relationship search unavailable on D1'), { statusCode: 503 });
 		const raw = await this._read(this._query(`/users/${requireId(userId, 'userId')}/${section}`, {
 			limit: this._limit(limit, 100, 500),
 			offset: this._offset(offset),
