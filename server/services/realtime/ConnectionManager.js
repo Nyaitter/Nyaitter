@@ -971,12 +971,14 @@ class ConnectionManager {
     this.userIdBySocket.delete(socket);
   }
 
-  _sendToPostSubscribers(postId, event, excludedUserIds = null) {
+  _sendToPostSubscribers(postId, event, excludedUserIds = null, viewerEvent = null) {
     const sockets = this.socketsByPostId.get(Number(postId));
     if (!sockets || sockets.size === 0) return 0;
     let serialized;
+    let viewerSerialized;
     try {
       serialized = JSON.stringify(event);
+      if (viewerEvent) viewerSerialized = JSON.stringify({ ...event, ...viewerEvent.fields });
     } catch (error) {
       console.warn('[realtime] Event serialization failed:', error.message);
       return 0;
@@ -986,7 +988,8 @@ class ConnectionManager {
       const userId = this.userIdBySocket.get(socket);
       if (userId === undefined) continue;
       if (excludedUserIds?.has(userId)) continue;
-      if (this._sendSerializedToSocket(userId, socket, serialized, event?.type)) delivered += 1;
+      const payload = viewerSerialized && Number(userId) === viewerEvent.userId ? viewerSerialized : serialized;
+      if (this._sendSerializedToSocket(userId, socket, payload, event?.type)) delivered += 1;
     }
     return delivered;
   }
@@ -1013,13 +1016,17 @@ class ConnectionManager {
   }
 
   /** 編集の発生を、そのポストを表示している接続にだけ知らせる。 */
-  publishPostUpdated(postId) {
+  publishPostUpdated(postId, echo = null) {
     const normalizedPostId = Number(postId);
     if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1) return 0;
+    const editorId = Number(echo?.userId);
+    const viewerEvent = Number.isSafeInteger(editorId) && editorId > 0 && echo?.editRequestId
+      ? { userId: editorId, fields: { edit_request_id: echo.editRequestId } }
+      : null;
     return this._sendToPostSubscribers(normalizedPostId, {
       type: 'post_updated',
       post_id: normalizedPostId,
-    });
+    }, null, viewerEvent);
   }
 
   /** 投票の更新を、そのポストを表示している接続にだけ知らせる。集計は閲覧者ごとに異なるため送らない。 */

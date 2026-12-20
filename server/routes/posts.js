@@ -2740,6 +2740,7 @@ router.post({
 });
 
 const EDIT_COMPLETION_WAIT_MS = 8000;
+const POST_EDIT_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function editedPostFields(post) {
 	const fields = {
@@ -2810,6 +2811,10 @@ router.put({
 	let release;
 	try {
 		const context = createPostActionContext(req);
+		const waitForSave = req.body?.wait_for_save === true;
+		const candidateId = req.body?.edit_request_id;
+		const editRequestId = waitForSave && typeof candidateId === 'string'
+			&& candidateId.length === 36 && POST_EDIT_REQUEST_ID.test(candidateId) ? candidateId : null;
 		const run = () => processEditPostAction(context, {
 			postId,
 			userId,
@@ -2819,8 +2824,9 @@ router.put({
 			mask_reason,
 			lock,
 			replyControl: normalizedReplyControl,
+			editRequestId,
 		});
-		if (req.body?.wait_for_save !== true) {
+		if (!waitForSave) {
 			const actionId = queue.enqueue('edit', run, req.trustPolicy);
 			return res.status(202).json({ success: true, queued: true, action_id: actionId });
 		}

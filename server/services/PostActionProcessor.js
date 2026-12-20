@@ -795,7 +795,7 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   await syncParentPostMetrics(context, postToDelete);
 }
 
-async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl }) {
+async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl, editRequestId }) {
   const post = await context.db.getPostById(postId);
   if (!post) throw Object.assign(new Error('Post not found'), { statusCode: 404 });
   if (post.userId !== userId) throw Object.assign(new Error('You can only edit your own posts'), { statusCode: 403 });
@@ -986,7 +986,8 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     console.warn('[post-actions] post subscription revalidation failed:', error.message);
   }
   try {
-    context.realtime?.publishPostUpdated?.(postId);
+    if (editRequestId) context.realtime?.publishPostUpdated?.(postId, { userId, editRequestId });
+    else context.realtime?.publishPostUpdated?.(postId);
   } catch (error) {
     console.warn('[post-actions] post update realtime delivery failed:', error.message);
   }

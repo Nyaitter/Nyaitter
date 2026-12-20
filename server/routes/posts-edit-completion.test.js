@@ -27,22 +27,24 @@ async function setup(t) {
   app.use(express.json());
   app.locals.dbAdapter = db;
   app.locals.postActionQueue = queue;
+  const published = [];
+  app.locals.realtime = { publishPostUpdated(...args) { published.push(args); } };
   app.use('/posts', postsRouter);
   const server = await new Promise(resolve => {
     const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
   });
   t.after(() => { server.closeAllConnections(); server.close(); });
   const token = async actor => (await new SessionManager({ dbAdapter: db }).createSession(actor.id, {})).token;
-  const put = async ({ wait = true, actor = owner, signal } = {}) => fetch(
+  const put = async ({ wait = true, actor = owner, signal, editRequestId } = {}) => fetch(
     `http://127.0.0.1:${server.address().port}/posts/${post.id}`, {
       method: 'PUT',
       headers: { authorization: `Bearer ${await token(actor)}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ content: '  after  ', mask: true, mask_reason: '原因', lock: true,
+      body: JSON.stringify({ content: '  after  ', mask: true, mask_reason: '原因', lock: true, edit_request_id: editRequestId,
         ...(wait ? { wait_for_save: true } : {}) }),
       signal,
     },
   );
-  return { db, owner, reader, post, put, accepted, run: () => run() };
+  return { db, owner, reader, post, put, accepted, published, run: () => run() };
 }
 
 test('opt-in edit waits for one queued write, then returns only saved fields', async t => {
@@ -137,4 +139,20 @@ test('a post-commit reputation synchronization failure does not undo the confirm
   assert.equal(result.status, 200);
   assert.equal((await result.json()).post.content, 'after');
   assert.equal((await c.db.getPostById(c.post.id)).content, 'after');
+});
+
+test('only valid opt-in request IDs are forwarded to the committed edit notification', async t => {
+  for (const [wait, editRequestId, expected] of [
+    [true, '72a08879-51c3-4800-89ab-031555780123', true],
+    [false, '72a08879-51c3-4800-89ab-031555780123', false],
+    [true, 'not-an-edit-id', false],
+  ]) {
+    const c = await setup(t);
+    const response = c.put({ wait, editRequestId });
+    await c.accepted;
+    assert.deepEqual(c.published, []);
+    await c.run();
+    assert.equal((await response).status, wait ? 200 : 202);
+    assert.deepEqual(c.published, [[c.post.id, ...(expected ? [{ userId: c.owner.id, editRequestId }] : [])]]);
+  }
 });

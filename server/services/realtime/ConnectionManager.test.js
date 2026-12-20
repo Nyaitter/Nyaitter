@@ -367,3 +367,25 @@ test('post_metrics はインプレッション平均と内訳と引用数を載�
     quote_count: 1,
   });
 });
+
+test('only subscribed editor connections receive the edit request ID', () => {
+  const manager = new ConnectionManager();
+  const writer = fakeSocket(), otherWriterTab = fakeSocket(), reader = fakeSocket(), notSubscribed = fakeSocket();
+  manager.register(8, writer);
+  manager.register(8, otherWriterTab);
+  manager.register(9, reader);
+  manager.register(8, notSubscribed);
+  manager.setPostSubscriptions(8, writer, [42]);
+  manager.setPostSubscriptions(8, otherWriterTab, [42]);
+  manager.setPostSubscriptions(9, reader, [42]);
+  const editRequestId = '72a08879-51c3-4800-89ab-031555780123';
+  const base = { type: 'post_updated', post_id: 42 };
+  assert.equal(manager.publishPostUpdated(42, { userId: 8, editRequestId }), 3);
+  for (const socket of [writer, otherWriterTab]) {
+    assert.deepEqual(JSON.parse(socket.sent[0]), { ...base, edit_request_id: editRequestId });
+  }
+  assert.deepEqual(JSON.parse(reader.sent[0]), base);
+  assert.equal(notSubscribed.sent.length, 0);
+  assert.equal(manager.publishPostUpdated(42), 3);
+  for (const socket of [writer, otherWriterTab, reader]) assert.deepEqual(JSON.parse(socket.sent[1]), base);
+});
