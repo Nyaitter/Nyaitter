@@ -156,3 +156,44 @@ test('PG の JOIN 取得ポストでも埋め込み著者に shadow が伝わり
   const visible = await filterDiscoverablePosts(db, [post], stranger.id);
   assert.deepEqual(visible, [], '埋め込み著者を優先する経路でも除外される');
 });
+
+test('同じタイムライン候補に含まれる元投稿と関係は再取得しない', async () => {
+  const { db, author, follower, stranger, post, repost, quote } = await setup();
+  const requests = { posts: [], relationship: [] };
+  for (const [key, method, arg] of [['posts', 'getPostsByIds', 0], ['relationship', 'getViewerRelationshipSnapshot', 1]]) {
+    const original = db[method].bind(db);
+    db[method] = (...args) => {
+      requests[key].push([...args[arg]]);
+      return original(...args);
+    };
+  }
+  const prefetchedPosts = new Map();
+  const all = [repost, quote, post];
+  assert.deepEqual((await filterDiscoverablePosts(db, all, follower.id, null, { prefetchedPosts })).map(({ id }) => id), all.map(({ id }) => id));
+  assert.equal(prefetchedPosts.get(post.id).id, post.id);
+  assert.deepEqual(requests.posts, []);
+  assert.equal(requests.relationship.length, 1);
+  await db.toggleMute(follower.id, author.id);
+  assert.deepEqual(await filterDiscoverablePosts(db, all, follower.id), []);
+  assert.deepEqual(await filterDiscoverablePosts(db, all, stranger.id), []);
+});
+
+test('候補外の引用元だけを取得し、元投稿が存在しなければ表示しない', async () => {
+  const { db, follower, reposter, post, repost } = await setup();
+  const olderAuthor = await db.createUser({ name: 'older' });
+  const original = await db.createPost({ userId: olderAuthor.id, content: 'older' });
+  const quote = await db.createPost({ userId: reposter.id, content: 'quote', repostTo: original.id });
+  const orphan = await db.createPost({ userId: reposter.id, content: '', repostTo: 999999 });
+  const requested = [];
+  const getPosts = db.getPostsByIds.bind(db);
+  db.getPostsByIds = (ids) => {
+    requested.push([...ids]);
+    return getPosts(ids);
+  };
+  const result = await filterDiscoverablePosts(db, [post, repost, quote, orphan], follower.id);
+  assert.deepEqual(result.map(({ id }) => id), [post.id, repost.id, quote.id]);
+  assert.deepEqual(requested, [[original.id, 999999]]);
+  await db.toggleMute(follower.id, olderAuthor.id);
+  const afterMute = await filterDiscoverablePosts(db, [post, repost, quote, orphan], follower.id);
+  assert.deepEqual(afterMute.map(({ id }) => id), [post.id, repost.id]);
+});

@@ -744,7 +744,11 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 	if (repostTargetIds.length > 0 && typeof db?.getPostsByIds === 'function') {
 		repostCheckAvailable = true;
 		try {
-			const originals = (await db.getPostsByIds(repostTargetIds)) || [];
+			const byId = new Map(values.map((post) => [Number(post.id), post]));
+			const missingIds = repostTargetIds.filter((id) => !byId.has(id));
+			const fetched = missingIds.length > 0 ? await db.getPostsByIds(missingIds) : [];
+			for (const post of fetched || []) byId.set(Number(post.id), post);
+			const originals = repostTargetIds.map((id) => byId.get(id)).filter(Boolean);
 			if (originals.length > 0) {
 				// 取得済みの元投稿は呼び出し側へ渡し、直列化での再取得を省く。
 				if (prefetchedPosts instanceof Map) {
@@ -754,9 +758,10 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 				const originalAuthorIds = [...new Set(originals
 					.map((post) => getPostAuthorId(post))
 					.filter((id) => id != null))];
-				const snapshot = await getViewerRelationship(db, context.viewerId, originalAuthorIds);
-				repostFollowingIds = snapshot.followingIds;
-				repostMutedAuthorIds = snapshot.mutedIds;
+				const uncheckedAuthorIds = originalAuthorIds.filter((id) => !context.relationshipAuthorIds?.has(id));
+				const snapshot = await getViewerRelationship(db, context.viewerId, uncheckedAuthorIds);
+				repostFollowingIds = new Set([...context.followingIds, ...snapshot.followingIds]);
+				repostMutedAuthorIds = new Set([...(context.viewerMutedIds || []), ...snapshot.mutedIds]);
 				for (const original of originals) {
 					repostAuthorByPostId.set(Number(original.id), originalAuthors.get(getPostAuthorId(original)) || null);
 				}
@@ -784,7 +789,7 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 			if (!originalAuthor) return false;
 			const originalAuthorId = Number(originalAuthor.id);
 			if (repostMutedAuthorIds.has(originalAuthorId)) return false;
-			if (isExcludedAuthor(originalAuthor, originalAuthorId, new Set([...context.followingIds, ...repostFollowingIds]))) return false;
+			if (isExcludedAuthor(originalAuthor, originalAuthorId, repostFollowingIds)) return false;
 		}
 		if (matchesNgWord && matchesNgWord(getPostSearchText(post))) return false;
 		return true;
