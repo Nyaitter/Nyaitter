@@ -66,6 +66,19 @@ test('scheduler starts immediately, uses the UTC day (09 JST) not 24h from start
   assert.equal(times.at(-1),86340000); runner.stop();await next();assert.equal(dates.length,2);
 });
 
+test('scheduler backs off on repeated build failures and waits for the next day after five',async()=>{
+  const times=[];let next,clock=Date.parse('2026-05-10T10:00:00Z');
+  const db={async refreshDailyRanking(){throw new Error('synthetic build failure');},async getDailyRankingMedalists(){return [];}};
+  const runner=startDailyRankings(db,{now:()=>clock,setTimer(fn,ms){next=fn;times.push(ms);return 1;},clearTimer(){}});
+  assert.equal(times.at(-1),1);
+  await next();assert.equal(times.at(-1),60_000);
+  await next();assert.equal(times.at(-1),120_000);
+  await next();assert.equal(times.at(-1),240_000);
+  await next();assert.equal(times.at(-1),480_000);
+  await next();assert.equal(times.at(-1),50_400_000);
+  runner.stop();
+});
+
 test('a refresh crossing the scheduled boundary immediately catches up',async()=>{
   const times=[];let next,clock=Date.parse('2026-05-10T23:59:59Z');
   const db={async refreshDailyRanking(){clock+=2000;return true;},async getDailyRankingMedalists(){return [];}};
