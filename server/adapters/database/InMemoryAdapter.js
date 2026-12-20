@@ -59,6 +59,28 @@ function pageHubRecords(records, filters = {}) {
 	return { items: sorted.slice(offset, offset + limit), hasMore: sorted.length > offset + limit };
 }
 
+const designatedCustody = new WeakMap();
+
+function syncDesignatedCustody(resource, fields, previousOwner, owner, previousValues) {
+	const held = designatedCustody.get(resource) || new Map();
+	for (const field of fields) {
+		const key = resource[field];
+		if (!key || key !== previousValues[field]) {
+			held.delete(field);
+		} else if (Number(previousOwner) !== Number(owner)
+			&& /^attachments\/\d+\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(key)
+			&& key.split('/')[1] === String(previousOwner)) {
+			held.set(field, key);
+		}
+	}
+	if (held.size) designatedCustody.set(resource, held);
+	else designatedCustody.delete(resource);
+}
+
+function updateDmCustody(dm, previousOwner, previousImage) {
+	syncDesignatedCustody(dm, ['icon_data'], previousOwner, dm.host_id, { icon_data: previousImage });
+}
+
 class InMemoryAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
 	async findOperatorRewardBadges(query) {
@@ -2733,11 +2755,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.attachmentCleanup.check(fields);
 		const group = this.groups.get(String(groupId));
 		if (!group || group.deletedAt) return null;
+		const previousImages = { iconData: group.iconData, headerImage: group.headerImage };
 		if (fields.name !== undefined) group.name = String(fields.name);
 		if (fields.description !== undefined) group.description = String(fields.description);
 		if (fields.iconData !== undefined || fields.icon_data !== undefined) group.iconData = fields.iconData ?? fields.icon_data ?? null;
 		if (fields.headerImage !== undefined || fields.header_image !== undefined) group.headerImage = fields.headerImage ?? fields.header_image ?? null;
 		if (fields.visibility !== undefined) group.visibility = String(fields.visibility);
+		syncDesignatedCustody(group, ['iconData', 'headerImage'], group.ownerId, group.ownerId, previousImages);
 		group.updatedAt = new Date().toISOString();
 		return this._cloneGroup(group);
 	}
@@ -2759,7 +2783,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async transferGroupOwnership(groupId, newOwnerId) {
 		const group = this.groups.get(String(groupId));
 		if (!group || group.deletedAt) return null;
+		const previousOwner = group.ownerId;
 		group.ownerId = Number(newOwnerId);
+		syncDesignatedCustody(group, ['iconData', 'headerImage'], previousOwner, group.ownerId, group);
 		group.updatedAt = new Date().toISOString();
 		return this._cloneGroup(group);
 	}
@@ -4944,6 +4970,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			|| JSON.stringify(dm.accepted ?? dm.member) !== JSON.stringify(expectedState.accepted))) return null;
 
 		this.attachmentCleanup.check(updates);
+		const previousHost = dm.host_id;
+		const previousIcon = dm.icon_data;
 		const previous = updates.post !== undefined ? dm.post : null;
 		if (updates.title !== undefined) dm.title = updates.title;
 		if (updates.icon_data !== undefined) dm.icon_data = updates.icon_data == null ? null : String(updates.icon_data);
@@ -4959,6 +4987,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (updates.host_id !== undefined && updates.host_id !== null) {
 			dm.host_id = updates.host_id;
 		}
+		updateDmCustody(dm, previousHost, previousIcon);
 		if (updates.post !== undefined) dm.post = updates.post.slice();
 		if (updates.time !== undefined) dm.time = updates.time;
 
@@ -5131,6 +5160,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				return true;
 			}
 			dm.host_id = nextHost;
+			updateDmCustody(dm, userId, dm.icon_data);
 		}
 		dm.state_version = (dm.state_version ?? 0) + 1;
 		this._addGroupDmMemberIndexes(dm);
@@ -7522,6 +7552,32 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return [...keys];
 	}
 
+	async findDesignatedImageCustody(key) {
+		const hasKey = resource => [...(designatedCustody.get(resource)?.values() || [])].includes(key);
+		return {
+			groups: [...this.groups.values()].filter(group => !group.deletedAt && hasKey(group)).map(group => ({
+				id: group.id, ownerId: group.ownerId, visibility: group.visibility,
+			})),
+			groupDms: [...this.groupDms.values()].filter(hasKey).map(dm => ({
+				member: dm.member,
+				accepted: dm.accepted ?? dm.unread?._accepted ?? dm.member,
+				authorIds: [dm.host_id],
+			})),
+		};
+	}
+
+	async hasDesignatedImageCustody(keys) {
+		const keySet = new Set(keys);
+		const holds = resource => [...(designatedCustody.get(resource)?.values() || [])].some(key => keySet.has(key));
+		for (const group of this.groups.values()) {
+			if (!group.deletedAt && holds(group)) return true;
+		}
+		for (const dm of this.groupDms.values()) {
+			if (holds(dm)) return true;
+		}
+		return false;
+	}
+
 	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
 		const key = String(storageKey || '');
 		if (!key) return { posts: [], groupDms: [], groups: [] };
@@ -7606,7 +7662,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 			delete dm.unread?.[String(normalizedUserId)];
 			if (dm.member.length === 0) this.groupDms.delete(dmId);
 			else {
-				if (Number(dm.host_id) === normalizedUserId) dm.host_id = dm.member[0];
+				if (Number(dm.host_id) === normalizedUserId) {
+					dm.host_id = dm.member[0];
+					updateDmCustody(dm, normalizedUserId, dm.icon_data);
+				}
 				this._addGroupDmMemberIndexes(dm);
 			}
 		}

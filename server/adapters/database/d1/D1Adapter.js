@@ -1518,6 +1518,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async deleteAccount(userId) {
+		await this._assertDesignatedImageCustody();
 		const result = await this._write(`/users/${requireId(userId, 'userId')}/account/delete`);
 		return result === true || Boolean(result?.success);
 	}
@@ -1771,6 +1772,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async transferGroupOwnership(groupId, newOwnerId) {
+		await this._assertDesignatedImageCustody();
 		return normalizeGroup(await this._write(
 			`/groups/${this._groupPath(groupId)}/owner`,
 			{ newOwnerId: requireId(newOwnerId, 'newOwnerId') },
@@ -2310,6 +2312,28 @@ class D1Adapter extends DatabaseAdapter {
 		const postId = requireId(id, 'postId', 1);
 		const post = await this._read(`/posts/${postId}`);
 		return normalizePost(post);
+	}
+
+	async _assertDesignatedImageCustody() {
+		const result = await this._read('/designated-image-custody', { body: { keys: [] }, cacheSeconds: 0 });
+		if (result?.held !== false) throw new Error('D1 image custody unavailable');
+	}
+
+	async findDesignatedImageCustody(key) {
+		const result = await this._read('/designated-image-custody', { body: { key }, cacheSeconds: 0 });
+		if (!Array.isArray(result?.groups) || !Array.isArray(result?.groupDms)) throw new Error('D1 image custody unavailable');
+		return result;
+	}
+
+	async hasDesignatedImageCustody(keys) {
+		for (let start = 0; start < keys.length; start += 500) {
+			const result = await this._read('/designated-image-custody', {
+				body: { keys: keys.slice(start, start + 500) }, cacheSeconds: 0,
+			});
+			if (typeof result?.held !== 'boolean') throw new Error('D1 image custody unavailable');
+			if (result.held) return true;
+		}
+		return false;
 	}
 
 	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
@@ -3069,6 +3093,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async updateGroupDm(dmId, updates, expectedPost = undefined, expectedState = undefined, guardedHistory = false) {
+		if (updates.host_id !== undefined || updates.hostId !== undefined) await this._assertDesignatedImageCustody();
 		let dm;
 		try {
 			dm = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/${guardedHistory ? 'update-history-guarded' : 'update'}`, { ...updates, ...(expectedPost === undefined ? {} : { _expectedPost: expectedPost }), ...(expectedState ? { _expectedState: expectedState } : {}) });
@@ -3120,6 +3145,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async leaveGroupDm(dmId, userId, expectedState = undefined) {
+		if (!expectedState || Number(expectedState.host_id) === Number(userId)) await this._assertDesignatedImageCustody();
 		const result = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/leave`, {
 			userId: requireId(userId, 'userId'),
 			...(expectedState ? { expectedState } : {}),

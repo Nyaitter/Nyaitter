@@ -5901,6 +5901,45 @@ class PostgresAdapter extends DatabaseAdapter {
 		return post;
 	}
 
+	async findDesignatedImageCustody(key) {
+		const { rows } = await this.pool.query(
+			`SELECT 'group' AS kind, id::text, owner_id, visibility, NULL::int[] AS member, NULL::jsonb AS unread
+			 FROM groups WHERE deleted_at IS NULL AND (
+			   (icon_custody_key = $1 AND icon_data = $1) OR
+			   (header_custody_key = $1 AND header_image = $1)
+			 )
+			 UNION ALL
+			 SELECT 'dm', id::text, host_id, NULL::text, member, unread FROM group_dms
+			 WHERE icon_custody_key = $1 AND icon_data = $1`,
+			[key],
+		);
+		return {
+			groups: rows.filter(row => row.kind === 'group').map(row => ({
+				id: row.id, ownerId: row.owner_id, visibility: row.visibility,
+			})),
+			groupDms: rows.filter(row => row.kind === 'dm').map(row => ({
+				member: row.member,
+				accepted: Object.hasOwn(row.unread || {}, '_accepted') ? row.unread._accepted : row.member,
+				authorIds: [row.owner_id],
+			})),
+		};
+	}
+
+	async hasDesignatedImageCustody(keys) {
+		const { rows } = await this.pool.query(
+			`SELECT EXISTS (
+				SELECT FROM groups WHERE deleted_at IS NULL AND (
+					(icon_custody_key = ANY($1::text[]) AND icon_data = icon_custody_key) OR
+					(header_custody_key = ANY($1::text[]) AND header_image = header_custody_key)
+				)
+				UNION ALL
+				SELECT FROM group_dms WHERE icon_custody_key = ANY($1::text[]) AND icon_data = icon_custody_key
+			) AS held`,
+			[keys],
+		);
+		return rows[0]?.held === true;
+	}
+
 	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
 		const key = String(storageKey || '');
 		if (!key) return { posts: [], groupDms: [], groups: [] };

@@ -4541,6 +4541,47 @@ export default {
 				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
 			}
 
+			if (method === 'POST' && pathname === '/designated-image-custody') {
+				const { key, keys } = await request.json();
+				const validKey = value => typeof value === 'string' && /^attachments\/\d+\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+				if (Array.isArray(keys)) {
+					if (keys.length > 500 || !keys.every(validKey)) return badRequest('Invalid attachment keys');
+					const result = await db.prepare(`
+						WITH keys AS (SELECT value FROM json_each(?))
+						SELECT EXISTS(
+							SELECT 1 FROM groups WHERE deleted_at IS NULL AND (
+								(icon_custody_key IN (SELECT value FROM keys) AND icon_data = icon_custody_key) OR
+								(header_custody_key IN (SELECT value FROM keys) AND header_image = header_custody_key)
+							)
+							UNION ALL
+							SELECT 1 FROM group_dms WHERE icon_custody_key IN (SELECT value FROM keys) AND icon_data = icon_custody_key
+						) AS held
+					`).bind(JSON.stringify(keys)).first();
+					return json({ held: Number(result?.held) === 1 });
+				}
+				if (!validKey(key)) return badRequest('Invalid attachment key');
+				const { results } = await db.prepare(`
+					SELECT 'group' AS kind, id, owner_id, visibility, NULL AS member, NULL AS unread FROM groups
+					 WHERE deleted_at IS NULL AND ((icon_custody_key = ? AND icon_data = ?) OR (header_custody_key = ? AND header_image = ?))
+					UNION ALL
+					SELECT 'dm', id, host_id, NULL, member, unread FROM group_dms WHERE icon_custody_key = ? AND icon_data = ?
+				`).bind(key, key, key, key, key, key).all();
+				const rows = results || [];
+				return json({
+					groups: rows.filter(row => row.kind === 'group').map(row => ({
+						id: row.id, ownerId: row.owner_id, visibility: row.visibility,
+					})),
+					groupDms: rows.filter(row => row.kind === 'dm').map(row => {
+						const { member, unread } = normalizeGroupDmRow(row);
+						return {
+							member,
+							accepted: Object.hasOwn(unread || {}, '_accepted') ? unread._accepted : member,
+							authorIds: [row.owner_id],
+						};
+					}),
+				});
+			}
+
 			if (method === 'POST' && pathname === '/attachment-references') {
 				const { key, includePosts, includeDms, includeGroups } = await request.json();
 				if (typeof key !== 'string' || !/^attachments\/\d+\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(key)) {

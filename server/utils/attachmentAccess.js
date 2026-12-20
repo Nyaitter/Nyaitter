@@ -51,7 +51,15 @@ async function authorizeAttachmentAccess(db, fileId, principal) {
     // アイコン・ヘッダーは添付と保存先を共有するが、表示範囲は指定元に従う。
     const profile = Number.isSafeInteger(ownerId) ? await db.getUserById(ownerId, { fresh: true }) : null;
     if (profile && (profile.icon_data === fileId || profile.header_image === fileId)) return publicAccess;
+    const custody = typeof db.findDesignatedImageCustody === 'function'
+      ? await db.findDesignatedImageCustody(fileId)
+      : { groups: [], groupDms: [] };
     let groupAllowed = false;
+    for (const group of custody.groups) {
+      const access = await groupAssetAccess(db, group, Number(group.ownerId), viewer);
+      if (access.isPublic) return access;
+      groupAllowed ||= access.allowed;
+    }
     for (const group of postRefs.groups) {
       const access = await groupAssetAccess(db, group, ownerId, viewer);
       if (access.isPublic) return access;
@@ -63,11 +71,11 @@ async function authorizeAttachmentAccess(db, fileId, principal) {
     if (!canReadDm && !owner) return denied;
     const dmRefs = await db.findAttachmentReferences(fileId, { includePosts: false });
     if (!dmRefs || !Array.isArray(dmRefs.groupDms)) return denied;
-    if (owner && !postRefs.posts.length && !postRefs.groups.length && !dmRefs.groupDms.length) return privateAccess;
+    if (owner && !postRefs.posts.length && !postRefs.groups.length && !custody.groups.length && !dmRefs.groupDms.length && !custody.groupDms.length) return privateAccess;
     if (!canReadDm) return denied;
 
     const authorIds = new Set();
-    for (const dm of dmRefs.groupDms) {
+    for (const dm of [...custody.groupDms, ...dmRefs.groupDms]) {
       const accepted = dm.accepted ?? dm.unread?._accepted ?? dm.member;
       if (!includesUser(dm.member, viewerId) || !includesUser(accepted, viewerId)) continue;
       for (const author of dm.authorIds || []) {
