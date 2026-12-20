@@ -267,9 +267,12 @@ async function buildPostMetrics(db, viewablePosts, currentUserId) {
 	}
 	const reactions = currentUserId != null && typeof db.getViewerPostReactions === 'function'
 		? await db.getViewerPostReactions(viewablePosts.map((post) => Number(post.id)), currentUserId)
-		: new Map();
+		: null;
+	const reactionsById = Array.isArray(reactions)
+		? new Map(reactions.map((row) => [Number(row.post_id), row]))
+		: reactions instanceof Map ? reactions : null;
 	return viewablePosts.map((post) => {
-		const reaction = reactions instanceof Map ? reactions.get(Number(post.id)) : null;
+		const reaction = reactionsById?.get(Number(post.id));
 		return {
 			post_id: Number(post.id),
 			like_count: Number(post.like_count ?? post.likeCount) || 0,
