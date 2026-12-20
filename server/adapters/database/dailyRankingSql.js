@@ -28,14 +28,28 @@ function publicPost(p) {
 function snapshotSql(pg) {
   const day = parameter(pg,1), token = parameter(pg,2);
   // Eligible metadata only: no body, attachment, or user profile in the materialized set.
+  // Rank per metric, keeping only the top 10 and each user's best post.
+  const postRanked = metrics.posts.map(m =>
+    `SELECT 'posts' AS scope,'${m}' AS metric,id AS entity_id,user_id AS user_id,id AS post_id,score,pos
+      FROM (SELECT id,user_id,${m} AS score,
+        ROW_NUMBER() OVER (ORDER BY ${m} DESC,id) AS pos,
+        RANK() OVER (PARTITION BY user_id ORDER BY ${m} DESC,id) AS urank
+        FROM postscores${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}) x WHERE pos<=10 OR urank=1`
+  ).join(' UNION ALL ');
+  const userRanked = metrics.users.map(m =>
+    `SELECT 'users' AS scope,'${m}' AS metric,id AS entity_id,id AS user_id,
+        CAST(NULL AS INTEGER) AS post_id,${m} AS score,
+        ROW_NUMBER() OVER (ORDER BY ${m} DESC,id) AS pos FROM userscores${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}`
+  ).join(' UNION ALL ');
   return `WITH eligible AS MATERIALIZED (SELECT u.id FROM users u WHERE ${publicUser(pg,'u')}),
     candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,p.impression_raw_count,
       COALESCE(p.impression_view_count,0) AS reach,
       (CAST(COALESCE(p.impression_reaction_count,0) AS BIGINT) + COALESCE(p.impression_detail_count,0)) AS actions
       FROM posts p JOIN eligible e ON e.id=p.user_id WHERE ${publicPost('p')}),
+    candidate_ids AS MATERIALIZED (SELECT id FROM candidate),
     visible AS MATERIALIZED (SELECT c.* FROM candidate c
-      WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate r WHERE r.id=c.repost_to))
-        AND (c.reply_to IS NULL OR EXISTS(SELECT 1 FROM candidate r WHERE r.id=c.reply_to))),
+      WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.repost_to))
+        AND (c.reply_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.reply_to))),
     replies AS (SELECT reply_to, count(*) AS n FROM visible WHERE reply_to IS NOT NULL GROUP BY reply_to),
     followers AS (SELECT following_id, count(*) AS n FROM follows GROUP BY following_id),
     totals AS (SELECT user_id, count(CASE WHEN reply_to IS NULL THEN 1 END) AS posts,
@@ -50,15 +64,13 @@ function snapshotSql(pg) {
       ${engagementCents(pg,'v.reach+v.actions','1')} AS aneus,
       ${rateCents(pg,'v.actions','v.reach')} AS aneus_rate
       FROM visible v LEFT JOIN replies r ON r.reply_to=v.id),
-    scores AS (${Object.entries(metrics).flatMap(([scope, ms])=>ms.map(m=>
-      `SELECT '${scope}' AS scope,'${m}' AS metric,id AS entity_id,${scope==='users'?'id':'user_id'} AS user_id,
-        ${scope==='users'?'CAST(NULL AS INTEGER)':'id'} AS post_id,${m} AS score FROM ${scope==='users'?'userscores':'postscores'}${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}`
-    )).join(' UNION ALL ')}),
-    ranked AS (SELECT s.*,ROW_NUMBER() OVER (PARTITION BY scope,metric ORDER BY score DESC,entity_id) AS pos FROM scores s),
-    kept AS (SELECT r.*,MIN(pos) OVER (PARTITION BY scope,metric,user_id) AS best FROM ranked r)
+    postranked AS (${postRanked}),
+    userranked AS (${userRanked}),
+    kept AS (SELECT scope,metric,entity_id,user_id,post_id,score,pos FROM userranked
+      UNION ALL SELECT scope,metric,entity_id,user_id,post_id,score,pos FROM postranked)
     INSERT INTO daily_ranking_entries(day,scope,metric,rank,score,entity_id,user_id,post_id)
     SELECT ${day},scope,metric,pos,score,entity_id,user_id,post_id
-    FROM kept WHERE (scope='users' OR pos<=10 OR pos=best) AND EXISTS(SELECT 1 FROM daily_ranking_days WHERE day=${day} AND build_id=${token})`;
+    FROM kept WHERE EXISTS(SELECT 1 FROM daily_ranking_days WHERE day=${day} AND build_id=${token})`;
 }
 
 // Always recheck the current subject before exposing a cached ranking. No post or user text is snapshotted.

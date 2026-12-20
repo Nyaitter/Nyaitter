@@ -30,7 +30,7 @@ async function readBoard(db,scope,metric,viewer) {
 
 function startDailyRankings(db,{now=Date.now,setTimer=setTimeout,clearTimer=clearTimeout,initialDelay=0}={}) {
   const watchesSnapshots=typeof db.getDailyRankingVersion==='function';
-  let timer,stopped=false,active=false,builtDay=null,appliedVersion=null;
+  let timer,stopped=false,active=false,builtDay=null,appliedVersion=null,failures=0,failedDay=null;
   function schedule(ms) {
     if(stopped) return;
     timer=setTimer(tick,Math.max(1,ms)); timer.unref?.();
@@ -57,14 +57,21 @@ function startDailyRankings(db,{now=Date.now,setTimer=setTimeout,clearTimer=clea
         builtDay=day;
       }
       if(!stopped) await syncPodium();
+      failures=0; failedDay=null;
     } catch(err) {
       retry=true;
       console.warn('[daily-ranking] refresh:',err.code || err.name);
     } finally {
       active=false;
+      if(retry) {
+        if(failedDay!==day) { failures=0; failedDay=day; }
+        failures+=1;
+      }
       const t=now(),untilBoundary=dayOf(t)!==day ? 1 : DAY-t%DAY;
-      const next=watchesSnapshots ? Math.min(untilBoundary,retry?60_000:PODIUM_CHECK_MS)
-        : retry ? 60_000 : untilBoundary;
+      // Five failed builds in one day wait for the next day instead of retrying.
+      const retryMs=failures>=5 ? untilBoundary : Math.min(60_000*2**(failures-1),3_600_000);
+      const next=watchesSnapshots ? Math.min(untilBoundary,retry?retryMs:PODIUM_CHECK_MS)
+        : retry ? retryMs : untilBoundary;
       schedule(next);
     }
   }

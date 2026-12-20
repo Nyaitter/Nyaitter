@@ -13467,6 +13467,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			const inserted=await client.query('INSERT INTO daily_ranking_days(day,as_of,build_id) VALUES ($1,$2,$3) ON CONFLICT(day) DO NOTHING',[day,asOf,buildId]);
 			if (inserted.rowCount) {
 				await client.query("SET LOCAL statement_timeout TO '90s'");
+				await client.query('SET LOCAL enable_nestloop = off');
+				await client.query("SET LOCAL work_mem = '256MB'");
 				await client.query(ranking.snapshotSql(true),[day,buildId]);
 				await client.query('DELETE FROM daily_ranking_days WHERE day < $1',[cutoff]);
 			}
