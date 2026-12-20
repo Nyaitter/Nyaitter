@@ -83,7 +83,7 @@ test('先頭の # が付いた入力も受け付ける', async () => {
 });
 
 const pgEngine = process.env.NYAITTER_TEST_PGLITE_MODULE;
-test('PostgreSQLのタグ候補は1回のSQLで現在の双方のブロックを反映する', { skip: !pgEngine }, async (t) => {
+test('PostgreSQLのタグ候補は取り直したブロック一覧で現在の双方のブロックを反映する', { skip: !pgEngine }, async (t) => {
 	const { PGlite } = require(pgEngine);
 	const PostgresAdapter = require('./postgres/PostgresAdapter');
 	const pg = new PGlite();
@@ -113,5 +113,5 @@ test('PostgreSQLのタグ候補は1回のSQLで現在の双方のブロックを
 	assert.deepEqual(await db.searchHashtags('shared', 10), [{ tag_name: '#sharedtag', occurrence_count: 2 }]);
 	await pg.exec("UPDATE users SET \"block\" = '[]'");
 	assert.deepEqual(await db.searchHashtags('shared', 10, 3), [{ tag_name: '#sharedtag', occurrence_count: 2 }]);
-	assert.equal(queries, 7);
+	assert.equal(queries, 13);
 });

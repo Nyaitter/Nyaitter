@@ -61,7 +61,11 @@ function orderedSearchSql(options, dialect, profileVisibility = null) {
 	// Postgres has indexed display text. D1 may derive display text only when reading the post.
 	if (pg && (filters || options.phase === 'direct')) {
 		const directFilters = filters || { tokens: [{ type: 'text', value: options.query }] };
-		const predicates = buildPostSearchSql(directFilters, { values, alias: 'p' }).clauses;
+		// 直接の語だけを述語にする段は、小文字化済みの列だけで判定する
+		// position 形にする。演算子付きの検索は filters 側の従来形のまま。
+		const predicates = buildPostSearchSql(directFilters, {
+			values, alias: 'p', ...(filters ? {} : { textForm: 'position' }),
+		}).clauses;
 		if (predicates.length) {
 			const combined = predicates.map(x => '(' + x + ')').join(' AND ');
 			clauses.push(directFilters.tokens.some(t => t.type === 'text')
