@@ -402,6 +402,39 @@ test('142: ハッシュタグ検索はブロック関係のある著者の投稿
   } finally { server.close(); calls.dispose(); }
 });
 
+test('ハッシュタグ候補のゲストキャッシュは残し、ログイン中は現在の関係で検索する', async () => {
+  const db = new InMemoryAdapter();
+  const { users, tokens } = await makeUsers(db, ['tagAuthor', 'tagViewer']);
+  await db.createPost({ userId: users.tagAuthor.id, content: 'hello #tagcachecase' });
+  const searches = [];
+  const search = db.searchHashtags.bind(db);
+  db.searchHashtags = async (query, limit, viewerId) => {
+    searches.push(viewerId);
+    return search(query, limit, viewerId);
+  };
+  const { app, calls } = mountAll(db);
+  const { server, base } = await listen(app);
+  try {
+    const url = base + '/posts/hashtags/search?q=tagcache';
+    for (let i = 0; i < 2; i++) {
+      const guest = await fetch(url);
+      assert.equal(guest.status, 200);
+      assert.equal((await guest.json()).hashtags[0].tag_name, '#tagcachecase');
+    }
+    const headers = { authorization: `Bearer ${tokens.tagViewer}` };
+    const before = await fetch(url, { headers });
+    assert.equal((await before.json()).hashtags.length, 1);
+    assert.equal(before.headers.get('cache-control'), 'private, no-store');
+    assert.match(before.headers.get('vary'), /Cookie/i);
+    assert.match(before.headers.get('vary'), /Authorization/i);
+    await db.toggleBlock(users.tagAuthor.id, users.tagViewer.id);
+    assert.deepEqual((await (await fetch(url, { headers })).json()).hashtags, []);
+    await db.toggleBlock(users.tagAuthor.id, users.tagViewer.id);
+    assert.equal((await (await fetch(url, { headers })).json()).hashtags.length, 1);
+    assert.deepEqual(searches, [null, users.tagViewer.id, users.tagViewer.id, users.tagViewer.id]);
+  } finally { server.close(); calls.dispose(); }
+});
+
 test('143: ゲストの詳細閲覧の繰り返しは生の表示回数を水増ししない', async () => {
   const { flushRawImpressions } = require('../services/ImpressionService');
   const db = new InMemoryAdapter();

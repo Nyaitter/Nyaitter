@@ -121,9 +121,11 @@ function parseBulkPostIds(req, res) {
 const hashtagSearchCaches = new WeakMap();
 const HASHTAG_SEARCH_MAX_ENTRIES = 500;
 
-// ハッシュタグ検索はトレンドタグと同じ短時間キャッシュで包む。
-// 結果は閲覧者のブロック関係で変わるため、鍵に閲覧者を含める。
-function getCachedHashtagSearch(db, query, limit, viewerId) {
+// ゲスト向け候補だけをキャッシュする。ログイン中の候補は双方の
+// ブロック状態に依存するので、確定済みの関係を都度参照する。
+function getHashtagSearch(db, query, limit, viewerId) {
+	if (viewerId != null) return db.searchHashtags(query, limit, viewerId);
+
 	let cache = hashtagSearchCaches.get(db);
 	if (!cache) {
 		cache = new RefreshAheadCache({
@@ -133,8 +135,7 @@ function getCachedHashtagSearch(db, query, limit, viewerId) {
 		});
 		hashtagSearchCaches.set(db, cache);
 	}
-	const viewerKey = viewerId != null ? String(viewerId) : 'guest';
-	return cache.get(`hashtag-search:${viewerKey}:${limit}:${query}`, () => db.searchHashtags(query, limit, viewerId ?? null));
+	return cache.get(`${limit}:${query}`, () => db.searchHashtags(query, limit, null));
 }
 
 const trendingHashtagsCaches = new WeakMap();
@@ -1511,7 +1512,11 @@ router.get({
 	}
 
 	try {
-		const hashtags = await getCachedHashtagSearch(db, query, limit, req.user?.id ?? null);
+		const viewerId = req.user?.id ?? null;
+		res.vary('Cookie');
+		res.vary('Authorization');
+		if (viewerId != null) res.set('Cache-Control', 'private, no-store');
+		const hashtags = await getHashtagSearch(db, query, limit, viewerId);
 		res.json({ hashtags });
 	} catch (err) {
 		console.error('[posts] hashtags-search error:', err);

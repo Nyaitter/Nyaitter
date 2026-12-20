@@ -9691,11 +9691,15 @@ class PostgresAdapter extends DatabaseAdapter {
 		const viewer = Number(viewerId);
 		const hasViewer = Number.isInteger(viewer) && viewer > 0;
 		// ブロック関係のある著者の投稿は数えない。閲覧者が著者をブロック、
-		// 著者が閲覧者をブロック、どちらも対象。閲覧者側の判定は
-		// ブロック一覧を一度だけ取って ANY 形にする。
-		const viewerBlockIds = hasViewer ? await this._getViewerBlockIds(viewer) : null;
+		// 著者が閲覧者をブロック、どちらも対象。同一クエリーの現行行を
+		// 参照し、タイムライン候補用のキャッシュ済みブロック一覧は使わない。
+		const viewerJoin = hasViewer ? ' LEFT JOIN users viewer_user ON viewer_user.id = $3' : '';
 		const blockConditions = hasViewer ? `
-		   AND NOT (posts.user_id = ANY($3::int[]))
+		   AND NOT COALESCE(
+			 viewer_user."block" @> jsonb_build_array(posts.user_id)
+			 OR viewer_user."block" @> jsonb_build_array(posts.user_id::text),
+			 false
+		   )
 		   AND NOT EXISTS (
 			 SELECT 1 FROM users author_user
 			 WHERE author_user.id = posts.user_id
@@ -9703,25 +9707,25 @@ class PostgresAdapter extends DatabaseAdapter {
 				 OR author_user."block" @> $2::jsonb)
 		   )` : '';
 		const { rows } = await this.pool.query(
-			`SELECT user_id,
-				CASE WHEN view_content IS NOT NULL AND view_content <> ''
-				THEN view_content ELSE content END AS body,
-				(view_content IS NULL OR view_content = '') AS needs_extract
-			 FROM posts
-			 WHERE group_id IS NULL
-			   AND NOT COALESCE(lock, false)
-			   AND NOT COALESCE(mask, false)
-			   AND scheduled_at IS NULL
+			`SELECT posts.user_id,
+				CASE WHEN posts.view_content IS NOT NULL AND posts.view_content <> ''
+				THEN posts.view_content ELSE posts.content END AS body,
+				(posts.view_content IS NULL OR posts.view_content = '') AS needs_extract
+			 FROM posts${viewerJoin}
+			 WHERE posts.group_id IS NULL
+			   AND NOT COALESCE(posts.lock, false)
+			   AND NOT COALESCE(posts.mask, false)
+			   AND posts.scheduled_at IS NULL
 			   AND NOT EXISTS (
 				 SELECT 1 FROM users
 				 WHERE users.id = posts.user_id
 				   AND (COALESCE(users.shadow, false)
 					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
 			   )${blockConditions}
-			   AND created_at >= NOW() - INTERVAL '30 days'
-			 ORDER BY created_at DESC
+			   AND posts.created_at >= NOW() - INTERVAL '30 days'
+			 ORDER BY posts.created_at DESC
 			 LIMIT 2000`,
-			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds || []] : [],
+			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewer] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
