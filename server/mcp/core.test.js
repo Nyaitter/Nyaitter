@@ -42,7 +42,7 @@ async function fixture(t, env = {}, prefix = '/server') {
   posts.delete({ path: '/:id', summary: 'Remove test post', auth: 'required' }, requireAuth, (req, res) => {
     res.json({ removed: req.params.id });
   });
-  app.use(apiPath('/posts'), createAppScopeGuard('posts'), posts);
+  app.use(apiPath('/posts'), createAppScopeGuard('posts'), posts, require('../routes/posts'));
   app.use(apiPath('/users'), createAppScopeGuard('users'), require('../routes/users'));
   app.use(apiPath('/notifications'), createAppScopeGuard('notifications'), require('../routes/notifications'));
   app.use(apiPath('/auth'), require('../routes/auth'));
@@ -113,6 +113,36 @@ test('explicit group policies, confirmation, selector checks and return filterin
   assert.deepEqual((await call(client, 'read', search)).data, { q: 'ねこ & 空', limit: '3', items: [] });
   assert.equal((await call(client, 'read', { operation: 'posts_search', query: { q: 'abc', offset: 12001 } }, true)).status, 400);
   assert.equal((await call(client, 'read', { operation: 'posts_search', query: { unknown: 'abc' } }, true)).code, 'INVALID_INPUT');
+});
+
+test('MCP posts_page applies the authenticated reaction filters and pagination on the server', async t => {
+  const { connect, db, owner } = await fixture(t);
+  const author = await db.createUser({ name: 'Filtered post author' });
+  for (const id of [11,12,13,14]) {
+    await db.createPost({ id, userId: author.id, content: 'needle search',
+      createdAt: new Date(Date.UTC(2026, 1, id)).toISOString() });
+  }
+  for (const id of [11,12,13]) await db.toggleLike(owner.id, id);
+  for (const id of [11,13,14]) await db.toggleStar(owner.id, id);
+  const window = t.mock.method(db, 'orderedSearchWindow');
+  const client = await connect();
+  const query = { mode: 'search', q: 'needle', liked: true, bookmarked: true, order: 'oldest', limit: 1 };
+  const args = { operation: 'posts_page', query };
+  const first = (await call(client, 'read', args)).data;
+  assert.deepEqual(first.posts.map(p => Number(p.id)), [11]);
+  assert.ok(first.next_cursor);
+  const second = (await call(client, 'read', { ...args, query: { ...query, cursor: first.next_cursor } })).data;
+  assert.deepEqual(second.posts.map(p => Number(p.id)), [13]);
+  assert.ok(window.mock.callCount() > 0);
+  const ids = async extra => (await call(client, 'read', { ...args,
+    query: { ...query, limit: 10, ...extra } })).data.posts.map(p => Number(p.id));
+  assert.deepEqual(await ids({ liked: false, order: 'latest' }), [14,13,11]);
+  assert.deepEqual(await ids({ bookmarked: false }), [11,12,13]);
+  assert.deepEqual(await ids({ order: 'recommended' }), [13,11]);
+  assert.deepEqual(await call(client, 'read', { ...args, query: { liked: true, mode: 'timeline' } }, true),
+    { code: 'INVALID_INPUT', field: 'query.liked' });
+  assert.deepEqual(await call(client, 'read', { ...args, query: { ...query, bookmarked: 'true' } }, true),
+    { code: 'INVALID_INPUT', field: 'query.bookmarked' });
 });
 
 test('MCP profile search uses the existing filtered and paginated REST reads', async t => {

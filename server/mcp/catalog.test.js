@@ -135,6 +135,13 @@ test('representative tools describe the actual REST request shapes', () => {
     assert.ok(opById.get(id).query.some(f => f.name === 'cursor'), id);
     assert.ok(opById.get(id).query.some(f => f.name === 'before_id'), id);
   }
+  const page = opById.get('posts_page');
+  assert.deepEqual(page.queryFlags, ['liked', 'bookmarked']);
+  for (const name of page.queryFlags) {
+    const field = page.query.find(field => field.name === name);
+    assert.equal(field.type, 'boolean');
+    assert.equal(field.required, false);
+  }
   assert.equal(opById.get('groups_update').body.find(x => x.name === 'icon_data').nullable, true);
   assert.equal(opById.get('users_likes').path, '/users/:userId/likes');
   assert.equal(opById.get('users_stars').path, '/users/:userId/stars');
