@@ -303,6 +303,38 @@ function searchDepthBucket(depth) {
 	return 'l';
 }
 
+// 単純検索のキャッシュは limit に依らない深さで保持する。
+// canonicalRows は取得した順の行で、経路の上限 100 件に番兵 1 件を
+// 足した 102 行まで入る。要求ごとの limit で切り直して返すため、
+// has_more と next_cursor はここで作り直す。
+function sliceSimpleSearchResult(canonical, limit) {
+	const rows = canonical.rows.slice(0, limit);
+	const ids = rows.map((row) => Number(row.id));
+	const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
+	const hasMore = canonical.rows.length > limit;
+	const tiers = {};
+	let hasTiers = false;
+	for (const row of rows) {
+		if (Number.isInteger(row.tier)) {
+			tiers[Number(row.id)] = Number(row.tier);
+			hasTiers = true;
+		}
+	}
+	return {
+		ids,
+		has_more: hasMore,
+		// 続きがないときはカーソルを返さない。
+		next_cursor: hasMore && lastRow
+			? (encodePostCursor({
+				id: Number(lastRow.id),
+				created_at: lastRow.created_at,
+				...(hasTiers ? { position: Number(lastRow.tier) } : {}),
+			}) || ids[ids.length - 1])
+			: null,
+		...(hasTiers ? { tiers } : {}),
+	};
+}
+
 function parseJsonSafe(value, fallback = null) {
 	if (value === null || value === undefined) return fallback;
 	if (typeof value === 'object') return value;
@@ -7539,8 +7571,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		})();
 
 		// フォロー補完と親和性の2チャネルは閲覧者ごとに30秒保持する。
-		// 入力（フォロー先・キーワード・ジャンル・ブロック・候補上限）が
-		// 変われば署名が変わって引き直す。主窓と人気チャネルは従来どおり
+		// 入力（フォロー先・キーワード・ジャンル・ブロック）が
+		// 変われば署名が変わって引き直す。候補上限は署名に入れない。
+		// フォロー補完は上限の最大値300件で引き、使うときに要求ごとの
+		// followLimit で切る。主窓とマージ時の切り捨ては要求ごとの
+		// candidateLimit のまま変えない。主窓と人気チャネルは従来どおり
 		// 毎回引くため、新着の反映は主窓側で保たれる。
 		const channelsApplicable = validViewerId != null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0;
 		const channelFollowIds = channelsApplicable
@@ -7554,11 +7589,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			: [];
 		if (!this._channelRowsCache) this._channelRowsCache = new Map();
 		const channelSignature = channelsApplicable
-			? [candidateLimit, channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
+			? [channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
 			: null;
 		const cachedChannels = channelsApplicable ? this._channelRowsCache.get(validViewerId) : null;
 		const channelCacheHit = Boolean(cachedChannels && cachedChannels.expiresAt > now && cachedChannels.signature === channelSignature);
 		let channelFetchOk = true;
+		// 要求ごとのフォロー補完の上限。取得は常に最大値 300 件で行い、
+		// ここで切る。マージの後で切ると、121〜300 位のフォロー行が
+		// 主窓の古い行を押し出してしまう。
+		const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 
 		const followChannelTask = (async () => {
 			// 直近窓だけでは取りこぼす「フォロー中ユーザーの投稿」を補完チャネルとして合流する。
@@ -7566,8 +7605,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (channelCacheHit) return cachedChannels.followedRows;
 			const followIds = channelFollowIds;
 			if (followIds.length === 0) return [];
-			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
+				// 著者ごとに新しい順で引く。全体の上位に入る投稿は、
+				// その著者の上位にも必ず入るため、結果は変わらない。
 				const { rows } = await this.pool.query(
 					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
@@ -7575,13 +7615,24 @@ class PostgresAdapter extends DatabaseAdapter {
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
 					        COALESCE(p.reply_count, 0)::int AS reply_count,
 					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					 FROM posts p
-					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
-					   AND p.user_id = ANY($1::int[])
-					   AND p.created_at > NOW() - INTERVAL '30 days'
+					 FROM unnest($1::int[]) AS f(user_id)
+					 JOIN LATERAL (
+					   SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					          COALESCE(p.like_count, 0)::int AS like_count,
+					          COALESCE(p.star_count, 0)::int AS star_count,
+					          COALESCE(p.repost_count, 0)::int AS repost_count,
+					          COALESCE(p.reply_count, 0)::int AS reply_count,
+					          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					   FROM posts p
+					   WHERE p.group_id IS NULL AND p.reply_to IS NULL
+					     AND p.user_id = f.user_id
+					     AND p.created_at > NOW() - INTERVAL '30 days'
+					   ORDER BY p.created_at DESC, p.id DESC
+					   LIMIT $2
+					 ) p ON true
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $2`,
-					[followIds, followLimit],
+					[followIds, 300],
 				);
 				return rows;
 			} catch (_) {
@@ -7727,9 +7778,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
 		if (followedRows.length > 0) {
+			// 取得は 300 件固定のため、使う分だけ先に切ってから合流する。
+			const effectiveFollowedRows = followedRows.slice(0, followLimit);
 			const merged = new Map();
 			for (const row of candidateRows) merged.set(Number(row.id), row);
-			for (const row of followedRows) {
+			for (const row of effectiveFollowedRows) {
 				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
 			}
 			candidateRows = [...merged.values()]
@@ -8987,35 +9040,38 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
 	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
 	// 一致件数が多い語は索引の候補を全件確認するため、同じ条件の結果を
-	// 30秒だけ保持して繰り返しの検索で引き直さない。
+	// 30秒だけ保持して繰り返しの検索で引き直さない。鍵に limit は入れず、
+	// 未キャッシュ時は経路の上限 100 件に番兵 1 件を足した深さで引き、
+	// 要求ごとの limit で切り直す。offset・beforeId・カーソル・段・
+	// 閲覧者は鍵に残す。
 	async _searchSimplePostIds(q, options) {
 		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
 		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId } = options;
 		const key = [
-			q, normalizedLimit, normalizedOffset, normalizedBeforeId ?? '',
+			q, normalizedOffset, normalizedBeforeId ?? '',
 			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
 			cursorTier ?? '',
 			viewerId ?? '',
 		].join('\n');
 		const cached = this._simpleSearchCache.get(key);
 		if (cached && cached.expiresAt > Date.now()) {
-			return {
-				...cached.result,
-				ids: [...cached.result.ids],
-				...(cached.result.tiers ? { tiers: { ...cached.result.tiers } } : {}),
-			};
+			return sliceSimpleSearchResult(cached.result, normalizedLimit);
 		}
-		const result = await this._searchSimplePostIdsUncached(q, options);
+		const result = await this._searchSimplePostIdsUncached(q, {
+			...options,
+			normalizedLimit: 101,
+			requestedLimit: normalizedLimit,
+		});
 		if (this._simpleSearchCache.size >= 512) this._simpleSearchCache.clear();
 		this._simpleSearchCache.set(key, { result, expiresAt: Date.now() + 30000 });
-		return {
-			...result,
-			ids: [...result.ids],
-			...(result.tiers ? { tiers: { ...result.tiers } } : {}),
-		};
+		return sliceSimpleSearchResult(result, normalizedLimit);
 	}
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, requestedLimit }) {
+		// normalizedLimit は常に canonical な深さ 101。要求された limit は
+		// requestedLimit に残し、プラン選択の深さ区分と競走の予算だけに使う。
+		// 取得する行数・切り捨ては canonical な深さで行う。
+		const planDepth = normalizedOffset + (requestedLimit ?? normalizedLimit);
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
@@ -9086,20 +9142,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				orderedValues,
 				candidate,
-				`simple\n${q}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`,
-				normalizedOffset + normalizedLimit,
+				`simple\n${q}\n${searchDepthBucket(planDepth)}`,
+				planDepth,
 			);
-			const hasMore = rows.length > normalizedLimit;
-			const slice = rows.slice(0, normalizedLimit);
-			const ids = slice.map((r) => Number(r.id));
-			const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-			return {
-				ids,
-				has_more: hasMore,
-				next_cursor: hasMore && lastRow
-					? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
-					: null,
-			};
+			return { rows: rows.map((r) => ({ id: Number(r.id), created_at: r.created_at })) };
 		}
 
 		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
@@ -9115,6 +9161,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				: 'FALSE';
 		};
 		const want = normalizedLimit + 1;
+		// プラン選択の深さは要求された limit から決める。段ごとの取得は
+		// canonical な深さで行うため、段1の深さも段0と同じ要求値を使う。
+		const planWant = (requestedLimit ?? normalizedLimit) + 1;
+		const planNeed = decodedCursor || normalizedBeforeId != null
+			? planWant
+			: normalizedOffset + planWant;
 		const fetchTier = async (tier, need, applyCursorDate) => {
 			if (need <= 0) return [];
 			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
@@ -9188,8 +9240,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				orderedValues,
 				candidate,
-				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(need)}`,
-				need,
+				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,
+				planNeed,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};
@@ -9221,20 +9273,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			combined = combined.slice(normalizedOffset, normalizedOffset + want);
 		}
-		const hasMore = combined.length > normalizedLimit;
-		const slice = combined.slice(0, normalizedLimit);
-		const ids = slice.map((r) => Number(r.id));
-		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-		const tiers = {};
-		for (const row of slice) tiers[Number(row.id)] = Number(row.tier);
-		return {
-			ids,
-			tiers,
-			has_more: hasMore,
-			next_cursor: hasMore && lastRow
-				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at, position: Number(lastRow.tier) }) || ids[ids.length - 1])
-				: null,
-		};
+		// canonical な深さで引いた行をそのまま返す。呼び出し側が
+		// 要求ごとの limit で切り直し、has_more・next_cursor・tiers を作る。
+		return { rows: combined };
 	}
 
 	async searchPosts(query, limit = 20) {
@@ -9752,15 +9793,18 @@ class PostgresAdapter extends DatabaseAdapter {
 		const viewer = Number(viewerId);
 		const hasViewer = Number.isInteger(viewer) && viewer > 0;
 		// ブロック関係のある著者の投稿は数えない。閲覧者が著者をブロック、
-		// 著者が閲覧者をブロック、どちらも対象。同一クエリーの現行行を
-		// 参照し、タイムライン候補用のキャッシュ済みブロック一覧は使わない。
-		const viewerJoin = hasViewer ? ' LEFT JOIN users viewer_user ON viewer_user.id = $3' : '';
+		// 著者が閲覧者をブロック、どちらも対象。閲覧者側のブロック一覧は
+		// このリクエストで1回だけ取り直し、ANY 形で判定する。キャッシュ済み
+		// の一覧は使わないため、ブロック直後の候補にも反映される。
+		// 著者側の判定は行数が少ないため従来の形のままにする。
+		const viewerBlockIds = hasViewer
+			? await this.pool.query('SELECT block FROM users WHERE id = $1 LIMIT 1', [viewer])
+				.then(({ rows }) => (Array.isArray(rows[0]?.block) ? rows[0].block : [])
+					.map(Number).filter(Number.isInteger))
+				.catch(() => [])
+			: [];
 		const blockConditions = hasViewer ? `
-		   AND NOT COALESCE(
-			 viewer_user."block" @> jsonb_build_array(posts.user_id)
-			 OR viewer_user."block" @> jsonb_build_array(posts.user_id::text),
-			 false
-		   )
+		   AND NOT (posts.user_id = ANY($3::int[]))
 		   AND NOT EXISTS (
 			 SELECT 1 FROM users author_user
 			 WHERE author_user.id = posts.user_id
@@ -9772,7 +9816,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				CASE WHEN posts.view_content IS NOT NULL AND posts.view_content <> ''
 				THEN posts.view_content ELSE posts.content END AS body,
 				(posts.view_content IS NULL OR posts.view_content = '') AS needs_extract
-			 FROM posts${viewerJoin}
+			 FROM posts
 			 WHERE posts.group_id IS NULL
 			   AND NOT COALESCE(posts.lock, false)
 			   AND NOT COALESCE(posts.mask, false)
@@ -9786,7 +9830,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			   AND posts.created_at >= NOW() - INTERVAL '30 days'
 			 ORDER BY posts.created_at DESC
 			 LIMIT 2000`,
-			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewer] : [],
+			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
