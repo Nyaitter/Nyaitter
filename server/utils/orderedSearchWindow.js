@@ -23,23 +23,35 @@ function classifySearchWindow(rows, options, related = []) {
 	const selected = rows.slice(0, options.limit);
 	return {
 		points: selected.map(row => ({
-			id: Number(row.id), at: row.search_at ?? row.createdAt ?? row.created_at,
+			id: Number(row.id),
+			at: options.profileReaction ? row.search_at : (row.search_at ?? row.createdAt ?? row.created_at),
 			match: matchRow(row, options, related),
 		})),
 		more: rows.length > selected.length,
 	};
 }
 
-function orderedSearchSql(options, dialect) {
+function orderedSearchSql(options, dialect, profileVisibility = null) {
 	const pg = dialect === 'postgres';
-	const { after, beforeId, sinceId, viewerId, liked, bookmarked, oldest, filters } = options;
+	const { after, beforeId, sinceId, viewerId, liked, bookmarked, oldest, filters, profileReaction } = options;
 	const values = [];
 	const bind = v => { values.push(v); return pg ? '$' + values.length : '?'; };
-	const clauses = ['p.group_id IS NULL'];
-	const t = pg ? 'p.created_at' : 'julianday(p.created_at)';
+	const profileTable = profileReaction ? reactionTable(profileReaction) : null;
+	const clauses = profileTable ? ['r.user_id = ' + bind(profileReaction.ownerId)] : ['p.group_id IS NULL'];
+	const source = profileTable ? `${profileTable} r JOIN posts p ON p.id = r.post_id` : 'posts p';
+	const relationTime = profileTable ? 'r.created_at' : 'p.created_at';
+	const rowId = profileTable ? 'r.post_id' : 'p.id';
+	const t = pg ? relationTime : `julianday(${relationTime})`;
 	if (after) {
-		const key = bind(after.at);
-		clauses.push(`(${t}, p.id) ${oldest ? '>' : '<'} (${pg ? key : 'julianday(' + key + ')'}, ${bind(after.id)})`);
+		if (profileTable && after.at == null) {
+			// Match each backend's existing DESC ordering of legacy undated reactions.
+			const remainingNulls = `(${t} IS NULL AND ${rowId} < ${bind(after.id)})`;
+			clauses.push(pg ? `(${remainingNulls} OR ${t} IS NOT NULL)` : remainingNulls);
+		} else {
+			const key = bind(after.at);
+			const remainder = `(${t}, ${rowId}) ${oldest ? '>' : '<'} (${pg ? key : 'julianday(' + key + ')'}, ${bind(after.id)})`;
+			clauses.push(profileTable && !pg ? `(${remainder} OR ${t} IS NULL)` : remainder);
+		}
 	}
 	if (beforeId) clauses.push('p.id < ' + bind(beforeId));
 	if (sinceId) clauses.push('p.id > ' + bind(sinceId));
@@ -49,20 +61,36 @@ function orderedSearchSql(options, dialect) {
 	// Postgres has indexed display text. D1 may derive display text only when reading the post.
 	if (pg && (filters || options.phase === 'direct')) {
 		const directFilters = filters || { tokens: [{ type: 'text', value: options.query }] };
-		const predicates = buildPostSearchSql(directFilters, { values, alias: 'p' }).clauses;
+		// 直接の語だけを述語にする段は、小文字化済みの列だけで判定する
+		// position 形にする。演算子付きの検索は filters 側の従来形のまま。
+		const predicates = buildPostSearchSql(directFilters, {
+			values, alias: 'p', ...(filters ? {} : { textForm: 'position' }),
+		}).clauses;
 		if (predicates.length) {
 			const combined = predicates.map(x => '(' + x + ')').join(' AND ');
 			clauses.push(directFilters.tokens.some(t => t.type === 'text')
 				? "(NULLIF(p.view_content, '') IS NULL OR (" + combined + '))' : combined);
 		}
 	}
+	if (profileTable && profileVisibility) {
+		const viewerClause = profileVisibility(values);
+		if (viewerClause) clauses.push(viewerClause);
+	}
 	const dir = oldest ? 'ASC' : 'DESC';
-	const select = 'p.id, p.created_at' + (pg ? ', p.created_at::text AS search_at' : '')
+	const select = 'p.id, p.created_at' + (pg ? `, ${relationTime}::text AS search_at`
+		: profileTable ? ', CASE WHEN julianday(r.created_at) IS NOT NULL THEN r.created_at END AS search_at' : '')
 		+ (options.query ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
 		+ (filters ? ', p.user_id, p.attachments, p.reply_to, p.repost_to' : '');
 	const limit = Math.min(MAX_WINDOW, Math.max(1, Math.trunc(options.limit) || 1));
-	return { sql: `SELECT ${select} FROM posts p WHERE ${clauses.join(' AND ')}
-		ORDER BY ${t} ${dir}, p.id ${dir} LIMIT ${bind(limit + 1)}`, values };
+	return { sql: `SELECT ${select} FROM ${source} WHERE ${clauses.join(' AND ')}
+		ORDER BY ${t} ${dir}, ${rowId} ${dir} LIMIT ${bind(limit + 1)}`, values };
 }
 
-module.exports = { MAX_WINDOW, classifySearchWindow, orderedSearchSql };
+function reactionTable({ ownerId, section }) {
+	if (!Number.isSafeInteger(ownerId) || ownerId < 0 || !['likes', 'stars'].includes(section)) {
+		throw new TypeError('Invalid profile reaction search scope');
+	}
+	return section;
+}
+
+module.exports = { MAX_WINDOW, classifySearchWindow, orderedSearchSql, reactionTable };

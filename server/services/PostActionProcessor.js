@@ -795,10 +795,10 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   await syncParentPostMetrics(context, postToDelete);
 }
 
-async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl }) {
+async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl, editRequestId }) {
   const post = await context.db.getPostById(postId);
-  if (!post) throw new Error('Post not found');
-  if (post.userId !== userId) throw new Error('You can only edit your own posts');
+  if (!post) throw Object.assign(new Error('Post not found'), { statusCode: 404 });
+  if (post.userId !== userId) throw Object.assign(new Error('You can only edit your own posts'), { statusCode: 403 });
 
   const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 
@@ -911,12 +911,17 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   let updated;
   try {
     updated = await context.db.updatePost(postId, updatePayload);
+    if (!updated) throw Object.assign(new Error('Post not found'), { statusCode: 404 });
   } catch (error) {
     await postService.deleteUploadedKeys(uploadedAttachmentKeys);
     throw error;
   }
   if (keywordsDeferred) enqueueKeywordBackfill(context, postId);
-  await require('./ReputationService').syncPostTrust(context.db,postId);
+  try {
+    await require('./ReputationService').syncPostTrust(context.db, postId);
+  } catch (error) {
+    console.warn('[post-actions] edit trust sync failed:', error.message);
+  }
   invalidateImmutablePostCache(postId);
 
   // 返信制限変更時スレッド全体に伝播、条件外の返信を削除
@@ -974,20 +979,20 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     }
   }
 
-  const moderatedPost = updated || post;
-  timelineCacheManager.updatePost(moderatedPost);
+  timelineCacheManager.updatePost(updated);
   try {
     await context.realtime?.revalidatePostSubscriptions?.(postId, context.db);
   } catch (error) {
     console.warn('[post-actions] post subscription revalidation failed:', error.message);
   }
   try {
-    context.realtime?.publishPostUpdated?.(postId);
+    if (editRequestId) context.realtime?.publishPostUpdated?.(postId, { userId, editRequestId });
+    else context.realtime?.publishPostUpdated?.(postId);
   } catch (error) {
     console.warn('[post-actions] post update realtime delivery failed:', error.message);
   }
-  enqueueGeminiModeration(context, moderatedPost);
-  return moderatedPost;
+  enqueueGeminiModeration(context, updated);
+  return updated;
 }
 
 /**

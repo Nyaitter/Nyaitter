@@ -94,7 +94,7 @@ const {
     generateStageHtml,
 } = require('./services/OgpService');
 const { getPublicGroup, getPublicStage } = require('./services/EmbedService');
-const { getGuestCallSession } = require('./services/GuestCallSessionService');
+const { getGuestCallSession, guestClientBanKey } = require('./services/GuestCallSessionService');
 
 let embeddedMailServer = null;
 
@@ -431,7 +431,8 @@ async function handleRealtimeUpgrade(request, socket, head) {
         const guestToken = String(request.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('nyaitter_stage_guest='))?.slice('nyaitter_stage_guest='.length);
         const guest = getGuestCallSession(guestToken);
         if (!guest) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
-        principal = { id: guest.guestId, guestStageId: guest.stageId, guest: true };
+        principal = { id: guest.guestId, guestStageId: guest.stageId, guest: true,
+            guestBanKey: guest.clientKey ? guestClientBanKey(guest.stageId, guest.clientKey) : null };
     }
     if (principal.frozen) {
         return rejectRealtimeUpgrade(socket, 403, 'Account frozen');
@@ -685,7 +686,7 @@ realtimeServer.on('connection', (webSocket, _request, principal) => {
                     }
                 }
                 if (voiceAllowed) {
-                    await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null);
+                    await calls.handle(webSocket, principal.guest ? userId : Number(userId), message, principal.guestStageId || null, principal.guestBanKey || null);
                 }
                 if (!principal.guest && webSocket.readyState === 1) {
                     await handleRealtimeSubscriptionMessage(webSocket, userId, message, principal);
@@ -1191,6 +1192,7 @@ let operatorControl = null;
 let moderationScheduler = null;
 let pollExpirationScheduler = null;
 let connectInstanceSweeper = null;
+let dailyRankings = null;
 let retentionSweeper = null;
 let idleIdReclamation = null;
 let postArchiveSweeper = null;
@@ -1281,6 +1283,7 @@ async function startServer() {
         ttlMs: config.limits?.connectEmptyInstanceTtlMs ?? 60 * 60 * 1000,
         intervalMs: config.limits?.connectSweepIntervalMs ?? 60 * 1000,
     });
+    dailyRankings = require('./services/DailyRankings').startDailyRankings(dbAdapter);
     retentionSweeper = startRetentionSweeper(dbAdapter, { initialDelayMs: 5 * 60 * 1000 });
     if (config.idleIdReclamation?.enabled) {
         idleIdReclamation = startIdleIdReclamation(dbAdapter, {
@@ -1433,6 +1436,7 @@ async function shutdown(signal) {
         scheduledPostPublisher?.stop();
         scheduledPostPublisher = null;
         dbAdapter.attachmentCleanup?.stop();
+        dailyRankings?.stop();
         retentionSweeper?.stop();
         retentionSweeper = null;
         idleIdReclamation?.stop();

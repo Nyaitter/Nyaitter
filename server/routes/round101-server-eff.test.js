@@ -327,14 +327,14 @@ test('159: profile モードのページは予約投稿を除いて最初のペ�
 	assert.equal(counts.getProfilePostIds, 1);
 });
 
-test('152: ハッシュタグ検索は2回目をキャッシュから返す', async (t) => {
+test('152: ゲストのハッシュタグ検索は2回目をキャッシュから返す', async (t) => {
 	const db = new InMemoryAdapter();
 	const counts = countCalls(db, ['searchHashtags']);
-	const fx = await buildFixture(db);
+	await buildFixture(db);
 	const { server, base } = await listen(mount(db));
 	t.after(() => server.close());
-	const r1 = await call(base, 'GET', '/posts/hashtags/search?q=%23zzhash101&limit=10', fx.token);
-	const r2 = await call(base, 'GET', '/posts/hashtags/search?q=%23zzhash101&limit=10', fx.token);
+	const r1 = await call(base, 'GET', '/posts/hashtags/search?q=%23zzhash101&limit=10');
+	const r2 = await call(base, 'GET', '/posts/hashtags/search?q=%23zzhash101&limit=10');
 	assert.equal(r1.status, 200);
 	assert.equal(r2.status, 200);
 	assert.deepEqual(r1.body, r2.body);

@@ -264,6 +264,32 @@ test('149: metrics は hydrate と同じ可視性コンテキストの使い回�
 	assert.equal(counts.getViewerRelationshipSnapshot, 1);
 });
 
+test('inline metrics keep each viewer’s own current like and bookmark in one batch', async (t) => {
+	const db = new InMemoryAdapter();
+	const { users, tokens } = await makeUsers(db, ['viewer', 'other', 'author']);
+	const like = await db.createPost({ userId: users.author.id, content: 'liked' });
+	const star = await db.createPost({ userId: users.author.id, content: 'bookmarked' });
+	const { server, base } = await listen(mount(db));
+	t.after(() => server.close());
+
+	assert.equal((await call(base, 'POST', `/posts/${like.id}/like`, tokens.viewer)).body.liked, true);
+	assert.equal((await call(base, 'POST', `/posts/${star.id}/star`, tokens.viewer)).body.starred, true);
+	const counts = countCalls(db, ['getViewerPostReactions', 'getPostMetricsBatch']);
+	async function metrics(token) {
+		const response = await call(base, 'POST', '/posts/metrics', token, { post_ids: [star.id, like.id] });
+		assert.equal(response.status, 200);
+		return response.body.metrics.map((row) => [
+			row.post_id, row.liked_by_me, row.starred_by_me, row.like_count, row.star_count,
+		]);
+	}
+	assert.deepEqual(await metrics(tokens.viewer), [[star.id, false, true, 0, 1], [like.id, true, false, 1, 0]]);
+	assert.deepEqual(await metrics(tokens.other), [[star.id, false, false, 0, 1], [like.id, false, false, 1, 0]]);
+	assert.equal((await call(base, 'POST', `/posts/${like.id}/like`, tokens.viewer)).body.liked, false);
+	assert.equal((await call(base, 'POST', `/posts/${star.id}/star`, tokens.viewer)).body.starred, false);
+	assert.deepEqual(await metrics(tokens.viewer), [[star.id, false, false, 0, 0], [like.id, false, false, 0, 0]]);
+	assert.deepEqual(counts, { getViewerPostReactions: 3, getPostMetricsBatch: 0 });
+});
+
 test('145: おすすめはページごとに候補取得が1回ずつで、2ページ目も初回と同じ形で返る', async (t) => {
 	const db = new InMemoryAdapter();
 	const counts = countCalls(db, ['getRecommendedPostIds']);

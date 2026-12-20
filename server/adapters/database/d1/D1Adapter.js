@@ -1518,6 +1518,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async deleteAccount(userId) {
+		await this._assertDesignatedImageCustody();
 		const result = await this._write(`/users/${requireId(userId, 'userId')}/account/delete`);
 		return result === true || Boolean(result?.success);
 	}
@@ -1672,7 +1673,9 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
-	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor, terms = [] }) {
+		// The current worker ignores q. Never substitute an unfiltered page.
+		if (terms.length) throw Object.assign(new Error('Relationship search unavailable on D1'), { statusCode: 503 });
 		const raw = await this._read(this._query(`/users/${requireId(userId, 'userId')}/${section}`, {
 			limit: this._limit(limit, 100, 500),
 			offset: this._offset(offset),
@@ -1769,6 +1772,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async transferGroupOwnership(groupId, newOwnerId) {
+		await this._assertDesignatedImageCustody();
 		return normalizeGroup(await this._write(
 			`/groups/${this._groupPath(groupId)}/owner`,
 			{ newOwnerId: requireId(newOwnerId, 'newOwnerId') },
@@ -2310,6 +2314,28 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizePost(post);
 	}
 
+	async _assertDesignatedImageCustody() {
+		const result = await this._read('/designated-image-custody', { body: { keys: [] }, cacheSeconds: 0 });
+		if (result?.held !== false) throw new Error('D1 image custody unavailable');
+	}
+
+	async findDesignatedImageCustody(key) {
+		const result = await this._read('/designated-image-custody', { body: { key }, cacheSeconds: 0 });
+		if (!Array.isArray(result?.groups) || !Array.isArray(result?.groupDms)) throw new Error('D1 image custody unavailable');
+		return result;
+	}
+
+	async hasDesignatedImageCustody(keys) {
+		for (let start = 0; start < keys.length; start += 500) {
+			const result = await this._read('/designated-image-custody', {
+				body: { keys: keys.slice(start, start + 500) }, cacheSeconds: 0,
+			});
+			if (typeof result?.held !== 'boolean') throw new Error('D1 image custody unavailable');
+			if (result.held) return true;
+		}
+		return false;
+	}
+
 	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
 		const result = await this._read('/attachment-references', {
 			body: { key: storageKey, includePosts, includeDms, includeGroups }, cacheSeconds: 0,
@@ -2768,7 +2794,9 @@ class D1Adapter extends DatabaseAdapter {
 	async orderedSearchWindow(options) {
 		let window;
 		try {
-			window = await this._read('/posts/search/window', { body: options, cacheSeconds: 0 });
+			// A worker too old to understand this scope must fail closed, not run global search.
+			const path = options.profileReaction ? '/posts/search/profile-reactions/window' : '/posts/search/window';
+			window = await this._read(path, { body: options, cacheSeconds: 0 });
 		} catch (error) {
 			if (error.status !== 404) throw error;
 		}
@@ -3065,6 +3093,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async updateGroupDm(dmId, updates, expectedPost = undefined, expectedState = undefined, guardedHistory = false) {
+		if (updates.host_id !== undefined || updates.hostId !== undefined) await this._assertDesignatedImageCustody();
 		let dm;
 		try {
 			dm = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/${guardedHistory ? 'update-history-guarded' : 'update'}`, { ...updates, ...(expectedPost === undefined ? {} : { _expectedPost: expectedPost }), ...(expectedState ? { _expectedState: expectedState } : {}) });
@@ -3116,6 +3145,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async leaveGroupDm(dmId, userId, expectedState = undefined) {
+		if (!expectedState || Number(expectedState.host_id) === Number(userId)) await this._assertDesignatedImageCustody();
 		const result = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/leave`, {
 			userId: requireId(userId, 'userId'),
 			...(expectedState ? { expectedState } : {}),
@@ -3523,6 +3553,14 @@ class D1Adapter extends DatabaseAdapter {
 		});
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
+
+	async refreshDailyRanking(day,asOf,cutoff) {
+		await this._write('/daily-ranking/refresh',{day,asOf,cutoff}); return true;
+	}
+	async readDailyRanking(scope,metric,id) {
+		return this._read(this._query('/daily-ranking/board',{scope,metric,id}),{cacheSeconds:0});
+	}
+	async getDailyRankingMedalists() { return this._read('/daily-ranking/podium',{cacheSeconds:0}); }
 
 	async getRanking(type, limit = 50) {
 		const list = await this._read(this._query(`/ranking/${encodeURIComponent(String(type))}`, {

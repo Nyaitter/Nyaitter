@@ -42,7 +42,8 @@ async function fixture(t, env = {}, prefix = '/server') {
   posts.delete({ path: '/:id', summary: 'Remove test post', auth: 'required' }, requireAuth, (req, res) => {
     res.json({ removed: req.params.id });
   });
-  app.use(apiPath('/posts'), createAppScopeGuard('posts'), posts);
+  app.use(apiPath('/posts'), createAppScopeGuard('posts'), posts, require('../routes/posts'));
+  app.use(apiPath('/users'), createAppScopeGuard('users'), require('../routes/users'));
   app.use(apiPath('/notifications'), createAppScopeGuard('notifications'), require('../routes/notifications'));
   app.use(apiPath('/auth'), require('../routes/auth'));
   app.use(prefix || '/', require('../routes/status'));
@@ -112,6 +113,81 @@ test('explicit group policies, confirmation, selector checks and return filterin
   assert.deepEqual((await call(client, 'read', search)).data, { q: 'ねこ & 空', limit: '3', items: [] });
   assert.equal((await call(client, 'read', { operation: 'posts_search', query: { q: 'abc', offset: 12001 } }, true)).status, 400);
   assert.equal((await call(client, 'read', { operation: 'posts_search', query: { unknown: 'abc' } }, true)).code, 'INVALID_INPUT');
+});
+
+test('MCP posts_page applies the authenticated reaction filters and pagination on the server', async t => {
+  const { connect, db, owner } = await fixture(t);
+  const author = await db.createUser({ name: 'Filtered post author' });
+  for (const id of [11,12,13,14]) {
+    await db.createPost({ id, userId: author.id, content: 'needle search',
+      createdAt: new Date(Date.UTC(2026, 1, id)).toISOString() });
+  }
+  for (const id of [11,12,13]) await db.toggleLike(owner.id, id);
+  for (const id of [11,13,14]) await db.toggleStar(owner.id, id);
+  const window = t.mock.method(db, 'orderedSearchWindow');
+  const client = await connect();
+  const query = { mode: 'search', q: 'needle', liked: true, bookmarked: true, order: 'oldest', limit: 1 };
+  const args = { operation: 'posts_page', query };
+  const first = (await call(client, 'read', args)).data;
+  assert.deepEqual(first.posts.map(p => Number(p.id)), [11]);
+  assert.ok(first.next_cursor);
+  const second = (await call(client, 'read', { ...args, query: { ...query, cursor: first.next_cursor } })).data;
+  assert.deepEqual(second.posts.map(p => Number(p.id)), [13]);
+  assert.ok(window.mock.callCount() > 0);
+  const ids = async extra => (await call(client, 'read', { ...args,
+    query: { ...query, limit: 10, ...extra } })).data.posts.map(p => Number(p.id));
+  assert.deepEqual(await ids({ liked: false, order: 'latest' }), [14,13,11]);
+  assert.deepEqual(await ids({ bookmarked: false }), [11,12,13]);
+  assert.deepEqual(await ids({ order: 'recommended' }), [13,11]);
+  assert.deepEqual(await call(client, 'read', { ...args, query: { liked: true, mode: 'timeline' } }, true),
+    { code: 'INVALID_INPUT', field: 'query.liked' });
+  assert.deepEqual(await call(client, 'read', { ...args, query: { ...query, bookmarked: 'true' } }, true),
+    { code: 'INVALID_INPUT', field: 'query.bookmarked' });
+});
+
+test('MCP profile search uses the existing filtered and paginated REST reads', async t => {
+  const { connect, db, owner: viewer } = await fixture(t);
+  const profile = await db.createUser({ name: 'Public fixture', settings: {
+    show_like: true, show_star: true, show_follow: true, show_follower: true,
+  } });
+  const match = await db.createUser({ name: '猫 match' });
+  const noise = await db.createUser({ name: 'Unrelated' });
+  for (const other of [match, noise]) {
+    await db.toggleFollow(profile.id, other.id);
+    await db.toggleFollow(other.id, profile.id);
+  }
+  const posts = [];
+  for (const content of ['猫 first', '無関係', '猫 second']) {
+    const post = await db.createPost({ userId: match.id, content });
+    posts.push(post);
+    await db.toggleLike(profile.id, post.id);
+    await db.toggleStar(profile.id, post.id);
+  }
+  const client = await connect();
+  for (const section of ['followers', 'following', 'friends']) {
+    const args = { operation: 'users_' + section, params: { userId: profile.id }, query: { q: '猫' } };
+    const { data } = await call(client, 'read', args);
+    assert.equal(data.search_applied, true);
+    assert.deepEqual(data[section].map(user => Number(user.id)), [Number(match.id)]);
+    const noFilter = await call(client, 'read', { ...args, query: {} });
+    assert.equal(noFilter.data[section].length, 2);
+  }
+  const likesList = t.mock.method(db, 'getLikeIds');
+  const starsList = t.mock.method(db, 'getStarIds');
+  for (const section of ['likes', 'stars']) {
+    const args = { operation: 'users_' + section, params: { userId: profile.id }, query: { q: '猫', limit: 1 } };
+    const first = (await call(client, 'read', args)).data;
+    assert.equal(first.posts.length, 1);
+    assert.equal(first.has_more, true);
+    assert.ok(first.next_cursor);
+    const second = (await call(client, 'read', { ...args, query: { ...args.query, cursor: first.next_cursor } })).data;
+    assert.deepEqual(new Set([...first.posts, ...second.posts].map(post => Number(post.id))),
+      new Set([Number(posts[0].id), Number(posts[2].id)]));
+    assert.equal(second.has_more, false);
+  }
+  assert.equal(likesList.mock.callCount(), 0);
+  assert.equal(starsList.mock.callCount(), 0);
+  assert.notEqual(viewer.id, profile.id);
 });
 
 test('scoped app identities do not inherit Bot privileges', async t => {

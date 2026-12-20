@@ -52,6 +52,7 @@ const muteLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 const { runUserSettingsSerialized } = require('../utils/userSettingsLock');
 const { encodeSignedCursor, decodeSignedCursor } = require('../utils/signedCursor');
+const { followSearchTerms, decodeFollowSearchCursor } = require('../adapters/database/followPage');
 const { encodePostCursor } = require('../utils/postCursor');
 // HandleIDの重複確認から保存までをHandleID単位で直列化し、同時設定で重複しないようにする。
 const runHandleIdUpdateSerialized = createKeyedLock();
@@ -75,6 +76,7 @@ const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isBadgeGroup, validateBadgeSelection, mergeBadgeSelection } = require('../utils/accountBadges');
 const { attachContributorBadges, BADGE_ID: CONTRIBUTOR_ID } = require('../services/ContributorBadgeService');
 const { hasAppScope } = require('../utils/appScope');
+const { searchProfileReactionPosts } = require('../services/OrderedPostSearch');
 
 router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
 	try {
@@ -101,7 +103,7 @@ router.get({
 		const slice = muteIds.map((id) => usersById.get(Number(id))).filter(Boolean);
 		await attachGroupBadgesToUsers(db, slice);
 		res.json({
-			mutes: slice.map((user) => serializeUserCard(user, getPublicUrl(req))),
+			mutes: slice.map((user) => serializeUserCard(user, getPublicUrl(req), { db })),
 		});
 	} catch (err) {
 		console.error('[users] mutes error:', err);
@@ -123,7 +125,7 @@ router.get({
 		const slice = blockIds.map((id) => usersById.get(Number(id))).filter(Boolean);
 		await attachGroupBadgesToUsers(db, slice);
 		res.json({
-			blocks: slice.map((user) => serializeUserCard(user, getPublicUrl(req))),
+			blocks: slice.map((user) => serializeUserCard(user, getPublicUrl(req), { db })),
 		});
 	} catch (err) {
 		console.error('[users] blocks error:', err);
@@ -421,9 +423,9 @@ async function loadStoredIconEntry(req, fileId) {
 	}
 }
 
-function serializeUserCard(user, publicUrl, { includeSearchExclusion = false, followsViewer = null } = {}) {
+function serializeUserCard(user, publicUrl, { includeSearchExclusion = false, followsViewer = null, db = null } = {}) {
 	return {
-		...serializeUserBrief(user, publicUrl, { includeSearchExclusion }),
+		...serializeUserBrief(user, publicUrl, { includeSearchExclusion, db }),
 		me: user.me || user.bio || '',
 		header_image: user.header_image || null,
 		created_at: user.created_at || user.createdAt || null,
@@ -656,6 +658,7 @@ router.get({
 		]);
 		res.json({
 			users: slice.map((user) => serializeUserCard(user, getPublicUrl(req), {
+				db,
 				includeSearchExclusion: Boolean(req.user?.admin),
 				followsViewer: followerIds ? followerIds.has(Number(user.id)) : null,
 			})),
@@ -682,6 +685,7 @@ router.get({
 		const selected = await getRecommendedUsers(db, viewerId, 3);
 		await attachGroupBadgesToUsers(db, selected);
 		res.json({ users: selected.map((user) => serializeUserCard(user, getPublicUrl(req), {
+			db,
 			includeSearchExclusion: Boolean(req.user?.admin),
 		})) });
 	} catch (err) {
@@ -886,6 +890,7 @@ router.get({
 			includeRelationship ? viewerFollowerIdSet(db, req.user?.id ?? null, users) : null,
 		]);
 		res.json({ users: users.map((user) => serializeUserCard(user, getPublicUrl(req), {
+			db,
 			includeSearchExclusion: Boolean(req.user?.admin),
 			followsViewer: includeRelationship && followerIds ? followerIds.has(Number(user.id)) : null,
 		})) });
@@ -1458,6 +1463,17 @@ router.get({
 	summary: 'ユーザーがいいね/スターした投稿一覧取得',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
+	if (req.query.q != null && typeof req.query.q !== 'string') {
+		res.set('Cache-Control', 'private, no-store');
+		return res.status(400).json({ error: 'Invalid search query' });
+	}
+	const query = req.query.q?.trim() || '';
+	if (query) {
+		res.set('Cache-Control', 'private, no-store');
+		let passed = false;
+		await searchLimiter(req, res, () => { passed = true; });
+		if (!passed) return;
+	}
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 	const section = req.params.section;
@@ -1476,6 +1492,25 @@ router.get({
 		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
 		if (!await isLockedRelationshipListVisible(db, user, req.user?.id ?? null)) return sendPrivateProfileSection(res, section);
+		if (query) {
+			if (!Number.isSafeInteger(offset) || limit < 1 || (req.query.cursor != null && typeof req.query.cursor !== 'string')) {
+				return res.status(400).json({ error: 'Invalid profile search page' });
+			}
+			if (typeof db.orderedSearchWindow !== 'function') {
+				return res.status(503).json({ error: '現在この検索条件を利用できません' });
+			}
+			const viewerId = req.user?.id ?? null;
+			const knownViewer = req.user?.visibilityUser || null;
+			const result = await searchProfileReactionPosts(db, {
+				ownerId: userId, section, viewerId, knownViewer, query, limit, offset,
+				cursor: req.query.cursor || null,
+			});
+			const posts = await serializePostsBatch(
+				db, result.posts, viewerId, getPublicUrl(req), knownViewer, result.visibilityContext,
+				{ viewerKey: viewerKeyForRequest(req, viewerId) },
+			);
+			return res.json({ posts, has_more: result.has_more, next_cursor: result.next_cursor });
+		}
 		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
 		// 表示可能なものだけを数えてページを組み立てる。
 		const fetchIds = section === 'likes'
@@ -1553,139 +1588,77 @@ router.get({
 			has_more: hasMore,
 		});
 	} catch (err) {
+		if (query && err.statusCode === 400) return res.status(400).json({ error: err.message });
+		if (query && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		console.error(`[users] ${section} error:`, err);
 		res.status(500).json({ error: 'プロフィール投稿の取得に失敗しました' });
 	}
 });
 
-router.get({
-	path: '/:userId/followers',
-	summary: 'ユーザーのフォロワー一覧取得',
-	auth: 'optional',
-}, optionalAuth, async (req, res) => {
-	const db = getDbAdapter(req);
-	const userId = await resolveUserIdValue(db, req.params.userId);
-	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
-	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
-	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
-
-	if (!Number.isInteger(userId) || userId < 0) {
-		return res.status(400).json({ error: 'Invalid user id' });
-	}
-
-	try {
-		const target = await db.getUserById(userId);
-		if (!target) return res.status(404).json({ error: 'User not found' });
-		if (!isProfileSectionVisible(target, req.user?.id ?? null, 'followers', req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, 'followers');
-		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) return sendPrivateProfileSection(res, 'followers');
-		const result = await db.getFollowers(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
-		const users = Array.isArray(result) ? result : (result?.users || []);
-		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
-		const nextCursor = result?.next_cursor || null;
-		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		const [, followerIds] = await Promise.all([
-			attachGroupBadgesToUsers(db, slice),
-			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
-		]);
-		res.json({
-			followers: slice.map((u) => serializeUserCard(u, null, {
-				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
-			})),
-			has_more: hasMore,
-			next_cursor: nextCursor,
-		});
-	} catch (err) {
-		console.error('[users] followers error:', err);
-		res.status(500).json({ error: 'フォロワー取得に失敗しました' });
-	}
-});
-
-router.get({
-	path: '/:userId/following',
-	summary: 'ユーザーのフォロー中一覧取得',
-	auth: 'optional',
-}, optionalAuth, async (req, res) => {
-	const db = getDbAdapter(req);
-	const userId = await resolveUserIdValue(db, req.params.userId);
-	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
-	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
-	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
-
-	if (!Number.isInteger(userId) || userId < 0) {
-		return res.status(400).json({ error: 'Invalid user id' });
-	}
-
-	try {
-		const target = await db.getUserById(userId);
-		if (!target) return res.status(404).json({ error: 'User not found' });
-		if (!isProfileSectionVisible(target, req.user?.id ?? null, 'following', req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, 'following');
-		if (!await isLockedRelationshipListVisible(db, target, req.user?.id ?? null)) return sendPrivateProfileSection(res, 'following');
-		const result = await db.getFollowing(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
-		const users = Array.isArray(result) ? result : (result?.users || []);
-		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
-		const nextCursor = result?.next_cursor || null;
-		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		const [, followerIds] = await Promise.all([
-			attachGroupBadgesToUsers(db, slice),
-			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
-		]);
-		res.json({
-			following: slice.map((u) => serializeUserCard(u, null, {
-				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
-			})),
-			has_more: hasMore,
-			next_cursor: nextCursor,
-		});
-	} catch (err) {
-		console.error('[users] following error:', err);
-		res.status(500).json({ error: 'フォロー中取得に失敗しました' });
-	}
-});
-
-router.get({
-	path: '/:userId/friends',
-	summary: 'ユーザーのフレンド一覧取得',
-	auth: 'optional',
-}, optionalAuth, async (req, res) => {
-	const db = getDbAdapter(req);
-	const userId = await resolveUserIdValue(db, req.params.userId);
-	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
-	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
-	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
-
-	if (!Number.isInteger(userId) || userId < 0) {
-		return res.status(400).json({ error: 'Invalid user id' });
-	}
-
-	try {
-		const target = await db.getUserById(userId);
-		if (!target) return res.status(404).json({ error: 'User not found' });
-		const viewerId = req.user?.id ?? null;
-		const viewer = req.user?.visibilityUser || req.user;
-		if (!isProfileSectionVisible(target, viewerId, 'following', viewer)
-			|| !isProfileSectionVisible(target, viewerId, 'followers', viewer)) return sendPrivateProfileSection(res, 'friends');
-		if (!await isLockedRelationshipListVisible(db, target, viewerId)) return sendPrivateProfileSection(res, 'friends');
-		const result = await db.getFriends(userId, limit, offset, { cursor: rawCursor, withNextCursor: true });
-		const users = Array.isArray(result) ? result : (result?.users || []);
-		const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
-		const nextCursor = result?.next_cursor || null;
-		const slice = Array.isArray(result) ? users.slice(0, limit) : users;
-		const [, followerIds] = await Promise.all([
-			attachGroupBadgesToUsers(db, slice),
-			viewerFollowerIdSet(db, req.user?.id ?? null, slice),
-		]);
-		res.json({
-			friends: slice.map((u) => serializeUserCard(u, null, {
-				followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
-			})),
-			has_more: hasMore,
-			next_cursor: nextCursor,
-		});
-	} catch (err) {
-		console.error('[users] friends error:', err);
-		res.status(500).json({ error: 'フレンド取得に失敗しました' });
-	}
-});
+for (const [section, method, label] of [
+	['followers', 'getFollowers', 'フォロワー'],
+	['following', 'getFollowing', 'フォロー中'],
+	['friends', 'getFriends', 'フレンド'],
+]) {
+	router.get({
+		path: `/:userId/${section}`,
+		summary: `ユーザーの${label}一覧取得`,
+		auth: 'optional',
+	}, optionalAuth, async (req, res) => {
+		const db = getDbAdapter(req);
+		try {
+			if (req.query.q != null) res.set('Cache-Control', 'private, no-store');
+			const terms = followSearchTerms(req.query.q);
+			const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+			const cursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
+			const offset = !cursor ? (parseInt(req.query.offset, 10) || 0) : 0;
+			if (terms.length) {
+				let passed = false;
+				await searchLimiter(req, res, () => { passed = true; });
+				if (!passed) return;
+				if (limit < 1 || !Number.isSafeInteger(offset) || offset < 0
+					|| (req.query.cursor != null && !decodeFollowSearchCursor(cursor))) {
+					return res.status(400).json({ error: 'Invalid profile search page' });
+				}
+			}
+			const userId = await resolveUserIdValue(db, req.params.userId);
+			if (!Number.isInteger(userId) || userId < 0) return res.status(400).json({ error: 'Invalid user id' });
+			const target = await db.getUserById(userId);
+			if (!target) return res.status(404).json({ error: 'User not found' });
+			const viewerId = req.user?.id ?? null;
+			const viewer = req.user?.visibilityUser || req.user;
+			const sections = section === 'friends' ? ['following', 'followers'] : [section];
+			if (terms.length && req.user?.tokenType === 'app' && !hasAppScope(req.user, ['users:read', 'read:users'])
+				&& (target.settings?.lock || !sections.every(key => isProfileSectionVisible(target, null, key)))) {
+				return sendPrivateProfileSection(res, section);
+			}
+			if (!sections.every(key => isProfileSectionVisible(target, viewerId, key, viewer))
+				|| !await isLockedRelationshipListVisible(db, target, viewerId)) return sendPrivateProfileSection(res, section);
+			const result = await db[method](userId, limit, offset, { cursor, withNextCursor: true, ...(terms.length && { terms }) });
+			if (terms.length && result?.search_applied !== true) return res.status(503).json({ error: '現在この検索条件を利用できません' });
+			const users = Array.isArray(result) ? result : (result?.users || []);
+			const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
+			const slice = Array.isArray(result) ? users.slice(0, limit) : users;
+			const [, followerIds] = await Promise.all([
+				attachGroupBadgesToUsers(db, slice),
+				viewerFollowerIdSet(db, viewerId, slice),
+			]);
+			res.json({
+				[section]: slice.map(u => serializeUserCard(u, null, {
+					db, followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
+				})),
+				has_more: hasMore,
+				next_cursor: result?.next_cursor || null,
+				...(terms.length && { search_applied: true }),
+			});
+		} catch (err) {
+			if (err.statusCode === 400) return res.status(400).json({ error: err.message });
+			if (err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
+			console.error(`[users] ${section} error:`, err);
+			res.status(500).json({ error: `${label}取得に失敗しました` });
+		}
+	});
+}
 
 router.get({
 	path: '/:userId/posts',
@@ -2029,7 +2002,7 @@ async function updateOwnProfile(req, res) {
 			if (Array.isArray(selected) && selected.includes(CONTRIBUTOR_ID)) {
 				await attachContributorBadges(db, [current], config);
 			}
-			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups);
+			const error = legacyChange ? null : validateBadgeSelection(selected, current, groups, db);
 			if (error) errors.push(error);
 			else if (!errors.length) mergeBadgeSelection(nextSettings, settingsObject, groups);
 		}

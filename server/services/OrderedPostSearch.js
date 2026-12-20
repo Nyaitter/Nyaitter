@@ -9,14 +9,16 @@ const { extendPostVisibilityContext, filterViewablePosts, filterDiscoverablePost
 const PREFIX = 'spage1.';
 const MAX_WINDOWS = 20;
 
-async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, order, liked, bookmarked, cursor, beforeId, sinceId, limit, offset }) {
-	const scope = createHash('sha256').update(JSON.stringify([viewerId, query, order, liked, bookmarked, ngWordsCacheKey(ngWords)])).digest('base64url');
+async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, order, liked, bookmarked, cursor, beforeId, sinceId, limit, offset, profileReaction = null }) {
+	const identity = [viewerId, query, order, liked, bookmarked, ngWordsCacheKey(ngWords)];
+	if (profileReaction) identity.push(profileReaction.ownerId, profileReaction.section);
+	const scope = createHash('sha256').update(JSON.stringify(identity)).digest('base64url');
 	const state = cursor ? decodeOpaqueCursor(PREFIX, cursor) : null;
 	if (cursor && (!state || state.scope !== scope || (beforeId && beforeId !== state.beforeId)
 		|| (sinceId && sinceId !== state.sinceId))) throw Object.assign(new Error('検索条件とカーソルが一致しません'), { statusCode: 400 });
 	const filters = await resolvePostSearchQuery(db, query);
 	const tiered = order === 'recommended' && !filters && Boolean(query);
-	let phase = state?.phase || (tiered ? 'direct' : 'all');
+	let phase = state?.phase || (tiered || profileReaction ? 'direct' : 'all');
 	let after = state?.after || null;
 	let skip = state?.skip ?? offset;
 	beforeId = state?.beforeId ?? beforeId;
@@ -30,14 +32,22 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 	let size = Math.min(MAX_WINDOW, Math.max(limit + 1, 16, Math.min(skip, MAX_WINDOW)));
 	for (let n = 0; n < MAX_WINDOWS && more; n++) {
 		const window = await db.orderedSearchWindow({ viewerId, query: query.toLowerCase(), filters, phase, after,
-			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size });
+			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size,
+			...(profileReaction && { profileReaction }) });
+		if (profileReaction && window.more && (window.points.length === 0
+			|| (after && window.points[0].id === after.id && window.points[0].at === after.at))) {
+			throw Object.assign(new Error('Profile reaction search did not advance'), { statusCode: 503 });
+		}
 		const ids = window.points.filter(p => p.match).map(p => p.id);
 		let visible = new Map();
 		if (ids.length) {
 			const rows = (await db.getPostsByIds(ids)).filter(Boolean);
 			visibilityContext = await extendPostVisibilityContext(db, visibilityContext, rows, viewerId, null, knownViewer);
 			const viewable = await filterViewablePosts(db, rows, viewerId, visibilityContext);
-			const discoverable = await filterDiscoverablePosts(db, viewable, viewerId, visibilityContext, { ngWords, prefetchedPosts });
+			// A profile list is not a discovery feed: retain the existing profile
+			// visibility rules (including active-member group posts).
+			const discoverable = profileReaction ? viewable
+				: await filterDiscoverablePosts(db, viewable, viewerId, visibilityContext, { ngWords, prefetchedPosts });
 			visible = new Map(discoverable.map(row => [Number(row.id), row]));
 		}
 		for (const p of window.points) {
@@ -50,11 +60,17 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 		}
 		if (next) break;
 		if (window.more) size = Math.min(MAX_WINDOW, size * 2);
-		else if (phase === 'direct') { phase = 'related'; after = null; }
+		else if (tiered && phase === 'direct') { phase = 'related'; after = null; }
 		else more = false;
 	}
 	if (more && !next) next = makeCursor();
 	return { ids: posts.map(p => Number(p.id)), posts, visibilityContext, prefetchedPosts, has_more: !!next, next_cursor: next };
 }
 
-module.exports = { orderedPostSearch, SEARCH_PAGE_PREFIX: PREFIX };
+function searchProfileReactionPosts(db, { ownerId, section, ...request }) {
+	return orderedPostSearch(db, {
+		...request, order: 'latest', profileReaction: { ownerId, section },
+	});
+}
+
+module.exports = { orderedPostSearch, searchProfileReactionPosts, SEARCH_PAGE_PREFIX: PREFIX };

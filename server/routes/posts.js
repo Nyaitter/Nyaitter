@@ -121,9 +121,11 @@ function parseBulkPostIds(req, res) {
 const hashtagSearchCaches = new WeakMap();
 const HASHTAG_SEARCH_MAX_ENTRIES = 500;
 
-// ハッシュタグ検索はトレンドタグと同じ短時間キャッシュで包む。
-// 結果は閲覧者のブロック関係で変わるため、鍵に閲覧者を含める。
-function getCachedHashtagSearch(db, query, limit, viewerId) {
+// ゲスト向け候補だけをキャッシュする。ログイン中の候補は双方の
+// ブロック状態に依存するので、確定済みの関係を都度参照する。
+function getHashtagSearch(db, query, limit, viewerId) {
+	if (viewerId != null) return db.searchHashtags(query, limit, viewerId);
+
 	let cache = hashtagSearchCaches.get(db);
 	if (!cache) {
 		cache = new RefreshAheadCache({
@@ -133,8 +135,7 @@ function getCachedHashtagSearch(db, query, limit, viewerId) {
 		});
 		hashtagSearchCaches.set(db, cache);
 	}
-	const viewerKey = viewerId != null ? String(viewerId) : 'guest';
-	return cache.get(`hashtag-search:${viewerKey}:${limit}:${query}`, () => db.searchHashtags(query, limit, viewerId ?? null));
+	return cache.get(`${limit}:${query}`, () => db.searchHashtags(query, limit, null));
 }
 
 const trendingHashtagsCaches = new WeakMap();
@@ -266,9 +267,12 @@ async function buildPostMetrics(db, viewablePosts, currentUserId) {
 	}
 	const reactions = currentUserId != null && typeof db.getViewerPostReactions === 'function'
 		? await db.getViewerPostReactions(viewablePosts.map((post) => Number(post.id)), currentUserId)
-		: new Map();
+		: null;
+	const reactionsById = Array.isArray(reactions)
+		? new Map(reactions.map((row) => [Number(row.post_id), row]))
+		: reactions instanceof Map ? reactions : null;
 	return viewablePosts.map((post) => {
-		const reaction = reactions instanceof Map ? reactions.get(Number(post.id)) : null;
+		const reaction = reactionsById?.get(Number(post.id));
 		return {
 			post_id: Number(post.id),
 			like_count: Number(post.like_count ?? post.likeCount) || 0,
@@ -1511,7 +1515,11 @@ router.get({
 	}
 
 	try {
-		const hashtags = await getCachedHashtagSearch(db, query, limit, req.user?.id ?? null);
+		const viewerId = req.user?.id ?? null;
+		res.vary('Cookie');
+		res.vary('Authorization');
+		if (viewerId != null) res.set('Cache-Control', 'private, no-store');
+		const hashtags = await getHashtagSearch(db, query, limit, viewerId);
 		res.json({ hashtags });
 	} catch (err) {
 		console.error('[posts] hashtags-search error:', err);
@@ -2731,6 +2739,26 @@ router.post({
 	}
 });
 
+const EDIT_COMPLETION_WAIT_MS = 8000;
+const POST_EDIT_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function editedPostFields(post) {
+	const fields = {
+		id: post.id,
+		content: post.content,
+		view_content: post.view_content ?? post.viewContent,
+		tags: post.tags ?? [],
+		genres: post.genres ?? [],
+		attachments: post.attachments ?? [],
+		mask: Boolean(post.mask),
+		mask_reason: post.mask_reason ?? post.maskReason ?? null,
+		lock: Boolean(post.lock),
+		language: post.language ?? null,
+	};
+	if ((post.reply_to ?? post.replyTo) == null) fields.reply_control = post.reply_control ?? post.replyControl ?? 'everyone';
+	return fields;
+}
+
 router.put({
 	path: '/:id',
 	summary: '個別投稿の編集・更新',
@@ -2779,9 +2807,15 @@ router.put({
 		return res.status(503).json({ error: 'Post action queue is unavailable' });
 	}
 
+	let timer;
+	let release;
 	try {
 		const context = createPostActionContext(req);
-		const actionId = queue.enqueue('edit', () => processEditPostAction(context, {
+		const waitForSave = req.body?.wait_for_save === true;
+		const candidateId = req.body?.edit_request_id;
+		const editRequestId = waitForSave && typeof candidateId === 'string'
+			&& candidateId.length === 36 && POST_EDIT_REQUEST_ID.test(candidateId) ? candidateId : null;
+		const run = () => processEditPostAction(context, {
 			postId,
 			userId,
 			content: normalizedContent,
@@ -2790,10 +2824,46 @@ router.put({
 			mask_reason,
 			lock,
 			replyControl: normalizedReplyControl,
-		}), req.trustPolicy);
-		return res.status(202).json({ success: true, queued: true, action_id: actionId });
+			editRequestId,
+		});
+		if (!waitForSave) {
+			const actionId = queue.enqueue('edit', run, req.trustPolicy);
+			return res.status(202).json({ success: true, queued: true, action_id: actionId });
+		}
+
+		res.setHeader('Cache-Control', 'private, no-store');
+		const completion = new Promise((resolve) => { release = resolve; });
+		const actionId = queue.enqueue('edit', async () => {
+			try {
+				const post = await run();
+				release?.({ post });
+				return post;
+			} catch (error) {
+				release?.({ error });
+				throw error;
+			}
+		}, req.trustPolicy);
+		const onClose = () => release?.(null);
+		res.once('close', onClose);
+		timer = setTimeout(onClose, EDIT_COMPLETION_WAIT_MS);
+		timer.unref?.();
+		const outcome = await completion;
+		res.off('close', onClose);
+		if (res.destroyed) return;
+		if (!outcome) return res.status(202).json({ success: true, queued: true, action_id: actionId });
+		if (outcome.error) {
+			const code = outcome.error.statusCode;
+			const status = Number.isInteger(code) && code >= 400 && code < 500 ? code : 500;
+			return res.status(status).json({ error: '投稿を更新できませんでした' });
+		}
+		return res.json({ success: true, queued: false, action_id: actionId, post: editedPostFields(outcome.post) });
 	} catch (error) {
-		return res.status(error.statusCode || 503).json({ error: error.message });
+		const code = error.statusCode;
+		return res.status(Number.isInteger(code) && code >= 400 && code <= 599 ? code : 503)
+			.json({ error: '投稿を更新できませんでした' });
+	} finally {
+		clearTimeout(timer);
+		release = null;
 	}
 });
 

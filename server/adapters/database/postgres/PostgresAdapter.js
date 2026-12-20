@@ -8,7 +8,7 @@ const { Pool } = require('pg');
 const crypto = require('crypto');
 const DatabaseAdapter = require('../DatabaseAdapter');
 const { AttachmentCleanup, trackRemoval } = require('./AttachmentCleanup');
-const { formatFollowPage } = require('../followPage');
+const { formatFollowPage, decodeFollowSearchCursor } = require('../followPage');
 const {
 	formatNyaitterId,
 } = require('../../../utils/nyaitterAddress');
@@ -43,6 +43,8 @@ const { isHashtagQuery, searchHashtagsInRows } = require('../../../utils/hashtag
 // アーカイブに失敗したポストを再試行対象から外す時間。
 const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
 
+const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
+
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
 
@@ -52,6 +54,14 @@ function isSignupInviteHash(value) {
 
 function signupInviteIssueError(code, details = {}) {
 	return Object.assign(new Error(code), { code, ...details });
+}
+
+// 検索が全フォールバックで制限時間を超えたときは、混雑として 503 にする。
+// 呼び出し側のルートは 503 を「検索が混み合っています」として返す。
+// 制限時間以外はそのまま返す。
+function asSearchBusy(error) {
+	if (error?.code !== '57014') return error;
+	return Object.assign(new Error('search timed out'), { code: '57014', statusCode: 503, cause: error });
 }
 
 function authProviderAlreadyLinkedError() {
@@ -299,6 +309,38 @@ function searchDepthBucket(depth) {
 	if (depth <= 100) return 's';
 	if (depth <= 3000) return 'm';
 	return 'l';
+}
+
+// 単純検索のキャッシュは limit に依らない深さで保持する。
+// canonicalRows は取得した順の行で、経路の上限 100 件に番兵 1 件を
+// 足した 102 行まで入る。要求ごとの limit で切り直して返すため、
+// has_more と next_cursor はここで作り直す。
+function sliceSimpleSearchResult(canonical, limit) {
+	const rows = canonical.rows.slice(0, limit);
+	const ids = rows.map((row) => Number(row.id));
+	const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
+	const hasMore = canonical.rows.length > limit;
+	const tiers = {};
+	let hasTiers = false;
+	for (const row of rows) {
+		if (Number.isInteger(row.tier)) {
+			tiers[Number(row.id)] = Number(row.tier);
+			hasTiers = true;
+		}
+	}
+	return {
+		ids,
+		has_more: hasMore,
+		// 続きがないときはカーソルを返さない。
+		next_cursor: hasMore && lastRow
+			? (encodePostCursor({
+				id: Number(lastRow.id),
+				created_at: lastRow.created_at,
+				...(hasTiers ? { position: Number(lastRow.tier) } : {}),
+			}) || ids[ids.length - 1])
+			: null,
+		...(hasTiers ? { tiers } : {}),
+	};
 }
 
 function parseJsonSafe(value, fallback = null) {
@@ -1227,6 +1269,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		this.groupDmReadCache = new Map();
 		this.groupDmReadCacheGeneration = 0;
+		this.foryouRelationshipBatchRetryAt = 0;
+		this.foryouRelationshipBatchProbePending = false;
 		this.supportsGroupDmSendIdempotency = true;
 		this.postArchiveStats = {
 			shadowChecks: 0,
@@ -2417,10 +2461,10 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// フォローの完全な集合を500件ずつのページで取得する（配信・候補の判定に使うため切り捨てない）。
-	async _getAllFollowIdRows(userId) {
+	async _getAllFollowIdRows(userId, startOffset = 0) {
 		const rows = [];
 		const pageSize = 500;
-		for (let offset = 0; ; offset += pageSize) {
+		for (let offset = startOffset; ; offset += pageSize) {
 			const { rows: page } = await this.pool.query(
 				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC, following_id ASC LIMIT $2 OFFSET $3',
 				[Number(userId), pageSize, offset],
@@ -2542,12 +2586,70 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは読まない。
 	async getForyouRelevanceProfile(userId) {
+		return this._getForyouRelevanceProfile(userId);
+	}
+
+	// 発行元が同じ合図で必要とする閲覧者だけ。同点の並び順が結果に影響する
+	// 親和性2系統のSQLはまとめず、決定的なフォロー1ページ目とブロックだけを読む。
+	getForyouRelevanceProfiles(userIds) {
+		const ids = [...new Set(userIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length > 8) throw new RangeError('Too many foryou relevance profiles');
+		const retryAt = this.foryouRelationshipBatchRetryAt;
+		if (ids.length < 2 || retryAt > Date.now() || this.foryouRelationshipBatchProbePending) {
+			return new Map(ids.map((id) => [id, this.getForyouRelevanceProfile(id)]));
+		}
+		// 復旧確認の間は他のバッチを積まず、通常の閲覧者別クエリを使う。
+		const probing = retryAt > 0;
+		if (probing) this.foryouRelationshipBatchProbePending = true;
+		const relationships = Promise.resolve().then(() => this.pool.query(
+			`SELECT viewer.id,
+				(SELECT block FROM users WHERE users.id = viewer.id LIMIT 1) AS block,
+				ARRAY(SELECT following_id FROM follows WHERE follower_id = viewer.id
+				ORDER BY created_at DESC, following_id ASC LIMIT 500
+				) AS following_ids
+			FROM unnest($1::integer[]) AS viewer(id)`,
+			[ids],
+		)).then(({ rows }) => new Map(rows.map((row) => [Number(row.id), row])))
+			.then((rows) => {
+				// 発生済みの別バッチの遅い成功や、新しい障害で延長された待機を消さない。
+				if (probing && retryAt === this.foryouRelationshipBatchRetryAt) {
+					this.foryouRelationshipBatchRetryAt = 0;
+				}
+				return rows;
+			})
+			.catch(() => {
+				this.foryouRelationshipBatchRetryAt = Math.max(
+					this.foryouRelationshipBatchRetryAt,
+					Date.now() + FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS,
+				);
+				return null;
+			})
+			.finally(() => {
+				if (probing) this.foryouRelationshipBatchProbePending = false;
+			});
+		return new Map(ids.map((id) => [
+			id, this._getForyouRelevanceProfile(id, relationships),
+		]));
+	}
+
+	async _getForyouRelevanceProfile(userId, relationships = null) {
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
 		}
-		const [followResult, affinityResult, genreAffinityResult, blockResult] = await Promise.all([
-			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
+		const fallbackFollows = (offset = 0) => this._getAllFollowIdRows(id, offset)
+			.then((rows) => rows.map((row) => Number(row.following_id)));
+		// ブロックが確認できなければおすすめ合図を送らない。空リストとして扱わない。
+		const fallbackBlocks = () => this.pool.query('SELECT block FROM users WHERE id = $1 LIMIT 1', [id])
+			.then(({ rows }) => rows[0]?.block);
+		const relationship = relationships?.then((rows) => rows?.get(id));
+		const [follows, affinityResult, genreAffinityResult, block] = await Promise.all([
+			relationship ? relationship.then(async (row) => {
+				if (!Array.isArray(row?.following_ids)) return fallbackFollows();
+				const firstPage = row.following_ids.map(Number);
+				if (firstPage.length < 500) return firstPage;
+				return firstPage.concat(await fallbackFollows(500));
+			}) : fallbackFollows(),
 			this.pool.query(
 				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
@@ -2556,13 +2658,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
 			).catch(() => ({ rows: [] })),
-			this.pool.query(
-				'SELECT block FROM users WHERE id = $1 LIMIT 1',
-				[id],
-			).catch(() => ({ rows: [] })),
+			relationship ? relationship.then((row) => (
+				row && Object.hasOwn(row, 'block') ? row.block : fallbackBlocks()
+			)) : fallbackBlocks(),
 		]);
 		return {
-			follows: (followResult.rows || []).map((row) => Number(row.following_id)),
+			follows,
 			affinities: (affinityResult.rows || []).map((row) => ({
 				keyword: row.keyword,
 				score: Number(row.score) || 0,
@@ -2573,7 +2674,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				score: Number(row.score) || 0,
 				updated_at: row.updated_at,
 			})),
-			blockedAuthors: normalizeBlockList(blockResult.rows?.[0]?.block, id),
+			blockedAuthors: normalizeBlockList(block, id),
 		};
 	}
 
@@ -4703,7 +4804,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidate = buildGroup('pattern');
 		const ordered = buildGroup('position');
 		const planKey = `group\n${Number(userId)}\n${searchFilters ? JSON.stringify(searchFilters.tokens) : normalizedQuery}\n${searchDepthBucket(effectiveOffset + safeLimit)}`;
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, effectiveOffset + safeLimit);
+		let rows;
+		try {
+			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, effectiveOffset + safeLimit);
+		} catch (error) {
+			throw asSearchBusy(error);
+		}
 		const selectedRows = rows.slice(0, safeLimit);
 		const ids = selectedRows.map((row) => Number(row.id));
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
@@ -5899,6 +6005,45 @@ class PostgresAdapter extends DatabaseAdapter {
 			cache?.set(postId, post);
 		}
 		return post;
+	}
+
+	async findDesignatedImageCustody(key) {
+		const { rows } = await this.pool.query(
+			`SELECT 'group' AS kind, id::text, owner_id, visibility, NULL::int[] AS member, NULL::jsonb AS unread
+			 FROM groups WHERE deleted_at IS NULL AND (
+			   (icon_custody_key = $1 AND icon_data = $1) OR
+			   (header_custody_key = $1 AND header_image = $1)
+			 )
+			 UNION ALL
+			 SELECT 'dm', id::text, host_id, NULL::text, member, unread FROM group_dms
+			 WHERE icon_custody_key = $1 AND icon_data = $1`,
+			[key],
+		);
+		return {
+			groups: rows.filter(row => row.kind === 'group').map(row => ({
+				id: row.id, ownerId: row.owner_id, visibility: row.visibility,
+			})),
+			groupDms: rows.filter(row => row.kind === 'dm').map(row => ({
+				member: row.member,
+				accepted: Object.hasOwn(row.unread || {}, '_accepted') ? row.unread._accepted : row.member,
+				authorIds: [row.owner_id],
+			})),
+		};
+	}
+
+	async hasDesignatedImageCustody(keys) {
+		const { rows } = await this.pool.query(
+			`SELECT EXISTS (
+				SELECT FROM groups WHERE deleted_at IS NULL AND (
+					(icon_custody_key = ANY($1::text[]) AND icon_data = icon_custody_key) OR
+					(header_custody_key = ANY($1::text[]) AND header_image = header_custody_key)
+				)
+				UNION ALL
+				SELECT FROM group_dms WHERE icon_custody_key = ANY($1::text[]) AND icon_data = icon_custody_key
+			) AS held`,
+			[keys],
+		);
+		return rows[0]?.held === true;
 	}
 
 	async findAttachmentReferences(storageKey, { includePosts = true, includeDms = true, includeGroups = false } = {}) {
@@ -7439,8 +7584,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		})();
 
 		// フォロー補完と親和性の2チャネルは閲覧者ごとに30秒保持する。
-		// 入力（フォロー先・キーワード・ジャンル・ブロック・候補上限）が
-		// 変われば署名が変わって引き直す。主窓と人気チャネルは従来どおり
+		// 入力（フォロー先・キーワード・ジャンル・ブロック）が
+		// 変われば署名が変わって引き直す。候補上限は署名に入れない。
+		// フォロー補完は上限の最大値300件で引き、使うときに要求ごとの
+		// followLimit で切る。主窓とマージ時の切り捨ては要求ごとの
+		// candidateLimit のまま変えない。主窓と人気チャネルは従来どおり
 		// 毎回引くため、新着の反映は主窓側で保たれる。
 		const channelsApplicable = validViewerId != null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0;
 		const channelFollowIds = channelsApplicable
@@ -7454,11 +7602,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			: [];
 		if (!this._channelRowsCache) this._channelRowsCache = new Map();
 		const channelSignature = channelsApplicable
-			? [candidateLimit, channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
+			? [channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
 			: null;
 		const cachedChannels = channelsApplicable ? this._channelRowsCache.get(validViewerId) : null;
 		const channelCacheHit = Boolean(cachedChannels && cachedChannels.expiresAt > now && cachedChannels.signature === channelSignature);
 		let channelFetchOk = true;
+		// 要求ごとのフォロー補完の上限。取得は常に最大値 300 件で行い、
+		// ここで切る。マージの後で切ると、121〜300 位のフォロー行が
+		// 主窓の古い行を押し出してしまう。
+		const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 
 		const followChannelTask = (async () => {
 			// 直近窓だけでは取りこぼす「フォロー中ユーザーの投稿」を補完チャネルとして合流する。
@@ -7466,8 +7618,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			if (channelCacheHit) return cachedChannels.followedRows;
 			const followIds = channelFollowIds;
 			if (followIds.length === 0) return [];
-			const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 			try {
+				// 著者ごとに新しい順で引く。全体の上位に入る投稿は、
+				// その著者の上位にも必ず入るため、結果は変わらない。
 				const { rows } = await this.pool.query(
 					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
@@ -7475,13 +7628,24 @@ class PostgresAdapter extends DatabaseAdapter {
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
 					        COALESCE(p.reply_count, 0)::int AS reply_count,
 					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					 FROM posts p
-					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
-					   AND p.user_id = ANY($1::int[])
-					   AND p.created_at > NOW() - INTERVAL '30 days'
+					 FROM unnest($1::int[]) AS f(user_id)
+					 JOIN LATERAL (
+					   SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					          COALESCE(p.like_count, 0)::int AS like_count,
+					          COALESCE(p.star_count, 0)::int AS star_count,
+					          COALESCE(p.repost_count, 0)::int AS repost_count,
+					          COALESCE(p.reply_count, 0)::int AS reply_count,
+					          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					   FROM posts p
+					   WHERE p.group_id IS NULL AND p.reply_to IS NULL
+					     AND p.user_id = f.user_id
+					     AND p.created_at > NOW() - INTERVAL '30 days'
+					   ORDER BY p.created_at DESC, p.id DESC
+					   LIMIT $2
+					 ) p ON true
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $2`,
-					[followIds, followLimit],
+					[followIds, 300],
 				);
 				return rows;
 			} catch (_) {
@@ -7627,9 +7791,11 @@ class PostgresAdapter extends DatabaseAdapter {
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
 		if (followedRows.length > 0) {
+			// 取得は 300 件固定のため、使う分だけ先に切ってから合流する。
+			const effectiveFollowedRows = followedRows.slice(0, followLimit);
 			const merged = new Map();
 			for (const row of candidateRows) merged.set(Number(row.id), row);
-			for (const row of followedRows) {
+			for (const row of effectiveFollowedRows) {
 				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
 			}
 			candidateRows = [...merged.values()]
@@ -8806,7 +8972,9 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	async orderedSearchWindow(options) {
-		const { sql, values } = orderedSearchSql(options, 'postgres');
+		const { sql, values } = orderedSearchSql(options, 'postgres', (params) => this._viewerPostExclusionSql(
+			'p', params, options.viewerId, { block: true, locked: true, scheduled: true, groupMember: true },
+		));
 		const { rows } = await this.pool.query(sql, values);
 		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 		const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
@@ -8831,9 +8999,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				? decodePostCursor(options.cursor.trim())
 				: null;
 			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
-			return this._searchSimplePostIds(q, {
-				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
-			});
+			try {
+				return await this._searchSimplePostIds(q, {
+					normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
+				});
+			} catch (error) {
+				throw asSearchBusy(error);
+			}
 		}
 
 		const buildAdvanced = (textForm) => {
@@ -8866,7 +9038,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidate = buildAdvanced('pattern');
 		const ordered = buildAdvanced('position');
 		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
+		let rows;
+		try {
+			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
+		} catch (error) {
+			throw asSearchBusy(error);
+		}
 
 		const hasMore = rows.length > normalizedLimit;
 		const slice = rows.slice(0, normalizedLimit);
@@ -8885,35 +9062,38 @@ class PostgresAdapter extends DatabaseAdapter {
 	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
 	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
 	// 一致件数が多い語は索引の候補を全件確認するため、同じ条件の結果を
-	// 30秒だけ保持して繰り返しの検索で引き直さない。
+	// 30秒だけ保持して繰り返しの検索で引き直さない。鍵に limit は入れず、
+	// 未キャッシュ時は経路の上限 100 件に番兵 1 件を足した深さで引き、
+	// 要求ごとの limit で切り直す。offset・beforeId・カーソル・段・
+	// 閲覧者は鍵に残す。
 	async _searchSimplePostIds(q, options) {
 		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
 		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId } = options;
 		const key = [
-			q, normalizedLimit, normalizedOffset, normalizedBeforeId ?? '',
+			q, normalizedOffset, normalizedBeforeId ?? '',
 			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
 			cursorTier ?? '',
 			viewerId ?? '',
 		].join('\n');
 		const cached = this._simpleSearchCache.get(key);
 		if (cached && cached.expiresAt > Date.now()) {
-			return {
-				...cached.result,
-				ids: [...cached.result.ids],
-				...(cached.result.tiers ? { tiers: { ...cached.result.tiers } } : {}),
-			};
+			return sliceSimpleSearchResult(cached.result, normalizedLimit);
 		}
-		const result = await this._searchSimplePostIdsUncached(q, options);
+		const result = await this._searchSimplePostIdsUncached(q, {
+			...options,
+			normalizedLimit: 101,
+			requestedLimit: normalizedLimit,
+		});
 		if (this._simpleSearchCache.size >= 512) this._simpleSearchCache.clear();
 		this._simpleSearchCache.set(key, { result, expiresAt: Date.now() + 30000 });
-		return {
-			...result,
-			ids: [...result.ids],
-			...(result.tiers ? { tiers: { ...result.tiers } } : {}),
-		};
+		return sliceSimpleSearchResult(result, normalizedLimit);
 	}
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, requestedLimit }) {
+		// normalizedLimit は常に canonical な深さ 101。要求された limit は
+		// requestedLimit に残し、プラン選択の深さ区分と競走の予算だけに使う。
+		// 取得する行数・切り捨ては canonical な深さで行う。
+		const planDepth = normalizedOffset + (requestedLimit ?? normalizedLimit);
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
@@ -8984,20 +9164,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				orderedValues,
 				candidate,
-				`simple\n${q}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`,
-				normalizedOffset + normalizedLimit,
+				`simple\n${q}\n${searchDepthBucket(planDepth)}`,
+				planDepth,
 			);
-			const hasMore = rows.length > normalizedLimit;
-			const slice = rows.slice(0, normalizedLimit);
-			const ids = slice.map((r) => Number(r.id));
-			const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-			return {
-				ids,
-				has_more: hasMore,
-				next_cursor: hasMore && lastRow
-					? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
-					: null,
-			};
+			return { rows: rows.map((r) => ({ id: Number(r.id), created_at: r.created_at })) };
 		}
 
 		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
@@ -9013,6 +9183,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				: 'FALSE';
 		};
 		const want = normalizedLimit + 1;
+		// プラン選択の深さは要求された limit から決める。段ごとの取得は
+		// canonical な深さで行うため、段1の深さも段0と同じ要求値を使う。
+		const planWant = (requestedLimit ?? normalizedLimit) + 1;
+		const planNeed = decodedCursor || normalizedBeforeId != null
+			? planWant
+			: normalizedOffset + planWant;
 		const fetchTier = async (tier, need, applyCursorDate) => {
 			if (need <= 0) return [];
 			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
@@ -9086,8 +9262,8 @@ class PostgresAdapter extends DatabaseAdapter {
 				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				orderedValues,
 				candidate,
-				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(need)}`,
-				need,
+				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,
+				planNeed,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};
@@ -9119,20 +9295,9 @@ class PostgresAdapter extends DatabaseAdapter {
 			}
 			combined = combined.slice(normalizedOffset, normalizedOffset + want);
 		}
-		const hasMore = combined.length > normalizedLimit;
-		const slice = combined.slice(0, normalizedLimit);
-		const ids = slice.map((r) => Number(r.id));
-		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-		const tiers = {};
-		for (const row of slice) tiers[Number(row.id)] = Number(row.tier);
-		return {
-			ids,
-			tiers,
-			has_more: hasMore,
-			next_cursor: hasMore && lastRow
-				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at, position: Number(lastRow.tier) }) || ids[ids.length - 1])
-				: null,
-		};
+		// canonical な深さで引いた行をそのまま返す。呼び出し側が
+		// 要求ごとの limit で切り直し、has_more・next_cursor・tiers を作る。
+		return { rows: combined };
 	}
 
 	async searchPosts(query, limit = 20) {
@@ -9650,9 +9815,16 @@ class PostgresAdapter extends DatabaseAdapter {
 		const viewer = Number(viewerId);
 		const hasViewer = Number.isInteger(viewer) && viewer > 0;
 		// ブロック関係のある著者の投稿は数えない。閲覧者が著者をブロック、
-		// 著者が閲覧者をブロック、どちらも対象。閲覧者側の判定は
-		// ブロック一覧を一度だけ取って ANY 形にする。
-		const viewerBlockIds = hasViewer ? await this._getViewerBlockIds(viewer) : null;
+		// 著者が閲覧者をブロック、どちらも対象。閲覧者側のブロック一覧は
+		// このリクエストで1回だけ取り直し、ANY 形で判定する。キャッシュ済み
+		// の一覧は使わないため、ブロック直後の候補にも反映される。
+		// 著者側の判定は行数が少ないため従来の形のままにする。
+		const viewerBlockIds = hasViewer
+			? await this.pool.query('SELECT block FROM users WHERE id = $1 LIMIT 1', [viewer])
+				.then(({ rows }) => (Array.isArray(rows[0]?.block) ? rows[0].block : [])
+					.map(Number).filter(Number.isInteger))
+				.catch(() => [])
+			: [];
 		const blockConditions = hasViewer ? `
 		   AND NOT (posts.user_id = ANY($3::int[]))
 		   AND NOT EXISTS (
@@ -9662,25 +9834,25 @@ class PostgresAdapter extends DatabaseAdapter {
 				 OR author_user."block" @> $2::jsonb)
 		   )` : '';
 		const { rows } = await this.pool.query(
-			`SELECT user_id,
-				CASE WHEN view_content IS NOT NULL AND view_content <> ''
-				THEN view_content ELSE content END AS body,
-				(view_content IS NULL OR view_content = '') AS needs_extract
+			`SELECT posts.user_id,
+				CASE WHEN posts.view_content IS NOT NULL AND posts.view_content <> ''
+				THEN posts.view_content ELSE posts.content END AS body,
+				(posts.view_content IS NULL OR posts.view_content = '') AS needs_extract
 			 FROM posts
-			 WHERE group_id IS NULL
-			   AND NOT COALESCE(lock, false)
-			   AND NOT COALESCE(mask, false)
-			   AND scheduled_at IS NULL
+			 WHERE posts.group_id IS NULL
+			   AND NOT COALESCE(posts.lock, false)
+			   AND NOT COALESCE(posts.mask, false)
+			   AND posts.scheduled_at IS NULL
 			   AND NOT EXISTS (
 				 SELECT 1 FROM users
 				 WHERE users.id = posts.user_id
 				   AND (COALESCE(users.shadow, false)
 					 OR COALESCE((users.settings ->> 'lock')::boolean, false))
 			   )${blockConditions}
-			   AND created_at >= NOW() - INTERVAL '30 days'
-			 ORDER BY created_at DESC
+			   AND posts.created_at >= NOW() - INTERVAL '30 days'
+			 ORDER BY posts.created_at DESC
 			 LIMIT 2000`,
-			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds || []] : [],
+			hasViewer ? [JSON.stringify([viewer]), JSON.stringify([String(viewer)]), viewerBlockIds] : [],
 		);
 		return searchHashtagsInRows(rows.map((row) => ({
 			userId: row.user_id || 'anonymous',
@@ -12283,9 +12455,10 @@ class PostgresAdapter extends DatabaseAdapter {
 		return stats;
 	}
 
-	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor }) {
+	async _getFollowPage(section, userId, limit, offset, { cursor, withNextCursor, terms = [] }) {
 		const size = Math.min(Math.max(Number(limit) || 100, 1), 500);
-		const decoded = decodePostCursor(cursor);
+		const filtered = terms.length > 0;
+		const decoded = filtered ? decodeFollowSearchCursor(cursor) : decodePostCursor(cursor);
 		const incoming = section === 'followers';
 		const mutual = section === 'friends';
 		const owner = incoming ? 'f.following_id' : 'f.follower_id';
@@ -12294,26 +12467,49 @@ class PostgresAdapter extends DatabaseAdapter {
 		const reverseJoin = mutual
 			? 'JOIN follows r ON r.follower_id = f.following_id AND r.following_id = f.follower_id'
 			: '';
-		const afterCursor = decoded
-			? `AND (${time} < $2 OR (${time} = $2 AND ${peer} < $3))`
+		const afterCursor = decoded && filtered && decoded.createdAt === null
+			? `AND ($2::timestamptz IS NULL AND ((${time} IS NULL AND ${peer} < $3) OR ${time} IS NOT NULL))`
+			: decoded ? `AND (${time} < $2 OR (${time} = $2 AND ${peer} < $3))`
 			: '';
 		const params = decoded
 			? [Number(userId), decoded.createdAt, decoded.id, size + 1]
 			: [Number(userId), size + 1, Math.max(Number(offset) || 0, 0)];
+		// Only inspect cards belonging to this owner's indexed relationship edges.
+		// OFFSET 0 keeps the correlated lookup keyed by PK even for absent/common terms.
+		let cardJoin = '', cardFilter = '';
+		if (filtered) {
+			params.push(terms);
+			cardJoin = `JOIN LATERAL (
+				SELECT p.name, p.handle_id, p.bio,
+					CASE WHEN p.auth_provider = 'nyaitter' AND p.external_id IS NOT NULL AND strpos(p.external_id, ':') = 0
+						THEN CASE WHEN btrim(p.external_id) ~ '^[+]?[0-9]+([.]0*)?$'
+								THEN COALESCE(NULLIF(ltrim(split_part(btrim(p.external_id), '.', 1), '+0'), ''), '0')
+								WHEN btrim(p.external_id) = '' THEN '0' END
+						ELSE p.id::text END AS tag
+				FROM users p WHERE p.id = ${peer} OFFSET 0
+			) card ON true`;
+			const displayId = `concat(CASE WHEN card.handle_id <> '' THEN '@' || card.handle_id END,
+				'#', lpad(card.tag, GREATEST(4, length(card.tag)), '0'))`;
+			cardFilter = `AND (length(card.tag) < 16 OR (length(card.tag) = 16 AND card.tag COLLATE "C" <= '9007199254740991'))
+				AND NOT EXISTS (SELECT 1 FROM unnest($${params.length}::text[]) AS needle(term)
+				WHERE strpos(lower(normalize(concat_ws(' ', card.name, card.handle_id, ${displayId}, card.bio), NFKC)), needle.term) = 0)`;
+		}
 		const { rows } = await this.pool.query(
 			`WITH top_ids AS (
 				SELECT ${peer} AS user_id, ${time} AS follow_created_at
-				FROM follows f ${reverseJoin}
-				WHERE ${owner} = $1 ${afterCursor}
+				FROM follows f ${reverseJoin} ${cardJoin}
+				WHERE ${owner} = $1 ${afterCursor} ${cardFilter}
 				ORDER BY follow_created_at DESC, ${peer} DESC
 				${decoded ? 'LIMIT $4' : 'LIMIT $2 OFFSET $3'}
 			)
-			SELECT u.*, t.follow_created_at FROM top_ids t
+			SELECT u.*, t.follow_created_at
+				${filtered ? `, to_char(t.follow_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS follow_cursor_time` : ''}
+			FROM top_ids t
 			JOIN users u ON u.id = t.user_id
 			ORDER BY t.follow_created_at DESC, t.user_id DESC`,
 			params,
 		);
-		return formatFollowPage(rows, size, withNextCursor, normalizeUserRow);
+		return formatFollowPage(rows, size, withNextCursor, normalizeUserRow, filtered);
 	}
 
 	async getFollowIds(userId) {
@@ -13302,6 +13498,43 @@ class PostgresAdapter extends DatabaseAdapter {
 			stars: `SELECT COALESCE(SUM(star_count), 0)::int AS cnt FROM posts WHERE user_id = ${userIdSql}`,
 		};
 		return countByType[type] || null;
+	}
+
+	async refreshDailyRanking(day,asOf,cutoff) {
+		const client=await this.pool.connect();
+		try {
+			await client.query('BEGIN');
+			const claim=await client.query('SELECT pg_try_advisory_xact_lock(1314473050,113) AS held');
+			if (!claim.rows[0].held) { await client.query('ROLLBACK'); return false; }
+			const ranking=require('../dailyRankingSql');
+			const buildId=ranking.RATE_BUILD_PREFIX+require('node:crypto').randomUUID();
+			const inserted=await client.query('INSERT INTO daily_ranking_days(day,as_of,build_id) VALUES ($1,$2,$3) ON CONFLICT(day) DO NOTHING',[day,asOf,buildId]);
+			if (inserted.rowCount) {
+				await client.query("SET LOCAL statement_timeout TO '90s'");
+				await client.query('SET LOCAL enable_nestloop = off');
+				await client.query("SET LOCAL work_mem = '256MB'");
+				await client.query(ranking.snapshotSql(true),[day,buildId]);
+				await client.query('DELETE FROM daily_ranking_days WHERE day < $1',[cutoff]);
+			}
+			await client.query('COMMIT');
+			return true;
+		} catch(err) {
+			await client.query('ROLLBACK').catch(()=>{});
+			throw err;
+		} finally { client.release(); }
+	}
+
+	async readDailyRanking(scope,metric,id) {
+		return (await this.pool.query(require('../dailyRankingSql').readSql(true,scope),[metric,id])).rows;
+	}
+
+	async getDailyRankingVersion() {
+		const {rows:[head]}=await this.pool.query('SELECT day,build_id FROM daily_ranking_days ORDER BY day DESC LIMIT 1');
+		return head ? `${head.day}/${head.build_id}` : null;
+	}
+
+	async getDailyRankingMedalists() {
+		return (await this.pool.query(require('../dailyRankingSql').podiumSql(true))).rows;
 	}
 
 	async getRanking(type, limit = 50) {

@@ -81,3 +81,37 @@ test('先頭の # が付いた入力も受け付ける', async () => {
 	const hashtags = await adapter.searchHashtags('#猫', 10);
 	assert.deepEqual(hashtags, [{ tag_name: '#猫', occurrence_count: 1 }]);
 });
+
+const pgEngine = process.env.NYAITTER_TEST_PGLITE_MODULE;
+test('PostgreSQLのタグ候補は取り直したブロック一覧で現在の双方のブロックを反映する', { skip: !pgEngine }, async (t) => {
+	const { PGlite } = require(pgEngine);
+	const PostgresAdapter = require('./postgres/PostgresAdapter');
+	const pg = new PGlite();
+	await pg.waitReady;
+	t.after(() => pg.close());
+	await pg.exec(`
+		CREATE TABLE users (id int PRIMARY KEY, "block" jsonb DEFAULT '[]', shadow bool DEFAULT false,
+			settings jsonb DEFAULT '{}', created_at timestamptz DEFAULT now());
+		CREATE TABLE posts (id int PRIMARY KEY, user_id int, content text, view_content text,
+			group_id uuid, lock bool, mask bool, scheduled_at timestamptz, created_at timestamptz DEFAULT now());
+		INSERT INTO users (id) VALUES (2), (3), (4);
+		INSERT INTO posts (id, user_id, content, view_content)
+			VALUES (1, 2, '#sharedtag', '#sharedtag'), (2, 4, '#sharedtag', '#sharedtag'),
+			       (3, 2, '#differenttag', '#differenttag');
+	`);
+	let queries = 0;
+	const db = Object.create(PostgresAdapter.prototype);
+	db.pool = { query: (...args) => { queries++; return pg.query(...args); } };
+	// The authenticated hashtag query must not rely on the timeline helper.
+	db._getViewerBlockIds = () => assert.fail('unexpected cached relationship lookup');
+	assert.deepEqual(await db.searchHashtags('shared', 10, 3), [{ tag_name: '#sharedtag', occurrence_count: 2 }]);
+	for (const [id, block] of [[3, [2]], [3, ['2']], [2, [3]], [2, ['3']]]) {
+		await pg.exec("UPDATE users SET \"block\" = '[]'");
+		await pg.query('UPDATE users SET "block" = $2::jsonb WHERE id = $1', [id, JSON.stringify(block)]);
+		assert.deepEqual(await db.searchHashtags('shared', 10, 3), [{ tag_name: '#sharedtag', occurrence_count: 1 }]);
+	}
+	assert.deepEqual(await db.searchHashtags('shared', 10), [{ tag_name: '#sharedtag', occurrence_count: 2 }]);
+	await pg.exec("UPDATE users SET \"block\" = '[]'");
+	assert.deepEqual(await db.searchHashtags('shared', 10, 3), [{ tag_name: '#sharedtag', occurrence_count: 2 }]);
+	assert.equal(queries, 13);
+});

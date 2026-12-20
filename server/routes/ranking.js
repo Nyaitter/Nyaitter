@@ -63,6 +63,22 @@ const RANKING_CACHE_CONTROL = 'public, max-age=30, s-maxage=30, stale-while-reva
 const VALID_RANKING_TYPES = new Set(['followers', 'posts', 'likes', 'stars']);
 
 router.get({
+  path: '/daily/:scope/:metric',
+  summary: '日次ランキング、自分の順位と直近7日間の推移',
+  auth: 'required',
+}, requireAuth, requireAppScope('profile:read','read:profile'), (req,res,next) =>
+  req.params.scope === 'posts' ? requireAppScope('posts:read','read:posts')(req,res,next) : next(),
+async (req,res) => {
+  res.set('Cache-Control','private, no-store');
+  const {scope,metric}=req.params;
+  const {validBoard,readBoard}=require('../services/DailyRankings');
+  if (!validBoard(scope,metric)) return res.status(400).json({error:'Invalid daily ranking'});
+  const data=await readBoard(getDbAdapter(req),scope,metric,req.user);
+  if (!data) return res.status(503).set('Retry-After','60').json({code:'RANKING_NOT_READY',error:'ランキングを集計中です'});
+  return res.json(data);
+});
+
+router.get({
   path: '/me',
   summary: '自分のランキング順位の取得',
   auth: 'required',

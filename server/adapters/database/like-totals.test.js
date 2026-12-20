@@ -134,14 +134,25 @@ test('単純検索の同じ条件は30秒保持され、条件が違えば引き
   let calls = 0;
   adapter._searchSimplePostIdsUncached = async () => {
     calls += 1;
-    return { ids: [3, 2, 1], tiers: { 3: 0 }, has_more: false, next_cursor: null };
+    return { rows: [
+      { id: 3, created_at: '2026-12-20T00:00:03.000Z', tier: 0 },
+      { id: 2, created_at: '2026-12-20T00:00:02.000Z', tier: 0 },
+      { id: 1, created_at: '2026-12-20T00:00:01.000Z', tier: 0 },
+    ] };
   };
   const options = { normalizedLimit: 30, normalizedOffset: 0, normalizedBeforeId: null, decodedCursor: null, cursorTier: null };
   const first = await adapter._searchSimplePostIds('ねこ', options);
+  assert.deepEqual(first.ids, [3, 2, 1]);
+  assert.deepEqual(first.tiers, { 3: 0, 2: 0, 1: 0 });
   first.ids.push(99);
   const second = await adapter._searchSimplePostIds('ねこ', options);
   assert.equal(calls, 1);
   assert.deepEqual(second.ids, [3, 2, 1], '返した配列を書き換えても保持分は変わらない');
+  const narrowed = await adapter._searchSimplePostIds('ねこ', { ...options, normalizedLimit: 2 });
+  assert.equal(calls, 1, 'limit 違いは同じ保持分から切り直す');
+  assert.deepEqual(narrowed.ids, [3, 2]);
+  assert.equal(narrowed.has_more, true);
+  assert.deepEqual(narrowed.tiers, { 3: 0, 2: 0 });
   await adapter._searchSimplePostIds('いぬ', options);
   assert.equal(calls, 2);
   await adapter._searchSimplePostIds('ねこ', { ...options, normalizedOffset: 30 });

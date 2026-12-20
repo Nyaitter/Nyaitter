@@ -21,6 +21,7 @@ async function setup(t) {
   const storage = new LocalStorageAdapter({ uploadDir, publicEndpoint: '/files' });
   const db = new InMemoryAdapter();
   const app = express();
+  app.use(express.json());
   app.locals.dbAdapter = db;
   app.locals.storageAdapter = storage;
   app.use('/files', uploads.serveLegacyAttachment, express.static(uploadDir));
@@ -264,4 +265,75 @@ test('ストレージ画面はローカルを容量の正とし、R2 の後続�
   assert.equal(used_bytes, 11);
   assert.deepEqual(files.map(f => [f.id, f.size]), [[key, 11], [folder + '/remote.bin', 400]]);
   assert.deepEqual(calls, ['first', 'more']);
+});
+
+test('D1 custody records only future group and DM ownership changes, in the same transaction', async (t) => {
+  const { readFile } = require('node:fs/promises');
+  const worker = (await import('../../workers/d1-proxy/src/index.js')).default;
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE groups (id TEXT PRIMARY KEY, owner_id INTEGER, visibility TEXT, icon_data TEXT, header_image TEXT, deleted_at TEXT);
+    CREATE TABLE group_dms (id TEXT PRIMARY KEY, host_id INTEGER, member TEXT, unread TEXT, icon_data TEXT);
+    INSERT INTO groups VALUES ('fixture', 10, 'private', 'attachments/10/group.png', 'attachments/99/no.png', NULL);
+    INSERT INTO group_dms VALUES ('fixture-dm', 10, '[10,11,12]', '{"_accepted":[10,11]}', 'attachments/10/dm.png');
+  `);
+  sqlite.exec(await readFile(path.resolve(__dirname, '../../workers/d1-proxy/migrations/0071_designated_file_custody.sql'), 'utf8'));
+  const env = {
+    AUTH_TOKEN: 'fixture-custody-token',
+    DB: {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return { bind(...values) { return {
+          async all() { return { results: stmt.all(...values) }; },
+          async first() { return stmt.get(...values) ?? null; },
+        }; } };
+      },
+    },
+  };
+  const db = new D1Adapter({ workerUrl: 'https://worker.example.test', authToken: env.AUTH_TOKEN,
+    fetch: (url, init) => worker.fetch(new Request(url, init), env, {}) });
+  const group = 'attachments/10/group.png', dm = 'attachments/10/dm.png';
+  await db._assertDesignatedImageCustody();
+  assert.equal(await db.hasDesignatedImageCustody([group, dm]), false);
+  sqlite.exec('BEGIN; UPDATE groups SET owner_id = 11; UPDATE group_dms SET host_id = 11; ROLLBACK;');
+  assert.equal(await db.hasDesignatedImageCustody([group, dm]), false);
+  sqlite.exec(`UPDATE groups SET owner_id = 11;
+     UPDATE group_dms SET host_id = 11, member = '[11,12]', unread = '{"_accepted":[11]}';`);
+  assert.deepEqual((await db.findDesignatedImageCustody(group)).groups, [{ id: 'fixture', ownerId: 11, visibility: 'private' }]);
+  assert.deepEqual((await db.findDesignatedImageCustody(dm)).groupDms, [{ member: [11,12], accepted: [11], authorIds: [11] }]);
+  assert.equal(await db.hasDesignatedImageCustody(['attachments/99/no.png']), false);
+  assert.equal(await db.hasDesignatedImageCustody([group, dm]), true);
+  sqlite.exec('UPDATE groups SET owner_id = 12; UPDATE group_dms SET host_id = 12;');
+  assert.equal((await db.findDesignatedImageCustody(group)).groups[0].ownerId, 12);
+  assert.deepEqual((await db.findDesignatedImageCustody(dm)).groupDms[0].authorIds, [12]);
+  sqlite.exec("UPDATE groups SET icon_data = 'attachments/12/new.png'; UPDATE group_dms SET icon_data = NULL;");
+  assert.equal(await db.hasDesignatedImageCustody([group, dm]), false);
+});
+
+test('a transferred private group image keeps its bytes and is replaced via the resource, not the old upload path', async (t) => {
+  const { db, storage, origin, fileUrl, session, auth } = await setup(t);
+  const old = await db.createUser({ name: 'previous' });
+  const next = await db.createUser({ name: 'successor' });
+  const key = `attachments/${old.id}/group.png`;
+  const replacement = `attachments/${next.id}/next.png`;
+  await storage.uploadToId({ key, file: Buffer.from('original image fixture') });
+  await storage.uploadToId({ key: replacement, file: Buffer.from('replacement fixture') });
+  const g = await db.createGroup({ id: 'future-transfer', ownerId: old.id, name: 'fixture', visibility: 'private', iconData: key });
+  const oldAuth = auth(await session(old.id));
+  const nextAuth = auth(await session(next.id));
+  await db.transferGroupOwnership(g.id, next.id);
+  assert.equal((await fetch(fileUrl(key), { headers: oldAuth })).status, 403);
+  assert.equal(await (await fetch(fileUrl(key), { headers: nextAuth })).text(), 'original image fixture');
+  const json = { ...oldAuth, 'content-type': 'application/json' };
+  const operations = [
+    ['/uploads/prepare', { method: 'POST', headers: json, body: JSON.stringify({ fileName: 'group.png', replaceId: key }) }],
+    [`/uploads/${key}`, { method: 'PUT', headers: { ...oldAuth, 'content-type': 'application/octet-stream' }, body: 'updated fixture' }],
+    ['/uploads/', { method: 'DELETE', headers: json, body: JSON.stringify({ fileIds: [key] }) }],
+  ];
+  for (const [path, options] of operations) assert.equal((await fetch(origin + path, options)).status, 409);
+  assert.equal(await (await fetch(fileUrl(key), { headers: nextAuth })).text(), 'original image fixture');
+  await db.updateGroup(g.id, { iconData: replacement });
+  assert.equal(await (await fetch(fileUrl(replacement), { headers: nextAuth })).text(), 'replacement fixture');
+  assert.equal((await fetch(fileUrl(key), { headers: nextAuth })).status, 403);
 });

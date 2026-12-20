@@ -98,7 +98,7 @@ function clearImmutablePostCache() {
 	immutablePostCache.clear();
 }
 
-function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = false, includeGroupBadges = true } = {}) {
+function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = false, includeGroupBadges = true, db = null } = {}) {
 	if (!user) return null;
 	const id = Number(user.id);
 	const userBadges = Array.isArray(user.group_badges) ? user.group_badges
@@ -120,7 +120,7 @@ function serializeUserBrief(user, publicUrl = null, { includeSearchExclusion = f
 		admin: Boolean(user.admin),
 		verify: Boolean(user.verify),
 		is_imposter: Boolean(user.settings?.imposter?.parent_id),
-		...badgeFields(user, effectiveBadges),
+		...badgeFields(user, effectiveBadges, false, db),
 		...(includeGroupBadges ? {
 			group_badges: legacyGroupBadges(user, effectiveBadges),
 			post_group_badges: postGroupBadges({ group_badges: effectiveBadges, settings: user.settings }),
@@ -288,13 +288,13 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				? fromUsersById.get(Number(notification.fromUserId)) || null
 				: null,
 			publicUrl,
-			{ includeGroupBadges: !light },
+			{ includeGroupBadges: !light, db },
 		),
 		...(notification.type === 'like'
 			? {
 				actors: (Array.isArray(notification.actors) ? notification.actors : [])
 					.slice(0, light ? 2 : 10)
-					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl, { includeGroupBadges: !light }))
+					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl, { includeGroupBadges: !light, db }))
 					.filter(Boolean),
 				actor_count: notification.actorCount,
 			}
@@ -387,7 +387,7 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null, { incl
 		: (Array.isArray(user.group_badges) ? user.group_badges : null);
 	const groupBadges = await resolveUserGroupBadges(db, id, initialGroupBadges, { cacheInitial: true });
 	await ranksPromise;
-	const fields = badgeFields(user, groupBadges, isSelf);
+	const fields = badgeFields(user, groupBadges, isSelf, db);
 	const settings = isSelf
 		? { ...publicSettings(user.settings || {}), ...ownDisplaySettingsForUser(user) }
 		: publicProfileSettings(user.settings || {});
@@ -534,7 +534,7 @@ async function serializePublicProfile(
 		icon_data: user.icon_data || null,
 		icon_available: Boolean(user.icon_data),
 		account_state: user.freeze ? 'frozen' : 'active',
-		...badgeFields(user, badgesFromKnownGroups ? resolvedKnownGroups.filter(isBadgeGroup) : groupBadges, isSelf && includeBadgeInventory),
+		...badgeFields(user, badgesFromKnownGroups ? resolvedKnownGroups.filter(isBadgeGroup) : groupBadges, isSelf && includeBadgeInventory, db),
 		display_ranks: publicDisplayRanks(user),
 		admin: !!user.admin,
 		verify: !!user.verify,
@@ -1248,7 +1248,7 @@ async function serializePostsBatch(
 	function getBriefUser(author) {
 		const authorId = Number(author?.id);
 		if (!briefUsersById.has(authorId)) {
-			briefUsersById.set(authorId, serializeUserBrief(author, publicUrl));
+			briefUsersById.set(authorId, serializeUserBrief(author, publicUrl, { db }));
 		}
 		return briefUsersById.get(authorId);
 	}

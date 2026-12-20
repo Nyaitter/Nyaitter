@@ -59,7 +59,11 @@ function bind(op, { params = {}, query = {}, body = {} }) {
   checkFields('body', body, op.body || []);
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries({ ...query, ...op.fixedQuery })) {
-    if (Array.isArray(value)) for (const v of value) search.append(key, String(v));
+    if (op.queryFlags?.includes(key)) {
+      // The existing REST search recognizes "1", not "true".
+      if (query.mode !== 'search') invalid('query.' + key);
+      if (value === true) search.set(key, '1');
+    } else if (Array.isArray(value)) for (const v of value) search.append(key, String(v));
     else search.set(key, String(value));
   }
   if (search.toString().length > 8192) invalid('query');

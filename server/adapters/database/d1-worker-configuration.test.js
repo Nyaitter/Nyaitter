@@ -80,3 +80,17 @@ test('未対応の検索ワーカーを未絞り込み結果にフォールバ�
     assert.deepEqual(calls,[['/posts/search/window','POST']]);
   }
 });
+
+test('an old D1 Worker never runs a global search in place of profile reaction search', async () => {
+  const calls = [];
+  const adapter = new D1Adapter({ workerUrl:'https://worker.example.test', fetch:async (url, init) => {
+    const path = new URL(url).pathname;
+    calls.push([path, init.method]);
+    return path === '/posts/search/window' ? Response.json({ points:[{id:11,match:true}], more:false })
+      : new Response(null,{status:404});
+  }});
+  const opts = { query:'fixture', viewerId:1, limit:10 };
+  await assert.rejects(adapter.orderedSearchWindow({ ...opts, profileReaction:{ownerId:9,section:'likes'} }), {statusCode:503});
+  assert.deepEqual(calls,[['/posts/search/profile-reactions/window','POST']]);
+  assert.deepEqual(await adapter.orderedSearchWindow(opts), {points:[{id:11,match:true}],more:false});
+});

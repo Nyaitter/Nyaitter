@@ -189,6 +189,9 @@ router.post({
 			if (!isDirectUploadKey(normalizedReplaceId, uploadUser.id)) {
 				return res.status(403).json({ error: 'You can only replace your own attachments' });
 			}
+			if (await req.app.locals.dbAdapter?.hasDesignatedImageCustody?.([normalizedReplaceId])) {
+				return res.status(409).json({ error: '使用中のファイルは上書きできません' });
+			}
 			return res.json(secureUploadResult(req, { id: normalizedReplaceId, key: normalizedReplaceId, replaced: true }));
 		}
 		const target = storage.createUploadTarget({
@@ -217,7 +220,7 @@ router.put({
 	}
 	let uploadId;
 	try {
-		uploadId = decodeURIComponent(String(req.params[0] || '')).replace(/^\/+/, '');
+		uploadId = normalizeStorageKey(decodeURIComponent(String(req.params[0] || '')).replace(/^\/+/, ''));
 	} catch (_) {
 		return res.status(400).json({ error: 'Invalid upload id' });
 	}
@@ -227,6 +230,9 @@ router.put({
 			return res.status(403).json({ error: 'You can only upload to your own attachments' });
 		}
 		const db = req.app.locals.dbAdapter;
+		if (await db?.hasDesignatedImageCustody?.([uploadId])) {
+			return res.status(409).json({ error: '使用中のファイルは上書きできません' });
+		}
 		if (typeof db?.findAttachmentReferences === 'function') {
 			const references = await db.findAttachmentReferences(uploadId, { includePosts: true, includeDms: true, includeGroups: false });
 			if (references && ((references.posts || []).length > 0 || (references.groupDms || []).length > 0)) {
@@ -562,12 +568,13 @@ router.delete({
 		const seenFileIds = new Set();
 		const uniqueFileIds = [];
 		for (const fileId of fileIds) {
-			if (typeof fileId === 'string' && seenFileIds.has(fileId)) continue;
 			if (typeof fileId !== 'string' || !isOwnedAttachmentKey(fileId, uploadUser.id)) {
 				return res.status(403).json({ error: 'You can only delete your own attachments' });
 			}
-			seenFileIds.add(fileId);
-			uniqueFileIds.push(fileId);
+			const canonicalKey = normalizeStorageKey(fileId);
+			if (seenFileIds.has(canonicalKey)) continue;
+			seenFileIds.add(canonicalKey);
+			uniqueFileIds.push(canonicalKey);
 			if (uniqueFileIds.length > config.limits.fileDeleteBatchSize) {
 				return res.status(400).json({
 					error: `A maximum of ${config.limits.fileDeleteBatchSize} files can be deleted per request`,
@@ -575,6 +582,9 @@ router.delete({
 			}
 		}
 		const db = req.app.locals.dbAdapter;
+		if (await db?.hasDesignatedImageCustody?.(uniqueFileIds)) {
+			return res.status(409).json({ error: '使用中のファイルは削除できません' });
+		}
 		if (typeof db?.findAttachmentReferences === 'function') {
 			for (const fileId of uniqueFileIds) {
 				const references = await db.findAttachmentReferences(fileId, { includePosts: true, includeDms: true, includeGroups: true });
