@@ -56,6 +56,14 @@ function signupInviteIssueError(code, details = {}) {
 	return Object.assign(new Error(code), { code, ...details });
 }
 
+// 検索が全フォールバックで制限時間を超えたときは、混雑として 503 にする。
+// 呼び出し側のルートは 503 を「検索が混み合っています」として返す。
+// 制限時間以外はそのまま返す。
+function asSearchBusy(error) {
+	if (error?.code !== '57014') return error;
+	return Object.assign(new Error('search timed out'), { code: '57014', statusCode: 503, cause: error });
+}
+
 function authProviderAlreadyLinkedError() {
 	return Object.assign(new Error('この認証情報は既に他のアカウントに紐付けられています。'), {
 		status: 409, code: 'auth_provider_already_linked',
@@ -4764,7 +4772,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidate = buildGroup('pattern');
 		const ordered = buildGroup('position');
 		const planKey = `group\n${Number(userId)}\n${searchFilters ? JSON.stringify(searchFilters.tokens) : normalizedQuery}\n${searchDepthBucket(effectiveOffset + safeLimit)}`;
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, effectiveOffset + safeLimit);
+		let rows;
+		try {
+			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, effectiveOffset + safeLimit);
+		} catch (error) {
+			throw asSearchBusy(error);
+		}
 		const selectedRows = rows.slice(0, safeLimit);
 		const ids = selectedRows.map((row) => Number(row.id));
 		const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null;
@@ -8933,9 +8946,13 @@ class PostgresAdapter extends DatabaseAdapter {
 				? decodePostCursor(options.cursor.trim())
 				: null;
 			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
-			return this._searchSimplePostIds(q, {
-				normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
-			});
+			try {
+				return await this._searchSimplePostIds(q, {
+					normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
+				});
+			} catch (error) {
+				throw asSearchBusy(error);
+			}
 		}
 
 		const buildAdvanced = (textForm) => {
@@ -8968,7 +8985,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		const candidate = buildAdvanced('pattern');
 		const ordered = buildAdvanced('position');
 		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
-		const rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
+		let rows;
+		try {
+			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
+		} catch (error) {
+			throw asSearchBusy(error);
+		}
 
 		const hasMore = rows.length > normalizedLimit;
 		const slice = rows.slice(0, normalizedLimit);
