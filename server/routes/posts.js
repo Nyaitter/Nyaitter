@@ -2739,6 +2739,25 @@ router.post({
 	}
 });
 
+const EDIT_COMPLETION_WAIT_MS = 8000;
+
+function editedPostFields(post) {
+	const fields = {
+		id: post.id,
+		content: post.content,
+		view_content: post.view_content ?? post.viewContent,
+		tags: post.tags ?? [],
+		genres: post.genres ?? [],
+		attachments: post.attachments ?? [],
+		mask: Boolean(post.mask),
+		mask_reason: post.mask_reason ?? post.maskReason ?? null,
+		lock: Boolean(post.lock),
+		language: post.language ?? null,
+	};
+	if ((post.reply_to ?? post.replyTo) == null) fields.reply_control = post.reply_control ?? post.replyControl ?? 'everyone';
+	return fields;
+}
+
 router.put({
 	path: '/:id',
 	summary: '個別投稿の編集・更新',
@@ -2787,9 +2806,11 @@ router.put({
 		return res.status(503).json({ error: 'Post action queue is unavailable' });
 	}
 
+	let timer;
+	let release;
 	try {
 		const context = createPostActionContext(req);
-		const actionId = queue.enqueue('edit', () => processEditPostAction(context, {
+		const run = () => processEditPostAction(context, {
 			postId,
 			userId,
 			content: normalizedContent,
@@ -2798,10 +2819,45 @@ router.put({
 			mask_reason,
 			lock,
 			replyControl: normalizedReplyControl,
-		}), req.trustPolicy);
-		return res.status(202).json({ success: true, queued: true, action_id: actionId });
+		});
+		if (req.body?.wait_for_save !== true) {
+			const actionId = queue.enqueue('edit', run, req.trustPolicy);
+			return res.status(202).json({ success: true, queued: true, action_id: actionId });
+		}
+
+		res.setHeader('Cache-Control', 'private, no-store');
+		const completion = new Promise((resolve) => { release = resolve; });
+		const actionId = queue.enqueue('edit', async () => {
+			try {
+				const post = await run();
+				release?.({ post });
+				return post;
+			} catch (error) {
+				release?.({ error });
+				throw error;
+			}
+		}, req.trustPolicy);
+		const onClose = () => release?.(null);
+		res.once('close', onClose);
+		timer = setTimeout(onClose, EDIT_COMPLETION_WAIT_MS);
+		timer.unref?.();
+		const outcome = await completion;
+		res.off('close', onClose);
+		if (res.destroyed) return;
+		if (!outcome) return res.status(202).json({ success: true, queued: true, action_id: actionId });
+		if (outcome.error) {
+			const code = outcome.error.statusCode;
+			const status = Number.isInteger(code) && code >= 400 && code < 500 ? code : 500;
+			return res.status(status).json({ error: '投稿を更新できませんでした' });
+		}
+		return res.json({ success: true, queued: false, action_id: actionId, post: editedPostFields(outcome.post) });
 	} catch (error) {
-		return res.status(error.statusCode || 503).json({ error: error.message });
+		const code = error.statusCode;
+		return res.status(Number.isInteger(code) && code >= 400 && code <= 599 ? code : 503)
+			.json({ error: '投稿を更新できませんでした' });
+	} finally {
+		clearTimeout(timer);
+		release = null;
 	}
 });
 
