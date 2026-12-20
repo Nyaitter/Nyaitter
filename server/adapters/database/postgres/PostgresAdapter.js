@@ -43,6 +43,8 @@ const { isHashtagQuery, searchHashtagsInRows } = require('../../../utils/hashtag
 // アーカイブに失敗したポストを再試行対象から外す時間。
 const POST_ARCHIVE_FAILURE_HOLD_HOURS = 24;
 
+const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
+
 const GROUP_DM_READ_CACHE_TTL_MS = 2000;
 const GROUP_DM_READ_CACHE_MAX_ENTRIES = 1000;
 
@@ -1227,6 +1229,8 @@ class PostgresAdapter extends DatabaseAdapter {
 		);
 		this.groupDmReadCache = new Map();
 		this.groupDmReadCacheGeneration = 0;
+		this.foryouRelationshipBatchRetryAt = 0;
+		this.foryouRelationshipBatchProbePending = false;
 		this.supportsGroupDmSendIdempotency = true;
 		this.postArchiveStats = {
 			shadowChecks: 0,
@@ -2417,10 +2421,10 @@ class PostgresAdapter extends DatabaseAdapter {
 	}
 
 	// フォローの完全な集合を500件ずつのページで取得する（配信・候補の判定に使うため切り捨てない）。
-	async _getAllFollowIdRows(userId) {
+	async _getAllFollowIdRows(userId, startOffset = 0) {
 		const rows = [];
 		const pageSize = 500;
-		for (let offset = 0; ; offset += pageSize) {
+		for (let offset = startOffset; ; offset += pageSize) {
 			const { rows: page } = await this.pool.query(
 				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC, following_id ASC LIMIT $2 OFFSET $3',
 				[Number(userId), pageSize, offset],
@@ -2542,12 +2546,70 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	// おすすめ合図の判定だけに使う軽量プロファイル。反応・評価・ミュートは読まない。
 	async getForyouRelevanceProfile(userId) {
+		return this._getForyouRelevanceProfile(userId);
+	}
+
+	// 発行元が同じ合図で必要とする閲覧者だけ。同点の並び順が結果に影響する
+	// 親和性2系統のSQLはまとめず、決定的なフォロー1ページ目とブロックだけを読む。
+	getForyouRelevanceProfiles(userIds) {
+		const ids = [...new Set(userIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length > 8) throw new RangeError('Too many foryou relevance profiles');
+		const retryAt = this.foryouRelationshipBatchRetryAt;
+		if (ids.length < 2 || retryAt > Date.now() || this.foryouRelationshipBatchProbePending) {
+			return new Map(ids.map((id) => [id, this.getForyouRelevanceProfile(id)]));
+		}
+		// 復旧確認の間は他のバッチを積まず、通常の閲覧者別クエリを使う。
+		const probing = retryAt > 0;
+		if (probing) this.foryouRelationshipBatchProbePending = true;
+		const relationships = Promise.resolve().then(() => this.pool.query(
+			`SELECT viewer.id,
+				(SELECT block FROM users WHERE users.id = viewer.id LIMIT 1) AS block,
+				ARRAY(SELECT following_id FROM follows WHERE follower_id = viewer.id
+				ORDER BY created_at DESC, following_id ASC LIMIT 500
+				) AS following_ids
+			FROM unnest($1::integer[]) AS viewer(id)`,
+			[ids],
+		)).then(({ rows }) => new Map(rows.map((row) => [Number(row.id), row])))
+			.then((rows) => {
+				// 発生済みの別バッチの遅い成功や、新しい障害で延長された待機を消さない。
+				if (probing && retryAt === this.foryouRelationshipBatchRetryAt) {
+					this.foryouRelationshipBatchRetryAt = 0;
+				}
+				return rows;
+			})
+			.catch(() => {
+				this.foryouRelationshipBatchRetryAt = Math.max(
+					this.foryouRelationshipBatchRetryAt,
+					Date.now() + FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS,
+				);
+				return null;
+			})
+			.finally(() => {
+				if (probing) this.foryouRelationshipBatchProbePending = false;
+			});
+		return new Map(ids.map((id) => [
+			id, this._getForyouRelevanceProfile(id, relationships),
+		]));
+	}
+
+	async _getForyouRelevanceProfile(userId, relationships = null) {
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
 		}
-		const [followResult, affinityResult, genreAffinityResult, blockResult] = await Promise.all([
-			this._getAllFollowIdRows(id).then((rows) => ({ rows })),
+		const fallbackFollows = (offset = 0) => this._getAllFollowIdRows(id, offset)
+			.then((rows) => rows.map((row) => Number(row.following_id)));
+		// ブロックが確認できなければおすすめ合図を送らない。空リストとして扱わない。
+		const fallbackBlocks = () => this.pool.query('SELECT block FROM users WHERE id = $1 LIMIT 1', [id])
+			.then(({ rows }) => rows[0]?.block);
+		const relationship = relationships?.then((rows) => rows?.get(id));
+		const [follows, affinityResult, genreAffinityResult, block] = await Promise.all([
+			relationship ? relationship.then(async (row) => {
+				if (!Array.isArray(row?.following_ids)) return fallbackFollows();
+				const firstPage = row.following_ids.map(Number);
+				if (firstPage.length < 500) return firstPage;
+				return firstPage.concat(await fallbackFollows(500));
+			}) : fallbackFollows(),
 			this.pool.query(
 				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
@@ -2556,13 +2618,12 @@ class PostgresAdapter extends DatabaseAdapter {
 				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
 				[id],
 			).catch(() => ({ rows: [] })),
-			this.pool.query(
-				'SELECT block FROM users WHERE id = $1 LIMIT 1',
-				[id],
-			).catch(() => ({ rows: [] })),
+			relationship ? relationship.then((row) => (
+				row && Object.hasOwn(row, 'block') ? row.block : fallbackBlocks()
+			)) : fallbackBlocks(),
 		]);
 		return {
-			follows: (followResult.rows || []).map((row) => Number(row.following_id)),
+			follows,
 			affinities: (affinityResult.rows || []).map((row) => ({
 				keyword: row.keyword,
 				score: Number(row.score) || 0,
@@ -2573,7 +2634,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				score: Number(row.score) || 0,
 				updated_at: row.updated_at,
 			})),
-			blockedAuthors: normalizeBlockList(blockResult.rows?.[0]?.block, id),
+			blockedAuthors: normalizeBlockList(block, id),
 		};
 	}
 

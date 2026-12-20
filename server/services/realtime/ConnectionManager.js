@@ -11,6 +11,7 @@ const { normalizeSpaceId } = require('../SpaceService');
 const { normalizeGroupId } = require('../GroupService');
 
 const FORYOU_RELEVANCE_TTL_MS = 60 * 1000;
+const FORYOU_RELEVANCE_BATCH_SIZE = 8;
 // 購読集合の上限。表示中ポストの購読（500件）と同じ水準で、
 // 1接続・1ユーザーが積める購読先を区切る。
 const MAX_TIMELINE_STREAMS_PER_SOCKET = 500;
@@ -1404,14 +1405,14 @@ class ConnectionManager {
     return deliveredCount;
   }
 
-  async _foryouRelevanceEntry(userId, dbAdapter) {
+  async _foryouRelevanceEntry(userId, dbAdapter, readProfile) {
     const now = Date.now();
     const cached = this.foryouRelevanceCache.get(userId);
     if (cached && cached.expiresAt > now) return cached;
     // 同じユーザーへの同時ミスはプロフィール取得を1回に集約する。
     const pending = this.foryouRelevancePending.get(userId);
     if (pending) return pending;
-    const loadPromise = this._loadForyouRelevanceEntry(userId, dbAdapter, now);
+    const loadPromise = this._loadForyouRelevanceEntry(userId, dbAdapter, now, readProfile);
     this.foryouRelevancePending.set(userId, loadPromise);
     try {
       return await loadPromise;
@@ -1422,7 +1423,7 @@ class ConnectionManager {
     }
   }
 
-  async _loadForyouRelevanceEntry(userId, dbAdapter, now) {
+  async _loadForyouRelevanceEntry(userId, dbAdapter, now, readProfile) {
     const entry = {
       keys: new Set(),
       blockedAuthorIds: new Set(),
@@ -1430,9 +1431,11 @@ class ConnectionManager {
     };
     try {
       // 軽量プロファイルが無いアダプターでは全量プロファイルへ後退する。
-      const profile = typeof dbAdapter.getForyouRelevanceProfile === 'function'
-        ? await dbAdapter.getForyouRelevanceProfile(userId)
-        : await dbAdapter.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
+      const profile = readProfile
+        ? await readProfile(userId)
+        : typeof dbAdapter.getForyouRelevanceProfile === 'function'
+          ? await dbAdapter.getForyouRelevanceProfile(userId)
+          : await dbAdapter.getUserRecommendationProfile(userId, { extendedCandidateIds: [] });
       for (const followedId of profile?.follows || []) {
         const normalized = Number(followedId);
         if (Number.isInteger(normalized) && normalized > 0) entry.keys.add(`author:${normalized}`);
@@ -1495,8 +1498,8 @@ class ConnectionManager {
     }
 
     const relevantIds = new Set();
-    await Promise.all(candidateIds.map(async (userId) => {
-      const entry = await this._foryouRelevanceEntry(userId, dbAdapter);
+    const markRelevant = async (userId, readProfile) => {
+      const entry = await this._foryouRelevanceEntry(userId, dbAdapter, readProfile);
       if (entry.blockedAuthorIds.has(authorId)) return;
       for (const key of postKeys) {
         if (entry.keys.has(key)) {
@@ -1504,7 +1507,30 @@ class ConnectionManager {
           return;
         }
       }
-    }));
+    };
+
+    if (typeof dbAdapter.getForyouRelevanceProfiles === 'function') {
+      const checks = [];
+      for (let i = 0; i < candidateIds.length; i += FORYOU_RELEVANCE_BATCH_SIZE) {
+        const misses = [];
+        let batch;
+        const readProfile = (id) => {
+          misses.push(id);
+          // 同一ターンのキャッシュミスだけ登録。キャッシュ済み・読み込み中は含めない。
+          if (!batch) batch = Promise.resolve().then(() => dbAdapter.getForyouRelevanceProfiles(misses));
+          return batch.then(
+            (profiles) => profiles.get(id) ?? dbAdapter.getForyouRelevanceProfile(id),
+            () => dbAdapter.getForyouRelevanceProfile(id),
+          );
+        };
+        for (const id of candidateIds.slice(i, i + FORYOU_RELEVANCE_BATCH_SIZE)) {
+          checks.push(markRelevant(id, readProfile));
+        }
+      }
+      await Promise.all(checks);
+    } else {
+      await Promise.all(candidateIds.map((id) => markRelevant(id)));
+    }
     if (relevantIds.size === 0) return 0;
 
     let serializedEvent;
