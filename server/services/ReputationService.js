@@ -27,31 +27,54 @@ const EFFECTIVE_POLICY_TTL_MS = 30000;
 const effectivePolicyCaches = new WeakMap();
 
 function effectivePolicyCacheFor(db) {
-  let cache = effectivePolicyCaches.get(db);
-  if (!cache) { cache = new Map(); effectivePolicyCaches.set(db, cache); }
-  return cache;
+  let state=effectivePolicyCaches.get(db);
+  if (!state) { state={cache:new Map(),pending:new Map()}; effectivePolicyCaches.set(db,state); }
+  return state;
 }
 
 function invalidateEffectivePolicy(db, userId) {
-  const cache = effectivePolicyCaches.get(db);
-  if (!cache) return;
-  if (userId == null) { cache.clear(); return; }
-  for (const key of cache.keys()) {
-    if (key.startsWith(`${Number(userId)}:`)) cache.delete(key);
+  const state=effectivePolicyCaches.get(db);
+  if (!state) return;
+  const matches=key=>userId==null || key.startsWith(`${Number(userId)}:`);
+  for (const key of state.cache.keys()) {
+    if (matches(key)) state.cache.delete(key);
+  }
+  for (const [key,read] of state.pending) {
+    if (matches(key)) { read.invalidated=true; state.pending.delete(key); }
   }
 }
 
 async function effectivePolicy(db,principal) {
-  const cache = effectivePolicyCacheFor(db);
-  const key = `${Number(principal.id)}:${principal.admin===true?1:0}${principal.guest===true?1:0}${principal.isBot===true?1:0}${principal.isApp===true?1:0}`;
-  const cached = cache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.value;
-  const profile=await db.getReputationProfile(principal.id);
-  const rank=trustRank(profile,policy);
-  const value = {rank,...policy.trust[rank],profile,exempt:principal.admin===true || principal.guest===true || principal.isBot===true || principal.isApp===true};
-  if (cache.size > 2000) cache.clear();
-  cache.set(key, { value, expiresAt: Date.now() + EFFECTIVE_POLICY_TTL_MS });
-  return value;
+  const {cache,pending}=effectivePolicyCacheFor(db);
+  const admin=principal.admin===true,guest=principal.guest===true,bot=principal.isBot===true,app=principal.isApp===true;
+  const userId=principal.id;
+  const key=`${Number(userId)}:${Number(admin)}${Number(guest)}${Number(bot)}${Number(app)}`;
+  for (;;) {
+    const cached=cache.get(key);
+    if (cached && cached.expiresAt>Date.now()) return cached.value;
+    let read=pending.get(key);
+    if (!read) {
+      read={invalidated:false};
+      read.result=Promise.resolve().then(()=>db.getReputationProfile(userId)).then(profile=>{
+        const rank=trustRank(profile,policy);
+        const value={rank,...policy.trust[rank],profile,exempt:admin||guest||bot||app};
+        if (!read.invalidated) {
+          if (cache.size>2000) cache.clear();
+          cache.set(key,{value,expiresAt:Date.now()+EFFECTIVE_POLICY_TTL_MS});
+        }
+        return value;
+      }).finally(()=>{
+        if (pending.get(key)===read) pending.delete(key);
+      });
+      pending.set(key,read);
+    }
+    try {
+      const value=await read.result;
+      if (!read.invalidated) return value;
+    } catch (error) {
+      if (!read.invalidated) throw error;
+    }
+  }
 }
 
 async function enforceAccess(req,res,principal) {
