@@ -91,6 +91,12 @@ function createRestartGate({
         heldBodyBytes: 0,
         probeTimer: null,
         server: null,
+        agent: new http.Agent({
+            keepAlive: true,
+            keepAliveMsecs: 15000,
+            maxSockets: 64,
+            maxFreeSockets: 8,
+        }),
     }));
     let closed = false;
 
@@ -295,10 +301,16 @@ function createRestartGate({
             method: entry.method,
             path: entry.url,
             headers: appendForwardedFor(stripHopByHop(entry.headers), entry.req),
-            agent: false,
+            agent: state.agent,
         });
         let headersReceived = false;
         let failed = false;
+
+        const releaseHeldBody = () => {
+            entry.chunks = [];
+            entry.bufferedBytes = 0;
+            entry.body = null;
+        };
 
         const failBeforeHeaders = () => {
             if (headersReceived || failed) return;
@@ -306,10 +318,12 @@ function createRestartGate({
             try { backendReq.destroy(); } catch (_) {}
             markBackendDown(state);
             if (isHealthCheck(state, entry.url)) {
+                releaseHeldBody();
                 send503(entry, 'health check not held');
                 return;
             }
             if (entry.retried) {
+                releaseHeldBody();
                 send503(entry, 'backend failed on retry');
                 return;
             }
@@ -319,6 +333,7 @@ function createRestartGate({
                 entry.chunks = [];
                 enqueue(state, entry);
             } else if (entry.bodyTooLarge) {
+                releaseHeldBody();
                 send503(entry, 'body too large to hold');
             } else {
                 // 本体の到着を待ってから保持する。
@@ -329,6 +344,7 @@ function createRestartGate({
 
         backendReq.once('response', (backendRes) => {
             headersReceived = true;
+            releaseHeldBody();
             try {
                 entry.res.writeHead(backendRes.statusCode, stripHopByHop(backendRes.headers));
             } catch (_) {
@@ -387,22 +403,27 @@ function createRestartGate({
         };
         // 転送しながら本体をためる。応答前に切れたら、ためた本体で保持して送り直す。
         let failed = false;
-        req.on('data', (chunk) => {
-            if (failed || entry.bodyTooLarge) return;
-            if (entry.bufferedBytes + chunk.length <= maxHeldBodyBytes) {
-                entry.chunks.push(chunk);
-                entry.bufferedBytes += chunk.length;
-            } else {
-                entry.bodyTooLarge = true;
-                entry.chunks = [];
-                entry.bufferedBytes = 0;
-            }
-        });
-        req.once('end', () => {
-            if (!failed && !entry.bodyTooLarge) {
-                entry.bodyComplete = true;
-            }
-        });
+        const canBufferBody = entry.method !== 'GET' && entry.method !== 'HEAD';
+        if (canBufferBody) {
+            req.on('data', (chunk) => {
+                if (failed || entry.bodyTooLarge) return;
+                if (entry.bufferedBytes + chunk.length <= maxHeldBodyBytes) {
+                    entry.chunks.push(chunk);
+                    entry.bufferedBytes += chunk.length;
+                } else {
+                    entry.bodyTooLarge = true;
+                    entry.chunks = [];
+                    entry.bufferedBytes = 0;
+                }
+            });
+            req.once('end', () => {
+                if (!failed && !entry.bodyTooLarge) {
+                    entry.bodyComplete = true;
+                }
+            });
+        } else {
+            entry.bodyComplete = true;
+        }
         req.once('error', () => { failed = true; });
         if (!state.backendUp) {
             if (isHealthCheck(state, entry.url)) {
@@ -494,6 +515,7 @@ function createRestartGate({
                 await new Promise((resolve) => state.server.close(() => resolve()));
                 state.server.closeAllConnections?.();
             }
+            state.agent?.destroy();
         }
     }
 

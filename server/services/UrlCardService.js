@@ -551,7 +551,7 @@ async function getUrlCard(value, context = {}) {
   const targetUrl = normalizeTargetUrl(value);
   if (!targetUrl) return null;
 
-  const cacheKey = `${targetUrl.href}:${context.currentUserId || 0}`;
+  const cacheKey = targetUrl.href;
   const cached = cardCache.get(cacheKey);
   if (cached && cached.expiresAt > now) return cached.card;
 
