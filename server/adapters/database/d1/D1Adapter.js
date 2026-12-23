@@ -1432,6 +1432,64 @@ class D1Adapter extends DatabaseAdapter {
 		return users.map(normalizeUser).filter(Boolean);
 	}
 
+	async getUsersByHandleIds(handleIds) {
+		const handles = [...new Set((Array.isArray(handleIds) ? handleIds : [])
+			.map((handle) => String(handle || '').trim().toLowerCase())
+			.filter(Boolean))];
+		if (handles.length === 0) return [];
+		const users = await this._fetchBatched(handles, (chunk) => this._read('/users/by-handles', {
+			body: { handleIds: chunk },
+			cacheSeconds: 0,
+		}));
+		return users.map(normalizeUser).filter(Boolean);
+	}
+
+	async getUsersPresenceByIds(userIds) {
+		const ids = this._normalizeIds(userIds);
+		if (ids.length === 0) return [];
+		const rows = await this._fetchBatched(ids, (chunk) => this._read('/users/presence/batch', {
+			body: { ids: chunk },
+			cacheSeconds: 0,
+		}));
+		const byId = new Map();
+		for (const row of rows) {
+			if (!row || !Number.isSafeInteger(Number(row.id))) continue;
+			const id = Number(row.id);
+			byId.set(id, {
+				id,
+				lock: Boolean(row.lock),
+				settings: {
+					presence_status: row.settings?.presence_status,
+					presence_text: row.settings?.presence_text,
+				},
+			});
+		}
+		return ids.map((id) => byId.get(id)).filter(Boolean);
+	}
+
+	async getUsersBlockListsByIds(userIds) {
+		const ids = this._normalizeIds(userIds);
+		if (ids.length === 0) return [];
+		const rows = await this._fetchBatched(ids, (chunk) => this._read('/users/block-lists/batch', {
+			body: { ids: chunk },
+			cacheSeconds: 0,
+		}));
+		const byId = new Map();
+		for (const row of rows) {
+			if (!row || !Number.isSafeInteger(Number(row.id))) continue;
+			const id = Number(row.id);
+			byId.set(id, {
+				id,
+				block: Array.isArray(row.block) ? row.block.map(Number).filter((b) => Number.isSafeInteger(b) && b > 0) : [],
+				imposter_parent_id: Number(row.imposter_parent_id) || null,
+				imposter_member_ids: Array.isArray(row.imposter_member_ids)
+					? row.imposter_member_ids.map(Number).filter((m) => Number.isSafeInteger(m) && m > 0)
+					: [],
+			});
+		}
+		return ids.map((id) => byId.get(id)).filter(Boolean);
+	}
+
 	async getUsersByFlag(flag) {
 		if (!['admin', 'verify'].includes(flag)) return [];
 		const users = await this._read(`/users/by-flag?field=${encodeURIComponent(flag)}`, { cacheSeconds: 0 });
@@ -2423,6 +2481,29 @@ class D1Adapter extends DatabaseAdapter {
 		return recorded;
 	}
 
+	async getViewedPostIds(userId, postIds) {
+		const viewerId = Number(userId);
+		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
+		if (!Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return new Set();
+		const viewed = new Set();
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			const result = await this._read('/posts/recent-views/check', {
+				body: {
+					userId: viewerId,
+					postIds: ids.slice(offset, offset + this.batchMaxItems),
+				},
+				cacheSeconds: 0,
+			});
+			if (Array.isArray(result?.postIds)) {
+				for (const id of result.postIds) {
+					const num = Number(id);
+					if (Number.isSafeInteger(num) && num > 0) viewed.add(num);
+				}
+			}
+		}
+		return viewed;
+	}
+
 	async recordRecentViews(userId, postIds) {
 		const ids = this._normalizeIds(postIds, { fieldName: 'postId', minimum: 1 });
 		if (ids.length === 0) return [];
@@ -3385,6 +3466,24 @@ class D1Adapter extends DatabaseAdapter {
 	async getUnreadNotificationCount(userId) {
 		const res = await this._read(`/users/${requireId(userId, 'userId')}/notifications/unread-count`, { cacheSeconds: 0 });
 		return Number(res?.count ?? res ?? 0);
+	}
+
+	async getUnreadNotificationCounts(userIds) {
+		const ids = this._normalizeIds(userIds);
+		const counts = new Map(ids.map((id) => [id, 0]));
+		if (ids.length === 0) return counts;
+		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
+			const chunk = ids.slice(offset, offset + this.batchMaxItems);
+			const res = await this._read('/notifications/unread-counts', {
+				body: { userIds: chunk },
+				cacheSeconds: 0,
+			});
+			const mapObj = res?.counts && typeof res.counts === 'object' ? res.counts : {};
+			for (const id of chunk) {
+				if (mapObj[id] != null) counts.set(id, Number(mapObj[id] || 0));
+			}
+		}
+		return counts;
 	}
 
 	async createModerationReport(reportData) {

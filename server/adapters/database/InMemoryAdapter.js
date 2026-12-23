@@ -5962,6 +5962,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (notification) notification.clicked = true;
 		}
 
+		async markNotificationAsReadAndClicked(notificationId) {
+			const notification = this.notificationsById.get(Number(notificationId));
+			if (!notification) return;
+			const wasUnread = !notification.read;
+			notification.read = true;
+			notification.clicked = true;
+			if (wasUnread) {
+				const userId = Number(notification.userId);
+				this.unreadNotificationCounts.set(
+					userId,
+					Math.max(0, (this.unreadNotificationCounts.get(userId) || 0) - 1),
+				);
+			}
+		}
+
 		async deleteNotification(notificationId) {
 			const notification = this.notificationsById.get(Number(notificationId));
 			if (!notification) return false;

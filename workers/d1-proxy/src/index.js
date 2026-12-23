@@ -2490,6 +2490,71 @@ export default {
 				return json((results || []).map(normalizeUserRow));
 			}
 
+			if (method === 'POST' && pathname === '/users/by-handles') {
+				const body = await request.json();
+				const handles = [...new Set((Array.isArray(body.handleIds) ? body.handleIds : [])
+					.map((handle) => String(handle || '').trim().toLowerCase())
+					.filter(Boolean))];
+				if (handles.length === 0) return json([]);
+
+				const placeholders = handles.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT * FROM users WHERE LOWER(handle_id) IN (${placeholders})`
+				).bind(...handles).all();
+
+				return json((results || []).map(normalizeUserRow));
+			}
+
+			if (method === 'POST' && pathname === '/users/presence/batch') {
+				const body = await request.json();
+				const ids = [...new Set((Array.isArray(body.ids) ? body.ids : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (ids.length === 0) return json([]);
+
+				const placeholders = ids.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT id, settings FROM users WHERE id IN (${placeholders})`
+				).bind(...ids).all();
+
+				return json((results || []).map((row) => {
+					const settings = parseJsonSafe(row.settings, {});
+					return {
+						id: Number(row.id),
+						lock: Boolean(settings.lock),
+						settings: {
+							presence_status: settings.presence_status,
+							presence_text: settings.presence_text,
+						},
+					};
+				}));
+			}
+
+			if (method === 'POST' && pathname === '/users/block-lists/batch') {
+				const body = await request.json();
+				const ids = [...new Set((Array.isArray(body.ids) ? body.ids : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (ids.length === 0) return json([]);
+
+				const placeholders = ids.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT id, block, settings FROM users WHERE id IN (${placeholders})`
+				).bind(...ids).all();
+
+				return json((results || []).map((row) => {
+					const id = Number(row.id);
+					const settings = parseJsonSafe(row.settings, {});
+					const imposter = settings?.imposter || {};
+					const members = Array.isArray(imposter.members) ? imposter.members : [];
+					return {
+						id,
+						block: normalizeBlockList(parseJsonSafe(row.block, []), id),
+						imposter_parent_id: Number(imposter.parent_id) || null,
+						imposter_member_ids: members
+							.map((member) => Number(member?.user_id)).filter((memberId) => memberId > 0),
+					};
+				}));
+			}
+
 			if (method === 'GET' && pathname === '/users/by-flag') {
 				const field = url.searchParams.get('field');
 				if (!['admin', 'verify'].includes(field)) return badRequest('Invalid field');
@@ -4943,6 +5008,21 @@ export default {
 				return json({ recorded });
 			}
 
+			if (method === 'POST' && pathname === '/posts/recent-views/check') {
+				const body = await request.json();
+				const userId = Number(body.userId);
+				const ids = [...new Set((Array.isArray(body.postIds) ? body.postIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (!Number.isSafeInteger(userId) || userId <= 0 || ids.length === 0) {
+					return json({ postIds: [] });
+				}
+				const placeholders = ids.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT post_id FROM user_recent_views WHERE user_id = ? AND post_id IN (${placeholders})`,
+				).bind(userId, ...ids).all();
+				return json({ postIds: (results || []).map((row) => Number(row.post_id)) });
+			}
+
 			if (method === 'POST' && pathname === '/posts/recent-views/record') {
 				const body = await request.json();
 				const userId = Number(body.userId);
@@ -7352,6 +7432,24 @@ export default {
 				const id = Number(pathname.split('/')[2]);
 				await db.prepare('UPDATE notifications SET clicked = 1 WHERE id = ?').bind(id).run();
 				return json({ success: true });
+			}
+
+			if (method === 'POST' && pathname === '/notifications/unread-counts') {
+				const body = await request.json();
+				const ids = [...new Set((Array.isArray(body.userIds) ? body.userIds : [])
+					.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+				if (ids.length === 0) return json({ counts: {} });
+				const placeholders = ids.map(() => '?').join(', ');
+				const { results } = await db.prepare(
+					`SELECT n.user_id, COUNT(*) as count FROM notifications n
+					 WHERE n.user_id IN (${placeholders}) AND n.read = 0
+					   AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = n.user_id AND m.muted_user_id = n.from_user_id)
+					 GROUP BY n.user_id`,
+				).bind(...ids).all();
+				const counts = {};
+				for (const id of ids) counts[id] = 0;
+				for (const row of (results || [])) counts[Number(row.user_id)] = Number(row.count || 0);
+				return json({ counts });
 			}
 
 			if (method === 'GET' && pathname.match(/^\/notifications\/(\d+)$/)) {
