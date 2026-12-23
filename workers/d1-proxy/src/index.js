@@ -6623,6 +6623,45 @@ export default {
 				return json((results || []).map((r) => normalizeGroupDmRow(r, userId)));
 			}
 
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/ids$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				const { results } = await db.prepare(
+					`SELECT id FROM group_dms
+					 WHERE EXISTS (
+						SELECT 1 FROM json_each(group_dms.member)
+						WHERE CAST(json_each.value AS INTEGER) = ?
+					 )`,
+				).bind(userId).all();
+				return json((results || []).map((row) => String(row.id)));
+			}
+
+			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/foryou-relevance-profile$/)) {
+				const userId = Number(pathname.split('/')[2]);
+				if (!Number.isSafeInteger(userId) || userId <= 0) {
+					return json({ follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] });
+				}
+				const [followsRes, affinityRes, genreAffinityRes, userRow] = await Promise.all([
+					db.prepare('SELECT following_id FROM follows WHERE follower_id = ?').bind(userId).all(),
+					db.prepare('SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(userId).all(),
+					db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(userId).all().catch(() => ({ results: [] })),
+					db.prepare('SELECT block FROM users WHERE id = ? LIMIT 1').bind(userId).first(),
+				]);
+				return json({
+					follows: (followsRes.results || []).map((row) => Number(row.following_id)).filter((id) => Number.isSafeInteger(id) && id > 0),
+					affinities: (affinityRes.results || []).map((row) => ({
+						keyword: row.keyword,
+						score: Number(row.score) || 0,
+						updated_at: row.updated_at,
+					})),
+					genreAffinities: (genreAffinityRes.results || []).map((row) => ({
+						genre: row.genre,
+						score: Number(row.score) || 0,
+						updated_at: row.updated_at,
+					})),
+					blockedAuthors: normalizeBlockList(parseJsonSafe(userRow?.block, []), userId),
+				});
+			}
+
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/visibility$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(

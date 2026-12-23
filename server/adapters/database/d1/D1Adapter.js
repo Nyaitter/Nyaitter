@@ -3157,6 +3157,33 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list : [];
 	}
 
+	async listGroupDmsForUser(userId) {
+		const list = await this._read(`/users/${requireId(userId, 'userId')}/group-dms/ids`, { cacheSeconds: 2 });
+		return Array.isArray(list) ? list.map((id) => String(id)) : [];
+	}
+
+	async getForyouRelevanceProfile(userId) {
+		const id = Number(userId);
+		if (!Number.isSafeInteger(id) || id <= 0) {
+			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
+		}
+		const res = await this._read(`/users/${id}/foryou-relevance-profile`, { cacheSeconds: 0 });
+		return {
+			follows: Array.isArray(res?.follows) ? res.follows.map(Number).filter((fid) => Number.isSafeInteger(fid) && fid > 0) : [],
+			affinities: Array.isArray(res?.affinities) ? res.affinities.map((row) => ({
+				keyword: row.keyword,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})) : [],
+			genreAffinities: Array.isArray(res?.genreAffinities) ? res.genreAffinities.map((row) => ({
+				genre: row.genre,
+				score: Number(row.score) || 0,
+				updated_at: row.updated_at,
+			})) : [],
+			blockedAuthors: Array.isArray(res?.blockedAuthors) ? res.blockedAuthors.map(Number).filter((bid) => Number.isSafeInteger(bid) && bid > 0) : [],
+		};
+	}
+
 	async getGroupDm(dmId) {
 		if (dmId == null || dmId === '') return null;
 		const dm = await this._read(`/group-dms/${encodeURIComponent(String(dmId))}`, { cacheSeconds: 2 });

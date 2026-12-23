@@ -67,6 +67,35 @@ async function setup() {
 			muted_user_id INTEGER NOT NULL,
 			PRIMARY KEY (user_id, muted_user_id)
 		);
+		CREATE TABLE follows (
+			follower_id INTEGER NOT NULL,
+			following_id INTEGER NOT NULL,
+			created_at TEXT,
+			PRIMARY KEY (follower_id, following_id)
+		);
+		CREATE TABLE user_keyword_affinities (
+			user_id INTEGER NOT NULL,
+			keyword TEXT NOT NULL,
+			score REAL DEFAULT 0,
+			updated_at TEXT,
+			PRIMARY KEY (user_id, keyword)
+		);
+		CREATE TABLE user_genre_affinities (
+			user_id INTEGER NOT NULL,
+			genre TEXT NOT NULL,
+			score REAL DEFAULT 0,
+			updated_at TEXT,
+			PRIMARY KEY (user_id, genre)
+		);
+		CREATE TABLE group_dms (
+			id TEXT PRIMARY KEY,
+			host_id INTEGER NOT NULL,
+			member TEXT DEFAULT '[]',
+			unread TEXT DEFAULT '{}',
+			post TEXT DEFAULT '[]',
+			title TEXT DEFAULT '',
+			time TEXT
+		);
 	`);
 
 	const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
@@ -134,6 +163,23 @@ test('D1 batch user/view/notification parity matches Postgres/InMemory semantics
 	assert.equal(counts.get(1), 1);
 	assert.equal(counts.get(2), 1);
 	assert.equal(counts.get(3), 0);
+
+	// 6. listGroupDmsForUser
+	sqlite.prepare(`INSERT INTO group_dms (id, host_id, member) VALUES ('dm-a', 1, '[1,2]'), ('dm-b', 2, '[2,3]')`).run();
+	assert.deepEqual(await adapter.listGroupDmsForUser(1), ['dm-a']);
+	assert.deepEqual((await adapter.listGroupDmsForUser(2)).sort(), ['dm-a', 'dm-b']);
+	assert.deepEqual(await adapter.listGroupDmsForUser(3), ['dm-b']);
+
+	// 7. getForyouRelevanceProfile
+	sqlite.prepare(`INSERT INTO follows (follower_id, following_id) VALUES (1, 2), (1, 3)`).run();
+	sqlite.prepare(`INSERT INTO user_keyword_affinities (user_id, keyword, score, updated_at) VALUES (1, 'rust', 3.5, '2026-01-01T00:00:00Z'), (1, 'sql', 5.0, '2026-01-01T00:00:00Z')`).run();
+	sqlite.prepare(`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at) VALUES (1, 'tech', 2.0, '2026-01-01T00:00:00Z')`).run();
+	const profile = await adapter.getForyouRelevanceProfile(1);
+	assert.deepEqual(profile.follows.sort((a, b) => a - b), [2, 3]);
+	assert.deepEqual(profile.affinities.map((a) => a.keyword), ['sql', 'rust']);
+	assert.deepEqual(profile.genreAffinities.map((g) => g.genre), ['tech']);
+	assert.deepEqual(profile.blockedAuthors, [2]);
+	assert.deepEqual(await adapter.getForyouRelevanceProfile(0), { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] });
 });
 
 test('InMemoryAdapter markNotificationAsReadAndClicked updates atomically without double-counting', async () => {
