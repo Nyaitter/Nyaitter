@@ -439,6 +439,62 @@ class D1Adapter extends DatabaseAdapter {
 		const filters = require('../modLogs').normalizeFilters(input);
 		return this._request('/mod-logs/search', { method: 'POST', body: filters, retry: true });
 	}
+	async getHubEmojiSets(filters = {}) {
+		const res = await this._read(this._query('/hub/emoji-sets', {
+			ownerId: filters.ownerId,
+			likedById: filters.likedById,
+			query: filters.query,
+			sort: filters.sort,
+			limit: filters.limit,
+			offset: filters.offset,
+		}), { cacheSeconds: 0 });
+		return { items: Array.isArray(res?.items) ? res.items : [], hasMore: Boolean(res?.hasMore) };
+	}
+	async getHubEmojiSet(id) {
+		return this._read(`/hub/emoji-sets/${encodeURIComponent(String(id))}`, { cacheSeconds: 0 });
+	}
+	async getHubEmojiSetsByIds(ids) {
+		const unique = [...new Set((ids || []).map(String).filter(Boolean))];
+		if (unique.length === 0) return [];
+		return this._fetchBatched(unique, (chunk) => this._read('/hub/emoji-sets/batch', {
+			body: { ids: chunk },
+			cacheSeconds: 0,
+		}));
+	}
+	async createHubEmojiSet(record) {
+		return this._write('/hub/emoji-sets', record);
+	}
+	async updateHubEmojiSet(record) {
+		return this._write(`/hub/emoji-sets/${encodeURIComponent(String(record.id))}`, record, 'PUT');
+	}
+	async deleteHubEmojiSet(id) {
+		const res = await this._write(`/hub/emoji-sets/${encodeURIComponent(String(id))}`, null, 'DELETE');
+		return Boolean(res?.deleted);
+	}
+	async getHubThemes(filters = {}) {
+		const res = await this._read(this._query('/hub/themes', {
+			ownerId: filters.ownerId,
+			likedById: filters.likedById,
+			query: filters.query,
+			sort: filters.sort,
+			limit: filters.limit,
+			offset: filters.offset,
+		}), { cacheSeconds: 0 });
+		return { items: Array.isArray(res?.items) ? res.items : [], hasMore: Boolean(res?.hasMore) };
+	}
+	async getHubTheme(id) {
+		return this._read(`/hub/themes/${encodeURIComponent(String(id))}`, { cacheSeconds: 0 });
+	}
+	async createHubTheme(record) {
+		return this._write('/hub/themes', record);
+	}
+	async updateHubTheme(record) {
+		return this._write(`/hub/themes/${encodeURIComponent(String(record.id))}`, record, 'PUT');
+	}
+	async deleteHubTheme(id) {
+		const res = await this._write(`/hub/themes/${encodeURIComponent(String(id))}`, null, 'DELETE');
+		return Boolean(res?.deleted);
+	}
 	async getHubPocketSetIds(userId) {
 		const result = await this._read(`/users/${requireId(userId, 'userId')}/hub-pocket`, { cacheSeconds: 0 });
 		return Array.isArray(result?.setIds) ? result.setIds : [];
@@ -457,6 +513,15 @@ class D1Adapter extends DatabaseAdapter {
 			'DELETE',
 		);
 		return Array.isArray(result?.setIds) ? result.setIds : [];
+	}
+	async getHubPocketEmojiSets(userId, filters = {}) {
+		const res = await this._read(this._query(`/users/${requireId(userId, 'userId')}/hub-pocket/emoji-sets`, {
+			query: filters.query,
+			sort: filters.sort,
+			limit: filters.limit,
+			offset: filters.offset,
+		}), { cacheSeconds: 0 });
+		return { items: Array.isArray(res?.items) ? res.items : [], hasMore: Boolean(res?.hasMore) };
 	}
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		return this._request('/translations/exact', { method: 'POST', body: { sourceHash: String(sourceHash), targetLanguage: String(targetLanguage) }, retry: true });

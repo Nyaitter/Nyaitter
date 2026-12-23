@@ -1504,6 +1504,54 @@ export default {
 					const rows = await db.prepare(q.sql).bind(...q.args).all();
 					return json(modLogs.page(rows.results.map(modLogs.mapRow), q.limit));
 				}
+				const hubListPage = (params) => ({
+					limit: Math.max(1, Math.min(Number(params.get('limit')) || 100, 200)),
+					offset: Math.max(0, Number(params.get('offset')) || 0),
+				});
+				const hubListFilter = ({ ownerId = null, likedById = null, query = null, tablePrefix = '' } = {}) => {
+					const clauses = [];
+					const values = [];
+					if (ownerId != null && ownerId !== '' && Number.isSafeInteger(Number(ownerId))) {
+						values.push(Number(ownerId));
+						clauses.push(`${tablePrefix}owner_id = ?`);
+					}
+					if (likedById != null && likedById !== '' && Number.isSafeInteger(Number(likedById))) {
+						values.push(Number(likedById));
+						clauses.push(`EXISTS (SELECT 1 FROM json_each(${tablePrefix}data, '$.likedBy') WHERE CAST(json_each.value AS INTEGER) = ?)`);
+					}
+					if (query) {
+						const escaped = `%${String(query).toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+						values.push(escaped, escaped, escaped);
+						clauses.push(`(LOWER(COALESCE(json_extract(${tablePrefix}data, '$.name'), '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(json_extract(${tablePrefix}data, '$.summary'), '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(json_extract(${tablePrefix}data, '$.ownerName'), '')) LIKE ? ESCAPE '\\')`);
+					}
+					return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', values };
+				};
+				const hubListOrder = (sort, values, tablePrefix = '') => {
+					if (sort === 'latest') return ` ORDER BY ${tablePrefix}created_at DESC, ${tablePrefix}id DESC`;
+					const likes = `COALESCE(json_array_length(${tablePrefix}data, '$.likedBy'), 0)`;
+					if (sort === 'popular') return ` ORDER BY ${likes} DESC, ${tablePrefix}created_at DESC, ${tablePrefix}id DESC`;
+					values.push(Date.now());
+					return ` ORDER BY (${likes} + CASE WHEN ${tablePrefix}created_at >= ? - 604800000 THEN 3 WHEN ${tablePrefix}created_at >= ? - 2592000000 THEN 1 ELSE 0 END) DESC, ${tablePrefix}created_at DESC, ${tablePrefix}id DESC`;
+				};
+				const hubOrderBindFix = (sort, values) => {
+					if (sort !== 'latest' && sort !== 'popular') values.push(values[values.length - 1]);
+				};
+				if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/hub-pocket\/emoji-sets$/)) {
+					const pocketUserId = Number(pathname.split('/')[2]);
+					const query = url.searchParams.get('query') || null;
+					const sort = url.searchParams.get('sort') || '';
+					const { limit, offset } = hubListPage(url.searchParams);
+					const { where, values } = hubListFilter({ query, tablePrefix: 'hub_emoji_sets.' });
+					const order = hubListOrder(sort, values, 'hub_emoji_sets.');
+					hubOrderBindFix(sort, values);
+					const sql = `SELECT hub_emoji_sets.data FROM hub_emoji_sets
+						JOIN hub_pocket_sets ON hub_pocket_sets.set_id = hub_emoji_sets.id
+						WHERE hub_pocket_sets.user_id = ?${where ? ` AND ${where.slice(' WHERE '.length)}` : ''}${order}
+						LIMIT ? OFFSET ?`;
+					const { results } = await db.prepare(sql).bind(pocketUserId, ...values, limit + 1, offset).all();
+					const items = (results || []).map((row) => parseJsonSafe(row.data, null)).filter(Boolean);
+					return json({ items: items.slice(0, limit), hasMore: items.length > limit });
+				}
 				const hubPocketMatch = /^\/users\/(\d+)\/hub-pocket(?:\/([A-Za-z0-9_-]{1,40}))?$/.exec(pathname);
 				if (hubPocketMatch && (method === 'GET' || method === 'POST' || method === 'DELETE')) {
 					const pocketUserId = Number(hubPocketMatch[1]);
@@ -1528,6 +1576,60 @@ export default {
 							.bind(pocketUserId, hubPocketMatch[2]).run();
 					}
 					return json({ setIds: await listPocket() });
+				}
+				const hubResourceMatch = /^\/hub\/(emoji-sets|themes)(?:\/(batch|[A-Za-z0-9_-]{1,80}))?$/.exec(pathname);
+				if (hubResourceMatch) {
+					const table = hubResourceMatch[1] === 'emoji-sets' ? 'hub_emoji_sets' : 'hub_themes';
+					const key = hubResourceMatch[2] || null;
+					if (!key && method === 'GET') {
+						const ownerId = url.searchParams.get('ownerId');
+						const likedById = url.searchParams.get('likedById');
+						const query = url.searchParams.get('query') || null;
+						const sort = url.searchParams.get('sort') || '';
+						const { limit, offset } = hubListPage(url.searchParams);
+						const { where, values } = hubListFilter({ ownerId, likedById, query });
+						const order = hubListOrder(sort, values);
+						hubOrderBindFix(sort, values);
+						const { results } = await db.prepare(
+							`SELECT data FROM ${table}${where}${order} LIMIT ? OFFSET ?`,
+						).bind(...values, limit + 1, offset).all();
+						const items = (results || []).map((row) => parseJsonSafe(row.data, null)).filter(Boolean);
+						return json({ items: items.slice(0, limit), hasMore: items.length > limit });
+					}
+					if (key === 'batch' && table === 'hub_emoji_sets' && method === 'POST') {
+						const body = await request.json();
+						const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(String).filter(Boolean))];
+						if (ids.length === 0) return json([]);
+						const placeholders = ids.map(() => '?').join(', ');
+						const { results } = await db.prepare(`SELECT data FROM hub_emoji_sets WHERE id IN (${placeholders})`).bind(...ids).all();
+						return json((results || []).map((row) => parseJsonSafe(row.data, null)).filter(Boolean));
+					}
+					if (key && key !== 'batch' && method === 'GET') {
+						const row = await db.prepare(`SELECT data FROM ${table} WHERE id = ?`).bind(key).first();
+						return json(row ? parseJsonSafe(row.data, null) : null);
+					}
+					if (!key && method === 'POST') {
+						const record = await request.json();
+						if (!record || !record.id || record.ownerId == null) return badRequest('Invalid hub record');
+						const createdAt = Number(record.createdAt) || Date.now();
+						const normalized = { ...record, id: String(record.id), ownerId: Number(record.ownerId), createdAt };
+						await db.prepare(
+							`INSERT INTO ${table} (id, owner_id, created_at, data) VALUES (?, ?, ?, ?)`,
+						).bind(normalized.id, normalized.ownerId, normalized.createdAt, JSON.stringify(normalized)).run();
+						return json(normalized);
+					}
+					if (key && key !== 'batch' && method === 'PUT') {
+						const record = await request.json();
+						if (!record) return badRequest('Invalid hub record');
+						const normalized = { ...record, id: key };
+						const res = await db.prepare(`UPDATE ${table} SET data = ? WHERE id = ?`)
+							.bind(JSON.stringify(normalized), key).run();
+						return json(res.meta.changes ? normalized : null);
+					}
+					if (key && key !== 'batch' && method === 'DELETE') {
+						const res = await db.prepare(`DELETE FROM ${table} WHERE id = ?`).bind(key).run();
+						return json({ deleted: res.meta.changes > 0 });
+					}
 				}
 				if (method === 'POST' && pathname === '/translations') {
 					let body; try { body = await request.json(); } catch (_) { return badRequest('Invalid translation'); }
