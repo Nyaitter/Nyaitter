@@ -1631,6 +1631,85 @@ export default {
 						return json({ deleted: res.meta.changes > 0 });
 					}
 				}
+				if (method === 'POST' && pathname === '/signup-invites') {
+					const body = await request.json();
+					const codeHash = body?.codeHash;
+					const expiresInSeconds = Number(body?.expiresInSeconds);
+					const verifiedLimit = body?.verifiedLimit === undefined ? 3 : Number(body.verifiedLimit);
+					const issuerRaw = body?.issuerUserId ?? null;
+					const isHash = typeof codeHash === 'string' && codeHash.length === 64 && /^[0-9a-f]+$/.test(codeHash);
+					if (!isHash) return badRequest('Invalid signup invite hash');
+					if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 1) {
+						return badRequest('Invalid signup invite expiry');
+					}
+					if (!Number.isSafeInteger(verifiedLimit) || verifiedLimit < 0) {
+						return badRequest('Invalid verified signup invite limit');
+					}
+					const issuerId = issuerRaw === null ? null : Number(issuerRaw);
+					if (issuerId !== null && (!Number.isInteger(issuerId) || issuerId < 1 || issuerId > 2147483647)) {
+						return json({ error: 'invite_issue_forbidden' }, 403);
+					}
+					const nowMs = Date.now();
+					if (issuerId !== null) {
+						const issuer = await db.prepare(
+							'SELECT admin, verify, freeze, account_operation, auth_provider, settings FROM users WHERE id = ? LIMIT 1',
+						).bind(issuerId).first();
+						const isAdmin = Boolean(issuer?.admin);
+						const isVerify = Boolean(issuer?.verify);
+						const settings = parseJsonSafe(issuer?.settings, {});
+						const isImposterUser = issuer?.auth_provider === 'imposter' || Boolean(settings?.imposter);
+						if (!issuer || issuer.freeze || issuer.account_operation || isImposterUser || (!isAdmin && !isVerify)) {
+							return json({ error: 'invite_issue_forbidden' }, 403);
+						}
+						if (!isAdmin) {
+							if (verifiedLimit === 0) return json({ error: 'invite_issue_limit' }, 429);
+							const cutoffIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+							const blocked = await db.prepare(
+								`SELECT issued_at FROM signup_invites
+								 WHERE issuer_user_id = ? AND issued_at > ?
+								 ORDER BY issued_at DESC LIMIT 1 OFFSET ?`,
+							).bind(issuerId, cutoffIso, verifiedLimit - 1).first();
+							if (blocked?.issued_at) {
+								const retryAfterSeconds = Math.max(1, Math.ceil((Date.parse(blocked.issued_at) + 24 * 60 * 60 * 1000 - nowMs) / 1000));
+								return json({ error: 'invite_issue_limit', retryAfterSeconds }, 429);
+							}
+						}
+					}
+					const issuedAt = new Date(nowMs).toISOString();
+					const expiresAt = new Date(nowMs + expiresInSeconds * 1000).toISOString();
+					const res = await db.prepare(
+						`INSERT INTO signup_invites (code_hash, issuer_user_id, issued_at, expires_at)
+						 VALUES (?, ?, ?, ?) ON CONFLICT(code_hash) DO NOTHING`,
+					).bind(codeHash, issuerId, issuedAt, expiresAt).run();
+					if (!res.meta.changes) return json({ error: 'invite_code_conflict' }, 409);
+					return json({ expiresAt });
+				}
+
+				if (method === 'POST' && pathname === '/signup-invites/redeem') {
+					const body = await request.json();
+					const codeHash = body?.codeHash;
+					const isHash = typeof codeHash === 'string' && codeHash.length === 64 && /^[0-9a-f]+$/.test(codeHash);
+					if (!isHash) return json({ redeemed: false });
+					const nowIso = new Date().toISOString();
+					const res = await db.prepare(
+						`UPDATE signup_invites SET redeemed_at = ?
+						 WHERE code_hash = ? AND redeemed_at IS NULL AND expires_at > ?`,
+					).bind(nowIso, codeHash, nowIso).run();
+					return json({ redeemed: res.meta.changes > 0, redeemedAt: res.meta.changes > 0 ? nowIso : null });
+				}
+
+				if (method === 'POST' && pathname === '/signup-invites/release') {
+					const body = await request.json();
+					const codeHash = body?.codeHash;
+					const redeemedAt = body?.redeemedAt;
+					const isHash = typeof codeHash === 'string' && codeHash.length === 64 && /^[0-9a-f]+$/.test(codeHash);
+					if (!isHash || !redeemedAt) return json({ released: false });
+					const res = await db.prepare(
+						`UPDATE signup_invites SET redeemed_at = NULL WHERE code_hash = ? AND redeemed_at = ?`,
+					).bind(codeHash, String(redeemedAt)).run();
+					return json({ released: res.meta.changes > 0 });
+				}
+
 				if (method === 'POST' && pathname === '/translations') {
 					let body; try { body = await request.json(); } catch (_) { return badRequest('Invalid translation'); }
 					const row = {

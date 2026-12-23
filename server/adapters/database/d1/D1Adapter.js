@@ -523,6 +523,58 @@ class D1Adapter extends DatabaseAdapter {
 		}), { cacheSeconds: 0 });
 		return { items: Array.isArray(res?.items) ? res.items : [], hasMore: Boolean(res?.hasMore) };
 	}
+	async issueSignupInvite({ codeHash, issuerUserId, expiresInSeconds, verifiedLimit = 3 }) {
+		const isHash = typeof codeHash === 'string' && codeHash.length === 64 && /^[0-9a-f]+$/.test(codeHash);
+		if (!isHash) throw new TypeError('Invalid signup invite hash');
+		if (!Number.isSafeInteger(expiresInSeconds) || expiresInSeconds < 1) {
+			throw new TypeError('Invalid signup invite expiry');
+		}
+		if (!Number.isSafeInteger(verifiedLimit) || verifiedLimit < 0) {
+			throw new TypeError('Invalid verified signup invite limit');
+		}
+		const response = await this.fetchImpl(`${this.workerUrl}/signup-invites`, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				...(this.authToken ? { Authorization: `Bearer ${this.authToken}` } : {}),
+			},
+			body: JSON.stringify({ codeHash, issuerUserId, expiresInSeconds, verifiedLimit }),
+		});
+		const data = await response.json().catch(() => ({}));
+		if (!response.ok) {
+			const code = data?.error || `invite_issue_failed_${response.status}`;
+			const err = new Error(code);
+			err.code = code;
+			if (data?.retryAfterSeconds != null) err.retryAfterSeconds = Number(data.retryAfterSeconds);
+			throw err;
+		}
+		return { expiresAt: data.expiresAt };
+	}
+
+	async createUserWithSignupInvite(userData, codeHash, initialAuthProvider = null) {
+		const isHash = typeof codeHash === 'string' && codeHash.length === 64 && /^[0-9a-f]+$/.test(codeHash);
+		if (!isHash) return null;
+		const claim = await this._write('/signup-invites/redeem', { codeHash });
+		if (!claim?.redeemed) return null;
+		try {
+			const signupData = initialAuthProvider
+				&& String(initialAuthProvider.provider || '').toLowerCase() === 'scratch'
+				&& !userData.scid
+				? { ...userData, scid: String(initialAuthProvider.providerUserId ?? '').trim() }
+				: userData;
+			const user = await this.createUser(signupData);
+			if (initialAuthProvider && typeof this.linkUserAuthProvider === 'function') {
+				await this.linkUserAuthProvider(user.id, initialAuthProvider);
+			}
+			return user;
+		} catch (error) {
+			if (claim.redeemedAt) {
+				await this._write('/signup-invites/release', { codeHash, redeemedAt: claim.redeemedAt }).catch(() => {});
+			}
+			throw error;
+		}
+	}
+
 	async findTranslationByHash(sourceHash, targetLanguage) {
 		return this._request('/translations/exact', { method: 'POST', body: { sourceHash: String(sourceHash), targetLanguage: String(targetLanguage) }, retry: true });
 	}
