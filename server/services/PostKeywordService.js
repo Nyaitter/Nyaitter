@@ -48,11 +48,27 @@ const GENERIC_PHRASE_HEADS = new Set([
 
 const NON_CONTENT_NOUN_DETAILS = new Set(['非自立', '代名詞', '数', '接尾', '副詞可能']);
 
+const TOKENIZER_IDLE_MS = Math.max(30 * 1000, Number(process.env.NYAITTER_TOKENIZER_IDLE_MS) || 5 * 60 * 1000);
+
 let tokenizerPromise = null;
 let tokenizerReady = false;
 let tokenizerFailed = false;
+let tokenizerIdleTimer = null;
+
+function scheduleTokenizerRelease() {
+  if (tokenizerIdleTimer) clearTimeout(tokenizerIdleTimer);
+  tokenizerIdleTimer = setTimeout(() => {
+    tokenizerIdleTimer = null;
+    if (!tokenizerFailed) {
+      tokenizerPromise = null;
+      tokenizerReady = false;
+    }
+  }, TOKENIZER_IDLE_MS);
+  tokenizerIdleTimer.unref?.();
+}
 
 function buildTokenizer() {
+  scheduleTokenizerRelease();
   if (!tokenizerPromise) {
     tokenizerPromise = new Promise((resolve, reject) => {
       kuromoji.builder({ dicPath: path.join(__dirname, '../../node_modules/kuromoji/dict') })
@@ -62,6 +78,7 @@ function buildTokenizer() {
         });
     }).then((tokenizer) => {
       tokenizerReady = true;
+      scheduleTokenizerRelease();
       return tokenizer;
     }).catch((error) => {
       tokenizerFailed = true;

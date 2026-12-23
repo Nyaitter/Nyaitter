@@ -6,15 +6,14 @@ const crypto = require('crypto');
 const MAX_ATTEMPTS = 5;
 
 class PostEventOutbox {
-  constructor({ db, handlers = {}, batchSize = 50, intervalMs = 250, maxIntervalMs = 2000, concurrency = 4 } = {}) {
+  constructor({ db, handlers = {}, batchSize = 50, intervalMs = 250, maxIntervalMs = 15000, concurrency = 4 } = {}) {
     if (!db) throw new TypeError('db is required');
     this.db = db;
     this.handlers = new Map(Object.entries(handlers));
     this.batchSize = Math.max(1, Math.min(Number(batchSize) || 50, 500));
     this.intervalMs = Math.max(50, Number(intervalMs) || 250);
     // イベントが無い間はポーリング間隔を伸ばし、空振りの取得を減らす。
-    // 上限は初回イベントの遅延がこの範囲に収まるよう短く保つ。
-    this.maxIntervalMs = Math.max(this.intervalMs, Number(maxIntervalMs) || 2000);
+    this.maxIntervalMs = Math.max(this.intervalMs, Number(maxIntervalMs) || 15000);
     this.currentIntervalMs = this.intervalMs;
     // 取得件数 (batchSize) と並列度を分離する。全件を同時処理すると
     // 1イベントごとに接続を要求し、PostgreSQL の接続上限を使い切るため。

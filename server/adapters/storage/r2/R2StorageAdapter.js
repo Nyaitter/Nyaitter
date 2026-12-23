@@ -58,6 +58,10 @@ class R2StorageAdapter extends StorageAdapter {
     // R2のS3 APIはDeleteObjectsを実装していないため、単体削除の並行数を抑える。
     this.deleteConcurrency = Math.min(32, Math.max(1, Math.floor(Number(r2Config.deleteConcurrency) || 8)));
     this.signedUrlCache = new Map();
+    this.inventoryCacheTtlMs = Math.max(0, Number(r2Config.inventoryCacheTtlMs ?? 30000));
+    this.inventoryCacheMaxEntries = Math.min(2000, Math.max(1, Math.floor(Number(r2Config.inventoryCacheMaxEntries) || 500)));
+    this.usageCache = new Map();
+    this.listFilesCache = new Map();
     // テスト時のみ差し替え可能。通常はAWS SDKの署名関数を使用する。
     this.signUrl = options.getSignedUrl || getSignedUrl;
 
@@ -186,6 +190,7 @@ class R2StorageAdapter extends StorageAdapter {
       { retry: Buffer.isBuffer(file) || file instanceof Uint8Array },
     );
 
+    this._invalidateInventoryCacheForKey(targetKey);
     const url = this._getPublicUrlForKey(targetKey);
     return { id: targetKey, url, key: targetKey };
   }
@@ -199,6 +204,7 @@ class R2StorageAdapter extends StorageAdapter {
       }),
     );
     this._clearSignedUrlCacheForKey(key);
+    this._invalidateInventoryCacheForKey(key);
   }
 
   async getPublicUrl(fileId) {
@@ -291,6 +297,48 @@ class R2StorageAdapter extends StorageAdapter {
     return `${normalizeFolder(folder)}/`;
   }
 
+  _invalidateInventoryCacheForKey(key) {
+    if (!this.usageCache && !this.listFilesCache) return;
+    const slash = String(key || '').lastIndexOf('/');
+    if (slash <= 0) {
+      this.usageCache?.clear();
+      this.listFilesCache?.clear();
+      return;
+    }
+    const prefix = `${key.slice(0, slash)}/`;
+    this.usageCache?.delete(prefix);
+    if (this.listFilesCache) {
+      for (const cacheKey of this.listFilesCache.keys()) {
+        if (cacheKey.startsWith(`${prefix}|`)) {
+          this.listFilesCache.delete(cacheKey);
+        }
+      }
+    }
+  }
+
+  _getCachedInventory(cache, key) {
+    if (!cache || !(this.inventoryCacheTtlMs > 0)) return undefined;
+    const entry = cache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      cache.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  _setCachedInventory(cache, key, value) {
+    if (!cache || !(this.inventoryCacheTtlMs > 0)) return;
+    if (cache.size >= this.inventoryCacheMaxEntries && !cache.has(key)) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(key, {
+      value,
+      expiresAt: Date.now() + this.inventoryCacheTtlMs,
+    });
+  }
+
   async *_listObjectPages(folder) {
     const prefix = this._getFolderPrefix(folder);
     let continuationToken = undefined;
@@ -307,16 +355,24 @@ class R2StorageAdapter extends StorageAdapter {
   }
 
   async getUsage(folder) {
+    const prefix = this._getFolderPrefix(folder);
+    const cached = this._getCachedInventory(this.usageCache, prefix);
+    if (cached !== undefined) return cached;
     let total = 0;
     for await (const page of this._listObjectPages(folder)) {
       for (const object of page) total += Math.max(0, Number(object.Size) || 0);
     }
+    this._setCachedInventory(this.usageCache, prefix, total);
     return total;
   }
 
   async listFiles(folder, { limit = 500, offset = 0 } = {}) {
     const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const prefix = this._getFolderPrefix(folder);
+    const cacheKey = `${prefix}|${maxItems}|${safeOffset}`;
+    const cached = this._getCachedInventory(this.listFilesCache, cacheKey);
+    if (cached !== undefined) return cached.slice();
     const window = safeOffset + maxItems;
     const newestFirst = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''));
     const files = [];
@@ -337,7 +393,9 @@ class R2StorageAdapter extends StorageAdapter {
         files.length = window;
       }
     }
-    return files.sort(newestFirst).slice(safeOffset, window);
+    const result = files.sort(newestFirst).slice(safeOffset, window);
+    this._setCachedInventory(this.listFilesCache, cacheKey, result);
+    return result.slice();
   }
 
   async getSignedUploadUrl(key, contentType, expiresInSeconds = 3600) {
