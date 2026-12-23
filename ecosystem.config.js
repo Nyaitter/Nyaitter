@@ -13,6 +13,10 @@ module.exports = {
             instances: 1,
             autorestart: true,
             kill_timeout: 10000,
+            node_args: '--max-old-space-size=384',
+            env: {
+                NODE_ENV: 'production',
+            },
         },
         {
             name: 'nyaitter-gate',
@@ -20,6 +24,9 @@ module.exports = {
             instances: 1,
             autorestart: true,
             kill_timeout: 5000,
+            env: {
+                NODE_ENV: 'production',
+            },
         },
     ],
 };
