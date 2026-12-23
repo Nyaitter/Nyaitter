@@ -1223,21 +1223,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 			_adjustUserKeywordAffinitiesForTags(userId, tags, delta) {
-				const keywords = Array.isArray(tags) ? tags : [];
-				if (!Number.isFinite(Number(delta)) || keywords.length === 0) return;
+				const normalizedDelta = Number(delta);
+				const keywords = Array.isArray(tags) ? [...new Set(tags.map((k) => String(k || '').trim().toLowerCase()).filter(Boolean))] : [];
+				if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || keywords.length === 0) return;
 				const normalizedUserId = Number(userId);
 				if (!this.userKeywordAffinityByUser.has(normalizedUserId)) {
 					this.userKeywordAffinityByUser.set(normalizedUserId, new Map());
 				}
 				const affinities = this.userKeywordAffinityByUser.get(normalizedUserId);
-				for (const keyword of keywords) {
-					const normalizedKeyword = String(keyword || '').trim().toLowerCase();
-					if (!normalizedKeyword) continue;
+				const now = Date.now();
+				for (const normalizedKeyword of keywords) {
 					const current = affinities.get(normalizedKeyword);
-					const nextScore = Math.max(0, (current?.score || 0) + Number(delta));
+					const nextScore = Math.max(0, (current?.score || 0) + normalizedDelta);
 					if (nextScore === 0) affinities.delete(normalizedKeyword);
 					// 更新時刻を保つことで Postgres/D1 と同じ興味の時間減衰を効かせる。
-					else affinities.set(normalizedKeyword, { score: nextScore, updatedAt: Date.now() });
+					else affinities.set(normalizedKeyword, { score: nextScore, updatedAt: now });
 				}
 				if (affinities.size === 0) this.userKeywordAffinityByUser.delete(normalizedUserId);
 			}

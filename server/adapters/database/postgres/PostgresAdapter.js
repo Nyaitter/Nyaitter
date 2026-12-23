@@ -10009,12 +10009,12 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async _adjustUserKeywordAffinitiesForTags(client, userId, tags, delta) {
 		const normalizedDelta = Number(delta);
-		const normalizedTags = normalizePostTags(tags);
+		const normalizedTags = [...new Set(normalizePostTags(tags))].sort();
 		if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || normalizedTags.length === 0) return;
 		if (normalizedDelta > 0) {
 			await client.query(
 				`INSERT INTO user_keyword_affinities (user_id, keyword, score, updated_at)
-				 SELECT $1, keyword, $3::numeric, NOW() FROM unnest($2::text[]) AS keyword
+				 SELECT $1, keyword, $3::numeric, NOW() FROM unnest($2::text[]) AS keyword ORDER BY keyword
 				 ON CONFLICT (user_id, keyword) DO UPDATE
 				 SET score = user_keyword_affinities.score + EXCLUDED.score,
 					 updated_at = NOW()`,
@@ -10022,10 +10022,17 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 		} else {
 			await client.query(
-				`UPDATE user_keyword_affinities
-				 SET score = GREATEST(0, score + $3::numeric),
-					 updated_at = NOW()
-				 WHERE user_id = $1 AND keyword = ANY($2::text[])`,
+				`WITH locked AS (
+					SELECT keyword FROM user_keyword_affinities
+					WHERE user_id = $1 AND keyword = ANY($2::text[])
+					ORDER BY keyword
+					FOR UPDATE
+				)
+				UPDATE user_keyword_affinities AS a
+				SET score = GREATEST(0, a.score + $3::numeric),
+					updated_at = NOW()
+				FROM locked
+				WHERE a.user_id = $1 AND a.keyword = locked.keyword`,
 				[Number(userId), normalizedTags, normalizedDelta],
 			);
 			await client.query(
@@ -10045,12 +10052,12 @@ class PostgresAdapter extends DatabaseAdapter {
 
 	async _adjustUserGenreAffinitiesForGenres(client, userId, genres, delta) {
 		const normalizedDelta = Number(delta);
-		const keys = genreAffinityKeys(genres);
+		const keys = [...new Set(genreAffinityKeys(genres))].sort();
 		if (!Number.isFinite(normalizedDelta) || normalizedDelta === 0 || keys.length === 0) return;
 		if (normalizedDelta > 0) {
 			await client.query(
 				`INSERT INTO user_genre_affinities (user_id, genre, score, updated_at)
-				 SELECT $1, genre, $3::numeric, NOW() FROM unnest($2::text[]) AS genre
+				 SELECT $1, genre, $3::numeric, NOW() FROM unnest($2::text[]) AS genre ORDER BY genre
 				 ON CONFLICT (user_id, genre) DO UPDATE
 				 SET score = user_genre_affinities.score + EXCLUDED.score,
 					 updated_at = NOW()`,
@@ -10058,10 +10065,17 @@ class PostgresAdapter extends DatabaseAdapter {
 			);
 		} else {
 			await client.query(
-				`UPDATE user_genre_affinities
-				 SET score = GREATEST(0, score + $3::numeric),
-					 updated_at = NOW()
-				 WHERE user_id = $1 AND genre = ANY($2::text[])`,
+				`WITH locked AS (
+					SELECT genre FROM user_genre_affinities
+					WHERE user_id = $1 AND genre = ANY($2::text[])
+					ORDER BY genre
+					FOR UPDATE
+				)
+				UPDATE user_genre_affinities AS a
+				SET score = GREATEST(0, a.score + $3::numeric),
+					updated_at = NOW()
+				FROM locked
+				WHERE a.user_id = $1 AND a.genre = locked.genre`,
 				[Number(userId), keys, normalizedDelta],
 			);
 			await client.query(
