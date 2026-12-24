@@ -7,7 +7,7 @@ const {
   cleanAttachmentName,
   normalizeAttachmentType,
 } = require('../utils/attachments');
-const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
+const { isAttachmentKeyOwnedBy, resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
 
 class PostService {
   constructor({ dbAdapter, storageAdapter }) {
@@ -34,6 +34,8 @@ class PostService {
       usedAttachmentIds.add(id);
       return id;
     };
+    // インポスターなど同じストレージプールのアカウントが保存したファイルも参照できる。
+    const ownerIds = await resolveAttachmentOwnerIds(this.db, userId);
     try {
       for (const att of attachments) {
         if (att.type === 'poll') {
@@ -43,7 +45,7 @@ class PostService {
 
         // 先に /uploads で所有者検証済みのファイルは、key の参照だけで投稿へ関連付ける。
         if (att.key) {
-          if (!isOwnedAttachmentKey(att.key, userId)) {
+          if (!isAttachmentKeyOwnedBy(att.key, ownerIds)) {
             throw new Error('Attachment does not belong to the current user');
           }
           const type = normalizeAttachmentType(att.type, att.contentType);

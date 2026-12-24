@@ -23,6 +23,7 @@ const {
 const {
 	validateAttachmentReferences,
 } = require('../utils/attachments');
+const { resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
 const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
@@ -2791,7 +2792,8 @@ router.put({
 	}
 	if (attachments !== undefined) {
 		try {
-			validateAttachmentReferences(attachments, userId);
+			const attachmentOwnerIds = await resolveAttachmentOwnerIds(getDbAdapter(req), userId);
+			validateAttachmentReferences(attachments, attachmentOwnerIds);
 		} catch (error) {
 			return res.status(400).json({ error: error.message || 'Invalid attachments' });
 		}

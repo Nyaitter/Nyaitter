@@ -132,10 +132,10 @@ async function listRelatedImposters(db, userIds) {
   return listImposters(db);
 }
 
-async function resolveStoragePoolUserIds(db, userId) {
+async function resolveStoragePoolUserIds(db, userId, { user: knownUser = null } = {}) {
   const normalizedUserId = normalizeUserId(userId);
   if (!normalizedUserId) return [];
-  const user = await db.getUserById(normalizedUserId).catch(() => null);
+  const user = knownUser || await db.getUserById(normalizedUserId).catch(() => null);
   const metadata = getImposterMetadata(user);
   const parentId = metadata?.parent_id || normalizedUserId;
   const imposters = await listOwnedImposters(db, parentId);

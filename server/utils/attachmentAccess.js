@@ -6,6 +6,27 @@ const { findMutedTargetIds } = require('./muteRelationship');
 const { hasDmKeyAccess } = require('./dmKeyProof');
 const { hasAppScope } = require('./appScope');
 const { resolveGroupMembership, hasPermission } = require('../services/GroupService');
+const { resolveAttachmentOwnerIds } = require('./attachmentOwnership');
+
+// 公開ファイル取得のたびにストレージプールを引き直さないよう、短命のキャッシュを使う。
+// 書き込み側（uploads など）は常に最新を引くため、ここに置くのは閲覧判定だけ。
+const poolOwnerCache = new WeakMap();
+const POOL_OWNER_CACHE_TTL_MS = 30 * 1000;
+const POOL_OWNER_CACHE_MAX_ENTRIES = 1024;
+
+async function poolOwnerIdsFor(db, userId, user) {
+  let perDb = poolOwnerCache.get(db);
+  if (!perDb) {
+    perDb = new Map();
+    poolOwnerCache.set(db, perDb);
+  }
+  const cached = perDb.get(userId);
+  if (cached && cached.expiresAt > Date.now()) return cached.ids;
+  const ids = await resolveAttachmentOwnerIds(db, userId, { user });
+  if (perDb.size >= POOL_OWNER_CACHE_MAX_ENTRIES) perDb.clear();
+  perDb.set(userId, { ids, expiresAt: Date.now() + POOL_OWNER_CACHE_TTL_MS });
+  return ids;
+}
 
 const denied = Object.freeze({ allowed: false, isPublic: false });
 const privateAccess = Object.freeze({ allowed: true, isPublic: false });
@@ -49,8 +70,18 @@ async function authorizeAttachmentAccess(db, fileId, principal) {
       }
     }
     // アイコン・ヘッダーは添付と保存先を共有するが、表示範囲は指定元に従う。
+    // インポスターは親アカウントのフォルダの画像をプロフィール画像に使えるため、
+    // 同じストレージプールのプロフィールも確認する。
     const profile = Number.isSafeInteger(ownerId) ? await db.getUserById(ownerId, { fresh: true }) : null;
     if (profile && (profile.icon_data === fileId || profile.header_image === fileId)) return publicAccess;
+    if (Number.isSafeInteger(ownerId)) {
+      const poolIds = await poolOwnerIdsFor(db, ownerId, profile);
+      for (const poolId of poolIds) {
+        if (poolId === ownerId) continue;
+        const member = await db.getUserById(poolId, { fresh: true });
+        if (member && (member.icon_data === fileId || member.header_image === fileId)) return publicAccess;
+      }
+    }
     const custody = typeof db.findDesignatedImageCustody === 'function'
       ? await db.findDesignatedImageCustody(fileId)
       : { groups: [], groupDms: [] };

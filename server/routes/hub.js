@@ -1,6 +1,6 @@
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
-const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
+const { isAttachmentKeyOwnedBy, resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
 const hub = require('../services/HubService');
 const { collectUnique } = require('../utils/boundedUniqueList');
 const crypto = require('crypto');
@@ -71,7 +71,7 @@ async function ownerName(req) {
 	return user?.name || '';
 }
 
-function parseSetFields(req, body, existing) {
+function parseSetFields(req, body, existing, ownerIds = null) {
 	const name = cleanText(body.name, 50);
 	if (!name) return { status: 400, error: '名前を入力してください' };
 	if (!Array.isArray(body.emojis) || body.emojis.length === 0 || body.emojis.length > 100) {
@@ -101,7 +101,7 @@ function parseSetFields(req, body, existing) {
 		}
 		let owned = false;
 		try {
-			owned = isOwnedAttachmentKey(key, req.user.id);
+			owned = isAttachmentKeyOwnedBy(key, ownerIds || [req.user.id]);
 		} catch (_) {
 			return { status: 400, error: 'ファイルの指定が正しくありません' };
 		}
@@ -271,7 +271,7 @@ router.post({
 		if (await hub.getEmojiSet(db, id)) {
 			return { conflict: true };
 		}
-		const parsed = parseSetFields(req, body, null);
+		const parsed = parseSetFields(req, body, null, await resolveAttachmentOwnerIds(db, req.user.id));
 		if (parsed.error) return { status: parsed.status, error: parsed.error };
 		const record = await hub.createEmojiSet(db, {
 			id,
@@ -308,7 +308,7 @@ router.put({
 		return res.status(403).json({ error: '自分のセットだけを編集できます' });
 	}
 	const body = req.body || {};
-	const parsed = parseSetFields(req, body, existing);
+	const parsed = parseSetFields(req, body, existing, await resolveAttachmentOwnerIds(db, req.user.id));
 	if (parsed.error) return res.status(parsed.status).json({ error: parsed.error });
 	const record = await hub.updateEmojiSet(db, {
 		...existing,

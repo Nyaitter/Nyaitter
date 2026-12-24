@@ -20,6 +20,7 @@ const {
   rewriteLegacyAttachReferences,
   validateAttachmentReferences,
 } = require('../utils/attachments');
+const { resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
 const {
   createPostVisibilityContext,
   canViewPostWithContext,
@@ -342,9 +343,10 @@ async function processCreatePostAction(context, payload) {
     groupAnnouncement = false;
   }
 
-  const renamedAttachmentIds = normalizeLegacyAttachmentReferences(attachments, userId);
+  const attachmentOwnerIds = await resolveAttachmentOwnerIds(context.db, userId);
+  const renamedAttachmentIds = normalizeLegacyAttachmentReferences(attachments, attachmentOwnerIds);
   content = rewriteLegacyAttachReferences(content, renamedAttachmentIds);
-  validateAttachmentReferences(attachments, userId);
+  validateAttachmentReferences(attachments, attachmentOwnerIds);
   if (pollAttachments.some((attachment) => attachment.poll_id !== undefined)) {
     throw new Error('Invalid attachment');
   }
@@ -1027,11 +1029,12 @@ async function processEditPostAction(context, payload) {
     throw error;
   }
   if (payload.attachments !== undefined) {
-    const renamedAttachmentIds = normalizeLegacyAttachmentReferences(payload.attachments, Number(user.id));
+    const attachmentOwnerIds = await resolveAttachmentOwnerIds(context.db, Number(user.id));
+    const renamedAttachmentIds = normalizeLegacyAttachmentReferences(payload.attachments, attachmentOwnerIds);
     if (typeof payload.content === 'string') {
       payload.content = rewriteLegacyAttachReferences(payload.content, renamedAttachmentIds);
     }
-    validateAttachmentReferences(payload.attachments, Number(user.id));
+    validateAttachmentReferences(payload.attachments, attachmentOwnerIds);
   }
   // 添付の明示指定（空配列での全削除を含む）は集約の対象にしない。
   if (payload.attachments !== undefined) return runEditPostAction(context, payload);

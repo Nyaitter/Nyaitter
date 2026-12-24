@@ -3,9 +3,9 @@
 const crypto = require('crypto');
 const config = require('../config');
 const {
-  isOwnedAttachmentKey,
   normalizeContentType,
 } = require('../adapters/storage/safeStoragePath');
+const { isAttachmentKeyOwnedBy } = require('./attachmentOwnership');
 
 // attachments はポストに添付するすべての追加コンテンツを指し、ファイルに限定されない。
 // 各アタッチメントはポスト内で定義される短い id を持つ。id はシステムが定義するもので、
@@ -57,10 +57,11 @@ function decodeBase64File(value) {
   return Buffer.from(value, 'base64');
 }
 
+// userId は単一のユーザー ID でも、ストレージプールの所有者 ID 配列でもよい。
 function isOwnedStorageKeyId(id, userId) {
   if (typeof id !== 'string') return false;
   try {
-    return isOwnedAttachmentKey(id, userId);
+    return isAttachmentKeyOwnedBy(id, userId);
   } catch (_) {
     return false;
   }
@@ -155,7 +156,7 @@ function validateAttachmentReferences(attachments, userId) {
       continue;
     }
     if (attachment.key !== undefined
-      && (typeof attachment.key !== 'string' || !isOwnedAttachmentKey(attachment.key, userId))) {
+      && (typeof attachment.key !== 'string' || !isAttachmentKeyOwnedBy(attachment.key, userId))) {
       throw new Error('Attachment does not belong to the current user');
     }
     if (attachment.data !== undefined) {
@@ -164,7 +165,7 @@ function validateAttachmentReferences(attachments, userId) {
       decodeBase64File(attachment.data);
       continue;
     }
-    if (typeof attachment.key !== 'string' || !isOwnedAttachmentKey(attachment.key, userId)) {
+    if (typeof attachment.key !== 'string' || !isAttachmentKeyOwnedBy(attachment.key, userId)) {
       throw new Error('Attachment does not belong to the current user');
     }
   }

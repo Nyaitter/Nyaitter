@@ -18,8 +18,6 @@ const config = require('../config');
 const {
 	CONTENT_TYPE_EXTENSIONS,
 	getOriginalFileNameFromStorageKey,
-	isDirectUploadKey,
-	isOwnedAttachmentKey,
 	normalizeContentType,
 	normalizeStorageKey,
 } = require('../adapters/storage/safeStoragePath');
@@ -28,6 +26,11 @@ const {
 	assertPostingUserWritable,
 } = require('../services/auth/PostAsUserService');
 const { resolveStoragePoolUserIds } = require('../services/ImposterService');
+const {
+	resolveAttachmentOwnerIds,
+	isAttachmentKeyOwnedBy,
+	isDirectUploadKeyOwnedBy,
+} = require('../utils/attachmentOwnership');
 
 const router = api.createRouter({
 	tag: 'uploads',
@@ -178,6 +181,7 @@ router.post({
 		return res.status(400).json({ error: 'fileName is required' });
 	}
 	try {
+		const db = req.app.locals.dbAdapter;
 		const uploadUser = await resolveUploadUser(req, as_user_id);
 		if (replaceId) {
 			let normalizedReplaceId;
@@ -186,13 +190,19 @@ router.post({
 			} catch (_) {
 				return res.status(400).json({ error: 'Invalid replaceId' });
 			}
-			if (!isDirectUploadKey(normalizedReplaceId, uploadUser.id)) {
+			if (isDirectUploadKeyOwnedBy(normalizedReplaceId, [uploadUser.id])) {
+				// 自分のフォルダのファイルは、他のリソースへ渡っていなければ同じキーのまま差し替える。
+				if (await db?.hasDesignatedImageCustody?.([normalizedReplaceId])) {
+					return res.status(409).json({ error: '使用中のファイルは上書きできません' });
+				}
+				return res.json(secureUploadResult(req, { id: normalizedReplaceId, key: normalizedReplaceId, replaced: true }));
+			}
+			// インポスターなど同じストレージプールの別アカウントのファイルは上書きしない。
+			// 相手のプロフィール画像等を道連れにしないよう、自分のフォルダに新しい保存先を発行する。
+			const ownerIds = await resolveAttachmentOwnerIds(db, uploadUser.id);
+			if (!isDirectUploadKeyOwnedBy(normalizedReplaceId, ownerIds)) {
 				return res.status(403).json({ error: 'You can only replace your own attachments' });
 			}
-			if (await req.app.locals.dbAdapter?.hasDesignatedImageCustody?.([normalizedReplaceId])) {
-				return res.status(409).json({ error: '使用中のファイルは上書きできません' });
-			}
-			return res.json(secureUploadResult(req, { id: normalizedReplaceId, key: normalizedReplaceId, replaced: true }));
 		}
 		const target = storage.createUploadTarget({
 			fileName,
@@ -226,7 +236,10 @@ router.put({
 	}
 	try {
 		const uploadUser = await resolveUploadUser(req, req.headers['x-as-user-id']);
-		if (!isDirectUploadKey(uploadId, uploadUser.id)) {
+		// 直接アップロード先は操作中アカウント自身のフォルダに限る（プールの別アカウントの
+		// ファイルを上書きしない）。インポスターの差し替えは /prepare が自分のフォルダの
+		// 新しい保存先を発行し、そこへアップロードする。
+		if (!isDirectUploadKeyOwnedBy(uploadId, [uploadUser.id])) {
 			return res.status(403).json({ error: 'You can only upload to your own attachments' });
 		}
 		const db = req.app.locals.dbAdapter;
@@ -567,8 +580,10 @@ router.delete({
 		}
 		const seenFileIds = new Set();
 		const uniqueFileIds = [];
+		// 削除は操作中アカウント自身のフォルダのファイルに限る（プールの別アカウントの
+		// ファイルは、相手のプロフィール画像等が参照していても気づけないため消さない）。
 		for (const fileId of fileIds) {
-			if (typeof fileId !== 'string' || !isOwnedAttachmentKey(fileId, uploadUser.id)) {
+			if (typeof fileId !== 'string' || !isAttachmentKeyOwnedBy(fileId, [uploadUser.id])) {
 				return res.status(403).json({ error: 'You can only delete your own attachments' });
 			}
 			const canonicalKey = normalizeStorageKey(fileId);

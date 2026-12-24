@@ -1,6 +1,6 @@
 'use strict';
 
-const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
+const { isAttachmentKeyOwnedBy } = require('./attachmentOwnership');
 
 // 画像を実際に配信しているScratch CDNのみを許可し、任意サイトへの
 // リダイレクトは許可しない。
@@ -29,9 +29,10 @@ function isAllowedDesignatedImageUrl(value) {
 const MAX_DESIGNATED_IMAGE_DATA_URL_LENGTH = 512 * 1024;
 const MAX_DESIGNATED_IMAGE_REFERENCE_LENGTH = 2048;
 
+// userId は単一の ID でも、ストレージプールの所有者 ID 配列でもよい。
 function isOwnedImageKey(key, userId) {
   try {
-    return isOwnedAttachmentKey(key, userId);
+    return isAttachmentKeyOwnedBy(key, userId);
   } catch (_) {
     return false;
   }

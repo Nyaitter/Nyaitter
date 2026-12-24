@@ -36,7 +36,7 @@ const {
 } = require('../services/NotificationDeliveryService');
 const { getRecommendedUsers } = require('../services/UserRecommendationService');
 const { getPresenceForUsers, normalizePresenceStatus } = require('../services/PresenceService');
-const { isOwnedAttachmentKey } = require('../adapters/storage/safeStoragePath');
+const { resolveAttachmentOwnerIds, isAttachmentKeyOwnedBy } = require('../utils/attachmentOwnership');
 
 const api = require("../utils/ApiRegistry");
 const router = api.createRouter({
@@ -286,9 +286,10 @@ const {
 	normalizeDesignatedImageValue: normalizeProfileImageValue,
 } = require('../utils/designatedImage');
 
-function isOwnedIconKey(key, userId) {
+// ownerIds は単一のユーザー ID でも、ストレージプールの所有者 ID 配列でもよい。
+function isOwnedIconKey(key, ownerIds) {
 	try {
-		return isOwnedAttachmentKey(key, userId);
+		return isAttachmentKeyOwnedBy(key, ownerIds);
 	} catch (_) {
 		return false;
 	}
@@ -492,12 +493,15 @@ async function handleUserIcon(req, res) {
 
 		if (user && user.icon_data && user.icon_data.trim() !== '') {
 			const iconData = user.icon_data.trim();
+			// インポスターのプロフィール画像は親アカウントのフォルダにあることがある。
+			// 保存先がプロフィール主のストレージプールに属する場合だけ配信する。
+			const iconOwnerIds = await resolveAttachmentOwnerIds(db, userId, { user });
 
 			// R2/D1・ローカルストレージに保存されたアイコンはキーだけをDBへ保存する。
 			// キーを相対リダイレクトすると現在の /server/api/users/... 配下として解決されるため、
-			// 配信も公開URLへのリダイレクトも、本人のファイルの場合だけ行う。
+			// 配信も公開URLへのリダイレクトも、本人（プール）のファイルの場合だけ行う。
 			if (!/^(?:https?:)?\/\//i.test(iconData) && !iconData.startsWith('/')) {
-				if (!isOwnedIconKey(iconData, userId)) {
+				if (!isOwnedIconKey(iconData, iconOwnerIds)) {
 					return redirectToDefaultIcon(req, res);
 				}
 				if (await sendStoredIcon(req, res, iconData)) return;
@@ -524,7 +528,7 @@ async function handleUserIcon(req, res) {
 				let owned = false;
 				if (iconData.startsWith('/user_files/')) {
 					try {
-						owned = isOwnedIconKey(decodeURIComponent(iconData.slice('/user_files/'.length)), userId);
+						owned = isOwnedIconKey(decodeURIComponent(iconData.slice('/user_files/'.length)), iconOwnerIds);
 					} catch (_) {
 						owned = false;
 					}
@@ -1934,16 +1938,17 @@ async function updateOwnProfile(req, res) {
 	// 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
 	if (icon_data !== undefined || header_image !== undefined) {
 		const currentForImages = await db.getUserById(userId);
+		const ownerIdsForImages = await resolveAttachmentOwnerIds(db, userId, { user: currentForImages });
 		if (icon_data !== undefined
 			&& ((icon_data !== null && typeof icon_data !== 'string')
 				|| (normalizeProfileImageValue(icon_data) !== normalizeProfileImageValue(currentForImages?.icon_data)
-					&& !isAcceptableProfileImageValue(icon_data, userId)))) {
+					&& !isAcceptableProfileImageValue(icon_data, ownerIdsForImages)))) {
 			errors.push('アイコンに指定できないファイルです');
 		}
 		if (header_image !== undefined
 			&& ((header_image !== null && typeof header_image !== 'string')
 				|| (normalizeProfileImageValue(header_image) !== normalizeProfileImageValue(currentForImages?.header_image)
-					&& !isAcceptableProfileImageValue(header_image, userId)))) {
+					&& !isAcceptableProfileImageValue(header_image, ownerIdsForImages)))) {
 			errors.push('ヘッダー画像に指定できないファイルです');
 		}
 	}

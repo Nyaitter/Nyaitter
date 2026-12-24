@@ -14,7 +14,8 @@ const { attachGroupBadgesToUsers, serializeUserBrief } = require('../utils/seria
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
 const { decodeBase64File, cleanAttachmentName, normalizeAttachmentType } = require('../utils/attachments');
-const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/storage/safeStoragePath');
+const { normalizeContentType } = require('../adapters/storage/safeStoragePath');
+const { resolveAttachmentOwnerIds, isAttachmentKeyOwnedBy } = require('../utils/attachmentOwnership');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
 const { isDmKeyProved, dmKeyProofSubject: principalDmKeyProofSubject, hasDmKeyAccess } = require('../utils/dmKeyProof');
 const { deliverDmEvent } = require('../utils/dmDelivery');
@@ -510,9 +511,10 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 	};
 }
 
-function isOwnedDmAttachmentKey(key, userId) {
+// ownerIds は単一のユーザー ID でも、ストレージプールの所有者 ID 配列でもよい。
+function isOwnedDmAttachmentKey(key, ownerIds) {
 	try {
-		return isOwnedAttachmentKey(key, userId);
+		return isAttachmentKeyOwnedBy(key, ownerIds);
 	} catch (_) {
 		return false;
 	}
@@ -644,14 +646,14 @@ function validatedDmE2eEnvelope(e2e) {
 	return { v: 2, kv: e2e.kv, iv: e2e.iv, data: e2e.data };
 }
 
-async function normalizeClientMessage(message, userId, storage) {
+async function normalizeClientMessage(message, userId, storage, ownerIds = null) {
 	if (!message || typeof message !== 'object') {
 		throw new Error('message is required');
 	}
 	if (message.type === 'system') {
 		throw new Error('System messages cannot be sent by users');
 	}
-	const attachments = validatedDmAttachments(message, userId);
+	const attachments = validatedDmAttachments(message, ownerIds || [userId]);
 	if (message.reply_to !== undefined && (typeof message.reply_to !== 'string' || !message.reply_to.trim() || message.reply_to.length > config.limits.dmReplyToLength || message.reply_to !== message.reply_to.trim())) {
 		throw new Error('Invalid reply_to');
 	}
@@ -779,7 +781,7 @@ function hasHistoryEditBeyondDeletion(requested, original, removedIds, derivedRe
 	return trimmed !== '' && trimmed !== String(original.content ?? '');
 }
 
-async function validateMessageHistoryUpdate(existingMessages, requestedMessages, userId, readCountById = null, storage = null) {
+async function validateMessageHistoryUpdate(existingMessages, requestedMessages, userId, readCountById = null, storage = null, ownerIds = null) {
 	if (!Array.isArray(requestedMessages)) {
 		throw new Error('post must be an array');
 	}
@@ -835,7 +837,7 @@ async function validateMessageHistoryUpdate(existingMessages, requestedMessages,
 		if (!original.e2e && message.content !== undefined && typeof message.content !== 'string') {
 			throw new Error('Invalid message content');
 		}
-		const attachments = validatedDmAttachments(message, userId);
+		const attachments = validatedDmAttachments(message, ownerIds || [userId]);
 		if (original.e2e) {
 			for (const attachment of attachments || []) {
 				if (!attachment.e2e || attachment.e2e.kv !== original.e2e.kv) {
@@ -2167,7 +2169,7 @@ router.put({
 			try {
 				const visiblePost = expectedPost.filter((message) => !blocked.has(Number(message?.userid)));
 				const readCountById = new Map(expectedPost.map((message, index) => [message.id, computeSerializedReadCount(dm, message, index, expectedPost.length)]));
-				const removedIds = await validateMessageHistoryUpdate(visiblePost, requestedPost, userId, readCountById, req.app.locals.storageAdapter);
+				const removedIds = await validateMessageHistoryUpdate(visiblePost, requestedPost, userId, readCountById, req.app.locals.storageAdapter, await resolveAttachmentOwnerIds(db, userId));
 				if (historyWithoutVersion) {
 					const visibleById = new Map(visiblePost.map((message) => [message.id, message]));
 					const edited = requestedPost.some((message) => {
@@ -2579,7 +2581,7 @@ router.post({
 
 		let msg;
 		try {
-			msg = await normalizeClientMessage(message, userId, req.app.locals.storageAdapter);
+			msg = await normalizeClientMessage(message, userId, req.app.locals.storageAdapter, await resolveAttachmentOwnerIds(db, userId));
 		} catch (error) {
 			return res.status(400).json({ error: error.message || 'Invalid message' });
 		}
