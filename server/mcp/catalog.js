@@ -213,7 +213,7 @@ const fieldHelp = {
   bookmarked: 'Only posts bookmarked by the authenticated account. Requires mode: search.',
   order: 'In search mode: latest, oldest, or recommended.',
   post_ids: 'Array of numeric post IDs.',
-  target_kind: 'post, user, hub_emoji_set or hub_theme',
+  target_kind: 'post, user, dm, dm_message, hub_emoji_set or hub_theme',
 };
 
 function fields(spec) {

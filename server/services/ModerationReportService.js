@@ -139,20 +139,20 @@ class ModerationReportService {
   async createReport({ reporterUserId, reporterId: altReporterId, targetKind, targetId, description = '' }) {
     const reporterId = toSafeInteger(reporterUserId ?? altReporterId, 'reporterUserId');
     const kind = String(targetKind || '');
-    if (!REPORT_TARGET_KINDS.has(kind)) throw new Error('targetKind is invalid');
+    if (!REPORT_TARGET_KINDS.has(kind)) throw Object.assign(new Error('targetKind is invalid'), { statusCode: 400 });
     const id = STRING_TARGET_KINDS.has(kind)
       ? String(targetId ?? '').trim()
       : toSafeInteger(targetId, 'targetId', { minimum: kind === 'user' ? 0 : 1 });
     if (STRING_TARGET_KINDS.has(kind) && (!id || id.length > 256)) {
-      throw new Error('targetId is invalid');
+      throw Object.assign(new Error('targetId is invalid'), { statusCode: 400 });
     }
 
     const normalizedDescription = String(description || '').trim();
     if (normalizedDescription.length > this.descriptionMaxLength) {
-      throw new Error(`description must be ${this.descriptionMaxLength} characters or less`);
+      throw Object.assign(new Error(`description must be ${this.descriptionMaxLength} characters or less`), { statusCode: 400 });
     }
 
-    if (kind === 'user' && reporterId === id) throw new Error('自分自身は報告できません');
+    if (kind === 'user' && reporterId === id) throw Object.assign(new Error('自分自身は報告できません'), { statusCode: 400 });
 
     // 存在確認から作成・相乗りまでを対象単位で直列化する。同時に届いた
     // 報告がそれぞれ新規リクエストを作ったり、相乗り同士で理由を
@@ -167,6 +167,10 @@ class ModerationReportService {
     // 理由を追加して1件にまとめる。
     const existing = typeof this.db.getOpenModerationReportByTarget === 'function'
       ? await this.db.getOpenModerationReportByTarget(kind, id)
+      : null;
+    // 通報者の閲覧権限は既存の報告へ相乗りする場合も毎回確認する。
+    const dmTarget = kind === 'dm' || kind === 'dm_message'
+      ? await this._loadDmReportTarget({ reporterUserId: reporterId, targetKind: kind, targetId: id })
       : null;
     if (kind === 'post') {
       // 見られないポストは、存在しないポストと同じ扱いにする。
@@ -222,6 +226,7 @@ class ModerationReportService {
       reporterUserId: reporterId,
       targetKind: kind,
       targetId: id,
+      dmTarget,
     });
     snapshot.reports = [{
       reporter_id: reporterId,
@@ -554,7 +559,59 @@ class ModerationReportService {
     return { ...report, targetSnapshot: snapshot };
   }
 
-  async _captureTargetSnapshot({ reporterUserId, targetKind, targetId }) {
+  async _loadDmReportTarget({ reporterUserId, targetKind, targetId }) {
+    const [dmId, messageId] = targetKind === 'dm_message'
+      ? String(targetId).split(':', 2)
+      : [String(targetId), null];
+    if (targetKind === 'dm_message' && (!dmId || !messageId)) {
+      throw Object.assign(new Error('targetId is invalid'), { statusCode: 400 });
+    }
+    const notFound = () => Object.assign(new Error(targetKind === 'dm_message'
+      ? '報告対象のDMメッセージが見つかりません'
+      : '報告対象のDMが見つかりません'), { statusCode: 404 });
+
+    // 窓取得に対応するアダプタでは全履歴を読まず、対象メッセージと直近分だけを取得する。
+    const useWindow = typeof this.db.getGroupDmWindowMeta === 'function'
+      && typeof this.db.getGroupDmMessageIndex === 'function'
+      && typeof this.db.getGroupDmMessageSlice === 'function';
+    const dm = useWindow ? await this.db.getGroupDmWindowMeta(dmId) : await this.db.getGroupDm(dmId);
+    if (!dm) throw notFound();
+    const memberIds = [...new Set((dm.member || []).map(Number).filter(Number.isInteger))];
+    const acceptedIds = Array.isArray(dm.accepted)
+      ? dm.accepted.map(Number).filter(Number.isInteger)
+      : memberIds;
+    // 非メンバーと不在のDM・メッセージは同じ応答にし、存在を推測させない。
+    if (!memberIds.includes(Number(reporterUserId)) || !acceptedIds.includes(Number(reporterUserId))) {
+      throw notFound();
+    }
+    let targetMessage = null;
+    let recentMessagesSource = null;
+    if (useWindow) {
+      const total = Number(dm.total_count) || 0;
+      if (messageId) {
+        const targetIndex = await this.db.getGroupDmMessageIndex(dmId, messageId);
+        if (targetIndex >= 0) {
+          [targetMessage] = await this.db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex);
+        }
+      }
+      recentMessagesSource = total > 0
+        ? await this.db.getGroupDmMessageSlice(dmId, Math.max(0, total - 10), total - 1)
+        : [];
+    } else {
+      const messages = Array.isArray(dm.post) ? dm.post : [];
+      targetMessage = messageId
+        ? messages.find((message) => String(message?.id) === String(messageId))
+        : null;
+      recentMessagesSource = messages.slice(-10);
+    }
+    if (messageId && !targetMessage) throw notFound();
+    if (targetMessage && Number(targetMessage.userid) === Number(reporterUserId)) {
+      throw Object.assign(new Error('自分のメッセージは報告できません'), { statusCode: 400 });
+    }
+    return { dm, memberIds, targetMessage, recentMessagesSource };
+  }
+
+  async _captureTargetSnapshot({ reporterUserId, targetKind, targetId, dmTarget = null }) {
     if (targetKind === 'user') {
       if (Number(reporterUserId) === Number(targetId)) throw new Error('自分自身は報告できません');
       const user = await this.db.getUserById(targetId);
@@ -634,68 +691,30 @@ class ModerationReportService {
       };
     }
 
-    const [dmId, messageId] = targetKind === 'dm_message'
-      ? String(targetId).split(':', 2)
-      : [String(targetId), null];
-    if (targetKind === 'dm_message' && (!dmId || !messageId)) {
-      throw new Error('targetId is invalid');
-    }
-
-    // 窓取得に対応するアダプタでは全履歴を読まず、対象メッセージと直近分だけを取得する。
-    const useWindow = typeof this.db.getGroupDmWindowMeta === 'function'
-      && typeof this.db.getGroupDmMessageIndex === 'function'
-      && typeof this.db.getGroupDmMessageSlice === 'function';
-    const dm = useWindow ? await this.db.getGroupDmWindowMeta(dmId) : await this.db.getGroupDm(dmId);
-    if (!dm) throw new Error('報告対象のDMが見つかりません');
-    const memberIds = [...new Set((dm.member || []).map(Number).filter(Number.isInteger))];
-    if (!memberIds.includes(Number(reporterUserId))) {
-      throw new Error('このDMを報告する権限がありません');
-    }
-    let targetMessage = null;
-    let recentMessagesSource = null;
-    if (useWindow) {
-      const total = Number(dm.total_count) || 0;
-      if (messageId) {
-        const targetIndex = await this.db.getGroupDmMessageIndex(dmId, messageId);
-        if (targetIndex >= 0) {
-          [targetMessage] = await this.db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex);
-        }
-      }
-      recentMessagesSource = total > 0
-        ? await this.db.getGroupDmMessageSlice(dmId, Math.max(0, total - 10), total - 1)
-        : [];
-    } else {
-      const messages = Array.isArray(dm.post) ? dm.post : [];
-      targetMessage = messageId
-        ? messages.find((message) => String(message?.id) === String(messageId))
+    if (targetKind === 'dm' || targetKind === 'dm_message') {
+      const loaded = dmTarget || await this._loadDmReportTarget({ reporterUserId, targetKind, targetId });
+      const { dm, memberIds, targetMessage, recentMessagesSource } = loaded;
+      const members = await this.db.getUsersByIds(memberIds);
+      const recentMessages = (recentMessagesSource || []).map((message) => cloneJson(message, {}));
+      const author = targetMessage
+        ? await this.db.getUserById(Number(targetMessage.userid))
         : null;
-      recentMessagesSource = messages.slice(-10);
-    }
-    if (messageId && !targetMessage) {
-      throw new Error('報告対象のDMメッセージが見つかりません');
-    }
-    if (targetMessage && Number(targetMessage.userid) === Number(reporterUserId)) {
-      throw new Error('自分のメッセージは報告できません');
+      return {
+        ...(targetMessage ? {
+          subjectUser: snapshotUser(author),
+          message: cloneJson(targetMessage, {}),
+        } : {}),
+        dm: {
+          id: String(dm.id),
+          title: dm.title || '',
+          members: (members || []).map(snapshotUser).filter(Boolean),
+          // E2E本文は復号せず、保存済みの暗号文を含む直近10件を証跡として保存する。
+          recentMessages,
+        },
+      };
     }
 
-    const members = await this.db.getUsersByIds(memberIds);
-    const recentMessages = (recentMessagesSource || []).map((message) => cloneJson(message, {}));
-    const author = targetMessage
-      ? await this.db.getUserById(Number(targetMessage.userid))
-      : null;
-    return {
-      ...(targetMessage ? {
-        subjectUser: snapshotUser(author),
-        message: cloneJson(targetMessage, {}),
-      } : {}),
-      dm: {
-        id: String(dm.id),
-        title: dm.title || '',
-        members: (members || []).map(snapshotUser).filter(Boolean),
-        // E2E本文は復号せず、保存済みの暗号文を含む直近10件を証跡として保存する。
-        recentMessages,
-      },
-    };
+    throw Object.assign(new Error('targetKind is invalid'), { statusCode: 400 });
   }
 
   async _chooseLeastLoadedAdmin(excludedAdminIds = [], workloadsCache = null) {
@@ -1548,6 +1567,8 @@ class ModerationReportService {
 
 module.exports = {
   ModerationReportService,
+  REPORT_TARGET_KINDS,
+  STRING_TARGET_KINDS,
   REPORT_DESCRIPTION_MAX_LENGTH,
   REPORT_REASSIGN_AFTER_MS,
 };

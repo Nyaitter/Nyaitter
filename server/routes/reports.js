@@ -4,6 +4,7 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 const config = require('../config');
 const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { createPostVisibilityContext, canViewPostWithContext } = require('../utils/postVisibility');
+const { REPORT_TARGET_KINDS } = require('../services/ModerationReportService');
 
 const router = api.createRouter({
   tag: 'reports',
@@ -17,8 +18,13 @@ const reportActionLimiter = createRateLimiter(config.rateLimit.reportAction);
 router.post({path:'/:id/trust-retract',summary:'報告による利用状態への影響を取消',auth:'admin'},requireAuth,requireAdmin,reportActionLimiter,async(req,res)=>{
   const reportId=Number(req.params.id); const {userId,targetKind,targetId,reporterId,reason}=req.body || {};
   const validId=id=>typeof id==='number' && Number.isSafeInteger(id) && id>0;
-  if (!Number.isSafeInteger(reportId) || reportId<=0 || [userId,targetId,reporterId].some(id=>id!=null && !validId(id))
-    || (targetKind!=null && !['post','user'].includes(targetKind)) || String(reason || '').trim().length<10) return res.status(400).json({error:'報告と取消理由を指定してください'});
+  const isDmTarget=targetKind==='dm' || targetKind==='dm_message';
+  const validTargetId=isDmTarget
+    ? (typeof targetId==='string' && targetId.length>0 && targetId.length<=260)
+    : (targetId==null || validId(targetId));
+  if (!Number.isSafeInteger(reportId) || reportId<=0 || [userId,reporterId].some(id=>id!=null && !validId(id))
+    || !validTargetId || (targetKind!=null && !REPORT_TARGET_KINDS.has(targetKind))
+    || String(reason || '').trim().length<10) return res.status(400).json({error:'報告と取消理由を指定してください'});
   const moderationService = getModerationService(req);
   if (moderationService) {
     const targetReport = await moderationService.getReportById(reportId).catch(() => null);
@@ -208,14 +214,22 @@ router.post({
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
 
   const { target_kind, target_id, description, post_as_user_id } = req.body || {};
-  if (!['post', 'user', 'hub_emoji_set', 'hub_theme'].includes(target_kind)) {
-    return res.status(400).json({ error: 'target_kind must be post, user, hub_emoji_set or hub_theme' });
+  if (!REPORT_TARGET_KINDS.has(target_kind)) {
+    return res.status(400).json({ error: 'target_kind must be post, user, dm, dm_message, hub_emoji_set or hub_theme' });
   }
 
   let parsedTargetId;
   if (target_kind === 'hub_emoji_set' || target_kind === 'hub_theme') {
     parsedTargetId = String(target_id ?? '').trim();
     if (!parsedTargetId || parsedTargetId.length > 40) {
+      return res.status(400).json({ error: 'Invalid target_id' });
+    }
+  } else if (target_kind === 'dm_message' || target_kind === 'dm') {
+    parsedTargetId = typeof target_id === 'string' ? target_id.trim() : '';
+    const parts = target_kind === 'dm_message' ? parsedTargetId.split(':') : [parsedTargetId];
+    if (parts.length !== (target_kind === 'dm_message' ? 2 : 1)
+      || parsedTargetId.length > 256
+      || parts.some((part) => !/^[A-Za-z0-9_-]{1,128}$/.test(part))) {
       return res.status(400).json({ error: 'Invalid target_id' });
     }
   } else {
