@@ -685,6 +685,18 @@ class ConnectionManager {
     });
   }
 
+  publishDmReaction(userId, dmId, messageId, reactions, meta = {}) {
+    return this.sendToUser(userId, {
+      type: 'dm_message_reaction',
+      dm_id: String(dmId),
+      message_id: String(messageId),
+      reactions: Array.isArray(reactions) ? reactions : [],
+      ...(meta.emoji ? { emoji: meta.emoji } : {}),
+      ...(meta.user_id != null ? { user_id: Number(meta.user_id) } : {}),
+      ...(meta.action ? { action: meta.action } : {}),
+    });
+  }
+
   async publishDmUnreadCount(userId, dbAdapter, dmId = null) {
     if (dmId) this.inboxWakeups.notify(userId, 'dm', String(dmId));
     const unreadCount = await getVisibleDmUnreadCount(dbAdapter, userId);

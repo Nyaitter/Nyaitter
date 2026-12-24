@@ -5,6 +5,8 @@ import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
 import nyaitterId from '../../../server/utils/nyaitterId.js';
 import hashtagSearchUtil from '../../../server/utils/hashtagSearch.js';
+import dmReactions from '../../../server/utils/dmReactions.js';
+const { normalizeDmReactions, applyDmReaction } = dmReactions;
 const { extractViewContent, EXTRACTION_VERSION } = viewContentUtil;
 const { isHashtagQuery, searchHashtagsInRows } = hashtagSearchUtil;
 const { isNamespacedNyaitterId, selectNyaitterId } = nyaitterId;
@@ -6967,6 +6969,33 @@ export default {
 					if (result.meta.changes) return json({ message: posts[index], member: member.filter((id) => accepted.map(Number).includes(Number(id))) });
 				}
 				throw new Error('DM edit conflict');
+			}
+
+			if (method === 'POST' && pathname.match(/^\/group-dms\/([^/]+)\/message-reactions$/)) {
+				const dmId = decodeURIComponent(pathname.split('/')[2]);
+				const { messageId, userId, emoji, action } = await request.json();
+				for (let attempt = 0; attempt < 20; attempt++) {
+					const row = await db.prepare('SELECT * FROM group_dms WHERE id = ?').bind(dmId).first();
+					if (!row) return json({ error: 'not_found' });
+					const member = parseJsonSafe(row.member, []);
+					if (!member.map(Number).includes(Number(userId))) return json({ error: 'forbidden' });
+					const unread = parseJsonSafe(row.unread, {});
+					const accepted = Array.isArray(unread._accepted) ? unread._accepted : member;
+					if (!accepted.map(Number).includes(Number(userId))) return json({ error: 'forbidden' });
+					const posts = parseJsonSafe(row.post, []);
+					const index = posts.findIndex((item) => String(item?.id) === String(messageId));
+					if (index < 0) return json({ error: 'not_found' });
+					const message = posts[index];
+					if (!message || (message.type && message.type !== 'user') || message.deleted || message.deleted_at) return json({ error: 'not_found' });
+					const applied = applyDmReaction(message.reactions, { emoji, userId, action });
+					if (applied.error) return json({ error: applied.error });
+					const reactions = normalizeDmReactions(applied.reactions);
+					if (!applied.changed) return json({ message: { ...message, reactions }, reactions });
+					posts[index] = { ...message, reactions };
+					const result = await db.prepare('UPDATE group_dms SET post = ? WHERE id = ? AND post = ? AND member = ? AND unread IS ?').bind(JSON.stringify(posts), dmId, row.post, row.member, row.unread).run();
+					if (result.meta.changes) return json({ message: posts[index], reactions });
+				}
+				throw new Error('DM reaction conflict');
 			}
 
 			if (method === 'POST' && pathname.match(/^\/group-dms\/([^/]+)\/messages-idempotent$/)) {

@@ -17,6 +17,7 @@ const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } 
 const { normalizeBlockList } = require('../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
+const { normalizeDmReactions, applyDmReaction } = require('../../utils/dmReactions');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
 const { normalizeScheduledOrigin } = require('../../utils/scheduledPostOrigin');
@@ -5037,6 +5038,23 @@ class InMemoryAdapter extends DatabaseAdapter {
 		dm.state_version = (dm.state_version ?? 0) + 1;
 		await this.attachmentCleanup.release([target]);
 		return { success: true };
+	}
+
+	async updateGroupDmMessageReactions(dmId, messageId, userId, emoji, action) {
+		const dm = this.groupDms.get(Number(dmId));
+		if (!dm) return { error: 'not_found' };
+		const members = (dm.member || []).map(Number);
+		const accepted = Array.isArray(dm.accepted) ? dm.accepted.map(Number) : members;
+		if (!members.includes(Number(userId)) || !accepted.includes(Number(userId))) return { error: 'forbidden' };
+		const index = (dm.post || []).findIndex((item) => String(item?.id) === String(messageId));
+		if (index < 0) return { error: 'not_found' };
+		const message = dm.post[index];
+		if (!message || (message.type && message.type !== 'user') || message.deleted || message.deleted_at) return { error: 'not_found' };
+		const applied = applyDmReaction(message.reactions, { emoji, userId, action });
+		if (applied.error) return { error: applied.error };
+		const reactions = normalizeDmReactions(applied.reactions);
+		if (applied.changed) dm.post[index] = { ...message, reactions };
+		return { message: dm.post[index], reactions };
 	}
 
 	async appendToGroupDm(dmId, message, senderId = null, options = undefined) {

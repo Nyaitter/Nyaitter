@@ -34,6 +34,7 @@ const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require(
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
 const { normalizeAffinityTags } = require('../../../utils/affinityRecompute');
+const { normalizeDmReactions, applyDmReaction } = require('../../../utils/dmReactions');
 const { extractPostKeywords } = require('../../../services/PostKeywordService');
 const { buildTrendingTags } = require('../../../utils/trendingTags');
 const RoaringBitmap = require('../../../utils/roaringBitmap');
@@ -11754,6 +11755,70 @@ class PostgresAdapter extends DatabaseAdapter {
 				await this._syncGroupDmMessages(client, dmId, next);
 			}
 			return { success: true };
+		});
+		this._clearGroupDmReadCache();
+		return result;
+	}
+
+	// メッセージ別テーブルを正とするリアクション更新。メッセージ本文と独立して
+	// 扱い、入力履歴の世代 (state_version) は進めない。
+	async updateGroupDmMessageReactions(dmId, messageId, userId, emoji, action) {
+		if (await this._groupDmMessagesTableReady(this.pool)) {
+			const result = await this._withTransaction(async (client) => {
+				const { rows } = await client.query('SELECT member, unread FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
+				const row = rows[0];
+				if (!row) return { error: 'not_found' };
+				const members = (row.member || []).map(Number);
+				const unread = typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {});
+				const accepted = Array.isArray(unread._accepted) ? unread._accepted.map(Number) : members;
+				if (!members.includes(Number(userId)) || !accepted.includes(Number(userId))) return { error: 'forbidden' };
+				const { rows: msgRows } = await client.query(
+					'SELECT seq, body FROM group_dm_messages WHERE dm_id = $1 AND message_id = $2 ORDER BY seq LIMIT 1',
+					[String(dmId), String(messageId)],
+				);
+				if (!msgRows[0]) return { error: 'not_found' };
+				const message = msgRows[0].body;
+				if (!message || (message.type && message.type !== 'user') || message.deleted || message.deleted_at) return { error: 'not_found' };
+				const applied = applyDmReaction(message.reactions, { emoji, userId, action });
+				if (applied.error) return { error: applied.error };
+				const reactions = normalizeDmReactions(applied.reactions);
+				const updated = { ...message, reactions };
+				if (applied.changed) {
+					await client.query(
+						'UPDATE group_dm_messages SET body = $3::jsonb WHERE dm_id = $1 AND seq = $2',
+						[String(dmId), msgRows[0].seq, JSON.stringify(updated)],
+					);
+				}
+				return { message: updated, reactions };
+			});
+			this._clearGroupDmReadCache();
+			return result;
+		}
+		const result = await this._withTransaction(async (client) => {
+			const { rows } = await client.query('SELECT member, unread, post FROM group_dms WHERE id = $1 FOR UPDATE', [String(dmId)]);
+			const row = rows[0];
+			if (!row) return { error: 'not_found' };
+			const members = (row.member || []).map(Number);
+			const unread = typeof row.unread === 'object' && row.unread !== null ? row.unread : parseJsonSafe(row.unread, {});
+			const accepted = Array.isArray(unread._accepted) ? unread._accepted.map(Number) : members;
+			if (!members.includes(Number(userId)) || !accepted.includes(Number(userId))) return { error: 'forbidden' };
+			const posts = Array.isArray(row.post) ? row.post : parseJsonSafe(row.post, []);
+			const index = posts.findIndex((item) => String(item?.id) === String(messageId));
+			if (index < 0) return { error: 'not_found' };
+			const message = posts[index];
+			if (!message || (message.type && message.type !== 'user') || message.deleted || message.deleted_at) return { error: 'not_found' };
+			const applied = applyDmReaction(message.reactions, { emoji, userId, action });
+			if (applied.error) return { error: applied.error };
+			const reactions = normalizeDmReactions(applied.reactions);
+			const updated = { ...message, reactions };
+			if (applied.changed) {
+				posts[index] = updated;
+				await client.query(
+					'UPDATE group_dms SET post = $2::jsonb, latest_message = $2::jsonb -> -1 WHERE id = $1',
+					[String(dmId), JSON.stringify(posts)],
+				);
+			}
+			return { message: updated, reactions };
 		});
 		this._clearGroupDmReadCache();
 		return result;

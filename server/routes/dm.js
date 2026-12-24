@@ -18,6 +18,7 @@ const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/stor
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
 const { isDmKeyProved, dmKeyProofSubject: principalDmKeyProofSubject, hasDmKeyAccess } = require('../utils/dmKeyProof');
 const { deliverDmEvent } = require('../utils/dmDelivery');
+const { normalizeReactionEmoji, normalizeDmReactions } = require('../utils/dmReactions');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 
 const router = api.createRouter({
@@ -31,11 +32,13 @@ const { createRateLimiter } = require('../middleware/rateLimit');
 // どちらも繰り返すと相手の画面と保存量を際限なく増やせるため。
 const dmSendLimiter = createRateLimiter(config.rateLimit.dmSend);
 const dmTypingLimiter = createRateLimiter({ category: 'dmTyping', max: 75, windowMs: 60000 });
+const dmReactionLimiter = createRateLimiter({ category: 'dmReaction', max: 120, windowMs: 60000 });
 const dmAcceptLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const dmDeclineLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const dmLeaveLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const { createKeyedLock } = require('../utils/keyedLock');
 const runDmCreateSerialized = createKeyedLock();
+const runDmReactionSerialized = createKeyedLock();
 const runDmKeyProveSerialized = createKeyedLock();
 // 鍵素材の保存は、再認証の期限確認から消費までをユーザー単位で直列化する。
 // 直列化しないと、1回の再認証で並行リセットが複数通る。
@@ -335,6 +338,34 @@ async function publishDmReadEvent(req, userIds, dmId, readerId) {
 			}
 		} catch (error) {
 			console.warn('[dm] read realtime delivery failed:', error.message);
+		}
+	}
+}
+
+async function publishDmReaction(req, dm, dmId, messageId, reactions, { emoji, userId, action } = {}) {
+	const realtime = req.app.locals.realtime;
+	if (!realtime) return;
+
+	const recipientIds = [...new Set(getAcceptedDmMemberIds(dm).map(Number))]
+		.filter((id) => Number.isInteger(id) && id >= 0);
+	const payload = normalizeDmReactions(reactions);
+	for (const targetId of recipientIds) {
+		try {
+			if (typeof realtime.publishDmReaction === 'function') {
+				realtime.publishDmReaction(targetId, dmId, messageId, payload, { emoji, user_id: userId, action });
+			} else if (typeof realtime.sendToUser === 'function') {
+				realtime.sendToUser(targetId, {
+					type: 'dm_message_reaction',
+					dm_id: String(dmId),
+					message_id: String(messageId),
+					reactions: payload,
+					emoji,
+					user_id: Number(userId),
+					action,
+				});
+			}
+		} catch (error) {
+			console.warn('[dm] reaction realtime delivery failed:', error.message);
 		}
 	}
 }
@@ -646,6 +677,7 @@ async function normalizeClientMessage(message, userId, storage) {
 			userid: userId,
 			content: '',
 			e2e,
+			reactions: [],
 			...(message.reply_to !== undefined ? { reply_to: message.reply_to } : {}),
 			...(attachments !== undefined ? { attachments } : {}),
 		};
@@ -671,6 +703,7 @@ async function normalizeClientMessage(message, userId, storage) {
 		type: 'user',
 		userid: userId,
 		content,
+		reactions: [],
 		...(message.reply_to !== undefined ? { reply_to: message.reply_to } : {}),
 		...(resolvedAttachments !== undefined ? { attachments: resolvedAttachments } : {}),
 	};
@@ -702,7 +735,7 @@ function computeSerializedReadCount(dm, message, index, totalRawCount) {
 // 表現（created_at / createdAt / time）だけが異なる。比較はその2点だけを
 // 応答時の値にそろえ、それ以外の項目は本文の型を含めて厳密に比べる。
 function serializedMessageShape(message, derivedReadCount) {
-	const { time: _time, createdAt: _createdAt, read_count: readCount, created_at: _createdAtField, ...rest } = message || {};
+	const { time: _time, createdAt: _createdAt, read_count: readCount, created_at: _createdAtField, reactions: _reactions, ...rest } = message || {};
 	const effectiveReadCount = readCount !== undefined
 		? (typeof readCount === 'number' ? readCount : 0)
 		: (derivedReadCount ?? null);
@@ -945,6 +978,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 				...rest,
 				created_at: message?.created_at || createdAt || time || null,
 				read_count: computeSerializedReadCount(dm, message || {}, index, totalRawCount),
+				reactions: normalizeDmReactions(message?.reactions),
 			};
 			// 削除済みメッセージへの返信参照は、存在しないIDを指すため応答から外す。
 			if (serialized.reply_to !== undefined && !rawMessageIds.has(serialized.reply_to)) {
@@ -1192,6 +1226,7 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 			...rest,
 			created_at: message?.created_at || createdAt || time || null,
 			read_count: computeSerializedReadCount(meta, message || {}, rawIndex, totalRawCount),
+			reactions: normalizeDmReactions(message?.reactions),
 		};
 		if (serialized.reply_to !== undefined && !existingIds.has(serialized.reply_to)) {
 			delete serialized.reply_to;
@@ -1264,6 +1299,52 @@ async function buildDmWindowPayload(db, meta, userId, { messageLimit = null, mes
 		members: (users || []).filter(Boolean).map(serializeDmMember),
 		unread_total: Number(record.unread_count || 0),
 	};
+}
+
+async function handleDmReaction(req, res, action) {
+	const db = getDbAdapter(req);
+	const userId = Number(req.user.id);
+	const dmId = req.params.dmId;
+	const messageId = req.params.messageId;
+	const rawReaction = req.body?.reaction ?? req.body?.emoji ?? req.query?.reaction ?? req.query?.emoji;
+	const emoji = normalizeReactionEmoji(rawReaction);
+	if (!emoji) return res.status(400).json({ error: 'Invalid reaction' });
+	if (typeof messageId !== 'string' || !messageId || messageId.length > 128) {
+		return res.status(400).json({ error: 'Invalid message id' });
+	}
+
+	try {
+		const dm = await getDmMeta(db, dmId);
+		if (!dm) return res.status(404).json({ error: 'DM not found' });
+		if (!dm.member.includes(userId)) return res.status(403).json({ error: 'Forbidden' });
+		if (!getAcceptedDmMemberIds(dm).includes(userId)) {
+			return res.status(403).json({ error: 'DM invitation must be accepted' });
+		}
+		if ((await getBlockedDmMemberIds(db, userId, dm.member || [])).size > 0) {
+			return res.status(403).json({ error: 'ブロック関係のあるメンバーがいます' });
+		}
+
+		const result = await runDmReactionSerialized(`${dmId}\u0001${messageId}`, () => (
+			db.updateGroupDmMessageReactions(dmId, messageId, userId, emoji, action)
+		));
+		if (!result || result.error) {
+			if (result?.error === 'not_found') return res.status(404).json({ error: 'Message not found' });
+			if (result?.error === 'forbidden') return res.status(403).json({ error: 'Forbidden' });
+			if (result?.error === 'invalid_emoji') return res.status(400).json({ error: 'Invalid reaction' });
+			if (result?.error === 'too_many_reactions' || result?.error === 'reaction_full') {
+				return res.status(409).json({ error: 'Too many reactions' });
+			}
+			return res.status(500).json({ error: 'リアクションの更新に失敗しました' });
+		}
+
+		const reactions = normalizeDmReactions(result.reactions);
+		await publishDmReaction(req, dm, dmId, messageId, reactions, { emoji, userId, action });
+		return res.json({ success: true, message_id: String(messageId), reactions });
+	} catch (err) {
+		console.error('[dm] reaction error:', err);
+		if (err?.statusCode === 503) return res.status(503).json({ error: '混み合っています。しばらく待ってから再度お試しください。' });
+		return res.status(500).json({ error: 'リアクションの更新に失敗しました' });
+	}
 }
 
 router.get({
@@ -2420,20 +2501,37 @@ router.patch({
 			blocked.add(muterId);
 		}
 		const recipientIds = result.member.map(Number).filter((memberId) => !blocked.has(memberId));
+		const editedMessage = { ...result.message, reactions: normalizeDmReactions(result.message.reactions) };
 		try {
 			await deliverDmEvent(db, req.app.locals.realtime, recipientIds, {
 				type: 'dm_message_edited',
 				dm_id: String(dmId),
-				message: result.message,
-			}, result.message);
+				message: editedMessage,
+			}, editedMessage);
 		} catch (error) {
 			console.warn('[dm] edit realtime delivery failed:', error.message);
 		}
-		return res.json({ success: true, message: result.message });
+		return res.json({ success: true, message: editedMessage });
 	} catch (error) {
 		console.error('[dm] edit error:', error);
 		return res.status(500).json({ error: 'メッセージ編集に失敗しました' });
 	}
+});
+
+router.post({
+	path: '/:dmId/messages/:messageId/reactions',
+	summary: 'DMメッセージのリアクション追加',
+	auth: 'required',
+}, requireAuth, requireDmKeyProof, dmReactionLimiter, async (req, res) => {
+	return handleDmReaction(req, res, 'add');
+});
+
+router.delete({
+	path: '/:dmId/messages/:messageId/reactions',
+	summary: 'DMメッセージのリアクション解除',
+	auth: 'required',
+}, requireAuth, requireDmKeyProof, dmReactionLimiter, async (req, res) => {
+	return handleDmReaction(req, res, 'remove');
 });
 
 router.post({

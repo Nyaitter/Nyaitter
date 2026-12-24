@@ -671,6 +671,10 @@ class DatabaseAdapter {
 		throw new Error('editGroupDmMessage() must be implemented');
 	}
 
+	async updateGroupDmMessageReactions(dmId, messageId, userId, emoji, action) {
+		throw new Error('updateGroupDmMessageReactions() must be implemented');
+	}
+
 	
 	async markGroupDmRead(dmId, userId) {
 		throw new Error('markGroupDmRead() must be implemented');

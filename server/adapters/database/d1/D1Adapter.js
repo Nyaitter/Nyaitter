@@ -3335,6 +3335,13 @@ class D1Adapter extends DatabaseAdapter {
 		});
 	}
 
+	async updateGroupDmMessageReactions(dmId, messageId, userId, emoji, action) {
+		const result = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/message-reactions`, {
+			messageId: String(messageId), userId: requireId(userId, 'userId'), emoji, action,
+		});
+		return result && typeof result === 'object' ? result : { error: 'not_found' };
+	}
+
 	async appendToGroupDm(dmId, message, senderId = null, options = undefined) {
 		const action = options?.requestId != null ? 'messages-idempotent' : (options ? 'messages-guarded' : 'messages');
 		const dm = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/${action}`, {

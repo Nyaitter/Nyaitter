@@ -63,6 +63,8 @@ const definitions = [
   ['dm_update', 'PUT', '/dm/:dmId', 'required', 'destructive', 'DMのタイトル・アイコン・メンバーを変更。member は全メンバーを指定', 'title member:array icon_data state_version'],
   ['dm_delete_message', 'DELETE', '/dm/:dmId/messages/:messageId', 'required', 'destructive', 'DMメッセージの削除'],
   ['dm_edit_message', 'PATCH', '/dm/:dmId/messages/:messageId', 'required', 'write', '自分のメッセージを編集。content または暗号化済み e2e を指定', 'content e2e:object state_version'],
+  ['dm_add_reaction', 'POST', '/dm/:dmId/messages/:messageId/reactions', 'required', 'write', 'DMメッセージに絵文字リアクションを付ける', '!reaction'],
+  ['dm_remove_reaction', 'DELETE', '/dm/:dmId/messages/:messageId/reactions', 'required', 'destructive', 'DMメッセージの絵文字リアクションを外す', '!reaction'],
   ['dm_send', 'POST', '/dm/:dmId/messages', 'required', 'write', 'DMに送信。返信は message.reply_to、重複防止は request_id を使う', '!message:object request_id'],
   ['dm_accept', 'POST', '/dm/:dmId/accept', 'required', 'write', 'DMグループ招待の受諾'],
   ['dm_decline', 'POST', '/dm/:dmId/decline', 'required', 'destructive', 'DMグループ招待の拒否'],
