@@ -613,12 +613,15 @@ function normalizeGroupRow(row) {
 function normalizeSpaceRow(row) {
 	if (!row) return null;
 	const id = String(row.id);
-	const ownerId = Number(row.owner_id ?? row.ownerId);
+	const rawOwnerId = row.owner_id ?? row.ownerId;
+	const ownerId = rawOwnerId === null || rawOwnerId === undefined ? null : Number(rawOwnerId);
+	const guestHostId = row.guest_host_id ?? row.guestHostId ?? null;
 	const createdAt = toIsoString(row.created_at ?? row.createdAt);
 	const updatedAt = toIsoString(row.updated_at ?? row.updatedAt);
 	const memberCount = Math.max(0, Number(row.member_count ?? row.memberCount) || 0);
 	return {
 		id, ownerId, owner_id: ownerId,
+		guestHostId, guest_host_id: guestHostId,
 		name: row.name || '',
 		description: row.description || '',
 		iconData: row.icon_data ?? row.iconData ?? null,
@@ -4825,11 +4828,14 @@ class PostgresAdapter extends DatabaseAdapter {
 	// ==================== Spaces ====================
 	async createSpace(spaceData) {
 		const now = spaceData.createdAt ? toIsoString(spaceData.createdAt) : new Date().toISOString();
+		const rawOwnerId = spaceData.ownerId ?? spaceData.owner_id;
+		const ownerId = rawOwnerId === null || rawOwnerId === undefined ? null : Number(rawOwnerId);
 		const { rows } = await this.pool.query(
-			`INSERT INTO spaces (id, owner_id, name, description, icon_data, header_image, visibility, group_id, stage_settings, created_at, updated_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10) RETURNING *`,
+			`INSERT INTO spaces (id, owner_id, guest_host_id, name, description, icon_data, header_image, visibility, group_id, stage_settings, created_at, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) RETURNING *`,
 			[
-				String(spaceData.id), Number(spaceData.ownerId ?? spaceData.owner_id), String(spaceData.name || ''),
+				String(spaceData.id), ownerId, spaceData.guestHostId ?? spaceData.guest_host_id ?? null,
+				String(spaceData.name || ''),
 				String(spaceData.description || ''), spaceData.iconData ?? spaceData.icon_data ?? null,
 				spaceData.headerImage ?? spaceData.header_image ?? null,
 				String(spaceData.visibility || 'public'), spaceData.groupId ?? spaceData.group_id ?? null,

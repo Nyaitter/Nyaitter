@@ -31,7 +31,15 @@ function prune(now = Date.now()) {
     }
 }
 
-function createGuestCallSession(stageId, clientKey = null) {
+function newGuestId() {
+    return `guest:${crypto.randomUUID()}`;
+}
+
+function normalizeRole(role) {
+    return role === 'host' ? 'host' : 'audience';
+}
+
+function createGuestCallSession(stageId, clientKey = null, { role = 'audience', guestId: providedGuestId = null } = {}) {
     prune();
     pruneBans();
     if (clientKey && stageClientBans.has(banKey(String(stageId), clientKey))) {
@@ -41,10 +49,13 @@ function createGuestCallSession(stageId, clientKey = null) {
         throw Object.assign(new Error('ゲスト参加が混み合っています。しばらく待ってから再度お試しください。'), { statusCode: 429 });
     }
     const token = crypto.randomBytes(32).toString('base64url');
-    const guestId = `guest:${crypto.randomUUID()}`;
+    const guestId = typeof providedGuestId === 'string' && /^guest:[0-9a-f-]{36}$/i.test(providedGuestId)
+        ? providedGuestId : newGuestId();
     const expiresAt = Date.now() + SESSION_TTL_MS;
-    sessions.set(crypto.createHash('sha256').update(token).digest('hex'), { guestId, stageId: String(stageId), clientKey: clientKey || null, expiresAt });
-    return { token, guestId, expiresAt };
+    sessions.set(crypto.createHash('sha256').update(token).digest('hex'), {
+        guestId, stageId: String(stageId), clientKey: clientKey || null, role: normalizeRole(role), expiresAt,
+    });
+    return { token, guestId, role: normalizeRole(role), expiresAt };
 }
 
 function getGuestCallSession(token) {
@@ -85,4 +96,4 @@ function banGuestCallClient(stageId, guestId) {
     return key;
 }
 
-module.exports = { createGuestCallSession, getGuestCallSession, revokeGuestCallSession, banGuestCallClient, guestClientBanKey, SESSION_TTL_MS };
+module.exports = { createGuestCallSession, getGuestCallSession, revokeGuestCallSession, banGuestCallClient, guestClientBanKey, newGuestId, SESSION_TTL_MS };

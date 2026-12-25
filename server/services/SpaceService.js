@@ -176,9 +176,12 @@ async function countSpacesByOwner(db, ownerId) {
 /**
  * スペースを作成し、初期チャンネル（テキスト1・ボイス1）とオーナー参加をまとめて整える。
  */
-async function createSpaceWithDefaults(db, { ownerId, name, description = '', visibility = 'public', groupId = null, iconData = null, headerImage = null }) {
-  const normalizedOwnerId = normalizeUserId(ownerId);
-  if (normalizedOwnerId === null) {
+const GUEST_ID_PATTERN = /^guest:[0-9a-f-]{36}$/i;
+
+async function createSpaceWithDefaults(db, { ownerId = null, guestHostId = null, name, description = '', visibility = 'public', groupId = null, iconData = null, headerImage = null }) {
+  const normalizedOwnerId = ownerId === null || ownerId === undefined ? null : normalizeUserId(ownerId);
+  const normalizedGuestHostId = typeof guestHostId === 'string' && GUEST_ID_PATTERN.test(guestHostId) ? guestHostId : null;
+  if ((normalizedOwnerId === null) === (normalizedGuestHostId === null)) {
     const error = new Error('オーナーが正しくありません。');
     error.statusCode = 400;
     throw error;
@@ -200,6 +203,7 @@ async function createSpaceWithDefaults(db, { ownerId, name, description = '', vi
   const space = await db.createSpace({
     id: spaceId,
     ownerId: normalizedOwnerId,
+    guestHostId: normalizedGuestHostId,
     name: trimmedName,
     description: String(description || '').trim(),
     visibility: normalizedVisibility,
@@ -218,7 +222,7 @@ async function createSpaceWithDefaults(db, { ownerId, name, description = '', vi
       kind: channel.kind,
       sortOrder: index,
     })),
-    db.createSpaceMember({ spaceId, userId: normalizedOwnerId, role: 'owner' }),
+    ...(normalizedOwnerId === null ? [] : [db.createSpaceMember({ spaceId, userId: normalizedOwnerId, role: 'owner' })]),
   ]);
   const failed = created.find((result) => result.status === 'rejected');
   if (failed) throw failed.reason;

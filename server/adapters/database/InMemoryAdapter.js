@@ -3321,6 +3321,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const memberCount = this._spaceMemberCount(space.id);
 		return {
 			id: space.id, ownerId: space.ownerId, owner_id: space.ownerId,
+			guestHostId: space.guestHostId ?? null, guest_host_id: space.guestHostId ?? null,
 			name: space.name, description: space.description,
 			iconData: space.iconData, icon_data: space.iconData,
 			headerImage: space.headerImage, header_image: space.headerImage,
@@ -3374,9 +3375,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.attachmentCleanup.check(spaceData);
 		const id = String(spaceData.id || crypto.randomUUID());
 		const now = spaceData.createdAt ? new Date(spaceData.createdAt).toISOString() : new Date().toISOString();
+		const rawOwnerId = spaceData.ownerId ?? spaceData.owner_id;
 		const space = {
 			id,
-			ownerId: Number(spaceData.ownerId ?? spaceData.owner_id),
+			ownerId: rawOwnerId === null || rawOwnerId === undefined ? null : Number(rawOwnerId),
+			guestHostId: spaceData.guestHostId ?? spaceData.guest_host_id ?? null,
 			name: String(spaceData.name || '').trim(),
 			description: String(spaceData.description || ''),
 			iconData: spaceData.iconData ?? spaceData.icon_data ?? null,
@@ -3406,6 +3409,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (fields.visibility !== undefined) space.visibility = String(fields.visibility);
 		if (fields.groupId !== undefined || fields.group_id !== undefined) space.groupId = fields.groupId ?? fields.group_id ?? null;
 		if (fields.stage_settings !== undefined) space.stage_settings = fields.stage_settings;
+		if (fields.guestHostId !== undefined || fields.guest_host_id !== undefined) space.guestHostId = fields.guestHostId ?? fields.guest_host_id ?? null;
 		space.updatedAt = new Date().toISOString();
 		return this._cloneSpace(space);
 	}

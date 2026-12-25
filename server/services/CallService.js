@@ -36,14 +36,25 @@ function stagePayload(space) {
     if (!settings) return null;
     // 追放・モデレーションは内部の保存だけで、参加者への表示には出さない。
     const { banned_user_ids, banned_guest_keys, moderated_users, ...publicSettings } = settings;
+    const rawOwnerId = space.ownerId ?? space.owner_id;
+    const guestHostId = space.guestHostId ?? space.guest_host_id ?? null;
     return {
         id: String(space.id), name: space.name, description: space.description,
-        owner_id: Number(space.ownerId ?? space.owner_id), visibility: space.visibility,
+        owner_id: rawOwnerId === null || rawOwnerId === undefined ? null : Number(rawOwnerId),
+        guest_host: Boolean(guestHostId),
+        visibility: space.visibility,
         group_id: space.groupId ?? space.group_id ?? null,
         ...publicSettings,
         // 過去に混じった null 等の汚染値は表示に出さない。
         speaker_ids: normalizeSpeakerIds(publicSettings.speaker_ids),
     };
+}
+
+// ステージのホストを指す識別子。ログイン済みのオーナーは数値 ID、
+// ゲストのホストは作成時に発行した guest: 識別子を使う。
+function stageHostId(space) {
+    const guestHostId = space?.guestHostId ?? space?.guest_host_id ?? null;
+    return guestHostId || (space?.ownerId ?? space?.owner_id ?? null);
 }
 
 // speaker_ids は正の整数のユーザーIDだけを保つ。ゲスト鍵や null・
@@ -88,7 +99,7 @@ async function updateStageSettings(db, id, mutate) {
 
 // prefetchedGroupIds / prefetchedJoinedSpaceIds は「所属している」ことの
 // 確定情報だけを渡す。集合に無い場合は従来どおり DB で確認する。
-async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, guestBanKey = null, prefetchedSpace = null, prefetchedBlockedIds = null, prefetchedGroupIds = null, prefetchedJoinedSpaceIds = null, prefetchedDm = undefined, prefetchedBlockedMember = null } = {}) {
+async function authorizeRoom(db, kind, id, userId, { joining = false, guestStageId = null, guestBanKey = null, guestRole = 'audience', prefetchedSpace = null, prefetchedBlockedIds = null, prefetchedGroupIds = null, prefetchedJoinedSpaceIds = null, prefetchedDm = undefined, prefetchedBlockedMember = null } = {}) {
     if (!id || String(id).length > 128) fail(400, '通話IDが正しくありません。');
     if (kind === 'stage') {
         if (!normalizeSpaceId(id)) fail(404, 'ステージが見つかりません。');
@@ -99,9 +110,15 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
         if (!stage) fail(404, 'ステージが見つかりません。');
         const isGuest = typeof userId === 'string' && userId.startsWith('guest:');
         const numericUserId = isGuest ? null : Number(userId);
+        const guestHostId = space.guestHostId ?? space.guest_host_id ?? null;
+        const isGuestHost = isGuest && guestHostId !== null && String(guestHostId) === String(userId)
+            && guestRole === 'host' && guestStageId === String(id);
         if (isGuest) {
-            if (stage.visibility !== 'public' || !stage.allow_guest_join || guestStageId !== String(id)) fail(403, 'ゲスト参加は許可されていません。');
-            if (guestBanKey && stageBannedGuestKeys(stageSettings(space)).includes(guestBanKey)) fail(403, 'このステージのセッションから追放されています。');
+            if (!isGuestHost) {
+                if (stage.visibility !== 'public' || !stage.allow_guest_join || guestStageId !== String(id)) fail(403, 'ゲスト参加は許可されていません。');
+                if (guestBanKey && stageBannedGuestKeys(stageSettings(space)).includes(guestBanKey)) fail(403, 'このステージのセッションから追放されています。');
+                if (guestRole === 'host' || (guestHostId !== null && String(guestHostId) === String(userId))) fail(403, 'ゲスト参加は許可されていません。');
+            }
         } else {
             // グループ限定ステージはホストも現行のグループ所属が要る。
             // 禁止・脱退したホストのホスト権限はここで落とす。
@@ -113,7 +130,7 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
                 const allowed = prefetchedJoinedSpaceIds?.has(String(id)) || Boolean(await db.getSpaceMember(id, numericUserId));
                 if (!allowed) fail(403, '参加権限がありません。');
             }
-            if (stage.owner_id !== numericUserId) {
+            if (stage.owner_id !== null && stage.owner_id !== numericUserId) {
                 const blocked = prefetchedBlockedIds
                     ? prefetchedBlockedIds.has(stage.owner_id)
                     : await hasBlockRelationship(db, numericUserId, stage.owner_id);
@@ -121,8 +138,8 @@ async function authorizeRoom(db, kind, id, userId, { joining = false, guestStage
             }
         }
         if (joining && stage.status === 'ended') fail(409, 'このステージは終了しました。');
-        return { kind, id, title: stage.name, owner_id: stage.owner_id,
-            role: isGuest ? 'audience' : stage.owner_id === numericUserId ? 'host' : (stage.speaker_ids || []).map(Number).includes(numericUserId) ? 'speaker' : 'audience', guest: isGuest, stage, settings: stageSettings(space) };
+        return { kind, id, title: stage.name, owner_id: stage.owner_id, host_id: guestHostId || stage.owner_id,
+            role: isGuestHost ? 'host' : isGuest ? 'audience' : stage.owner_id === numericUserId ? 'host' : (stage.speaker_ids || []).map(Number).includes(numericUserId) ? 'speaker' : 'audience', guest: isGuest, guestHost: isGuestHost, stage, settings: stageSettings(space) };
     }
     if (kind === 'dm') {
         const dm = prefetchedDm !== undefined
@@ -204,7 +221,7 @@ class CallService {
                         this.clearStageAbsence(id);
                         return;
                     }
-                    if (this.hasStageHost(id, space.ownerId ?? space.owner_id)) {
+                    if (this.hasStageHost(id, stageHostId(space))) {
                         await this.syncStagePresence(id, space);
                         return;
                     }
@@ -246,7 +263,7 @@ class CallService {
             return;
         }
         const next = { ...settings };
-        if (this.hasStageHost(id, space.ownerId ?? space.owner_id)) {
+        if (this.hasStageHost(id, stageHostId(space))) {
             this.stageHostAbsentSince.delete(String(id));
             next.host_joined_at ||= new Date(this.now()).toISOString();
             next.host_absent_since = null;
@@ -581,15 +598,18 @@ class CallService {
         // 参加者ごとの判定は並行に行い、部屋への反映は従来の順序で行う。
         const db = this.getDb();
         const entries = [...room.entries()];
-        const blockedParticipantIds = await findBlockedTargetIds(
-            db, stage.owner_id, entries.map(([uid]) => uid).filter((uid) => typeof uid === 'number'),
-        ).catch(() => null);
+        const blockedParticipantIds = stage.owner_id !== null && stage.owner_id !== undefined
+            ? await findBlockedTargetIds(
+                db, stage.owner_id, entries.map(([uid]) => uid).filter((uid) => typeof uid === 'number'),
+            ).catch(() => null)
+            : null;
         const results = await Promise.all(entries.map(async ([uid, entry]) => {
             try {
                 const info = await authorizeRoom(db, 'stage', id, uid, {
                     joining: true,
                     guestStageId: entry.guestStageId,
                     guestBanKey: entry.guestBanKey || null,
+                    guestRole: entry.guestHost ? 'host' : 'audience',
                     prefetchedSpace: space,
                     prefetchedBlockedIds: blockedParticipantIds
                         ? (blockedParticipantIds.has(Number(uid)) ? new Set([stage.owner_id]) : new Set())
@@ -686,7 +706,7 @@ class CallService {
         else await this.publishRoster(key);
     }
 
-    handle(socket, userId, message, guestStageId = null, guestBanKey = null) {
+    handle(socket, userId, message, guestStageId = null, guestBanKey = null, guestRole = 'audience') {
         if (!message?.type?.startsWith('call:')) return Promise.resolve();
         let rate = this.rateWindows.get(socket);
         if (!rate || Date.now() - rate.at > 10000) this.rateWindows.set(socket, rate = { at: Date.now(), count: 0 });
@@ -697,12 +717,12 @@ class CallService {
             const stageKey = message.type === 'call:leave' ? this.resolveRoomKey(message)
                 : message.kind === 'stage' ? `stage:${message.id}` : null;
             if (stageKey?.startsWith('stage:')) {
-                if (message.type === 'call:signal') return this.process(socket, userId, message, guestStageId, guestBanKey);
-                return this.withStageLock(stageKey.slice(6), () => this.process(socket, userId, message, guestStageId, guestBanKey));
+                if (message.type === 'call:signal') return this.process(socket, userId, message, guestStageId, guestBanKey, guestRole);
+                return this.withStageLock(stageKey.slice(6), () => this.process(socket, userId, message, guestStageId, guestBanKey, guestRole));
             }
-            if (!['call:join', 'call:watch'].includes(message.type)) return this.process(socket, userId, message, guestStageId, guestBanKey);
+            if (!['call:join', 'call:watch'].includes(message.type)) return this.process(socket, userId, message, guestStageId, guestBanKey, guestRole);
             const key = `${message.kind}:${message.id}`;
-            await this._runJoinSerialized(key, () => this.process(socket, userId, message, guestStageId, guestBanKey));
+            await this._runJoinSerialized(key, () => this.process(socket, userId, message, guestStageId, guestBanKey, guestRole));
         }).catch(error => {
             this.send(socket, { type: 'call:error', request_id: message.request_id, message: error.statusCode ? error.message : '通話の処理に失敗しました。' });
             if (!error.statusCode) console.error('[calls]', error);
@@ -712,7 +732,7 @@ class CallService {
         return next;
     }
 
-    async process(socket, userId, message, guestStageId = null, guestBanKey = null) {
+    async process(socket, userId, message, guestStageId = null, guestBanKey = null, guestRole = 'audience') {
         if (message.type === 'call:leave') {
             const leaveKey = this.resolveRoomKey(message);
             if (!leaveKey) this.disconnect(socket);
@@ -724,7 +744,7 @@ class CallService {
         if (id.length > 100) fail(400, '通話IDが正しくありません。');
         const key = `${kind}:${id}`;
         const db = this.getDb();
-        const info = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId, guestBanKey });
+        const info = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId, guestBanKey, guestRole });
         if (kind === 'stage' && !info.guest && stageBannedUserIds(info.settings).includes(Number(userId))) fail(403, 'このステージのセッションから追放されています。');
         if (socket.readyState !== 1) return;
         if (message.type === 'call:watch' && info.stage?.status === 'live') message.type = 'call:join';
@@ -736,7 +756,7 @@ class CallService {
             if (!existing) {
                 const user = info.guest ? null : await db.getUserById(userId);
                 if (socket.readyState !== 1) return;
-                room.set(userId, { socket, user_id: userId, name: info.guest ? 'ゲスト' : user?.name || `ユーザー ${userId}`, guest: info.guest, guestStageId, guestBanKey, role: 'audience', muted: true, camera: false, watching: true });
+                room.set(userId, { socket, user_id: userId, name: info.guest ? 'ゲスト' : user?.name || `ユーザー ${userId}`, guest: info.guest, guestStageId, guestBanKey, guestHost: Boolean(info.guestHost), role: 'audience', muted: true, camera: false, watching: true });
             }
             this.rooms.set(key, room);
             this.send(socket, { type: 'call:watching', room: key });
@@ -761,6 +781,7 @@ class CallService {
                 }
                 const next = {
                     role: info.role,
+                    guestHost: Boolean(info.guestHost),
                     muted: info.role === 'audience' || existing.forceMuted || message.muted !== false,
                     camera: info.role !== 'audience' && !existing.forceCameraOff && Boolean(message.camera),
                     watching: false,
@@ -778,7 +799,7 @@ class CallService {
                 const roster = await this.roster(currentRoom);
                 if (this.rooms.get(key) !== currentRoom || currentRoom.get(userId) !== existing) return;
                 this.dmCallSessions.get(key)?.joined.add(Number(userId));
-                this.send(socket, { type: 'call:joined', room: key, role: existing.role, owner_id: info.owner_id, roster, request_id: message.request_id });
+                this.send(socket, { type: 'call:joined', room: key, role: existing.role, owner_id: info.host_id ?? info.owner_id, roster, request_id: message.request_id });
                 if (changed) await this.publishRoster(key, { coalesce: true });
                 return;
             }
@@ -816,14 +837,14 @@ class CallService {
                     joined: new Set([Number(userId)]),
                 });
             }
-            const confirmed = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId, guestBanKey });
+            const confirmed = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId, guestBanKey, guestRole });
             info.role = confirmed.role;
             if (socket.readyState !== 1) return;
             if (!this.rooms.has(key)) this.rooms.set(key, new Map());
             const room = this.rooms.get(key);
             const persisted = kind === 'stage' && !info.guest
                 ? persistedModerationFor(confirmed.settings, userId) : null;
-            room.set(userId, { socket, user_id: userId, name: user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), guest: info.guest, guestStageId, guestBanKey,
+            room.set(userId, { socket, user_id: userId, name: user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), guest: info.guest, guestStageId, guestBanKey, guestHost: Boolean(info.guestHost),
                 handle: user?.scid || user?.username || user?.name || (info.guest ? 'ゲスト' : `ユーザー ${userId}`), nyaitterId: user?.nyaitter_id || user?.nyaitterId || user?.id || null, handleId: user?.handle_id || null, role: info.role,
                 muted: info.role === 'audience' || Boolean(persisted?.forceMuted) || message.muted !== false,
                 camera: info.role !== 'audience' && !persisted?.forceCameraOff && Boolean(message.camera), transcriptionEnabled: false,
@@ -836,7 +857,7 @@ class CallService {
             const roster = await this.roster(room);
             if (this.rooms.get(key) !== room || room.get(userId)?.socket !== socket) return;
             this.dmCallSessions.get(key)?.joined.add(Number(userId));
-            this.send(socket, { type: 'call:joined', room: key, role: info.role, owner_id: info.owner_id, roster, request_id: message.request_id });
+            this.send(socket, { type: 'call:joined', room: key, role: info.role, owner_id: info.host_id ?? info.owner_id, roster, request_id: message.request_id });
             await this.publishRoster(key);
             return;
         }
@@ -872,7 +893,7 @@ class CallService {
         if (message.type === 'call:signal') {
             const target = room.get(message.to) || room.get(Number(message.to));
             if (!target || target.user_id === userId) return;
-            if (kind === 'stage' && userId !== info.owner_id && target.user_id !== info.owner_id) fail(403, 'ステージの接続先が正しくありません。');
+            if (kind === 'stage' && String(userId) !== String(info.host_id) && String(target.user_id) !== String(info.host_id)) fail(403, 'ステージの接続先が正しくありません。');
             const data = message.data;
             if (!data || typeof data !== 'object') fail(400, 'シグナルが正しくありません。');
             if (data.description) {
@@ -1019,7 +1040,7 @@ class CallService {
             Object.assign(entry, nextScreen);
             this.publish(key, { type: 'call:screen', user_id: userId, active: Boolean(message.active), stream_id: entry.screenStreamId, track_id: entry.screenTrackId, label: entry.screenLabel });
         } else if (message.type === 'call:chat' || message.type === 'call:transcript') {
-            if (entry.guest) fail(403, 'ゲストはコメントできません。');
+            if (entry.guest && entry.role !== 'host') fail(403, 'ゲストはコメントできません。');
             if (message.type === 'call:chat' && entry.chatDisabled) fail(403, 'ホストによりチャットが無効になっています。');
             if (message.type === 'call:chat') {
                 const now = this.now();

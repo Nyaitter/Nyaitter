@@ -37,9 +37,10 @@ function errorResponse(res, error, contextMessage = 'server error') {
 }
 
 function spacePayload(space, { membership = null } = {}) {
+  const rawOwnerId = space.ownerId ?? space.owner_id;
   return {
     id: String(space.id),
-    owner_id: Number(space.ownerId ?? space.owner_id),
+    owner_id: rawOwnerId === null || rawOwnerId === undefined ? null : Number(rawOwnerId),
     name: space.name || '',
     description: space.description || '',
     icon_data: space.iconData ?? space.icon_data ?? null,
@@ -117,8 +118,9 @@ router.get({
       : null;
     channelsPromise?.catch(() => {});
     const membership = viewerId != null ? await getDb(req).getSpaceMember(space.id, viewerId) : null;
-    if (viewerId != null && !isSpaceOwner(space, viewerId)
-      && await hasBlockRelationship(getDb(req), viewerId, space.ownerId ?? space.owner_id)) {
+    const ownerId = space.ownerId ?? space.owner_id;
+    if (viewerId != null && ownerId !== null && ownerId !== undefined && !isSpaceOwner(space, viewerId)
+      && await hasBlockRelationship(getDb(req), viewerId, ownerId)) {
       return res.status(403).json({ error: 'このスペースにアクセスする権限がありません。' });
     }
     if (!await canAccessSpace(getDb(req), space, viewerId, membership)) {
