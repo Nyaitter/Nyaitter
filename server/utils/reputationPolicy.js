@@ -31,7 +31,29 @@ const defaults = {
   },
   positivePost: { award: 10, halfSaturation: 3, minAgeDays: 30, minTrust: 0 },
   penalties: { publicNote: -3, rejectedNote: -2, approvedReport: -5, falseReports: -3, falseReportRepeat: 3 },
+  v2: {
+    enabled: false, shadow: true,
+    tauDays: { trust: 90, risk: 3650 },
+    archiveAfterDays: 540, archiveMinContribution: 0.05,
+    bridging: { beta: 0.25, mutualFollow: 0.8, oneWayFollow: 0.5, groupWeight: 0.15 },
+    postAward: { award: 10, halfSaturation: 3 },
+    note: {
+      rejectedBase: 1, rejectedLogBase: 2, rejectedWindowDays: 30, contestMargin: 0.10, contestFactor: 0.5,
+      reviewerMinWeight: 0.25, reviewerDifficultyScale: 0.75, ratingAccuracyPrior: 2, ratingAccuracyScale: 0.2,
+    },
+    risk: { reportApproved: 15, falseReportFrom: 3, falseReportEach: 8, manualBan: 100, tiers: { caution: 15, restricted: 30, severe: 60 } },
+    observed: false,
+    trustThresholds: { Trusted: 1500, Reliable: 500, Credible: 200, Neutral: 0 },
+  },
 };
+
+function applyTrustRankMode(policy) {
+  const mode = String(process.env.TRUSTRANK_MODE || '').trim().toLowerCase();
+  if (mode === 'v1') { policy.v2.shadow = false; policy.v2.enabled = false; }
+  else if (mode === 'shadow') { policy.v2.shadow = true; policy.v2.enabled = false; }
+  else if (mode === 'v2') { policy.v2.shadow = true; policy.v2.enabled = true; }
+  return policy;
+}
 
 function merge(base, input) {
   if (Array.isArray(base)) return structuredClone(input === undefined ? base : input);
@@ -97,7 +119,27 @@ function buildPolicy(input = {}) {
     || !Number.isFinite(policy.positivePost.minTrust)) throw new Error('Invalid positive post evidence');
   for (const [dimension, cap] of Object.entries(policy.dailyCaps)) if (!(dimension !== 'ban' && cap === null) && (!Number.isFinite(cap) || cap < 0 || cap > 100)) throw new Error('Invalid reputation daily cap');
   for (const [key, value] of Object.entries(policy.penalties)) if (!Number.isFinite(value) || (key === 'falseReportRepeat' ? !Number.isInteger(value) || value < 2 : value > 0 || value < -100)) throw new Error('Invalid reputation penalty');
-  return policy;
+  const v2 = policy.v2;
+  if (typeof v2.enabled !== 'boolean' || typeof v2.shadow !== 'boolean' || typeof v2.observed !== 'boolean') throw new Error('Invalid reputation.v2 flags');
+  for (const key of ['trust', 'risk']) if (!Number.isFinite(v2.tauDays[key]) || v2.tauDays[key] <= 0) throw new Error(`Invalid reputation.v2.tauDays.${key}`);
+  if (v2.tauDays.risk < v2.tauDays.trust) throw new Error('Invalid reputation.v2.tauDays');
+  if (!Number.isInteger(v2.archiveAfterDays) || v2.archiveAfterDays < 1 || !Number.isFinite(v2.archiveMinContribution) || v2.archiveMinContribution < 0) throw new Error('Invalid reputation.v2 archive settings');
+  if (!Number.isFinite(v2.bridging.beta) || v2.bridging.beta < 0 || v2.bridging.beta > 1) throw new Error('Invalid reputation.v2.bridging.beta');
+  for (const key of ['mutualFollow', 'oneWayFollow', 'groupWeight']) if (!Number.isFinite(v2.bridging[key]) || v2.bridging[key] < 0 || v2.bridging[key] > 1) throw new Error(`Invalid reputation.v2.bridging.${key}`);
+  for (const key of ['award', 'halfSaturation']) if (!Number.isFinite(v2.postAward[key]) || v2.postAward[key] < 0) throw new Error(`Invalid reputation.v2.postAward.${key}`);
+  if (v2.postAward.halfSaturation <= 0 || v2.postAward.award > 10) throw new Error('Invalid reputation.v2.postAward');
+  const note = v2.note;
+  for (const key of ['rejectedBase', 'rejectedLogBase', 'rejectedWindowDays', 'contestMargin', 'contestFactor', 'reviewerMinWeight', 'reviewerDifficultyScale', 'ratingAccuracyPrior', 'ratingAccuracyScale']) {
+    if (!Number.isFinite(note[key]) || note[key] < 0) throw new Error(`Invalid reputation.v2.note.${key}`);
+  }
+  if (note.rejectedLogBase <= 1 || note.contestFactor > 1 || note.reviewerDifficultyScale > 1 || note.reviewerMinWeight + note.reviewerDifficultyScale > 1 || note.rejectedWindowDays < 1) throw new Error('Invalid reputation.v2.note settings');
+  for (const key of ['reportApproved', 'falseReportEach', 'manualBan']) if (!Number.isFinite(v2.risk[key]) || v2.risk[key] < 0) throw new Error(`Invalid reputation.v2.risk.${key}`);
+  if (!Number.isInteger(v2.risk.falseReportFrom) || v2.risk.falseReportFrom < 1) throw new Error('Invalid reputation.v2.risk.falseReportFrom');
+  const tiers = v2.risk.tiers;
+  if (![tiers.caution, tiers.restricted, tiers.severe].every(Number.isFinite) || !(tiers.caution > 0 && tiers.caution < tiers.restricted && tiers.restricted < tiers.severe)) throw new Error('Invalid reputation.v2.risk.tiers');
+  const thresholds = v2.trustThresholds;
+  if (thresholds.Neutral !== 0 || !(thresholds.Trusted > thresholds.Reliable && thresholds.Reliable > thresholds.Credible && thresholds.Credible > thresholds.Neutral)) throw new Error('Invalid reputation.v2.trustThresholds');
+  return applyTrustRankMode(policy);
 }
 
 function trustRank(profile, policy) {
@@ -112,4 +154,4 @@ function trustRank(profile, policy) {
   return 'Neutral';
 }
 
-module.exports = { buildPolicy, trustRank, TRUST_DECAY_TAU_DAYS, trustDecayFactor };
+module.exports = { buildPolicy, trustRank, TRUST_DECAY_TAU_DAYS, trustDecayFactor, applyTrustRankMode };

@@ -3,6 +3,7 @@
 const api = require('../utils/ApiRegistry');
 const { requireAuth } = require('../middleware/auth');
 const notesService = require('../services/CommunityNoteService');
+const trustFactors = require('../services/TrustFactorService');
 const { policy } = require('../services/ReputationService');
 const { trustRank } = require('../utils/reputationPolicy');
 const { canViewPost } = require('../utils/postVisibility');
@@ -397,12 +398,13 @@ router.post({
       savedReasons = normalizeReasonCodes(requestedReasons, allowed);
     }
     const raterRank=trustRank(profile,policy);
+    const ratingWeight=await trustFactors.ratingWeightFor(db,raterRank,req.user.id);
     if (note.status==='public' && !distribution) await db.upsertNoteDistribution({noteId:note.id,userId:req.user.id,tier:0,notified:false});
     let summary;
     for (let attempt=0;attempt<3;attempt++) {
       const admission=await notesService.captureVoteRelations(db,note,req.user.id,post);
       try {
-        summary=await db.rateNote({ noteId,userId:req.user.id,helpful,weight:policy.trust[raterRank].ratingWeight,maxRatings:policy.notes.maxRatings,
+        summary=await db.rateNote({ noteId,userId:req.user.id,helpful,weight:ratingWeight,maxRatings:policy.notes.maxRatings,
           expectedRatingVersion:admission.ratingVersion,relationManifest:admission.relationManifest });
         break;
       } catch (error) {

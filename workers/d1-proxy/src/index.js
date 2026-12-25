@@ -14,6 +14,7 @@ const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedW
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
+import trustV2Storage from '../../../server/adapters/database/trustV2.js';
 import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
@@ -8238,6 +8239,83 @@ export default {
 				const prefix=url.searchParams.get('prefix') || '';
 				const rows=await db.prepare('SELECT scope,event_key,dimension,amount,successes,day,metadata FROM reputation_events WHERE user_id=? AND substr(scope,1,?) = ? ORDER BY scope').bind(Number(pathname.split('/')[2]),prefix.length,prefix).all();
 				return json(rows.results.map(r=>({...r,metadata:JSON.parse(r.metadata)})));
+			}
+			if (method === 'POST' && pathname === '/trust/v2/replace-scope') {
+				const body = await request.json();
+				try {
+					const built = await trustV2Storage.buildSqliteReplaceStatements(db, String(body.scope || ''), body.payload || {});
+					if (built.statements.length > 1) await db.batch(built.statements); else if (built.statements.length === 1) await built.statements[0].run();
+					return json({ ok: true, inserted: built.inserted });
+				} catch (error) { return json({ error: error.message }, 400); }
+			}
+			if (method === 'GET' && pathname === '/trust/v2/state') {
+				const userId = Number(url.searchParams.get('userId'));
+				if (!Number.isSafeInteger(userId) || userId <= 0) return json({ error: 'invalid userId' }, 400);
+				const [axisRows, catRows, rankRows] = await db.batch([
+					db.prepare('SELECT axis, value, raw_sum, as_of_day, active_count, version FROM trust_axis_state WHERE user_id=?').bind(userId),
+					db.prepare('SELECT axis, category, value, raw_sum, as_of_day, active_count FROM trust_category_state WHERE user_id=? ORDER BY axis, value DESC').bind(userId),
+					db.prepare('SELECT trust_score, trust_rank, risk_score, risk_level, banned, version FROM trust_rank_state WHERE user_id=?').bind(userId),
+				]);
+				const axes = {}; let version = 0;
+				for (const row of axisRows.results || []) { const st = trustV2Storage.sqliteStateFromRow(row); axes[row.axis] = st; version = Math.max(version, Number(row.version || 0)); }
+				const rankRow = (rankRows.results || [])[0] || null;
+				const rank = rankRow ? { trustScore: Number(rankRow.trust_score), trustRank: rankRow.trust_rank, riskScore: Number(rankRow.risk_score), riskLevel: rankRow.risk_level, banned: Boolean(rankRow.banned), version: Number(rankRow.version) } : null;
+				if (rank) version = Math.max(version, rank.version);
+				return json({ axes, rank, version, categories: (catRows.results || []).map(r => ({ axis: r.axis, category: r.category, ...trustV2Storage.sqliteStateFromRow(r) })) });
+			}
+			if (method === 'GET' && pathname === '/trust/v2/factors') {
+				const userId = Number(url.searchParams.get('userId'));
+				if (!Number.isSafeInteger(userId) || userId <= 0) return json({ error: 'invalid userId' }, 400);
+				const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 20, 1), 50);
+				const params = [userId]; const where = ['user_id=?', "status='active'"];
+				const axis = url.searchParams.get('axis'); if (axis) { params.push(axis); where.push('axis=?'); }
+				const category = url.searchParams.get('category'); if (category) { params.push(category); where.push('category=?'); }
+				const cursorDay = url.searchParams.get('cursorDay'); const cursorId = url.searchParams.get('cursorId');
+				if (cursorDay && cursorId != null) { params.push(cursorDay, Number(cursorId)); where.push('(occurred_day, id) < (?, ?)'); }
+				params.push(limit + 1);
+				const rows = await db.prepare(`SELECT id, axis, category, kind, points, occurred_at, occurred_day, expires_at, visibility, source_type, source_id, source_scope, reason, metadata FROM trust_factors WHERE ${where.join(' AND ')} ORDER BY occurred_day DESC, id DESC LIMIT ?`).bind(...params).all();
+				return json((rows.results || []).map(row => ({ id: Number(row.id), axis: row.axis, category: row.category, kind: row.kind, points: Number(row.points), occurredAt: row.occurred_at, occurredDay: row.occurred_day, expiresAt: row.expires_at || null, visibility: row.visibility, sourceType: row.source_type, sourceId: row.source_id == null ? null : Number(row.source_id), sourceScope: row.source_scope, reason: row.reason, metadata: parseJsonMaybe(row.metadata, {}) })));
+			}
+			if (method === 'GET' && pathname === '/trust/v2/category-factors') {
+				const userId = Number(url.searchParams.get('userId')); const category = url.searchParams.get('category');
+				if (!Number.isSafeInteger(userId) || userId <= 0 || !category) return json({ error: 'invalid query' }, 400);
+				const params = [userId, category]; const where = ['user_id=?', 'category=?', "status='active'"];
+				const fromDay = url.searchParams.get('fromDay'); if (fromDay) { params.push(fromDay); where.push('occurred_day >= ?'); }
+				const toDay = url.searchParams.get('toDay'); if (toDay) { params.push(toDay); where.push('occurred_day <= ?'); }
+				const excludeScope = url.searchParams.get('excludeScope'); if (excludeScope) { params.push(excludeScope); where.push('source_scope <> ?'); }
+				params.push(Math.min(Math.max(Number(url.searchParams.get('limit')) || 1000, 1), 5000));
+				const rows = await db.prepare(`SELECT id, user_id, axis, category, kind, points, occurred_at, occurred_day, expires_at, visibility, source_type, source_id, source_scope, source_key, reason, metadata FROM trust_factors WHERE ${where.join(' AND ')} ORDER BY occurred_day DESC, id DESC LIMIT ?`).bind(...params).all();
+				return json((rows.results || []).map(row => ({ id: Number(row.id), userId: Number(row.user_id), axis: row.axis, category: row.category, kind: row.kind, points: Number(row.points), occurredAt: row.occurred_at, occurredDay: row.occurred_day, expiresAt: row.expires_at || null, visibility: row.visibility, sourceType: row.source_type, sourceId: row.source_id == null ? null : Number(row.source_id), sourceScope: row.source_scope, sourceKey: row.source_key, reason: row.reason, metadata: parseJsonMaybe(row.metadata, {}) })));
+			}
+			if (method === 'POST' && pathname === '/trust/v2/rank-states') {
+				const body = await request.json(); const ids = [...new Set((body.ids || []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+				if (!ids.length) return json({});
+				const rows = await db.prepare(`SELECT user_id, trust_score, trust_rank, risk_score, risk_level, banned FROM trust_rank_state WHERE user_id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+				const out = {}; for (const row of rows.results || []) out[Number(row.user_id)] = { rank: row.trust_rank, trustScore: Number(row.trust_score), riskScore: Number(row.risk_score), riskLevel: row.risk_level, banned: Boolean(row.banned) };
+				return json(out);
+			}
+			if (method === 'POST' && pathname === '/trust/v2/graph-snapshot') {
+				const body = await request.json(); const ids = [...new Set((body.ids || []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+				if (!ids.length) return json({ follows: [], memberships: [] });
+				const ph = ids.map(() => '?').join(',');
+				const [follows, memberships] = await db.batch([
+					db.prepare(`SELECT follower_id AS a, following_id AS b FROM follows WHERE follower_id IN (${ph}) AND following_id IN (${ph})`).bind(...ids, ...ids),
+					db.prepare(`SELECT group_id, user_id FROM group_memberships WHERE user_id IN (${ph}) AND status='active'`).bind(...ids),
+				]);
+				return json({ follows: (follows.results || []).map(r => [Number(r.a), Number(r.b)]), memberships: (memberships.results || []).map(r => [String(r.group_id), Number(r.user_id)]) });
+			}
+			if (method === 'POST' && pathname === '/trust/v2/rebuild') {
+				return json({ error: 'rebuild is not supported on D1' }, 501);
+			}
+			if (method === 'GET' && pathname === '/reputation/reviewer-outcome-claim') {
+				const userId = Number(url.searchParams.get('userId')); const authorId = Number(url.searchParams.get('authorId')); const day = url.searchParams.get('day');
+				const row = await db.prepare('SELECT note_id FROM reviewer_outcome_claims WHERE user_id=? AND author_id=? AND day=?').bind(userId, authorId, day).first();
+				return json({ noteId: row ? Number(row.note_id) : null });
+			}
+			if (method === 'GET' && pathname === '/reputation/reviewer-outcome-groups-for-note') {
+				const noteId = Number(url.searchParams.get('noteId'));
+				const rows = await db.prepare('SELECT user_id, author_id, day FROM reviewer_outcome_claims WHERE note_id=?').bind(noteId).all();
+				return json((rows.results || []).map(r => ({ userId: Number(r.user_id), authorId: Number(r.author_id), day: r.day })));
 			}
 			if (method === 'POST' && pathname === '/reputation/report') {
 				const body=await request.json();

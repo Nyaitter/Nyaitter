@@ -8646,4 +8646,5 @@ class InMemoryAdapter extends DatabaseAdapter {
 }
 
 require('./reputation').installMemory(InMemoryAdapter);
+require('./trustV2').installMemory(InMemoryAdapter);
 module.exports = InMemoryAdapter;

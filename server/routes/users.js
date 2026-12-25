@@ -70,6 +70,7 @@ const searchLimiter = createRateLimiter(config.rateLimit.profileUpdate);
 const adminActionLimiter = createRateLimiter(config.rateLimit.reportAction);
 const accountDeletionConfirmations = new Map();
 const reputation = require('../services/ReputationService');
+const trustFactors = require('../services/TrustFactorService');
 const { containsProtectedStatus } = require('../utils/protectedStatus');
 const { actualRanks, displayRanks, displayOptions, validateDisplaySettings, ownDisplaySettings } = require('../utils/rankDisplay');
 const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
@@ -82,12 +83,46 @@ router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},r
 	try {
 		const db = getDbAdapter(req);
 		const knownUser = req.user?.visibilityUser;
-		const [status, user] = await Promise.all([reputation.getStatus(db, req.user.id), knownUser && Number(knownUser.id) === Number(req.user.id) ? knownUser : db.getUserById(req.user.id)]);
+		const [status, user, reputationBlock] = await Promise.all([
+			reputation.getStatus(db, req.user.id),
+			knownUser && Number(knownUser.id) === Number(req.user.id) ? knownUser : db.getUserById(req.user.id),
+			trustFactors.getStatusReputation(db, req.user.id).catch(() => null),
+		]);
 		const actual = { trust: status.trust.rank };
+		const payload = { ...status, estimated_age: user?.age_estimate ?? null, display_ranks: displayRanks(actual, user?.settings?.display_ranks), display_rank_options: displayOptions(actual), display_settings: ownDisplaySettings(user?.settings, actual) };
+		if (reputationBlock) payload.reputation = reputationBlock;
 		res.set('Cache-Control','no-store');
-		return res.json({ ...status, estimated_age: user?.age_estimate ?? null, display_ranks: displayRanks(actual, user?.settings?.display_ranks), display_rank_options: displayOptions(actual), display_settings: ownDisplaySettings(user?.settings, actual) });
+		return res.json(payload);
 	}
 	catch(error) { console.error('[users] status:',error.message); return res.status(503).json({error:'利用状態を取得できませんでした'}); }
+});
+
+router.get({path:'/me/reputation/summary',summary:'信頼とリスクの内訳',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
+	try {
+		const db = getDbAdapter(req);
+		const summary = await trustFactors.getSummary(db, req.user.id);
+		const etag = `W/"v2-${summary.version}"`;
+		res.set('Cache-Control','private, no-store');
+		res.set('ETag', etag);
+		if (req.headers['if-none-match'] === etag) return res.status(304).end();
+		return res.json(summary);
+	} catch (error) {
+		console.error('[users] reputation summary:', error.message);
+		return res.status(500).json({ error: '内訳を取得できませんでした' });
+	}
+});
+
+router.get({path:'/me/reputation/factors',summary:'信頼とリスクに影響している要素',auth:'required'},requireAuthAllowFrozen,async(req,res)=>{
+	try {
+		const db = getDbAdapter(req);
+		const page = await trustFactors.getFactorsPage(db, req.user.id, req.query || {});
+		res.set('Cache-Control', 'private, no-store');
+		return res.json(page);
+	} catch (error) {
+		if (error.statusCode === 400) return res.status(400).json({ error: error.message });
+		console.error('[users] reputation factors:', error.message);
+		return res.status(500).json({ error: '内訳を取得できませんでした' });
+	}
 });
 
 router.get({
@@ -143,6 +178,7 @@ router.post({path:'/:userId/trust-moderation',summary:'管理者による利用�
 	if (target.admin===true) return res.status(403).json({error:'他の管理者の利用制限は変更できません'});
 		await require('../services/ModLogService').operation(db, 'admin', req.user.id, req.body.banned ? 'trust_ban' : 'trust_unban', 'user', id, async () => {
 			await db.replaceReputationEvents(`manual-ban:${id}`,req.body.banned?[reputation.event('ban',id,'ban',1,0,undefined,{adminId:req.user.id,reason})]:[]);
+			await trustFactors.shadowManualBan(db, id, req.body.banned, { adminId: req.user.id, reason });
 			return true;
 		}, 'failure');
 		return res.json({success:true});
@@ -160,6 +196,7 @@ router.post({path:'/:userId/note-outcome-retract',summary:'管理者による削
 		await require('../services/ModLogService').operation(db, 'admin', req.user.id, 'note_outcome_retract', 'note', noteId, async () => {
 			await db.replaceReputationEvents(scope,[]);
 			await db.replaceReputationEvents(`note-retraction:${noteId}`,[reputation.event('audit',userId,'trust',0,0,undefined,{adminId:req.user.id,reason})]);
+			await trustFactors.shadowNoteRetraction(db, { noteId, userId, reason });
 			return true;
 		}, 'failure');
 		return res.json({success:true});

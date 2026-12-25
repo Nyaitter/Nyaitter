@@ -14886,6 +14886,7 @@ class PostgresAdapter extends DatabaseAdapter {
 }
 
 require('../reputation').installPostgres(PostgresAdapter);
+require('../trustV2').installPostgres(PostgresAdapter);
 module.exports = PostgresAdapter;
 
 

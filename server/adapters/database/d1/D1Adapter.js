@@ -4295,4 +4295,5 @@ class D1Adapter extends DatabaseAdapter {
 
 }
 require('../reputation').installD1(D1Adapter);
+require('../trustV2').installD1(D1Adapter);
 module.exports = D1Adapter;

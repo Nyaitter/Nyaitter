@@ -6,6 +6,7 @@ const {hasBlockRelationship,blocksUser,findBlockedTargetIds}=require('../utils/b
 const {trustRank}=require('../utils/reputationPolicy');
 const {createNotificationIfAllowed}=require('./NotificationDeliveryService');
 const reputation=require('./ReputationService');
+const trustFactors=require('./TrustFactorService');
 const {policy,event,serialized}=reputation;
 const noteEvaluation=require('../utils/noteEvaluation');
 const sharedGroupRelevance=0.2;
@@ -616,6 +617,7 @@ async function evaluate(noteId,db,audit=null) {
         events.push(event('writer',note.userId,'trust',-2,0,day));
         events.push(event('rejected',note.userId,'trust',policy.penalties.rejectedNote,0,day));
       }
+      const reviewerGroups=[];
       for (const rating of votes) {
         const uid=Number(rating.userId);
         // 後続一致判定も公開/却下と同じ独立集合に限定し、重み付き比率で測る。
@@ -628,8 +630,11 @@ async function evaluate(noteId,db,audit=null) {
         if (agreement<policy.notes.laterRatio && agreement>1-policy.notes.laterRatio) continue;
         const correct=Boolean(rating.helpful)===(agreement>=policy.notes.laterRatio);
         const ratingDay=new Date(rating.castAt).toISOString().slice(0,10);
-        events.push(event(`reviewer:${uid}`,uid,'trust',correct?1:-1,correct?1:0,ratingDay,{authorId:Number(note.userId),noteId:Number(note.id),day:ratingDay,ratedAt:rating.castAt}));
+        reviewerGroups.push({userId:uid,authorId:Number(note.userId),day:ratingDay});
+        events.push(event(`reviewer:${uid}`,uid,'trust',correct?1:-1,correct?1:0,ratingDay,{authorId:Number(note.userId),noteId:Number(note.id),day:ratingDay,ratedAt:rating.castAt,wd:Math.round((0.25+0.75*Math.abs(2*agreement-1))*10000)/10000}));
       }
+      const priorGroups=trustFactors.supportsTrustV2(db) && typeof db.listReviewerOutcomeGroupsForNote==='function'
+        ? await db.listReviewerOutcomeGroupsForNote(Number(noteId)).catch(() => []) : [];
       let applied;
       try {
         applied=await db.replaceReputationEvents(`note:${noteId}`,events,{noteId:Number(noteId),version:data.version,status,stage:status==='public'?3:status==='review'?2:1,penalty:policy.notes.penalty});
@@ -640,6 +645,7 @@ async function evaluate(noteId,db,audit=null) {
       if (!applied) continue;
       if (audit) await require('./ModLogService').record(db,'admin',audit.adminId,'note_re_evaluate','note',noteId,'success');
       for (const uid of new Set([note.userId,...events.map(e=>e.userId)])) await reputation.refreshStoredRank(db,uid);
+      await trustFactors.shadowNoteEvaluation(db,{note,status,basisRank,count,ratio,weighted,reviewerGroups,priorGroups});
       // 評価の確定後は配布・通知の失敗を評価自体の失敗にしない。
       if (status==='public') {
         const ids=[...new Set(snapshot.votes.map(r=>Number(r.userId)))];
@@ -678,6 +684,8 @@ async function evaluate(noteId,db,audit=null) {
 async function deleteNote(db,note,{retract=false,adminId=null}={}) {
   const day=new Date(note.createdAt).toISOString().slice(0,10);
   const retained=note.status==='rejected' && !retract?[event('writer',note.userId,'trust',-2,0,day),event('rejected',note.userId,'trust',policy.penalties.rejectedNote,0,day)]:[];
+  const priorGroups=trustFactors.supportsTrustV2(db) && typeof db.listReviewerOutcomeGroupsForNote==='function'
+    ? await db.listReviewerOutcomeGroupsForNote(Number(note.id)).catch(() => []) : [];
   let removed=false;
   for (let attempt=0;attempt<3;attempt++) {
     const data=await db.getNoteReviewData(note.id);if (!data) {
@@ -699,6 +707,7 @@ async function deleteNote(db,note,{retract=false,adminId=null}={}) {
   }
   if (adminId != null) await require('./ModLogService').record(db,'admin',adminId,'delete_note','note',note.id,'success');
   await reputation.refreshStoredRank(db,note.userId);
+  await trustFactors.shadowNoteDeleted(db,{note,retainedRejected:note.status==='rejected' && !retract,priorGroups});
   await db.deleteNoteDistribution(note.id);
   await reputation.syncPostTrust(db,note.postId);
   invalidateTimelineNoteCache(note.postId);

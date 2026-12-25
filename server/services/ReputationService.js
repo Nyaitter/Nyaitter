@@ -6,6 +6,7 @@ const { canViewPost } = require('../utils/postVisibility');
 const { hasBlockRelationship } = require('../utils/blockRelationship');
 const { isImposter, getImposterMetadata } = require('./ImposterService');
 const policy = config.reputation;
+const trustFactors = require('./TrustFactorService');
 const locks = new WeakMap();
 
 async function serialized(db,key,run) {
@@ -202,9 +203,9 @@ async function computePostTrust(db,postId) {
   const authorId=Number(post.userId ?? post.user_id);
   const day=new Date(post.createdAt || post.created_at || Date.now()).toISOString().slice(0,10);
   let positive=0;
+  const visible=[];
   if (!post.lock && !post.groupId && !post.group_id && !(post.scheduledAt ?? post.scheduled_at)) {
     const ids=await db.listPositivePostUsers(postId,policy.notes.maxRatings);
-    const visible=[];
     const targets=ids.filter((uid)=>uid!==authorId);
     const viewable=new Array(targets.length).fill(false);
     for (let i=0;i<targets.length;i+=8) {
@@ -220,18 +221,19 @@ async function computePostTrust(db,postId) {
     }
   }
   const penalty=notes.some(n=>n.status==='public')?policy.penalties.publicNote:0;
-  return {authorId,day,positive,penalty};
+  return {authorId,day,positive,penalty,post,notes,visibleReactorIds:visible};
 }
 
 async function syncPostTrust(db,postId) {
   return serialized(db,`post:${postId}`,async()=>{
     const computed=await computePostTrust(db,postId);
-    if (!computed) {await db.replaceReputationEvents(`post-trust:${postId}`,[]);await db.replaceReputationEvents(`post-trust-penalty:${postId}`,[]);return;}
+    if (!computed) {await db.replaceReputationEvents(`post-trust:${postId}`,[]);await db.replaceReputationEvents(`post-trust-penalty:${postId}`,[]);await trustFactors.shadowClearPostScopes(db, postId);return;}
     const {authorId,day,positive,penalty}=computed;
     await db.replaceReputationEvents(`post-trust:${postId}`,positive?[event('post',authorId,'trust',positive,0,day)]:[]);
     await db.replaceReputationEvents(`post-trust-penalty:${postId}`,penalty?[event('post-penalty',authorId,'trust',penalty,0,day)]:[]);
     await refreshStoredRank(db,authorId);
     invalidateEffectivePolicy(db, authorId);
+    await trustFactors.shadowPostTrust(db, postId, { post: computed.post, notes: computed.notes, reactorIds: computed.visibleReactorIds });
   });
 }
 
@@ -261,16 +263,21 @@ async function syncReport(db,report) {
   if (result.subjectId) await refreshStoredRank(db,result.subjectId);
   if (result.reporterId) await refreshStoredRank(db,result.reporterId);
   if (result.postId) await syncPostTrust(db,result.postId);
+  await trustFactors.shadowReport(db, report.id);
 }
 
 async function cancelPostEvents(db,postId,notes=[]) {
   for (const note of notes) {
+    const priorGroups = trustFactors.supportsTrustV2(db) && typeof db.listReviewerOutcomeGroupsForNote==='function'
+      ? await db.listReviewerOutcomeGroupsForNote(Number(note.id)).catch(() => []) : [];
     await db.replaceReputationEvents(`note:${note.id}`,note.status==='rejected'?[event('writer',note.userId,'trust',-2,0,new Date(note.createdAt).toISOString().slice(0,10)),event('rejected',note.userId,'trust',policy.penalties.rejectedNote,0,new Date(note.createdAt).toISOString().slice(0,10))]:[]);
     invalidateEffectivePolicy(db, Number(note.userId));
     await refreshStoredRank(db,note.userId);
+    await trustFactors.shadowNoteDeleted(db, { note, retainedRejected: note.status==='rejected', priorGroups });
   }
   await db.replaceReputationEvents(`post-trust:${postId}`,[]);
   await db.replaceReputationEvents(`post-trust-penalty:${postId}`,[]);
+  await trustFactors.shadowClearPostScopes(db, postId);
   const post = await db.getPostById(postId).catch(() => null);
   if (post) {
     invalidateEffectivePolicy(db, Number(post.userId ?? post.user_id));
@@ -284,6 +291,7 @@ async function retractReportTrust(db,{reportId,userId,targetKind,targetId,report
   if (result.subjectId) await refreshStoredRank(db,result.subjectId);
   if (result.reporterId) await refreshStoredRank(db,result.reporterId);
   if (result.postId) await syncPostTrust(db,result.postId);
+  await trustFactors.shadowReport(db, reportId, { retract: true });
 }
 
 const TRUST_RANK_ORDER=['Trusted','Reliable','Credible','Neutral','Nuisance'];
@@ -363,6 +371,7 @@ async function setTrustRank(db,userId,targetRank,positionValue) {
       if (await refreshStoredRankLocked(db,uid)===target) break;
     }
     invalidateEffectivePolicy(db, uid);
+    await trustFactors.shadowOperatorAdjustment(db, uid, targetScore, metadata);
     return {rank:trustRank(updated,policy),score:Number(updated?.trust?.score || 0),previousRank,previousScore,changed:true};
   });
 }
