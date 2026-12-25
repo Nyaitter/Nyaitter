@@ -15,6 +15,7 @@ const STAGE_RECOVERY_RETRY_MS = 30000;
 const STAGE_RECOVERY_DEFER_MS = 60 * 60 * 1000;
 const DM_CALL_ANNOUNCE_INTERVAL_MS = 60 * 1000;
 const DM_CALL_ANNOUNCE_USER_INTERVAL_MS = 10 * 1000;
+const DM_CALL_RING_MS = 30000;
 const STAGE_CHAT_MIN_INTERVAL_MS = 250;
 const ROSTER_PUBLISH_MIN_INTERVAL_MS = 200;
 
@@ -839,10 +840,35 @@ class CallService {
             await this.publishRoster(key);
             return;
         }
+        // 呼び出しを拒否したことを発信者へ伝える。参加前の相手でも届くよう、
+        // 参加者チェックより前で扱う（権限は上の authorizeRoom で確認済み）。
+        if (message.type === 'call:decline') {
+            if (kind !== 'dm') fail(400, '操作が正しくありません。');
+            const currentRoom = this.rooms.get(key);
+            if (!currentRoom || currentRoom.size === 0) return;
+            if (currentRoom.has(userId)) return;
+            this.publish(key, { type: 'call:declined', from: Number(userId) });
+            return;
+        }
         const room = this.rooms.get(key);
         const entry = room?.get(userId);
         if (!entry || entry.socket !== socket) fail(403, '通話に参加してください。');
         if (entry.role !== info.role) { await this.refreshStageUnlocked(id); fail(409, '発言権が変更されました。'); }
+        if (message.type === 'call:ring') {
+            if (kind !== 'dm') fail(400, '操作が正しくありません。');
+            const accepted = (info.dm.accepted ?? info.dm.unread?._accepted ?? info.dm.member).map(Number);
+            const targets = accepted.filter(uid => uid !== Number(userId) && !room.has(uid) && !room.has(String(uid)));
+            if (targets.length === 0) return;
+            if (this.realtime && typeof this.realtime.sendToUsers === 'function') {
+                const title = info.dm.title || '';
+                this.realtime.sendToUsers(targets, {
+                    type: 'call:ring', room: key, kind: 'dm', id,
+                    from: Number(userId), from_name: entry.name || '', title,
+                    ring_ms: DM_CALL_RING_MS,
+                });
+            }
+            return;
+        }
         if (message.type === 'call:signal') {
             const target = room.get(message.to) || room.get(Number(message.to));
             if (!target || target.user_id === userId) return;
