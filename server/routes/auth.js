@@ -429,6 +429,8 @@ router.get({
     providers,
     inviteRequired: isInviteRequired(config),
     guestBrowsingAllowed: !config.server.guestBrowsingDisabled,
+    // 閲覧制限中も Stage だけはゲストが使える。
+    stageGuestAllowed: true,
   });
 });
 

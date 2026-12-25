@@ -426,7 +426,7 @@ async function handleRealtimeUpgrade(request, socket, head) {
         return rejectRealtimeUpgrade(socket, 500, 'Internal Server Error');
     }
     if (!principal) {
-        if (config.server.guestBrowsingDisabled) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
+        // Stage のゲストは閲覧制限中も使える。ゲストセッションがあるときだけ通す。
         const guestToken = String(request.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('nyaitter_stage_guest='))?.slice('nyaitter_stage_guest='.length);
         const guest = getGuestCallSession(guestToken);
         if (!guest) return rejectRealtimeUpgrade(socket, 401, 'Unauthorized');
@@ -820,8 +820,9 @@ for (const resourcePath of ['translate', 'decorations', 'reports', 'appeals', 'u
 app.use(apiPath('/notes'), appScopeGuards.notes);
 app.use(apiPath('/api/notes'), appScopeGuards.notes);
 
+// Stage（calls）はゲストも使えるため、閲覧制限の対象にしない。
 const signedInBrowsingResources = new Set([
-    'posts', 'polls', 'users', 'groups', 'spaces', 'calls', 'ranking', 'url-cards',
+    'posts', 'polls', 'users', 'groups', 'spaces', 'ranking', 'url-cards',
 ]);
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';

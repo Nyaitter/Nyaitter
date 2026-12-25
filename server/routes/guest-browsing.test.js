@@ -58,14 +58,14 @@ async function run(t, enabled, apiPrefix) {
     let ready=false;for(let i=0;i<80;i++){if(child.exitCode!==null || child.signalCode!==null)break;try{ready=(await req(p+'/health')).status===200;if(ready)break;}catch{} await sleep(50);}
     assert.ok(ready,'boot');
     const providers=await req(p+'/auth/providers'),settings=await providers.json();
-    assert.equal(providers.status,200);assert.equal(settings.guestBrowsingAllowed,!enabled);assert.equal(settings.inviteRequired,false);
+    assert.equal(providers.status,200);assert.equal(settings.guestBrowsingAllowed,!enabled);assert.equal(settings.stageGuestAllowed,true);assert.equal(settings.inviteRequired,false);
     assert.equal(providers.headers.get('cache-control'),'no-store');
     const login=await req(p+'/auth/dev-login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'TestUser'})});
     assert.equal(login.status,200,JSON.stringify(await login.clone().json()));const user=(await login.json()).user;
     const cookie=login.headers.getSetCookie().find(s=>s.startsWith('nyaitter_session=')).split(';',1)[0];
     const token=decodeURIComponent(cookie.slice(cookie.indexOf('=')+1));
     const getEmbed='/oembed?url='+encodeURIComponent('https://client.example.test/posts/123');
-    const paths=[p+'/posts/123',p+'/api/posts/123',p+'/posts/page?mode=search&order=oldest',p+'/posts?tab=all',p+'/users/'+user.id,p+'/ranking/followers',p+'/calls/stages',p+'/uploads/file?file_id=fixture',p+'/uploads/preview?file_id=fixture',p+'/uploads/download?file_id=fixture',getEmbed,'/api'+getEmbed];
+    const paths=[p+'/posts/123',p+'/api/posts/123',p+'/posts/page?mode=search&order=oldest',p+'/posts?tab=all',p+'/users/'+user.id,p+'/ranking/followers',p+'/uploads/file?file_id=fixture',p+'/uploads/preview?file_id=fixture',p+'/uploads/download?file_id=fixture',getEmbed,'/api'+getEmbed];
     for(const endpoint of paths){
       const response=await req(endpoint);
       if(enabled){
@@ -117,8 +117,13 @@ async function run(t, enabled, apiPrefix) {
       assert.equal(sharePost.headers.get('location'),'https://client.example.test/#post/123');
       assert.equal(sharePost.headers.get('cache-control'),'private, no-store');
       assert.ok(!(await sharePost.text()).includes(seed));
+      // Stage の一覧とゲストセッションは閲覧制限中も使える。
+      const stages=await req(p+'/calls/stages');
+      assert.equal(stages.status,200);
+      assert.ok(Array.isArray((await stages.json()).stages));
       const stage=await req(p+'/calls/stages/abc/guest-session',{method:'POST'});
-      assert.equal(stage.status,401);assert.equal((await stage.json()).code,'GUEST_BROWSING_DISABLED');
+      assert.notEqual(stage.status,401);
+      assert.notEqual((await stage.json()).code,'GUEST_BROWSING_DISABLED');
       assert.equal((await req(p+'/posts/123',{method:'HEAD'})).status,401);
     }
 
