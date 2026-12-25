@@ -74,6 +74,7 @@ const { startConnectInstanceSweeper } = require('./services/ConnectInstanceSweep
 const { startRetentionSweeper } = require('./services/RetentionSweeper');
 const { startIdleIdReclamation } = require('./services/IdleIdReclamation');
 const { startPostArchiveSweeper } = require('./services/PostArchiveSweeper');
+const { startTrustFactorArchiveSweeper } = require('./services/TrustFactorArchiveSweeper');
 const { startScheduledPostPublisher } = require('./services/ScheduledPostPublisher');
 const { AccountRecoveryService } = require('./services/auth/AccountRecoveryService');
 const { startAccountRecoveryScheduler } = require('./services/AccountRecoveryScheduler');
@@ -1196,6 +1197,7 @@ let dailyRankings = null;
 let retentionSweeper = null;
 let idleIdReclamation = null;
 let postArchiveSweeper = null;
+let trustFactorArchiveSweeper = null;
 let scheduledPostPublisher = null;
 let accountRecoveryScheduler = null;
 let contributorBadgeTimer = null;
@@ -1304,6 +1306,7 @@ async function startServer() {
     postExtractionSweep = startPostExtractionSweep(postKeywordBackfillService, dbAdapter, {
         initialDelayMs: 60 * 1000,
     });
+    trustFactorArchiveSweeper = startTrustFactorArchiveSweeper(dbAdapter);
     scheduledPostPublisher = startScheduledPostPublisher(dbAdapter, realtimeConnections, { postActionQueue });
     accountRecoveryScheduler = startAccountRecoveryScheduler(dbAdapter, accountRecoveryService);
     const contributor = require('./routes/auth').contributorBadgeService;
@@ -1441,6 +1444,8 @@ async function shutdown(signal) {
         idleIdReclamation = null;
         postArchiveSweeper?.stop();
         postArchiveSweeper = null;
+        trustFactorArchiveSweeper?.stop();
+        trustFactorArchiveSweeper = null;
         accountRecoveryScheduler?.stop();
         accountRecoveryScheduler = null;
         autoModerationService.stop();
