@@ -5,12 +5,25 @@
 
 const {
   isValidDay, addDays, applyDeltas, stateToday, computeRankV2, catalogFor, factorKindFor, todayUtc,
+  buildV2Profile, buildV2ProfileFromRank,
 } = require('../../utils/trustRankingV2');
 
 function resolvePolicy(override) {
   if (override) return override;
   try { return require('../../config').reputation; } catch (_) { return require('../../utils/reputationPolicy').buildPolicy(); }
 }
+
+// TRUSTRANK_MODE=v2 のときだけ、読み取りを v2 台帳（trust_rank_state / trust_axis_state）へ切り替える。
+function v2ReadEnabled(policyOverride = null) {
+  try { return Boolean(resolvePolicy(policyOverride)?.v2?.enabled); } catch (_) { return false; }
+}
+
+// 1 人分の v2 プロフィール（v1 の getReputationProfile と同じ形）。台帳に記録が無ければ null。
+function v2ProfileFromState(state, options = {}) {
+  if (!state || (!state.rank && !state.axes?.trust && !state.axes?.risk)) return null;
+  return buildV2Profile(state, { today: options.today || todayUtc(), policy: resolvePolicy(options.policy) });
+}
+
 
 function normalizeTrustFactor(input, { scope, policy, today }) {
   const cfg = resolvePolicy(policy);
@@ -193,6 +206,39 @@ function installPostgres(Adapter) {
       };
     }
     return result;
+  };
+
+  // v2 読み替え用の一括プロフィール取得（timeline / profile のランク表示）。
+  // trust_axis_state は今日時点に減衰させ、trust_rank_state は保存ランク（ヒステリシス・risk 上限の素）に使う。
+  Adapter.prototype.getTrustV2Profiles = async function (ids) {
+    const unique = [...new Set((ids || []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+    const profiles = {};
+    if (unique.length === 0) return profiles;
+    const cfg = resolvePolicy();
+    const today = todayUtc();
+    const [axisRows, rankRows] = await Promise.all([
+      this.pool.query("SELECT user_id, axis, value, as_of_day::text AS as_of_day FROM trust_axis_state WHERE user_id = ANY($1::bigint[]) AND axis IN ('trust','risk')", [unique]),
+      this.pool.query('SELECT user_id, trust_score, trust_rank, risk_score, risk_level, banned FROM trust_rank_state WHERE user_id = ANY($1::bigint[])', [unique]),
+    ]);
+    const states = new Map();
+    for (const row of axisRows.rows) {
+      const uid = Number(row.user_id);
+      if (!states.has(uid)) states.set(uid, { axes: {}, rank: null });
+      states.get(uid).axes[row.axis] = { value: Number(row.value), asOfDay: row.as_of_day };
+    }
+    for (const row of rankRows.rows) {
+      const uid = Number(row.user_id);
+      if (!states.has(uid)) states.set(uid, { axes: {}, rank: null });
+      states.get(uid).rank = {
+        trustScore: Number(row.trust_score), trustRank: row.trust_rank, riskScore: Number(row.risk_score),
+        riskLevel: row.risk_level, banned: Boolean(row.banned),
+      };
+    }
+    for (const [uid, state] of states) {
+      const profile = v2ProfileFromState(state, { today, policy: cfg });
+      if (profile) profiles[uid] = profile;
+    }
+    return profiles;
   };
 
   Adapter.prototype.replaceTrustScope = async function (scope, payload = {}) {
@@ -548,6 +594,17 @@ function installMemory(Adapter) {
     return { axes, rank, version, categories };
   };
 
+  Adapter.prototype.getTrustV2Profiles = async function (ids) {
+    const profiles = {};
+    const today = todayUtc();
+    const cfg = resolvePolicy();
+    for (const id of new Set((ids || []).map(Number))) {
+      const profile = v2ProfileFromState(await this.getTrustV2State(id), { today, policy: cfg });
+      if (profile) profiles[id] = profile;
+    }
+    return profiles;
+  };
+
   Adapter.prototype.listTrustV2Factors = async function (userId, options = {}) {
     ensure(this);
     const uid = Number(userId);
@@ -760,6 +817,19 @@ function installD1(Adapter) {
     if (!unique.length) return {};
     return this._write('/trust/v2/rank-states', { ids: unique });
   };
+  // D1 では一括読みの保存ランクを使う（減衰の繰り越しは単体の getTrustV2State のみ）。
+  Adapter.prototype.getTrustV2Profiles = async function (ids) {
+    const unique = [...new Set((ids || []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
+    if (!unique.length) return {};
+    const cfg = resolvePolicy();
+    const states = await this.getTrustV2RankStates(unique);
+    const profiles = {};
+    for (const id of unique) {
+      if (!states[id]) continue;
+      profiles[id] = buildV2ProfileFromRank(states[id], { policy: cfg });
+    }
+    return profiles;
+  };
   Adapter.prototype.replaceTrustScope = async function (scope, payload = {}) {
     return this._write('/trust/v2/replace-scope', { scope, payload: { factors: payload.factors || [], today: payload.today } });
   };
@@ -796,4 +866,5 @@ function installD1(Adapter) {
 module.exports = {
   installPostgres, installMemory, installD1, planTrustScopeReplacement, normalizeTrustFactor,
   normalizeTrustFactors, factorFromRow, buildSqliteReplaceStatements, sqliteStateFromRow, resolvePolicy,
+  v2ReadEnabled, v2ProfileFromState,
 };

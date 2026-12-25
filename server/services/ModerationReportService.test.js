@@ -8,6 +8,12 @@ const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const { ModerationReportService } = require('./ModerationReportService');
 const { createGroupWithDefaultRoles } = require('./GroupService');
+const config = require('../config');
+
+// このファイルは v1 台帳の減点（信頼スコア）を検証する。
+// TRUSTRANK_MODE=v2 の環境でも v1 の読み取りで確かめる。
+config.reputation.v2.enabled = false;
+config.reputation.v2.shadow = true;
 
 async function setup() {
   const db = new InMemoryAdapter();

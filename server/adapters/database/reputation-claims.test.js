@@ -21,6 +21,12 @@ const PostgresAdapter = require('./postgres/PostgresAdapter');
 const D1Adapter = require('./d1/D1Adapter');
 const notesService = require('../../services/CommunityNoteService');
 const reputation = require('../../services/ReputationService');
+const config = require('../../config');
+
+// このファイルは v1 台帳（reputation_events / reputation_daily）の計算を検証する。
+// TRUSTRANK_MODE=v2 の環境でも v1 の読み取りで確かめる。
+config.reputation.v2.enabled = false;
+config.reputation.v2.shadow = true;
 
 function d1Binding(sqlite) {
   return {

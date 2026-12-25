@@ -382,6 +382,36 @@ function buildFactorItem(row, today, policy) {
   return item;
 }
 
+// v2 の状態から v1 と同じ形のプロフィールを作る。v2: true を付けて、trustRank が
+// このランクを正として扱えるようにする。
+function buildV2Profile(state, { today = todayUtc(), policy } = {}) {
+  const rankRow = state?.rank || null;
+  const trustScore = stateToday(state?.axes?.trust || null, today, policy.v2.tauDays.trust);
+  const riskScore = stateToday(state?.axes?.risk || null, today, policy.v2.tauDays.risk);
+  const banned = Boolean(rankRow?.banned);
+  const computed = computeRankV2({ trustToday: trustScore, riskToday: riskScore, prevRank: rankRow?.trustRank ?? null, banned, policy });
+  return {
+    v2: true,
+    trust: { score: round1(trustScore), rank: computed.rank, successes: 0, positiveDays: 0 },
+    ban: { score: banned ? 1 : 0, successes: 0, positiveDays: 0 },
+    risk: { score: round1(riskScore), level: computed.level },
+  };
+}
+
+// trust_rank_state の保存値だけから作る（一括取得用）。保存時点のスコアなので、
+// 翌日以降は保存ランクのままにする。
+function buildV2ProfileFromRank(rankRow, { policy } = {}) {
+  if (!rankRow) return { v2: true, trust: { score: 0, rank: 'Neutral', successes: 0, positiveDays: 0 }, ban: { score: 0, successes: 0, positiveDays: 0 }, risk: { score: 0, level: 'notice' } };
+  const banned = Boolean(rankRow.banned);
+  const level = rankRow.riskLevel || riskLevelOf(Number(rankRow.riskScore || 0), policy.v2.risk.tiers);
+  return {
+    v2: true,
+    trust: { score: round1(Number(rankRow.trustScore || 0)), rank: rankRow.rank || 'Neutral', successes: 0, positiveDays: 0 },
+    ban: { score: banned ? 1 : 0, successes: 0, positiveDays: 0 },
+    risk: { score: round1(Number(rankRow.riskScore || 0)), level },
+  };
+}
+
 module.exports = {
   DAY_MS, isValidDay, dayNum, dayStr, todayUtc, addDays, decayFactor, contribution,
   rollForward, applyDeltas, stateToday, riskLevelOf, riskCeilingRank, computeRankV2,
@@ -389,4 +419,5 @@ module.exports = {
   noteRejectedPoints, noteVoteDifficulty, noteVotePoints, ratingWeightWithAccuracy,
   CATEGORY_CATALOG, catalogFor, factorKindFor, round1, cursorEncode, cursorDecode,
   buildSummaryView, buildFactorItem, RISK_LEVEL_LABELS, TRUST_RANK_ORDER,
+  buildV2Profile, buildV2ProfileFromRank,
 };

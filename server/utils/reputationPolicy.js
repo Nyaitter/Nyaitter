@@ -143,6 +143,8 @@ function buildPolicy(input = {}) {
 }
 
 function trustRank(profile, policy) {
+  // v2 読み替え中のプロフィールは、trust_rank_state から求めたランクをそのまま使う。
+  if (profile?.v2 === true && typeof profile?.trust?.rank === 'string') return profile.trust.rank;
   if (Number(profile?.ban?.score || 0) > 0) return 'Banned';
   const score = Number(profile?.trust?.score || 0);
   const stored = profile?.trust?.rank;

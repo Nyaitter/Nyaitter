@@ -2,6 +2,14 @@
 
 const {noteIdFromScope,reviewerGroup,splitNoteEvents,compareCandidates,isTrustBasis,trustBasisQuery}=require('../../utils/noteReputation');
 const { TRUST_DECAY_TAU_DAYS, trustDecayFactor } = require('../../utils/reputationPolicy');
+const { v2ReadEnabled, v2ProfileFromState } = require('./trustV2');
+
+// TRUSTRANK_MODE=v2 のとき、読み取りを v2 台帳へ切り替える。
+// v1 / shadow では従来の v1 読み取りのまま。
+async function readV2Profile(adapter, userId) {
+  if (typeof adapter.getTrustV2State !== 'function') return null;
+  return v2ProfileFromState(await adapter.getTrustV2State(Number(userId)));
+}
 
 function normalizeEvents(events) {
   if (!Array.isArray(events) || events.length > 1000) throw new Error('Invalid reputation events');
@@ -173,7 +181,7 @@ function installMemory(Adapter) {
   Adapter.prototype.getReputationContext = async function(ids) {
     const wanted=new Set(ids.map(Number)); const edges=[]; const groups=new Map(); const profiles={};
     for (const uid of wanted) {
-      profiles[uid]=await this.getReputationProfile(uid);
+      profiles[uid]=await getReputationProfileV1.call(this,uid,{});
       for (const other of this.followingIdsByUser.get(uid) || []) if (wanted.has(other)) edges.push([uid,other]);
       for (const groupId of this.groupIdsByUser.get(uid) || []) {
         const m=this.groupMemberships.get(`${groupId}:${uid}`); if (m?.status!=='active') continue;
@@ -214,7 +222,7 @@ function installMemory(Adapter) {
   Adapter.prototype.getReputationEvidence = async function(userId,prefix) {
     return [...(this.reputationEvents || new Map()).entries()].filter(([scope])=>scope.startsWith(prefix)).flatMap(([scope,events])=>events.filter(e=>e.userId===Number(userId)).map(e=>({...e,scope,metadata:JSON.parse(e.metadata)})));
   };
-  Adapter.prototype.getReputationProfile = async function(userId,{excludeScope=null}={}) {
+  const getReputationProfileV1 = async function(userId,{excludeScope=null}={}) {
     const uid=Number(userId);
     const dailyRows=new Map();
     for (const [key,daily] of this.reputationDaily || []) if (key.startsWith(`${uid}:`)) dailyRows.set(key,{...daily});
@@ -242,6 +250,10 @@ function installMemory(Adapter) {
     if (storedRank!=null) profile.trust={score:0,successes:0,positiveDays:0,...(profile.trust || {}),rank:storedRank};
     return floorTrustScore(profile);
   };
+  Adapter.prototype.getReputationProfile = async function(userId, options = {}) {
+    if (v2ReadEnabled()) return (await readV2Profile(this, userId)) || {};
+    return getReputationProfileV1.call(this, userId, options);
+  };
   Adapter.prototype.setStoredTrustRank = async function(userId, rank) {
     this.reputationProfiles ||= new Map();
     const uid=Number(userId);
@@ -249,7 +261,7 @@ function installMemory(Adapter) {
     profile.trust={score:0,successes:0,...(profile.trust || {}),rank};
     this.reputationProfiles.set(uid,profile);
   };
-  Adapter.prototype.getTrustBasisProfile = async function(userId,{excludeScope=null}={}) {
+  const getTrustBasisProfileV1 = async function(userId,{excludeScope=null}={}) {
     const days=new Map();
     for (const [scope,events] of this.reputationEvents || []) {
       if (scope===excludeScope) continue;
@@ -266,6 +278,10 @@ function installMemory(Adapter) {
     for (const [day,row] of days) {const score=scoreOf(row);trust.score+=trustDecayFactor(day)*score;trust.successes+=successesOf(row);if (score>0) trust.positiveDays++;}
     trust.score=Math.max(-100,trust.score);
     return {trust};
+  };
+  Adapter.prototype.getTrustBasisProfile = async function(userId, options = {}) {
+    if (v2ReadEnabled()) return (await readV2Profile(this, userId)) || {};
+    return getTrustBasisProfileV1.call(this, userId, options);
   };
   Adapter.prototype.replaceReputationEvents = async function(scope, input, evaluation = null) {
     const {noteId,events,candidates}=splitNoteEvents(scope,normalizeEvents(input));
@@ -331,6 +347,7 @@ function installMemory(Adapter) {
 function installPostgres(Adapter) {
   require('./reportReputation').installPostgres(Adapter);
   Adapter.prototype.getReputationProfiles = async function(ids) {
+    if (v2ReadEnabled() && typeof this.getTrustV2Profiles === 'function') return this.getTrustV2Profiles(ids);
     const { rows } = await this.pool.query(reputationProfileQuery('postgres', true), [ids]);
     const profiles = {};
     for (const row of rows) (profiles[Number(row.user_id)] ||= {})[row.dimension] = profileFromRows([row])[row.dimension];
@@ -380,10 +397,12 @@ function installPostgres(Adapter) {
     return rows.map(r=>({...r,metadata:JSON.parse(r.metadata)}));
   };
   Adapter.prototype.getReputationProfile = async function(userId,{excludeScope=null}={}) {
+    if (v2ReadEnabled()) return (await readV2Profile(this, userId)) || {};
     const args=excludeScope===null?[Number(userId)]:[Number(userId),excludeScope];
     return profileFromRows((await this.pool.query(reputationProfileQuery('postgres',false,excludeScope!==null),args)).rows);
   };
   Adapter.prototype.getTrustBasisProfile = async function(userId,{excludeScope=null}={}) {
+    if (v2ReadEnabled()) return (await readV2Profile(this, userId)) || {};
     return profileFromRows((await this.pool.query(trustBasisQuery('postgres'),[Number(userId),excludeScope])).rows);
   };
   Adapter.prototype.replaceReputationEvents = async function(scope,input,evaluation=null) {
@@ -431,6 +450,7 @@ function installPostgres(Adapter) {
 
 function installD1(Adapter) {
   Adapter.prototype.getReputationProfiles = async function(ids) {
+    if (v2ReadEnabled() && typeof this.getTrustV2Profiles === 'function') return this.getTrustV2Profiles(ids);
     const batches = [];
     for (let offset = 0; offset < ids.length; offset += 500) batches.push(await this._write('/reputation/context', { ids: ids.slice(offset, offset + 500), displayOnly: true, profilesOnly: true }));
     return Object.assign({}, ...batches.map(batch => batch.profiles));
@@ -450,6 +470,7 @@ function installD1(Adapter) {
   Adapter.prototype.listNoteNegativeReasons = async function(noteId,userIds) { const query=Array.isArray(userIds)?`?userIds=${encodeURIComponent(userIds.map(Number).join(','))}`:''; return this._read(`/community-notes/${Number(noteId)}/negative-reasons${query}`,{cacheSeconds:0}); };
   Adapter.prototype.getReputationEvidence = async function(userId,prefix) { return this._read(`/reputation/${Number(userId)}/evidence?prefix=${encodeURIComponent(prefix)}`,{cacheSeconds:0}); };
   Adapter.prototype.getReputationProfile = async function(userId,{excludeScope=null}={}) {
+    if (v2ReadEnabled()) return (await readV2Profile(this, userId)) || {};
     const query=excludeScope===null?'':`?excludeScope=${encodeURIComponent(excludeScope)}`;
     return this._read(`/reputation/${Number(userId)}${query}`,{cacheSeconds:0});
   };
@@ -457,6 +478,7 @@ function installD1(Adapter) {
     return this._write('/reputation/stored-rank', { userId: Number(userId), rank });
   };
   Adapter.prototype.getTrustBasisProfile = async function(userId,{excludeScope=null}={}) {
+    if (v2ReadEnabled()) return (await readV2Profile(this, userId)) || {};
     const query=excludeScope===null?'':`&excludeScope=${encodeURIComponent(excludeScope)}`;
     return this._read(`/reputation/${Number(userId)}?trustBasis=1${query}`,{cacheSeconds:0});
   };

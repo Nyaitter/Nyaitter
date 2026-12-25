@@ -387,7 +387,10 @@ async function shadowOperatorAdjustment(db, userId, targetScore, metadata = {}) 
     const state = typeof db.getTrustV2State === 'function' ? await db.getTrustV2State(uid) : null;
     const today = trustV2.todayUtc();
     const current = trustV2.stateToday(state?.axes?.trust, today, policy.v2.tauDays.trust);
-    const shortfall = Math.round((Number(targetScore) - current) * 100) / 100;
+    // 置き換え対象の旧い運営調整を除いた値からの不足分を求める。
+    const opCategory = (state?.categories || []).find(c => c.axis === 'trust' && c.category === 'operator_adjustment');
+    const priorAdjustment = opCategory ? trustV2.stateToday({ value: opCategory.value, asOfDay: opCategory.asOfDay }, today, policy.v2.tauDays.trust) : 0;
+    const shortfall = Math.round((Number(targetScore) - (current - priorAdjustment)) * 100) / 100;
     const scope = `operator-trust-rank:${uid}`;
     const factors = [];
     if (Math.abs(shortfall) >= 0.005) {

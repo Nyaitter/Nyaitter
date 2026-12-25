@@ -301,6 +301,13 @@ const OPERATOR_TRUST_RANK_SCOPE_PREFIX='operator-trust-rank:';
 function trustRankBand(rank) {
   const index=TRUST_RANK_ORDER.indexOf(rank);
   if (index===-1) return null;
+  if (policy.v2.enabled) {
+    const t=policy.v2.trustThresholds;
+    if (rank==='Trusted') return {lo:t.Trusted,hi:t.Trusted+(t.Trusted-t.Reliable)};
+    if (rank==='Reliable') return {lo:t.Reliable,hi:t.Trusted};
+    if (rank==='Credible') return {lo:t.Credible,hi:t.Reliable};
+    if (rank==='Neutral') return {lo:t.Neutral,hi:t.Credible};
+  }
   const lo=policy.trust[rank].minScore;
   if (index===0) return {lo,hi:lo+(lo-policy.trust[TRUST_RANK_ORDER[1]].minScore)};
   const hi=policy.trust[rank].maxScore ?? policy.trust[TRUST_RANK_ORDER[index-1]].minScore;
@@ -347,6 +354,14 @@ async function setTrustRank(db,userId,targetRank,positionValue) {
     if (targetScore<to.lo) targetScore=to.lo;
     const scope=`${OPERATOR_TRUST_RANK_SCOPE_PREFIX}${uid}`;
     const metadata={fromRank:previousRank,toRank:target,fromScore:previousScore,toScore:targetScore};
+    if (policy.v2.enabled) {
+      // v2 読み替え中は v2 台帳の運営調整だけを更新し、v1 テーブルには触れない。
+      if (Math.abs(targetScore-previousScore)<0.005 && previousRank===target) return {rank:previousRank,score:previousScore,previousRank,previousScore,changed:false};
+      await trustFactors.shadowOperatorAdjustment(db, uid, targetScore, metadata);
+      invalidateEffectivePolicy(db, uid);
+      const updated=await db.getReputationProfile(uid);
+      return {rank:trustRank(updated,policy),score:Number(updated?.trust?.score || 0),previousRank,previousScore,changed:true};
+    }
     const day=new Date().toISOString().slice(0,10);
     // スコアの下限で見えている値と保存上の合計がずれることがあるため、目標のランクに到達するまで差分を足し直す。
     let updated=profile;

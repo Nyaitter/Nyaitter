@@ -190,6 +190,47 @@ test('未認証は 401、/me/status は既存項目を保ったまま reputation
   assert.equal(typeof status.body.reputation.version, 'number');
 });
 
+test('TRUSTRANK_MODE=v2: /me/status と /users/:id のランク・スコアが透明ビューと一致する', async (t) => {
+  const { db, user, server, get } = await setup();
+  t.after(() => server.close());
+  t.after(() => { config.reputation.v2.enabled = false; config.reputation.v2.shadow = true; });
+  const now = today();
+  config.reputation.v2.enabled = false;
+  config.reputation.v2.shadow = true;
+  reputation.invalidateEffectivePolicy(db, null);
+  await db.replaceTrustScope('post-trust:1', { today: now, factors: [
+    { userId: user.id, axis: 'trust', category: 'post_reactions', points: 200, occurredAt: `${now}T00:00:00.000Z`, occurredDay: now, sourceType: 'post', sourceId: 1, sourceKey: 'post_reactions:1' },
+    { userId: user.id, axis: 'trust', category: 'note_public', points: 50, occurredAt: `${now}T00:00:00.000Z`, occurredDay: now, sourceType: 'note', sourceId: 1, sourceKey: 'writer' },
+  ] });
+
+  // 既定（v1 読み）では従来どおり Neutral。
+  const before = await get('/users/me/status');
+  assert.equal(before.body.trust.rank, 'Neutral');
+
+  config.reputation.v2.enabled = true;
+  config.reputation.v2.shadow = true;
+  reputation.invalidateEffectivePolicy(db, null);
+
+  const status = await get('/users/me/status');
+  assert.equal(status.status, 200, status.text);
+  assert.equal(status.body.trust.rank, 'Credible');
+  assert.equal(status.body.display_ranks.trust, 'Credible');
+  assert.equal(status.body.reputation.trust.rank, 'Credible');
+  assert.equal(status.body.reputation.trust.score, 250);
+  const summary = await get('/users/me/reputation/summary');
+  assert.equal(summary.body.trust.rank, status.body.trust.rank);
+  assert.equal(summary.body.trust.score, status.body.reputation.trust.score);
+  const profile = await get(`/users/${user.id}`);
+  assert.equal(profile.status, 200, profile.text);
+  assert.equal(profile.body.user.display_ranks.trust, 'Credible');
+
+  // v1 に戻すと即座に v1 の読み取りへ戻る。
+  config.reputation.v2.enabled = false;
+  reputation.invalidateEffectivePolicy(db, null);
+  const back = await get('/users/me/status');
+  assert.equal(back.body.trust.rank, 'Neutral');
+});
+
 test('シャドー書き込み: 投稿反応・ノート評価・通報・利用制限が v1 を壊さず v2 台帳に載る', async (t) => {
   const db = new InMemoryAdapter();
   t.after(() => { config.reputation.v2.shadow = true; });
