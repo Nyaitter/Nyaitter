@@ -1,6 +1,6 @@
 # Nyaitter 全プロジェクト開発進捗ログ (PROGRESS)
 
-最終更新: 2026-12-27 02:22 JST
+最終更新: 2026-12-27 03:25 JST
 
 ## 完了 (Done)
 
@@ -65,11 +65,32 @@
 - `nap.json` のみの NAP 残り（NyaitterUI / Nyaitter.js / NyaitterIME / NyarkDown / NyaitterHuman / NeConnect-Bridge）は削除していない。cdn.nyaitter.jp が現在も各リポジトリの `nap.json` を配信しており（例: `/nyaitter/nyarkdown/latest/nap.json` が 200）、CDN 側の `readDeclaration` も既定ブランチの `nap.json` を読むため、「完全に未使用」とは言えない
 - NeConnect-Bridge の Go クライアントは `client/id_ed25519_nctb` を `go:embed` するが、この鍵は `.gitignore` 済みで生成物のため、チェックアウト直後の `go vet ./...` は失敗する（README の手順で鍵を生成すれば解決。リポジトリの不具合ではない）
 
+### 9. オーナー自動判断方針に基づく A〜D 実行・本番反映（2026-12-27 03:13〜03:34 JST）
+- [x] **A. コミュニティノート出典リンクの認証情報付きURL除外** (`Nyaitter/Client` [0378fad](https://github.com/Nyaitter/Client/commit/0378fad))
+  - `js/modules/postActions.js`: `parsed.username || parsed.password` を持つ URL（`user:pass@` / `user@`）を出典リンクから除外
+  - `tests/reputation-note-browser.test.mjs`: `user:pass@`・`user@` の両方を除外する検証へ更新
+- [x] **B. Client の NAP 依存縮小（埋め込みライブラリ同梱）** (`Nyaitter/Client` [d99a83b](https://github.com/Nyaitter/Client/commit/d99a83b), [800cee4](https://github.com/Nyaitter/Client/commit/800cee4), [a9a5ee1](https://github.com/Nyaitter/Client/commit/a9a5ee1))
+  - `nyaitter.js` / `nyaitterui` / `nyarkdown` / `nap` の4種（合計324KB）を `vendor/` に同梱（各 `SOURCE_COMMIT` 付き）し、`bootstrap.js`・`sw.js`・`js/modules/nyarkdown.js`・`js/modules/clientVersion.js`・`js/modules/editor.js`・`tests/client-version-switch.test.mjs` の参照先を更新
+  - `sw.js`: Codex Astra レビューの指摘を受け、`vendor/nyaitter.js/dist/nyaitter.js` をトップレベル `importScripts` で読み込む形に修正（W3C SW 仕様準拠）
+  - `nap.json`: `cdn/git-snapshot.js` が `version-manifest.json` の `externals["nyaitter/nyaitterime"]` を `nap.json` から生成するため、18MB の外部 IME パッケージ（`nyaitter/nyaitterime`, `external: true`）のみ残して維持。`cdn/git-snapshot.js` 検証で `nap_modules/` 非埋め込み・`externals` 維持を確認
+  - Client 全テスト: **81件通過 / 0件失敗 / 0件スキップ**（Playwright Chromium / WebKit 含む）
+- [x] **C. ライブラリ6リポジトリの `nap.json` 削除**
+  - `cdn/git-snapshot.js`・`cdn/server.js` を確認し、固定版は `refs/tags/nap/<version>` から読まれ、`latest` は `nap.json` 不在時に `include: ["**"]` かつ `declaration: null` で正常動作すること、および Client/Server/CLI から各リポジトリの `latest` や `nap.json` が参照されていないことを確認
+  - 6リポジトリすべてで `nap.json` を削除し、全テスト・ビルド通過後に `dev`・`main` へ反映:
+    - `Nyaitter/NyaitterUI`: [ae52ff9](https://github.com/Nyaitter/NyaitterUI/commit/ae52ff9)（`npm run build` 成功）
+    - `Nyaitter/Nyaitter.js`: [6c209bc](https://github.com/Nyaitter/Nyaitter.js/commit/6c209bc)（55/55 通過・型チェック 0エラー）
+    - `Nyaitter/NyaitterIME`: [d001d05](https://github.com/Nyaitter/NyaitterIME/commit/d001d05)（19/19 通過）
+    - `Nyaitter/NyarkDown`: [a035055](https://github.com/Nyaitter/NyarkDown/commit/a035055)（234/234 通過）
+    - `Nyaitter/NyaitterHuman`: [ead1401](https://github.com/Nyaitter/NyaitterHuman/commit/ead1401)
+    - `Nyaitter/NeConnect-Bridge`: [7512cc6](https://github.com/Nyaitter/NeConnect-Bridge/commit/7512cc6)（8/8 通過）
+- [x] **D. 全リポジトリの `main` 反映・本番デプロイ・監視**
+  - `Nyaitter/Nyaitter` (`main` [6d31d8b](https://github.com/Nyaitter/Nyaitter/commit/6d31d8b), 03:13 JST): `npm test` 1569通過/0失敗（29スキップ）。プッシュ後 `nyaitter-prod1` で webhook 自動デプロイ・`nyaitter-server` 再起動完了、`https://api.nyaitter.jp/health` HTTP 200 確認
+  - `Nyaitter/Nyaitter-CLI` (`main` [8482fdc](https://github.com/Nyaitter/Nyaitter-CLI/commit/8482fdc))
+  - `Nyaitter/Client` (`main` [a9a5ee1](https://github.com/Nyaitter/Client/commit/a9a5ee1)) および本番フォーク `nyantorusabu/Client` (`main` [4554627](https://github.com/nyantorusabu/Client/commit/4554627), 03:23 JST, `manifest.json` の `api_url`・`client_nap` 維持)
+  - Codex レビュー: Astra (`gpt-6.3-astra`) 1回 + Sol (`gpt-6.2-sol`) 3回を実施
+
 ## 進行中 (In Progress)
-- なし（現時点で特定できた実作業タスクはすべて `dev` へプッシュ済み）
+- 本番10分間監視（03:20〜03:34 JST）
 
 ## ブロック / オーナー判断待ち (Blocked)
-1. **`Nyaitter/Client` の NAP 脱却方針**: 並行中の CDN（git直配信化）と合わせ、Client 側の `sw.js` / `bootstrap.js` / `nap.json` を通常の静的配信に置き換えるか、CDN 経由の現行構成を維持するか。（未着手のまま保留）
-2. **各 `dev` ブランチの `main` 反映と `nyantorusabu/Client` 同期**: Server / Client / Nyaitter.js / NeConnect-Bridge / Nyaitter-CLI の `dev` 変更を `main` へ取り込んでよいか（本番配信元の `nyantorusabu/Client` は `manifest.json` の `api_url` / `client_nap` を維持したまま同期）。
-3. **ライブラリ各リポジトリの `nap.json`**: cdn.nyaitter.jp がまだ配信・参照しているため残している。CDN 側の git 直配信化が落ち着いたあと、NyaitterUI / Nyaitter.js / NyaitterIME / NyarkDown / NyaitterHuman / NeConnect-Bridge の `nap.json` を削除してよいか。
-4. **コミュニティノートの出典リンク（参考・任意）**: Pickle の現行UIは `https://user:pass@example.org/...` のような認証情報付き https URL も出典リンクとして表示する（Codex 版のUIは除外していた）。現行UIのままにするか、認証情報付きURLを除外するか。
+- なし

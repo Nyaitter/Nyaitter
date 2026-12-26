@@ -5028,7 +5028,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { message: dm.post[index], member: dm.member.filter((id) => accepted.map(Number).includes(Number(id))) };
 	}
 
-	_groupDmReactionEntry(dmId, messageId, userId) {
+	_groupDmMessageEntry(dmId, messageId, userId, { allowSystem = false } = {}) {
 		const dm = this.groupDms.get(Number(dmId));
 		if (!dm) return null;
 		let index = -1;
@@ -5037,16 +5037,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (index !== -1) return null;
 			index = position;
 		}
-		const target = dmReactionTarget(dm.post?.[index], dm.member, dm.accepted ?? dm.unread?._accepted, userId);
+		const target = dmReactionTarget(dm.post?.[index], dm.member, dm.accepted ?? dm.unread?._accepted, userId, { allowSystem });
 		return target ? { dm, index, target } : null;
 	}
 
 	async getGroupDmReactionTarget(dmId, messageId, userId) {
-		return this._groupDmReactionEntry(dmId, messageId, userId)?.target ?? null;
+		return this._groupDmMessageEntry(dmId, messageId, userId)?.target ?? null;
+	}
+
+	async getGroupDmReadTarget(dmId, messageId, userId) {
+		return this._groupDmMessageEntry(dmId, messageId, userId, { allowSystem: true })?.target ?? null;
 	}
 
 	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) {
-		const entry = this._groupDmReactionEntry(dmId, messageId, userId);
+		const entry = this._groupDmMessageEntry(dmId, messageId, userId);
 		if (!entry) return { error: 'not_found' };
 		const { dm, index, target } = entry;
 		if (!sameDmReactionTarget(target, expected)) return { error: 'conflict' };
@@ -5151,7 +5155,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!dm) return;
 		let trailing = 0;
 		if (cursor) {
-			const entry = this._groupDmReactionEntry(dmId, cursor.messageId, userId);
+			const entry = this._groupDmMessageEntry(dmId, cursor.messageId, userId, { allowSystem: true });
 			if (!entry || Number(entry.target.message.userid) !== cursor.senderId) return { error: 'not_found' };
 			trailing = dm.post.length - entry.index - 1;
 		}
