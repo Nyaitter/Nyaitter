@@ -418,7 +418,13 @@ test('TrustScore: 自分の反応を上限の外に置き、いいねとスタ�
   assert.equal(first.length,4);
   assert.equal(new Set(first).size,first.length);
   assert.ok(!first.includes(author.id));
-  assert.ok(first.some(id=>id>users[4].id));
+  const distinctSamples = new Set([first.join(',')]);
+  for (let probe = 0; probe < 8; probe++) {
+    const otherPost = await adapter.createPost({ userId: author.id, content: 'probe ' + probe });
+    for (const user of users) await adapter.toggleLike(user.id, otherPost.id);
+    distinctSamples.add((await adapter.listPositivePostUsers(otherPost.id, 4, author.id)).join(','));
+  }
+  assert.ok(distinctSamples.size > 1);
   assert.ok(Math.abs((await reputation.computePostTrust(adapter,post.id)).positive-8)<1e-9);
 });
 
