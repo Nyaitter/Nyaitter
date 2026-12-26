@@ -126,10 +126,10 @@ const TABLE_SPECS = Object.freeze([
     table: 'posts',
     columns: ['id', 'user_id', 'content', 'attachments', 'mask', 'mask_reason', 'language', 'lock', 'age_rating', 'announcement', 'reply_to', 'repost_to',
       'tags', 'genres', 'tags_generated_at', 'extraction_version', 'group_id', 'group_announcement', 'view_content', 'reply_control', 'scheduled_at',
-      'recommendation_penalty', 'created_at',
+      'recommendation_penalty', 'created_at', 'post_options',
       // 派生カウンタ。投入後に移行先で再計算する。
       'like_count', 'star_count', 'repost_count', 'reply_count'],
-    json: ['attachments', 'tags', 'genres'],
+    json: ['attachments', 'tags', 'genres', 'post_options'],
     booleans: ['mask', 'lock', 'announcement', 'group_announcement'],
     integers: ['id', 'user_id', 'reply_to', 'repost_to', 'age_rating', 'extraction_version'],
     numbers: ['recommendation_penalty'],

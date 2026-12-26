@@ -55,6 +55,7 @@ async function setup() {
     CREATE TABLE user_genre_affinities (user_id INTEGER, genre TEXT, score REAL, updated_at TEXT, PRIMARY KEY (user_id, genre));
   `);
   sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0075_post_options.sql'), 'utf8'));
 
   sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0061_account_badges.sql'), 'utf8'));
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
@@ -246,4 +247,24 @@ test('D1 profile reaction search has a distinct worker contract, owner scope, an
   assert.deepEqual(stars.body.points.map(x=>x.id),[5]);
   assert.equal((await search({ ...opts, profileReaction:undefined })).status,400);
   assert.equal((await call('POST','/posts/search/window', opts)).status,400);
+});
+
+test('D1 は公開範囲・記事・代替テキストを保存し、リポストに公開範囲を引き継ぐ', async (t) => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE reposts (user_id INTEGER, post_id INTEGER, created_at TEXT, PRIMARY KEY (user_id, post_id))');
+  const content = '猫'.repeat(20_000);
+  const attachments = [{ id: 'photo', key: 'attachments/1/photo.png', type: 'image', alt: '猫の写真' }];
+  const created = await call('POST', '/posts', { userId: 1, content, attachments, visibility: 'followers', isArticle: true, articleTitle: '猫' });
+  assert.equal(created.status, 200);
+  const { id } = created.body;
+  const read = await call('GET', `/posts/${id}`);
+  assert.equal(read.body.content, content);
+  assert.equal(read.body.visibility, 'followers');
+  assert.equal(read.body.isArticle, true);
+  assert.equal(read.body.articleTitle, '猫');
+  assert.deepEqual(read.body.attachments, attachments);
+  const repost = await call('POST', `/posts/${id}/repost`, { userId: 2 });
+  assert.equal(repost.status, 200);
+  assert.deepEqual(repost.body.visibilityTargets, [id]);
 });

@@ -1,3 +1,4 @@
+const { readPostOptions, visibilityDependencies, hasRestrictedVisibility } = require('../../utils/postOptions');
 const { classifySearchWindow, reactionTable } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
 const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
@@ -4049,6 +4050,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				extractionVersion,
 				extraction_version: extractionVersion,
 				attachments: postData.attachments || null,
+				...readPostOptions(postData),
 			mask: !!postData.mask,
 			maskReason: (postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
 			mask_reason: (postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
@@ -4468,6 +4470,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				post.extraction_version = post.extractionVersion;
 			}
 			if (fields.attachments !== undefined) post.attachments = fields.attachments;
+			if (fields.postOptions !== undefined) Object.assign(post, readPostOptions(fields.postOptions));
 					if (fields.mask !== undefined) post.mask = !!fields.mask;
 					if (fields.mask_reason !== undefined || fields.maskReason !== undefined) {
 						const reason = fields.maskReason ?? fields.mask_reason;
@@ -5553,8 +5556,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const targetUserId = Number(userId);
 		const followingCount = (this.followingIdsByUser.get(targetUserId) || new Set()).size;
 		const followerCount = (this.followerIdsByUser.get(targetUserId) || new Set()).size;
-		const postCount = this.userPostCount.get(targetUserId) || 0;
-		const mediaCount = typeof this.getMediaCount === 'function' ? await this.getMediaCount(targetUserId) : 0;
+		const restrictedPostCount = (this.postIdsByUser.get(targetUserId) || []).filter((id) => {
+			const post = this.posts.get(id);
+			return hasRestrictedVisibility(post) && !(post.repostTo ?? post.repost_to)
+				&& !(post.scheduledAt ?? post.scheduled_at);
+		}).length;
+		const postCount = (this.userPostCount.get(targetUserId) || 0) - restrictedPostCount;
+		const mediaCount = typeof this.getMediaCount === 'function' ? await this.getMediaCount(targetUserId, { publicOnly: true }) : 0;
 		const pinnedPostId = typeof this.getPinnedPostId === 'function' ? await this.getPinnedPostId(targetUserId) : null;
 		return {
 			followingCount,
@@ -5760,6 +5768,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			maskReason: originalPost.maskReason ?? originalPost.mask_reason ?? null,
 			mask_reason: originalPost.maskReason ?? originalPost.mask_reason ?? null,
 			lock: !!originalPost.lock,
+			visibilityTargets: visibilityDependencies([originalPost]),
 			groupId: originalPost.groupId ?? originalPost.group_id ?? null,
 			group_id: originalPost.groupId ?? originalPost.group_id ?? null,
 			repostTo: postId,
@@ -6673,12 +6682,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getMediaCount(userId) {
+	async getMediaCount(userId, { publicOnly = false } = {}) {
 		const postIds = this.postIdsByUser.get(Number(userId)) || [];
 		let count = 0;
 		for (const postId of postIds) {
 			const post = this.posts.get(postId);
-			if (post?.scheduledAt ?? post?.scheduled_at) continue;
+			if ((post?.scheduledAt ?? post?.scheduled_at) || (publicOnly && hasRestrictedVisibility(post))) continue;
 			if (!Array.isArray(post?.attachments)) continue;
 			const hasMedia = post.attachments.some((att) => {
 				const attType = att?.type || 'file';
@@ -7459,7 +7468,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (scanned > 500) break;
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
-			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			if (hasRestrictedVisibility(post) || post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
 			if (Number(post.age_rating ?? post.ageRating ?? 0) > 0) continue;
 			const author = this.users.get(Number(post.userId ?? post.user_id));
 			if (author?.shadow || author?.settings?.lock) continue;
@@ -7485,7 +7494,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (scanned > 2000) break;
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
-			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			if (hasRestrictedVisibility(post) || post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
 			const authorId = Number(post.userId ?? post.user_id);
 			const author = this.users.get(authorId);
 			if (author?.shadow || author?.settings?.lock) continue;

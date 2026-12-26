@@ -1,3 +1,4 @@
+const { articlePreview } = require('./postOptions');
 const {
 	formatNyaitterId,
 	getUserNyaitterId,
@@ -496,7 +497,11 @@ async function serializePublicProfile(
 	const followerCount = stats?.followerCount || 0;
 	const postCount = stats?.postCount || 0;
 	const mediaCount = stats?.mediaCount || 0;
-	const pinnedPostId = stats?.pinnedPostId || null;
+	let pinnedPostId = stats?.pinnedPostId || null;
+	if (pinnedPostId && typeof db.getPostById === 'function') {
+		const pinnedPost = await db.getPostById(pinnedPostId);
+		if (!await canViewPost(db, pinnedPost, viewerId, user, null, viewer)) pinnedPostId = null;
+	}
 
 	// バッジ用グループは取得中の Promise でも受け、統計などの取得と重ねる。
 	// 先に他の取得で失敗しても未処理の拒否にならないよう受け皿を付ける。
@@ -1334,7 +1339,8 @@ async function serializePostsBatch(
 			}
 		}
 
-		const rootPost = getRootPost(post);
+		const root = getRootPost(post);
+		const rootPost = visibleByPostId.get(Number(root.id)) ? root : post;
 		const effectiveReplyControl = rootPost.reply_control ?? rootPost.replyControl ?? post.reply_control ?? post.replyControl ?? 'everyone';
 		let canReply = true;
 		if (normalizedViewerId == null) {
@@ -1376,8 +1382,18 @@ async function serializePostsBatch(
 			}
 			return attachment;
 		});
+		const isArticle = post.isArticle === true;
+		const preview = isArticle ? articlePreview(post) : null;
+		const fullArticle = options.fullArticle === true && depth === 0;
 		const serialized = {
 			...base,
+			visibility: post.visibility ?? 'public',
+			isArticle,
+			articleTitle: isArticle ? (post.articleTitle ?? null) : null,
+			...(isArticle ? {
+				articlePreview: preview,
+				...(!fullArticle ? { content: preview, view_content: preview } : {}),
+			} : {}),
 			attachments: serializedAttachments,
 			// 年齢による mask は通常のクッションと区別がつかないよう mask へ畳む。
 			mask: !!base.mask || ageFields.age_penalty === 'mask',
@@ -1513,7 +1529,8 @@ async function serializeReply(db, post, currentUserId = null, publicUrl = null) 
 		post.replyTo && db.getPostById ? db.getPostById(post.replyTo) : null,
 		currentUserId != null && Number(post.age_rating ?? post.ageRating ?? 0) > 0 && db.getUserById ? db.getUserById(currentUserId) : null,
 	]);
-	const replyToUser = parent && db.getUserById ? await db.getUserById(parent.userId) : null;
+	const parentVisible = parent && await canViewPost(db, parent, currentUserId);
+	const replyToUser = parentVisible && db.getUserById ? await db.getUserById(parent.userId) : null;
 
 	const ageFields = ageFieldsForPost(post, post.userId, replyViewer, currentUserId);
 	if (ageFields.age_penalty === 'hide') return null;
@@ -1521,7 +1538,10 @@ async function serializeReply(db, post, currentUserId = null, publicUrl = null) 
 	return {
 			id: post.id,
 			userid: post.userId,
-				content: post.content,
+				content: post.isArticle ? articlePreview(post) : post.content,
+				visibility: post.visibility ?? 'public',
+				isArticle: post.isArticle === true,
+				articleTitle: post.articleTitle ?? null,
 				tags: Array.isArray(post.tags) ? post.tags : [],
 				genres: Array.isArray(post.genres) ? post.genres : [],
 				mask: !!post.mask || ageFields.age_penalty === 'mask',

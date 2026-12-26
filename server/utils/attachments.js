@@ -1,5 +1,6 @@
 'use strict';
 
+const { normalizeAlt } = require('./postOptions');
 const crypto = require('crypto');
 const config = require('../config');
 const {
@@ -155,6 +156,7 @@ function validateAttachmentReferences(attachments, userId) {
       }
       continue;
     }
+    normalizeAlt(attachment.alt);
     if (attachment.key !== undefined
       && (typeof attachment.key !== 'string' || !isAttachmentKeyOwnedBy(attachment.key, userId))) {
       throw new Error('Attachment does not belong to the current user');

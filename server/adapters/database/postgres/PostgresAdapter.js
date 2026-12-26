@@ -1,3 +1,4 @@
+const { readPostOptions, visibilityDependencies } = require('../../../utils/postOptions');
 const { classifySearchWindow, orderedSearchSql } = require('../../../utils/orderedSearchWindow');
 const { rewardBadgeNotification } = require('../../../utils/rewardBadgeNotification');
 'use strict';
@@ -469,7 +470,7 @@ const POST_ROW_COLUMNS = [
 	'reply_to', 'repost_to', 'like_count', 'star_count', 'repost_count',
 	'reply_count', 'impression_view_count', 'impression_reaction_count',
 	'impression_detail_count', 'impression_raw_count',
-	'recommendation_penalty', 'created_at',
+	'recommendation_penalty', 'created_at', 'post_options',
 ];
 function postRowColumns(alias = null) {
 	return alias
@@ -535,6 +536,7 @@ function normalizePostRow(row) {
 		extractionVersion,
 		extraction_version: extractionVersion,
 		attachments,
+		...readPostOptions(parseJsonSafe(row.post_options, row)),
 		mask: Boolean(row.mask),
 		maskReason: row.mask_reason ?? row.maskReason ?? null,
 		mask_reason: row.mask_reason ?? row.maskReason ?? null,
@@ -5457,14 +5459,15 @@ class PostgresAdapter extends DatabaseAdapter {
 			JSON.stringify(normalizePostGenres(postData.genres)),
 			extractionVersion,
 			scheduledOrigin ? JSON.stringify(scheduledOrigin) : null,
+			JSON.stringify(readPostOptions(postData)),
 		];
 
 		const insertQuery = hasExplicitId
-			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin)
-			   VALUES ($22, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb)
+			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin, post_options)
+			   VALUES ($23, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb, $22::jsonb)
 			   RETURNING *`
-			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin)
-			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb)
+			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin, post_options)
+			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb, $22::jsonb)
 			   RETURNING *`;
 
 		if (hasExplicitId) {
@@ -6680,6 +6683,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			values.push(Number(fields.ageRating ?? fields.age_rating ?? 0) || 0);
 			sets.push(`age_rating = $${values.length}`);
 		}
+		if (fields.postOptions !== undefined) {
+			values.push(JSON.stringify(fields.postOptions));
+			sets.push(`post_options = ${values.length}::jsonb`);
+		}
+
 		if (fields.reply_control !== undefined || fields.replyControl !== undefined) {
 			values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone'));
 			sets.push(`reply_control = $${values.length}`);
@@ -9831,6 +9839,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				tags
 			 FROM posts
 			 WHERE group_id IS NULL
+			   AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0
 			   AND NOT COALESCE(lock, false)
 			   AND NOT COALESCE(mask, false)
 			   AND COALESCE(age_rating, 0) <= 0
@@ -9885,6 +9894,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				(posts.view_content IS NULL OR posts.view_content = '') AS needs_extract
 			 FROM posts
 			 WHERE posts.group_id IS NULL
+			   AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0
 			   AND NOT COALESCE(posts.lock, false)
 			   AND NOT COALESCE(posts.mask, false)
 			   AND posts.scheduled_at IS NULL
@@ -10734,6 +10744,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			let origRow = null;
 			if (knownOriginal) {
 				origRow = {
+					...knownOriginal,
 					mask: knownOriginal.mask,
 					lock: knownOriginal.lock,
 					mask_reason: knownOriginal.mask_reason ?? knownOriginal.maskReason ?? null,
@@ -10770,8 +10781,8 @@ class PostgresAdapter extends DatabaseAdapter {
 			// 元投稿の本文/添付をコピーすると、クライアントが content の有無で
 			// リポストを引用ポストと誤判定してしまうため。
 			const { rows: created } = await client.query(
-				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason, group_id)
-				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9)
+				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason, group_id, post_options)
+				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10::jsonb)
 				 RETURNING *`,
 				[
 					Number(userId),
@@ -10783,6 +10794,7 @@ class PostgresAdapter extends DatabaseAdapter {
 					now,
 					origRow.mask_reason ?? null,
 					origRow.group_id ?? origRow.groupId ?? null,
+					JSON.stringify({ visibilityTargets: visibilityDependencies([{ ...origRow, ...parseJsonSafe(origRow.post_options, {}), id: postId }]) }),
 				],
 			);
 			const post = normalizePostRow(created[0]);
@@ -12587,9 +12599,11 @@ class PostgresAdapter extends DatabaseAdapter {
 			`SELECT
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
-				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NULL) AS post_count,
+				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NULL
+				 AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0) AS post_count,
 				(WITH media_ids AS MATERIALIZED (
 					SELECT id FROM posts WHERE user_id = $1 AND scheduled_at IS NULL AND (search_flags & 1) <> 0
+					 AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0
 				 )
 				 SELECT COUNT(*)::int FROM media_ids m
 				 JOIN posts p ON p.id = m.id

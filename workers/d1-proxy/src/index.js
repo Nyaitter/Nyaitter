@@ -722,6 +722,8 @@ function formatD1PollRow(poll, aggregate = null, currentUserId = null) {
 
 // 移行テーブル/列の定義はサーバー側の唯一の情報源（DataMigrationSchema）から取る。
 // D1 とサーバーで列リストを二重管理すると必ずずれ、移行先で静かにデータが消える。
+const PUBLIC_POST_OPTIONS = "COALESCE(json_extract(post_options, '$.visibility'), 'public') = 'public' AND COALESCE(json_array_length(post_options, '$.visibilityTargets'), 0) = 0";
+
 const MIGRATION_TABLES = TABLE_SPECS.map((spec) => spec.table);
 const MIGRATION_COLUMNS = Object.fromEntries(TABLE_SPECS.map((spec) => [spec.table, spec.columns]));
 const MIGRATION_INSERT_ORDER = INSERT_ORDER.slice();
@@ -734,7 +736,7 @@ const MIGRATION_DERIVED_COLUMNS = Object.fromEntries(
 const MIGRATION_JSON_COLUMNS = new Set([
 	'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'participants', 'member', 'post',
 	'unread', 'target', 'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'options', 'scopes',
-	'provider_profile', 'latest_message', 'response_message',
+	'provider_profile', 'latest_message', 'response_message', 'post_options',
 ]);
 const MIGRATION_BOOLEAN_COLUMNS = new Set([
 	'verify', 'admin', 'admin_request_excluded', 'shadow', 'mask', 'lock', 'announcement', 'group_announcement',
@@ -754,6 +756,7 @@ const MIGRATION_EXCLUDED_TABLES = EXCLUDED_TABLES.map((entry) => ({ table: entry
 
 function migrationValue(column, value) {
 	if (column === 'admin_request_excluded' && value == null) return 0;
+	if (column === 'post_options' && value == null) return '{}';
 	if (value == null) return null;
 	// エクスポートはD1の生値をそのまま返すため、JSON列が既に文字列の場合は再エンコードしない。
 	if (MIGRATION_JSON_COLUMNS.has(column)) return typeof value === 'string' ? value : JSON.stringify(value);
@@ -925,6 +928,11 @@ async function importMigrationSnapshot(db, snapshot) {
 		columnsByTable[table] = columns;
 		const missing = (MIGRATION_COLUMNS[table] || []).filter((column) => !columns.includes(column)
 			&& !(MIGRATION_DERIVED_COLUMNS[table] || []).includes(column));
+		if (table === 'posts' && missing.includes('post_options') && snapshot.tables.posts?.some((row) => {
+			const raw = row.post_options;
+			const options = typeof raw === 'string' ? JSON.parse(raw) : raw;
+			return options && ((options.visibility && options.visibility !== 'public') || options.visibilityTargets?.length || options.isArticle);
+		})) throw new Error('Destination requires post options migration');
 		if (table === 'group_dm_send_requests' && missing.length && snapshot.tables[table]?.length) throw new Error('Destination is missing DM send request columns');
 		if (missing.length) skippedColumns[table] = missing;
 	}
@@ -1234,6 +1242,7 @@ function normalizePostRow(row) {
 		scheduled_at: row.scheduled_at ?? row.scheduledAt ?? null,
 		scheduledOrigin,
 		scheduled_origin: scheduledOrigin,
+		...JSON.parse(row.post_options ?? '{}'),
 		replyControl: row.reply_control ?? row.replyControl ?? 'everyone',
 		reply_control: row.reply_control ?? row.replyControl ?? 'everyone',
 		replyTo: row.reply_to || null,
@@ -3707,10 +3716,11 @@ export default {
 					`SELECT
 						(SELECT COUNT(*) FROM follows WHERE follower_id = ?) AS following_count,
 						(SELECT COUNT(*) FROM follows WHERE following_id = ?) AS follower_count,
-						(SELECT COUNT(*) FROM posts WHERE user_id = ? AND scheduled_at IS NULL) AS post_count,
+						(SELECT COUNT(*) FROM posts WHERE user_id = ? AND scheduled_at IS NULL AND ${PUBLIC_POST_OPTIONS}) AS post_count,
 						(SELECT COUNT(*) FROM posts
 						 WHERE user_id = ?
 						   AND scheduled_at IS NULL
+						   AND ${PUBLIC_POST_OPTIONS}
 						   AND EXISTS (
 								SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
 								WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
@@ -4931,6 +4941,10 @@ export default {
 				const scheduledAt = postData.scheduledAt ?? null;
 				const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
 				const scheduledOriginJson = scheduledOrigin ? JSON.stringify(scheduledOrigin) : null;
+				const postOptions = JSON.stringify({
+					visibility: postData.visibility, isArticle: postData.isArticle,
+					articleTitle: postData.articleTitle, visibilityTargets: postData.visibilityTargets,
+				});
 				const now = postData.createdAt ? new Date(postData.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
 
@@ -4938,14 +4952,14 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin, post_options)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin, post_options)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions).run();
 					createdId = res.meta.last_row_id;
 				}
 
@@ -5270,6 +5284,7 @@ export default {
 				if (fields.language !== undefined) { sets.push('language = ?'); values.push(fields.language ? String(fields.language) : null); }
 				if (fields.lock !== undefined) { sets.push('lock = ?'); values.push(fields.lock ? 1 : 0); }
 				if (fields.age_rating !== undefined || fields.ageRating !== undefined) { sets.push('age_rating = ?'); values.push(Number(fields.ageRating ?? fields.age_rating ?? 0) || 0); }
+				if (fields.postOptions !== undefined) { sets.push('post_options = ?'); values.push(JSON.stringify(fields.postOptions)); }
 				if (fields.reply_control !== undefined || fields.replyControl !== undefined) { sets.push('reply_control = ?'); values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone')); }
 
 				if (sets.length > 0) {
@@ -6157,6 +6172,7 @@ export default {
 				const { results } = await db.prepare(
 					`SELECT user_id, content, tags FROM posts
 					 WHERE group_id IS NULL
+					   AND ${PUBLIC_POST_OPTIONS}
 					   AND COALESCE(lock, 0) = 0
 					   AND COALESCE(mask, 0) = 0
 					   AND scheduled_at IS NULL
@@ -6375,6 +6391,7 @@ export default {
 						(view_content IS NULL OR view_content = '') AS needs_extract
 					 FROM posts
 					 WHERE group_id IS NULL
+					   AND ${PUBLIC_POST_OPTIONS}
 					   AND COALESCE(lock, 0) = 0
 					   AND COALESCE(mask, 0) = 0
 					   AND scheduled_at IS NULL
@@ -6652,10 +6669,15 @@ export default {
 				// 純粋なリポスト行は content を空文字・attachments を NULL のまま保つ。
 				// 元投稿の本文/添付を複製するとクライアントに引用ポストとして扱われるため。
 				const lock = body.lock === true ? 1 : original.lock;
+				const options = JSON.parse(original.post_options ?? '{}');
+				const visibilityTargets = [...new Set([
+					...(options.visibility && options.visibility !== 'public' ? [postId] : []),
+					...(options.visibilityTargets ?? []),
+				])];
 				const res = await db.prepare(
-					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at, group_id)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null).run();
+					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at, group_id, post_options)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null, JSON.stringify({ visibilityTargets })).run();
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(res.meta.last_row_id).first();
 				return json(normalizePostRow(created));

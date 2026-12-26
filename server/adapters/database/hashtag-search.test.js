@@ -99,6 +99,11 @@ test('PostgreSQLのタグ候補は取り直したブロック一覧で現在の�
 			VALUES (1, 2, '#sharedtag', '#sharedtag'), (2, 4, '#sharedtag', '#sharedtag'),
 			       (3, 2, '#differenttag', '#differenttag');
 	`);
+	const { readFileSync } = require('node:fs');
+	const { join } = require('node:path');
+	await pg.exec(readFileSync(join(__dirname, '../../migrations/120_post_options.sql'), 'utf8'));
+	await pg.exec(`INSERT INTO posts (id, user_id, content, view_content, post_options)
+		VALUES (4, 3, '#sharedtag', '#sharedtag', '{"visibility":"private"}')`);
 	let queries = 0;
 	const db = Object.create(PostgresAdapter.prototype);
 	db.pool = { query: (...args) => { queries++; return pg.query(...args); } };

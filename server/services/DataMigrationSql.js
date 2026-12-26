@@ -25,7 +25,7 @@ const { createPrivateTemporaryFile } = require('../utils/privateOutputFile');
 const JSON_COLUMNS = new Set([
   'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'post', 'unread', 'target',
   'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'provider_profile', 'options', 'scopes',
-  'latest_message', 'response_message',
+  'latest_message', 'response_message', 'post_options',
 ]);
 const ARRAY_COLUMNS = new Set(['participants', 'member']);
 const DATE_COLUMNS = new Set([
@@ -274,6 +274,10 @@ const INSERT_BATCH_ROWS = 1000;
 const MAX_STATEMENT_PARAMS = 60000;
 
 async function insertRows(client, table, rows, columns) {
+  if (table === 'posts' && !columns.includes('post_options') && rows.some(({ post_options: options }) =>
+    options && (options.visibility !== 'public' || options.visibilityTargets?.length || options.isArticle))) {
+    throw new Error('Destination requires post options migration');
+  }
   if (!columns || columns.length === 0 || rows.length === 0) return;
   const quotedColumns = columns.map(quoteIdentifier).join(', ');
   const batchSize = Math.max(1, Math.min(INSERT_BATCH_ROWS, Math.floor(MAX_STATEMENT_PARAMS / columns.length)));

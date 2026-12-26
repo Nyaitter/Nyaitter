@@ -1,3 +1,4 @@
+const { ARTICLE_LIMIT, normalizeAlt, validatePostOptions } = require('../utils/postOptions');
 const { orderedPostSearch, SEARCH_PAGE_PREFIX } = require('../services/OrderedPostSearch');
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
 const { postGroupBadges } = require('../utils/groupBadgeDisplay');
@@ -33,7 +34,6 @@ const {
 	filterViewablePosts,
 	filterDiscoverablePosts,
 	getFollowRelationshipSnapshot,
-	isPrivatePost,
 	normalizeNgWords,
 	ngWordsCacheKey,
 } = require('../utils/postVisibility');
@@ -196,7 +196,7 @@ function enqueueGeminiModeration(req, post) {
 }
 
 function contentLengthError(range) {
-	return `content must be ${describeIntegerRange(range)} characters`;
+	return `content must be ${describeIntegerRange(typeof range === 'number' ? { min: 1, max: range } : range)} characters`;
 }
 
 function safeParsePostId(idStr) {
@@ -845,6 +845,16 @@ router.post({
 		client_nonce,
 		clientNonce,
 	} = req.body || {};
+	let postOptions;
+	try {
+		postOptions = validatePostOptions(req.body || {});
+		if (Array.isArray(attachments)) {
+			for (const attachment of attachments) normalizeAlt(attachment?.alt);
+		}
+	} catch (error) {
+		return res.status(400).json({ error: error.message });
+	}
+	const contentLimit = postOptions.isArticle ? ARTICLE_LIMIT : config.limits.postContentLength;
 	const normalizedReplyTo = reply_to ?? replyTo ?? reply_id ?? null;
 	const normalizedRepostTo = repost_to ?? repostTo ?? repost_id ?? null;
 	const replyControlInput = normalizeReplyControlInput(reply_control ?? replyControl);
@@ -859,8 +869,10 @@ router.post({
 	if (!hasContent && !hasAttachments && !isSimpleRepost) {
 		return res.status(400).json({ error: 'content, attachments, or repost_to is required' });
 	}
-	if (hasContent && exceedsUnclosedAnimateLowerBound(content, config.limits.postContentLength)) {
-		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
+	if (postOptions.isArticle
+		? !hasContent || [...content.trim()].length > ARTICLE_LIMIT
+		: hasContent && exceedsUnclosedAnimateLowerBound(content, contentLimit)) {
+		return res.status(400).json({ error: contentLengthError(contentLimit) });
 	}
 	const expandedContent = hasContent ? expandAbbreviatedTags(content) : content;
 	let normalizedContent = expandedContent;
@@ -871,8 +883,10 @@ router.post({
 			normalizedContent = expandedContent;
 		}
 	}
-	if (hasContent && !isWithinRange(countEffectiveCharacters(normalizedContent), config.limits.postContentLength)) {
-		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
+	if (hasContent && (postOptions.isArticle
+		? [...normalizedContent.trim()].length > ARTICLE_LIMIT
+		: !isWithinRange(countEffectiveCharacters(normalizedContent), contentLimit))) {
+		return res.status(400).json({ error: contentLengthError(contentLimit) });
 	}
 	if (!Array.isArray(attachments)) {
 		return res.status(400).json({ error: 'attachments must be an array' });
@@ -886,6 +900,7 @@ router.post({
 	try {
 		const context = createPostActionContext(req);
 		const actionId = queue.enqueue('create', () => processCreatePostAction(context, {
+			...postOptions,
 			content: normalizedContent,
 			attachments,
 			mask,
@@ -1414,13 +1429,15 @@ router.get({
 			},
 		};
 
+		const cachePayload = !scopedSearch && !posts.some(hasPrivatePostInTree);
+		if (!cachePayload) res.set('Cache-Control', 'private, no-store');
 		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || req.query.stream === '1';
 		if (isNdjson) {
-			if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
+			if (cachePayload) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
 				'Content-Type': 'application/x-ndjson; charset=utf-8',
 				'Transfer-Encoding': 'chunked',
-				'Cache-Control': scopedSearch ? 'private, no-store' : 'no-cache',
+				'Cache-Control': req.user || !cachePayload ? 'private, no-store' : 'no-cache',
 			});
 			res.write(JSON.stringify({ type: 'meta', meta: payload.meta, has_more: payload.has_more, next_cursor: payload.next_cursor, context: payload.context }) + '\n');
 			for (const post of posts) {
@@ -1431,7 +1448,7 @@ router.get({
 
 		// 応答本文は一度だけ文字列化し、キャッシュのバイト数としても再利用する。
 		const body = JSON.stringify(payload);
-		if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
+		if (cachePayload) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
 		res.set('Content-Type', 'application/json; charset=utf-8');
 		return res.send(body);
 	} catch (err) {
@@ -1940,7 +1957,7 @@ router.get({
 			if (isCrawler(userAgent)) {
 				// Serve OGP HTML for crawlers / embed bots
 				// クローラー向けでも公開範囲は通常表示と同じにし、見られない投稿は秘匿する。
-				if (!(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
+				if (!(await canViewPost(db, post, null))) {
 					return res.status(404).json({ error: 'Post not found' });
 				}
 				const author = await db.getUserById(post.userId ?? post.user_id);
@@ -1969,7 +1986,7 @@ router.get({
 			0,
 			getPublicUrl(req),
 			knownViewer,
-			{ impressionDetailPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
+			{ fullArticle: true, impressionDetailPostId: postId, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
@@ -2625,7 +2642,7 @@ router.post({
 		const repostCountBefore = (Number(original.repost_count ?? original.repostCount) || 0);
 		const repost = await db.repostPost(userId, postId, {
 			...original,
-			lock: isPrivatePost(original, originalAuthor),
+			lock: Boolean(original.lock || originalAuthor?.settings?.lock),
 		});
 		await recordPostImpressions(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost, knownViewer);
@@ -2740,12 +2757,19 @@ router.post({
 	}
 });
 
+function hasPrivatePostInTree(post) {
+	return Boolean(post && (post.private || hasPrivatePostInTree(post.reply_to_post) || hasPrivatePostInTree(post.reposted_post)));
+}
+
 const EDIT_COMPLETION_WAIT_MS = 8000;
 const POST_EDIT_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function editedPostFields(post) {
 	const fields = {
 		id: post.id,
+		visibility: post.visibility ?? 'public',
+		isArticle: post.isArticle === true,
+		articleTitle: post.articleTitle ?? null,
 		content: post.content,
 		view_content: post.view_content ?? post.viewContent,
 		tags: post.tags ?? [],
@@ -2772,13 +2796,21 @@ router.put({
 		return res.status(400).json({ error: 'Invalid post id' });
 	}
 
-	const { content, attachments, mask, mask_reason, lock, reply_control, replyControl } = req.body || {};
+	const { content, attachments, mask, mask_reason, lock, reply_control, replyControl, isArticle, articleTitle } = req.body || {};
 
 	if (typeof content !== 'string' || content.trim().length === 0) {
 		return res.status(400).json({ error: 'content is required' });
 	}
-	if (exceedsUnclosedAnimateLowerBound(content, config.limits.postContentLength)) {
-		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
+	try {
+		validatePostOptions({ isArticle, articleTitle });
+	} catch (error) {
+		return res.status(400).json({ error: error.message });
+	}
+
+	const normalLimit = config.limits.postContentLength;
+	const exceedsNormalLowerBound = exceedsUnclosedAnimateLowerBound(content, normalLimit);
+	if ((isArticle === true || exceedsNormalLowerBound) && [...content.trim()].length > ARTICLE_LIMIT) {
+		return res.status(400).json({ error: contentLengthError(isArticle === true ? ARTICLE_LIMIT : normalLimit) });
 	}
 	const expandedContent = expandAbbreviatedTags(content);
 	let normalizedContent = expandedContent;
@@ -2787,8 +2819,22 @@ router.put({
 	} catch (_) {
 		normalizedContent = expandedContent;
 	}
-	if (!isWithinRange(countEffectiveCharacters(normalizedContent), config.limits.postContentLength)) {
-		return res.status(400).json({ error: contentLengthError(config.limits.postContentLength) });
+	const fitsNormal = !exceedsNormalLowerBound && isWithinRange(countEffectiveCharacters(normalizedContent), normalLimit);
+	if (isArticle === true || !fitsNormal) {
+		let articleMode = isArticle;
+		if (articleMode === undefined) {
+			try {
+				const post = await getDbAdapter(req).getPostById(postId);
+				articleMode = Number(post?.userId ?? post?.user_id) === userId && post.isArticle === true;
+			} catch (error) {
+				console.error('[posts] edit mode lookup failed:', error.message);
+				return res.status(503).json({ error: '投稿を更新できませんでした' });
+			}
+		}
+		const limit = articleMode ? ARTICLE_LIMIT : normalLimit;
+		if (!articleMode || [...normalizedContent.trim()].length > ARTICLE_LIMIT) {
+			return res.status(400).json({ error: contentLengthError(limit) });
+		}
 	}
 	if (attachments !== undefined) {
 		try {
@@ -2826,6 +2872,9 @@ router.put({
 			mask_reason,
 			lock,
 			replyControl: normalizedReplyControl,
+			isArticle,
+			articleTitle,
+			fitsNormal,
 			editRequestId,
 		});
 		if (!waitForSave) {

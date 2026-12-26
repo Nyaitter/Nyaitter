@@ -13,6 +13,7 @@ const {
   specFor,
   transferableColumns,
 } = require('./DataMigrationSchema');
+const { readPostOptions } = require('../utils/postOptions');
 const { normalizePostGenres } = require('./PostGenreService');
 const { createPrivateOutputFile } = require('../utils/privateOutputFile');
 
@@ -132,6 +133,7 @@ function normalizeRow(table, input) {
       user_id: normalizeInteger(value.user_id ?? value.userId),
       content: String(value.content ?? ''),
       attachments: parseJson(value.attachments, []),
+      post_options: readPostOptions(parseJson(value.post_options, value)),
       mask: normalizeBoolean(value.mask),
       lock: normalizeBoolean(value.lock),
       age_rating: Math.max(0, normalizeInteger(value.age_rating ?? value.ageRating, 0)),

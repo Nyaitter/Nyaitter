@@ -1024,23 +1024,20 @@ if (hasStaticPage) {
                 try {
                     const db = app.locals.dbAdapter;
                     const post = await db?.getPostById?.(targetPostId);
-                    if (post) {
+                    if (post && await canViewPost(db, post, null)) {
                         const author = await db?.getUserById?.(post.userId ?? post.user_id);
                         const publicUrl = getPublicUrl(req);
                         const userAgent = req.headers['user-agent'] || '';
                         if (isCrawler(userAgent)) {
-                            // 匿名で見られない投稿は埋め込み HTML を出さず、汎用ページに倒す
-                            if (await canViewPost(db, post, null)) {
-                                const html = generatePostHtml({
-                                    post,
-                                    author,
-                                    publicUrl,
-                                    frontendUrl: getFrontendUrl(req),
-                                    oembedBaseUrl: getOembedBaseUrl(req),
-                                });
-                                res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                                return res.send(html);
-                            }
+                            const html = generatePostHtml({
+                                post,
+                                author,
+                                publicUrl,
+                                frontendUrl: getFrontendUrl(req),
+                                oembedBaseUrl: getOembedBaseUrl(req),
+                            });
+                            res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                            return res.send(html);
                         }
                         return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
                     }

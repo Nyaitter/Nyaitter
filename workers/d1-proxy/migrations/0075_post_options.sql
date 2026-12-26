@@ -1,0 +1,1 @@
+ALTER TABLE posts ADD COLUMN post_options TEXT NOT NULL DEFAULT '{}';
