@@ -1,0 +1,1067 @@
+'use strict';
+
+const { classifySearchWindow, orderedSearchSql } = require('../../../../utils/orderedSearchWindow');
+const { buildPostSearchSql } = require('../../../../utils/postSearchQuery');
+const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../../utils/relatedWords');
+const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
+const { escapeLikePattern } = require('./queryUtils');
+const { parseJsonSafe } = require('./rowUtils');
+const { postRowColumns, normalizePostRow } = require('./postRows');
+
+// 検索が全フォールバックで制限時間を超えたときは、混雑として 503 にする。
+// 呼び出し側のルートは 503 を「検索が混み合っています」として返す。
+// 制限時間以外はそのまま返す。
+function asSearchBusy(error) {
+	if (error?.code !== '57014') return error;
+	return Object.assign(new Error('search timed out'), { code: '57014', statusCode: 503, cause: error });
+}
+
+// 簡易検索のタグ照合先。基本は検索用テキストで、要素単位の部分一致と等価になる。
+// JSON 表記そのものに当たってしまう語と、区切り内の空白に当たる空白だけの語は従来形で判定する。
+function simpleTagMatchColumn(word) {
+	if (/["\\\[\],%_]/.test(word) || word === ' ') return 'tags::text';
+	for (const ch of word) {
+		const cp = ch.codePointAt(0);
+		if (cp < 0x20 || cp === 0x7f) return 'tags::text';
+	}
+	return 'tags_search_text';
+}
+
+// 候補絞り込み用の部分文字列。検索語の先頭1文字を落とすと最初の
+// trigram が外れ、その trigram の出現が多い語では候補確認が大幅に速くなる。
+// 一致する行は部分文字列にも必ず一致するため、厳密条件と組み合わせれば
+// 結果は変わらない。先頭文字が判別に効く語では逆に候補が膨らむため、
+// 単独では使わず他のプランと競走させる。大文字小文字の変換が文字単位で
+// 閉じる ASCII の語だけに限る。
+// 順序走査でタグを判定する列。小文字化済みの検索用テキストはそのまま使い、
+// 従来形の列だけ行ごとに小文字化する。
+function simpleOrderedTagColumn(word) {
+	return simpleTagMatchColumn(word) === 'tags_search_text' ? 'tags_search_text_lower' : 'lower(tags::text)';
+}
+
+function simpleSubstringCandidate(word) {
+	if (typeof word !== 'string' || word.length < 5) return null;
+	for (let i = 0; i < word.length; i++) {
+		const cp = word.charCodeAt(i);
+		if (cp < 0x20 || cp > 0x7e) return null;
+	}
+	return word.slice(1);
+}
+
+// trigram を作れない語は候補確認が使えない。本文とタグの小文字化済み
+// テキストの全文字の前に 0 を挟んだ形へ trigram 索引を張ると、短い語も
+// 「0ね0こ0」のようなパターンで候補を引ける。一致する行はこの形にも
+// 必ず一致するため、厳密条件と組み合わせれば結果は変わらない。
+// 記号や絵文字はそのままでは trigram の語を区切ってしまうため、
+// nyaitter_search_spaced が置き換える。ASCII の記号と空白は対応する
+// 1文字へ、それ以外の対象記号は z と16進数と z の並びへ置き換える。
+// 対象範囲と対応表はマイグレーション087の関数と一致させる。
+// 小文字化済みテキストには現れない大文字を対応先に使うため、
+// 対応先の文字そのものを含む投稿が候補に混ざることはない。
+const SPACED_ASCII_SYMBOLS = ' !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~\t\n\r\u00a0';
+
+const SPACED_SYMBOL_RANGES = [
+	[0x00a1, 0x00a9], [0x00ab, 0x00b3], [0x00b4, 0x00b4], [0x00b6, 0x00b9],
+	[0x00bb, 0x00be], [0x00bf, 0x00bf], [0x00d7, 0x00d7], [0x00f7, 0x00f7],
+	[0x0300, 0x036f], [0x2000, 0x205f], [0x20a0, 0x20bf], [0x20d0, 0x20f0],
+	[0x2100, 0x2125], [0x2127, 0x2129], [0x212c, 0x2131], [0x2133, 0x2188],
+	[0x2190, 0x24ea], [0x2500, 0x2bff], [0x3000, 0x3004], [0x3008, 0x303f],
+	[0x3099, 0x309c], [0x30a0, 0x30a0], [0x30fb, 0x30fb], [0x3200, 0x33ff],
+	[0xfe00, 0xfe0f], [0xfe20, 0xfe2f], [0xfe30, 0xfe6f], [0xff01, 0xff0f],
+	[0xff1a, 0xff20], [0xff3b, 0xff40], [0xff5b, 0xff65], [0xffe0, 0xffef],
+	[0xe000, 0xf8ff], [0x1f000, 0x1faff], [0xf0000, 0xffffd],
+	[0x100000, 0x10fffd],
+];
+
+// 小文字化が長く安定している文字の範囲。新しい文字はデータベース側の
+// 小文字化が追いつかず大文字のまま残ることがあるため、範囲外の大文字は
+// 小文字化した形と元の形の両方を候補条件にして、どちらで保存されて
+// いても一致する行を取りこぼさないようにする。
+const STABLE_LOWERCASE_RANGES = [
+	[0x00c0, 0x024f], [0x0370, 0x03ff], [0x0400, 0x052f], [0x0530, 0x058f],
+	[0x10a0, 0x10ff], [0x13a0, 0x13ff], [0x1c90, 0x1cbf], [0x1e00, 0x1eff],
+	[0x1f00, 0x1fff], [0x10400, 0x1044f], [0x104b0, 0x104ff],
+	[0x10c80, 0x10cff], [0x118a0, 0x118ff], [0x16e40, 0x16e7f],
+	[0x1e900, 0x1e95f],
+];
+
+function inSpacedSymbolRanges(cp) {
+	return SPACED_SYMBOL_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi);
+}
+
+// 置き換え後の形の候補。小文字化の扱いが保存側と食い違う可能性のある
+// 文字は、小文字化した形と元の形の両方を返す。
+function spacedSearchTokenVariants(ch) {
+	const asciiIndex = SPACED_ASCII_SYMBOLS.indexOf(ch);
+	if (asciiIndex >= 0) return [`0${String.fromCodePoint(0x13a0 + asciiIndex)}`];
+	const cp = ch.codePointAt(0);
+	if (inSpacedSymbolRanges(cp)) {
+		// 丸囲み大文字のように小文字化した形も対象範囲にある文字は、
+		// 小文字化済みテキストに現れる形で置き換える。小文字化されずに
+		// 残る環境でも引けるよう、元の形も候補に含める。
+		const lower = ch.toLowerCase();
+		if (lower === ch) return [`0z${cp.toString(16)}z`];
+		if ([...lower].length === 1 && inSpacedSymbolRanges(lower.codePointAt(0))) {
+			return [`0z${lower.codePointAt(0).toString(16)}z`, `0z${cp.toString(16)}z`];
+		}
+		return null;
+	}
+	if (/^[\p{L}\p{N}]$/u.test(ch)) {
+		const lower = ch.toLowerCase();
+		if ([...lower].length !== 1) return null;
+		if (lower === ch) return [`0${escapeLikePattern(lower)}`];
+		// 全角大文字と、小文字化が安定している範囲の大文字は小文字化した
+		// 形だけを使う。それ以外は元の形も候補に含める。
+		if (/^[A-Z]$/.test(ch) || (cp >= 0xff21 && cp <= 0xff3a)
+			|| STABLE_LOWERCASE_RANGES.some(([lo, hi]) => cp >= lo && cp <= hi)) {
+			return [`0${escapeLikePattern(lower)}`];
+		}
+		return [`0${escapeLikePattern(lower)}`, `0${escapeLikePattern(ch)}`];
+	}
+	return null;
+}
+
+// 文字や数字が3つ続く語は通常の trigram で候補を引けるため対象にしない。
+// それ以外の語は、置き換えられる文字が続く最長の区間から最大8文字を
+// 候補条件にする。区間は語の部分文字列なので、一致する行では必ず成り立つ。
+function spacedSearchPatterns(word) {
+	if (typeof word !== 'string') return null;
+	const chars = [...word];
+	if (chars.length < 1) return null;
+	let letterRun = 0;
+	for (const ch of chars) {
+		// 置き換え対象の文字は通常の trigram の語にならないため数えない。
+		const wordChar = /^[\p{L}\p{N}]$/u.test(ch) && !inSpacedSymbolRanges(ch.codePointAt(0));
+		letterRun = wordChar ? letterRun + 1 : 0;
+		if (letterRun >= 3) return null;
+	}
+	const joinedLength = (tokens) => tokens.reduce((sum, variants) => sum + variants[0].length, 0);
+	let best = [];
+	let current = [];
+	for (const ch of chars) {
+		const variants = spacedSearchTokenVariants(ch);
+		current = variants ? [...current, variants] : [];
+		// 同じ長さなら置き換え後の並びが長い区間を優先する。記号の
+		// 置き換えは文字1つの区間でも候補を絞れるためである。
+		if (current.length > best.length
+			|| (current.length === best.length && joinedLength(current) > joinedLength(best))) {
+			best = current;
+		}
+	}
+	if (best.length < 1) return null;
+	// 区間が文字1つだけの場合は候補が膨らむため、1文字の語だけに限る。
+	// 空白1つだけの区間も同じ理由で使わない。
+	if (best.length === 1 && (chars.length > 1 || best[0][0] === '0Ꭰ')
+		&& /^0[\p{L}\p{N}]$/u.test(best[0][0])) return null;
+	// 空白はどの投稿にもあるため、8文字に切り取る場合は空白の少ない
+	// 窓を選ぶ。窓は区間の部分文字列なので一致する行では必ず成り立つ。
+	let window = best.slice(0, 8);
+	let windowSpaces = window.filter((variants) => variants[0] === '0Ꭰ').length;
+	for (let start = 1; start + 8 <= best.length && windowSpaces > 0; start += 1) {
+		const candidate = best.slice(start, start + 8);
+		const spaces = candidate.filter((variants) => variants[0] === '0Ꭰ').length;
+		if (spaces < windowSpaces) {
+			window = candidate;
+			windowSpaces = spaces;
+		}
+	}
+	// 形の候補が増えすぎる場合は窓を短くして組み合わせの数を抑える。
+	// 短くした窓も区間の部分文字列なので一致する行では必ず成り立つ。
+	while (window.length > 2
+		&& window.reduce((product, variants) => product * variants.length, 1) > 16) {
+		window = window.slice(0, -1);
+	}
+	let patterns = [''];
+	for (const variants of window) {
+		patterns = patterns.flatMap((prefix) => variants.map((token) => prefix + token));
+	}
+	return [...new Set(patterns.map((pattern) => `%${pattern}0%`))];
+}
+
+function spacedSearchExpr(alias = '') {
+	return `nyaitter_search_spaced(COALESCE(${alias}view_content_lower, '') || chr(1) || COALESCE(${alias}tags_search_text_lower, ''))`;
+}
+
+// 候補条件の節。形の候補が複数ある場合は OR でつなぐ。
+function spacedLikeClause(alias, patterns, values) {
+	const parts = patterns.map((pattern) => {
+		values.push(pattern);
+		return `${spacedSearchExpr(alias)} LIKE $${values.length}`;
+	});
+	return parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`;
+}
+
+// 詳細検索の候補確認の条件。OR のまとまりごとに、厳密条件と、その
+// まとまりに一致する行では必ず成り立つ候補条件を AND でつなぎ、
+// まとまり同士を OR でつなぐ。候補条件を作れないまとまりは厳密条件
+// だけになるため、否定や著者などの条件だけのまとまりも、その条件に
+// 使える索引で候補を引ける。全体の真偽は厳密条件だけの場合と変わらない。
+function buildSearchCandidateClauses(searchFilters, alias, values) {
+	const groups = [[]];
+	for (const token of searchFilters?.tokens || []) {
+		if (token.type === 'or') { groups.push([]); continue; }
+		groups[groups.length - 1].push(token);
+	}
+	const effectiveGroups = groups.filter((group) => group.length > 0);
+	const branchClauses = effectiveGroups.map((group) => {
+		const clauses = buildPostSearchSql(
+			{ tokens: group },
+			{ values, alias: alias ? alias.slice(0, -1) : '', textForm: 'pattern' },
+		).clauses;
+		for (const token of group) {
+			if (token.type !== 'text' || token.negative) continue;
+			const patterns = spacedSearchPatterns(token.value);
+			if (!patterns) continue;
+			clauses.push(spacedLikeClause(alias, patterns, values));
+		}
+		return clauses.length === 1 ? clauses[0] : `(${clauses.join(' AND ')})`;
+	});
+	if (branchClauses.length <= 1) return branchClauses;
+	return [`(${branchClauses.join(' OR ')})`];
+}
+
+// 検索プランの勝敗は語と取得の深さで決まる。カーソルやオフセットの
+// 正確な値では変わらないため、深さの区分でプラン選択を再利用する。
+function searchDepthBucket(depth) {
+	if (depth <= 100) return 's';
+	if (depth <= 3000) return 'm';
+	return 'l';
+}
+
+// 単純検索のキャッシュは limit に依らない深さで保持する。
+// canonicalRows は取得した順の行で、経路の上限 100 件に番兵 1 件を
+// 足した 102 行まで入る。要求ごとの limit で切り直して返すため、
+// has_more と next_cursor はここで作り直す。
+function sliceSimpleSearchResult(canonical, limit) {
+	const rows = canonical.rows.slice(0, limit);
+	const ids = rows.map((row) => Number(row.id));
+	const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
+	const hasMore = canonical.rows.length > limit;
+	const tiers = {};
+	let hasTiers = false;
+	for (const row of rows) {
+		if (Number.isInteger(row.tier)) {
+			tiers[Number(row.id)] = Number(row.tier);
+			hasTiers = true;
+		}
+	}
+	return {
+		ids,
+		has_more: hasMore,
+		// 続きがないときはカーソルを返さない。
+		next_cursor: hasMore && lastRow
+			? (encodePostCursor({
+				id: Number(lastRow.id),
+				created_at: lastRow.created_at,
+				...(hasTiers ? { position: Number(lastRow.tier) } : {}),
+			}) || ids[ids.length - 1])
+			: null,
+		...(hasTiers ? { tiers } : {}),
+	};
+}
+
+const methods = {
+	// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
+	async _getTagRelations() {
+		if (!this._tagRelationsCache) this._tagRelationsCache = new TagRelationsCache();
+		return this._tagRelationsCache.get(async () => {
+			const { rows } = await this.pool.query(
+				`SELECT tags FROM posts WHERE group_id IS NULL AND tags IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT ${RELATIONS_CORPUS_LIMIT}`,
+			);
+			return rows.map((row) => (Array.isArray(row.tags) ? row.tags : parseJsonSafe(row.tags, [])));
+		});
+	},
+
+	// 詳細検索は条件の組み合わせで、順序走査も候補確認も全件走査に化ける
+	// ことがある。位置判定の順序走査と候補確認型を競走させ、先に終わった
+	// 方を採用する。順序走査を先に始め、すぐ終わる場合は候補確認を
+	// 始めない。どちらも制限時間を超えたら従来の再実行に落とす。
+	// 採用結果は条件と取得の深さの区分でしばらく再利用し、ページごとに
+	// 競走を繰り返さない。
+	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null, depth = 0) {
+		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
+		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
+		const key = planKey || `${sql}\n${values.join('\n')}`;
+		const remember = (mode, ttlMs = 600000) => {
+			if (this._advancedSearchPlanCache.size >= 512) this._advancedSearchPlanCache.clear();
+			this._advancedSearchPlanCache.set(key, { mode, expiresAt: Date.now() + ttlMs });
+		};
+		// 候補確認は、一致が多い語では候補の確認自体が重く制限時間を
+		// 超えることがある。その場合に順序走査まで止めると候補確認の
+		// 失敗を待ってからやり直しになるため、順序走査は予算で止めない。
+		const spaced = sql.includes('nyaitter_search_spaced');
+		const specs = [
+			{
+				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
+				cancelAfterMs: 0,
+				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '10000ms'",
+			},
+			{
+				mode: 'candidate', sql, values, early: false, startDelayMs: 8,
+				// 索引で候補を引けない条件では候補確認が全件走査になり、
+				// 順序走査と競合するだけなので競走に加えない。
+				requireBitmap: true,
+				// 文字間に 0 を挟んだ候補確認は、短時間で終わらなければ
+				// 候補の確認自体が重い形になっている。順序走査を遅らせ
+				// 続けないよう、試行として打ち切る。
+				cancelAfterMs: spaced ? (depth > 100 ? 160 : 120) : 0,
+				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '5000ms'",
+			},
+		];
+		const cached = this._advancedSearchPlanCache.get(key);
+		if (cached && cached.expiresAt > Date.now()) {
+			const spec = specs.find((entry) => entry.mode === cached.mode);
+			try {
+				return await this._withTransaction(async (client) => {
+					await client.query(spec.settings.replace(/^BEGIN; /, ''));
+					const { rows } = await client.query(spec.sql, spec.values);
+					return rows;
+				});
+			} catch (error) {
+				if (error?.code !== '57014') throw error;
+				this._advancedSearchPlanCache.delete(key);
+			}
+		}
+		try {
+			const winner = await this._raceSearchPlans(specs);
+			remember(winner.mode, winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000);
+			return winner.rows;
+		} catch (error) {
+			if (error?.connectFailed) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
+			const failures = error?.failures || [];
+			const orderedFailure = failures.find((failure) => failure.mode === 'ordered');
+			const candidateFailure = failures.find((failure) => failure.mode === 'candidate');
+			// 候補確認が使えない環境と、試行として打ち切った候補確認と
+			// 競合して順序走査が制限時間を超えた場合は、順序走査を
+			// 単独でやり直す。
+			if (candidateFailure?.error?.code === '42883'
+				|| (candidateFailure?.budgetCancelled && orderedFailure?.error?.code === '57014')) {
+				const spec = specs[0];
+				const rows = await this._withTransaction(async (client) => {
+					await client.query(spec.settings.replace(/^BEGIN; /, ''));
+					const result = await client.query(spec.sql, spec.values);
+					return result.rows;
+				});
+				remember('ordered');
+				return rows;
+			}
+			if (candidateFailure?.skipped) {
+				// 候補確認を省いた場合は順序走査の結果だけが残る。
+				if (orderedFailure?.error?.code === '57014') {
+					return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
+				}
+				throw orderedFailure?.error || error;
+			}
+			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
+				return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
+			}
+			throw (candidateFailure || failures[0] || error).error || error;
+		}
+	},
+
+	async _runAdvancedSearchQueryFallback(sql, values, orderedSql = null, orderedValues = null) {
+		try {
+			return await this._withTransaction(async (client) => {
+				await client.query("SET LOCAL statement_timeout = '3000ms'");
+				const { rows } = await client.query(sql, values);
+				return rows;
+			});
+		} catch (error) {
+			if (error?.code !== '57014') throw error;
+			// 再実行にも上限を置く。制限なしに走らせると、病的な条件の
+			// 検索が接続を占有し続ける。
+			try {
+				return await this._withTransaction(async (client) => {
+					await client.query("SET LOCAL enable_indexscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(sql, values);
+					return rows;
+				});
+			} catch (retryError) {
+				if (retryError?.code !== '57014' || !orderedSql) throw retryError;
+				// 候補確認が制限時間を超えた場合は、競合のない状態で
+				// 順序走査を最後に試す。ここでも超えたらそのまま返す。
+				return this._withTransaction(async (client) => {
+					await client.query("SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(orderedSql, orderedValues);
+					return rows;
+				});
+			}
+		}
+	},
+
+	// 複数のプランを実行し、先に終わった結果を返す。early のプランを先に
+	// 始め、残りは startDelayMs だけ遅らせて始める。先に始めたプランが失敗したら
+	// 残りをすぐ始める。負けた方は接続を保持したまま打ち切りを送るため、
+	// 打ち切りが別のクエリに当たることはない。
+	async _raceSearchPlans(specs, earlyDelayMs = 8) {
+		try {
+			await Promise.all(specs.map(async (spec) => {
+				spec.client = await this.pool.connect();
+			}));
+		} catch (_) {
+			for (const spec of specs) spec.client?.release();
+			const error = new Error('search plan race could not connect');
+			error.connectFailed = true;
+			throw error;
+		}
+		const run = (spec) => (async () => {
+			const { client, settings } = spec;
+			if (settings) await client.query(settings);
+			try {
+				if (spec.requireBitmap) {
+					// 候補を索引で引く形にならない場合は実行しない。
+					const explained = await client.query(`EXPLAIN ${spec.sql}`, spec.values);
+					const plan = explained.rows.map((row) => row['QUERY PLAN'] || '').join('\n');
+					if (plan && !plan.includes('Bitmap')) {
+						const skipped = new Error('candidate plan does not use an index');
+						skipped.planSkipped = true;
+						throw skipped;
+					}
+				}
+				const { rows } = await client.query(spec.sql, spec.values);
+				if (settings) await client.query('COMMIT');
+				return { mode: spec.mode, rows };
+			} catch (error) {
+				if (settings) {
+					try {
+						await client.query('ROLLBACK');
+					} catch (_) {
+						// 元のエラーを優先する。
+					}
+				}
+				throw error;
+			}
+		})();
+		const attempts = specs.map((spec) => ({
+			...spec,
+			promise: null,
+			started: false,
+			done: false,
+			timer: null,
+			startDelayMs: spec.startDelayMs ?? (spec.early ? 0 : earlyDelayMs),
+		}));
+		const startAttempt = (attempt) => {
+			if (attempt.started || attempt.done) return;
+			attempt.started = true;
+			if (attempt.timer) clearTimeout(attempt.timer);
+			if (attempt.cancelAfterMs > 0) {
+				attempt.cancelTimer = setTimeout(() => {
+					attempt.budgetCancelled = true;
+					if (attempt.client.processID) {
+						this.pool.query('SELECT pg_cancel_backend($1)', [attempt.client.processID])
+							.catch(() => {});
+					}
+				}, attempt.cancelAfterMs);
+			}
+			attempt.promise = run(attempt);
+			attempt.settled = attempt.promise.then(
+				(result) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: true, mode: attempt.mode, rows: result.rows }; },
+				(error) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: false, mode: attempt.mode, error, budgetCancelled: Boolean(attempt.budgetCancelled), skipped: Boolean(error?.planSkipped) }; },
+			);
+		};
+		const releaseAll = () => {
+			for (const attempt of attempts) {
+				if (attempt.timer) clearTimeout(attempt.timer);
+				if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer);
+				attempt.client.release();
+			}
+		};
+		const raceStartedAt = Date.now();
+		for (const attempt of attempts) {
+			if (attempt.startDelayMs <= 0) startAttempt(attempt);
+			else attempt.timer = setTimeout(() => startAttempt(attempt), attempt.startDelayMs);
+		}
+		let first = null;
+		const failures = [];
+		while (!first) {
+			const pending = attempts.filter((attempt) => attempt.started && !attempt.done);
+			const waiting = attempts.filter((attempt) => !attempt.started && !attempt.done);
+			if (pending.length === 0 && waiting.length === 0) break;
+			const racers = pending.map((attempt) => attempt.settled);
+			let timer = null;
+			if (waiting.length > 0) {
+				const nextDelay = Math.max(0, Math.min(...waiting.map((attempt) => attempt.startDelayMs)) - (Date.now() - raceStartedAt));
+				racers.push(new Promise((resolve) => {
+					timer = setTimeout(() => resolve(null), nextDelay);
+				}));
+			}
+			const settled = await Promise.race(racers);
+			if (timer) clearTimeout(timer);
+			if (!settled) continue;
+			if (settled.ok) {
+				first = settled;
+			} else {
+				failures.push(settled);
+				for (const attempt of waiting) startAttempt(attempt);
+			}
+		}
+		if (!first) {
+			releaseAll();
+			const error = new Error('all search plans failed');
+			error.failures = failures;
+			throw error;
+		}
+		const winner = attempts.find((attempt) => attempt.mode === first.mode);
+		// 他のプランが予算で打ち切られたか、まだ終わっていない場合は、
+		// 勝敗が確定していない。候補確認が冷えていただけの可能性が
+		// あるため、採用結果の再利用は短時間に限る。
+		const inconclusive = attempts.some((attempt) => attempt.mode !== first.mode
+			&& (attempt.budgetCancelled || (attempt.started && !attempt.done)));
+		winner.client.release();
+		for (const loser of attempts) {
+			if (loser.mode === first.mode) continue;
+			if (loser.timer) clearTimeout(loser.timer);
+			if (loser.cancelTimer) clearTimeout(loser.cancelTimer);
+			if (!loser.started || loser.done) {
+				loser.done = true;
+				loser.client.release();
+				continue;
+			}
+			(async () => {
+				if (loser.client.processID) {
+					await this.pool.query('SELECT pg_cancel_backend($1)', [loser.client.processID])
+						.catch(() => {});
+				}
+				await loser.settled;
+				loser.client.release();
+			})().catch(() => {});
+		}
+		return { ...first, inconclusive };
+	},
+
+	// 単純検索の実行。候補確認型のプランは一致件数の見積もりが外れると
+	// 候補を全件確認するため、新しい順の索引走査で必要件数だけ拾う方が
+	// 速い場合がある。順序走査側は部分文字列の位置判定で照合し、
+	// パターン照合より速く判定する。
+	// 通常プランが順序走査を選ぶ場合は順序走査だけを実行する。
+	// 候補確認型の場合は、希少語では通常プランが速く、候補が多い語では
+	// 順序走査が速いため、見積もりでは判別できない。順序走査を先に始め、
+	// 終わらなければ通常プランも始めて、先に終わった方を採用する。
+	// 先頭の trigram が重い語では、部分文字列で候補を絞るプランも競走に
+	// 加える。trigram を作れない語は文字間に 0 を挟んだ形の候補確認と競走させる。
+	// 採用結果は語と取得の深さの区分でしばらく再利用し、ページごとに
+	// 競走を繰り返さない。
+	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
+		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
+		const key = planKey || `${sql}\n${values.join('\n')}`;
+		const cached = this._simpleSearchPlanCache.get(key);
+		const remember = (mode, timeoutMs = 250, ttlMs = 600000) => {
+			if (this._simpleSearchPlanCache.size >= 512) this._simpleSearchPlanCache.clear();
+			this._simpleSearchPlanCache.set(key, { mode, timeoutMs, expiresAt: Date.now() + ttlMs });
+		};
+		const runOrdered = (timeoutMs = 60) => this._withTransaction(async (client) => {
+			await client.query(
+				`SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${timeoutMs}ms'`,
+			);
+			const { rows } = await client.query(orderedSql, orderedValues);
+			return rows;
+		});
+		// 通常プランの再実行にも上限を置く。
+		const runPlain = () => this._withTransaction(async (client) => {
+			await client.query("SET LOCAL statement_timeout = '10000ms'");
+			const { rows } = await client.query(sql, values);
+			return rows;
+		});
+		// 候補確認型のプランは順序走査に化けないよう索引走査を止め、
+		// 候補が膨らんだ場合は制限時間で打ち切る。
+		const runCandidate = candidate ? (timeoutMs) => this._withTransaction(async (client) => {
+			await client.query(
+				`SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${timeoutMs}ms'`,
+			);
+			const { rows } = await client.query(candidate.sql, candidate.values);
+			return rows;
+		}) : null;
+		// 最終実行が制限時間を超えたら、もう一方の形で引き直す。
+		// 採用済みプランが冷態や密度の変化で合わなくなっても、
+		// 制限時間のエラーがそのまま利用者へ返らないようにする。
+		const runFinal = async (first, second) => {
+			try {
+				return await first();
+			} catch (error) {
+				if (error?.code !== '57014' || !second) throw error;
+				return second();
+			}
+		};
+		if (cached && cached.expiresAt > Date.now()) {
+			if (cached.mode === 'plain') {
+				try {
+					return await runPlain();
+				} catch (error) {
+					if (error?.code !== '57014') throw error;
+					this._simpleSearchPlanCache.delete(key);
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
+			const runCached = candidate && cached.mode === candidate.mode
+				? () => runCandidate(cached.timeoutMs || 250)
+				: () => runOrdered(cached.timeoutMs || 250);
+			try {
+				return await runCached();
+			} catch (error) {
+				if (error?.code !== '57014') throw error;
+				// 深さや密度が変わって採用プランが合わなくなった場合は、
+				// 次回に競走し直す。今回は残りの方式で結果を返す。
+				this._simpleSearchPlanCache.delete(key);
+				return candidate?.mode === 'spaced'
+					? runOrdered(30000)
+					: runFinal(runPlain, () => runOrdered(10000));
+			}
+		}
+		if (candidate?.mode === 'spaced') {
+			// 短い語の通常プランは候補確認にならないため競走に加えない。
+			return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth);
+		}
+		let plan;
+		try {
+			const { rows } = await this.pool.query(`EXPLAIN ${sql}`, values);
+			plan = rows.map((row) => row['QUERY PLAN']).join('\n');
+		} catch (_) {
+			return runFinal(runPlain, () => runOrdered(10000));
+		}
+		if (!plan.includes('Bitmap')) {
+			// 通常プランも順序走査で、本文を毎行読む分だけ遅い。競走させると
+			// 競合で順序走査が制限時間を超えるため、順序走査だけを実行する。
+			try {
+				const rows = await runOrdered(10000);
+				remember('ordered', 10000);
+				return rows;
+			} catch (error) {
+				this._simpleSearchPlanCache.delete(key);
+				return runPlain();
+			}
+		}
+		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth);
+	},
+
+	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth = 0) {
+		// 候補確認は、候補が多い語では確認自体が重く制限時間を超える。
+		// その場合に順序走査まで止めると、残りのプランが終わるのを
+		// 待つか順序走査をやり直すことになる。順序走査は予算で止めず
+		// 最後まで走らせ、試行として打ち切るのは候補確認だけにする。
+		const spaced = candidate?.mode === 'spaced';
+		const specs = [
+			{
+				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
+				cancelAfterMs: 0,
+				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'",
+			},
+		];
+		if (candidate?.mode !== 'spaced') {
+			specs.push({
+				mode: 'plain', sql, values, early: false,
+				settings: "BEGIN; SET LOCAL statement_timeout = '1000ms'",
+				// 部分文字列の候補確認がある場合は、そちらが終わらない
+				// ときだけ通常プランを始める。
+				startDelayMs: 8 + (candidate ? (depth > 100 ? 112 : 50) : 0),
+			});
+		}
+		if (candidate) {
+			specs.push({
+				mode: candidate.mode, sql: candidate.sql, values: candidate.values,
+				early: false,
+				// 索引で候補を引けない場合は候補確認を競走に加えない。
+				requireBitmap: true,
+				// 部分文字列の候補が膨らむ語では、候補確認自体が他の
+				// プランを遅くするため、予算内に終わらなければ止める。
+				// 深い取得では順序走査自体が長くなるため、部分文字列の
+				// 候補確認には深さに応じた予算を与える。文字間に 0 を
+				// 挟んだ候補確認は、一致が多い語では確認自体が桁違いに
+				// 重く、深い取得でも短時間の試行に限る。
+				cancelAfterMs: candidate.mode === 'substring'
+					? (depth > 3000 ? 700 : depth > 100 ? 160 : 120)
+					: (depth > 100 ? 160 : 120),
+				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
+				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
+			});
+		}
+		try {
+			const winner = await this._raceSearchPlans(specs);
+			remember(
+				winner.mode,
+				winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000,
+				winner.inconclusive && winner.mode === 'ordered' ? 60000 : 600000,
+			);
+			return winner.rows;
+		} catch (error) {
+			if (candidate?.mode === 'spaced') {
+				// 候補確認が使えない環境でも順序走査で同じ結果を返す。
+				// 冷態の順序走査は通常の上限を超えることがあるため、
+				// 最後の再実行だけ上限を広げる。
+				const rows = await runOrdered(30000);
+				remember('ordered', 10000);
+				return rows;
+			}
+			if (error?.connectFailed) {
+				try {
+					return await runPlain();
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					return runOrdered(10000);
+				}
+			}
+			const failures = error?.failures || [];
+			// 競走では通常プランと候補確認は短い予算しか与えられていない。
+			// 全て制限時間で終わった場合は、競合のない状態で通常プランを
+			// 本来の上限で引き直し、それでも超えたら順序走査を試す。
+			if (failures.length > 0 && failures.every((failure) => failure.error?.code === '57014')) {
+				try {
+					const rows = await runPlain();
+					remember('plain', 250, 60000);
+					return rows;
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
+			const plainFailure = failures.find((failure) => failure.mode === 'plain');
+			throw (plainFailure || failures[0] || error).error || error;
+		}
+	},
+
+	async orderedSearchWindow(options) {
+		const { sql, values } = orderedSearchSql(options, 'postgres', (params) => this._viewerPostExclusionSql(
+			'p', params, options.viewerId, { block: true, locked: true, scheduled: true, groupMember: true },
+		));
+		const { rows } = await this.pool.query(sql, values);
+		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
+		const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
+		return classifySearchWindow(rows, options, related);
+	},
+
+	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
+		const q = String(query || '').trim();
+		if (!q && !options.searchFilters) return { ids: [], has_more: false, next_cursor: null };
+		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
+		const decodedCursor = options?.cursorCreatedAt && options?.cursorId
+			? { createdAt: options.cursorCreatedAt, id: Number(options.cursorId) }
+			: (typeof options?.cursor === 'string' && options.cursor.trim() ? decodePostCursor(options.cursor.trim()) : null);
+		const normalizedOffset = decodedCursor ? 0 : Math.max(0, Number(offset) || 0);
+		const normalizedBeforeId = Number.isInteger(Number(beforeId)) && Number(beforeId) > 0
+			? Number(beforeId)
+			: null;
+
+		if (!options.searchFilters) {
+			// カーソル文字列側にだけ残る段（関連語の段）を取り戻す。
+			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
+				? decodePostCursor(options.cursor.trim())
+				: null;
+			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
+			try {
+				return await this._searchSimplePostIds(q, {
+					normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
+				});
+			} catch (error) {
+				throw asSearchBusy(error);
+			}
+		}
+
+		const buildAdvanced = (textForm) => {
+			const values = [];
+			const clauses = ['group_id IS NULL', ...(textForm === 'pattern'
+				? buildSearchCandidateClauses(options.searchFilters, '', values)
+				: buildPostSearchSql(options.searchFilters, { values, textForm }).clauses)];
+			if (decodedCursor) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				clauses.push(`id < $${values.length}`);
+			}
+			values.push(normalizedLimit + 1);
+			const limitIdx = values.length;
+			let offsetSql = '';
+			if (normalizedBeforeId == null && !decodedCursor && normalizedOffset > 0) {
+				values.push(normalizedOffset);
+				offsetSql = ` OFFSET $${values.length}`;
+			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) clauses.push(viewerClause);
+			return {
+				sql: `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				values,
+			};
+		};
+		const candidate = buildAdvanced('pattern');
+		const ordered = buildAdvanced('position');
+		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
+		let rows;
+		try {
+			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
+		} catch (error) {
+			throw asSearchBusy(error);
+		}
+
+		const hasMore = rows.length > normalizedLimit;
+		const slice = rows.slice(0, normalizedLimit);
+		const ids = slice.map((r) => Number(r.id));
+		const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+
+		return {
+			ids,
+			has_more: hasMore,
+			next_cursor: hasMore && lastRow
+				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
+				: null,
+		};
+	},
+
+	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
+	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
+	// 一致件数が多い語は索引の候補を全件確認するため、同じ条件の結果を
+	// 30秒だけ保持して繰り返しの検索で引き直さない。鍵に limit は入れず、
+	// 未キャッシュ時は経路の上限 100 件に番兵 1 件を足した深さで引き、
+	// 要求ごとの limit で切り直す。offset・beforeId・カーソル・段・
+	// 閲覧者は鍵に残す。
+	async _searchSimplePostIds(q, options) {
+		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
+		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId } = options;
+		const key = [
+			q, normalizedOffset, normalizedBeforeId ?? '',
+			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
+			cursorTier ?? '',
+			viewerId ?? '',
+		].join('\n');
+		const cached = this._simpleSearchCache.get(key);
+		if (cached && cached.expiresAt > Date.now()) {
+			return sliceSimpleSearchResult(cached.result, normalizedLimit);
+		}
+		const result = await this._searchSimplePostIdsUncached(q, {
+			...options,
+			normalizedLimit: 101,
+			requestedLimit: normalizedLimit,
+		});
+		if (this._simpleSearchCache.size >= 512) this._simpleSearchCache.clear();
+		this._simpleSearchCache.set(key, { result, expiresAt: Date.now() + 30000 });
+		return sliceSimpleSearchResult(result, normalizedLimit);
+	},
+
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, requestedLimit }) {
+		// normalizedLimit は常に canonical な深さ 101。要求された limit は
+		// requestedLimit に残し、プラン選択の深さ区分と競走の予算だけに使う。
+		// 取得する行数・切り捨ては canonical な深さで行う。
+		const planDepth = normalizedOffset + (requestedLimit ?? normalizedLimit);
+		const relations = await this._getTagRelations();
+		const relatedWords = findRelatedWords(relations, q);
+		const tiered = relatedWords.length > 0 || cursorTier != null;
+
+		if (!tiered) {
+			const values = [`%${escapeLikePattern(q)}%`];
+			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
+			const orderedClauses = ['group_id IS NULL', `(COALESCE(position(lower($1) in view_content_lower), 0) > 0 OR position(lower($1) in ${simpleOrderedTagColumn(q)}) > 0)`];
+			if (decodedCursor) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				clauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+				orderedClauses.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				clauses.push(`id < $${values.length}`);
+				orderedClauses.push(`id < $${values.length}`);
+			}
+			values.push(normalizedLimit + 1);
+			const limitIdx = values.length;
+			let offsetSql = '';
+			if (normalizedBeforeId == null && !decodedCursor && normalizedOffset > 0) {
+				values.push(normalizedOffset);
+				offsetSql = ` OFFSET $${values.length}`;
+			}
+			const orderedValues = [q, ...values.slice(1)];
+			// 候補確認プラン。候補条件と厳密条件の2つで通常プランと等価。
+			// 長い語は部分文字列、trigram を作れない語は文字間に 0 を挟んだ形で引く。
+			const substring = simpleSubstringCandidate(q);
+			const spacedPatterns = substring ? null : spacedSearchPatterns(q);
+			let candidate = null;
+			if (substring || spacedPatterns) {
+				const candidateValues = [];
+				const candidateClause = substring
+					? `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`
+					: spacedLikeClause('', spacedPatterns, candidateValues);
+				if (substring) candidateValues.push(`%${escapeLikePattern(substring)}%`);
+				candidateValues.push(q);
+				const queryIdx = candidateValues.length;
+				const candidateClauses = [
+					'group_id IS NULL',
+					candidateClause,
+					`(COALESCE(position(lower($${queryIdx}) in view_content_lower), 0) > 0 OR position(lower($${queryIdx}) in ${simpleOrderedTagColumn(q)}) > 0)`,
+				];
+				candidateValues.push(...values.slice(1));
+				if (decodedCursor) candidateClauses.push(`(created_at, id) < ($${queryIdx + 1}, $${queryIdx + 2})`);
+				else if (normalizedBeforeId != null) candidateClauses.push(`id < $${queryIdx + 1}`);
+				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
+				const candidateOffsetIdx = candidateValues.length;
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
+				candidate = {
+					mode: substring ? 'substring' : 'spaced',
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
+					values: candidateValues,
+				};
+			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) {
+				clauses.push(viewerClause);
+				orderedClauses.push(viewerClause);
+				orderedValues.push(...values.slice(values.length - 3));
+			}
+			const rows = await this._runSimpleSearchQuery(
+				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				values,
+				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				orderedValues,
+				candidate,
+				`simple\n${q}\n${searchDepthBucket(planDepth)}`,
+				planDepth,
+			);
+			return { rows: rows.map((r) => ({ id: Number(r.id), created_at: r.created_at })) };
+		}
+
+		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
+		// 前の段だけで必要件数が埋まれば後の段は引かずに済み、結果は変わらない。
+		const words = [q, ...relatedWords];
+		const baseValues = words.map((word) => `%${escapeLikePattern(word)}%`);
+		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
+		const orderedMatchFor = (i, wordIndex = i) => `(COALESCE(position(lower($${i}) in view_content_lower), 0) > 0 OR position(lower($${i}) in ${simpleOrderedTagColumn(words[wordIndex - 1])}) > 0)`;
+		const tierMatch = (tier, match) => {
+			if (tier === 0) return match(1);
+			return relatedWords.length > 0
+				? `((${relatedWords.map((_, i) => match(i + 2)).join(' OR ')}) AND NOT ${match(1)})`
+				: 'FALSE';
+		};
+		const want = normalizedLimit + 1;
+		// プラン選択の深さは要求された limit から決める。段ごとの取得は
+		// canonical な深さで行うため、段1の深さも段0と同じ要求値を使う。
+		const planWant = (requestedLimit ?? normalizedLimit) + 1;
+		const planNeed = decodedCursor || normalizedBeforeId != null
+			? planWant
+			: normalizedOffset + planWant;
+		const fetchTier = async (tier, need, applyCursorDate) => {
+			if (need <= 0) return [];
+			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
+			const wordCount = values.length;
+			const where = ['group_id IS NULL', tierMatch(tier, matchFor)];
+			const orderedWhere = ['group_id IS NULL', tierMatch(tier, orderedMatchFor)];
+			if (decodedCursor && applyCursorDate) {
+				values.push(decodedCursor.createdAt, decodedCursor.id);
+				where.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+				orderedWhere.push(`(created_at, id) < ($${values.length - 1}, $${values.length})`);
+			} else if (!decodedCursor && normalizedBeforeId != null) {
+				values.push(normalizedBeforeId);
+				where.push(`id < $${values.length}`);
+				orderedWhere.push(`id < $${values.length}`);
+			}
+			values.push(need);
+			const limitIdx = values.length;
+			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
+			// 候補確認プラン。段の語が全て対象の場合だけ候補条件を足す。
+			// 候補は段の語の部分文字列か、trigram を作れない語では文字間に 0 を
+			// 挟んだ形のいずれかで、厳密条件は段そのもの。
+			const tierWords = words.slice(0, wordCount);
+			const substrings = tierWords.map((word) => simpleSubstringCandidate(word));
+			const spacedPatterns = tierWords.map((word) => spacedSearchPatterns(word));
+			let candidate = null;
+			if (substrings.every(Boolean) || spacedPatterns.every(Boolean)) {
+				const useSpaced = !substrings.every(Boolean);
+				const candidateWords = tier === 0 ? [1] : relatedWords.map((_, i) => i + 2);
+				const candidateValues = [];
+				let candidateClause;
+				if (useSpaced) {
+					const parts = [];
+					tierWords.forEach((word, index) => {
+						const clause = spacedLikeClause('', spacedPatterns[index], candidateValues);
+						if (candidateWords.includes(index + 1)) parts.push(clause);
+					});
+					candidateClause = `(${parts.join(' OR ')})`;
+				} else {
+					candidateClause = `(${candidateWords.map((i) => matchFor(i)).join(' OR ')})`;
+					candidateValues.push(...substrings.map((substring) => `%${escapeLikePattern(substring)}%`));
+				}
+				const patternCount = candidateValues.length;
+				const exactMatchFor = (i) => orderedMatchFor(i + patternCount, i);
+				const candidateWhere = ['group_id IS NULL', candidateClause, tierMatch(tier, exactMatchFor)];
+				candidateValues.push(...tierWords, ...values.slice(wordCount));
+				if (decodedCursor && applyCursorDate) {
+					candidateWhere.push(`(created_at, id) < ($${patternCount + wordCount + 1}, $${patternCount + wordCount + 2})`);
+				} else if (!decodedCursor && normalizedBeforeId != null) {
+					candidateWhere.push(`id < $${patternCount + wordCount + 1}`);
+				}
+				const candidateLimitIdx = candidateValues.length;
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
+				candidate = {
+					mode: useSpaced ? 'spaced' : 'substring',
+					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
+					values: candidateValues,
+				};
+			}
+			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+			if (viewerClause) {
+				where.push(viewerClause);
+				orderedWhere.push(viewerClause);
+				orderedValues.push(...values.slice(values.length - 3));
+			}
+			const rows = await this._runSimpleSearchQuery(
+				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
+				values,
+				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
+				orderedValues,
+				candidate,
+				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,
+				planNeed,
+			);
+			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
+		};
+
+		let combined;
+		if (decodedCursor) {
+			const cursorT = cursorTier != null ? cursorTier : 0;
+			combined = [];
+			if (cursorT <= 0) {
+				combined = await fetchTier(0, want, cursorT === 0);
+				if (combined.length < want) {
+					combined = combined.concat(await fetchTier(1, want - combined.length, false));
+				}
+			} else if (cursorT === 1) {
+				combined = await fetchTier(1, want, true);
+			} else {
+				combined = [];
+			}
+		} else if (normalizedBeforeId != null) {
+			combined = await fetchTier(0, want, false);
+			if (combined.length < want) {
+				combined = combined.concat(await fetchTier(1, want - combined.length, false));
+			}
+		} else {
+			const need = normalizedOffset + want;
+			combined = await fetchTier(0, need, false);
+			if (combined.length < need) {
+				combined = combined.concat(await fetchTier(1, need - combined.length, false));
+			}
+			combined = combined.slice(normalizedOffset, normalizedOffset + want);
+		}
+		// canonical な深さで引いた行をそのまま返す。呼び出し側が
+		// 要求ごとの limit で切り直し、has_more・next_cursor・tiers を作る。
+		return { rows: combined };
+	},
+
+	async searchPosts(query, limit = 20) {
+		const result = await this.searchPostIds(query, limit, 0);
+		if (!result.ids.length) return [];
+		const { rows } = await this.pool.query(
+			`SELECT ${postRowColumns()} FROM posts WHERE id = ANY($1::int[])`,
+			[result.ids],
+		);
+		await this._applyPostBodyArchive(rows);
+		const map = new Map(rows.map((r) => [Number(r.id), normalizePostRow(r)]));
+		return result.ids.map((id) => map.get(id)).filter(Boolean);
+	},
+};
+
+module.exports = { methods, asSearchBusy, spacedSearchPatterns, spacedLikeClause, buildSearchCandidateClauses, searchDepthBucket };

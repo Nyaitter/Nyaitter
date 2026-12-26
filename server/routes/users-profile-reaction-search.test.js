@@ -15,6 +15,8 @@ const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
 
 async function fixture(t) {
 	const db = new InMemoryAdapter();
+	let nextUserId = 1;
+	t.mock.method(db, '_allocateUserId', () => nextUserId++);
 	const owner = await db.createUser({ name: 'Owner', settings: { show_like: true, show_star: true } });
 	const author = await db.createUser({ name: 'Author' });
 	const viewer = await db.createUser({ name: 'Viewer' });
@@ -158,7 +160,10 @@ test('PostgreSQL: search scope and text are selected before LIMIT; cursor handle
 		INSERT INTO posts SELECT n,2,NOW(),'noise','[]','noise','',NULL,NULL,FALSE,NULL FROM generate_series(20,2019) n;
 		INSERT INTO likes SELECT 9,id,NOW() FROM posts WHERE id>=20;
 		INSERT INTO likes VALUES (9,1,NULL),(9,2,NULL),(9,3,'2026-02-04'),(9,4,NOW()),(9,5,NOW()),(1,6,NOW()),(8,7,NOW());
-		INSERT INTO stars VALUES (9,7,NOW());`);
+		INSERT INTO stars VALUES (9,7,NOW());
+		ALTER TABLE posts
+			ADD COLUMN view_content_lower TEXT GENERATED ALWAYS AS (lower(view_content)) STORED,
+			ADD COLUMN tags_search_text_lower TEXT GENERATED ALWAYS AS (lower(tags_search_text)) STORED;`);
 	const db = new PostgresAdapter({ connectionString: pgURL }); db.pool = conn;
 	const opts = { viewerId: 1, query: '猫 moon', phase: 'direct', limit:1, profileReaction:{ ownerId: 9, section:'likes' } };
 	const a = await db.orderedSearchWindow(opts);

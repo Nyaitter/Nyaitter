@@ -58,6 +58,14 @@ test('OGP: 対象年齢が付いた投稿は本文も添付も OGP に出ない'
 	assert.ok(plainTags.includes('秘密の本文テキスト'), '対象年齢が無ければ従来どおり出る');
 });
 
+test('OGP: フロントエンド URL を script 要素内でエスケープする', () => {
+	const frontendUrl = 'https://example.com/</script>';
+	const html = generatePostHtml({ post: { id: 42 }, publicUrl: 'https://example.com', frontendUrl });
+	assert.equal((html.match(/<\/script>/g) || []).length, 1);
+	const encodedUrl = html.match(/var explicitFrontend = (.+);/)[1];
+	assert.equal(JSON.parse(encodedUrl), frontendUrl);
+});
+
 test('isCrawler: 通常のブラウザはクローラーではない', () => {
 	assert.equal(isCrawler('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.6422.66 Mobile Safari/537.36'), false);
 	assert.equal(isCrawler('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:126.0) Gecko/20100101 Firefox/126.0'), false);

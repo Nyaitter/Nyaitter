@@ -1,0 +1,106 @@
+'use strict';
+
+const methods = {
+	// 閲覧者に見えない投稿を ID 一覧の段階で落とす条件断片。
+	// JS 側の可視性判定が最終判断として残るため、ここでは JS が必ず落とす
+	// ものだけを落とす。alias は posts 行の別名。values へ値を追加し $n で参照する。
+	// flags: block, locked（相互フォロー・返信先著者・本人は残す。グループ投稿には適用しない）,
+	// scheduled, shadow（フォロー外のみ）, muted, groupMember, excludeViewerPosts
+	_viewerPostExclusionSql(alias, values, viewerId, flags = {}) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer <= 0) return '';
+		const hasFlag = flags.block || flags.locked || flags.scheduled || flags.shadow
+			|| flags.muted || flags.groupMember || flags.excludeViewerPosts;
+		if (!hasFlag) return '';
+		const a = alias ? `${alias}.` : '';
+		values.push(viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)]));
+		const v = values.length - 2;
+		const vj = values.length - 1;
+		const vs = values.length;
+		const parts = [];
+		if (flags.block) {
+			if (Array.isArray(flags.viewerBlockIds)) {
+				values.push([...flags.viewerBlockIds]);
+				const vb = values.length;
+				parts.push(`(${a}user_id = $${v} OR (NOT (${a}user_id = ANY($${vb}::int[]))
+					AND NOT EXISTS (
+						SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+						  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+					)))`);
+			} else {
+				parts.push(`(${a}user_id = $${v} OR (NOT EXISTS (
+					SELECT 1 FROM users viewer_user WHERE viewer_user.id = $${v}
+					  AND (viewer_user."block" @> jsonb_build_array(${a}user_id)
+						OR viewer_user."block" @> jsonb_build_array(${a}user_id::text))
+				) AND NOT EXISTS (
+					SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+					  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+				)))`);
+			}
+		}
+		if (flags.locked) {
+			parts.push(`(${a}group_id IS NOT NULL OR ${a}user_id = $${v}
+				OR NOT (COALESCE(${a}lock, false) OR EXISTS (
+					SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
+					  AND COALESCE((author_user.settings ->> 'lock')::boolean, false)
+				))
+				OR (EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = $${v} AND f1.following_id = ${a}user_id)
+					AND EXISTS (SELECT 1 FROM follows f2 WHERE f2.follower_id = ${a}user_id AND f2.following_id = $${v}))
+				OR EXISTS (SELECT 1 FROM posts parent_post WHERE parent_post.id = ${a}reply_to AND parent_post.user_id = $${v}))`);
+		}
+		if (flags.scheduled) {
+			parts.push(`(${a}scheduled_at IS NULL OR ${a}user_id = $${v})`);
+		}
+		if (flags.shadow) {
+			parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
+				SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id AND COALESCE(author_user.shadow, false)
+			) OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $${v} AND f.following_id = ${a}user_id))`);
+		}
+		if (flags.muted) {
+			if (Array.isArray(flags.viewerMuteIds)) {
+				values.push([...flags.viewerMuteIds]);
+				const vm = values.length;
+				parts.push(`(${a}user_id = $${v} OR NOT (${a}user_id = ANY($${vm}::int[])))`);
+			} else {
+				parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
+					SELECT 1 FROM user_mutes m WHERE m.user_id = $${v} AND m.muted_user_id = ${a}user_id
+				))`);
+			}
+		}
+		if (flags.groupMember) {
+			parts.push(`(${a}group_id IS NULL OR EXISTS (
+				SELECT 1 FROM group_memberships gm WHERE gm.group_id = ${a}group_id AND gm.user_id = $${v} AND gm.status = 'active'
+			))`);
+		}
+		if (flags.excludeViewerPosts) {
+			parts.push(`${a}user_id <> $${v}`);
+		}
+		return parts.join(' AND ');
+	},
+
+	// 閲覧者に見せないリポスターを一覧の段階で落とす条件断片。
+	// alias は users 行の別名。経路のリポスター判定（ブロック・鍵・検索除外）と同じ。
+	_viewerUserExclusionSql(alias, values, viewerId) {
+		const viewer = Number(viewerId);
+		if (!Number.isInteger(viewer) || viewer <= 0) return '';
+		const a = alias ? `${alias}.` : '';
+		values.push(viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)]));
+		const v = values.length - 2;
+		const vj = values.length - 1;
+		const vs = values.length;
+		return `(${a}id = $${v} OR (NOT EXISTS (
+				SELECT 1 FROM users viewer_user WHERE viewer_user.id = $${v}
+				  AND (viewer_user."block" @> jsonb_build_array(${a}id)
+				    OR viewer_user."block" @> jsonb_build_array(${a}id::text))
+			) AND NOT EXISTS (
+				SELECT 1 FROM users author_user WHERE author_user.id = ${a}id
+				  AND (author_user."block" @> $${vj}::jsonb OR author_user."block" @> $${vs}::jsonb)
+			) AND NOT (COALESCE((${a}settings ->> 'lock')::boolean, false)
+				AND NOT (EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = $${v} AND f1.following_id = ${a}id)
+					AND EXISTS (SELECT 1 FROM follows f2 WHERE f2.follower_id = ${a}id AND f2.following_id = $${v})))
+			AND NOT (COALESCE(${a}shadow, false)
+				AND NOT EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $${v} AND f.following_id = ${a}id))))`;
+	},
+};
+
+module.exports = { methods };

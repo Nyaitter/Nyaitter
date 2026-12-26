@@ -595,7 +595,7 @@ function generatePostHtml({ post, author, publicUrl, oembedBaseUrl = publicUrl, 
     <script>
         (function() {
             var postId = ${JSON.stringify(postId)};
-            var explicitFrontend = ${JSON.stringify(frontendUrl || '')};
+            var explicitFrontend = ${JSON.stringify(frontendUrl || '').replace(/</g, '\\u003c')};
             var targetUrl = '';
             if (explicitFrontend) {
                 targetUrl = explicitFrontend.replace(/\\/+$/, '') + '/#post/' + postId;

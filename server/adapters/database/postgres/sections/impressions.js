@@ -1,0 +1,161 @@
+'use strict';
+
+const RoaringBitmap = require('../../../../utils/roaringBitmap');
+
+const RECENT_VIEWS_MAX = 1000;
+
+const methods = {
+	async recordImpressions(userId, postIds, kind) {
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!['view', 'reaction', 'detail'].includes(kind)
+			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
+		const recorded = await this._withTransaction(async (client) => {
+			// 存在する投稿とそのスケッチ行を一度に取り、行ロックも
+			// ID 順にそろえて取る。存在しない投稿にはスケッチ行を作らない。
+			// 件数の更新とスケッチの upsert も unnest で各1文にまとめる。
+			const sortedIds = [...ids].sort((a, b) => a - b);
+			const { rows: existingRows } = await client.query(
+				`SELECT p.id, s.view_bitmap, s.reaction_bitmap, s.detail_bitmap
+				 FROM unnest($1::int[]) WITH ORDINALITY AS wanted(id, ord)
+				 JOIN posts p ON p.id = wanted.id
+				 LEFT JOIN post_impression_sketches s ON s.post_id = p.id
+				 ORDER BY wanted.id
+				 FOR UPDATE OF p`,
+				[sortedIds],
+			);
+			if (existingRows.length === 0) return [];
+			const postIdsOut = [];
+			const viewCounts = [];
+			const reactionCounts = [];
+			const detailCounts = [];
+			const sketchIds = [];
+			const viewBitmaps = [];
+			const reactionBitmaps = [];
+			const detailBitmaps = [];
+			for (const row of existingRows) {
+				const postId = Number(row.id);
+				const view = row.view_bitmap
+					? RoaringBitmap.deserialize(row.view_bitmap)
+					: new RoaringBitmap();
+				const reaction = row.reaction_bitmap
+					? RoaringBitmap.deserialize(row.reaction_bitmap)
+					: new RoaringBitmap();
+				const detail = row.detail_bitmap
+					? RoaringBitmap.deserialize(row.detail_bitmap)
+					: new RoaringBitmap();
+				const bitmapByKind = { view, reaction, detail };
+				bitmapByKind[kind].add(viewerId);
+				postIdsOut.push(postId);
+				viewCounts.push(view.cardinality());
+				reactionCounts.push(reaction.cardinality());
+				detailCounts.push(detail.cardinality());
+				sketchIds.push(postId);
+				viewBitmaps.push(view.serialize());
+				reactionBitmaps.push(reaction.serialize());
+				detailBitmaps.push(detail.serialize());
+			}
+			await client.query(
+				`UPDATE posts p
+				 SET impression_view_count = d.view_count,
+				     impression_reaction_count = d.reaction_count,
+				     impression_detail_count = d.detail_count
+				 FROM unnest($1::int[], $2::int[], $3::int[], $4::int[])
+				   AS d(id, view_count, reaction_count, detail_count)
+				 WHERE p.id = d.id`,
+				[postIdsOut, viewCounts, reactionCounts, detailCounts],
+			);
+			await client.query(
+				`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
+				 SELECT * FROM unnest($1::int[], $2::bytea[], $3::bytea[], $4::bytea[])
+				 ON CONFLICT (post_id) DO UPDATE
+				 SET view_bitmap = EXCLUDED.view_bitmap,
+				     reaction_bitmap = EXCLUDED.reaction_bitmap,
+				     detail_bitmap = EXCLUDED.detail_bitmap`,
+				[sketchIds, viewBitmaps, reactionBitmaps, detailBitmaps],
+			);
+			// 返す順序は従来どおり呼び出し側の入力順にする。
+			const existing = new Set(postIdsOut);
+			return ids.filter((id) => existing.has(id));
+		});
+		for (const id of recorded) {
+			this._getPostMetricsCache()?.delete(id);
+			this._getPostCache()?.delete(id);
+		}
+		return recorded;
+	},
+
+	async getViewedPostIds(userId, postIds) {
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return new Set();
+		const { rows } = await this.pool.query(
+			'SELECT post_id FROM user_recent_views WHERE user_id = $1 AND post_id = ANY($2::int[])',
+			[viewerId, ids],
+		);
+		return new Set((rows || []).map((row) => Number(row.post_id)));
+	},
+
+	async recordRecentViews(userId, postIds) {
+		const viewerId = Number(userId);
+		const ids = [...new Set((postIds || []).map(Number)
+			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (!Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
+		await this.pool.query(
+			`WITH upserted AS (
+				INSERT INTO user_recent_views (user_id, post_id, viewed_at)
+				SELECT $1, unnest($2::int[]), NOW()
+				ON CONFLICT (user_id, post_id) DO UPDATE SET viewed_at = EXCLUDED.viewed_at
+				RETURNING post_id
+			)
+			DELETE FROM user_recent_views
+			WHERE user_id = $1
+			  AND post_id NOT IN (
+				SELECT post_id FROM user_recent_views
+				WHERE user_id = $1
+				ORDER BY viewed_at DESC, post_id DESC
+				LIMIT $3
+			)`,
+			[viewerId, ids, RECENT_VIEWS_MAX],
+		);
+		return ids;
+	},
+
+	async addRawImpressions(postIds, counts = null) {
+		const seen = new Set();
+		const ids = [];
+		const deltas = [];
+		(postIds || []).forEach((postId, index) => {
+			const id = Number(postId);
+			if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) return;
+			seen.add(id);
+			ids.push(id);
+			const delta = counts ? Math.trunc(Number(counts[index])) : 1;
+			deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
+		});
+		if (ids.length === 0) return;
+		await this.pool.query(
+			`UPDATE posts p SET impression_raw_count = impression_raw_count + d.delta
+			 FROM unnest($1::int[], $2::int[]) AS d(id, delta)
+			 WHERE p.id = d.id`,
+			[ids, deltas],
+		);
+	},
+
+	async getImpressionCounts(postId) {
+		const { rows } = await this.pool.query(
+			'SELECT impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count FROM posts WHERE id = $1',
+			[Number(postId)],
+		);
+		return {
+			view: Math.max(0, Number(rows[0]?.impression_view_count) || 0),
+			reaction: Math.max(0, Number(rows[0]?.impression_reaction_count) || 0),
+			detail: Math.max(0, Number(rows[0]?.impression_detail_count) || 0),
+			raw: Math.max(0, Number(rows[0]?.impression_raw_count) || 0),
+		};
+	},
+};
+
+module.exports = { methods };
