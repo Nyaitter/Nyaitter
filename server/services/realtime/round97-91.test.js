@@ -165,7 +165,7 @@ test('ローダは軽量プロファイルがあれば使い、無ければ全�
   assert.deepEqual([...fullEntry.blockedAuthorIds], [...lightEntry.blockedAuthorIds]);
 });
 
-test('D1 は基底の既定で軽量プロファイルを全量から組み立てる', async () => {
+test('D1 は専用の軽量プロファイルAPIから4系統を組み立てる', async () => {
   const adapter = new D1Adapter({});
   const fullProfile = {
     affinities: [{ keyword: 'neko', score: 5 }],
@@ -187,7 +187,7 @@ test('D1 は基底の既定で軽量プロファイルを全量から組み立�
     genreAffinities: [{ genre: 'tech', score: 4 }],
     blockedAuthors: [9],
   });
-  assert.deepEqual(readPaths, ['/users/1/recommendation-profile']);
+  assert.deepEqual(readPaths, ['/users/1/foryou-relevance-profile']);
 });
 
 test('foryou 合図は軽量プロファイルだけのアダプターでも届く', async () => {

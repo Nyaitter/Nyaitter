@@ -65,8 +65,8 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 282);
-  assert.equal(allowed.size, 156);
+  assert.equal(registered.size, 284);
+  assert.equal(allowed.size, 158);
   assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 20, personalRanking: 1, moderation: 24, media: 7, externalFetch: 1, registry: 2 });
 });
 
@@ -97,7 +97,7 @@ test('unique operations define all placeholders, no unknown types or duplicate f
 test('read operations do not send messages, create views or mark receipts', () => {
   assert.deepEqual(operations.filter(op => op.access === 'read' && op.method !== 'GET').map(op => op.id).sort(),
     ['hub_emoji_lookup', 'notes_bulk', 'posts_hydrate', 'posts_metrics', 'users_presence']);
-  assert.equal(operations.filter(op => op.access === 'read').length, 87);
+  assert.equal(operations.filter(op => op.access === 'read').length, 89);
   assert.equal(operations.filter(op => op.access === 'write').length, 50);
   assert.equal(operations.filter(op => op.access === 'destructive').length, 20);
   assert.ok(operations.filter(op => op.method === 'DELETE').every(op => op.access === 'destructive'));

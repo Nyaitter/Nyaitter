@@ -3290,12 +3290,12 @@ class D1Adapter extends DatabaseAdapter {
 			affinities: Array.isArray(res?.affinities) ? res.affinities.map((row) => ({
 				keyword: row.keyword,
 				score: Number(row.score) || 0,
-				updated_at: row.updated_at,
+				...(row.updated_at !== undefined ? { updated_at: row.updated_at } : {}),
 			})) : [],
 			genreAffinities: Array.isArray(res?.genreAffinities) ? res.genreAffinities.map((row) => ({
 				genre: row.genre,
 				score: Number(row.score) || 0,
-				updated_at: row.updated_at,
+				...(row.updated_at !== undefined ? { updated_at: row.updated_at } : {}),
 			})) : [],
 			blockedAuthors: Array.isArray(res?.blockedAuthors) ? res.blockedAuthors.map(Number).filter((bid) => Number.isSafeInteger(bid) && bid > 0) : [],
 		};

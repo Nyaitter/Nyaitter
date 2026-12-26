@@ -8,6 +8,8 @@ const { requiredScopesFor } = require('../middleware/appScopeGuard');
 const definitions = [
   ['users_me', 'GET', '/auth/me', 'required', 'read', '認証したアカウントのプロフィールを確認'],
   ['users_status', 'GET', '/users/me/status', 'required', 'read', '自分の利用状態'],
+  ['users_reputation_summary', 'GET', '/users/me/reputation/summary', 'required', 'read', '自分の信頼とリスクの内訳'],
+  ['users_reputation_factors', 'GET', '/users/me/reputation/factors', 'required', 'read', '自分の信頼とリスクに影響している要素', 'axis category limit:integer cursor'],
   ['users_mutes', 'GET', '/users/me/mutes', 'required', 'read', 'ミュート中ユーザーの一覧取得'],
   ['users_blocks', 'GET', '/users/me/blocks', 'required', 'read', 'ブロック中ユーザーの一覧取得'],
   ['users_search', 'GET', '/users/search', 'optional', 'read', 'ユーザー検索', '!q limit:integer cursor offset:integer'],
@@ -33,9 +35,9 @@ const definitions = [
   ['users_update', 'PUT', '/users/me', 'required', 'write', '自分のプロフィールと設定を編集（ログイン設定は対象外）', 'name bio header_image icon_data handle_id settings:object'],
 
   ['stages_list', 'GET', '/calls/stages', 'optional', 'read', '参加可能なステージを検索', 'query offset:integer'],
-  ['stages_create', 'POST', '/calls/stages', 'required', 'write', 'ステージを開始、または scheduled_at で予約する', '!name description scheduled_at visibility group_id invite_ids:array speaker_ids:array allow_guest_join:boolean'],
+  ['stages_create', 'POST', '/calls/stages', 'optional', 'write', 'ステージを開始、または scheduled_at で予約する', '!name description scheduled_at visibility group_id invite_ids:array speaker_ids:array allow_guest_join:boolean'],
   ['stages_get', 'GET', '/calls/stages/:id', 'optional', 'read', 'ステージの情報・参加者を確認（音声接続なし）'],
-  ['stages_update', 'PATCH', '/calls/stages/:id', 'required', 'destructive', 'ステージを開始・終了、またはスピーカーや招待対象を更新', 'status speaker_ids:array invite_ids:array allow_guest_join:boolean'],
+  ['stages_update', 'PATCH', '/calls/stages/:id', 'optional', 'destructive', 'ステージを開始・終了、またはスピーカーや招待対象を更新', 'status speaker_ids:array invite_ids:array allow_guest_join:boolean'],
 
   ['calls_dm', 'GET', '/calls/dm/:id', 'required', 'read', 'DM通話の参加者と通話状態を確認（音声接続なし）'],
 
