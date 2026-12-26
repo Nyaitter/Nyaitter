@@ -94,3 +94,19 @@
 
 ## ブロック / オーナー判断待ち (Blocked)
 - なし
+
+## 2026-12-27 03:38〜04:07 JST（Client起動不能の根治・共有リンクOGP修正・DM不在着信未読修正・本番確認）
+
+- [x] **Client 起動不能の根治とローカルNAP CDN起動E2Eテスト追加** (`Nyaitter/Client` [89ba19d](https://github.com/Nyaitter/Client/commit/89ba19d), `nyantorusabu/Client` [7869391](https://github.com/nyantorusabu/Client/commit/7869391))
+  - 原因: `bootstrap.js` 464行目に旧関数名 `memberUrl('nyaitter/nyarkdown', 'dist/index.js')` の書き換え漏れがあり、`startApp()` 内で `ReferenceError` が発生し `.catch()` で接続エラー画面へ落ちていた
+  - 修正: `vendorUrl('nyarkdown', 'dist/index.js')` へ修正し、`.catch()` で `console.error('[bootstrap]', error)` を出力
+  - テスト: `tests/cdn-startup-browser.test.mjs` を追加し、ローカル `NAP/cdn/server.js` 経由で Chromium から起動して SW 制御・`NyaitterClientInstance` 初期化・エラー画面非表示を検証
+  - ライブ確認 (03:47:53 JST): `https://nyaitter.jp/` が新バージョン (`dcba216cc7ca...`) で正常起動
+- [x] **共有リンク (`link.nyaitter.jp`) のクローラーOGP配信修正** (`Nyaitter/Nyaitter` [57ea846](https://github.com/Nyaitter/Nyaitter/commit/57ea846) → `main` [48a44f1](https://github.com/Nyaitter/Nyaitter/commit/48a44f1))
+  - 原因: `GUEST_BROWSING_DISABLED=true` 環境で `redirectRestrictedShare` がクローラーを除外せず 302 リダイレクトしていたこと、および OGP 配信ミドルウェアが `if (hasStaticPage)` の内側にあり `page/` 不在の本番で未登録だったこと
+  - 修正: `renderShareOgp` を `hasStaticPage` の外かつ `redirectRestrictedShare` より前に配置し、投稿・グループ・ステージ・ユーザーの共有リンクでクローラーへ 200 OGP HTML（非公開・不在時は 404、302 なし）を返すよう修正。4種のクローラーUA＋ブラウザUAの回帰テストを追加
+- [x] **DM 通話開始・不在着信 (`type: 'system'`) メッセージの未読が消えない問題を修正** (`Nyaitter/Nyaitter` [f3f7853](https://github.com/Nyaitter/Nyaitter/commit/f3f7853) → `main` [48a44f1](https://github.com/Nyaitter/Nyaitter/commit/48a44f1), `Nyaitter/Client` [a9d03c5](https://github.com/Nyaitter/Client/commit/a9d03c5), `nyantorusabu/Client` [2dad999](https://github.com/nyantorusabu/Client/commit/2dad999))
+  - 原因: Client の `threadView.js` が既読送信対象から `type === 'system'` を除外しており、Server 側の `POST /dm/:dmId/read` もリアクション用の target 検証を流用して `type === 'system'` を 404 で弾いていた
+  - 修正: Server に `getGroupDmReadTarget` (`allowSystem: true`) を追加（リアクションは引き続き system 拒否）、Client の `latestReadKey()` に system メッセージを含めて回帰テストを追加
+  - テスト: Server 全1599件中1570件通過・0件失敗 / Client 全82件中79件通過・0件失敗
+  - ライブ確認 (03:57:33 JST): `https://nyaitter.jp/` が新バージョン (`208d591e...`) で正常起動、`link.nyaitter.jp` の4種クローラーOGP配信を確認
