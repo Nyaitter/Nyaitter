@@ -203,3 +203,41 @@ test('候補76: 10分の猶予中のホスト再参加は role host のまま', 
   assert.equal(joinedRole(rejoinSocket), 'host');
   assert.equal((await stageSettings(db, stageId)).host_absent_since, null);
 });
+
+test('挙手の宛先、リアクションの権限、音声接続のリセットを制御する', async (t) => {
+  const { db, svc, owner, speaker, audience, stageId } = await setup();
+  t.after(() => svc.dispose());
+  const settings = await stageSettings(db, stageId);
+  await db.updateSpace(stageId, { stage_settings: JSON.stringify({ ...settings, speaker_ids: [speaker.id] }) });
+  const hostSocket = fakeSocket(), speakerSocket = fakeSocket(), audienceSocket = fakeSocket();
+  await join(svc, hostSocket, owner.id, stageId);
+  await join(svc, speakerSocket, speaker.id, stageId);
+  await join(svc, audienceSocket, audience.id, stageId);
+  const act = (socket, user, type, fields) => svc.handle(socket, user.id, { type, kind: 'stage', id: stageId, ...fields });
+  await act(audienceSocket, audience, 'call:hand', { raised: true });
+  await act(audienceSocket, audience, 'call:hand', { raised: true });
+  assert.deepEqual(sentOfType(hostSocket, 'call:hand').map(event => [event.user_id, event.raised]), [[audience.id, true]]);
+  assert.equal(sentOfType(audienceSocket, 'call:hand').length, 1);
+  assert.equal(sentOfType(speakerSocket, 'call:hand').length, 0);
+  await act(speakerSocket, speaker, 'call:hand', { raised: true });
+  assert.equal(sentOfType(speakerSocket, 'call:error').length, 1);
+  await act(audienceSocket, audience, 'call:hand', { raised: false });
+  assert.equal(sentOfType(hostSocket, 'call:hand').at(-1).raised, false);
+
+  await act(audienceSocket, audience, 'call:reaction', { emoji: '👏' });
+  await act(audienceSocket, audience, 'call:reaction', { emoji: '😂' });
+  assert.deepEqual(sentOfType(speakerSocket, 'call:reaction').map(event => event.emoji), ['👏']);
+  await act(audienceSocket, audience, 'call:moderate', { target: speaker.id, action: 'chat' });
+  assert.equal(sentOfType(audienceSocket, 'call:error').length, 1);
+  await act(hostSocket, owner, 'call:moderate', { target: audience.id, action: 'chat' });
+  await act(audienceSocket, audience, 'call:reaction', { emoji: '🎉' });
+  assert.equal(sentOfType(audienceSocket, 'call:error').length, 2);
+  assert.equal(sentOfType(speakerSocket, 'call:reaction').length, 1);
+
+  await act(audienceSocket, audience, 'call:signal', { to: speaker.id, data: { reset: true } });
+  assert.equal(sentOfType(audienceSocket, 'call:error').length, 3);
+  assert.equal(sentOfType(speakerSocket, 'call:signal').length, 0);
+  await act(audienceSocket, audience, 'call:signal', { to: owner.id, data: { reset: true } });
+  await act(audienceSocket, audience, 'call:signal', { to: owner.id, data: { reset: true } });
+  assert.deepEqual(sentOfType(hostSocket, 'call:signal'), [{ type: 'call:signal', room: `stage:${stageId}`, from: audience.id, data: { reset: true } }]);
+});

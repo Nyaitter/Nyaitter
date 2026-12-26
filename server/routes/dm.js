@@ -18,6 +18,7 @@ const { isOwnedAttachmentKey, normalizeContentType } = require('../adapters/stor
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
 const { isDmKeyProved, dmKeyProofSubject: principalDmKeyProofSubject, hasDmKeyAccess } = require('../utils/dmKeyProof');
 const { deliverDmEvent } = require('../utils/dmDelivery');
+const { normalizeDmReaction } = require('../utils/dmReactions');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 
 const router = api.createRouter({
@@ -40,6 +41,7 @@ const runDmKeyProveSerialized = createKeyedLock();
 // 鍵素材の保存は、再認証の期限確認から消費までをユーザー単位で直列化する。
 // 直列化しないと、1回の再認証で並行リセットが複数通る。
 const runDmKeyMaterialSerialized = createKeyedLock();
+const runDmReactionSerialized = createKeyedLock();
 
 function getDbAdapter(req) {
 	const { dbAdapter, storageAdapter } = req.app.locals;
@@ -227,7 +229,7 @@ function canonicalDmValue(value) {
 	return value;
 }
 
-async function publishDmMessage(req, userIds, dmId, message, sender = null, acceptedIds = null) {
+async function publishDmMessage(req, userIds, dmId, message, sender = null, acceptedIds = null, requestId = null) {
 	const realtime = req.app.locals.realtime;
 	if (!realtime) return;
 
@@ -262,12 +264,16 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null, acce
 	const deliverableIds = [...new Set((userIds || []).map(Number))]
 		.filter((userId) => Number.isInteger(userId) && userId >= 0 && acceptedSet.has(userId) && !blockedUserIds.has(userId) && !muterIds.has(userId));
 	try {
-		await deliverDmEvent(db, realtime, deliverableIds, {
+		const event = {
 			type: 'dm_message',
 			dm_id: String(dmId),
 			message,
 			...(sender ? { sender } : {}),
-		}, message);
+		};
+		if (requestId && deliverableIds.includes(senderId)) {
+			await deliverDmEvent(db, realtime, [senderId], { ...event, message: { ...message, request_id: requestId } }, message);
+		}
+		await deliverDmEvent(db, realtime, requestId ? deliverableIds.filter(id => id !== senderId) : deliverableIds, event, message);
 	} catch (error) {
 		console.warn('[dm] message realtime delivery failed:', error.message);
 	}
@@ -287,6 +293,53 @@ async function publishDmMessage(req, userIds, dmId, message, sender = null, acce
 			void pushService.sendDmMessageToUser(userId, { dmId, sender, message })
 				.catch((error) => console.warn('[dm] message push delivery failed:', error.message));
 		}
+	}
+}
+
+function dmReactionUserIds(messages) {
+	return [...new Set(messages.flatMap(message => (message?.reactions || []).flatMap(entry => entry.users)))];
+}
+
+async function hiddenDmUsers(db, viewerId, ids) {
+	const [blocked, muted] = await Promise.all([
+		getBlockedDmMemberIds(db, viewerId, ids), findMutedTargetIds(db, viewerId, ids),
+	]);
+	return new Set([...blocked, ...muted]);
+}
+
+async function hiddenDmReactionUsers(db, viewerId, messages, audience) {
+	const ids = dmReactionUserIds(messages);
+	if (ids.length === 0) return new Set();
+	const member = new Set(audience.map(Number));
+	const hidden = await hiddenDmUsers(db, viewerId, ids.filter(id => member.has(id)));
+	for (const id of ids) if (!member.has(id)) hidden.add(id);
+	return hidden;
+}
+
+function visibleDmReactions(message, hidden) {
+	return (message?.reactions || []).map(({ emoji, users }) => ({ emoji, users: users.filter(id => !hidden.has(id)) }))
+		.filter(entry => entry.users.length > 0);
+}
+
+async function publishDmMessageMutation(req, dmId, actorId, audience, event, message = null) {
+	const realtime = req.app.locals.realtime;
+	if (!realtime) return;
+	const db = getDbAdapter(req);
+	const senderId = Number(message?.userid ?? actorId);
+	const reactionUsers = dmReactionUserIds([message]);
+	const currentAudience = new Set(audience);
+	const hiddenCandidates = [actorId, senderId, ...reactionUsers.filter(id => currentAudience.has(id))];
+	for (let offset = 0; offset < audience.length; offset += 8) {
+		await Promise.all(audience.slice(offset, offset + 8).map(async viewerId => {
+			const hidden = await hiddenDmUsers(db, viewerId, hiddenCandidates);
+			if (hidden.has(actorId) || hidden.has(senderId)) return;
+			for (const id of reactionUsers) if (!currentAudience.has(id)) hidden.add(id);
+			const reactions = visibleDmReactions(message, hidden);
+			const edited = event.type === 'dm_message_edited';
+			const update = edited ? { message: { ...message, ...(message?.reactions ? { reactions } : {}) } }
+				: event.type === 'dm_message_reaction' ? { reactions } : {};
+			await deliverDmEvent(db, realtime, [viewerId], { ...event, ...update, dm_id: String(dmId) }, edited ? message : null);
+		}));
 	}
 }
 
@@ -935,6 +988,9 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 	}
 	const totalRawCount = rawMessages.length;
 	const rawMessageIds = new Set(rawMessages.map((message) => message?.id));
+	const acceptedList = getAcceptedDmMemberIds(dm);
+	const isPending = !acceptedList.includes(Number(userId));
+	const hiddenReactions = includePosts && !isPending ? await hiddenDmReactionUsers(db, userId, rawMessages, acceptedList) : new Set();
 
 	const messages = rawMessages
 		.map((message, index) => ({ message, index }))
@@ -943,6 +999,7 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 			const { time, createdAt, ...rest } = message || {};
 			const serialized = {
 				...rest,
+				...(message?.reactions ? { reactions: visibleDmReactions(message, hiddenReactions) } : {}),
 				created_at: message?.created_at || createdAt || time || null,
 				read_count: computeSerializedReadCount(dm, message || {}, index, totalRawCount),
 			};
@@ -968,8 +1025,6 @@ async function serializeGroupDm(db, dm, userId, { includePosts = true, usersById
 	const unreadCount = Number(
 		dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0,
 	);
-	const acceptedList = getAcceptedDmMemberIds(dm);
-	const isPending = !acceptedList.includes(Number(userId));
 	// 一覧取得では dm.post が最新1件のみの正規化済み DM が返るため、
 	// 会話全体の件数は dm.message_count を優先し、無ければ従来どおり件数でフォールバックする。
 	// (InMemory / D1 アダプタは message_count を返さない可能性がある)
@@ -1186,10 +1241,14 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 		for (const id of found || []) existingIds.add(id);
 	}
 
+	const acceptedList = getAcceptedDmMemberIds(meta);
+	const isPending = !acceptedList.includes(Number(userId));
+	const hiddenReactions = isPending ? new Set() : await hiddenDmReactionUsers(db, userId, windowed.map(({ message }) => message), acceptedList);
 	const messages = windowed.map(({ message, rawIndex }) => {
 		const { time, createdAt, ...rest } = message || {};
 		const serialized = {
 			...rest,
+			...(message?.reactions ? { reactions: visibleDmReactions(message, hiddenReactions) } : {}),
 			created_at: message?.created_at || createdAt || time || null,
 			read_count: computeSerializedReadCount(meta, message || {}, rawIndex, totalRawCount),
 		};
@@ -1202,8 +1261,6 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	const unreadCount = Number(
 		meta.unread?.[userId] ?? meta.unread?.[String(userId)] ?? meta.unread_count ?? 0,
 	);
-	const acceptedList = getAcceptedDmMemberIds(meta);
-	const isPending = !acceptedList.includes(Number(userId));
 	const rawMessageCount = Number(meta.message_count);
 	const messageCount = blocked.size > 0
 		? visibleTotal
@@ -2307,6 +2364,55 @@ router.delete({
 	}
 });
 
+function changeDmReaction(add) {
+	return async (req, res) => {
+		const db = getDbAdapter(req);
+		const { dmId, messageId } = req.params;
+		const userId = Number(req.user.id);
+		const reaction = normalizeDmReaction(req.body?.reaction);
+		if (!reaction) return res.status(400).json({ error: 'リアクションには絵文字を指定してください' });
+		try {
+			return await runDmReactionSerialized(JSON.stringify([dmId, messageId]), async () => {
+				const target = await db.getGroupDmReactionTarget(dmId, messageId, userId);
+				if (!target) return res.status(404).json({ error: 'Message not found' });
+				const senderId = Number(target.message.userid);
+				const [blocked, muted] = await Promise.all([
+					getBlockedDmMemberIds(db, userId, [...target.member, senderId]), findMutedTargetIds(db, userId, [senderId]),
+				]);
+				if (blocked.has(senderId) || muted.has(senderId)) return res.status(404).json({ error: 'Message not found' });
+				if (add && blocked.size) return res.status(403).json({ error: 'ブロック関係のあるメンバーがいます' });
+				const { member, audience } = target;
+				const result = await db.setGroupDmReaction(dmId, messageId, userId, reaction, add, { senderId, member, audience });
+				if (result.error === 'not_found') return res.status(404).json({ error: 'Message not found' });
+				if (result.error === 'conflict') return res.status(409).json({ error: 'DM changed; reload and retry' });
+				if (result.error === 'limit') return res.status(400).json({ error: 'リアクションの種類が上限に達しました' });
+				if (!result.message) throw new Error('Missing updated DM message');
+				const version = result.message.reaction_version || 0;
+				if (result.changed) {
+					try {
+						await publishDmMessageMutation(req, dmId, userId, result.audience, {
+							type: 'dm_message_reaction', message_id: String(messageId), reaction_version: version,
+						}, result.message);
+					} catch (error) {
+						console.warn('[dm] reaction realtime delivery failed:', error.message);
+					}
+				}
+				const hidden = await hiddenDmReactionUsers(db, userId, [result.message], result.audience);
+				return res.json({ reactions: visibleDmReactions(result.message, hidden), reaction_version: version });
+			});
+		} catch (error) {
+			if (error.code === 'KEYED_LOCK_BUSY') return res.status(503).json({ error: error.message });
+			console.error('[dm] reaction error:', error);
+			return res.status(500).json({ error: 'リアクションを更新できませんでした' });
+		}
+	};
+}
+
+router.post({ path: '/:dmId/messages/:messageId/reactions', summary: 'DMメッセージへのリアクションを追加', auth: 'required' },
+	requireAuth, requireDmKeyProof, dmSendLimiter, dmNoStore, changeDmReaction(true));
+router.delete({ path: '/:dmId/messages/:messageId/reactions', summary: 'DMメッセージへのリアクションを削除', auth: 'required' },
+	requireAuth, requireDmKeyProof, dmSendLimiter, dmNoStore, changeDmReaction(false));
+
 router.delete({
 	path: '/:dmId/messages/:messageId',
 	summary: 'DMメッセージの削除',
@@ -2316,6 +2422,13 @@ router.delete({
 	const { dmId, messageId } = req.params;
 	const userId = Number(req.user.id);
 	try {
+		const publishDeletion = async (audience) => {
+			try {
+				await publishDmMessageMutation(req, dmId, userId, audience, { type: 'dm_message_deleted', message_id: String(messageId) });
+			} catch (error) {
+				console.warn('[dm] delete realtime delivery failed:', error.message);
+			}
+		};
 		// 対象メッセージが無い場合は全履歴を読まずに返す。
 		const meta = await getDmMeta(db, dmId);
 		if (!meta) return res.status(404).json({ error: 'Message not found' });
@@ -2332,6 +2445,7 @@ router.delete({
 				if (result?.error === 'conflict') return res.status(409).json({ error: 'DM changed; reload and retry' });
 				return res.status(404).json({ error: 'Message not found' });
 			}
+			await publishDeletion(result.audience ?? getAcceptedDmMemberIds(meta).filter(id => meta.member.map(Number).includes(id)));
 			return res.json({ success: true });
 		}
 		const dm = structuredClone(await db.getGroupDm(dmId));
@@ -2350,6 +2464,7 @@ router.delete({
 		});
 		const updated = await db.updateGroupDm(dmId, { post }, original, dmState(dm), true);
 		if (!updated) return res.status(409).json({ error: 'DM changed; reload and retry' });
+		await publishDeletion(getAcceptedDmMemberIds(updated).filter(id => updated.member.map(Number).includes(id)));
 		return res.json({ success: true });
 	} catch (error) {
 		console.error('[dm] message delete error:', error);
@@ -2415,21 +2530,14 @@ router.patch({
 		if (!result.message || !Array.isArray(result.member)) {
 			return res.status(500).json({ error: 'メッセージ編集に失敗しました' });
 		}
-		const blocked = await getBlockedDmMemberIds(db, userId, result.member);
-		for (const muterId of await findMuterIds(db, userId, result.member).catch(() => new Set())) {
-			blocked.add(muterId);
-		}
-		const recipientIds = result.member.map(Number).filter((memberId) => !blocked.has(memberId));
 		try {
-			await deliverDmEvent(db, req.app.locals.realtime, recipientIds, {
-				type: 'dm_message_edited',
-				dm_id: String(dmId),
-				message: result.message,
-			}, result.message);
+			await publishDmMessageMutation(req, dmId, userId, result.member.map(Number), { type: 'dm_message_edited' }, result.message);
 		} catch (error) {
 			console.warn('[dm] edit realtime delivery failed:', error.message);
 		}
-		return res.json({ success: true, message: result.message });
+		const hidden = await hiddenDmReactionUsers(db, userId, [result.message], result.member);
+		const edited = result.message.reactions ? { ...result.message, reactions: visibleDmReactions(result.message, hidden) } : result.message;
+		return res.json({ success: true, message: edited });
 	} catch (error) {
 		console.error('[dm] edit error:', error);
 		return res.status(500).json({ error: 'メッセージ編集に失敗しました' });
@@ -2553,9 +2661,10 @@ router.post({
 			// 窓メタが取れない場合だけ全履歴から判定し直す。絞った集合を渡すと隠し漏れる。
 			return serializeGroupDm(db, updated, userId, useWindowMeta ? {} : { blockedMemberIds });
 		};
-		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: updated.idempotencyReplay });
+		const senderMessage = (message) => requestId === undefined ? message : { ...message, request_id: requestId.toLowerCase() };
+		if (updated.idempotencyReplay) return res.status(201).json({ dm: await serializeSentDm(), message: senderMessage(updated.idempotencyReplay) });
 		try {
-			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated));
+			await publishDmMessage(req, updated.member || dm.member || [], dmId, msg, sender ? serializeDmMember(sender) : null, getAcceptedDmMemberIds(updated), requestId?.toLowerCase());
 			await publishDmUnreadCounts(
 				req,
 				(updated.member || []).filter((memberId) => Number(memberId) !== Number(userId)),
@@ -2567,7 +2676,7 @@ router.post({
 
 		res.status(201).json({
 			dm: await serializeSentDm(),
-			message: msg,
+			message: senderMessage(msg),
 		});
 	} catch (err) {
 		console.error('[dm] send error:', err);
@@ -2646,6 +2755,29 @@ router.post({
 	const userId = req.user.id;
 
 	try {
+		const messageId = req.body?.message_id;
+		if (messageId !== undefined) {
+			if (typeof messageId !== 'string' || !messageId.trim() || messageId.length > config.limits.dmReplyToLength) {
+				return res.status(400).json({ error: 'Invalid message_id' });
+			}
+			const target = await db.getGroupDmReactionTarget(dmId, messageId, userId);
+			const senderId = Number(target?.message.userid);
+			if (!target || (await hiddenDmUsers(db, userId, [senderId])).has(senderId)) return res.status(404).json({ error: 'Message not found' });
+			const result = await db.markGroupDmRead(dmId, userId, { messageId, senderId });
+			if (!result || result.error === 'not_found') return res.status(404).json({ error: 'Message not found' });
+			if (result.error === 'conflict') return res.status(409).json({ error: 'DM changed; reload and retry' });
+			if (result.changed) {
+				try {
+					await publishDmMessageMutation(req, dmId, Number(userId), target.audience.filter(id => id !== Number(userId)), {
+						type: 'dm_read', reader_id: Number(userId), message_id: messageId,
+					}, { userid: senderId });
+				} catch (error) {
+					console.warn('[dm] cursor realtime delivery failed:', error.message);
+				}
+				await publishDmUnreadCounts(req, [userId], dmId);
+			}
+			return res.json({ success: true, unread_count: result.unread_count });
+		}
 		const dm = await getDmMeta(db, dmId);
 		if (!dm) return res.status(404).json({ error: 'DM が見つかりません' });
 		if (!dm.member.includes(userId)) {

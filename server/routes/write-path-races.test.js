@@ -207,6 +207,7 @@ test('不在着信の記録は全履歴を読まずに全メンバーへ届く',
   service.dmCallSessions.set(key, {
     dmId: dm.id, callerId: caller.id, sender: null,
     notified: new Set([other.id]), joined: new Set([caller.id]),
+    invites: new Map([[other.id, 1]]), declined: new Set(),
   });
   service.finalizeDmCall(key);
   await new Promise((resolve) => setTimeout(resolve, 50));

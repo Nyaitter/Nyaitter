@@ -1,7 +1,26 @@
 'use strict';
 
 const {noteIdFromScope,reviewerGroup,splitNoteEvents,compareCandidates,isTrustBasis,trustBasisQuery}=require('../../utils/noteReputation');
-const { TRUST_DECAY_TAU_DAYS, trustDecayFactor } = require('../../utils/reputationPolicy');
+const { trustDecayFactor, trustDecaySql } = require('../../utils/reputationPolicy');
+
+// 投稿ごとに採用する反応者を分散し、上限に達したときも小さいIDに偏らせない。
+const REACTION_SAMPLE_PRIME = 2147483647n;
+const REACTION_SAMPLE_FACTOR = 1327217885n;
+const REACTION_POST_FACTOR = 1836311903n;
+function positivePostSampleOffset(postId) {
+  return Number(BigInt(postId) * REACTION_POST_FACTOR % REACTION_SAMPLE_PRIME);
+}
+
+function positivePostSampleQuery(dialect) {
+  const [postId, authorId, offset, limit] = dialect === 'postgres'
+    ? ['$1', '$2', '$3', '$4'] : ['?1', '?2', '?3', '?4'];
+  return `SELECT user_id FROM (
+    SELECT user_id FROM likes WHERE post_id=${postId} AND user_id<>${authorId}
+    UNION SELECT user_id FROM stars WHERE post_id=${postId} AND user_id<>${authorId}
+  ) AS positive_users
+  ORDER BY (((CAST(user_id AS BIGINT) % ${REACTION_SAMPLE_PRIME}) * ${REACTION_SAMPLE_FACTOR}) + ${offset}) % ${REACTION_SAMPLE_PRIME}, user_id
+  LIMIT ${limit}`;
+}
 
 function normalizeEvents(events) {
   if (!Array.isArray(events) || events.length > 1000) throw new Error('Invalid reputation events');
@@ -35,9 +54,7 @@ function reputationProfileQuery(dialect, multiple = false, excludeScope = false)
   const least = pg ? 'LEAST' : 'MIN';
   const capInt = pg ? 'FLOOR(cap)' : 'CAST(cap AS INTEGER)';
   // 日単位の寄与は減衰させてから合計する。減衰は trust だけに掛ける。
-  const decayFor = dayExpr => pg
-    ? `CASE WHEN dimension='trust' THEN EXP(-(CURRENT_DATE-${dayExpr}::date)/${TRUST_DECAY_TAU_DAYS}.0) ELSE 1 END`
-    : `CASE WHEN dimension='trust' THEN EXP(-(julianday('now')-julianday(${dayExpr}))/${TRUST_DECAY_TAU_DAYS}.0) ELSE 1 END`;
+  const decayFor = dayExpr => `CASE WHEN dimension='trust' THEN ${trustDecaySql(dialect, dayExpr)} ELSE 1 END`;
   if (excludeScope) {
     if (multiple) throw new Error('Scope exclusion requires a single user');
     const user = pg ? '$1' : '?1';
@@ -322,9 +339,12 @@ function installMemory(Adapter) {
   Adapter.prototype.listNotesForPosts = async function(ids) {
     return ids.map(Number).flatMap(pid=>[...(this.noteIdsByPost.get(pid) || [])]).map(id=>this.communityNotes.get(id)).filter(Boolean).map(n => this._formatNote(n,this._getNoteRatingSummary(n.id)));
   };
-  Adapter.prototype.listPositivePostUsers = async function(postId,limit=200) {
+  Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
     const ids = new Set([...(this.likedUserIdsByPost.get(Number(postId)) || []),...(this.starredUserIdsByPost.get(Number(postId)) || [])]);
-    return [...ids].sort((a,b)=>a-b).slice(0,limit);
+    ids.delete(Number(authorId));
+    const offset = BigInt(positivePostSampleOffset(postId));
+    return [...ids].map(id => ({id, order:Number((BigInt(id) * REACTION_SAMPLE_FACTOR + offset) % REACTION_SAMPLE_PRIME)}))
+      .sort((a,b) => a.order-b.order || a.id-b.id).slice(0,limit).map(({id}) => id);
   };
 }
 
@@ -423,9 +443,9 @@ function installPostgres(Adapter) {
     const {rows}=await this.pool.query('SELECT * FROM community_notes WHERE post_id=ANY($1::int[])', [ids.map(Number)]);
     return Promise.all(rows.map(row=>this._formatNote(row,{helpfulCount:0,totalRatingCount:0,myRating:null},[])));
   };
-  Adapter.prototype.listPositivePostUsers = async function(postId,limit=200) {
+  Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
     const safeLimit = Math.min(Math.max(Number(limit) || 200, 1), 1000);
-    return (await this.pool.query('SELECT user_id FROM likes WHERE post_id=$1 UNION SELECT user_id FROM stars WHERE post_id=$1 ORDER BY user_id LIMIT $2',[Number(postId),safeLimit])).rows.map(r=>Number(r.user_id));
+    return (await this.pool.query(positivePostSampleQuery('postgres'),[Number(postId),Number(authorId),positivePostSampleOffset(postId),safeLimit])).rows.map(r=>Number(r.user_id));
   };
 }
 
@@ -466,11 +486,13 @@ function installD1(Adapter) {
   };
   Adapter.prototype.getNoteReviewData = async function(noteId) { return this._read(`/community-notes/${Number(noteId)}/review-data`,{cacheSeconds:0}); };
   Adapter.prototype.listNotesForPosts = async function(ids) { return this._write('/community-notes/by-posts',{ids:ids.map(Number)}); };
-  Adapter.prototype.listPositivePostUsers = async function(postId,limit=200) { return this._read(`/posts/${Number(postId)}/positive-users?limit=${limit}`,{cacheSeconds:0}); };
+  Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
+    return this._read(`/posts/${Number(postId)}/positive-users?limit=${Number(limit)}&authorId=${Number(authorId)}`,{cacheSeconds:0});
+  };
   Adapter.prototype.syncReportReputation = async function(reportId,options) {
     try { return await this._write('/reputation/report',{...options,reportId:Number(reportId)}); }
     catch (error) { if ([400,404,409].includes(error.status)) error.statusCode=error.status; throw error; }
   };
 }
 
-module.exports = { installMemory,installPostgres,installD1,normalizeEvents,profileFromRows,reputationProfileQuery,sqliteReputationStatements,trustBasisQuery };
+module.exports = { installMemory,installPostgres,installD1,normalizeEvents,profileFromRows,reputationProfileQuery,sqliteReputationStatements,trustBasisQuery,positivePostSampleQuery,positivePostSampleOffset };

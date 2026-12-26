@@ -321,6 +321,51 @@ test('TrustScore: 反応が1〜2件でも信頼できる反応でスコアが動
   assert.ok(two > one);
 });
 
+test('TrustScore: 自分の反応を上限の外に置き、いいねとスターを一人分にまとめる', async () => {
+  const adapter = new InMemoryAdapter();
+  const author = await trustUser(adapter);
+  const post = await adapter.createPost({ userId: author.id, content: 'hello' });
+  const users = [author];
+  for (let index = 0; index < 12; index++) users.push(await trustUser(adapter));
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('CREATE TABLE likes(user_id INTEGER,post_id INTEGER); CREATE TABLE stars(user_id INTEGER,post_id INTEGER)');
+  for (const user of users) {
+    await adapter.toggleLike(user.id, post.id);
+    await adapter.toggleStar(user.id, post.id);
+    sqlite.prepare('INSERT INTO likes VALUES(?,?)').run(user.id,post.id);
+    sqlite.prepare('INSERT INTO stars VALUES(?,?)').run(user.id,post.id);
+  }
+  const first = await adapter.listPositivePostUsers(post.id,4,author.id);
+  const again = await adapter.listPositivePostUsers(post.id,4,author.id);
+  const { positivePostSampleQuery, positivePostSampleOffset } = require('./reputation');
+  const sqliteIds = sqlite.prepare(positivePostSampleQuery('sqlite'))
+    .all(post.id,author.id,positivePostSampleOffset(post.id),4).map(row => row.user_id);
+  assert.deepEqual(again,first);
+  assert.deepEqual(sqliteIds,first);
+  assert.equal(first.length,4);
+  assert.equal(new Set(first).size,first.length);
+  assert.ok(!first.includes(author.id));
+  assert.ok(first.some(id=>id>users[4].id));
+  assert.ok(Math.abs((await reputation.computePostTrust(adapter,post.id)).positive-8)<1e-9);
+});
+
+test('TrustScore: 公開投稿では反応者ごとの閲覧関係を取得し直さずブロックを守る', async () => {
+  const adapter = new InMemoryAdapter();
+  const author = await trustUser(adapter);
+  const eligible = await trustUser(adapter);
+  const blocked = await trustUser(adapter);
+  adapter.users.get(author.id).block = [String(blocked.id)];
+  const post = await adapter.createPost({ userId: author.id, content: 'hello' });
+  await adapter.toggleLike(eligible.id,post.id);
+  await adapter.toggleLike(blocked.id,post.id);
+  let lookups=0;
+  const getViewerRelationshipSnapshot=adapter.getViewerRelationshipSnapshot.bind(adapter);
+  adapter.getViewerRelationshipSnapshot=(...args)=>{lookups++;return getViewerRelationshipSnapshot(...args);};
+  const computed=await reputation.computePostTrust(adapter,post.id);
+  assert.equal(computed.positive,2.5);
+  assert.equal(lookups,0);
+});
+
 test('TrustScore: 若いアカウントの反応は部分的に数える', async () => {
   const adapter = new InMemoryAdapter();
   const author = await trustUser(adapter);
@@ -494,14 +539,17 @@ test('TrustScore D1: 減衰したスコアと保存ランクが Worker 経由で
   `);
   const today = new Date().toISOString().slice(0, 10);
   const old = new Date(Date.now() - 180 * 86400000).toISOString().slice(0, 10);
+  const future = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
   sqlite.prepare('INSERT INTO users(id) VALUES(?)').run(11);
   const insDaily = sqlite.prepare('INSERT INTO reputation_daily(user_id,dimension,day,positive,negative,successes,cap,uncapped_positive,uncapped_successes) VALUES(?,?,?,?,?,?,?,?,?)');
   insDaily.run(11, 'trust', today, 10, 0, 1, -1, 10, 1);
   insDaily.run(11, 'trust', old, 10, 0, 1, -1, 10, 1);
+  insDaily.run(11, 'trust', future, 5, 0, 1, -1, 5, 1);
   sqlite.prepare('INSERT INTO trust_ranks(user_id,rank) VALUES(?,?)').run(11, 'Nuisance');
   const insEvent = sqlite.prepare('INSERT INTO reputation_events(scope,event_key,user_id,dimension,amount,successes,day,cap,metadata) VALUES(?,?,?,?,?,?,?,?,?)');
   insEvent.run('seed:1', 'a', 11, 'trust', 10, 1, today, -1, '{}');
   insEvent.run('seed:2', 'b', 11, 'trust', 10, 1, old, -1, '{}');
+  insEvent.run('seed:3', 'c', 11, 'trust', 5, 1, future, -1, '{}');
 
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
@@ -513,9 +561,7 @@ test('TrustScore D1: 減衰したスコアと保存ランクが Worker 経由で
     }), env, {});
     return { status: response.status, body: await response.json() };
   }
-  // SQLite の julianday('now') は現在時刻の小数付きユリウス日なので、期待値も同じ分数で計算する。
-  const expected = 10 * Math.exp(-(Date.now() - Date.parse(today)) / 86400000 / 90)
-    + 10 * Math.exp(-(Date.now() - Date.parse(old)) / 86400000 / 90);
+  const expected = 15 + 10 * Math.exp(-2);
   const profile = await call('GET', '/reputation/11');
   assert.equal(profile.status, 200);
   assert.ok(Math.abs(profile.body.trust.score - expected) < 1e-6, `減衰後のスコア（${profile.body.trust.score}）`);

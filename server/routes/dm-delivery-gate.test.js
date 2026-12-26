@@ -141,6 +141,118 @@ test('平文メッセージは証明済みの接続にだけ届く', async () =>
   assert.equal(edits(carolSocket).length, 0);
 });
 
+test('DMのリアクションと削除を許可された接続に送り、送信者だけに送信リクエストIDを返す', async (t) => {
+  const dm = await db.createGroupDm({ hostId: aliceId, member: [aliceId, bobId, carolId], accepted: [aliceId, bobId], title: 'reactions' });
+  const sender = fakeSocket(), recipient = fakeSocket(), unproved = fakeSocket(), pending = fakeSocket();
+  realtime.register(aliceId, sender, SessionManager.hashToken(aliceToken));
+  realtime.register(bobId, recipient, SessionManager.hashToken(bobToken));
+  realtime.register(bobId, unproved, SessionManager.hashToken(bobSecondToken));
+  realtime.register(carolId, pending, SessionManager.hashToken(carolToken));
+  const request_id = crypto.randomUUID();
+  const payload = { message: { content: 'message' }, request_id };
+  const sent = await call('POST', `/dm/${dm.id}/messages`, aliceToken, payload);
+  assert.equal(sent.status, 201);
+  assert.equal(sent.data.message.request_id, request_id);
+  assert.equal(dmMessages(sender).at(-1).message.request_id, request_id);
+  assert.equal(dmMessages(recipient).at(-1).message.request_id, undefined);
+  const messageId = sent.data.message.id;
+  const replay = await call('POST', `/dm/${dm.id}/messages`, aliceToken, payload);
+  assert.equal(replay.data.message.request_id, request_id);
+  assert.equal(replay.data.message.id, messageId);
+  const path = `/dm/${dm.id}/messages/${messageId}`;
+  const react = (token, method = 'POST', emoji = '👍') => call(method, `${path}/reactions`, token, { reaction: emoji, userId: carolId });
+  const events = (socket, type) => socket.received.filter(event => event.type === type && event.message_id === messageId);
+  assert.equal((await react(bobSecondToken)).status, 403);
+  const full = db.getGroupDm;
+  db.getGroupDm = () => { throw new Error('Unexpected full history fetch'); };
+  try {
+    for (let index = 0; index < 2; index++) {
+      const added = await react(bobToken);
+      assert.equal(added.status, 200);
+      assert.deepEqual(added.data.reactions, [{ emoji: '👍', users: [bobId] }]);
+      assert.equal(added.data.reaction_version, 1);
+    }
+  } finally { db.getGroupDm = full; }
+  assert.equal(events(sender, 'dm_message_reaction').length, 1);
+  assert.equal(events(unproved, 'dm_message_reaction').length, 0);
+  assert.equal(events(pending, 'dm_message_reaction').length, 0);
+  assert.equal((await react(bobToken, 'POST', 'not emoji')).status, 400);
+  const [edited, added] = await Promise.all([call('PATCH', path, aliceToken, { content: 'edited' }), react(aliceToken)]);
+  assert.equal(edited.status, 200);
+  assert.equal(added.status, 200);
+  await db.toggleMute(aliceId, bobId);
+  t.after(() => db.toggleMute(aliceId, bobId));
+  const history = (await call('GET', `/dm/${dm.id}`, aliceToken)).data.dm[0].post[0];
+  assert.equal(history.content, 'edited');
+  assert.deepEqual(history.reactions, [{ emoji: '👍', users: [aliceId] }]);
+  const removed = await react(bobToken, 'DELETE');
+  assert.deepEqual(removed.data.reactions, [{ emoji: '👍', users: [aliceId] }]);
+  assert.deepEqual((await react(bobToken, 'DELETE')).data, removed.data);
+  assert.equal((await call('DELETE', path, aliceToken)).status, 200);
+  assert.equal(events(recipient, 'dm_message_deleted').length, 1);
+  assert.equal(events(unproved, 'dm_message_deleted').length, 0);
+  assert.equal(events(pending, 'dm_message_deleted').length, 0);
+  assert.equal((await react(bobToken)).status, 404);
+});
+
+test('D1は対象行だけにリアクションを保存し、同時の本文編集を失わない', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec('CREATE TABLE group_dms (id TEXT PRIMARY KEY, member TEXT, unread TEXT, post TEXT)');
+  const message = { id: 'target', userid: 1, type: 'user', content: 'original' };
+  sqlite.prepare('INSERT INTO group_dms VALUES(?, ?, ?, ?)').run('dm', '[1,2,3]', '{"_accepted":[1,2]}', JSON.stringify([{ id: 'other' }, message]));
+  const worker = (await import('../../workers/d1-proxy/src/index.js')).default;
+  let editedInFlight = false;
+  const env = { AUTH_TOKEN: 'test-token', DB: {
+    prepare(sql) {
+      const statement = sqlite.prepare(sql);
+      return { bind(...args) { return {
+        async all() { return { results: statement.all(...args) }; },
+        async run() {
+          if (!editedInFlight) {
+            editedInFlight = true;
+            sqlite.prepare("UPDATE group_dms SET post = json_set(post, '$[1].content', 'concurrent edit')").run();
+          }
+          return { meta: { changes: statement.run(...args).changes } };
+        },
+      }; } };
+    },
+  } };
+  const workerCall = async (method, query, body) => (await worker.fetch(new Request(`https://d1.test/group-dms/dm/reaction-target${query}`, {
+    method, headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+  }), env, {})).json();
+  assert.equal(await workerCall('GET', '?messageId=target&userId=3'), null);
+  assert.equal((await workerCall('GET', '?messageId=target&userId=2')).message.content, 'original');
+  const update = { messageId: 'target', userId: 2, reaction: '🎉', add: true, expected: { senderId: 1, member: [1,2,3], audience: [1,2] } };
+  const added = await workerCall('POST', '', update);
+  assert.equal(added.message.content, 'concurrent edit');
+  assert.deepEqual(added.message.reactions, [{ emoji: '🎉', users: [2] }]);
+  assert.equal((await workerCall('POST', '', update)).changed, false);
+  assert.equal(JSON.parse(sqlite.prepare('SELECT post FROM group_dms').get().post)[0].id, 'other');
+  sqlite.close();
+});
+
+test('DMの既読位置より後のメッセージは未読のまま残る', async (t) => {
+  const enabled = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = false;
+  t.after(() => { config.dm.e2eEnabled = enabled; });
+  const dm = await db.createGroupDm({ hostId: aliceId, member: [aliceId, bobId], accepted: [aliceId, bobId], title: 'cursor' });
+  const sender = fakeSocket();
+  realtime.register(aliceId, sender, SessionManager.hashToken(aliceToken));
+  const ids = [];
+  for (const content of ['first', 'second']) {
+    const result = await call('POST', `/dm/${dm.id}/messages`, aliceToken, { message: { content } });
+    assert.equal(result.status, 201);
+    ids.push(result.data.message.id);
+  }
+  const read = (id) => call('POST', `/dm/${dm.id}/read`, bobToken, { message_id: id });
+  assert.equal((await read('missing')).status, 404);
+  assert.deepEqual((await read(ids[0])).data, { success: true, unread_count: 1 });
+  assert.deepEqual((await read(ids[0])).data, { success: true, unread_count: 1 });
+  assert.deepEqual((await read(ids[1])).data, { success: true, unread_count: 0 });
+  assert.deepEqual(sender.received.filter(event => event.type === 'dm_read').map(event => event.message_id), ids);
+});
+
 test('暗号化メッセージは未確認セッションにもそのまま届く', async () => {
   const dm = await db.createGroupDm({
     hostId: aliceId,

@@ -1,6 +1,6 @@
 'use strict';
 
-const { TRUST_DECAY_TAU_DAYS } = require('./reputationPolicy');
+const { trustDecaySql } = require('./reputationPolicy');
 
 function noteIdFromScope(scope) {
   return /^note:[1-9]\d*$/.test(scope) ? Number(scope.slice(5)) : null;
@@ -40,7 +40,7 @@ function trustBasisQuery(dialect) {
   const pg=dialect==='postgres';
   const user=pg?'$1':'?1'; const scope=pg?'$2::text':'?2'; const least=pg?'LEAST':'MIN';
   const independent=pg?"metadata::jsonb->'independentWriter'='true'::jsonb":"json_type(metadata,'$.independentWriter')='true'";
-  const decay=pg?`EXP(-(CURRENT_DATE-day::date)/${TRUST_DECAY_TAU_DAYS}.0)`:`EXP(-(julianday('now')-julianday(day))/${TRUST_DECAY_TAU_DAYS}.0)`;
+  const decay=trustDecaySql(dialect,'day');
   return `WITH daily AS (
     SELECT day,SUM(CASE WHEN amount>0 THEN amount ELSE 0 END) AS positive,
       SUM(CASE WHEN amount<0 THEN amount ELSE 0 END) AS negative,SUM(successes) AS successes,
