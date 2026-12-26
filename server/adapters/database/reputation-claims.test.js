@@ -254,6 +254,73 @@ test('G-1/G-2 D1: アダプタの経路と Worker のハンドラ契約', async 
   assert.ok(negativeHandler.slice(0, 1600).includes('r.user_id IN ('), 'Worker が user_id で絞る');
 });
 
+test('G-2 両側タグ: helpful=true の票に付いた negative 理由も否定理由に集計し、positive タグは混ぜない（InMemory）', async () => {
+  const adapter = new InMemoryAdapter();
+  adapter.noteRatings.set('1:11', { noteId: 1, userId: 11, helpful: true });
+  adapter.noteRatings.set('1:12', { noteId: 1, userId: 12, helpful: false });
+  adapter.noteRatings.set('1:13', { noteId: 1, userId: 13, helpful: true });
+  adapter.noteRatingReasons.set('1:11:unclear', { noteId: 1, userId: 11, code: 'unclear' });
+  adapter.noteRatingReasons.set('1:11:clear', { noteId: 1, userId: 11, code: 'clear' });
+  adapter.noteRatingReasons.set('1:12:biased', { noteId: 1, userId: 12, code: 'biased' });
+  adapter.noteRatingReasons.set('1:13:clear', { noteId: 1, userId: 13, code: 'clear' });
+  adapter.noteRatingReasons.set('1:14:outdated', { noteId: 1, userId: 14, code: 'outdated' }); // 票のないユーザー
+  assert.deepEqual(
+    await adapter.listNoteNegativeReasons(1, [11, 12, 13]),
+    ['わかりにくい', '偏っている'],
+    'helpful=true の negative タグも集計し、positive タグ（clear）は入れない',
+  );
+  assert.ok(!(await adapter.listNoteNegativeReasons(1)).includes('わかりやすい'), '第2引数なしでも positive タグは否定理由に混ざらない');
+});
+
+test('G-2 両側タグ: D1 Worker は helpful=true の票に付いた negative 理由も返す', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    sqlite.exec(`
+      CREATE TABLE note_reason_tag_defs(code TEXT PRIMARY KEY, side TEXT NOT NULL, label_ja TEXT NOT NULL);
+      CREATE TABLE note_ratings(note_id INTEGER NOT NULL, user_id INTEGER NOT NULL, helpful INTEGER NOT NULL, PRIMARY KEY(note_id, user_id));
+      CREATE TABLE note_rating_reasons(note_id INTEGER NOT NULL, user_id INTEGER NOT NULL, code TEXT NOT NULL, PRIMARY KEY(note_id, user_id, code));
+      INSERT INTO note_reason_tag_defs VALUES
+        ('unclear', 'negative', 'わかりにくい'),
+        ('biased', 'negative', '偏っている'),
+        ('clear', 'positive', 'わかりやすい'),
+        ('outdated', 'create', '情報が古い');
+      INSERT INTO note_ratings VALUES(1, 11, 1), (1, 12, 0), (1, 13, 1);
+      INSERT INTO note_rating_reasons VALUES
+        (1, 11, 'unclear'), (1, 11, 'clear'),
+        (1, 12, 'biased'),
+        (1, 13, 'clear'), (1, 13, 'outdated');
+    `);
+    const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
+    const worker = (await import(workerUrl)).default;
+    const env = { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' };
+    async function call(requestPath) {
+      const response = await worker.fetch(new Request(`https://d1-proxy.test${requestPath}`, {
+        method: 'GET', headers: { Authorization: 'Bearer test-token' },
+      }), env, {});
+      return { status: response.status, body: await response.json() };
+    }
+    const all = await call('/community-notes/1/negative-reasons');
+    assert.equal(all.status, 200);
+    assert.deepEqual(all.body, ['わかりにくい', '偏っている'], 'helpful=true の unclear も返し、positive/create は返さない');
+    const selected = await call('/community-notes/1/negative-reasons?userIds=11,12');
+    assert.equal(selected.status, 200);
+    assert.deepEqual(selected.body, ['わかりにくい', '偏っている'], 'userIds で絞った場合も同じ');
+  } finally {
+    await sqlite.close();
+  }
+});
+
+test('G-2 両側タグ: Postgres の否定理由 SQL は helpful の向きで絞らず、side=negative だけを集計する', async () => {
+  const source = fs.readFileSync(path.join(__dirname, 'reputation.js'), 'utf8');
+  const start = source.indexOf('Adapter.prototype.listNoteNegativeReasons = async function(noteId,userIds) {\n    if (Array.isArray(userIds)) {\n      const {rows}=await this.pool.query(');
+  assert.ok(start >= 0, 'Postgres の listNoteNegativeReasons がある');
+  const end = source.indexOf('Adapter.prototype.getReputationEvidence', start);
+  const block = source.slice(start, end);
+  assert.ok(!block.includes('NOT v.helpful'), 'helpful=false の票だけに絞らない');
+  assert.equal((block.match(/d.side='negative'/g) || []).length, 2, '両クエリとも side=negative で絞る');
+  assert.ok(block.includes('JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id'), '票を付けた人の理由だけを集計する');
+});
+
 test('統合: reviewer outcome は trust ディメンションで確定し、旧ディメンションは書けない', async () => {
   const adapter = new InMemoryAdapter();
   adapter.users.set(11, { id: 11 });

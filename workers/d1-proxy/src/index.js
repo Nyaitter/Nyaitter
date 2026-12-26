@@ -8227,12 +8227,12 @@ export default {
 				const noteId=Number(pathname.split('/')[2]);
 				const userIdsParam=url.searchParams.get('userIds');
 				if (userIdsParam===null) {
-					const rows=await db.prepare(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=? AND v.helpful=0 AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`).bind(noteId).all();
+					const rows=await db.prepare(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=? AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`).bind(noteId).all();
 					return json(rows.results.map(r=>r.label_ja));
 				}
 				const userIds=(userIdsParam==='' ? [] : userIdsParam.split(',').map(Number).filter(Number.isSafeInteger));
 				if (!userIds.length) return json([]);
-				const rows=await db.prepare(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=? AND r.user_id IN (${userIds.map(()=>'?').join(',')}) AND v.helpful=0 AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`).bind(noteId,...userIds).all();
+				const rows=await db.prepare(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=? AND r.user_id IN (${userIds.map(()=>'?').join(',')}) AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`).bind(noteId,...userIds).all();
 				return json(rows.results.map(r=>r.label_ja));
 			}
 			if (method === 'GET' && /^\/reputation\/\d+\/evidence$/.test(pathname)) {

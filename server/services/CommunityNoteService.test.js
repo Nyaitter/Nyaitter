@@ -353,6 +353,89 @@ test('canRead: 関連度材料は著者全員分を1回の一括取得でまか�
   assert.ok(plainCounts.single > 0);
 });
 
+// 投稿の作者は、自分の投稿に付いた他人の非公開ノート（limited / review / rejected）を
+// 閲覧できない。高信頼ランク・エンゲージ済み・サンプル通過でも除外される。
+function makePostAuthorVisibilityDb() {
+  const post = { id: 10, userId: POST_AUTHOR, createdAt: '2026-01-01T00:00:00.000Z' };
+  const users = new Map([
+    [1, { id: 1, settings: {}, block: [] }],
+    [NOTE_AUTHOR, { id: NOTE_AUTHOR, settings: {}, block: [] }],
+    [POST_AUTHOR, { id: POST_AUTHOR, settings: {}, block: [] }],
+  ]);
+  const notes = {
+    pub: { id: 1, postId: 10, userId: NOTE_AUTHOR, status: 'public' },
+    lim: { id: 2, postId: 10, userId: NOTE_AUTHOR, status: 'limited' },
+    rev: { id: 3, postId: 10, userId: NOTE_AUTHOR, status: 'review' },
+    rej: { id: 4, postId: 10, userId: NOTE_AUTHOR, status: 'rejected' },
+  };
+  const findKey = (uid, checks) => {
+    for (let i = 0; i < 200000; i += 1) {
+      const key = `author-key-${i}`;
+      if (checks.every(([note, rate]) => notesService.sample(note, uid, key) < rate)) return key;
+    }
+    throw new Error('key not found');
+  };
+  // 投稿作者は Credible（trust score 300 → noteVisibility 0.25）。
+  // エンゲージ済み limited の通過率は 0.25 + 0.75*0.25 = 0.4375、review は 0.5 + 0.5*0.25 = 0.625。
+  // 第三者の閲覧者1は Neutral（noteVisibility 0）。
+  const keys = new Map([
+    [POST_AUTHOR, findKey(POST_AUTHOR, [[notes.lim, 0.4375], [notes.rev, 0.625]])],
+    [1, findKey(1, [[notes.lim, 0.25], [notes.rev, 0.5]])],
+  ]);
+  const db = {
+    async getPostById() { return post; },
+    async getUserById(id) { return users.get(Number(id)) || null; },
+    async getUsersByIds(ids) { return ids.map((id) => users.get(Number(id))).filter(Boolean); },
+    async getFollowRelationshipSnapshot() { return { followingIds: new Set(), followerIds: new Set() }; },
+    async getRatingsSummary(noteId, userId) {
+      // 投稿作者が過去に評価した rejected ノートでも閲覧できないことを確認する。
+      const rated = Number(noteId) === 4 && [1, POST_AUTHOR].includes(Number(userId));
+      return { myRating: rated ? true : null };
+    },
+    async hasUserEngagedWithPost(postId, userId) { return [1, POST_AUTHOR].includes(Number(userId)); },
+    async listEngagedUsersByPostPage(postId, { afterUserId = 0 } = {}) { return [1, POST_AUTHOR].filter((id) => id > Number(afterUserId)); },
+    async getReputationProfile(userId) { return Number(userId) === POST_AUTHOR ? { trust: { score: 300 } } : {}; },
+    async getNoteSelectionKeys(ids) { return Object.fromEntries(ids.map((id) => [id, keys.get(Number(id)) || 'fixed-key'])); },
+    async getSharedGroupMembership() { return { total: 0 }; },
+    async getCommonFollowData() { return { commonIds: [], userCount: 0, authorCount: 0 }; },
+  };
+  return { db, post, notes, keys };
+}
+
+test('投稿作者は他人の limited / review / rejected ノートを読めない（高信頼・エンゲージ済みでも）', async () => {
+  const { db, post, notes, keys } = makePostAuthorVisibilityDb();
+  for (const note of [notes.lim, notes.rev, notes.rej]) {
+    assert.equal(await notesService.canRead(db, note, POST_AUTHOR, post), false, `${note.status} は投稿作者に非公開`);
+    assert.equal(
+      await notesService.computeNoteRelevance(db, note, POST_AUTHOR, true, note.status === 'review', keys.get(POST_AUTHOR), null, post),
+      false,
+      `${note.status} は関連度判定でも投稿作者に false`,
+    );
+    // post を渡さない直接呼び出しでも、投稿IDから作者を引いて false になる。
+    assert.equal(
+      await notesService.computeNoteRelevance(db, note, POST_AUTHOR, true, note.status === 'review', keys.get(POST_AUTHOR)),
+      false,
+      `${note.status} は post 未指定の関連度判定でも投稿作者に false`,
+    );
+    // 共有キャッシュ経由（一括取得の経路）でも同じ判定になる。
+    const cache = notesService.createReadCache();
+    assert.equal(await notesService.canRead(db, note, POST_AUTHOR, post, cache), false, `${note.status} はキャッシュ経由でも非公開`);
+  }
+  // 比較: 同じ条件でも投稿作者でなければサンプル・関連度を通過して読める。
+  assert.equal(await notesService.canRead(db, notes.lim, 1, post), true, '第三者は limited を読める');
+  assert.equal(await notesService.canRead(db, notes.rev, 1, post), true, '第三者は review を読める');
+});
+
+test('投稿作者は自分の投稿の public ノートと自分のノートを読める', async () => {
+  const { db, post, notes } = makePostAuthorVisibilityDb();
+  assert.equal(await notesService.canRead(db, notes.pub, POST_AUTHOR, post), true, 'public は投稿作者にも見える');
+  assert.equal(await notesService.canRead(db, notes.pub, 1, post), true, 'public は第三者にも見える');
+  const own = { id: 9, postId: 10, userId: POST_AUTHOR, status: 'limited' };
+  assert.equal(await notesService.canRead(db, own, POST_AUTHOR, post), true, '自分のノートは読める');
+  assert.equal(await notesService.canRead(db, notes.lim, NOTE_AUTHOR, post), true, 'ノート作者本人は自分の limited ノートを読める');
+  assert.equal(await notesService.canRead(db, notes.rev, NOTE_AUTHOR, post), true, 'ノート作者本人は自分の review ノートを読める');
+});
+
 test('統合: 公開・却下の reputation イベントは trust ディメンションに一本化される', async () => {
   const helpfulVotes = [
     { userId: 1, helpful: true, castAt: '2026-01-02T00:00:00.000Z' },

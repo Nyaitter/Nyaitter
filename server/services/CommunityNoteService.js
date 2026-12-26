@@ -76,10 +76,29 @@ async function cachedValue(cache,key,load) {
   return cache.get(key);
 }
 
+function postAuthorIdOf(post) {
+  const id=Number(post?.userId ?? post?.user_id);
+  return Number.isSafeInteger(id) && id>0 ? id : null;
+}
+
+// 閲覧判定・関連度判定のどちらでも、投稿の作者は他人の非公開ノートを読めない。
+// 投稿オブジェクトが無い経路（直接呼び出し）では投稿IDから引き、取得はキャッシュする。
+async function resolvePostAuthorId(db,note,cache,post=null) {
+  if (post) return postAuthorIdOf(post);
+  const postId=Number(note?.postId);
+  if (!Number.isSafeInteger(postId) || postId<=0) return null;
+  let posts=cache?.posts;
+  if (cache && !posts) { posts=new Map(); cache.posts=posts; }
+  const loaded=posts
+    ? await cachedValue(posts,postId,()=>db.getPostById(postId))
+    : await db.getPostById(postId);
+  return postAuthorIdOf(loaded);
+}
+
 // 1リクエスト内の canRead 群で共有する取得キャッシュを作る。
 // 閲覧者・投稿・ノート著者はリクエスト中は不変として、重複取得だけを省く。
 function createReadCache() {
-  return {users:new Map(),viewable:new Map(),blocks:new Map(),engaged:new Map(),profiles:new Map(),follows:new Map(),shared:new Map(),selectionKeys:new Map(),ratings:new Map()};
+  return {users:new Map(),viewable:new Map(),blocks:new Map(),engaged:new Map(),profiles:new Map(),follows:new Map(),shared:new Map(),selectionKeys:new Map(),ratings:new Map(),posts:new Map()};
 }
 
 // 閲覧者向けに取得済みのノート群について、判定材料を先に束ねて入れる。
@@ -192,6 +211,9 @@ async function canRead(db,note,userId,post=null,cache=null) {
     : await hasBlockRelationship(db,userId,note.userId);
   if (blocked) return false;
   if (Number(note.userId)===Number(userId) || note.status==='public') return true;
+  // 投稿の作者は、自分の投稿に付いた他人の非公開ノート（limited/review/rejected）を
+  // 閲覧できない。公開済み（public）は上の行で通し、自分のノートも上の行で通る。
+  if (postAuthorIdOf(post)===uid) return false;
   if (!['rejected','limited','review'].includes(note.status)) return false;
   const noteId=Number(note.id);
   const rated=cache?.ratings?.has(noteId)
@@ -202,7 +224,7 @@ async function canRead(db,note,userId,post=null,cache=null) {
   const engaged=Number.isSafeInteger(postId)
     ? await cachedValue(cache?.engaged,`${postId}:${uid}`,()=>isUserEngagedWithPost(db,note.postId,uid))
     : await isUserEngagedWithPost(db,note.postId,uid);
-  if (await computeNoteRelevance(db,note,uid,engaged,null,null,cache)) return true;
+  if (await computeNoteRelevance(db,note,uid,engaged,null,null,cache,post)) return true;
   // 通知の最低一人選択も、保存済みシードではなく現在の閲覧条件から再計算する。
   if (!engaged) return false;
   try {
@@ -214,9 +236,11 @@ async function canRead(db,note,userId,post=null,cache=null) {
   }
 }
 
-async function computeNoteRelevance(db,note,userId,engaged=false,review=null,selectionKey=null,cache=null) {
+async function computeNoteRelevance(db,note,userId,engaged=false,review=null,selectionKey=null,cache=null,post=null) {
   if (review == null) review = ['review','public'].includes(note.status);
   if (Number(userId)===Number(note.userId)) return false;
+  // 投稿の作者は関連度に関係なく他人の非公開ノートを閲覧できない（canRead と同じ境界）。
+  if (await resolvePostAuthorId(db,note,cache,post)===Number(userId)) return false;
   const profile=await cachedValue(cache?.profiles,Number(userId),()=>db.getReputationProfile(userId));
   const coverage=policy.trust[trustRank(profile,policy)].noteVisibility;
   const baseRate=engaged?(review?policy.notes.reviewEngagedRate:policy.notes.engagedRate):(review?policy.notes.reviewIncidentalRate:policy.notes.incidentalRate);
@@ -570,7 +594,7 @@ async function distributeTimeline(db,postIdsOrPosts,userId) {
     if (!engaged.has(note.postId)) engaged.set(note.postId,await isUserEngagedWithPost(db,note.postId,userId));
     const isEngaged=engaged.get(note.postId);
     if (Number(post.userId ?? post.user_id)===Number(userId)) continue;
-    if (await computeNoteRelevance(db,note,userId,isEngaged,note.status==='review',key,relevanceCache)) {
+    if (await computeNoteRelevance(db,note,userId,isEngaged,note.status==='review',key,relevanceCache,post)) {
       additions.push({noteId:Number(note.id),userId:Number(userId),tier:isEngaged?1:0,notified:false});existing.add(Number(note.id));
       if(additions.length>=500)await distribute();
     }

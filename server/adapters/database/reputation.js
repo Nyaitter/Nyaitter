@@ -214,7 +214,11 @@ function installMemory(Adapter) {
     const allowed=Array.isArray(userIds)?new Set(userIds.map(Number)):null;
     const counts=new Map();
     for (const r of this.noteRatingReasons.values()) {
-      if (Number(r.noteId)!==Number(noteId) || (allowed && !allowed.has(Number(r.userId))) || this.noteRatings.get(`${Number(noteId)}:${Number(r.userId)}`)?.helpful!==false) continue;
+      if (Number(r.noteId)!==Number(noteId) || (allowed && !allowed.has(Number(r.userId)))) continue;
+      // 理由タグの side が否定（negative）なら、評価の向き（helpful）に関わらず
+      // 票を付けた人の分を集計する。肯定側のタグは否定理由に混ぜない。
+      if (!this.noteRatings.has(`${Number(noteId)}:${Number(r.userId)}`)) continue;
+      if (this.noteReasonTagDefs.get(r.code)?.side!=='negative') continue;
       counts.set(r.code,(counts.get(r.code)||0)+1);
     }
     return [...counts].sort((a,b)=>b[1]-a[1]).map(([code])=>this.noteReasonTagDefs.get(code)?.label).filter(Boolean).slice(0,3);
@@ -386,10 +390,10 @@ function installPostgres(Adapter) {
   };
   Adapter.prototype.listNoteNegativeReasons = async function(noteId,userIds) {
     if (Array.isArray(userIds)) {
-      const {rows}=await this.pool.query(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=$1 AND r.user_id=ANY($2::int[]) AND NOT v.helpful AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`,[Number(noteId),userIds.map(Number)]);
+      const {rows}=await this.pool.query(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=$1 AND r.user_id=ANY($2::int[]) AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`,[Number(noteId),userIds.map(Number)]);
       return rows.map(r=>r.label_ja);
     }
-    const {rows}=await this.pool.query(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=$1 AND NOT v.helpful AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`,[Number(noteId)]);
+    const {rows}=await this.pool.query(`SELECT d.label_ja,COUNT(*) AS total FROM note_rating_reasons r JOIN note_reason_tag_defs d ON d.code=r.code JOIN note_ratings v ON v.note_id=r.note_id AND v.user_id=r.user_id WHERE r.note_id=$1 AND d.side='negative' GROUP BY d.label_ja ORDER BY total DESC,d.label_ja LIMIT 3`,[Number(noteId)]);
     return rows.map(r=>r.label_ja);
   };
   Adapter.prototype.getReputationEvidence = async function(userId,prefix) {

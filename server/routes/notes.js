@@ -382,10 +382,13 @@ router.post({
     if (Number(post?.userId ?? post?.user_id)===Number(req.user.id)) return res.status(403).json({error:'対象投稿の作者は評価できません'});
 
     const requestedReasons = Array.isArray(body.reasons) ? body.reasons : [];
-    const side = helpful ? 'positive' : 'negative';
+    // 「ここはいいけどここはダメ」ができるよう、参考になった要素（positive）と
+    // 参考にならなかった要素（negative）を同じ評価に併記できる。
+    // helpful は評価そのものの向きを表し、理由タグは両側の定義コードを受け付ける。
+    // 作成理由（create）など評価理由でないタグは従来どおり受け付けない。
     // 理由定義・プロフィール・配布有無は独立しているため重ねる。
     const [defs, profile, distribution] = await Promise.all([
-      db.listNoteReasonTagDefs({ side }).catch((error) => {
+      db.listNoteReasonTagDefs().catch((error) => {
         console.error('[notes] reason tag validation error:', error.message);
         return null;
       }),
@@ -394,7 +397,9 @@ router.post({
     ]);
     let savedReasons = [];
     if (defs) {
-      const allowed = new Set((Array.isArray(defs) ? defs : []).map((def) => String(def.code)));
+      const allowed = new Set((Array.isArray(defs) ? defs : [])
+        .filter((def) => def && (def.side === 'positive' || def.side === 'negative'))
+        .map((def) => String(def.code)));
       savedReasons = normalizeReasonCodes(requestedReasons, allowed);
     }
     const raterRank=trustRank(profile,policy);
