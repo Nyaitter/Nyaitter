@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { AttenClient } = require('../../../nap_modules/nyaxlab/atten.js/index.js');
+const { AttenClient } = require('../../vendor/nyaxlab/atten.js/index.js');
 
 const DEFAULT_STATE_FILE = path.resolve(__dirname, '../../data/atten-tokens.json');
 const AUTO_REFRESH_INTERVAL_MS = 5 * 24 * 60 * 60 * 1000;

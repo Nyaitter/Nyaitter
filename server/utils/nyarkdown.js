@@ -8,7 +8,7 @@ const {
   resolveStandaloneTagName,
   BRACKET_TAG_NAMES,
   STANDALONE_TAG_NAMES,
-} = require('../../nap_modules/nyaitter/nyarkdown/dist/index.cjs');
+} = require('../vendor/nyaitter/nyarkdown/dist/index.cjs');
 
 // 閉じていない [animate=...] が有効文字数を押し上げる下限で早期に弾く。
 // 省略形展開と有効文字数カウント自体が未閉じの連打で二次計算量になるため、
