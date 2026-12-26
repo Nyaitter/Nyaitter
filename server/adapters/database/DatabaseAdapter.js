@@ -44,7 +44,7 @@ class DatabaseAdapter {
 	async replaceReputationEvents(scope, events, evaluation = null) { throw new Error('replaceReputationEvents() must be implemented'); }
 	async getNoteReviewData(noteId) { throw new Error('getNoteReviewData() must be implemented'); }
 	async listNotesForPosts(postIds) { throw new Error('listNotesForPosts() must be implemented'); }
-	async listPositivePostUsers(postId, limit) { throw new Error('listPositivePostUsers() must be implemented'); }
+	async listPositivePostUsers(postId, limit, authorId) { throw new Error('listPositivePostUsers() must be implemented'); }
 	
 	async connect() {
 		throw new Error('connect() must be implemented');
@@ -675,8 +675,11 @@ class DatabaseAdapter {
 		throw new Error('updateGroupDmMessageReactions() must be implemented');
 	}
 
+	async getGroupDmReactionTarget(dmId, messageId, userId) { throw new Error('getGroupDmReactionTarget() must be implemented'); }
+	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) { throw new Error('setGroupDmReaction() must be implemented'); }
+
 	
-	async markGroupDmRead(dmId, userId) {
+	async markGroupDmRead(dmId, userId, cursor = null) {
 		throw new Error('markGroupDmRead() must be implemented');
 	}
 

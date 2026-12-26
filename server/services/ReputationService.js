@@ -2,8 +2,9 @@
 
 const config = require('../config');
 const { trustRank } = require('../utils/reputationPolicy');
-const { canViewPost } = require('../utils/postVisibility');
-const { hasBlockRelationship } = require('../utils/blockRelationship');
+const { canViewPost, canViewPostWithContext, isPrivatePost } = require('../utils/postVisibility');
+const { identityIdsOf } = require('../utils/blockRelationship');
+const { normalizeBlockList } = require('../utils/blockList');
 const { isImposter, getImposterMetadata } = require('./ImposterService');
 const policy = config.reputation;
 const trustFactors = require('./TrustFactorService');
@@ -148,12 +149,11 @@ async function independenceContext(db,ids) {
   return {byId:new Map(snapshot.users.filter(Boolean).map(u=>[Number(u.id),u])),profiles:snapshot.profiles,edges};
 }
 
-// 反応者の信頼スコアが minTrust からこの幅だけ下がるまで、重みを直線的に割り引く。
-// 幅はスコアの下限までの距離で、下限に達した反応者は証拠に数えない。
+// 信頼スコアによる割引は重み 0.25 で止める。
 const REACTOR_TRUST_SPAN=50;
 
-function reactorWeight(user,profile,rules) {
-  const ageDays=(Date.now()-new Date(user.created_at || user.createdAt).getTime())/86400000;
+function reactorWeight(user,profile,rules,now) {
+  const ageDays=(now-new Date(user.created_at || user.createdAt).getTime())/86400000;
   if (!Number.isFinite(ageDays)) return 0;
   const ageFactor=rules.minAgeDays>0?Math.min(1,Math.max(0,ageDays)/rules.minAgeDays):1;
   const score=Number(profile?.trust?.score || 0);
@@ -162,27 +162,46 @@ function reactorWeight(user,profile,rules) {
 }
 
 // 反応の証拠量。関係のある反応者はひとかたまりとして数え、人数に対する増分を逓減させる。
-async function positivePostEvidence(db,authorId,ids) {
+async function positivePostEvidence(db,post,authorId,ids) {
+  if (ids.length===0) return 0;
   const {byId,profiles,edges}=await independenceContext(db,[...ids,authorId]);
   const author=byId.get(authorId);
+  if (!author) return 0;
+  const authorIdentities=identityIdsOf(author);
+  const needsRelationships=isPrivatePost(post,author) || authorIdentities.size>1;
+  const authorsById=new Map([[authorId,author]]);
+  const blockSets=new Map();
+  const authorBlocks=new Set(normalizeBlockList(author.block,authorId));
   const weights=new Map();
-  for (const uid of ids.map(Number)) {
+  const now=Date.now();
+  for (const uid of ids) {
     const user=byId.get(uid);
-    if (!user || user.freeze || isImposter(user)) continue;
+    if (!user || user.freeze || isImposter(user) || authorIdentities.has(uid)) continue;
     if (trustRank(profiles[uid] || {},policy)==='Banned') continue;
-    if ((user.block || []).map(Number).includes(authorId) || (author?.block || []).map(Number).includes(uid)) continue;
-    const weight=reactorWeight(user,profiles[uid] || {},policy.positivePost);
-    if (weight>0) weights.set(uid,weight);
+    const blocks=new Set(normalizeBlockList(user.block,uid));
+    if (blocks.has(authorId) || authorBlocks.has(uid)) continue;
+    const weight=reactorWeight(user,profiles[uid] || {},policy.positivePost,now);
+    if (weight<=0) continue;
+    blockSets.set(uid,blocks);
+    weights.set(uid,weight);
+  }
+  const candidates=[...weights.keys()];
+  if (needsRelationships) {
+    for (let offset=0;offset<candidates.length;offset+=8) {
+      const batch=candidates.slice(offset,offset+8);
+      const visible=await Promise.all(batch.map(uid=>canViewPost(db,post,uid,author,null,byId.get(uid))));
+      batch.forEach((uid,index)=>{if (!visible[index]) weights.delete(uid);});
+    }
+  } else {
+    for (const uid of candidates) {
+      if (!canViewPostWithContext(post,{authorsById,viewerId:uid,viewer:byId.get(uid),viewerBlockedIds:blockSets.get(uid)})) weights.delete(uid);
+    }
   }
   const parent=new Map([...weights.keys()].map(uid=>[uid,uid]));
   const find=(x)=>{while (parent.get(x)!==x) {parent.set(x,parent.get(parent.get(x)));x=parent.get(x);} return x;};
   const link=(a,b)=>{if (weights.has(a) && weights.has(b)) parent.set(find(a),find(b));};
   for (const pair of edges) {const [a,b]=pair.split(':').map(Number); link(a,b);}
-  const blockSets=new Map([...weights.keys()].map(uid=>[uid,new Set((byId.get(uid)?.block || []).map(Number))]));
-  const weightedIds=[...weights.keys()];
-  for (let i=0;i<weightedIds.length;i++) for (let j=i+1;j<weightedIds.length;j++) {
-    if (blockSets.get(weightedIds[i]).has(weightedIds[j]) || blockSets.get(weightedIds[j]).has(weightedIds[i])) link(weightedIds[i],weightedIds[j]);
-  }
+  for (const uid of weights.keys()) for (const blockedId of blockSets.get(uid)) link(uid,blockedId);
   const clusters=new Map();
   for (const [uid,weight] of weights) {
     const root=find(uid);
@@ -204,21 +223,13 @@ async function computePostTrust(db,postId) {
   const day=new Date(post.createdAt || post.created_at || Date.now()).toISOString().slice(0,10);
   let positive=0;
   const visible=[];
-  if (!post.lock && !post.groupId && !post.group_id && !(post.scheduledAt ?? post.scheduled_at)) {
-    const ids=await db.listPositivePostUsers(postId,policy.notes.maxRatings);
-    const targets=ids.filter((uid)=>uid!==authorId);
-    const viewable=new Array(targets.length).fill(false);
-    for (let i=0;i<targets.length;i+=8) {
-      const chunk=targets.slice(i,i+8);
-      const results=await Promise.all(chunk.map((uid)=>canViewPost(db,post,uid)));
-      for (let j=0;j<chunk.length;j++) viewable[i+j]=results[j];
-    }
-    for (let i=0;i<targets.length;i++) if (viewable[i]) visible.push(targets[i]);
-    if (visible.length) {
-      const evidence=await positivePostEvidence(db,authorId,visible);
-      const {award,halfSaturation}=policy.positivePost;
-      if (evidence>0) positive=award*evidence/(evidence+halfSaturation);
-    }
+  const {award,halfSaturation}=policy.positivePost;
+  if (award>0 && !post.lock && !post.groupId && !post.group_id && !(post.scheduledAt ?? post.scheduled_at)) {
+    const sampled=await db.listPositivePostUsers(postId,policy.notes.maxRatings,authorId);
+    const ids=[...new Set(sampled.map(Number).filter(uid=>Number.isSafeInteger(uid) && uid>0 && uid!==authorId))];
+    visible.push(...ids);
+    const evidence=await positivePostEvidence(db,post,authorId,ids);
+    positive=award*evidence/(evidence+halfSaturation);
   }
   const penalty=notes.some(n=>n.status==='public')?policy.penalties.publicNote:0;
   return {authorId,day,positive,penalty,post,notes,visibleReactorIds:visible};
@@ -391,4 +402,4 @@ async function setTrustRank(db,userId,targetRank,positionValue) {
   });
 }
 
-module.exports={policy,event,serialized,effectivePolicy,invalidateEffectivePolicy,enforceAccess,getStatus,independenceContext,positivePostEvidence,computePostTrust,syncPostTrust,syncReport,cancelPostEvents,retractReportTrust,getTrustRank,setTrustRank,refreshStoredRank};
+module.exports={policy,event,serialized,effectivePolicy,invalidateEffectivePolicy,enforceAccess,getStatus,independenceContext,computePostTrust,syncPostTrust,syncReport,cancelPostEvents,retractReportTrust,getTrustRank,setTrustRank,refreshStoredRank};

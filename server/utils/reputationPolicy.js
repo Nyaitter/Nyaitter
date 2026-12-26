@@ -11,6 +11,13 @@ function trustDecayFactor(day, now = new Date()) {
   return Math.exp(-Math.max(0, ageMs) / 86400000 / TRUST_DECAY_TAU_DAYS);
 }
 
+function trustDecaySql(dialect, day) {
+  const age = dialect === 'postgres'
+    ? `GREATEST(0, (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date - ${day}::date)`
+    : `MAX(0, julianday(date('now')) - julianday(${day}))`;
+  return `EXP(-${age}/${TRUST_DECAY_TAU_DAYS}.0)`;
+}
+
 const defaults = {
   featureAccess: {},
   notes: {
@@ -156,4 +163,4 @@ function trustRank(profile, policy) {
   return 'Neutral';
 }
 
-module.exports = { buildPolicy, trustRank, TRUST_DECAY_TAU_DAYS, trustDecayFactor, applyTrustRankMode };
+module.exports = { buildPolicy, trustRank, TRUST_DECAY_TAU_DAYS, trustDecayFactor, applyTrustRankMode, trustDecaySql };

@@ -68,7 +68,7 @@ const definitions = [
   ['dm_send', 'POST', '/dm/:dmId/messages', 'required', 'write', 'DMに送信。返信は message.reply_to、重複防止は request_id を使う', '!message:object request_id'],
   ['dm_accept', 'POST', '/dm/:dmId/accept', 'required', 'write', 'DMグループ招待の受諾'],
   ['dm_decline', 'POST', '/dm/:dmId/decline', 'required', 'destructive', 'DMグループ招待の拒否'],
-  ['dm_mark_read', 'POST', '/dm/:dmId/read', 'required', 'write', 'DMメッセージの既読マーク'],
+  ['dm_mark_read', 'POST', '/dm/:dmId/read', 'required', 'write', 'DMを指定メッセージまで既読にする。省略時はすべて既読にする', 'message_id'],
   ['dm_leave', 'POST', '/dm/:dmId/leave', 'required', 'destructive', 'DMグループからの脱退'],
 
   ['docs_list', 'GET', '/docs', 'none', 'read', '利用可能な公式ドキュメント一覧の取得'],

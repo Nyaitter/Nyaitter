@@ -3342,6 +3342,17 @@ class D1Adapter extends DatabaseAdapter {
 		return result && typeof result === 'object' ? result : { error: 'not_found' };
 	}
 
+	async getGroupDmReactionTarget(dmId, messageId, userId) {
+		const query = new URLSearchParams({ messageId: String(messageId), userId: requireId(userId, 'userId') });
+		return this._read(`/group-dms/${encodeURIComponent(String(dmId))}/reaction-target?${query}`, { cacheSeconds: 0 });
+	}
+
+	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) {
+		return this._write(`/group-dms/${encodeURIComponent(String(dmId))}/reaction-target`, {
+			messageId: String(messageId), userId: requireId(userId, 'userId'), reaction, add, expected,
+		});
+	}
+
 	async appendToGroupDm(dmId, message, senderId = null, options = undefined) {
 		const action = options?.requestId != null ? 'messages-idempotent' : (options ? 'messages-guarded' : 'messages');
 		const dm = await this._write(`/group-dms/${encodeURIComponent(String(dmId))}/${action}`, {
@@ -3354,9 +3365,10 @@ class D1Adapter extends DatabaseAdapter {
 		return dm?.idempotencyReplay ? { ...serialized, idempotencyReplay: dm.idempotencyReplay } : serialized;
 	}
 
-	async markGroupDmRead(dmId, userId) {
+	async markGroupDmRead(dmId, userId, cursor = null) {
 		return this._write(`/group-dms/${encodeURIComponent(String(dmId))}/read`, {
 			userId: requireId(userId, 'userId'),
+			...(cursor ? { cursor } : {}),
 		});
 	}
 

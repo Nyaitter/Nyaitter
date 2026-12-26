@@ -6946,6 +6946,33 @@ export default {
 				return json(normalizeGroupDmRow(row));
 			}
 
+			if ((method === 'GET' || method === 'POST') && /^\/group-dms\/[^/]+\/reaction-target$/.test(pathname)) {
+				const dmId = decodeURIComponent(pathname.split('/')[2]);
+				const payload = method === 'GET' ? Object.fromEntries(url.searchParams) : await request.json();
+				const userId = Number(payload.userId);
+				const messageId = payload.messageId;
+				const reaction = dmReactions.normalizeDmReaction(payload.reaction);
+				if (!Number.isSafeInteger(userId) || userId < 0 || typeof messageId !== 'string' || !messageId) return json(null);
+				if (method === 'POST' && (!reaction || typeof payload.add !== 'boolean' || !payload.expected)) return json({ error: 'invalid' });
+				for (let attempt = 0; attempt < 8; attempt++) {
+					const { results: rows } = await db.prepare(`SELECT d.member, d.unread, m.value AS message, m.fullkey AS path
+						FROM group_dms d, json_each(d.post) m WHERE d.id = ? AND json_extract(m.value, '$.id') = ? LIMIT 2`).bind(dmId, messageId).all();
+					const row = rows.length === 1 ? rows[0] : null;
+					const target = row && dmReactions.dmReactionTarget(parseJsonSafe(row.message, null), parseJsonSafe(row.member, []), parseJsonSafe(row.unread, {})._accepted, userId);
+					if (method === 'GET') return json(target);
+					if (!target) return json({ error: 'not_found' });
+					if (!dmReactions.sameDmReactionTarget(target, payload.expected)) return json({ error: 'conflict' });
+					const result = dmReactions.updateDmReactions(target.message, userId, reaction, payload.add, target.audience);
+					if (result.error) return json(result);
+					if (!result.changed) return json({ ...result, audience: target.audience });
+					const write = await db.prepare(`UPDATE group_dms SET post = json_set(post, ?, json(?))
+						WHERE id = ? AND member = ? AND unread IS ? AND json_extract(post, ?) = ?`)
+						.bind(row.path, JSON.stringify(result.message), dmId, row.member, row.unread, row.path, row.message).run();
+					if (write.meta.changes) return json({ ...result, audience: target.audience });
+				}
+				return json({ error: 'conflict' });
+			}
+
 			if (method === 'POST' && pathname.match(/^\/group-dms\/([^/]+)\/edit-message$/)) {
 				const dmId = decodeURIComponent(pathname.split('/')[2]);
 				const { messageId, userId, content, e2e } = await request.json();
@@ -7107,6 +7134,26 @@ export default {
 				const dmId = decodeURIComponent(pathname.split('/')[2]);
 				const body = await request.json();
 				const userId = Number(body.userId);
+				if (body.cursor) {
+					const { messageId, senderId } = body.cursor;
+					for (let attempt = 0; attempt < 8; attempt++) {
+						const { results: rows } = await db.prepare(`SELECT d.member, d.unread, d.state_version, m.value AS message,
+							json_array_length(d.post) - CAST(m.key AS INTEGER) - 1 AS trailing
+							FROM group_dms d, json_each(d.post) m WHERE d.id = ? AND json_extract(m.value, '$.id') = ? LIMIT 2`).bind(dmId, messageId).all();
+						const row = rows.length === 1 ? rows[0] : null;
+						if (!row) return json({ error: 'not_found' });
+						const unread = parseJsonSafe(row.unread, {});
+						const target = dmReactions.dmReactionTarget(parseJsonSafe(row.message, null), parseJsonSafe(row.member, []), unread._accepted, userId);
+						if (!target || Number(target.message.userid) !== senderId) return json({ error: 'not_found' });
+						const previous = Number(unread[userId] || 0);
+						const remaining = Math.min(previous, Number(row.trailing));
+						if (remaining === previous) return json({ unread_count: remaining, changed: false });
+						const write = await db.prepare("UPDATE group_dms SET unread = json_set(COALESCE(unread, '{}'), '$.' || ?, ?) WHERE id = ? AND state_version = ? AND unread IS ?")
+							.bind(String(userId), remaining, dmId, row.state_version, row.unread).run();
+						if (write.meta.changes) return json({ unread_count: remaining, changed: true });
+					}
+					return json({ error: 'conflict' });
+				}
 
 				await db.prepare("UPDATE group_dms SET unread = json_set(COALESCE(unread, '{}'), '$.' || ?, 0) WHERE id = ?").bind(String(userId), dmId).run();
 				return json({ success: true });
@@ -8369,7 +8416,10 @@ export default {
 			}
 			if (method === 'GET' && /^\/posts\/\d+\/positive-users$/.test(pathname)) {
 				const id=Number(pathname.split('/')[2]);
-				const rows=await db.prepare('SELECT user_id FROM likes WHERE post_id=? UNION SELECT user_id FROM stars WHERE post_id=? ORDER BY user_id LIMIT ?').bind(id,id,Math.min(Number(url.searchParams.get('limit'))||200,500)).all();
+				const authorId=Number(url.searchParams.get('authorId')) || 0;
+				const limit=Math.min(Math.max(Math.trunc(Number(url.searchParams.get('limit'))) || 200,1),500);
+				const rows=await db.prepare(reputationStorage.positivePostSampleQuery('sqlite'))
+					.bind(id,authorId,reputationStorage.positivePostSampleOffset(id),limit).all();
 				return json(rows.results.map(r=>Number(r.user_id)));
 			}
 

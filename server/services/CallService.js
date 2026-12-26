@@ -17,6 +17,7 @@ const DM_CALL_ANNOUNCE_INTERVAL_MS = 60 * 1000;
 const DM_CALL_ANNOUNCE_USER_INTERVAL_MS = 10 * 1000;
 const DM_CALL_RING_MS = 30000;
 const STAGE_CHAT_MIN_INTERVAL_MS = 250;
+const STAGE_REACTIONS = new Set(['👏', '❤️', '😂', '😮', '🔥', '🎉']);
 const ROSTER_PUBLISH_MIN_INTERVAL_MS = 200;
 
 function fail(statusCode, message) {
@@ -45,6 +46,7 @@ function stagePayload(space) {
         visibility: space.visibility,
         group_id: space.groupId ?? space.group_id ?? null,
         ...publicSettings,
+        capabilities: { handQueue: true, reactions: true },
         // 過去に混じった null 等の汚染値は表示に出さない。
         speaker_ids: normalizeSpeakerIds(publicSettings.speaker_ids),
     };
@@ -487,13 +489,23 @@ class CallService {
         }
     }
 
+    closeInvite(session, uid) {
+        if (!session?.invites.has(uid)) return;
+        const notificationId = session.invites.get(uid);
+        session.invites.delete(uid);
+        this.realtime?.sendToUser?.(uid, {
+            type: 'call:invite-closed', id: session.dmId, notification_id: notificationId,
+        });
+    }
+
     // DM 通話が終わったとき、通知したのに最後まで参加しなかったメンバーがいれば
     // 不在着信として会話に残す。
     finalizeDmCall(key) {
         const session = this.dmCallSessions.get(key);
         if (!session) return;
         this.dmCallSessions.delete(key);
-        const missed = [...session.notified].filter(uid => !session.joined.has(uid));
+        for (const uid of session.invites.keys()) this.closeInvite(session, uid);
+        const missed = [...session.notified].filter(uid => !session.joined.has(uid) && !session.declined.has(uid));
         if (!missed.length) return;
         void (async () => {
             try {
@@ -638,6 +650,7 @@ class CallService {
                 }
                 if (entry.role !== info.role) {
                     entry.role = info.role;
+                    entry.raisedAt = null;
                     entry.muted = true;
                     entry.camera = false;
                 }
@@ -720,11 +733,11 @@ class CallService {
                 if (message.type === 'call:signal') return this.process(socket, userId, message, guestStageId, guestBanKey, guestRole);
                 return this.withStageLock(stageKey.slice(6), () => this.process(socket, userId, message, guestStageId, guestBanKey, guestRole));
             }
-            if (!['call:join', 'call:watch'].includes(message.type)) return this.process(socket, userId, message, guestStageId, guestBanKey, guestRole);
+            if (!['call:join', 'call:watch', 'call:decline'].includes(message.type)) return this.process(socket, userId, message, guestStageId, guestBanKey, guestRole);
             const key = `${message.kind}:${message.id}`;
             await this._runJoinSerialized(key, () => this.process(socket, userId, message, guestStageId, guestBanKey, guestRole));
         }).catch(error => {
-            this.send(socket, { type: 'call:error', request_id: message.request_id, message: error.statusCode ? error.message : '通話の処理に失敗しました。' });
+            this.send(socket, { type: 'call:error', room: this.resolveRoomKey(message), request_id: message.request_id, message: error.statusCode ? error.message : '通話の処理に失敗しました。' });
             if (!error.statusCode) console.error('[calls]', error);
         });
         this.queues.set(socket, next);
@@ -747,6 +760,17 @@ class CallService {
         const info = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId, guestBanKey, guestRole });
         if (kind === 'stage' && !info.guest && stageBannedUserIds(info.settings).includes(Number(userId))) fail(403, 'このステージのセッションから追放されています。');
         if (socket.readyState !== 1) return;
+        if (message.type === 'call:decline' && kind === 'dm') {
+            const session = this.dmCallSessions.get(key);
+            const uid = Number(userId);
+            if (!session?.invites.has(uid) || session.joined.has(uid)) return;
+            if (message.notification_id != null && String(message.notification_id) !== String(session.invites.get(uid))) return;
+            session.declined.add(uid);
+            this.closeInvite(session, uid);
+            const caller = this.rooms.get(key)?.get(session.callerId);
+            if (caller) this.send(caller.socket, { type: 'call:declined', room: key, from: uid });
+            return;
+        }
         if (message.type === 'call:watch' && info.stage?.status === 'live') message.type = 'call:join';
         if (message.type === 'call:watch') {
             if (kind !== 'stage' || info.role !== 'audience' || info.stage.status !== 'scheduled') fail(409, 'このステージは待機できません。');
@@ -799,7 +823,7 @@ class CallService {
                 const roster = await this.roster(currentRoom);
                 if (this.rooms.get(key) !== currentRoom || currentRoom.get(userId) !== existing) return;
                 this.dmCallSessions.get(key)?.joined.add(Number(userId));
-                this.send(socket, { type: 'call:joined', room: key, role: existing.role, owner_id: info.host_id ?? info.owner_id, roster, request_id: message.request_id });
+                this.send(socket, { type: 'call:joined', room: key, role: existing.role, ringing: false, owner_id: info.host_id ?? info.owner_id, roster, request_id: message.request_id });
                 if (changed) await this.publishRoster(key, { coalesce: true });
                 return;
             }
@@ -808,6 +832,11 @@ class CallService {
             const user = info.guest ? null : await db.getUserById(userId);
             if (socket.readyState !== 1) return;
             const first = !this.rooms.get(key)?.size;
+            if (kind === 'dm' && message.require_active === true && (first || (message.notification_id != null
+                && String(this.dmCallSessions.get(key)?.invites.get(Number(userId))) !== String(message.notification_id)))) {
+                fail(409, '通話は終了しました。');
+            }
+            let announcement = null;
             if (first && kind === 'dm' && this._shouldAnnounceDmCall(id, userId)) {
                 const msg = { id: crypto.randomUUID(), type: 'system', userid: userId,
                     content: '通話を開始しました。メッセージ右上の通話ボタンから参加できます。', created_at: new Date().toISOString() };
@@ -824,22 +853,15 @@ class CallService {
                     sender,
                 }, msg);
                 await Promise.all(acceptedIds.map((uid) => this.realtime.publishDmUnreadCount(uid, db)));
-                try {
-                    await createNotificationsIfAllowed(db, acceptedIds
-                        .filter((uid) => uid !== userId)
-                        .map((uid) => ({ userId: uid, type: callType, fromUserId: userId, target: { kind: 'dm', id } })));
-                } catch (error) {
-                    console.warn('[calls] call notification delivery failed:', error.message);
-                }
-                this.dmCallSessions.set(key, {
-                    dmId: id, callerId: userId, sender,
-                    notified: new Set(accepted.map(Number).filter(uid => uid !== Number(userId))),
-                    joined: new Set([Number(userId)]),
-                });
+                announcement = {
+                    sender, callType,
+                    recipients: [...new Set(acceptedIds)].filter(uid => uid !== Number(userId)),
+                };
             }
             const confirmed = await authorizeRoom(db, kind, id, userId, { joining: true, guestStageId, guestBanKey, guestRole });
             info.role = confirmed.role;
             if (socket.readyState !== 1) return;
+            if (kind === 'dm' && message.require_active === true && this.rooms.get(key) !== currentRoom) fail(409, '通話は終了しました。');
             if (!this.rooms.has(key)) this.rooms.set(key, new Map());
             const room = this.rooms.get(key);
             const persisted = kind === 'stage' && !info.guest
@@ -849,6 +871,29 @@ class CallService {
                 muted: info.role === 'audience' || Boolean(persisted?.forceMuted) || message.muted !== false,
                 camera: info.role !== 'audience' && !persisted?.forceCameraOff && Boolean(message.camera), transcriptionEnabled: false,
                 chatDisabled: Boolean(persisted?.chatDisabled), forceMuted: Boolean(persisted?.forceMuted), forceCameraOff: Boolean(persisted?.forceCameraOff) });
+            // 先に部屋を登録し、着信直後の参加確認でも通話中と分かるようにする。
+            if (announcement) {
+                const { sender, callType, recipients } = announcement;
+                const session = {
+                    dmId: id, callerId: userId, sender,
+                    notified: new Set(), invites: new Map(), declined: new Set(), joined: new Set([Number(userId)]),
+                };
+                this.dmCallSessions.set(key, session);
+                try {
+                    const created = await createNotificationsIfAllowed(db, recipients.map(uid => ({
+                        userId: uid, type: callType, fromUserId: userId, target: { kind: 'dm', id },
+                    })));
+                    created.forEach((notice, index) => {
+                        if (!notice) return;
+                        const uid = recipients[index];
+                        session.notified.add(uid);
+                        session.invites.set(uid, notice.id);
+                        if (this.dmCallSessions.get(key) !== session) this.closeInvite(session, uid);
+                    });
+                } catch (error) {
+                    console.warn('[calls] call notification delivery failed:', error.message);
+                }
+            }
             if (kind === 'stage') {
                 try { await this.syncStagePresence(id, await db.getSpaceById(id)); }
                 catch (error) { this.disconnectRoom(key, socket); throw error; }
@@ -856,8 +901,15 @@ class CallService {
             if (socket.readyState !== 1) return;
             const roster = await this.roster(room);
             if (this.rooms.get(key) !== room || room.get(userId)?.socket !== socket) return;
-            this.dmCallSessions.get(key)?.joined.add(Number(userId));
-            this.send(socket, { type: 'call:joined', room: key, role: info.role, owner_id: info.host_id ?? info.owner_id, roster, request_id: message.request_id });
+            const session = this.dmCallSessions.get(key);
+            session?.joined.add(Number(userId));
+            this.closeInvite(session, Number(userId));
+            this.send(socket, { type: 'call:joined', room: key, role: info.role, ...(kind === 'dm' ? { ringing: Boolean(announcement) } : {}), owner_id: info.host_id ?? info.owner_id, roster, request_id: message.request_id });
+            if (kind === 'stage' && info.role === 'host') {
+                const queue = [...room.values()].filter(member => member.raisedAt != null && member.role === 'audience')
+                    .map(member => ({ user_id: member.user_id, name: member.name, raisedAt: member.raisedAt }));
+                this.send(socket, { type: 'call:hand-queue', room: key, queue });
+            }
             await this.publishRoster(key);
             return;
         }
@@ -896,6 +948,15 @@ class CallService {
             if (kind === 'stage' && String(userId) !== String(info.host_id) && String(target.user_id) !== String(info.host_id)) fail(403, 'ステージの接続先が正しくありません。');
             const data = message.data;
             if (!data || typeof data !== 'object') fail(400, 'シグナルが正しくありません。');
+            if (data.reset === true) {
+                const now = this.now();
+                entry.mediaResets ??= new WeakMap();
+                const last = entry.mediaResets.get(target);
+                if (last != null && now - last < 3000) return;
+                entry.mediaResets.set(target, now);
+                this.send(target.socket, { type: 'call:signal', room: key, from: userId, data: { reset: true } });
+                return;
+            }
             if (data.description) {
                 const { type, sdp } = data.description;
                 if (!['offer', 'answer'].includes(type) || typeof sdp !== 'string' || sdp.length > 50000) fail(400, 'SDPが正しくありません。');
@@ -912,6 +973,22 @@ class CallService {
                 }
             } else if (!data.candidate || typeof data.candidate.candidate !== 'string' || data.candidate.candidate.length > 4000) fail(400, 'ICEが正しくありません。');
             this.send(target.socket, { type: 'call:signal', room: key, from: userId, data });
+        } else if (message.type === 'call:hand') {
+            if (kind !== 'stage' || info.role !== 'audience' || entry.guest || entry.watching) fail(403, '挙手できません。');
+            const raised = message.raised === true;
+            if (raised === (entry.raisedAt != null)) return;
+            entry.raisedAt = raised ? this.now() : null;
+            const hand = { type: 'call:hand', room: key, user_id: userId, name: entry.name, raised, at: entry.raisedAt };
+            this.send(socket, hand);
+            const host = room.get(info.owner_id);
+            if (host) this.send(host.socket, hand);
+        } else if (message.type === 'call:reaction') {
+            if (kind !== 'stage' || entry.guest || entry.chatDisabled || entry.watching) fail(403, 'リアクションできません。');
+            if (!STAGE_REACTIONS.has(message.emoji)) fail(400, 'リアクションが正しくありません。');
+            const now = this.now();
+            if (entry.lastReactionAt != null && now - entry.lastReactionAt < STAGE_CHAT_MIN_INTERVAL_MS) return;
+            entry.lastReactionAt = now;
+            this.publish(key, { type: 'call:reaction', user_id: userId, emoji: message.emoji });
         } else if (message.type === 'call:state') {
             const muted = info.role === 'audience' || entry.forceMuted || Boolean(message.muted);
             const camera = info.role !== 'audience' && !entry.forceCameraOff && Boolean(message.camera);
@@ -929,11 +1006,19 @@ class CallService {
             if (kind !== 'stage' || info.role !== 'host') fail(403, 'ホストのみ操作できます。');
             const targetId = String(message.target || '');
             const action = String(message.action || '');
-            if (!['mute', 'camera', 'chat', 'kick', 'pin', 'promote', 'demote'].includes(action)) fail(400, '操作が正しくありません。');
+            if (!['mute', 'camera', 'chat', 'kick', 'pin', 'promote', 'demote', 'reject-hand'].includes(action)) fail(400, '操作が正しくありません。');
             const target = [...room.values()].find(candidate => String(candidate.user_id) === targetId);
             if (!target) fail(404, '対象ユーザーが見つかりません。');
             if (target === entry && action !== 'pin') fail(404, '対象ユーザーが見つかりません。');
             if (target.role === 'host' && action !== 'pin') fail(404, '対象ユーザーが見つかりません。');
+            if (action === 'reject-hand') {
+                if (target.raisedAt == null) return;
+                target.raisedAt = null;
+                const rejected = { type: 'call:hand-reject', room: key, user_id: target.user_id };
+                this.send(target.socket, rejected);
+                this.send(socket, rejected);
+                return;
+            }
             if (action === 'kick') {
                 const guestBanKey = target.guest ? banGuestCallClient(id, target.user_id) : false;
                 await updateStageSettings(db, id, (settings) => {
@@ -985,6 +1070,7 @@ class CallService {
                 if (target.role !== 'audience') fail(400, 'リスナーのみ昇格できます。');
                 const speakerIds = await stageSpeakerIds(this.getDb(), id);
                 await updateStageSpeakers(this.getDb(), id, [...new Set([...speakerIds, target.user_id])]);
+                target.raisedAt = null;
                 target.role = 'speaker'; target.muted = true; target.camera = false;
                 target.forceMuted = false; target.forceCameraOff = false;
                 // 昇格で解いたミュート・カメラオフは、再参加時の再適用からも外す。

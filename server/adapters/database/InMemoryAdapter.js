@@ -15,6 +15,7 @@ const {
 } = require('../../utils/nyaitterAddress');
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
+const { dmReactionTarget, sameDmReactionTarget, updateDmReactions } = require('../../utils/dmReactions');
 const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { normalizeDmReactions, applyDmReaction } = require('../../utils/dmReactions');
@@ -5020,6 +5021,37 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { message: dm.post[index], member: dm.member.filter((id) => accepted.map(Number).includes(Number(id))) };
 	}
 
+	_groupDmReactionEntry(dmId, messageId, userId) {
+		const dm = this.groupDms.get(Number(dmId));
+		if (!dm) return null;
+		let index = -1;
+		for (let position = 0; position < (dm.post || []).length; position++) {
+			if (String(dm.post[position]?.id) !== String(messageId)) continue;
+			if (index !== -1) return null;
+			index = position;
+		}
+		const target = dmReactionTarget(dm.post?.[index], dm.member, dm.accepted ?? dm.unread?._accepted, userId);
+		return target ? { dm, index, target } : null;
+	}
+
+	async getGroupDmReactionTarget(dmId, messageId, userId) {
+		return this._groupDmReactionEntry(dmId, messageId, userId)?.target ?? null;
+	}
+
+	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) {
+		const entry = this._groupDmReactionEntry(dmId, messageId, userId);
+		if (!entry) return { error: 'not_found' };
+		const { dm, index, target } = entry;
+		if (!sameDmReactionTarget(target, expected)) return { error: 'conflict' };
+		const result = updateDmReactions(target.message, Number(userId), reaction, add, target.audience);
+		if (result.error) return result;
+		if (result.changed) {
+			dm.post[index] = result.message;
+			dm.state_version = (dm.state_version ?? 0) + 1;
+		}
+		return { ...result, audience: target.audience };
+	}
+
 	async deleteGroupDmMessage(dmId, messageId, userId, expectedState = undefined) {
 		const dm = this.groupDms.get(Number(dmId));
 		if (!dm) return { error: 'not_found' };
@@ -5041,7 +5073,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		});
 		dm.state_version = (dm.state_version ?? 0) + 1;
 		await this.attachmentCleanup.release([target]);
-		return { success: true };
+		return { success: true, message: target, audience: members.filter(id => accepted.includes(id)) };
 	}
 
 	async updateGroupDmMessageReactions(dmId, messageId, userId, emoji, action) {
@@ -5107,17 +5139,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._serializeGroupDm(dm, senderId);
 	}
 
-	async markGroupDmRead(dmId, userId) {
+	async markGroupDmRead(dmId, userId, cursor = null) {
 		const dm = this.groupDms.get(Number(dmId));
 		if (!dm) return;
+		let trailing = 0;
+		if (cursor) {
+			const entry = this._groupDmReactionEntry(dmId, cursor.messageId, userId);
+			if (!entry || Number(entry.target.message.userid) !== cursor.senderId) return { error: 'not_found' };
+			trailing = dm.post.length - entry.index - 1;
+		}
 		dm.unread = dm.unread || {};
 		const previous = Number(dm.unread[userId] || 0);
-		dm.unread[userId] = 0;
-		if (previous > 0) {
-			const nextTotal = Math.max(0, (this.groupDmUnreadTotalByMember.get(Number(userId)) || 0) - previous);
+		const unread = Math.min(previous, trailing);
+		dm.unread[userId] = unread;
+		if (previous > unread) {
+			const nextTotal = Math.max(0, (this.groupDmUnreadTotalByMember.get(Number(userId)) || 0) - (previous - unread));
 			if (nextTotal === 0) this.groupDmUnreadTotalByMember.delete(Number(userId));
 			else this.groupDmUnreadTotalByMember.set(Number(userId), nextTotal);
 		}
+		return { unread_count: unread, changed: previous > unread };
 	}
 
 	async getGroupDmUnreadCounts(userId) {
