@@ -24,7 +24,14 @@ test('OGP装飾: 通常のメンション・絵文字・ハッシュタグは従
 	const html = renderDecoratedContentHtml('hi @123 and _smile_ #tag', 'https://example.com');
 	assert.ok(html.includes('#profile/123'), 'メンションがリンクになる');
 	assert.ok(html.includes('emoji/smile.svg'), '絵文字が画像になる');
+	assert.ok(html.includes('onerror="this.replaceWith(this.alt)"'), '読み込めない絵文字は代替テキストになる');
 	assert.ok(html.includes('#explore?q=%23tag'), 'ハッシュタグがリンクになる');
+});
+
+test('OGP装飾: リンクの URL 内にコードの HTML を展開しない', () => {
+	const html = renderDecoratedContentHtml('[link](https://example.com/`code`)');
+	assert.doesNotMatch(html, /href="[^"]*<code/);
+	assert.match(html, /<\/a><code[^>]*>code<\/code>/);
 });
 
 test('OGP装飾: 偽のコードプレースホルダが本物の表示位置を奪わない', () => {

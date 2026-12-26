@@ -304,7 +304,7 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 
 	// 6. リンク・メンション・ハッシュタグ・カスタム絵文字
 	// Markdown リンク [ラベル](URL)
-	text = text.replace(/\[([^\]\r\n]+)\]\(((?:https?:\/\/)[^\s\)]+)\)/gi, (_, label, url) => {
+	text = text.replace(/\[([^\]\r\n]+)\]\(((?:https?:\/\/)[^\s)<>"\x00]+)\)/gi, (_, label, url) => {
 		return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color:#79529c;text-decoration:underline;">${label}</a>`;
 	});
 
@@ -325,7 +325,7 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 
 	// カスタム絵文字 _emoji_
 	text = replaceOutsideGeneratedTags(text, /_([A-Za-z0-9_-]{1,80})_/g, (_, emojiId) => {
-		return `<img src="${escapeHtml(publicUrl)}/emoji/${encodeURIComponent(emojiId)}.svg" alt="_${emojiId}_" style="height:1.2em;vertical-align:-0.2em;margin:0 0.05em;" onerror="this.outerHTML='_${emojiId}_'" />`;
+		return `<img src="${escapeHtml(publicUrl)}/emoji/${encodeURIComponent(emojiId)}.svg" alt="_${emojiId}_" style="height:1.2em;vertical-align:-0.2em;margin:0 0.05em;" onerror="this.replaceWith(this.alt)" />`;
 	});
 
 	// 7. 見出しと引用
