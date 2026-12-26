@@ -3595,6 +3595,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list : [];
 	}
 
+	async markNotificationsAsReadByIds(userId, notificationIds) {
+		return this._write(`/users/${requireId(userId, 'userId')}/notifications/read-group`, { notificationIds });
+	}
+
 	async markNotificationAsRead(notificationId) {
 		return this._write(`/notifications/${requireId(notificationId, 'notificationId', 1)}/read`);
 	}

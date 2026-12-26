@@ -102,7 +102,7 @@ test('既存の演算子は従来どおり使える', () => {
 	const reply = parsePostSearchQuery('is:reply');
 	assert.equal(matchesPostSearch(makePost({ replyTo: 42 }), reply), true);
 	assert.equal(matchesPostSearch(makePost({}), reply), false);
-	assert.throws(() => parsePostSearchQuery('has:video'), /has:/);
+	assert.throws(() => parsePostSearchQuery('has:unknown'), /has:/);
 });
 
 test('SQL は AND を別々の絞り込み条件にする', () => {
@@ -169,4 +169,92 @@ test('SQLite は表示本文とタグをまたぐ AND を OR より先に判定�
 	};
 	assert.deepEqual(ids('猫 写真'), [1]);
 	assert.deepEqual(ids('猫 写真 OR 犬'), [1, 4, 5]);
+});
+
+test('演算子と除外語を組み合わせ、未対応の演算子は検索語として扱う', () => {
+	const { tokens } = parsePostSearchQuery('to:@bob has:image lang:ja -exclude "exact phrase" invented:value -"two words"');
+	assert.deepEqual(tokens.map(({ type, value, negative }) => [type, value, Boolean(negative)]), [
+		['to', '@bob', false],
+		['has', 'image', false],
+		['lang', 'ja', false],
+		['text', 'exclude', true],
+		['text', 'exact phrase', false],
+		['text', 'invented:value', false],
+		['text', 'two words', true],
+	]);
+	assert.equal(parsePostSearchQuery('-exclude').advanced, true);
+	for (const query of ['since:2026-02-29', 'until:2026-01-01x', 'has:', 'lang:ja%']) {
+		assert.throws(() => parsePostSearchQuery(query), { statusCode: 400 });
+	}
+});
+
+test('SQLite とメモリは返信先・言語・添付種別・除外を同じ条件で検索する', async t => {
+	const db = new DatabaseSync(':memory:');
+	t.after(() => db.close());
+	db.exec(`CREATE TABLE posts (
+		id INTEGER, user_id INTEGER, content TEXT, view_content TEXT, tags TEXT,
+		created_at TEXT, attachments TEXT, reply_to INTEGER, language TEXT
+	)`);
+	const parent = makePost({ id: 1, userId: 7 });
+	const reply = makePost({ id: 2, replyTo: 1, content: 'exact phrase https://example.test', language: 'ja', attachments: [{ type: 'image' }] });
+	const posts = [
+		parent, reply,
+		{ ...reply, id: 3, tags: ['exclude'] },
+		{ ...reply, id: 4, attachments: [{ type: 'video' }] },
+		{ ...reply, id: 5, language: null },
+		{ ...reply, id: 6, replyTo: null },
+		{ ...reply, id: 7, createdAt: '2026-02-01T00:00:00Z' },
+		{ ...reply, id: 8, attachments: ['legacy-key'] },
+	];
+	const insert = db.prepare('INSERT INTO posts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+	for (const post of posts) {
+		insert.run(post.id, post.userId, post.content, post.content, JSON.stringify(post.tags),
+			post.createdAt, JSON.stringify(post.attachments), post.replyTo ?? null, post.language ?? null);
+	}
+	const users = {
+		getUserByScid: async () => null,
+		getUserByHandleId: async name => name === 'bob' ? { id: 7 } : null,
+		getUserById: async id => ({ id }),
+	};
+	for (const [query, expected] of [
+		['from:1 to:@bob since:2026-01-01 until:2026-02-01 has:image has:link lang:ja -exclude "exact phrase"', [2]],
+		['to:bob has:video', [4]],
+		['to:missing', []],
+		['"x\' OR 1=1 -- %_"', []],
+	]) {
+		const search = await resolvePostSearchQuery(users, query);
+		const { clauses, values } = buildPostSearchSql(search, { dialect: 'sqlite', alias: 'p' });
+		assert.deepEqual(db.prepare(`SELECT id FROM posts p WHERE ${clauses.join(' AND ')} ORDER BY id`)
+			.all(...values).map(row => row.id), expected);
+		assert.deepEqual(posts.filter(post => matchesPostSearch(post, search, id => posts.find(row => row.id === id)?.userId))
+			.map(post => post.id), expected);
+		const pg = buildPostSearchSql(search, { alias: 'p', textForm: 'position' });
+		assert.ok(!pg.clauses.join(' ').includes("x' OR 1=1"));
+	}
+});
+
+const pgPort = Number(process.env.NYAITTER_TEST_PG_PORT);
+test('PostgreSQL の順序検索で高度な演算子を実行できる', { skip: !pgPort }, async t => {
+	const { Client } = require('pg');
+	const { orderedSearchSql, classifySearchWindow } = require('./orderedSearchWindow');
+	const db = new Client({ host: '127.0.0.1', port: pgPort, user: 'test', database: 'postgres' });
+	await db.connect();
+	t.after(() => db.end());
+	await db.query(`CREATE TEMP TABLE posts (
+		id BIGINT PRIMARY KEY, user_id BIGINT, content TEXT, view_content TEXT, tags JSONB DEFAULT '[]',
+		tags_search_text TEXT DEFAULT '', created_at TIMESTAMPTZ, attachments JSONB DEFAULT '[]',
+		reply_to BIGINT, repost_to BIGINT, group_id TEXT, language TEXT
+	);
+	INSERT INTO posts (id, user_id, reply_to, language, content, view_content, attachments, created_at) VALUES
+		(1, 7, NULL, 'ja', 'parent', 'parent', '[]', '2026-01-01'),
+		(2, 8, 1, 'ja', 'exact phrase', 'exact phrase', '[{"type":"video"}]', '2026-01-02'),
+		(3, 8, 1, 'ja', 'exact phrase exclude', 'exact phrase exclude', '[{"type":"video"}]', '2026-01-03'),
+		(4, 8, 1, 'en', 'exact phrase', 'exact phrase', '[{"type":"video"}]', '2026-01-04')`);
+	const query = 'to:7 lang:ja has:video "exact phrase" -exclude';
+	const filters = await resolvePostSearchQuery({ getUserById: async id => ({ id }) }, query);
+	const options = { query, filters, limit: 10 };
+	const { sql, values } = orderedSearchSql(options, 'postgres');
+	const { rows } = await db.query(sql, values);
+	assert.deepEqual(rows.map(row => Number(row.id)), [2]);
+	assert.deepEqual(classifySearchWindow(rows, options).points.map(point => point.match), [true]);
 });

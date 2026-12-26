@@ -88,3 +88,17 @@ test('通知一覧は since より新しい通知だけを返す', async () => {
   assert.equal(invalid.status, 200);
   assert.deepEqual(invalid.body.map((n) => n.id), [5, 4, 3, 2, 1]);
 });
+
+test('D1 Worker は指定された通知だけを宛先で絞って一括既読にする', async t => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec('INSERT INTO notifications (id, user_id) VALUES (1, 10), (2, 20), (3, 10)');
+  const route = '/users/10/notifications/read-group';
+  assert.equal((await call('POST', route, { notificationIds: [1, '2'] })).status, 400);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await call('POST', route, { notificationIds: [1, 2] }), {
+      status: 200, body: { success: true },
+    });
+  }
+  assert.deepEqual(sqlite.prepare('SELECT read FROM notifications ORDER BY id').all().map(row => row.read), [1, 0, 0]);
+});

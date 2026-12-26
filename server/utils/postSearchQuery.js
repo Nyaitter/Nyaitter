@@ -9,7 +9,7 @@ function invalid(message) {
 }
 
 function parseDate(value, operator) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) invalid(`${operator}: は YYYY-MM-DD で指定してください`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000-')) invalid(`${operator}: は YYYY-MM-DD で指定してください`);
     const time = Date.parse(`${value}T00:00:00.000Z`);
     if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 10) !== value) invalid(`${operator}: の日付が正しくありません`);
     return time;
@@ -20,20 +20,22 @@ const MAX_SEARCH_TOKENS = 100;
 
 function parsePostSearchQuery(query) {
     const input = String(query || '').trim();
+    if (input.includes('\0')) invalid('検索クエリに使えない文字が含まれています');
     if (input.length > MAX_SEARCH_QUERY_LENGTH) invalid('検索クエリが長すぎます');
     const tokens = [];
-    const pattern = /(-?\w+:)?"((?:\\.|[^"\\])*)"|(\S+)/g;
+    const pattern = /(-?\w+:|-)?"((?:\\.|[^"\\])*)"|(\S+)/g;
     let match;
     while ((match = pattern.exec(input))) {
         if (tokens.length >= MAX_SEARCH_TOKENS) invalid('検索クエリの語数が多すぎます');
         const raw = match[3] ?? `${match[1] || ''}${match[2].replace(/\\(["\\])/g, '$1')}`;
-        const operator = (match[2] != null && !match[1]) ? null : /^(-?)(from|at|since|until|has|is):([\s\S]*)$/i.exec(raw);
+        const operator = (match[2] != null && (!match[1] || match[1] === '-')) ? null : /^(-?)(from|to|at|since|until|has|is|lang):([\s\S]*)$/i.exec(raw);
         if (!operator) {
             if (match[2] == null && raw === 'OR') {
                 tokens.push({ type: 'or' });
                 continue;
             }
-            tokens.push({ type: 'text', value: raw, quoted: match[2] != null });
+            const negative = match[1] === '-' || (match[2] == null && /^-[^-\s].*$/.test(raw));
+            tokens.push({ type: 'text', value: negative ? raw.slice(1) : raw, quoted: match[2] != null, ...(negative ? { negative } : {}) });
             continue;
         }
         const [, negative, key, value] = operator;
@@ -41,8 +43,9 @@ function parsePostSearchQuery(query) {
         const type = key.toLowerCase();
         if (negative && ['at', 'since', 'until'].includes(type)) invalid(`-${type}: は利用できません`);
         if (['at', 'since', 'until'].includes(type)) parseDate(value, type);
-        if (type === 'has' && !['media', 'links', 'link'].includes(value.toLowerCase())) invalid('has: は media または links を指定してください');
+        if (type === 'has' && !['media', 'image', 'video', 'links', 'link'].includes(value.toLowerCase())) invalid('has: は media、image、video、link を指定してください');
         if (type === 'is' && !['reply', 'repost', 'quote'].includes(value.toLowerCase())) invalid('is: は reply、repost、quote を指定してください');
+        if (type === 'lang' && !/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/i.test(value)) invalid('lang: の言語コードが正しくありません');
         tokens.push({ type, value, negative: Boolean(negative) });
     }
     // OR は最も弱い結合で、両側のまとまり同士をつなぐ。端や連続で現れた OR は落とす。
@@ -61,35 +64,35 @@ function parsePostSearchQuery(query) {
     // 1語だけの検索は既存のあいまい検索を維持する。それ以外はトークン単位の AND／OR で判定する。
     const advanced = effectiveGroups.length > 1
         || effectiveTokens.length > 1
-        || effectiveTokens.some((token) => token.type !== 'text' || token.quoted)
+        || effectiveTokens.some((token) => token.type !== 'text' || token.quoted || token.negative)
         || (effectiveTokens.length > 0 && tokens.some((token) => token.type === 'or'));
-    if ((input.match(/(?<!\\)"/g) || []).length % 2) invalid('引用符を閉じてください');
+    if (input.replace(/\\[\s\S]/g, '').split('"').length % 2 === 0) invalid('引用符を閉じてください');
     return { advanced, tokens: normalizedTokens };
 }
 
 async function resolvePostSearchQuery(db, query) {
     const parsed = parsePostSearchQuery(query);
     if (!parsed.advanced) return null;
-    const resolvedFrom = new Map();
+    const resolvedUsers = new Map();
     for (const token of parsed.tokens) {
-        if (token.type !== 'from') continue;
+        if (!['from', 'to'].includes(token.type)) continue;
         const identifier = token.value.replace(/^@/, '');
-        if (!resolvedFrom.has(identifier)) {
+        if (!resolvedUsers.has(identifier)) {
             const numeric = identifier.replace(/^#/, '');
             let user = null;
             if (/^\d+$/.test(numeric) && Number.isSafeInteger(Number(numeric))) {
                 user = await db.getUserById(Number(numeric));
             } else {
-                user = await db.getUserByScid(identifier);
+                user = await db.getUserByScid(identifier) || await db.getUserByHandleId?.(identifier);
             }
-            resolvedFrom.set(identifier, user ? Number(user.id) : -1);
+            resolvedUsers.set(identifier, user ? Number(user.id) : -1);
         }
-        token.userId = resolvedFrom.get(identifier);
+        token.userId = resolvedUsers.get(identifier);
     }
     return parsed;
 }
 
-function matchesPostSearch(post, search) {
+function matchesPostSearch(post, search, getReplyAuthor = () => post.reply_author_id) {
     const content = String(post.content || '').toLowerCase();
     // 表示本文が無い行は表示側と同じく本体から導く。単純検索と同じ扱い。
     const view = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
@@ -101,15 +104,24 @@ function matchesPostSearch(post, search) {
         let result = true;
         const value = token.value.toLowerCase();
         switch (token.type) {
-            case 'text': return [view, ...tags].some(text => text.includes(value));
+            case 'text': result = [view, ...tags].some(text => text.includes(value)); break;
             case 'from': result = Number(post.userId ?? post.user_id) === token.userId; break;
+            case 'to': {
+                const author = getReplyAuthor(post.replyTo ?? post.reply_to);
+                result = author != null && Number(author) === token.userId;
+                break;
+            }
+            case 'lang': result = String(post.language || '').toLowerCase() === value; break;
             case 'at': result = time >= parseDate(value, 'at') && time < parseDate(value, 'at') + 86400000; break;
             case 'since': result = time >= parseDate(value, 'since'); break;
             case 'until': result = time < parseDate(value, 'until'); break;
             case 'has': {
                 let attachments = post.attachments;
                 if (typeof attachments === 'string') { try { attachments = JSON.parse(attachments); } catch { attachments = []; } }
-                result = value === 'media' ? Array.isArray(attachments) && attachments.length > 0 : /https?:\/\//i.test(content);
+                if (value === 'link' || value === 'links') result = /https?:\/\//i.test(content);
+                else result = Array.isArray(attachments) && (value === 'media'
+                    ? attachments.length > 0
+                    : attachments.some(attachment => String(attachment?.type || '').toLowerCase() === value));
                 break;
             }
             case 'is': {
@@ -131,9 +143,13 @@ function matchesPostSearch(post, search) {
 }
 
 function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias = '', textForm = 'pattern' } = {}) {
-    const bind = value => { values.push(value); return dialect === 'postgres' ? `$${values.length}` : '?'; };
+    const pg = dialect === 'postgres';
+    const bind = value => { values.push(value); return pg ? `$${values.length}` : '?'; };
     const groups = [[]];
     const text = column => `LOWER(COALESCE(CAST(${column} AS TEXT), ''))`;
+    const attachmentArray = pg
+        ? "CASE WHEN jsonb_typeof(attachments::jsonb) = 'array' THEN attachments::jsonb ELSE '[]'::jsonb END"
+        : "CASE WHEN json_valid(attachments) THEN CASE WHEN json_type(attachments) = 'array' THEN attachments ELSE '[]' END ELSE '[]' END";
     const date = dialect === 'postgres' ? 'created_at' : 'julianday(created_at)';
     const dateValue = time => dialect === 'postgres' ? bind(new Date(time).toISOString()) : `julianday(${bind(new Date(time).toISOString())})`;
     for (const token of search.tokens) {
@@ -166,14 +182,26 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
                 break;
             }
             case 'from': clause = `user_id = ${bind(token.userId)}`; break;
+            case 'to':
+                clause = `EXISTS (SELECT 1 FROM posts AS recipient WHERE recipient.id = ${alias || 'posts'}.reply_to AND recipient.user_id = ${bind(token.userId)})`;
+                break;
+            case 'lang': clause = `${text('language')} = ${bind(value)}`; break;
             case 'at': clause = `(${date} >= ${dateValue(parseDate(value, 'at'))} AND ${date} < ${dateValue(parseDate(value, 'at') + 86400000)})`; break;
             case 'since': clause = `${date} >= ${dateValue(parseDate(value, 'since'))}`; break;
             case 'until': clause = `${date} < ${dateValue(parseDate(value, 'until'))}`; break;
-            case 'has': clause = dialect === 'postgres' && textForm === 'position'
+            case 'has':
+                if (value === 'image' || value === 'video') {
+                    const source = pg ? 'jsonb_array_elements' : 'json_each';
+                    const type = pg ? "media.value->>'type'" : "CASE WHEN media.type = 'object' THEN json_extract(media.value, '$.type') END";
+                    clause = `EXISTS (SELECT 1 FROM ${source}(${attachmentArray}) AS media WHERE LOWER(${type}) = ${bind(value)})`;
+                    break;
+                }
+                clause = dialect === 'postgres' && textForm === 'position'
                 // 順序走査用。判定済みの列だけで判定し、投稿本体を読まない。
                 ? (value === 'media' ? '(search_flags & 1) <> 0' : '(search_flags & 2) <> 0')
                 : value === 'media'
-                ? (dialect === 'postgres' ? "CASE WHEN jsonb_typeof(attachments::jsonb) = 'array' THEN jsonb_array_length(attachments::jsonb) > 0 ELSE FALSE END" : "COALESCE(json_array_length(attachments), 0) > 0")
+                ? (pg ? "CASE WHEN jsonb_typeof(attachments::jsonb) = 'array' THEN jsonb_array_length(attachments::jsonb) > 0 ELSE FALSE END"
+                    : `json_array_length(${attachmentArray}) > 0`)
                 : dialect === 'postgres'
                     ? "(content ILIKE '%http%' AND (content ILIKE '%https://%' OR content ILIKE '%http://%'))"
                     : `(${text('content')} LIKE '%https://%' OR ${text('content')} LIKE '%http://%')`; break;
@@ -192,7 +220,7 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
     const clauses = effectiveGroups.length > 1
         ? [`(${effectiveGroups.map((group) => `(${group.join(' AND ')})`).join(' OR ')})`]
         : (effectiveGroups[0] || []);
-    return { clauses: alias ? clauses.map(clause => clause.replace(/\b(created_at|user_id|content|view_content_lower|view_content|tags_search_text_lower|tags_search_text|tags|attachments|reply_to|repost_to|search_flags)\b/g, column => `${alias}.${column}`)) : clauses, values };
+    return { clauses: alias ? clauses.map(clause => clause.replace(/(?<!\.)\b(language|created_at|user_id|content|view_content_lower|view_content|tags_search_text_lower|tags_search_text|tags|attachments|reply_to|repost_to|search_flags)\b/g, column => `${alias}.${column}`)) : clauses, values };
 }
 
 module.exports = { parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql };

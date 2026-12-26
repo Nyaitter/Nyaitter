@@ -876,6 +876,10 @@ class DatabaseAdapter {
 	}
 
 	
+	async markNotificationsAsReadByIds(userId, notificationIds) {
+		throw new Error('markNotificationsAsReadByIds() must be implemented');
+	}
+
 	async markNotificationAsRead(notificationId) {
 		throw new Error('markNotificationAsRead() must be implemented');
 	}

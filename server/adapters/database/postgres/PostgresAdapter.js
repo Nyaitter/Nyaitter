@@ -13059,6 +13059,13 @@ class PostgresAdapter extends DatabaseAdapter {
 		});
 	}
 
+	async markNotificationsAsReadByIds(userId, notificationIds) {
+		await this.pool.query(
+			'UPDATE notifications SET read = true WHERE user_id = $1 AND id = ANY($2::bigint[]) AND read IS NOT TRUE',
+			[Number(userId), notificationIds],
+		);
+	}
+
 	async markNotificationAsRead(notificationId) {
 		await this.pool.query(
 			'UPDATE notifications SET read = true WHERE id = $1',

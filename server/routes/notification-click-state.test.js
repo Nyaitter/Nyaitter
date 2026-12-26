@@ -19,6 +19,7 @@ async function fixture(t, db) {
   app.locals.realtime = {
     publishNotificationUnreadCount: async (userId, _, count) => updates.push([userId, count]),
   };
+  app.use(express.json());
   app.use('/notifications', router);
   const server = await new Promise(resolve => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
@@ -30,7 +31,13 @@ async function fixture(t, db) {
     });
     return { status: result.status, body: await result.json() };
   };
-  return { owner, updates, click };
+  const request = async (path, options = {}) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/notifications${path}`, {
+      ...options, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  return { owner, updates, click, request };
 }
 
 test('opening a notification twice marks both flags without double-counting', async t => {
@@ -99,4 +106,83 @@ test('PostgreSQL notification click is one atomic write, also on failure or retr
   assert.deepEqual(await click(1), opened);
   assert.deepEqual(writes, [1, 0], 'an already-opened notification should not rewrite the row');
   assert.deepEqual(updates, [[owner.id, 1], [owner.id, 1]]);
+});
+
+test('通知 API は対象・種別・時間でまとめ、グループの通知だけを既読にする', async t => {
+  const db = new InMemoryAdapter();
+  const { owner, request, updates } = await fixture(t, db);
+  const [first, second] = await Promise.all(['first', 'second'].map(name => db.createUser({ name })));
+  const add = (type, fromUserId, postId, time, userId = owner.id) => db.createNotification({
+    userId, type, fromUserId, postId, createdAt: `2026-01-01T${time}:00.000Z`,
+  });
+  const old = await add('repost', first.id, 20, '09:00');
+  const early = await add('repost', first.id, 20, '11:00');
+  const otherTarget = await add('repost', first.id, 21, '11:01');
+  const like = await add('like', first.id, 20, '11:02');
+  await add('like', second.id, 20, '11:03');
+  const latest = await add('repost', second.id, 20, '11:10');
+  const foreign = await add('repost', second.id, 20, '11:11', first.id);
+
+  const regular = await request('/');
+  assert.deepEqual(regular.body.notifications.map(n => n.id), [latest.id, like.id, otherTarget.id, early.id, old.id]);
+  const grouped = await request('/?grouped=true');
+  assert.equal(grouped.status, 200);
+  assert.deepEqual(grouped.body.notifications.map(n => n.id), [latest.id, like.id, otherTarget.id, old.id]);
+  const [group, likes] = grouped.body.notifications;
+  assert.deepEqual(group.notification_ids, [latest.id, early.id]);
+  assert.deepEqual(group.actors.map(actor => actor.id), [second.id, first.id]);
+  assert.equal(group.actor_count, 2);
+  assert.equal(group.unread_count, 2);
+  assert.equal(group.latest_at, latest.created_at);
+  assert.equal(likes.actor_count, 2);
+  assert.equal(likes.unread_count, 1);
+
+  const read = ids => request('/read-group', { method: 'PUT', body: JSON.stringify({ notification_ids: ids }) });
+  assert.equal((await read(['1'])).status, 400);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await read([...group.notification_ids, foreign.id]), {
+      status: 200, body: { success: true, notification_unread_count: 3 },
+    });
+  }
+  assert.deepEqual(updates, [[owner.id, 3], [owner.id, 3]]);
+  assert.equal((await db.getNotificationById(foreign.id)).read, false);
+  const refreshed = (await request('/?grouped=true')).body.notifications[0];
+  assert.equal(refreshed.read, true);
+  assert.equal(refreshed.clicked, false);
+  assert.equal(refreshed.unread_count, 0);
+});
+
+test('フォロー通知をまとめてもカーソルで通知を欠けなく取得できる', async t => {
+  const db = new InMemoryAdapter();
+  const { owner, request } = await fixture(t, db);
+  const [first, second] = await Promise.all(['first', 'second'].map(name => db.createUser({ name })));
+  const old = await db.createNotification({
+    userId: owner.id, type: 'follow', fromUserId: first.id, createdAt: '2026-01-01T08:00:00Z',
+  });
+  const recent = await db.createNotification({
+    userId: owner.id, type: 'follow', fromUserId: first.id, createdAt: '2026-01-01T10:00:00Z',
+  });
+  const latest = await db.createNotification({
+    userId: owner.id, type: 'follow', fromUserId: second.id, createdAt: '2026-01-01T10:01:00Z',
+    target: { kind: 'user', id: owner.id },
+  });
+  const { body: page } = await request('/?grouped=true&limit=2');
+  assert.deepEqual(page.notifications.map(n => n.notification_ids), [[latest.id, recent.id]]);
+  assert.equal(page.has_more, true);
+  const { body: next } = await request(`/?grouped=true&limit=2&cursor=${encodeURIComponent(page.next_cursor)}`);
+  assert.deepEqual(next.notifications.map(n => n.notification_ids), [[old.id]]);
+  assert.equal(next.has_more, false);
+});
+
+test('PostgreSQL のグループ既読は通知の宛先で絞る', { skip: !port }, async t => {
+  const pool = new Pool({ host: '127.0.0.1', port, user: 'test', database: 'postgres', max: 1 });
+  t.after(() => pool.end());
+  const db = new PostgresAdapter();
+  db.pool = pool;
+  await pool.query(`CREATE TEMP TABLE notifications (id bigint PRIMARY KEY, user_id bigint, read boolean);
+    INSERT INTO notifications VALUES (1, 10, false), (2, 20, false), (3, 10, false)`);
+  await db.markNotificationsAsReadByIds(10, [1, 2]);
+  await db.markNotificationsAsReadByIds(10, [1, 2]);
+  assert.deepEqual((await pool.query('SELECT read FROM notifications ORDER BY id')).rows.map(row => row.read),
+    [true, false, false]);
 });

@@ -18,7 +18,7 @@ import trustV2Storage from '../../../server/adapters/database/trustV2.js';
 import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
-const { buildPostSearchSql } = postSearchQuery;
+const { buildPostSearchSql, matchesPostSearch } = postSearchQuery;
 const {
 	TABLE_SPECS,
 	INSERT_ORDER,
@@ -563,6 +563,51 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 
 // 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
 const tagRelationsCache = new TagRelationsCache();
+async function searchAdvancedPosts(db, { source, conditions, values, filters, cursor, beforeId, offset, limit }) {
+	const hasText = filters.tokens.some(token => token.type === 'text');
+	const clauses = [...conditions];
+	const binds = [...values];
+	if (beforeId && !cursor) {
+		clauses.push('p.id < ?');
+		binds.push(beforeId);
+	}
+	const ordering = 'ORDER BY julianday(p.created_at) DESC, p.id DESC';
+	const pageBoundary = '(julianday(p.created_at), p.id) < (julianday(?), ?)';
+	if (!hasText) {
+		clauses.push(...buildPostSearchSql(filters, { dialect: 'sqlite', alias: 'p', values: binds }).clauses);
+		if (cursor) {
+			clauses.push(pageBoundary);
+			binds.push(cursor.createdAt, cursor.id);
+		}
+		const { results } = await db.prepare(`SELECT p.* FROM ${source} WHERE ${clauses.join(' AND ')} ${ordering} LIMIT ? OFFSET ?`)
+			.bind(...binds, limit + 1, offset).all();
+		return results || [];
+	}
+
+	const page = [];
+	let skipped = 0;
+	let boundary = cursor;
+	const replyAuthor = filters.tokens.some(token => token.type === 'to')
+		? ', (SELECT parent.user_id FROM posts parent WHERE parent.id = p.reply_to) AS reply_author_id' : '';
+	const batchSize = 100;
+	while (page.length <= limit) {
+		const where = clauses.join(' AND ') + (boundary ? ` AND ${pageBoundary}` : '');
+		const args = boundary ? [...binds, boundary.createdAt, boundary.id] : binds;
+		const { results = [] } = await db.prepare(`SELECT p.*${replyAuthor} FROM ${source} WHERE ${where} ${ordering} LIMIT ?`)
+			.bind(...args, batchSize).all();
+		for (const row of results) {
+			if (!matchesPostSearch(row, filters)) continue;
+			if (skipped < offset) skipped++;
+			else page.push(row);
+			if (page.length > limit) return page;
+		}
+		if (results.length < batchSize) break;
+		const last = results.at(-1);
+		boundary = { createdAt: last.created_at, id: last.id };
+	}
+	return page;
+}
+
 async function getWorkerTagRelations(db) {
 	return tagRelationsCache.get(async () => {
 		const { results } = await db.prepare(
@@ -4784,10 +4829,18 @@ export default {
 					const nextCursor = windowRows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null;
 					return json({ ids, has_more: windowRows.length > limit, next_cursor: nextCursor });
 				}
-				const values = [userId, userId]; const clauses = ["gm.user_id = ?", "NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id)", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
-				if (decodedCursor) { clauses.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))'); values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id); } else if (beforeId) { clauses.push('p.id < ?'); values.push(beforeId); }
-				values.push(limit + 1); let offsetSql = ''; if (!beforeId && !decodedCursor) { values.push(offset); offsetSql = ' OFFSET ?'; }
-				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
+				const rows = await searchAdvancedPosts(db, {
+					source: 'posts p JOIN group_memberships gm ON gm.group_id = p.group_id',
+					conditions: ["gm.user_id = ?", "gm.status = 'active'",
+						'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id)'],
+					values: [userId, userId], filters: JSON.parse(searchFilters), cursor: decodedCursor,
+					beforeId, offset: decodedCursor || beforeId ? 0 : offset, limit,
+				});
+				const selected = rows.slice(0, limit);
+				return json({
+					ids: selected.map(row => Number(row.id)), has_more: rows.length > limit,
+					next_cursor: rows.length > limit ? encodePostCursor(selected.at(-1)) : null,
+				});
 			}
 
 			if (method === 'POST' && pathname === '/designated-image-custody') {
@@ -5839,25 +5892,20 @@ export default {
 					? Number(url.searchParams.get('beforeId'))
 					: null;
 				const offset = (beforeId == null && !decodedCursor) ? Number(url.searchParams.get('offset') || 0) : 0;
-                const searchFilters = url.searchParams.get('searchFilters');
-                if (searchFilters) {
-                    const values = [];
-                    const { clauses } = buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values });
-                    clauses.unshift('group_id IS NULL');
-                    if (decodedCursor) {
-                        clauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
-                        values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id);
-                    } else if (beforeId != null) {
-                        clauses.push('id < ?'); values.push(beforeId);
-                    }
-                    values.push(limit + 1, offset);
-                    const { results = [] } = await db.prepare(`SELECT * FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).bind(...values).all();
-                    const selected = results.slice(0, limit);
-                    const ids = selected.map(row => row.id);
-                    const posts = includePosts ? (await attachInlinePostMetrics(db, selected, viewerId)).map(normalizePostRow) : null;
-                    return json({ ids, ...(posts ? { posts } : {}), has_more: results.length > limit,
-                        next_cursor: results.length > limit && selected.length ? encodePostCursor(selected[selected.length - 1]) : null });
-                }
+				const searchFilters = url.searchParams.get('searchFilters');
+				if (searchFilters) {
+					const rows = await searchAdvancedPosts(db, {
+						source: 'posts p', conditions: ['p.group_id IS NULL'], values: [],
+						filters: JSON.parse(searchFilters), cursor: decodedCursor, beforeId, offset, limit,
+					});
+					const selected = rows.slice(0, limit);
+					const posts = includePosts ? (await attachInlinePostMetrics(db, selected, viewerId)).map(normalizePostRow) : null;
+					return json({
+						ids: selected.map(row => row.id), ...(posts ? { posts } : {}),
+						has_more: rows.length > limit,
+						next_cursor: rows.length > limit && selected.length ? encodePostCursor(selected.at(-1)) : null,
+					});
+				}
 				if (!q.trim()) return json({ ids: [], has_more: false, next_cursor: null });
 
 				// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
@@ -7768,6 +7816,18 @@ export default {
 				const res = await db.prepare('DELETE FROM notifications WHERE id = ?').bind(id).run();
 				return json({ success: res.meta.changes > 0 });
 			}
+
+					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/read-group$/)) {
+						const userId = Number(pathname.split('/')[2]);
+						const ids = (await request.json())?.notificationIds;
+						if (!Array.isArray(ids) || ids.length < 1 || ids.length > 100
+							|| ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+							return json({ error: 'Invalid notificationIds' }, 400);
+						}
+						await db.prepare('UPDATE notifications SET read = 1 WHERE user_id = ? AND id IN (SELECT value FROM json_each(?)) AND read = 0')
+							.bind(userId, JSON.stringify(ids)).run();
+						return json({ success: true });
+					}
 
 					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/read-all$/)) {
 						const userId = Number(pathname.split('/')[2]);

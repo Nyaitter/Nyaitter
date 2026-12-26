@@ -247,3 +247,38 @@ test('D1 profile reaction search has a distinct worker contract, owner scope, an
   assert.equal((await search({ ...opts, profileReaction:undefined })).status,400);
   assert.equal((await call('POST','/posts/search/window', opts)).status,400);
 });
+
+test('D1 検索窓は返信先・言語・画像・除外語を組み合わせられる', async t => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`INSERT INTO posts (id, user_id, reply_to, language, content, attachments, created_at) VALUES
+    (1, 7, NULL, 'ja', 'parent', '[]', '2026-01-01'),
+    (2, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-02'),
+    (3, 8, 1, 'ja', 'exact phrase exclude', '[{"type":"image"}]', '2026-01-03'),
+    (4, 8, 1, 'en', 'exact phrase', '[{"type":"image"}]', '2026-01-04')`);
+  const { resolvePostSearchQuery } = require('../../utils/postSearchQuery');
+  const query = 'to:7 lang:ja has:image "exact phrase" -exclude';
+  const filters = await resolvePostSearchQuery({ getUserById: async id => ({ id }) }, query);
+  const result = await call('POST', '/posts/search/window', { limit: 10, query, filters });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(result.body.points.filter(point => point.match).map(point => point.id), [2]);
+  const params = new URLSearchParams({ searchFilters: JSON.stringify(filters), limit: 1 });
+  assert.deepEqual((await call('GET', `/posts/search/ids?${params}`)).body.ids, [2]);
+
+  sqlite.exec(`CREATE TABLE group_memberships (group_id TEXT, user_id INTEGER, status TEXT);
+    CREATE TABLE user_mutes (user_id INTEGER, muted_user_id INTEGER);
+    INSERT INTO group_memberships VALUES ('visible', 9, 'active');
+    INSERT INTO posts (id, user_id, reply_to, language, content, attachments, created_at, group_id) VALUES
+      (5, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-05', 'visible'),
+      (6, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-06', 'visible'),
+      (7, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-07', 'hidden');`);
+  params.set('userId', 9);
+  const first = await call('GET', `/group-posts/search?${params}`);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.ids, [6]);
+  assert.equal(first.body.has_more, true);
+  params.set('cursor', first.body.next_cursor);
+  const second = await call('GET', `/group-posts/search?${params}`);
+  assert.deepEqual(second.body.ids, [5]);
+  assert.equal(second.body.has_more, false);
+});

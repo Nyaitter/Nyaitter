@@ -290,7 +290,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 			publicUrl,
 			{ includeGroupBadges: !light, db },
 		),
-		...(notification.type === 'like'
+		...(notification.type === 'like' || notification.group
 			? {
 				actors: (Array.isArray(notification.actors) ? notification.actors : [])
 					.slice(0, light ? 2 : 10)
@@ -299,6 +299,10 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				actor_count: notification.actorCount,
 			}
 			: {}),
+		...(notification.group ? {
+			...notification.group,
+			latest_at: notification.createdAt,
+		} : {}),
 		...(notification.type === 'badge_earned' ? {
 			badge_id: notification.badge_id,
 			badge_name: notification.badge_name,

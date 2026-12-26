@@ -3303,7 +3303,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
 			!this._isPostHiddenFromViewerForList(post, userId, { block: true, shadow: true, scheduled: true }) &&
-			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
+			(searchFilters ? matchesPostSearch(post, searchFilters, replyId => this.posts.get(Number(replyId))?.userId) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		// 他アダプタと同じく新しい順で窓を切る。
 		posts.sort((a, b) => {
 			const timeDiff = new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime();
@@ -6008,6 +6008,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 			return this.notificationsById.get(Number(notificationId)) || null;
 		}
 
+		async markNotificationsAsReadByIds(userId, notificationIds) {
+			const updates = [];
+			for (const id of notificationIds) {
+				const notification = this.notificationsById.get(Number(id));
+				if (notification && Number(notification.userId) === Number(userId)) {
+					updates.push(this.markNotificationAsRead(id));
+				}
+			}
+			await Promise.all(updates);
+		}
+
 		async markNotificationAsRead(notificationId) {
 			const notification = this.notificationsById.get(Number(notificationId));
 			if (!notification || notification.read) return;
@@ -7325,7 +7336,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					rows.push({ ...post, search_at });
 				}
 				rows.sort((a, b) => (a.search_at === b.search_at ? b.id - a.id : (a.search_at < b.search_at ? 1 : -1)));
-				return classifySearchWindow(rows, options);
+				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId);
 			}
 			const rows = [];
 			const time = id => new Date(this.posts.get(id).createdAt ?? this.posts.get(id).created_at).getTime();
@@ -7354,7 +7365,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 			const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
-			return classifySearchWindow(rows, options, related);
+			return classifySearchWindow(rows, options, related, replyId => this.posts.get(Number(replyId))?.userId);
 		}
 
 		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
@@ -7381,7 +7392,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
 					}
-					if (!matchesPostSearch(post, options.searchFilters)) continue;
+					if (!matchesPostSearch(post, options.searchFilters, replyId => this.posts.get(Number(replyId))?.userId)) continue;
 					if (isHiddenFromViewer(post)) continue;
 					matched.push(id);
 					if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
