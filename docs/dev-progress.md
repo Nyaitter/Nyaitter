@@ -1,6 +1,6 @@
 # Nyaitter 全プロジェクト開発進捗ログ (PROGRESS)
 
-最終更新: 2026-12-27 02:15 JST
+最終更新: 2026-12-27 02:22 JST
 
 ## 完了 (Done)
 
@@ -43,11 +43,33 @@
 - `Nyaitter/NAP`: `cdn/` は別作業中のため未接触
 - `Nyaitter/Sounds`・`Nyaitter/NyaitterHuman`・`Nyaitter/NditorServer`: 固有の残タスクなし
 
+### 6. Nyaitter/Client — ブラウザテスト整備（2026-12-27 02:12 JST）
+- [x] **コミュニティノートのブラウザテストを Pickle の現行UI（5cd58be / f1a1530 以降）に合わせて更新** ([bde4e1e](https://github.com/Nyaitter/Client/commit/bde4e1e))
+  - Playwright（playwright-core）と Chromium（/usr/bin/google-chrome）、WebKit（Playwright 同梱の WebKit と依存ライブラリ）を作業環境に導入
+  - テストのフィクスチャに `css/core.css`（`.hidden`）と `css/adaptive.css`（狭い幅で右サイドバーを隠す）を追加。アプリシェルが動的に差し込む非表示モーダル・サイドバーが横幅判定を狂わせていたため
+  - 期待値を現行UIに合わせた: 出典リンク（https のみ・重複除去。認証情報付き https URL は現行UIでは表示される）、続きを読む→「閉じる」、2択ボタンなしの理由チップ評価（未選択時は送信不可、キャンセルで閉じる）、「この内容で評価」、出典URL欄のない作成モーダル（「内容・ソース」＋理由チェックボックス）、Escape では閉じずキャンセルで閉じる
+  - UI 本体（`js/modules/postActions.js` など）は変更していない
+- **テスト結果**: `NYAITTER_BROWSER_DEPS=... NYAITTER_CHROMIUM_PATH=/usr/bin/google-chrome NYAITTER_WEBKIT_PATH=~/.cache/ms-playwright/webkit-2413/pw_run.sh node --test tests/*.test.mjs` → **81件通過 / 0件失敗 / 0件スキップ**
+
+### 7. Nyaitter/Nyaitter-CLI — `dev` ブランチ（新規作成）
+- [x] **CLI の NAP 依存廃止** ([94c97e8](https://github.com/Nyaitter/Nyaitter-CLI/commit/94c97e8))
+  - Nyaitter.js `dev`（9083d1f, SDK 0.3.15）の `dist/index.cjs` と `dist/nyaitter.js` を `vendor/nyaitter.js/dist/` に同梱（取得元コミットは `vendor/nyaitter.js/SOURCE_COMMIT`）
+  - `lib/api.js` の読み込み先を `vendor/nyaitter.js/dist` に変更、`nap get` を案内していたエラー文言を修正（`lib/dmCrypto.js` も同様）、`nap.json` と `.gitignore` の `nap_modules/` を削除
+  - 確認: `--help` 正常、ローカルのモックサーバーに対して `whoami`・`whoami --json`・`tl --json` が成功。`index.cjs` が無い場合の `dist/nyaitter.js` フォールバックも動作
+- [x] **TUI 設定タブの `k` キー修正** ([8482fdc](https://github.com/Nyaitter/Nyaitter-CLI/commit/8482fdc))
+  - 上移動のキー割り当て（k と上矢印）が先に一致し、設定タブの `[k] API キー / Bot トークンでログイン` が到達不能だった。設定タブでは `k`/`K` でログイン入力を開き、それ以外では従来どおり上移動するよう修正（疑似端末で確認）
+- **テスト結果**: `bash -n` OK、shellcheck は未使用変数 `C_BLUE` の警告のみ
+
+### 8. その他リポジトリの再確認（2026-12-27 02:20 JST）
+- NyarkDown 234/234、NyaitterIME 19/19、Nyaitter.js 55/55、NeConnect-Bridge 8/8、Server 1569 通過 / 0 失敗 / 29 スキップ、NyaitterUI ビルド正常
+- `nap.json` のみの NAP 残り（NyaitterUI / Nyaitter.js / NyaitterIME / NyarkDown / NyaitterHuman / NeConnect-Bridge）は削除していない。cdn.nyaitter.jp が現在も各リポジトリの `nap.json` を配信しており（例: `/nyaitter/nyarkdown/latest/nap.json` が 200）、CDN 側の `readDeclaration` も既定ブランチの `nap.json` を読むため、「完全に未使用」とは言えない
+- NeConnect-Bridge の Go クライアントは `client/id_ed25519_nctb` を `go:embed` するが、この鍵は `.gitignore` 済みで生成物のため、チェックアウト直後の `go vet ./...` は失敗する（README の手順で鍵を生成すれば解決。リポジトリの不具合ではない）
+
 ## 進行中 (In Progress)
 - なし（現時点で特定できた実作業タスクはすべて `dev` へプッシュ済み）
 
 ## ブロック / オーナー判断待ち (Blocked)
-1. **`Nyaitter/Client` の NAP 脱却方針**: 並行中の CDN（git直配信化）と合わせ、Client 側の `sw.js` / `bootstrap.js` / `nap.json` を通常の静的配信に置き換えるか、CDN 経由の現行構成を維持するか。
-2. **`Nyaitter/Client` の `tests/reputation-note-browser.test.mjs`**: Pickle のコミュニティノート UI 刷新（2択ボタン撤去等）とテスト期待値がズレている。本環境には Playwright (`NYAITTER_BROWSER_DEPS`) が未導入のため、Playwright 導入後にテストを現行 UI に合わせて更新してよいか。
-3. **`Nyaitter/Nyaitter-CLI` の NAP 依存（`lib/api.js` の `nap_modules/nyaitter/nyaitter.js/dist` 参照）**: `Nyaitter.js` を npm 依存に切り替えるか、リポジトリ内同梱にするか。
-4. **各 `dev` ブランチの `main` 反映と `nyantorusabu/Client` 同期**: 今回の4リポジトリの `dev` 変更を `main` へ取り込んでよいか（本番配信元の `nyantorusabu/Client` は `manifest.json` の `api_url` / `client_nap` を維持したまま同期）。
+1. **`Nyaitter/Client` の NAP 脱却方針**: 並行中の CDN（git直配信化）と合わせ、Client 側の `sw.js` / `bootstrap.js` / `nap.json` を通常の静的配信に置き換えるか、CDN 経由の現行構成を維持するか。（未着手のまま保留）
+2. **各 `dev` ブランチの `main` 反映と `nyantorusabu/Client` 同期**: Server / Client / Nyaitter.js / NeConnect-Bridge / Nyaitter-CLI の `dev` 変更を `main` へ取り込んでよいか（本番配信元の `nyantorusabu/Client` は `manifest.json` の `api_url` / `client_nap` を維持したまま同期）。
+3. **ライブラリ各リポジトリの `nap.json`**: cdn.nyaitter.jp がまだ配信・参照しているため残している。CDN 側の git 直配信化が落ち着いたあと、NyaitterUI / Nyaitter.js / NyaitterIME / NyarkDown / NyaitterHuman / NeConnect-Bridge の `nap.json` を削除してよいか。
+4. **コミュニティノートの出典リンク（参考・任意）**: Pickle の現行UIは `https://user:pass@example.org/...` のような認証情報付き https URL も出典リンクとして表示する（Codex 版のUIは除外していた）。現行UIのままにするか、認証情報付きURLを除外するか。
