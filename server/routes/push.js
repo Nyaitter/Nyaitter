@@ -1,32 +1,25 @@
-const express = require('express');
+const api = require('../utils/ApiRegistry');
 const config = require('../config');
-const { requireAuth, extractToken } = require('../middleware/auth');
+const { isAllowedPushEndpoint } = require('../utils/pushEndpoint');
+const { verifyPushHandoff } = require('../utils/pushHandoff');
+const {
+  requireAuth,
+  extractToken,
+  isSameOriginRequest,
+} = require('../middleware/auth');
 const SessionManager = require('../services/auth/SessionManager');
+const { createKeyedLock } = require('../utils/keyedLock');
 
-const router = express.Router();
+const runPushSubscriptionSerialized = createKeyedLock();
+
+const router = api.createRouter({
+  tag: 'push',
+  basePath: '/push',
+  description: 'Web Push 通知 API',
+});
 
 function getPushService(req) {
   return req.app.locals.pushNotificationService;
-}
-
-function isSameOriginRequest(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-
-  // req.protocol は Express の trust proxy 設定に従うため、
-  // クライアントが偽造した x-forwarded-proto を無条件に信頼しない。
-  const protocol = req.protocol === 'https' ? 'https' : 'http';
-  const expectedOrigin = `${protocol}://${req.get('host')}`;
-  if (origin === expectedOrigin) return true;
-
-  if (config.federation?.publicUrl) {
-    try {
-      return origin === new URL(config.federation.publicUrl).origin;
-    } catch (_) {
-      return false;
-    }
-  }
-  return false;
 }
 
 function requireSessionPrincipal(req, res, next) {
@@ -40,7 +33,7 @@ function validateEndpoint(endpoint) {
   if (typeof endpoint !== 'string' || endpoint.length < 16 || endpoint.length > 4096) return false;
   try {
     const url = new URL(endpoint);
-    return url.protocol === 'https:';
+    return isAllowedPushEndpoint(url.href);
   } catch (_) {
     return false;
   }
@@ -73,7 +66,11 @@ function normalizeSubscription(value) {
   };
 }
 
-router.get('/config', requireAuth, requireSessionPrincipal, async (req, res) => {
+router.get({
+  path: '/config',
+  summary: 'Web Push 設定の取得',
+  auth: 'session',
+}, requireAuth, requireSessionPrincipal, async (req, res) => {
   const pushService = getPushService(req);
   const publicConfig = pushService?.getPublicConfiguration?.() || {
     enabled: false,
@@ -82,7 +79,7 @@ router.get('/config', requireAuth, requireSessionPrincipal, async (req, res) => 
 
   let subscriptionCount = 0;
   try {
-    subscriptionCount = (await req.app.locals.dbAdapter.getPushSubscriptions(req.user.id)).length;
+    subscriptionCount = await req.app.locals.dbAdapter.countPushSubscriptions(req.user.id);
   } catch (error) {
     console.warn('[push] Failed to count subscriptions:', error.message);
   }
@@ -93,7 +90,36 @@ router.get('/config', requireAuth, requireSessionPrincipal, async (req, res) => 
   });
 });
 
-router.post('/subscriptions', requireAuth, requireSessionPrincipal, async (req, res) => {
+router.post({
+  path: '/handoff/verify',
+  summary: 'プッシュ引き継ぎの署名確認',
+  auth: 'session',
+}, requireAuth, requireSessionPrincipal, async (req, res) => {
+  if (!isSameOriginRequest(req)) {
+    return res.status(403).json({ error: 'Cross-origin handoff verification requests are not allowed' });
+  }
+
+  // 引き継ぎは通知作成時に署名したものだけを受け付ける。
+  // 署名・期限・本人のいずれかが合わなければ参加前画面へ進めない。
+  const handoff = verifyPushHandoff({
+    userId: req.body?.user_id,
+    notificationId: req.body?.notification_id ?? null,
+    dmId: req.body?.target_id,
+    type: req.body?.type,
+    exp: req.body?.exp,
+    signature: req.body?.signature,
+  });
+  if (!handoff || handoff.userId !== Number(req.user.id)) {
+    return res.status(403).json({ error: 'Invalid push handoff' });
+  }
+  res.json({ valid: true });
+});
+
+router.post({
+  path: '/subscriptions',
+  summary: 'Web Push 購読情報の登録',
+  auth: 'session',
+}, requireAuth, requireSessionPrincipal, async (req, res) => {
   if (!isSameOriginRequest(req)) {
     return res.status(403).json({ error: 'Cross-origin subscription requests are not allowed' });
   }
@@ -105,6 +131,12 @@ router.post('/subscriptions', requireAuth, requireSessionPrincipal, async (req, 
 
   const subscription = normalizeSubscription(req.body?.subscription);
   if (!subscription) {
+    let endpointHost = null;
+    try {
+      const rawEndpoint = req.body?.subscription?.endpoint;
+      if (typeof rawEndpoint === 'string') endpointHost = new URL(rawEndpoint).hostname || null;
+    } catch (_) {}
+    console.warn('[push] Rejected subscription:', endpointHost ? `endpoint host ${endpointHost}` : 'malformed subscription');
     return res.status(400).json({ error: 'Invalid PushSubscription' });
   }
 
@@ -114,11 +146,25 @@ router.post('/subscriptions', requireAuth, requireSessionPrincipal, async (req, 
   }
 
   try {
-    const stored = await req.app.locals.dbAdapter.upsertPushSubscription(req.user.id, {
-      ...subscription,
-      sessionToken: SessionManager.hashToken(sessionToken),
+    const db = req.app.locals.dbAdapter;
+    const result = await runPushSubscriptionSerialized(String(req.user.id), async () => {
+      const count = await db.countPushSubscriptions(req.user.id);
+      if (count >= config.limits.pushSubscriptionsPerUser) {
+        const exists = typeof db.hasPushSubscription === 'function'
+          ? await db.hasPushSubscription(req.user.id, subscription.endpoint)
+          : false;
+        if (!exists) return { limitReached: true };
+      }
+      const stored = await db.upsertPushSubscription(req.user.id, {
+        ...subscription,
+        sessionToken: SessionManager.hashToken(sessionToken),
+      });
+      return { stored };
     });
-    if (!stored) return res.status(404).json({ error: 'User not found' });
+    if (result.limitReached) {
+      return res.status(409).json({ error: '通知を受け取る端末の上限に達しました' });
+    }
+    if (!result.stored) return res.status(404).json({ error: 'User not found' });
     return res.status(201).json({ success: true });
   } catch (error) {
     console.error('[push] Subscription save error:', error);
@@ -126,7 +172,11 @@ router.post('/subscriptions', requireAuth, requireSessionPrincipal, async (req, 
   }
 });
 
-router.delete('/subscriptions', requireAuth, requireSessionPrincipal, async (req, res) => {
+router.delete({
+  path: '/subscriptions',
+  summary: 'Web Push 購読情報の削除',
+  auth: 'session',
+}, requireAuth, requireSessionPrincipal, async (req, res) => {
   if (!isSameOriginRequest(req)) {
     return res.status(403).json({ error: 'Cross-origin subscription requests are not allowed' });
   }

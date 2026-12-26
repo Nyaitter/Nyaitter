@@ -3,13 +3,21 @@ class StorageAdapter {
    * ファイルをアップロードする
    * @param {Object} params
    * @param {Buffer|ReadableStream} params.file - ファイル本体
-   * @param {string} params.fileName - 保存時のファイル名（ID含む）
+   * @param {string} params.fileName - 保存時のファイル名
    * @param {string} params.contentType - MIMEタイプ
-   * @param {string} [params.folder] - フォルダ（例: "attachments", "icons"）
+   * @param {string} [params.folder] - フォルダ
    * @returns {Promise<{id: string, url: string}>} - 保存されたファイルのIDと公開URL
    */
   async upload(params) {
     throw new Error('upload() must be implemented');
+  }
+
+  async createUploadTarget(params) {
+    throw new Error('createUploadTarget() must be implemented');
+  }
+
+  async uploadToId(params) {
+    throw new Error('uploadToId() must be implemented');
   }
 
   /**
@@ -28,6 +36,25 @@ class StorageAdapter {
    */
   async getPublicUrl(fileId) {
     throw new Error('getPublicUrl() must be implemented');
+  }
+
+  /**
+   * 保存済みファイルを読み取る。
+   * @param {string} fileId
+   * @returns {Promise<{buffer: Buffer, contentType: string|null}>}
+   */
+  async read(fileId) {
+    throw new Error('read() must be implemented');
+  }
+
+  /**
+   * 保存済みファイルを別のキーへ複製する。ソースは削除しない。
+   * @param {string} sourceFileId
+   * @param {string} destinationFileId
+   * @returns {Promise<{id: string, key: string, url: string|null}>}
+   */
+  async copy(sourceFileId, destinationFileId) {
+    throw new Error('copy() must be implemented');
   }
 
   /**

@@ -1,7 +1,15 @@
-const express = require('express');
+const api = require('../utils/ApiRegistry');
+const config = require('../config');
 const { requireAuthAllowFrozen } = require('../middleware/auth');
+const { createRateLimiter } = require('../middleware/rateLimit');
 
-const router = express.Router();
+const appealCreateLimiter = createRateLimiter(config.rateLimit.reportCreate);
+
+const router = api.createRouter({
+  tag: 'appeals',
+  basePath: '/appeals',
+  description: '凍結アカウント異議申し立て API',
+});
 
 function getModerationService(req) {
   return req.app.locals.moderationReportService || null;
@@ -28,7 +36,11 @@ function serializeAppeal(appeal) {
   };
 }
 
-router.get('/me', requireAuthAllowFrozen, requireFrozenSession, async (req, res) => {
+router.get({
+  path: '/me',
+  summary: '自分の凍結異議申し立て状態の取得',
+  auth: 'frozen_session',
+}, requireAuthAllowFrozen, requireFrozenSession, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {
@@ -40,7 +52,11 @@ router.get('/me', requireAuthAllowFrozen, requireFrozenSession, async (req, res)
   }
 });
 
-router.post('/', requireAuthAllowFrozen, requireFrozenSession, async (req, res) => {
+router.post({
+  path: '/',
+  summary: '凍結異議申し立ての提出',
+  auth: 'frozen_session',
+}, requireAuthAllowFrozen, requireFrozenSession, appealCreateLimiter, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {
@@ -50,9 +66,12 @@ router.post('/', requireAuthAllowFrozen, requireFrozenSession, async (req, res) 
     });
     return res.status(201).json({ appeal: serializeAppeal(appeal) });
   } catch (error) {
-    const message = error.message || '異議申し立てを送信できませんでした';
-    const status = /すでに確認中|説明を入力|characters or less|凍結中のアカウント/.test(message) ? 400 : 500;
-    return res.status(status).json({ error: message });
+    const message = error.message || '';
+    const isClientError = /すでに確認中|説明を入力|characters or less|凍結中のアカウント/.test(message);
+    if (!isClientError) console.error('[appeals] create error:', error);
+    return res.status(isClientError ? 400 : 500).json({
+      error: isClientError ? message : '異議申し立てを送信できませんでした',
+    });
   }
 });
 

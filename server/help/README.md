@@ -1,24 +1,18 @@
 # セットアップ・運用ガイド
 
-このフォルダには、公開運用で必要になるデータベース、ファイル保存、Cloudflare、本番確認の説明があります。まずは [`../README.md`](../README.md) の起動方法と設定一覧を確認してください。
+Nyaitter Server の設定ガイド一覧です。
 
-## 目的別の文書
-
-| やりたいこと | 読む文書 |
+| 目的 | ガイド |
 |---|---|
-| DBと保存先を選びたい | [アダプターの概要](./adapters-overview.md) |
-| PostgreSQLを使いたい | [PostgreSQL のセットアップ](./database-postgres.md) |
-| Cloudflare D1を使いたい | [D1 と Worker](./database-d1-worker.md) |
-| ローカルへファイルを保存したい | [ローカルストレージ](./storage-local.md) |
-| R2へファイルを保存したい | [Cloudflare R2](./storage-r2.md) |
-| Cloudflareを段階的に使いたい | [ハイブリッド構成](./cloudflare-hybrid.md) |
-| 公開前後の確認をしたい | [本番デプロイのチェックリスト](./production-checklist.md) |
-
-## まず知っておくこと
-
-- 開発では `memory` と `local` が使えますが、サーバー再起動でメモリDBの内容は消えます。
-- 公開運用では、DBにPostgreSQLまたはD1、ファイル保存にR2を使う構成をおすすめします。
-- ファイルはユーザー別に保存され、初期設定では1ユーザー当たり1 GBまでです。
-- `.env`、DB接続文字列、R2/D1の鍵、VAPID秘密鍵はGitへ追加しないでください。
-
-D1 Proxy Workerの詳しいデプロイ手順は [`../../workers/d1-proxy/README.md`](../../workers/d1-proxy/README.md) にあります。
+| データベースと保存先を選ぶ | [保存先の選び方](./adapters-overview.md) |
+| PostgreSQL を使う | [PostgreSQL 設定ガイド](./database-postgres.md) |
+| Cloudflare D1 を使う | [Cloudflare D1 設定ガイド](./database-d1-worker.md) |
+| 画像をサーバー本体に保存する | [ローカル保存 設定ガイド](./storage-local.md) |
+| 画像を Cloudflare R2 に保存する | [Cloudflare R2 設定ガイド](./storage-r2.md) |
+| Cloudflare と組み合わせる | [Cloudflare 連携構成](./cloudflare-hybrid.md) |
+| ログイン方法を設定する | [認証プロバイダー設定ガイド](./auth-providers.md) |
+| AI サービスを登録する | [AI プロバイダー設定ガイド](./ai-providers.md) |
+| 投稿を AI で自動チェックする | [AutoMod 設定ガイド](./automod.md) |
+| 外部アプリや別サーバーと連携する | [NyaitterAuth ガイド](./nyaitter-auth.md) |
+| AI エージェントから Nyaitter を使う | [Nyaitter MCP の接続と設定](./mcp.md) |
+| 公開前の最終確認をする | [本番公開前チェックリスト](./production-checklist.md) |

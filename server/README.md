@@ -1,96 +1,215 @@
-# Nyaitter サーバー
+# Nyaitter サーバー設定ガイド
 
-このフォルダには、Nyaitter のAPI、認証、投稿、通知、DM、ファイル保存、リアルタイム配信を行うNode.jsサーバーがあります。ブラウザはデータベースやストレージへ直接つながず、必ずこのサーバーを通して操作します。
+サーバーの起動と主要な設定の入口です。各項目の詳しい手順はリンク先のガイドを参照してください。
 
-## 起動方法
+## 1. 起動する
 
-リポジトリのルートで次を実行します。
+Node.js 22.23.4 以上が必要です（Node.js 20 は 2026-07 に EOL）。
 
 ```bash
 npm install
 cp server/.env.example server/.env
-npm run dev:server
+cp server/config.example.json server/config.json
+npm start
 ```
 
-初期設定では <http://localhost:3000/> で動きます。
+ブラウザで <http://localhost:3000/> を開きます。`server/.env` を変更したらサーバーを再起動してください。設定の不備は `npm run check:config` で確認できます。
 
-| URL | 用途 |
-|---|---|
-| `/server/health` | サーバーが応答しているか確認する |
-| `/server/ready` | 起動準備が完了したか確認する |
-| `/server/api/status` | サーバーと認証の状態を確認する |
+### サーバーごとの待ち受け設定
 
-> 初期設定のメモリDBは、再起動するとデータが消えます。公開運用ではPostgreSQLまたはD1を使ってください。
+Nyaitter サーバーは用途ごとに別の HTTP サーバーを持ちます。ホストとポートをそれぞれ指定できます。
 
-## 主なURL
+| サーバー | 用途 | ポート | ホスト | 未設定時 |
+|---|---|---|---|---|
+| メイン | API・画面・WebSocket | `PORT`（既定 `3000`） | `NYAITTER_HOST` / `server.host` | 全インターフェース |
+| ユーザーファイル | 画像・添付の配信 | `NYAITTER_USER_FILES_PORT` / `userFiles.port` | `NYAITTER_USER_FILES_HOST` / `userFiles.host` | 専用サーバーなし。メイン配下で配信 |
+| 共有 | クローラー向けOGP・埋め込み | `SHARE_PORT`（旧 `POST_SHARE_PORT`。メインと別のときだけ起動） | `NYAITTER_SHARE_HOST` / `share.host`（旧 `NYAITTER_POST_SHARE_HOST` / `postShare.host`） | 起動せずメインが配信 |
+| 埋め込みメール | メール送信の受け口 | `EMBEDDED_MAIL_SERVER_PORT`（既定 `2525`） | `EMBEDDED_MAIL_SERVER_HOST`（既定 `0.0.0.0`） | 起動しない |
+| 運用コントロール | CLI からの操作 | Unix ソケット | `NYAITTER_OPERATOR_SOCKET`（既定 `/tmp/nyaitter-operator.sock`） | 常に起動 |
 
-| パス | 内容 |
-|---|---|
-| `/server/api/posts` | 投稿、検索、リアクション、添付ファイル |
-| `/server/api/users` | プロフィール、フォロー、設定 |
-| `/server/api/dm` | グループDM、未読数、暗号化用公開鍵 |
-| `/server/api/notifications` | 通知の取得、既読、削除 |
-| `/server/api/push` | Push通知の設定 |
-| `/server/auth/*` | Scratch認証、セッション、外部ログイン |
-| `/uploads/*` | ローカル保存時のアップロードファイル |
+- `NYAITTER_BIND=0.0.0.0:3000` を指定すると、メインサーバーのホストとポートをまとめて上書きできます（`NYAITTER_HOST` / `PORT` より優先）。
+- ユーザーファイルと共有のホストは、指定しなければメインサーバーと同じホストで待ち受けます。
+- ホストにはホスト名、IPv4、IPv6（`::` や `::1`）を指定できます。不正な値は起動時に警告され、`npm run check:config` で検出されます。
 
-## 設定の置き場所
+### 広告配信元を許可する
 
-通常の設定は `server/config.json`、パスワードやトークンなどの秘密情報は `server/.env` に置きます。`server/.env` はGitへ追加しないでください。
+広告用のスクリプトとフレームの配信元は既定では追加されません。利用する場合は、広告事業者が指定する HTTPS オリジンだけを運営者の信頼済み設定に登録します。manifest 等の画面データから配信元が追加されることはありません。画像と通信には広告設定とは別に任意の HTTPS 配信元が許可されています。
 
-| 分類 | よく使う設定 |
-|---|---|
-| 起動 | `PORT`、`NODE_ENV`、`LOG_LEVEL` |
-| DB | `DB_ADAPTER`、`DATABASE_URL`、`D1_WORKER_URL`、`D1_WORKER_TOKEN` |
-| ストレージ | `STORAGE_ADAPTER`、`STORAGE_USER_QUOTA_MB`、`R2_*` |
-| 認証 | `MULTI_ACCOUNT_COOKIE_SECRET`、`LOGIN_SECURITY_HMAC_SECRET`、`TURNSTILE_*` |
-| Push通知 | `VAPID_SUBJECT`、`VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY` |
+```json
+{
+  "security": {
+    "advertisingOrigins": {
+      "script": ["https://ads.example.test"],
+      "frame": ["https://ads.example.test"],
+      "connect": ["https://ads.example.test"],
+      "img": ["https://ads.example.test"]
+    }
+  }
+}
+```
 
-環境変数の一覧と説明は [`.env.example`](./.env.example) を確認してください。
+用途に必要な項目だけを設定してください。環境変数 `NYAITTER_ADVERTISING_CSP_ORIGINS` では同じ内容を JSON オブジェクトで指定でき、config.json より優先されます。各値は `https://host[:port]` の完全一致オリジンです。ワイルドカード、HTTP、パス、資格情報、クエリ、フラグメントは拒否され、起動ログに警告されます。設定後は Server を再起動してください。
 
-## ファイルのアップロード
+Server が `page/` を配信する場合、CSP ヘッダーと画面内 meta の両方に同じポリシーが反映されます。Cloudflare やリバースプロキシが独自の CSP ヘッダーを追加する場合は、そこで設定したポリシーも同じ配信元を許可してください（CSP は複数あると制限が重なります）。Server を通さず静的ファイルを別配信する構成では、`page/index.html` の `<head>` に同じ CSP meta を設定し、配信元の HTTP ヘッダーも一致させてください。変更の反映後、両方を確認するまで広告許可を有効とみなさないでください。
 
-すべてのファイル形式を保存できます。アップロードしたファイルは `attachments/{ユーザーID}` の形でユーザー別に管理されます。
+### SDK・UI の配信元とメディア
 
-- 入力ファイルの上限は初期設定で **5 MB** です。
-- 1ユーザーの保存上限は初期設定で **1 GB** です。
-- 上限は `storage.userQuotaMB` または `STORAGE_USER_QUOTA_MB` でMB単位に変更できます。
-- 画像は保存前にEXIF・位置情報などを削除します。大きい画像は縦横比を保ったまま縮小し、WebPへ圧縮します。
-- ユーザーは **設定 → ストレージ** で使用率、保存ファイル、削除操作を確認できます。
+画面の `nyaitter_js` または `nyaitter_ui` に標準以外の HTTPS URL を指定する場合、信頼できる配信元を Server の `security.clientAssetOrigins` に `["https://cdn.example.test"]` のように登録してください。環境変数 `NYAITTER_CLIENT_ASSET_CSP_ORIGINS` は JSON 配列またはカンマ区切りで指定でき、設定ファイルより優先されます。オリジンは HTTPS のホストと任意のポートのみで、パスやワイルドカードは指定できません。登録先はスクリプトとスタイルを配信でき、画面内でコードを実行できるため、完全に信頼できる先だけを登録してください。manifest や API の URL 設定だけでは許可されません。広告用の許可リストとは別です。
 
-## 開発用の注意
+音声・動画は同一オリジン、`data:`、`blob:`、任意の HTTPS 配信元を許可します。HTTP の外部配信元は許可しません。静的な別配信やプロキシを使う場合は、上記と同様に meta とすべての CSP ヘッダーを個別に合わせてください。meta ではフレーム埋め込み制限を設定できないため、静的配信元でも HTTP ヘッダーの `frame-ancestors` を設定してください。
 
-`DEV_BYPASS_AUTH=true` はScratch認証を省略する開発専用設定です。公開サーバーでは絶対に使わないでください。`NODE_ENV=production` で有効にすると、サーバーは起動を拒否します。
+#### リバースプロキシの背後で公開する
 
-`TRUST_PROXY=true` は、信頼できるリバースプロキシの背後で動かす場合だけ設定します。直接公開するサーバーで安易に有効化しないでください。
+直接公開せず、プロキシだけが接続できるようにします。
 
-## DM暗号化の一時停止
+```dotenv
+NYAITTER_HOST=127.0.0.1
+PORT=3000
+TRUST_PROXY=true
+PUBLIC_URL=https://nyaitter.example.com
+```
 
-複数デバイスでのDM利用を優先するため、現在はDMのE2E暗号化を既定で無効にしています。新規DMと編集後のDMは平文で保存され、暗号化済みのDMペイロードはサーバーで受け付けません。以前に保存された暗号化DMは削除せず、当時の秘密鍵が残る端末では引き続き閲覧できます。
+転送ヘッダーは、同一ホストやプライベート網の前段と Cloudflare の送信元から届いたときだけ採用します。プロキシでは利用者が送った転送ヘッダーを上書きしてください。
 
-> `DM_E2E_ENABLED=true` の指定だけでは再有効化されません。再有効化する際は、鍵管理・送信処理を含むクライアント実装も併せて戻してください。
+前段が複数ある場合は信頼するホップ数を明示します。
 
-## 保存先の選び方
+```dotenv
+NYAITTER_TRUST_PROXY_HOPS=1
+```
 
-| 種類 | 開発向け | 公開運用向け |
-|---|---|---|
-| データベース | `memory` | `postgres` または `d1` |
-| ファイル保存 | `local` | `r2` |
+前段が公開アドレスにある場合は、その送信元範囲を明示します。
 
-詳しい説明は [アダプターの文書](./adapters/README.md) と [セットアップ・運用ガイド](./help/README.md) にあります。
+```dotenv
+NYAITTER_TRUST_PROXY_HOPS=203.0.113.10/32
+```
 
-## 運用前の確認
+#### 直接公開する
 
-公開前は [本番デプロイのチェックリスト](./help/production-checklist.md) を確認してください。秘密鍵、DB接続文字列、D1/R2トークンをクライアント側や `config.json`、Gitへ書き込んではいけません。
+```dotenv
+NYAITTER_HOST=0.0.0.0
+PORT=3000
+# または
+NYAITTER_BIND=0.0.0.0:3000
+```
 
-## ローカル操作CLI
+#### 画像を別ポート、共有を別オリジンにする
 
-起動中のサーバーは、同じOS利用者だけが使えるローカルソケットでCLI操作できます。
+```dotenv
+PORT=3000
+NYAITTER_USER_FILES_PORT=3001
+NYAITTER_USER_FILES_HOST=127.0.0.1
+SHARE_PORT=3002
+NYAITTER_SHARE_HOST=0.0.0.0
+SHARE_URL=https://share.example.com
+```
+
+旧名（`POST_SHARE_PORT` / `NYAITTER_POST_SHARE_HOST` / `POST_SHARE_URL`、
+config.json の `postSharePort` / `postShare.host` / `postShareUrl`）も後方互換で使用できます。
+
+#### 埋め込みメールサーバーを立てる
+
+```dotenv
+EMBEDDED_MAIL_SERVER_ENABLED=true
+EMBEDDED_MAIL_SERVER_HOST=0.0.0.0
+EMBEDDED_MAIL_SERVER_PORT=2525
+EMBEDDED_MAIL_HOSTNAME=mail.example.com
+```
+
+## 2. データを保存する
+
+初期状態ではメモリに保存され、サーバーを止めるとデータが消えます。`DB_ADAPTER` を `postgres` または `d1` に設定してください。
+
+### PostgreSQL
+
+```dotenv
+DB_ADAPTER=postgres
+DATABASE_URL=postgresql://ユーザー名:パスワード@ホスト名:5432/データベース名?sslmode=require
+```
+
+設定後にテーブルを作ります。テーブル定義を更新したときも同じコマンドを実行します。
 
 ```bash
-npm run cli -- server status
-npm run cli -- server restart
-npm run cli -- admin grant '#3480'
+npm run migrate
 ```
 
-メモリDBの内容は再起動で消えるため、開発環境で付与した管理者権限も必要に応じて再設定してください。
+詳しくは [マイグレーション](./migrations/README.md) を参照してください。
+
+### Cloudflare D1
+
+[Cloudflare D1 設定ガイド](./help/database-d1-worker.md) の手順に従ってください。
+
+## 3. 画像を保存する
+
+```dotenv
+STORAGE_ADAPTER=local
+STORAGE_USER_QUOTA_MB=512
+```
+
+`STORAGE_USER_QUOTA_MB` は 1 人あたりの保存上限（MB）です。Cloudflare R2 を使う場合は [Cloudflare R2 設定ガイド](./help/storage-r2.md) を参照してください。
+
+## 4. 共有リンクをカード表示する
+
+共有リンク（投稿・グループ・ステージ）をカード表示するポート番号を指定します。
+
+```dotenv
+SHARE_PORT=3000
+```
+
+旧名 `POST_SHARE_PORT` も後方互換で使用できます。
+
+## 5. ログイン方法を選ぶ
+
+使う方法を `true`、使わない方法を `false` にします。
+
+```dotenv
+AUTH_METHOD_SCRATCH_ENABLED=true
+AUTH_METHOD_PASSKEY_ENABLED=true
+AUTH_METHOD_EMAIL_ENABLED=false
+AUTH_METHOD_GOOGLE_ENABLED=false
+AUTH_METHOD_MICROSOFT_ENABLED=false
+```
+
+Google / Microsoft はクライアント ID とシークレットも必要です。[認証プロバイダー設定ガイド](./help/auth-providers.md) を参照してください。
+
+## 6. アカウントを復旧する
+
+「不明な場所からのログインを拒否」でログインできなくなった場合、承認待ち画面から復旧できます。待機時間と通知の間隔を設定します。
+
+```dotenv
+AUTH_ACCOUNT_RECOVERY_ENABLED=true
+AUTH_ACCOUNT_RECOVERY_MIN_WAIT_HOURS=24
+AUTH_ACCOUNT_RECOVERY_MAX_WAIT_HOURS=168
+AUTH_ACCOUNT_RECOVERY_NOTIFICATION_INTERVAL_HOURS=24
+```
+
+## 7. AI で投稿をチェックする
+
+AI サービスを登録すると、AutoMod による投稿の自動チェックを使えます。
+
+```dotenv
+AI_PROVIDERS=[{"type":"openai","apikey":"YOUR_API_KEY"}]
+AUTOMOD_AI_PROVIDER=auto
+AUTOMOD_PROMPT=緩めに判断してください
+```
+
+[AI プロバイダー設定](./help/ai-providers.md) と [AutoMod 設定ガイド](./help/automod.md) を参照してください。
+
+## 8. ステージと通話に TURN を使う
+
+マイクとカメラを使うには HTTPS または localhost で接続してください。別のネットワーク間で通話する場合は TURN サーバーを設定します。
+
+```dotenv
+SPACES_ICE_SERVERS=[{"urls":"turn:turn.example.com:3478","username":"利用者名","credential":"パスワード"}]
+```
+
+`server/config.json` の `spaces.iceServers` にも設定できますが、環境変数がある場合はそちらが優先されます。
+
+## 9. サーバーを操作する
+
+```bash
+node server/cli.js server status
+node server/cli.js maintenance enable
+node server/cli.js maintenance disable
+```
+
+メンテナンスを解除した後は、サーバーを再起動してください。

@@ -19,6 +19,14 @@ const CONTENT_TYPE_EXTENSIONS = new Map([
   ['application/zip', '.zip'],
 ]);
 
+const SAFE_FILENAME_EXTENSIONS = new Set([
+  '.jpg', '.jpeg', '.png', '.gif', '.webp',
+  '.mp4', '.webm', '.mp3', '.ogg', '.wav',
+  '.pdf', '.txt', '.csv', '.zip', '.bin',
+  // DM の暗号化添付コンテナ
+  '.nye',
+]);
+
 function normalizeContentType(contentType) {
   return String(contentType || 'application/octet-stream')
     .split(';', 1)[0]
@@ -32,7 +40,7 @@ function getSafeExtension(fileName, contentType) {
   if (mappedExtension) return mappedExtension;
 
   const candidate = path.extname(String(fileName || '')).toLowerCase();
-  if (/^\.[a-z0-9]{1,10}$/.test(candidate)) return candidate;
+  if (SAFE_FILENAME_EXTENSIONS.has(candidate)) return candidate;
   return '';
 }
 
@@ -94,10 +102,25 @@ function normalizeStorageKey(key) {
   return parts.join('/');
 }
 
+// 形式が不正なキーは自分のものではない。判定では例外を投げない。
 function isOwnedAttachmentKey(key, userId) {
-  const normalizedKey = normalizeStorageKey(key);
+  let normalizedKey;
+  try {
+    normalizedKey = normalizeStorageKey(key);
+  } catch (_) {
+    return false;
+  }
   const expectedPrefix = `attachments/${Number(userId)}/`;
   return normalizedKey.startsWith(expectedPrefix);
+}
+
+// 直接アップロード先は発行済みキーと同じ形に限る。
+function isDirectUploadKey(key, userId) {
+  if (!isOwnedAttachmentKey(key, userId)) return false;
+  const parts = normalizeStorageKey(key).split('/');
+  if (parts.length !== 3) return false;
+  const extension = path.extname(parts[2]).toLowerCase();
+  return extension === '' || SAFE_FILENAME_EXTENSIONS.has(extension);
 }
 
 module.exports = {
@@ -105,6 +128,7 @@ module.exports = {
   createStorageFileName,
   getOriginalFileNameFromStorageKey,
   getSafeExtension,
+  isDirectUploadKey,
   isOwnedAttachmentKey,
   normalizeContentType,
   normalizeFolder,

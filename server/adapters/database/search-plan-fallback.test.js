@@ -1,0 +1,888 @@
+'use strict';
+
+// 検索プランの競走と再実行フォールバックの回帰テスト。
+// 順序走査と候補確認のどちらが速いかは条件で変わるため、先に終わった
+// 方を採用し、どちらも制限時間を超えたら従来の再実行で同じ結果を返す。
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const PostgresAdapter = require('./postgres/PostgresAdapter');
+const { parsePostSearchQuery, buildPostSearchSql } = require('../../utils/postSearchQuery');
+
+function adapterWithAdvancedPlan({
+  orderedDelayMs = 0,
+  candidateDelayMs = 0,
+  orderedFail = null,
+  orderedFailTimes = Infinity,
+  candidateFail = null,
+  candidatePlan = 'Bitmap Heap Scan on posts',
+  fallbackFailTimes = 1,
+} = {}) {
+  const adapter = new PostgresAdapter({});
+  const state = {
+    orderedSelects: 0, candidateSelects: 0, fallbackSelects: 0, candidateExplains: 0,
+    orderedSql: [], candidateSql: [], candidateValues: [], cancels: [], settings: [],
+  };
+  const pendingByPid = new Map();
+  let nextPid = 2000;
+  const makeClient = () => {
+    const client = {
+      processID: nextPid++,
+      settings: [],
+      async query(sql, values) {
+        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+        if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
+          client.settings.push(sql);
+          state.settings.push(sql);
+          return { rows: [] };
+        }
+        if (sql.startsWith('EXPLAIN')) {
+          state.candidateExplains += 1;
+          return { rows: [{ 'QUERY PLAN': candidatePlan }] };
+        }
+        if (sql.startsWith('SELECT')) {
+          const settings = client.settings.join(';');
+          const mode = settings.includes('enable_bitmapscan')
+            ? 'ordered'
+            : (settings.includes("statement_timeout = '5000ms'") ? 'candidate' : 'fallback');
+          state[`${mode}Selects`] += 1;
+          if (mode !== 'fallback') state[`${mode}Sql`].push(sql);
+          if (mode === 'candidate') state.candidateValues.push(values);
+          const delayMs = mode === 'ordered' ? orderedDelayMs : mode === 'candidate' ? candidateDelayMs : 0;
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, delayMs);
+            pendingByPid.set(client.processID, () => {
+              clearTimeout(timer);
+              const error = new Error('canceling statement due to user request');
+              error.code = '57014';
+              reject(error);
+            });
+          });
+          pendingByPid.delete(client.processID);
+          const fail = mode === 'ordered'
+            ? (state.orderedSelects <= orderedFailTimes ? orderedFail : null)
+            : mode === 'candidate' ? candidateFail : null;
+          if (fail) {
+            const error = new Error(fail === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
+            error.code = fail === 'timeout' ? '57014' : 'XX000';
+            throw error;
+          }
+          if (mode === 'fallback' && state.fallbackSelects <= fallbackFailTimes) {
+            const error = new Error('canceling statement due to statement timeout');
+            error.code = '57014';
+            throw error;
+          }
+          return { rows: [{ id: mode === 'fallback' ? 5 : 7, created_at: '2026-01-01T00:00:00.000Z' }] };
+        }
+        return { rows: [] };
+      },
+      release() {},
+    };
+    return client;
+  };
+  adapter.pool = {
+    async connect() { return makeClient(); },
+    async query(sql, values) {
+      if (sql.includes('pg_cancel_backend')) {
+        state.cancels.push(values[0]);
+        pendingByPid.get(values[0])?.();
+        return { rows: [{ pg_cancel_backend: true }] };
+      }
+      throw new Error('pool.query must not be used for advanced search');
+    },
+  };
+  return { adapter, state };
+}
+
+const filters = parsePostSearchQuery('テスト投稿 is:reply');
+
+test('詳細検索は順序走査が制限時間を超えたら候補確認の結果を返し、次回も候補確認を使う', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 1);
+  assert.ok(state.orderedSql[0].includes('position($1 in view_content_lower)'));
+  assert.ok(state.orderedSql[0].includes('position($1 in tags_search_text_lower)'));
+  assert.ok(state.candidateSql[0].includes('ILIKE'));
+  const again = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 2);
+});
+
+test('詳細検索は順序走査がすぐ終われば候補確認を始めない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ candidateDelayMs: 50 });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 0);
+});
+
+test('詳細検索はどちらも制限時間を超えたら従来の再実行で同じ結果を返す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateFail: 'timeout' });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [5]);
+  assert.equal(state.fallbackSelects, 2);
+});
+
+test('詳細検索のタイムアウト以外のエラーはそのまま伝播する', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateFail: 'other' });
+  await assert.rejects(
+    () => adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters }),
+    (error) => error.code === 'XX000',
+  );
+  assert.equal(state.fallbackSelects, 0);
+});
+
+test('グループ内詳細検索はグループごとの順序走査と競走する', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ candidateDelayMs: 50 });
+  const result = await adapter.searchGroupPostIds(1000, 'テスト投稿 is:reply', { limit: 30, searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.orderedSql[0].includes('CROSS JOIN LATERAL'));
+  assert.ok(state.orderedSql[0].includes('p.group_id = gm.group_id'));
+  assert.equal(state.candidateSelects, 0);
+});
+
+test('グループ内単純検索は候補確認に ILIKE、順序走査に位置判定を使う', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const result = await adapter.searchGroupPostIds(1000, 'ねこ', { limit: 30 });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('p.view_content ILIKE $2'));
+  assert.ok(state.orderedSql[0].includes('position($2 in p.view_content_lower) > 0'));
+  assert.ok(state.orderedSql[0].includes('CROSS JOIN LATERAL'));
+});
+
+test('詳細検索は候補確認が索引を使えない形なら実行せず順序走査だけを使う', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    candidatePlan: 'Seq Scan on posts',
+    orderedDelayMs: 30,
+    candidateDelayMs: 50,
+  });
+  const mediaFilters = parsePostSearchQuery('has:media');
+  const result = await adapter.searchPostIds('has:media', 30, 0, null, null, { searchFilters: mediaFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 0);
+  assert.ok(state.orderedSql[0].includes('(search_flags & 1) <> 0'));
+  // 次回は順序走査だけを再利用し、候補確認の計画も見ない。
+  const again = await adapter.searchPostIds('has:media', 30, 0, null, null, { searchFilters: mediaFilters });
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.candidateExplains, 1);
+});
+
+test('位置判定の形は添付とリンクと引用も判定済みの列だけで判定する', () => {
+  const cases = [
+    ['has:media', '(search_flags & 1) <> 0'],
+    ['-has:media', 'NOT ((search_flags & 1) <> 0)'],
+    ['has:links', '(search_flags & 2) <> 0'],
+    ['is:quote', '(repost_to IS NOT NULL AND (search_flags & 4) <> 0)'],
+    ['is:repost', '(repost_to IS NOT NULL AND (search_flags & 4) = 0)'],
+  ];
+  for (const [query, expected] of cases) {
+    const values = [];
+    const { clauses } = buildPostSearchSql(parsePostSearchQuery(query), { values, alias: 'p', textForm: 'position' });
+    assert.ok(clauses[0].includes(expected.replaceAll('search_flags', 'p.search_flags').replaceAll('repost_to', 'p.repost_to')), query);
+    assert.ok(!clauses[0].includes('attachments'), query);
+    assert.ok(!clauses[0].includes('content'), query);
+  }
+  // 候補確認の形は部分索引の条件と一致する従来の判定のままにする。
+  const values = [];
+  const { clauses } = buildPostSearchSql(parsePostSearchQuery('has:media'), { values });
+  assert.ok(clauses[0].includes('jsonb_array_length'));
+});
+
+test('位置判定の形は小文字化済みの列だけを使い、否定でも真偽が変わらない形になる', () => {
+  const values = [];
+  const { clauses } = buildPostSearchSql(parsePostSearchQuery('ねこ -is:reply'), { values, alias: 'p', textForm: 'position' });
+  assert.ok(clauses[0].includes('COALESCE(position($1 in p.view_content_lower), 0) > 0'));
+  assert.ok(clauses[0].includes('position($1 in p.tags_search_text_lower) > 0'));
+  assert.deepEqual(values, ['ねこ']);
+});
+
+function adapterWithSimplePlan({
+  failMode = 'timeout',
+  plan = 'Index Only Scan using idx_posts_search_ordered on posts',
+  orderedDelayMs = 0,
+  plainDelayMs = 0,
+  substringDelayMs = 0,
+  substringFailMode = 'ok',
+  spacedDelayMs = 0,
+  spacedFailMode = 'ok',
+  plainFailMode = 'ok',
+  plainFailTimes = Infinity,
+  orderedFailTimes = Infinity,
+  candidatePlan = 'Bitmap Heap Scan on posts',
+} = {}) {
+  const adapter = new PostgresAdapter({});
+  adapter._getTagRelations = async () => null;
+  const state = {
+    settings: [], orderedSelects: 0, plainSelects: 0, substringSelects: 0, spacedSelects: 0, explains: 0, candidateExplains: 0,
+    orderedSql: [], plainSql: [], substringSql: [], substringValues: [], spacedSql: [], spacedValues: [], cancels: [], releases: 0,
+  };
+  const pendingByPid = new Map();
+  let nextPid = 1000;
+  const makeClient = () => {
+    const client = {
+      processID: nextPid++,
+      async query(sql, values) {
+        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
+        if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
+          state.settings.push(sql);
+          return { rows: [] };
+        }
+        if (sql.startsWith('EXPLAIN')) {
+          state.candidateExplains += 1;
+          return { rows: [{ 'QUERY PLAN': candidatePlan }] };
+        }
+        if (sql.startsWith('SELECT')) {
+          const spaced = sql.includes('nyaitter_search_spaced');
+          const substring = !spaced && sql.includes('position(lower(') && sql.includes('ILIKE');
+          const ordered = sql.includes('position(lower(') && !substring && !spaced;
+          if (spaced) {
+            state.spacedSelects += 1;
+            state.spacedSql.push(sql);
+            state.spacedValues.push(values);
+          } else if (substring) {
+            state.substringSelects += 1;
+            state.substringSql.push(sql);
+            state.substringValues.push(values);
+          } else if (ordered) {
+            state.orderedSelects += 1;
+            state.orderedSql.push(sql);
+          } else {
+            state.plainSelects += 1;
+            state.plainSql.push(sql);
+          }
+          const delayMs = spaced ? spacedDelayMs : substring ? substringDelayMs : ordered ? orderedDelayMs : plainDelayMs;
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, delayMs);
+            pendingByPid.set(client.processID, () => {
+              clearTimeout(timer);
+              const error = new Error('canceling statement due to user request');
+              error.code = '57014';
+              reject(error);
+            });
+          });
+          pendingByPid.delete(client.processID);
+          if (ordered && failMode !== 'ok' && state.orderedSelects <= orderedFailTimes) {
+            const error = new Error(failMode === 'timeout' ? 'canceling statement due to statement timeout' : 'some other failure');
+            error.code = failMode === 'timeout' ? '57014' : 'XX000';
+            throw error;
+          }
+          if (spaced && spacedFailMode !== 'ok') {
+            const error = new Error('canceling statement due to statement timeout');
+            error.code = '57014';
+            throw error;
+          }
+          if (!ordered && !substring && !spaced && plainFailMode !== 'ok' && state.plainSelects <= plainFailTimes) {
+            const error = new Error('canceling statement due to statement timeout');
+            error.code = '57014';
+            throw error;
+          }
+          if (substring && substringFailMode !== 'ok') {
+            const error = new Error('canceling statement due to statement timeout');
+            error.code = '57014';
+            throw error;
+          }
+          return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
+        }
+        return { rows: [] };
+      },
+      release() { state.releases += 1; },
+    };
+    return client;
+  };
+  adapter.pool = {
+    async connect() { return makeClient(); },
+    async query(sql, values) {
+      if (sql.startsWith('EXPLAIN')) {
+        state.explains += 1;
+        return { rows: [{ 'QUERY PLAN': plan }] };
+      }
+      if (sql.includes('pg_cancel_backend')) {
+        state.cancels.push(values[0]);
+        pendingByPid.get(values[0])?.();
+        return { rows: [{ pg_cancel_backend: true }] };
+      }
+      if (sql.startsWith('SELECT')) {
+        state.plainSelects += 1;
+        state.plainSql.push(sql);
+        return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
+      }
+      return { rows: [] };
+    },
+  };
+  return { adapter, state };
+}
+
+test('2文字の単純検索は順序走査が制限時間を超えたら文字間に 0 を挟んだ候補確認で同じ結果を返す', async () => {
+  const { adapter, state } = adapterWithSimplePlan();
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.explains, 0);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.spacedSelects, 1);
+  assert.equal(state.plainSelects, 0);
+  assert.deepEqual(state.spacedValues[0].slice(0, 2), ['%0ね0こ0%', 'ねこ']);
+  assert.ok(state.spacedSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.settings.some((sql) => sql.includes('enable_bitmapscan')));
+  assert.ok(state.settings.some((sql) => sql.includes('enable_seqscan')));
+  assert.ok(state.settings.some((sql) => sql.includes('statement_timeout')));
+  // 試行結果を再利用し、同じ深さの区分では試行を繰り返さない。
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('ねこ', 30, 30);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 0);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.spacedSelects, 2);
+});
+
+test('単純検索は順序走査が制限時間内に終われば再実行されず、次回も順序走査を使う', async () => {
+  const { adapter, state } = adapterWithSimplePlan({ failMode: 'ok' });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.plainSelects, 0);
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 0);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('単純検索の順序走査は部分文字列の位置判定で照合し、通常プランはパターン照合のまま', async () => {
+  const { adapter, state } = adapterWithSimplePlan({ failMode: 'ok' });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.plainSelects, 0);
+  assert.ok(state.orderedSql[0].includes('COALESCE(position(lower($1) in view_content_lower), 0) > 0'));
+  assert.ok(state.orderedSql[0].includes('position(lower($1) in tags_search_text_lower) > 0'));
+  assert.ok(!state.orderedSql[0].includes('ILIKE'));
+});
+
+test('2文字の単純検索は順序走査が失敗しても候補確認の結果を返す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({ failMode: 'other' });
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.spacedSelects, 1);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('候補確認型プランでは通常プランが先に終われば順序走査を打ち切る', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 50,
+    plainDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.plainSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.cancels.length, 1);
+  // 勝った方式を再利用し、次回は通常プランだけを実行する。
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.plainSelects, 2);
+});
+
+test('候補確認型プランでは順序走査がすぐ終われば通常プランを始めない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 50,
+  });
+  const result = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.plainSelects, 0);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.cancels.length, 0);
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('候補確認型プランで順序走査が制限時間を超えたら通常プランの結果を返す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 20,
+  });
+  const result = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.cancels.length, 0);
+});
+
+test('タグ共起は期限切れでも古い結果を返しながら背景で更新する', async () => {
+  const { TagRelationsCache } = require('../../utils/relatedWords');
+  const cache = new TagRelationsCache();
+  const first = await cache.get(async () => [['ねこ', 'いぬ']]);
+  assert.ok(first.frequency.has('ねこ'));
+  cache.cached.at = Date.now() - 120000;
+  let releaseLoad;
+  const stale = await cache.get(() => new Promise((resolve) => {
+    releaseLoad = () => resolve([['とり', 'さかな']]);
+  }));
+  assert.ok(stale.frequency.has('ねこ'));
+  releaseLoad();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const refreshed = await cache.get(async () => [['うま']]);
+  assert.ok(refreshed.frequency.has('とり'));
+});
+
+test('候補確認型プランでは遅れて終わる通常プランを打ち切る', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 20,
+    plainDelayMs: 80,
+  });
+  const result = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.plainSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.cancels.length, 1);
+});
+
+test('候補確認型プランでは部分文字列プランが先に終われば採用し次回も使う', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 80,
+    plainDelayMs: 80,
+    substringDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.substringSelects, 1);
+  // 候補条件は先頭1文字を落とした部分文字列、厳密条件は検索語そのもの。
+  assert.deepEqual(state.substringValues[0].slice(0, 2), ['%ag999%', 'tag999']);
+  assert.ok(state.substringSql[0].includes('view_content ILIKE $1'));
+  assert.ok(state.substringSql[0].includes('COALESCE(position(lower($2) in view_content_lower), 0) > 0'));
+  assert.ok(state.settings.some((sql) => sql.includes('enable_indexscan = off')));
+  // 勝った方式を再利用し、次回は部分文字列プランだけを実行する。
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.substringSelects, 2);
+  assert.equal(state.plainSelects, 0);
+  assert.equal(state.orderedSelects, 1);
+});
+
+test('部分文字列プランが制限時間を超えたら通常プランの結果を返す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 20,
+    substringDelayMs: 0,
+    substringFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.substringSelects, 1);
+  assert.equal(state.plainSelects, 1);
+});
+
+test('短い語と ASCII でない語では部分文字列プランを使わない', async () => {
+  for (const word of ['tag9', 'テスト投稿です']) {
+    const { adapter, state } = adapterWithSimplePlan({
+      failMode: 'ok',
+      plan: 'Bitmap Heap Scan on posts',
+      orderedDelayMs: 80,
+      plainDelayMs: 0,
+      substringDelayMs: 0,
+    });
+    const result = await adapter.searchPostIds(word, 30, 0);
+    assert.deepEqual(result.ids, [7]);
+    assert.equal(state.substringSelects, 0, word);
+  }
+});
+
+test('単純検索のプラン選択はオフセットが変わっても同じ深さの区分で再利用する', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 80,
+    plainDelayMs: 80,
+    substringDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.substringSelects, 1);
+  adapter._simpleSearchCache.clear();
+  const again = await adapter.searchPostIds('tag999', 30, 30);
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.explains, 1);
+  assert.equal(state.substringSelects, 2);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('詳細検索の2文字の語は候補確認に文字間に 0 を挟んだ条件を足し、プラン選択をオフセット越しに再利用する', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const shortFilters = parsePostSearchQuery('ねこ is:reply');
+  const result = await adapter.searchPostIds('ねこ is:reply', 30, 0, null, null, { searchFilters: shortFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+  assert.ok(!state.orderedSql[0].includes('nyaitter_search_spaced'));
+  const again = await adapter.searchPostIds('ねこ is:reply', 30, 30, null, null, { searchFilters: shortFilters });
+  assert.deepEqual(again.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 2);
+});
+
+test('グループ内単純検索の2文字の語は候補確認に文字間に 0 を挟んだ条件を足す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const result = await adapter.searchGroupPostIds(1000, 'ねこ', { limit: 30 });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+});
+
+test('ASCII 記号だけの語は符号化した候補確認で引き、大文字は小文字化して使う', async () => {
+  const symbol = adapterWithSimplePlan();
+  const symbolResult = await symbol.adapter.searchPostIds('!!', 30, 0);
+  assert.deepEqual(symbolResult.ids, [7]);
+  assert.equal(symbol.state.spacedSelects, 1);
+  assert.deepEqual(symbol.state.spacedValues[0].slice(0, 2), ['%0Ꭱ0Ꭱ0%', '!!']);
+
+  const upper = adapterWithSimplePlan();
+  const upperResult = await upper.adapter.searchPostIds('XY', 30, 0);
+  assert.deepEqual(upperResult.ids, [7]);
+  assert.equal(upper.state.spacedSelects, 1);
+  assert.deepEqual(upper.state.spacedValues[0].slice(0, 2), ['%0x0y0%', 'XY']);
+});
+
+test('記号や絵文字だけの短い語は符号化した候補確認で引く', async () => {
+  const emoji = adapterWithSimplePlan();
+  const result = await emoji.adapter.searchPostIds('🦄', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(emoji.state.spacedSelects, 1);
+  assert.deepEqual(emoji.state.spacedValues[0].slice(0, 2), ['%0z1f984z0%', '🦄']);
+
+  const mixed = adapterWithSimplePlan();
+  const mixedResult = await mixed.adapter.searchPostIds('ね🦄', 30, 0);
+  assert.deepEqual(mixedResult.ids, [7]);
+  assert.equal(mixed.state.spacedSelects, 1);
+  assert.deepEqual(mixed.state.spacedValues[0].slice(0, 2), ['%0ね0z1f984z0%', 'ね🦄']);
+
+  const fullwidth = adapterWithSimplePlan();
+  const fullwidthResult = await fullwidth.adapter.searchPostIds('！？', 30, 0);
+  assert.deepEqual(fullwidthResult.ids, [7]);
+  assert.deepEqual(fullwidth.state.spacedValues[0].slice(0, 2), ['%0zff01z0zff1fz0%', '！？']);
+});
+
+test('丸囲み文字や中点、全角大文字の短い語は符号化した候補確認で引く', async () => {
+  const cases = [
+    ['ⓐ', '%0z24d0z0%'],
+    ['Ⓐ', '%0z24d0z0%'],
+    ['ねⓐ', '%0ね0z24d0z0%'],
+    ['・', '%0z30fbz0%'],
+    ['ＡＢ', '%0ａ0ｂ0%'],
+    ['ⅠⅡⅢ', '%0z2170z0z2171z0z2172z0%'],
+  ];
+  for (const [word, pattern] of cases) {
+    const { adapter, state } = adapterWithSimplePlan();
+    const result = await adapter.searchPostIds(word, 30, 0);
+    assert.deepEqual(result.ids, [7], word);
+    assert.equal(state.spacedSelects, 1, word);
+    assert.equal(state.spacedValues[0][0], pattern, word);
+    assert.ok(state.spacedValues[0].includes(word), word);
+  }
+  // 丸囲み大文字は小文字化されずに残る形も候補に含める。
+  const circled = adapterWithSimplePlan();
+  await circled.adapter.searchPostIds('Ⓐ', 30, 0);
+  assert.deepEqual(circled.state.spacedValues[0].slice(0, 3), ['%0z24d0z0%', '%0z24b6z0%', 'Ⓐ']);
+});
+
+test('新しい文字体系の大文字の短い語は小文字化した形と元の形の両方で候補確認する', async () => {
+  const { adapter, state } = adapterWithSimplePlan();
+  const result = await adapter.searchPostIds('𐕰𐕱', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.spacedSelects, 1);
+  assert.deepEqual(state.spacedValues[0].slice(0, 5), [
+    '%0𐖗0𐖘0%', '%0𐖗0𐕱0%', '%0𐕰0𐖘0%', '%0𐕰0𐕱0%', '𐕰𐕱',
+  ]);
+});
+
+test('3文字以上の絵文字列と空白を含む語は符号化した候補確認で引く', async () => {
+  const emoji = adapterWithSimplePlan();
+  const emojiResult = await emoji.adapter.searchPostIds('🦄🦄🦄', 30, 0);
+  assert.deepEqual(emojiResult.ids, [7]);
+  assert.equal(emoji.state.spacedSelects, 1);
+  assert.deepEqual(emoji.state.spacedValues[0].slice(0, 2), ['%0z1f984z0z1f984z0z1f984z0%', '🦄🦄🦄']);
+
+  const phrase = adapterWithSimplePlan();
+  const phraseResult = await phrase.adapter.searchPostIds('ねこ いぬ', 30, 0);
+  assert.deepEqual(phraseResult.ids, [7]);
+  assert.equal(phrase.state.spacedSelects, 1);
+  assert.deepEqual(phrase.state.spacedValues[0].slice(0, 2), ['%0ね0こ0Ꭰ0い0ぬ0%', 'ねこ いぬ']);
+
+  const family = adapterWithSimplePlan();
+  const familyResult = await family.adapter.searchPostIds('👨‍👩‍👧‍👦', 30, 0);
+  assert.deepEqual(familyResult.ids, [7]);
+  assert.equal(family.state.spacedSelects, 1);
+  assert.ok(family.state.spacedValues[0][0].includes('0z1f468z0z200dz0z1f469z'));
+});
+
+test('OR を含む詳細検索の短い語はまとまりごとの候補条件を OR でつなぐ', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('ねこ OR 🦄');
+  const result = await adapter.searchPostIds('ねこ OR 🦄', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+  assert.ok(state.candidateValues[0].includes('%0z1f984z0%'));
+  assert.ok(!state.orderedSql[0].includes('nyaitter_search_spaced'));
+});
+
+test('OR の片側が長い語でも短い語の候補条件を足す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('ねこ OR テスト投稿');
+  const result = await adapter.searchPostIds('ねこ OR テスト投稿', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+  assert.ok(state.candidateValues[0].includes('%テスト投稿%'));
+});
+
+test('OR の片側が著者だけでも候補確認の条件をまとまりごとに分ける', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('ねこ OR from:#100');
+  filters.tokens.find((token) => token.type === 'from').userId = 100;
+  const result = await adapter.searchPostIds('ねこ OR from:#100', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateSql[0].includes('user_id = $'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+  assert.ok(state.candidateValues[0].includes(100));
+});
+
+test('OR の片側が否定だけでも短い語の候補条件を足す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('ねこ OR -has:media');
+  const result = await adapter.searchPostIds('ねこ OR -has:media', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateSql[0].includes('nyaitter_search_spaced'));
+  assert.ok(state.candidateSql[0].includes('NOT (CASE WHEN'));
+  assert.ok(state.candidateValues[0].includes('%0ね0こ0%'));
+});
+
+test('空白が続く語の候補条件は空白だけの窓にしない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const filters = parsePostSearchQuery('"        🦄🦄"');
+  const result = await adapter.searchPostIds('"        🦄🦄"', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(state.candidateValues[0].some((value) => typeof value === 'string' && value.includes('0z1f984z')));
+});
+
+test('深い取得では順序走査がすぐ終われば候補確認を始めない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 0,
+    plainDelayMs: 0,
+    substringDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('tag123', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.substringSelects, 0);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('深い取得でも候補確認が先に終われば候補確認を採用する', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 300,
+    substringDelayMs: 120,
+    plainDelayMs: 0,
+  });
+  const result = await adapter.searchPostIds('tag123', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.substringSelects, 1);
+  assert.ok(state.cancels.length >= 1);
+});
+
+test('深い取得で文字間に 0 を挟んだ候補確認が失敗しても順序走査はやり直さない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    orderedDelayMs: 300,
+    spacedFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('!!', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.spacedSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+});
+
+test('深い取得で候補確認が失敗しても順序走査はやり直さない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 200,
+    substringDelayMs: 0,
+    substringFailMode: 'timeout',
+    plainDelayMs: 0,
+    plainFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('tag123', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+});
+
+test('詳細検索の深い取得で候補確認が失敗しても順序走査はやり直さない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedDelayMs: 300,
+    candidateFail: 'timeout',
+  });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 3000, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.candidateSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.fallbackSelects, 0);
+});
+
+test('詳細検索の深い取得では文字間に 0 を挟んだ候補確認でも順序走査を予算で止めない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedDelayMs: 250,
+    candidateDelayMs: 800,
+  });
+  const shortFilters = parsePostSearchQuery('です');
+  const startedAt = Date.now();
+  const result = await adapter.searchPostIds('です', 30, 3000, null, null, { searchFilters: shortFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.candidateSelects, 1);
+  assert.ok(Date.now() - startedAt < 600);
+});
+
+test('他言語の大文字と私用領域の短い語は符号化した候補確認で引く', async () => {
+  const cases = [
+    ['ÄÖ', '%0ä0ö0%'],
+    ['ΩЖ', '%0ω0ж0%'],
+    ['', '%0ze000z0ze001z0%'],
+  ];
+  for (const [word, pattern] of cases) {
+    const { adapter, state } = adapterWithSimplePlan();
+    const result = await adapter.searchPostIds(word, 30, 0);
+    assert.deepEqual(result.ids, [7], word);
+    assert.equal(state.spacedSelects, 1, word);
+    assert.deepEqual(state.spacedValues[0].slice(0, 2), [pattern, word], word);
+  }
+  // 小文字化が1文字に閉じない語は候補条件を作らない。
+  const dotted = adapterWithSimplePlan({ failMode: 'ok' });
+  const dottedResult = await dotted.adapter.searchPostIds('İİ', 30, 0);
+  assert.deepEqual(dottedResult.ids, [7]);
+  assert.equal(dotted.state.spacedSelects, 0);
+});
+
+test('深い取得では文字間に 0 を挟んだ候補確認を短時間の試行で打ち切る', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    orderedDelayMs: 300,
+    spacedDelayMs: 800,
+  });
+  const startedAt = Date.now();
+  const result = await adapter.searchPostIds('の', 30, 3000);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.spacedSelects, 1);
+  assert.ok(state.cancels.length >= 1);
+  assert.ok(Date.now() - startedAt < 600);
+});
+
+test('詳細検索の浅い取得で候補確認の試行と競合した順序走査は単独でやり直す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedFail: 'timeout',
+    orderedFailTimes: 1,
+    candidateDelayMs: 3000,
+  });
+  const shortFilters = parsePostSearchQuery('の has:media');
+  const startedAt = Date.now();
+  const result = await adapter.searchPostIds('の has:media', 30, 0, null, null, { searchFilters: shortFilters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.candidateSelects, 1);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.fallbackSelects, 0);
+  assert.ok(Date.now() - startedAt < 2500);
+});
+
+test('詳細検索の再実行フォールバックにも制限時間を置く', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateFail: 'timeout' });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [5]);
+  assert.equal(state.fallbackSelects, 2);
+  assert.ok(state.settings.some((sql) => sql.includes('enable_indexscan = off') && sql.includes("statement_timeout = '10000ms'")));
+});
+
+
+test('単純検索は競走が全て制限時間で終わったら通常プランを本来の上限で引き直す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout',
+    orderedFailTimes: 1,
+    plan: 'Bitmap Heap Scan on posts',
+    plainFailMode: 'timeout',
+    plainFailTimes: 1,
+    substringFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('tag123', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  // 競走の通常プラン1回と、引き直しの通常プラン1回。
+  assert.equal(state.plainSelects, 2);
+  assert.equal(state.orderedSelects, 1);
+});
+
+test('単純検索は採用済みの通常プランが制限時間を超えたら順序走査で引き直す', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 50,
+    plainDelayMs: 0,
+  });
+  const first = await adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(first.ids, [7]);
+  assert.equal(state.plainSelects, 1);
+  // 次回は通常プランだけが制限時間を超える状態にする。
+  adapter._simpleSearchCache.clear();
+  const failing = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    plainFailMode: 'timeout',
+    plainFailTimes: 1,
+  });
+  failing.adapter._simpleSearchPlanCache = adapter._simpleSearchPlanCache;
+  const second = await failing.adapter.searchPostIds('ねこね', 30, 0);
+  assert.deepEqual(second.ids, [7]);
+  assert.equal(failing.state.plainSelects, 1);
+  assert.equal(failing.state.orderedSelects, 1);
+});
+
+test('詳細検索は再実行も制限時間を超えたら順序走査で引き直す', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({
+    orderedFail: 'timeout',
+    orderedFailTimes: 1,
+    candidateFail: 'timeout',
+    fallbackFailTimes: 2,
+  });
+  const result = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.fallbackSelects, 2);
+  assert.equal(state.orderedSelects, 2);
+});

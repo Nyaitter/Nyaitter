@@ -3,3 +3,19 @@ node_modules
 
 # Local server environment settings
 /server/.env
+
+# NyaitterClient is synced independently into page/
+/page/
+
+# Runtime-uploaded user files
+/uploads/
+
+# Local development server logs
+/.nyaitter-dev-server.log
+
+/data/
+/server/data/
+
+# Local server configuration (per-instance, same handling as .env)
+/server/config.json
+/server/rule.nd

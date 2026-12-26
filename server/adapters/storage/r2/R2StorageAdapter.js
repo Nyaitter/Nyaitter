@@ -1,19 +1,31 @@
+process.env.AWS_SDK_JS_SUPPRESS_MAINTENANCE_MODE_MESSAGE = '1';
+
 const {
   S3Client,
   PutObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const StorageAdapter = require('../StorageAdapter');
+const { forEachWithConcurrency } = require('../../../utils/boundedAsync');
 const crypto = require('crypto');
 const {
   createStorageFileName,
   getOriginalFileNameFromStorageKey,
   normalizeFolder,
   normalizeStorageKey,
+  normalizeContentType,
+  CONTENT_TYPE_EXTENSIONS,
 } = require('../safeStoragePath');
+const { rangeNotSatisfiable } = require('../../../utils/fileRange');
+
+function getSafeServingContentType(value) {
+  const type = normalizeContentType(value);
+  return CONTENT_TYPE_EXTENSIONS.has(type) ? type : 'application/octet-stream';
+}
 
 function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -23,10 +35,10 @@ class R2StorageAdapter extends StorageAdapter {
   constructor(options = {}) {
     super();
 
-    const r2Config = options.r2 || {};
+    const r2Config = options.r2 || options || {};
 
-    this.bucket = r2Config.bucket || process.env.R2_BUCKET;
-    this.publicDomain = r2Config.publicDomain || process.env.R2_PUBLIC_DOMAIN;
+    this.bucket = r2Config.bucket || options.bucket || process.env.R2_BUCKET;
+    this.publicDomain = r2Config.publicDomain || options.publicDomain || options.publicUrl || process.env.R2_PUBLIC_DOMAIN;
     this.publicBaseUrl = this.publicDomain
       ? String(this.publicDomain).trim().replace(/\/+$/, '')
       : null;
@@ -40,11 +52,16 @@ class R2StorageAdapter extends StorageAdapter {
       ? r2Config.cacheControl.trim()
       : 'public, max-age=31536000, immutable';
     this.signedUrlCacheSeconds = Math.max(0, Number(r2Config.signedUrlCacheSeconds) || 0);
+    this.signedUrlCacheMaxEntries = Math.min(10000, Math.max(1, Math.floor(Number(r2Config.signedUrlCacheMaxEntries) || 2000)));
     this.retryAttempts = Math.max(0, Number(r2Config.retryAttempts) || 0);
     this.retryBaseDelayMs = Math.max(0, Number(r2Config.retryBaseDelayMs) || 0);
     // R2のS3 APIはDeleteObjectsを実装していないため、単体削除の並行数を抑える。
     this.deleteConcurrency = Math.min(32, Math.max(1, Math.floor(Number(r2Config.deleteConcurrency) || 8)));
     this.signedUrlCache = new Map();
+    this.inventoryCacheTtlMs = Math.max(0, Number(r2Config.inventoryCacheTtlMs ?? 30000));
+    this.inventoryCacheMaxEntries = Math.min(2000, Math.max(1, Math.floor(Number(r2Config.inventoryCacheMaxEntries) || 500)));
+    this.usageCache = new Map();
+    this.listFilesCache = new Map();
     // テスト時のみ差し替え可能。通常はAWS SDKの署名関数を使用する。
     this.signUrl = options.getSignedUrl || getSignedUrl;
 
@@ -61,7 +78,11 @@ class R2StorageAdapter extends StorageAdapter {
   }
 
   _getPublicUrlForKey(key) {
-    return this.publicBaseUrl ? `${this.publicBaseUrl}/${key}` : null;
+    return this.publicBaseUrl && !key.startsWith('attachments/') ? `${this.publicBaseUrl}/${key}` : null;
+  }
+
+  _cacheControlForKey(key) {
+    return key.startsWith('attachments/') ? 'private, no-store' : (this.cacheControl || undefined);
   }
 
   _isRetryable(error) {
@@ -98,6 +119,8 @@ class R2StorageAdapter extends StorageAdapter {
       this.signedUrlCache.delete(cacheKey);
       return null;
     }
+    this.signedUrlCache.delete(cacheKey);
+    this.signedUrlCache.set(cacheKey, cached);
     return cached.url;
   }
 
@@ -111,6 +134,15 @@ class R2StorageAdapter extends StorageAdapter {
       Math.max(0, Number(expiresIn) - 30),
     );
     if (cacheSeconds > 0) {
+      const now = Date.now();
+      for (const [key, entry] of this.signedUrlCache) {
+        if (!entry || entry.expiresAt <= now) this.signedUrlCache.delete(key);
+      }
+      while (this.signedUrlCache.size >= this.signedUrlCacheMaxEntries) {
+        const oldestKey = this.signedUrlCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.signedUrlCache.delete(oldestKey);
+      }
       this.signedUrlCache.set(cacheKey, {
         url,
         expiresAt: Date.now() + cacheSeconds * 1000,
@@ -129,11 +161,19 @@ class R2StorageAdapter extends StorageAdapter {
 
   async upload(params) {
     const { file, fileName, originalFileName, contentType, folder = 'attachments' } = params;
-    const normalizedFolder = normalizeFolder(folder);
     const id = crypto.randomBytes(16).toString('hex');
-    const key = normalizeStorageKey(
-      `${normalizedFolder}/${createStorageFileName(id, originalFileName || fileName, contentType)}`,
-    );
+    const target = this.createUploadTarget({ fileName, originalFileName, contentType, folder, id });
+    return this.uploadToId({ ...params, id: target.id, key: target.key });
+  }
+
+  createUploadTarget({ fileName, originalFileName, contentType, folder = 'attachments', id = crypto.randomBytes(16).toString('hex') }) {
+    const normalizedFolder = normalizeFolder(folder);
+    const key = normalizeStorageKey(`${normalizedFolder}/${createStorageFileName(id, originalFileName || fileName, contentType)}`);
+    return { id: key, key, url: this._getPublicUrlForKey(key) };
+  }
+
+  async uploadToId({ file, id, key, contentType }) {
+    const targetKey = normalizeStorageKey(key || id);
 
     // AWS SDK v3 accepts Buffer and Node.js Readable bodies directly. Do not
     // concatenate async iterable chunks here: R2 can receive the stream while
@@ -141,17 +181,18 @@ class R2StorageAdapter extends StorageAdapter {
     await this._send(
       new PutObjectCommand({
         Bucket: this.bucket,
-        Key: key,
+        Key: targetKey,
         Body: file,
-        ContentType: contentType || 'application/octet-stream',
-        CacheControl: this.cacheControl || undefined,
+        ContentType: getSafeServingContentType(contentType),
+        CacheControl: this._cacheControlForKey(targetKey),
       }),
       // 読み込みストリームは失敗後に先頭から再利用できないため、再試行は
       { retry: Buffer.isBuffer(file) || file instanceof Uint8Array },
     );
 
-    const url = this._getPublicUrlForKey(key);
-    return { id: key, url, key };
+    this._invalidateInventoryCacheForKey(targetKey);
+    const url = this._getPublicUrlForKey(targetKey);
+    return { id: targetKey, url, key: targetKey };
   }
 
   async delete(fileId) {
@@ -163,10 +204,12 @@ class R2StorageAdapter extends StorageAdapter {
       }),
     );
     this._clearSignedUrlCacheForKey(key);
+    this._invalidateInventoryCacheForKey(key);
   }
 
   async getPublicUrl(fileId) {
     const key = normalizeStorageKey(fileId);
+    if (key.startsWith('attachments/')) return null;
     const publicUrl = this._getPublicUrlForKey(key);
     if (publicUrl) return publicUrl;
 
@@ -175,31 +218,129 @@ class R2StorageAdapter extends StorageAdapter {
     return this._getSignedUrlCached(`download:${key}:${expiresIn}`, command, expiresIn);
   }
 
+  async read(fileId) {
+    const key = normalizeStorageKey(fileId);
+    const result = await this._send(new GetObjectCommand({
+      Bucket: this.bucket,
+      Key: key,
+    }));
+    const body = result?.Body;
+    if (!body) throw new Error('R2 object body is unavailable');
+
+    let buffer;
+    if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
+      buffer = Buffer.from(body);
+    } else if (typeof body.transformToByteArray === 'function') {
+      buffer = Buffer.from(await body.transformToByteArray());
+    } else {
+      const chunks = [];
+      for await (const chunk of body) chunks.push(Buffer.from(chunk));
+      buffer = Buffer.concat(chunks);
+    }
+    return {
+      buffer,
+      contentType: result.ContentType || null,
+    };
+  }
+
+  async openRead(fileId, { head = false, range = null } = {}) {
+    const params = { Bucket: this.bucket, Key: normalizeStorageKey(fileId) };
+    if (head) {
+      const result = await this._send(new HeadObjectCommand(params));
+      return { stream: null, contentType: result.ContentType, length: result.ContentLength };
+    }
+    const rangeHeader = range ? `bytes=${range.start ?? ''}-${range.end ?? ''}` : undefined;
+    let result;
+    try {
+      result = await this._send(new GetObjectCommand({ ...params, Range: rangeHeader }));
+    } catch (error) {
+      if (Number(error?.$metadata?.httpStatusCode) !== 416 && error?.name !== 'InvalidRange') throw error;
+      const meta = await this._send(new HeadObjectCommand(params));
+      throw rangeNotSatisfiable(meta.ContentLength);
+    }
+    return {
+      stream: result.Body, contentType: result.ContentType, length: result.ContentLength,
+      contentRange: result.ContentRange,
+    };
+  }
+
+  async copy(sourceFileId, destinationFileId) {
+    const sourceKey = normalizeStorageKey(sourceFileId);
+    const destinationKey = normalizeStorageKey(destinationFileId);
+    const source = await this.read(sourceKey);
+    await this._send(new PutObjectCommand({
+      Bucket: this.bucket,
+      Key: destinationKey,
+      Body: source.buffer,
+      ContentType: getSafeServingContentType(source.contentType),
+      CacheControl: destinationKey.startsWith('moderation-reports/')
+        ? 'private, no-store'
+        : this._cacheControlForKey(destinationKey),
+    }));
+    return {
+      id: destinationKey,
+      key: destinationKey,
+      url: this._getPublicUrlForKey(destinationKey),
+    };
+  }
+
   async deleteMany(fileIds) {
     const keys = [...new Set((fileIds || []).map((fileId) => normalizeStorageKey(fileId)))];
     if (keys.length === 0) return;
 
     // Cloudflare R2ではDeleteObjectsが未実装のため、単体DeleteObjectを使う。
     // ただし直列化せず、負荷を限定したワーカープールで往復待ち時間を短縮する。
-    let nextIndex = 0;
-    const workerCount = Math.min(this.deleteConcurrency, keys.length);
-    const worker = async () => {
-      while (nextIndex < keys.length) {
-        const key = keys[nextIndex];
-        nextIndex += 1;
-        await this.delete(key);
-      }
-    };
-    await Promise.all(Array.from({ length: workerCount }, worker));
+    await forEachWithConcurrency(keys, this.deleteConcurrency, (key) => this.delete(key));
   }
 
   _getFolderPrefix(folder) {
     return `${normalizeFolder(folder)}/`;
   }
 
-  async _listObjects(folder) {
+  _invalidateInventoryCacheForKey(key) {
+    if (!this.usageCache && !this.listFilesCache) return;
+    const slash = String(key || '').lastIndexOf('/');
+    if (slash <= 0) {
+      this.usageCache?.clear();
+      this.listFilesCache?.clear();
+      return;
+    }
+    const prefix = `${key.slice(0, slash)}/`;
+    this.usageCache?.delete(prefix);
+    if (this.listFilesCache) {
+      for (const cacheKey of this.listFilesCache.keys()) {
+        if (cacheKey.startsWith(`${prefix}|`)) {
+          this.listFilesCache.delete(cacheKey);
+        }
+      }
+    }
+  }
+
+  _getCachedInventory(cache, key) {
+    if (!cache || !(this.inventoryCacheTtlMs > 0)) return undefined;
+    const entry = cache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      cache.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  _setCachedInventory(cache, key, value) {
+    if (!cache || !(this.inventoryCacheTtlMs > 0)) return;
+    if (cache.size >= this.inventoryCacheMaxEntries && !cache.has(key)) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(key, {
+      value,
+      expiresAt: Date.now() + this.inventoryCacheTtlMs,
+    });
+  }
+
+  async *_listObjectPages(folder) {
     const prefix = this._getFolderPrefix(folder);
-    const objects = [];
     let continuationToken = undefined;
     do {
       const page = await this._send(new ListObjectsV2Command({
@@ -208,31 +349,53 @@ class R2StorageAdapter extends StorageAdapter {
         ContinuationToken: continuationToken,
         MaxKeys: 1000,
       }));
-      objects.push(...(Array.isArray(page.Contents) ? page.Contents : []));
       continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+      yield Array.isArray(page.Contents) ? page.Contents : [];
     } while (continuationToken);
-    return objects;
   }
 
   async getUsage(folder) {
-    const objects = await this._listObjects(folder);
-    return objects.reduce((total, object) => total + Math.max(0, Number(object.Size) || 0), 0);
+    const prefix = this._getFolderPrefix(folder);
+    const cached = this._getCachedInventory(this.usageCache, prefix);
+    if (cached !== undefined) return cached;
+    let total = 0;
+    for await (const page of this._listObjectPages(folder)) {
+      for (const object of page) total += Math.max(0, Number(object.Size) || 0);
+    }
+    this._setCachedInventory(this.usageCache, prefix, total);
+    return total;
   }
 
-  async listFiles(folder, { limit = 500 } = {}) {
+  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
     const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const prefix = this._getFolderPrefix(folder);
-    const objects = await this._listObjects(folder);
-    return objects
-      .filter((object) => object.Key && !String(object.Key).endsWith('/'))
-      .map((object) => ({
-        id: normalizeStorageKey(object.Key),
-        name: getOriginalFileNameFromStorageKey(object.Key),
-        size: Math.max(0, Number(object.Size) || 0),
-        updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
-      }))
-      .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')))
-      .slice(0, maxItems);
+    const cacheKey = `${prefix}|${maxItems}|${safeOffset}`;
+    const cached = this._getCachedInventory(this.listFilesCache, cacheKey);
+    if (cached !== undefined) return cached.slice();
+    const window = safeOffset + maxItems;
+    const newestFirst = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''));
+    const files = [];
+    for await (const page of this._listObjectPages(folder)) {
+      for (const object of page) {
+        if (!object.Key || String(object.Key).endsWith('/')) continue;
+        files.push({
+          id: normalizeStorageKey(object.Key),
+          name: getOriginalFileNameFromStorageKey(object.Key),
+          size: Math.max(0, Number(object.Size) || 0),
+          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
+        });
+      }
+      // 後のページで順位が上がることはないので、要求範囲より古い行は保持しない。
+      // 安定ソートにより更新日時が等しい行は R2 の元の順番を保つ。
+      if (files.length >= window * 2) {
+        files.sort(newestFirst);
+        files.length = window;
+      }
+    }
+    const result = files.sort(newestFirst).slice(safeOffset, window);
+    this._setCachedInventory(this.listFilesCache, cacheKey, result);
+    return result.slice();
   }
 
   async getSignedUploadUrl(key, contentType, expiresInSeconds = 3600) {
@@ -241,8 +404,8 @@ class R2StorageAdapter extends StorageAdapter {
     const command = new PutObjectCommand({
       Bucket: this.bucket,
       Key: normalizedKey,
-      ContentType: contentType,
-      CacheControl: this.cacheControl || undefined,
+      ContentType: getSafeServingContentType(contentType),
+      CacheControl: this._cacheControlForKey(normalizedKey),
     });
 
     const uploadUrl = await this._getSignedUrlCached(

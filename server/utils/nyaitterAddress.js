@@ -1,4 +1,6 @@
 const config = require('../config');
+const { hasTrustedProxyPeer } = require('./clientIp');
+const { selectNyaitterId } = require('./nyaitterId');
 
 const DEFAULT_PORTS = new Map([
   ['http:', '80'],
@@ -18,10 +20,14 @@ function normalizePublicUrl(value) {
 
   try {
     const parsed = new URL(value.trim());
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password
+      || !isSafeHost(parsed.host)) {
       return null;
     }
-    return parsed.origin;
+    // 任意の配信ベース（サブパス）配下でも成立するようパス接頭辞を保持する。
+    // 末尾スラッシュとクエリ・ハッシュは落とし、オリジンのみの指定ならオリジンを返す。
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${basePath}`;
   } catch (_) {
     return null;
   }
@@ -29,114 +35,207 @@ function normalizePublicUrl(value) {
 
 function isSafeHost(host) {
   if (typeof host !== 'string' || host.length === 0 || host.length > 255) return false;
-  if (/\s|[\\/@?#]/.test(host)) return false;
+  const match = /^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?)(?::(\d{1,5}))?$/.exec(host);
+  if (!match) return false;
+  if (match[1] !== undefined && (Number(match[1]) < 1 || Number(match[1]) > 65535)) return false;
   try {
-    const parsed = new URL(`http://${host}`);
-    return parsed.hostname === host.split(':')[0] || host.startsWith('[');
+    return new URL(`http://${host}`).host.toLowerCase() === host.toLowerCase();
   } catch (_) {
     return false;
   }
 }
 
+// 転送プロトコルは信頼できる接続元からのときだけ採用する。
+function getRequestProtocol(req) {
+  if (hasTrustedProxyPeer(req)) {
+    const forwarded = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (forwarded === 'https' || forwarded === 'http') return forwarded;
+  }
+  if (req?.socket) return req.socket.encrypted ? 'https' : 'http';
+  return req?.protocol === 'https' ? 'https' : 'http';
+}
+
 /**
- * Derive this instance's public origin from the active request. Behind a proxy,
- * Express's req.protocol and req.hostname follow forwarded headers only when
- * server.trustProxy is enabled. PUBLIC_URL is only a safe fallback for jobs
- * that have no request context.
+ * Derive this instance's public base URL (origin + optional subpath) from the
+ * active request. Behind a proxy, Express's req.protocol and req.hostname follow
+ * forwarded headers only when server.trustProxy is enabled. A configured
+ * PUBLIC_URL is preferred and is the only way to keep a reverse-proxy subpath.
  */
+
 function getPublicUrl(req = null) {
-  const configured = normalizePublicUrl(process.env.PUBLIC_URL || config.federation?.publicUrl);
+  const configured = normalizePublicUrl(
+    config.client?.publicUrl ||
+    process.env.NYAITTER_CLIENT_PUBLIC_URL ||
+    process.env.NYAITTER_PUBLIC_URL ||
+    process.env.PUBLIC_URL ||
+    config.federation?.publicUrl
+  );
+
   // 本番は設定済みの正規URLを使い、利用者が送るHostヘッダーで認証コールバックや
   // 共有URLのオリジンが変化しないようにする。
-  if ((process.env.NODE_ENV || 'development') === 'production' && configured) {
+  if (configured) {
     return configured;
   }
 
   if (req && typeof req.get === 'function') {
-    const forwardedHost = config.server?.trustProxy === true
+    const forwardedHost = hasTrustedProxyPeer(req)
       ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim()
       : '';
     const host = forwardedHost || req.get('host');
     if (isSafeHost(host)) {
-      const protocol = req.protocol === 'https' ? 'https' : 'http';
+      const protocol = getRequestProtocol(req);
       const derived = normalizePublicUrl(`${protocol}://${host}`);
       if (derived) return derived;
     }
   }
 
-  if (configured) return configured;
-
   const port = config.server?.port || 3000;
   return `http://localhost:${port}`;
 }
 
-function getAddressDomain(publicUrl) {
-  const parsed = new URL(publicUrl);
-  const defaultPort = DEFAULT_PORTS.get(parsed.protocol);
-  return parsed.port && parsed.port !== defaultPort
-    ? `${parsed.hostname}:${parsed.port}`
-    : parsed.hostname;
+function getConfiguredApiPublicUrl() {
+  return normalizePublicUrl(
+    config.server?.publicUrl ||
+    process.env.NYAITTER_API_PUBLIC_URL ||
+    process.env.NYAITTER_API_URL
+  );
 }
 
-function buildNyaitterAddress(id, publicUrl) {
-  return `${formatNyaitterId(id)}@${getAddressDomain(publicUrl)}`;
+function getApiPublicUrl(req = null) {
+  return getConfiguredApiPublicUrl() || getPublicUrl(req);
 }
 
-function buildLocalNyaitterAddress(id, req = null) {
-  return buildNyaitterAddress(id, getPublicUrl(req));
+// 共有用のリスナーにも /api/oembed があるので、API の公開 URL が
+// 未設定のときはフロントエンドではなく共有 URL にディスカバリを向ける。
+function getOembedBaseUrl(req = null) {
+  return getConfiguredApiPublicUrl() || getShareUrl(req);
 }
 
-function buildExternalNyaitterAddress(externalId, providerDomain) {
-  const normalizedDomain = String(providerDomain || '').trim().toLowerCase();
-  if (!isSafeHost(normalizedDomain)) {
-    throw new Error('Invalid Nyaitter provider domain');
+function attachmentFileUrl(fileId, base) {
+  const endpoint = String(config.server?.apiEndpoint || '/').replace(/^\/+|\/+$/g, '');
+  return `${String(base || '').replace(/\/+$/, '')}${endpoint ? '/' + endpoint : ''}/uploads/file?file_id=${encodeURIComponent(fileId)}`;
+}
+
+function getFrontendUrl(req = null) {
+  return normalizePublicUrl(config.frontendUrl) || getPublicUrl(req);
+}
+
+function getShareUrl(req = null) {
+  const configuredShareUrl =
+    config.shareUrl ||
+    config.postShareUrl ||
+    process.env.SHARE_URL ||
+    process.env.POST_SHARE_URL;
+  if (configuredShareUrl) {
+    const normalized = normalizePublicUrl(configuredShareUrl);
+    if (normalized) return normalized;
   }
-  return `${formatNyaitterId(externalId)}@${normalizedDomain}`;
+
+  const portSetting =
+    process.env.SHARE_PORT ||
+    process.env.POST_SHARE_PORT ||
+    config.sharePort ||
+    config.postSharePort;
+  if (portSetting) {
+    const port = Number(portSetting);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      const publicBase = getPublicUrl(req);
+      try {
+        const parsed = new URL(publicBase);
+        parsed.port = (port === 80 || port === 443) ? '' : String(port);
+        return parsed.origin;
+      } catch (_) {
+        // publicBase が URL として解釈できない場合はポート変更せず、そのまま返す。
+      }
+    }
+  }
+
+  return getPublicUrl(req);
 }
 
-function parseNyaitterAddress(value) {
-  if (typeof value !== 'string') return null;
-  const match = value.trim().match(/^#(\d{1,16})@([A-Za-z0-9.-]+(?::\d{1,5})?)$/);
-  if (!match) return null;
+// 後方互換: 旧名 getPostShareUrl は共有URLの取得にそのまま使える。
+const getPostShareUrl = getShareUrl;
 
-  const id = Number(match[1]);
-  const domain = match[2].toLowerCase();
-  if (!Number.isSafeInteger(id) || id < 0 || !isSafeHost(domain)) return null;
+// Express が実際に待ち受ける共有ポート。ゲート有効時、公開ポートは
+// ゲート自身が使うため、bind と要求の識別はどちらも内部ポートを使う。
+function getShareListenPort() {
+  return Number(config.restartGate?.enabled ? config.restartGate.shareInternalPort : config.sharePort) || null;
+}
 
-  return {
-    id,
-    domain,
-    address: buildExternalNyaitterAddress(id, domain),
-  };
+// 共有URL経由のリクエストかどうか。共有ポートが設定されていればポートで判定し、
+// なければ共有URLのホストとリクエストのホストが一致するかで判定する。
+function isShareRequest(req) {
+  if (config.sharePort) {
+    return Number(req?.socket?.localPort) === getShareListenPort();
+  }
+  try {
+    const shareHost = new URL(getShareUrl(req)).host;
+    const requestHost = String(req?.headers?.host || '');
+    return Boolean(shareHost) && shareHost === requestHost;
+  } catch (_) {
+    return false;
+  }
+}
+
+// リクエストパスから組み立てたリダイレクト先を同一オリジン内に閉じる。
+// 先頭のスラッシュやバックスラッシュが重なると、ブラウザは
+// プロトコル相対URLとして別オリジンへ遷移してしまう。
+function toLocalRedirectPath(value) {
+  const path = String(value || '').replace(/^[\\/]+/, '/');
+  if (!path.startsWith('/') || /[\u0000-\u001F\u007F]/.test(path)) return '/';
+  return path;
 }
 
 function getUserNyaitterId(user) {
 	if (!user) return null;
-	return formatNyaitterId(
-		user.auth_provider === 'nyaitter' && user.external_id != null
-			? user.external_id
-			: user.id,
-	);
+	return formatNyaitterId(selectNyaitterId(user.id, user.auth_provider, user.external_id));
 }
 
-function getUserNyaitterAddress(user, req = null) {
-	if (!user) return null;
-	if (user.auth_provider === 'nyaitter' && user.external_id != null && user.provider_domain) {
-		return buildExternalNyaitterAddress(user.external_id, user.provider_domain);
-	}
-	return buildLocalNyaitterAddress(user.id, req);
+// HandleIDは英数字と一部の記号で作る変更可能なID。空白と、URLやメンションの
+// 区切りになる文字は使えない。数字だけのIDはNyaitterIDと区別できないため使えない。
+const HANDLE_ID_FORBIDDEN = /[\s@#\/\\?&%+="'<>\x60^{}|']/;
+function normalizeHandleId(value) {
+	if (value === null || value === undefined) return null;
+	const handle = String(value).trim();
+	return handle === '' ? null : handle;
+}
+function validateHandleId(value) {
+	const handle = normalizeHandleId(value);
+	if (handle === null) return null;
+	if (handle.length > config.limits.handleIdLength) return `HandleIDは${config.limits.handleIdLength}文字以内で入力してください`;
+	if (!/^[\x21-\x7E]+$/.test(handle) || HANDLE_ID_FORBIDDEN.test(handle)) return 'HandleIDに使えない文字が含まれています';
+	if (/^\d+$/.test(handle)) return '数字だけのHandleIDは使えません';
+	return null;
+}
+
+async function resolveUserIdValue(db, value) {
+  const raw = String(value ?? '').trim().replace(/^@/, '');
+  if (/^\d+$/.test(raw)) {
+    const id = Number(raw);
+    return Number.isSafeInteger(id) ? id : NaN;
+  }
+  if (!raw || typeof db?.getUserByHandleId !== 'function') return NaN;
+  const user = await db.getUserByHandleId(raw).catch(() => null);
+  return user ? Number(user.id) : NaN;
 }
 
 module.exports = {
-
-  buildExternalNyaitterAddress,
-  buildLocalNyaitterAddress,
-  buildNyaitterAddress,
   formatNyaitterId,
-  getAddressDomain,
   getPublicUrl,
-  getUserNyaitterAddress,
+  getRequestProtocol,
+  getApiPublicUrl,
+  getOembedBaseUrl,
+  attachmentFileUrl,
+  getFrontendUrl,
+  getShareUrl,
+  getPostShareUrl,
+  getShareListenPort,
+  isShareRequest,
   getUserNyaitterId,
   normalizePublicUrl,
-  parseNyaitterAddress,
+  isSafeHost,
+  toLocalRedirectPath,
+  normalizeHandleId,
+  validateHandleId,
+  resolveUserIdValue,
 };

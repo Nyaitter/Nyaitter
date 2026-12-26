@@ -1,9 +1,15 @@
-const express = require('express');
+const api = require('../utils/ApiRegistry');
 const { requireAuth } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
+const config = require('../config');
 
-const router = express.Router();
-const verificationApplicationLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 5 });
+const router = api.createRouter({
+  tag: 'verification',
+  basePath: '/verification-applications',
+  description: '認証マーク申請 API',
+});
+
+const verificationApplicationLimiter = createRateLimiter(config.rateLimit.verificationApplication);
 
 function getModerationService(req) {
   return req.app.locals.moderationReportService || null;
@@ -19,7 +25,11 @@ function serializeVerificationApplication(application) {
   };
 }
 
-router.get('/me', requireAuth, async (req, res) => {
+router.get({
+  path: '/me',
+  summary: '自分の認証バッジ申請状態の取得',
+  auth: 'required',
+}, requireAuth, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {
@@ -31,7 +41,11 @@ router.get('/me', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/', requireAuth, verificationApplicationLimiter, async (req, res) => {
+router.post({
+  path: '/',
+  summary: '認証バッジの新規申請',
+  auth: 'required',
+}, requireAuth, verificationApplicationLimiter, async (req, res) => {
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
   try {
@@ -41,7 +55,7 @@ router.post('/', requireAuth, verificationApplicationLimiter, async (req, res) =
     const message = error.message || '認証申請を送信できませんでした';
     const status = /すでに|認証済み|見つかりません/.test(message) ? 400 : 500;
     if (status === 500) console.error('[verification-applications] create error:', error);
-    return res.status(status).json({ error: message });
+    return res.status(status).json({ error: status === 500 ? '認証申請を送信できませんでした' : message });
   }
 });
 

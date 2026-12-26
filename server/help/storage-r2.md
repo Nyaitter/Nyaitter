@@ -1,50 +1,36 @@
-# Cloudflare R2
+# Cloudflare R2 設定ガイド
 
-`R2StorageAdapter` は、添付ファイルをCloudflare R2へ保存します。ブラウザへR2のアクセスキーは渡さず、NyaitterサーバーがR2と通信します。
+画像を Cloudflare R2 に保存する手順です。複数サーバーで動かす場合や、画像・動画が多い場合に使います。
 
-```text
-ブラウザ → Nyaitterサーバー → R2
-```
+## 1. R2 を用意する
 
-## 用意するもの
+Cloudflare のダッシュボードで R2 バケットを作成し、S3 API 用のアクセストークンを発行します。次の値を控えます。
 
-1. R2バケット
-2. そのバケットだけを操作できるS3 APIトークン
-3. Access Key ID と Secret Access Key
+- Account ID
+- バケット名
+- Access Key ID
+- Secret Access Key
 
-鍵は `server/.env` またはデプロイ先のシークレット管理へ保存します。Git、クライアントコード、`config.json` へ書き込みません。
+## 2. 設定する（`server/.env`）
 
-## 設定例
-
-```env
+```dotenv
 STORAGE_ADAPTER=r2
 STORAGE_USER_QUOTA_MB=1024
 
-R2_ACCOUNT_ID=<CloudflareのアカウントID>
-R2_BUCKET=nyaitter-uploads
-R2_ACCESS_KEY_ID=<S3 API Access Key ID>
-R2_SECRET_ACCESS_KEY=<S3 API Secret Access Key>
-
-# 公開ドメインを使う場合だけ設定
-R2_PUBLIC_DOMAIN=https://media.example.com
+R2_ACCOUNT_ID=あなたのAccount ID
+R2_BUCKET=バケット名
+R2_ACCESS_KEY_ID=アクセスキーID
+R2_SECRET_ACCESS_KEY=シークレットアクセスキー
 ```
 
-`R2_PUBLIC_DOMAIN` を設定すると公開URLで配信します。設定しない場合は、サーバーが期限付きの署名URLを使います。
+`STORAGE_USER_QUOTA_MB` は 1 人あたりの保存上限（MB）です。`npm run check:config` で必須項目の不足を確認できます。
 
-## ファイルの扱い
+## 3. 画像の配信先を決める
 
-- ファイルはユーザー別に保存されます。
-- すべてのファイル形式を保存できます。
-- 画像はEXIFや位置情報を削除し、必要に応じて縮小・WebP圧縮します。
-- 初期設定では1ユーザー当たり1 GBまでです。`STORAGE_USER_QUOTA_MB` で変更できます。
-- 設定画面から使用量、保存ファイル、削除操作を確認できます。
+添付を保存する R2 バケットは非公開にします。公開投稿の添付も、Nyaitter API が権限を確認して配信します。ファイルを直接公開しなくても、公開投稿の添付リンクは共有できます。
 
-## 切り替える前の確認
+旧設定でバケットを公開していた場合は、`r2.dev` やカスタムドメインなどから `attachments/` を直接読み取れないようにしてください。CDN に残る古い URL のコピーも削除してください。これらの設定はサーバーの更新だけでは変わりません。
 
-ステージング環境で、アップロード、表示、削除、ファイル一覧、容量上限、公開URLまたは署名URLを確認してから本番へ切り替えてください。
+`R2_PUBLIC_DOMAIN` を添付以外に使う場合は、バケット全体を公開せず、公開が必要な種類だけを配信する構成にしてください。画像、動画、ダウンロードを公開投稿・限定公開投稿・DMで確認してから切り替えてください。D1 を使う場合は、D1 プロキシ Worker も対応する版に更新してください。
 
-公開URLを使う場合、そのURLを知る人がファイルへアクセスできる構成になることがあります。公開してよいファイルだけを置くか、署名URLの構成を選んでください。
-
-- [ローカルストレージ](./storage-local.md)
-- [Cloudflare構成](./cloudflare-hybrid.md)
-- [本番デプロイのチェックリスト](./production-checklist.md)
+アクセストークンは対象バケットの読み書きに必要な権限だけを付け、`server/.env` を公開しないでください。

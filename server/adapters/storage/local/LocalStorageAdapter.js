@@ -7,12 +7,33 @@ const {
   getOriginalFileNameFromStorageKey,
   normalizeFolder,
   normalizeStorageKey,
+  CONTENT_TYPE_EXTENSIONS,
 } = require('../safeStoragePath');
+const { resolveByteRange } = require('../../../utils/fileRange');
+
+const IMAGE_CONTENT_TYPES_BY_EXTENSION = new Map([
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.png', 'image/png'],
+  ['.gif', 'image/gif'],
+  ['.webp', 'image/webp'],
+]);
+const CONTENT_TYPES_BY_EXTENSION = new Map(
+  [...CONTENT_TYPE_EXTENSIONS].map(([type, ext]) => [ext, type]).concat([...IMAGE_CONTENT_TYPES_BY_EXTENSION]),
+);
 
 class LocalStorageAdapter extends StorageAdapter {
   constructor(options = {}) {
     super();
     this.uploadDir = path.resolve(options.uploadDir || './uploads');
+    this.publicEndpoint = typeof options.publicEndpoint === 'string'
+      ? options.publicEndpoint.replace(/\/+$/, '') || null
+      : null;
+  }
+
+  _getPublicUrl(normalizedKey) {
+    return this.publicEndpoint && !normalizedKey.startsWith('attachments/')
+      ? `${this.publicEndpoint}/${normalizedKey}` : null;
   }
 
   async _ensureDir(dir) {
@@ -33,27 +54,37 @@ class LocalStorageAdapter extends StorageAdapter {
 
   async upload(params) {
     const { file, fileName, originalFileName, contentType, folder = 'attachments' } = params;
-    const normalizedFolder = normalizeFolder(folder);
     const id = crypto.randomBytes(16).toString('hex');
+    const target = this.createUploadTarget({ fileName, originalFileName, contentType, folder, id });
+    return this.uploadToId({ ...params, id: target.id, key: target.key });
+  }
+
+  createUploadTarget({ fileName, originalFileName, contentType, folder = 'attachments', id = crypto.randomBytes(16).toString('hex') }) {
+    const normalizedFolder = normalizeFolder(folder);
     const finalFileName = createStorageFileName(id, originalFileName || fileName, contentType);
-    const storageKey = `${normalizedFolder}/${finalFileName}`;
-    const { normalizedKey, resolvedPath } = this._resolveStorageKey(storageKey);
+    const { normalizedKey } = this._resolveStorageKey(`${normalizedFolder}/${finalFileName}`);
+    return { id: normalizedKey, key: normalizedKey, url: this._getPublicUrl(normalizedKey) };
+  }
+
+  async uploadToId({ file, id, key }) {
+    const targetKey = key || id;
+    const { normalizedKey, resolvedPath } = this._resolveStorageKey(targetKey);
 
     await this._ensureDir(path.dirname(resolvedPath));
 
     if (Buffer.isBuffer(file)) {
-      await fs.writeFile(resolvedPath, file, { flag: 'wx' });
+      await fs.writeFile(resolvedPath, file);
     } else {
       const chunks = [];
       for await (const chunk of file) {
         chunks.push(chunk);
       }
-      await fs.writeFile(resolvedPath, Buffer.concat(chunks), { flag: 'wx' });
+      await fs.writeFile(resolvedPath, Buffer.concat(chunks));
     }
 
     return {
       id: normalizedKey,
-      url: `/uploads/${normalizedKey}`,
+      url: this._getPublicUrl(normalizedKey),
       key: normalizedKey,
     };
   }
@@ -69,7 +100,49 @@ class LocalStorageAdapter extends StorageAdapter {
 
   async getPublicUrl(fileId) {
     const { normalizedKey } = this._resolveStorageKey(fileId);
-    return `/uploads/${normalizedKey}`;
+    return this._getPublicUrl(normalizedKey);
+  }
+
+  async read(fileId) {
+    const { normalizedKey, resolvedPath } = this._resolveStorageKey(fileId);
+    const buffer = await fs.readFile(resolvedPath);
+    return {
+      buffer,
+      contentType: IMAGE_CONTENT_TYPES_BY_EXTENSION.get(path.extname(normalizedKey).toLowerCase()) || null,
+    };
+  }
+
+  async openRead(fileId, { head = false, range = null } = {}) {
+    const { normalizedKey, resolvedPath } = this._resolveStorageKey(fileId);
+    const file = await fs.open(resolvedPath, 'r');
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile()) throw Object.assign(new Error('File not found'), { code: 'ENOENT' });
+      const selection = resolveByteRange(head ? null : range, stat.size);
+      const length = selection ? selection.end - selection.start + 1 : stat.size;
+      const contentType = CONTENT_TYPES_BY_EXTENSION.get(path.extname(normalizedKey).toLowerCase());
+      if (head || length === 0) {
+        await file.close();
+        return { stream: null, contentType, length };
+      }
+      const options = selection && { start: selection.start, end: selection.end };
+      return { stream: file.createReadStream(options || {}), contentType, length, contentRange: selection?.contentRange };
+    } catch (error) {
+      await file.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  async copy(sourceFileId, destinationFileId) {
+    const { resolvedPath: sourcePath } = this._resolveStorageKey(sourceFileId);
+    const { normalizedKey: destinationKey, resolvedPath: destinationPath } = this._resolveStorageKey(destinationFileId);
+    await this._ensureDir(path.dirname(destinationPath));
+    await fs.copyFile(sourcePath, destinationPath, fs.constants.COPYFILE_EXCL);
+    return {
+      id: destinationKey,
+      key: destinationKey,
+      url: this._getPublicUrl(destinationKey),
+    };
   }
 
   async deleteMany(fileIds) {
@@ -114,9 +187,10 @@ class LocalStorageAdapter extends StorageAdapter {
     return total;
   }
 
-  async listFiles(folder, { limit = 500 } = {}) {
+  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
     const { normalizedFolder, resolvedPath } = this._resolveFolder(folder);
     const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const files = [];
     await this._walkFiles(resolvedPath, async (filePath, fileName) => {
       const stat = await fs.stat(filePath);
@@ -130,7 +204,7 @@ class LocalStorageAdapter extends StorageAdapter {
     });
     return files
       .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
-      .slice(0, maxItems);
+      .slice(safeOffset, safeOffset + maxItems);
   }
 }
 

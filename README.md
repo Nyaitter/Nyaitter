@@ -1,40 +1,38 @@
 # Nyaitter
 
-Nyaitter は、NyaX をベースにした Scratcher 向けのオープンソース SNS です。ブラウザ用のシングルページアプリケーションと、認証・API・WebSocket を提供する Node.js サーバーで構成されています。
+Scratcher 向けのオープンソース SNS です。ブラウザで使う画面と、アカウント・投稿・通知を管理するサーバーで構成されています。
 
-| 区分 | 配置 | 内容 |
-|---|---|---|
-| NyaitterClient | `page/` | バニラ JavaScript による画面、PWA、サービスワーカー |
-| NyaitterServer | `server/` | Express API、認証、リアルタイム配信、DB・ストレージアダプター |
-| D1 Proxy Worker | `workers/d1-proxy/` | Cloudflare D1 を利用する場合の認証済みプロキシ |
+## 構成
 
-## 主な機能
+| 配置 | 内容 |
+|---|---|
+| `page/` | Web 画面 |
+| `server/` | サーバー本体 |
+| `workers/d1-proxy/` | Cloudflare D1 を使う場合の接続プログラム |
 
-投稿、返信、引用、リポスト、いいね、スター、検索、フォロー、通知、グループ DM、Web Push、外部 Nyaitter アドレスでのログインを提供します。投稿の公開範囲、検索除外、双方向のブロック関係はサーバー側の共通可視性ルールで判定されます。
+## 最短起動
 
-> ブロック関係にある利用者同士では、相互の投稿・投稿通知・DMメッセージを表示しません。DMへの新規招待やメンバー追加も拒否されます。
-
-## クイックスタート
-
-Node.js 18 以上を用意し、リポジトリのルートで実行します。
+Node.js 22.23.4 以上を用意し、リポジトリのルートで実行します。
 
 ```bash
 npm install
-npm run dev:server
+npm start
 ```
 
-ブラウザで <http://localhost:3000/> を開きます。稼働確認には <http://localhost:3000/server/health> を利用できます。
+ブラウザで <http://localhost:3000/> を開きます。
 
-開発時の既定値は `InMemoryAdapter` と `LocalStorageAdapter` です。**メモリ上のデータはサーバー再起動時に失われます。** 実運用の手順は `server/README.md` と `server/help/` を参照してください。
+初期状態のデータはメモリに保存されるため、再起動すると消えます。データを残す場合は `server/.env.example` を `server/.env` にコピーし、データベースを設定してください。
 
-## ライセンス
+## 画面の設定
 
-NyaitterClient と NyaitterServer は **MIT ライセンス**です。著作権表示を保持する限り、利用・改変・再配布できます。詳細は同梱の `LICENSE` を確認してください。
+画面名・製作者・API 接続先は `page/manifest.json` で変更します。接続先は `api_url` です。同じ項目が複数ある場合は ServerStatus、`page/manifest.json`、`page/config.js` の順で使われます。
 
 ## ドキュメント
 
-- サーバーの起動、API、認証、リアルタイム配信: [`server/README.md`](./server/README.md)
-- DB・ストレージアダプター: [`server/adapters/README.md`](./server/adapters/README.md)
-- PostgreSQL、D1、R2、ローカルストレージ、本番運用: [`server/help/README.md`](./server/help/README.md)
-- PostgreSQL マイグレーション: [`server/migrations/README.md`](./server/migrations/README.md)
-- Cloudflare D1 Proxy Worker: [`workers/d1-proxy/README.md`](./workers/d1-proxy/README.md)
+- [サーバーの起動・設定・運用](./server/README.md)
+- [セットアップ・運用ガイド一覧](./server/help/README.md)
+- [拡張 API キー](./server/help/extension-keys.md)
+
+## ライセンス
+
+MIT ライセンスです。`LICENSE` を確認してください。

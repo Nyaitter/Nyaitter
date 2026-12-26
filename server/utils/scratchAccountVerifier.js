@@ -1,5 +1,5 @@
-const { verifyScratchComment } = require('./scratchVerifier');
 const config = require('../config');
+const { readResponseJson, readResponseText } = require('./boundedResponse');
 
 const IphubAPIKey = process.env.IPHUB_KEY;
 const scratchVerificationPolicy = config.auth.scratchVerification;
@@ -7,12 +7,10 @@ const SCRATCH_REQUEST_TIMEOUT_MS = 8000;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = SCRATCH_REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
+  // 本文の読み取りまで含めて打ち切るため、タイマーは消さない。
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  timer.unref?.();
+  return fetch(url, { ...options, signal: controller.signal });
 }
 // Any operational exception must be explicit in environment configuration;
 // production code must not embed permanent authentication bypass accounts.
@@ -44,7 +42,7 @@ async function checkIpWithIphub(ip) {
       return { ok: false, error: `IPHub API error: ${res.status}` };
     }
 
-    const data = await res.json();
+    const data = await readResponseJson(res, 64 * 1024);
 
     if (data.block && data.block >= 1) {
       return { ok: false, reason: "VPN/Proxy/Anonymity network is not allowed." };
@@ -69,7 +67,7 @@ async function checkScratchProfile(username) {
       return { ok: false, error: `Scratch profile fetch failed: ${res.status}` };
     }
 
-    const html = await res.text();
+    const html = await readResponseText(res, 2 * 1024 * 1024);
     const cleanHtml = html.replace(/<script[\s\S]*?<\/script>/gi, "");
 
     if (!cleanHtml.includes('<span class="location">Japan</span>')) {
@@ -121,7 +119,7 @@ async function countQualifiedFollowers(username, minimum = scratchVerificationPo
       );
       if (!res.ok) break;
 
-      const followers = await res.json();
+      const followers = await readResponseJson(res, 1024 * 1024);
       if (!Array.isArray(followers) || !followers.length) break;
 
       for (const f of followers) {
@@ -153,7 +151,7 @@ async function countQualifiedFollowers(username, minimum = scratchVerificationPo
 /**
  * 総合的なScratchアカウント検証
  */
-async function verifyScratchAccount(username, code, ip) {
+async function verifyScratchAccount(username, ip) {
   if (TrustedUsers.has(String(username).toLowerCase())) {
     return { ok: true, skipped: true };
   }
@@ -177,11 +175,6 @@ async function verifyScratchAccount(username, code, ip) {
         reason: `信頼できるフォロワー数の条件を満たしていません(${followerCount}/${minimumFollowers})。`
       };
     }
-  }
-
-  const isVerified = await verifyScratchComment(username, code);
-  if (!isVerified) {
-    return { ok: false, reason: "指定されたコードがScratchのコメントに見つかりませんでした。" };
   }
 
   return { ok: true };
