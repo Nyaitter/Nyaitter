@@ -2840,9 +2840,9 @@ router.post({
 			if (typeof messageId !== 'string' || !messageId.trim() || messageId.length > config.limits.dmReplyToLength) {
 				return res.status(400).json({ error: 'Invalid message_id' });
 			}
-			const target = await db.getGroupDmReactionTarget(dmId, messageId, userId);
+			const target = await db.getGroupDmReadTarget(dmId, messageId, userId);
 			const senderId = Number(target?.message.userid);
-			if (!target || (await hiddenDmUsers(db, userId, [senderId])).has(senderId)) return res.status(404).json({ error: 'Message not found' });
+			if (!target || (target.message.type !== 'system' && (await hiddenDmUsers(db, userId, [senderId])).has(senderId))) return res.status(404).json({ error: 'Message not found' });
 			const result = await db.markGroupDmRead(dmId, userId, { messageId, senderId });
 			if (!result || result.error === 'not_found') return res.status(404).json({ error: 'Message not found' });
 			if (result.error === 'conflict') return res.status(409).json({ error: 'DM changed; reload and retry' });

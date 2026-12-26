@@ -3347,6 +3347,11 @@ class D1Adapter extends DatabaseAdapter {
 		return this._read(`/group-dms/${encodeURIComponent(String(dmId))}/reaction-target?${query}`, { cacheSeconds: 0 });
 	}
 
+	async getGroupDmReadTarget(dmId, messageId, userId) {
+		const query = new URLSearchParams({ messageId: String(messageId), userId: requireId(userId, 'userId') });
+		return this._read(`/group-dms/${encodeURIComponent(String(dmId))}/read-target?${query}`, { cacheSeconds: 0 });
+	}
+
 	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) {
 		return this._write(`/group-dms/${encodeURIComponent(String(dmId))}/reaction-target`, {
 			messageId: String(messageId), userId: requireId(userId, 'userId'), reaction, add, expected,
