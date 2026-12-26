@@ -676,6 +676,8 @@ class DatabaseAdapter {
 	}
 
 	async getGroupDmReactionTarget(dmId, messageId, userId) { throw new Error('getGroupDmReactionTarget() must be implemented'); }
+	async getGroupDmReadTarget(dmId, messageId, userId) { throw new Error('getGroupDmReadTarget() must be implemented'); }
+
 	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) { throw new Error('setGroupDmReaction() must be implemented'); }
 
 	

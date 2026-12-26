@@ -114,8 +114,9 @@ function normalizeDmReaction(value) {
 	return /^(?:\p{Emoji}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3|[\u{e0020}-\u{e007f}])+$/u.test(emoji) ? emoji : null;
 }
 
-function dmReactionTarget(message, members, accepted, userId) {
-	if (!message || message.type !== 'user' || message.deleted || message.deleted_at) return null;
+function dmReactionTarget(message, members, accepted, userId, { allowSystem = false } = {}) {
+	if (!message || message.deleted || message.deleted_at) return null;
+	if (message.type !== 'user' && !(allowSystem && message.type === 'system')) return null;
 	const member = Array.isArray(members) ? members.map(Number) : [];
 	const acceptedSet = new Set((Array.isArray(accepted) ? accepted : member).map(Number));
 	const audience = member.filter(id => acceptedSet.has(id));

@@ -6946,7 +6946,8 @@ export default {
 				return json(normalizeGroupDmRow(row));
 			}
 
-			if ((method === 'GET' || method === 'POST') && /^\/group-dms\/[^/]+\/reaction-target$/.test(pathname)) {
+			const readTarget = method === 'GET' && /^\/group-dms\/[^/]+\/read-target$/.test(pathname);
+			if (readTarget || ((method === 'GET' || method === 'POST') && /^\/group-dms\/[^/]+\/reaction-target$/.test(pathname))) {
 				const dmId = decodeURIComponent(pathname.split('/')[2]);
 				const payload = method === 'GET' ? Object.fromEntries(url.searchParams) : await request.json();
 				const userId = Number(payload.userId);
@@ -6958,7 +6959,7 @@ export default {
 					const { results: rows } = await db.prepare(`SELECT d.member, d.unread, m.value AS message, m.fullkey AS path
 						FROM group_dms d, json_each(d.post) m WHERE d.id = ? AND json_extract(m.value, '$.id') = ? LIMIT 2`).bind(dmId, messageId).all();
 					const row = rows.length === 1 ? rows[0] : null;
-					const target = row && dmReactions.dmReactionTarget(parseJsonSafe(row.message, null), parseJsonSafe(row.member, []), parseJsonSafe(row.unread, {})._accepted, userId);
+					const target = row && dmReactions.dmReactionTarget(parseJsonSafe(row.message, null), parseJsonSafe(row.member, []), parseJsonSafe(row.unread, {})._accepted, userId, { allowSystem: readTarget });
 					if (method === 'GET') return json(target);
 					if (!target) return json({ error: 'not_found' });
 					if (!dmReactions.sameDmReactionTarget(target, payload.expected)) return json({ error: 'conflict' });
@@ -7143,7 +7144,7 @@ export default {
 						const row = rows.length === 1 ? rows[0] : null;
 						if (!row) return json({ error: 'not_found' });
 						const unread = parseJsonSafe(row.unread, {});
-						const target = dmReactions.dmReactionTarget(parseJsonSafe(row.message, null), parseJsonSafe(row.member, []), unread._accepted, userId);
+						const target = dmReactions.dmReactionTarget(parseJsonSafe(row.message, null), parseJsonSafe(row.member, []), unread._accepted, userId, { allowSystem: true });
 						if (!target || Number(target.message.userid) !== senderId) return json({ error: 'not_found' });
 						const previous = Number(unread[userId] || 0);
 						const remaining = Math.min(previous, Number(row.trailing));

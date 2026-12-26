@@ -198,9 +198,9 @@ test('DMのリアクションと削除を許可された接続に送り、送信
 test('D1は対象行だけにリアクションを保存し、同時の本文編集を失わない', async () => {
   const { DatabaseSync } = require('node:sqlite');
   const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec('CREATE TABLE group_dms (id TEXT PRIMARY KEY, member TEXT, unread TEXT, post TEXT)');
+  sqlite.exec('CREATE TABLE group_dms (id TEXT PRIMARY KEY, member TEXT, unread TEXT, post TEXT, state_version INTEGER DEFAULT 0)');
   const message = { id: 'target', userid: 1, type: 'user', content: 'original' };
-  sqlite.prepare('INSERT INTO group_dms VALUES(?, ?, ?, ?)').run('dm', '[1,2,3]', '{"_accepted":[1,2]}', JSON.stringify([{ id: 'other' }, message]));
+  sqlite.prepare('INSERT INTO group_dms (id, member, unread, post) VALUES(?, ?, ?, ?)').run('dm', '[1,2,3]', '{"_accepted":[1,2]}', JSON.stringify([{ id: 'other' }, message]));
   const worker = (await import('../../workers/d1-proxy/src/index.js')).default;
   let editedInFlight = false;
   const env = { AUTH_TOKEN: 'test-token', DB: {
@@ -218,7 +218,7 @@ test('D1は対象行だけにリアクションを保存し、同時の本文編
       }; } };
     },
   } };
-  const workerCall = async (method, query, body) => (await worker.fetch(new Request(`https://d1.test/group-dms/dm/reaction-target${query}`, {
+  const workerCall = async (method, query, body, action = 'reaction-target') => (await worker.fetch(new Request(`https://d1.test/group-dms/dm/${action}${query}`, {
     method, headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: body && JSON.stringify(body),
   }), env, {})).json();
   assert.equal(await workerCall('GET', '?messageId=target&userId=3'), null);
@@ -229,6 +229,18 @@ test('D1は対象行だけにリアクションを保存し、同時の本文編
   assert.deepEqual(added.message.reactions, [{ emoji: '🎉', users: [2] }]);
   assert.equal((await workerCall('POST', '', update)).changed, false);
   assert.equal(JSON.parse(sqlite.prepare('SELECT post FROM group_dms').get().post)[0].id, 'other');
+  const system = { id: 'missed-call', userid: 1, type: 'system', content: '不在着信がありました。' };
+  sqlite.prepare('UPDATE group_dms SET post = ?, unread = ?').run(
+    JSON.stringify([message, system]), '{"_accepted":[1,2],"2":2}',
+  );
+  const systemQuery = '?messageId=missed-call&userId=2';
+  assert.equal(await workerCall('GET', systemQuery), null);
+  assert.deepEqual(await workerCall('POST', '', { ...update, messageId: system.id }), { error: 'not_found' });
+  assert.equal(await workerCall('GET', '?messageId=missed-call&userId=3', undefined, 'read-target'), null);
+  assert.deepEqual((await workerCall('GET', systemQuery, undefined, 'read-target')).message, system);
+  assert.deepEqual(await workerCall('POST', '', { userId: 2, cursor: { messageId: system.id, senderId: 1 } }, 'read'),
+    { unread_count: 0, changed: true });
+  assert.equal(JSON.parse(sqlite.prepare('SELECT unread FROM group_dms').get().unread)['2'], 0);
   sqlite.close();
 });
 
@@ -251,6 +263,69 @@ test('DMの既読位置より後のメッセージは未読のまま残る', asy
   assert.deepEqual((await read(ids[0])).data, { success: true, unread_count: 1 });
   assert.deepEqual((await read(ids[1])).data, { success: true, unread_count: 0 });
   assert.deepEqual(sender.received.filter(event => event.type === 'dm_read').map(event => event.message_id), ids);
+});
+
+test('call system messages can be marked read with or without a cursor', async (t) => {
+  const enabled = config.dm.e2eEnabled;
+  config.dm.e2eEnabled = false;
+  t.after(() => { config.dm.e2eEnabled = enabled; });
+  const dm = await db.createGroupDm({
+    hostId: aliceId, member: [aliceId, bobId, carolId], accepted: [aliceId, bobId], title: 'call unread',
+  });
+  const sender = fakeSocket();
+  const reader = fakeSocket();
+  realtime.register(aliceId, sender, SessionManager.hashToken(aliceToken));
+  realtime.register(bobId, reader, SessionManager.hashToken(bobToken));
+  const append = (id, type, content) => db.appendToGroupDm(dm.id, {
+    id, type, userid: aliceId, content, created_at: new Date().toISOString(),
+  }, aliceId);
+  const appendCallStart = (id) => append(id, 'system', '通話を開始しました。メッセージ右上の通話ボタンから参加できます。');
+  const appendMissedCall = (id) => append(id, 'system', '不在着信がありました。');
+  const readPath = `/dm/${dm.id}/read`;
+  const unread = async () => (await db.getGroupDmUnreadCounts(bobId)).find(entry => entry.dm_id === dm.id).unread_count;
+  const receipts = () => sender.received.filter(event => event.type === 'dm_read').map(event => event.message_id);
+  const unreadUpdates = () => reader.received.filter(event => event.type === 'dm_unread_count' && event.dm_id === String(dm.id));
+
+  await append('before-call', 'user', 'hello');
+  await appendCallStart('call-start');
+  await appendMissedCall('missed-call');
+  assert.equal(await unread(), 3);
+
+  for (const id of ['call-start', 'missed-call']) {
+    for (const method of ['POST', 'DELETE']) {
+      const response = await call(method, `/dm/${dm.id}/messages/${id}/reactions`, bobToken, { reaction: '👍' });
+      assert.equal(response.status, 404);
+    }
+  }
+  assert.equal((await call('POST', readPath, carolToken, { message_id: 'missed-call' })).status, 404);
+  for (const [id, count] of [['before-call', 2], ['call-start', 1], ['missed-call', 0]]) {
+    assert.deepEqual(await call('POST', readPath, bobToken, { message_id: id }), {
+      status: 200, data: { success: true, unread_count: count },
+    });
+  }
+  assert.equal(await unread(), 0);
+  assert.deepEqual(receipts(), ['before-call', 'call-start', 'missed-call']);
+  assert.equal(unreadUpdates().length, 3);
+
+  await appendCallStart('next-call');
+  await appendMissedCall('next-missed-call');
+  assert.equal(await unread(), 2);
+  assert.deepEqual(await call('POST', readPath, bobToken), { status: 200, data: { success: true } });
+  assert.equal(await unread(), 0);
+  assert.equal(unreadUpdates().length, 4);
+
+  await appendMissedCall('blocked-missed-call');
+  await db.toggleBlock(aliceId, bobId);
+  t.after(() => db.toggleBlock(aliceId, bobId));
+  assert.equal(await unread(), 1);
+  const receiptCount = receipts().length;
+  assert.deepEqual(await call('POST', readPath, bobToken, { message_id: 'blocked-missed-call' }), {
+    status: 200, data: { success: true, unread_count: 0 },
+  });
+  assert.equal(await unread(), 0);
+  assert.equal(receipts().length, receiptCount);
+  assert.equal(unreadUpdates().length, 5);
+  assert.equal(unreadUpdates().at(-1).unread_count, 0);
 });
 
 test('暗号化メッセージは未確認セッションにもそのまま届く', async () => {

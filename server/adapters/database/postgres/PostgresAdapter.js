@@ -11665,7 +11665,7 @@ class PostgresAdapter extends DatabaseAdapter {
 		return result;
 	}
 
-	async _getGroupDmReactionEntry(client, dmId, messageId, userId, useTable, lock = false) {
+	async _getGroupDmMessageEntry(client, dmId, messageId, userId, useTable, { lock = false, allowSystem = false } = {}) {
 		const { rows: [dm] } = await client.query(`SELECT member, unread FROM group_dms WHERE id = $1${lock ? ' FOR UPDATE' : ''}`, [String(dmId)]);
 		if (!dm) return null;
 		const query = useTable
@@ -11675,19 +11675,24 @@ class PostgresAdapter extends DatabaseAdapter {
 		const { rows } = await client.query(query, [String(dmId), String(messageId)]);
 		if (rows.length !== 1) return null;
 		const unread = parseJsonSafe(dm.unread, {});
-		const target = dmReactionTarget(rows[0].body, dm.member, unread._accepted, userId);
+		const target = dmReactionTarget(rows[0].body, dm.member, unread._accepted, userId, { allowSystem });
 		return target ? { seq: Number(rows[0].seq), target } : null;
 	}
 
 	async getGroupDmReactionTarget(dmId, messageId, userId) {
 		const useTable = await this._groupDmMessagesTableReady(this.pool);
-		return (await this._getGroupDmReactionEntry(this.pool, dmId, messageId, userId, useTable))?.target ?? null;
+		return (await this._getGroupDmMessageEntry(this.pool, dmId, messageId, userId, useTable))?.target ?? null;
+	}
+
+	async getGroupDmReadTarget(dmId, messageId, userId) {
+		const useTable = await this._groupDmMessagesTableReady(this.pool);
+		return (await this._getGroupDmMessageEntry(this.pool, dmId, messageId, userId, useTable, { allowSystem: true }))?.target ?? null;
 	}
 
 	async setGroupDmReaction(dmId, messageId, userId, reaction, add, expected) {
 		const useTable = await this._groupDmMessagesTableReady(this.pool);
 		const result = await this._withTransaction(async (client) => {
-			const entry = await this._getGroupDmReactionEntry(client, dmId, messageId, userId, useTable, true);
+			const entry = await this._getGroupDmMessageEntry(client, dmId, messageId, userId, useTable, { lock: true });
 			if (!entry) return { error: 'not_found' };
 			const { seq, target } = entry;
 			if (!sameDmReactionTarget(target, expected)) return { error: 'conflict' };
@@ -12023,7 +12028,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			const previous = Number(unread[userId] || 0);
 			let trailing = 0;
 			if (cursor) {
-				const entry = await this._getGroupDmReactionEntry(client, dmId, cursor.messageId, userId, useTable);
+				const entry = await this._getGroupDmMessageEntry(client, dmId, cursor.messageId, userId, useTable, { allowSystem: true });
 				if (!entry || Number(entry.target.message.userid) !== cursor.senderId) return { error: 'not_found' };
 				const query = useTable ? 'SELECT COUNT(*) AS trailing FROM group_dm_messages WHERE dm_id = $1 AND seq > $2'
 					: 'SELECT jsonb_array_length(post) - $2::int - 1 AS trailing FROM group_dms WHERE id = $1';
