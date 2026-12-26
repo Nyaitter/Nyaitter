@@ -3163,6 +3163,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list.map(Number) : [];
 	}
 
+	async queryCollection(operation, ...values) {
+		return this._write('/collections/query', { operation, values });
+	}
+
 	async toggleStar(userId, postId) {
 		const result = await this._write(`/posts/${requireId(postId, 'postId', 1)}/star`, { userId: requireId(userId, 'userId') });
 		return result;

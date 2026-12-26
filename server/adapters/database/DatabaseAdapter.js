@@ -578,6 +578,10 @@ class DatabaseAdapter {
 	}
 
 	
+	async queryCollection(operation, ...values) {
+		throw new Error('queryCollection() must be implemented');
+	}
+
 	async toggleStar(userId, postId) {
 		throw new Error('toggleStar() must be implemented');
 	}

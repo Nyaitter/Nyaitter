@@ -360,6 +360,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likedUserIdsByPost = new Map();
 		this.starredUserIdsByPost = new Map();
 		this.stars = new Map();
+		this.collections = new (require('./MemoryCollections'))(this);
 		this.likedPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.starredPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.userKeywordAffinityByUser = new Map(); // userId -> Map(keyword -> { score, updatedAt })
@@ -437,6 +438,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async exportDataSnapshot() {
 		const { createSnapshot } = require('../../services/DataMigrationService');
 		const rows = {
+			...this.collections.exportRows(),
 			users: [...this.users.values()],
 			retired_user_ids: [...this.retiredUserIds].map((id) => ({ id })),
 			user_auth_providers: [...this.userAuthProviders.values()],
@@ -558,6 +560,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const staged = Object.assign(Object.create(Object.getPrototypeOf(this)), this);
 		const result = await staged._importDataSnapshot(snapshot, { replace });
 		Object.assign(this, staged);
+		this.collections.db = this;
 		return result;
 	}
 
@@ -596,6 +599,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!included.has('post_age_estimates')) preserved.post_age_estimates = this.postAgeEstimates;
 		const empty = new InMemoryAdapter();
 		Object.assign(this, empty);
+		this.collections.db = this;
+		this.collections.importRows(data.tables);
 		Object.assign(this, preservedNoteState);
 		if (preserved.account_recovery_requests) this.accountRecoveryRequests = preserved.account_recovery_requests;
 		if (preserved.blocked_login_ips) this.blockedLoginIps = preserved.blocked_login_ips;
@@ -4641,6 +4646,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this.likes.has(`${userId}:${postId}`);
 	}
 
+	async queryCollection(operation, ...values) {
+		return this.collections.query(operation, ...values);
+	}
+
 	async toggleStar(userId, postId) {
 		const key = `${userId}:${postId}`;
 		const currentlyStarred = this.stars.has(key);
@@ -4648,6 +4657,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const currentCount = this.starCountByPost.get(postId) || 0;
 			if (currentlyStarred) {
+				this.collections.clearBookmarkFolder(userId, postId);
 				this.stars.delete(key);
 				this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, false);
 				this.starCountByPost.set(postId, Math.max(0, currentCount - 1));
@@ -5632,6 +5642,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (key.endsWith(`:${postId}`)) {
 					const [reactionUserId] = key.split(':').map(Number);
 					this.stars.delete(key);
+					this.collections.clearBookmarkFolder(reactionUserId, postId);
 					this._updateUserReactionIndex(this.starredPostIdsByUser, reactionUserId, postId, false);
 				}
 			}
@@ -5681,6 +5692,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (key.endsWith(`:${postId}`)) {
 					const [reactionUserId] = key.split(':').map(Number);
 					this.stars.delete(key);
+					this.collections.clearBookmarkFolder(reactionUserId, postId);
 					this._updateUserReactionIndex(this.starredPostIdsByUser, reactionUserId, postId, false);
 				}
 			}
@@ -7700,6 +7712,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const normalizedUserId = Number(userId);
 		const user = this.users.get(normalizedUserId);
 		if (!user || user.account_operation !== 'deleting') return false;
+		this.collections.deleteUser(normalizedUserId);
 
 		const detachedDmMessages = [];
 		const ownedPostIds = new Set([...this.posts.values()]

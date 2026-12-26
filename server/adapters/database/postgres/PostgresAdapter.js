@@ -10569,6 +10569,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		return rows.map((row) => Number(row.post_id));
 	}
 
+	async queryCollection(operation, ...values) {
+		const { collectionQuery } = require('../collectionQueries');
+		const { rows } = await this.pool.query(collectionQuery(operation), values);
+		return rows;
+	}
+
 	async toggleStar(userId, postId) {
 		const uId = Number(userId);
 		const pId = Number(postId);

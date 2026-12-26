@@ -789,6 +789,8 @@ const restRoutes = [
     ['users', require('./routes/users')],
     ['imposters', require('./routes/imposters')],
     ['groups', require('./routes/groups')],
+    ['lists', require('./routes/lists')],
+    ['bookmark-folders', require('./routes/bookmarkFolders')],
     ['spaces', require('./routes/spaces')],
     ['calls', require('./routes/calls')],
     ['connect', require('./routes/connect')],
@@ -823,7 +825,7 @@ app.use(apiPath('/api/notes'), appScopeGuards.notes);
 
 // Stage（calls）はゲストも使えるため、閲覧制限の対象にしない。
 const signedInBrowsingResources = new Set([
-    'posts', 'polls', 'users', 'groups', 'spaces', 'ranking', 'url-cards',
+    'posts', 'polls', 'users', 'groups', 'lists', 'spaces', 'ranking', 'url-cards',
 ]);
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';

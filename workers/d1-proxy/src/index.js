@@ -1,3 +1,4 @@
+import collectionQueries from '../../../server/adapters/database/collectionQueries.js';
 import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.js';
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
@@ -1437,6 +1438,13 @@ export default {
 		const method = request.method;
 
 					try {
+				if (method === 'POST' && pathname === '/collections/query') {
+					const { operation, values } = await request.json();
+					if (typeof operation !== 'string' || !Array.isArray(values)) return badRequest();
+					const sql = collectionQueries.collectionQuery(operation).replace(/\$(\d+)/g, '?$1');
+					const { results } = await db.prepare(sql).bind(...values).all();
+					return json(results);
+				}
 				if (method === 'POST' && pathname === '/extension/badges/operator-lookup') {
 					const { query } = await request.json();
 					const { results } = await db.prepare('SELECT id, name, summary, flavor FROM extension_badges WHERE id = ? OR name = ? ORDER BY (id = ?) DESC LIMIT 2')

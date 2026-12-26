@@ -39,6 +39,7 @@ function omission(ep) {
   if (p.startsWith('/hub/emoji-file/') || p === '/users/:userId/icon'
     || /^\/uploads\/(prepare|preview|file|download|\*)$/.test(p)) return 'media';
   if (p === '/url-cards') return 'externalFetch';
+  if (/^\/(lists|bookmark-folders)(?:\/|$)/.test(p)) return 'collections';
   if (p === '/spec' || p === '/spec/endpoints') return 'registry';
   return null;
 }
@@ -65,9 +66,9 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 284);
+  assert.equal(registered.size, 302);
   assert.equal(allowed.size, 158);
-  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 20, personalRanking: 1, moderation: 24, media: 7, externalFetch: 1, registry: 2 });
+  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 20, personalRanking: 1, moderation: 24, media: 7, externalFetch: 1, registry: 2, collections: 18 });
 });
 
 test('unique operations define all placeholders, no unknown types or duplicate fields', () => {
