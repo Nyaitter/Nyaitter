@@ -88,10 +88,10 @@ const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
     isCrawler,
-    generatePostOgpTags,
     generatePostHtml,
     generateGroupHtml,
     generateStageHtml,
+    generateUserHtml,
 } = require('./services/OgpService');
 const { getPublicGroup, getPublicStage } = require('./services/EmbedService');
 const { getGuestCallSession, guestClientBanKey } = require('./services/GuestCallSessionService');
@@ -320,7 +320,7 @@ const embedLimiter = createRateLimiter({
     max: Math.max(120, config.rateLimit?.general?.max || 600),
     keyGenerator: (req) => `ip:${getClientIp(req)}`,
 });
-const EMBED_PATH = /^(?:\/page)?(?:\/(?:@[^/]+\/)?posts?\/\d+|\/(?:groups?|stages?|spaces?)\/[^/]+|\/(?:api\/)?oembed)\/?$/i;
+const EMBED_PATH = /^(?:\/page)?(?:\/(?:@[^/]+\/)?posts?\/\d+|\/(?:groups?|stages?|spaces?)\/[^/]+|\/(?:users?\/[^/]+|@[^/]+)|\/(?:api\/)?oembed)\/?$/i;
 app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (!EMBED_PATH.test(req.path) && !(req.path === '/' && req.query.post)) return next();
@@ -754,21 +754,108 @@ function redirectToClient(req, res, target) {
     return res.redirect(302, `${getFrontendUrl(req)}/#${target}`);
 }
 
-function redirectRestrictedShare(req, res, next) {
-    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-    if (!isShareRequest(req)) return next();
-    if (!config.sharePort && (req.headers.authorization || req.headers['x-api-key']
-        || req.headers.accept?.includes('application/json'))) return next();
+function getShareTarget(req) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return null;
+    if (!isShareRequest(req)) return null;
+
     const postMatch = req.path.match(/^(?:\/page)?(?:\/@[^/]+)?\/posts?\/(\d+)\/?$/i);
-    const postId = Number(postMatch?.[1] ?? (req.path === '/' ? req.query.post : null));
-    const entity = req.path.match(/^(?:\/page)?\/(groups?|stages?|spaces?)\/([^/]+)\/?$/i);
-    const dest = Number.isSafeInteger(postId) && postId > 0
-        ? `post/${postId}`
-        : entity && `${/^group/i.test(entity[1]) ? 'group' : 'stage'}/${encodeURIComponent(entity[2].toLowerCase())}`;
-    if (!dest) return next();
-    return redirectToClient(req, res, dest);
+    const rawPostId = postMatch?.[1] ?? (req.path === '/' ? req.query.post : null);
+    const postId = /^\d+$/.test(typeof rawPostId === 'string' ? rawPostId : '') ? Number(rawPostId) : 0;
+    if (Number.isSafeInteger(postId) && postId > 0) return { kind: 'post', id: postId };
+
+    const entity = req.path.match(/^(?:\/page)?\/(groups?|stages?|spaces?|users?)\/([^/]+)\/?$/i);
+    const handle = req.path.match(/^\/@([^/]+)\/?$/);
+    if (!entity && !handle) return null;
+
+    const resource = entity?.[1].toLowerCase();
+    const kind = resource?.startsWith('group') ? 'group'
+        : resource?.startsWith('s') ? 'stage' : 'user';
+    try {
+        const id = decodeURIComponent(entity?.[2] ?? handle[1]);
+        return { kind, id, byHandle: Boolean(handle) };
+    } catch (_) {
+        return null;
+    }
 }
 
+function wantsShareApi(req) {
+    return req.headers.authorization || req.headers['x-api-key']
+        || req.headers.accept?.includes('application/json');
+}
+
+function findShareUser(db, { id, byHandle }) {
+    if (!byHandle && /^\d+$/.test(id)) {
+        const userId = Number(id);
+        return Number.isSafeInteger(userId) ? db.getUserById(userId) : null;
+    }
+    return db.getUserByHandleId(id.replace(/^@/, ''));
+}
+
+function shareNotFound(res) {
+    return res.status(404).type('text/plain').send('Not Found');
+}
+
+async function renderShareOgp(req, res, next) {
+    if (!isCrawler(req.headers['user-agent']) || wantsShareApi(req)) return next();
+    const target = getShareTarget(req);
+    if (!target) return next();
+
+    const db = req.app.locals.dbAdapter;
+    const publicUrl = getPublicUrl(req);
+    const frontendUrl = getFrontendUrl(req);
+    const shareBase = getShareUrl(req).replace(/\/+$/, '');
+    const oembedBaseUrl = getOembedBaseUrl(req);
+    const { kind, id } = target;
+    res.vary('User-Agent').vary('Accept');
+    try {
+        let html;
+        if (kind === 'post') {
+            const post = await db.getPostById(id);
+            if (!post || !(await canViewPost(db, post, null))) return shareNotFound(res);
+            const author = await db.getUserById(post.userId ?? post.user_id);
+            html = generatePostHtml({ post, author, publicUrl, frontendUrl, oembedBaseUrl });
+        } else if (kind === 'group') {
+            const group = await getPublicGroup(db, id);
+            if (!group) return shareNotFound(res);
+            const shareUrl = `${shareBase}/groups/${encodeURIComponent(group.id)}`;
+            html = generateGroupHtml({ group, publicUrl, frontendUrl, oembedBaseUrl, shareUrl });
+        } else if (kind === 'stage') {
+            const result = await getPublicStage(db, id);
+            if (!result) return shareNotFound(res);
+            const shareUrl = `${shareBase}/stages/${encodeURIComponent(result.stage.id)}`;
+            html = generateStageHtml({ ...result, publicUrl, frontendUrl, oembedBaseUrl, shareUrl });
+        } else {
+            const user = await findShareUser(db, target);
+            if (!user || user.freeze || user.shadow) return shareNotFound(res);
+            const shareUrl = `${shareBase}/users/${encodeURIComponent(user.handle_id || user.id)}`;
+            html = generateUserHtml({ user, publicUrl, frontendUrl, shareUrl });
+        }
+        return res.type('html').send(html);
+    } catch (err) {
+        return next(err);
+    }
+}
+
+async function redirectRestrictedShare(req, res, next) {
+    if (isCrawler(req.headers['user-agent'])) return next();
+    if (!config.sharePort && wantsShareApi(req)) return next();
+    const target = getShareTarget(req);
+    if (!target) return next();
+
+    const { kind, id } = target;
+    if (kind === 'user') {
+        try {
+            const user = await findShareUser(req.app.locals.dbAdapter, target);
+            if (!user) return shareNotFound(res);
+            return redirectToClient(req, res, `profile/${user.id}`);
+        } catch (err) {
+            return next(err);
+        }
+    }
+    return redirectToClient(req, res, `${kind}/${encodeURIComponent(String(id).toLowerCase())}`);
+}
+
+app.use(renderShareOgp);
 if (config.server.guestBrowsingDisabled && (config.sharePort || config.shareUrl)) {
     app.use(redirectRestrictedShare);
 }
@@ -1009,106 +1096,26 @@ if (hasStaticPage) {
             return res.redirect(302, `/?${query.toString()}`);
         }
 
-        // ── Dynamic OGP Rendering for Post URLs & Bot Crawlers ──
-        let targetPostId = null;
-        const postPathMatch = cleanPath.match(/^(?:\/@[^/]+)?\/posts?\/(\d+)$/i);
-        if (postPathMatch) {
-            targetPostId = Number(postPathMatch[1]);
-        } else if (req.query.post) {
-            targetPostId = Number(req.query.post);
-        }
-
-        if (targetPostId && Number.isInteger(targetPostId) && targetPostId > 0 && isShareRequest(req)) {
-            if (config.server.guestBrowsingDisabled) return redirectToClient(req, res, `post/${targetPostId}`);
+        const target = getShareTarget(req);
+        if (target && target.kind !== 'user' && !isCrawler(req.headers['user-agent'])) {
             return (async () => {
+                const db = app.locals.dbAdapter;
+                const { kind, id } = target;
                 try {
-                    const db = app.locals.dbAdapter;
-                    const post = await db?.getPostById?.(targetPostId);
-                    if (post) {
-                        const author = await db?.getUserById?.(post.userId ?? post.user_id);
-                        const publicUrl = getPublicUrl(req);
-                        const userAgent = req.headers['user-agent'] || '';
-                        if (isCrawler(userAgent)) {
-                            // 匿名で見られない投稿は埋め込み HTML を出さず、汎用ページに倒す
-                            if (await canViewPost(db, post, null)) {
-                                const html = generatePostHtml({
-                                    post,
-                                    author,
-                                    publicUrl,
-                                    frontendUrl: getFrontendUrl(req),
-                                    oembedBaseUrl: getOembedBaseUrl(req),
-                                });
-                                res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                                return res.send(html);
-                            }
-                        }
-                        return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
+                    if (kind === 'post') {
+                        const post = await db.getPostById(id);
+                        if (post) return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
+                        if (postPageHtmlTemplate) return res.type('html').send(postPageHtmlTemplate);
+                    } else {
+                        const normalizedId = id.toLowerCase();
+                        const entity = kind === 'group'
+                            ? await db.getGroupById(normalizedId)
+                            : await db.getSpaceById(normalizedId);
+                        if (entity) return res.redirect(302, `${getFrontendUrl(req)}/#${kind}/${encodeURIComponent(normalizedId)}`);
                     }
+                    return shareNotFound(res);
                 } catch (err) {
-                    console.warn('[ogp] Failed to render post embed:', err.message);
-                }
-                if (postPageHtmlTemplate) {
-                    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                    return res.send(postPageHtmlTemplate);
-                }
-                return res.status(404).send('Post not found');
-            })();
-        }
-
-        // ── Dynamic OGP Rendering for Group & Stage URLs ──
-        const embedMatch = cleanPath.match(/^\/(groups?|stages?|spaces?)\/([^/]+)\/?$/i);
-        if (embedMatch && isShareRequest(req)) {
-            const kind = /^group/i.test(embedMatch[1]) ? 'group' : 'stage';
-            const embedId = embedMatch[2];
-            return (async () => {
-                try {
-                    const db = app.locals.dbAdapter;
-                    const publicUrl = getPublicUrl(req);
-                    const shareBase = getShareUrl(req).replace(/\/+$/, '');
-                    const frontendUrl = getFrontendUrl(req).replace(/\/+$/, '');
-                    const userAgent = req.headers['user-agent'] || '';
-
-                    if (kind === 'group') {
-                        const group = await getPublicGroup(db, embedId);
-                        if (isCrawler(userAgent)) {
-                            if (!group) return res.status(404).type('text/plain').send('Not Found');
-                            const html = generateGroupHtml({
-                                group,
-                                publicUrl,
-                                frontendUrl,
-                                oembedBaseUrl: getOembedBaseUrl(req),
-                                shareUrl: `${shareBase}/groups/${encodeURIComponent(group.id)}`,
-                            });
-                            res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                            return res.send(html);
-                        }
-                        // クローラー以外は限定公開・非公開でもログイン済みなら
-                        // クライアント側で閲覧できるよう SPA へ返す。
-                        const visibleGroup = group || await db.getGroupById(String(embedId).toLowerCase()).catch(() => null);
-                        if (!visibleGroup) return res.status(404).type('text/plain').send('Not Found');
-                        return res.redirect(302, `${frontendUrl}/#group/${encodeURIComponent(embedId.toLowerCase())}`);
-                    }
-
-                    const result = await getPublicStage(db, embedId);
-                    if (isCrawler(userAgent)) {
-                        if (!result) return res.status(404).type('text/plain').send('Not Found');
-                        const html = generateStageHtml({
-                            stage: result.stage,
-                            host: result.host,
-                            publicUrl,
-                            frontendUrl,
-                            oembedBaseUrl: getOembedBaseUrl(req),
-                            shareUrl: `${shareBase}/stages/${encodeURIComponent(result.stage.id)}`,
-                        });
-                        res.setHeader('Content-Type', 'text/html; charset=utf-8');
-                        return res.send(html);
-                    }
-                    const visibleStage = result?.stage || await db.getSpaceById(String(embedId).toLowerCase()).catch(() => null);
-                    if (!visibleStage) return res.status(404).type('text/plain').send('Not Found');
-                    return res.redirect(302, `${frontendUrl}/#stage/${encodeURIComponent(embedId.toLowerCase())}`);
-                } catch (err) {
-                    console.warn('[ogp] Failed to render group/stage embed:', err.message);
-                    return res.status(404).type('text/plain').send('Not Found');
+                    return next(err);
                 }
             })();
         }

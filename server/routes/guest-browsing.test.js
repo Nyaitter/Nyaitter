@@ -11,6 +11,10 @@ const { test } = require('node:test');
 
 const root = path.resolve(__dirname, '../..');
 const seed = '__NormalLocalGuestFixture__';
+const publicId = '11111111-1111-4111-8111-111111111111';
+const privateId = '22222222-2222-4222-8222-222222222222';
+const missingId = '33333333-3333-4333-8333-333333333333';
+const browser = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36';
 
 async function grabPort() {
   const server = net.createServer();
@@ -25,18 +29,96 @@ async function grabPort() {
 
 // 管理ソケットは HTTP のテスト対象ではない。
 const stub = `const Root=process.env.FIXTURE_REPO;
+const fs=require('node:fs');
+const existsSync=fs.existsSync;
+fs.existsSync=(file)=>file !== Root+'/page' && existsSync(file);
 require(require.resolve('dotenv',{paths:[Root]})).config=()=>({parsed:{}});
 require(Root+'/server/utils/operatorControl.js').startOperatorControlServer=async()=>({socketPath:'not needed in HTTP fixture',close:async()=>{}});
 const DB=require(Root+'/server/adapters/database/InMemoryAdapter.js');
 const connect=DB.prototype.connect;
 DB.prototype.connect=async function(...args){await connect.apply(this,args);
 const user=await this.createUser({name:'TestUser',scid:'TestUser',auth_provider:'local'});
+await this.updateUserProfile(user.id,{handle_id:'public-profile',bio:'Public profile fixture'});
+const locked=await this.createUser({name:'LockedAuthor',settings:{lock:true}});
+await this.createPost({id:124,userId:locked.id,content:'Hidden post fixture'});
+for (const field of ['freeze','shadow']) {
+  const hidden=await this.createUser({name:'Hidden profile fixture'});
+  await this.updateUserProfile(hidden.id,{handle_id:field+'-profile',[field]:true});
+}
+for (const [id, isPublic] of [[${JSON.stringify(publicId)},true],[${JSON.stringify(privateId)},false]]) {
+  await this.createGroup({id,ownerId:user.id,name:'Group fixture',visibility:isPublic?'open':'private'});
+  await this.createSpace({id,ownerId:user.id,name:'Stage fixture',visibility:isPublic?'public':'private',stage_settings:{version:1}});
+}
 const key='attachments/'+user.id+'/clip.mp4';
 const {mkdirSync,writeFileSync}=require('node:fs');
 mkdirSync('uploads/attachments/'+user.id,{recursive:true});
 writeFileSync('uploads/'+key,'fixture media');
 await this.createPost({id:123,userId:user.id,content:${JSON.stringify(seed)},visibility:'public',attachments:[{id:'clip',key}]});
 };require(Root+'/server/index.js');`;
+async function verifyShareLinks(link, userId) {
+  const routes = [
+    {
+      paths: ['/groups/', '/group/'].map(prefix => prefix + publicId),
+      missing: ['/groups/' + missingId, '/group/' + privateId],
+      meta: /property="og:title" content="Group fixture/,
+      hash: 'group/' + publicId,
+    },
+    {
+      paths: ['/stages/', '/stage/', '/spaces/', '/space/'].map(prefix => prefix + publicId),
+      missing: ['/stages/' + missingId, '/spaces/' + privateId],
+      meta: /property="og:title" content="Stage fixture/,
+      hash: 'stage/' + publicId,
+    },
+    {
+      paths: ['/posts/123', '/post/123', '/@public-profile/posts/123', '/?post=123'],
+      missing: ['/posts/999', '/post/124', '/@public-profile/posts/124', '/?post=124'],
+      meta: /property="og:title" content="TestUser .* on Nyaitter"/,
+      hash: 'post/123',
+    },
+    {
+      paths: ['/users/' + userId, '/user/' + userId, '/@public-profile'],
+      missing: ['/users/999', '/@missing-profile', '/@freeze-profile', '/user/shadow-profile'],
+      meta: /property="og:description" content="Public profile fixture"/,
+      hash: 'profile/' + userId,
+    },
+  ];
+  const crawlerAgents = ['Discordbot/2.0', 'Twitterbot/1.0', 'Slackbot-LinkExpanding 1.0', 'facebookexternalhit/1.1'];
+  const read = (path, agent, method = 'GET') => fetch(link + path, {
+    method,
+    redirect: 'manual',
+    headers: { 'user-agent': agent },
+  });
+
+  for (const { paths, missing, meta, hash } of routes) {
+    for (const path of paths) {
+      for (const agent of crawlerAgents) {
+        const response = await read(path, agent);
+        assert.equal(response.status, 200, `${agent} ${path}`);
+        assert.equal(response.headers.get('location'), null);
+        assert.match(response.headers.get('content-type'), /^text\/html/);
+        assert.match(await response.text(), meta);
+      }
+      const response = await read(path, browser);
+      assert.equal(response.status, 302, path);
+      assert.equal(response.headers.get('location'), 'https://client.example.test/#' + hash);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      await response.text();
+    }
+    for (const path of missing) {
+      for (const agent of crawlerAgents) {
+        const response = await read(path, agent);
+        assert.equal(response.status, 404, `${agent} ${path}`);
+        assert.equal(response.headers.get('location'), null);
+        assert.equal(await response.text(), 'Not Found');
+      }
+    }
+    const head = await read(paths[0], crawlerAgents[0], 'HEAD');
+    assert.equal(head.status, 200);
+    assert.match(head.headers.get('content-type'), /^text\/html/);
+    assert.equal(await head.text(), '');
+  }
+}
+
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function run(t, enabled, apiPrefix) {
   if (existsSync(path.join(root, 'server/config.json'))) {
@@ -48,9 +130,9 @@ async function run(t, enabled, apiPrefix) {
   writeFileSync(path.join(dir,'uploads','fixture.txt'),'unchanged raw asset');
   const api='http://127.0.0.1:'+port,link='http://127.0.0.1:'+share,p=apiPrefix==='/'?'':apiPrefix;
   const child=spawn(process.execPath,['-e',stub],{cwd:dir,env:{
-      PATH:process.env.PATH,NODE_ENV:'test',DEV_BYPASS_AUTH:'true',PORT:String(port),DB_ADAPTER:'memory',STORAGE_ADAPTER:'local',FIXTURE_REPO:root,
+      PATH:process.env.PATH,NODE_PATH:process.env.NODE_PATH,NODE_ENV:'test',DEV_BYPASS_AUTH:'true',PORT:String(port),DB_ADAPTER:'memory',STORAGE_ADAPTER:'local',FIXTURE_REPO:root,
       NYAITTER_HOST:'127.0.0.1',NYAITTER_API_ENDPOINT:apiPrefix,NYAITTER_CLIENT_PUBLIC_URL:api,FRONTEND_URL:'https://client.example.test',
-      SHARE_PORT:String(share),NYAITTER_USER_FILES_ENDPOINT:'/assets',...(enabled?{GUEST_BROWSING_DISABLED:'true'}:{})
+      POST_SHARE_PORT:String(share),POST_SHARE_URL:link,NYAITTER_USER_FILES_ENDPOINT:'/assets',...(enabled?{GUEST_BROWSING_DISABLED:'true'}:{})
   },stdio:['ignore','pipe','pipe']});
   let output='';for(const stream of [child.stdout,child.stderr])stream.on('data',v=>output+=String(v));
   const req=(pathname,opts={})=>fetch(api+pathname,{signal:AbortSignal.timeout(5000),redirect:'manual',...opts});
@@ -112,11 +194,16 @@ async function run(t, enabled, apiPrefix) {
     assert.equal(oldInline.headers.get('cache-control'), 'public, no-cache, must-revalidate');
     const staticRes=await req('/assets/fixture.txt');assert.equal(staticRes.status,200);assert.equal(await staticRes.text(),'unchanged raw asset');
     if(enabled){
-      const sharePost=await fetch(link+'/posts/123',{redirect:'manual',headers:{'user-agent':'Discordbot/2.0'}});
-      assert.equal(sharePost.status,302);
-      assert.equal(sharePost.headers.get('location'),'https://client.example.test/#post/123');
-      assert.equal(sharePost.headers.get('cache-control'),'private, no-store');
-      assert.ok(!(await sharePost.text()).includes(seed));
+      await verifyShareLinks(link, user.id);
+      const apiResponse = await req(p + '/posts/123', { headers: { 'user-agent': 'Discordbot/2.0' } });
+      assert.equal(apiResponse.status, 401);
+      assert.equal((await apiResponse.json()).code, 'GUEST_BROWSING_DISABLED');
+      const shareApiResponse = await fetch(link + p + '/api/posts/123', {
+        headers: { 'user-agent': 'Discordbot/2.0' },
+        redirect: 'manual',
+      });
+      assert.equal(shareApiResponse.status, 401);
+      assert.equal((await shareApiResponse.json()).code, 'GUEST_BROWSING_DISABLED');
       // Stage の一覧とゲストセッションは閲覧制限中も使える。
       const stages=await req(p+'/calls/stages');
       assert.equal(stages.status,200);
