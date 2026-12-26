@@ -10,6 +10,7 @@ const {
   invalidateImmutablePostCache,
 } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
+const { getRecommendationService } = require('./recommendations/AiRecommendationService');
 const {
   normalizeContentType,
 } = require('../adapters/storage/safeStoragePath');
@@ -734,6 +735,7 @@ async function processCreatePostAction(context, payload) {
   }
 
   timelineCacheManager.onPostCreated(post, postingUser);
+  getRecommendationService(context.db).enqueue(post.id, { priority: true });
   await reactionRecord;
   await syncParentPostMetrics(context, post);
   await publishNewTimelinePost(context, post);
@@ -788,6 +790,7 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   await require('./ReputationService').cancelPostEvents(context.db,postId,notesToDelete);
 
   timelineCacheManager.onPostDeleted(postId);
+  getRecommendationService(context.db).invalidate(postId);
   invalidateImmutablePostCache(postId);
   try {
     await context.realtime?.revalidatePostSubscriptions?.(postId, context.db);
@@ -982,6 +985,9 @@ async function runEditPostAction(context, { postId, userId, content, attachments
   }
 
   timelineCacheManager.updatePost(updated);
+  const recommendations = getRecommendationService(context.db);
+  recommendations.invalidate(postId);
+  recommendations.enqueue(postId, { priority: true });
   try {
     await context.realtime?.revalidatePostSubscriptions?.(postId, context.db);
   } catch (error) {

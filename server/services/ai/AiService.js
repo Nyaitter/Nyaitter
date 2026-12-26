@@ -394,6 +394,13 @@ class AiService {
   }
 
   async generate(request = {}) {
+    if (request.singleAttempt) {
+      const provider = this.providers.find(entry => entry.id === request.provider);
+      if (provider?.type !== 'openai' || !request.model || request.model === 'auto') {
+        throw Object.assign(new Error('A fixed OpenAI provider and model are required'), { code: 'AI_CAPABILITY' });
+      }
+      return this._generateApi(provider, request.model, request);
+    }
     const selection = String(request.provider || 'auto').toLowerCase();
     const providers = this.providers.filter(provider => selection === 'auto' || provider.type === selection || provider.id.toLowerCase() === selection);
     if (!providers.length) throw new Error('No configured AI provider matches the requested provider');
@@ -527,7 +534,7 @@ class AiService {
       body: JSON.stringify(payload),
     }, request.timeoutMs || 45000);
     const sendOnce = async (payload) => {
-      if (!reasoningEffort) return send(payload);
+      if (!reasoningEffort || request.singleAttempt) return send(payload);
       try {
         return await send(payload);
       } catch (error) {

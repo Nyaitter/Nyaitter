@@ -1,4 +1,5 @@
 const { startFixedSweep } = require('./periodicSweep');
+const { getRecommendationService } = require('./recommendations/AiRecommendationService');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const config = require('../config');
 const { trustRank } = require('../utils/reputationPolicy');
@@ -167,6 +168,7 @@ function startScheduledPostPublisher(
             ? await dbAdapter.getUserById(Number(published.userId ?? published.user_id)).catch(() => null)
             : null;
           timelineCacheManager.onPostCreated(published, publishedAuthor);
+          getRecommendationService(dbAdapter).enqueue(postId, { priority: true });
           await publishNewTimelinePost({
             db: dbAdapter,
             realtime: realtimeConnections,

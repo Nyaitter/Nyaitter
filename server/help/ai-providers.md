@@ -65,3 +65,24 @@ AUTOMOD_AI_PROVIDER=openai
   }
 }
 ```
+
+## AI おすすめタイムラインを有効にする
+
+1. OpenAI 互換のプロバイダーを登録し、専用の `id` と `defmodel` を指定します。
+2. `server/.env` に次の項目を設定します。`AI_RECOMMENDATIONS_PROVIDER` に登録した ID を指定し、各単価は契約に合わせて変更してください。
+
+   ```dotenv
+   AI_RECOMMENDATIONS_ENABLED=true
+   AI_RECOMMENDATIONS_PROVIDER=feed-classifier
+   AI_RECOMMENDATIONS_DAILY_TOKENS=100000
+   AI_RECOMMENDATIONS_DAILY_BUDGET_MICRO_USD=500000
+   AI_RECOMMENDATIONS_INPUT_PRICE=100000
+   AI_RECOMMENDATIONS_OUTPUT_PRICE=400000
+   ```
+
+   金額の単位は百万分の1 USD です。単価は100万トークンあたりです。独自の接続先を使う場合は、その HTTPS URL を `AI_RECOMMENDATIONS_ALLOWED_BASE_URLS` に指定します。
+
+3. PostgreSQL を使う場合は `npm run migrate` でデータベースを更新します。
+4. `npm run check:config` で確認し、サーバーを再起動します。管理者として `GET /admin/recommendations/status` で稼働状況を確認できます。
+
+既定では無効です。有効にすると、公開投稿から得た話題やジャンルの分類を登録先に送ります。分類データの保持条件は接続先の契約や設定を確認してください。

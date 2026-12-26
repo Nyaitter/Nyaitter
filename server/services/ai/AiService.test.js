@@ -420,3 +420,16 @@ test('parseRetryAfterMs and rateLimitDelayMs follow Retry-After, else backoff', 
   assert.equal(rateLimitDelayMs({}, 3), 4000);
   assert.equal(rateLimitDelayMs({}, 10), 30000);
 });
+
+test('singleAttempt pins the provider and model without discovery or a retry', async () => {
+  await withFakeOpenAi(async (service, requests) => {
+    await assert.rejects(service.generate({
+      singleAttempt: true, provider: 'fake', model: 'gpt-5', text: '[]',
+      system: 'classify', maxOutputTokens: 1024, reasoningEffort: 'medium', timeoutMs: 500,
+    }), { statusCode: 429 });
+    assert.deepEqual(requests.map(request => request.url), ['/v1/chat/completions']);
+    assert.equal(requests[0].body.model, 'gpt-5');
+    assert.equal(requests[0].body.max_tokens, 1024);
+    assert.deepEqual(requests[0].body.messages[0], { role: 'system', content: 'classify' });
+  }, () => ({ status: 429, payload: {} }));
+});

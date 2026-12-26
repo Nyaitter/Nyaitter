@@ -10,6 +10,7 @@ const { extractViewContent } = require('../utils/viewContent');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
 const config = require('../config');
+const { getRecommendationService } = require('../services/recommendations/AiRecommendationService');
 const { isWithinRange, describeIntegerRange } = require('../utils/settingFormats');
 const { countEffectiveCharacters, expandAbbreviatedTags, exceedsUnclosedAnimateLowerBound } = require('../utils/nyarkdown');
 const { normalizeMentions } = require('../utils/mentionText');
@@ -290,6 +291,24 @@ async function buildPostMetrics(db, viewablePosts, currentUserId) {
 	});
 }
 
+function usesAiRecommendations(mode, tab) {
+	return (config.aiRecommendations.enabled || config.aiRecommendations.shadow) &&
+		(mode === 'recommended' || (mode === 'timeline' && tab === 'foryou'));
+}
+
+function addRecommendationReasons(posts, reasons) {
+	if (!reasons) return {};
+	const visible = {};
+	for (const post of posts) {
+		const why = reasons.get(Number(post.id));
+		if (!why?.length) continue;
+		post.recommendationReason = why[0].code;
+		post.why = why;
+		visible[post.id] = why;
+	}
+	return { recommendation_reasons: visible };
+}
+
 async function getDiscoverableModePage(
 	db,
 	{
@@ -310,7 +329,7 @@ async function getDiscoverableModePage(
 	const searchFilters = providedSearchFilters !== undefined
 		? providedSearchFilters
 		: (mode === 'search' ? await resolvePostSearchQuery(db, query) : null);
-	return getDiscoverablePostPage({
+	const page = getDiscoverablePostPage({
 		db,
 		viewerId,
 		knownViewer,
@@ -354,6 +373,9 @@ async function getDiscoverableModePage(
 			throw new Error(`Unsupported discoverable mode: ${mode}`);
 		},
 	});
+	return usesAiRecommendations(mode, tab)
+		? getRecommendationService(db).rerank(await page, viewerId)
+		: page;
 }
 
 async function getThreadReplyPostIds(db, postId, limit, offset) {
@@ -927,6 +949,7 @@ router.get({
 			visibilityContext,
 			has_more,
 			next_cursor,
+			recommendationReasons,
 		} = await getDiscoverableModePage(db, {
 			mode: tab === 'foryou' ? 'recommended' : 'timeline',
 			tab,
@@ -954,12 +977,16 @@ router.get({
 			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 
-		if (!req.user) {
+		const reasonContext = addRecommendationReasons(enriched, recommendationReasons);
+		if (usesAiRecommendations(tab === 'foryou' ? 'recommended' : 'timeline', tab)) {
+			res.set('Cache-Control', 'private, no-store');
+		} else if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
 		}
 		distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 		res.json({
 			posts: enriched,
+			...(recommendationReasons && { context: reasonContext }),
 			has_more: !!has_more,
 			next_cursor: next_cursor || null,
 		});
@@ -1129,6 +1156,7 @@ router.get({
 				visibilityContext,
 				has_more,
 				next_cursor,
+				recommendationReasons,
 			} = await getDiscoverableModePage(db, {
 				mode: 'recommended',
 				viewerId: currentUserId,
@@ -1149,7 +1177,9 @@ router.get({
 				{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 			);
 			distributeTimelineInBackground(db,discoveredPosts,currentUserId);
-			res.json({ posts, has_next: has_more, next_cursor });
+			if (usesAiRecommendations('recommended')) res.set('Cache-Control', 'private, no-store');
+			const reasonContext = addRecommendationReasons(posts, recommendationReasons);
+			res.json({ posts, has_next: has_more, next_cursor, ...(recommendationReasons && { context: reasonContext }) });
 	} catch (err) {
 		console.error('[posts] recommended error:', err);
 		res.status(500).json({ error: 'おすすめ投稿の取得に失敗しました' });
@@ -1215,12 +1245,15 @@ router.get({
 		subType: subTypeParam,
 		viewerId: currentUserId,
 	};
-	const cachedPayload = !scopedSearch && timelineCacheManager.getPayload(cacheKey);
+	const aiRecommendations = usesAiRecommendations(mode, tab);
+	const skipCache = scopedSearch || aiRecommendations;
+	if (aiRecommendations) res.set('Cache-Control', 'private, no-store');
+	const cachedPayload = !skipCache && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
 		return res.json(await applyUserReactionsToPayload(db,cachedPayload,currentUserId));
 	}
-	const cachedResult = !scopedSearch && timelineCacheManager.getIds(cacheKey);
+	const cachedResult = !skipCache && timelineCacheManager.getIds(cacheKey);
 
 	try {
 		let result;
@@ -1228,6 +1261,7 @@ router.get({
 		if (cachedResult) {
 			result = cachedResult;
 		} else if (
+			!aiRecommendations &&
 			mode === 'timeline' &&
 			(tab === 'all' || tab === 'foryou') &&
 			(tab !== 'all' || currentUserId == null) &&
@@ -1393,6 +1427,7 @@ router.get({
 			has_more: !!result.has_more,
 			next_cursor: nextCursor,
 			context: {
+				...addRecommendationReasons(posts, result.recommendationReasons),
 				users: contextUsers.map((user) => ({
 					id: user.id,
 					name: user.name || '',
@@ -1416,11 +1451,11 @@ router.get({
 
 		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || req.query.stream === '1';
 		if (isNdjson) {
-			if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
+			if (!skipCache) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
 				'Content-Type': 'application/x-ndjson; charset=utf-8',
 				'Transfer-Encoding': 'chunked',
-				'Cache-Control': scopedSearch ? 'private, no-store' : 'no-cache',
+				'Cache-Control': skipCache ? 'private, no-store' : 'no-cache',
 			});
 			res.write(JSON.stringify({ type: 'meta', meta: payload.meta, has_more: payload.has_more, next_cursor: payload.next_cursor, context: payload.context }) + '\n');
 			for (const post of posts) {
@@ -1431,7 +1466,7 @@ router.get({
 
 		// 応答本文は一度だけ文字列化し、キャッシュのバイト数としても再利用する。
 		const body = JSON.stringify(payload);
-		if (!scopedSearch) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
+		if (!skipCache) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
 		res.set('Content-Type', 'application/json; charset=utf-8');
 		return res.send(body);
 	} catch (err) {

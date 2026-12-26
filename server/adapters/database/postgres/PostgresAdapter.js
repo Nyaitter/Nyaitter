@@ -5991,6 +5991,57 @@ class PostgresAdapter extends DatabaseAdapter {
 		return { archived, candidates: rows.length, failed };
 	}
 
+	async withRecommendationPosts(ids, consume, { lock = false, generation } = {}) {
+		const query = `SELECT p.id, p.content, p.lock, p.age_rating, p.mask, p.group_id, p.scheduled_at,
+			p.reply_to, p.repost_to, p.user_id, p.created_at, u.settings, u.shadow, u."freeze", u.account_operation,
+			u.auth_provider, f.revision AS feature_revision, f.feature
+			FROM posts p JOIN users u ON u.id = p.user_id
+			LEFT JOIN post_recommendation_features f ON f.post_id = p.id AND f.generation = $2
+				AND f.expires_at > now() WHERE p.id = ANY($1::int[])`;
+		const read = async (client, suffix, store) => {
+			const { rows } = await client.query(query + suffix, [ids, generation]);
+			return consume(rows.map(row => ({
+				post: row,
+				author: {
+					settings: row.settings, shadow: row.shadow, freeze: row.freeze,
+					account_operation: row.account_operation, auth_provider: row.auth_provider,
+				},
+				stored: row.feature_revision != null ? { revision: row.feature_revision, feature: row.feature } : null,
+			})), store);
+		};
+		if (!lock) return read(this.pool, '');
+		const client = await this.pool.connect();
+		try {
+			await client.query('BEGIN');
+			await client.query("SET LOCAL lock_timeout = '250ms'");
+			const store = async (entries, ttl, capacity) => {
+				if (!entries.length) return;
+				await client.query(`
+					INSERT INTO post_recommendation_features (post_id, generation, revision, feature, expires_at)
+					SELECT id, $2, revision, feature, clock_timestamp() + $3 * INTERVAL '1 millisecond'
+					FROM jsonb_to_recordset($1::jsonb) AS entry(id integer, revision text, feature jsonb)
+					ON CONFLICT (post_id) DO UPDATE SET generation = EXCLUDED.generation, revision = EXCLUDED.revision,
+						feature = EXCLUDED.feature, expires_at = EXCLUDED.expires_at`, [JSON.stringify(entries), generation, ttl]);
+				await client.query(`
+					DELETE FROM post_recommendation_features WHERE post_id IN (
+						SELECT post_id FROM post_recommendation_features
+						WHERE expires_at <= clock_timestamp() OR (expires_at, post_id) <= (
+							SELECT expires_at, post_id FROM post_recommendation_features
+							ORDER BY expires_at DESC, post_id DESC OFFSET $1 LIMIT 1
+						) FOR UPDATE SKIP LOCKED
+					)`, [capacity]);
+			};
+			const result = await read(client, ' ORDER BY p.id FOR NO KEY UPDATE OF p NOWAIT FOR SHARE OF u NOWAIT', store);
+			await client.query('COMMIT');
+			return result;
+		} catch (error) {
+			await client.query('ROLLBACK');
+			throw error;
+		} finally {
+			client.release();
+		}
+	}
+
 	async getPostById(id) {
 		if (id == null) return null;
 		const postId = Number(id);

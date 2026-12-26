@@ -4206,6 +4206,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async processPostCreatedEvent() {}
 
+	async withRecommendationPosts(ids, consume) {
+		return consume(ids.map(id => {
+			const post = this.posts.get(Number(id));
+			return { post, author: post && this.users.get(Number(post.userId)) };
+		}));
+	}
+
 			async getPostById(id) {
 			return this.posts.get(Number(id)) || null;
 		}

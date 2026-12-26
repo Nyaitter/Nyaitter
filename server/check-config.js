@@ -5,7 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const dotenv = require('dotenv');
 const { parseDuration, parseIntegerRange } = require('./utils/settingFormats');
-const { normalizeProviders } = require('./utils/aiSettings');
+const { normalizeProviders, readAiProviderSettings } = require('./utils/aiSettings');
+const { readAiRecommendationSettings } = require('./utils/aiRecommendationSettings');
 const { isValidReasoningEffort } = require('./services/ai/AiService');
 const { isValidHost, parseBindAddress } = require('./utils/listenAddress');
 
@@ -142,6 +143,21 @@ function inspect() {
             'server/config.json のJSON構文を修正してください。',
         );
         return;
+    }
+
+    const read = (env, paths, fallback) => firstSetting(env, config, paths, fallback ?? null) ?? fallback;
+    let recommendationProviders = [];
+    try {
+        recommendationProviders = readAiProviderSettings(read);
+    } catch {
+        // プロバイダーの設定は別途検査する。
+    }
+    const recommendations = readAiRecommendationSettings(
+        read, recommendationProviders, process.env.DB_ADAPTER || get(config, 'database.adapter', 'memory'),
+    );
+    for (const field of recommendations.errors) {
+        addIssue('error', 'AI_RECOMMENDATIONS_INVALID', `aiRecommendations の設定を確認してください (${field})。`,
+            'server/.env または server/config.json のおすすめ設定を修正してください。');
     }
 
     const nodeEnv = String(process.env.NODE_ENV || 'development').toLowerCase();

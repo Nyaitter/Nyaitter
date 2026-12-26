@@ -1,5 +1,5 @@
 const { parseDuration, parseIntegerRange } = require('./utils/settingFormats');
-const { normalizeProviders } = require('./utils/aiSettings');
+const { readAiProviderSettings } = require('./utils/aiSettings');
 const { resolveListenTarget, resolveOptionalHost } = require('./utils/listenAddress');
 const { normalizeAdvertisingSources, normalizeAdvertisingOrigins } = require('./utils/advertisingCsp');
 const { resolveAutoModMode } = require('./services/AgeEstimateService');
@@ -75,36 +75,6 @@ function readSetting(envNames, configPaths, fallback) {
     if (value !== undefined && value !== null && value !== '') return value;
   }
   return fallback;
-}
-
-function aiProviderSettings() {
-  const providers = [];
-  const configured = readSetting(['AI_PROVIDERS', 'MODEL_PROVIDERS'], ['ai.providers', 'modelProviders', 'AI_PROVIDERS'], undefined);
-  if (configured !== undefined) {
-    let extra = configured;
-    if (typeof extra === 'string') {
-      try { extra = JSON.parse(extra); } catch { return normalizeProviders(configured); }
-    }
-    if (Array.isArray(extra)) providers.push(...extra);
-    else return normalizeProviders(configured);
-  }
-  // 環境変数側の従来プロバイダは、設定側より後ろへ足す。
-  const legacyKey = readSetting(['AUTOMOD_API_KEY'], ['autoMod.apiKey', 'automod.apiKey', 'geminiModeration.apiKey'], '');
-  const legacyEndpoint = readSetting(['AUTOMOD_ENDPOINT', 'AUTOMOD_BASE_URL', 'OPENAI_BASE_URL'], ['autoMod.endpoint', 'autoMod.baseUrl', 'automod.endpoint'], '');
-  const inferredType = legacyEndpoint || process.env.OPENAI_API_KEY ? 'openai' : 'gemini';
-  const legacySelection = String(readSetting(['AUTOMOD_PROVIDER'], ['autoMod.provider', 'automod.provider'], inferredType)).trim().toLowerCase();
-  const legacyType = legacySelection === 'auto' ? inferredType : legacySelection;
-  if (legacyKey && !providers.some(provider => provider.type === legacyType && provider.apikey === legacyKey)) {
-    providers.push({ type: legacyType, apikey: legacyKey, url: legacyEndpoint,
-      defmodel: readSetting(['AUTOMOD_MODEL', 'GEMINI_MODEL', 'OPENAI_MODEL'], ['autoMod.model', 'automod.model', 'geminiModeration.model'], '') });
-  }
-  for (const type of ['openai', 'gemini']) {
-    const apikey = process.env[`${type.toUpperCase()}_API_KEY`];
-    if (apikey && !providers.some(provider => provider.type === type && provider.apikey === apikey)) {
-      providers.push({ type, apikey, defmodel: process.env[`${type.toUpperCase()}_MODEL`] || '', url: type === 'openai' ? process.env.OPENAI_BASE_URL || '' : '' });
-    }
-  }
-  return normalizeProviders(providers);
 }
 
 function rangeSetting(label, envNames, configPaths, fallback, minimum = 0) {
@@ -392,9 +362,13 @@ const postgresPoolMax = (() => {
   return Math.min(100, Math.max(1, Math.floor(parsed)));
 })();
 
+const providers = readAiProviderSettings(readSetting);
 const config = {
+  aiRecommendations: require('./utils/aiRecommendationSettings').readAiRecommendationSettings(
+    readSetting, providers, process.env.DB_ADAPTER || get('database.adapter', 'memory'),
+  ),
   ai: {
-    providers: aiProviderSettings(),
+    providers,
     modelDbPath: require('path').resolve(__dirname, readSetting(['AI_MODEL_DB_PATH'], ['ai.modelDbPath'], 'data/models.json')),
     workDir: require('path').resolve(__dirname, readSetting(['AI_WORK_DIR'], ['ai.workDir'], 'data/ai/requests')),
   },
@@ -1473,7 +1447,6 @@ const config = {
     if (!['on', 'off'].includes(actionsRaw)) console.warn(`[config] AUTOMOD_ACTIONS must be on or off; using on.`);
     const ageRatingActionsRaw = String(readSetting(['AUTOMOD_AGE_RATING_ACTIONS'], ['autoMod.ageRatingActions', 'automod.ageRatingActions'], 'off')).trim().toLowerCase();
     if (!['on', 'off'].includes(ageRatingActionsRaw)) console.warn(`[config] AUTOMOD_AGE_RATING_ACTIONS must be on or off; using off.`);
-    const providers = aiProviderSettings();
     return {
       provider, model, prompt, reasoningEffort, mode,
       authorAge: authorAgeRaw !== 'off',

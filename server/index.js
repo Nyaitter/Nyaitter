@@ -794,6 +794,7 @@ const restRoutes = [
     ['connect', require('./routes/connect')],
     ['notifications', require('./routes/notifications')],
     ['reports', require('./routes/reports')],
+    ['admin/recommendations', require('./routes/adminRecommendations')],
     ['appeals', require('./routes/appeals')],
     ['verification-applications', require('./routes/verificationApplications')],
     ['signup-invites', require('./routes/signupInvites')],

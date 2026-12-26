@@ -1,0 +1,134 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const express = require('express');
+const config = require('../config');
+const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const SessionManager = require('../services/auth/SessionManager');
+const { revision } = require('../services/recommendations/PostAnalysis');
+const { getRecommendationService } = require('../services/recommendations/AiRecommendationService');
+const postsRouter = require('./posts');
+const statusRouter = require('./adminRecommendations');
+
+test('おすすめの全入口で従来応答、降格、表示理由、管理者権限を検証する', async t => {
+  const db = new InMemoryAdapter();
+  const admin = await db.createUser({ name: 'admin', admin: true });
+  const member = await db.createUser({ name: 'member' });
+  const locked = await db.createUser({ name: 'locked', settings: { lock: true } });
+  await db.createPost({ userId: admin.id, content: '手料理' });
+  await db.createPost({ userId: member.id, content: 'ラーメン' });
+  await db.createPost({ userId: member.id, content: '手料理', lock: true });
+  await db.createPost({ userId: locked.id, content: '手料理' });
+
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.use('/posts', postsRouter);
+  app.use('/admin/recommendations', statusRouter);
+  const server = await new Promise(resolve => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  t.after(() => server.close());
+  const session = new SessionManager({ dbAdapter: db });
+  const adminToken = (await session.createSession(admin.id)).token;
+  const memberToken = (await session.createSession(member.id)).token;
+  const get = async (path, token) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    });
+    return { status: response.status, body: await response.json(), cache: response.headers.get('cache-control') };
+  };
+  const paths = ['/posts?tab=foryou', '/posts/recommended', '/posts/page?mode=recommended', '/posts/page?tab=foryou'];
+  const old = { ...config.aiRecommendations };
+  Object.assign(config.aiRecommendations, { enabled: false, shadow: false });
+  t.after(() => Object.assign(config.aiRecommendations, old));
+  const service = getRecommendationService(db);
+  let sends = 0;
+  service.ai = { generate: async request => {
+    sends++;
+    return { choices: [{ message: { content: JSON.stringify({ items: JSON.parse(request.text).map(item => ({
+      index: item.index, topics: item.topics.map(id => ({ id, weight: 1 })),
+      genres: item.genres.map(id => ({ id, weight: 1 })), confidence: 1, format: 'other',
+      quality_flags: [], safety_flags: [],
+    })) }) } }] };
+  } };
+  const legacy = [];
+  for (const path of paths) {
+    const { status, body } = await get(path);
+    assert.equal(status, 200, path);
+    assert.equal(body.posts.length, 2);
+    assert.ok(body.posts.every(post => !post.why));
+    legacy.push(body.posts.map(post => post.id));
+  }
+  assert.equal(sends, 0);
+  Object.assign(config.aiRecommendations, {
+    enabled: true, errors: [], provider: 'classifier', model: 'test-model', dailyTokens: 100000,
+    dailyBudgetMicroUsd: 1000, inputPrice: 1000, outputPrice: 2000,
+  });
+  await service.analyze([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+  assert.equal(sends, 1);
+  for (let index = 0; index < paths.length; index++) {
+    const { status, body, cache } = await get(paths[index]);
+    assert.equal(status, 200, paths[index]);
+    assert.equal(cache, 'private, no-store');
+    assert.deepEqual(new Set(body.posts.map(post => post.id)), new Set(legacy[index]));
+    for (const post of body.posts) {
+      assert.equal(post.recommendationReason, post.why[0].code);
+      assert.deepEqual(post.why, body.context.recommendation_reasons[post.id]);
+    }
+  }
+  config.aiRecommendations.dailyTokens = 1;
+  const degraded = await get('/posts/recommended');
+  assert.deepEqual(degraded.body.posts.map(post => post.id), legacy[1]);
+  assert.ok(degraded.body.posts.every(post => !post.why));
+  const endpoint = '/admin/recommendations/status';
+  assert.equal((await get(endpoint)).status, 401);
+  assert.equal((await get(endpoint, memberToken)).status, 403);
+  const status = await get(endpoint, adminToken);
+  assert.equal(status.status, 200);
+  assert.equal(status.cache, 'private, no-store');
+  assert.equal(status.body.runtime.blocked, 'budget');
+  assert.ok(status.body.fallbackRates.budget > 0);
+});
+
+test('再ランキングから従来順位への切り替え後も同じカーソルで次のページを取得できる', async t => {
+  const db = new InMemoryAdapter();
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.use('/posts', postsRouter);
+  const server = await new Promise(resolve => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  t.after(() => server.close());
+  const original = { ...config.aiRecommendations };
+  t.after(() => Object.assign(config.aiRecommendations, original));
+  Object.assign(config.aiRecommendations, {
+    enabled: true, errors: [], provider: 'classifier', model: 'test-model', dailyTokens: 100000,
+    dailyBudgetMicroUsd: 1000, inputPrice: 1000, outputPrice: 2000,
+  });
+  const service = getRecommendationService(db);
+  for (let index = 0; index < 4; index++) {
+    const user = await db.createUser({ name: `user ${index}` });
+    const post = await db.createPost({ userId: user.id, content: '料理', createdAt: new Date(Date.now() - 60000 * (4 - index)) });
+    service.store(Number(post.id), revision(post), { vector: new Map(), quality: 0.5 });
+  }
+  const get = async cursor => {
+    const url = new URL(`http://127.0.0.1:${server.address().port}/posts/page`);
+    url.searchParams.set('mode', 'timeline');
+    url.searchParams.set('limit', '2');
+    if (cursor) url.searchParams.set('cursor', cursor);
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await get();
+  assert.equal(first.posts.length, 2);
+  assert.ok(first.posts.every(post => post.why.length > 0));
+  assert.ok(first.next_cursor);
+  config.aiRecommendations.dailyTokens = 0;
+  const next = await get(first.next_cursor);
+  assert.equal(next.posts.length, 2);
+  assert.equal(new Set([...first.posts, ...next.posts].map(post => post.id)).size, 4);
+  assert.ok(next.posts.every(post => !post.why));
+  assert.equal(next.next_cursor, null);
+});

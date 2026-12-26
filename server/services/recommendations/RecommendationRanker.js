@@ -1,0 +1,108 @@
+'use strict';
+
+const { localSignals, unitVector, topics, genres } = require('./PostAnalysis');
+
+function similarity(a, b) {
+  let sum = 0;
+  for (const [key, value] of a) sum += value * (b.get(key) || 0);
+  return sum;
+}
+
+function rank(posts, features, profile, trust, now, observations = []) {
+  const weights = new Map();
+  const add = (key, weight) => weights.set(key, (weights.get(key) || 0) + weight);
+  const decay = (at, hours) => 2 ** (-Math.max(0, now - (Date.parse(at) || now)) / (hours * 3600000));
+  for (const { genre, score, updated_at } of profile.genreAffinities || []) {
+    if (genres.has(genre) || topics.has(genre)) add(genre, score * decay(updated_at, 336));
+  }
+  for (const { keyword, score, updated_at } of profile.affinities || []) {
+    for (const [key, keywords] of topics) {
+      if (keywords.includes(keyword)) add(key, score * decay(updated_at, 336));
+    }
+  }
+  for (const { vector, weight } of observations) {
+    for (const [key, value] of vector) add(key, weight * value);
+  }
+  const interest = unitVector(weights);
+  const strength = (weights.size + observations.length) / (weights.size + observations.length + 10);
+  const following = new Set(profile.follows || []);
+  const network = new Set(profile.extendedFollows || []);
+  const disliked = new Set(profile.dislikedPostIds || []);
+  const reacted = new Set(profile.reacted || []);
+  const excluded = new Set([...(profile.blockedAuthors || []), ...(profile.mutedAuthors || [])]);
+  const candidates = posts.filter(post => !disliked.has(Number(post.id)) && !excluded.has(authorId(post))).map((post, index) => {
+    const id = Number(post.id);
+    const author = authorId(post);
+    const feature = features.get(id);
+    const vector = feature?.vector || new Map();
+    const affinity = similarity(vector, interest) * strength;
+    const fresh = decay(post.createdAt ?? post.created_at, 18);
+    const graph = following.has(author) ? 1 : network.has(author) ? 0.4 : 0;
+    const popularity = Math.min(1, Math.log1p((post.like_count || 0) + 2 * (post.star_count || 0) +
+      (post.repost_count || 0) + (post.reply_count || 0)) / Math.log(100));
+    const matchingTopic = [...vector].filter(([key]) => topics.has(key) && interest.get(key) > 0)
+      .sort((a, b) => b[1] * interest.get(b[0]) - a[1] * interest.get(a[0]))[0]?.[0];
+    const signals = [
+      { code: 'topic_match', topic_id: matchingTopic, score: 0.34 * affinity },
+      { code: 'recent', score: 0.17 * fresh },
+      { code: graph === 1 ? 'following' : 'follow_network', score: 0.15 * graph },
+      { code: 'popular', score: 0.12 * popularity },
+    ];
+    const authorTrust = trust[author];
+    const demotion = Math.max(
+      Math.min(1, Math.max(0, -(authorTrust?.trust?.score || 0) / 50)),
+      Math.min(1, Math.max(0, (authorTrust?.risk?.score || 0) / 50)),
+    ) * 0.15;
+    const score = signals.reduce((sum, signal) => sum + signal.score, 0) +
+      0.12 / (1 + index / 8) + 0.10 * (feature?.quality ?? 0.5) - demotion - Math.max(0, -affinity) * 0.2 -
+      (feature?.sensitive ? 0.04 : 0) - (reacted.has(id) ? 0.06 : 0) -
+      Math.min(0.12, 0.04 * (profile.dislikedAuthorCounts?.get(author) || 0));
+    const reasons = signals.filter(signal => signal.score > 0).sort((a, b) => b.score - a.score).slice(0, 2)
+      .map(({ code, topic_id }) => topic_id ? { code, topic_id } : { code });
+    return { post, author, vector, topic: feature?.topic, score, reasons, overlap: 0 };
+  });
+
+  const selected = [];
+  const authors = new Map();
+  const seenTopics = new Map();
+  while (candidates.length) {
+    let best = -1;
+    let bestScore = -Infinity;
+    for (const [index, candidate] of candidates.entries()) {
+      const repeats = authors.get(candidate.author) || 0;
+      const topicRepeats = seenTopics.get(candidate.topic) || 0;
+      const score = candidate.score - 0.12 * candidate.overlap - 0.12 * repeats -
+        (selected.length < 20 && (repeats >= 2 || (candidate.topic && topicRepeats >= 4)) ? 2 : 0);
+      if (score > bestScore || (score === bestScore && newer(candidate.post, candidates[best].post))) {
+        best = index;
+        bestScore = score;
+      }
+    }
+    const [entry] = candidates.splice(best, 1);
+    selected.push(entry);
+    for (const candidate of candidates) {
+      candidate.overlap = Math.max(candidate.overlap, similarity(entry.vector, candidate.vector));
+    }
+    authors.set(entry.author, (authors.get(entry.author) || 0) + 1);
+    if (entry.topic) seenTopics.set(entry.topic, (seenTopics.get(entry.topic) || 0) + 1);
+  }
+  return selected;
+}
+
+function authorId(post) {
+  return Number(post.userId ?? post.user_id);
+}
+
+function newer(a, b) {
+  return (Date.parse(a.createdAt ?? a.created_at) - Date.parse(b.createdAt ?? b.created_at) || Number(a.id) - Number(b.id)) > 0;
+}
+
+function localFeature(post) {
+  const signals = localSignals(post);
+  return {
+    vector: unitVector(new Map([...signals.topics, ...signals.genres].map(id => [id, 1]))),
+    topic: signals.topics[0],
+  };
+}
+
+module.exports = { rank, authorId, localFeature };
