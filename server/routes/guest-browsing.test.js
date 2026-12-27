@@ -87,7 +87,7 @@ async function verifySharePreviewAccess(link, api, prefix, userId) {
     };
   };
   const key = `attachments/${userId}/22222222222222222222222222222222--n-dXBsb2FkLnBuZw.webp`;
-  const avatarUrl = `${api}${prefix}/api/users/${userId}/icon`;
+  const avatarUrl = `${api}/attachments/${userId}/11111111111111111111111111111111--n-dXBsb2FkLnBuZw.webp`;
   const mediaUrl = `${api}${prefix}/uploads/file?file_id=${encodeURIComponent(key)}`;
   const clipUrl = `${api}${prefix}/uploads/file?file_id=${encodeURIComponent(`attachments/${userId}/clip.mp4`)}`;
   const checks = [
@@ -112,7 +112,9 @@ async function verifySharePreviewAccess(link, api, prefix, userId) {
   }
   const clipPost = await readPage('/posts/123');
   assert.equal(clipPost.tags['og:image'], clipUrl);
-  for (const url of [avatarUrl, mediaUrl, clipUrl]) {
+  const storedProfile = await readPage('/users/' + userId);
+  assert.equal(storedProfile.tags['og:image'], avatarUrl);
+  for (const url of [mediaUrl, clipUrl, `${api}${prefix}/api/users/${userId}/icon`]) {
     const response = await fetch(url);
     assert.equal(response.status, 401, url);
     assert.deepEqual(await response.json(), { error: 'Login required', code: 'GUEST_BROWSING_DISABLED' });

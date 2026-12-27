@@ -172,31 +172,44 @@ test('共有プレビューは日本語、結合文字、絵文字を文字の�
 	assert.equal(embed.title, shortPrefix + '...');
 });
 
-test('ゲスト閲覧制限中もプレビュー画像は既存の API URL を使う', () => {
+test('共有プレビューは保存済みアバターと添付の元の URL を使う', () => {
 	const config = require('../config');
-	const saved = config.server.guestBrowsingDisabled;
-	config.server.guestBrowsingDisabled = true;
-	try {
-		const publicUrl = 'https://client.example.test';
-		const endpoint = config.server.apiEndpoint === '/' ? '' : config.server.apiEndpoint;
-		const author = { id: 8, name: '雪', icon_data: 'attachments/8/icon.webp' };
-		const post = {
-			id: 7,
-			content: 'Image post',
-			attachments: [{ key: 'attachments/8/image.webp', type: 'image', name: 'upload.png' }],
-		};
-		const tags = generatePostOgpTags({ post, author, publicUrl });
-		assert.match(tags, new RegExp('property="og:image" content="' + publicUrl + endpoint + '/uploads/file\\?file_id=attachments%2F8%2Fimage\\.webp"'));
-		assert.doesNotMatch(tags, /preview-media/);
-		const { generateUserHtml } = require('./OgpService');
-		const profile = generateUserHtml({ user: author, publicUrl });
-		assert.match(profile, new RegExp('property="og:image" content="' + publicUrl + endpoint + '/api/users/8/icon"'));
-		assert.match(profile, /name="twitter:title" content="雪 - Nyaitter"/);
-		assert.match(profile, /name="twitter:card" content="summary_large_image"/);
-		assert.doesNotMatch(profile, /preview-media/);
-	} finally {
-		config.server.guestBrowsingDisabled = saved;
-	}
+	const { generateUserHtml, generateStageHtml, generateListHtml } = require('./OgpService');
+	const publicUrl = 'https://nyaitter.jp';
+	const storedAvatar = 'attachments/3412/5cd99512374baa883ef646e1a5ac9598--n-dXBsb2FkLnBuZw.webp';
+	const author = { id: 3412, name: '雪', icon_data: storedAvatar };
+	const avatarUrl = publicUrl + '/' + storedAvatar;
+	const endpoint = config.server.apiEndpoint === '/' ? '' : config.server.apiEndpoint;
+	const attachmentBase = (config.server.publicUrl || publicUrl).replace(/\/+$/, '');
+	const post = {
+		id: 9182,
+		content: 'Image post',
+		attachments: [{ key: 'attachments/3412/image.webp', type: 'image', name: 'upload.png' }],
+	};
+	const tags = generatePostOgpTags({ post, author, publicUrl });
+	assert.match(tags, new RegExp('property="og:image" content="' + attachmentBase + endpoint + '/uploads/file\\?file_id=attachments%2F3412%2Fimage\\.webp"'));
+	assert.doesNotMatch(tags, /preview-media|\/api\/users\/3412\/icon/);
+
+	const textTags = generatePostOgpTags({ post: { id: 9182, content: 'Text post' }, author, publicUrl });
+	assert.match(textTags, new RegExp('property="og:image" content="' + avatarUrl + '"'));
+	assert.match(textTags, /name="twitter:card" content="summary"/);
+
+	const profile = generateUserHtml({ user: author, publicUrl });
+	assert.match(profile, new RegExp('property="og:image" content="' + avatarUrl + '"'));
+	assert.match(profile, /name="twitter:title" content="雪 - Nyaitter"/);
+	assert.match(profile, /name="twitter:card" content="summary_large_image"/);
+	assert.doesNotMatch(profile, /preview-media|\/api\/users\/3412\/icon/);
+
+	const fallback = generateUserHtml({ user: { id: 6244, name: '怪しいユーザー' }, publicUrl });
+	assert.match(fallback, /property="og:image" content="https:\/\/nyaitter\.jp\/server\/api\/users\/6244\/icon"/);
+
+	const stage = generateStageHtml({ stage: { id: 's' }, host: author, publicUrl });
+	assert.match(stage, new RegExp('property="og:image" content="' + avatarUrl + '"'));
+	const list = generateListHtml({
+		list: { id: 'list', name: '公開リスト' }, owner: author,
+		shareUrl: 'https://link.nyaitter.jp/share/lists/list', publicUrl,
+	});
+	assert.match(list, new RegExp('property="og:image" content="' + avatarUrl + '"'));
 });
 
 test('共有ページと oEmbed は安全でないメディア URL を出力しない', () => {

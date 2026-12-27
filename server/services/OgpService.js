@@ -9,7 +9,7 @@ const { extractViewContent } = require('../utils/viewContent');
 const crypto = require('node:crypto');
 const { isIP } = require('node:net');
 const config = require('../config');
-const { attachmentFileUrl, getConfiguredApiPublicUrl } = require('../utils/nyaitterAddress');
+const { attachmentFileUrl, getConfiguredApiPublicUrl, normalizePublicUrl } = require('../utils/nyaitterAddress');
 const { isPublicAddress } = require('../utils/publicAddress');
 
 const BOT_USER_AGENTS = [
@@ -99,14 +99,11 @@ function resolveAuthorAvatar(author, publicUrl) {
 	const base = (publicUrl || '').replace(/\/+$/, '');
 	const iconData = author.icon_data || author.iconData || author.avatar;
 	if (iconData && typeof iconData === 'string') {
-		const raw = iconData.trim();
-		const resolved = /^\/|^https?:\/\//i.test(raw) ? resolveMediaUrl(raw, publicUrl) : null;
+		const resolved = resolveMediaUrl(iconData, publicUrl);
 		if (resolved) return resolved;
 	}
 	if (author.id != null) {
-		const apiBase = iconData ? getConfiguredApiPublicUrl() || base : base;
-		const endpoint = config.server.apiEndpoint === '/' ? '' : config.server.apiEndpoint;
-		return `${apiBase}${endpoint}/api/users/${encodeURIComponent(String(author.id))}/icon`;
+		return `${base}/server/api/users/${encodeURIComponent(String(author.id))}/icon`;
 	}
 	return `${base}/logo.png`;
 }
@@ -169,7 +166,9 @@ function extractMediaAttachments(attachments, publicUrl) {
 		if (typeof att === 'string') {
 			rawUrl = att;
 		} else {
-			rawUrl = att.key ? attachmentFileUrl(att.key, getConfiguredApiPublicUrl() || publicUrl) : null;
+			rawUrl = att.key
+				? attachmentFileUrl(att.key, normalizePublicUrl(config.server?.publicUrl) || publicUrl)
+				: null;
 		}
 		const fullUrl = resolveMediaUrl(rawUrl, publicUrl);
 		if (!fullUrl) continue;
