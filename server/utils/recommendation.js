@@ -246,6 +246,12 @@ function applyExploration(selected, pool, followCount, exposureById = null) {
 	return selected;
 }
 
+function recommendationTrustScore(profile, qualitySignals = false) {
+	const trust = Math.min(0, Number(profile?.trust?.score) || 0);
+	const risk = qualitySignals ? Math.max(0, Number(profile?.risk?.score) || 0) : 0;
+	return -Math.min(50, Math.max(-trust, risk)) || 0;
+}
+
 function scoreRecommendedPosts(candidatePosts, {
 	viewerId = null,
 	keywordProfile = new Map(),
@@ -261,6 +267,7 @@ function scoreRecommendedPosts(candidatePosts, {
 	viewerAgeEstimate = null,
 	authorAgeEstimates = null,
 	authorTrustScores = null,
+	qualitySignals = false,
 	now = Date.now(),
 	limit = 30,
 	affinityHalfLifeHours = null,
@@ -365,7 +372,12 @@ function scoreRecommendedPosts(candidatePosts, {
 		const likeComponent = weightedLikes != null && Number.isFinite(weightedLikes)
 			? Math.max(0, weightedLikes)
 			: lCount;
-		const engagementRaw = (likeComponent * 1) + (sCount * 1.5) + (rCount * 3) + (replyCount * 1.5);
+		const engagementRaw = qualitySignals
+			? Math.min(likeComponent, 2 * effectiveEngagementScale)
+				+ 1.5 * Math.min(sCount, effectiveEngagementScale)
+				+ Math.min(rCount, effectiveEngagementScale / 2)
+				+ Math.min(replyCount, effectiveEngagementScale / 2)
+			: likeComponent + 1.5 * sCount + 3 * rCount + 1.5 * replyCount;
 		const engagementScore = ENGAGEMENT_MAX * (1 - Math.exp(-engagementRaw / effectiveEngagementScale));
 
 		let followScore = 0;
@@ -567,6 +579,7 @@ function buildAffinityProfile(rows, { now = Date.now(), halfLifeDays = 14, limit
 }
 
 module.exports = {
+	recommendationTrustScore,
 	scoreRecommendedPosts,
 	buildAffinityProfile,
 	ageProximityScore,

@@ -402,13 +402,18 @@ class AiService {
       return this._generateApi(provider, request.model, request);
     }
     const selection = String(request.provider || 'auto').toLowerCase();
-    const providers = this.providers.filter(provider => selection === 'auto' || provider.type === selection || provider.id.toLowerCase() === selection);
+    const providers = request.fixedProvider
+      ? this.providers.filter(provider => provider.type === 'openai' && provider.id === request.provider)
+      : this.providers.filter(provider => selection === 'auto' || provider.type === selection || provider.id.toLowerCase() === selection);
     if (!providers.length) throw new Error('No configured AI provider matches the requested provider');
-    const database = await this.ensureModelDb();
+    if (request.fixedProvider && (!request.model || request.model === 'auto')) {
+      throw Object.assign(new Error('A fixed OpenAI provider and model are required'), { code: 'AI_CAPABILITY' });
+    }
+    const database = request.fixedProvider ? null : await this.ensureModelDb();
     const deadline = Date.now() + (request.routingTimeoutMs || 90000);
     let lastError;
     for (const provider of providers) {
-      const entry = database.providers.find(value => value.id === provider.id);
+      const entry = database?.providers.find(value => value.id === provider.id);
       const explicitModel = request.model && request.model !== 'auto' ? request.model : '';
       const nativeDefault = !provider.defmodel && !['openai', 'gemini'].includes(provider.type);
       // An explicitly requested model is pinned: no other model is tried.

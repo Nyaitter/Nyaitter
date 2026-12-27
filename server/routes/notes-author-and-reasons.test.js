@@ -35,6 +35,8 @@ async function authHeaders(db, userId) {
 
 async function setup() {
   const db = new InMemoryAdapter();
+  let nextUserId = 1;
+  db._allocateUserId = () => nextUserId++;
   const mk = async (name) => db.createUser({ scid: `cv-${name}`, name, auth_provider: 'scratch' });
   const postAuthor = await mk('post-author');
   const pubAuthor = await mk('pub-author');
@@ -64,7 +66,13 @@ async function setup() {
       && notesService.sample(rev, postAuthor.id, candidate) < 0.625) authorKey = candidate;
   }
   assert.ok(authorKey, '投稿作者用の選択キーが見つかる');
-  db.noteSelectionKeys = new Map([[postAuthor.id, authorKey]]);
+  let nonReviewerKey;
+  for (let i = 0; i < 1000 && !nonReviewerKey; i += 1) {
+    const candidate = `non-reviewer-${i}`;
+    if (!await notesService.computeNoteRelevance(db, rev, limAuthor.id, false, true, candidate)) nonReviewerKey = candidate;
+  }
+  assert.ok(nonReviewerKey);
+  db.noteSelectionKeys = new Map([[postAuthor.id, authorKey], [limAuthor.id, nonReviewerKey]]);
   const server = await startApp(db);
   const headers = {
     postAuthor: await authHeaders(db, postAuthor.id),

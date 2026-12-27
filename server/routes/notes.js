@@ -418,12 +418,13 @@ router.post({
     }
     if (summary.myRating===null) return res.status(429).json({error:'評価受付上限に達しました'});
     await db.saveNoteRatingReasons({ noteId, userId: req.user.id, codes: savedReasons });
-    try { await evaluateNote(noteId, db); }
+    let evaluated;
+    try { evaluated = await evaluateNote(noteId, db); }
     catch (error) {
       console.error('[notes] evaluation pending:',error.message);
       return res.status(202).json({ ...summary,reasons:savedReasons,evaluationPending:true });
     }
-    return res.json({ ...summary, reasons: savedReasons });
+    return res.json({ ...summary, reasons: savedReasons, ...(evaluated && { status: evaluated.status }) });
   } catch (error) {
     console.error('[notes] rate error:', error.message);
     return res.status(400).json({ error: publicErrorMessage(error, '評価に失敗しました') });

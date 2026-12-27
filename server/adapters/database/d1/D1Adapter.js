@@ -5,7 +5,7 @@ const { isHashtagQuery } = require('../../../utils/hashtagSearch');
 const { extractViewContent } = require('../../../utils/viewContent');
 const { normalizeScheduledOrigin } = require('../../../utils/scheduledPostOrigin');
 const { encodePostCursor, decodePostCursor } = require('../../../utils/postCursor');
-const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../utils/recommendation');
+const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../../utils/recommendation');
 const { normalizePostGenres } = require('../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../services/AgeEstimateService');
 const appConfig = require('../../../config');
@@ -2254,12 +2254,13 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.deleted;
 	}
 
-	async listSpaces({ query = '', includePrivate = false, groupIds = null, limit = 20, offset = 0 } = {}) {
+	async listSpaces({ query = '', includePrivate = false, groupIds = null, liveFollowedBy = null, limit = 20, offset = 0 } = {}) {
 		const groups = Array.isArray(groupIds) ? groupIds.map(String).filter(Boolean) : [];
 		const spaces = await this._read(this._query('/spaces', {
 			query,
 			include_private: includePrivate ? 'true' : undefined,
 			group_ids: groups.length ? groups.join(',') : undefined,
+			live_followed_by: liveFollowedBy == null ? undefined : requireId(liveFollowedBy, 'liveFollowedBy'),
 			limit: this._limit(limit, 20, 101),
 			offset: Math.max(0, Number(offset) || 0),
 		}), { cacheSeconds: 0 });
@@ -2861,7 +2862,7 @@ class D1Adapter extends DatabaseAdapter {
 			try {
 				const profiles = await this.getReputationProfiles(candidateAuthorIds);
 				for (const [id, profile] of Object.entries(profiles || {})) {
-					const score = Number(profile?.trust?.score);
+					const score = recommendationTrustScore(profile, appConfig.recommendationQualitySignals);
 					if (Number.isFinite(score) && score < 0) authorTrustScores.set(Number(id), Math.max(-50, score));
 				}
 			} catch (err) {
@@ -2885,6 +2886,7 @@ class D1Adapter extends DatabaseAdapter {
 			viewerAgeEstimate,
 			authorAgeEstimates,
 			authorTrustScores,
+			qualitySignals: appConfig.recommendationQualitySignals,
 			limit: normalizedLimit,
 		});
 

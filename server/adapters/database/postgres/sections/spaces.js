@@ -130,7 +130,7 @@ const methods = {
 		return Number(rowCount) > 0;
 	},
 
-	async listSpaces({ query = '', includePrivate = false, groupIds = null, limit = 20, offset = 0 } = {}) {
+	async listSpaces({ query = '', includePrivate = false, groupIds = null, liveFollowedBy = null, limit = 20, offset = 0 } = {}) {
 		const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 101));
 		const safeOffset = Math.max(0, Number(offset) || 0);
 		const groups = Array.isArray(groupIds) ? groupIds.map(String).filter(Boolean) : [];
@@ -139,6 +139,11 @@ const methods = {
 		if (groups.length) {
 			values.push(groups);
 			clauses.push(`s.group_id::text = ANY($${values.length}::text[])`);
+		}
+		if (liveFollowedBy != null) {
+			values.push(Number(liveFollowedBy));
+			clauses.push("s.visibility = 'public'", "(CASE WHEN s.stage_settings IS JSON OBJECT THEN s.stage_settings::jsonb @> '{\"version\":1,\"status\":\"live\"}'::jsonb ELSE false END)",
+				`EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $${values.length} AND f.following_id = s.owner_id)`);
 		}
 		const normalizedQuery = String(query || '').trim().toLowerCase();
 		if (normalizedQuery) {

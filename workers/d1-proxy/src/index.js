@@ -4488,6 +4488,14 @@ export default {
 					clauses.push(`s.group_id IN (${groupIds.map(() => '?').join(', ')})`);
 					parameters.push(...groupIds);
 				}
+				if (url.searchParams.has('live_followed_by')) {
+					const viewerId = Number(url.searchParams.get('live_followed_by'));
+					if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return json({ error: 'Invalid viewer ID' }, 400);
+					clauses.push("s.visibility = 'public'",
+						"CASE WHEN json_valid(s.stage_settings) THEN json_extract(s.stage_settings, '$.version') = 1 AND json_extract(s.stage_settings, '$.status') = 'live' ELSE 0 END",
+						'EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = s.owner_id)');
+					parameters.push(viewerId);
+				}
 				if (query) { clauses.push('(LOWER(s.name) LIKE ? OR LOWER(s.description) LIKE ?)'); parameters.push(`%${query}%`, `%${query}%`); }
 				const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
 				parameters.push(limit, offset);

@@ -433,3 +433,16 @@ test('singleAttempt pins the provider and model without discovery or a retry', a
     assert.deepEqual(requests[0].body.messages[0], { role: 'system', content: 'classify' });
   }, () => ({ status: 429, payload: {} }));
 });
+
+test('AutoMod selects one registered Sarashina model and rejects ambiguous providers', () => {
+  const { resolveAutoModProvider } = require('../../utils/aiSettings');
+  const other = { id: 'other', type: 'openai', url: 'https://other.test', defmodel: 'another-model' };
+  const sarashina = { id: 'Japanese', type: 'openai', url: 'https://models.test', defmodel: 'sarashina3-nano' };
+  const choices = [other, sarashina];
+  const expected = { provider: 'Japanese', model: 'sarashina3-nano' };
+  assert.deepEqual(resolveAutoModProvider(choices, 'auto', 'another-model'), expected);
+  assert.deepEqual(resolveAutoModProvider(choices, 'japanese', 'sarashina3-nano'), expected);
+  assert.equal(resolveAutoModProvider(choices, 'other', ''), null);
+  assert.equal(resolveAutoModProvider(choices, 'auto', 'sarashina-unregistered'), null);
+  assert.equal(resolveAutoModProvider([...choices, { ...sarashina, id: 'second' }], 'auto', ''), null);
+});

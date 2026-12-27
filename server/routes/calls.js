@@ -3,6 +3,7 @@
 const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createSpaceWithDefaults, normalizeSpaceId, countNonEndedStagesByOwner, isActiveGroupMember, isBannedGroupMember } = require('../services/SpaceService');
+const { listTimelineStages } = require('../services/TimelineStages');
 const { authorizeRoom, stagePayload, stageSettings, fail } = require('../services/CallService');
 const { createNotificationsIfAllowed } = require('../services/NotificationDeliveryService');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
@@ -253,6 +254,11 @@ router.post({ path: '/stages', auth: 'optional', summary: 'ステージを開始
     res.status(201).json({ stage: stagePayload(updated) });
 }));
 
+router.get({ path: '/stages/live', auth: 'required', summary: 'フォロー中の配信中ステージを取得' }, requireAuth, wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    res.json({ stages: await listTimelineStages(db(req), req.app.locals.calls, req.user.id) });
+}));
+
 router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参加情報' }, optionalAuth, wrap(async (req, res) => {
     if (!normalizeSpaceId(req.params.id)) fail(404, 'ステージが見つかりません。');
     let info;
@@ -349,7 +355,9 @@ router.patch({ path: '/stages/:id', auth: 'optional', summary: 'ステージの�
         if (settings.status === 'ended'
             && (req.body.speaker_ids !== undefined
                 || (Array.isArray(req.body.invite_ids) && req.body.invite_ids.length > 0)
-                || req.body.allow_guest_join !== undefined)) {
+                || req.body.allow_guest_join !== undefined
+                || req.body.allow_hand_raise !== undefined
+                || req.body.allow_reactions !== undefined)) {
             fail(409, '終了したステージは変更できません。');
         }
         const previousSpeakerIds = new Set((settings.speaker_ids || []).map(Number));
@@ -357,6 +365,11 @@ router.patch({ path: '/stages/:id', auth: 'optional', summary: 'ステージの�
         if (req.body.allow_guest_join !== undefined) {
             if (typeof req.body.allow_guest_join !== 'boolean') fail(400, 'ゲスト参加の設定が正しくありません。');
             settings.allow_guest_join = req.body.allow_guest_join;
+        }
+        for (const field of ['allow_hand_raise', 'allow_reactions']) {
+            if (req.body[field] === undefined) continue;
+            if (typeof req.body[field] !== 'boolean') fail(400, 'ステージの設定が正しくありません。');
+            settings[field] = req.body[field];
         }
         const invited = ids(req.body.invite_ids || []);
         await assertUsersExist(db(req), [...(settings.speaker_ids || []), ...invited]);

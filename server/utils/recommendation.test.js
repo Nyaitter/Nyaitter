@@ -205,3 +205,19 @@ test('scoreRecommendedPosts: 見た投稿は割り引かれて下がる', () => 
   assert.ok(viewed[1].score < viewed[0].score, `scores=${viewed.map((s) => s.score)}`);
   assert.equal(viewed[1].score, plain[1].score * 0.7);
 });
+
+test('optional quality scoring caps single-action floods and applies bounded author risk', () => {
+	const { scoreRecommendedPosts, recommendationTrustScore } = require('./recommendation');
+	const now = Date.now();
+	const viral = { id: 2, userId: 2, createdAt: now, repostCount: 10000 };
+	const balanced = { id: 1, userId: 1, createdAt: now, likeCount: 3, starCount: 2, replyCount: 2 };
+	const ids = (posts, options) => scoreRecommendedPosts(posts, { now, ...options }).map(post => post.id);
+	assert.deepEqual(ids([viral, balanced], {}), [2, 1]);
+	assert.deepEqual(ids([viral, balanced], { qualitySignals: true }), [1, 2]);
+
+	const profile = { trust: { score: -12 }, risk: { score: 100 } };
+	assert.equal(recommendationTrustScore(profile), -12);
+	assert.equal(recommendationTrustScore(profile, true), -50);
+	assert.equal(recommendationTrustScore({ trust: { score: 100 } }, true), 0);
+	assert.equal(recommendationTrustScore({ trust: { score: -25 }, risk: { score: 20 } }, true), -25);
+});

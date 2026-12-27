@@ -17,7 +17,8 @@ const {
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../utils/notification');
 const { normalizeBlockList } = require('../../utils/blockList');
 const { dmReactionTarget, sameDmReactionTarget, updateDmReactions } = require('../../utils/dmReactions');
-const { scoreRecommendedPosts, buildAffinityProfile } = require('../../utils/recommendation');
+const { stageSettings } = require('../../services/CallService');
+const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { normalizeDmReactions, applyDmReaction } = require('../../utils/dmReactions');
 const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
@@ -3440,11 +3441,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return true;
 	}
 
-	async listSpaces({ query = '', includePrivate = false, groupIds = null, limit = 20, offset = 0 } = {}) {
+	async listSpaces({ query = '', includePrivate = false, groupIds = null, liveFollowedBy = null, limit = 20, offset = 0 } = {}) {
+		const followed = liveFollowedBy == null ? null : new Set(await this.getUserFollows(liveFollowedBy));
 		const q = String(query || '').trim().toLowerCase();
 		const groups = Array.isArray(groupIds) && groupIds.length ? new Set(groupIds.map(String)) : null;
 		const matched = [...this.spaces.values()]
 			.filter((space) => (groups ? groups.has(String(space.groupId)) : includePrivate ? true : space.visibility === 'public'))
+			.filter((space) => {
+				if (!followed) return true;
+				const settings = stageSettings(space);
+				return space.visibility === 'public' && followed.has(Number(space.ownerId)) && settings?.status === 'live';
+			})
 			.filter((space) => !q || space.name.toLowerCase().includes(q) || String(space.description || '').toLowerCase().includes(q))
 			.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 		const window = matched.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 20, 101)));
@@ -7344,7 +7351,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const authorIds = [...new Set(candidates.map((post) => Number(post.userId ?? post.user_id)).filter((id) => Number.isSafeInteger(id)))];
 			const authorProfiles = await this.getReputationProfiles(authorIds);
 			for (const authorId of authorIds) {
-				const score = Number(authorProfiles[authorId]?.trust?.score);
+				const score = recommendationTrustScore(authorProfiles[authorId], config.recommendationQualitySignals);
 				if (Number.isFinite(score) && score < 0) authorTrustScores.set(authorId, Math.max(-50, score));
 			}
 
@@ -7377,6 +7384,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				viewerAgeEstimate,
 				authorAgeEstimates,
 				authorTrustScores,
+				qualitySignals: config.recommendationQualitySignals,
 				limit: normalizedLimit,
 			});
 

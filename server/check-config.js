@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const dotenv = require('dotenv');
 const { parseDuration, parseIntegerRange } = require('./utils/settingFormats');
-const { normalizeProviders, readAiProviderSettings } = require('./utils/aiSettings');
+const { normalizeProviders, readAiProviderSettings, resolveAutoModProvider } = require('./utils/aiSettings');
 const { readAiRecommendationSettings } = require('./utils/aiRecommendationSettings');
 const { isValidReasoningEffort } = require('./services/ai/AiService');
 const { isValidHost, parseBindAddress } = require('./utils/listenAddress');
@@ -543,9 +543,10 @@ function inspect() {
     if (configuredProviders !== undefined && configuredProviders !== '') {
         try {
             const providers = normalizeProviders(configuredProviders);
-            const selection = String(firstSetting(['AUTOMOD_AI_PROVIDER', 'AUTOMOD_PROVIDER'], config, ['autoMod.aiProvider', 'autoMod.provider', 'automod.provider']) || 'auto').toLowerCase();
-            if (autoModPrompt && !providers.some(provider => selection === 'auto' || provider.type === selection || provider.id.toLowerCase() === selection)) {
-                addIssue('warning', 'AUTOMOD_PROVIDER_MISSING', 'AutoModに対応するプロバイダーがありません。', 'AI_PROVIDERSとAUTOMOD_AI_PROVIDERを設定してください。');
+            const selection = String(firstSetting(['AUTOMOD_AI_PROVIDER', 'AUTOMOD_PROVIDER'], config, ['autoMod.aiProvider', 'autoMod.provider', 'automod.provider']) || 'auto').trim().toLowerCase();
+            const model = String(firstSetting(['AUTOMOD_AI_MODEL', 'AUTOMOD_MODEL'], config, ['autoMod.aiModel', 'autoMod.model', 'automod.model', 'geminiModeration.model']) || '').trim();
+            if (autoModPrompt && !resolveAutoModProvider(providers, selection, model)) {
+                addIssue('warning', 'AUTOMOD_PROVIDER_MISSING', 'AutoModで使用するSarashinaを選べません。', 'AI_PROVIDERSとAUTOMOD_AI_PROVIDERを設定してください。');
             }
             for (const provider of providers) {
                 if (['openai', 'gemini'].includes(provider.type) && !provider.apikey && !provider.url) {

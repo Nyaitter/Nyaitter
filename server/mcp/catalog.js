@@ -36,8 +36,9 @@ const definitions = [
 
   ['stages_list', 'GET', '/calls/stages', 'optional', 'read', '参加可能なステージを検索', 'query offset:integer'],
   ['stages_create', 'POST', '/calls/stages', 'optional', 'write', 'ステージを開始、または scheduled_at で予約する', '!name description scheduled_at visibility group_id invite_ids:array speaker_ids:array allow_guest_join:boolean'],
+  ['stages_live', 'GET', '/calls/stages/live', 'required', 'read', 'フォロー中の配信中ステージを取得'],
   ['stages_get', 'GET', '/calls/stages/:id', 'optional', 'read', 'ステージの情報・参加者を確認（音声接続なし）'],
-  ['stages_update', 'PATCH', '/calls/stages/:id', 'optional', 'destructive', 'ステージを開始・終了、またはスピーカーや招待対象を更新', 'status speaker_ids:array invite_ids:array allow_guest_join:boolean'],
+  ['stages_update', 'PATCH', '/calls/stages/:id', 'optional', 'destructive', 'ステージを開始・終了、またはスピーカーや招待対象を更新', 'status speaker_ids:array invite_ids:array allow_guest_join:boolean allow_hand_raise:boolean allow_reactions:boolean'],
 
   ['calls_dm', 'GET', '/calls/dm/:id', 'required', 'read', 'DM通話の参加者と通話状態を確認（音声接続なし）'],
 
@@ -134,11 +135,11 @@ const definitions = [
 
   ['posts_embed', 'GET', '/oembed', 'none', 'read', '投稿 URL からの oEmbed 埋め込みメタデータ取得', '!url'],
   ['posts_create', 'POST', '/posts', 'required', 'write', '投稿・返信・引用・予約。content、attachments、repost_to のいずれかが必要', 'content attachments:array mask:boolean mask_reason lock:boolean group_id group_announcement:boolean scheduled_at reply_to:integer repost_to:integer reply_control client_nonce'],
-  ['posts_timeline', 'GET', '/posts', 'optional', 'read', '最新投稿一覧の取得', 'limit:integer since_id:integer cursor before_id:integer offset:integer tab order'],
+  ['posts_timeline', 'GET', '/posts', 'optional', 'read', '最新投稿一覧の取得', 'limit:integer since_id:integer cursor before_id:integer offset:integer tab order include_stages:boolean include_notes:boolean'],
   ['posts_trending', 'GET', '/posts/trending', 'optional', 'read', 'トレンド投稿一覧の取得', 'limit:integer'],
   ['posts_search', 'GET', '/posts/search', 'optional', 'read', '投稿キーワード検索', '!q limit:integer offset:integer cursor before_id:integer'],
-  ['posts_recommended', 'GET', '/posts/recommended', 'optional', 'read', 'おすすめ投稿一覧の取得', 'limit:integer offset:integer cursor before_id:integer'],
-  ['posts_page', 'GET', '/posts/page', 'optional', 'read', '投稿一覧・絞り込み検索。mode は timeline、recommended、search、profile、ids など', 'mode tab limit:integer since_id:integer cursor before_id:integer offset:integer user_id:integer sub_type pin_id:integer ids order q liked:boolean bookmarked:boolean'],
+  ['posts_recommended', 'GET', '/posts/recommended', 'optional', 'read', 'おすすめ投稿一覧の取得', 'limit:integer offset:integer cursor before_id:integer include_stages:boolean include_notes:boolean'],
+  ['posts_page', 'GET', '/posts/page', 'optional', 'read', '投稿一覧・絞り込み検索。mode は timeline、recommended、search、profile、ids など', 'mode tab limit:integer since_id:integer cursor before_id:integer offset:integer user_id:integer sub_type pin_id:integer ids order q liked:boolean bookmarked:boolean include_stages:boolean include_notes:boolean'],
   ['posts_ids', 'GET', '/posts/ids', 'optional', 'read', 'タイムラインの投稿ID一覧取得', 'tab limit:integer cursor offset:integer'],
   ['posts_trending_hashtags', 'GET', '/posts/trending-hashtags', 'optional', 'read', 'トレンドハッシュタグ・キーワード取得', 'limit:integer type'],
   ['posts_search_hashtags', 'GET', '/posts/hashtags/search', 'optional', 'read', 'ハッシュタグの前方一致検索', '!q limit:integer'],
@@ -146,7 +147,7 @@ const definitions = [
   ['posts_metrics', 'POST', '/posts/metrics', 'optional', 'read', '投稿IDリストのメトリクス一括取得', '!post_ids:array'],
   ['posts_thread', 'GET', '/posts/:id/thread', 'optional', 'read', '親投稿から返信のツリーを取得', 'limit:integer offset:integer cursor order list_limit:integer'],
   ['posts_record_view', 'POST', '/posts/:id/detail-view', 'optional', 'write', '投稿の詳細閲覧の記録'],
-  ['posts_get', 'GET', '/posts/:id', 'optional', 'read', '個別投稿の取得'],
+  ['posts_get', 'GET', '/posts/:id', 'optional', 'read', '個別投稿の取得', 'include_notes:boolean'],
   ['posts_replies', 'GET', '/posts/:id/replies', 'optional', 'read', '個別投稿のリプライ一覧取得', 'limit:integer order cursor offset:integer'],
   ['posts_related', 'GET', '/posts/:id/related', 'optional', 'read', '関連ポストの取得', 'limit:integer offset:integer cursor'],
   ['posts_like', 'POST', '/posts/:id/like', 'required', 'write', '投稿のいいねを切り替え（再実行で状態が戻る）'],

@@ -69,4 +69,18 @@ function readAiProviderSettings(readSetting) {
   return normalizeProviders(providers);
 }
 
-module.exports = { normalizeProviders, readAiProviderSettings };
+function resolveAutoModProvider(providers, selection, requestedModel) {
+  const isSarashina = model => /^sarashina(?:[0-9._-]|$)/i.test(model);
+  const candidates = providers.flatMap(provider => {
+    if (provider.type !== 'openai' || (!provider.apikey && !provider.url)
+      || !['auto', provider.type, provider.id.toLowerCase()].includes(selection)) return [];
+    const models = (provider.roumodels || [provider.defmodel]).filter(isSarashina);
+    const model = isSarashina(requestedModel)
+      ? models.find(entry => entry === requestedModel)
+      : models.includes(provider.defmodel) ? provider.defmodel : models.length === 1 ? models[0] : null;
+    return model ? [{ provider: provider.id, model }] : [];
+  });
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+module.exports = { normalizeProviders, readAiProviderSettings, resolveAutoModProvider };

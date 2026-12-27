@@ -1,5 +1,5 @@
 const { parseDuration, parseIntegerRange } = require('./utils/settingFormats');
-const { readAiProviderSettings } = require('./utils/aiSettings');
+const { readAiProviderSettings, resolveAutoModProvider } = require('./utils/aiSettings');
 const { resolveListenTarget, resolveOptionalHost } = require('./utils/listenAddress');
 const { normalizeAdvertisingSources, normalizeAdvertisingOrigins } = require('./utils/advertisingCsp');
 const { resolveAutoModMode } = require('./services/AgeEstimateService');
@@ -364,6 +364,9 @@ const postgresPoolMax = (() => {
 
 const providers = readAiProviderSettings(readSetting);
 const config = {
+  recommendationQualitySignals: String(readSetting(
+    ['RECOMMENDATION_QUALITY_SIGNALS'], ['recommendationQualitySignals'], false,
+  )).trim().toLowerCase() === 'true',
   aiRecommendations: require('./utils/aiRecommendationSettings').readAiRecommendationSettings(
     readSetting, providers, process.env.DB_ADAPTER || get('database.adapter', 'memory'),
   ),
@@ -1433,7 +1436,8 @@ const config = {
 
   autoMod: (() => {
     const provider = String(readSetting(['AUTOMOD_AI_PROVIDER', 'AUTOMOD_PROVIDER'], ['autoMod.aiProvider', 'autoMod.provider', 'automod.provider'], 'auto')).trim().toLowerCase();
-    const model = readSetting(['AUTOMOD_AI_MODEL', 'AUTOMOD_MODEL'], ['autoMod.aiModel', 'autoMod.model', 'automod.model', 'geminiModeration.model'], 'logfare/auto');
+    const model = readSetting(['AUTOMOD_AI_MODEL', 'AUTOMOD_MODEL'], ['autoMod.aiModel', 'autoMod.model', 'automod.model', 'geminiModeration.model'], '');
+    const target = resolveAutoModProvider(providers, provider, String(model).trim());
     const prompt = readSetting(['AUTOMOD_PROMPT', 'AUTOMOD_MOD_PROMPT', 'GEMINI_MOD_PROMPT'], ['autoMod.prompt', 'automod.prompt', 'geminiModeration.prompt'], '');
     const reasoningEffort = String(readSetting(['AUTOMOD_REASONING_EFFORT'], ['autoMod.reasoningEffort', 'automod.reasoningEffort'], ''));
     const modeRaw = String(readSetting(['AUTOMOD_MODE'], ['autoMod.mode', 'automod.mode'], 'v2')).trim().toLowerCase();
@@ -1448,7 +1452,8 @@ const config = {
     const ageRatingActionsRaw = String(readSetting(['AUTOMOD_AGE_RATING_ACTIONS'], ['autoMod.ageRatingActions', 'automod.ageRatingActions'], 'off')).trim().toLowerCase();
     if (!['on', 'off'].includes(ageRatingActionsRaw)) console.warn(`[config] AUTOMOD_AGE_RATING_ACTIONS must be on or off; using off.`);
     return {
-      provider, model, prompt, reasoningEffort, mode,
+      provider: target?.provider, model: target?.model, prompt, reasoningEffort, mode,
+      fixedProvider: true,
       authorAge: authorAgeRaw !== 'off',
       toolCall: toolCallRaw !== 'off',
       actions: actionsRaw !== 'off',
@@ -1481,7 +1486,7 @@ const config = {
 		        1,
 		        1,
 		      ),
-      enabled: providers.some(item => provider === 'auto' || item.type === provider || item.id.toLowerCase() === provider),
+      enabled: Boolean(target),
     };
   })(),
 

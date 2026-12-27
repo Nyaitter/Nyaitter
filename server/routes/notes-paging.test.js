@@ -27,6 +27,8 @@ async function startApp(db) {
 // readableCount 件（古い側）は公開ノート。
 async function setup({ blockedCount, readableCount }) {
   const db = new InMemoryAdapter();
+  let nextUserId = 1;
+  db._allocateUserId = () => nextUserId++;
   const postAuthor = await db.createUser({ name: 'postAuthor' });
   const viewer = await db.createUser({ name: 'viewer' });
   const post = await db.createPost({ userId: postAuthor.id, content: 'target post' });

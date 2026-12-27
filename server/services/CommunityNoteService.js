@@ -8,6 +8,7 @@ const {createNotificationIfAllowed}=require('./NotificationDeliveryService');
 const reputation=require('./ReputationService');
 const trustFactors=require('./TrustFactorService');
 const {policy,event,serialized}=reputation;
+const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const noteEvaluation=require('../utils/noteEvaluation');
 const sharedGroupRelevance=0.2;
 
@@ -746,4 +747,19 @@ function publicNote(note) {
   return value;
 }
 
-module.exports={sample,relevance,canRead,createReadCache,primeReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,invalidateTimelineNoteCache,evaluate,deleteNote,publicNote};
+async function attachPublishedNotes(db, posts) {
+  const attachments = posts.filter(post => !post.scheduled_at).map(post => ({
+    post,
+    notes: (post.community_notes || []).filter(note => note.status === 'public').slice(0, 3),
+  }));
+  const authorIds = [...new Set(attachments.flatMap(({ notes }) => notes.map(note => Number(note.userId))))];
+  const authors = authorIds.length ? await db.getUsersByIds(authorIds) : [];
+  await attachDisplayRanks(db, authors);
+  const byAuthor = new Map(authors.filter(Boolean).map(author => [Number(author.id), author]));
+  for (const { post, notes } of attachments) {
+    post.published_community_notes = notes.filter(note => byAuthor.has(Number(note.userId)))
+      .map(note => ({ ...note, author_display_ranks: publicDisplayRanks(byAuthor.get(Number(note.userId))) }));
+  }
+}
+
+module.exports={attachPublishedNotes,sample,relevance,canRead,createReadCache,primeReadCache,selected,computeNoteRelevance,captureVoteRelations,summarizeNoteEvidence,selectEngagedCandidates,distributeEngaged,distributeTimeline,distributeTimelineInBackground,invalidateTimelineNoteCache,evaluate,deleteNote,publicNote};

@@ -66,8 +66,8 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 306);
-  assert.equal(allowed.size, 159);
+  assert.equal(registered.size, 307);
+  assert.equal(allowed.size, 160);
   assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 22, personalRanking: 1, moderation: 25, media: 7, externalFetch: 1, registry: 2, collections: 18 });
 });
 
@@ -98,7 +98,7 @@ test('unique operations define all placeholders, no unknown types or duplicate f
 test('read operations do not send messages, create views or mark receipts', () => {
   assert.deepEqual(operations.filter(op => op.access === 'read' && op.method !== 'GET').map(op => op.id).sort(),
     ['hub_emoji_lookup', 'notes_bulk', 'posts_hydrate', 'posts_metrics', 'users_presence']);
-  assert.equal(operations.filter(op => op.access === 'read').length, 89);
+  assert.equal(operations.filter(op => op.access === 'read').length, 90);
   assert.equal(operations.filter(op => op.access === 'write').length, 51);
   assert.equal(operations.filter(op => op.access === 'destructive').length, 20);
   assert.ok(operations.filter(op => op.method === 'DELETE').every(op => op.access === 'destructive'));
@@ -156,4 +156,20 @@ test('representative tools describe the actual REST request shapes', () => {
       assert.equal(field.required, false);
     }
   }
+});
+
+test('live Stage discovery, room controls and published Notes are available to MCP', () => {
+  const live = opById.get('stages_live');
+  assert.equal(live.path, '/calls/stages/live');
+  assert.equal(live.registryAuth, 'required');
+  assert.equal(live.access, 'read');
+  for (const field of ['allow_hand_raise', 'allow_reactions']) {
+    assert.ok(opById.get('stages_update').body.some(entry => entry.name === field && entry.type === 'boolean'));
+  }
+  for (const id of ['posts_timeline', 'posts_page', 'posts_recommended']) {
+    const query = opById.get(id).query;
+    assert.ok(query.some(field => field.name === 'include_stages' && field.type === 'boolean'));
+    assert.ok(query.some(field => field.name === 'include_notes' && field.type === 'boolean'));
+  }
+  assert.deepEqual(opById.get('posts_get').query.map(field => field.name), ['include_notes']);
 });

@@ -46,7 +46,7 @@ function stagePayload(space) {
         visibility: space.visibility,
         group_id: space.groupId ?? space.group_id ?? null,
         ...publicSettings,
-        capabilities: { handQueue: true, reactions: true },
+        capabilities: { handQueue: settings.allow_hand_raise !== false, reactions: settings.allow_reactions !== false },
         // 過去に混じった null 等の汚染値は表示に出さない。
         speaker_ids: normalizeSpeakerIds(publicSettings.speaker_ids),
     };
@@ -976,6 +976,7 @@ class CallService {
         } else if (message.type === 'call:hand') {
             if (kind !== 'stage' || info.role !== 'audience' || entry.guest || entry.watching) fail(403, '挙手できません。');
             const raised = message.raised === true;
+            if (raised && info.settings.allow_hand_raise === false) fail(403, '挙手できません。');
             if (raised === (entry.raisedAt != null)) return;
             entry.raisedAt = raised ? this.now() : null;
             const hand = { type: 'call:hand', room: key, user_id: userId, name: entry.name, raised, at: entry.raisedAt };
@@ -984,6 +985,7 @@ class CallService {
             if (host) this.send(host.socket, hand);
         } else if (message.type === 'call:reaction') {
             if (kind !== 'stage' || entry.guest || entry.chatDisabled || entry.watching) fail(403, 'リアクションできません。');
+            if (info.settings.allow_reactions === false) fail(403, 'リアクションできません。');
             if (!STAGE_REACTIONS.has(message.emoji)) fail(400, 'リアクションが正しくありません。');
             const now = this.now();
             if (entry.lastReactionAt != null && now - entry.lastReactionAt < STAGE_CHAT_MIN_INTERVAL_MS) return;

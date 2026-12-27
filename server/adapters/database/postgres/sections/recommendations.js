@@ -2,7 +2,7 @@
 
 const appConfig = require('../../../../config');
 const { normalizeBlockList } = require('../../../../utils/blockList');
-const { scoreRecommendedPosts, buildAffinityProfile } = require('../../../../utils/recommendation');
+const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../../../utils/recommendation');
 const { TRUST_DECAY_TAU_DAYS } = require('../../../../utils/reputationPolicy');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../../services/AgeEstimateService');
@@ -1093,12 +1093,16 @@ const methods = {
 
 		// 信頼スコアが負の投稿者はおすすめで沈めるため、候補の投稿者の信頼スコアをまとめて引く。
 		// 失敗してもおすすめ自体は止めない。
-			const trustTask = (async () => {
+		const trustTask = (async () => {
 			let authorTrustScores = new Map();
 			if (candidateRows.length > 0) {
 				try {
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-						const { rows: trustRows } = await this.pool.query(
+					if (appConfig.recommendationQualitySignals) {
+						const profiles = await this.getReputationProfiles(authorIds);
+						return new Map(authorIds.map(id => [id, recommendationTrustScore(profiles[id], true)]));
+					}
+					const { rows: trustRows } = await this.pool.query(
 						`SELECT user_id, score FROM (
 							SELECT user_id, SUM(EXP(-(CURRENT_DATE-day::date)/${TRUST_DECAY_TAU_DAYS}.0) * (CASE WHEN cap=-1 THEN positive ELSE LEAST(positive-uncapped_positive,cap)+uncapped_positive END+negative)) AS score
 							FROM reputation_daily WHERE dimension = $1 AND user_id = ANY($2::int[]) GROUP BY user_id
@@ -1412,6 +1416,7 @@ const methods = {
 			viewerAgeEstimate,
 			authorAgeEstimates,
 			authorTrustScores,
+			qualitySignals: appConfig.recommendationQualitySignals,
 			now,
 			limit: normalizedLimit,
 			affinityHalfLifeHours: 48,

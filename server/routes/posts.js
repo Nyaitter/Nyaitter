@@ -51,7 +51,9 @@ const {
 	processEditPostAction,
 } = require('../services/PostActionProcessor');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { distributeTimelineInBackground } = require('../services/CommunityNoteService');
+const { APP_RESOURCE_SCOPES } = require('../middleware/appScopeGuard');
+const { listTimelineStages } = require('../services/TimelineStages');
+const { attachPublishedNotes, distributeTimelineInBackground } = require('../services/CommunityNoteService');
 const {
 	averageEngagementCount,
 	getImpressionMetrics,
@@ -289,6 +291,36 @@ async function buildPostMetrics(db, viewablePosts, currentUserId) {
 			reposted_by_me: Boolean(reaction?.reposted_by_me ?? reaction?.repostedByMe),
 		};
 	});
+}
+
+function wantsPostContext(req, key) {
+	return req.query[key] === '1' || req.query[key] === 'true';
+}
+
+function authorizePostContext(req, res, next) {
+	const resources = [
+		['include_stages', 'calls'],
+		['include_notes', 'notes'],
+	];
+	for (const [key, resource] of resources) {
+		if (!wantsPostContext(req, key)) continue;
+		res.set('Cache-Control', 'private, no-store');
+		if (!req.user) return res.status(401).json({ error: 'Login required' });
+		if (req.user.tokenType === 'app' && !req.user.scopes?.includes('*')
+			&& !APP_RESOURCE_SCOPES[resource].read.some(scope => req.user.scopes?.includes(scope))) {
+			return res.status(403).json({ error: 'Insufficient scope' });
+		}
+	}
+	return next();
+}
+
+async function timelineExtras(req, posts) {
+	const db = getDbAdapter(req);
+	const [stages] = await Promise.all([
+		wantsPostContext(req, 'include_stages') && listTimelineStages(db, req.app.locals.calls, req.user.id),
+		wantsPostContext(req, 'include_notes') && attachPublishedNotes(db, posts),
+	]);
+	return stages ? { live_stages: stages } : {};
 }
 
 function usesAiRecommendations(mode, tab) {
@@ -948,7 +980,7 @@ router.get({
 	path: '/',
 	summary: '最新投稿一覧の取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, optionalAuth, authorizePostContext, async (req, res) => {
 	const db = getDbAdapter(req);
 	const limit = Math.min(parseInt(req.query.limit, 10) || config.limits.timelinePageSize, 100);
 	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
@@ -992,6 +1024,7 @@ router.get({
 			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 
+		const extras = await timelineExtras(req, enriched);
 		const reasonContext = addRecommendationReasons(enriched, recommendationReasons);
 		if (usesAiRecommendations(tab === 'foryou' ? 'recommended' : 'timeline', tab)) {
 			res.set('Cache-Control', 'private, no-store');
@@ -1001,6 +1034,7 @@ router.get({
 		distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 		res.json({
 			posts: enriched,
+			...extras,
 			...(recommendationReasons && { context: reasonContext }),
 			has_more: !!has_more,
 			next_cursor: next_cursor || null,
@@ -1157,7 +1191,7 @@ router.get({
 	path: '/recommended',
 	summary: 'おすすめ投稿一覧の取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, optionalAuth, authorizePostContext, async (req, res) => {
 	const db = getDbAdapter(req);
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
@@ -1194,7 +1228,8 @@ router.get({
 			distributeTimelineInBackground(db,discoveredPosts,currentUserId);
 			if (usesAiRecommendations('recommended')) res.set('Cache-Control', 'private, no-store');
 			const reasonContext = addRecommendationReasons(posts, recommendationReasons);
-			res.json({ posts, has_next: has_more, next_cursor, ...(recommendationReasons && { context: reasonContext }) });
+			const extras = await timelineExtras(req, posts);
+			res.json({ posts, ...extras, has_next: has_more, next_cursor, ...(recommendationReasons && { context: reasonContext }) });
 	} catch (err) {
 		console.error('[posts] recommended error:', err);
 		res.status(500).json({ error: 'おすすめ投稿の取得に失敗しました' });
@@ -1205,7 +1240,7 @@ router.get({
 	path: '/page',
 	summary: '投稿一覧のページネーション取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, optionalAuth, authorizePostContext, async (req, res) => {
 	const db = getDbAdapter(req);
 	const mode = String(req.query.mode || 'timeline');
 	if (mode === 'search') {
@@ -1261,7 +1296,8 @@ router.get({
 		viewerId: currentUserId,
 	};
 	const aiRecommendations = usesAiRecommendations(mode, tab);
-	const skipCache = scopedSearch || aiRecommendations;
+	const includePostContext = wantsPostContext(req, 'include_notes') || wantsPostContext(req, 'include_stages');
+	const skipCache = scopedSearch || aiRecommendations || includePostContext;
 	if (aiRecommendations) res.set('Cache-Control', 'private, no-store');
 	const cachedPayload = !skipCache && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
@@ -1437,8 +1473,10 @@ router.get({
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,discoveredPosts || posts.map(p=>Number(p.id)),currentUserId);
 		const contextUsers = isLightPayload() ? [] : Array.from(postContext.authors.values());
 
+		const extras = includePostContext ? await timelineExtras(req, posts) : {};
 		const payload = {
 			posts,
+			...extras,
 			has_more: !!result.has_more,
 			next_cursor: nextCursor,
 			context: {
@@ -1474,7 +1512,7 @@ router.get({
 				'Transfer-Encoding': 'chunked',
 				'Cache-Control': req.user || !cachePayload ? 'private, no-store' : 'no-cache',
 			});
-			res.write(JSON.stringify({ type: 'meta', meta: payload.meta, has_more: payload.has_more, next_cursor: payload.next_cursor, context: payload.context }) + '\n');
+			res.write(JSON.stringify({ type: 'meta', ...extras, meta: payload.meta, has_more: payload.has_more, next_cursor: payload.next_cursor, context: payload.context }) + '\n');
 			for (const post of posts) {
 				res.write(JSON.stringify({ type: 'post', post }) + '\n');
 			}
@@ -1959,7 +1997,7 @@ router.get({
 	path: '/:id',
 	summary: '個別投稿の取得',
 	auth: 'optional',
-}, optionalAuth, async (req, res) => {
+}, optionalAuth, authorizePostContext, async (req, res) => {
 	const db = getDbAdapter(req);
 	const postId = safeParsePostId(req.params.id);
 	const currentUserId = req.user ? req.user.id : null;
@@ -2026,6 +2064,7 @@ router.get({
 		if (!serializedPost) {
 			return res.status(404).json({ error: 'Post not found' });
 		}
+		if (wantsPostContext(req, 'include_notes')) await attachPublishedNotes(db, [serializedPost]);
 		res.json({ post: serializedPost });
 
 	} catch (err) {
