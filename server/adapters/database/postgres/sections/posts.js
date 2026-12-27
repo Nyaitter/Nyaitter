@@ -205,12 +205,12 @@ const methods = {
 		cache.set(normalizedPostId, { ...cached, [key]: [...users] });
 	},
 
-	async getPostById(id) {
+	async getPostById(id, { fresh = false } = {}) {
 		if (id == null) return null;
 		const postId = Number(id);
 		if (!Number.isSafeInteger(postId) || postId <= 0) return null;
 
-		const cache = this._getPostCache();
+		const cache = fresh ? null : this._getPostCache();
 		const cached = cache?.get(postId);
 		if (cached) return cached;
 

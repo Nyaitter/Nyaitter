@@ -14,6 +14,7 @@ const seed = '__NormalLocalGuestFixture__';
 const publicId = '11111111-1111-4111-8111-111111111111';
 const privateId = '22222222-2222-4222-8222-222222222222';
 const missingId = '33333333-3333-4333-8333-333333333333';
+const listName = '公開リスト <img src=x onerror=alert(1)>';
 const browser = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36';
 
 async function grabPort() {
@@ -40,6 +41,7 @@ DB.prototype.connect=async function(...args){await connect.apply(this,args);
 const user=await this.createUser({name:'TestUser',scid:'TestUser',auth_provider:'local'});
 await this.updateUserProfile(user.id,{handle_id:'public-profile',bio:'Public profile fixture'});
 const locked=await this.createUser({name:'LockedAuthor',settings:{lock:true}});
+await this.updateUserProfile(locked.id,{handle_id:'locked-profile',bio:'Hidden profile fixture'});
 await this.createPost({id:124,userId:locked.id,content:'Hidden post fixture'});
 for (const field of ['freeze','shadow']) {
   const hidden=await this.createUser({name:'Hidden profile fixture'});
@@ -47,7 +49,8 @@ for (const field of ['freeze','shadow']) {
 }
 for (const [id, isPublic] of [[${JSON.stringify(publicId)},true],[${JSON.stringify(privateId)},false]]) {
   await this.createGroup({id,ownerId:user.id,name:'Group fixture',visibility:isPublic?'open':'private'});
-  await this.createSpace({id,ownerId:user.id,name:'Stage fixture',visibility:isPublic?'public':'private',stage_settings:{version:1}});
+  await this.createSpace({id,ownerId:user.id,name:'Stage fixture',visibility:isPublic?'public':'private',stage_settings:{version:1,status:'live'}});
+  await this.queryCollection('createList',id,user.id,${JSON.stringify(listName)},Number(!isPublic));
 }
 const key='attachments/'+user.id+'/clip.mp4';
 const {mkdirSync,writeFileSync}=require('node:fs');
@@ -64,20 +67,20 @@ async function verifyShareLinks(link, userId) {
       hash: 'group/' + publicId,
     },
     {
-      paths: ['/stages/', '/stage/', '/spaces/', '/space/'].map(prefix => prefix + publicId),
+      paths: ['/stages/', '/stage/', '/spaces/', '/space/', '/share/stages/'].map(prefix => prefix + publicId),
       missing: ['/stages/' + missingId, '/spaces/' + privateId],
       meta: /property="og:title" content="Stage fixture/,
       hash: 'stage/' + publicId,
     },
     {
-      paths: ['/posts/123', '/post/123', '/@public-profile/posts/123', '/?post=123'],
+      paths: ['/posts/123', '/post/123', '/@public-profile/posts/123', '/?post=123', '/page/posts/123', '/share/posts/123'],
       missing: ['/posts/999', '/post/124', '/@public-profile/posts/124', '/?post=124'],
       meta: /property="og:title" content="TestUser .* on Nyaitter"/,
       hash: 'post/123',
     },
     {
-      paths: ['/users/' + userId, '/user/' + userId, '/@public-profile'],
-      missing: ['/users/999', '/@missing-profile', '/@freeze-profile', '/user/shadow-profile'],
+      paths: ['/users/' + userId, '/user/' + userId, '/@public-profile', '/share/users/public-profile'],
+      missing: ['/users/999', '/@missing-profile', '/@freeze-profile', '/user/shadow-profile', '/share/users/locked-profile'],
       meta: /property="og:description" content="Public profile fixture"/,
       hash: 'profile/' + userId,
     },
@@ -95,6 +98,7 @@ async function verifyShareLinks(link, userId) {
         const response = await read(path, agent);
         assert.equal(response.status, 200, `${agent} ${path}`);
         assert.equal(response.headers.get('location'), null);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
         assert.match(response.headers.get('content-type'), /^text\/html/);
         assert.match(await response.text(), meta);
       }
@@ -116,6 +120,22 @@ async function verifyShareLinks(link, userId) {
     assert.equal(head.status, 200);
     assert.match(head.headers.get('content-type'), /^text\/html/);
     assert.equal(await head.text(), '');
+  }
+
+  for (const agent of [crawlerAgents[0], browser]) {
+    const response = await read('/share/lists/' + publicId, agent);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    const html = await response.text();
+    assert.match(html, /property="og:title" content="公開リスト &lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(html, /name="twitter:card" content="summary"/);
+    assert.match(html, /TestUser \(@public-profile\)の公開リスト/);
+    assert.doesNotMatch(html, /<img src=x/);
+  }
+  for (const id of [missingId, privateId]) {
+    const response = await read('/share/lists/' + id, crawlerAgents[0]);
+    assert.equal(response.status, 404);
+    assert.equal(await response.text(), 'Not Found');
   }
 }
 
@@ -195,6 +215,22 @@ async function run(t, enabled, apiPrefix) {
     const staticRes=await req('/assets/fixture.txt');assert.equal(staticRes.status,200);assert.equal(await staticRes.text(),'unchanged raw asset');
     if(enabled){
       await verifyShareLinks(link, user.id);
+      const preview = await fetch(link + '/share/users/public-profile', {
+        headers: { 'user-agent': 'Discordbot/2.0' },
+      });
+      const discovery = new URL(/type="application\/json\+oembed" href="([^"]+)"/.exec(await preview.text())[1]);
+      assert.equal(discovery.origin, link);
+      assert.equal(discovery.pathname, '/api/oembed');
+      assert.equal(discovery.searchParams.get('url'), link + '/users/public-profile');
+      assert.equal((await fetch(discovery)).status, 401);
+      const profileEmbed = await fetch(discovery, { headers: { cookie } });
+      assert.equal(profileEmbed.status, 200);
+      assert.match((await profileEmbed.json()).html, /Public profile fixture/);
+      const listResponse = await req(p + '/lists/' + publicId, {
+        headers: { cookie, accept: 'application/json', 'user-agent': 'Discordbot/2.0' },
+      });
+      assert.equal(listResponse.status, 200);
+      assert.equal((await listResponse.json()).name, listName);
       const apiResponse = await req(p + '/posts/123', { headers: { 'user-agent': 'Discordbot/2.0' } });
       assert.equal(apiResponse.status, 401);
       assert.equal((await apiResponse.json()).code, 'GUEST_BROWSING_DISABLED');

@@ -55,21 +55,18 @@ function getRequestProtocol(req) {
   return req?.protocol === 'https' ? 'https' : 'http';
 }
 
-/**
- * Derive this instance's public base URL (origin + optional subpath) from the
- * active request. Behind a proxy, Express's req.protocol and req.hostname follow
- * forwarded headers only when server.trustProxy is enabled. A configured
- * PUBLIC_URL is preferred and is the only way to keep a reverse-proxy subpath.
- */
-
-function getPublicUrl(req = null) {
-  const configured = normalizePublicUrl(
+function getConfiguredPublicUrl() {
+  return normalizePublicUrl(
     config.client?.publicUrl ||
     process.env.NYAITTER_CLIENT_PUBLIC_URL ||
     process.env.NYAITTER_PUBLIC_URL ||
     process.env.PUBLIC_URL ||
     config.federation?.publicUrl
   );
+}
+
+function getPublicUrl(req = null) {
+  const configured = getConfiguredPublicUrl();
 
   // 本番は設定済みの正規URLを使い、利用者が送るHostヘッダーで認証コールバックや
   // 共有URLのオリジンが変化しないようにする。
@@ -118,6 +115,10 @@ function attachmentFileUrl(fileId, base) {
 
 function getFrontendUrl(req = null) {
   return normalizePublicUrl(config.frontendUrl) || getPublicUrl(req);
+}
+
+function getFrontendRedirectBase() {
+  return normalizePublicUrl(config.frontendUrl) || getConfiguredPublicUrl() || '';
 }
 
 function getShareUrl(req = null) {
@@ -224,9 +225,11 @@ module.exports = {
   getPublicUrl,
   getRequestProtocol,
   getApiPublicUrl,
+  getConfiguredApiPublicUrl,
   getOembedBaseUrl,
   attachmentFileUrl,
   getFrontendUrl,
+  getFrontendRedirectBase,
   getShareUrl,
   getPostShareUrl,
   getShareListenPort,

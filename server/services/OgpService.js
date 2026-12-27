@@ -5,11 +5,12 @@
  * and oEmbed responses for Discord, Twitter/X, Mastodon, Slack, and other platforms.
  */
 
-const { articlePreview } = require('../utils/postOptions');
 const { extractViewContent } = require('../utils/viewContent');
 const crypto = require('node:crypto');
+const { isIP } = require('node:net');
 const config = require('../config');
-const { attachmentFileUrl, normalizePublicUrl } = require('../utils/nyaitterAddress');
+const { attachmentFileUrl, getConfiguredApiPublicUrl } = require('../utils/nyaitterAddress');
+const { isPublicAddress } = require('../utils/publicAddress');
 
 const BOT_USER_AGENTS = [
 	'discordbot',
@@ -60,18 +61,32 @@ function escapeHtml(str) {
 		.replace(/'/g, '&#39;');
 }
 
+function parseHttpUrl(value) {
+	if (!/^https?:\/\/[^/]/i.test(value) || /[\\\x00-\x20\x7f]/.test(value)) return null;
+	try {
+		const url = new URL(value);
+		return url.hostname && !url.username && !url.password ? url : null;
+	} catch (_) {
+		return null;
+	}
+}
+
 function resolveMediaUrl(raw, publicUrl) {
 	if (!raw || typeof raw !== 'string') return null;
 	const trimmed = raw.trim();
-	if (!trimmed) return null;
-	if (/^https?:\/\//i.test(trimmed)) return trimmed;
-	if (trimmed.startsWith('data:image/')) return trimmed;
+	if (!trimmed || /[\\\x00-\x20\x7f]/.test(trimmed) || trimmed.startsWith('//')) return null;
+	if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+		const url = parseHttpUrl(trimmed);
+		if (!url) return null;
+		if (url.origin === parseHttpUrl(publicUrl)?.origin || url.origin === parseHttpUrl(getConfiguredApiPublicUrl())?.origin) {
+			return trimmed;
+		}
+		const host = url.hostname.replace(/^\[|\]$|\.$/g, '');
+		if (host === 'localhost' || host.endsWith('.localhost') || (isIP(host) && !isPublicAddress(host))) return null;
+		return trimmed;
+	}
 
 	const base = (publicUrl || '').replace(/\/+$/, '');
-	if (trimmed.startsWith('/user_files/') || trimmed.startsWith('user_files/')) {
-		const path = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-		return `${base}${path}`;
-	}
 	if (/^[a-zA-Z0-9_-]+$/.test(trimmed)) {
 		return `${base}/user_files/${encodeURIComponent(trimmed)}`;
 	}
@@ -84,11 +99,14 @@ function resolveAuthorAvatar(author, publicUrl) {
 	const base = (publicUrl || '').replace(/\/+$/, '');
 	const iconData = author.icon_data || author.iconData || author.avatar;
 	if (iconData && typeof iconData === 'string') {
-		const resolved = resolveMediaUrl(iconData, publicUrl);
+		const raw = iconData.trim();
+		const resolved = /^\/|^https?:\/\//i.test(raw) ? resolveMediaUrl(raw, publicUrl) : null;
 		if (resolved) return resolved;
 	}
 	if (author.id != null) {
-		return `${base}/server/api/users/${encodeURIComponent(String(author.id))}/icon`;
+		const apiBase = iconData ? getConfiguredApiPublicUrl() || base : base;
+		const endpoint = config.server.apiEndpoint === '/' ? '' : config.server.apiEndpoint;
+		return `${apiBase}${endpoint}/api/users/${encodeURIComponent(String(author.id))}/icon`;
 	}
 	return `${base}/logo.png`;
 }
@@ -151,9 +169,7 @@ function extractMediaAttachments(attachments, publicUrl) {
 		if (typeof att === 'string') {
 			rawUrl = att;
 		} else {
-			rawUrl = att.key
-				? attachmentFileUrl(att.key, normalizePublicUrl(config.server?.publicUrl) || publicUrl)
-				: null;
+			rawUrl = att.key ? attachmentFileUrl(att.key, getConfiguredApiPublicUrl() || publicUrl) : null;
 		}
 		const fullUrl = resolveMediaUrl(rawUrl, publicUrl);
 		if (!fullUrl) continue;
@@ -170,7 +186,7 @@ function extractMediaAttachments(attachments, publicUrl) {
 				contentType: (att && typeof att === 'object' && att.contentType) || 'audio/mpeg',
 				name: (att && typeof att === 'object' && (att.name)) || 'audio',
 			});
-		} else if (isImageAttachment(att) || (att && !att.type)) {
+		} else if (isImageAttachment(att) || (!att.type && !att.contentType)) {
 			images.push({
 				url: fullUrl,
 				contentType: (att && typeof att === 'object' && att.contentType) || 'image/jpeg',
@@ -197,6 +213,12 @@ function replaceOutsideGeneratedTags(text, pattern, replacer) {
 		if (match.startsWith('<')) return match;
 		return replacer(match, ...rest);
 	});
+}
+
+const ESCAPED_URL_CHARACTERS = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" };
+
+function isSafeEscapedLink(url) {
+	return Boolean(parseHttpUrl(url.replace(/&(amp|lt|gt|quot|#39);/g, (_, entity) => ESCAPED_URL_CHARACTERS[entity])));
 }
 
 /**
@@ -307,11 +329,13 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 	// 6. リンク・メンション・ハッシュタグ・カスタム絵文字
 	// Markdown リンク [ラベル](URL)
 	text = text.replace(/\[([^\]\r\n]+)\]\(((?:https?:\/\/)[^\s)<>"\x00]+)\)/gi, (_, label, url) => {
+		if (!isSafeEscapedLink(url)) return label;
 		return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color:#79529c;text-decoration:underline;">${label}</a>`;
 	});
 
 	// 自動URLリンク
-	text = text.replace(/(?<!href=")(https?:\/\/[a-zA-Z0-9\-._~:/?#[\]@!$&'()*+,;=]+)/g, (url) => {
+	text = replaceOutsideGeneratedTags(text, /https?:\/\/[a-zA-Z0-9\-._~:/?#[\]@!$&'()*+,;=]+/gi, (url) => {
+		if (!isSafeEscapedLink(url)) return url;
 		return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color:#79529c;text-decoration:underline;word-break:break-all;">${url}</a>`;
 	});
 
@@ -365,12 +389,42 @@ function getOembedDiscoveryUrl(baseUrl, targetUrl) {
 	return `${baseUrl.replace(/\/+$/, '')}/api/oembed?url=${encodeURIComponent(targetUrl)}`;
 }
 
+const graphemes = new Intl.Segmenter('ja', { granularity: 'grapheme' });
+
+function truncateText(value, limit, suffix = '...') {
+	const text = String(value ?? '').toWellFormed();
+	if (text.length <= limit) return text;
+	const segments = graphemes.segment(text)[Symbol.iterator]();
+	let cut = 0;
+	for (let count = 0; count <= limit; count++) {
+		const { value: segment, done } = segments.next();
+		if (done) return text;
+		if (count === limit - suffix.length) cut = segment.index;
+	}
+	return text.slice(0, cut) + suffix;
+}
+
+function isoDate(value) {
+	if (value == null || value === '') return null;
+	const date = new Date(value);
+	return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function postPublishedTime(post) {
+	return isoDate(post?.createdAt ?? post?.created_at);
+}
+
+function postPreviewText(post) {
+	const content = extractViewContent(post?.content || '');
+	return post?.isArticle ? (post.view_content ?? post.viewContent ?? content) : content;
+}
+
 function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUrl }) {
 	const authorName = author?.name || 'Unknown User';
 	const userDisplayId = formatUserDisplayId(author);
 	const title = userDisplayId ? `${authorName} (${userDisplayId}) on Nyaitter` : `${authorName} on Nyaitter`;
 
-	const cleanContent = post?.isArticle ? articlePreview(post) : extractViewContent(post?.content || '');
+	const cleanContent = postPreviewText(post);
 	// 対象年齢が付いた投稿は、OGP でも本文・添付を出さない。
 	const ageRestricted = Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
 	let description = cleanContent;
@@ -382,9 +436,7 @@ function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUr
 	if (!description) {
 		description = 'Nyaitterのポスト';
 	}
-	if (description.length > 300) {
-		description = description.slice(0, 297) + '...';
-	}
+	description = truncateText(description, 300);
 
 	const postUrl = `${publicUrl}/posts/${post?.id}`;
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
@@ -442,6 +494,8 @@ function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUr
 	}
 
 	const twitterImage = firstImage || avatarUrl || `${publicUrl}/logo.png`;
+	const publishedTime = postPublishedTime(post);
+	const authorUrl = author?.id == null ? null : `${publicUrl}/#profile/${encodeURIComponent(author.id)}`;
 
 	return `
     <title>${escapeHtml(title)}</title>
@@ -454,6 +508,8 @@ function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUr
     <meta property="og:title" content="${escapeHtml(title)}" />
     <meta property="og:description" content="${escapeHtml(description)}" />
     <meta property="og:url" content="${escapeHtml(postUrl)}" />
+    ${authorUrl ? `<meta property="article:author" content="${escapeHtml(authorUrl)}" />` : ''}
+    ${publishedTime ? `<meta property="article:published_time" content="${escapeHtml(publishedTime)}" />` : ''}
 ${imageTags}
 ${videoTags}${audioTags}
     <!-- Twitter / X -->
@@ -462,6 +518,7 @@ ${videoTags}${audioTags}
     <meta name="twitter:title" content="${escapeHtml(title)}" />
     <meta name="twitter:description" content="${escapeHtml(description)}" />
     <meta name="twitter:image" content="${escapeHtml(twitterImage)}" />
+    ${images[0]?.alt ? `<meta name="twitter:image:alt" content="${escapeHtml(images[0].alt)}" />` : ''}
 
     <!-- oEmbed -->
     <link rel="alternate" type="application/json+oembed" href="${escapeHtml(oEmbedUrl)}" title="${escapeHtml(title)}" />
@@ -472,7 +529,7 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	const authorName = author ? author.name : 'Nyaitter User';
 	const userDisplayId = formatUserDisplayId(author);
 	const fullAuthorTitle = userDisplayId ? `${authorName} (${userDisplayId})` : authorName;
-	const authorUrl = author ? `${publicUrl}/#profile/${author.id}` : publicUrl;
+	const authorUrl = author?.id == null ? publicUrl : `${publicUrl}/#profile/${encodeURIComponent(author.id)}`;
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
 
 	// マスク・対象年齢付きの投稿は、埋め込みでも本文・添付を出さない
@@ -485,9 +542,12 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	const firstImage = images[0]?.url || null;
 	const firstVideo = videos[0] || null;
 
-	const cleanContent = post?.isArticle ? articlePreview(post) : extractViewContent(post?.content || '');
+	const cleanContent = postPreviewText(post);
+	const publishedTime = postPublishedTime(post);
 	const decoratedHtml = renderDecoratedContentHtml(
-		suppressed ? '🔒 [この投稿はマスクされています]' : (post?.isArticle ? cleanContent : post?.content || ''),
+		suppressed ? '🔒 [この投稿はマスクされています]' : post?.isArticle
+			? truncateText(cleanContent, 300)
+			: truncateText(post?.content, 1000),
 		publicUrl,
 	);
 
@@ -499,7 +559,8 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 		author_name: fullAuthorTitle,
 		author_url: authorUrl,
 		author_icon_url: avatarUrl,
-		title: suppressed ? '🔒 [この投稿はマスクされています]' : (post?.articleTitle || cleanContent.slice(0, 100) || 'Nyaitter Post'),
+		title: suppressed ? '🔒 [この投稿はマスクされています]' : truncateText(post?.articleTitle || cleanContent || 'Nyaitter Post', 100),
+		...(publishedTime && { published_time: publishedTime }),
 	};
 
 	if (firstImage) {
@@ -533,7 +594,7 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
     <div style="font-size:15px;line-height:1.5;word-break:break-word;">${decoratedHtml}</div>
     ${mediaEmbedHtml}
     <div style="margin-top:12px;padding-top:8px;border-top:1px solid #f0f3f5;font-size:12px;color:#888;display:flex;justify-content:space-between;align-items:center;">
-        <span>Nyaitter</span>
+        ${publishedTime ? `<time datetime="${escapeHtml(publishedTime)}">${escapeHtml(publishedTime)}</time>` : '<span>Nyaitter</span>'}
         <a href="${escapeHtml(postUrl || publicUrl)}" target="_blank" rel="noopener noreferrer" style="color:#79529c;text-decoration:none;font-weight:600;">Nyaitterで表示</a>
     </div>
 </blockquote>`;
@@ -661,17 +722,24 @@ const STAGE_STATUS_LABELS = {
 };
 
 function truncateDescription(value, fallback, maxLength = 300) {
-	const text = String(value || '').trim();
-	if (!text) return fallback;
-	return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text;
+	return truncateText(String(value || '').trim() || fallback, maxLength);
 }
 
 function groupImageUrl(group, publicUrl) {
-	const raw = group?.header_image || group?.headerImage || group?.icon_data || group?.iconData;
-	return resolveMediaUrl(raw, publicUrl);
+	return resolveMediaUrl(group?.header_image || group?.headerImage, publicUrl)
+		|| resolveMediaUrl(group?.icon_data || group?.iconData, publicUrl);
 }
 
-function generateEntityOgpTags({ title, description, imageUrl, shareUrl, publicUrl, oembedBaseUrl = publicUrl }) {
+function stageImageUrl(stage, host, publicUrl) {
+	return resolveMediaUrl(stage?.header_image, publicUrl)
+		|| resolveMediaUrl(stage?.icon_data, publicUrl)
+		|| resolveAuthorAvatar(host, publicUrl);
+}
+
+function generateEntityOgpTags({
+	title, description, imageUrl, shareUrl, publicUrl, oembedBaseUrl = publicUrl,
+	type = 'website', username, card = 'summary_large_image',
+}) {
 	const image = imageUrl || `${publicUrl}/logo.png`;
 	const oEmbedUrl = getOembedDiscoveryUrl(oembedBaseUrl, shareUrl);
 	return `
@@ -680,7 +748,8 @@ function generateEntityOgpTags({ title, description, imageUrl, shareUrl, publicU
     <meta name="theme-color" content="#79529c" />
 
     <!-- Open Graph / Facebook / Discord -->
-    <meta property="og:type" content="website" />
+    <meta property="og:type" content="${escapeHtml(type)}" />
+    ${username ? `<meta property="profile:username" content="${escapeHtml(username)}" />` : ''}
     <meta property="og:site_name" content="Nyaitter" />
     <meta property="og:title" content="${escapeHtml(title)}" />
     <meta property="og:description" content="${escapeHtml(description)}" />
@@ -688,7 +757,7 @@ function generateEntityOgpTags({ title, description, imageUrl, shareUrl, publicU
     <meta property="og:image" content="${escapeHtml(image)}" />
 
     <!-- Twitter / X -->
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:card" content="${escapeHtml(card)}" />
     <meta name="twitter:site" content="@Nyaitter" />
     <meta name="twitter:title" content="${escapeHtml(title)}" />
     <meta name="twitter:description" content="${escapeHtml(description)}" />
@@ -717,22 +786,29 @@ function generateGroupOgpTags({ group, publicUrl, shareUrl, oembedBaseUrl }) {
 function generateStageOgpTags({ stage, host, publicUrl, shareUrl, oembedBaseUrl }) {
 	const name = stage?.name || 'ステージ';
 	const title = `${name} - Nyaitter ステージ`;
-	const description = truncateDescription(
-		stage?.description,
-		`${host?.name || 'ホスト'}が配信するNyaitterのステージ`,
-	);
+	const { meta, description } = stageDetails(stage, host);
 	const url = shareUrl || `${publicUrl}/stages/${encodeURIComponent(stage?.id ?? '')}`;
 	return generateEntityOgpTags({
 		title,
-		description,
-		imageUrl: resolveAuthorAvatar(host, publicUrl),
+		description: truncateText(`${meta} · ${description}`, 300),
+		imageUrl: stageImageUrl(stage, host, publicUrl),
 		shareUrl: url,
 		publicUrl,
 		oembedBaseUrl,
 	});
 }
 
-function generateEntityHtml({ ogpTags, heading, meta, description, imageUrl, targetUrl, accent = '#79529c' }) {
+function stageDetails(stage, host) {
+	const status = STAGE_STATUS_LABELS[stage?.status] || 'ステージ';
+	return {
+		meta: host?.name ? `${status} · ${host.name}` : status,
+		description: truncateDescription(stage?.description, 'Nyaitterのステージ', 1000),
+	};
+}
+
+function generateEntityHtml({
+	ogpTags, heading, meta, description, imageUrl, targetUrl, linkLabel = 'Nyaitterで開く', accent = '#79529c',
+}) {
 	return `<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -761,7 +837,7 @@ function generateEntityHtml({ ogpTags, heading, meta, description, imageUrl, tar
             <p class="description">${escapeHtml(description)}</p>
             <div class="footer">
                 <span>Nyaitter</span>
-                <a href="${escapeHtml(targetUrl)}">Nyaitterで開く</a>
+                <a href="${escapeHtml(targetUrl)}">${escapeHtml(linkLabel)}</a>
             </div>
         </div>
     </div>
@@ -787,20 +863,18 @@ function generateStageHtml({ stage, host, publicUrl, frontendUrl = null, shareUr
 	const name = stage?.name || 'ステージ';
 	const url = (shareUrl || `${publicUrl}/stages/${encodeURIComponent(stage?.id ?? '')}`).replace(/\/+$/, '');
 	const targetUrl = `${String(frontendUrl || publicUrl).replace(/\/+$/, '')}/#stage/${encodeURIComponent(stage?.id ?? '')}`;
-	const hostName = host?.name || 'ホスト';
 	return generateEntityHtml({
 		ogpTags: generateStageOgpTags({ stage, host, publicUrl, shareUrl: url, oembedBaseUrl }),
 		heading: name,
-		meta: STAGE_STATUS_LABELS[stage?.status] || 'ステージ',
-		description: truncateDescription(stage?.description, `${hostName}が配信するNyaitterのステージ`, 1000),
-		imageUrl: resolveAuthorAvatar(host, publicUrl),
+		...stageDetails(stage, host),
+		imageUrl: stageImageUrl(stage, host, publicUrl),
 		targetUrl,
 	});
 }
 
-function generateUserOgpTags({ user, publicUrl, shareUrl }) {
+function generateUserOgpTags({ user, publicUrl, shareUrl, oembedBaseUrl }) {
 	const name = user?.name || 'ユーザー';
-	const title = `${name} - Nyaitter`;
+	const title = user?.handle_id ? `${name} (@${user.handle_id}) - Nyaitter` : `${name} - Nyaitter`;
 	const description = truncateDescription(user?.me || user?.bio, 'Nyaitterのユーザー');
 	const url = shareUrl || `${publicUrl}/users/${encodeURIComponent(user?.handle_id || user?.id || '')}`;
 	return generateEntityOgpTags({
@@ -809,20 +883,52 @@ function generateUserOgpTags({ user, publicUrl, shareUrl }) {
 		imageUrl: resolveAuthorAvatar(user, publicUrl),
 		shareUrl: url,
 		publicUrl,
+		oembedBaseUrl,
+		type: 'profile',
+		username: user?.handle_id,
+		card: 'summary',
 	});
 }
 
-function generateUserHtml({ user, publicUrl, frontendUrl = null, shareUrl = null }) {
+function generateUserHtml({ user, publicUrl, frontendUrl = null, shareUrl = null, oembedBaseUrl }) {
 	const name = user?.name || 'ユーザー';
 	const url = (shareUrl || `${publicUrl}/users/${encodeURIComponent(user?.handle_id || user?.id || '')}`).replace(/\/+$/, '');
 	const targetUrl = `${String(frontendUrl || publicUrl).replace(/\/+$/, '')}/#profile/${encodeURIComponent(user?.id ?? '')}`;
 	return generateEntityHtml({
-		ogpTags: generateUserOgpTags({ user, publicUrl, shareUrl: url }),
+		ogpTags: generateUserOgpTags({ user, publicUrl, shareUrl: url, oembedBaseUrl }),
 		heading: name,
 		meta: formatUserDisplayId(user),
 		description: truncateDescription(user?.me || user?.bio, 'Nyaitterのユーザー', 1000),
 		imageUrl: resolveAuthorAvatar(user, publicUrl),
 		targetUrl,
+	});
+}
+
+function listDetails(list, owner, publicUrl) {
+	const name = list.name;
+	const handle = owner.handle_id ? ` (@${owner.handle_id})` : '';
+	return {
+		heading: name,
+		meta: '公開リスト',
+		description: truncateDescription(`${owner.name}${handle}の公開リスト`, 'Nyaitterの公開リスト'),
+		imageUrl: resolveAuthorAvatar(owner, publicUrl),
+	};
+}
+
+function generateListHtml({ list, owner, publicUrl, frontendUrl = publicUrl, shareUrl, oembedBaseUrl }) {
+	const details = listDetails(list, owner, publicUrl);
+	return generateEntityHtml({
+		ogpTags: generateEntityOgpTags({
+			...details,
+			title: `${details.heading} - Nyaitter リスト`,
+			shareUrl,
+			publicUrl,
+			oembedBaseUrl,
+			card: 'summary',
+		}),
+		...details,
+		targetUrl: `${frontendUrl}/#profile/${encodeURIComponent(owner.id)}`,
+		linkLabel: 'プロフィールを開く',
 	});
 }
 
@@ -845,6 +951,7 @@ function generateEntityOembed({ title, meta, description, imageUrl, targetUrl, p
 		provider_url: publicUrl,
 		title,
 		html,
+		...(imageUrl && { thumbnail_url: imageUrl }),
 		width: 540,
 		height: imageUrl ? 300 : 200,
 	};
@@ -864,15 +971,43 @@ function generateGroupOembedJson({ group, publicUrl, groupUrl }) {
 
 function generateStageOembedJson({ stage, host, publicUrl, stageUrl }) {
 	const name = stage?.name || 'ステージ';
-	const hostName = host?.name || 'ホスト';
-	return generateEntityOembed({
-		title: name,
-		meta: `ステージ・${STAGE_STATUS_LABELS[stage?.status] || '公開'}`,
-		description: truncateDescription(stage?.description, `${hostName}が配信するNyaitterのステージ`, 1000),
-		imageUrl: resolveAuthorAvatar(host, publicUrl),
-		targetUrl: stageUrl,
-		publicUrl,
-	});
+	return {
+		...generateEntityOembed({
+			title: name,
+			...stageDetails(stage, host),
+			imageUrl: stageImageUrl(stage, host, publicUrl),
+			targetUrl: stageUrl,
+			publicUrl,
+		}),
+		...(host?.id != null && {
+			author_name: host.name,
+			author_url: `${publicUrl}/#profile/${encodeURIComponent(host.id)}`,
+		}),
+	};
+}
+
+function generateUserOembedJson({ user, publicUrl, userUrl }) {
+	return {
+		...generateEntityOembed({
+			title: user.name || 'ユーザー',
+			meta: formatUserDisplayId(user),
+			description: truncateDescription(user.me || user.bio, 'Nyaitterのユーザー', 1000),
+			imageUrl: resolveAuthorAvatar(user, publicUrl),
+			targetUrl: userUrl,
+			publicUrl,
+		}),
+		author_name: user.name || 'ユーザー',
+		author_url: userUrl,
+	};
+}
+
+function generateListOembedJson({ list, owner, publicUrl, listUrl }) {
+	const details = listDetails(list, owner, publicUrl);
+	return {
+		...generateEntityOembed({ ...details, title: details.heading, targetUrl: listUrl, publicUrl }),
+		author_name: owner.name,
+		author_url: `${publicUrl}/#profile/${encodeURIComponent(owner.id)}`,
+	};
 }
 
 module.exports = {
@@ -888,6 +1023,9 @@ module.exports = {
 	generateStageOembedJson,
 	generateUserOgpTags,
 	generateUserHtml,
+	generateUserOembedJson,
+	generateListHtml,
+	generateListOembedJson,
 	renderDecoratedContentHtml,
 	resolveAuthorAvatar,
 	resolveMediaUrl,

@@ -3,8 +3,16 @@
 const { stagePayload } = require('./CallService');
 const { normalizeGroupId } = require('./GroupService');
 const { normalizeSpaceId } = require('./SpaceService');
+const { validCollectionId } = require('../routes/collectionRoutes');
+const { isIndexableUser } = require('../utils/seoVisibility');
+const { hasRestrictedVisibility } = require('../utils/postOptions');
+const { canViewPostWithContext, getPostAuthorId, getPostGroupId } = require('../utils/postVisibility');
 
 const PUBLIC_GROUP_VISIBILITIES = new Set(['open', 'open_invite']);
+
+function isPublicShareUser(user) {
+  return isIndexableUser(user) && user.account_operation !== 'deleting';
+}
 
 function isPublicGroup(group) {
   return Boolean(group) && PUBLIC_GROUP_VISIBILITIES.has(String(group.visibility || '').toLowerCase());
@@ -24,10 +32,50 @@ async function getPublicGroup(db, id) {
 async function getPublicStage(db, id) {
   const spaceId = normalizeSpaceId(id);
   if (!spaceId) return null;
-  const stage = stagePayload(await db.getSpaceById(spaceId));
-  if (!isPublicStage(stage)) return null;
-  const host = await db.getUserById(stage.owner_id);
-  return { stage, host };
+  const space = await db.getSpaceById(spaceId);
+  if (!isPublicStage(space) || (space.group_id ?? space.groupId)) return null;
+  const stage = stagePayload(space);
+  if (!stage) return null;
+  const host = stage.owner_id == null ? null : await db.getUserById(stage.owner_id, { fresh: true });
+  if (!stage.guest_host && (!host || host.freeze || host.shadow || host.account_operation === 'deleting')) return null;
+  return {
+    stage: { ...stage, header_image: space.header_image ?? space.headerImage, icon_data: space.icon_data ?? space.iconData },
+    host: isPublicShareUser(host) ? host : null,
+  };
+}
+
+async function getPublicPostEmbed(db, id) {
+  const post = await db.getPostById(id, { fresh: true });
+  const authorId = getPostAuthorId(post);
+  if (!authorId || post.lock || getPostGroupId(post) || hasRestrictedVisibility(post)
+    || (post.scheduledAt ?? post.scheduled_at)) return null;
+  const author = await db.getUserById(authorId, { fresh: true });
+  if (!isPublicShareUser(author) || !canViewPostWithContext(post, {
+    viewerId: null,
+    authorsById: new Map([[authorId, author]]),
+  })) return null;
+  return { post, author };
+}
+
+function findShareUser(db, { id, byHandle }, options) {
+  if (!byHandle && /^\d+$/.test(id)) {
+    const userId = Number(id);
+    return Number.isSafeInteger(userId) ? db.getUserById(userId, options) : null;
+  }
+  return db.getUserByHandleId(id.replace(/^@/, ''), options);
+}
+
+async function getPublicUserEmbed(db, target) {
+  const user = await findShareUser(db, target, { fresh: true });
+  return isPublicShareUser(user) ? user : null;
+}
+
+async function getPublicList(db, id) {
+  if (!validCollectionId(id)) return null;
+  const [list] = await db.queryCollection('getList', id, null);
+  if (!list || list.is_private) return null;
+  const owner = await db.getUserById(list.owner_id, { fresh: true });
+  return isPublicShareUser(owner) ? { list, owner } : null;
 }
 
 function decodeId(value) {
@@ -36,6 +84,30 @@ function decodeId(value) {
   } catch (_) {
     return '';
   }
+}
+
+const ENTITY_PATH = /\/(groups?|stages?|spaces?|users?|lists?)\/([^/]+)\/?$/i;
+
+function parseEntityPath(path, { suffix = false } = {}) {
+  const entity = ENTITY_PATH.exec(path);
+  if (entity && (suffix || entity.index === 0)) {
+    const resource = entity[1].toLowerCase();
+    const kind = resource.startsWith('s') ? 'stage' : resource.replace(/s$/, '');
+    const id = decodeId(entity[2]);
+    return id ? { kind, id } : null;
+  }
+  const handle = /^\/@([^/]+)\/?$/.exec(path);
+  const id = handle && decodeId(handle[1]);
+  return id ? { kind: 'user', id, byHandle: true } : null;
+}
+
+function parseSharePath(path, queryPost) {
+  const sharePath = path.replace(/^\/(?:page|share)(?=\/)/i, '');
+  const postMatch = /^(?:\/@[^/]+)?\/posts?\/(\d+)\/?$/i.exec(sharePath);
+  const rawId = postMatch?.[1] ?? (path === '/' ? queryPost : null);
+  const id = typeof rawId === 'string' && /^\d+$/.test(rawId) ? Number(rawId) : 0;
+  if (Number.isSafeInteger(id) && id > 0) return { kind: 'post', id };
+  return parseEntityPath(sharePath);
 }
 
 /**
@@ -71,4 +143,10 @@ module.exports = {
   getPublicGroup,
   getPublicStage,
   parseEmbedTarget,
+  parseEntityPath,
+  parseSharePath,
+  getPublicPostEmbed,
+  findShareUser,
+  getPublicUserEmbed,
+  getPublicList,
 };

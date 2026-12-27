@@ -199,6 +199,7 @@ test('読めないノートの削除は存在しないノートと区別でき�
   const note = await db.createNote({
     postId: post.id, userId: author.id, content: 'limited note 87', status: 'limited',
   });
+  db.getNoteSelectionKeys = async () => ({});
   const base = await startApp(t, db, (app) => {
     app.use(require('./notes'));
   });

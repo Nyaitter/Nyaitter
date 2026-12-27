@@ -139,3 +139,79 @@ test('oEmbed の発見先だけを API に向け、共有 URL と画像はその
 		assert.ok(html.includes(`property="og:image" content="${image}"`));
 	}
 });
+
+test('共有プレビューは日本語、結合文字、絵文字を文字の途中で切らない', () => {
+	const { generateOembedJson, generateUserHtml, generateListHtml } = require('./OgpService');
+	const publicUrl = 'https://client.example.test';
+	const grapheme = 'か\u3099👩‍👩‍👧‍👦';
+	const prefix = '雪'.repeat(295) + grapheme;
+	const description = prefix + '続'.repeat(10);
+	const expected = prefix + '...';
+	const tags = generatePostOgpTags({ post: { id: 7, content: description }, publicUrl });
+	assert.ok(tags.includes('property="og:description" content="' + expected + '"'));
+	assert.ok(tags.includes('name="twitter:description" content="' + expected + '"'));
+
+	const user = { id: 42, name: '雪', bio: description, handle_id: 'snow' };
+	const userHtml = generateUserHtml({ user, publicUrl });
+	assert.ok(userHtml.includes('property="og:description" content="' + expected + '"'));
+	assert.match(userHtml, /property="og:type" content="profile"/);
+	assert.match(userHtml, /property="profile:username" content="snow"/);
+	assert.match(userHtml, /name="twitter:title" content="雪 \(@snow\)/);
+
+	const stageHtml = generateStageHtml({ stage: { id: 'live', description }, publicUrl });
+	assert.ok(stageHtml.includes('property="og:description" content="ステージ · ' + '雪'.repeat(290) + '..."'));
+	const listHtml = generateListHtml({
+		list: { id: 'list', name: '雪国' }, owner: { ...user, name: description },
+		shareUrl: 'https://share.example.test/share/lists/list', publicUrl,
+	});
+	assert.ok(listHtml.includes('name="twitter:description" content="' + expected + '"'));
+
+	const shortPrefix = '雪'.repeat(96) + '🏳️‍🌈';
+	const embed = generateOembedJson({ post: { id: 7, content: shortPrefix + '続'.repeat(5) }, publicUrl });
+	assert.equal(embed.title, shortPrefix + '...');
+});
+
+test('共有ページと oEmbed は安全でないメディア URL を出力しない', () => {
+	const { generateOembedJson, generateUserHtml } = require('./OgpService');
+	const publicUrl = 'https://client.example.test';
+	const badUrls = [
+		'javascript:alert(1)', 'data:image/svg+xml,<svg onload=alert(1)>',
+		'//invalid.example/path', '/\\invalid.example/path',
+		'https://username:password@invalid.example/image.png', 'https://exa\nmple.test/secret.png',
+		'http://0x7f000001/image.png', 'http://[::1]/image.png', 'http://internal.localhost/image.png',
+	];
+	const safeImage = 'https://media.example.test/image.png?a=1&b=2';
+	const post = { id: 7, attachments: [...badUrls, safeImage] };
+	const author = { id: 8, icon_data: badUrls[1] };
+	const tags = generatePostHtml({ post, author, publicUrl });
+	const data = generateOembedJson({ post, author, publicUrl });
+	assert.equal(data.thumbnail_url, safeImage);
+	assert.match(tags, /property="og:image" content="https:\/\/media\.example\.test\/image\.png\?a=1&amp;b=2"/);
+	for (const value of badUrls) {
+		assert.ok(!tags.includes(value));
+		assert.ok(!data.html.includes(value));
+		const profile = generateUserHtml({ user: { ...author, icon_data: value }, publicUrl });
+		assert.ok(!profile.includes(value));
+	}
+	const text = renderDecoratedContentHtml(
+		'[unsafe](https://username:password@invalid.example/) [safe](https://media.example.test/?value=https://another.example/)',
+		publicUrl,
+	);
+	assert.doesNotMatch(text, /href="[^"]*username/);
+	assert.equal((text.match(/<a /g) || []).length, 1);
+});
+
+test('投稿の公開日時は Open Graph と oEmbed に同じ ISO 形式で出る', () => {
+	const { generateOembedJson } = require('./OgpService');
+	const publicUrl = 'https://client.example.test';
+	const created_at = '2026-12-02T12:04:05.000+09:00';
+	const post = { id: 7, created_at };
+	const author = { id: 8, name: '雪' };
+	const html = generatePostHtml({ post, author, publicUrl });
+	assert.match(html, /property="article:published_time" content="2026-12-02T03:04:05.000Z"/);
+	assert.match(html, /property="article:author" content="https:\/\/client\.example\.test\/#profile\/8"/);
+	assert.equal(generateOembedJson({ post, author, publicUrl }).published_time, '2026-12-02T03:04:05.000Z');
+	const undated = { ...post, created_at: 'invalid' };
+	assert.doesNotMatch(generatePostOgpTags({ post: undated, publicUrl }), /article:published_time/);
+	assert.equal(generateOembedJson({ post: undated, publicUrl }).published_time, undefined);
+});

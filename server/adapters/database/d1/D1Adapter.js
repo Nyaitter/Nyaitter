@@ -1266,8 +1266,9 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizeUser(await this._read(`/users/scid/${encodeURIComponent(String(scid))}`));
 	}
 
-	async getUserByHandleId(handleId) {
-		return normalizeUser(await this._read(`/users/handle/${encodeURIComponent(String(handleId))}`));
+	async getUserByHandleId(handleId, { fresh = false } = {}) {
+		const path = `/users/handle/${encodeURIComponent(String(handleId))}`;
+		return normalizeUser(fresh ? await this._request(path, { retry: true }) : await this._read(path));
 	}
 
 	async getUserById(id, { fresh = false } = {}) {
@@ -2484,9 +2485,10 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizePost(post);
 	}
 
-	async getPostById(id) {
+	async getPostById(id, { fresh = false } = {}) {
 		const postId = requireId(id, 'postId', 1);
-		const post = await this._read(`/posts/${postId}`);
+		const path = `/posts/${postId}`;
+		const post = fresh ? await this._request(path, { retry: true }) : await this._read(path);
 		return normalizePost(post);
 	}
 

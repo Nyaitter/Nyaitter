@@ -26,7 +26,7 @@ const {
 	validateAttachmentReferences,
 } = require('../utils/attachments');
 const { resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
-const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getFrontendRedirectBase, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
@@ -64,7 +64,8 @@ const {
 } = require('../services/ImpressionService');
 const path = require('path');
 const fs = require('fs');
-const { isCrawler, generatePostOgpTags, generatePostHtml } = require('../services/OgpService');
+const { isCrawler, generatePostHtml } = require('../services/OgpService');
+const { getPublicPostEmbed } = require('../services/EmbedService');
 const { decodePostCursor, encodePostCursor } = require('../utils/postCursor');
 const RefreshAheadCache = require('../utils/RefreshAheadCache');
 const { isHashtagQuery } = require('../utils/hashtagSearch');
@@ -2008,14 +2009,6 @@ router.get({
 	}
 
 	try {
-		const post = await db.getPostById(postId);
-		if (!post) {
-			return res.status(404).json({ error: 'Post not found' });
-		}
-		// 予約投稿は連携アプリからは著者本人として扱わない。
-		if ((post.scheduledAt ?? post.scheduled_at) && req.user?.tokenType === 'app') {
-			return res.status(404).json({ error: 'Post not found' });
-		}
 		const userAgent = req.headers['user-agent'] || '';
 		const apiPrefix = config.server.apiEndpoint || '/server';
 		const isApiRequest =
@@ -2026,30 +2019,34 @@ router.get({
 			Boolean(req.headers['x-api-key']) ||
 			(req.headers.accept && req.headers.accept.includes('application/json'));
 
-		if (!isApiRequest && isShareRequest(req)) {
-			if (isCrawler(userAgent)) {
-				// Serve OGP HTML for crawlers / embed bots
-				// クローラー向けでも公開範囲は通常表示と同じにし、見られない投稿は秘匿する。
-				if (!(await canViewPost(db, post, null))) {
-					return res.status(404).json({ error: 'Post not found' });
-				}
-				const author = await db.getUserById(post.userId ?? post.user_id);
-				const publicUrl = getPublicUrl(req);
-				const frontendUrl = getFrontendUrl(req);
-				const html = generatePostHtml({
-					post, author, publicUrl, frontendUrl,
-					oembedBaseUrl: getOembedBaseUrl(req),
-				});
-				res.setHeader('Content-Type', 'text/html; charset=utf-8');
-				return res.send(html);
-			} else if (req.accepts(['html', 'json']) === 'html') {
-				// Human visitor in web browser: HTTP 302 redirect directly to SPA post hash
-				// クローラー向けと同じく、見られない投稿は秘匿する。
-				if (!(await canViewPost(db, post, currentUserId, null, null, req.user?.visibilityUser || null))) {
-					return res.status(404).json({ error: 'Post not found' });
-				}
-				return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
+		const shareRequest = !isApiRequest && isShareRequest(req);
+		if (shareRequest && isCrawler(userAgent)) {
+			res.set('Cache-Control', 'private, no-store').vary('User-Agent').vary('Accept');
+			const result = await getPublicPostEmbed(db, postId);
+			if (!result) return res.status(404).json({ error: 'Post not found' });
+			const html = generatePostHtml({
+				...result,
+				publicUrl: getPublicUrl(),
+				frontendUrl: getFrontendUrl(),
+				oembedBaseUrl: getOembedBaseUrl(),
+			});
+			return res.type('html').send(html);
+		}
+
+		const post = await db.getPostById(postId);
+		if (!post) {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+		// 予約投稿は連携アプリからは著者本人として扱わない。
+		if ((post.scheduledAt ?? post.scheduled_at) && req.user?.tokenType === 'app') {
+			return res.status(404).json({ error: 'Post not found' });
+		}
+
+		if (shareRequest && req.accepts(['html', 'json']) === 'html') {
+			if (!(await canViewPost(db, post, currentUserId, null, null, knownViewer))) {
+				return res.status(404).json({ error: 'Post not found' });
 			}
+			return res.redirect(302, `${getFrontendRedirectBase()}/#post/${post.id}`);
 		}
 
 		const serializedPost = await serializePost(

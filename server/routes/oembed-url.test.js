@@ -47,6 +47,12 @@ test('認証情報を含むURLは受け付けない', async () => {
   assert.equal(status, 400);
 });
 
+test('URLとして解釈できない入力は400を返す', async () => {
+  const { status, data } = await fetchOembed('not a URL');
+  assert.equal(status, 400);
+  assert.deepEqual(data, { error: 'Invalid url' });
+});
+
 test('別ホストのURLでも埋め込みのリンクはこのインスタンスの投稿URLになる', async () => {
   const { status, data } = await fetchOembed(`https://evil.example/posts/${postId}`);
   assert.equal(status, 200);

@@ -63,8 +63,9 @@ test('OAuth設定の有無を正しく判定し、連携専用では新規登録
   );
 });
 
-test('実績バッジは公開表示に自動装着されず、障害で剥奪せず、解除・再確認で更新する', async () => {
+test('実績バッジは公開表示に自動装着されず、障害で剥奪せず、解除・再確認で更新する', async t => {
   let now = Date.UTC(2026, 11, 10);
+  t.mock.timers.enable({ apis: ['Date'], now });
   let verified = true;
   let outage = false;
   let calls = 0;
@@ -92,6 +93,7 @@ test('実績バッジは公開表示に自動装着されず、障害で剥奪�
   other.settings.display_badges = ['role:contributor'];
   assert.deepEqual(badgeFields(other, []).badges, []);
   now += 13 * 60 * 60_000;
+  t.mock.timers.setTime(now);
   outage = true;
   const stale = await service.getStatus(db, user.id, { refresh: true, manual: true });
   assert.equal(stale.stale, true);
@@ -100,6 +102,7 @@ test('実績バッジは公開表示に自動装着されず、障害で剥奪�
   await attachContributorBadges(db, [user], config, now);
   assert.equal(badgeFields(user, []).badges.length, 1);
   now += 11 * 60_000;
+  t.mock.timers.setTime(now);
   outage = false;
   verified = false;
   await service.checkNext(db);
@@ -107,6 +110,7 @@ test('実績バッジは公開表示に自動装着されず、障害で剥奪�
   assert.equal(current.eligible, false);
   assert.equal(current.stale, false);
   now += 13 * 60 * 60_000;
+  t.mock.timers.setTime(now);
   verified = true;
   await service.checkNext(db);
   await db.unlinkAuthProvider(user.id, 'github', '41');
