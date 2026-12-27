@@ -5,13 +5,16 @@ const { normalizeGroupId } = require('./GroupService');
 const { normalizeSpaceId } = require('./SpaceService');
 const { validCollectionId } = require('../routes/collectionRoutes');
 const { isIndexableUser } = require('../utils/seoVisibility');
-const { hasRestrictedVisibility } = require('../utils/postOptions');
 const { canViewPostWithContext, getPostAuthorId, getPostGroupId } = require('../utils/postVisibility');
 
 const PUBLIC_GROUP_VISIBILITIES = new Set(['open', 'open_invite']);
 
+function isShareableUser(user) {
+  return Boolean(user && !user.freeze && !user.shadow && user.account_operation !== 'deleting');
+}
+
 function isPublicShareUser(user) {
-  return isIndexableUser(user) && user.account_operation !== 'deleting';
+  return isShareableUser(user) && isIndexableUser(user);
 }
 
 function isPublicGroup(group) {
@@ -37,24 +40,38 @@ async function getPublicStage(db, id) {
   const stage = stagePayload(space);
   if (!stage) return null;
   const host = stage.owner_id == null ? null : await db.getUserById(stage.owner_id, { fresh: true });
-  if (!stage.guest_host && (!host || host.freeze || host.shadow || host.account_operation === 'deleting')) return null;
   return {
     stage: { ...stage, header_image: space.header_image ?? space.headerImage, icon_data: space.icon_data ?? space.iconData },
     host: isPublicShareUser(host) ? host : null,
   };
 }
 
-async function getPublicPostEmbed(db, id) {
-  const post = await db.getPostById(id, { fresh: true });
+async function getPostPreviewCandidate(db, id) {
+  const post = await (db.getPostForEmbed ? db.getPostForEmbed(id) : db.getPostById(id, { fresh: true }));
   const authorId = getPostAuthorId(post);
-  if (!authorId || post.lock || getPostGroupId(post) || hasRestrictedVisibility(post)
+  if (authorId == null || post.lock || getPostGroupId(post) || (post.visibility ?? 'public') !== 'public'
     || (post.scheduledAt ?? post.scheduled_at)) return null;
-  const author = await db.getUserById(authorId, { fresh: true });
-  if (!isPublicShareUser(author) || !canViewPostWithContext(post, {
+  const author = db.getPostForEmbed ? post.author : await db.getUserById(authorId, { fresh: true });
+  return isPublicShareUser(author) ? { post, author, authorId } : null;
+}
+
+async function getPublicPostEmbed(db, id) {
+  const result = await getPostPreviewCandidate(db, id);
+  if (!result) return null;
+  const { post, author, authorId } = result;
+  const context = {
     viewerId: null,
     authorsById: new Map([[authorId, author]]),
-  })) return null;
-  return { post, author };
+    visibilityTargets: new Map([[Number(post.id), post]]),
+  };
+  for (const targetId of new Set(post.visibilityTargets ?? [])) {
+    if (context.visibilityTargets.has(targetId)) continue;
+    const target = await getPostPreviewCandidate(db, targetId);
+    if (!target) return null;
+    context.authorsById.set(target.authorId, target.author);
+    context.visibilityTargets.set(targetId, target.post);
+  }
+  return canViewPostWithContext(post, context) ? { post, author } : null;
 }
 
 function findShareUser(db, { id, byHandle }, options) {
@@ -140,6 +157,7 @@ module.exports = {
   PUBLIC_GROUP_VISIBILITIES,
   isPublicGroup,
   isPublicStage,
+  isShareableUser,
   getPublicGroup,
   getPublicStage,
   parseEmbedTarget,

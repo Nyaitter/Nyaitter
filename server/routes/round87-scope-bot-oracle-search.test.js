@@ -193,13 +193,15 @@ test('他人の通知は存在しない通知と区別できない', async (t) =
 
 test('読めないノートの削除は存在しないノートと区別できない', async (t) => {
   const db = new InMemoryAdapter();
+  let nextUserId = 1;
+  db._allocateUserId = () => nextUserId++;
   const author = await db.createUser({ name: 'note-author87' });
   const other = await db.createUser({ name: 'note-other87' });
   const post = await db.createPost({ userId: author.id, content: 'note target 87' });
   const note = await db.createNote({
     postId: post.id, userId: author.id, content: 'limited note 87', status: 'limited',
   });
-  db.getNoteSelectionKeys = async () => ({});
+  db.noteSelectionKeys = new Map([[other.id, 'unselected-viewer']]);
   const base = await startApp(t, db, (app) => {
     app.use(require('./notes'));
   });

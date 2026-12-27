@@ -6,6 +6,8 @@ const InMemoryAdapter = require('./InMemoryAdapter');
 
 async function setupPost() {
 	const db = new InMemoryAdapter();
+	let nextUserId = 1;
+	db._allocateUserId = () => nextUserId++;
 	const author = await db.createUser({ name: 'author' });
 	const viewer = await db.createUser({ name: 'viewer' });
 	const post = await db.createPost({ userId: author.id, content: 'hello' });

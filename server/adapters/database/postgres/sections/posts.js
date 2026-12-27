@@ -205,6 +205,10 @@ const methods = {
 		cache.set(normalizedPostId, { ...cached, [key]: [...users] });
 	},
 
+	getPostForEmbed(id) {
+		return this.getPostById(id, { fresh: true });
+	},
+
 	async getPostById(id, { fresh = false } = {}) {
 		if (id == null) return null;
 		const postId = Number(id);
@@ -216,6 +220,7 @@ const methods = {
 
 		const { rows } = await this.pool.query(
 			`SELECT ${postRowColumns('p')}, u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.reward_badges AS author_reward_badges, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow
+			 ${fresh ? ', u.freeze AS author_freeze, u.account_operation AS author_account_operation' : ''}
 			 FROM posts p
 			 LEFT JOIN users u ON u.id = p.user_id
 			 WHERE p.id = $1`,
@@ -223,6 +228,10 @@ const methods = {
 		);
 		await this._applyPostBodyArchive(rows);
 		const post = normalizePostRow(rows[0] || null);
+		if (fresh && post?.author) {
+			post.author.freeze = rows[0].author_freeze;
+			post.author.account_operation = rows[0].author_account_operation;
+		}
 		if (post) {
 			cache?.set(postId, post);
 		}

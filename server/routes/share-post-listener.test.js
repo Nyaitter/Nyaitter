@@ -28,6 +28,8 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
   t.after(() => Object.assign(config, saved));
 
   const db = new InMemoryAdapter();
+  let nextUserId = 1;
+  db._allocateUserId = () => nextUserId++;
   const author = await db.createUser({ name: 'Alice' });
   const post = await db.createPost({ userId: author.id, content: 'public fixture' });
   const locked = await db.createUser({ name: 'Lock', settings: { lock: true } });

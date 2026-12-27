@@ -7,6 +7,8 @@ const { test } = require('node:test');
 const express = require('express');
 const config = require('../config');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
+const { getPublicPostEmbed } = require('../services/EmbedService');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const oembed = require('./oembed');
 const posts = require('./posts');
@@ -102,6 +104,13 @@ test('oEmbed returns rich, escaped public previews for all share types', async t
   ]) {
     assert.equal((await embed(path)).status, 200, path);
   }
+  for (const path of [
+    '/posts/' + post.id + '#profile/' + author.id,
+    '/posts/' + post.id + '/users/snow',
+    '/@snow?post=' + post.id,
+  ]) {
+    assert.equal((await (await embed(path)).json()).title, mark, path);
+  }
 });
 
 test('oEmbed rechecks privacy and deletion after successful reads', async t => {
@@ -125,9 +134,14 @@ test('oEmbed rechecks privacy and deletion after successful reads', async t => {
   await db.updateUserProfile(author.id, { settings: { lock: true } });
   for (const path of [postPath, userPath, listPath]) await status(path, 404);
   await db.updateUserProfile(author.id, { settings: { lock: false }, shadow: true });
-  for (const path of [postPath, userPath, stagePath, listPath]) await status(path, 404);
+  for (const path of [postPath, userPath, listPath]) await status(path, 404);
+  const stage = await (await embed(stagePath)).json();
+  assert.equal(stage.title, 'Stage ' + mark);
+  assert.equal(stage.author_url, undefined);
+  assert.equal(stage.thumbnail_url, undefined);
   await db.updateUserProfile(author.id, { shadow: false, freeze: true });
-  for (const path of [postPath, userPath, stagePath, listPath]) await status(path, 404);
+  for (const path of [postPath, userPath, listPath]) await status(path, 404);
+  await status(stagePath, 200);
   await db.updateUserProfile(author.id, { freeze: false });
 
   for (const fields of [
@@ -160,6 +174,40 @@ test('oEmbed rechecks privacy and deletion after successful reads', async t => {
   for (const path of [postPath, stagePath, listPath, '/@missing', '/posts/9007199254740992', '/lists/not-a-uuid']) {
     await status(path, 404);
   }
+});
+
+test('post previews check the current visibility of referenced posts', async t => {
+  const { embed, post, db, author } = await fixture(t);
+  const parent = await db.createPost({ userId: author.id, content: 'Referenced post' });
+  post.visibilityTargets = [parent.id];
+  const path = '/posts/' + post.id;
+  assert.equal((await embed(path)).status, 200);
+  parent.visibility = 'followers';
+  assert.equal((await embed(path)).status, 404);
+  parent.visibility = 'public';
+  assert.equal((await embed(path)).status, 200);
+  await db.deletePost(parent.id, author.id);
+  assert.equal((await embed(path)).status, 404);
+});
+
+test('PostgreSQL checks post and author visibility in one fresh read', async () => {
+  const db = new PostgresAdapter();
+  const row = { id: 7, user_id: 42, author_id: 42, author_name: '雪', author_settings: {} };
+  let reads = 0;
+  db.pool = {
+    async query(sql, params) {
+      reads++;
+      assert.match(sql, /LEFT JOIN users u ON u.id = p.user_id/);
+      assert.match(sql, /u.freeze AS author_freeze, u.account_operation AS author_account_operation/);
+      assert.deepEqual(params, [7]);
+      return { rows: [{ ...row }] };
+    },
+  };
+  assert.equal((await getPublicPostEmbed(db, 7)).author.name, '雪');
+  assert.equal(reads, 1);
+  row.author_account_operation = 'deleting';
+  assert.equal(await getPublicPostEmbed(db, 7), null);
+  assert.equal(reads, 2);
 });
 
 function readWithHost(port, path) {

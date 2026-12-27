@@ -547,7 +547,7 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	const decoratedHtml = renderDecoratedContentHtml(
 		suppressed ? '🔒 [この投稿はマスクされています]' : post?.isArticle
 			? truncateText(cleanContent, 300)
-			: truncateText(post?.content, 1000),
+			: post?.content || '',
 		publicUrl,
 	);
 

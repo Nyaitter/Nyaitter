@@ -38,6 +38,8 @@ require(Root+'/server/utils/operatorControl.js').startOperatorControlServer=asyn
 const DB=require(Root+'/server/adapters/database/InMemoryAdapter.js');
 const connect=DB.prototype.connect;
 DB.prototype.connect=async function(...args){await connect.apply(this,args);
+let nextUserId=1;
+this._allocateUserId=()=>nextUserId++;
 const user=await this.createUser({name:'TestUser',scid:'TestUser',auth_provider:'local'});
 await this.updateUserProfile(user.id,{handle_id:'public-profile',bio:'Public profile fixture'});
 const locked=await this.createUser({name:'LockedAuthor',settings:{lock:true}});
@@ -91,6 +93,14 @@ async function verifyShareLinks(link, userId) {
     redirect: 'manual',
     headers: { 'user-agent': agent },
   });
+
+  const locked = await read('/@locked-profile', crawlerAgents[0]);
+  assert.equal(locked.status, 200);
+  assert.equal(locked.headers.get('x-robots-tag'), 'noindex');
+  assert.match(await locked.text(), /Hidden profile fixture/);
+  const missingBrowser = await read('/posts/999', browser);
+  assert.equal(missingBrowser.status, 302);
+  assert.equal(missingBrowser.headers.get('location'), 'https://client.example.test/#post/999');
 
   for (const { paths, missing, meta, hash } of routes) {
     for (const path of paths) {
@@ -213,6 +223,17 @@ async function run(t, enabled, apiPrefix) {
     assert.equal(await oldInline.text(), 'fixture media');
     assert.equal(oldInline.headers.get('cache-control'), 'public, no-cache, must-revalidate');
     const staticRes=await req('/assets/fixture.txt');assert.equal(staticRes.status,200);assert.equal(await staticRes.text(),'unchanged raw asset');
+    if (apiPrefix === '/share') {
+      for (const origin of [api, link]) {
+        for (const agent of [browser, 'Discordbot/2.0']) {
+          const response = await fetch(origin + p + '/posts/123', {
+            headers: { 'user-agent': agent }, redirect: 'manual',
+          });
+          assert.equal(response.status, 200);
+          assert.equal((await response.json()).post.content, seed);
+        }
+      }
+    }
     if(enabled){
       await verifyShareLinks(link, user.id);
       const preview = await fetch(link + '/share/users/public-profile', {
@@ -265,3 +286,4 @@ async function run(t, enabled, apiPrefix) {
 test('ゲスト制限は既定で無効', (t) => run(t, false, '/server'));
 test('ゲスト制限中もログインと共有リンクが使える', (t) => run(t, true, '/server'));
 test('ルート直下の API にもゲスト制限を適用する', (t) => run(t, true, '/'));
+test('共有パスと重なる API 接頭辞でも既存 API を使える', (t) => run(t, false, '/share'));

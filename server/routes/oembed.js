@@ -26,6 +26,14 @@ function sendEmbed(res, data) {
 	return res.type('application/json').send(json);
 }
 
+function getPostId(parsed) {
+	const pathMatch = parsed.pathname.match(/\/posts?\/(\d+)/i);
+	if (pathMatch) return Number(pathMatch[1]);
+	if (parsed.searchParams.has('post')) return Number(parsed.searchParams.get('post'));
+	if (parsed.searchParams.has('post_id')) return Number(parsed.searchParams.get('post_id'));
+	return Number(parsed.hash.match(/#\/?posts?\/(\d+)/i)?.[1]);
+}
+
 router.get({
 	path: '/',
 	summary: '共有 URL からの oEmbed 埋め込みメタデータ取得',
@@ -45,11 +53,14 @@ router.get({
 	try {
 		const db = req.app.locals.dbAdapter;
 		const publicUrl = getPublicUrl();
+		const postId = getPostId(parsed);
 		const hashPath = parsed.hash.replace(/^#\/?/, '/');
 		const profilePath = hashPath.replace(/^\/profile(?=\/)/i, '/users');
 		const entity = parseEmbedTarget(rawUrl)
-			|| parseEntityPath(parsed.pathname.replace(/^\/(?:page|share)(?=\/)/i, ''), { suffix: true })
-			|| parseEntityPath(profilePath);
+			|| (!postId && (
+				parseEntityPath(parsed.pathname.replace(/^\/(?:page|share)(?=\/)/i, ''), { suffix: true })
+				|| parseEntityPath(profilePath)
+			));
 		if (entity) {
 			if (entity.kind === 'group') {
 				const group = await getPublicGroup(db, entity.id);
@@ -84,19 +95,6 @@ router.get({
 				publicUrl,
 				stageUrl: `${publicUrl}/#stage/${encodeURIComponent(String(result.stage.id ?? entity.id))}`,
 			}));
-		}
-
-		let postId = null;
-		const pathMatch = parsed.pathname.match(/\/(?:posts?|api\/posts)\/(\d+)/i);
-		if (pathMatch) {
-			postId = Number(pathMatch[1]);
-		} else if (parsed.searchParams.has('post')) {
-			postId = Number(parsed.searchParams.get('post'));
-		} else if (parsed.searchParams.has('post_id')) {
-			postId = Number(parsed.searchParams.get('post_id'));
-		} else if (parsed.hash) {
-			const hashMatch = parsed.hash.match(/#\/?posts?\/(\d+)/i);
-			if (hashMatch) postId = Number(hashMatch[1]);
 		}
 
 		if (!Number.isSafeInteger(postId) || postId <= 0) {

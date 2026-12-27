@@ -96,7 +96,7 @@ const {
 } = require('./services/OgpService');
 const {
     getPublicGroup, getPublicStage, parseSharePath, getPublicPostEmbed, findShareUser,
-    getPublicUserEmbed, getPublicList,
+    getPublicUserEmbed, getPublicList, isShareableUser,
 } = require('./services/EmbedService');
 const { getGuestCallSession, guestClientBanKey } = require('./services/GuestCallSessionService');
 
@@ -327,6 +327,7 @@ const embedLimiter = createRateLimiter({
 const EMBED_PATH = /^(?:\/(?:page|share))?(?:\/(?:@[^/]+\/)?posts?\/\d+|\/(?:groups?|stages?|spaces?)\/[^/]+|\/(?:users?\/[^/]+|@[^/]+)|\/(?:api\/)?oembed)\/?$|^\/share\/lists?\/[^/]+\/?$/i;
 app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (isExplicitSharePath(req) && isUnderApiPrefix(req)) return next();
     if (!EMBED_PATH.test(req.path) && !(req.path === '/' && req.query.post)) return next();
     return embedLimiter(req, res, next);
 });
@@ -753,18 +754,27 @@ app.get(apiPath('/ready'), healthLimiter, async (req, res) => {
 });
 
 // ── REST Routes ────────────────────────────────────────────────────────────────
-function redirectToClient(res, target) {
+function redirectToClient(res, target, base) {
     res.set('Cache-Control', 'private, no-store');
-    return res.redirect(302, `${getFrontendRedirectBase()}/#${target}`);
+    return res.redirect(302, `${base}/#${target}`);
+}
+
+function isExplicitSharePath(req) {
+    return /^\/share\//i.test(req.path);
+}
+
+function isUnderApiPrefix(req) {
+    if (API_ENDPOINT === '/') return false;
+    const path = req.path.toLowerCase();
+    const prefix = API_ENDPOINT.toLowerCase();
+    return path === prefix || path.startsWith(prefix + '/');
 }
 
 function getShareTarget(req) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return null;
-    const explicit = /^\/share\//i.test(req.path);
-    if (!explicit && !isShareRequest(req)) return null;
+    if (isExplicitSharePath(req) || !isShareRequest(req)) return null;
     const target = parseSharePath(req.path, req.query.post);
-    if (!target || (!explicit && target.kind === 'list')) return null;
-    return target;
+    return target?.kind === 'list' ? null : target;
 }
 
 function wantsShareApi(req) {
@@ -776,12 +786,12 @@ function shareNotFound(res) {
     return res.status(404).type('text/plain').send('Not Found');
 }
 
-const { isIndexablePost } = require('./utils/seoVisibility');
+const { isIndexablePost, isIndexableUser } = require('./utils/seoVisibility');
 
 app.get('/sitemap.xml', async (req, res, next) => {
     if (!isShareRequest(req)) return next();
     try {
-        const base = getShareUrl().replace(/\/+$/, '');
+        const base = getShareUrl(req).replace(/\/+$/, '');
         const { posts, users } = await req.app.locals.dbAdapter.getSitemapEntries(5000);
         const urls = [
             ...posts.map(({ id }) => `${base}/posts/${encodeURIComponent(id)}`),
@@ -797,10 +807,13 @@ app.get('/sitemap.xml', async (req, res, next) => {
 });
 
 async function renderShareOgp(req, res, next) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (wantsShareApi(req)) return next();
+    const explicit = isExplicitSharePath(req);
+    if (explicit && isUnderApiPrefix(req)) return next();
     const crawler = isCrawler(req.headers['user-agent']);
-    if (!crawler && !/^\/share\//i.test(req.path)) return next();
-    const target = getShareTarget(req);
+    if (!crawler && !explicit) return next();
+    const target = explicit ? parseSharePath(req.path) : getShareTarget(req);
     if (!target) return next();
 
     const db = req.app.locals.dbAdapter;
@@ -809,6 +822,7 @@ async function renderShareOgp(req, res, next) {
     const shareBase = getShareUrl();
     const oembedBaseUrl = getOembedBaseUrl();
     const options = { publicUrl, frontendUrl, oembedBaseUrl };
+    const redirect = target => redirectToClient(res, target, getFrontendRedirectBase());
     const { kind, id } = target;
     res.vary('User-Agent').vary('Accept').set('Cache-Control', 'private, no-store');
     try {
@@ -816,19 +830,19 @@ async function renderShareOgp(req, res, next) {
         if (kind === 'post') {
             const result = await getPublicPostEmbed(db, id);
             if (!result) return shareNotFound(res);
-            if (!crawler) return redirectToClient(res, `post/${result.post.id}`);
+            if (!crawler) return redirect(`post/${result.post.id}`);
             if (!isIndexablePost(result.post, result.author)) res.set('X-Robots-Tag', 'noindex');
             html = generatePostHtml({ ...result, ...options });
         } else if (kind === 'group') {
             const group = await getPublicGroup(db, id);
             if (!group) return shareNotFound(res);
-            if (!crawler) return redirectToClient(res, `group/${encodeURIComponent(group.id)}`);
+            if (!crawler) return redirect(`group/${encodeURIComponent(group.id)}`);
             const shareUrl = `${shareBase}/groups/${encodeURIComponent(group.id)}`;
             html = generateGroupHtml({ group, ...options, shareUrl });
         } else if (kind === 'stage') {
             const result = await getPublicStage(db, id);
             if (!result) return shareNotFound(res);
-            if (!crawler) return redirectToClient(res, `stage/${encodeURIComponent(result.stage.id)}`);
+            if (!crawler) return redirect(`stage/${encodeURIComponent(result.stage.id)}`);
             const shareUrl = `${shareBase}/stages/${encodeURIComponent(result.stage.id)}`;
             html = generateStageHtml({ ...result, ...options, shareUrl });
         } else if (kind === 'list') {
@@ -837,9 +851,10 @@ async function renderShareOgp(req, res, next) {
             const shareUrl = `${shareBase}/share/lists/${encodeURIComponent(result.list.id)}`;
             html = generateListHtml({ ...result, ...options, shareUrl });
         } else {
-            const user = await getPublicUserEmbed(db, target);
-            if (!user) return shareNotFound(res);
-            if (!crawler) return redirectToClient(res, `profile/${user.id}`);
+            const user = explicit ? await getPublicUserEmbed(db, target) : await findShareUser(db, target, { fresh: true });
+            if (!isShareableUser(user)) return shareNotFound(res);
+            if (!crawler) return redirect(`profile/${user.id}`);
+            if (!isIndexableUser(user)) res.set('X-Robots-Tag', 'noindex');
             const shareUrl = `${shareBase}/users/${encodeURIComponent(user.handle_id || user.id)}`;
             html = generateUserHtml({ user, ...options, shareUrl });
         }
@@ -860,12 +875,12 @@ async function redirectRestrictedShare(req, res, next) {
         try {
             const user = await findShareUser(req.app.locals.dbAdapter, target);
             if (!user) return shareNotFound(res);
-            return redirectToClient(res, `profile/${user.id}`);
+            return redirectToClient(res, `profile/${user.id}`, getFrontendUrl(req));
         } catch (err) {
             return next(err);
         }
     }
-    return redirectToClient(res, `${kind}/${encodeURIComponent(String(id).toLowerCase())}`);
+    return redirectToClient(res, `${kind}/${encodeURIComponent(String(id).toLowerCase())}`, getFrontendUrl(req));
 }
 
 app.use(renderShareOgp);
