@@ -16,6 +16,8 @@ const privateId = '22222222-2222-4222-8222-222222222222';
 const missingId = '33333333-3333-4333-8333-333333333333';
 const listName = '公開リスト <img src=x onerror=alert(1)>';
 const browser = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36';
+const avatarWebp = 'UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=';
+const postWebp = 'UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoBAAEAAUAmJaACdLoAA5gA/vtV4/+lwf/S4P/pcH/pcH8bss4bpAAA';
 
 async function grabPort() {
   const server = net.createServer();
@@ -58,8 +60,53 @@ const key='attachments/'+user.id+'/clip.mp4';
 const {mkdirSync,writeFileSync}=require('node:fs');
 mkdirSync('uploads/attachments/'+user.id,{recursive:true});
 writeFileSync('uploads/'+key,'fixture media');
+const iconKey='attachments/'+user.id+'/11111111111111111111111111111111--n-dXBsb2FkLnBuZw.webp';
+const imageKey='attachments/'+user.id+'/22222222222222222222222222222222--n-dXBsb2FkLnBuZw.webp';
+writeFileSync('uploads/'+iconKey,Buffer.from(${JSON.stringify(avatarWebp)},'base64'));
+writeFileSync('uploads/'+imageKey,Buffer.from(${JSON.stringify(postWebp)},'base64'));
+await this.updateUserProfile(user.id,{icon_data:iconKey});
+await this.createPost({id:125,userId:user.id,content:'Text post fixture'});
+const attachment={id:'image01',key:imageKey,type:'image',name:'upload.png',width:640,height:480};
+await this.createPost({id:126,userId:user.id,content:'Image post fixture',attachments:[attachment]});
+await this.createPost({id:127,userId:user.id,content:'Masked fixture',attachments:[attachment],mask:true});
+await this.createPost({id:128,userId:user.id,content:'Age fixture',attachments:[attachment],ageRating:1});
 await this.createPost({id:123,userId:user.id,content:${JSON.stringify(seed)},visibility:'public',attachments:[{id:'clip',key}]});
 };require(Root+'/server/index.js');`;
+
+async function verifyPreviewMedia(link, userId) {
+  const headers = { 'user-agent': 'Twitterbot/1.0' };
+  const readTags = async path => {
+    const response = await fetch(link + path, { headers });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    return Object.fromEntries([...html.matchAll(/<meta (?:name|property)="([^"]+)" content="([^"]+)" \/>/g)]
+      .map(([, name, value]) => [name, value]));
+  };
+  const key = `attachments/${userId}/22222222222222222222222222222222--n-dXBsb2FkLnBuZw.webp`;
+  const avatarUrl = `${link}/preview-media/users/${userId}/icon`;
+  const mediaUrl = id => `${link}/preview-media/posts/${id}?file_id=${encodeURIComponent(key)}`;
+  const checks = [
+    ['/posts/125', avatarUrl, 'summary', 'Text post fixture', avatarWebp],
+    ['/posts/126', mediaUrl(126), 'summary_large_image', 'Image post fixture', postWebp],
+    ['/users/public-profile', avatarUrl, 'summary_large_image', 'Public profile fixture', avatarWebp],
+  ];
+  for (const [path, url, card, description, body] of checks) {
+    const tags = await readTags(path);
+    assert.equal(tags['og:image'], url);
+    assert.equal(tags['twitter:image'], url);
+    assert.equal(tags['twitter:card'], card);
+    assert.equal(tags['og:description'], description);
+    assert.equal(tags['twitter:title'], tags['og:title']);
+    const image = await fetch(url);
+    assert.equal(image.status, 200);
+    assert.equal(image.headers.get('content-type'), 'image/webp');
+    assert.equal(image.headers.get('cache-control'), 'private, no-store');
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(body, 'base64'));
+  }
+  for (const id of [124, 125, 127, 128, 999]) {
+    assert.equal((await fetch(mediaUrl(id))).status, 404);
+  }
+}
 async function verifyShareLinks(link, userId) {
   const routes = [
     {
@@ -236,6 +283,7 @@ async function run(t, enabled, apiPrefix) {
     }
     if(enabled){
       await verifyShareLinks(link, user.id);
+      await verifyPreviewMedia(link, user.id);
       const preview = await fetch(link + '/share/users/public-profile', {
         headers: { 'user-agent': 'Discordbot/2.0' },
       });

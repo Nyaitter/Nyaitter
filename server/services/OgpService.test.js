@@ -156,7 +156,8 @@ test('共有プレビューは日本語、結合文字、絵文字を文字の�
 	assert.ok(userHtml.includes('property="og:description" content="' + expected + '"'));
 	assert.match(userHtml, /property="og:type" content="profile"/);
 	assert.match(userHtml, /property="profile:username" content="snow"/);
-	assert.match(userHtml, /name="twitter:title" content="雪 \(@snow\)/);
+	assert.match(userHtml, /name="twitter:title" content="雪 - Nyaitter"/);
+	assert.match(userHtml, /name="twitter:card" content="summary_large_image"/);
 
 	const stageHtml = generateStageHtml({ stage: { id: 'live', description }, publicUrl });
 	assert.ok(stageHtml.includes('property="og:description" content="ステージ · ' + '雪'.repeat(290) + '..."'));
