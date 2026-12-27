@@ -9,9 +9,8 @@ const { extractViewContent } = require('../utils/viewContent');
 const crypto = require('node:crypto');
 const { isIP } = require('node:net');
 const config = require('../config');
-const { attachmentFileUrl, getConfiguredApiPublicUrl, getShareUrl } = require('../utils/nyaitterAddress');
+const { attachmentFileUrl, getConfiguredApiPublicUrl } = require('../utils/nyaitterAddress');
 const { isPublicAddress } = require('../utils/publicAddress');
-const { getPostPreviewAttachments } = require('./EmbedService');
 
 const BOT_USER_AGENTS = [
 	'discordbot',
@@ -105,11 +104,6 @@ function resolveAuthorAvatar(author, publicUrl) {
 		if (resolved) return resolved;
 	}
 	if (author.id != null) {
-		if (config.server.guestBrowsingDisabled) {
-			return iconData
-				? `${getShareUrl()}/preview-media/users/${encodeURIComponent(String(author.id))}/icon`
-				: `${base}/emoji/neko.svg`;
-		}
 		const apiBase = iconData ? getConfiguredApiPublicUrl() || base : base;
 		const endpoint = config.server.apiEndpoint === '/' ? '' : config.server.apiEndpoint;
 		return `${apiBase}${endpoint}/api/users/${encodeURIComponent(String(author.id))}/icon`;
@@ -163,20 +157,21 @@ function isImageAttachment(att) {
 	);
 }
 
-function extractMediaAttachments(post, publicUrl) {
+function extractMediaAttachments(attachments, publicUrl) {
 	const images = [];
 	const videos = [];
 	const audios = [];
-	for (const att of getPostPreviewAttachments(post)) {
+	if (!Array.isArray(attachments)) return { images, videos, audios };
+
+	for (const att of attachments) {
 		if (!att) continue;
-		let fullUrl = null;
+		let rawUrl = null;
 		if (typeof att === 'string') {
-			fullUrl = resolveMediaUrl(att, publicUrl);
-		} else if (typeof att.key === 'string' && att.key) {
-			fullUrl = config.server.guestBrowsingDisabled
-				? `${getShareUrl()}/preview-media/posts/${encodeURIComponent(post.id)}?file_id=${encodeURIComponent(att.key)}`
-				: attachmentFileUrl(att.key, getConfiguredApiPublicUrl() || publicUrl);
+			rawUrl = att;
+		} else {
+			rawUrl = att.key ? attachmentFileUrl(att.key, getConfiguredApiPublicUrl() || publicUrl) : null;
 		}
+		const fullUrl = resolveMediaUrl(rawUrl, publicUrl);
 		if (!fullUrl) continue;
 
 		if (isVideoAttachment(att)) {
@@ -445,7 +440,9 @@ function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUr
 
 	const postUrl = `${publicUrl}/posts/${post?.id}`;
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
-	const { images, videos, audios } = extractMediaAttachments(post, publicUrl);
+	const { images, videos, audios } = (post?.mask || ageRestricted)
+		? { images: [], videos: [], audios: [] }
+		: extractMediaAttachments(post?.attachments, publicUrl);
 
 	const firstImage = images[0]?.url || null;
 	const firstVideo = videos[0] || null;
@@ -539,7 +536,9 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	// （OGP タグ側の抑制と揃える。title にも生の本文を使わない）。
 	const ageRestricted = Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
 	const suppressed = Boolean(post?.mask) || ageRestricted;
-	const { images, videos, audios } = extractMediaAttachments(post, publicUrl);
+	const { images, videos, audios } = suppressed
+		? { images: [], videos: [], audios: [] }
+		: extractMediaAttachments(post?.attachments, publicUrl);
 	const firstImage = images[0]?.url || null;
 	const firstVideo = videos[0] || null;
 
@@ -609,7 +608,9 @@ function generatePostHtml({ post, author, publicUrl, oembedBaseUrl = publicUrl, 
 	const userDisplayId = formatUserDisplayId(author);
 	const avatarUrl = resolveAuthorAvatar(author, publicUrl);
 	const ageRestricted = Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
-	const { images, videos, audios } = extractMediaAttachments(post, publicUrl);
+	const { images, videos, audios } = (post?.mask || ageRestricted)
+		? { images: [], videos: [], audios: [] }
+		: extractMediaAttachments(post?.attachments, publicUrl);
 
 	const content = post?.mask || ageRestricted ? '🔒 [この投稿はマスクされています]' : (post?.content || '');
 	const decoratedContentHtml = renderDecoratedContentHtml(content, publicUrl);

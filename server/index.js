@@ -884,9 +884,6 @@ async function redirectRestrictedShare(req, res, next) {
 }
 
 app.use(renderShareOgp);
-if (config.server.guestBrowsingDisabled) {
-    app.use('/preview-media', embedLimiter, require('./routes/preview-media'));
-}
 if (config.server.guestBrowsingDisabled && (config.sharePort || config.shareUrl)) {
     app.use(redirectRestrictedShare);
 }

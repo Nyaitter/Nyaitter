@@ -364,7 +364,7 @@ async function openAttachment(storage, fileId, options) {
 	};
 }
 
-function serveAttachment({ download = false, publicPreview = false } = {}) {
+function serveAttachment({ download = false } = {}) {
 	return async (req, res) => {
 		filePolicyHeaders(res);
 		const storage = getStorageAdapter(req);
@@ -373,7 +373,7 @@ function serveAttachment({ download = false, publicPreview = false } = {}) {
 		}
 		const fileId = attachmentKey(req.legacyAttachmentFileId ?? req.query.file_id);
 		if (!fileId) return res.status(400).json({ error: 'Invalid file_id' });
-		const access = await authorizeAttachmentAccess(req.app.locals.dbAdapter, fileId, publicPreview ? null : req.user);
+		const access = await authorizeAttachmentAccess(req.app.locals.dbAdapter, fileId, req.user);
 		if (!access.allowed) return res.status(403).json({ error: 'File not found' });
 
 		try {
@@ -387,16 +387,11 @@ function serveAttachment({ download = false, publicPreview = false } = {}) {
 			}
 			const declaredType = normalizeContentType(file.contentType);
 			const type = CONTENT_TYPE_EXTENSIONS.has(declaredType) ? declaredType : 'application/octet-stream';
-			const isMedia = /^(?:image|audio|video)\//.test(type);
-			if (publicPreview && !isMedia) {
-				file.stream?.destroy();
-				return res.status(404).json({ error: 'File not found' });
-			}
-			const disposition = download || !isMedia ? 'attachment' : 'inline';
+			const disposition = download || !/^(?:image|audio|video)\//.test(type) ? 'attachment' : 'inline';
 			const fileName = getOriginalFileNameFromStorageKey(fileId);
 			const asciiFileName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '_');
 			res.set({
-				'Cache-Control': !publicPreview && access.isPublic && (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
+				'Cache-Control': access.isPublic && (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
 					? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
 				'Content-Type': type,
 				'Content-Disposition': `${disposition}; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
@@ -633,4 +628,3 @@ module.exports.uploadSizeLimitBytes = uploadSizeLimitBytes;
 module.exports.maxFileUploadSizeBytes = maxFileUploadSizeBytes;
 
 module.exports.serveLegacyAttachment = serveLegacyAttachment;
-module.exports.servePublicPreviewAttachment = serveAttachment({ publicPreview: true });

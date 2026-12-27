@@ -172,6 +172,33 @@ test('共有プレビューは日本語、結合文字、絵文字を文字の�
 	assert.equal(embed.title, shortPrefix + '...');
 });
 
+test('ゲスト閲覧制限中もプレビュー画像は既存の API URL を使う', () => {
+	const config = require('../config');
+	const saved = config.server.guestBrowsingDisabled;
+	config.server.guestBrowsingDisabled = true;
+	try {
+		const publicUrl = 'https://client.example.test';
+		const endpoint = config.server.apiEndpoint === '/' ? '' : config.server.apiEndpoint;
+		const author = { id: 8, name: '雪', icon_data: 'attachments/8/icon.webp' };
+		const post = {
+			id: 7,
+			content: 'Image post',
+			attachments: [{ key: 'attachments/8/image.webp', type: 'image', name: 'upload.png' }],
+		};
+		const tags = generatePostOgpTags({ post, author, publicUrl });
+		assert.match(tags, new RegExp('property="og:image" content="' + publicUrl + endpoint + '/uploads/file\\?file_id=attachments%2F8%2Fimage\\.webp"'));
+		assert.doesNotMatch(tags, /preview-media/);
+		const { generateUserHtml } = require('./OgpService');
+		const profile = generateUserHtml({ user: author, publicUrl });
+		assert.match(profile, new RegExp('property="og:image" content="' + publicUrl + endpoint + '/api/users/8/icon"'));
+		assert.match(profile, /name="twitter:title" content="雪 - Nyaitter"/);
+		assert.match(profile, /name="twitter:card" content="summary_large_image"/);
+		assert.doesNotMatch(profile, /preview-media/);
+	} finally {
+		config.server.guestBrowsingDisabled = saved;
+	}
+});
+
 test('共有ページと oEmbed は安全でないメディア URL を出力しない', () => {
 	const { generateOembedJson, generateUserHtml } = require('./OgpService');
 	const publicUrl = 'https://client.example.test';

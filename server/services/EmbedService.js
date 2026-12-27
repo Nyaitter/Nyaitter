@@ -74,11 +74,6 @@ async function getPublicPostEmbed(db, id) {
   return canViewPostWithContext(post, context) ? { post, author } : null;
 }
 
-function getPostPreviewAttachments(post) {
-  if (post?.mask || Number(post?.age_rating ?? post?.ageRating ?? 0) > 0) return [];
-  return Array.isArray(post?.attachments) ? post.attachments : [];
-}
-
 function findShareUser(db, { id, byHandle }, options) {
   if (!byHandle && /^\d+$/.test(id)) {
     const userId = Number(id);
@@ -169,7 +164,6 @@ module.exports = {
   parseEntityPath,
   parseSharePath,
   getPublicPostEmbed,
-  getPostPreviewAttachments,
   findShareUser,
   getPublicUserEmbed,
   getPublicList,

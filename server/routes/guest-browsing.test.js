@@ -73,38 +73,62 @@ await this.createPost({id:128,userId:user.id,content:'Age fixture',attachments:[
 await this.createPost({id:123,userId:user.id,content:${JSON.stringify(seed)},visibility:'public',attachments:[{id:'clip',key}]});
 };require(Root+'/server/index.js');`;
 
-async function verifyPreviewMedia(link, userId) {
+async function verifySharePreviewAccess(link, api, prefix, userId) {
   const headers = { 'user-agent': 'Twitterbot/1.0' };
-  const readTags = async path => {
+  const readPage = async path => {
     const response = await fetch(link + path, { headers });
     assert.equal(response.status, 200);
     const html = await response.text();
-    return Object.fromEntries([...html.matchAll(/<meta (?:name|property)="([^"]+)" content="([^"]+)" \/>/g)]
-      .map(([, name, value]) => [name, value]));
+    assert.doesNotMatch(html, /preview-media/);
+    return {
+      html,
+      tags: Object.fromEntries([...html.matchAll(/<meta (?:name|property)="([^"]+)" content="([^"]+)" \/>/g)]
+        .map(([, name, value]) => [name, value])),
+    };
   };
   const key = `attachments/${userId}/22222222222222222222222222222222--n-dXBsb2FkLnBuZw.webp`;
-  const avatarUrl = `${link}/preview-media/users/${userId}/icon`;
-  const mediaUrl = id => `${link}/preview-media/posts/${id}?file_id=${encodeURIComponent(key)}`;
+  const avatarUrl = `${api}${prefix}/api/users/${userId}/icon`;
+  const mediaUrl = `${api}${prefix}/uploads/file?file_id=${encodeURIComponent(key)}`;
+  const clipUrl = `${api}${prefix}/uploads/file?file_id=${encodeURIComponent(`attachments/${userId}/clip.mp4`)}`;
   const checks = [
-    ['/posts/125', avatarUrl, 'summary', 'Text post fixture', avatarWebp],
-    ['/posts/126', mediaUrl(126), 'summary_large_image', 'Image post fixture', postWebp],
-    ['/users/public-profile', avatarUrl, 'summary_large_image', 'Public profile fixture', avatarWebp],
+    ['/posts/125', avatarUrl, 'summary', 'Text post fixture'],
+    ['/posts/126', mediaUrl, 'summary_large_image', 'Image post fixture'],
+    ['/users/public-profile', avatarUrl, 'summary_large_image', 'Public profile fixture'],
   ];
-  for (const [path, url, card, description, body] of checks) {
-    const tags = await readTags(path);
+  for (const [path, url, card, description] of checks) {
+    const { html, tags } = await readPage(path);
     assert.equal(tags['og:image'], url);
     assert.equal(tags['twitter:image'], url);
     assert.equal(tags['twitter:card'], card);
     assert.equal(tags['og:description'], description);
     assert.equal(tags['twitter:title'], tags['og:title']);
-    const image = await fetch(url);
-    assert.equal(image.status, 200);
-    assert.equal(image.headers.get('content-type'), 'image/webp');
-    assert.equal(image.headers.get('cache-control'), 'private, no-store');
-    assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(body, 'base64'));
+    if (path.startsWith('/posts/')) {
+      assert.match(html, /property="article:author"/);
+      assert.match(html, /property="article:published_time"/);
+      assert.match(tags['og:title'], /TestUser .* on Nyaitter/);
+    } else {
+      assert.equal(tags['og:title'], 'TestUser - Nyaitter');
+    }
   }
-  for (const id of [124, 125, 127, 128, 999]) {
-    assert.equal((await fetch(mediaUrl(id))).status, 404);
+  const clipPost = await readPage('/posts/123');
+  assert.equal(clipPost.tags['og:image'], clipUrl);
+  for (const url of [avatarUrl, mediaUrl, clipUrl]) {
+    const response = await fetch(url);
+    assert.equal(response.status, 401, url);
+    assert.deepEqual(await response.json(), { error: 'Login required', code: 'GUEST_BROWSING_DISABLED' });
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  }
+  for (const path of [
+    `/preview-media/users/${userId}/icon`,
+    `/preview-media/posts/126?file_id=${encodeURIComponent(key)}`,
+    `/preview-media/posts/123?file_id=${encodeURIComponent(`attachments/${userId}/clip.mp4`)}`,
+  ]) {
+    for (const origin of [link, api]) {
+      const response = await fetch(origin + path);
+      assert.notEqual(response.status, 200, origin + path);
+      assert.doesNotMatch(response.headers.get('content-type') || '', /^(?:image|audio|video)\//);
+      await response.arrayBuffer();
+    }
   }
 }
 async function verifyShareLinks(link, userId) {
@@ -283,7 +307,7 @@ async function run(t, enabled, apiPrefix) {
     }
     if(enabled){
       await verifyShareLinks(link, user.id);
-      await verifyPreviewMedia(link, user.id);
+      await verifySharePreviewAccess(link, api, p, user.id);
       const preview = await fetch(link + '/share/users/public-profile', {
         headers: { 'user-agent': 'Discordbot/2.0' },
       });

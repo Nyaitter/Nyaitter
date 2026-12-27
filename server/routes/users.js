@@ -2207,9 +2207,3 @@ router.put({
 });
 
 module.exports = router;
-module.exports.servePublicPreviewIcon = async (req, res, user) => {
-	const key = user.icon_data?.trim();
-	const ownerIds = await resolveAttachmentOwnerIds(getDbAdapter(req), user.id, { user });
-	if (isOwnedIconKey(key, ownerIds) && await sendStoredIcon(req, res, key)) return;
-	return redirectToDefaultIcon(req, res);
-};
