@@ -67,6 +67,8 @@ const methods = {
 				tags
 			 FROM posts
 			 WHERE group_id IS NULL
+			   AND COALESCE(post_options->>'visibility', 'public') = 'public'
+			   AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0
 			   AND NOT COALESCE(lock, false)
 			   AND NOT COALESCE(mask, false)
 			   AND COALESCE(age_rating, 0) <= 0
@@ -121,6 +123,8 @@ const methods = {
 				(posts.view_content IS NULL OR posts.view_content = '') AS needs_extract
 			 FROM posts
 			 WHERE posts.group_id IS NULL
+			   AND COALESCE(posts.post_options->>'visibility', 'public') = 'public'
+			   AND COALESCE(jsonb_array_length(posts.post_options->'visibilityTargets'), 0) = 0
 			   AND NOT COALESCE(posts.lock, false)
 			   AND NOT COALESCE(posts.mask, false)
 			   AND posts.scheduled_at IS NULL

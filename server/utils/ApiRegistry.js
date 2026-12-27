@@ -28,6 +28,8 @@ const TAG_LABELS = {
   auth: '認証・セッション',
   dm: 'ダイレクトメッセージ',
   groups: 'グループ',
+  lists: 'リスト',
+  'bookmark-folders': 'ブックマークフォルダ',
   spaces: 'スペース',
   calls: 'ステージ・通話',
   connect: 'NyaitterConnect',

@@ -1,3 +1,4 @@
+const { readPostOptions, visibilityDependencies, hasRestrictedVisibility } = require('../../utils/postOptions');
 const { classifySearchWindow, reactionTable } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
 const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
@@ -23,6 +24,7 @@ const { isAgeFeaturesActive } = require('../../services/AgeEstimateService');
 const { extractViewContent, EXTRACTION_VERSION } = require('../../utils/viewContent');
 const { normalizeScheduledOrigin } = require('../../utils/scheduledPostOrigin');
 const { buildTrendingTags } = require('../../utils/trendingTags');
+const { isIndexableUser, isIndexablePost } = require('../../utils/seoVisibility');
 const { isHashtagQuery, searchHashtagsInRows } = require('../../utils/hashtagSearch');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../utils/relatedWords');
 const RoaringBitmap = require('../../utils/roaringBitmap');
@@ -360,6 +362,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likedUserIdsByPost = new Map();
 		this.starredUserIdsByPost = new Map();
 		this.stars = new Map();
+		this.collections = new (require('./MemoryCollections'))(this);
 		this.likedPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.starredPostIdsByUser = new Map(); // userId -> Set(postId)
 		this.userKeywordAffinityByUser = new Map(); // userId -> Map(keyword -> { score, updatedAt })
@@ -396,6 +399,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.noteDistributions = new Map(); // `${noteId}:${userId}` -> distribution
 		this.nextCommunityNoteId = 1;
 
+		this.followerHistoryStart = new Date().toISOString().slice(0, 10);
+		this.followerDailyChanges = new Map();
 		this.follows = new Map(); // `${followerId}:${followingId}` -> true
 		this.userMutes = new Map(); // userId -> Set(mutedUserId)
 		this.followingIdsByUser = new Map(); // followerId -> Set(followingId)
@@ -437,6 +442,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async exportDataSnapshot() {
 		const { createSnapshot } = require('../../services/DataMigrationService');
 		const rows = {
+			...this.collections.exportRows(),
 			users: [...this.users.values()],
 			retired_user_ids: [...this.retiredUserIds].map((id) => ({ id })),
 			user_auth_providers: [...this.userAuthProviders.values()],
@@ -558,6 +564,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const staged = Object.assign(Object.create(Object.getPrototypeOf(this)), this);
 		const result = await staged._importDataSnapshot(snapshot, { replace });
 		Object.assign(this, staged);
+		this.collections.db = this;
 		return result;
 	}
 
@@ -596,6 +603,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!included.has('post_age_estimates')) preserved.post_age_estimates = this.postAgeEstimates;
 		const empty = new InMemoryAdapter();
 		Object.assign(this, empty);
+		this.collections.db = this;
+		this.collections.importRows(data.tables);
 		Object.assign(this, preservedNoteState);
 		if (preserved.account_recovery_requests) this.accountRecoveryRequests = preserved.account_recovery_requests;
 		if (preserved.blocked_login_ips) this.blockedLoginIps = preserved.blocked_login_ips;
@@ -3303,7 +3312,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
 			!this._isPostHiddenFromViewerForList(post, userId, { block: true, shadow: true, scheduled: true }) &&
-			(searchFilters ? matchesPostSearch(post, searchFilters) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
+			(searchFilters ? matchesPostSearch(post, searchFilters, replyId => this.posts.get(Number(replyId))?.userId) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
 		// 他アダプタと同じく新しい順で窓を切る。
 		posts.sort((a, b) => {
 			const timeDiff = new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime();
@@ -4049,6 +4058,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				extractionVersion,
 				extraction_version: extractionVersion,
 				attachments: postData.attachments || null,
+				...readPostOptions(postData),
 			mask: !!postData.mask,
 			maskReason: (postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
 			mask_reason: (postData.maskReason ?? postData.mask_reason) ? String(postData.maskReason ?? postData.mask_reason) : null,
@@ -4475,6 +4485,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				post.extraction_version = post.extractionVersion;
 			}
 			if (fields.attachments !== undefined) post.attachments = fields.attachments;
+			if (fields.postOptions !== undefined) Object.assign(post, readPostOptions(fields.postOptions));
 					if (fields.mask !== undefined) post.mask = !!fields.mask;
 					if (fields.mask_reason !== undefined || fields.maskReason !== undefined) {
 						const reason = fields.maskReason ?? fields.mask_reason;
@@ -4581,6 +4592,55 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
+	async getAccountAnalyticsPosts(userId, since, until, afterId, limit) {
+		const start = Date.parse(since);
+		const end = Date.parse(until);
+		const posts = (this.postIdsByUser.get(Number(userId)) || [])
+			.filter((id) => id > afterId)
+			.map((id) => this.posts.get(id))
+			.filter((post) => {
+				if (!post || (post.scheduledAt ?? post.scheduled_at)) return false;
+				const date = Date.parse(post.createdAt ?? post.created_at);
+				return date >= start && date <= end;
+			})
+			.sort((a, b) => a.id - b.id)
+			.slice(0, limit);
+		const metrics = await this.getPostMetricsBatch(posts.map((post) => post.id));
+		return posts.map((post, i) => ({ ...metrics[i], id: post.id, created_at: post.createdAt ?? post.created_at }));
+	}
+
+	_recordFollowerChange(userId, delta) {
+		const day = new Date().toISOString().slice(0, 10);
+		const changes = this.followerDailyChanges.get(userId) || new Map();
+		changes.set(day, (changes.get(day) || 0) + delta);
+		for (const date of changes.keys()) {
+			if (Date.parse(day) - Date.parse(date) >= 28 * 86400000) changes.delete(date);
+		}
+		this.followerDailyChanges.set(userId, changes);
+	}
+
+	async getAccountFollowers(userId, since) {
+		const id = Number(userId);
+		const changes = Array.from(this.followerDailyChanges.get(id) || [], ([date, delta]) => ({ date, delta }));
+		return {
+			start: this.followerHistoryStart,
+			total: this.followerIdsByUser.get(id)?.size || 0,
+			changes: changes.filter(({ date }) => date >= since.slice(0, 10)),
+		};
+	}
+
+	async getSitemapEntries(limit) {
+		const latest = (rows) => rows.sort((a, b) =>
+			(Date.parse(b.createdAt ?? b.created_at) || 0) - (Date.parse(a.createdAt ?? a.created_at) || 0)
+			|| (typeof a.id === 'number' ? b.id - a.id : String(b.id).localeCompare(String(a.id))))
+			.slice(0, limit);
+		return {
+			users: latest([...this.users.values()].filter(isIndexableUser)).map(({ id, handle_id }) => ({ id, handle_id })),
+			posts: latest([...this.posts.values()].filter((post) => isIndexablePost(post, this.users.get(post.userId))))
+				.map(({ id }) => ({ id })),
+		};
+	}
+
 		async getPostsByUserId(userId, limit = config.limits.timelinePageSize, _currentUserId = null, offset = 0) {
 			const ids = this.postIdsByUser.get(Number(userId)) || [];
 			const start = Math.max(0, Number(offset) || 0);
@@ -4648,6 +4708,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this.likes.has(`${userId}:${postId}`);
 	}
 
+	async queryCollection(operation, ...values) {
+		return this.collections.query(operation, ...values);
+	}
+
 	async toggleStar(userId, postId) {
 		const key = `${userId}:${postId}`;
 		const currentlyStarred = this.stars.has(key);
@@ -4655,6 +4719,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const currentCount = this.starCountByPost.get(postId) || 0;
 			if (currentlyStarred) {
+				this.collections.clearBookmarkFolder(userId, postId);
 				this.stars.delete(key);
 				this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, false);
 				this.starCountByPost.set(postId, Math.max(0, currentCount - 1));
@@ -5464,12 +5529,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		if (currentlyFollowing) {
 			this.follows.delete(key);
+			this._recordFollowerChange(following, -1);
 			this._updateFollowIndexes(follower, following, false);
 		} else {
 			if (!this.users.has(follower) || !this.users.has(following)) {
 				throw Object.assign(new Error('User not found'), { statusCode: 404 });
 			}
 			this.follows.set(key, new Date().toISOString());
+			this._recordFollowerChange(following, 1);
 			this._updateFollowIndexes(follower, following, true);
 		}
 
@@ -5502,11 +5569,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const k1 = `${uid}:${tid}`;
 			if (this.follows.has(k1)) {
 				this.follows.delete(k1);
+				this._recordFollowerChange(tid, -1);
 				this._updateFollowIndexes(uid, tid, false);
 			}
 			const k2 = `${tid}:${uid}`;
 			if (this.follows.has(k2)) {
 				this.follows.delete(k2);
+				this._recordFollowerChange(uid, -1);
 				this._updateFollowIndexes(tid, uid, false);
 			}
 		}
@@ -5564,8 +5633,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const targetUserId = Number(userId);
 		const followingCount = (this.followingIdsByUser.get(targetUserId) || new Set()).size;
 		const followerCount = (this.followerIdsByUser.get(targetUserId) || new Set()).size;
-		const postCount = this.userPostCount.get(targetUserId) || 0;
-		const mediaCount = typeof this.getMediaCount === 'function' ? await this.getMediaCount(targetUserId) : 0;
+		const restrictedPostCount = (this.postIdsByUser.get(targetUserId) || []).filter((id) => {
+			const post = this.posts.get(id);
+			return hasRestrictedVisibility(post) && !(post.repostTo ?? post.repost_to)
+				&& !(post.scheduledAt ?? post.scheduled_at);
+		}).length;
+		const postCount = (this.userPostCount.get(targetUserId) || 0) - restrictedPostCount;
+		const mediaCount = typeof this.getMediaCount === 'function' ? await this.getMediaCount(targetUserId, { publicOnly: true }) : 0;
 		const pinnedPostId = typeof this.getPinnedPostId === 'function' ? await this.getPinnedPostId(targetUserId) : null;
 		return {
 			followingCount,
@@ -5643,6 +5717,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (key.endsWith(`:${postId}`)) {
 					const [reactionUserId] = key.split(':').map(Number);
 					this.stars.delete(key);
+					this.collections.clearBookmarkFolder(reactionUserId, postId);
 					this._updateUserReactionIndex(this.starredPostIdsByUser, reactionUserId, postId, false);
 				}
 			}
@@ -5692,6 +5767,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (key.endsWith(`:${postId}`)) {
 					const [reactionUserId] = key.split(':').map(Number);
 					this.stars.delete(key);
+					this.collections.clearBookmarkFolder(reactionUserId, postId);
 					this._updateUserReactionIndex(this.starredPostIdsByUser, reactionUserId, postId, false);
 				}
 			}
@@ -5771,6 +5847,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			maskReason: originalPost.maskReason ?? originalPost.mask_reason ?? null,
 			mask_reason: originalPost.maskReason ?? originalPost.mask_reason ?? null,
 			lock: !!originalPost.lock,
+			visibilityTargets: visibilityDependencies([originalPost]),
 			groupId: originalPost.groupId ?? originalPost.group_id ?? null,
 			group_id: originalPost.groupId ?? originalPost.group_id ?? null,
 			repostTo: postId,
@@ -6017,6 +6094,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		async getNotificationById(notificationId) {
 			return this.notificationsById.get(Number(notificationId)) || null;
+		}
+
+		async markNotificationsAsReadByIds(userId, notificationIds) {
+			const updates = [];
+			for (const id of notificationIds) {
+				const notification = this.notificationsById.get(Number(id));
+				if (notification && Number(notification.userId) === Number(userId)) {
+					updates.push(this.markNotificationAsRead(id));
+				}
+			}
+			await Promise.all(updates);
 		}
 
 		async markNotificationAsRead(notificationId) {
@@ -6684,12 +6772,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
-	async getMediaCount(userId) {
+	async getMediaCount(userId, { publicOnly = false } = {}) {
 		const postIds = this.postIdsByUser.get(Number(userId)) || [];
 		let count = 0;
 		for (const postId of postIds) {
 			const post = this.posts.get(postId);
-			if (post?.scheduledAt ?? post?.scheduled_at) continue;
+			if ((post?.scheduledAt ?? post?.scheduled_at) || (publicOnly && hasRestrictedVisibility(post))) continue;
 			if (!Array.isArray(post?.attachments)) continue;
 			const hasMedia = post.attachments.some((att) => {
 				const attType = att?.type || 'file';
@@ -7336,7 +7424,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					rows.push({ ...post, search_at });
 				}
 				rows.sort((a, b) => (a.search_at === b.search_at ? b.id - a.id : (a.search_at < b.search_at ? 1 : -1)));
-				return classifySearchWindow(rows, options);
+				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId);
 			}
 			const rows = [];
 			const time = id => new Date(this.posts.get(id).createdAt ?? this.posts.get(id).created_at).getTime();
@@ -7365,7 +7453,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 			const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
-			return classifySearchWindow(rows, options, related);
+			return classifySearchWindow(rows, options, related, replyId => this.posts.get(Number(replyId))?.userId);
 		}
 
 		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
@@ -7392,7 +7480,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
 					}
-					if (!matchesPostSearch(post, options.searchFilters)) continue;
+					if (!matchesPostSearch(post, options.searchFilters, replyId => this.posts.get(Number(replyId))?.userId)) continue;
 					if (isHiddenFromViewer(post)) continue;
 					matched.push(id);
 					if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
@@ -7470,7 +7558,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (scanned > 500) break;
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
-			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			if (hasRestrictedVisibility(post) || post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
 			if (Number(post.age_rating ?? post.ageRating ?? 0) > 0) continue;
 			const author = this.users.get(Number(post.userId ?? post.user_id));
 			if (author?.shadow || author?.settings?.lock) continue;
@@ -7496,7 +7584,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (scanned > 2000) break;
 			const post = this.posts.get(postId);
 			if (!post || post.groupId || post.group_id) continue;
-			if (post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
+			if (hasRestrictedVisibility(post) || post.lock || post.mask || (post.scheduledAt ?? post.scheduled_at)) continue;
 			const authorId = Number(post.userId ?? post.user_id);
 			const author = this.users.get(authorId);
 			if (author?.shadow || author?.settings?.lock) continue;
@@ -7711,6 +7799,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const normalizedUserId = Number(userId);
 		const user = this.users.get(normalizedUserId);
 		if (!user || user.account_operation !== 'deleting') return false;
+		this.collections.deleteUser(normalizedUserId);
 
 		const detachedDmMessages = [];
 		const ownedPostIds = new Set([...this.posts.values()]
@@ -7762,8 +7851,14 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (senderId === normalizedUserId || !this.groupDms.has(Number(dmId))) this.groupDmSendRequests.delete(key);
 		}
 
+		this.followerDailyChanges.delete(normalizedUserId);
 		for (const key of [...this.follows.keys()]) {
-			if (key.split(':').map(Number).includes(normalizedUserId)) this.follows.delete(key);
+			const [follower, following] = key.split(':').map(Number);
+			if (follower === normalizedUserId || following === normalizedUserId) {
+				this.follows.delete(key);
+				this._updateFollowIndexes(follower, following, false);
+				if (following !== normalizedUserId) this._recordFollowerChange(following, -1);
+			}
 		}
 		this.followingIdsByUser.delete(normalizedUserId);
 		this.followerIdsByUser.delete(normalizedUserId);

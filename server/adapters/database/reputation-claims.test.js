@@ -177,10 +177,7 @@ test('G-1/G-2 evaluate: InMemory 実アダプタの claim 解放で却下通知�
 });
 
 let PGlite = null;
-for (const candidate of [
-  '/tmp/opencode/reputation-pgverify/node_modules/@electric-sql/pglite',
-  '/tmp/pglite-test/node_modules/@electric-sql/pglite',
-]) {
+for (const candidate of ['@electric-sql/pglite', process.env.NYAITTER_TEST_PGLITE_MODULE].filter(Boolean)) {
   try { ({ PGlite } = require(candidate)); break; } catch (_) { /* try next */ }
 }
 

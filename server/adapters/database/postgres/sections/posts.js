@@ -1,5 +1,7 @@
 'use strict';
 
+const { readPostOptions } = require('../../../../utils/postOptions');
+
 const { trackRemoval } = require('../AttachmentCleanup');
 const appConfig = require('../../../../config');
 const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
@@ -52,14 +54,15 @@ const methods = {
 			JSON.stringify(normalizePostGenres(postData.genres)),
 			extractionVersion,
 			scheduledOrigin ? JSON.stringify(scheduledOrigin) : null,
+			JSON.stringify(readPostOptions(postData)),
 		];
 
 		const insertQuery = hasExplicitId
-			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin)
-			   VALUES ($22, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb)
+			? `INSERT INTO posts (id, user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin, post_options)
+			   VALUES ($23, $1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb, $22::jsonb)
 			   RETURNING *`
-			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin)
-			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb)
+			: `INSERT INTO posts (user_id, content, view_content, attachments, mask, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, mask_reason, language, genres, extraction_version, scheduled_origin, post_options)
+			   VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21::jsonb, $22::jsonb)
 			   RETURNING *`;
 
 		if (hasExplicitId) {
@@ -737,6 +740,11 @@ const methods = {
 			values.push(Number(fields.ageRating ?? fields.age_rating ?? 0) || 0);
 			sets.push(`age_rating = $${values.length}`);
 		}
+		if (fields.postOptions !== undefined) {
+			values.push(JSON.stringify(fields.postOptions));
+			sets.push(`post_options = $${values.length}::jsonb`);
+		}
+
 		if (fields.reply_control !== undefined || fields.replyControl !== undefined) {
 			values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone'));
 			sets.push(`reply_control = $${values.length}`);

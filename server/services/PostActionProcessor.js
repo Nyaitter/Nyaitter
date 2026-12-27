@@ -1,5 +1,6 @@
 'use strict';
 
+const { ARTICLE_LIMIT, validatePostOptions, visibilityDependencies, hasRestrictedVisibility } = require('../utils/postOptions');
 const { forEachWithConcurrency } = require('../utils/boundedAsync');
 const PostService = require('./PostService');
 const { normalizeMaskReason } = require('../utils/maskReason');
@@ -24,8 +25,8 @@ const {
 const { resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
 const {
   createPostVisibilityContext,
+  canViewPost,
   canViewPostWithContext,
-  isPrivatePost,
 } = require('../utils/postVisibility');
 const {
   createNotificationIfAllowed,
@@ -235,8 +236,12 @@ function normalizeTargetPostId(value) {
 
 async function notifyGroupAnnouncement(context, group, post, knownMemberIds = null) {
   const notifyPage = async (memberIds) => {
-    await createNotificationsIfAllowed(context.db, memberIds
-      .filter((memberId) => Number(memberId) !== Number(post.userId))
+    const recipients = memberIds.filter((memberId) => Number(memberId) !== Number(post.userId));
+    const visible = hasRestrictedVisibility(post)
+      ? await Promise.all(recipients.map((memberId) => canViewPost(context.db, post, memberId).catch(() => false)))
+      : null;
+    await createNotificationsIfAllowed(context.db, recipients
+      .filter((_, index) => !visible || visible[index])
       .map((memberId) => ({
         userId: memberId,
         type: 'group_announcement',
@@ -302,7 +307,11 @@ async function processCreatePostAction(context, payload) {
     error.statusCode = 400;
     throw error;
   }
+  const postOptions = validatePostOptions(payload);
   let content = typeof payload.content === 'string' ? payload.content.trim() : '';
+  if (postOptions.isArticle && (!content || [...content].length > ARTICLE_LIMIT)) {
+    throw Object.assign(new Error(`記事本文は1〜${ARTICLE_LIMIT}文字で入力してください`), { statusCode: 400 });
+  }
   const replyTo = normalizeTargetPostId(payload.replyTo);
   const repostTo = normalizeTargetPostId(payload.repostTo);
   const isAnnouncement = payload.announcement === true;
@@ -321,7 +330,7 @@ async function processCreatePostAction(context, payload) {
 
   // 短時間の完全同一ポスト連投検知 (Flood Protection)
   const now = Date.now();
-  const signature = `${userId}:${replyTo || 0}:${repostTo || 0}:${groupId || 0}:${content}`;
+  const signature = `${userId}:${replyTo || 0}:${repostTo || 0}:${groupId || 0}:${JSON.stringify(postOptions)}:${content}`;
   const recentSignature = recentUserPostSignatures.get(userId);
   if (recentSignature && recentSignature.signature === signature && (now - recentSignature.createdAt) < 2500 && attachments.length === 0) {
     return recentSignature.post;
@@ -389,6 +398,8 @@ async function processCreatePostAction(context, payload) {
     }
   }
 
+  postOptions.visibilityTargets = visibilityDependencies(resolvedTargets);
+
   // リポストと引用は、元ポストの公開範囲を引き継ぐ。
   let inheritedLock = false;
   if (repostTo) {
@@ -398,7 +409,7 @@ async function processCreatePostAction(context, payload) {
     else if (isSimpleRepost) groupId = null;
     const targetAuthorId = Number(repostTarget?.userId ?? repostTarget?.user_id);
     const targetAuthor = targetVisibilityContext?.authorsById?.get(targetAuthorId) || null;
-    inheritedLock = isPrivatePost(repostTarget, targetAuthor);
+    inheritedLock = Boolean(repostTarget.lock || targetAuthor?.settings?.lock);
   }
 
   const rawReplyControl = payload.replyControl ?? payload.reply_control ?? 'everyone';
@@ -512,6 +523,7 @@ async function processCreatePostAction(context, payload) {
         fileName: attachment.fileName || 'file',
         contentType: normalizeContentType(attachment.contentType),
         ...(attachment.mask ? { mask: true } : {}),
+        alt: attachment.alt,
       };
     }
     return attachment;
@@ -527,6 +539,7 @@ async function processCreatePostAction(context, payload) {
     storageAdapter: context.storage,
   });
   const post = await postService.createPost({
+    postOptions,
     userId,
     content,
     viewContent,
@@ -731,7 +744,11 @@ async function processCreatePostAction(context, payload) {
   }
 
   if (notificationDataList.length > 0) {
-    notificationTasks.push(createNotificationsIfAllowed(context.db, notificationDataList));
+    const visibleNotifications = hasRestrictedVisibility(post)
+      ? (await Promise.all(notificationDataList.map(async (item) =>
+        await canViewPost(context.db, post, item.userId).catch(() => false) ? item : null))).filter(Boolean)
+      : notificationDataList;
+    if (visibleNotifications.length > 0) notificationTasks.push(createNotificationsIfAllowed(context.db, visibleNotifications));
   }
 
   timelineCacheManager.onPostCreated(post, postingUser);
@@ -800,14 +817,26 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   await syncParentPostMetrics(context, postToDelete);
 }
 
-async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl, editRequestId }) {
+async function runEditPostAction(context, { postId, userId, content, attachments, mask, mask_reason, maskReason, lock, replyControl, editRequestId, isArticle, articleTitle, fitsNormal }) {
   const post = await context.db.getPostById(postId);
   if (!post) throw Object.assign(new Error('Post not found'), { statusCode: 404 });
-  if (post.userId !== userId) throw Object.assign(new Error('You can only edit your own posts'), { statusCode: 403 });
+  if (post.userId !== userId) {
+    if (hasRestrictedVisibility(post) && !await canViewPost(context.db, post, userId)) {
+      throw Object.assign(new Error('Post not found'), { statusCode: 404 });
+    }
+    throw Object.assign(new Error('You can only edit your own posts'), { statusCode: 403 });
+  }
 
   const { extractViewContent, EXTRACTION_VERSION } = require('../utils/viewContent');
 
+  const postOptions = validatePostOptions({ isArticle, articleTitle }, post);
   const normalizedContent = content.trim();
+  if (postOptions.isArticle && (!normalizedContent || [...normalizedContent].length > ARTICLE_LIMIT)) {
+    throw Object.assign(new Error(`記事本文は1〜${ARTICLE_LIMIT}文字で入力してください`), { statusCode: 400 });
+  }
+  if (!postOptions.isArticle && fitsNormal === false) {
+    throw Object.assign(new Error('通常投稿の文字数制限を超えています'), { statusCode: 400 });
+  }
   const viewContent = extractViewContent(normalizedContent);
 
   // 指定されていない項目は保存済みの値を保つ。本文だけの編集で
@@ -838,11 +867,16 @@ async function runEditPostAction(context, { postId, userId, content, attachments
           fileName: attachment.fileName || attachment.name || 'file',
           contentType: normalizeContentType(attachment.contentType),
           ...(attachment.mask ? { mask: true } : {}),
+          alt: attachment.alt,
         }
         : attachment));
     const prepared = await postService.prepareFileAttachments(fileAttachments, userId, usedAttachmentIds);
     uploadedAttachmentKeys = prepared.uploadedKeys;
-    const preparedFiles = [...prepared.attachmentData];
+    const previousFilesByKey = new Map((post.attachments || []).filter((item) => item?.key).map((item) => [item.key, item]));
+    const preparedFiles = prepared.attachmentData.map((item) => {
+      const previous = previousFilesByKey.get(item.key);
+      return item.alt === undefined && previous?.alt !== undefined ? { ...item, alt: previous.alt } : item;
+    });
     finalAttachments = [];
     try {
       for (const attachment of attachments) {
@@ -905,6 +939,8 @@ async function runEditPostAction(context, { postId, userId, content, attachments
     language: null,
     lock: lock === undefined ? Boolean(post.lock) : Boolean(lock),
   };
+
+  if (isArticle !== undefined || articleTitle !== undefined) updatePayload.postOptions = postOptions;
 
   const isReply = Boolean(post.replyTo != null || post.reply_to != null);
   if (replyControl !== undefined && !isReply) {
@@ -1043,7 +1079,9 @@ async function processEditPostAction(context, payload) {
     validateAttachmentReferences(payload.attachments, attachmentOwnerIds);
   }
   // 添付の明示指定（空配列での全削除を含む）は集約の対象にしない。
-  if (payload.attachments !== undefined) return runEditPostAction(context, payload);
+  if (payload.attachments !== undefined || payload.isArticle !== undefined || payload.articleTitle !== undefined) {
+    return runEditPostAction(context, payload);
+  }
 
   const dedupeKey = buildEditDedupeKey(payload);
   if (!dedupeKey) return runEditPostAction(context, payload);

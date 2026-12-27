@@ -205,7 +205,7 @@ function normalizeNotificationRecord(notification) {
   const normalizedFromUserId = fromUserId != null && Number.isInteger(Number(fromUserId)) ? Number(fromUserId) : null;
   let actors = normalizeNotificationActors(notification.actors);
   let actorCount = Number(notification.actorCount ?? notification.actor_count);
-  if (type === 'like') {
+  if (type === 'like' || notification.group) {
     if (actors.length === 0 && normalizedFromUserId != null) actors = [normalizedFromUserId];
     if (!Number.isInteger(actorCount) || actorCount < actors.length) actorCount = actors.length;
   } else {
@@ -219,6 +219,7 @@ function normalizeNotificationRecord(notification) {
       badge_name: award.name,
       ...(Number.isSafeInteger(award.months) && award.months > 0 ? { badge_months: award.months, ...(award.months >= 12 ? { badge_years: Math.floor(award.months / 12) } : {}) } : {}),
     } : {}),
+    group: notification.group,
     id: Number(notification.id),
     userId: Number.isInteger(Number(userId)) && userId != null ? Number(userId) : null,
     type,
@@ -236,6 +237,45 @@ function normalizeNotificationRecord(notification) {
   };
 }
 
+const NOTIFICATION_GROUP_WINDOW_MS = 60 * 60 * 1000;
+const GROUPABLE_NOTIFICATION_TYPES = new Set(['like', 'repost', 'follow', 'star', 'reply', 'mention']);
+
+function groupNotifications(notifications, recipientId) {
+  const groups = [];
+  const latestByTarget = new Map();
+  for (const raw of notifications) {
+    const notification = normalizeNotificationRecord(raw);
+    if (!notification) continue;
+    const { type, target, createdAt, fromUserId, actors, actorCount } = notification;
+    const groupTarget = target ?? (type === 'follow' ? { kind: 'user', id: recipientId } : null);
+    const time = createdAt == null ? NaN : new Date(createdAt).getTime();
+    const key = groupTarget && Number.isFinite(time) && GROUPABLE_NOTIFICATION_TYPES.has(type)
+      ? JSON.stringify([type, groupTarget])
+      : null;
+    let group = key ? latestByTarget.get(key) : null;
+    if (!group || time > group.time || group.time - time > NOTIFICATION_GROUP_WINDOW_MS) {
+      group = { raw, time, ids: [], actorIds: new Set(), unlistedActors: 0, unreadCount: 0, clicked: true };
+      groups.push(group);
+      if (key) latestByTarget.set(key, group);
+    }
+    group.ids.push(notification.id);
+    for (const actor of actors.length ? actors : (fromUserId == null ? [] : [fromUserId])) {
+      group.actorIds.add(actor);
+    }
+    group.unlistedActors += Math.max(0, actorCount - actors.length);
+    group.unreadCount += Number(!notification.read);
+    group.clicked &&= notification.clicked;
+  }
+  return groups.map(({ raw, ids, actorIds, unlistedActors, unreadCount, clicked }) => ({
+    ...raw,
+    actors: [...actorIds].slice(0, MAX_NOTIFICATION_ACTORS),
+    actorCount: actorIds.size + unlistedActors,
+    read: unreadCount === 0,
+    clicked,
+    group: { notification_ids: ids, unread_count: unreadCount },
+  }));
+}
+
 module.exports = {
   NOTIFICATION_TYPES,
   TARGET_KINDS,
@@ -248,4 +288,5 @@ module.exports = {
   normalizeNotificationActors,
   mergeNotificationActors,
   normalizeNotificationRecord,
+  groupNotifications,
 };

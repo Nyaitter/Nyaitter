@@ -115,3 +115,20 @@ test('検索条件が使えない場合は成功扱いせず、通常検索の�
 	assert.equal(p.body.posts,undefined);
 	assert.equal(p.cache,'private, no-store');
 });
+
+test('投稿検索 API は高度な演算子の組み合わせを適用する', async t => {
+	const { add, page, author, other } = await setup(t);
+	const date = '2026-01-15T12:00:00Z';
+	await add(100, 'parent', date, { userId: other.id });
+	const reply = { replyTo: 100, language: 'ja', attachments: [{ type: 'video' }] };
+	await add(101, 'exact phrase https://example.test', date, reply);
+	await add(102, 'exact phrase exclude https://example.test', date, reply);
+	await add(103, 'exact phrase https://example.test', date, { ...reply, replyTo: null });
+	const q = `from:${author.id} to:${other.id} lang:ja has:video has:link since:2026-01-15 until:2026-01-16 "exact phrase" -exclude`;
+	for (const path of ['page', 'search']) {
+		const result = await page({ q, order: 'latest' }, undefined, path);
+		assert.equal(result.status, 200, JSON.stringify(result.body));
+		assert.deepEqual(result.ids, [101]);
+	}
+	assert.equal((await page({ q: 'since:2026-02-29' })).status, 400);
+});

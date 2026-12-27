@@ -55,6 +55,7 @@ async function setup() {
     CREATE TABLE user_genre_affinities (user_id INTEGER, genre TEXT, score REAL, updated_at TEXT, PRIMARY KEY (user_id, genre));
   `);
   sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0075_post_options.sql'), 'utf8'));
 
   sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0061_account_badges.sql'), 'utf8'));
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
@@ -246,4 +247,93 @@ test('D1 profile reaction search has a distinct worker contract, owner scope, an
   assert.deepEqual(stars.body.points.map(x=>x.id),[5]);
   assert.equal((await search({ ...opts, profileReaction:undefined })).status,400);
   assert.equal((await call('POST','/posts/search/window', opts)).status,400);
+});
+
+test('D1 は公開範囲・記事・代替テキストを保存し、リポストに公開範囲を引き継ぐ', async (t) => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE reposts (user_id INTEGER, post_id INTEGER, created_at TEXT, PRIMARY KEY (user_id, post_id))');
+  const content = '猫'.repeat(20_000);
+  const attachments = [{ id: 'photo', key: 'attachments/1/photo.png', type: 'image', alt: '猫の写真' }];
+  const created = await call('POST', '/posts', { userId: 1, content, attachments, visibility: 'followers', isArticle: true, articleTitle: '猫' });
+  assert.equal(created.status, 200);
+  const { id } = created.body;
+  const read = await call('GET', `/posts/${id}`);
+  assert.equal(read.body.content, content);
+  assert.equal(read.body.visibility, 'followers');
+  assert.equal(read.body.isArticle, true);
+  assert.equal(read.body.articleTitle, '猫');
+  assert.deepEqual(read.body.attachments, attachments);
+  const repost = await call('POST', `/posts/${id}/repost`, { userId: 2 });
+  assert.equal(repost.status, 200);
+  assert.deepEqual(repost.body.visibilityTargets, [id]);
+});
+
+test('D1 検索窓は返信先・言語・画像・除外語を組み合わせられる', async t => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`INSERT INTO posts (id, user_id, reply_to, language, content, attachments, created_at) VALUES
+    (1, 7, NULL, 'ja', 'parent', '[]', '2026-01-01'),
+    (2, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-02'),
+    (3, 8, 1, 'ja', 'exact phrase exclude', '[{"type":"image"}]', '2026-01-03'),
+    (4, 8, 1, 'en', 'exact phrase', '[{"type":"image"}]', '2026-01-04')`);
+  const { resolvePostSearchQuery } = require('../../utils/postSearchQuery');
+  const query = 'to:7 lang:ja has:image "exact phrase" -exclude';
+  const filters = await resolvePostSearchQuery({ getUserById: async id => ({ id }) }, query);
+  const result = await call('POST', '/posts/search/window', { limit: 10, query, filters });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(result.body.points.filter(point => point.match).map(point => point.id), [2]);
+  const params = new URLSearchParams({ searchFilters: JSON.stringify(filters), limit: 1 });
+  assert.deepEqual((await call('GET', `/posts/search/ids?${params}`)).body.ids, [2]);
+
+  sqlite.exec(`CREATE TABLE group_memberships (group_id TEXT, user_id INTEGER, status TEXT);
+    CREATE TABLE user_mutes (user_id INTEGER, muted_user_id INTEGER);
+    INSERT INTO group_memberships VALUES ('visible', 9, 'active');
+    INSERT INTO posts (id, user_id, reply_to, language, content, attachments, created_at, group_id) VALUES
+      (5, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-05', 'visible'),
+      (6, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-06', 'visible'),
+      (7, 8, 1, 'ja', 'exact phrase', '[{"type":"image"}]', '2026-01-07', 'hidden');`);
+  params.set('userId', 9);
+  const first = await call('GET', `/group-posts/search?${params}`);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.ids, [6]);
+  assert.equal(first.body.has_more, true);
+  params.set('cursor', first.body.next_cursor);
+  const second = await call('GET', `/group-posts/search?${params}`);
+  assert.deepEqual(second.body.ids, [5]);
+  assert.equal(second.body.has_more, false);
+});
+
+test('D1 analytics and sitemap use account metrics and public entries', async t => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE follows (follower_id INTEGER, following_id INTEGER, PRIMARY KEY (follower_id, following_id));
+    ALTER TABLE posts ADD COLUMN impression_raw_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN like_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN star_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN repost_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN reply_count INTEGER DEFAULT 0;
+  `);
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0077_follower_history.sql'), 'utf8'));
+  sqlite.exec(`
+    INSERT INTO users (id, settings) VALUES (1, '{}'), (2, '{"lock":true}');
+    INSERT INTO posts (id, user_id, created_at, post_options, impression_raw_count) VALUES
+      (1, 1, '2026-01-01', '{}', 3), (2, 1, '2026-01-01', '{"visibility":"followers"}', 5),
+      (3, 2, '2026-01-01', '{}', 7);
+    INSERT INTO follows VALUES (2, 1);
+  `);
+  const posts = await call('GET', '/users/1/analytics-posts?since=2026-01-01&until=2026-01-02&afterId=0&limit=10');
+  assert.equal(posts.status, 200);
+  assert.deepEqual(posts.body.map(row => [row.id, row.impression_raw_count]), [[1, 3], [2, 5]]);
+  const followers = await call('GET', '/users/1/analytics-followers?since=2026-01-01');
+  assert.equal(followers.status, 200);
+  assert.equal(followers.body.total, 1);
+  assert.equal(followers.body.changes[0].delta, 1);
+  sqlite.exec('DELETE FROM follows');
+  assert.equal((await call('GET', '/users/1/analytics-followers?since=2026-01-01')).body.changes[0].delta, 0);
+  const sitemap = await call('GET', '/sitemap-entries?limit=10');
+  assert.equal(sitemap.status, 200);
+  assert.deepEqual(sitemap.body.posts.map(({ id }) => id), [1]);
+  assert.deepEqual(sitemap.body.users.map(({ id }) => id), [1]);
 });

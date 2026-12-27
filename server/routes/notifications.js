@@ -2,7 +2,7 @@ const api = require('../utils/ApiRegistry');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const config = require('../config');
-const { NOTIFICATION_TYPES, normalizeTarget } = require('../utils/notification');
+const { NOTIFICATION_TYPES, normalizeTarget, groupNotifications } = require('../utils/notification');
 const { checkOwnTenureNotification } = require('../utils/rewardBadgeNotification');
 const {
 	serializeNotification,
@@ -210,7 +210,7 @@ router.get({
 }, requireAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const userId = req.user.id;
-	const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+	const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 50, 100));
 	const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
 	const rawSince = req.query.since ? new Date(req.query.since) : null;
@@ -266,7 +266,7 @@ router.get({
 		}
 
 		const [serializedNotifications, unreadCount] = await Promise.all([
-			serializeNotifications(db, notifications, null, { viewerId: userId }),
+			serializeNotifications(db, req.query.grouped === 'true' ? groupNotifications(notifications, userId) : notifications, null, { viewerId: userId }),
 			db.getUnreadNotificationCount(userId),
 		]);
 
@@ -405,6 +405,29 @@ router.delete({
 	} catch (err) {
 		console.error('[notifications] delete error:', err);
 		res.status(500).json({ error: '通知の削除に失敗しました' });
+	}
+});
+
+router.put({
+	path: '/read-group',
+	summary: 'グループ内の通知を既読にする',
+	auth: 'required',
+}, requireAuth, async (req, res) => {
+	const db = getDbAdapter(req);
+	const userId = req.user.id;
+	const ids = req.body?.notification_ids;
+	if (!Array.isArray(ids) || ids.length < 1 || ids.length > 100
+		|| ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+		return res.status(400).json({ error: 'Invalid notification_ids' });
+	}
+	try {
+		await db.markNotificationsAsReadByIds(userId, [...new Set(ids)]);
+		const unreadCount = await db.getUnreadNotificationCount(userId);
+		await publishNotificationUnreadCount(req, userId, unreadCount);
+		res.json({ success: true, notification_unread_count: unreadCount });
+	} catch (err) {
+		console.error('[notifications] mark group read error:', err);
+		res.status(500).json({ error: '既読処理に失敗しました' });
 	}
 });
 

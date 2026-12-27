@@ -56,6 +56,7 @@ async function setup() {
     CREATE TABLE reposts (post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (post_id, user_id));
   `);
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
+	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0075_post_options.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0041_post_impressions.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0055_impression_sketches.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0057_all_bitmap_impressions.sql'), 'utf8'));

@@ -483,6 +483,18 @@ class DatabaseAdapter {
 	}
 
 	
+	async getAccountAnalyticsPosts(userId, since, until, afterId, limit) {
+		throw new Error('getAccountAnalyticsPosts() must be implemented');
+	}
+
+	async getAccountFollowers(userId, since) {
+		throw new Error('getAccountFollowers() must be implemented');
+	}
+
+	async getSitemapEntries(limit) {
+		throw new Error('getSitemapEntries() must be implemented');
+	}
+
 	async getPostsByUserId(userId, limit = 50, currentUserId = null, offset = 0) {
 		throw new Error('getPostsByUserId() must be implemented');
 	}
@@ -578,6 +590,10 @@ class DatabaseAdapter {
 	}
 
 	
+	async queryCollection(operation, ...values) {
+		throw new Error('queryCollection() must be implemented');
+	}
+
 	async toggleStar(userId, postId) {
 		throw new Error('toggleStar() must be implemented');
 	}
@@ -878,6 +894,10 @@ class DatabaseAdapter {
 	}
 
 	
+	async markNotificationsAsReadByIds(userId, notificationIds) {
+		throw new Error('markNotificationsAsReadByIds() must be implemented');
+	}
+
 	async markNotificationAsRead(notificationId) {
 		throw new Error('markNotificationAsRead() must be implemented');
 	}

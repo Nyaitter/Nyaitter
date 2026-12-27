@@ -5,6 +5,7 @@ const { Pool } = require('pg');
 const { AttachmentCleanup } = require('./AttachmentCleanup');
 
 const sections = [
+	require('./sections/analytics').methods,
 	require('./sections/attachments').methods,
 	require('./sections/auth').methods,
 	require('./sections/calls').methods,
@@ -220,6 +221,12 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 		throw lastError;
 	}
+	async queryCollection(operation, ...values) {
+		const { collectionQuery } = require('../collectionQueries');
+		const { rows } = await this.pool.query(collectionQuery(operation), values);
+		return rows;
+	}
+
 }
 
 for (const methods of sections) {

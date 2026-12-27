@@ -1,5 +1,7 @@
 'use strict';
 
+const { readPostOptions } = require('../../../../utils/postOptions');
+
 const { normalizePostGenres } = require('../../../../services/PostGenreService');
 const { extractViewContent } = require('../../../../utils/viewContent');
 const { normalizeScheduledOrigin } = require('../../../../utils/scheduledPostOrigin');
@@ -25,7 +27,7 @@ const POST_ROW_COLUMNS = [
 	'reply_to', 'repost_to', 'like_count', 'star_count', 'repost_count',
 	'reply_count', 'impression_view_count', 'impression_reaction_count',
 	'impression_detail_count', 'impression_raw_count',
-	'recommendation_penalty', 'created_at',
+	'recommendation_penalty', 'created_at', 'post_options',
 ];
 
 function postRowColumns(alias = null) {
@@ -92,6 +94,7 @@ function normalizePostRow(row) {
 		extractionVersion,
 		extraction_version: extractionVersion,
 		attachments,
+		...readPostOptions(parseJsonSafe(row.post_options, row)),
 		mask: Boolean(row.mask),
 		maskReason: row.mask_reason ?? row.maskReason ?? null,
 		mask_reason: row.mask_reason ?? row.maskReason ?? null,

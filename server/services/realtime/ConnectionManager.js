@@ -3,7 +3,8 @@ const {
 } = require('../DmVisibilityService');
 const InboxWakeups = require('./InboxWakeups');
 const { buildAffinityProfile } = require('../../utils/recommendation');
-const { canViewPostWithContext, createPostVisibilityContext, isPrivatePost } = require('../../utils/postVisibility');
+const { hasRestrictedVisibility } = require('../../utils/postOptions');
+const { canViewPost, canViewPostWithContext, createPostVisibilityContext, isPrivatePost } = require('../../utils/postVisibility');
 const { findMuterIds } = require('../../utils/muteRelationship');
 const { findBlockedTargetIds, hasBlockBetween } = require('../../utils/blockRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
@@ -808,6 +809,7 @@ class ConnectionManager {
     const rawGroupId = post?.groupId ?? post?.group_id;
     this.postMetaById.set(postId, {
       authorId: Number.isInteger(authorId) ? authorId : null,
+      hasVisibilityTargets: Boolean(post.visibilityTargets?.length),
       groupId: rawGroupId == null || rawGroupId === '' ? null : String(rawGroupId),
     });
   }
@@ -951,7 +953,7 @@ class ConnectionManager {
     const normalizedAuthorId = Number(authorId);
     if (!Number.isInteger(normalizedAuthorId) || normalizedAuthorId < 1 || !dbAdapter) return 0;
     const subscribedPostIds = this._subscribedPostIdsMatching(
-      (meta) => meta.authorId == null || meta.authorId === normalizedAuthorId,
+      (meta) => meta.hasVisibilityTargets || meta.authorId == null || meta.authorId === normalizedAuthorId,
     );
     if (subscribedPostIds.length === 0) return 0;
     const posts = await dbAdapter.getPostsByIds(subscribedPostIds).catch(() => []);
@@ -959,7 +961,7 @@ class ConnectionManager {
     // 対象外の投稿の索引も温めておく。後の見直しで DB へ要求しないため。
     for (const post of values) this._recordPostMeta(post);
     const entries = values
-      .filter((post) => Number(post?.userId ?? post?.user_id ?? post?.userid) === normalizedAuthorId)
+      .filter((post) => post.visibilityTargets?.length || Number(post?.userId ?? post?.user_id ?? post?.userid) === normalizedAuthorId)
       .map((post) => ({ postId: Number(post.id), post }));
     return this._revalidateFetchedPosts(entries, dbAdapter);
   }
@@ -1053,6 +1055,14 @@ class ConnectionManager {
     });
   }
 
+  async _visiblePostRecipients(dbAdapter, post, recipientIds) {
+    if (!hasRestrictedVisibility(post)) return recipientIds;
+    if (!dbAdapter) return [];
+    const visible = await Promise.all(recipientIds.map((userId) =>
+      canViewPost(dbAdapter, post, userId).catch(() => false)));
+    return recipientIds.filter((_, index) => visible[index]);
+  }
+
   /** 返信の発生を、親ポストを表示している接続にだけ知らせる。 */
   async publishPostReply(parentPostId, replyPost, dbAdapter = null) {
     const normalizedParentId = Number(parentPostId);
@@ -1069,11 +1079,12 @@ class ConnectionManager {
         console.warn('[realtime] post subscription revalidation failed:', error.message);
       }
     }
-    const excludedUserIds = await this._excludedRecipientIds(
-      dbAdapter,
-      authorId,
-      this._postSubscriberUserIds(normalizedParentId),
-    );
+    const subscriberIds = this._postSubscriberUserIds(normalizedParentId);
+    const excludedUserIds = await this._excludedRecipientIds(dbAdapter, authorId, subscriberIds);
+    if (hasRestrictedVisibility(replyPost)) {
+      const visible = new Set(await this._visiblePostRecipients(dbAdapter, replyPost, subscriberIds));
+      for (const userId of subscriberIds) if (!visible.has(userId)) excludedUserIds.add(userId);
+    }
     return this._sendToPostSubscribers(normalizedParentId, {
       type: 'post_reply',
       post_id: normalizedParentId,
@@ -1217,7 +1228,7 @@ class ConnectionManager {
   // 著者設定の lock は usersById に settings が無ければ著者を取得して判定する。
   async _authorVisibility(dbAdapter, post, authorId, usersById = null) {
     if (!post || typeof post !== 'object') return { privatePost: false, shadow: false };
-    if (post.lock) return { privatePost: true, shadow: true };
+    if (post.lock || hasRestrictedVisibility(post)) return { privatePost: true, shadow: true };
     let author = usersById?.get(authorId) || null;
     if (!author || !Object.prototype.hasOwnProperty.call(author, 'settings')) {
       if (typeof dbAdapter?.getUserById !== 'function') {
@@ -1290,7 +1301,9 @@ class ConnectionManager {
     }
 
     let targetIds = recipientIds;
-    if (await this._isPrivatePost(dbAdapter, post, authorId, usersById)) {
+    if (hasRestrictedVisibility(post)) {
+      targetIds = await this._visiblePostRecipients(dbAdapter, post, recipientIds);
+    } else if (await this._isPrivatePost(dbAdapter, post, authorId, usersById)) {
       targetIds = await this._mutualFollowerIds(authorId, dbAdapter, recipientIds);
       if (targetIds.length === 0) return 0;
     }
@@ -1388,9 +1401,11 @@ class ConnectionManager {
 
     let deliveredCount = 0;
     if (hasFollowing) {
-      const targetIds = privatePost
-        ? await this._mutualFollowerIds(authorId, dbAdapter, followingRecipientIds)
-        : followingRecipientIds;
+      const targetIds = hasRestrictedVisibility(post)
+        ? await this._visiblePostRecipients(dbAdapter, post, followingRecipientIds)
+        : privatePost
+          ? await this._mutualFollowerIds(authorId, dbAdapter, followingRecipientIds)
+          : followingRecipientIds;
       if (targetIds.length > 0) {
         const serializedEvent = this._serializeTimelinePostEvent({
           timeline: 'following',
@@ -1582,13 +1597,14 @@ class ConnectionManager {
     const streamSockets = this._socketsSubscribedToStream(stream);
     if (streamSockets.length === 0) return 0;
 
-    const excludedUserIds = await this._excludedRecipientIds(
-      dbAdapter,
-      authorId,
-      [...new Set(streamSockets
-        .map((socket) => this.userIdBySocket.get(socket))
-        .filter((userId) => Number.isInteger(userId)))],
-    );
+    const recipientIds = [...new Set(streamSockets
+      .map((socket) => this.userIdBySocket.get(socket))
+      .filter((userId) => Number.isInteger(userId)))];
+    const excludedUserIds = await this._excludedRecipientIds(dbAdapter, authorId, recipientIds);
+    if (hasRestrictedVisibility(post)) {
+      const visible = new Set(await this._visiblePostRecipients(dbAdapter, post, recipientIds));
+      for (const userId of recipientIds) if (!visible.has(userId)) excludedUserIds.add(userId);
+    }
 
     let serializedEvent;
     try {

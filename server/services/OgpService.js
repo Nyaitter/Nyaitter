@@ -5,6 +5,7 @@
  * and oEmbed responses for Discord, Twitter/X, Mastodon, Slack, and other platforms.
  */
 
+const { articlePreview } = require('../utils/postOptions');
 const { extractViewContent } = require('../utils/viewContent');
 const crypto = require('node:crypto');
 const config = require('../config');
@@ -174,6 +175,7 @@ function extractMediaAttachments(attachments, publicUrl) {
 				url: fullUrl,
 				contentType: (att && typeof att === 'object' && att.contentType) || 'image/jpeg',
 				name: (att && typeof att === 'object' && (att.name)) || 'image',
+				alt: att?.alt,
 			});
 		}
 	}
@@ -368,7 +370,7 @@ function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUr
 	const userDisplayId = formatUserDisplayId(author);
 	const title = userDisplayId ? `${authorName} (${userDisplayId}) on Nyaitter` : `${authorName} on Nyaitter`;
 
-	const cleanContent = extractViewContent(post?.content || '');
+	const cleanContent = post?.isArticle ? articlePreview(post) : extractViewContent(post?.content || '');
 	// 対象年齢が付いた投稿は、OGP でも本文・添付を出さない。
 	const ageRestricted = Number(post?.age_rating ?? post?.ageRating ?? 0) > 0;
 	let description = cleanContent;
@@ -432,7 +434,7 @@ function generatePostOgpTags({ post, author, publicUrl, oembedBaseUrl = publicUr
 	// 複数画像がある場合は複数の og:image タグを出力
 	let imageTags = '';
 	if (images.length > 0) {
-		imageTags = images.slice(0, 4).map((img) => `    <meta property="og:image" content="${escapeHtml(img.url)}" />`).join('\n');
+		imageTags = images.slice(0, 4).map((img) => `    <meta property="og:image" content="${escapeHtml(img.url)}" />${img.alt === undefined ? '' : `<meta property="og:image:alt" content="${escapeHtml(img.alt)}" />`}`).join('\n');
 	} else if (avatarUrl) {
 		imageTags = `    <meta property="og:image" content="${escapeHtml(avatarUrl)}" />`;
 	} else {
@@ -483,9 +485,9 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 	const firstImage = images[0]?.url || null;
 	const firstVideo = videos[0] || null;
 
-	const cleanContent = extractViewContent(post?.content || '');
+	const cleanContent = post?.isArticle ? articlePreview(post) : extractViewContent(post?.content || '');
 	const decoratedHtml = renderDecoratedContentHtml(
-		suppressed ? '🔒 [この投稿はマスクされています]' : (post?.content || ''),
+		suppressed ? '🔒 [この投稿はマスクされています]' : (post?.isArticle ? cleanContent : post?.content || ''),
 		publicUrl,
 	);
 
@@ -497,7 +499,7 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 		author_name: fullAuthorTitle,
 		author_url: authorUrl,
 		author_icon_url: avatarUrl,
-		title: suppressed ? '🔒 [この投稿はマスクされています]' : (cleanContent.slice(0, 100) || 'Nyaitter Post'),
+		title: suppressed ? '🔒 [この投稿はマスクされています]' : (post?.articleTitle || cleanContent.slice(0, 100) || 'Nyaitter Post'),
 	};
 
 	if (firstImage) {
@@ -510,9 +512,9 @@ function generateOembedJson({ post, author, publicUrl, postUrl }) {
 
 	let mediaEmbedHtml = '';
 	if (images.length === 1) {
-		mediaEmbedHtml = `<div style="margin-top:10px;"><img src="${escapeHtml(images[0].url)}" alt="image" style="max-width:100%;max-height:400px;border-radius:8px;object-fit:cover;" /></div>`;
+		mediaEmbedHtml = `<div style="margin-top:10px;"><img src="${escapeHtml(images[0].url)}" alt="${escapeHtml(images[0].alt ?? 'image')}" style="max-width:100%;max-height:400px;border-radius:8px;object-fit:cover;" /></div>`;
 	} else if (images.length > 1) {
-		const imgItems = images.slice(0, 4).map((img) => `<img src="${escapeHtml(img.url)}" alt="image" style="width:100%;height:140px;object-fit:cover;border-radius:6px;" />`).join('');
+		const imgItems = images.slice(0, 4).map((img) => `<img src="${escapeHtml(img.url)}" alt="${escapeHtml(img.alt ?? 'image')}" style="width:100%;height:140px;object-fit:cover;border-radius:6px;" />`).join('');
 		mediaEmbedHtml = `<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;margin-top:10px;">${imgItems}</div>`;
 	} else if (firstVideo) {
 		mediaEmbedHtml = `<div style="margin-top:10px;"><video controls width="100%" style="max-height:400px;border-radius:8px;background:#000;" poster="${escapeHtml(avatarUrl || '')}"><source src="${escapeHtml(firstVideo.url)}" type="${escapeHtml(firstVideo.contentType)}"></video></div>`;

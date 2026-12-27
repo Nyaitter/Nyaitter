@@ -973,9 +973,11 @@ const methods = {
 			`SELECT
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
-				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NULL) AS post_count,
+				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NULL
+				 AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0) AS post_count,
 				(WITH media_ids AS MATERIALIZED (
 					SELECT id FROM posts WHERE user_id = $1 AND scheduled_at IS NULL AND (search_flags & 1) <> 0
+					 AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0
 				 )
 				 SELECT COUNT(*)::int FROM media_ids m
 				 JOIN posts p ON p.id = m.id

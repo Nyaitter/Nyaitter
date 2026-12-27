@@ -1,5 +1,8 @@
 'use strict';
 
+const { parseJsonSafe } = require('./rowUtils');
+const { visibilityDependencies } = require('../../../../utils/postOptions');
+
 const { toIsoString } = require('./rowUtils');
 const { postRowColumns, normalizePostRow } = require('./postRows');
 
@@ -332,6 +335,7 @@ const methods = {
 			let origRow = null;
 			if (knownOriginal) {
 				origRow = {
+					...knownOriginal,
 					mask: knownOriginal.mask,
 					lock: knownOriginal.lock,
 					mask_reason: knownOriginal.mask_reason ?? knownOriginal.maskReason ?? null,
@@ -368,8 +372,8 @@ const methods = {
 			// 元投稿の本文/添付をコピーすると、クライアントが content の有無で
 			// リポストを引用ポストと誤判定してしまうため。
 			const { rows: created } = await client.query(
-				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason, group_id)
-				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9)
+				`INSERT INTO posts (user_id, content, attachments, mask, lock, repost_to, created_at, mask_reason, group_id, post_options)
+				 VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10::jsonb)
 				 RETURNING *`,
 				[
 					Number(userId),
@@ -381,6 +385,7 @@ const methods = {
 					now,
 					origRow.mask_reason ?? null,
 					origRow.group_id ?? origRow.groupId ?? null,
+					JSON.stringify({ visibilityTargets: visibilityDependencies([{ ...origRow, ...parseJsonSafe(origRow.post_options, {}), id: postId }]) }),
 				],
 			);
 			const post = normalizePostRow(created[0]);

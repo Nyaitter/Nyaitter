@@ -795,6 +795,26 @@ function shareNotFound(res) {
     return res.status(404).type('text/plain').send('Not Found');
 }
 
+const { isIndexablePost, isIndexableUser } = require('./utils/seoVisibility');
+
+app.get('/sitemap.xml', async (req, res, next) => {
+    if (!isShareRequest(req)) return next();
+    try {
+        const base = getShareUrl(req).replace(/\/+$/, '');
+        const { posts, users } = await req.app.locals.dbAdapter.getSitemapEntries(5000);
+        const urls = [
+            ...posts.map(({ id }) => `${base}/posts/${encodeURIComponent(id)}`),
+            ...users.map(({ id, handle_id }) => `${base}/users/${encodeURIComponent(handle_id || id)}`),
+        ];
+        const locations = urls.map(url => `<url><loc>${url.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</loc></url>`);
+        return res.type('application/xml').send(
+            `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${locations.join('')}</urlset>`,
+        );
+    } catch (error) {
+        return next(error);
+    }
+});
+
 async function renderShareOgp(req, res, next) {
     if (!isCrawler(req.headers['user-agent']) || wantsShareApi(req)) return next();
     const target = getShareTarget(req);
@@ -813,6 +833,7 @@ async function renderShareOgp(req, res, next) {
             const post = await db.getPostById(id);
             if (!post || !(await canViewPost(db, post, null))) return shareNotFound(res);
             const author = await db.getUserById(post.userId ?? post.user_id);
+            if (!isIndexablePost(post, author)) res.set('X-Robots-Tag', 'noindex');
             html = generatePostHtml({ post, author, publicUrl, frontendUrl, oembedBaseUrl });
         } else if (kind === 'group') {
             const group = await getPublicGroup(db, id);
@@ -827,6 +848,7 @@ async function renderShareOgp(req, res, next) {
         } else {
             const user = await findShareUser(db, target);
             if (!user || user.freeze || user.shadow) return shareNotFound(res);
+            if (!isIndexableUser(user)) res.set('X-Robots-Tag', 'noindex');
             const shareUrl = `${shareBase}/users/${encodeURIComponent(user.handle_id || user.id)}`;
             html = generateUserHtml({ user, publicUrl, frontendUrl, shareUrl });
         }
@@ -863,6 +885,7 @@ if (config.server.guestBrowsingDisabled && (config.sharePort || config.shareUrl)
 const restRoutes = [
     ['', require('./routes/status')],
     ['posts', require('./routes/posts')],
+    ['analytics', require('./routes/analytics')],
     ['polls', require('./routes/polls')],
     ['', require('./routes/notes')],
     ['uploads', require('./routes/uploads')],
@@ -876,6 +899,8 @@ const restRoutes = [
     ['users', require('./routes/users')],
     ['imposters', require('./routes/imposters')],
     ['groups', require('./routes/groups')],
+    ['lists', require('./routes/lists')],
+    ['bookmark-folders', require('./routes/bookmarkFolders')],
     ['spaces', require('./routes/spaces')],
     ['calls', require('./routes/calls')],
     ['connect', require('./routes/connect')],
@@ -911,7 +936,7 @@ app.use(apiPath('/api/notes'), appScopeGuards.notes);
 
 // Stage（calls）はゲストも使えるため、閲覧制限の対象にしない。
 const signedInBrowsingResources = new Set([
-    'posts', 'polls', 'users', 'groups', 'spaces', 'ranking', 'url-cards',
+    'posts', 'polls', 'users', 'groups', 'lists', 'spaces', 'ranking', 'url-cards',
 ]);
 for (const [resourcePath, router] of restRoutes) {
     const resourceSuffix = resourcePath ? `/${resourcePath}` : '';

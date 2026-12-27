@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { GENRE_TAXONOMY } = require('../PostGenreService');
 const { extractViewContent } = require('../../utils/viewContent');
+const { hasRestrictedVisibility } = require('../../utils/postOptions');
 
 const genres = new Set(GENRE_TAXONOMY.map(genre => genre.id));
 const topics = new Map(GENRE_TAXONOMY.flatMap(genre =>
@@ -25,7 +26,7 @@ function eligible(post, author) {
     (author.settings.lock === false || author.settings.lock === undefined) &&
     !author.lock && !author.shadow && !author.freeze && !author.account_operation &&
     !post.shadow && !post.deleted && !post.deleted_at && !post.mask && !Number(post.ageRating ?? post.age_rating ?? 0) &&
-    post.dm == null && post.dmId == null && post.dm_id == null && post.visibility == null &&
+    post.dm == null && post.dmId == null && post.dm_id == null && !hasRestrictedVisibility(post) &&
     post.groupId == null && post.group_id == null && post.scheduledAt == null && post.scheduled_at == null &&
     post.replyTo == null && post.reply_to == null && post.repostTo == null && post.repost_to == null &&
     author.auth_provider !== 'imposter' && author.authProvider !== 'imposter' &&

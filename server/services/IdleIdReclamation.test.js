@@ -17,11 +17,12 @@ async function makeUser(db, overrides = {}) {
 
 async function giveTrustScore(db, userId, score) {
   const events = [];
+  const day = iso(Date.now() - DAY).slice(0, 10);
   let remaining = score;
   let index = 0;
   while (remaining > 0) {
     const amount = Math.min(100, remaining);
-    events.push({ key: `trust-${index++}`, userId, dimension: 'trust', amount, successes: 0, day: '2026-12-01', cap: -1 });
+    events.push({ key: `trust-${index++}`, userId, dimension: 'trust', amount, successes: 0, day, cap: -1 });
     remaining -= amount;
   }
   await db.replaceReputationEvents('test-trust', events);

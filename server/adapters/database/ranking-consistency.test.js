@@ -165,6 +165,7 @@ async function buildPg() {
     CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow BOOLEAN DEFAULT false, auth_provider TEXT, "freeze" TEXT);
     CREATE TABLE follows (follower_id INT, following_id INT);
     CREATE TABLE posts (id INT PRIMARY KEY, user_id INT, content TEXT, view_content TEXT, attachments JSONB DEFAULT '[]', mask BOOLEAN DEFAULT false, mask_reason TEXT, language TEXT, lock BOOLEAN DEFAULT false, age_rating INT DEFAULT 0, announcement BOOLEAN DEFAULT false, group_id TEXT, group_announcement BOOLEAN DEFAULT false, reply_to INT, repost_to INT, tags JSONB DEFAULT '[]', genres JSONB DEFAULT '[]', tags_generated_at TIMESTAMPTZ, extraction_version INT DEFAULT 0, reply_control TEXT DEFAULT 'everyone', like_count INT DEFAULT 0, star_count INT DEFAULT 0, repost_count INT DEFAULT 0, reply_count INT DEFAULT 0, impression_view_count INT DEFAULT 0, impression_reaction_count INT DEFAULT 0, impression_detail_count INT DEFAULT 0, impression_raw_count INT DEFAULT 0, recommendation_penalty FLOAT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), scheduled_at TIMESTAMPTZ);
+    ALTER TABLE posts ADD COLUMN post_options JSONB NOT NULL DEFAULT '{}';
     CREATE TABLE likes (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
     CREATE TABLE stars (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());
     CREATE TABLE reposts (user_id INT, post_id INT, created_at TIMESTAMPTZ DEFAULT NOW());

@@ -122,11 +122,12 @@ const definitions = [
   ['notes_delete', 'DELETE', '/notes/:noteId', 'required', 'destructive', 'コミュニティノートの削除'],
 
   ['notifications_send', 'POST', '/notifications', 'required', 'write', '自分の投稿やDMに紐づいた許可済みの通知を送信', '!recipient_id:integer !type !target:object'],
-  ['notifications_list', 'GET', '/notifications', 'required', 'read', '通知一覧の取得', 'limit:integer cursor offset:integer since types from_user_ids'],
+  ['notifications_list', 'GET', '/notifications', 'required', 'read', '通知一覧の取得', 'limit:integer cursor offset:integer since types from_user_ids grouped:boolean'],
   ['notifications_unread', 'GET', '/notifications/unread', 'required', 'read', '未読通知件数の取得'],
   ['notifications_mark_read', 'PUT', '/notifications/:id/read', 'required', 'write', '個別通知の既読化'],
   ['notifications_mark_clicked', 'PUT', '/notifications/:id/clicked', 'required', 'write', '個別通知のクリック済みマーク'],
   ['notifications_delete', 'DELETE', '/notifications/:id', 'required', 'destructive', '個別通知の削除'],
+  ['notifications_read_group', 'PUT', '/notifications/read-group', 'required', 'write', 'グループ内の通知を既読にする', '!notification_ids:array'],
   ['notifications_read_by_post', 'PUT', '/notifications/read-by-post', 'required', 'write', 'ポストに紐づく通知の既読化', '!post_id:integer'],
   ['notifications_read_all', 'PUT', '/notifications/read-all', 'required', 'destructive', 'すべての通知の一括既読化'],
   ['notifications_click_all', 'PUT', '/notifications/click-all', 'required', 'destructive', 'すべての通知の一括クリック済み化'],

@@ -1,3 +1,4 @@
+import collectionQueries from '../../../server/adapters/database/collectionQueries.js';
 import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.js';
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
@@ -18,7 +19,7 @@ import trustV2Storage from '../../../server/adapters/database/trustV2.js';
 import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
-const { buildPostSearchSql } = postSearchQuery;
+const { buildPostSearchSql, matchesPostSearch } = postSearchQuery;
 const {
 	TABLE_SPECS,
 	INSERT_ORDER,
@@ -563,6 +564,51 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 
 // 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
 const tagRelationsCache = new TagRelationsCache();
+async function searchAdvancedPosts(db, { source, conditions, values, filters, cursor, beforeId, offset, limit }) {
+	const hasText = filters.tokens.some(token => token.type === 'text');
+	const clauses = [...conditions];
+	const binds = [...values];
+	if (beforeId && !cursor) {
+		clauses.push('p.id < ?');
+		binds.push(beforeId);
+	}
+	const ordering = 'ORDER BY julianday(p.created_at) DESC, p.id DESC';
+	const pageBoundary = '(julianday(p.created_at), p.id) < (julianday(?), ?)';
+	if (!hasText) {
+		clauses.push(...buildPostSearchSql(filters, { dialect: 'sqlite', alias: 'p', values: binds }).clauses);
+		if (cursor) {
+			clauses.push(pageBoundary);
+			binds.push(cursor.createdAt, cursor.id);
+		}
+		const { results } = await db.prepare(`SELECT p.* FROM ${source} WHERE ${clauses.join(' AND ')} ${ordering} LIMIT ? OFFSET ?`)
+			.bind(...binds, limit + 1, offset).all();
+		return results || [];
+	}
+
+	const page = [];
+	let skipped = 0;
+	let boundary = cursor;
+	const replyAuthor = filters.tokens.some(token => token.type === 'to')
+		? ', (SELECT parent.user_id FROM posts parent WHERE parent.id = p.reply_to) AS reply_author_id' : '';
+	const batchSize = 100;
+	while (page.length <= limit) {
+		const where = clauses.join(' AND ') + (boundary ? ` AND ${pageBoundary}` : '');
+		const args = boundary ? [...binds, boundary.createdAt, boundary.id] : binds;
+		const { results = [] } = await db.prepare(`SELECT p.*${replyAuthor} FROM ${source} WHERE ${where} ${ordering} LIMIT ?`)
+			.bind(...args, batchSize).all();
+		for (const row of results) {
+			if (!matchesPostSearch(row, filters)) continue;
+			if (skipped < offset) skipped++;
+			else page.push(row);
+			if (page.length > limit) return page;
+		}
+		if (results.length < batchSize) break;
+		const last = results.at(-1);
+		boundary = { createdAt: last.created_at, id: last.id };
+	}
+	return page;
+}
+
 async function getWorkerTagRelations(db) {
 	return tagRelationsCache.get(async () => {
 		const { results } = await db.prepare(
@@ -722,6 +768,8 @@ function formatD1PollRow(poll, aggregate = null, currentUserId = null) {
 
 // 移行テーブル/列の定義はサーバー側の唯一の情報源（DataMigrationSchema）から取る。
 // D1 とサーバーで列リストを二重管理すると必ずずれ、移行先で静かにデータが消える。
+const PUBLIC_POST_OPTIONS = "COALESCE(json_extract(post_options, '$.visibility'), 'public') = 'public' AND COALESCE(json_array_length(post_options, '$.visibilityTargets'), 0) = 0";
+
 const MIGRATION_TABLES = TABLE_SPECS.map((spec) => spec.table);
 const MIGRATION_COLUMNS = Object.fromEntries(TABLE_SPECS.map((spec) => [spec.table, spec.columns]));
 const MIGRATION_INSERT_ORDER = INSERT_ORDER.slice();
@@ -734,7 +782,7 @@ const MIGRATION_DERIVED_COLUMNS = Object.fromEntries(
 const MIGRATION_JSON_COLUMNS = new Set([
 	'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'participants', 'member', 'post',
 	'unread', 'target', 'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'options', 'scopes',
-	'provider_profile', 'latest_message', 'response_message',
+	'provider_profile', 'latest_message', 'response_message', 'post_options',
 ]);
 const MIGRATION_BOOLEAN_COLUMNS = new Set([
 	'verify', 'admin', 'admin_request_excluded', 'shadow', 'mask', 'lock', 'announcement', 'group_announcement',
@@ -754,6 +802,7 @@ const MIGRATION_EXCLUDED_TABLES = EXCLUDED_TABLES.map((entry) => ({ table: entry
 
 function migrationValue(column, value) {
 	if (column === 'admin_request_excluded' && value == null) return 0;
+	if (column === 'post_options' && value == null) return '{}';
 	if (value == null) return null;
 	// エクスポートはD1の生値をそのまま返すため、JSON列が既に文字列の場合は再エンコードしない。
 	if (MIGRATION_JSON_COLUMNS.has(column)) return typeof value === 'string' ? value : JSON.stringify(value);
@@ -925,6 +974,11 @@ async function importMigrationSnapshot(db, snapshot) {
 		columnsByTable[table] = columns;
 		const missing = (MIGRATION_COLUMNS[table] || []).filter((column) => !columns.includes(column)
 			&& !(MIGRATION_DERIVED_COLUMNS[table] || []).includes(column));
+		if (table === 'posts' && missing.includes('post_options') && snapshot.tables.posts?.some((row) => {
+			const raw = row.post_options;
+			const options = typeof raw === 'string' ? JSON.parse(raw) : raw;
+			return options && ((options.visibility && options.visibility !== 'public') || options.visibilityTargets?.length || options.isArticle);
+		})) throw new Error('Destination requires post options migration');
 		if (table === 'group_dm_send_requests' && missing.length && snapshot.tables[table]?.length) throw new Error('Destination is missing DM send request columns');
 		if (missing.length) skippedColumns[table] = missing;
 	}
@@ -1234,6 +1288,7 @@ function normalizePostRow(row) {
 		scheduled_at: row.scheduled_at ?? row.scheduledAt ?? null,
 		scheduledOrigin,
 		scheduled_origin: scheduledOrigin,
+		...JSON.parse(row.post_options ?? '{}'),
 		replyControl: row.reply_control ?? row.replyControl ?? 'everyone',
 		reply_control: row.reply_control ?? row.replyControl ?? 'everyone',
 		replyTo: row.reply_to || null,
@@ -1437,6 +1492,54 @@ export default {
 		const method = request.method;
 
 					try {
+				const analyticsPath = pathname.match(/^\/users\/(\d+)\/analytics-(posts|followers)$/);
+				if (method === 'GET' && analyticsPath) {
+					const userId = Number(analyticsPath[1]);
+					const since = url.searchParams.get('since');
+					if (!Number.isSafeInteger(userId) || !since || !Number.isFinite(Date.parse(since))) return badRequest();
+					if (analyticsPath[2] === 'followers') {
+						const history = await db.prepare(`SELECT (SELECT day FROM follower_history_start) AS start,
+							(SELECT COUNT(*) FROM follows WHERE following_id = ?) AS total,
+							(SELECT json_group_array(json_object('date', day, 'delta', delta))
+							 FROM follower_daily_changes WHERE user_id = ? AND day >= ?) AS changes`)
+							.bind(userId, userId, since.slice(0, 10)).first();
+						return json({ ...history, changes: JSON.parse(history.changes) });
+					}
+					const until = url.searchParams.get('until');
+					const afterId = Number(url.searchParams.get('afterId'));
+					const limit = Number(url.searchParams.get('limit'));
+					if (!until || !Number.isFinite(Date.parse(until)) || !Number.isSafeInteger(afterId) || afterId < 0
+						|| !Number.isInteger(limit) || limit < 1 || limit > 100) return badRequest();
+					const { results } = await db.prepare(`SELECT id, created_at, impression_raw_count, like_count, star_count,
+						repost_count, reply_count FROM posts WHERE user_id = ? AND id > ? AND scheduled_at IS NULL
+						AND julianday(created_at) BETWEEN julianday(?) AND julianday(?) ORDER BY id LIMIT ?`)
+						.bind(userId, afterId, since, until, limit).all();
+					return json(results);
+				}
+				if (method === 'GET' && pathname === '/sitemap-entries') {
+					const limit = Number(url.searchParams.get('limit'));
+					if (!Number.isInteger(limit) || limit < 1 || limit > 5000) return badRequest();
+					const publicUser = `NOT COALESCE(json_extract(u.settings, '$.lock'), 0)
+						AND NOT COALESCE(u.shadow, 0) AND COALESCE(u.freeze, '') = ''`;
+					const [users, posts] = await Promise.all([
+						db.prepare(`SELECT u.id, u.handle_id FROM users u WHERE ${publicUser}
+							ORDER BY u.created_at DESC, u.id DESC LIMIT ?`).bind(limit).all(),
+						db.prepare(`SELECT p.id FROM posts p JOIN users u ON u.id = p.user_id WHERE ${publicUser}
+							AND p.group_id IS NULL AND p.scheduled_at IS NULL AND NOT COALESCE(p.lock, 0)
+							AND NOT COALESCE(p.mask, 0) AND COALESCE(p.age_rating, 0) <= 0
+							AND COALESCE(json_extract(p.post_options, '$.visibility'), 'public') = 'public'
+							AND COALESCE(json_array_length(p.post_options, '$.visibilityTargets'), 0) = 0
+							ORDER BY p.created_at DESC, p.id DESC LIMIT ?`).bind(limit).all(),
+					]);
+					return json({ users: users.results, posts: posts.results });
+				}
+				if (method === 'POST' && pathname === '/collections/query') {
+					const { operation, values } = await request.json();
+					if (typeof operation !== 'string' || !Array.isArray(values)) return badRequest();
+					const sql = collectionQueries.collectionQuery(operation).replace(/\$(\d+)/g, '?$1');
+					const { results } = await db.prepare(sql).bind(...values).all();
+					return json(results);
+				}
 				if (method === 'POST' && pathname === '/extension/badges/operator-lookup') {
 					const { query } = await request.json();
 					const { results } = await db.prepare('SELECT id, name, summary, flavor FROM extension_badges WHERE id = ? OR name = ? ORDER BY (id = ?) DESC LIMIT 2')
@@ -3707,10 +3810,11 @@ export default {
 					`SELECT
 						(SELECT COUNT(*) FROM follows WHERE follower_id = ?) AS following_count,
 						(SELECT COUNT(*) FROM follows WHERE following_id = ?) AS follower_count,
-						(SELECT COUNT(*) FROM posts WHERE user_id = ? AND scheduled_at IS NULL) AS post_count,
+						(SELECT COUNT(*) FROM posts WHERE user_id = ? AND scheduled_at IS NULL AND ${PUBLIC_POST_OPTIONS}) AS post_count,
 						(SELECT COUNT(*) FROM posts
 						 WHERE user_id = ?
 						   AND scheduled_at IS NULL
+						   AND ${PUBLIC_POST_OPTIONS}
 						   AND EXISTS (
 								SELECT 1 FROM json_each(CASE WHEN json_valid(attachments) = 1 THEN attachments ELSE '[]' END) AS attachment
 								WHERE COALESCE(json_extract(attachment.value, '$.type'), 'file') IN ('image', 'video')
@@ -4784,10 +4888,18 @@ export default {
 					const nextCursor = windowRows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null;
 					return json({ ids, has_more: windowRows.length > limit, next_cursor: nextCursor });
 				}
-				const values = [userId, userId]; const clauses = ["gm.user_id = ?", "NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id)", "gm.status = 'active'", ...buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values, alias: 'p' }).clauses];
-				if (decodedCursor) { clauses.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))'); values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id); } else if (beforeId) { clauses.push('p.id < ?'); values.push(beforeId); }
-				values.push(limit + 1); let offsetSql = ''; if (!beforeId && !decodedCursor) { values.push(offset); offsetSql = ' OFFSET ?'; }
-				const { results } = await db.prepare(`SELECT p.id, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE ${clauses.join(' AND ')} ORDER BY p.created_at DESC, p.id DESC LIMIT ?${offsetSql}`).bind(...values).all(); const rows = results || []; const selectedRows = rows.slice(0, limit); const ids = selectedRows.map((row) => Number(row.id)); const lastRow = selectedRows.length > 0 ? selectedRows[selectedRows.length - 1] : null; const nextCursor = rows.length > limit && lastRow ? (encodePostCursor(lastRow) || ids.at(-1) || null) : null; return json({ ids, has_more: rows.length > limit, next_cursor: nextCursor });
+				const rows = await searchAdvancedPosts(db, {
+					source: 'posts p JOIN group_memberships gm ON gm.group_id = p.group_id',
+					conditions: ["gm.user_id = ?", "gm.status = 'active'",
+						'NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id)'],
+					values: [userId, userId], filters: JSON.parse(searchFilters), cursor: decodedCursor,
+					beforeId, offset: decodedCursor || beforeId ? 0 : offset, limit,
+				});
+				const selected = rows.slice(0, limit);
+				return json({
+					ids: selected.map(row => Number(row.id)), has_more: rows.length > limit,
+					next_cursor: rows.length > limit ? encodePostCursor(selected.at(-1)) : null,
+				});
 			}
 
 			if (method === 'POST' && pathname === '/designated-image-custody') {
@@ -4931,6 +5043,10 @@ export default {
 				const scheduledAt = postData.scheduledAt ?? null;
 				const scheduledOrigin = normalizeScheduledOrigin(postData.scheduledOrigin ?? postData.scheduled_origin);
 				const scheduledOriginJson = scheduledOrigin ? JSON.stringify(scheduledOrigin) : null;
+				const postOptions = JSON.stringify({
+					visibility: postData.visibility, isArticle: postData.isArticle,
+					articleTitle: postData.articleTitle, visibilityTargets: postData.visibilityTargets,
+				});
 				const now = postData.createdAt ? new Date(postData.createdAt).toISOString() : new Date().toISOString();
 				const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
 
@@ -4938,14 +5054,14 @@ export default {
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
 					await db.prepare(
-						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
+						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin, post_options)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions).run();
 				} else {
 					const res = await db.prepare(
-						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson).run();
+						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin, post_options)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions).run();
 					createdId = res.meta.last_row_id;
 				}
 
@@ -5270,6 +5386,7 @@ export default {
 				if (fields.language !== undefined) { sets.push('language = ?'); values.push(fields.language ? String(fields.language) : null); }
 				if (fields.lock !== undefined) { sets.push('lock = ?'); values.push(fields.lock ? 1 : 0); }
 				if (fields.age_rating !== undefined || fields.ageRating !== undefined) { sets.push('age_rating = ?'); values.push(Number(fields.ageRating ?? fields.age_rating ?? 0) || 0); }
+				if (fields.postOptions !== undefined) { sets.push('post_options = ?'); values.push(JSON.stringify(fields.postOptions)); }
 				if (fields.reply_control !== undefined || fields.replyControl !== undefined) { sets.push('reply_control = ?'); values.push(String(fields.reply_control ?? fields.replyControl ?? 'everyone')); }
 
 				if (sets.length > 0) {
@@ -5839,25 +5956,20 @@ export default {
 					? Number(url.searchParams.get('beforeId'))
 					: null;
 				const offset = (beforeId == null && !decodedCursor) ? Number(url.searchParams.get('offset') || 0) : 0;
-                const searchFilters = url.searchParams.get('searchFilters');
-                if (searchFilters) {
-                    const values = [];
-                    const { clauses } = buildPostSearchSql(JSON.parse(searchFilters), { dialect: 'sqlite', values });
-                    clauses.unshift('group_id IS NULL');
-                    if (decodedCursor) {
-                        clauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
-                        values.push(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id);
-                    } else if (beforeId != null) {
-                        clauses.push('id < ?'); values.push(beforeId);
-                    }
-                    values.push(limit + 1, offset);
-                    const { results = [] } = await db.prepare(`SELECT * FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).bind(...values).all();
-                    const selected = results.slice(0, limit);
-                    const ids = selected.map(row => row.id);
-                    const posts = includePosts ? (await attachInlinePostMetrics(db, selected, viewerId)).map(normalizePostRow) : null;
-                    return json({ ids, ...(posts ? { posts } : {}), has_more: results.length > limit,
-                        next_cursor: results.length > limit && selected.length ? encodePostCursor(selected[selected.length - 1]) : null });
-                }
+				const searchFilters = url.searchParams.get('searchFilters');
+				if (searchFilters) {
+					const rows = await searchAdvancedPosts(db, {
+						source: 'posts p', conditions: ['p.group_id IS NULL'], values: [],
+						filters: JSON.parse(searchFilters), cursor: decodedCursor, beforeId, offset, limit,
+					});
+					const selected = rows.slice(0, limit);
+					const posts = includePosts ? (await attachInlinePostMetrics(db, selected, viewerId)).map(normalizePostRow) : null;
+					return json({
+						ids: selected.map(row => row.id), ...(posts ? { posts } : {}),
+						has_more: rows.length > limit,
+						next_cursor: rows.length > limit && selected.length ? encodePostCursor(selected.at(-1)) : null,
+					});
+				}
 				if (!q.trim()) return json({ ids: [], has_more: false, next_cursor: null });
 
 				// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
@@ -6157,6 +6269,7 @@ export default {
 				const { results } = await db.prepare(
 					`SELECT user_id, content, tags FROM posts
 					 WHERE group_id IS NULL
+					   AND ${PUBLIC_POST_OPTIONS}
 					   AND COALESCE(lock, 0) = 0
 					   AND COALESCE(mask, 0) = 0
 					   AND scheduled_at IS NULL
@@ -6375,6 +6488,7 @@ export default {
 						(view_content IS NULL OR view_content = '') AS needs_extract
 					 FROM posts
 					 WHERE group_id IS NULL
+					   AND ${PUBLIC_POST_OPTIONS}
 					   AND COALESCE(lock, 0) = 0
 					   AND COALESCE(mask, 0) = 0
 					   AND scheduled_at IS NULL
@@ -6652,10 +6766,15 @@ export default {
 				// 純粋なリポスト行は content を空文字・attachments を NULL のまま保つ。
 				// 元投稿の本文/添付を複製するとクライアントに引用ポストとして扱われるため。
 				const lock = body.lock === true ? 1 : original.lock;
+				const options = JSON.parse(original.post_options ?? '{}');
+				const visibilityTargets = [...new Set([
+					...(options.visibility && options.visibility !== 'public' ? [postId] : []),
+					...(options.visibilityTargets ?? []),
+				])];
 				const res = await db.prepare(
-					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at, group_id)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null).run();
+					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at, group_id, post_options)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null, JSON.stringify({ visibilityTargets })).run();
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(res.meta.last_row_id).first();
 				return json(normalizePostRow(created));
@@ -7769,6 +7888,18 @@ export default {
 				const res = await db.prepare('DELETE FROM notifications WHERE id = ?').bind(id).run();
 				return json({ success: res.meta.changes > 0 });
 			}
+
+					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/read-group$/)) {
+						const userId = Number(pathname.split('/')[2]);
+						const ids = (await request.json())?.notificationIds;
+						if (!Array.isArray(ids) || ids.length < 1 || ids.length > 100
+							|| ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+							return json({ error: 'Invalid notificationIds' }, 400);
+						}
+						await db.prepare('UPDATE notifications SET read = 1 WHERE user_id = ? AND id IN (SELECT value FROM json_each(?)) AND read = 0')
+							.bind(userId, JSON.stringify(ids)).run();
+						return json({ success: true });
+					}
 
 					if (method === 'POST' && pathname.match(/^\/users\/(\d+)\/notifications\/read-all$/)) {
 						const userId = Number(pathname.split('/')[2]);

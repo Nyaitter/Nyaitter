@@ -2723,6 +2723,20 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
 	}
 
+	async getAccountAnalyticsPosts(userId, since, until, afterId, limit) {
+		return this._read(this._query(`/users/${requireId(userId, 'userId')}/analytics-posts`, {
+			since, until, afterId, limit,
+		}), { cacheSeconds: 0 });
+	}
+
+	async getAccountFollowers(userId, since) {
+		return this._read(this._query(`/users/${requireId(userId, 'userId')}/analytics-followers`, { since }), { cacheSeconds: 0 });
+	}
+
+	async getSitemapEntries(limit) {
+		return this._read(this._query('/sitemap-entries', { limit }), { cacheSeconds: 0 });
+	}
+
 	async getPostsByUserId(userId, limit = 50, currentUserId = null, offset = 0) {
 		const posts = await this._read(this._query(`/users/${requireId(userId, 'userId')}/posts`, {
 			limit: this._limit(limit, 50),
@@ -3163,6 +3177,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list.map(Number) : [];
 	}
 
+	async queryCollection(operation, ...values) {
+		return this._write('/collections/query', { operation, values });
+	}
+
 	async toggleStar(userId, postId) {
 		const result = await this._write(`/posts/${requireId(postId, 'postId', 1)}/star`, { userId: requireId(userId, 'userId') });
 		return result;
@@ -3598,6 +3616,10 @@ class D1Adapter extends DatabaseAdapter {
 			since: filters?.since || undefined,
 		}), { cacheSeconds: 0 });
 		return Array.isArray(list) ? list : [];
+	}
+
+	async markNotificationsAsReadByIds(userId, notificationIds) {
+		return this._write(`/users/${requireId(userId, 'userId')}/notifications/read-group`, { notificationIds });
 	}
 
 	async markNotificationAsRead(notificationId) {

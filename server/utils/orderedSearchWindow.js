@@ -6,8 +6,8 @@ const { isFuzzyMatch } = require('./fuzzySearch');
 
 const MAX_WINDOW = 100;
 
-function matchRow(post, { query, filters, phase }, related) {
-	if (filters) return matchesPostSearch(post, filters);
+function matchRow(post, { query, filters, phase }, related, getReplyAuthor) {
+	if (filters) return matchesPostSearch(post, filters, getReplyAuthor);
 	if (!query) return true;
 	const view = post.viewContent || post.view_content || extractViewContent(post.content || '');
 	let tags = post.tags;
@@ -19,13 +19,13 @@ function matchRow(post, { query, filters, phase }, related) {
 }
 
 // Return one key per candidate, including nonmatches, so a sparse window can always advance.
-function classifySearchWindow(rows, options, related = []) {
+function classifySearchWindow(rows, options, related = [], getReplyAuthor) {
 	const selected = rows.slice(0, options.limit);
 	return {
 		points: selected.map(row => ({
 			id: Number(row.id),
 			at: options.profileReaction ? row.search_at : (row.search_at ?? row.createdAt ?? row.created_at),
-			match: matchRow(row, options, related),
+			match: matchRow(row, options, related, getReplyAuthor),
 		})),
 		more: rows.length > selected.length,
 	};
@@ -79,8 +79,11 @@ function orderedSearchSql(options, dialect, profileVisibility = null) {
 	const dir = oldest ? 'ASC' : 'DESC';
 	const select = 'p.id, p.created_at' + (pg ? `, ${relationTime}::text AS search_at`
 		: profileTable ? ', CASE WHEN julianday(r.created_at) IS NOT NULL THEN r.created_at END AS search_at' : '')
-		+ (options.query ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
-		+ (filters ? ', p.user_id, p.attachments, p.reply_to, p.repost_to' : '');
+		+ (options.query || filters ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
+		+ (filters ? ', p.user_id, p.attachments, p.reply_to, p.repost_to' : '')
+		+ (filters?.tokens.some(token => token.type === 'lang') ? ', p.language' : '')
+		+ (filters?.tokens.some(token => token.type === 'to')
+			? ', (SELECT parent.user_id FROM posts parent WHERE parent.id = p.reply_to) AS reply_author_id' : '');
 	const limit = Math.min(MAX_WINDOW, Math.max(1, Math.trunc(options.limit) || 1));
 	return { sql: `SELECT ${select} FROM ${source} WHERE ${clauses.join(' AND ')}
 		ORDER BY ${t} ${dir}, ${rowId} ${dir} LIMIT ${bind(limit + 1)}`, values };
