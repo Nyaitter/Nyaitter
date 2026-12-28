@@ -204,3 +204,14 @@ test('ストアは上限を超えて保持せず古いキーから落とす', as
   }
   assert.equal(await run(0, '192.0.2.3'), true);
 });
+
+test('getClientIp は同じリクエストで計算結果を再利用する', () => {
+  const req = {
+    headers: { 'cf-connecting-ip': '198.51.100.9' },
+    ip: '127.0.0.1',
+    socket: { remoteAddress: '127.0.0.1' },
+  };
+  assert.equal(getClientIp(req), '198.51.100.9');
+  req.headers['cf-connecting-ip'] = '203.0.113.5';
+  assert.equal(getClientIp(req), '198.51.100.9', 'メモ化された値を返す');
+});

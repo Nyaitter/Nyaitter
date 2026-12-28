@@ -384,6 +384,7 @@ const methods = {
 				cacheUpdate.external_profile = fallback.providerProfile || {};
 			}
 			if (Object.keys(cacheUpdate).length > 0) this._updateCachedUser(targetId, cacheUpdate);
+			this._invalidateImposterCache?.();
 		}
 
 		return {

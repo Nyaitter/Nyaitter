@@ -64,9 +64,8 @@ async function enforceRealtimeAccess(db, principal, message, policy) {
   const user = await db.getUserById(principal.id);
   if (!user || user.freeze || user.account_operation) return false;
   if (user.admin === true) return true;
-  const { trustRank } = require('./reputationPolicy');
-  const profile = await db.getReputationProfile(principal.id);
-  return hasFeatureAccess(policy, trustRank(profile, policy), features);
+  const effective = await require('../services/ReputationService').effectivePolicy(db, principal);
+  return hasFeatureAccess(policy, effective.rank, features);
 }
 
 module.exports = { trustNumbers, featureNames, parseFeatureAccess, hasFeatureAccess, requestFeatures, realtimeFeatures, enforceRealtimeAccess };

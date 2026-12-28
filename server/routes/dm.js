@@ -1,7 +1,7 @@
 const api = require('../utils/ApiRegistry');
 const crypto = require('crypto');
 const { requireAuth } = require('../middleware/auth');
-const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
+const { hasBlockRelationship, findBlockedTargetIds, hasBlockBetween, fetchBlockUsers } = require('../utils/blockRelationship');
 const { findMutedTargetIds, findMuterIds } = require('../utils/muteRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
 const { buildMemberRanker } = require('../services/UserRecommendationService');
@@ -517,6 +517,29 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 			const others = (dm.member || []).map(Number).filter((id) => id !== Number(userId));
 			return others.length === 0 || others.some((id) => !mutedMemberIds.has(id));
 		});
+	// 一覧では全 DM のメンバー・送信者・閲覧者をまとめて取得し、
+	// ブロック判定を DM ごとに問い合わせない。
+	let dmBlockUsersById = null;
+	if (!includePosts) {
+		const blockTargetIds = [...new Set([
+			Number(userId),
+			...memberIds.map(Number),
+			...[...unreadAuthorsByDm.values()].flat().map(Number),
+			...(dms || []).flatMap((dm) => (dm.post || []).map((message) => Number(message?.userid))),
+		].filter((id) => Number.isSafeInteger(id) && id > 0))];
+		if (blockTargetIds.length > 0) {
+			dmBlockUsersById = await fetchBlockUsers(db, blockTargetIds).catch(() => null);
+		}
+	}
+	const blockedIdsFromContext = (targetIds) => {
+		if (!dmBlockUsersById) return null;
+		const blocked = new Set();
+		for (const targetId of new Set((targetIds || []).map(Number))) {
+			if (!Number.isSafeInteger(targetId) || targetId === Number(userId)) continue;
+			if (hasBlockBetween(dmBlockUsersById, Number(userId), targetId)) blocked.add(targetId);
+		}
+		return blocked;
+	};
 	const records = await Promise.all(
 		visibleDms.map(async (dm) => {
 			let source = dm;
@@ -525,7 +548,9 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 				// 一覧では post が最新1件に切り詰められる場合があるため、ブロック関係が
 				// ある会話だけ全履歴を取得し、表示可能な件数を正確に数える。
 				const authorIds = [...(dm.post || []).map((message) => Number(message?.userid)), ...(unreadAuthorsByDm.get(String(dm.id)) || []).map(Number)].filter(Number.isInteger);
-				const blocked = await getBlockedDmMemberIds(db, userId, [...(dm.member || []), ...authorIds], usersById);
+				const targetIds = [...(dm.member || []), ...authorIds];
+				const blocked = blockedIdsFromContext(targetIds)
+					?? await getBlockedDmMemberIds(db, userId, targetIds, usersById);
 				if (blocked.size > 0) {
 					try {
 						const full = await db.getGroupDm(dm.id);

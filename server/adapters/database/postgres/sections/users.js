@@ -14,6 +14,20 @@ const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCu
 const { parseJsonSafe, toIsoString } = require('./rowUtils');
 const { normalizeUserRow } = require('./userRows');
 
+// インポスター判定で参照する列だけを読む。
+const IMPOSTER_USER_COLUMNS = [
+	'id', 'scid', 'name', 'handle', 'handle_id', 'nyaitter_address', 'auth_provider',
+	'provider_domain', 'external_id', 'settings', 'reward_badges', 'bio', 'header_image',
+	'icon_data', 'verify', 'admin', 'admin_request_excluded', '"freeze"', 'shadow', 'block',
+	'account_operation', 'age_estimate', 'age_source', 'age_estimated_at', 'age_samples',
+	'last_active_at', 'created_at',
+].join(', ');
+
+function imposterSettingsOf(user) {
+	const imposter = user?.settings?.imposter;
+	return imposter && typeof imposter === 'object' && !Array.isArray(imposter) ? imposter : null;
+}
+
 const methods = {
 	_normalizeUserBlockList(user) {
 		return normalizeUserRow(user);
@@ -380,6 +394,7 @@ const methods = {
 	async createUser(userData) {
 		const user = await this._insertUser(userData, this.pool);
 		if (user) this._setCachedUser(user);
+		this._invalidateImposterCache();
 		return user;
 	},
 
@@ -499,62 +514,65 @@ const methods = {
 		return rows.map(normalizeUserRow);
 	},
 
+	_getImposterUsersCache() {
+		if (!this._imposterUsersCache) {
+			this._imposterUsersCache = new MemoryBoundedCache({ maxSize: 1, ttlMs: 60000 });
+		}
+		return this._imposterUsersCache;
+	},
+
+	_invalidateImposterCache() {
+		this._imposterUsersCache?.clear();
+	},
+
+	async _getCachedImposterUsers() {
+		const cache = this._getImposterUsersCache();
+		const cached = cache.get('all');
+		if (cached) return cached;
+		const { rows } = await this.pool.query(
+			`SELECT ${IMPOSTER_USER_COLUMNS} FROM users
+			 WHERE (auth_provider = 'imposter' OR settings ? 'imposter')
+			 ORDER BY id ASC`,
+		);
+		const users = rows.map(normalizeUserRow).filter(Boolean);
+		cache.set('all', users);
+		return users;
+	},
+
 	async getImpostersByParentId(parentId) {
 		const id = Number(parentId);
 		if (!Number.isSafeInteger(id) || id <= 0) return [];
-		const { rows } = await this.pool.query(
-			`SELECT * FROM users
-			 WHERE (auth_provider = 'imposter'
-			    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter'))
-			   AND jsonb_typeof(settings -> 'imposter') = 'object'
-			   AND settings -> 'imposter' ->> 'parent_id' = $1
-			 ORDER BY id ASC`,
-			[String(id)],
-		);
-		return rows.map(normalizeUserRow);
+		const users = await this._getCachedImposterUsers();
+		return users
+			.filter((user) => {
+				const imposter = imposterSettingsOf(user);
+				return Boolean(imposter) && imposter.parent_id != null && String(imposter.parent_id) === String(id);
+			})
+			.map((user) => ({ ...user }));
 	},
 
 	async getImpostersRelatedToUserIds(userIds) {
 		const ids = [...new Set((userIds || []).map(Number)
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (ids.length === 0) return [];
-		const users = [];
-		for (let offset = 0; offset < ids.length; offset += 500) {
-			const chunk = ids.slice(offset, offset + 500);
-			const { rows } = await this.pool.query(
-				`SELECT * FROM users
-				 WHERE (auth_provider = 'imposter'
-				    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter'))
-				   AND (
-				     id = ANY($1::int[])
-				     OR (jsonb_typeof(settings -> 'imposter') = 'object' AND (
-				       settings -> 'imposter' ->> 'parent_id' = ANY($2::text[])
-				       OR EXISTS (
-				         SELECT 1
-				         FROM jsonb_array_elements(
-				           CASE WHEN jsonb_typeof(settings -> 'imposter' -> 'members') = 'array'
-				                THEN settings -> 'imposter' -> 'members' ELSE '[]'::jsonb END
-				         ) AS member
-				         WHERE member ->> 'user_id' = ANY($2::text[])
-				       )
-				     ))
-				   )
-				 ORDER BY id ASC`,
-				[chunk, chunk.map(String)],
-			);
-			users.push(...rows.map(normalizeUserRow).filter(Boolean));
-		}
-		return users;
+		const wantedIds = new Set(ids);
+		const wantedText = new Set(ids.map(String));
+		const users = await this._getCachedImposterUsers();
+		return users
+			.filter((user) => {
+				if (wantedIds.has(Number(user.id))) return true;
+				const imposter = imposterSettingsOf(user);
+				if (!imposter) return false;
+				if (imposter.parent_id != null && wantedText.has(String(imposter.parent_id))) return true;
+				const members = Array.isArray(imposter.members) ? imposter.members : [];
+				return members.some((member) => member?.user_id != null && wantedText.has(String(member.user_id)));
+			})
+			.map((user) => ({ ...user }));
 	},
 
 	async getImposterUsers() {
-		const { rows } = await this.pool.query(
-			`SELECT * FROM users
-			 WHERE auth_provider = 'imposter'
-			    OR (settings IS NOT NULL AND jsonb_typeof(settings) = 'object' AND settings ? 'imposter')
-			 ORDER BY id ASC`,
-		);
-		return rows.map(normalizeUserRow);
+		const users = await this._getCachedImposterUsers();
+		return users.map((user) => ({ ...user }));
 	},
 
 	async getUserStatus(userId) {
@@ -576,6 +594,7 @@ const methods = {
 		);
 		if (!rows[0]) return null;
 		this._updateCachedUser(userId, { shadow });
+		this._invalidateImposterCache();
 		return { shadow: Boolean(rows[0].shadow) };
 	},
 
@@ -640,6 +659,7 @@ const methods = {
 		);
 		const user = normalizeUserRow(rows[0]);
 		this._setCachedUser(user);
+		this._invalidateImposterCache();
 		return user;
 	},
 
@@ -714,6 +734,7 @@ const methods = {
 		);
 		const user = normalizeUserRow(rows[0] || null);
 		this._setCachedUser(user);
+		this._invalidateImposterCache();
 		return user;
 	},
 
@@ -726,6 +747,7 @@ const methods = {
 		);
 		const user = normalizeUserRow(rows[0] || null);
 		this._setCachedUser(user);
+		this._invalidateImposterCache();
 		return user;
 	},
 
@@ -784,6 +806,7 @@ const methods = {
 
 	async deleteAccount(userId) {
 		this._invalidateUserCache(userId);
+		this._invalidateImposterCache();
 		return this._withTransaction(async (client) => {
 			const { rows: userRows } = await client.query(
 				`SELECT id FROM users WHERE id = $1 AND account_operation = 'deleting' FOR UPDATE`,

@@ -21,6 +21,57 @@ let rawFlushListener = null;
 function setRawImpressionsFlushedListener(listener) {
 	rawFlushListener = typeof listener === 'function' ? listener : null;
 }
+// view の関与は読み取りページの返却ごとに書き込まず、短い窓でまとめる。
+const VIEW_FLUSH_MS = 5000;
+const VIEW_FLUSH_MAX_ENTRIES = 5000;
+const viewPendingByDb = new WeakMap();
+
+function flushViewImpressions(db) {
+	const pending = viewPendingByDb.get(db);
+	if (!pending || pending.viewers.size === 0) return Promise.resolve();
+	if (pending.timer) {
+		clearTimeout(pending.timer);
+		pending.timer = null;
+	}
+	const batches = [...pending.viewers.entries()].map(([viewerId, ids]) => [viewerId, [...ids]]);
+	pending.viewers.clear();
+	pending.total = 0;
+	return (async () => {
+		for (const [viewerId, ids] of batches) {
+			try {
+				await db.recordImpressions(viewerId, ids, 'view');
+			} catch (_) {
+				for (const id of ids) recordedUntilByKey.delete(`${viewerId}:view:${id}`);
+			}
+		}
+	})();
+}
+
+function enqueueViewImpressions(db, viewerId, ids) {
+	let pending = viewPendingByDb.get(db);
+	if (!pending) {
+		pending = { viewers: new Map(), total: 0, timer: null };
+		viewPendingByDb.set(db, pending);
+	}
+	let viewerIds = pending.viewers.get(viewerId);
+	if (!viewerIds) {
+		viewerIds = new Set();
+		pending.viewers.set(viewerId, viewerIds);
+	}
+	for (const id of ids) {
+		if (viewerIds.has(id)) continue;
+		viewerIds.add(id);
+		pending.total += 1;
+	}
+	if (pending.total >= VIEW_FLUSH_MAX_ENTRIES) {
+		void flushViewImpressions(db);
+		return;
+	}
+	if (!pending.timer) {
+		pending.timer = setTimeout(() => { void flushViewImpressions(db); }, VIEW_FLUSH_MS);
+		pending.timer.unref?.();
+	}
+}
 
 // 反応の配信に生の値を載せないための抜き出し。いいねでは生の値は変わらない。
 function withoutRawImpressionCount(metrics) {
@@ -92,6 +143,8 @@ async function recordPostImpressions(db, userId, kind, targets) {
 					// 直近閲覧の失敗で表示を止めない。
 				}
 			}
+			enqueueViewImpressions(db, viewerId, freshIds);
+			return;
 		}
 		try {
 			await db.recordImpressions(viewerId, freshIds, kind);
@@ -219,6 +272,7 @@ module.exports = {
 	recordRawImpressions,
 	recordRawImpressionsInBackground,
 	flushRawImpressions,
+	flushViewImpressions,
 	setRawImpressionsFlushedListener,
 	withoutRawImpressionCount,
 };

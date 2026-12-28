@@ -7,10 +7,41 @@
 const config = require('../config');
 const policy = config.reputation;
 const trustV2 = require('../utils/trustRankingV2');
+const { normalizeTrustFactors, resolvePolicy } = require('../adapters/database/trustV2');
 const { isImposter, getImposterMetadata } = require('./ImposterService');
+
+const TRUST_SCOPE_SIGNATURE_MAX = 5000;
 
 function shadowEnabled() {
   return Boolean(policy?.v2?.shadow);
+}
+
+// 正規化済み factors が前回と同じなら台帳の置換そのものを省く。
+// 置換 API が直接呼ばれた場合はアダプタ側でこの署名を消す。
+function scopeSignatures(db) {
+  if (!db._trustScopeSignatures) db._trustScopeSignatures = new Map();
+  return db._trustScopeSignatures;
+}
+
+function trustScopeSignature(scope, payload) {
+  const cfg = resolvePolicy(payload?.policy);
+  const factors = normalizeTrustFactors(scope, payload?.factors || [], cfg);
+  return JSON.stringify([
+    payload?.today || '',
+    factors.map(f => [
+      f.userId, f.axis, f.category, f.kind, f.points, f.occurredAt, f.occurredDay, f.expiresAt,
+      f.visibility, f.sourceType, f.sourceId, f.sourceKey, f.reason, f.metadata,
+    ]),
+  ]);
+}
+
+function rememberScopeSignature(db, scope, signature) {
+  const signatures = scopeSignatures(db);
+  if (signatures.size >= TRUST_SCOPE_SIGNATURE_MAX && !signatures.has(scope)) {
+    const oldest = signatures.keys().next().value;
+    if (oldest !== undefined) signatures.delete(oldest);
+  }
+  signatures.set(scope, signature);
 }
 
 function supportsTrustV2(db) {
@@ -23,13 +54,17 @@ function supportsTrustV2(db) {
 }
 
 async function shadowReplaceScope(db, scope, payload) {
-  if (!shadowEnabled() || typeof db?.replaceTrustScope !== 'function') return false;
+  if (!shadowEnabled() || typeof db?.replaceTrustScope !== 'function') return { ok: false, skipped: false, result: null };
   try {
-    await db.replaceTrustScope(scope, payload);
-    return true;
+    const signature = trustScopeSignature(scope, payload);
+    const signatures = scopeSignatures(db);
+    if (signatures.get(scope) === signature) return { ok: true, skipped: true, result: null };
+    const result = await db.replaceTrustScope(scope, payload);
+    rememberScopeSignature(db, scope, signature);
+    return { ok: true, skipped: false, result };
   } catch (error) {
     console.warn(`[trustv2-shadow] ${scope}:`, error.message);
-    return false;
+    return { ok: false, skipped: false, result: null };
   }
 }
 
@@ -111,7 +146,7 @@ async function computePostTrustV2(db, postId, preloaded = {}) {
 }
 
 async function shadowPostTrust(db, postId, preloaded = {}) {
-  if (!shadowEnabled() || !supportsTrustV2(db)) return;
+  if (!shadowEnabled() || !supportsTrustV2(db)) return null;
   try {
     const computed = await computePostTrustV2(db, postId, preloaded);
     const reactionScope = `post-trust:${postId}`;
@@ -119,22 +154,24 @@ async function shadowPostTrust(db, postId, preloaded = {}) {
     if (!computed) {
       await shadowReplaceScope(db, reactionScope, { factors: [] });
       await shadowReplaceScope(db, penaltyScope, { factors: [] });
-      return;
+      return null;
     }
     const reactions = computed.positive > 0 ? [{
       userId: computed.authorId, axis: 'trust', category: 'post_reactions', points: computed.positive,
       occurredAt: computed.createdAt, occurredDay: computed.day,
       sourceType: 'post', sourceId: Number(postId), sourceKey: `post_reactions:${postId}`,
     }] : [];
-    await shadowReplaceScope(db, reactionScope, { factors: reactions });
+    const reactionResult = await shadowReplaceScope(db, reactionScope, { factors: reactions });
     const penalty = computed.penalty < 0 ? [{
       userId: computed.authorId, axis: 'trust', category: 'post_trust_penalty', points: computed.penalty,
       occurredAt: computed.createdAt, occurredDay: computed.day,
       sourceType: 'post', sourceId: Number(postId), sourceKey: `post_trust_penalty:${postId}`,
     }] : [];
     await shadowReplaceScope(db, penaltyScope, { factors: penalty });
+    return reactionResult.result?.ranks ? { ranks: reactionResult.result.ranks } : null;
   } catch (error) {
     console.warn('[trustv2-shadow] post', postId, error.message);
+    return null;
   }
 }
 

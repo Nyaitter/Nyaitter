@@ -141,17 +141,22 @@ function normalizeIpAddress(value) {
 // 転送ヘッダーは信頼できる接続元からのときだけ採用する。
 // それ以外は直接の接続元を使い、正規化できない値は採用しない。
 function getClientIp(req) {
+  if (req && typeof req === 'object' && typeof req._clientIp === 'string') return req._clientIp;
   const peer = normalizeIpAddress(req?.socket?.remoteAddress);
+  let ip = null;
   if (peer && hasTrustedProxyPeer(req)) {
     const cfIp = normalizeIpAddress(req.headers?.['cf-connecting-ip']);
-    if (cfIp) return cfIp;
-    const xRealIp = normalizeIpAddress(req.headers?.['x-real-ip']);
-    if (xRealIp) return xRealIp;
-    const forwarded = forwardedForEntry(req.headers?.['x-forwarded-for']);
-    if (forwarded) return forwarded;
+    if (cfIp) ip = cfIp;
+    const xRealIp = ip ? null : normalizeIpAddress(req.headers?.['x-real-ip']);
+    if (xRealIp) ip = xRealIp;
+    const forwarded = ip ? null : forwardedForEntry(req.headers?.['x-forwarded-for']);
+    if (forwarded) ip = forwarded;
   }
-  if (peer) return peer;
-  return normalizeIpAddress(req?.ip) || 'unknown';
+  if (!ip) ip = peer || normalizeIpAddress(req?.ip) || 'unknown';
+  if (req && typeof req === 'object') {
+    try { req._clientIp = ip; } catch (_) { /* 読み取り専用のオブジェクトはメモ化しない */ }
+  }
+  return ip;
 }
 
 // X-Forwarded-For は前段が末尾へ実際の接続元を足す。ホップ数が

@@ -246,7 +246,7 @@ test('シャドー書き込み: 投稿反応・ノート評価・通報・利用
   await db.toggleLike(r2.id, post.id);
 
   // v1 の投稿信頼同期 → 影で v2 post_reactions が書かれる
-  await reputation.syncPostTrust(db, post.id);
+  await reputation.syncPostTrust(db, post.id, { immediate: true });
   const v1Events = db.reputationEvents.get(`post-trust:${post.id}`);
   assert.ok(v1Events && v1Events.length === 1, 'v1 イベントは従来どおり');
   const v2Scope = db.trustFactors.get(`post-trust:${post.id}`);

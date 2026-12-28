@@ -99,6 +99,7 @@ const methods = {
 			}
 
 			this._updateCachedUser(u1, { block: normalized });
+			this._invalidateImposterCache();
 			this._invalidateProfileStatsCache(u1);
 			this._invalidateProfileStatsCache(u2);
 

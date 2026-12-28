@@ -374,18 +374,18 @@ test('TrustScore: 反応が1〜2件でも信頼できる反応でスコアが動
   const author = await trustUser(adapter);
   const post = await adapter.createPost({ userId: author.id, content: 'hello' });
 
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   assert.equal(await authorTrust(adapter, author.id), 0, '反応ゼロでは変化しない');
 
   const fan1 = await trustUser(adapter);
   await adapter.toggleLike(fan1.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const one = await authorTrust(adapter, author.id);
   assert.ok(Math.abs(one - 2.5) < 1e-9, `証拠量1で 2.5 点（${one}）`);
 
   const fan2 = await trustUser(adapter);
   await adapter.toggleLike(fan2.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const two = await authorTrust(adapter, author.id);
   assert.ok(Math.abs(two - 4) < 1e-9, `証拠量2で 4 点（${two}）`);
   assert.ok(two > one);
@@ -448,7 +448,7 @@ test('TrustScore: 若いアカウントの反応は部分的に数える', async
   const post = await adapter.createPost({ userId: author.id, content: 'hello' });
   const young = await trustUser(adapter, { ageDays: 15 });
   await adapter.toggleLike(young.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const score = await authorTrust(adapter, author.id);
   assert.ok(Math.abs(score - 10 / 7) < 1e-9, `15日目の反応は重み 0.5、証拠量 0.5 で 10/7 点（${score}）`);
 });
@@ -461,7 +461,7 @@ test('TrustScore: 軽い反応の多数より重い反応の少数が重い', as
     const fan = await trustUser(adapterLow, { ageDays: 7.5 });
     await adapterLow.toggleLike(fan.id, postLow.id);
   }
-  await reputation.syncPostTrust(adapterLow, postLow.id);
+  await reputation.syncPostTrust(adapterLow, postLow.id, { immediate: true });
   const low = await authorTrust(adapterLow, authorLow.id);
   assert.ok(Math.abs(low - 10 / 3) < 1e-6, `重み 0.25 の6件は証拠量 1.5（${low}）`);
 
@@ -472,7 +472,7 @@ test('TrustScore: 軽い反応の多数より重い反応の少数が重い', as
     const fan = await trustUser(adapterHigh);
     await adapterHigh.toggleLike(fan.id, postHigh.id);
   }
-  await reputation.syncPostTrust(adapterHigh, postHigh.id);
+  await reputation.syncPostTrust(adapterHigh, postHigh.id, { immediate: true });
   const high = await authorTrust(adapterHigh, authorHigh.id);
   assert.ok(Math.abs(high - 4) < 1e-9, `重み 1 の2件は証拠量2（${high}）`);
   assert.ok(high > low, '重い反応の少数が軽い反応の多数を上回る');
@@ -487,7 +487,7 @@ test('TrustScore: 関係のある反応者はまとめて逓減する', async ()
   await adapter.toggleFollow(a.id, b.id);
   await adapter.toggleLike(a.id, post.id);
   await adapter.toggleLike(b.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const score = await authorTrust(adapter, author.id);
   assert.ok(Math.abs(score - 10 / 3) < 1e-9, `同じかたまりの2件は証拠量 1+1/2（${score}）`);
 });
@@ -500,7 +500,7 @@ test('TrustScore: 公開ノートの減点は加点と別に付き、モデレ�
   const fan = await trustUser(adapter);
   await adapter.toggleLike(fan.id, post.id);
   await adapter.createNote({ postId: post.id, userId: noteAuthor.id, content: 'note', status: 'public' });
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   assert.equal(await authorTrust(adapter, author.id), -0.5, '公開ノートがある投稿は反応の加点 2.5 と減点 -3 が両方付く');
   const penaltyEvents = await adapter.getReputationEvidence(author.id, 'post-trust-penalty:');
   assert.equal(penaltyEvents.length, 1, '減点は post-trust-penalty 側に残る');
@@ -512,7 +512,7 @@ test('TrustScore: 公開ノートの減点は加点と別に付き、モデレ�
   const fan2 = await trustUser(adapter2);
   await adapter2.toggleLike(fan2.id, post2.id);
   await adapter2.replaceReputationEvents(`moderation-post:${post2.id}:seed`, [reputation.event('moderation', author2.id, 'trust', -1)]);
-  await reputation.syncPostTrust(adapter2, post2.id);
+  await reputation.syncPostTrust(adapter2, post2.id, { immediate: true });
   assert.equal(await authorTrust(adapter2, author2.id), 1.5, 'モデレーションの記録 -1 に投稿の加点 2.5 が付く');
 });
 
@@ -524,13 +524,13 @@ test('TrustScore: スコアの下限は-100で、下限の反応者も下限の�
   await adapter.replaceReputationEvents(`seed-extra:${floored.id}`, [reputation.event('seed', floored.id, 'trust', -20)]);
   assert.equal(await authorTrust(adapter, floored.id), -100, 'スコアは-100で止まる');
   await adapter.toggleLike(floored.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const flooredScore = await authorTrust(adapter, author.id);
   assert.ok(Math.abs(flooredScore - 10 * 0.25 / 3.25) < 1e-9, `下限の反応者は重み 0.25 で証拠量 0.25（${flooredScore}）`);
 
   const half = await trustUser(adapter, { trust: -25 });
   await adapter.toggleLike(half.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const score = await authorTrust(adapter, author.id);
   assert.ok(Math.abs(score - 10 * 0.75 / 3.75) < 1e-9, `-25 の反応者は重み 0.5、下限の反応者は 0.25 で証拠量 0.75（${score}）`);
 });
@@ -541,16 +541,16 @@ test('TrustScore: 反応が成立しない場合はゼロのまま壊れない',
   const post = await adapter.createPost({ userId: author.id, content: 'hello' });
 
   await adapter.toggleLike(author.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   assert.equal(await authorTrust(adapter, author.id), 0, '自分の反応は数えない');
 
   const fresh = await adapter.createUser({ name: 'fresh' });
   await adapter.toggleLike(fresh.id, post.id);
-  await reputation.syncPostTrust(adapter, post.id);
+  await reputation.syncPostTrust(adapter, post.id, { immediate: true });
   const score = await authorTrust(adapter, author.id);
   assert.ok(Number.isFinite(score) && score >= 0 && score < 0.01, `作りたてのアカウントの反応はほぼゼロ（${score}）`);
 
-  await reputation.syncPostTrust(adapter, 999999);
+  await reputation.syncPostTrust(adapter, 999999, { immediate: true });
   assert.ok(Number.isFinite(await authorTrust(adapter, author.id)), '存在しない投稿でも壊れない');
 });
 

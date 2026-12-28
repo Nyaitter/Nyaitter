@@ -1297,9 +1297,11 @@ router.get({
 		viewerId: currentUserId,
 	};
 	const aiRecommendations = usesAiRecommendations(mode, tab);
+	// shadow だけ有効なときは並べ替えを返さず、応答は通常の一覧と同じ。
+	const aiReordersResponse = aiRecommendations && config.aiRecommendations.enabled;
 	const includePostContext = wantsPostContext(req, 'include_notes') || wantsPostContext(req, 'include_stages');
-	const skipCache = scopedSearch || aiRecommendations || includePostContext;
-	if (aiRecommendations) res.set('Cache-Control', 'private, no-store');
+	const skipCache = scopedSearch || aiReordersResponse || includePostContext;
+	if (aiReordersResponse) res.set('Cache-Control', 'private, no-store');
 	const cachedPayload = !skipCache && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);

@@ -11,7 +11,7 @@ const methods = {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		if (!['view', 'reaction', 'detail'].includes(kind)
 			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
-		const recorded = await this._withTransaction(async (client) => {
+		const { recorded, countsById } = await this._withTransaction(async (client) => {
 			// 存在する投稿とそのスケッチ行を一度に取り、行ロックも
 			// ID 順にそろえて取る。存在しない投稿にはスケッチ行を作らない。
 			// 件数の更新とスケッチの upsert も unnest で各1文にまとめる。
@@ -25,7 +25,7 @@ const methods = {
 				 FOR UPDATE OF p`,
 				[sortedIds],
 			);
-			if (existingRows.length === 0) return [];
+			if (existingRows.length === 0) return { recorded: [], countsById: new Map() };
 			const postIdsOut = [];
 			const viewCounts = [];
 			const reactionCounts = [];
@@ -34,6 +34,7 @@ const methods = {
 			const viewBitmaps = [];
 			const reactionBitmaps = [];
 			const detailBitmaps = [];
+			const countsById = new Map();
 			for (const row of existingRows) {
 				const postId = Number(row.id);
 				const view = row.view_bitmap
@@ -47,10 +48,14 @@ const methods = {
 					: new RoaringBitmap();
 				const bitmapByKind = { view, reaction, detail };
 				bitmapByKind[kind].add(viewerId);
+				const viewCount = view.cardinality();
+				const reactionCount = reaction.cardinality();
+				const detailCount = detail.cardinality();
+				countsById.set(postId, { view: viewCount, reaction: reactionCount, detail: detailCount });
 				postIdsOut.push(postId);
-				viewCounts.push(view.cardinality());
-				reactionCounts.push(reaction.cardinality());
-				detailCounts.push(detail.cardinality());
+				viewCounts.push(viewCount);
+				reactionCounts.push(reactionCount);
+				detailCounts.push(detailCount);
 				sketchIds.push(postId);
 				viewBitmaps.push(view.serialize());
 				reactionBitmaps.push(reaction.serialize());
@@ -77,11 +82,29 @@ const methods = {
 			);
 			// 返す順序は従来どおり呼び出し側の入力順にする。
 			const existing = new Set(postIdsOut);
-			return ids.filter((id) => existing.has(id));
+			return { recorded: ids.filter((id) => existing.has(id)), countsById };
 		});
+		const postCache = this._getPostCache?.();
 		for (const id of recorded) {
-			this._getPostMetricsCache()?.delete(id);
-			this._getPostCache()?.delete(id);
+			const counts = countsById.get(Number(id));
+			if (!counts) continue;
+			const cachedPost = postCache?.get(Number(id));
+			if (cachedPost) {
+				postCache.set(Number(id), {
+					...cachedPost,
+					impression_view_count: counts.view,
+					impressionViewCount: counts.view,
+					impression_reaction_count: counts.reaction,
+					impressionReactionCount: counts.reaction,
+					impression_detail_count: counts.detail,
+					impressionDetailCount: counts.detail,
+				});
+			}
+			this._updateCachedPostMetrics?.(id, {
+				impression_view_count: counts.view,
+				impression_reaction_count: counts.reaction,
+				impression_detail_count: counts.detail,
+			});
 		}
 		return recorded;
 	},

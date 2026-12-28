@@ -150,6 +150,7 @@ function planTrustScopeReplacement({
   for (const s of axisStates || []) axisAfter.set(`${Number(s.userId)}:${s.axis}`, s);
   for (const s of axisUpserts) axisAfter.set(`${s.userId}:${s.axis}`, s);
   const rankStateUpserts = [];
+  const ranks = {};
   for (const uid of affectedUsers) {
     const trustState = axisAfter.get(`${uid}:trust`) || null;
     const riskState = axisAfter.get(`${uid}:risk`) || null;
@@ -158,6 +159,7 @@ function planTrustScopeReplacement({
     const prev = rankByUser.get(uid) || null;
     const banned = (manualBanCounts[uid] ?? (prev?.banned ? 1 : 0)) > 0;
     const computed = computeRankV2({ trustToday: trustScore, riskToday: riskScore, prevRank: prev?.trustRank ?? null, banned, policy: cfg });
+    ranks[uid] = computed.rank;
     const changed = !prev
       || prev.trustRank !== computed.rank || prev.riskLevel !== computed.level || Boolean(prev.banned) !== banned
       || Math.abs(Number(prev.trustScore || 0) - trustScore) > 1e-9 || Math.abs(Number(prev.riskScore || 0) - riskScore) > 1e-9;
@@ -168,7 +170,7 @@ function planTrustScopeReplacement({
       });
     }
   }
-  return { categoryUpserts, axisUpserts, rankStateUpserts };
+  return { categoryUpserts, axisUpserts, rankStateUpserts, ranks };
 }
 
 // ---------- Postgres ----------
@@ -246,13 +248,18 @@ function installPostgres(Adapter) {
     const cfg = resolvePolicy(payload.policy);
     const today = payload.today || todayUtc();
     const factors = normalizeTrustFactors(scope, payload.factors || [], cfg);
-    return this._withTransaction(async (client) => {
+    const result = await this._withTransaction(async (client) => {
       await client.query('INSERT INTO reputation_scopes(scope) VALUES($1) ON CONFLICT DO NOTHING', [scope]);
       await client.query('SELECT scope FROM reputation_scopes WHERE scope=$1 FOR UPDATE', [scope]);
       const oldRows = (await client.query('SELECT id, user_id, axis, category, kind, points, occurred_day::text AS occurred_day, status FROM trust_factors WHERE source_scope=$1 ORDER BY id', [scope])).rows;
       const oldActive = oldRows.filter(r => r.status === 'active').map(factorFromRow);
       const userIds = [...new Set([...oldActive.map(f => f.userId), ...factors.map(f => f.userId)])].sort((a, b) => a - b);
-      for (const uid of userIds) await client.query('SELECT pg_advisory_xact_lock(19710,$1)', [uid]);
+      if (userIds.length > 0) {
+        await client.query(
+          'SELECT pg_advisory_xact_lock(19710, uid::int) FROM unnest($1::bigint[]) WITH ORDINALITY AS list(uid, ord) ORDER BY ord',
+          [userIds],
+        );
+      }
       await client.query('DELETE FROM trust_factors WHERE source_scope=$1', [scope]);
       for (const f of factors) {
         await client.query(
@@ -261,21 +268,37 @@ function installPostgres(Adapter) {
           [f.userId, f.axis, f.category, f.kind, f.points, f.occurredAt, f.occurredDay, f.expiresAt, 'active', f.visibility,
             f.sourceType, f.sourceId, scope, f.sourceKey, f.reason, JSON.stringify(f.metadata || {})]);
       }
-      if (userIds.length === 0) return { inserted: factors.length, updated: 0 };
-      const [axisRows, catRows, rankRows, manualBanRows] = await Promise.all([
-        client.query('SELECT user_id, axis, value, raw_sum, as_of_day::text AS as_of_day, active_count, version FROM trust_axis_state WHERE user_id = ANY($1::bigint[])', [userIds]),
-        client.query('SELECT user_id, axis, category, value, raw_sum, as_of_day::text AS as_of_day, active_count FROM trust_category_state WHERE user_id = ANY($1::bigint[])', [userIds]),
-        client.query('SELECT user_id, trust_score, trust_rank, risk_score, risk_level, banned, version FROM trust_rank_state WHERE user_id = ANY($1::bigint[])', [userIds]),
-        client.query("SELECT user_id, COUNT(*) AS total FROM trust_factors WHERE user_id = ANY($1::bigint[]) AND axis='risk' AND category='manual_ban' AND status='active' GROUP BY user_id", [userIds]),
-      ]);
+      if (userIds.length === 0) return { inserted: factors.length, updated: 0, ranks: {} };
+      const { rows: stateRows } = await client.query(
+        `WITH axis AS (
+           SELECT json_agg(json_build_object('user_id', user_id, 'axis', axis, 'value', value, 'raw_sum', raw_sum, 'as_of_day', as_of_day::text, 'active_count', active_count, 'version', version)) AS rows
+           FROM trust_axis_state WHERE user_id = ANY($1::bigint[])
+         ), cat AS (
+           SELECT json_agg(json_build_object('user_id', user_id, 'axis', axis, 'category', category, 'value', value, 'raw_sum', raw_sum, 'as_of_day', as_of_day::text, 'active_count', active_count)) AS rows
+           FROM trust_category_state WHERE user_id = ANY($1::bigint[])
+         ), rank AS (
+           SELECT json_agg(json_build_object('user_id', user_id, 'trust_score', trust_score, 'trust_rank', trust_rank, 'risk_score', risk_score, 'risk_level', risk_level, 'banned', banned, 'version', version)) AS rows
+           FROM trust_rank_state WHERE user_id = ANY($1::bigint[])
+         ), ban AS (
+           SELECT json_agg(json_build_object('user_id', user_id, 'total', total)) AS rows
+           FROM (SELECT user_id, COUNT(*) AS total FROM trust_factors WHERE user_id = ANY($1::bigint[]) AND axis='risk' AND category='manual_ban' AND status='active' GROUP BY user_id) b
+         )
+         SELECT (SELECT rows FROM axis) AS axis_rows, (SELECT rows FROM cat) AS cat_rows,
+                (SELECT rows FROM rank) AS rank_rows, (SELECT rows FROM ban) AS ban_rows`,
+        [userIds],
+      );
+      const stateRow = stateRows[0] || {};
+      const axisRows = stateRow.axis_rows || [];
+      const catRows = stateRow.cat_rows || [];
+      const rankRows = stateRow.rank_rows || [];
       const manualBanCounts = {};
       for (const uid of userIds) manualBanCounts[uid] = 0;
-      for (const row of manualBanRows.rows) manualBanCounts[Number(row.user_id)] = Number(row.total);
+      for (const row of stateRow.ban_rows || []) manualBanCounts[Number(row.user_id)] = Number(row.total);
       const plan = planTrustScopeReplacement({
         oldFactors: oldActive, newFactors: factors,
-        axisStates: axisRows.rows.map(r => ({ userId: Number(r.user_id), axis: r.axis, ...stateFromPgRow(r) })),
-        categoryStates: catRows.rows.map(r => ({ userId: Number(r.user_id), axis: r.axis, category: r.category, ...stateFromPgRow(r) })),
-        rankStates: rankRows.rows.map(r => ({ userId: Number(r.user_id), trustScore: Number(r.trust_score), trustRank: r.trust_rank, riskScore: Number(r.risk_score), riskLevel: r.risk_level, banned: Boolean(r.banned), version: Number(r.version) })),
+        axisStates: axisRows.map(r => ({ userId: Number(r.user_id), axis: r.axis, ...stateFromPgRow(r) })),
+        categoryStates: catRows.map(r => ({ userId: Number(r.user_id), axis: r.axis, category: r.category, ...stateFromPgRow(r) })),
+        rankStates: rankRows.map(r => ({ userId: Number(r.user_id), trustScore: Number(r.trust_score), trustRank: r.trust_rank, riskScore: Number(r.risk_score), riskLevel: r.risk_level, banned: Boolean(r.banned), version: Number(r.version) })),
         manualBanCounts, policy: cfg, today,
       });
       for (const s of plan.categoryUpserts) {
@@ -299,8 +322,10 @@ function installPostgres(Adapter) {
            ON CONFLICT(user_id) DO UPDATE SET trust_score=EXCLUDED.trust_score,trust_rank=EXCLUDED.trust_rank,risk_score=EXCLUDED.risk_score,risk_level=EXCLUDED.risk_level,banned=EXCLUDED.banned,version=EXCLUDED.version,computed_at=NOW()`,
           [s.userId, s.trustScore, s.trustRank, s.riskScore, s.riskLevel, s.banned, s.version]);
       }
-      return { inserted: factors.length, updated: userIds.length };
+      return { inserted: factors.length, updated: userIds.length, ranks: plan.ranks };
     });
+    this._trustScopeSignatures?.delete(scope);
+    return result;
   };
 
   Adapter.prototype.getTrustV2State = async function (userId) {
@@ -571,7 +596,8 @@ function installMemory(Adapter) {
     for (const s of plan.rankStateUpserts) {
       this.trustRankState.set(s.userId, { userId: s.userId, trustScore: s.trustScore, trustRank: s.trustRank, riskScore: s.riskScore, riskLevel: s.riskLevel, banned: s.banned, version: s.version, computedAt: new Date() });
     }
-    return { inserted: withIds.length, updated: userIds.length };
+    this._trustScopeSignatures?.delete(scope);
+    return { inserted: withIds.length, updated: userIds.length, ranks: plan.ranks };
   };
 
   Adapter.prototype.getTrustV2State = async function (userId) {
@@ -831,7 +857,9 @@ function installD1(Adapter) {
     return profiles;
   };
   Adapter.prototype.replaceTrustScope = async function (scope, payload = {}) {
-    return this._write('/trust/v2/replace-scope', { scope, payload: { factors: payload.factors || [], today: payload.today } });
+    const result = await this._write('/trust/v2/replace-scope', { scope, payload: { factors: payload.factors || [], today: payload.today } });
+    this._trustScopeSignatures?.delete(scope);
+    return result;
   };
   Adapter.prototype.getTrustV2State = async function (userId) {
     return this._read(`/trust/v2/state?userId=${Number(userId)}`, { cacheSeconds: 0 });

@@ -1,5 +1,21 @@
 'use strict';
 
+// ヒープ計測は高コストなので、全キャッシュで共有して1秒に1回だけ測る。
+const MEMORY_SAMPLE_INTERVAL_MS = 1000;
+let heapSampleAt = 0;
+let heapSampleMb = 0;
+
+function currentHeapUsedMb(now) {
+  if (now - heapSampleAt < MEMORY_SAMPLE_INTERVAL_MS) return heapSampleMb;
+  try {
+    heapSampleMb = process.memoryUsage().heapUsed / (1024 * 1024);
+  } catch (_) {
+    // 計測できない場合は直前の値を使う。
+  }
+  heapSampleAt = now;
+  return heapSampleMb;
+}
+
 class MemoryBoundedCache {
   /**
    * @param {Object} options
@@ -12,6 +28,7 @@ class MemoryBoundedCache {
     this.ttlMs = Math.max(0, Number(ttlMs) || 1800000);
     this.maxHeapMb = Math.max(0, Number(maxHeapMb) || 0);
     this.cache = new Map();
+    this._lastTrimAt = 0;
   }
 
   get(key) {
@@ -85,20 +102,22 @@ class MemoryBoundedCache {
 
   _enforceMemoryLimits() {
     if (this.maxHeapMb <= 0 || this.cache.size === 0) return;
-
-    try {
-      const heapUsedMb = process.memoryUsage().heapUsed / (1024 * 1024);
-      if (heapUsedMb >= this.maxHeapMb) {
-        // メモリ上限を超過している場合、古い順にキャッシュの半分をパージ
-        const trimCount = Math.max(1, Math.floor(this.cache.size / 2));
-        let count = 0;
-        for (const k of this.cache.keys()) {
-          this.cache.delete(k);
-          count += 1;
-          if (count >= trimCount) break;
-        }
-      }
-    } catch (_) {}
+    const now = Date.now();
+    if (currentHeapUsedMb(now) < this.maxHeapMb) return;
+    if (this._lastTrimAt && now - this._lastTrimAt < MEMORY_SAMPLE_INTERVAL_MS) return;
+    this._lastTrimAt = now;
+    // まず期限切れを落とし、それでも超過が続くときだけ古い順に1割ずつ減らす。
+    for (const [key, entry] of this.cache) {
+      if (this.ttlMs > 0 && entry.expiresAt <= now) this.cache.delete(key);
+    }
+    if (this.cache.size === 0) return;
+    const trimCount = Math.max(1, Math.floor(this.cache.size / 10));
+    let removed = 0;
+    for (const key of this.cache.keys()) {
+      this.cache.delete(key);
+      removed += 1;
+      if (removed >= trimCount) break;
+    }
   }
 }
 

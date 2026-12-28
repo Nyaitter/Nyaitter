@@ -132,3 +132,45 @@ test('再ランキングから従来順位への切り替え後も同じカー�
   assert.ok(next.posts.every(post => !post.why));
   assert.equal(next.next_cursor, null);
 });
+
+test('AI 推薦が shadow だけのときは応答を変えず、ペイロードキャッシュを使う', async t => {
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'shadow-viewer' });
+  for (let index = 0; index < 3; index += 1) {
+    await db.createPost({ userId: viewer.id, content: `手料理 ${index}`, createdAt: new Date(Date.now() - 60000 * (3 - index)) });
+  }
+  const timelineCacheManager = require('../utils/TimelineCacheManager');
+  timelineCacheManager.clear();
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.use('/posts', postsRouter);
+  const server = await new Promise(resolve => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  t.after(() => server.close());
+  const original = { ...config.aiRecommendations };
+  t.after(() => Object.assign(config.aiRecommendations, original));
+  Object.assign(config.aiRecommendations, {
+    enabled: false, shadow: true, errors: [], provider: 'classifier', model: 'test-model',
+    dailyTokens: 100000, dailyBudgetMicroUsd: 1000, inputPrice: 1000, outputPrice: 2000,
+  });
+  const service = getRecommendationService(db);
+  service.ai = { generate: async () => ({ choices: [{ message: { content: '{"items":[]}' } }] }) };
+  let timelineCalls = 0;
+  const originalGetTimeline = db.getTimelinePostIds.bind(db);
+  db.getTimelinePostIds = async (...args) => { timelineCalls += 1; return originalGetTimeline(...args); };
+  const get = async () => fetch(`http://127.0.0.1:${server.address().port}/posts/page?mode=timeline&tab=foryou&limit=3`);
+
+  const first = await get();
+  assert.equal(first.status, 200);
+  assert.notEqual(first.headers.get('cache-control'), 'private, no-store');
+  const firstBody = await first.json();
+  assert.equal(timelineCalls, 1);
+  assert.ok(firstBody.posts.length > 0);
+  assert.ok(firstBody.posts.every(post => !post.why));
+
+  const second = await get();
+  const secondBody = await second.json();
+  assert.equal(timelineCalls, 1, '2回目はキャッシュから返す');
+  assert.deepEqual(secondBody.posts.map(post => post.id), firstBody.posts.map(post => post.id));
+});

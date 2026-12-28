@@ -76,9 +76,20 @@ function assertPostingUserWritable(user) {
   return user;
 }
 
-async function assertPostingUserAccess(req, db, postingUser, features) {
+function cachedTrustRank(req, userId) {
+  const policy = req?.trustPolicy;
+  return policy && Number(req.trustPolicyPrincipalId) === Number(userId) && typeof policy.rank === 'string'
+    ? policy.rank
+    : null;
+}
+
+async function assertPostingUserAccess(req, db, postingUser, features, preloaded = null) {
   const principal = req.user;
-  const authenticatedUser = assertPostingUserWritable(await db.getUserById(principal?.id, { fresh: true }));
+  const authenticatedUser = assertPostingUserWritable(
+    preloaded && Number(preloaded.id) === Number(principal?.id)
+      ? preloaded
+      : await db.getUserById(principal?.id, { fresh: true }),
+  );
   if (Number(postingUser?.id) === Number(authenticatedUser.id)) postingUser = authenticatedUser;
   assertPostingUserWritable(postingUser);
   const users = [{
@@ -90,8 +101,9 @@ async function assertPostingUserAccess(req, db, postingUser, features) {
   }
   for (const { user, admin } of users) {
     if (admin) continue;
-    const profile = await db.getReputationProfile(user.id);
-    if (!hasFeatureAccess(config.reputation, trustRank(profile, config.reputation), features)) {
+    const rank = cachedTrustRank(req, user.id)
+      ?? trustRank(await db.getReputationProfile(user.id), config.reputation);
+    if (!hasFeatureAccess(config.reputation, rank, features)) {
       throw postAsAuthorizationError('現在のアカウント状態ではこの機能を利用できません');
     }
   }
@@ -99,7 +111,8 @@ async function assertPostingUserAccess(req, db, postingUser, features) {
 }
 
 async function assertAuthenticatedUserAccess(req, db, features) {
-  return assertPostingUserAccess(req, db, await db.getUserById(req.user?.id, { fresh: true }), features);
+  const authenticatedUser = assertPostingUserWritable(await db.getUserById(req.user?.id, { fresh: true }));
+  return assertPostingUserAccess(req, db, authenticatedUser, features, authenticatedUser);
 }
 
 module.exports = {

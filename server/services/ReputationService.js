@@ -17,6 +17,62 @@ async function serialized(db,key,run) {
   try { return await task; } finally { if (map.get(key)===task) map.delete(key); }
 }
 
+// スコープのイベントが前回と同じなら置換のトランザクション自体を省く。
+const SCOPE_SIGNATURE_MAX=5000;
+const scopeSignatures=new WeakMap();
+function scopeSignatureMap(db){
+  let map=scopeSignatures.get(db);
+  if(!map){ map=new Map(); scopeSignatures.set(db,map); }
+  return map;
+}
+function reputationEventsSignature(events){
+  return JSON.stringify((events||[]).map(e=>[
+    e.key,Number(e.userId),e.dimension,Number(e.amount),Number(e.successes||0),e.day,
+    e.cap===null||e.cap===undefined?null:Number(e.cap),JSON.stringify(e.metadata||{}),
+  ]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+}
+async function replaceScopeEvents(db,scope,events){
+  const map=scopeSignatureMap(db);
+  const signature=reputationEventsSignature(events);
+  if(map.get(scope)===signature) return false;
+  await db.replaceReputationEvents(scope,events);
+  if(map.size>=SCOPE_SIGNATURE_MAX && !map.has(scope)){
+    const oldest=map.keys().next().value;
+    if(oldest!==undefined) map.delete(oldest);
+  }
+  map.set(scope,signature);
+  return true;
+}
+function forgetScopeSignatures(db,postId){
+  const map=scopeSignatures.get(db);
+  if(!map) return;
+  map.delete(`post-trust:${postId}`);
+  map.delete(`post-trust-penalty:${postId}`);
+}
+
+// 同じ投稿への連続した反応をまとめ、短い窓のうちに1回だけ計算する。
+const POST_TRUST_DEBOUNCE_MS=2500;
+const postTrustSchedulers=new WeakMap();
+function postTrustScheduler(db){
+  let state=postTrustSchedulers.get(db);
+  if(!state){ state={timers:new Map(),running:new Set()}; postTrustSchedulers.set(db,state); }
+  return state;
+}
+function cancelPendingPostTrust(db,postId){
+  const state=postTrustSchedulers.get(db);
+  const key=String(postId);
+  const timer=state?.timers.get(key);
+  if(!timer) return false;
+  clearTimeout(timer);
+  state.timers.delete(key);
+  return true;
+}
+function trackPostTrustRun(db,promise){
+  const state=postTrustScheduler(db);
+  state.running.add(promise);
+  return promise.finally(()=>state.running.delete(promise));
+}
+
 function event(key,userId,dimension,amount,successes=0,day=new Date().toISOString().slice(0,10),metadata={}) {
   return {key,userId:Number(userId),dimension,amount,successes,day,cap:policy.dailyCaps[dimension],metadata};
 }
@@ -235,33 +291,74 @@ async function computePostTrust(db,postId) {
   return {authorId,day,positive,penalty,post,notes,visibleReactorIds:visible};
 }
 
-async function syncPostTrust(db,postId) {
+async function runPostTrust(db,postId) {
   return serialized(db,`post:${postId}`,async()=>{
     const computed=await computePostTrust(db,postId);
-    if (!computed) {await db.replaceReputationEvents(`post-trust:${postId}`,[]);await db.replaceReputationEvents(`post-trust-penalty:${postId}`,[]);await trustFactors.shadowClearPostScopes(db, postId);return;}
+    if (!computed) {
+      await replaceScopeEvents(db,`post-trust:${postId}`,[]);
+      await replaceScopeEvents(db,`post-trust-penalty:${postId}`,[]);
+      await trustFactors.shadowClearPostScopes(db, postId);
+      return;
+    }
     const {authorId,day,positive,penalty}=computed;
-    await db.replaceReputationEvents(`post-trust:${postId}`,positive?[event('post',authorId,'trust',positive,0,day)]:[]);
-    await db.replaceReputationEvents(`post-trust-penalty:${postId}`,penalty?[event('post-penalty',authorId,'trust',penalty,0,day)]:[]);
-    await refreshStoredRank(db,authorId);
+    await replaceScopeEvents(db,`post-trust:${postId}`,positive?[event('post',authorId,'trust',positive,0,day)]:[]);
+    await replaceScopeEvents(db,`post-trust-penalty:${postId}`,penalty?[event('post-penalty',authorId,'trust',penalty,0,day)]:[]);
+    const shadow=await trustFactors.shadowPostTrust(db, postId, { post: computed.post, notes: computed.notes, reactorIds: computed.visibleReactorIds });
     invalidateEffectivePolicy(db, authorId);
-    await trustFactors.shadowPostTrust(db, postId, { post: computed.post, notes: computed.notes, reactorIds: computed.visibleReactorIds });
+    // v2 台帳が計算済みのランクを持っていれば、保存ランクの再取得は省く。
+    const knownRank=policy.v2?.enabled?shadow?.ranks?.[authorId]:null;
+    await refreshStoredRank(db,authorId,knownRank?{knownRank}:{});
   });
 }
 
+function syncPostTrust(db,postId,{immediate=false}={}) {
+  if (immediate) {
+    cancelPendingPostTrust(db,postId);
+    return trackPostTrustRun(db,runPostTrust(db,postId));
+  }
+  const state=postTrustScheduler(db);
+  const key=String(postId);
+  if (!state.timers.has(key)) {
+    const timer=setTimeout(()=>{
+      state.timers.delete(key);
+      trackPostTrustRun(db,runPostTrust(db,postId)).catch(error=>console.warn('[reputation] post trust sync failed:',error.message));
+    },POST_TRUST_DEBOUNCE_MS);
+    timer.unref?.();
+    state.timers.set(key,timer);
+  }
+  return Promise.resolve();
+}
+
+async function flushPostTrust(db,postId=null) {
+  const state=postTrustSchedulers.get(db);
+  if (!state) return;
+  const keys=postId==null?[...state.timers.keys()]:[String(postId)];
+  const runs=[];
+  for (const key of keys) {
+    const timer=state.timers.get(key);
+    if (!timer) continue;
+    clearTimeout(timer);
+    state.timers.delete(key);
+    runs.push(trackPostTrustRun(db,runPostTrust(db,Number(key))));
+  }
+  await Promise.allSettled([...runs,...state.running]);
+}
+
 // 保存ランクはスコア変更のたびに更新する。読み取り経路では書き戻さない。
-async function refreshStoredRankLocked(db,userId) {
+async function refreshStoredRankLocked(db,userId,{knownRank=null}={}) {
   const uid=Number(userId);
   if (!Number.isSafeInteger(uid) || uid<=0) return null;
+  if (typeof knownRank==='string' && knownRank) return knownRank;
   const profile=await db.getReputationProfile(uid);
   const next=trustRank(profile,policy);
   if (next!==(profile?.trust?.rank ?? null)) await db.setStoredTrustRank(uid,next);
   return next;
 }
 
-async function refreshStoredRank(db,userId) {
+async function refreshStoredRank(db,userId,options={}) {
   const uid=Number(userId);
   if (!Number.isSafeInteger(uid) || uid<=0) return null;
-  return serialized(db,`trust-rank:${uid}`,()=>refreshStoredRankLocked(db,uid));
+  return serialized(db,`trust-rank:${uid}`,()=>refreshStoredRankLocked(db,uid,options));
 }
 
 function reportRules() {
@@ -278,6 +375,7 @@ async function syncReport(db,report) {
 }
 
 async function cancelPostEvents(db,postId,notes=[]) {
+  cancelPendingPostTrust(db,postId);
   for (const note of notes) {
     const priorGroups = trustFactors.supportsTrustV2(db) && typeof db.listReviewerOutcomeGroupsForNote==='function'
       ? await db.listReviewerOutcomeGroupsForNote(Number(note.id)).catch(() => []) : [];
@@ -288,6 +386,7 @@ async function cancelPostEvents(db,postId,notes=[]) {
   }
   await db.replaceReputationEvents(`post-trust:${postId}`,[]);
   await db.replaceReputationEvents(`post-trust-penalty:${postId}`,[]);
+  forgetScopeSignatures(db, postId);
   await trustFactors.shadowClearPostScopes(db, postId);
   const post = await db.getPostById(postId).catch(() => null);
   if (post) {
@@ -402,4 +501,4 @@ async function setTrustRank(db,userId,targetRank,positionValue) {
   });
 }
 
-module.exports={policy,event,serialized,effectivePolicy,invalidateEffectivePolicy,enforceAccess,getStatus,independenceContext,computePostTrust,syncPostTrust,syncReport,cancelPostEvents,retractReportTrust,getTrustRank,setTrustRank,refreshStoredRank};
+module.exports={policy,event,serialized,effectivePolicy,invalidateEffectivePolicy,enforceAccess,getStatus,independenceContext,computePostTrust,syncPostTrust,flushPostTrust,syncReport,cancelPostEvents,retractReportTrust,getTrustRank,setTrustRank,refreshStoredRank};

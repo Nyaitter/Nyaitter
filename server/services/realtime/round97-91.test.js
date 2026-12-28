@@ -22,7 +22,7 @@ function fakeSocket() {
   };
 }
 
-// Postgres の発行クエリを記録するスタブ。フォローは500件ずつページングで返す。
+// Postgres の発行クエリを記録するスタブ。フォローは上限付きの1回の問い合わせで返す。
 function recordingPostgresAdapter(followCount) {
   const adapter = new PostgresAdapter({});
   const calls = [];
@@ -99,10 +99,10 @@ test('Postgres の軽量プロファイルは全量より3往復少なく、返�
   }
   const light1200 = recordingPostgresAdapter(1200);
   await light1200.adapter.getForyouRelevanceProfile(1);
-  assert.equal(light1200.calls.length, 6);
+  assert.equal(light1200.calls.length, 4);
   const light5000 = recordingPostgresAdapter(5000);
   await light5000.adapter.getForyouRelevanceProfile(1);
-  assert.equal(light5000.calls.length, 14);
+  assert.equal(light5000.calls.length, 4);
 });
 
 test('InMemory の軽量プロファイルは全量の4系統と一致し、反応・評価を読まない', async () => {

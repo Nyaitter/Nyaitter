@@ -156,3 +156,20 @@ test('監査は 3 経路とも bitmap から数え直す', async () => {
 	const update = calls.find((c) => c.sql.includes('UPDATE posts'));
 	assert.deepEqual(update.params, [61, 2, 2, 10]);
 });
+
+test('recordImpressions 完了時はキャッシュを消さずカウンタだけを更新する', async () => {
+	const store = sketchStore();
+	const { adapter } = recordingAdapter((sql, params) => store.handler(sql, params));
+	const postCache = adapter._getPostCache();
+	const metricsCache = adapter._getPostMetricsCache();
+	postCache.set(11, { id: 11, like_count: 5, likeCount: 5, impression_view_count: 0, impressionViewCount: 0 });
+	metricsCache.set(11, { post_id: 11, like_count: 5, countersReady: true, impression_view_count: 0 });
+	await adapter.recordImpressions(7, [11], 'view');
+	const cachedPost = postCache.get(11);
+	assert.equal(cachedPost.impression_view_count, 1);
+	assert.equal(cachedPost.impressionViewCount, 1);
+	assert.equal(cachedPost.like_count, 5);
+	const cachedMetrics = metricsCache.get(11);
+	assert.equal(cachedMetrics.impression_view_count, 1);
+	assert.equal(cachedMetrics.like_count, 5);
+});

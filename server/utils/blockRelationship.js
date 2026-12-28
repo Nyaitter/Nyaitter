@@ -145,4 +145,5 @@ module.exports = {
     hasBlockBetween,
     hasBlockRelationship,
     findBlockedTargetIds,
+    fetchBlockUsers,
 };

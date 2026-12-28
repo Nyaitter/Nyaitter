@@ -84,18 +84,17 @@ const methods = {
 		return rows.map(normalizeUserRow);
 	},
 
-	// フォローの完全な集合を500件ずつのページで取得する（配信・候補の判定に使うため切り捨てない）。
+	// フォローの集合を1回で取得する（配信・候補の判定に使うため切り捨てない）。
+	// 極端な件数でも1回の取得量が膨らみすぎないよう安全上限を置く。
 	async _getAllFollowIdRows(userId, startOffset = 0) {
-		const rows = [];
-		const pageSize = 500;
-		for (let offset = startOffset; ; offset += pageSize) {
-			const { rows: page } = await this.pool.query(
-				'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC, following_id ASC LIMIT $2 OFFSET $3',
-				[Number(userId), pageSize, offset],
-			);
-			rows.push(...page);
-			if (page.length < pageSize) break;
-		}
+		const FOLLOW_ID_ROWS_MAX = 50000;
+		const offset = Math.max(0, Math.trunc(Number(startOffset)) || 0);
+		const remaining = FOLLOW_ID_ROWS_MAX - offset;
+		if (remaining <= 0) return [];
+		const { rows } = await this.pool.query(
+			'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC, following_id ASC LIMIT $2 OFFSET $3',
+			[Number(userId), remaining, offset],
+		);
 		return rows;
 	},
 

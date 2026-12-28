@@ -264,7 +264,7 @@ const realtimeServer = new WebSocketServer({
 app.locals.realtime = realtimeConnections;
 // 生の表示回数の加算が終わったら、その値を購読中へ送る。反応の配信には
 // 生の値を載せないため、閲覧での変化はここからのみ届く。
-const { setRawImpressionsFlushedListener, averageEngagementCount } = require('./services/ImpressionService');
+const { setRawImpressionsFlushedListener, averageEngagementCount, flushRawImpressions, flushViewImpressions } = require('./services/ImpressionService');
 setRawImpressionsFlushedListener(async (db, postIds) => {
 	const ids = [...new Set((postIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 100);
 	if (ids.length === 0) return;
@@ -743,7 +743,9 @@ app.get(apiPath('/health'), healthLimiter, (req, res) => {
 app.get(apiPath('/ready'), healthLimiter, async (req, res) => {
     try {
         const db = app.locals.dbAdapter;
-        if (db && typeof db.getUserById === 'function') {
+        if (db && db.pool && typeof db.pool.query === 'function') {
+            await db.pool.query('SELECT 1');
+        } else if (db && typeof db.getUserById === 'function') {
             await db.getUserById(-1);
         }
         res.json({ status: 'ready', timestamp: new Date().toISOString() });
@@ -1494,6 +1496,13 @@ async function shutdown(signal) {
         readOnlyRequestQueue.stop();
         postEventOutbox?.stop();
         await dbAdapter.flushPendingAffinityWrites?.().catch(() => {});
+        try {
+            await require('./services/ReputationService').flushPostTrust(dbAdapter);
+            await flushRawImpressions(dbAdapter);
+            await flushViewImpressions(dbAdapter);
+        } catch (_) {
+            // 残りの書き込みを待てない場合は終了を優先する。
+        }
         realtimeConnections.closeAll();
         await closeHttpServers();
         if (operatorControl) {
