@@ -990,6 +990,38 @@ router.get({
 	const tab = req.query.tab || 'foryou';
 	const currentUserId = req.user ? req.user.id : null;
 	const knownViewer = req.user?.visibilityUser || null;
+	const mode = tab === 'foryou' ? 'recommended' : 'timeline';
+	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
+	const ngWords = getViewerNgWords(req);
+	const ngWordsKey = ngWordsCacheKey(ngWords);
+	const aiRecommendations = usesAiRecommendations(mode, tab);
+	const aiReordersResponse = aiRecommendations && config.aiRecommendations.enabled;
+	const includePostContext = wantsPostContext(req, 'include_notes') || wantsPostContext(req, 'include_stages');
+	// since_id 絞りや文脈付与は応答が要求ごとに変わるためキャッシュしない。
+	const skipCache = aiReordersResponse || includePostContext || rawSinceId != null;
+	// /page と同じく、同一閲覧者・同一条件の応答を使い回す。投稿や関係の変化は
+	// timelineCacheManager の無効化で該当エントリだけが落ちる。
+	const cacheKey = JSON.stringify([
+		'posts', tab, order, currentUserId || 0, ngWordsKey, limit, offset,
+		beforeId || 0, rawCursor || '', isLightPayload() ? 'light' : 'full',
+	]);
+	const cacheMeta = {
+		mode,
+		tab,
+		order,
+		query: '',
+		profileUserId: '',
+		subType: '',
+		viewerId: currentUserId,
+	};
+	if (!skipCache) {
+		const cachedPayload = timelineCacheManager.getPayload(cacheKey);
+		if (cachedPayload) {
+			distributeTimelineInBackground(db, cachedPayload.posts.map((p) => Number(p.id)), currentUserId);
+			if (aiRecommendations) res.set('Cache-Control', 'private, no-store');
+			return res.json(await applyUserReactionsToPayload(db, cachedPayload, currentUserId));
+		}
+	}
 
 	try {
 		const {
@@ -999,7 +1031,7 @@ router.get({
 			next_cursor,
 			recommendationReasons,
 		} = await getDiscoverableModePage(db, {
-			mode: tab === 'foryou' ? 'recommended' : 'timeline',
+			mode,
 			tab,
 			viewerId: currentUserId,
 			knownViewer,
@@ -1007,8 +1039,8 @@ router.get({
 			offset,
 			beforeId,
 			cursor: rawCursor,
-			ngWords: getViewerNgWords(req),
-			order: ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest',
+			ngWords,
+			order,
 		});
 
 		// since_id の絞りは直列化の前に行う。/page 経路と同じ形。
@@ -1027,19 +1059,25 @@ router.get({
 
 		const extras = await timelineExtras(req, enriched);
 		const reasonContext = addRecommendationReasons(enriched, recommendationReasons);
-		if (usesAiRecommendations(tab === 'foryou' ? 'recommended' : 'timeline', tab)) {
+		if (aiRecommendations) {
 			res.set('Cache-Control', 'private, no-store');
 		} else if (!req.user) {
 			res.set('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
 		}
 		distributeTimelineInBackground(db,discoveredPosts,currentUserId);
-		res.json({
+		const payload = {
 			posts: enriched,
 			...extras,
 			...(recommendationReasons && { context: reasonContext }),
 			has_more: !!has_more,
 			next_cursor: next_cursor || null,
-		});
+		};
+		const cachePayload = !skipCache && !enriched.some(hasPrivatePostInTree);
+		if (!cachePayload) res.set('Cache-Control', 'private, no-store');
+		const body = JSON.stringify(payload);
+		if (cachePayload) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
+		res.set('Content-Type', 'application/json; charset=utf-8');
+		return res.send(body);
 	} catch (err) {
 		console.error('[posts] get error:', err);
 		res.status(500).json({ error: '投稿の取得に失敗しました' });

@@ -212,15 +212,32 @@ function installPostgres(Adapter) {
 
   // v2 読み替え用の一括プロフィール取得（timeline / profile のランク表示）。
   // trust_axis_state は今日時点に減衰させ、trust_rank_state は保存ランク（ヒステリシス・risk 上限の素）に使う。
+  // ランク表示用の読み取りはタイムラインの直列化ごとに走るため、ユーザー単位で短い TTL を持たせ
+  // （上限付き）、状態を書き換える経路では即座に捨てる。
+  const TRUST_V2_PROFILE_CACHE_TTL_MS = 30 * 1000;
+  const TRUST_V2_PROFILE_CACHE_MAX = 5000;
   Adapter.prototype.getTrustV2Profiles = async function (ids) {
     const unique = [...new Set((ids || []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
     const profiles = {};
     if (unique.length === 0) return profiles;
+    const nowMs = Date.now();
+    if (!this._trustV2ProfileCache) this._trustV2ProfileCache = new Map();
+    const cache = this._trustV2ProfileCache;
+    const missing = [];
+    for (const uid of unique) {
+      const entry = cache.get(uid);
+      if (entry && entry.expiresAt > nowMs) {
+        if (entry.profile) profiles[uid] = entry.profile;
+      } else {
+        missing.push(uid);
+      }
+    }
+    if (missing.length === 0) return profiles;
     const cfg = resolvePolicy();
     const today = todayUtc();
     const [axisRows, rankRows] = await Promise.all([
-      this.pool.query("SELECT user_id, axis, value, as_of_day::text AS as_of_day FROM trust_axis_state WHERE user_id = ANY($1::bigint[]) AND axis IN ('trust','risk')", [unique]),
-      this.pool.query('SELECT user_id, trust_score, trust_rank, risk_score, risk_level, banned FROM trust_rank_state WHERE user_id = ANY($1::bigint[])', [unique]),
+      this.pool.query("SELECT user_id, axis, value, as_of_day::text AS as_of_day FROM trust_axis_state WHERE user_id = ANY($1::bigint[]) AND axis IN ('trust','risk')", [missing]),
+      this.pool.query('SELECT user_id, trust_score, trust_rank, risk_score, risk_level, banned FROM trust_rank_state WHERE user_id = ANY($1::bigint[])', [missing]),
     ]);
     const states = new Map();
     for (const row of axisRows.rows) {
@@ -236,9 +253,18 @@ function installPostgres(Adapter) {
         riskLevel: row.risk_level, banned: Boolean(row.banned),
       };
     }
-    for (const [uid, state] of states) {
-      const profile = v2ProfileFromState(state, { today, policy: cfg });
+    if (cache.size > TRUST_V2_PROFILE_CACHE_MAX) {
+      for (const [key, entry] of cache) {
+        if (entry.expiresAt <= nowMs) cache.delete(key);
+      }
+      if (cache.size > TRUST_V2_PROFILE_CACHE_MAX) cache.clear();
+    }
+    const expiresAt = nowMs + TRUST_V2_PROFILE_CACHE_TTL_MS;
+    for (const uid of missing) {
+      const state = states.get(uid);
+      const profile = state ? v2ProfileFromState(state, { today, policy: cfg }) : null;
       if (profile) profiles[uid] = profile;
+      cache.set(uid, { profile: profile || null, expiresAt });
     }
     return profiles;
   };
@@ -325,6 +351,7 @@ function installPostgres(Adapter) {
       return { inserted: factors.length, updated: userIds.length, ranks: plan.ranks };
     });
     this._trustScopeSignatures?.delete(scope);
+    this._trustV2ProfileCache?.clear();
     return result;
   };
 
@@ -440,7 +467,7 @@ function installPostgres(Adapter) {
     const uid = Number(userId);
     const cfg = resolvePolicy(options.policy);
     const today = options.today || todayUtc();
-    return this._withTransaction(async (client) => {
+    const result = await this._withTransaction(async (client) => {
       await client.query('SELECT pg_advisory_xact_lock(19710,$1)', [uid]);
       const rows = (await client.query(
         `SELECT user_id, axis, category, points, occurred_day::text AS occurred_day FROM trust_factors
@@ -487,6 +514,8 @@ function installPostgres(Adapter) {
         [uid, trustScore, computed.rank, riskScore, computed.level, manualBan]);
       return { userId: uid, trustScore, riskScore, rank: computed.rank, factors: rows.length };
     });
+    this._trustV2ProfileCache?.clear();
+    return result;
   };
 
   // 期限切れ・寄与が十分に小さくなった因子をアーカイブし、まだ寄与が残る
@@ -509,6 +538,7 @@ function installPostgres(Adapter) {
       extended += result.extended;
       if (result.scanned < take) break;
     }
+    this._trustV2ProfileCache?.clear();
     return { archived, extended };
   };
 

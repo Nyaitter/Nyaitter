@@ -309,6 +309,8 @@ function scoreRecommendedPosts(candidatePosts, {
 	const preparedGenres = new Array(posts.length);
 	const tagDocumentFrequency = new Map();
 	const normalizedTagCache = new Map();
+	// ジャンルの親和性が無い閲覧者では、ジャンル分類の展開結果を使わない。
+	const hasGenreAffinity = genreAffinityProfile.size > 0;
 	for (let i = 0; i < posts.length; i += 1) {
 		const post = posts[i];
 		const seen = new Set();
@@ -327,7 +329,7 @@ function scoreRecommendedPosts(candidatePosts, {
 			}
 		}
 		prepared[i] = tags;
-		preparedGenres[i] = post ? parseGenres(post.genres) : [];
+		preparedGenres[i] = hasGenreAffinity && post ? parseGenres(post.genres) : [];
 	}
 	const commonTagThreshold = Math.max(COMMON_TAG_MIN_COUNT, Math.ceil(posts.length * COMMON_TAG_RATIO));
 	const tagWeightCache = new Map();
@@ -426,7 +428,7 @@ function scoreRecommendedPosts(candidatePosts, {
 				}
 			}
 
-			if (genreAffinityProfile.size > 0) {
+			if (hasGenreAffinity) {
 				let genreMatched = 0;
 				for (const genre of preparedGenres[i]) {
 					const genreAffinity = genreAffinityProfile.get(genre.id);

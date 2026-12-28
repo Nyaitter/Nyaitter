@@ -13,6 +13,11 @@ const { normalizeUserRow } = require('./userRows');
 const { normalizePostTags, normalizePostRow } = require('./postRows');
 
 const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
+// フォロー補完・親和性チャネルの結果は30秒を新しさの目安にし、期限切れ直後は
+// 前回結果を返して裏で引き直す（stale-while-revalidate）。入力の署名が
+// 変わったときは従来どおりその場で引き直す。
+const CHANNEL_ROWS_FRESH_MS = 30 * 1000;
+const CHANNEL_ROWS_STALE_MS = 5 * 60 * 1000;
 // 反応（いいね・スター）による親和度の増減はまとめてから書き込む。
 // 連打や取り消しを処理内で合算し、同じ行への UPDATE 回数を抑える。
 const AFFINITY_FLUSH_INTERVAL_MS = Math.max(1000, Math.min(300000, Number(process.env.NYAITTER_AFFINITY_FLUSH_INTERVAL_MS) || 30000));
@@ -855,22 +860,23 @@ const methods = {
 			? [channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
 			: null;
 		const cachedChannels = channelsApplicable ? this._channelRowsCache.get(validViewerId) : null;
-		const channelCacheHit = Boolean(cachedChannels && cachedChannels.expiresAt > now && cachedChannels.signature === channelSignature);
+		const channelSignatureMatch = Boolean(cachedChannels && cachedChannels.signature === channelSignature);
+		const channelCacheHit = channelSignatureMatch && cachedChannels.expiresAt > now;
+		const channelCacheStale = channelSignatureMatch && !channelCacheHit
+			&& cachedChannels.expiresAt > now - CHANNEL_ROWS_STALE_MS;
+		const useCachedChannels = channelCacheHit || channelCacheStale;
 		let channelFetchOk = true;
 		// 要求ごとのフォロー補完の上限。取得は常に最大値 300 件で行い、
 		// ここで切る。マージの後で切ると、121〜300 位のフォロー行が
 		// 主窓の古い行を押し出してしまう。
 		const followLimit = Math.min(300, Math.max(60, Math.floor(candidateLimit / 2)));
 
-		const followChannelTask = (async () => {
-			// 直近窓だけでは取りこぼす「フォロー中ユーザーの投稿」を補完チャネルとして合流する。
-			if (!channelsApplicable) return [];
-			if (channelCacheHit) return cachedChannels.followedRows;
-			const followIds = channelFollowIds;
+		// 直近窓だけでは取りこぼす「フォロー中ユーザーの投稿」を補完チャネルとして合流する。
+		// 全体の上位に入る投稿はその著者の上位にも必ず入るため、著者ごとの上限は
+		// 置かず、フォロー先全体から新しい順に上限件数を取る1本の問い合わせで同じ結果になる。
+		const fetchFollowChannelRows = async (followIds) => {
 			if (followIds.length === 0) return [];
 			try {
-				// 著者ごとに新しい順で引く。全体の上位に入る投稿は、
-				// その著者の上位にも必ず入るため、結果は変わらない。
 				const { rows } = await this.pool.query(
 					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
@@ -878,21 +884,10 @@ const methods = {
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
 					        COALESCE(p.reply_count, 0)::int AS reply_count,
 					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					 FROM unnest($1::int[]) AS f(user_id)
-					 JOIN LATERAL (
-					   SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
-					          COALESCE(p.like_count, 0)::int AS like_count,
-					          COALESCE(p.star_count, 0)::int AS star_count,
-					          COALESCE(p.repost_count, 0)::int AS repost_count,
-					          COALESCE(p.reply_count, 0)::int AS reply_count,
-					          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					   FROM posts p
-					   WHERE p.group_id IS NULL AND p.reply_to IS NULL
-					     AND p.user_id = f.user_id
-					     AND p.created_at > NOW() - INTERVAL '30 days'
-					   ORDER BY p.created_at DESC, p.id DESC
-					   LIMIT $2
-					 ) p ON true
+					 FROM posts p
+					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
+					   AND p.user_id = ANY($1::int[])
+					   AND p.created_at > NOW() - INTERVAL '30 days'
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $2`,
 					[followIds, 300],
@@ -902,15 +897,19 @@ const methods = {
 				channelFetchOk = false;
 				return [];
 			}
+		};
+
+		const followChannelTask = (async () => {
+			if (!channelsApplicable) return [];
+			if (useCachedChannels) return cachedChannels.followedRows;
+			return fetchFollowChannelRows(channelFollowIds);
 		})();
 
-		const affinityChannelTask = (async () => {
-			// 親和性チャネル: 新しい順の主窓では届かない、閲覧者の上位キーワード・ジャンルに
-			// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
-			// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
-			// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
-			if (!channelsApplicable) return [];
-			if (channelCacheHit) return cachedChannels.affinityRows;
+		// 親和性チャネル: 新しい順の主窓では届かない、閲覧者の上位キーワード・ジャンルに
+		// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
+		// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
+		// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
+		const fetchAffinityChannelRows = async () => {
 			const keywords = channelKeywords;
 			const genreIds = channelGenreIds;
 			if (keywords.length === 0 && genreIds.length === 0) return [];
@@ -972,6 +971,12 @@ const methods = {
 				channelFetchOk = false;
 				return [];
 			}
+		};
+
+		const affinityChannelTask = (async () => {
+			if (!channelsApplicable) return [];
+			if (useCachedChannels) return cachedChannels.affinityRows;
+			return fetchAffinityChannelRows();
 		})();
 
 		const popularityChannelTask = (async () => {
@@ -1029,16 +1034,36 @@ const methods = {
 			return promise;
 		})();
 
+		if (channelsApplicable && channelCacheStale && !this._channelRefreshPending?.has(validViewerId)) {
+			// 期限切れの前回結果で応答しつつ、チャネルだけ裏で引き直す。
+			if (!this._channelRefreshPending) this._channelRefreshPending = new Map();
+			const refresh = Promise.all([fetchFollowChannelRows(channelFollowIds), fetchAffinityChannelRows()])
+				.then(([refreshedFollowedRows, refreshedAffinityRows]) => {
+					if (!channelFetchOk) return;
+					const current = this._channelRowsCache.get(validViewerId);
+					if (current && current.signature !== channelSignature) return;
+					if (this._channelRowsCache.size >= 256 && !this._channelRowsCache.has(validViewerId)) this._channelRowsCache.clear();
+					this._channelRowsCache.set(validViewerId, {
+						signature: channelSignature,
+						followedRows: refreshedFollowedRows,
+						affinityRows: refreshedAffinityRows,
+						expiresAt: Date.now() + CHANNEL_ROWS_FRESH_MS,
+					});
+				})
+				.catch(() => {})
+				.finally(() => { this._channelRefreshPending.delete(validViewerId); });
+			this._channelRefreshPending.set(validViewerId, refresh);
+		}
 		const [, followedRows, affinityRows, popularRows] = await Promise.all([
 			candidateTask, followChannelTask, affinityChannelTask, popularityChannelTask,
 		]);
-		if (channelsApplicable && !channelCacheHit && channelFetchOk) {
+		if (channelsApplicable && !useCachedChannels && channelFetchOk) {
 			if (this._channelRowsCache.size >= 256) this._channelRowsCache.clear();
 			this._channelRowsCache.set(validViewerId, {
 				signature: channelSignature,
 				followedRows,
 				affinityRows,
-				expiresAt: now + 30000,
+				expiresAt: now + CHANNEL_ROWS_FRESH_MS,
 			});
 		}
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
@@ -1053,7 +1078,11 @@ const methods = {
 				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
 			}
 			candidateRows = [...merged.values()]
-				.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime() || Number(b.id) - Number(a.id))
+				.sort((a, b) => {
+					const ta = a.created_at instanceof Date ? a.created_at.getTime() : new Date(a.created_at).getTime();
+					const tb = b.created_at instanceof Date ? b.created_at.getTime() : new Date(b.created_at).getTime();
+					return tb - ta || Number(b.id) - Number(a.id);
+				})
 				.slice(0, candidateLimit - 1);
 		}
 		// オフセットは主窓（＋フォロー補完）の件数だけで進める。チャネルで足した分まで
@@ -1088,15 +1117,14 @@ const methods = {
 				try {
 					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					const { rows: ageRows } = await this.pool.query(
-						`SELECT id, age_estimate FROM users
-						 WHERE age_estimate IS NOT NULL AND id = ANY($1::int[])
-						   AND EXISTS (SELECT 1 FROM users viewer
-						     WHERE viewer.id = $2 AND viewer.age_estimate IS NOT NULL)`,
-						[[validViewerId, ...authorIds], validViewerId],
+						'SELECT id, age_estimate FROM users WHERE age_estimate IS NOT NULL AND id = ANY($1::int[])',
+						[[validViewerId, ...authorIds]],
 					);
-					authorAgeEstimates = new Map((ageRows || []).filter((row) => row.age_estimate != null).map((row) => [Number(row.id), Number(row.age_estimate)]));
-					viewerAgeEstimate = authorAgeEstimates.get(validViewerId) ?? null;
-					authorAgeEstimates.delete(validViewerId);
+					const ageByUserId = new Map((ageRows || []).filter((row) => row.age_estimate != null).map((row) => [Number(row.id), Number(row.age_estimate)]));
+					viewerAgeEstimate = ageByUserId.get(validViewerId) ?? null;
+					ageByUserId.delete(validViewerId);
+					// 閲覧者の推定年齢が無いときは近接ボーナスを使わない（従来の EXISTS 条件と同じ扱い）。
+					authorAgeEstimates = viewerAgeEstimate == null ? new Map() : ageByUserId;
 				} catch (err) {
 					console.warn('[recommendations] Postgres age lookup failed:', err?.message || err);
 					viewerAgeEstimate = null;
