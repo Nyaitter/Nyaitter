@@ -93,8 +93,9 @@ function extractToken(req) {
 async function getSessionPrincipal(req, token) {
   const tokenHash = SessionManager.hashToken(token);
   const db = req.app.locals.dbAdapter;
-  // getUserBySessionToken reads the full user row with the session lookup,
-  // so a principal built from it already holds a current row. The fallback
+  // getUserBySessionToken resolves the user through the user cache (updated or
+  // invalidated whenever freeze/account_operation/profile/deletion is written),
+  // so a principal built from it already holds a usable row. The fallback
   // path may return a cached row and is not marked.
   const fromSessionQuery = typeof db.getUserBySessionToken === 'function';
   const user = fromSessionQuery

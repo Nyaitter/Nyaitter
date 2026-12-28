@@ -82,7 +82,22 @@ function event(key,userId,dimension,amount,successes=0,day=new Date().toISOStrin
 // 日単位の集計で動くため利用者への影響は小さい。自プロセスで信頼イベントを
 // 書き換えた場合は invalidateEffectivePolicy で即時に落とす。
 const EFFECTIVE_POLICY_TTL_MS = 30000;
+const EFFECTIVE_POLICY_CACHE_MAX = 2000;
+const EFFECTIVE_POLICY_EVICT_BATCH = 200;
 const effectivePolicyCaches = new WeakMap();
+
+function storeEffectivePolicyEntry(cache, key, entry) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, entry);
+  if (cache.size > EFFECTIVE_POLICY_CACHE_MAX) {
+    // 上限を超えたら古い順（Map の挿入順）に一部だけ追い出し、全消しでの
+    // ヒット率急落と DB 読みの集中を避ける。
+    for (const oldest of cache.keys()) {
+      if (cache.size <= EFFECTIVE_POLICY_CACHE_MAX - EFFECTIVE_POLICY_EVICT_BATCH) break;
+      cache.delete(oldest);
+    }
+  }
+}
 
 function effectivePolicyCacheFor(db) {
   let state=effectivePolicyCaches.get(db);
@@ -109,7 +124,11 @@ async function effectivePolicy(db,principal) {
   const key=`${Number(userId)}:${Number(admin)}${Number(guest)}${Number(bot)}${Number(app)}`;
   for (;;) {
     const cached=cache.get(key);
-    if (cached && cached.expiresAt>Date.now()) return cached.value;
+    if (cached && cached.expiresAt>Date.now()) {
+      // 参照した項目を新しい順へ移す（LRU風）。
+      if (cache.get(key)===cached && cache.size>1) { cache.delete(key); cache.set(key,cached); }
+      return cached.value;
+    }
     let read=pending.get(key);
     if (!read) {
       read={invalidated:false};
@@ -117,8 +136,7 @@ async function effectivePolicy(db,principal) {
         const rank=trustRank(profile,policy);
         const value={rank,...policy.trust[rank],profile,exempt:admin||guest||bot||app};
         if (!read.invalidated) {
-          if (cache.size>2000) cache.clear();
-          cache.set(key,{value,expiresAt:Date.now()+EFFECTIVE_POLICY_TTL_MS});
+          storeEffectivePolicyEntry(cache,key,{value,expiresAt:Date.now()+EFFECTIVE_POLICY_TTL_MS});
         }
         return value;
       }).finally(()=>{

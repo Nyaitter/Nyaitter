@@ -328,20 +328,34 @@ function installPostgres(Adapter) {
     return result;
   };
 
+  // 軸・カテゴリ・ランクの3読み取りを1本の SQL にまとめ、接続消費を1回にする。
   Adapter.prototype.getTrustV2State = async function (userId) {
     const uid = Number(userId);
-    const [axisRows, catRows, rankRows] = await Promise.all([
-      this.pool.query('SELECT axis, value, raw_sum, as_of_day::text AS as_of_day, active_count, version FROM trust_axis_state WHERE user_id=$1', [uid]),
-      this.pool.query('SELECT axis, category, value, raw_sum, as_of_day::text AS as_of_day, active_count FROM trust_category_state WHERE user_id=$1 ORDER BY axis, value DESC', [uid]),
-      this.pool.query('SELECT trust_score, trust_rank, risk_score, risk_level, banned, version FROM trust_rank_state WHERE user_id=$1', [uid]),
-    ]);
+    const { rows } = await this.pool.query(
+      `SELECT
+         (SELECT COALESCE(json_agg(json_build_object(
+            'axis', axis, 'value', value, 'raw_sum', raw_sum, 'as_of_day', as_of_day::text,
+            'active_count', active_count, 'version', version) ORDER BY axis), '[]'::json)
+          FROM trust_axis_state WHERE user_id=$1) AS axis_rows,
+         (SELECT COALESCE(json_agg(json_build_object(
+            'axis', axis, 'category', category, 'value', value, 'raw_sum', raw_sum,
+            'as_of_day', as_of_day::text, 'active_count', active_count) ORDER BY axis, value DESC), '[]'::json)
+          FROM trust_category_state WHERE user_id=$1) AS cat_rows,
+         (SELECT COALESCE(json_agg(json_build_object(
+            'trust_score', trust_score, 'trust_rank', trust_rank, 'risk_score', risk_score,
+            'risk_level', risk_level, 'banned', banned, 'version', version)), '[]'::json)
+          FROM (SELECT trust_score, trust_rank, risk_score, risk_level, banned, version
+                FROM trust_rank_state WHERE user_id=$1 LIMIT 1) r) AS rank_rows`,
+      [uid],
+    );
+    const stateRow = rows[0] || {};
     const axes = {};
     let version = 0;
-    for (const row of axisRows.rows) {
+    for (const row of stateRow.axis_rows || []) {
       axes[row.axis] = stateFromPgRow(row);
       version = Math.max(version, Number(row.version || 0));
     }
-    const rankRow = rankRows.rows[0];
+    const rankRow = (stateRow.rank_rows || [])[0];
     const rank = rankRow ? {
       trustScore: Number(rankRow.trust_score), trustRank: rankRow.trust_rank, riskScore: Number(rankRow.risk_score),
       riskLevel: rankRow.risk_level, banned: Boolean(rankRow.banned), version: Number(rankRow.version),
@@ -349,7 +363,7 @@ function installPostgres(Adapter) {
     if (rank) version = Math.max(version, rank.version);
     return {
       axes, rank, version,
-      categories: catRows.rows.map(r => ({ axis: r.axis, category: r.category, ...stateFromPgRow(r) })),
+      categories: (stateRow.cat_rows || []).map((r) => ({ axis: r.axis, category: r.category, ...stateFromPgRow(r) })),
     };
   };
 
@@ -475,42 +489,162 @@ function installPostgres(Adapter) {
     });
   };
 
+  // 期限切れ・寄与が十分に小さくなった因子をアーカイブし、まだ寄与が残る
+  // ものは期限を延長する。1 トランザクションの対象行を 200 行程度に抑え、
+  // 行ごとの個別 UPDATE ではなくグループごとの一括 UPDATE で状態を進める。
   Adapter.prototype.archiveTrustV2Expired = async function (options = {}) {
     const cfg = resolvePolicy(options.policy);
     const today = options.today || todayUtc();
     const limit = Math.min(Math.max(Number(options.limit) || 1000, 1), 1000);
+    const batchSize = Math.min(Math.max(Number(options.batchSize) || 200, 1), limit);
     const minContribution = cfg.v2.archiveMinContribution;
+    let archived = 0;
+    let extended = 0;
+    while (archived + extended < limit) {
+      const take = Math.min(batchSize, limit - archived - extended);
+      const result = await this._archiveTrustV2ExpiredBatch({
+        cfg, today, limit: take, minContribution,
+      });
+      archived += result.archived;
+      extended += result.extended;
+      if (result.scanned < take) break;
+    }
+    return { archived, extended };
+  };
+
+  Adapter.prototype._archiveTrustV2ExpiredBatch = async function ({ cfg, today, limit, minContribution }) {
     return this._withTransaction(async (client) => {
       const rows = (await client.query(
         `SELECT id, user_id, axis, category, points, occurred_day::text AS occurred_day, expires_at::text AS expires_at
          FROM trust_factors WHERE status='active' AND expires_at IS NOT NULL AND expires_at <= $1::date
-         ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`, [today, limit])).rows;
-      let archived = 0; let extended = 0;
+         ORDER BY expires_at, id LIMIT $2 FOR UPDATE SKIP LOCKED`, [today, limit])).rows;
+      if (rows.length === 0) return { archived: 0, extended: 0, scanned: 0 };
+
+      const archiveIds = [];
+      const extendIds = [];
+      const categoryGroups = new Map();
+      const axisGroups = new Map();
       for (const row of rows) {
         const tau = row.axis === 'risk' ? cfg.v2.tauDays.risk : cfg.v2.tauDays.trust;
         const now = stateToday({ value: Number(row.points), asOfDay: row.occurred_day }, today, tau);
         if (Math.abs(now) < minContribution) {
-          await client.query("UPDATE trust_factors SET status='archived', updated_at=NOW() WHERE id=$1", [row.id]);
+          archiveIds.push(Number(row.id));
           const f = factorFromRow(row);
-          const uid = f.userId;
-          const delta = [{ points: -f.points, day: f.occurredDay }];
-          const catOld = (await client.query('SELECT value, raw_sum, as_of_day::text AS as_of_day, active_count FROM trust_category_state WHERE user_id=$1 AND axis=$2 AND category=$3 FOR UPDATE', [uid, f.axis, f.category])).rows[0];
-          if (catOld) {
-            const next = applyDeltas({ value: catOld.value, rawSum: catOld.raw_sum, asOfDay: catOld.as_of_day, activeCount: catOld.active_count }, delta, tau, today);
-            if (next) await client.query('UPDATE trust_category_state SET value=$1, raw_sum=$2, as_of_day=$3::date, active_count=$4 WHERE user_id=$5 AND axis=$6 AND category=$7', [next.value, next.rawSum, next.asOfDay, Math.max(0, next.activeCount - 1), uid, f.axis, f.category]);
+          const delta = { points: -f.points, day: f.occurredDay };
+          const catKey = `${f.userId}:${f.axis}:${f.category}`;
+          if (!categoryGroups.has(catKey)) {
+            categoryGroups.set(catKey, { userId: f.userId, axis: f.axis, category: f.category, deltas: [], count: 0 });
           }
-          const axisOld = (await client.query('SELECT value, raw_sum, as_of_day::text AS as_of_day, active_count, version FROM trust_axis_state WHERE user_id=$1 AND axis=$2 FOR UPDATE', [uid, f.axis])).rows[0];
-          if (axisOld) {
-            const next = applyDeltas({ value: axisOld.value, rawSum: axisOld.raw_sum, asOfDay: axisOld.as_of_day, activeCount: axisOld.active_count }, delta, tau, today);
-            if (next) await client.query('UPDATE trust_axis_state SET value=$1, raw_sum=$2, as_of_day=$3::date, active_count=$4, version=$5, updated_at=NOW() WHERE user_id=$6 AND axis=$7', [next.value, next.rawSum, next.asOfDay, Math.max(0, next.activeCount - 1), Number(axisOld.version || 0) + 1, uid, f.axis]);
+          const catGroup = categoryGroups.get(catKey);
+          catGroup.deltas.push(delta);
+          catGroup.count += 1;
+          const axisKey = `${f.userId}:${f.axis}`;
+          if (!axisGroups.has(axisKey)) {
+            axisGroups.set(axisKey, { userId: f.userId, axis: f.axis, deltas: [], count: 0 });
           }
-          archived += 1;
+          const axisGroup = axisGroups.get(axisKey);
+          axisGroup.deltas.push(delta);
+          axisGroup.count += 1;
         } else {
-          await client.query('UPDATE trust_factors SET expires_at=$2::date, updated_at=NOW() WHERE id=$1', [row.id, addDays(today, 180)]);
-          extended += 1;
+          extendIds.push(Number(row.id));
         }
       }
-      return { archived, extended };
+
+      if (archiveIds.length > 0) {
+        await client.query(
+          `UPDATE trust_factors SET status='archived', updated_at=NOW() WHERE id = ANY($1::bigint[])`,
+          [archiveIds],
+        );
+      }
+      if (extendIds.length > 0) {
+        await client.query(
+          `UPDATE trust_factors SET expires_at=$2::date, updated_at=NOW() WHERE id = ANY($1::bigint[])`,
+          [extendIds, addDays(today, 180)],
+        );
+      }
+
+      const catGroups = [...categoryGroups.values()];
+      if (catGroups.length === 0) {
+        return { archived: archiveIds.length, extended: extendIds.length, scanned: rows.length };
+      }
+      const userIds = [...new Set(catGroups.map((group) => group.userId))].sort((a, b) => a - b);
+      const { rows: stateRows } = await client.query(
+        `SELECT user_id, axis, category, value, raw_sum, as_of_day::text AS as_of_day, active_count
+         FROM trust_category_state WHERE user_id = ANY($1::bigint[])
+         ORDER BY user_id, axis, category
+         FOR UPDATE`, [userIds]);
+      const stateByKey = new Map(stateRows.map((row) => [`${Number(row.user_id)}:${row.axis}:${row.category}`, row]));
+      const updates = [];
+      for (const group of catGroups) {
+        const old = stateByKey.get(`${group.userId}:${group.axis}:${group.category}`);
+        if (!old) continue;
+        const tau = group.axis === 'risk' ? cfg.v2.tauDays.risk : cfg.v2.tauDays.trust;
+        const next = applyDeltas(
+          { value: old.value, rawSum: old.raw_sum, asOfDay: old.as_of_day, activeCount: old.active_count },
+          group.deltas, tau, today,
+        );
+        if (!next) continue;
+        updates.push({
+          userId: group.userId, axis: group.axis, category: group.category,
+          value: next.value, rawSum: next.rawSum, asOfDay: next.asOfDay,
+          activeCount: Math.max(0, Number(old.active_count || 0) - group.count),
+        });
+      }
+      if (updates.length > 0) {
+        await client.query(
+          `UPDATE trust_category_state AS c
+           SET value = v.value, raw_sum = v.raw_sum, as_of_day = v.as_of_day::date, active_count = v.active_count
+           FROM unnest($1::bigint[], $2::text[], $3::text[], $4::double precision[], $5::double precision[], $6::text[], $7::int[])
+             AS v(user_id, axis, category, value, raw_sum, as_of_day, active_count)
+           WHERE c.user_id = v.user_id AND c.axis = v.axis AND c.category = v.category`,
+          [
+            updates.map((u) => u.userId), updates.map((u) => u.axis), updates.map((u) => u.category),
+            updates.map((u) => u.value), updates.map((u) => u.rawSum), updates.map((u) => u.asOfDay), updates.map((u) => u.activeCount),
+          ],
+        );
+      }
+
+      const axisGroupsList = [...axisGroups.values()];
+      const { rows: axisRows } = await client.query(
+        `SELECT user_id, axis, value, raw_sum, as_of_day::text AS as_of_day, active_count, version
+         FROM trust_axis_state WHERE user_id = ANY($1::bigint[])
+         ORDER BY user_id, axis
+         FOR UPDATE`, [userIds]);
+      const axisByKey = new Map(axisRows.map((row) => [`${Number(row.user_id)}:${row.axis}`, row]));
+      const axisUpdates = [];
+      for (const group of axisGroupsList) {
+        const old = axisByKey.get(`${group.userId}:${group.axis}`);
+        if (!old) continue;
+        const tau = group.axis === 'risk' ? cfg.v2.tauDays.risk : cfg.v2.tauDays.trust;
+        const next = applyDeltas(
+          { value: old.value, rawSum: old.raw_sum, asOfDay: old.as_of_day, activeCount: old.active_count },
+          group.deltas, tau, today,
+        );
+        if (!next) continue;
+        axisUpdates.push({
+          userId: group.userId, axis: group.axis,
+          value: next.value, rawSum: next.rawSum, asOfDay: next.asOfDay,
+          activeCount: Math.max(0, Number(old.active_count || 0) - group.count),
+          version: Number(old.version || 0) + group.count,
+        });
+      }
+      if (axisUpdates.length > 0) {
+        await client.query(
+          `UPDATE trust_axis_state AS a
+           SET value = v.value, raw_sum = v.raw_sum, as_of_day = v.as_of_day::date, active_count = v.active_count,
+               version = v.version, updated_at = NOW()
+           FROM unnest($1::bigint[], $2::text[], $3::double precision[], $4::double precision[], $5::text[], $6::int[], $7::int[])
+             AS v(user_id, axis, value, raw_sum, as_of_day, active_count, version)
+           WHERE a.user_id = v.user_id AND a.axis = v.axis`,
+          [
+            axisUpdates.map((u) => u.userId), axisUpdates.map((u) => u.axis),
+            axisUpdates.map((u) => u.value), axisUpdates.map((u) => u.rawSum), axisUpdates.map((u) => u.asOfDay),
+            axisUpdates.map((u) => u.activeCount), axisUpdates.map((u) => u.version),
+          ],
+        );
+      }
+
+      return { archived: archiveIds.length, extended: extendIds.length, scanned: rows.length };
     });
   };
 }

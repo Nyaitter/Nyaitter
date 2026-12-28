@@ -844,9 +844,76 @@ test('単純検索は競走が全て制限時間で終わったら通常プラ�
   });
   const result = await adapter.searchPostIds('tag123', 30, 0);
   assert.deepEqual(result.ids, [7]);
-  // 競走の通常プラン1回と、引き直しの通常プラン1回。
-  assert.equal(state.plainSelects, 2);
+  // 競走は2本（順序走査＋部分文字列の候補確認）で、どちらも時間切れのため
+  // 通常プランを1回試し、それも時間切れなら順序走査で引き直す。
+  assert.equal(state.plainSelects, 1);
+  assert.equal(state.orderedSelects, 2);
+});
+
+test('単純検索は候補確認があっても競走を2本に抑え、通常プランを同時に走らせない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok',
+    plan: 'Bitmap Heap Scan on posts',
+    orderedDelayMs: 80,
+    plainDelayMs: 0,
+    substringDelayMs: 120,
+  });
+  const result = await adapter.searchPostIds('tag999', 30, 0);
+  assert.deepEqual(result.ids, [7]);
   assert.equal(state.orderedSelects, 1);
+  assert.equal(state.substringSelects, 1);
+  assert.equal(state.plainSelects, 0, '通常プランは競走に加わらない');
+  assert.ok(state.cancels.length >= 1, '負けた候補確認は打ち切られる');
+});
+
+test('候補確認の EXPLAIN 結果はキャッシュされ、詳細検索で競走をやり直しても再実行しない', async () => {
+  const { adapter, state } = adapterWithAdvancedPlan({ orderedFail: 'timeout', candidateDelayMs: 20 });
+  const first = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(first.ids, [7]);
+  assert.equal(state.candidateExplains, 1);
+  // プランキャッシュが冷え直して同じ条件を競走し直しても、EXPLAIN は再利用する。
+  adapter._advancedSearchPlanCache.clear();
+  const second = await adapter.searchPostIds('テスト投稿 is:reply', 30, 0, null, null, { searchFilters: filters });
+  assert.deepEqual(second.ids, [7]);
+  assert.equal(state.candidateExplains, 1);
+});
+
+test('検索の同時実行はセマフォの上限で抑えられ、待機した検索も順に実行される', async () => {
+  const adapter = new PostgresAdapter({ searchMaxConcurrent: 2 });
+  let active = 0;
+  let maxActive = 0;
+  let ran = 0;
+  const run = async () => {
+    await adapter._acquireSearchSlot();
+    try {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      ran += 1;
+    } finally {
+      active -= 1;
+      adapter._releaseSearchSlot();
+    }
+  };
+  await Promise.all([run(), run(), run(), run(), run()]);
+  assert.equal(ran, 5);
+  assert.equal(maxActive, 2);
+  assert.equal(adapter._searchActiveSlots, 0);
+});
+
+test('単純検索は検索枠を取って実行し、終わると解放する', async () => {
+  const { adapter } = adapterWithSimplePlan({ failMode: 'ok' });
+  let acquired = 0;
+  let released = 0;
+  const acquire = adapter._acquireSearchSlot.bind(adapter);
+  const release = adapter._releaseSearchSlot.bind(adapter);
+  adapter._acquireSearchSlot = async () => { acquired += 1; return acquire(); };
+  adapter._releaseSearchSlot = () => { released += 1; return release(); };
+  const result = await adapter.searchPostIds('ねこ', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(acquired, 1);
+  assert.equal(released, 1);
+  assert.equal(adapter._searchActiveSlots, 0);
 });
 
 test('単純検索は採用済みの通常プランが制限時間を超えたら順序走査で引き直す', async () => {

@@ -686,12 +686,13 @@ const methods = {
 		if (mutedAuthors.size > 0) blockedAuthors = new Set([...blockedAuthors, ...mutedAuthors]);
 		// ブロック著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
 		// 「関連性が低いと評価」の著者は除外せず、採点側のペナルティで扱う。
-		// NOT IN はリテラル連結なので、フォロー補完チャネルと同じ300件上限でSQL自体を有界化する。
+		// 除外著者は配列パラメータで渡し、組み合わせごとに SQL 文字列が変わって
+		// プランキャッシュが膨らむのを防ぐ。件数は従来どおり300件上限で有界化する。
 		const excludedAuthorIds = [...blockedAuthors]
 			.filter((id) => Number.isSafeInteger(id) && id > 0)
 			.slice(0, 300);
 		const exclusionSql = excludedAuthorIds.length > 0
-			? ` AND p.user_id NOT IN (${excludedAuthorIds.join(',')})`
+			? ' AND p.user_id <> ALL($EXCLUDED_AUTHORS::int[])'
 			: '';
 		// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
 		// 未ログインはフォロー関係が無いため、鍵・検索除外の投稿は候補に入らない。
@@ -811,6 +812,10 @@ const methods = {
 			params = [candidateLimit, normalizedOffset];
 		}
 
+		if (excludedAuthorIds.length > 0 && query.includes('$EXCLUDED_AUTHORS')) {
+			params = [...params, excludedAuthorIds];
+			query = query.replace('$EXCLUDED_AUTHORS', `$${params.length}`);
+		}
 		let candidateRows = [];
 		let hasMore = false;
 
@@ -921,6 +926,10 @@ const methods = {
 			}
 			channelParams.push(200);
 			const limitParam = channelParams.length;
+			const exclusionParamIdx = excludedAuthorIds.length > 0 ? channelParams.push(excludedAuthorIds) : 0;
+			const exclusionChannelSql = excludedAuthorIds.length > 0
+				? exclusionSql.replace('$EXCLUDED_AUTHORS', `$${exclusionParamIdx}`)
+				: '';
 			const channelSelect = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
@@ -933,7 +942,7 @@ const methods = {
 					   AND (p.group_id IS NULL OR EXISTS (
 					     SELECT 1 FROM group_memberships gm
 					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-					   ))${exclusionSql}${visibilityExclusionSql}
+					   ))${exclusionChannelSql}${visibilityExclusionSql}
 					   AND p.created_at > NOW() - INTERVAL '90 days'`;
 			try {
 				// タグとジャンルの両方がある場合は分けて引いて合流する。

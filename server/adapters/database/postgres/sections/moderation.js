@@ -212,7 +212,9 @@ const methods = {
 			'UPDATE users SET admin_request_excluded = $2 WHERE id = $1 AND admin = TRUE RETURNING *',
 			[Number(userId), excluded],
 		);
-		return normalizeUserRow(rows[0]);
+		const user = normalizeUserRow(rows[0]);
+		if (user) this._updateCachedUser(user.id, { admin_request_excluded: Boolean(excluded) });
+		return user;
 	},
 
 	async assignModerationReport(reportId, assignment = {}) {

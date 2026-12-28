@@ -1,0 +1,112 @@
+'use strict';
+
+// タイムライン・おすすめの除外作者IDが、組み合わせごとのリテラル連結ではなく
+// 配列パラメータ（user_id <> ALL($n::int[])）として渡されることの回帰テスト。
+// 同じ SQL 文字列を使ってプランキャッシュを再利用できることも確かめる。
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const PostgresAdapter = require('./postgres/PostgresAdapter');
+
+function recordingAdapter() {
+  const adapter = Object.create(PostgresAdapter.prototype);
+  const calls = [];
+  adapter.pool = {
+    async query(sql, params) {
+      calls.push({ sql: String(sql), params });
+      return { rows: [] };
+    },
+  };
+  adapter._applyPostBodyArchive = async () => {};
+  return { adapter, calls };
+}
+
+function paramAt(sql, params, name) {
+  const match = new RegExp(`\\$(\\d+)::int\\[\\]`).exec(sql);
+  assert.ok(match, `placeholder for ${name} in SQL: ${sql.slice(0, 120)}`);
+  return params[Number(match[1]) - 1];
+}
+
+test('タイムラインの除外作者IDは配列パラメータで渡され、SQL文字列が除外集合に依らない', async () => {
+  const { adapter, calls } = recordingAdapter();
+  adapter._getTimelineExcludedAuthorIds = async () => new Set([5, 6]);
+  const result = await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10 });
+  assert.deepEqual(result.ids, []);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].sql.includes('user_id <> ALL('));
+  assert.ok(!calls[0].sql.includes('NOT IN (5,6)'));
+  assert.deepEqual(paramAt(calls[0].sql, calls[0].params, 'timeline'), [5, 6]);
+  const firstSql = calls[0].sql;
+
+  // 除外集合が変わっても、プレースホルダ番号は同じなので SQL は完全に一致する。
+  calls.length = 0;
+  adapter._getTimelineExcludedAuthorIds = async () => new Set([7, 8, 9, 10]);
+  await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10 });
+  assert.equal(calls[0].sql, firstSql, '除外集合が変わっても同じ SQL 文字列');
+  assert.deepEqual(paramAt(calls[0].sql, calls[0].params, 'timeline2'), [7, 8, 9, 10]);
+  assert.deepEqual(calls[0].params.slice(0, -1), [1, 0]);
+
+  // カーソル付き（位置指定あり）でも番号が正しく付く。
+  calls.length = 0;
+  await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10, cursorCreatedAt: '2026-12-01T00:00:00.000Z', cursorId: 99 });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(paramAt(calls[0].sql, calls[0].params, 'timeline cursor'), [7, 8, 9, 10]);
+  assert.deepEqual(calls[0].params.slice(0, -1), [1, '2026-12-01T00:00:00.000Z', 99]);
+
+  // announce タブ（先頭に viewerId が無い値配列）でも番号が正しい。
+  calls.length = 0;
+  await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 1, limit: 10 });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].sql.includes('announcement = TRUE'));
+  assert.deepEqual(paramAt(calls[0].sql, calls[0].params, 'announce'), [7, 8, 9, 10]);
+
+  // 除外が無いときはプレースホルダ自体を出さない。
+  calls.length = 0;
+  adapter._getTimelineExcludedAuthorIds = async () => new Set();
+  await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10 });
+  assert.ok(!calls[0].sql.includes('<> ALL('));
+  assert.deepEqual(calls[0].params, [1, 0]);
+});
+
+function seedViewerCaches(adapter, { blocks }) {
+  const expiresAt = Date.now() + 60000;
+  adapter._affinityCache = new Map([[1, { profile: new Map([['猫', 1]]), expiresAt }]]);
+  adapter._genreAffinityCache = new Map([[1, { profile: new Map(), expiresAt }]]);
+  adapter._followCache = new Map([[1, { follows: new Set(), expiresAt }]]);
+  adapter._reactionCache = new Map([[1, { posts: new Set(), expiresAt }]]);
+  adapter._feedbackCache = new Map([[1, {
+    postIds: new Set(), authorIds: new Set(), authorCounts: new Map(), tagCounts: new Map(), expiresAt,
+  }]]);
+  adapter._blockCache = new Map([[1, { blocks: new Set(blocks), expiresAt }]]);
+  adapter._muteCache = new Map([[1, { mutes: new Set(), expiresAt }]]);
+}
+
+test('おすすめの除外作者IDは候補・親和性チャネルの両方で配列パラメータになり、SQLが除外集合に依らない', async () => {
+  const { adapter, calls } = recordingAdapter();
+  seedViewerCaches(adapter, { blocks: [5, 6] });
+  await adapter.getRecommendedPostIds({ viewerId: 1, limit: 10 });
+  const exclusionCalls = calls.filter((call) => call.sql.includes('<> ALL('));
+  assert.ok(exclusionCalls.length >= 2, `候補と親和性チャネルの両方で除外する (${exclusionCalls.length})`);
+  for (const call of exclusionCalls) {
+    assert.deepEqual(paramAt(call.sql, call.params, 'recommendation'), [5, 6]);
+  }
+  assert.ok(!calls.some((call) => call.sql.includes('NOT IN (5,6)')));
+  const candidateCall = exclusionCalls.find((call) => call.sql.includes('p.reply_to IS NULL AND p.user_id != $1'));
+  assert.ok(candidateCall, '候補クエリに除外が入る');
+  assert.ok(calls.some((call) => call.sql.includes('p.tags ?| $2::text[]') && call.sql.includes('<> ALL(')), '親和性チャネルにも除外パラメータが入る');
+  const candidateSql = candidateCall.sql;
+  const channelSql = exclusionCalls.find((call) => call !== candidateCall && call.sql.includes('90 days')).sql;
+
+  // 除外集合が変わっても SQL 文字列は同一（プランキャッシュを再利用できる）。
+  calls.length = 0;
+  adapter._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
+  adapter._channelRowsCache = new Map();
+  seedViewerCaches(adapter, { blocks: [7, 8, 9, 10, 11] });
+  await adapter.getRecommendedPostIds({ viewerId: 1, limit: 10 });
+  const secondExclusionCalls = calls.filter((call) => call.sql.includes('<> ALL('));
+  const secondCandidate = secondExclusionCalls.find((call) => call.sql.includes('p.reply_to IS NULL AND p.user_id != $1'));
+  const secondChannel = secondExclusionCalls.find((call) => call !== secondCandidate && call.sql.includes('90 days'));
+  assert.equal(secondCandidate.sql, candidateSql);
+  assert.equal(secondChannel.sql, channelSql);
+  assert.deepEqual(paramAt(secondCandidate.sql, secondCandidate.params, 'candidate2'), [7, 8, 9, 10, 11]);
+  assert.deepEqual(paramAt(secondChannel.sql, secondChannel.params, 'channel2'), [7, 8, 9, 10, 11]);
+});

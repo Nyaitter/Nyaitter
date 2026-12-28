@@ -25,6 +25,11 @@ const ERROR_BACKOFF_MS = 10 * 1000;
 const RETRY_BACKOFF_BASE_MS = 1000;
 const MAX_JOB_RETRIES = 5;
 const REQUEST_TIMEOUT_MS = 45 * 1000;
+// 401/403/400 などの設定異常・認証エラーは何度試しても同じ結果になるため、
+// 5回のリトライを待たずに最初の失敗でジョブを落とす。
+const PERMANENT_AI_ERROR_STATUS = new Set([400, 401, 403, 422]);
+const PERMANENT_FAILURE_STREAK_LIMIT = 3;
+const PERMANENT_FAILURE_COOLDOWN_MS = 60 * 1000;
 const AUTHOR_AGE_BANDS = Object.freeze(['under13', '13-15', '16-17', '18-24', '25-34', '35over', 'unknown']);
 const AGE_RATINGS = Object.freeze([0, 12, 15, 18]);
 const MODERATION_REASON_CATEGORIES = Object.freeze([
@@ -42,8 +47,15 @@ const MODERATION_REASON_CATEGORIES = Object.freeze([
   'Impersonation',
 ]);
 
-function delay(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+function isPermanentAiError(error) {
+  return PERMANENT_AI_ERROR_STATUS.has(Number(error?.statusCode))
+    || ['AI_AUTH', 'AI_CAPABILITY'].includes(String(error?.code || ''));
+}
+
+// 工具呼び出しの失敗をテキスト判定へフォールバックしても無駄な永続エラー。
+// 400 はプロバイダがツール指定を受け付けない場合もあるためフォールバックする。
+function isPermanentToolFallbackBlocker(error) {
+  return [401, 403].includes(Number(error?.statusCode)) || error?.code === 'AI_AUTH';
 }
 
 // バックオフはジョブの失敗回数だけで決める。キュー長に依存させると、
@@ -178,11 +190,26 @@ class AutoModerationService {
     this.activeCount = 0;
     this.stopped = false;
     this._systemPromptCache = null;
+    // 429 などの待機はジョブの availableAt に持たせてワーカーを塞がない。
+    this._wakeTimer = null;
+    this._wakeAt = null;
+    this._permanentFailureStreak = 0;
+    this._circuitOpenUntil = 0;
   }
 
   get maxConcurrent() {
     const value = Number(this.config.maxConcurrent);
-    return Number.isInteger(value) && value > 0 ? value : 1;
+    return Number.isInteger(value) && value > 0 ? value : 2;
+  }
+
+  get _circuitBreakerThreshold() {
+    const value = Number(this.config.circuitBreakerThreshold);
+    return Number.isInteger(value) && value > 0 ? value : PERMANENT_FAILURE_STREAK_LIMIT;
+  }
+
+  get _circuitBreakerCooldownMs() {
+    const value = Number(this.config.circuitBreakerCooldownMs);
+    return Number.isFinite(value) && value > 0 ? value : PERMANENT_FAILURE_COOLDOWN_MS;
   }
 
   get processing() {
@@ -247,6 +274,9 @@ class AutoModerationService {
 
   stop() {
     this.stopped = true;
+    if (this._wakeTimer) clearTimeout(this._wakeTimer);
+    this._wakeTimer = null;
+    this._wakeAt = null;
     for (let i = this.queueHead; i < this.queue.length; i++) {
       const job = this.queue[i];
       if (job) void modLog.record(this.db, 'automod', null, 'moderate_post', 'post', job.postId, 'skipped');
@@ -256,8 +286,43 @@ class AutoModerationService {
     this.pendingJobsByPostId.clear();
   }
 
+  _hasReadyJob(now = Date.now()) {
+    for (let i = this.queueHead; i < this.queue.length; i += 1) {
+      const job = this.queue[i];
+      if (job && (!job.availableAt || job.availableAt <= now)) return true;
+    }
+    return false;
+  }
+
+  _nextDelayedAvailableAt() {
+    let nextAt = Infinity;
+    for (let i = this.queueHead; i < this.queue.length; i += 1) {
+      const job = this.queue[i];
+      if (job?.availableAt && job.availableAt < nextAt) nextAt = job.availableAt;
+    }
+    return nextAt;
+  }
+
+  _scheduleWake(at) {
+    if (this.stopped) return;
+    if (this._wakeTimer && this._wakeAt != null && this._wakeAt <= at) return;
+    if (this._wakeTimer) clearTimeout(this._wakeTimer);
+    this._wakeAt = at;
+    this._wakeTimer = setTimeout(() => {
+      this._wakeTimer = null;
+      this._wakeAt = null;
+      this._startProcessing();
+    }, Math.max(0, at - Date.now()));
+    this._wakeTimer.unref?.();
+  }
+
   _startProcessing() {
-    while (!this.stopped && this.activeCount < this.maxConcurrent && this.queue.length > this.queueHead) {
+    if (this.stopped) return;
+    if (this._circuitOpenUntil > Date.now()) {
+      this._scheduleWake(this._circuitOpenUntil);
+      return;
+    }
+    while (!this.stopped && this.activeCount < this.maxConcurrent && this._hasReadyJob()) {
       this.activeCount += 1;
       void this._processQueue().catch((error) => {
         console.error('[automod] queue stopped unexpectedly:', error.message);
@@ -266,47 +331,111 @@ class AutoModerationService {
         this._startProcessing();
       });
     }
+    const nextAt = this._nextDelayedAvailableAt();
+    if (nextAt !== Infinity) this._scheduleWake(nextAt);
+  }
+
+  // 待機中のジョブは飛ばし、実行できるジョブをキューの先頭から取り出す。
+  _takeNextReadyJob(now = Date.now()) {
+    while (this.queueHead < this.queue.length) {
+      const head = this.queue[this.queueHead];
+      if (!head) {
+        this.queueHead += 1;
+        continue;
+      }
+      if (!head.availableAt || head.availableAt <= now) {
+        this.queue[this.queueHead] = null;
+        this.queueHead += 1;
+        this.pendingJobsByPostId.delete(head.postId);
+        return head;
+      }
+      for (let i = this.queueHead + 1; i < this.queue.length; i += 1) {
+        const candidate = this.queue[i];
+        if (!candidate || (candidate.availableAt && candidate.availableAt > now)) continue;
+        this.queue.splice(i, 1);
+        this.pendingJobsByPostId.delete(candidate.postId);
+        return candidate;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  _compactQueue() {
+    if (this.queueHead > 64 && this.queueHead * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.queueHead);
+      this.queueHead = 0;
+    }
   }
 
   async _processQueue() {
-    while (!this.stopped && this.queue.length > this.queueHead) {
-      const job = this.queue[this.queueHead];
-      this.queue[this.queueHead++] = null;
-      this.pendingJobsByPostId.delete(job.postId);
+    while (!this.stopped) {
+      const now = Date.now();
+      if (this._circuitOpenUntil > now) {
+        this._scheduleWake(this._circuitOpenUntil);
+        return;
+      }
+      const job = this._takeNextReadyJob(now);
+      if (!job) return;
       try {
         await this._moderate(job);
+        this._permanentFailureStreak = 0;
       } catch (error) {
-        job.retries = (job.retries || 0) + 1;
-        if (this.pendingJobsByPostId.has(job.postId)) {
-          console.warn(
-            `[automod] post=${job.postId} failed; a newer job is already queued.`,
-            error.message,
-          );
-          continue;
-        }
-        if (job.retries >= MAX_JOB_RETRIES) {
-          console.warn(
-            `[automod] post=${job.postId} failed ${job.retries} times; dropping the job:`,
-            error.message,
-          );
-          if (!error?.failureRecorded) {
-            await modLog.record(this.db, 'automod', null, 'moderate_post', 'post', job.postId, 'failure').catch(() => {});
-          }
-          continue;
-        }
-        console.warn(
-          `[automod] post=${job.postId} failed; moving to the end of the queue (failure ${job.retries}):`,
-          error.message,
-        );
-        this.pendingJobsByPostId.set(job.postId, job);
-        this.queue.push(job);
-        await delay(jobBackoffMs(error, job.retries));
+        await this._handleJobFailure(job, error);
       }
-      if (this.queueHead > 64 && this.queueHead * 2 >= this.queue.length) {
-        this.queue = this.queue.slice(this.queueHead);
-        this.queueHead = 0;
-      }
+      this._compactQueue();
     }
+  }
+
+  async _handleJobFailure(job, error) {
+    job.retries = (job.retries || 0) + 1;
+    if (this.pendingJobsByPostId.has(job.postId)) {
+      console.warn(
+        `[automod] post=${job.postId} failed; a newer job is already queued.`,
+        error.message,
+      );
+      return;
+    }
+    if (isPermanentAiError(error)) {
+      // 認証・設定エラーは何度試しても同じ結果になるため、その場で落とす。
+      console.warn(
+        `[automod] post=${job.postId} dropped after a permanent AI error:`,
+        error.message,
+      );
+      if (!error?.failureRecorded) {
+        await modLog.record(this.db, 'automod', null, 'moderate_post', 'post', job.postId, 'failure').catch(() => {});
+      }
+      this._permanentFailureStreak += 1;
+      if (this._permanentFailureStreak >= this._circuitBreakerThreshold) {
+        // 障害中に失敗を繰り返してログとキューを溢れさせないよう、短い間
+        // 処理を止める。ジョブは捨てず、冷却後に再開する。
+        const cooldownMs = this._circuitBreakerCooldownMs;
+        this._circuitOpenUntil = Date.now() + cooldownMs;
+        this._permanentFailureStreak = 0;
+        console.warn(`[automod] circuit opened for ${cooldownMs}ms after repeated permanent AI errors:`, error.message);
+        this._scheduleWake(this._circuitOpenUntil);
+      }
+      return;
+    }
+    if (job.retries >= MAX_JOB_RETRIES) {
+      console.warn(
+        `[automod] post=${job.postId} failed ${job.retries} times; dropping the job:`,
+        error.message,
+      );
+      if (!error?.failureRecorded) {
+        await modLog.record(this.db, 'automod', null, 'moderate_post', 'post', job.postId, 'failure').catch(() => {});
+      }
+      return;
+    }
+    console.warn(
+      `[automod] post=${job.postId} failed; moving to the end of the queue (failure ${job.retries}):`,
+      error.message,
+    );
+    // バックオフ中にワーカー自体を塞がないよう、遅延時刻を持たせて再投入する。
+    // 他のジョブはこの遅延を待たずに処理され、待機ジョブは時刻が来たら再開される。
+    job.availableAt = Date.now() + jobBackoffMs(error, job.retries);
+    this.pendingJobsByPostId.set(job.postId, job);
+    this.queue.push(job);
   }
 
   async _moderate(job) {
@@ -350,7 +479,7 @@ class AutoModerationService {
         ? await this._classifyWithTools(post, context)
         : await this._classify(post, context);
     } catch (error) {
-      if (this.toolCallEnabled) {
+      if (this.toolCallEnabled && !isPermanentToolFallbackBlocker(error)) {
         console.warn('[automod] tool classification failed; using text classification:', error?.code || error?.message);
         try {
           classification = await this._classify(post, context);

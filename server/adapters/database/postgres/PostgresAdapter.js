@@ -111,6 +111,14 @@ class PostgresAdapter extends DatabaseAdapter {
 			: Math.min(Math.floor(Number(this.config.poolSize)) || 10, 10);
 		const poolMax = Math.max(1, Math.min(100, requestedPoolMax));
 		const poolMin = Math.min(poolMax, Math.max(1, Number(this.config.poolMin) || 2));
+		// 病的なクエリが接続を永久に占有しないよう、既定の statement_timeout を
+		// プールの接続に設定する。短い timeout を個別に SET LOCAL する箇所は
+		// そのトランザクション内で優先される。
+		const rawStatementTimeout = this.config.statementTimeoutMs ?? process.env.POSTGRES_STATEMENT_TIMEOUT_MS;
+		const parsedStatementTimeout = Math.floor(Number(rawStatementTimeout));
+		const statementTimeoutMs = Number.isFinite(parsedStatementTimeout) && parsedStatementTimeout > 0
+			? Math.min(120000, Math.max(1000, parsedStatementTimeout))
+			: 15000;
 		const poolOptions = {
 			connectionString,
 			max: poolMax,
@@ -120,6 +128,7 @@ class PostgresAdapter extends DatabaseAdapter {
 			maxLifetimeSeconds: this.config.poolMaxLifetimeSeconds || 1800,
 			keepAlive: true,
 			keepAliveInitialDelayMillis: 10000,
+			statement_timeout: statementTimeoutMs,
 		};
 		if (this.config.sslCa) {
 			poolOptions.ssl = { ca: this.config.sslCa, rejectUnauthorized: true };

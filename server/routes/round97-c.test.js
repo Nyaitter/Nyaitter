@@ -330,8 +330,11 @@ test('89: Postgres のタイムライン取得はブロック著者を候補ク�
   await adapter.getTimelinePostIds({ tab: 'all', viewerId: 7, limit: 30 });
   assert.ok(calls.length >= 1);
   const allSql = calls.map((c) => c.sql).join('\n');
-  const exclusions = allSql.match(/user_id NOT IN \(11,13,17\)/g) || [];
+  const exclusions = allSql.match(/user_id <> ALL\(\$\d+::int\[\]\)/g) || [];
   assert.equal(exclusions.length, 2, '公開分とグループ分の両方に除外があること');
+  const exclusionPlaceholder = /\$(\d+)::int\[\]/.exec(allSql);
+  assert.ok(exclusionPlaceholder, '除外著者は配列パラメータで渡される');
+  assert.deepEqual(calls[0].params[Number(exclusionPlaceholder[1]) - 1], [11, 13, 17]);
   calls.length = 0;
   // tab=following: 除外著者は著者一覧から落ちる。
   await adapter.getTimelinePostIds({ tab: 'following', viewerId: 7, limit: 30 });

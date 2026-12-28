@@ -86,8 +86,11 @@ const methods = {
 		const parsedViewerId = Number(viewerId);
 		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
 		const excludedAuthorIds = await this._getTimelineExcludedAuthorIds(validViewerId);
-		const exclusionSql = excludedAuthorIds.size > 0
-			? ` AND user_id NOT IN (${[...excludedAuthorIds].join(',')})`
+		const excludedAuthorIdList = [...excludedAuthorIds];
+		// ブロック/ミュートの組み合わせごとに SQL 文字列が変わってプランキャッシュが
+		// 膨らまないよう、除外著者は配列パラメータで渡す。
+		const exclusionSql = excludedAuthorIdList.length > 0
+			? ' AND user_id <> ALL($PEXCLUDE::int[])'
 			: '';
 		const authorSelect = `u.id AS author_id, u.name AS author_name, u.scid AS author_scid, u.handle AS author_handle, u.handle_id AS author_handle_id, u.icon_data AS author_icon_data, u.bio AS author_bio, u.header_image AS author_header_image, u.verify AS author_verify, u.admin AS author_admin, u.settings AS author_settings, u.reward_badges AS author_reward_badges, u.block AS author_block, u.created_at AS author_created_at, u.shadow AS author_shadow`;
 		const outerSelect = validViewerId == null
@@ -402,6 +405,10 @@ const methods = {
 				`, 1));
 				values = [validViewerId, ...pagingValues, ...(offsetClause ? [pageOffset] : [])];
 			}
+		}
+		if (excludedAuthorIdList.length > 0 && query?.includes('$PEXCLUDE')) {
+			values = [...values, excludedAuthorIdList];
+			query = query.replaceAll('$PEXCLUDE', `$${values.length}`);
 		}
 		if (!rows) ({ rows } = await this.pool.query(query, values));
 		await this._applyPostBodyArchive(rows);

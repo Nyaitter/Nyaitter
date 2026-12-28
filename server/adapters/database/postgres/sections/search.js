@@ -8,6 +8,11 @@ const { escapeLikePattern } = require('./queryUtils');
 const { parseJsonSafe } = require('./rowUtils');
 const { postRowColumns, normalizePostRow } = require('./postRows');
 
+// 検索のプラン競走が同時に使える実行枠。検索が集中してもプールの接続を
+// 食い潰さないための控えめな上限（1検索あたり最大2接続）。
+const SEARCH_MAX_CONCURRENT = 3;
+const SEARCH_PLAN_PROBE_TTL_MS = 600000;
+
 // 検索が全フォールバックで制限時間を超えたときは、混雑として 503 にする。
 // 呼び出し側のルートは 503 を「検索が混み合っています」として返す。
 // 制限時間以外はそのまま返す。
@@ -261,6 +266,56 @@ function sliceSimpleSearchResult(canonical, limit) {
 }
 
 const methods = {
+	_searchConcurrencyLimit() {
+		const configured = Math.floor(Number(this.config?.searchMaxConcurrent));
+		return Number.isFinite(configured) && configured > 0 ? configured : SEARCH_MAX_CONCURRENT;
+	},
+
+	async _acquireSearchSlot() {
+		if (!this._searchSlotWaiters) {
+			this._searchSlotWaiters = [];
+			this._searchActiveSlots = 0;
+		}
+		if ((this._searchActiveSlots || 0) < this._searchConcurrencyLimit()) {
+			this._searchActiveSlots = (this._searchActiveSlots || 0) + 1;
+			return;
+		}
+		await new Promise((resolve) => this._searchSlotWaiters.push(resolve));
+	},
+
+	_releaseSearchSlot() {
+		const next = this._searchSlotWaiters?.shift?.();
+		if (next) {
+			next();
+			return;
+		}
+		this._searchActiveSlots = Math.max(0, (this._searchActiveSlots || 0) - 1);
+	},
+
+	async _withSearchSlot(run) {
+		await this._acquireSearchSlot();
+		try {
+			return await run();
+		} finally {
+			this._releaseSearchSlot();
+		}
+	},
+
+	// 候補確認（requireBitmap）の EXPLAIN 結果をキャッシュし、同じ検索条件で
+	// プランを選び直すたびに EXPLAIN を再実行しない。
+	async _probePlanUsesBitmap(runQuery, key, sql, values) {
+		if (!this._searchBitmapProbeCache) this._searchBitmapProbeCache = new Map();
+		const now = Date.now();
+		const cached = this._searchBitmapProbeCache.get(key);
+		if (cached && cached.expiresAt > now) return cached.usesBitmap;
+		const { rows } = await runQuery(`EXPLAIN ${sql}`, values);
+		const plan = rows.map((row) => row['QUERY PLAN'] || '').join('\n');
+		const usesBitmap = !plan || plan.includes('Bitmap');
+		if (this._searchBitmapProbeCache.size >= 256) this._searchBitmapProbeCache.clear();
+		this._searchBitmapProbeCache.set(key, { usesBitmap, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS });
+		return usesBitmap;
+	},
+
 	// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
 	async _getTagRelations() {
 		if (!this._tagRelationsCache) this._tagRelationsCache = new TagRelationsCache();
@@ -279,6 +334,10 @@ const methods = {
 	// 採用結果は条件と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
 	async _runAdvancedSearchQuery(sql, values, orderedSql = null, orderedValues = null, planKey = null, depth = 0) {
+		return this._withSearchSlot(() => this._runAdvancedSearchQueryUnlocked(sql, values, orderedSql, orderedValues, planKey, depth));
+	},
+
+	async _runAdvancedSearchQueryUnlocked(sql, values, orderedSql = null, orderedValues = null, planKey = null, depth = 0) {
 		if (!orderedSql) return this._runAdvancedSearchQueryFallback(sql, values, orderedSql, orderedValues);
 		if (!this._advancedSearchPlanCache) this._advancedSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
@@ -410,9 +469,12 @@ const methods = {
 			try {
 				if (spec.requireBitmap) {
 					// 候補を索引で引く形にならない場合は実行しない。
-					const explained = await client.query(`EXPLAIN ${spec.sql}`, spec.values);
-					const plan = explained.rows.map((row) => row['QUERY PLAN'] || '').join('\n');
-					if (plan && !plan.includes('Bitmap')) {
+					// EXPLAIN の結果は条件ごとにキャッシュして再実行しない。
+					const probeKey = `${spec.mode}\n${spec.sql}\n${(spec.values || []).join('\n')}`;
+					const usesBitmap = await this._probePlanUsesBitmap(
+						(text, params) => client.query(text, params), probeKey, spec.sql, spec.values,
+					);
+					if (!usesBitmap) {
 						const skipped = new Error('candidate plan does not use an index');
 						skipped.planSkipped = true;
 						throw skipped;
@@ -542,6 +604,10 @@ const methods = {
 	// 採用結果は語と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
 	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
+		return this._withSearchSlot(() => this._runSimpleSearchQueryUnlocked(sql, values, orderedSql, orderedValues, candidate, planKey, depth));
+	},
+
+	async _runSimpleSearchQueryUnlocked(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
 		const cached = this._simpleSearchPlanCache.get(key);
@@ -613,14 +679,17 @@ const methods = {
 			// 短い語の通常プランは候補確認にならないため競走に加えない。
 			return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth);
 		}
-		let plan;
+		let usesBitmap = true;
 		try {
-			const { rows } = await this.pool.query(`EXPLAIN ${sql}`, values);
-			plan = rows.map((row) => row['QUERY PLAN']).join('\n');
+			usesBitmap = await this._probePlanUsesBitmap(
+				(text, params) => this.pool.query(text, params),
+				`plain\n${sql}\n${values.join('\n')}`,
+				sql, values,
+			);
 		} catch (_) {
 			return runFinal(runPlain, () => runOrdered(10000));
 		}
-		if (!plan.includes('Bitmap')) {
+		if (!usesBitmap) {
 			// 通常プランも順序走査で、本文を毎行読む分だけ遅い。競走させると
 			// 競合で順序走査が制限時間を超えるため、順序走査だけを実行する。
 			try {
@@ -640,7 +709,6 @@ const methods = {
 		// その場合に順序走査まで止めると、残りのプランが終わるのを
 		// 待つか順序走査をやり直すことになる。順序走査は予算で止めず
 		// 最後まで走らせ、試行として打ち切るのは候補確認だけにする。
-		const spaced = candidate?.mode === 'spaced';
 		const specs = [
 			{
 				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
@@ -648,15 +716,9 @@ const methods = {
 				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'",
 			},
 		];
-		if (candidate?.mode !== 'spaced') {
-			specs.push({
-				mode: 'plain', sql, values, early: false,
-				settings: "BEGIN; SET LOCAL statement_timeout = '1000ms'",
-				// 部分文字列の候補確認がある場合は、そちらが終わらない
-				// ときだけ通常プランを始める。
-				startDelayMs: 8 + (candidate ? (depth > 100 ? 112 : 50) : 0),
-			});
-		}
+		// 競走は最大2本（順序走査＋候補確認、候補が無ければ順序走査＋通常プラン）。
+		// 3本以上を同時に走らせると検索の集中時にプールの接続を奪い合うため、
+		// 通常プランは競走から外し、候補確認が使えない・時間切れのときだけ使う。
 		if (candidate) {
 			specs.push({
 				mode: candidate.mode, sql: candidate.sql, values: candidate.values,
@@ -674,6 +736,12 @@ const methods = {
 					: (depth > 100 ? 160 : 120),
 				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
 				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
+			});
+		} else {
+			specs.push({
+				mode: 'plain', sql, values, early: false,
+				settings: "BEGIN; SET LOCAL statement_timeout = '1000ms'",
+				startDelayMs: 8,
 			});
 		}
 		try {
@@ -702,6 +770,21 @@ const methods = {
 				}
 			}
 			const failures = error?.failures || [];
+			const candidateFailure = failures.find((failure) => failure.mode === candidate?.mode);
+			if (candidateFailure && (candidateFailure.skipped || candidateFailure.error?.code === '42883')) {
+				// 候補確認が索引を使えない・関数が無い環境では、通常プランを
+				// 本来の上限で試してから順序走査へ落とす。
+				try {
+					const rows = await runPlain();
+					remember('plain', 250, 60000);
+					return rows;
+				} catch (retryError) {
+					if (retryError?.code !== '57014') throw retryError;
+					const rows = await runOrdered(10000);
+					remember('ordered', 10000, 60000);
+					return rows;
+				}
+			}
 			// 競走では通常プランと候補確認は短い予算しか与えられていない。
 			// 全て制限時間で終わった場合は、競合のない状態で通常プランを
 			// 本来の上限で引き直し、それでも超えたら順序走査を試す。

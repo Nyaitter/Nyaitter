@@ -226,11 +226,13 @@ const methods = {
 			[normProvider, normUserId.toLowerCase(), profileJson],
 		);
 		if (!rowCount) {
-			await this.pool.query(
+			const { rows } = await this.pool.query(
 				`UPDATE users SET external_profile = $3::jsonb
-				 WHERE auth_provider = $1 AND external_id = $2`,
+				 WHERE auth_provider = $1 AND external_id = $2
+				 RETURNING id`,
 				[normProvider, normUserId, profileJson],
 			);
+			if (rows[0]) this._updateCachedUser(rows[0].id, { external_profile: providerProfile || {} });
 		}
 	},
 
@@ -541,16 +543,17 @@ const methods = {
 	async getUserBySessionToken(token) {
 		if (!token) return null;
 		const now = new Date().toISOString();
+		// users のワイド行（settings などの JSONB を含む）を毎回結合して読まず、
+		// 軽いセッション行だけで有効性を確かめ、ユーザー本体はプロセス内
+		// キャッシュ付きの getUserById から取る。凍結・アカウント操作・削除・
+		// プロフィール更新は書き込み側でキャッシュを更新/破棄するため、ここで
+		// 古い行が認証に使われることはない。
 		const { rows } = await this.pool.query(
-			`SELECT u.*, s.token AS session_token, s.expires_at AS session_expires_at, s.session_id, s.ip_hash, s.ip_masked, s.user_agent
-			 FROM sessions AS s
-			 INNER JOIN users AS u ON u.id = s.user_id
-			 WHERE s.token = $1 AND s.expires_at > $2
-			 LIMIT 1`,
+			'SELECT token, expires_at, session_id, user_id FROM sessions WHERE token = $1 AND expires_at > $2 LIMIT 1',
 			[String(token), now],
 		);
 		if (!rows[0]) return null;
-		return normalizeUserRow(rows[0]);
+		return (await this.getUserById(rows[0].user_id)) || null;
 	},
 
 	async getUsersAndSessionsByTokens(tokens) {

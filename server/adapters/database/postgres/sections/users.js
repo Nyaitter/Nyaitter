@@ -968,6 +968,7 @@ const methods = {
 				const rawBlock = Array.isArray(bu.block) ? bu.block : parseJsonSafe(bu.block, []);
 				const block = normalizeBlockList(rawBlock.filter((id) => Number(id) !== Number(userId)), bu.id);
 				await client.query('UPDATE users SET "block" = $2::jsonb WHERE id = $1', [bu.id, JSON.stringify(block)]);
+				this._updateCachedUser(bu.id, { block });
 			}
 
 			await client.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
