@@ -337,6 +337,11 @@ const restartGateSettings = {
     ['restartGate.maxTotalHeldBodyBytes'],
     32 * 1024 * 1024,
   ),
+  backendTimeoutMs: readNonNegativeInteger(
+    ['NYAITTER_RESTART_GATE_BACKEND_TIMEOUT_MS'],
+    ['restartGate.backendTimeoutMs'],
+    60000,
+  ),
 };
 
 // PostgreSQL のプール上限。max_connections が小さい環境でも migration や

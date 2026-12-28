@@ -8,10 +8,10 @@ const net = require('net');
 const path = require('path');
 
 // server/.env から待ち受けまわりの設定だけを読む。既存の環境変数が優先。
-function loadDotEnv() {
+function loadDotEnv(envPath = path.join(__dirname, '.env')) {
     let text;
     try {
-        text = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
+        text = fs.readFileSync(envPath, 'utf8');
     } catch (_) {
         return;
     }
@@ -22,7 +22,7 @@ function loadDotEnv() {
         if (eq === -1) continue;
         const key = trimmed.slice(0, eq).trim();
         if (!key || process.env[key] !== undefined) continue;
-        if (!key.startsWith('NYAITTER_') && !['PORT', 'SHARE_PORT', 'POST_SHARE_PORT', 'NODE_ENV'].includes(key)) continue;
+        if (!key.startsWith('NYAITTER_') && !['PORT', 'SHARE_PORT', 'POST_SHARE_PORT', 'NODE_ENV', 'PUBLIC_URL'].includes(key)) continue;
         let value = trimmed.slice(eq + 1).trim();
         if (value.length >= 2 && value[0] === value[value.length - 1] && (value[0] === '"' || value[0] === "'")) {
             value = value.slice(1, -1);
@@ -74,6 +74,7 @@ function createRestartGate({
     maxHeldBodyBytes = 8 * 1024 * 1024,
     maxTotalHeldBodyBytes = 32 * 1024 * 1024,
     probeIntervalMs = 100,
+    backendTimeoutMs = 60000,
     healthPath = '/health',
     readyPath = null,
     logger = console,
@@ -90,6 +91,7 @@ function createRestartGate({
         queue: [],
         heldBodyBytes: 0,
         probeTimer: null,
+        probing: false,
         server: null,
         agent: new http.Agent({
             keepAlive: true,
@@ -147,20 +149,38 @@ function createRestartGate({
 
     function stopProbing(state) {
         if (state.probeTimer) {
-            clearInterval(state.probeTimer);
+            clearTimeout(state.probeTimer);
             state.probeTimer = null;
         }
     }
 
     function startProbing(state) {
-        if (state.probeTimer || closed) return;
-        state.probeTimer = setInterval(async () => {
-            if (closed) return stopProbing(state);
-            if (await probeBackend(state)) {
-                markBackendUp(state);
-            }
-        }, probeIntervalMs);
-        state.probeTimer.unref?.();
+        if (state.probeTimer || state.probing || closed) return;
+        // 前のプローブが終わってから次を予約し、遅い /health でも並列に積み上がらないようにする。
+        const schedule = () => {
+            if (closed || state.backendUp) return;
+            state.probeTimer = setTimeout(async () => {
+                state.probeTimer = null;
+                if (closed || state.probing) return;
+                state.probing = true;
+                let alive = false;
+                try {
+                    alive = await probeBackend(state);
+                } catch (_) {
+                    alive = false;
+                } finally {
+                    state.probing = false;
+                }
+                if (closed) return;
+                if (alive) {
+                    markBackendUp(state);
+                    return;
+                }
+                if (!state.backendUp) schedule();
+            }, probeIntervalMs);
+            state.probeTimer.unref?.();
+        };
+        schedule();
     }
 
     function markBackendDown(state) {
@@ -179,25 +199,29 @@ function createRestartGate({
         flushQueue(state);
     }
 
-    function send503(entry, reason) {
+    function sendError(entry, statusCode, reason, error, message, extraHeaders = {}) {
         if (entry.settled) return;
         entry.settled = true;
         const res = entry.res;
         try {
             if (!res.destroyed && !res.headersSent) {
-                res.writeHead(503, {
+                res.writeHead(statusCode, {
                     'Content-Type': 'application/json',
-                    'Retry-After': '1',
+                    ...extraHeaders,
                     'Connection': 'close',
                 });
-                res.end(JSON.stringify({ error: 'Service Unavailable', message: 'The server is restarting. Please try again shortly.' }));
+                res.end(JSON.stringify({ error, message }));
             } else if (!res.destroyed) {
                 res.destroy();
             }
         } catch (_) {
             // 応答の失敗は捨てる。
         }
-        log(`${entry.state.name}: 503 (${reason}) ${entry.method} ${entry.url}`);
+        log(`${entry.state.name}: ${statusCode} (${reason}) ${entry.method} ${entry.url}`);
+    }
+
+    function send503(entry, reason) {
+        sendError(entry, 503, reason, 'Service Unavailable', 'The server is restarting. Please try again shortly.', { 'Retry-After': '1' });
     }
 
     function dropFromQueue(state, entry) {
@@ -294,17 +318,20 @@ function createRestartGate({
         req.once('error', onError);
     }
 
-    function attemptProxy(state, entry) {
+    function attemptProxy(state, entry, { fresh = false } = {}) {
+        const headers = appendForwardedFor(stripHopByHop(entry.headers), entry.req);
+        if (fresh) headers.connection = 'close';
         const backendReq = http.request({
             host: state.host,
             port: state.internalPort,
             method: entry.method,
             path: entry.url,
-            headers: appendForwardedFor(stripHopByHop(entry.headers), entry.req),
-            agent: state.agent,
+            headers,
+            agent: fresh ? false : state.agent,
         });
         let headersReceived = false;
         let failed = false;
+        let headersTimer = null;
 
         const releaseHeldBody = () => {
             entry.chunks = [];
@@ -312,10 +339,67 @@ function createRestartGate({
             entry.body = null;
         };
 
-        const failBeforeHeaders = () => {
-            if (headersReceived || failed) return;
-            failed = true;
-            try { backendReq.destroy(); } catch (_) {}
+        const clearHeadersTimer = () => {
+            if (headersTimer) {
+                clearTimeout(headersTimer);
+                headersTimer = null;
+            }
+        };
+
+        // 応答ヘッダーを待つ間だけ制限する。ヘッダーが届いた後のストリーミング
+        // （SSE など）は対象外なので、長時間の配信は切られない。
+        if (backendTimeoutMs > 0) {
+            headersTimer = setTimeout(() => {
+                headersTimer = null;
+                if (headersReceived || failed) return;
+                failed = true;
+                try { backendReq.destroy(); } catch (_) {}
+                releaseHeldBody();
+                sendError(entry, 504, 'backend timeout', 'Gateway Timeout', 'The server did not respond in time. Please try again shortly.');
+                if (closed) return;
+                // 応答が返らないバックエンドが実際に落ちていれば停止扱いへ。
+                probeBackend(state).then((alive) => {
+                    if (!closed && !alive) markBackendDown(state);
+                });
+            }, backendTimeoutMs);
+            headersTimer.unref?.();
+        }
+
+        // この要求だけ新規接続で一度やり直す。使い回した keep-alive ソケットが
+        // 相手側で閉じられていた場合に、サーバー全体を停止扱いにしないため。
+        const retryOnFreshConnection = () => {
+            if (closed || entry.settled) return;
+            if (entry.body || entry.bodyComplete) {
+                if (!entry.body) {
+                    entry.body = Buffer.concat(entry.chunks);
+                    entry.chunks = [];
+                }
+                attemptProxy(state, entry, { fresh: true });
+                return;
+            }
+            if (entry.bodyTooLarge) {
+                releaseHeldBody();
+                send503(entry, 'body too large to hold');
+                return;
+            }
+            // 本体がまだ届いている途中なら、最後まで受け取ってから送り直す。
+            entry.req.unpipe(backendReq);
+            entry.req.resume();
+            entry.req.once('end', () => {
+                if (closed || entry.settled) return;
+                if (entry.bodyTooLarge) {
+                    releaseHeldBody();
+                    send503(entry, 'body too large to hold');
+                    return;
+                }
+                entry.body = Buffer.concat(entry.chunks);
+                entry.chunks = [];
+                entry.bodyComplete = true;
+                attemptProxy(state, entry, { fresh: true });
+            });
+        };
+
+        const handleDownFailure = () => {
             markBackendDown(state);
             if (isHealthCheck(state, entry.url)) {
                 releaseHeldBody();
@@ -329,8 +413,10 @@ function createRestartGate({
             }
             entry.retried = true;
             if (entry.bodyComplete) {
-                entry.body = Buffer.concat(entry.chunks);
-                entry.chunks = [];
+                if (!entry.body) {
+                    entry.body = Buffer.concat(entry.chunks);
+                    entry.chunks = [];
+                }
                 enqueue(state, entry);
             } else if (entry.bodyTooLarge) {
                 releaseHeldBody();
@@ -342,8 +428,51 @@ function createRestartGate({
             }
         };
 
+        const failBeforeHeaders = (err) => {
+            if (headersReceived || failed) return;
+            failed = true;
+            clearHeadersTimer();
+            try { backendReq.destroy(); } catch (_) {}
+            const code = err && err.code;
+
+            // 使い回した keep-alive ソケットを相手が閉じていただけの失敗は、
+            // サーバー全体の停止と見なさず、その要求だけ新規接続で救う。
+            if (backendReq.reusedSocket && !entry.freshRetried
+                && (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNABORTED')) {
+                entry.freshRetried = true;
+                retryOnFreshConnection();
+                return;
+            }
+
+            // 接続拒否は即ダウン。それ以外は /health で実死活を確かめてから決める。
+            if (code === 'ECONNREFUSED' || !state.backendUp) {
+                handleDownFailure();
+                return;
+            }
+            probeBackend(state).then((alive) => {
+                if (closed || entry.settled) return;
+                if (!alive) {
+                    handleDownFailure();
+                    return;
+                }
+                if (!entry.freshRetried) {
+                    entry.freshRetried = true;
+                    retryOnFreshConnection();
+                    return;
+                }
+                releaseHeldBody();
+                send503(entry, 'backend failed on retry');
+            });
+        };
+
         backendReq.once('response', (backendRes) => {
             headersReceived = true;
+            clearHeadersTimer();
+            if (entry.settled || entry.res.destroyed) {
+                backendRes.resume();
+                try { entry.res.destroy(); } catch (_) {}
+                return;
+            }
             releaseHeldBody();
             try {
                 entry.res.writeHead(backendRes.statusCode, stripHopByHop(backendRes.headers));
@@ -359,6 +488,7 @@ function createRestartGate({
         entry.req.once('aborted', () => {
             if (!headersReceived) {
                 failed = true;
+                clearHeadersTimer();
                 try { backendReq.destroy(); } catch (_) {}
             }
         });
@@ -574,6 +704,7 @@ async function main() {
         maxWaitMs: gate.maxWaitMs,
         maxHeldBodyBytes: gate.maxHeldBodyBytes,
         maxTotalHeldBodyBytes: gate.maxTotalHeldBodyBytes,
+        backendTimeoutMs: gate.backendTimeoutMs,
     });
     const shutdown = async () => {
         await instance.close();
@@ -593,4 +724,4 @@ if (require.main === module) {
     void main();
 }
 
-module.exports = { createRestartGate, routesFromConfig };
+module.exports = { createRestartGate, routesFromConfig, loadDotEnv };

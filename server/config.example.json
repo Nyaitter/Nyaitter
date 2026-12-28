@@ -157,7 +157,8 @@
     "maxQueued": 200,
     "maxWaitMs": 30000,
     "maxHeldBodyBytes": 8388608,
-    "maxTotalHeldBodyBytes": 33554432
+    "maxTotalHeldBodyBytes": 33554432,
+    "backendTimeoutMs": 60000
   },
   "userFiles": {
     "port": null

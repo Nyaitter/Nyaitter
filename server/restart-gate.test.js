@@ -2,10 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
 const WebSocket = require('ws');
-const { createRestartGate } = require('./restart-gate');
+const { createRestartGate, loadDotEnv } = require('./restart-gate');
 
 function freePort() {
     return new Promise((resolve) => {
@@ -294,6 +297,203 @@ test('proxies WebSocket upgrades while the backend is up and cuts them while it 
     assert.notEqual(outcome, 'open');
     assert.notEqual(outcome, 'timeout');
     down.close();
+});
+
+test('rescues a request whose reused keep-alive socket was reset without marking the backend down', async (t) => {
+    const internalPort = await freePort();
+    const logs = [];
+    let connections = 0;
+    let staleResets = 0;
+    const backend = net.createServer((socket) => {
+        connections += 1;
+        const connection = connections;
+        let buffer = '';
+        socket.on('error', () => {});
+        socket.on('data', (chunk) => {
+            buffer += chunk.toString('utf8');
+            let index;
+            while ((index = buffer.indexOf('\r\n\r\n')) !== -1) {
+                const firstLine = buffer.slice(0, index).split('\r\n')[0];
+                buffer = buffer.slice(index + 4);
+                const requestPath = firstLine.split(' ')[1];
+                if (connection === 1 && requestPath === '/stale') {
+                    staleResets += 1;
+                    socket.resetAndDestroy();
+                    return;
+                }
+                const body = requestPath === '/first' ? 'first' : 'fresh';
+                socket.write(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: keep-alive\r\n\r\n${body}`);
+            }
+        });
+    });
+    await new Promise((resolve) => backend.listen(internalPort, '127.0.0.1', resolve));
+    t.after(() => backend.close());
+    const { gate, publicPort } = await startGate({ internalPort }, { logger: { log: (message) => logs.push(message) } });
+    t.after(() => gate.close());
+
+    const first = await httpRequest(publicPort, { path: '/first' });
+    assert.equal(first.status, 200);
+    assert.equal(first.body, 'first');
+
+    const second = await httpRequest(publicPort, { path: '/stale' });
+    assert.equal(second.status, 200);
+    assert.equal(second.body, 'fresh');
+    assert.equal(staleResets, 1);
+    assert.equal(gate.states[0].backendUp, true);
+    assert.ok(!logs.some((line) => line.includes('backend down')));
+    assert.ok(!logs.some((line) => line.includes('backend up')));
+});
+
+test('confirms health before marking the backend down when a fresh connection drops', async (t) => {
+    const internalPort = await freePort();
+    const logs = [];
+    let dropped = false;
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/health') {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('ok');
+            return;
+        }
+        if (req.url === '/boom' && !dropped) {
+            dropped = true;
+            req.socket.destroy();
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('recovered');
+    });
+    await new Promise((resolve) => backend.listen(internalPort, '127.0.0.1', resolve));
+    t.after(() => backend.close());
+    const { gate, publicPort } = await startGate({ internalPort }, { logger: { log: (message) => logs.push(message) } });
+    t.after(() => gate.close());
+
+    const res = await httpRequest(publicPort, { path: '/boom' });
+    assert.equal(res.status, 200);
+    assert.equal(res.body, 'recovered');
+    assert.equal(gate.states[0].backendUp, true);
+    assert.ok(!logs.some((line) => line.includes('backend down')));
+});
+
+test('returns 504 when the backend never sends response headers and keeps streaming responses intact', async (t) => {
+    const internalPort = await freePort();
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/health') {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('ok');
+            return;
+        }
+        if (req.url === '/hang') {
+            return;
+        }
+        if (req.url === '/stream') {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.write('data: start\n\n');
+            setTimeout(() => res.end('data: end\n\n'), 400);
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+    });
+    await new Promise((resolve) => backend.listen(internalPort, '127.0.0.1', resolve));
+    t.after(() => {
+        backend.closeAllConnections?.();
+        backend.close();
+    });
+    const { gate, publicPort } = await startGate({ internalPort }, { backendTimeoutMs: 150 });
+    t.after(() => gate.close());
+
+    const started = Date.now();
+    const hang = await httpRequest(publicPort, { path: '/hang' });
+    const elapsed = Date.now() - started;
+    assert.equal(hang.status, 504);
+    assert.equal(JSON.parse(hang.body).error, 'Gateway Timeout');
+    assert.ok(elapsed >= 100 && elapsed < 1500);
+    assert.equal(gate.states[0].backendUp, true);
+
+    const after = await httpRequest(publicPort, { path: '/ok' });
+    assert.equal(after.status, 200);
+
+    const stream = await httpRequest(publicPort, { path: '/stream' });
+    assert.equal(stream.status, 200);
+    assert.equal(stream.body, 'data: start\n\ndata: end\n\n');
+});
+
+test('never runs overlapping probes and stops probing after recovery', async (t) => {
+    const internalPort = await freePort();
+    const { gate, publicPort } = await startGate({ internalPort }, { probeIntervalMs: 20, maxWaitMs: 3000 });
+    t.after(() => gate.close());
+
+    const held = httpRequest(publicPort, { path: '/held' });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let probes = 0;
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/health') {
+            probes += 1;
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            setTimeout(() => {
+                inFlight -= 1;
+                res.writeHead(200, { 'Content-Type': 'text/plain' });
+                res.end('ok');
+            }, 120);
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('back');
+    });
+    await new Promise((resolve) => backend.listen(internalPort, '127.0.0.1', resolve));
+    t.after(() => {
+        backend.closeAllConnections?.();
+        backend.close();
+    });
+
+    const res = await held;
+    assert.equal(res.status, 200);
+    assert.equal(res.body, 'back');
+    assert.equal(maxInFlight, 1);
+    assert.equal(gate.states[0].probeTimer, null);
+    const probesAtRecovery = probes;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(probes, probesAtRecovery);
+});
+
+test('loads PUBLIC_URL and other needed settings from the dotenv file', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'restart-gate-env-'));
+    const envPath = path.join(dir, '.env');
+    fs.writeFileSync(envPath, [
+        'PUBLIC_URL="https://public.example.test"',
+        'NODE_ENV=production',
+        'NYAITTER_RESTART_GATE=1',
+        'UNRELATED_SETTING=keep-out',
+        '',
+    ].join('\n'));
+    const keys = ['PUBLIC_URL', 'NODE_ENV', 'NYAITTER_RESTART_GATE', 'UNRELATED_SETTING'];
+    const saved = {};
+    for (const key of keys) {
+        saved[key] = process.env[key];
+        delete process.env[key];
+    }
+    t.after(() => {
+        fs.rmSync(dir, { recursive: true, force: true });
+        for (const key of keys) {
+            if (saved[key] === undefined) delete process.env[key];
+            else process.env[key] = saved[key];
+        }
+    });
+
+    loadDotEnv(envPath);
+    assert.equal(process.env.PUBLIC_URL, 'https://public.example.test');
+    assert.equal(process.env.NODE_ENV, 'production');
+    assert.equal(process.env.NYAITTER_RESTART_GATE, '1');
+    assert.equal(process.env.UNRELATED_SETTING, undefined);
+
+    delete process.env.PUBLIC_URL;
+    process.env.PUBLIC_URL = 'https://existing.example.test';
+    loadDotEnv(envPath);
+    assert.equal(process.env.PUBLIC_URL, 'https://existing.example.test');
 });
 
 test('holds a POST and forwards its body unchanged after the backend returns', async (t) => {
