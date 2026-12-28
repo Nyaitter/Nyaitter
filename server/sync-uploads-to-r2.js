@@ -20,6 +20,39 @@ EXTENSION_CONTENT_TYPES.set('.jpeg', 'image/jpeg');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const UPLOAD_CONCURRENCY = 8;
+// ローカルファイルの MD5 を保存し、サイズも更新時刻も変わらないファイルを
+// 毎回読み直さずにすませる。
+const HASH_CACHE_PATH = process.env.NYAITTER_R2_SYNC_STATE
+  ? path.resolve(process.env.NYAITTER_R2_SYNC_STATE)
+  : path.join(PROJECT_ROOT, 'data', 'r2-uploads-sync-state.json');
+
+async function loadHashCache() {
+  try {
+    const raw = await fs.readFile(HASH_CACHE_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    const files = parsed && typeof parsed.files === 'object' && parsed.files ? parsed.files : {};
+    return new Map(Object.entries(files)
+      .filter(([, entry]) => entry && typeof entry.md5 === 'string' && /^[0-9a-f]{32}$/.test(entry.md5))
+      .map(([key, entry]) => [key, { size: Number(entry.size) || 0, mtimeMs: Number(entry.mtimeMs) || 0, md5: entry.md5 }]));
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.warn(`[sync-uploads-to-r2] hash cache ignored: ${error.message}`);
+    }
+    return new Map();
+  }
+}
+
+async function saveHashCache(cache) {
+  try {
+    await fs.mkdir(path.dirname(HASH_CACHE_PATH), { recursive: true });
+    const files = Object.fromEntries([...cache.entries()]);
+    const tempPath = `${HASH_CACHE_PATH}.tmp-${process.pid}`;
+    await fs.writeFile(tempPath, JSON.stringify({ version: 1, files }), 'utf8');
+    await fs.rename(tempPath, HASH_CACHE_PATH);
+  } catch (error) {
+    console.warn(`[sync-uploads-to-r2] hash cache not saved: ${error.message}`);
+  }
+}
 
 async function walkFiles(directory, baseDirectory, visit) {
   let entries;
@@ -74,17 +107,26 @@ function md5OfFile(filePath) {
 
 // 差分判定。サイズが同じでも内容が変わっていることがあるため、
 // リモートの ETag が単一パートの MD5 なら内容ハッシュでも比べる。
-async function findPending(localFiles, remoteObjects) {
+// ハッシュはサイズと更新時刻が同じなら前回の結果を使い回す。
+async function findPending(localFiles, remoteObjects, hashCache) {
   const pending = [];
   for (const item of localFiles) {
     const remote = remoteObjects.get(item.key);
+    const cached = hashCache.get(item.key);
+    if (cached && (cached.size !== item.size || cached.mtimeMs !== item.mtimeMs)) {
+      hashCache.delete(item.key);
+    }
     if (!remote || remote.size !== item.size) {
       pending.push(item);
       continue;
     }
     if (/^[0-9a-f]{32}$/.test(remote.etag)) {
-      const localMd5 = await md5OfFile(item.filePath);
-      if (localMd5 !== remote.etag) pending.push(item);
+      let entry = hashCache.get(item.key);
+      if (!entry) {
+        entry = { size: item.size, mtimeMs: item.mtimeMs, md5: await md5OfFile(item.filePath) };
+        hashCache.set(item.key, entry);
+      }
+      if (entry.md5 !== remote.etag) pending.push(item);
     }
   }
   return pending;
@@ -110,13 +152,14 @@ async function main() {
       return;
     }
     const stat = await fs.stat(filePath);
-    localFiles.push({ filePath, key, size: stat.size });
+    localFiles.push({ filePath, key, size: stat.size, mtimeMs: stat.mtimeMs });
   });
   if (invalidKeys.length) {
     console.warn(`[sync-uploads-to-r2] skipped ${invalidKeys.length} file(s) with invalid storage keys: ${invalidKeys.slice(0, 5).join(', ')}${invalidKeys.length > 5 ? ', ...' : ''}`);
   }
 
-  const pending = await findPending(localFiles, remoteObjects);
+  const hashCache = await loadHashCache();
+  const pending = await findPending(localFiles, remoteObjects, hashCache);
   let uploaded = 0;
   let failed = 0;
   let nextIndex = 0;
@@ -132,6 +175,11 @@ async function main() {
           key: item.key,
           contentType: EXTENSION_CONTENT_TYPES.get(path.extname(item.key).toLowerCase()),
         });
+        hashCache.set(item.key, {
+          size: item.size,
+          mtimeMs: item.mtimeMs,
+          md5: crypto.createHash('md5').update(buffer).digest('hex'),
+        });
         uploaded += 1;
       } catch (error) {
         failed += 1;
@@ -141,11 +189,22 @@ async function main() {
   };
   await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, pending.length || 1) }, worker));
 
+  // 消えたファイルの記録は残さない。
+  const presentKeys = new Set(localFiles.map((item) => item.key));
+  for (const key of [...hashCache.keys()]) {
+    if (!presentKeys.has(key)) hashCache.delete(key);
+  }
+  await saveHashCache(hashCache);
+
   console.log(`[sync-uploads-to-r2] local=${localFiles.length} remote=${remoteObjects.size} uploaded=${uploaded} skipped=${localFiles.length - pending.length} failed=${failed}`);
   if (failed > 0) process.exitCode = 1;
 }
 
-main().catch((error) => {
-  console.error(`[sync-uploads-to-r2] ${error.message}`);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`[sync-uploads-to-r2] ${error.message}`);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { findPending, loadHashCache, saveHashCache, HASH_CACHE_PATH };

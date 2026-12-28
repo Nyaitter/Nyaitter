@@ -13,6 +13,10 @@ const { normalizeUserRow } = require('./userRows');
 const { normalizePostTags, normalizePostRow } = require('./postRows');
 
 const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
+// 反応（いいね・スター）による親和度の増減はまとめてから書き込む。
+// 連打や取り消しを処理内で合算し、同じ行への UPDATE 回数を抑える。
+const AFFINITY_FLUSH_INTERVAL_MS = Math.max(1000, Math.min(300000, Number(process.env.NYAITTER_AFFINITY_FLUSH_INTERVAL_MS) || 30000));
+const AFFINITY_FLUSH_MAX_ENTRIES = 2000;
 
 // 関連スコアの式。対象タグは重複を取り除いてあるため、タグごとの
 // 存在判定の合計が共通タグ数と一致する。ジャンルも対象ごとに
@@ -96,6 +100,7 @@ const methods = {
 	},
 
 	async getUserRecommendationProfile(userId, options = {}) {
+		await this.flushPendingAffinityWrites?.();
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return {
@@ -253,6 +258,7 @@ const methods = {
 	},
 
 	async _getForyouRelevanceProfile(userId, relationships = null) {
+		await this.flushPendingAffinityWrites?.();
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
@@ -508,6 +514,7 @@ const methods = {
 	},
 
 	async getRecommendedPostIds({ viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+		await this.flushPendingAffinityWrites?.();
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -1693,6 +1700,111 @@ const methods = {
 		};
 	},
 
+	// 反応経路の増減をメモリに溜め、一定間隔か件数超過でまとめて反映する。
+	_queueAffinityDelta(kind, userId, keys, delta) {
+		const id = Number(userId);
+		const value = Number(delta);
+		if (!Number.isSafeInteger(id) || id <= 0 || !Number.isFinite(value) || value === 0) return;
+		if (!Array.isArray(keys) || keys.length === 0) return;
+		const field = kind === 'genre' ? '_pendingGenreAffinityDeltas' : '_pendingKeywordAffinityDeltas';
+		const pending = this[field] || (this[field] = new Map());
+		for (const rawKey of keys) {
+			const key = String(rawKey || '');
+			if (!key) continue;
+			const mapKey = `${id}\u0000${key}`;
+			const nextDelta = (pending.get(mapKey)?.delta || 0) + value;
+			if (nextDelta === 0) pending.delete(mapKey);
+			else pending.set(mapKey, { userId: id, key, delta: nextDelta });
+		}
+		if (pending.size >= AFFINITY_FLUSH_MAX_ENTRIES) {
+			void this.flushPendingAffinityWrites();
+			return;
+		}
+		this._scheduleAffinityFlush();
+	},
+
+	_scheduleAffinityFlush() {
+		if (this._affinityFlushTimer) return;
+		this._affinityFlushTimer = setTimeout(() => {
+			this._affinityFlushTimer = null;
+			void this.flushPendingAffinityWrites();
+		}, AFFINITY_FLUSH_INTERVAL_MS);
+		this._affinityFlushTimer.unref?.();
+	},
+
+	queueUserKeywordAffinityDelta(userId, tags, delta) {
+		const normalizedTags = [...new Set(normalizePostTags(tags))].sort();
+		this._queueAffinityDelta('keyword', userId, normalizedTags, delta);
+	},
+
+	queueUserGenreAffinityDelta(userId, genres, delta) {
+		this._queueAffinityDelta('genre', userId, genreAffinityKeys(genres), delta);
+	},
+
+	async flushPendingAffinityWrites() {
+		if (this._affinityFlushTimer) clearTimeout(this._affinityFlushTimer);
+		this._affinityFlushTimer = null;
+		const batches = [
+			['keyword', '_pendingKeywordAffinityDeltas', 'user_keyword_affinities', 'keyword'],
+			['genre', '_pendingGenreAffinityDeltas', 'user_genre_affinities', 'genre'],
+		];
+		for (const [kind, field, table, column] of batches) {
+			const pending = this[field];
+			if (!pending || pending.size === 0) continue;
+			this[field] = new Map();
+			const entries = [...pending.values()].sort((a, b) => (a.userId - b.userId) || a.key.localeCompare(b.key));
+			const userIds = entries.map((entry) => entry.userId);
+			const keys = entries.map((entry) => entry.key);
+			const deltas = entries.map((entry) => entry.delta);
+			try {
+				await this._withTransaction(async (client) => {
+					await client.query(
+						`WITH deltas AS (
+							SELECT * FROM unnest($1::int[], $2::text[], $3::numeric[]) AS t(user_id, key, delta)
+						), upserted AS (
+							INSERT INTO ${table} (user_id, ${column}, score, updated_at)
+							SELECT user_id, key, delta, NOW() FROM deltas WHERE delta > 0
+							ORDER BY user_id, key
+							ON CONFLICT (user_id, ${column}) DO UPDATE
+							SET score = GREATEST(0, ${table}.score + EXCLUDED.score),
+								updated_at = NOW()
+							WHERE ${table}.score + EXCLUDED.score IS DISTINCT FROM ${table}.score
+							RETURNING user_id
+						)
+						UPDATE ${table} a
+						SET score = GREATEST(0, a.score + d.delta), updated_at = NOW()
+						FROM deltas d
+						WHERE d.delta < 0 AND a.user_id = d.user_id AND a.${column} = d.key
+						  AND GREATEST(0, a.score + d.delta) IS DISTINCT FROM a.score`,
+						[userIds, keys, deltas],
+					);
+					await client.query(
+						`WITH deltas AS (
+							SELECT * FROM unnest($1::int[], $2::text[], $3::numeric[]) AS t(user_id, key, delta)
+						)
+						DELETE FROM ${table} a
+						USING deltas d
+						WHERE d.delta < 0 AND a.user_id = d.user_id AND a.${column} = d.key AND a.score <= 0`,
+						[userIds, keys, deltas],
+					);
+				});
+				const cache = kind === 'genre' ? this._genreAffinityCache : this._affinityCache;
+				if (cache) for (const id of new Set(userIds)) cache.delete(id);
+			} catch (error) {
+				// 失敗した分は取りこぼさず次のフラッシュへ合算して持ち越す。
+				const target = this[field] || (this[field] = new Map());
+				for (const entry of entries) {
+					const mapKey = `${entry.userId}\u0000${entry.key}`;
+					const nextDelta = (target.get(mapKey)?.delta || 0) + entry.delta;
+					if (nextDelta === 0) target.delete(mapKey);
+					else target.set(mapKey, { ...entry, delta: nextDelta });
+				}
+				this._scheduleAffinityFlush();
+				console.warn(`[affinity] deferred flush failed (${kind}):`, error.message);
+			}
+		}
+	},
+
 	async _adjustUserKeywordAffinitiesForTags(client, userId, tags, delta) {
 		const normalizedDelta = Number(delta);
 		const normalizedTags = [...new Set(normalizePostTags(tags))].sort();
@@ -1718,7 +1830,8 @@ const methods = {
 				SET score = GREATEST(0, a.score + $3::numeric),
 					updated_at = NOW()
 				FROM locked
-				WHERE a.user_id = $1 AND a.keyword = locked.keyword`,
+				WHERE a.user_id = $1 AND a.keyword = locked.keyword
+				  AND GREATEST(0, a.score + $3::numeric) IS DISTINCT FROM a.score`,
 				[Number(userId), normalizedTags, normalizedDelta],
 			);
 			await client.query(
@@ -1761,7 +1874,8 @@ const methods = {
 				SET score = GREATEST(0, a.score + $3::numeric),
 					updated_at = NOW()
 				FROM locked
-				WHERE a.user_id = $1 AND a.genre = locked.genre`,
+				WHERE a.user_id = $1 AND a.genre = locked.genre
+				  AND GREATEST(0, a.score + $3::numeric) IS DISTINCT FROM a.score`,
 				[Number(userId), keys, normalizedDelta],
 			);
 			await client.query(

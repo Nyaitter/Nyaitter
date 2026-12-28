@@ -59,3 +59,40 @@ test('成功するイベントは完了し、上限の影響を受けない', as
   await outbox.runOnce();
   assert.equal(event.status, 'completed');
 });
+
+test('ハンドラが完了まで済ませた場合は完了更新を重ねて呼ばない', async () => {
+  const event = { id: '3', event_type: 'post_created', post_id: 3, attempts: 1, status: 'processing' };
+  let completeCalls = 0;
+  const db = {
+    async claimPostEvents() { return [{ ...event }]; },
+    async completePostEvent() { completeCalls += 1; return true; },
+    async failPostEvent() { return true; },
+  };
+  const outbox = new PostEventOutbox({
+    db,
+    handlers: { post_created: async () => ({ postEventCompleted: true }) },
+  });
+  await outbox.runOnce();
+  assert.equal(completeCalls, 0);
+});
+
+test('イベント追加の通知を受けると待機中のポーリングを待たずに取得する', async () => {
+  let wake = null;
+  let claims = 0;
+  const db = {
+    onPostEventsAvailable(callback) { wake = callback; return () => { wake = null; }; },
+    async claimPostEvents() { claims += 1; return []; },
+  };
+  const outbox = new PostEventOutbox({ db, maxIntervalMs: 60000 });
+  outbox.start();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(claims, 0, '通知前は初回の間隔待ちで取得しない');
+    wake();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(claims, 1, '通知を受けたらすぐ取得する');
+  } finally {
+    outbox.stop();
+  }
+  assert.equal(wake, null, '停止時に通知の購読を解除する');
+});

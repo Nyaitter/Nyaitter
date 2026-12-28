@@ -1493,6 +1493,7 @@ async function shutdown(signal) {
         postActionQueue.stop();
         readOnlyRequestQueue.stop();
         postEventOutbox?.stop();
+        await dbAdapter.flushPendingAffinityWrites?.().catch(() => {});
         realtimeConnections.closeAll();
         await closeHttpServers();
         if (operatorControl) {

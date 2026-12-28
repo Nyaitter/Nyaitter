@@ -161,15 +161,13 @@ const methods = {
 
 		if (tags && (liked || unliked)) {
 			const delta = liked ? 1 : -1;
-			this._adjustUserKeywordAffinitiesForTags(this.pool, uId, tags, delta)
-				.then(() => this._affinityCache?.delete(uId))
-				.catch(() => {});
+			this.queueUserKeywordAffinityDelta(uId, tags, delta);
+			this._affinityCache?.delete(uId);
 		}
 		if (liked || unliked) {
 			const delta = liked ? 1 : -1;
-			this._adjustUserGenreAffinitiesForGenres(this.pool, uId, genres, delta)
-				.then(() => this._genreAffinityCache?.delete(uId))
-				.catch(() => {});
+			this.queueUserGenreAffinityDelta(uId, genres, delta);
+			this._genreAffinityCache?.delete(uId);
 		}
 		this._reactionCache?.delete(uId);
 		this._likeWeightCache?.delete(pId);
@@ -263,15 +261,13 @@ const methods = {
 
 		if (tags && (starred || unstarred)) {
 			const delta = starred ? 3 : -3;
-			this._adjustUserKeywordAffinitiesForTags(this.pool, uId, tags, delta)
-				.then(() => this._affinityCache?.delete(uId))
-				.catch(() => {});
+			this.queueUserKeywordAffinityDelta(uId, tags, delta);
+			this._affinityCache?.delete(uId);
 		}
 		if (starred || unstarred) {
 			const delta = starred ? 3 : -3;
-			this._adjustUserGenreAffinitiesForGenres(this.pool, uId, genres, delta)
-				.then(() => this._genreAffinityCache?.delete(uId))
-				.catch(() => {});
+			this.queueUserGenreAffinityDelta(uId, genres, delta);
+			this._genreAffinityCache?.delete(uId);
 		}
 		this._reactionCache?.delete(uId);
 

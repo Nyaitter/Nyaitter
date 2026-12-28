@@ -1,8 +1,9 @@
 'use strict';
 
 const DatabaseAdapter = require('../DatabaseAdapter');
-const { Pool } = require('pg');
+const { Client, Pool } = require('pg');
 const { AttachmentCleanup } = require('./AttachmentCleanup');
+const { POST_EVENTS_CHANNEL } = require('./sections/postEvents');
 
 const sections = [
 	require('./sections/analytics').methods,
@@ -38,12 +39,19 @@ const sections = [
 
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
+	supportsPostEventNotify = true;
 
 	constructor(options = {}) {
 		super();
 		this.attachmentCleanup = new AttachmentCleanup(this);
 		this.config = options;
 		this.pool = null;
+		this._poolOptions = null;
+		this._postEventListeners = new Set();
+		this._postEventListenerClient = null;
+		this._postEventListenerTimer = null;
+		this._postEventListenerStopped = true;
+		this._postEventListenerRetryMs = 1000;
 		this.transactionRetries = Math.max(
 			0,
 			Math.min(10, Math.floor(Number(options.transactionRetries) || 5)),
@@ -134,6 +142,7 @@ class PostgresAdapter extends DatabaseAdapter {
 				? { ca: systemCa, rejectUnauthorized: ['verify-full', 'verify-ca'].includes(sslMode) }
 				: { rejectUnauthorized: false };
 		}
+		this._poolOptions = poolOptions;
 		this.pool = new Pool(poolOptions);
 
 		let client;
@@ -162,9 +171,89 @@ class PostgresAdapter extends DatabaseAdapter {
 		}
 
 		console.log(`[PostgresAdapter] Connected to PostgreSQL (pool ${poolMin}-${poolMax})`);
+		this._startPostEventListener();
+	}
+
+	// 待機イベントが入ったときの通知を受け取るコールバックを登録する。
+	// プールとは別の専用接続で LISTEN し、空振りのポーリングを減らす。
+	onPostEventsAvailable(callback) {
+		if (typeof callback !== 'function') return () => {};
+		this._postEventListeners.add(callback);
+		return () => this._postEventListeners.delete(callback);
+	}
+
+	_emitPostEventsAvailable() {
+		for (const listener of this._postEventListeners) {
+			try { listener(); } catch (_) { /* 受信側の失敗で接続を落とさない */ }
+		}
+	}
+
+	_startPostEventListener() {
+		if (!this._poolOptions) return;
+		this._postEventListenerStopped = false;
+		this._openPostEventListener();
+	}
+
+	_openPostEventListener() {
+		if (this._postEventListenerStopped || this._postEventListenerClient) return;
+		const options = { ...this._poolOptions };
+		delete options.max;
+		delete options.min;
+		delete options.idleTimeoutMillis;
+		delete options.connectionTimeoutMillis;
+		delete options.maxLifetimeSeconds;
+		let client;
+		try {
+			client = new Client(options);
+		} catch (_) {
+			this._schedulePostEventListenerRetry();
+			return;
+		}
+		this._postEventListenerClient = client;
+		const handleFailure = () => {
+			if (this._postEventListenerClient === client) this._postEventListenerClient = null;
+			client.on('error', () => {});
+			try { client.end?.().catch?.(() => {}); } catch (_) { /* 切断済みなら無視 */ }
+			this._schedulePostEventListenerRetry();
+		};
+		client.on('notification', (message) => {
+			if (message?.channel === POST_EVENTS_CHANNEL) this._emitPostEventsAvailable();
+		});
+		client.on('error', handleFailure);
+		client.on('end', handleFailure);
+		client.connect()
+			.then(() => client.query(`LISTEN ${POST_EVENTS_CHANNEL}`))
+			.then(() => { this._postEventListenerRetryMs = 1000; })
+			.catch(handleFailure);
+	}
+
+	_schedulePostEventListenerRetry() {
+		if (this._postEventListenerStopped || this._postEventListenerTimer) return;
+		const delay = this._postEventListenerRetryMs;
+		this._postEventListenerRetryMs = Math.min(30000, this._postEventListenerRetryMs * 2);
+		this._postEventListenerTimer = setTimeout(() => {
+			this._postEventListenerTimer = null;
+			this._openPostEventListener();
+		}, delay);
+		this._postEventListenerTimer.unref?.();
+	}
+
+	async _stopPostEventListener() {
+		this._postEventListenerStopped = true;
+		if (this._postEventListenerTimer) clearTimeout(this._postEventListenerTimer);
+		this._postEventListenerTimer = null;
+		const client = this._postEventListenerClient;
+		this._postEventListenerClient = null;
+		if (client) {
+			// end() の過程で error が飛んでも未処理エラーにしない。
+			client.on('error', () => {});
+			try { await client.end(); } catch (_) { /* 既に切れていれば無視 */ }
+		}
 	}
 
 	async disconnect() {
+		await this._stopPostEventListener();
+		await this.flushPendingAffinityWrites?.();
 		if (this.pool) {
 			await this.pool.end();
 			this.pool = null;
