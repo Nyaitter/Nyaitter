@@ -31,6 +31,13 @@ const {
 	isAttachmentKeyOwnedBy,
 	isDirectUploadKeyOwnedBy,
 } = require('../utils/attachmentOwnership');
+const {
+	appFilterValue,
+	attachmentSourceFromPrincipal,
+	appKeyForSourceRecord,
+	buildStorageApps,
+	buildStorageUsageMap,
+} = require('../utils/storageUsage');
 
 const router = api.createRouter({
 	tag: 'uploads',
@@ -140,6 +147,38 @@ function attachmentKey(value) {
 function secureUploadResult(req, result) {
 	const key = attachmentKey(result?.key || result?.id);
 	return key ? { ...result, url: attachmentFileUrl(key, getApiPublicUrl(req)) } : result;
+}
+
+// ファイルを保存したアプリ（Nyaitter・APIキー・連携アプリ）を残す。
+// 記録できなくても保存そのものは失敗させない。
+async function recordAttachmentSourceForUpload(req, storageKey, userId) {
+	const db = req.app.locals.dbAdapter;
+	if (!storageKey || typeof db?.recordAttachmentSource !== 'function') return;
+	try {
+		const source = attachmentSourceFromPrincipal(req.user);
+		await db.recordAttachmentSource(storageKey, {
+			userId,
+			kind: source.kind,
+			sourceId: source.sourceId,
+			sourceName: source.sourceName,
+		});
+	} catch (error) {
+		console.warn('[uploads] attachment source record failed:', error?.code || error?.name);
+	}
+}
+
+// 一覧はアプリの絞り込みを正確にページ分けするため、対象フォルダのファイルをまとめて読む。
+async function listAllStorageFiles(storage, folder) {
+	const pageSize = 1000;
+	const maxFiles = 5000;
+	const files = [];
+	while (files.length < maxFiles) {
+		const page = await storage.listFiles(folder, { limit: pageSize, offset: files.length });
+		const list = Array.isArray(page) ? page : [];
+		files.push(...list);
+		if (list.length < pageSize) break;
+	}
+	return files.slice(0, maxFiles);
 }
 
 function filePolicyHeaders(res) {
@@ -264,6 +303,7 @@ router.put({
 			contentType: req.headers['content-type'],
 			fileName: uploadId.split('/').pop(),
 		});
+		await recordAttachmentSourceForUpload(req, uploadId, uploadUser.id);
 		invalidatePreview(uploadId);
 		return res.json(secureUploadResult(req, result));
 	} catch (error) {
@@ -495,6 +535,7 @@ router.post({
 			contentType: normalizedContentType,
 			folder: `attachments/${uploadUser.id}`,
 		});
+		await recordAttachmentSourceForUpload(req, attachmentKey(result?.key || result?.id), uploadUser.id);
 		res.json(secureUploadResult(req, result));
 	} catch (err) {
 		console.error('[uploads] upload error:', err);
@@ -522,25 +563,57 @@ router.get({
 		return res.status(501).json({ error: 'Storage inventory is not available' });
 	}
 
+	const db = req.app.locals.dbAdapter;
 	const folder = `attachments/${req.user.id}`;
 	const limitBytes = Math.max(1, Number(config.storage?.userQuotaMB || 1024)) * 1024 * 1024;
 	const pageSize = Math.max(1, Number(config.limits.storageListPageSize) || 500);
 	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || pageSize, 1), 1000);
 	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+	const appFilter = appFilterValue(req.query.app);
 	try {
-		const poolIds = await resolveStoragePoolUserIds(req.app.locals.dbAdapter, req.user.id);
+		const poolIds = await resolveStoragePoolUserIds(db, req.user.id);
 		const poolFolders = poolIds.length > 0 ? poolIds.map((id) => `attachments/${id}`) : [folder];
-		const [poolUsage, files] = await Promise.all([
+		const [poolUsage, allFiles] = await Promise.all([
 			Promise.all(poolFolders.map((poolFolder) => storage.getUsage(poolFolder))),
-			storage.listFiles(folder, { limit, offset }),
+			listAllStorageFiles(storage, folder),
 		]);
 		const usedBytes = poolUsage.reduce((sum, value) => sum + Math.max(0, Number(value) || 0), 0);
+		const fileKeys = allFiles.map((file) => (file && typeof file.id === 'string' ? file.id : null)).filter(Boolean);
+		let sources = {};
+		if (typeof db?.getAttachmentSources === 'function') {
+			try {
+				sources = (await db.getAttachmentSources(fileKeys)) || {};
+			} catch (error) {
+				console.warn('[uploads] attachment source lookup failed:', error?.code || error?.name);
+			}
+		}
+		const apps = await buildStorageApps(db, req.user.id, allFiles, sources);
+		const filteredFiles = appFilter === 'all'
+			? allFiles
+			: allFiles.filter((file) => appKeyForSourceRecord(sources[file.id]) === appFilter);
+		const pageFiles = filteredFiles.slice(offset, offset + limit);
+		const profileUserIds = [...new Set([req.user.id, ...poolIds])];
+		const usageMap = await buildStorageUsageMap(db, req.user, req.user.visibilityUser || null, pageFiles.map((file) => file.id), { profileUserIds });
+		const files = pageFiles.map((file) => {
+			const source = sources[file.id] || null;
+			const usage = usageMap[file.id] || { usage_count: 0, usages: [] };
+			return {
+				...file,
+				source_app: appKeyForSourceRecord(source),
+				source_name: source?.sourceName || null,
+				usage_count: usage.usage_count,
+				usages: usage.usages,
+			};
+		});
 		res.json({
 			limit_mb: Number(config.storage?.userQuotaMB || 1024),
 			limit_bytes: limitBytes,
 			used_bytes: Math.max(0, Number(usedBytes) || 0),
 			used_percent: Math.min(100, (Math.max(0, Number(usedBytes) || 0) / limitBytes) * 100),
-			files: Array.isArray(files) ? files : [],
+			app: appFilter,
+			apps,
+			total_files: filteredFiles.length,
+			files,
 		});
 	} catch (err) {
 		console.error('[uploads] storage inventory error:', err);
@@ -614,6 +687,13 @@ router.delete({
 			await Promise.all(uniqueFileIds.map((fileId) => storage.delete(fileId)));
 		}
 		for (const fileId of uniqueFileIds) invalidatePreview(fileId);
+		if (typeof db?.deleteAttachmentSources === 'function') {
+			try {
+				await db.deleteAttachmentSources(uniqueFileIds);
+			} catch (error) {
+				console.warn('[uploads] attachment source cleanup failed:', error?.code || error?.name);
+			}
+		}
 		res.json({ success: true, deleted_count: uniqueFileIds.length });
 	} catch (err) {
 		console.error('[uploads] delete error:', err);

@@ -428,6 +428,24 @@ class DatabaseAdapter {
 		return null;
 	}
 
+	// 複数ファイルの参照先をまとめて返す。未対応の null は個別取得への後退を表す。
+	async findAttachmentUsageBatch(storageKeys, options = {}) {
+		return null;
+	}
+
+	// ファイルを保存したアプリケーションの記録。未対応のアダプタでは記録しない。
+	async recordAttachmentSource(storageKey, source = {}) {
+		return false;
+	}
+
+	async getAttachmentSources(storageKeys) {
+		return {};
+	}
+
+	async deleteAttachmentSources(storageKeys) {
+		return 0;
+	}
+
 		
 		async getPostsByIds(postIds) {
 			throw new Error('getPostsByIds() must be implemented');

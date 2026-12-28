@@ -319,6 +319,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.rewardBadgeNotificationEpoch = new Date();
 		this.rewardTenureNotifications = new Map();
 		this.attachmentCleanup = new MemoryAttachmentCleanup(this);
+		this.attachmentSources = new Map(); // storageKey -> { userId, kind, sourceId, sourceName, ... }
 		this.users = new Map(); // id -> user
 		this.retiredUserIds = new Set();
 		this.postAgeEstimates = new Map(); // postId -> { post_id, user_id, band, created_at }
@@ -600,6 +601,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (!included.has('polls')) preserved.polls = this.polls;
 		if (!included.has('poll_votes')) preserved.poll_votes = this.pollVotes;
 		if (!included.has('authorized_apps')) preserved.authorized_apps = this.authorizedApps;
+		const preservedAttachmentSources = this.attachmentSources;
 		if (!included.has('post_feedback')) preserved.post_feedback = this.postFeedbackByUser;
 		if (!included.has('retired_user_ids')) preserved.retired_user_ids = this.retiredUserIds;
 		if (!included.has('post_age_estimates')) preserved.post_age_estimates = this.postAgeEstimates;
@@ -613,6 +615,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (preserved.polls) this.polls = preserved.polls;
 		if (preserved.poll_votes) this.pollVotes = preserved.poll_votes;
 		if (preserved.authorized_apps) this.authorizedApps = preserved.authorized_apps;
+		this.attachmentSources = preservedAttachmentSources || new Map();
 		if (preserved.post_feedback) this.postFeedbackByUser = preserved.post_feedback;
 		if (preserved.retired_user_ids) this.retiredUserIds = preserved.retired_user_ids;
 		if (preserved.post_age_estimates) this.postAgeEstimates = preserved.post_age_estimates;
@@ -7851,6 +7854,158 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (groups.length >= 10) break;
 		}
 		return { posts, groupDms, groups };
+	}
+
+	async recordAttachmentSource(storageKey, source = {}) {
+		const key = String(storageKey || '');
+		const userId = Number(source.userId);
+		if (!key || !Number.isSafeInteger(userId) || userId <= 0) return false;
+		const kind = ['nyaitter', 'bot', 'app'].includes(source.kind) ? source.kind : 'nyaitter';
+		const previous = this.attachmentSources.get(key);
+		const now = new Date().toISOString();
+		this.attachmentSources.set(key, {
+			storageKey: key,
+			userId,
+			kind,
+			sourceId: kind === 'nyaitter' || source.sourceId == null ? null : String(source.sourceId).slice(0, 200),
+			sourceName: source.sourceName == null ? null : String(source.sourceName).slice(0, 200),
+			createdAt: previous?.createdAt || now,
+			updatedAt: now,
+		});
+		return true;
+	}
+
+	async getAttachmentSources(storageKeys) {
+		const result = {};
+		for (const key of Array.isArray(storageKeys) ? storageKeys : []) {
+			const record = this.attachmentSources.get(key);
+			if (!record) continue;
+			result[key] = { kind: record.kind, sourceId: record.sourceId, sourceName: record.sourceName };
+		}
+		return result;
+	}
+
+	async deleteAttachmentSources(storageKeys) {
+		let removed = 0;
+		for (const key of Array.isArray(storageKeys) ? storageKeys : []) {
+			if (this.attachmentSources.delete(key)) removed += 1;
+		}
+		return removed;
+	}
+
+	async findAttachmentUsageBatch(storageKeys, { profileUserIds = [] } = {}) {
+		const keys = [...new Set((Array.isArray(storageKeys) ? storageKeys : [])
+			.filter((key) => typeof key === 'string' && key))].slice(0, 1000);
+		const result = {};
+		if (keys.length === 0) return result;
+		for (const key of keys) {
+			result[key] = { posts: [], groupDms: [], groupDmIcons: [], groups: [], profiles: [], spaces: [], hubEmojiSets: [] };
+		}
+		const keySet = new Set(keys);
+		const pushEntry = (key, field, value, dedupeId = null, cap = 10) => {
+			const bucket = result[key]?.[field];
+			if (!bucket || bucket.length >= cap) return;
+			if (dedupeId != null && bucket.some((entry) => String(entry.id) === String(dedupeId))) return;
+			bucket.push(value);
+		};
+		const attachmentKeysOf = (attachments) => {
+			if (!Array.isArray(attachments)) return [];
+			const out = [];
+			for (const attachment of attachments) {
+				if (!attachment) continue;
+				if (typeof attachment.key === 'string') out.push(attachment.key);
+				if (typeof attachment.id === 'string') out.push(attachment.id);
+			}
+			return out;
+		};
+
+		for (const post of this.posts.values()) {
+			for (const key of new Set(attachmentKeysOf(post?.attachments))) {
+				if (keySet.has(key)) pushEntry(key, 'posts', post, post.id);
+			}
+		}
+
+		const dmReference = (dm, hits) => {
+			const messages = Array.isArray(dm?.post) ? dm.post : [];
+			const matched = hits || messages.filter((message) => Array.isArray(message?.attachments)
+				&& message.attachments.some((attachment) => attachment
+					&& (keySet.has(attachment.key) || keySet.has(attachment.id))));
+			return {
+				id: dm.id,
+				member: (dm.member || []).map(Number),
+				accepted: Array.isArray(dm.accepted)
+					? dm.accepted.map(Number)
+					: (Array.isArray(dm.unread?._accepted)
+						? dm.unread._accepted.map(Number)
+						: (dm.member || []).map(Number)),
+				authorIds: [...new Set((hits || matched)
+					.filter((message) => !message.deleted && !message.deleted_at && message.userid != null)
+					.map((message) => Number(message.userid)))],
+			};
+		};
+		for (const dm of this.groupDms.values()) {
+			const messages = Array.isArray(dm?.post) ? dm.post : [];
+			const keysByDm = new Set();
+			const matchedMessages = [];
+			for (const message of messages) {
+				const matchedKeys = attachmentKeysOf(message?.attachments).filter((key) => keySet.has(key));
+				if (matchedKeys.length === 0) continue;
+				matchedMessages.push(message);
+				for (const key of matchedKeys) keysByDm.add(key);
+			}
+			if (keysByDm.size > 0) {
+				const dmRef = dmReference(dm, matchedMessages);
+				for (const key of keysByDm) pushEntry(key, 'groupDms', dmRef, dmRef.id);
+			}
+			const icon = dm.icon_data ?? dm.iconData ?? null;
+			if (icon && keySet.has(icon)) pushEntry(icon, 'groupDmIcons', dmReference(dm), dm.id);
+		}
+
+		for (const group of this.groups.values()) {
+			const info = {
+				id: group.id,
+				ownerId: group.ownerId,
+				name: group.name || '',
+				visibility: group.visibility,
+				deletedAt: group.deletedAt ?? group.deleted_at ?? null,
+			};
+			for (const key of new Set([group.iconData ?? group.icon_data, group.headerImage ?? group.header_image])) {
+				if (key && keySet.has(key)) pushEntry(key, 'groups', info, group.id);
+			}
+		}
+
+		const profileIds = new Set((Array.isArray(profileUserIds) ? profileUserIds : [])
+			.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0));
+		if (profileIds.size > 0) {
+			for (const user of this.users.values()) {
+				if (!profileIds.has(Number(user.id))) continue;
+				for (const [kind, key] of [['avatar', user.icon_data ?? user.iconData], ['header', user.header_image ?? user.headerImage]]) {
+					if (key && keySet.has(key)) pushEntry(key, 'profiles', { id: Number(user.id), name: user.name || '', kind }, user.id);
+				}
+			}
+		}
+
+		for (const space of this.spaces.values()) {
+			const info = {
+				id: space.id,
+				ownerId: space.ownerId ?? space.owner_id,
+				name: space.name || '',
+				visibility: space.visibility,
+			};
+			for (const key of new Set([space.iconData ?? space.icon_data, space.headerImage ?? space.header_image])) {
+				if (key && keySet.has(key)) pushEntry(key, 'spaces', info, space.id);
+			}
+		}
+
+		for (const set of this.hubEmojiSets || []) {
+			const emojis = Array.isArray(set?.emojis) ? set.emojis : (Array.isArray(set?.data?.emojis) ? set.data.emojis : []);
+			for (const emoji of emojis) {
+				const key = typeof emoji?.key === 'string' ? emoji.key : null;
+				if (key && keySet.has(key)) pushEntry(key, 'hubEmojiSets', { id: set.id, ownerId: set.ownerId ?? set.owner_id }, set.id);
+			}
+		}
+
+		return result;
 	}
 
 	async deleteAccount(userId) {
