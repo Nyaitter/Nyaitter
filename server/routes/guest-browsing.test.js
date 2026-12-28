@@ -116,9 +116,9 @@ async function verifySharePreviewAccess(link, api, prefix, userId) {
   assert.equal(storedProfile.tags['og:image'], avatarUrl);
   for (const url of [mediaUrl, clipUrl, `${api}${prefix}/api/users/${userId}/icon`]) {
     const response = await fetch(url);
-    assert.equal(response.status, 401, url);
-    assert.deepEqual(await response.json(), { error: 'Login required', code: 'GUEST_BROWSING_DISABLED' });
-    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal(response.status, 200, url);
+    assert.doesNotMatch(url.endsWith('/icon') ? '' : response.headers.get('cache-control') || '', /public/);
+    await response.arrayBuffer();
   }
   for (const path of [
     `/preview-media/users/${userId}/icon`,
@@ -243,23 +243,31 @@ async function run(t, enabled, apiPrefix) {
     let ready=false;for(let i=0;i<80;i++){if(child.exitCode!==null || child.signalCode!==null)break;try{ready=(await req(p+'/health')).status===200;if(ready)break;}catch{} await sleep(50);}
     assert.ok(ready,'boot');
     const providers=await req(p+'/auth/providers'),settings=await providers.json();
-    assert.equal(providers.status,200);assert.equal(settings.guestBrowsingAllowed,!enabled);assert.equal(settings.stageGuestAllowed,true);assert.equal(settings.inviteRequired,false);
+    assert.equal(providers.status,200);assert.equal(settings.guestBrowsingAllowed,!enabled);assert.equal(settings.stageGuestAllowed,true);assert.equal(settings.postProfileGuestAllowed,true);assert.equal(settings.inviteRequired,false);
     assert.equal(providers.headers.get('cache-control'),'no-store');
     const login=await req(p+'/auth/dev-login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'TestUser'})});
     assert.equal(login.status,200,JSON.stringify(await login.clone().json()));const user=(await login.json()).user;
     const cookie=login.headers.getSetCookie().find(s=>s.startsWith('nyaitter_session=')).split(';',1)[0];
     const token=decodeURIComponent(cookie.slice(cookie.indexOf('=')+1));
     const getEmbed='/oembed?url='+encodeURIComponent('https://client.example.test/posts/123');
-    const paths=[p+'/posts/123',p+'/api/posts/123',p+'/posts/page?mode=search&order=oldest',p+'/posts?tab=all',p+'/users/'+user.id,p+'/ranking/followers',p+'/uploads/file?file_id=fixture',p+'/uploads/preview?file_id=fixture',p+'/uploads/download?file_id=fixture',getEmbed,'/api'+getEmbed];
-    for(const endpoint of paths){
+    const publicPaths=[p+'/posts/123',p+'/api/posts/123',p+'/users/'+user.id,p+'/uploads/file?file_id=fixture',p+'/uploads/preview?file_id=fixture',p+'/uploads/download?file_id=fixture',getEmbed,'/api'+getEmbed];
+    for(const endpoint of publicPaths){
       const response=await req(endpoint);
-      if(enabled){
+      assert.notEqual(response.status,401,endpoint);
+      if(endpoint===p+'/posts/123') assert.ok((await response.text()).includes(seed));
+    }
+    if(enabled){
+      const restrictedPaths=[
+        p+'/posts',p+'/posts?tab=all',p+'/posts/page?mode=search&order=oldest',p+'/posts/page?mode=timeline',
+        p+'/posts/search?q='+seed,p+'/posts/recommended',p+'/posts/trending',p+'/posts/ids',
+        p+'/users/search?q=TestUser',p+'/users/recommended',p+'/users/me/mutes',p+'/users/logs',
+        p+'/ranking/followers',p+'/groups',p+'/lists?owner_id='+user.id,p+'/url-cards',
+      ];
+      for(const endpoint of restrictedPaths){
+        const response=await req(endpoint);
         assert.equal(response.status,401,endpoint);
         assert.deepEqual(await response.json(),{error:'Login required',code:'GUEST_BROWSING_DISABLED'});
         assert.equal(response.headers.get('cache-control'),'private, no-store');
-      } else {
-        assert.notEqual(response.status,401,endpoint);
-        if(endpoint===p+'/posts/123') assert.ok((await response.text()).includes(seed));
       }
     }
     for(const headers of [{cookie},{authorization:'Bearer '+token}]){
@@ -317,7 +325,9 @@ async function run(t, enabled, apiPrefix) {
       assert.equal(discovery.origin, link);
       assert.equal(discovery.pathname, '/api/oembed');
       assert.equal(discovery.searchParams.get('url'), link + '/users/public-profile');
-      assert.equal((await fetch(discovery)).status, 401);
+      const guestProfileEmbed = await fetch(discovery);
+      assert.equal(guestProfileEmbed.status, 200);
+      assert.match((await guestProfileEmbed.json()).html, /Public profile fixture/);
       const profileEmbed = await fetch(discovery, { headers: { cookie } });
       assert.equal(profileEmbed.status, 200);
       assert.match((await profileEmbed.json()).html, /Public profile fixture/);
@@ -327,14 +337,75 @@ async function run(t, enabled, apiPrefix) {
       assert.equal(listResponse.status, 200);
       assert.equal((await listResponse.json()).name, listName);
       const apiResponse = await req(p + '/posts/123', { headers: { 'user-agent': 'Discordbot/2.0' } });
-      assert.equal(apiResponse.status, 401);
-      assert.equal((await apiResponse.json()).code, 'GUEST_BROWSING_DISABLED');
+      assert.equal(apiResponse.status, 200);
+      assert.equal((await apiResponse.json()).post.content, seed);
       const shareApiResponse = await fetch(link + p + '/api/posts/123', {
         headers: { 'user-agent': 'Discordbot/2.0' },
         redirect: 'manual',
       });
-      assert.equal(shareApiResponse.status, 401);
-      assert.equal((await shareApiResponse.json()).code, 'GUEST_BROWSING_DISABLED');
+      assert.equal(shareApiResponse.status, 200);
+      assert.equal((await shareApiResponse.json()).post.content, seed);
+      // 閲覧制限中もポスト詳細・プロフィールの公開読み取りはゲストに開く。
+      const detailPaths = [
+        [`${p}/posts/123`, (json) => assert.equal(json.post.content, seed)],
+        [`${p}/api/posts/123`, (json) => assert.equal(json.post.content, seed)],
+        [`${p}/posts/123/thread`, (json) => assert.equal(json.post.content, seed)],
+        [`${p}/posts/123/replies`, (json) => assert.ok(Array.isArray(json.replies))],
+        [`${p}/posts/123/related`, (json) => assert.ok(Array.isArray(json.posts))],
+        [`${p}/posts/123/activity`, (json) => assert.equal(json.success, true)],
+        [`${p}/posts/123/quotes`, (json) => assert.ok(Array.isArray(json.quotes))],
+        [`${p}/posts/123/reposts`, (json) => assert.ok(Array.isArray(json.reposts))],
+        [`${p}/users/${user.id}`, (json) => assert.equal(json.user.handle_id, 'public-profile')],
+        [`${p}/users/public-profile`, (json) => assert.equal(json.user.id, user.id)],
+        [`${p}/users/@public-profile`, (json) => assert.equal(json.user.id, user.id)],
+        [`${p}/users?ids=${user.id}`, (json) => {
+          assert.equal(json.users.length, 1);
+          assert.equal(json.users[0].email, undefined);
+          assert.equal(json.users[0].settings, undefined);
+        }],
+        [`${p}/users/${user.id}/posts`, (json) => assert.ok(json.posts.some((post) => String(post.id) === '123'))],
+        [`${p}/users/${user.id}/pin`, (json) => assert.ok('pin_id' in json)],
+        [`${p}/users/${user.id}/counts`, (json) => assert.ok('follower_count' in json)],
+        [`${p}/users/${user.id}/media`, (json) => assert.ok(Array.isArray(json.media_items))],
+        [`${p}/users/${user.id}/groups`, (json) => assert.ok(Array.isArray(json.groups))],
+        [`${p}/users/${user.id}/is-lock`, (json) => assert.equal(json.lock, false)],
+        [`${p}/users/${user.id}/icon`, () => {}],
+        [`${p}/posts/page?mode=profile&user_id=${user.id}`, (json) => assert.ok(json.posts.some((post) => String(post.id) === '123'))],
+      ];
+      for (const [endpoint, check] of detailPaths) {
+        const response = await req(endpoint);
+        assert.equal(response.status, 200, endpoint);
+        if (endpoint.endsWith('/icon')) continue;
+        check(await response.json());
+      }
+      // 鍵垢・非公開の投稿はゲストに返さない。
+      const likesList = await req(`${p}/posts/123/likes`);
+      assert.equal(likesList.status, 403);
+      for (const endpoint of [`${p}/posts/124`, `${p}/posts/124/thread`, `${p}/posts/124/replies`]) {
+        const response = await req(endpoint);
+        assert.notEqual(response.status, 200, endpoint);
+        assert.doesNotMatch(await response.text(), /Hidden post fixture/);
+      }
+      const lockedProfile = await req(`${p}/users/locked-profile`);
+      assert.equal(lockedProfile.status, 200);
+      assert.equal((await lockedProfile.json()).user.visibility.posts, 'followers_only');
+      for (const endpoint of [
+        `${p}/posts/page?mode=profile&user_id=2`,
+        `${p}/users/locked-profile/posts`,
+      ]) {
+        const response = await req(endpoint);
+        assert.equal(response.status, 200, endpoint);
+        assert.doesNotMatch(await response.text(), /Hidden post fixture/);
+      }
+      // 一覧・検索・ランキングなどの制限は残す。
+      for (const endpoint of [
+        `${p}/posts/page?mode=timeline`, `${p}/posts/search?q=fixture`, `${p}/users/search?q=TestUser`,
+        `${p}/users/${user.id}/status`,
+      ]) {
+        const response = await req(endpoint);
+        assert.equal(response.status, 401, endpoint);
+        assert.equal((await response.json()).code, 'GUEST_BROWSING_DISABLED');
+      }
       // Stage の一覧とゲストセッションは閲覧制限中も使える。
       const stages=await req(p+'/calls/stages');
       assert.equal(stages.status,200);
@@ -342,7 +413,7 @@ async function run(t, enabled, apiPrefix) {
       const stage=await req(p+'/calls/stages/abc/guest-session',{method:'POST'});
       assert.notEqual(stage.status,401);
       assert.notEqual((await stage.json()).code,'GUEST_BROWSING_DISABLED');
-      assert.equal((await req(p+'/posts/123',{method:'HEAD'})).status,401);
+      assert.equal((await req(p+'/posts/123',{method:'HEAD'})).status,200);
     }
 
   } catch (err) {

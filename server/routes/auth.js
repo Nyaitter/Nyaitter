@@ -431,6 +431,8 @@ router.get({
     guestBrowsingAllowed: !config.server.guestBrowsingDisabled,
     // 閲覧制限中も Stage だけはゲストが使える。
     stageGuestAllowed: true,
+    // 閲覧制限中もポスト詳細・プロフィール・埋め込みはゲストが読める。
+    postProfileGuestAllowed: true,
   });
 });
 

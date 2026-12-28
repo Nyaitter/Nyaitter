@@ -74,7 +74,8 @@ test('guest gate, private/locked lists, blocks in both directions; never fetch c
 	const saved = config.server.guestBrowsingDisabled;
 	try {
 		config.server.guestBrowsingDisabled = true;
-		assert.equal((await read('following',{q:'猫'},null)).status,401);
+		// プロフィールの公開フォロー一覧は閲覧制限中もゲストが読める。
+		assert.equal((await read('following',{q:'猫'},null)).status,200);
 		assert.equal((await read('following',{q:'猫'})).status,200);
 	} finally { config.server.guestBrowsingDisabled = saved; }
 	const spy = t.mock.method(db,'_getFollowPage');
