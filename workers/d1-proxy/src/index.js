@@ -2,6 +2,7 @@ import collectionQueries from '../../../server/adapters/database/collectionQueri
 import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.js';
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
+import userGroupSearchQuery from '../../../server/utils/userGroupSearchQuery.js';
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
 import nyaitterId from '../../../server/utils/nyaitterId.js';
@@ -20,6 +21,7 @@ import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
 const { buildPostSearchSql, matchesPostSearch } = postSearchQuery;
+const { parseUserSearchQuery, resolveGroupSearchQuery, buildUserSearchSql, buildGroupSearchSql, groupSortOrder } = userGroupSearchQuery;
 const {
 	TABLE_SPECS,
 	INSERT_ORDER,
@@ -2701,66 +2703,99 @@ export default {
 			}
 
 			if (method === 'GET' && pathname === '/users/search') {
-				const q = url.searchParams.get('q') || '';
-				const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
-				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
-				const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
-				const excludeSearchExcluded = url.searchParams.get('excludeSearchExcluded') === 'true';
-				const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = \'\')' : '';
-				const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
-				const digits = q.replace(/^#/, '').replace(/\D/g, '');
-				const fetchLimit = limit + 1;
-				const displayHandle = `CASE WHEN auth_provider = 'nyaitter' AND instr(external_id, ':') > 0
-					AND COALESCE(handle, '') IN ('', '#0000') THEN printf('#%04d', id)
-					ELSE COALESCE(handle, '') END`;
-
-				let query;
-				let bindings;
-				if (decodedCursor) {
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
-						 FROM users
-						 WHERE id > ?${searchExcludedCondition} AND (
-						    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
-						    OR LOWER(${displayHandle}) LIKE ? ESCAPE '\\'
-						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
-						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
-						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
-						 )
-						 ORDER BY id ASC LIMIT ?`;
-					bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
-				} else {
-					const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
-					query = `SELECT id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples
-						 FROM users
-						 WHERE (LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
-						    OR LOWER(${displayHandle}) LIKE ? ESCAPE '\\'
-						    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
-						    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
-						    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\')${searchExcludedCondition}
-						 ORDER BY id ASC LIMIT ? OFFSET ?`;
-					bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
+				try {
+					const q = url.searchParams.get('q') || '';
+					const limit = Math.min(Number(url.searchParams.get('limit') || 20), 100);
+					const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
+					const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
+					const excludeSearchExcluded = url.searchParams.get('excludeSearchExcluded') === 'true';
+					const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = \'\')' : '';
+					const displayHandle = `CASE WHEN auth_provider = 'nyaitter' AND instr(external_id, ':') > 0
+						AND COALESCE(handle, '') IN ('', '#0000') THEN printf('#%04d', id)
+						ELSE COALESCE(handle, '') END`;
+					const columns = 'id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples';
+					const parsed = parseUserSearchQuery(q);
+					let rows;
+					if (!parsed.advanced) {
+						const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+						const digits = q.replace(/^#/, '').replace(/\D/g, '');
+						const fetchLimit = limit + 1;
+						let query;
+						let bindings;
+						if (decodedCursor) {
+							query = `SELECT ${columns}
+							 FROM users
+							 WHERE id > ?${searchExcludedCondition} AND (
+							    LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+							    OR LOWER(${displayHandle}) LIKE ? ESCAPE '\\'
+							    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
+							    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
+							    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\'
+							 )
+							 ORDER BY id ASC LIMIT ?`;
+							bindings = [decodedCursor.id, queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit];
+						} else {
+							const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
+							query = `SELECT ${columns}
+							 FROM users
+							 WHERE (LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\'
+							    OR LOWER(${displayHandle}) LIKE ? ESCAPE '\\'
+							    OR LOWER(COALESCE(handle_id, '')) LIKE ? ESCAPE '\\'
+							    OR LOWER(COALESCE(bio, '')) LIKE ? ESCAPE '\\'
+							    OR CAST(id AS TEXT) LIKE ? ESCAPE '\\')${searchExcludedCondition}
+							 ORDER BY id ASC LIMIT ? OFFSET ?`;
+							bindings = [queryPattern, queryPattern, queryPattern, queryPattern, digits ? `%${digits}%` : queryPattern, fetchLimit, offset];
+						}
+						const { results } = await db.prepare(query).bind(...bindings).all();
+						rows = results || [];
+					} else {
+						const values = [];
+						const clauses = buildUserSearchSql(parsed, { dialect: 'sqlite', values, handleExpression: displayHandle });
+						if (excludeSearchExcluded) clauses.push('(shadow IS NULL OR shadow = 0)', "(freeze IS NULL OR freeze = '')");
+						let orderBy = 'id ASC';
+						if (parsed.sort === 'newest' || parsed.sort === 'oldest') {
+							const direction = parsed.sort === 'newest' ? 'DESC' : 'ASC';
+							const comparison = parsed.sort === 'newest' ? '<' : '>';
+							const dateExpr = "julianday(COALESCE(created_at, '1970-01-01T00:00:00.000Z'))";
+							if (decodedCursor) {
+								const cursorDate = decodedCursor.createdAt || new Date(0).toISOString();
+								values.push(cursorDate, cursorDate, decodedCursor.id);
+								clauses.push(`(${dateExpr} ${comparison} julianday(?) OR (${dateExpr} = julianday(?) AND id ${comparison} ?))`);
+							}
+							orderBy = `${dateExpr} ${direction}, id ${direction}`;
+						} else if (decodedCursor) {
+							values.push(decodedCursor.id);
+							clauses.push('id > ?');
+						}
+						values.push(limit + 1);
+						let limitSql = 'LIMIT ?';
+						if (!decodedCursor) {
+							const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
+							if (offset > 0) {
+								values.push(offset);
+								limitSql += ' OFFSET ?';
+							}
+						}
+						const where = clauses.length > 0 ? clauses.map((clause) => `(${clause})`).join(' AND ') : '1';
+						const { results } = await db.prepare(`SELECT ${columns} FROM users WHERE ${where} ORDER BY ${orderBy} ${limitSql}`).bind(...values).all();
+						rows = results || [];
+					}
+					const hasMore = rows.length > limit;
+					const slice = rows.slice(0, limit);
+					const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
+					const nextCursor = hasMore && lastRow
+						? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at || new Date(0).toISOString() })
+						: null;
+					const users = slice.map(normalizeUserRow);
+					if (withNextCursor) {
+						return json({ users, has_more: hasMore, next_cursor: nextCursor });
+					}
+					return json(users);
+				} catch (error) {
+					if (error.statusCode === 400) return badRequest(error.message);
+					throw error;
 				}
-
-				const { results } = await db.prepare(query).bind(...bindings).all();
-				const rows = results || [];
-				const hasMore = rows.length > limit;
-				const slice = rows.slice(0, limit);
-				const lastRow = slice.length > 0 ? slice[slice.length - 1] : null;
-				const nextCursor = hasMore && lastRow
-					? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at || new Date(0).toISOString() })
-					: null;
-				const users = slice.map(normalizeUserRow);
-
-				if (withNextCursor) {
-					return json({
-						users,
-						has_more: hasMore,
-						next_cursor: nextCursor,
-					});
-				}
-				return json(users);
 			}
-
 			if (method === 'POST' && pathname === '/users/batch') {
 				const body = await request.json();
 				const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isSafeInteger) : [];
@@ -3873,22 +3908,42 @@ export default {
 			}
 
 			if (method === 'GET' && pathname === '/groups') {
-				const rawVisibility = String(url.searchParams.get('visibility') || 'open,open_invite');
-				const visibility = rawVisibility.split(',').map((value) => value.trim()).filter(Boolean);
-				if (visibility.length === 0) return json([]);
-				const query = String(url.searchParams.get('query') || '').trim().toLowerCase();
-				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 20), 100));
-				const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
-				const placeholders = visibility.map(() => '?').join(', ');
-				const parameters = [...visibility];
-				let sql = `SELECT g.*, (SELECT COUNT(*) FROM group_memberships gm WHERE gm.group_id = g.id AND gm.status = 'active') AS member_count FROM groups g WHERE g.deleted_at IS NULL AND g.visibility IN (${placeholders})`;
-				if (query) { sql += ' AND (LOWER(g.name) LIKE ? OR LOWER(g.description) LIKE ?)'; parameters.push(`%${query}%`, `%${query}%`); }
-				sql += ' ORDER BY g.created_at DESC, g.id DESC LIMIT ? OFFSET ?';
-				parameters.push(limit, offset);
-				const { results } = await db.prepare(sql).bind(...parameters).all();
-				return json((results || []).map(normalizeGroupRow));
+				try {
+					const rawVisibility = String(url.searchParams.get('visibility') || 'open,open_invite');
+					const visibility = rawVisibility.split(',').map((value) => value.trim()).filter(Boolean);
+					if (visibility.length === 0) return json([]);
+					const query = String(url.searchParams.get('query') || '').trim();
+					const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 20), 100));
+					const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+					const resolver = {
+						getUserById: async (id) => db.prepare('SELECT id FROM users WHERE id = ? LIMIT 1').bind(id).first(),
+						getUserByScid: async (scid) => db.prepare('SELECT id FROM users WHERE LOWER(scid) = LOWER(?) LIMIT 1').bind(scid).first(),
+						getUserByHandleId: async (handleId) => db.prepare('SELECT id FROM users WHERE LOWER(handle_id) = LOWER(?) LIMIT 1').bind(handleId).first(),
+					};
+					const parsed = await resolveGroupSearchQuery(resolver, query);
+					const placeholders = visibility.map(() => '?').join(', ');
+					const parameters = [...visibility];
+					let sql = `SELECT g.*, (SELECT COUNT(*) FROM group_memberships gm WHERE gm.group_id = g.id AND gm.status = 'active') AS member_count FROM groups g WHERE g.deleted_at IS NULL AND g.visibility IN (${placeholders})`;
+					if (!parsed.advanced) {
+						const normalizedQuery = query.toLowerCase();
+						if (normalizedQuery) {
+							sql += ' AND (LOWER(g.name) LIKE ? OR LOWER(g.description) LIKE ?)';
+							parameters.push(`%${normalizedQuery}%`, `%${normalizedQuery}%`);
+						}
+					} else {
+						const clauses = buildGroupSearchSql(parsed, { dialect: 'sqlite', values: parameters });
+						for (const clause of clauses) sql += ` AND (${clause})`;
+					}
+					const orderBy = parsed.advanced ? groupSortOrder(parsed.sort, 'sqlite') : 'g.created_at DESC, g.id DESC';
+					sql += ` ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
+					parameters.push(limit, offset);
+					const { results } = await db.prepare(sql).bind(...parameters).all();
+					return json((results || []).map(normalizeGroupRow));
+				} catch (error) {
+					if (error.statusCode === 400) return badRequest(error.message);
+					throw error;
+				}
 			}
-
 			if (method === 'POST' && pathname === '/groups') {
 				const body = await request.json();
 				const id = String(body.id || '').trim();

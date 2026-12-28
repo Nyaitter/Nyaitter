@@ -11,6 +11,7 @@ const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { normalizeNotificationActors } = require('../../../../utils/notification');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
+const { parseUserSearchQuery, buildUserSearchSql } = require('../../../../utils/userGroupSearchQuery');
 const { parseJsonSafe, toIsoString } = require('./rowUtils');
 const { normalizeUserRow } = require('./userRows');
 
@@ -459,37 +460,81 @@ const methods = {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
 		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
 		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
-		const digits = q.replace(/^#/, '').replace(/\D/g, '');
-		const pattern = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+		const parsed = parseUserSearchQuery(q);
+		let sql;
+		let values;
 
-		let sql = `SELECT * FROM users WHERE (name ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
-		const values = [pattern];
+		if (!parsed.advanced) {
+			const digits = q.replace(/^#/, '').replace(/\D/g, '');
+			const pattern = `%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+			sql = `SELECT * FROM users WHERE (name ILIKE $1 OR handle ILIKE $1 OR handle_id ILIKE $1 OR bio ILIKE $1`;
+			values = [pattern];
 
-		if (digits) {
-			values.push(`%${digits}%`);
-			sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
-		}
-		sql += `)`;
-		if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false) AND (COALESCE("freeze", '') = '')`;
-
-		if (targetId != null) {
-			values.push(targetId);
-			sql += ` AND id > $${values.length}`;
-		}
-
-		values.push(safeLimit + 1);
-		const limitIdx = values.length;
-
-		let offsetSql = '';
-		if (targetId == null) {
-			const safeOffset = Math.max(Number(offset) || 0, 0);
-			if (safeOffset > 0) {
-				values.push(safeOffset);
-				offsetSql = ` OFFSET $${values.length}`;
+			if (digits) {
+				values.push(`%${digits}%`);
+				sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
 			}
-		}
+			sql += `)`;
+			if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false) AND (COALESCE("freeze", '') = '')`;
 
-		sql += ` ORDER BY id ASC LIMIT $${limitIdx}${offsetSql}`;
+			if (targetId != null) {
+				values.push(targetId);
+				sql += ` AND id > $${values.length}`;
+			}
+
+			values.push(safeLimit + 1);
+			const limitIdx = values.length;
+
+			let offsetSql = '';
+			if (targetId == null) {
+				const safeOffset = Math.max(Number(offset) || 0, 0);
+				if (safeOffset > 0) {
+					values.push(safeOffset);
+					offsetSql = ` OFFSET $${values.length}`;
+				}
+			}
+
+			sql += ` ORDER BY id ASC LIMIT $${limitIdx}${offsetSql}`;
+		} else {
+			values = [];
+			const clauses = buildUserSearchSql(parsed, { dialect: 'postgres', values });
+			if (excludeSearchExcluded) {
+				clauses.push('(shadow IS NULL OR shadow = false)');
+				clauses.push(`(COALESCE("freeze", '') = '')`);
+			}
+			let orderBy = 'id ASC';
+			if (parsed.sort === 'newest' || parsed.sort === 'oldest') {
+				const direction = parsed.sort === 'newest' ? 'DESC' : 'ASC';
+				const comparison = parsed.sort === 'newest' ? '<' : '>';
+				const dateExpr = `COALESCE(created_at, TIMESTAMPTZ '1970-01-01T00:00:00.000Z')`;
+				if (targetId != null) {
+					values.push(decodedCursor?.createdAt || new Date(0).toISOString());
+					const dateIdx = values.length;
+					values.push(targetId);
+					const idIdx = values.length;
+					clauses.push(`(${dateExpr} ${comparison} CAST($${dateIdx} AS TIMESTAMPTZ) OR (${dateExpr} = CAST($${dateIdx} AS TIMESTAMPTZ) AND id ${comparison} $${idIdx}))`);
+				}
+				orderBy = `${dateExpr} ${direction}, id ${direction}`;
+			} else if (targetId != null) {
+				values.push(targetId);
+				clauses.push(`id > $${values.length}`);
+			}
+
+			values.push(safeLimit + 1);
+			const limitIdx = values.length;
+
+			let offsetSql = '';
+			if (targetId == null) {
+				const safeOffset = Math.max(Number(offset) || 0, 0);
+				if (safeOffset > 0) {
+					values.push(safeOffset);
+					offsetSql = ` OFFSET $${values.length}`;
+				}
+			}
+
+			const where = clauses.length > 0 ? clauses.map((clause) => `(${clause})`).join(' AND ') : 'TRUE';
+			sql = `SELECT * FROM users WHERE ${where} ORDER BY ${orderBy} LIMIT $${limitIdx}${offsetSql}`;
+		}
 
 		const { rows } = await this.pool.query(sql, values);
 		const users = rows.map(normalizeUserRow);

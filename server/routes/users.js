@@ -709,6 +709,7 @@ router.get({
 		});
 	} catch (err) {
 		console.error('[users] search error:', err);
+		if (err.statusCode === 400) return res.status(400).json({ error: err.message });
 		res.status(500).json({ error: 'ユーザー検索に失敗しました' });
 	}
 });

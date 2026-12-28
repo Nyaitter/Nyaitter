@@ -1,6 +1,7 @@
 'use strict';
 
 const { buildPostSearchSql } = require('../../../../utils/postSearchQuery');
+const { resolveGroupSearchQuery, buildGroupSearchSql, groupSortOrder } = require('../../../../utils/userGroupSearchQuery');
 const { trackRemoval } = require('../AttachmentCleanup');
 const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
@@ -234,21 +235,27 @@ const methods = {
 			.map((item) => String(item || '').trim())
 			.filter(Boolean);
 		if (visibilities.length === 0) return [];
+		const parsed = await resolveGroupSearchQuery(this, query);
 		const values = [visibilities];
 		const clauses = ['g.deleted_at IS NULL', 'g.visibility = ANY($1::text[])'];
 		const normalizedQuery = String(query || '').trim().toLowerCase();
-		if (normalizedQuery) {
-			values.push(`%${escapeLikePattern(normalizedQuery)}%`);
-			clauses.push(`(LOWER(g.name) LIKE $${values.length} OR LOWER(g.description) LIKE $${values.length})`);
+		if (!parsed.advanced) {
+			if (normalizedQuery) {
+				values.push(`%${escapeLikePattern(normalizedQuery)}%`);
+				clauses.push(`(LOWER(g.name) LIKE $${values.length} OR LOWER(g.description) LIKE $${values.length})`);
+			}
+		} else {
+			clauses.push(...buildGroupSearchSql(parsed, { dialect: 'postgres', values }));
 		}
+		const orderBy = parsed.advanced ? groupSortOrder(parsed.sort) : 'g.created_at DESC, g.id DESC';
 		values.push(safeLimit, safeOffset);
 		const { rows } = await this.pool.query(
 			`SELECT g.*, (
 				SELECT COUNT(*)::int FROM group_memberships gm
 				WHERE gm.group_id = g.id AND gm.status = 'active'
 			) AS member_count
-			FROM groups g WHERE ${clauses.join(' AND ')}
-			ORDER BY g.created_at DESC, g.id DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
+			FROM groups g WHERE ${clauses.map((clause) => `(${clause})`).join(' AND ')}
+			ORDER BY ${orderBy} LIMIT $${values.length - 1} OFFSET $${values.length}`,
 			values,
 		);
 		return rows.map(normalizeGroupRow);

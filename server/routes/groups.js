@@ -442,6 +442,7 @@ router.get({
       offset,
     });
   } catch (error) {
+    if (error.statusCode === 400) return res.status(400).json({ error: error.message });
     console.error('[groups] list error:', error);
     res.status(500).json({ error: 'グループ一覧の取得に失敗しました。' });
   }

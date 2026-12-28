@@ -32,6 +32,7 @@ const RoaringBitmap = require('../../utils/roaringBitmap');
 const RECENT_VIEWS_MAX = 1000;
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
+const { parseUserSearchQuery, resolveGroupSearchQuery, matchesUserSearch, matchesGroupSearch } = require('../../utils/userGroupSearchQuery');
 
 function filterHubRecords(records, { ownerId = null, likedById = null, query = null } = {}) {
 	const needle = query ? String(query).toLowerCase() : null;
@@ -1885,38 +1886,65 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	
 	async searchUsers(query, limit = 20, offset = 0, { cursor = null, withNextCursor = false, excludeSearchExcluded = false } = {}) {
-		if (!query || query.trim().length === 0) {
+		if (!query || String(query).trim().length === 0) {
 			return withNextCursor ? { users: [], has_more: false, next_cursor: null } : [];
 		}
 
-		const q = query.toLowerCase().trim();
 		const safeLimit = Math.max(Number(limit) || 20, 1);
 		const decodedCursor = typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null;
 		const targetId = decodedCursor ? Number(decodedCursor.id) : null;
-		const results = [];
+		const parsed = parseUserSearchQuery(query);
+		let results = [];
 
-		for (const user of this.users.values()) {
-			if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
-			const nyaitterId = getUserNyaitterId(user);
-			const scid = String(user.scid || '').toLowerCase();
-			const handleId = String(user.handle_id || '').toLowerCase();
-			const name = String(user.name || '').toLowerCase();
-			const profile = String(user.me || '').toLowerCase();
-			if (
-				nyaitterId.includes(q.replace(/^#/, '#')) ||
-				handleId === q.replace(/^@/, '') ||
-				isFuzzyMatch(name, q, 0.8) ||
-				isFuzzyMatch(profile, q, 0.8)
-			) {
+		if (!parsed.advanced) {
+			const q = String(query).toLowerCase().trim();
+			for (const user of this.users.values()) {
+				if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
+				const nyaitterId = getUserNyaitterId(user);
+				const handleId = String(user.handle_id || '').toLowerCase();
+				const name = String(user.name || '').toLowerCase();
+				const profile = String(user.me || '').toLowerCase();
+				if (
+					nyaitterId.includes(q.replace(/^#/, '#')) ||
+					handleId === q.replace(/^@/, '') ||
+					isFuzzyMatch(name, q, 0.8) ||
+					isFuzzyMatch(profile, q, 0.8)
+				) {
+					results.push(this._normalizeUserBlockList(user));
+				}
+			}
+			results.sort((left, right) => Number(left.id) - Number(right.id));
+		} else {
+			for (const user of this.users.values()) {
+				if (excludeSearchExcluded && (user.shadow || user.freeze)) continue;
+				if (!matchesUserSearch(user, parsed)) continue;
 				results.push(this._normalizeUserBlockList(user));
+			}
+			const timeOf = (user) => {
+				const time = new Date(user.created_at ?? user.createdAt ?? 0).getTime();
+				return Number.isFinite(time) ? time : 0;
+			};
+			if (parsed.sort === 'newest') {
+				results.sort((left, right) => (timeOf(right) - timeOf(left)) || (Number(right.id) - Number(left.id)));
+			} else if (parsed.sort === 'oldest') {
+				results.sort((left, right) => (timeOf(left) - timeOf(right)) || (Number(left.id) - Number(right.id)));
+			} else {
+				results.sort((left, right) => Number(left.id) - Number(right.id));
 			}
 		}
 
-		results.sort((left, right) => Number(left.id) - Number(right.id));
-
 		const filtered = [];
 		for (const user of results) {
-			if (targetId != null && Number(user.id) <= targetId) continue;
+			if (targetId != null) {
+				if (parsed.advanced && (parsed.sort === 'newest' || parsed.sort === 'oldest')) {
+					const userTime = new Date(user.created_at ?? user.createdAt ?? 0).getTime() || 0;
+					const cursorTime = new Date(decodedCursor?.createdAt || 0).getTime() || 0;
+					const after = parsed.sort === 'newest'
+						? userTime < cursorTime || (userTime === cursorTime && Number(user.id) < targetId)
+						: userTime > cursorTime || (userTime === cursorTime && Number(user.id) > targetId);
+					if (!after) continue;
+				} else if (Number(user.id) <= targetId) continue;
+			}
 			filtered.push(user);
 		}
 
@@ -2804,12 +2832,34 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 	async getGroupsByVisibility({ query = '', visibility = ['open', 'open_invite'], limit = 20, offset = 0 } = {}) {
 		const allowed = new Set((Array.isArray(visibility) ? visibility : [visibility]).map(String));
+		if (allowed.size === 0) return [];
+		const parsed = await resolveGroupSearchQuery(this, query);
 		const q = String(query || '').trim().toLowerCase();
-		return [...this.groups.values()]
-			.filter((group) => !group.deletedAt && allowed.has(group.visibility))
-			.filter((group) => !q || group.name.toLowerCase().includes(q) || group.description.toLowerCase().includes(q))
-			.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) || b.id.localeCompare(a.id))
-			.slice(Math.max(0, Number(offset) || 0), Math.max(0, Number(offset) || 0) + Math.max(1, Math.min(Number(limit) || 20, 100)))
+		let groups = [...this.groups.values()]
+			.filter((group) => !group.deletedAt && allowed.has(group.visibility));
+		if (!parsed.advanced) {
+			groups = groups.filter((group) => !q || group.name.toLowerCase().includes(q) || group.description.toLowerCase().includes(q));
+		} else {
+			groups = groups.filter((group) => matchesGroupSearch(this._cloneGroup(group), parsed));
+		}
+		const compareId = (left, right) => String(left.id).localeCompare(String(right.id));
+		const sort = parsed.advanced ? parsed.sort : null;
+		if (sort === 'oldest') {
+			groups.sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)) || compareId(left, right));
+		} else if (sort === 'name') {
+			groups.sort((left, right) => {
+				const a = String(left.name || '').toLowerCase();
+				const b = String(right.name || '').toLowerCase();
+				return a < b ? -1 : a > b ? 1 : compareId(left, right);
+			});
+		} else if (sort === 'members') {
+			groups.sort((left, right) => (this._groupMemberCount(right.id) - this._groupMemberCount(left.id))
+				|| String(right.createdAt).localeCompare(String(left.createdAt)) || compareId(right, left));
+		} else {
+			groups.sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)) || compareId(right, left));
+		}
+		const start = Math.max(0, Number(offset) || 0);
+		return groups.slice(start, start + Math.max(1, Math.min(Number(limit) || 20, 100)))
 			.map((group) => this._cloneGroup(group));
 	}
 
