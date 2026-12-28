@@ -100,8 +100,11 @@ async function visiblePostRows(req, db, viewerId, rows, timeline) {
         })
         : viewable;
     const byId = new Map(visible.map((post) => [Number(post.id), post]));
-    return rows.filter(({ post_id }) => byId.has(post_id))
-        .map((row) => ({ ...row, post: byId.get(row.post_id) }));
+    return rows.flatMap((row) => {
+        const post_id = Number(row.post_id);
+        const post = byId.get(post_id);
+        return post ? [{ ...row, post_id, post }] : [];
+    });
 }
 
 async function serializePagePosts(req, db, viewerId, rows) {

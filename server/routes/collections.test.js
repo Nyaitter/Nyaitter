@@ -178,3 +178,33 @@ test('フォルダ間の移動と削除は従来のスター一覧・解除と�
     await move(owner, old, 'unfiled');
     assert.deepEqual(ids(await posts('unfiled')), [recent.id, old.id]);
 });
+
+test('PostgreSQL bigint の投稿IDで未分類とフォルダを取得する', async (t) => {
+    const { db, user, call } = await setup(t);
+    const owner = await user('owner');
+    const author = await user('author');
+    const [old, assigned, recent] = await Promise.all(['old', 'assigned', 'recent']
+        .map(content => db.createPost({ userId: author.id, content })));
+    const base = '/bookmark-folders';
+    for (const post of [old, assigned, recent]) await call(owner, 'POST', `/posts/${post.id}/star`, 200);
+    const folder = await call(owner, 'POST', base, 201, { name: 'reading' });
+    await call(owner, 'PUT', `${base}/posts/${assigned.id}`, 204, { folder_id: folder.id });
+
+    const queryCollection = db.queryCollection.bind(db);
+    db.queryCollection = async (operation, ...args) => {
+        const rows = await queryCollection(operation, ...args);
+        if (operation !== 'unfiledPosts' && operation !== 'folderPosts') return rows;
+        return rows.map(row => ({ ...row, post_id: String(row.post_id) }));
+    };
+
+    const unfiled = `${base}/unfiled/posts?limit=1`;
+    const first = await call(owner, 'GET', unfiled, 200);
+    assert.deepEqual(first.posts.map(post => post.id), [recent.id]);
+    assert.ok(first.next_cursor);
+    const second = await call(owner, 'GET', `${unfiled}&cursor=${encodeURIComponent(first.next_cursor)}`, 200);
+    assert.deepEqual(second.posts.map(post => post.id), [old.id]);
+    assert.equal(second.next_cursor, null);
+
+    const filed = await call(owner, 'GET', `${base}/${folder.id}/posts`, 200);
+    assert.deepEqual(filed.posts.map(post => post.id), [assigned.id]);
+});
