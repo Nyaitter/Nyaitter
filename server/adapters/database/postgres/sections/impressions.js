@@ -4,6 +4,15 @@ const RoaringBitmap = require('../../../../utils/roaringBitmap');
 
 const RECENT_VIEWS_MAX = 1000;
 
+// インプレッションの書き込みは必ず投稿ID順にロックする。
+async function lockExistingPostIds(client, ids) {
+	const { rows } = await client.query(
+		'SELECT id FROM posts WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE',
+		[ids],
+	);
+	return rows.map(row => Number(row.id));
+}
+
 const methods = {
 	async recordImpressions(userId, postIds, kind) {
 		const viewerId = Number(userId);
@@ -12,20 +21,16 @@ const methods = {
 		if (!['view', 'reaction', 'detail'].includes(kind)
 			|| !Number.isSafeInteger(viewerId) || viewerId <= 0 || ids.length === 0) return [];
 		const { recorded, countsById } = await this._withTransaction(async (client) => {
-			// 存在する投稿とそのスケッチ行を一度に取り、行ロックも
-			// ID 順にそろえて取る。存在しない投稿にはスケッチ行を作らない。
-			// 件数の更新とスケッチの upsert も unnest で各1文にまとめる。
-			const sortedIds = [...ids].sort((a, b) => a - b);
+			const lockedIds = await lockExistingPostIds(client, ids);
+			if (lockedIds.length === 0) return { recorded: [], countsById: new Map() };
+			// ロック待ちの間に確定したスケッチも取得する。
 			const { rows: existingRows } = await client.query(
-				`SELECT p.id, s.view_bitmap, s.reaction_bitmap, s.detail_bitmap
-				 FROM unnest($1::int[]) WITH ORDINALITY AS wanted(id, ord)
-				 JOIN posts p ON p.id = wanted.id
-				 LEFT JOIN post_impression_sketches s ON s.post_id = p.id
-				 ORDER BY wanted.id
-				 FOR UPDATE OF p`,
-				[sortedIds],
+				`SELECT wanted.id, s.view_bitmap, s.reaction_bitmap, s.detail_bitmap
+				 FROM unnest($1::int[]) AS wanted(id)
+				 LEFT JOIN post_impression_sketches s ON s.post_id = wanted.id
+				 ORDER BY wanted.id`,
+				[lockedIds],
 			);
-			if (existingRows.length === 0) return { recorded: [], countsById: new Map() };
 			const postIdsOut = [];
 			const viewCounts = [];
 			const reactionCounts = [];
@@ -159,12 +164,17 @@ const methods = {
 			deltas.push(Number.isSafeInteger(delta) && delta > 0 ? delta : 1);
 		});
 		if (ids.length === 0) return;
-		await this.pool.query(
-			`UPDATE posts p SET impression_raw_count = impression_raw_count + d.delta
-			 FROM unnest($1::int[], $2::int[]) AS d(id, delta)
-			 WHERE p.id = d.id`,
-			[ids, deltas],
-		);
+		const deltaById = new Map(ids.map((id, i) => [id, deltas[i]]));
+		await this._withTransaction(async client => {
+			const lockedIds = await lockExistingPostIds(client, ids);
+			if (lockedIds.length === 0) return;
+			await client.query(
+				`UPDATE posts p SET impression_raw_count = impression_raw_count + d.delta
+				 FROM unnest($1::int[], $2::int[]) AS d(id, delta)
+				 WHERE p.id = d.id`,
+				[lockedIds, lockedIds.map(id => deltaById.get(id))],
+			);
+		});
 	},
 
 	async getImpressionCounts(postId) {

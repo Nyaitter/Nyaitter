@@ -4,7 +4,7 @@
 // 実 DB の代わりにクエリを記録するクライアントで、3経路とも Roaring bitmap で
 // 正確に数えること、直近閲覧の維持、監査での bitmap からの数え直しが
 // 想定した形で発行されることを固定する。
-// 表示記録は投稿ごとではなく一度の呼び出しでまとめ、取得・件数更新・
+// 表示記録は投稿ごとではなく一度の呼び出しでまとめ、ロック・スケッチ取得・件数更新・
 // スケッチ upsert を各1文にする。
 
 const assert = require('node:assert/strict');
@@ -40,6 +40,9 @@ function sketchStore() {
 			return s ? { view: s.view, reaction: s.reaction, detail: s.detail } : null;
 		},
 		handler(sql, params) {
+			if (sql.includes('SELECT id FROM posts') && sql.includes('FOR UPDATE')) {
+				return { rows: [...params[0]].sort((a,b) => a-b).map(id => ({id})) };
+			}
 			if (sql.includes('INSERT INTO post_impression_sketches')) {
 				(params[0] || []).forEach((id, i) => {
 					sketches.set(id, { view: params[1][i], reaction: params[2][i], detail: params[3][i] });
@@ -172,4 +175,93 @@ test('recordImpressions 完了時はキャッシュを消さずカウンタだ�
 	const cachedMetrics = metricsCache.get(11);
 	assert.equal(cachedMetrics.impression_view_count, 1);
 	assert.equal(cachedMetrics.like_count, 5);
+});
+
+
+test('rawとbitmapは同じロック取得を使い、元のdeltaと返却順を保つ', async () => {
+  const store = sketchStore();
+  const {adapter, calls} = recordingAdapter((sql, params) => store.handler(sql, params));
+  const recorded = await adapter.recordImpressions(7, [19, 11, 19], 'view');
+  assert.deepEqual(recorded, [19, 11]);
+  await adapter.addRawImpressions([19, 11, 19], [5, 2, 800]);
+  const locks = calls.filter(call => call.sql.includes('FOR UPDATE'));
+  assert.equal(locks.length, 2);
+  assert.equal(locks[0].sql, locks[1].sql);
+  assert.match(locks[0].sql, /ORDER BY id FOR UPDATE/);
+  const sketchReadIndex = calls.findIndex(call => call.sql.includes('LEFT JOIN post_impression_sketches'));
+  assert.ok(sketchReadIndex > calls.indexOf(locks[0]));
+  const raw = calls.find(call => call.sql.includes('SET impression_raw_count'));
+  assert.deepEqual(raw.params, [[11, 19], [2, 5]]);
+  assert.ok(calls.indexOf(raw) > calls.indexOf(locks[1]));
+});
+
+const impressionTestPgUrl = process.env.IMPRESSION_TEST_PG_URL;
+test('PostgreSQL実DB: rawとbitmapの並行更新を同順で直列化し、増分を一度ずつ記録する', { skip: !impressionTestPgUrl }, async (t) => {
+  const { Pool } = require('pg');
+  const { randomBytes } = require('node:crypto');
+  const schema = 'impression_test_' + randomBytes(8).toString('hex');
+  const control = new Pool({ connectionString: impressionTestPgUrl, max: 1 });
+  await control.query(`CREATE SCHEMA "${schema}"`);
+  const pool = new Pool({
+    connectionString: impressionTestPgUrl, max: 5,
+    options: `-c search_path=${schema} -c deadlock_timeout=40ms -c statement_timeout=10000ms -c enable_hashjoin=off -c enable_mergejoin=off -c enable_seqscan=off`,
+  });
+  t.after(async () => {
+    await pool.end();
+    await control.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await control.end();
+  });
+  await pool.query(`
+    CREATE TABLE posts (
+      id int PRIMARY KEY, impression_raw_count int NOT NULL DEFAULT 0,
+      impression_view_count int NOT NULL DEFAULT 0, impression_reaction_count int NOT NULL DEFAULT 0,
+      impression_detail_count int NOT NULL DEFAULT 0
+    );
+    CREATE TABLE post_impression_sketches (
+      post_id int PRIMARY KEY REFERENCES posts(id), view_bitmap bytea, reaction_bitmap bytea, detail_bitmap bytea
+    );
+    INSERT INTO posts(id) SELECT generate_series(1,24);
+    CREATE FUNCTION overlap_impression_updates() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_sleep(0.002); RETURN NEW; END;
+    $$;
+    CREATE TRIGGER overlap_updates BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION overlap_impression_updates();
+  `);
+  const adapter = new PostgresAdapter({});
+  adapter.pool = pool;
+  adapter.transactionRetries = 0;
+  const ids = Array.from({length:24}, (_, i) => i + 1);
+  const reversed = [...ids].reverse();
+  // ロック中に同じ投稿群へ別経路から更新する。再試行は無効にして競合の失敗を検出する。
+  for (let round = 0; round < 12; round++) {
+    const tasks = [
+      adapter.addRawImpressions(reversed, reversed.map(id => id)),
+      adapter.recordImpressions(1000 + round, ids, 'view'),
+      adapter.recordImpressions(2000 + round, reversed, 'view'),
+      adapter.recordImpressions(3000 + round, ids, 'reaction'),
+      adapter.recordImpressions(4000 + round, reversed, 'detail'),
+    ];
+    const results = await Promise.allSettled(tasks);
+    assert.deepEqual(results.filter(result => result.status === 'rejected').map(result => result.reason?.code), []);
+    assert.deepEqual(results[1].value, ids);
+    assert.deepEqual(results[2].value, reversed);
+  }
+  const {rows} = await pool.query(`SELECT p.*, s.view_bitmap, s.reaction_bitmap, s.detail_bitmap FROM posts p JOIN post_impression_sketches s ON s.post_id=p.id ORDER BY p.id`);
+  assert.equal(rows.length, 24);
+  for (const row of rows) {
+    assert.equal(row.impression_raw_count, row.id * 12);
+    assert.equal(row.impression_view_count, 24);
+    assert.equal(row.impression_reaction_count, 12);
+    assert.equal(row.impression_detail_count, 12);
+    const view = RoaringBitmap.deserialize(row.view_bitmap);
+    const reaction = RoaringBitmap.deserialize(row.reaction_bitmap);
+    const detail = RoaringBitmap.deserialize(row.detail_bitmap);
+    assert.equal(view.cardinality(), 24);
+    assert.equal(reaction.cardinality(), 12);
+    assert.equal(detail.cardinality(), 12);
+    for (let round=0; round<12; round++) {
+      assert.ok(view.has(1000+round) && view.has(2000+round));
+      assert.ok(reaction.has(3000+round));
+      assert.ok(detail.has(4000+round));
+    }
+  }
 });
