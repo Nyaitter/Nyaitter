@@ -1,0 +1,32 @@
+name: System ID isolated socket validation
+on:
+  push:
+    branches: [test/system-id-unix-socket-20261230]
+permissions:
+  contents: read
+jobs:
+  system-operator-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - name: Run reserved-ID and original operator suites without skipping
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(mktemp)"
+          trap 'rm -f "$output"' EXIT
+          status=0
+          node --test --test-concurrency=1 --test-reporter=tap server/routes/user-cache-invalidation.test.js server/utils/signup-invite-operator.test.js server/routes/system-user-id.test.js server/adapters/database/system-user-id-d1.test.js > "$output" 2>&1 || status=$?
+          grep -E '^(ok |not ok |# (tests|pass|fail|skipped|duration_ms) )' "$output"
+          test "$status" -eq 0
+          grep -qx '# tests 10' "$output"
+          grep -qx '# pass 10' "$output"
+          grep -qx '# skipped 0' "$output"
