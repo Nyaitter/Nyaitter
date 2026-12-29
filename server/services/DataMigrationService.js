@@ -100,6 +100,7 @@ function normalizeRow(table, input) {
       scid: value.scid || null,
       name: String(value.name || value.scid || ''),
       handle: value.handle || null,
+      handle_id: value.handle_id ?? value.handleId ?? null,
       nyaitter_address: value.nyaitter_address || null,
       auth_provider: value.auth_provider || 'local',
       provider_domain: value.provider_domain || null,
