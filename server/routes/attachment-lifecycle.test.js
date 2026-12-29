@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
+const { createTestDatabase } = require('../../test-support/postgres');
 const express = require('express');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -12,7 +12,6 @@ const R2StorageAdapter = require('../adapters/storage/r2/R2StorageAdapter');
 const LocalStorageAdapter = require('../adapters/storage/local/LocalStorageAdapter');
 const CompositeStorageAdapter = require('../adapters/storage/composite/CompositeStorageAdapter');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const ImageNormalizingStorageAdapter = require('../adapters/storage/ImageNormalizingStorageAdapter');
 const config = require('../config');
@@ -91,22 +90,7 @@ test('実際のDELETE経路: 旧IDと共有DM、権限、二重削除、再ア�
 // 空のローカル検証用クラスタだけを使い、テスト専用DBを作って全マイグレーションを通す。
 const port = Number(process.env.NYAITTER_TEST_PG_PORT);
 test('PostgreSQL: 参照と削除の排他、削除失敗の再試行', { skip: !port }, async (t) => {
-  const { Client } = require('pg');
-  const root = 'postgres://test@127.0.0.1:' + port + '/';
-  const name = 'test_attachments_' + crypto.randomBytes(8).toString('hex');
-  const admin = new Client({ connectionString: root + 'postgres' });
-  await admin.connect();
-  await admin.query('CREATE DATABASE ' + name);
-  const db = new PostgresAdapter({ connectionString: root + name });
-  t.after(async () => {
-    db.attachmentCleanup.stop();
-    await db.pool?.end();
-    try { await admin.query('DROP DATABASE ' + name); } finally { await admin.end(); }
-  });
-  const migrate = (...args) => execFileSync(process.execPath, [require.resolve('../migrations/migrate'), ...args], {
-    env: { ...process.env, DB_ADAPTER: 'postgres', DATABASE_URL: root + name },
-    stdio: 'pipe',
-  });
+  const { db, migrate } = await createTestDatabase(t, port);
   migrate('--up-to', '103');
   await db.connect();
   const pool = db.pool;

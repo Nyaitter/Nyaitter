@@ -287,6 +287,7 @@ class R2StorageAdapter extends StorageAdapter {
         ? 'private, no-store'
         : this._cacheControlForKey(destinationKey),
     }));
+    this._invalidateInventoryCacheForKey(destinationKey);
     return {
       id: destinationKey,
       key: destinationKey,
@@ -308,21 +309,30 @@ class R2StorageAdapter extends StorageAdapter {
   }
 
   _invalidateInventoryCacheForKey(key) {
-    if (!this.usageCache && !this.listFilesCache) return;
-    const slash = String(key || '').lastIndexOf('/');
-    if (slash <= 0) {
-      this.usageCache?.clear();
-      this.listFilesCache?.clear();
-      return;
+    const containsKey = prefix => !key || key.startsWith(prefix);
+    for (const scan of this.pendingInventoryScans || []) {
+      if (containsKey(scan.prefix)) this.pendingInventoryScans.delete(scan);
     }
-    const prefix = `${key.slice(0, slash)}/`;
-    this.usageCache?.delete(prefix);
-    if (this.listFilesCache) {
-      for (const cacheKey of this.listFilesCache.keys()) {
-        if (cacheKey.startsWith(`${prefix}|`)) {
-          this.listFilesCache.delete(cacheKey);
-        }
-      }
+    for (const prefix of this.usageCache?.keys() || []) {
+      if (containsKey(prefix)) this.usageCache.delete(prefix);
+    }
+    for (const cacheKey of this.listFilesCache?.keys() || []) {
+      if (containsKey(cacheKey.split('|', 1)[0])) this.listFilesCache.delete(cacheKey);
+    }
+  }
+
+  async _readAndCacheInventory(folder, window, store) {
+    if (!(this.inventoryCacheTtlMs > 0)) return this._scanInventory(folder, window);
+    const pending = this.pendingInventoryScans ??= new Set();
+    const scan = { prefix: this._getFolderPrefix(folder) };
+    pending.add(scan);
+    try {
+      const result = await this._scanInventory(folder, window);
+      // 更新より前に始まった走査で、新しいキャッシュを上書きしない。
+      if (pending.has(scan)) store(result);
+      return result;
+    } finally {
+      pending.delete(scan);
     }
   }
 
@@ -406,16 +416,15 @@ class R2StorageAdapter extends StorageAdapter {
       }
       if (complete) return { usedBytes, files };
     }
-    const result = await this._scanInventory(folder, window);
-    this._setCachedInventory(this.usageCache, prefix, result.usedBytes);
-    // 既存の一覧キャッシュをそのまま更新する。
-    for (let offset = 0; offset < window; offset += 1000) {
-      const size = Math.min(1000, window - offset);
-      const page = result.files.slice(offset, offset + size);
-      this._setCachedInventory(this.listFilesCache, `${prefix}|${size}|${offset}`, page);
-      if (page.length < size) break;
-    }
-    return result;
+    return this._readAndCacheInventory(folder, window, result => {
+      this._setCachedInventory(this.usageCache, prefix, result.usedBytes);
+      for (let offset = 0; offset < window; offset += 1000) {
+        const size = Math.min(1000, window - offset);
+        const page = result.files.slice(offset, offset + size);
+        this._setCachedInventory(this.listFilesCache, `${prefix}|${size}|${offset}`, page);
+        if (page.length < size) break;
+      }
+    });
   }
 
   async findFilesByName(folder, name, { limit = 1 } = {}) {
@@ -427,8 +436,9 @@ class R2StorageAdapter extends StorageAdapter {
     const prefix = this._getFolderPrefix(folder);
     const cached = this._getCachedInventory(this.usageCache, prefix);
     if (cached !== undefined) return cached;
-    const { usedBytes } = await this._scanInventory(folder, 0);
-    this._setCachedInventory(this.usageCache, prefix, usedBytes);
+    const { usedBytes } = await this._readAndCacheInventory(folder, 0, result => {
+      this._setCachedInventory(this.usageCache, prefix, result.usedBytes);
+    });
     return usedBytes;
   }
 
@@ -439,10 +449,10 @@ class R2StorageAdapter extends StorageAdapter {
     const cacheKey = `${prefix}|${maxItems}|${safeOffset}`;
     const cached = this._getCachedInventory(this.listFilesCache, cacheKey);
     if (cached !== undefined) return cached.slice();
-    const { files } = await this._scanInventory(folder, safeOffset + maxItems);
-    const result = files.slice(safeOffset);
-    this._setCachedInventory(this.listFilesCache, cacheKey, result);
-    return result.slice();
+    const { files } = await this._readAndCacheInventory(folder, safeOffset + maxItems, result => {
+      this._setCachedInventory(this.listFilesCache, cacheKey, result.files.slice(safeOffset));
+    });
+    return files.slice(safeOffset);
   }
 
   async getSignedUploadUrl(key, contentType, expiresInSeconds = 3600) {

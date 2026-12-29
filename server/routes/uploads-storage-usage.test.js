@@ -349,3 +349,41 @@ test('ファイル名の完全一致検索は自分の所有領域だけを読�
   assert.equal(await lookup(headers), null);
   assert.equal(fullInventoryCalls, 0);
 });
+
+test('ローカル一覧の走査中に削除されたファイルは、一覧にも容量にも含めない', async (t) => {
+  const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'nyaitter-inventory-'));
+  t.after(() => rm(uploadDir, {recursive:true, force:true}));
+  const storage = new LocalStorageAdapter({uploadDir});
+  const folder = 'attachments/1';
+  const {id} = await storage.upload({folder, file:Buffer.from('gone'), fileName:'gone.txt'});
+  const kept = await storage.upload({folder, file:Buffer.from('kept'), fileName:'kept.txt'});
+  const walk = storage._walkFiles.bind(storage);
+  storage._walkFiles = (dir, visit) => walk(dir, async (filePath, name) => {
+    if (filePath === path.join(uploadDir, id)) await storage.delete(id);
+    return visit(filePath, name);
+  });
+  const inventory = await storage.getInventory(folder);
+  assert.deepEqual(inventory.files.map(file => file.id), [kept.id]);
+  assert.equal(inventory.usedBytes, 4);
+});
+
+test('複合ストレージは各保存先の1000件目以降も一覧・名前検索に含める', async () => {
+  const CompositeStorageAdapter = require('../adapters/storage/composite/CompositeStorageAdapter');
+  const make = (offset, count, size) => {
+    const rows = Array.from({length:count}, (_, i) => ({
+      id: 'attachments/1/' + (i + offset), name:'theme.json', size, updatedAt:new Date(200000 - i - offset).toISOString(),
+    }));
+    return {
+      listFiles: async (_, {limit, offset = 0}) => rows.slice(offset, offset + limit),
+      getInventory: async (_, {limit}) => ({usedBytes:size * rows.length, files:rows.slice(0,limit)}),
+      findFilesByName: async (_, name, {limit}) => rows.filter(file => file.name === name).slice(0,limit),
+    };
+  };
+  const storage = new CompositeStorageAdapter({primary:make(0,1600,2), fallback:make(1500,1200,3)});
+  const {usedBytes, files} = await storage.getInventory('attachments/1');
+  assert.equal(usedBytes, 3200);
+  assert.equal(files.length, 2700);
+  assert.equal(files[1550].size, 2);
+  assert.deepEqual(await storage.listFiles('attachments/1',{limit:50,offset:1900}),files.slice(1900,1950));
+  assert.deepEqual(await storage.findFilesByName('attachments/1','theme.json',{limit:2600}),files.slice(0,2600));
+});

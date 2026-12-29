@@ -141,11 +141,10 @@ test('D1 worker: migrations, immutable audit, author-visible state and transacti
 
 const pgPort = Number(process.env.NYAITTER_TEST_PG_PORT);
 test('PostgreSQL: full migrations, concurrent same-badge operations and stored notifications', {skip: !pgPort}, async t => {
-  const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
-  const db = new PostgresAdapter({ connectionString:
-    'postgresql://test@127.0.0.1:' + pgPort + '/postgres?sslmode=disable' });
+  const { createTestDatabase } = require('../../test-support/postgres');
+  const { db, migrate } = await createTestDatabase(t, pgPort);
+  migrate();
   await db.connect();
-  t.after(() => db.pool.end());
   const old = await db.createUser({ name: 'Established' });
   const young = await db.createUser({ name: 'New' });
   await db.pool.query("UPDATE users SET created_at = '2025-01-01T00:00:00Z' WHERE id = $1", [old.id]);

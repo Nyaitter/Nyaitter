@@ -140,3 +140,37 @@ test('R2 のファイル名検索は保存キーではなく元の名前を完�
   assert.equal(selected[0].name,name);
   assert.deepEqual(requests,[0,1]);
 });
+
+test('更新と重なった一覧走査が、更新後の容量・一覧キャッシュを書き戻さない', async () => {
+  for (const method of ['getInventory', 'getUsage', 'listFiles']) {
+    const old = [{Key:'attachments/7/nested/old.bin', Size: 2}];
+    const fresh = [{Key:'attachments/7/nested/new.bin', Size: 3}];
+    const pages = [old];
+    const {adapter, requests} = pagedListing(pages);
+    Object.assign(adapter, {inventoryCacheTtlMs:30000, inventoryCacheMaxEntries:20, usageCache:new Map(), listFilesCache:new Map()});
+    const send = adapter._send.bind(adapter);
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    adapter._send = async command => {
+      const snapshot = await send(command);
+      if (requests.length === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return snapshot;
+    };
+    const read = () => adapter[method]('attachments/7');
+    const first = read();
+    await started.promise;
+    pages[0] = fresh;
+    adapter._invalidateInventoryCacheForKey(fresh[0].Key);
+    const current = await read();
+    release.resolve();
+    await first;
+    assert.deepEqual(await read(), current, method);
+    assert.deepEqual(requests, [0,0]);
+    pages[0] = old;
+    adapter._invalidateInventoryCacheForKey(fresh[0].Key);
+    assert.notDeepEqual(await read(), current, method);
+  }
+});

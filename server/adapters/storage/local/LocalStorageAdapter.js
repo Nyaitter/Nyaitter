@@ -189,7 +189,7 @@ class LocalStorageAdapter extends StorageAdapter {
       const name = window ? getOriginalFileNameFromStorageKey(id) : null;
       if (nameFilter !== null && name !== nameFilter) return;
       const stat = await fs.stat(filePath).catch(error => {
-        if (nameFilter !== null && error.code === 'ENOENT') return null;
+        if (error.code === 'ENOENT') return null;
         throw error;
       });
       if (!stat || !stat.isFile()) return;

@@ -80,26 +80,23 @@ class CompositeStorageAdapter extends StorageAdapter {
   async listFiles(folder, { limit = 500, offset = 0 } = {}) {
     const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
-    const [primaryFiles, fallbackFiles] = await Promise.all([
-      this.primary.listFiles(folder, { limit: 1000, offset: 0 }),
-      this.fallback.listFiles(folder, { limit: 1000, offset: 0 }),
-    ]);
-    return this._mergeFiles(primaryFiles, fallbackFiles).slice(safeOffset, safeOffset + maxItems);
+    const { files } = await this.getInventory(folder, { limit: safeOffset + maxItems });
+    return files.slice(safeOffset);
   }
 
   async getInventory(folder, { limit = 5000 } = {}) {
-    const readPrimary = this.primary.getInventory || StorageAdapter.prototype.getInventory;
-    const [{ usedBytes, files: primaryFiles }, fallbackFiles] = await Promise.all([
-      readPrimary.call(this.primary, folder, { limit: 1000 }),
-      this.fallback.listFiles(folder, { limit: 1000, offset: 0 }),
-    ]);
-    return { usedBytes, files: this._mergeFiles(primaryFiles, fallbackFiles).slice(0, limit) };
+    const window = Math.min(5000, Math.max(0, Math.floor(Number(limit) || 0)));
+    if (!window) return { usedBytes: await this.getUsage(folder), files: [] };
+    const read = adapter => (adapter.getInventory || StorageAdapter.prototype.getInventory)
+      .call(adapter, folder, { limit: Math.max(1000, window) });
+    const [primary, fallback] = await Promise.all([read(this.primary), read(this.fallback)]);
+    return { usedBytes: primary.usedBytes, files: this._mergeFiles(primary.files, fallback.files).slice(0, window) };
   }
 
   async findFilesByName(folder, name, { limit = 1 } = {}) {
     const maxItems = Math.min(5000, Math.max(1, Math.floor(Number(limit) || 1)));
     const lookup = adapter => (adapter.findFilesByName || StorageAdapter.prototype.findFilesByName)
-      .call(adapter, folder, name, { limit: 1000 });
+      .call(adapter, folder, name, { limit: Math.max(1000, maxItems) });
     const [primaryFiles, fallbackFiles] = await Promise.all([lookup(this.primary), lookup(this.fallback)]);
     return this._mergeFiles(primaryFiles, fallbackFiles).slice(0, maxItems);
   }
