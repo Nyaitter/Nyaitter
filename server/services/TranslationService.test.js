@@ -68,18 +68,38 @@ test('一致度が閾値以上のテキストは保存済みの翻訳で応答�
   assert.equal(state.translateCalls, translateCallsBefore);
 });
 
-test('対象言語と原文の言語が同じ場合は原文をそのまま返し、判定結果を保存する', async () => {
+test('文字種で対象言語と一致する場合は翻訳不要なので原文を返し、DB・AIを使わない', async () => {
   const { ai, state } = makeAi();
   const { db, service } = makeService(ai);
-  const result = await service.translate({ text: 'こんにちは、世界', targetLanguage: 'ja' });
-  assert.equal(result.translatedText, 'こんにちは、世界');
-  assert.equal(result.sourceLanguage, 'ja');
-  const saved = await db.findTranslationByHash(textHash('こんにちは、世界'), 'ja');
-  assert.equal(saved.translatedText, 'こんにちは、世界');
-  const callsBefore = state.calls;
-  const again = await service.translate({ text: 'こんにちは、世界', targetLanguage: 'ja' });
-  assert.equal(again.cached, true);
-  assert.equal(state.calls, callsBefore);
+  let dbCalls = 0;
+  for (const method of ['findTranslationByHash', 'findTranslationCandidates', 'saveTranslation']) {
+    db[method] = async () => { dbCalls += 1; throw new Error('no-op must not access database'); };
+  }
+  const cases = [
+    ['こんにちは、世界', 'ja'],
+    ['NyaitterのAPIを直したよ', 'ja'],
+    ['안녕하세요 여러분', 'ko'],
+    ['こんにちは [code]const x=1[/code]', 'ja'],
+  ];
+  for (const [text, targetLanguage] of cases) {
+    const first = await service.translate({ text, targetLanguage });
+    assert.equal(first.translatedText, text);
+    assert.equal(first.sourceLanguage, targetLanguage);
+    assert.equal(first.cached, false);
+    const next = await service.translate({ text, targetLanguage });
+    assert.equal(next.cached, true);
+  }
+  assert.equal(dbCalls, 0);
+  assert.equal(state.calls, 0);
+});
+
+test('原文の言語が不明または別言語なら、同言語の近道を使わず翻訳する', async () => {
+  const { ai, state } = makeAi();
+  const { service } = makeService(ai);
+  await service.translate({ text: 'She said こんにちは to everyone in the office this morning and then left', targetLanguage: 'ja' });
+  await service.translate({ text: 'Chinese', targetLanguage: 'ja' });
+  await service.translate({ text: 'こんにちは、世界', targetLanguage: 'ja', sourceLanguage: 'en' });
+  assert.equal(state.calls, 3);
 });
 
 test('並行作業数は設定値までに制限される', async () => {

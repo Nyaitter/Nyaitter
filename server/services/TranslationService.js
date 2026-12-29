@@ -190,6 +190,26 @@ class TranslationService {
 
     // 同じ文の翻訳が処理中なら、検索やキューへの追加はせず、その完了を待つ。
     if (this.pending.has(key)) return this.pending.get(key);
+
+    // 生成結果を補正するのと同じ確定的な文字種判定で、原文と目的言語が
+    // 一致するなら翻訳は不要。DBの検索・保存やAIの実行枠を消費しない。
+    // 判定できない文章と、明示された別言語のヒントがある文章は従来の経路へ。
+    const hinted = sourceLanguage ? normalizeLanguageCode(sourceLanguage) : null;
+    if (sameLanguage(target, 'ja') || sameLanguage(target, 'ko')) {
+      let detected = null;
+      try {
+        const protectedSource = protectTranslationMarkup(source);
+        detected = detectScriptLanguage(protectedSource ? protectedSource.text : source);
+      } catch {
+        // 不正・未対応の記法は近道で判定せず、従来のキャッシュと翻訳処理に任せる。
+      }
+      if (detected && sameLanguage(detected, target) && (!hinted || sameLanguage(hinted, detected))) {
+        const result = { translatedText: source, sourceLanguage: hinted || detected, targetLanguage: target };
+        this._cacheSet(key, result);
+        return { ...result, cached: false };
+      }
+    }
+
     let resolveJob;
     let rejectJob;
     const promise = new Promise((resolve, reject) => { resolveJob = resolve; rejectJob = reject; });

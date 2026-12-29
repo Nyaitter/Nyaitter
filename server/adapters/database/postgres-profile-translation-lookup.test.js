@@ -158,6 +158,24 @@ test('translation candidates preserve exact hash, language, length, overlap thre
   assert.ok(result.every(row=>row.shared===2));
   await db.query(`DELETE FROM translation_terms WHERE translation_id='tie-00'`);
   assert.equal((await adapter.findTranslationCandidates({sourceLanguage:'en',targetLanguage:'it',terms:['ti','ie'],termCount:2,minLength:3,maxLength:3}))[0].translatedText,'tie-01');
+  // Dense overlapping terms: query-side duplicates do not inflate counts, and
+  // language/length/threshold filters must run before the top-50 selection.
+  await db.query(`INSERT INTO translations(id,source_hash,source_text,source_normalized,norm_length,bigram_count,source_language,target_language,translated_text,created_at)
+    SELECT 'dense-'||i,'dense-'||i,'dense-'||i,'dense-'||i,80+i%5,80+i%7,
+      CASE WHEN i%3=0 THEN 'en' ELSE 'ja' END,CASE WHEN i%5=0 THEN 'fr' ELSE 'en' END,'dense-'||i,0
+    FROM generate_series(1,100)i`);
+  await db.query(`INSERT INTO translation_terms
+    SELECT 'dense-'||i,'term-'||j FROM generate_series(1,100)i
+    CROSS JOIN LATERAL generate_series(1,50+i%33)j`);
+  const denseTerms=Array.from({length:80},(_,i)=>'term-'+(i+1));
+  denseTerms.push('term-1','term-80');
+  for(const sourceLanguage of [null,'ja','en']) {
+    const args=[denseTerms,'en',sourceLanguage,80,83,80];
+    const reference=(await db.query(`SELECT t.source_text AS "sourceText", t.source_normalized AS "sourceNormalized", t.source_language AS "sourceLanguage", t.target_language AS "targetLanguage", t.translated_text AS "translatedText",COUNT(*)::int AS shared FROM translation_terms tt JOIN translations t ON t.id=tt.translation_id WHERE tt.term=ANY($1::text[]) AND t.target_language=$2 AND ($3::text IS NULL OR t.source_language=$3) AND t.norm_length BETWEEN $4 AND $5 GROUP BY t.id HAVING COUNT(*)*10>=3*($6+t.bigram_count) ORDER BY shared DESC,t.id LIMIT 50`,args)).rows;
+    const actual=await adapter.findTranslationCandidates({sourceLanguage,targetLanguage:'en',terms:denseTerms,termCount:80,minLength:80,maxLength:83});
+    assert.ok(reference.length>0);
+    assert.deepEqual(actual,reference);
+  }
 });
 
 test('profile count table reflects bulk, visibility, owner, media, rollback, truncate and system rows', {skip: !PGlite}, async t => {

@@ -13,17 +13,22 @@ const methods = {
 
 	async findTranslationCandidates({ targetLanguage, sourceLanguage = null, terms = [], termCount = 0, minLength = 0, maxLength = Number.MAX_SAFE_INTEGER } = {}) {
 		if (!terms.length) return [];
+		// 先に term 索引だけで translation_id ごとの一致数を集約する。
+		// 同じ翻訳行を一致語ごとに読み直さず、閾値・順序・取得上限は変えない。
 		const { rows } = await this.pool.query(
 			`WITH candidates AS MATERIALIZED (
-			   SELECT t.id, COUNT(*)::int AS shared
-			   FROM translation_terms tt
-			   JOIN translations t ON t.id = tt.translation_id
-			   WHERE tt.term IN (SELECT unnest($1::text[]))
-			     AND t.target_language = $2
+			   SELECT t.id, s.shared
+			   FROM (
+			     SELECT translation_id, COUNT(*)::int AS shared
+			     FROM translation_terms
+			     WHERE term IN (SELECT unnest($1::text[]))
+			     GROUP BY translation_id
+			   ) s
+			   JOIN translations t ON t.id = s.translation_id
+			   WHERE t.target_language = $2
 			     AND ($3::text IS NULL OR t.source_language = $3)
 			     AND t.norm_length BETWEEN $4 AND $5
-			   GROUP BY t.id, t.bigram_count
-			   HAVING COUNT(*) * 10 >= 3 * ($6 + t.bigram_count)
+			     AND s.shared * 10 >= 3 * ($6 + t.bigram_count)
 			   ORDER BY shared DESC, t.id
 			   LIMIT 50
 			 )
