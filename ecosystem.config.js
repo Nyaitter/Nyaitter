@@ -10,10 +10,11 @@ module.exports = {
         {
             name: 'nyaitter-server',
             script: 'server/index.js',
-            instances: 1,
+            // fork モードのときだけ node_args が起動引数として渡る。
+            exec_mode: 'fork',
             autorestart: true,
             kill_timeout: 10000,
-            node_args: '--max-old-space-size=384',
+            node_args: ['--max-old-space-size=384'],
             env: {
                 NODE_ENV: 'production',
             },
