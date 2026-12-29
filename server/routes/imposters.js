@@ -93,7 +93,7 @@ async function getManageableImposter(req, imposterId) {
 router.get({
   path: '/',
   summary: 'アクセス可能なインポスター一覧の取得',
-  auth: 'session',
+  auth: 'required',
 }, requireAuthAllowFrozen, requireImposterManagement, async (req, res) => {
   const db = getDbAdapter(req);
   try {
@@ -117,7 +117,7 @@ router.get({
 router.post({
   path: '/',
   summary: '新規インポスターの作成',
-  auth: 'session',
+  auth: 'required',
 }, requireAuth, requireImposterManagement, imposterCreateLimiter, async (req, res) => {
   const db = getDbAdapter(req);
   const knownParent = req.user?.visibilityUser;
@@ -166,7 +166,7 @@ router.post({
 router.post({
   path: '/:imposterId/members',
   summary: 'インポスターに共同運用メンバーを追加',
-  auth: 'session',
+  auth: 'required',
 }, requireAuth, requireImposterManagement, imposterMemberAddLimiter, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.body?.user_id);
@@ -225,7 +225,7 @@ router.post({
 router.patch({
   path: '/:imposterId/members/:memberId',
   summary: 'インポスターの共同運用メンバーのロール変更',
-  auth: 'session',
+  auth: 'required',
 }, requireAuth, requireImposterManagement, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.params.memberId);
@@ -266,7 +266,7 @@ router.patch({
 router.delete({
   path: '/:imposterId/members/:memberId',
   summary: 'インポスターから共同運用メンバーを削除',
-  auth: 'session',
+  auth: 'required',
 }, requireAuthAllowFrozen, requireImposterManagement, imposterMemberRemoveLimiter, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.params.memberId);
@@ -306,7 +306,7 @@ router.delete({
 router.delete({
   path: '/:imposterId',
   summary: 'インポスターの削除',
-  auth: 'session',
+  auth: 'required',
 }, requireAuthAllowFrozen, requireImposterManagement, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   if (!imposterId) return res.status(400).json({ error: 'インポスターIDが必要です。' });

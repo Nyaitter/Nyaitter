@@ -28,14 +28,13 @@ function omission(ep) {
   // Typing carries ephemeral draft/presence events and requires an interactive session.
   if (key === 'POST /dm/:dmId/typing') return 'interactive';
   // A daily board returns viewer history; post boards have an additional posts:read guard.
-  if (key === 'GET /ranking/daily/:scope/:metric') return 'personalRanking';
   if (/^\/dm\/(?::dmId\/)?keys(?:\/|$)/.test(p)) return 'e2eeKeys';
   if (['session', 'frozen_session'].includes(ep.auth) || p.endsWith('/guest-session')
     || ['DELETE /dm/:dmId', 'DELETE /groups/:groupId', 'POST /groups/:groupId/transfer-owner'].includes(key)) return 'interactive';
   if (ep.auth === 'admin' || (p.startsWith('/reports') && key !== 'POST /reports')
     || p === '/users/:userId/status' || key === 'PUT /users/:userId'
     || (ep.method !== 'GET' && /^\/groups\/:groupId\/(roles|members)/.test(p))
-    || key === 'DELETE /connect/instances/:instanceId/participants/:userId') return 'moderation';
+   ) return 'moderation';
   if (p.startsWith('/hub/emoji-file/') || p === '/users/:userId/icon'
     || /^\/uploads\/(prepare|preview|file|download|\*)$/.test(p)) return 'media';
   if (p === '/url-cards') return 'externalFetch';
@@ -67,13 +66,13 @@ test('each MCP operation matches the registered REST method, path and authentica
     counts[reason] = (counts[reason] || 0) + 1;
   }
   assert.equal(registered.size, 307);
-  assert.equal(allowed.size, 160);
-  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 22, personalRanking: 1, moderation: 25, media: 7, externalFetch: 1, registry: 2, collections: 18 });
+  assert.equal(allowed.size, 168);
+  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 16, moderation: 24, media: 7, externalFetch: 1, registry: 2, collections: 18 });
 });
 
 test('unique operations define all placeholders, no unknown types or duplicate fields', () => {
   assert.equal(opById.size, operations.length);
-  assert.equal(new Set(operations.map(op => op.group)).size, 22);
+  assert.equal(new Set(operations.map(op => op.group)).size, 23);
   for (const op of operations) {
     assert.match(op.id, /^[a-z][a-z0-9_]+$/);
     assert.ok(op.summary);
@@ -98,9 +97,9 @@ test('unique operations define all placeholders, no unknown types or duplicate f
 test('read operations do not send messages, create views or mark receipts', () => {
   assert.deepEqual(operations.filter(op => op.access === 'read' && op.method !== 'GET').map(op => op.id).sort(),
     ['hub_emoji_lookup', 'notes_bulk', 'posts_hydrate', 'posts_metrics', 'users_presence']);
-  assert.equal(operations.filter(op => op.access === 'read').length, 90);
-  assert.equal(operations.filter(op => op.access === 'write').length, 51);
-  assert.equal(operations.filter(op => op.access === 'destructive').length, 20);
+  assert.equal(operations.filter(op => op.access === 'read').length, 92);
+  assert.equal(operations.filter(op => op.access === 'write').length, 53);
+  assert.equal(operations.filter(op => op.access === 'destructive').length, 24);
   assert.ok(operations.filter(op => op.method === 'DELETE').every(op => op.access === 'destructive'));
   const room = opById.get('dm_get');
   assert.deepEqual(room.fixedQuery, { mark_read: '0' });
@@ -117,7 +116,7 @@ test('application scope hints follow the mounted guard, including exceptions', (
     groups_posts: 'posts:read', users_likes: 'posts:read', users_stars: 'posts:read',
     notifications_delete: 'notifications:write', notifications_mark_read: 'notifications:read',
     uploads_create: 'storage:access', calls_dm: 'dm:read', stages_get: 'spaces:read',
-    stages_create: 'spaces:write', connect_list: 'connect:use', dm_send: 'dm:write',
+    stages_create: 'spaces:write', connect_list: 'connect:use', connect_remove_participant: 'connect:use', dm_send: 'dm:write', imposters_list: 'imposters:manage', ranking_daily: 'profile:read',
   })) assert.ok(opById.get(id).scopes.includes(scope), id);
   for (const id of ['users_update', 'users_mute', 'users_scheduled', 'ui_summary', 'reports_create', 'translate_text'])
     assert.equal(opById.get(id).auth, 'bot', id);

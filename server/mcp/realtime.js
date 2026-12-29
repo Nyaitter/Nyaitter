@@ -67,8 +67,10 @@ function latest(payload, query) {
 
 async function watch({ req, args, read, signal }) {
   validate(args);
-  if (req.user?.tokenType !== 'bot' || !Number.isSafeInteger(req.user.id) || req.user.id < 0) {
-    throw new Error('Bot authentication required');
+  const scopes=args.kind==='dm'?['dm:read','read:dm']:['notifications:read','read:notifications'];
+  const appAllowed=req.user?.tokenType==='app' && req.user.mcpOAuth && scopes.some(scope=>req.user.scopes?.includes(scope));
+  if ((req.user?.tokenType !== 'bot' && !appAllowed) || !Number.isSafeInteger(req.user.id) || req.user.id <= 0) {
+    throw new Error(req.user?.mcpOAuth ? 'Watch scope required' : 'Bot authentication required');
   }
   signal?.throwIfAborted();
   const { kind, timeoutMs = DEFAULT_WAIT_MS } = args;

@@ -43,8 +43,28 @@ test('public search ACL sets preserve every original visibility boundary', { ski
     const acl=adapter._viewerPostExclusionSql('p',values,viewer,{...flags,...(publicSearch?{publicSearch}: {})});
     return (await db.query(`SELECT p.id FROM posts p WHERE p.group_id IS NULL${acl ? ' AND '+acl : ''} ORDER BY p.id`,values)).rows.map(row=>Number(row.id));
   };
+  const readPhased = async (viewer) => {
+    const values = [];
+    const acl = adapter._viewerPostExclusionSql('candidate_post', values, viewer,
+      { ...flags, publicSearch: true, publicSearchLateAlias: 'visible_post' });
+    const statement = acl ? `
+      SELECT matched.id FROM (
+        SELECT candidate_post.id FROM posts candidate_post WHERE candidate_post.group_id IS NULL AND ${acl.covering}
+        ORDER BY candidate_post.id OFFSET 0
+      ) AS matched
+      CROSS JOIN LATERAL (
+        SELECT 1 FROM posts AS visible_post WHERE visible_post.id = matched.id AND ${acl.requiresHeap} OFFSET 0
+      ) AS visible
+      ORDER BY matched.id`
+      : 'SELECT id FROM posts WHERE group_id IS NULL ORDER BY id';
+    return (await db.query(statement, values)).rows.map(row=>Number(row.id));
+  };
   assert.deepEqual(await read(1,true),[1,5,10,11,13,16,17]);
-  for (const viewer of [1,2,5,6,9,10,12,13,14,16,null]) assert.deepEqual(await read(viewer,true),await read(viewer,false),`viewer ${viewer}`);
+  for (const viewer of [1,2,5,6,9,10,12,13,14,16,null]) {
+    const expected = await read(viewer,false);
+    assert.deepEqual(await read(viewer,true), expected, `viewer ${viewer}`);
+    assert.deepEqual(await readPhased(viewer), expected, `phased viewer ${viewer}`);
+  }
 });
 
 test('simple search retrieves only the requested depth, shares concurrent misses, and reuses complete or deeper results', async () => {

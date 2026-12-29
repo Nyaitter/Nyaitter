@@ -2,6 +2,7 @@
 
 const api = require('../utils/ApiRegistry');
 const NyaitterAuthManager = require('../services/auth/NyaitterAuthManager');
+const mcpOAuth = require('../mcp/oauth');
 const { createLinkRequest } = require('../services/auth/ExtensionLinkRequests');
 const { requireAuth, optionalAuth } = require('../middleware/auth');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
@@ -62,6 +63,12 @@ function sendDmKeyProofRequired(res) {
   });
 }
 
+function getMcpOAuthSettings() {
+  const settings=process.env.NYAITTER_MCP_ENABLED==='true'?mcpOAuth.oauthConfig():null;
+  if(!settings)throw Object.assign(new Error('MCP OAuth unavailable'),{status:503});
+  return settings;
+}
+
 function getAuthManager(req) {
   return new NyaitterAuthManager({
     dbAdapter: req.app.locals.dbAdapter,
@@ -117,7 +124,10 @@ router.get({
   try {
     const manager = getAuthManager(req);
     const currentUserId = req.user?.id || null;
-    const result = await manager.getAuthorizationRequest(req.params.requestId, currentUserId, req.app.locals.dbAdapter);
+    const result = mcpOAuth.isOAuthRequestId(req.params.requestId)
+      ? await mcpOAuth.getRequest(req.app.locals.dbAdapter,getMcpOAuthSettings(),req.params.requestId,req.user?.tokenType==='session'&&!isImposterRequest(req)?currentUserId:null)
+      : await manager.getAuthorizationRequest(req.params.requestId, currentUserId, req.app.locals.dbAdapter);
+    if(mcpOAuth.isOAuthRequestId(req.params.requestId))res.set('Cache-Control','private, no-store');
     return res.json({
       success: true,
       request: result,
@@ -144,6 +154,10 @@ router.post({
 
     if (!await dmScopeGatePassed(req, granted_scopes)) return sendDmKeyProofRequired(res);
 
+    if(mcpOAuth.isOAuthRequestId(request_id)){
+      res.set('Cache-Control','private, no-store');
+      return res.json(await mcpOAuth.approve(req.app.locals.dbAdapter,getMcpOAuthSettings(),request_id,req.user.id,granted_scopes));
+    }
     const manager = getAuthManager(req);
     const result = await manager.approveAuthorization(
       request_id,
@@ -170,6 +184,7 @@ router.post({
       return res.status(400).json({ success: false, error: 'リクエストID (request_id) が必要です。' });
     }
 
+    if(mcpOAuth.isOAuthRequestId(request_id))return res.status(400).json({success:false,error:'OAuth requires explicit approval'});
     const manager = getAuthManager(req);
     const authReq = await manager.getAuthorizationRequest(request_id, req.user.id, req.app.locals.dbAdapter);
 
@@ -234,6 +249,11 @@ router.post({
       });
     }
 
+    if(mcpOAuth.isOAuthRequestId(request_id)){
+      if(req.user?.tokenType!=='session'||isImposterRequest(req))return res.status(403).json({success:false,error:'Interactive session required'});
+      res.set('Cache-Control','private, no-store');
+      return res.json(await mcpOAuth.deny(req.app.locals.dbAdapter,getMcpOAuthSettings(),request_id));
+    }
     const manager = getAuthManager(req);
     const result = await manager.denyAuthorization(request_id, req.user.id);
     return res.json(result);

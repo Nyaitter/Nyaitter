@@ -9,6 +9,7 @@ const sections = [
 	require('./sections/analytics').methods,
 	require('./sections/attachments').methods,
 	require('./sections/auth').methods,
+	require('./sections/mcpOAuth').methods,
 	require('./sections/calls').methods,
 	require('./sections/connect').methods,
 	require('./sections/dm').methods,

@@ -214,6 +214,7 @@ function adapterWithSimplePlan({
   plainFailTimes = Infinity,
   orderedFailTimes = Infinity,
   candidatePlan = 'Bitmap Heap Scan on posts',
+  spacedRows,
 } = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
@@ -286,7 +287,7 @@ function adapterWithSimplePlan({
             error.code = '57014';
             throw error;
           }
-          return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
+          return { rows: spaced && spacedRows != null ? spacedRows : [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
         }
         return { rows: [] };
       },
@@ -316,6 +317,64 @@ function adapterWithSimplePlan({
   };
   return { adapter, state };
 }
+
+function shortSearchBitmapPlan(rows, index = 'idx_posts_search_spaced_trgm') {
+  return 'Bitmap Heap Scan on posts  (cost=1..10 rows=2 width=12)\n'
+    + `  ->  Bitmap Index Scan on ${index}  (cost=0.00..1.00 rows=${rows} width=0)`;
+}
+
+test('希少な初回短語は順序走査せず候補を使い、0件をそのまま確定する', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    candidatePlan: shortSearchBitmapPlan(24), spacedRows: [],
+  });
+  adapter._simpleSearchPlanCache = new Map([['simple\n冂冂\ns', {
+    mode: 'ordered', timeoutMs: 10000, expiresAt: Date.now() + 60000,
+  }]]);
+  const result = await adapter.searchPostIds('冂冂', 30, 0);
+  assert.deepEqual(result, { ids: [], has_more: false, next_cursor: null });
+  assert.equal(state.candidateExplains, 1);
+  assert.equal(state.spacedSelects, 1);
+  assert.equal(state.orderedSelects, 0);
+  assert.equal(state.plainSelects, 0);
+});
+
+test('多数の短語候補や別の索引、JSONタグ互換の語は短語専用の先行実行を使わない', async () => {
+  const cases = [
+    ['猫又', shortSearchBitmapPlan(19426)],
+    ['猫又', shortSearchBitmapPlan(24, 'idx_some_other_search')],
+    ['%_', shortSearchBitmapPlan(24)],
+  ];
+  for (const [term, candidatePlan] of cases) {
+    const { adapter, state } = adapterWithSimplePlan({ candidatePlan, failMode: 'ok' });
+    const result = await adapter.searchPostIds(term, 30, 0);
+    assert.deepEqual(result.ids, [7]);
+    assert.equal(state.orderedSelects, 1);
+    assert.equal(state.spacedSelects, 0);
+  }
+});
+
+test('多い候補は索引見積の後に順序形だけ使い、次の同じ初回は見積を繰り返さない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    candidatePlan: shortSearchBitmapPlan(19426), failMode: 'ok',
+  });
+  assert.deepEqual((await adapter.searchPostIds('猫又', 30, 0)).ids, [7]);
+  adapter._simpleSearchCache.clear();
+  assert.deepEqual((await adapter.searchPostIds('猫又', 30, 0)).ids, [7]);
+  assert.equal(state.candidateExplains, 1);
+  assert.equal(state.orderedSelects, 2);
+  assert.equal(state.spacedSelects, 0);
+});
+
+test('希少と推定した短語候補が失敗した場合は重複再試行せず順序走査に切り替える', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    candidatePlan: shortSearchBitmapPlan(24), failMode: 'ok', spacedFailMode: 'timeout',
+  });
+  const result = await adapter.searchPostIds('冂冂', 30, 0);
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(state.candidateExplains, 1);
+  assert.equal(state.spacedSelects, 1);
+  assert.equal(state.orderedSelects, 1);
+});
 
 test('2文字の単純検索は順序走査が制限時間を超えたら文字間に 0 を挟んだ候補確認で同じ結果を返す', async () => {
   const { adapter, state } = adapterWithSimplePlan();

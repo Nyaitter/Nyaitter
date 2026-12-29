@@ -12,6 +12,7 @@ for (const candidate of ['@electric-sql/pglite', process.env.NYAITTER_TEST_PGLIT
   try { ({ PGlite } = require(candidate)); break; } catch (_) { /* try next */ }
 }
 const migration = fs.readFileSync(path.join(__dirname, '../../migrations/132_profile_stats_and_translation_lookup.sql'), 'utf8');
+const counterMigration = fs.readFileSync(path.join(__dirname, '../../migrations/134_profile_post_counts.sql'), 'utf8');
 const translationSchema = fs.readFileSync(path.join(__dirname, '../../migrations/049_post_language_translations.sql'), 'utf8');
 
 async function fixture(t) {
@@ -22,6 +23,8 @@ async function fixture(t) {
     CREATE TABLE posts(id bigint PRIMARY KEY, user_id bigint NOT NULL, content text, attachments jsonb,
       group_id uuid, scheduled_at timestamptz, post_options jsonb NOT NULL DEFAULT '{}');
     CREATE TABLE follows(follower_id bigint, following_id bigint);
+    CREATE TABLE user_keyword_affinities(user_id bigint NOT NULL, keyword text NOT NULL, score numeric NOT NULL, updated_at timestamptz NOT NULL);
+    CREATE INDEX idx_user_keyword_affinities_user_score ON user_keyword_affinities(user_id,score DESC,keyword);
     CREATE TABLE pinned_posts(user_id bigint,post_id bigint,created_at timestamptz);
     CREATE TABLE groups(id uuid PRIMARY KEY,name text,description text,icon_data text,visibility text,deleted_at timestamptz,created_at timestamptz);
     CREATE TABLE group_memberships(user_id bigint,group_id uuid,status text,joined_at timestamptz);
@@ -29,6 +32,7 @@ async function fixture(t) {
   await db.exec(translationSchema);
   await db.exec(migration);
   await db.exec(migration);
+  await db.exec(counterMigration);
   const adapter = new PostgresAdapter({});
   adapter.pool = db;
   return { db, adapter };
@@ -74,10 +78,12 @@ test('public profile counts only published unscoped posts and actual image/video
   assert.equal((await adapter.getPublicProfileStats(0)).postCount, 0);
   const rows = await db.query('SELECT indexname FROM pg_indexes WHERE tablename IN (\'posts\',\'translations\')');
   const indexes = rows.rows.map(r=>r.indexname);
-  assert.ok(indexes.includes('idx_posts_public_profile_count'));
-  assert.ok(indexes.includes('idx_posts_public_profile_media_count'));
+  assert.ok(!indexes.includes('idx_posts_public_profile_count'));
+  assert.ok(!indexes.includes('idx_posts_public_profile_media_count'));
   assert.ok(indexes.includes('translations_candidate_covering_idx'));
   assert.ok(!indexes.includes('translations_fuzzy_idx'));
+  const affinityIndex=await db.query("SELECT indexdef FROM pg_indexes WHERE indexname='idx_user_keyword_affinities_user_score'");
+  assert.match(affinityIndex.rows[0].indexdef,/INCLUDE \(updated_at\)/);
 });
 
 test('profile cache coalesces cold reads and never restores a superseded result', async t => {
@@ -152,4 +158,29 @@ test('translation candidates preserve exact hash, language, length, overlap thre
   assert.ok(result.every(row=>row.shared===2));
   await db.query(`DELETE FROM translation_terms WHERE translation_id='tie-00'`);
   assert.equal((await adapter.findTranslationCandidates({sourceLanguage:'en',targetLanguage:'it',terms:['ti','ie'],termCount:2,minLength:3,maxLength:3}))[0].translatedText,'tie-01');
+});
+
+test('profile count table reflects bulk, visibility, owner, media, rollback, truncate and system rows', {skip: !PGlite}, async t => {
+ const {db,adapter}=await fixture(t);
+ const exact=async()=>{
+   const actual=(await db.query('SELECT user_id,post_count::int,media_count::int FROM user_profile_post_counts ORDER BY user_id')).rows;
+   const expected=(await db.query(`SELECT user_id,count(*)::int AS post_count,count(*) FILTER(WHERE profile_count_media(attachments))::int AS media_count
+      FROM posts WHERE profile_count_visible(group_id,scheduled_at,post_options) GROUP BY user_id ORDER BY user_id`)).rows;
+   assert.deepEqual(actual,expected);
+ };
+ await db.exec(`INSERT INTO posts(id,user_id,attachments) VALUES(1,10,NULL),(2,10,'[{"type":"image"}]'),(3,20,'[{"type":"video"}]'),(4,-1,NULL)`);
+ await exact();
+ await db.exec(`UPDATE posts SET post_options='{"visibility":"private"}' WHERE id=2; UPDATE posts SET attachments='[{"type":"image"}]' WHERE id=1; UPDATE posts SET user_id=20 WHERE user_id=10; UPDATE posts SET scheduled_at=NOW() WHERE id=3`);
+ await exact();
+ await db.exec(`BEGIN; DELETE FROM posts WHERE user_id=20; UPDATE posts SET user_id=100 WHERE id=4; ROLLBACK`);
+ await exact();
+ await db.exec(`UPDATE posts SET post_options='{}' WHERE id=2; UPDATE posts SET scheduled_at=NULL WHERE id=3; DELETE FROM posts WHERE id IN (2,3)`);
+ await exact();
+ adapter._invalidateProfileStatsCache();
+ const expected=(await db.query('SELECT post_count::int,media_count::int FROM user_profile_post_counts WHERE user_id=20')).rows[0];
+ const p=await adapter.getPublicProfileStats(20);
+ assert.equal(p.postCount,expected.post_count);assert.equal(p.mediaCount,expected.media_count);
+ await db.exec('TRUNCATE posts');
+ await exact();
+ assert.equal((await db.query('SELECT COUNT(*)::int AS n FROM user_profile_post_counts')).rows[0].n,0);
 });

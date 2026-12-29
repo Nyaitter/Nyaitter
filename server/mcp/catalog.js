@@ -42,6 +42,13 @@ const definitions = [
 
   ['calls_dm', 'GET', '/calls/dm/:id', 'required', 'read', 'DM通話の参加者と通話状態を確認（音声接続なし）'],
 
+  ['imposters_list', 'GET', '/imposters', 'required', 'read', '承認済みアカウントで管理できるインポスター一覧'],
+  ['imposters_create', 'POST', '/imposters', 'required', 'write', 'インポスターを作成', '!name'],
+  ['imposters_add_member', 'POST', '/imposters/:imposterId/members', 'required', 'write', 'インポスター共同運用者を追加', '!user_id:integer role'],
+  ['imposters_update_member', 'PATCH', '/imposters/:imposterId/members/:memberId', 'required', 'destructive', '共同運用者のロールを変更', '!role'],
+  ['imposters_remove_member', 'DELETE', '/imposters/:imposterId/members/:memberId', 'required', 'destructive', '共同運用者を削除'],
+  ['imposters_delete', 'DELETE', '/imposters/:imposterId', 'required', 'destructive', '所有するインポスターを削除'],
+
   ['connect_list', 'GET', '/connect/instances', 'required', 'read', 'インスタンス一覧の取得', 'limit:integer offset:integer query ref tag'],
   ['connect_create', 'POST', '/connect/instances', 'required', 'write', 'インスタンスの作成', '!name type max_participants:integer tags:array memory group_id ref'],
   ['connect_mine', 'GET', '/connect/instances/mine', 'required', 'read', '参加中インスタンス一覧の取得', 'limit:integer offset:integer'],
@@ -54,6 +61,7 @@ const definitions = [
   ['connect_leave', 'POST', '/connect/instances/:instanceId/leave', 'required', 'destructive', 'インスタンスからの退出'],
   ['connect_invite', 'POST', '/connect/instances/:instanceId/invites', 'required', 'write', 'インスタンスへの招待', '!user_ids:array'],
   ['connect_cancel_invite', 'DELETE', '/connect/instances/:instanceId/invites/:userId', 'required', 'destructive', 'インスタンスへの招待の取り消し'],
+  ['connect_remove_participant', 'DELETE', '/connect/instances/:instanceId/participants/:userId', 'required', 'destructive', '自分がホストのインスタンスから参加者を退出させる'],
 
   ['decorations_create', 'POST', '/decorations', 'required', 'write', '文章を装飾する。指定した本文を装飾サービスに送信', '!text !direction !decorations:array'],
 
@@ -165,6 +173,7 @@ const definitions = [
   ['polls_get', 'GET', '/polls/:pollId', 'optional', 'read', '投票データの取得'],
   ['polls_vote', 'POST', '/polls/:pollId/vote', 'required', 'write', '投票の実行', '!option_ids:array other_text'],
 
+  ['ranking_daily', 'GET', '/ranking/daily/:scope/:metric', 'required', 'read', '日次ランキング・自分の順位・7日間の推移'],
   ['ranking_me', 'GET', '/ranking/me', 'required', 'read', '自分のランキング順位の取得'],
   ['ranking_get', 'GET', '/ranking/:type', 'none', 'read', '指定した項目のランキング上位ユーザー一覧取得', 'limit:integer'],
 
@@ -195,7 +204,8 @@ const numeric = '[0-9]{1,16}';
 const dmIdPattern = `(?:${uuid}|${numeric})`;
 const hubId = '[A-Za-z0-9_-]{1,40}';
 const patterns = {
-  postId: numeric, noteId: numeric, userId: numeric,
+  postId: numeric, noteId: numeric, userId: `(?:-1|${numeric})`, imposterId: numeric, memberId: numeric,
+  scope: '(?:users|posts)', metric: '(?:followers|posts|likes|replies|impressions|aneus|aneus_rate)',
   dmId: dmIdPattern, messageId: '[A-Za-z0-9_-]{1,128}', instanceId: uuid, inviteId: uuid,
   requestId: uuid, groupId: uuid, spaceId: uuid, setId: hubId, themeId: hubId,
   docId: '[A-Za-z0-9_-]{1,100}', pollId: '[A-Za-z0-9_-]{1,128}',
@@ -237,7 +247,7 @@ function scopeHints(method, path) {
   const [, resource, ...segments] = path.split('/');
   if (['translate', 'decorations', 'reports', 'ui'].includes(resource)) return [];
   if (resource === 'connect') return ['connect:use'];
-  if (path === '/auth/me' || path === '/ranking/me') return ['profile:read', 'read:profile'];
+  if (path === '/auth/me' || path === '/ranking/me' || path === '/ranking/daily/:scope/:metric') return ['profile:read', 'read:profile'];
   const samplePath = '/' + segments.map(s => s.startsWith(':') ? '1' : s).join('/');
   return requiredScopesFor(resource, method, samplePath);
 }
@@ -253,6 +263,7 @@ function operation([id, method, path, registryAuth, access, summary, args]) {
     id, group: id.split('_')[0], method, path, summary, access,
     auth: scopes?.length === 0 ? 'bot' : registryAuth,
     registryAuth, scopes: scopes || [], params, paramPatterns,
+    ...((id.startsWith('imposters_') || ['connect_remove_participant','ranking_daily'].includes(id)) && { appOnly: true }),
     query: method === 'GET' ? fields(args) : [],
     body: method === 'GET' ? [] : fields(args),
     ...(splitSection && { registryPath: '/users/:userId/:section(likes|stars)' }),

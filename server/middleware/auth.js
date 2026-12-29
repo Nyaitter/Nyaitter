@@ -217,11 +217,13 @@ async function resolveAuthenticatedPrincipal(req) {
     }
   }
 
-  if (token.startsWith('nyauth_')) {
-    const authManager = new NyaitterAuthManager({
-      dbAdapter: req.app.locals.dbAdapter,
-    });
-    const appAuth = await authManager.validateAccessToken(token, req.app.locals.dbAdapter);
+  const { OAUTH_ACCESS_PREFIX, oauthResource } = require('../mcp/oauthContext');
+  if (token.startsWith('nyauth_') || token.startsWith(OAUTH_ACCESS_PREFIX)) {
+    const mcpOAuth = token.startsWith(OAUTH_ACCESS_PREFIX);
+    if (mcpOAuth && !req[oauthResource]) return null;
+    const appAuth = mcpOAuth
+      ? await require('../mcp/oauth').validateAccessToken(req.app.locals.dbAdapter, req[oauthResource], token)
+      : await new NyaitterAuthManager({ dbAdapter: req.app.locals.dbAdapter }).validateAccessToken(token, req.app.locals.dbAdapter);
     if (appAuth) {
       const owner = await req.app.locals.dbAdapter.getUserById(appAuth.userId);
       if (!owner || !isOrdinaryUserId(owner.id)) return null;
@@ -230,6 +232,7 @@ async function resolveAuthenticatedPrincipal(req) {
         tokenType: 'app',
         realtimeCredentialKey: appAuth.id != null ? `app-auth:${appAuth.id}` : null,
         isApp: true,
+        ...(mcpOAuth ? {mcpOAuth:true} : {}),
         appId: appAuth.appId,
         appName: appAuth.appName,
         appAuthId: appAuth.id != null ? Number(appAuth.id) : null,
@@ -246,6 +249,7 @@ async function resolveAuthenticatedPrincipal(req) {
       });
       return principal;
     }
+    if (mcpOAuth) return null;
   }
 
   return getSessionPrincipal(req, token);

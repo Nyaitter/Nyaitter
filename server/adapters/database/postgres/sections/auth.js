@@ -1204,10 +1204,10 @@ const methods = {
 		);
 	},
 
-	async createAuthorizedApp(userId, appId, appTokenHash, appName, appIconUrl, scopes, accessTokenId = null, accessTokenHash = null) {
+	async createAuthorizedApp(userId, appId, appTokenHash, appName, appIconUrl, scopes, accessTokenId = null, accessTokenHash = null, executor = this.pool) {
 		const now = new Date().toISOString();
 		const scopesJson = JSON.stringify(Array.isArray(scopes) ? scopes : []);
-		const { rows } = await this.pool.query(
+		const { rows } = await executor.query(
 			`INSERT INTO authorized_apps (user_id, app_id, app_token_hash, app_name, app_icon_url, scopes, access_token_id, access_token_hash, created_at, updated_at)
 			 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $9)
 			 ON CONFLICT (user_id, app_id, app_token_hash)

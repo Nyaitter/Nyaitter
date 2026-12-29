@@ -2,6 +2,8 @@
 
 const { requireAuth } = require('../middleware/auth');
 const config = require('../config');
+const oauth = require('./oauth');
+const { oauthResource, OAUTH_ACCESS_PREFIX } = require('./oauthContext');
 
 // Browser sessions must never provide the account for an external MCP client.
 // In particular, the ordinary permissive CORS mode is not a trust decision.
@@ -38,13 +40,14 @@ function validHost(header, hosts) {
   try { return hosts.has(new URL('http://' + header).hostname); } catch { return false; }
 }
 
-function createGate(origins = trustedOrigins(), hosts = trustedHosts()) {
+function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings = null) {
   return (req, res, next) => {
     res.setHeader('Cache-Control', 'private, no-store');
     res.vary('Authorization');
     res.vary('Origin');
     const { origin, authorization, host } = req.headers;
-    if (!validHost(host, hosts)) return res.status(403).json({ error: 'Host not allowed' });
+    const canonical = oauth.matchesHost(host, settings);
+    if (!canonical && !validHost(host, hosts)) return res.status(403).json({ error: 'Host not allowed' });
     if (origin !== undefined) {
       if (!origins.has(origin)) return res.status(403).json({ error: 'Origin not allowed' });
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -54,14 +57,17 @@ function createGate(origins = trustedOrigins(), hosts = trustedHosts()) {
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name');
       return res.status(204).end();
     }
-    if (req.method !== 'POST') return res.set('Allow', 'POST, OPTIONS').status(405).end();
+    const challenge = () => res.set('WWW-Authenticate', oauth.challengeHeader(canonical ? settings : null)).status(401).json({error:'Bearer token required'});
+    if (req.method !== 'POST') {
+      if (canonical && req.method === 'GET' && !authorization) return challenge();
+      return res.set('Allow', 'POST, OPTIONS').status(405).end();
+    }
     if (req.url.includes('?') || req.headers.cookie || req.headers['x-api-key'] || req.headers['x-as-user-id']) {
       return res.status(400).json({ error: 'Use only bearer authorization, without cookies, impersonation or query strings' });
     }
-    if (!/^Bearer [^\s,]{1,4096}$/.test(authorization || '')
-        || ![config.auth.botTokenPrefix, 'nyauth_'].some(prefix => authorization.startsWith('Bearer ' + prefix))) {
-      return res.set('WWW-Authenticate', 'Bearer realm="NyaitterMCP"').status(401).json({ error: 'Bearer token required' });
-    }
+    const prefixes = [config.auth.botTokenPrefix, 'nyauth_', ...(canonical ? [OAUTH_ACCESS_PREFIX] : [])];
+    if (!/^Bearer [^\s,]{1,4096}$/.test(authorization || '') || !prefixes.some(prefix => authorization.startsWith('Bearer ' + prefix))) return challenge();
+    if (canonical) req[oauthResource] = settings.resource;
     if (!req.is('application/json')) return res.status(415).json({ error: 'JSON required' });
     return next();
   };
@@ -78,12 +84,16 @@ function acceptable(value, depth = 0) {
   return true;
 }
 
-function createEndpoint({ apiPath, operations, env = process.env }) {
+function createEndpoint({ apiPath, operations, env = process.env, settings = null }) {
   const { createMcpHandler } = require('@modelcontextprotocol/server');
   const { toNodeHandler } = require('@modelcontextprotocol/node');
   const { createServer, policyFromEnv } = require('./protocol');
-  const policy = policyFromEnv(env);
-  return [requireAuth, async (req, res) => {
+  const legacyPolicy = policyFromEnv(env);
+  const oauthPolicy = policyFromEnv(env, true);
+  return [(req,res,next)=>{
+    res.set('WWW-Authenticate',oauth.challengeHeader(req[oauthResource] ? settings : null));
+    return requireAuth(req,res,()=>{res.removeHeader('WWW-Authenticate');next();});
+  }, async (req, res) => {
     if (!['bot', 'app'].includes(req.user?.tokenType)) {
       return res.status(403).json({ error: 'Bot or scoped application token required' });
     }
@@ -95,6 +105,7 @@ function createEndpoint({ apiPath, operations, env = process.env }) {
     res.once('close', abort);
     if (res.destroyed) abort();
     const signal = AbortSignal.any([aborted.signal, AbortSignal.timeout(45_000)]);
+    const policy = req.user.mcpOAuth ? oauthPolicy : legacyPolicy;
     const handler = createMcpHandler(() => createServer({ req, operations, policy, apiPath, signal }), {
       legacy: 'stateless', responseMode: 'json', maxSubscriptions: 0, logger: {},
     });
@@ -119,4 +130,4 @@ function createEndpoint({ apiPath, operations, env = process.env }) {
   }];
 }
 
-module.exports = { createGate, createEndpoint };
+module.exports = { createGate, createEndpoint, oauth };

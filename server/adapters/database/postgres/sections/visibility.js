@@ -13,11 +13,14 @@ const methods = {
 			|| flags.muted || flags.groupMember || flags.excludeViewerPosts;
 		if (!hasFlag) return '';
 		const a = alias ? `${alias}.` : '';
+		const lateAlias = flags.publicSearch && flags.publicSearchLateAlias;
+		const row = lateAlias ? `${lateAlias}.` : a;
 		values.push(viewer, JSON.stringify([viewer]), JSON.stringify([String(viewer)]));
 		const v = values.length - 2;
 		const vj = values.length - 1;
 		const vs = values.length;
 		const parts = [];
+		const rowParts = lateAlias ? [] : parts;
 		if (flags.block) {
 			if (flags.publicSearch) {
 				parts.push(`(${a}user_id = $${v} OR (${a}user_id::text NOT IN (
@@ -48,16 +51,16 @@ const methods = {
 			}
 		}
 		if (flags.locked && flags.publicSearch) {
-			parts.push(`(${a}user_id = $${v}
-				OR NOT (COALESCE(${a}lock, false) OR ${a}user_id IN (
+			rowParts.push(`(${row}user_id = $${v}
+				OR NOT (COALESCE(${row}lock, false) OR ${row}user_id IN (
 					SELECT id FROM users WHERE COALESCE((settings ->> 'lock')::boolean, false)
 				))
-				OR ${a}user_id IN (
+				OR ${row}user_id IN (
 					SELECT f1.following_id FROM follows f1 JOIN follows f2
 					  ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
 					WHERE f1.follower_id = $${v}
 				)
-				OR ${a}reply_to IN (SELECT id FROM posts WHERE user_id = $${v}))`);
+				OR ${row}reply_to IN (SELECT id FROM posts WHERE user_id = $${v}))`);
 		} else if (flags.locked) {
 			parts.push(`(${a}group_id IS NOT NULL OR ${a}user_id = $${v}
 				OR NOT (COALESCE(${a}lock, false) OR EXISTS (
@@ -69,7 +72,7 @@ const methods = {
 				OR EXISTS (SELECT 1 FROM posts parent_post WHERE parent_post.id = ${a}reply_to AND parent_post.user_id = $${v}))`);
 		}
 		if (flags.scheduled) {
-			parts.push(`(${a}scheduled_at IS NULL OR ${a}user_id = $${v})`);
+			rowParts.push(`(${row}scheduled_at IS NULL OR ${row}user_id = $${v})`);
 		}
 		if (flags.shadow && flags.publicSearch) {
 			parts.push(`(${a}user_id = $${v} OR ${a}user_id NOT IN (
@@ -103,7 +106,9 @@ const methods = {
 		if (flags.excludeViewerPosts) {
 			parts.push(`${a}user_id <> $${v}`);
 		}
-		return parts.join(' AND ');
+		return lateAlias
+			? { covering: parts.join(' AND '), requiresHeap: rowParts.join(' AND ') }
+			: parts.join(' AND ');
 	},
 
 	// 閲覧者に見せないリポスターを一覧の段階で落とす条件断片。

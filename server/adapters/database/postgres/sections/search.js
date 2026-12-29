@@ -13,6 +13,10 @@ const { postRowColumns, normalizePostRow } = require('./postRows');
 // 食い潰さないための控えめな上限（1検索あたり最大2接続）。
 const SEARCH_MAX_CONCURRENT = 3;
 const SEARCH_PLAN_PROBE_TTL_MS = 600000;
+const SPACED_FIRST_MAX_INDEX_ROWS = 512;
+const SPACED_FIRST_TIMEOUT_MS = 1000;
+const PUBLIC_SEARCH_ACL = { block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true };
+const SPLIT_PUBLIC_SEARCH_ACL = { ...PUBLIC_SEARCH_ACL, publicSearchLateAlias: 'visible_post' };
 
 // 検索が全フォールバックで制限時間を超えたときは、混雑として 503 にする。
 // 呼び出し側のルートは 503 を「検索が混み合っています」として返す。
@@ -43,6 +47,21 @@ function simpleTagMatchColumn(word) {
 // 従来形の列だけ行ごとに小文字化する。
 function simpleOrderedTagColumn(word) {
 	return simpleTagMatchColumn(word) === 'tags_search_text' ? 'tags_search_text_lower' : 'lower(tags::text)';
+}
+
+function mayPreferSparseSpacedPlan(word) {
+	// JSON 表記互換の語は対象にしない。本文とタグで1〜2文字の日本語を照合する初回だけ。
+	return simpleOrderedTagColumn(word) === 'tags_search_text_lower'
+		&& /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]{1,2}$/u.test(word);
+}
+
+function bitmapProbeKey(mode, sql, values) {
+	return `${mode}\n${sql}\n${(values || []).join('\n')}`;
+}
+
+function preferredSpacedPlan(plan) {
+	if (!plan?.usesBitmap || !Number.isFinite(plan.spacedIndexRows)) return null;
+	return plan.spacedIndexRows <= SPACED_FIRST_MAX_INDEX_ROWS ? 'spaced' : 'ordered-dense-spaced';
 }
 
 function simpleSubstringCandidate(word) {
@@ -301,17 +320,60 @@ const methods = {
 
 	// 候補確認（requireBitmap）の EXPLAIN 結果をキャッシュし、同じ検索条件で
 	// プランを選び直すたびに EXPLAIN を再実行しない。
-	async _probePlanUsesBitmap(runQuery, key, sql, values) {
+	async _probeSearchBitmapPlan(runQuery, key, sql, values) {
 		if (!this._searchBitmapProbeCache) this._searchBitmapProbeCache = new Map();
 		const now = Date.now();
 		const cached = this._searchBitmapProbeCache.get(key);
-		if (cached && cached.expiresAt > now) return cached.usesBitmap;
+		if (cached && cached.expiresAt > now) return cached;
 		const { rows } = await runQuery(`EXPLAIN ${sql}`, values);
 		const plan = rows.map((row) => row['QUERY PLAN'] || '').join('\n');
 		const usesBitmap = !plan || /Bitmap Heap Scan on (?:public\.)?posts(?: p)?(?:\s+\(cost=|\s*$)/m.test(plan);
+		const estimates = [...plan.matchAll(/Bitmap Index Scan on (?:public\.)?idx_posts_search_spaced_trgm\s+\(cost=[^\n]*? rows=(\d+) width=/g)];
+		const spacedIndexRows = estimates.length === 0 ? null : estimates.reduce((total, match) => total + Number(match[1]), 0);
+		const probe = { usesBitmap, spacedIndexRows, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS };
 		if (this._searchBitmapProbeCache.size >= 256) this._searchBitmapProbeCache.clear();
-		this._searchBitmapProbeCache.set(key, { usesBitmap, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS });
-		return usesBitmap;
+		this._searchBitmapProbeCache.set(key, probe);
+		return probe;
+	},
+
+	async _probePlanUsesBitmap(runQuery, key, sql, values) {
+		return (await this._probeSearchBitmapPlan(runQuery, key, sql, values)).usesBitmap;
+	},
+
+	// 候補が少ない初回は短語索引だけで完了できる。0件も結果として扱う。
+	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues) {
+		const { sql, values } = candidate;
+		const sparseProbe = candidate.sparseProbe;
+		const key = bitmapProbeKey('spaced-selectivity', sparseProbe.sql, sparseProbe.values);
+		const cached = this._searchBitmapProbeCache?.get(key);
+		if (cached?.expiresAt > Date.now()) {
+			const selected = preferredSpacedPlan(cached);
+			if (selected !== 'spaced') return selected ? { mode: selected } : null;
+		}
+		let mode = null;
+		try {
+			return await this._withTransaction(async (client) => {
+				await client.query(
+					`SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '${SPACED_FIRST_TIMEOUT_MS}ms'`,
+				);
+				const probe = await this._probeSearchBitmapPlan(
+					(text, params) => client.query(text, params), key, sparseProbe.sql, sparseProbe.values,
+				);
+				mode = preferredSpacedPlan(probe);
+				if (!mode) return null;
+				if (mode === 'ordered-dense-spaced') {
+					await client.query("SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL statement_timeout = '10000ms'");
+					const { rows } = await client.query(orderedSql, orderedValues);
+					return { mode, rows };
+				}
+				const { rows } = await client.query(sql, values);
+				return { mode, rows };
+			});
+		} catch (error) {
+			// プランの見積が外れた場合は、同じ検索文を続けて再実行しない。
+			if (mode && error?.code === '57014') return { mode, timedOut: true };
+			return null;
+		}
 	},
 
 	// 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
@@ -458,7 +520,7 @@ const methods = {
 				if (spec.requireBitmap) {
 					// 候補を索引で引く形にならない場合は実行しない。
 					// EXPLAIN の結果は条件ごとにキャッシュして再実行しない。
-					const probeKey = `${spec.mode}\n${spec.sql}\n${(spec.values || []).join('\n')}`;
+					const probeKey = bitmapProbeKey(spec.mode, spec.sql, spec.values);
 					const usesBitmap = await this._probePlanUsesBitmap(
 						(text, params) => client.query(text, params), probeKey, spec.sql, spec.values,
 					);
@@ -648,6 +710,35 @@ const methods = {
 				return second();
 			}
 		};
+		if (candidate?.sparseProbe && !(cached?.mode === 'spaced' && cached.expiresAt > Date.now())) {
+			let preferred;
+			if (cached?.mode === 'ordered-dense-spaced' && cached.expiresAt > Date.now()) {
+				preferred = { mode: cached.mode };
+			} else {
+				preferred = await this._tryPreferredSpacedSearch(candidate, orderedSql, orderedValues);
+			}
+			if (preferred?.rows) {
+				remember(preferred.mode, preferred.mode === 'spaced' ? SPACED_FIRST_TIMEOUT_MS : 10000);
+				return preferred.rows;
+			}
+			if (preferred?.mode === 'ordered-dense-spaced') {
+				if (!preferred.timedOut) {
+					try {
+						const rows = await runOrdered(10000);
+						remember(preferred.mode, 10000);
+						return rows;
+					} catch (error) {
+						if (error?.code !== '57014') throw error;
+					}
+				}
+				this._simpleSearchPlanCache.delete(key);
+				return runFinal(() => runCandidate(SPACED_FIRST_TIMEOUT_MS), () => runOrdered(30000));
+			}
+			if (preferred?.timedOut) {
+				this._simpleSearchPlanCache.delete(key);
+				return runOrdered(30000);
+			}
+		}
 		if (cached && cached.expiresAt > Date.now()) {
 			if (cached.mode === 'plain') {
 				try {
@@ -862,7 +953,7 @@ const methods = {
 				offsetSql = ` OFFSET $${values.length}`;
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
+				PUBLIC_SEARCH_ACL);
 			if (viewerClause) clauses.push(viewerClause);
 			return {
 				sql: `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
@@ -891,6 +982,29 @@ const methods = {
 				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
 				: null,
 		};
+	},
+
+
+	// 既存の順序索引で本文とタグを先に照合し、候補になった行だけ投稿本体で閲覧条件を判定する。
+	// LIMIT/OFFSET は閲覧条件の後に置き、候補と確認は同じ文で処理する。
+	_simpleOrderedSearchSql(clauses, values, tail, viewerId, words) {
+		const covered = words.every((word) => simpleOrderedTagColumn(word) === 'tags_search_text_lower');
+		const acl = this._viewerPostExclusionSql(covered ? 'candidate_post' : '', values, viewerId,
+			covered ? SPLIT_PUBLIC_SEARCH_ACL : PUBLIC_SEARCH_ACL);
+		const filters = clauses.join(' AND ');
+		if (!acl || !covered) {
+			return `SELECT id, created_at FROM posts WHERE ${filters}${acl ? ' AND ' + acl : ''} ORDER BY created_at DESC, id DESC ${tail}`;
+		}
+		return `SELECT matched.id, matched.created_at
+			FROM (
+				SELECT id, created_at FROM posts AS candidate_post WHERE ${filters} AND ${acl.covering}
+				ORDER BY created_at DESC, id DESC OFFSET 0
+			) matched
+			CROSS JOIN LATERAL (
+				SELECT 1 FROM posts AS visible_post WHERE visible_post.id = matched.id AND ${acl.requiresHeap}
+				OFFSET 0
+			) visible
+			ORDER BY matched.created_at DESC, matched.id DESC ${tail}`;
 	},
 
 	// 単純検索の結果は要求された深さだけ取得し、同じ条件の同時取得もまとめる。
@@ -973,25 +1087,30 @@ const methods = {
 				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
 				const candidateOffsetIdx = candidateValues.length;
 				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
-					{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
+					PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
 				candidate = {
 					mode: substring ? 'substring' : 'spaced',
+					// 候補数の見積には閲覧条件や並び順のプランニングを含めない。
+					sparseProbe: spacedPatterns && !decodedCursor && normalizedBeforeId == null
+						&& normalizedOffset === 0 && mayPreferSparseSpacedPlan(q) ? {
+							sql: `SELECT id FROM posts WHERE group_id IS NULL AND ${candidateClause}`,
+							values: candidateValues.slice(0, queryIdx - 1),
+						} : null,
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 				};
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
-			if (viewerClause) {
-				clauses.push(viewerClause);
-				orderedClauses.push(viewerClause);
-				orderedValues.push(...values.slice(values.length - 3));
-			}
+				PUBLIC_SEARCH_ACL);
+			if (viewerClause) clauses.push(viewerClause);
+			const orderedSql = this._simpleOrderedSearchSql(
+				orderedClauses, orderedValues, `LIMIT $${limitIdx}${offsetSql}`, viewerId, [q],
+			);
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
-				`SELECT id, created_at FROM posts WHERE ${orderedClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				orderedSql,
 				orderedValues,
 				candidate,
 				`simple\n${q}\n${searchDepthBucket(planDepth)}`,
@@ -1069,7 +1188,7 @@ const methods = {
 				}
 				const candidateLimitIdx = candidateValues.length;
 				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
-					{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
+					PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
 				candidate = {
 					mode: useSpaced ? 'spaced' : 'substring',
@@ -1078,16 +1197,15 @@ const methods = {
 				};
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
-			if (viewerClause) {
-				where.push(viewerClause);
-				orderedWhere.push(viewerClause);
-				orderedValues.push(...values.slice(values.length - 3));
-			}
+				PUBLIC_SEARCH_ACL);
+			if (viewerClause) where.push(viewerClause);
+			const orderedSql = this._simpleOrderedSearchSql(
+				orderedWhere, orderedValues, `LIMIT $${limitIdx}`, viewerId, tierWords,
+			);
 			const rows = await this._runSimpleSearchQuery(
 				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				values,
-				`SELECT id, created_at FROM posts WHERE ${orderedWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
+				orderedSql,
 				orderedValues,
 				candidate,
 				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,

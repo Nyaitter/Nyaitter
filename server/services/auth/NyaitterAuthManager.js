@@ -9,6 +9,7 @@ const { createKeyedLock } = require('../../utils/keyedLock');
 const { LOGIN_REQUEST, SENSITIVE_WARNING, registeredPublisher, requireConfirmation, denyConfirmation } = require('./sensitiveScopes');
 const { authenticateKey } = require('../ExtensionKeyService');
 const { MAX_SCAN } = require('../../utils/boundedUniqueList');
+const { OAUTH_APP_PREFIX } = require('../../mcp/oauthContext');
 const { claimLastUsedWrite } = require('../../utils/lastUsedWriteThrottle');
 
 const PENDING_STORE_FILE = path.resolve(__dirname, '../../data/nyaitter-auth-pending.json');
@@ -360,6 +361,8 @@ class NyaitterAuthManager {
     if (changed) NyaitterAuthManager._savePendingStore();
   }
 
+  static getStandardScopes() { return Object.fromEntries(Object.entries(STANDARD_SCOPES).map(([key,value])=>[key,{...value}])); }
+
   static computeAppTokenHash(appId, apiToken) {
     return crypto.createHash('sha256').update(`${appId}:${apiToken}`).digest('hex');
   }
@@ -429,7 +432,7 @@ class NyaitterAuthManager {
       throw err;
     }
     // extension: は拡張キー経由の連携だけが使う予約の接頭辞で、公開経路からは名乗れない。
-    if (appId.startsWith('extension:') && !options.allowExtensionAppId) {
+    if (appId.startsWith(OAUTH_APP_PREFIX) || (appId.startsWith('extension:') && !options.allowExtensionAppId)) {
       const err = new Error('このアプリケーションIDは利用できません。');
       err.status = 403;
       throw err;
@@ -1003,7 +1006,7 @@ class NyaitterAuthManager {
     if (typeof db.getAuthorizedAppByAccessTokenId !== 'function') return null;
 
     const record = await db.getAuthorizedAppByAccessTokenId(accessTokenId);
-    if (!record || record.accessTokenHash !== tokenHash) return null;
+    if (!record || String(record.appId||'').startsWith(OAUTH_APP_PREFIX) || record.accessTokenHash !== tokenHash) return null;
 
     if (typeof db.updateAuthorizedAppLastUsed === 'function'
       && claimLastUsedWrite(`authorized-app:${record.id}`, record.lastUsedAt)) {
@@ -1030,7 +1033,7 @@ class NyaitterAuthManager {
       app_name: app.appName,
       app_icon_url: app.appIconUrl,
       scopes: app.scopes,
-      has_continuous_access: Boolean(app.accessTokenId),
+      has_continuous_access: Boolean(app.accessTokenId || (String(app.appId||'').startsWith(OAUTH_APP_PREFIX) && app.scopes.some(scope=>['continuous_access','offline_access'].includes(scope)))),
       created_at: app.createdAt,
       last_used_at: app.lastUsedAt,
     }));
@@ -1057,6 +1060,13 @@ class NyaitterAuthManager {
     // 承認時と同じく、標準スコープとして定義されたものだけを保存する。
     const scopes = [...new Set((Array.isArray(newScopes) ? newScopes : [])
       .filter((scope) => typeof scope === 'string' && Object.hasOwn(STANDARD_SCOPES, scope)))];
+    if (String(existing.appId||'').startsWith(OAUTH_APP_PREFIX)) {
+      if (typeof db.updateMcpOAuthAppScopes !== 'function') throw new Error('MCP OAuth storage unavailable');
+      const updated = await db.updateMcpOAuthAppScopes(id,userId,scopes);
+      if (!updated || updated.error) throw Object.assign(new Error('OAuth権限を追加するにはアプリから再認可してください。'),{status:403,code:'consent_required'});
+      return {id:updated.id,app_id:updated.appId,application_id:updated.appTokenHash,app_name:updated.appName,app_icon_url:updated.appIconUrl,scopes:updated.scopes,
+        has_continuous_access:updated.scopes.some(scope=>['continuous_access','offline_access'].includes(scope)),updated_at:updated.updatedAt};
+    }
     const hasContinuousAccess = scopes.includes('continuous_access') || scopes.includes('offline_access');
 
     if (scopes.includes(LOGIN_REQUEST) &&

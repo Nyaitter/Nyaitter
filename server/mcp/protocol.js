@@ -34,14 +34,15 @@ function groupSet(value = '') {
   return new Set(value.split(',').map(group => group.trim()).filter(Boolean));
 }
 
-function policyFromEnv(env) {
+function policyFromEnv(env, oauth = false) {
   return {
-    write: groupSet(env.NYAITTER_MCP_WRITE_GROUPS),
-    destructive: groupSet(env.NYAITTER_MCP_DESTRUCTIVE_GROUPS),
+    write: groupSet(oauth ? (env.NYAITTER_MCP_OAUTH_WRITE_GROUPS ?? '*') : env.NYAITTER_MCP_WRITE_GROUPS),
+    destructive: groupSet(oauth ? (env.NYAITTER_MCP_OAUTH_DESTRUCTIVE_GROUPS ?? '*') : env.NYAITTER_MCP_DESTRUCTIVE_GROUPS),
   };
 }
 
 function availability(op, user, policy) {
+  if(op.appOnly && user.tokenType!=='app') return 'APP_REQUIRED';
   if (op.access !== 'read') {
     const groups = policy[op.access];
     if (!groups?.has('*') && !groups?.has(op.group)) return 'DISABLED_BY_SERVER';
@@ -129,7 +130,7 @@ function createServer({ req, apiPath, operations, policy, signal }) {
     register('nyaitter_' + access, text + ' only if authorized. Set confirm to the exact operation ID; do not retry blindly.',
       schemas.change, async args => ({ data: await run(access, args) }), access);
   }
-  if (req.user.tokenType === 'bot') {
+  if (req.user.tokenType === 'bot' || (req.user.mcpOAuth && ['dm:read','read:dm','notifications:read','read:notifications'].some(scope => req.user.scopes.includes(scope)))) {
     register(watchTool.name, watchTool.description, schemas.watch, args => watch({
       req, args, signal,
       read: ({ kind, dmId }) => run('read', {

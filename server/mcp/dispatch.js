@@ -5,6 +5,7 @@ const { Socket } = require('node:net');
 const { endpointGuard } = require('../utils/ApiRegistry');
 const { requireAuth } = require('../middleware/auth');
 const { getClientIp } = require('../utils/clientIp');
+const { oauthResource, oauthInternal } = require('./oauthContext');
 
 const MAX_RESULT_BYTES = 1024 * 1024;
 const OMIT = /^(?:authorization|cookie|set-cookie|password|password_hash|secret|client_secret|token|access_token|refresh_token|bot_token|session_token|private_key|ice_servers)$/i;
@@ -90,6 +91,8 @@ async function dispatch({ req, op, args, apiPath, signal }) {
   Object.defineProperty(peer, 'remoteAddress', { value: getClientIp(req) });
   peer.encrypted = req.secure;
   const child = new IncomingMessage(peer);
+  child[oauthInternal] = true;
+  if(req[oauthResource]) child[oauthResource] = req[oauthResource];
   child.method = op.method;
   child.url = apiPath(suffix);
   child.headers = { host: req.headers.host, authorization: req.headers.authorization, accept: 'application/json' };
@@ -114,7 +117,7 @@ async function dispatch({ req, op, args, apiPath, signal }) {
       return response.status(403).end();
     }
     return requireAuth(child, response, () => {
-      if (signal.aborted || child.user.id !== req.user.id || child.user.tokenType !== req.user.tokenType) {
+      if (signal.aborted || child.user.id !== req.user.id || child.user.tokenType !== req.user.tokenType || child.user.appAuthId !== req.user.appAuthId) {
         return response.status(403).end();
       }
       reached = true;

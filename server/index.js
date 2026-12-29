@@ -306,7 +306,22 @@ app.use(httpCompression);
 // CORS はボディパーサーより前に置く。JSON 不正や容量超過でパーサーが
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
 const mcp = process.env.NYAITTER_MCP_ENABLED === 'true' ? require('./mcp') : null;
-if (mcp) app.all(apiPath('/mcp'), mcp.createGate());
+const mcpOAuth = mcp ? mcp.oauth.oauthConfig() : null;
+if (mcpOAuth) {
+    const { oauthInternal } = require('./mcp/oauthContext');
+    const allowed = new Set([mcpOAuth.path, mcpOAuth.metadataPath, mcpOAuth.authMetadataPath,
+        '/.well-known/oauth-protected-resource','/oauth/authorize','/oauth/token','/oauth/register','/oauth/revoke']);
+    app.use((req,res,next)=>{
+        if (!req[oauthInternal] && mcp.oauth.matchesHost(req.headers.host,mcpOAuth) && !allowed.has(req.path)) return res.status(404).end();
+        return next();
+    });
+    mcp.oauth.registerRoutes(app,mcpOAuth);
+}
+if (mcp) {
+    const gate=mcp.createGate(undefined,undefined,mcpOAuth);
+    app.all(apiPath('/mcp'),gate);
+    if(mcpOAuth&&mcpOAuth.path!==apiPath('/mcp'))app.all(mcpOAuth.path,gate);
+}
 app.use(connectCors);
 app.use(flexibleCors);
 // パーサーより前段の接続元単位の上限。不正なボディで弾かれる要求は後段の
@@ -318,6 +333,8 @@ const preParseLimiter = createRateLimiter({
     keyGenerator: (req) => `ip:${getClientIp(req)}`,
 });
 app.use(API_ENDPOINT, preParseLimiter);
+const separateMcpPath = mcpOAuth && mcpOAuth.path !== apiPath('/mcp');
+if (separateMcpPath) app.use(mcpOAuth.path, preParseLimiter);
 // ルート直下の共有・埋め込み表示も接続元で数える。
 const embedLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -346,14 +363,16 @@ app.use(securityHeaders);
 app.use(API_ENDPOINT, apiCachePolicy);
 app.use(API_ENDPOINT, csrfProtection);
 const healthPaths = new Set([apiPath('/health'), apiPath('/ready')]);
-app.use(API_ENDPOINT, (req, res, next) => {
+const apiRateGuard = (req, res, next) => {
     const requestPath = String(req.originalUrl || req.url || '').split('?', 1)[0].replace(/\/+$/, '') || '/';
     if (healthPaths.has(requestPath)) return next();
     return generalLimiter(req, res, next).catch((error) => {
         console.error('[rateLimit] general limiter error:', error.message);
         if (!res.headersSent) res.status(500).json({ error: 'Internal Server Error' });
     });
-});
+};
+app.use(API_ENDPOINT, apiRateGuard);
+if (separateMcpPath) app.use(mcpOAuth.path, apiRateGuard);
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, normalizePaginationParams);
 const authAttemptGuard = (options) => (req, res, next) => {
@@ -964,7 +983,11 @@ for (const [resourcePath, router] of restRoutes) {
 app.use(apiPath('/auth'), require('./routes/auth'));
 if (mcp) {
     const { operations } = require('./mcp/catalog');
-    app.post(apiPath('/mcp'), ...mcp.createEndpoint({ apiPath, operations }));
+    const endpoint=mcp.createEndpoint({ apiPath, operations, settings: mcpOAuth });
+    app.post(apiPath('/mcp'),...endpoint);
+    if(mcpOAuth&&mcpOAuth.path!==apiPath('/mcp')){
+        app.post(mcpOAuth.path,express.json({limit:config.server.jsonBodyLimit}),...endpoint);
+    }
 }
 
 if (config.server.guestBrowsingDisabled && !config.sharePort && !config.shareUrl) {

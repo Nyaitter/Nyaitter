@@ -27,12 +27,6 @@ const IMPOSTER_USER_COLUMNS = [
 	'last_active_at', 'created_at',
 ].join(', ');
 
-const PUBLIC_PROFILE_POST = `group_id IS NULL AND scheduled_at IS NULL
- AND COALESCE(post_options->>'visibility', 'public') = 'public'
- AND COALESCE(post_options->'visibilityTargets', '[]'::jsonb) = '[]'::jsonb`;
-const PROFILE_MEDIA = `jsonb_typeof(attachments) = 'array'
- AND (attachments @> '[{"type":"image"}]'::jsonb OR attachments @> '[{"type":"video"}]'::jsonb)`;
-
 function imposterSettingsOf(user) {
 	const imposter = user?.settings?.imposter;
 	return imposter && typeof imposter === 'object' && !Array.isArray(imposter) ? imposter : null;
@@ -1051,9 +1045,8 @@ const methods = {
 			`SELECT
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
-				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND ${PUBLIC_PROFILE_POST}) AS post_count,
-				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND ${PUBLIC_PROFILE_POST}
-				 AND ${PROFILE_MEDIA}) AS media_count,
+				COALESCE((SELECT post_count::int FROM user_profile_post_counts WHERE user_id = $1),0) AS post_count,
+				COALESCE((SELECT media_count::int FROM user_profile_post_counts WHERE user_id = $1),0) AS media_count,
 				(SELECT post_id FROM pinned_posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1) AS pinned_post_id,
 				COALESCE((
 					SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data, 'badge_summary', NULLIF(g.badge_summary, ''))))
