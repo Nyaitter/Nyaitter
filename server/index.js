@@ -1382,6 +1382,7 @@ async function startServer() {
     console.log(`[operator-control] Listening on ${operatorControl.socketPath}`);
 
     httpServer.listen(PORT, LISTEN_HOST, async () => {
+        console.log(`[server] heap limit ${Math.round(require('v8').getHeapStatistics().heap_size_limit / 1048576)} MB; exec args: ${process.execArgv.join(' ') || '(none)'}`);
         console.log(`
 ╔══════════════════════════════════════════════════════════════
 ║  Nyaitter Server                                           
