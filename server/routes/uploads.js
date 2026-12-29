@@ -131,6 +131,9 @@ function getStorageAdapter(req) {
 }
 
 const PUBLIC_ATTACHMENT_CACHE = 'public, no-cache, must-revalidate';
+// ゲスト閲覧を制限していても、公開添付を認証付きで見る場合は本人用キャッシュに
+// 保存し、表示のたびに認可と検証子をサーバーで確かめる。
+const PRIVATE_REVALIDATE_ATTACHMENT_CACHE = 'private, no-cache, must-revalidate';
 const PRIVATE_ATTACHMENT_CACHE = 'private, no-store';
 const FILE_CSP = "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 
@@ -456,8 +459,11 @@ function serveAttachment({ download = false } = {}) {
 			}
 			const etag = typeof file.etag === 'string' && file.etag ? file.etag : null;
 			const lastModifiedMs = Number.isFinite(file.lastModifiedMs) ? file.lastModifiedMs : null;
-			const cacheControl = access.isPublic && (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
-				? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE;
+			const cacheControl = !access.isPublic
+				? PRIVATE_ATTACHMENT_CACHE
+				: (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
+					? PUBLIC_ATTACHMENT_CACHE
+					: PRIVATE_REVALIDATE_ATTACHMENT_CACHE;
 			if (etag) res.set('ETag', etag);
 			if (lastModifiedMs != null) res.set('Last-Modified', new Date(lastModifiedMs).toUTCString());
 			if (isNotModifiedRequest(req.headers, etag, lastModifiedMs)) {

@@ -299,7 +299,7 @@ async function run(t, enabled, apiPrefix) {
     assert.equal(inline.status, 206);
     assert.equal(await inline.text(), 'fixture');
     assert.equal(inline.headers.get('cache-control'),
-      enabled ? 'private, no-store' : 'public, no-cache, must-revalidate');
+      enabled ? 'private, no-cache, must-revalidate' : 'public, no-cache, must-revalidate');
     const oldInline = await req(`/assets/${fileKey}`);
     assert.equal(await oldInline.text(), 'fixture media');
     assert.equal(oldInline.headers.get('cache-control'), 'public, no-cache, must-revalidate');

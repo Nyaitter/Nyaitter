@@ -6,8 +6,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const express = require('express');
+const config = require('../config');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const LocalStorageAdapter = require('../adapters/storage/local/LocalStorageAdapter');
+const SessionManager = require('../services/auth/SessionManager');
 const uploads = require('./uploads');
 
 async function setup(t) {
@@ -128,4 +130,60 @@ test('閲覧できなくなった添付は検証子が一致しても304にせ�
   const locked = await fetch(fileUrl(key), { headers: { 'if-none-match': etag } });
   assert.equal(locked.status, 403);
   await locked.text();
+});
+
+test('ゲスト閲覧を制限していても公開添付の認証済み取得は再検証付きで本人用キャッシュに保存できる', async (t) => {
+  const previous = config.server.guestBrowsingDisabled;
+  config.server.guestBrowsingDisabled = true;
+  t.after(() => { config.server.guestBrowsingDisabled = previous; });
+  const { db, storage, fileUrl } = await setup(t);
+  const owner = await db.createUser({ name: 'owner' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const key = `attachments/${owner.id}/public.png`;
+  await storage.uploadToId({ key, file: Buffer.from('public image body') });
+  const post = await db.createPost({ userId: owner.id, content: 'public post', attachments: [{ key }] });
+  const token = (await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {})).token;
+  const headers = { cookie: `nyaitter_session=${token}` };
+
+  const first = await fetch(fileUrl(key), { headers });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+  const etag = first.headers.get('etag');
+  assert.ok(etag);
+  assert.equal(await first.text(), 'public image body');
+
+  const again = await fetch(fileUrl(key), { headers: { ...headers, 'if-none-match': etag } });
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.get('cache-control'), 'private, no-cache, must-revalidate');
+  assert.equal(await again.text(), '');
+
+  // 非公開になったら保存済みの本文は使わせない。
+  await db.updatePost(post.id, { lock: true });
+  const locked = await fetch(fileUrl(key), { headers: { ...headers, 'if-none-match': etag } });
+  assert.equal(locked.status, 403);
+  assert.equal(locked.headers.get('cache-control'), 'private, no-store');
+  await locked.text();
+});
+
+test('DM や限定グループの添付は検証子があっても no-store のままにする', async (t) => {
+  const { db, storage, fileUrl } = await setup(t);
+  const owner = await db.createUser({ name: 'owner' });
+  const member = await db.createUser({ name: 'member' });
+  const banner = `attachments/${owner.id}/group-banner.png`;
+  await storage.uploadToId({ key: banner, file: Buffer.from('group banner') });
+  const group = await db.createGroup({ id: 'group-private', ownerId: owner.id, name: 'group', visibility: 'private', headerImage: banner });
+  await db.createGroupMembership({ groupId: group.id, userId: member.id, status: 'active' });
+  const token = (await new SessionManager({ dbAdapter: db }).createSession(member.id, {})).token;
+  const headers = { cookie: `nyaitter_session=${token}` };
+
+  const first = await fetch(fileUrl(banner), { headers });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('cache-control'), 'private, no-store');
+  const etag = first.headers.get('etag');
+  await first.text();
+
+  const again = await fetch(fileUrl(banner), { headers: { ...headers, 'if-none-match': etag } });
+  assert.equal(again.status, 304);
+  assert.equal(again.headers.get('cache-control'), 'private, no-store');
+  await again.text();
 });
