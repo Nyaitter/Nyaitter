@@ -123,3 +123,39 @@ test('bitmap probes only recognize a bitmap scan of search posts, not ACL subpla
   assert.equal(await probe('bitmap','Bitmap Heap Scan on posts  (cost=1..2 rows=10 width=12)'),true);
   assert.equal(await probe('group','Bitmap Heap Scan on posts p  (cost=1..2 rows=10 width=12)'),true);
 });
+
+test('単字検索の派生表は本文・タグ・グループ・削除・rollbackを反映し、印象更新では書き換えない', { skip: !PGlite }, async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.waitReady;
+  await db.exec(`
+    CREATE TABLE posts (
+      id integer PRIMARY KEY, content text NOT NULL,
+      view_content text, tags jsonb, group_id int, impression_view_count int DEFAULT 0,
+      view_content_lower text GENERATED ALWAYS AS (lower(view_content)) STORED,
+      tags_search_text_lower text GENERATED ALWAYS AS (lower(tags::text)) STORED
+    );
+    INSERT INTO posts(id,content,view_content,tags,group_id) VALUES
+      (1,'猫甲','猫甲','["星乙"]',NULL),(2,'猫','猫','[]',42),(3,'english','english','[]',NULL);
+  `);
+  await db.exec(require('node:fs').readFileSync(require('node:path').join(__dirname,'../../migrations/136_post_search_jp_chars.sql'),'utf8'));
+  const tokens = word => [...new Set([...word].map(ch => ch.codePointAt(0)-12288))].sort((a,b)=>a-b);
+  const all = () => db.query('SELECT post_id,chars,ctid::text AS version FROM post_search_jp_chars ORDER BY post_id').then(r=>r.rows);
+  let result=await all();
+  assert.deepEqual(result.map(r=>[r.post_id,r.chars]),[[1,tokens('猫甲星乙')]]);
+  const before=result[0].version;
+  await db.exec('UPDATE posts SET impression_view_count=99 WHERE id=1');
+  assert.equal((await all())[0].version,before);
+  await db.exec("UPDATE posts SET content='変更するが表示本文は同じ' WHERE id=1");
+  assert.equal((await all())[0].version,before);
+  await db.exec("UPDATE posts SET view_content='冂',tags='[]' WHERE id=1");
+  assert.deepEqual((await all())[0].chars,tokens('冂'));
+  await db.exec('UPDATE posts SET group_id=NULL WHERE id=2');
+  assert.deepEqual((await all()).map(r=>[r.post_id,r.chars]),[[1,tokens('冂')],[2,tokens('猫')]]);
+  await db.exec('BEGIN; UPDATE posts SET group_id=42 WHERE id=1; DELETE FROM posts WHERE id=2; ROLLBACK;');
+  assert.equal((await all()).length,2);
+  await db.exec("UPDATE posts SET view_content=NULL WHERE id=1; DELETE FROM posts WHERE id=2;");
+  assert.deepEqual(await all(),[]);
+  await db.exec(`INSERT INTO posts(id,content,view_content,tags) VALUES(4,'空','', '["星"]')`);
+  assert.deepEqual((await all()).map(r=>[r.post_id,r.chars]),[[4,tokens('星')]]);
+});

@@ -10,9 +10,9 @@ const { extractViewContent, EXTRACTION_VERSION } = require('../../../../utils/vi
 const { normalizeScheduledOrigin } = require('../../../../utils/scheduledPostOrigin');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
 const RoaringBitmap = require('../../../../utils/roaringBitmap');
-const { relatedScoreSql, relatedScoreTimes3Sql, compareRelatedRows } = require('./recommendations');
+const { relatedImpressionSumSql, relatedScoreSql, relatedScoreTimes3Sql, compareRelatedRows } = require('./recommendations');
 const { toIsoString } = require('./rowUtils');
-const { normalizePostTags, postRowColumns, normalizePostRow } = require('./postRows');
+const { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow } = require('./postRows');
 
 const methods = {
 	_normalizePost(post) {
@@ -431,7 +431,10 @@ const methods = {
 		const id = Number(postId);
 		if (!Number.isSafeInteger(id) || id <= 0) return null;
 
-		return this._withTransaction(async (client) => {
+		const repaired = await this._withTransaction(async (client) => {
+			const exists = await client.query('SELECT id FROM posts WHERE id=$1 FOR UPDATE', [id]);
+			if (!exists.rows.length) return null;
+			await client.query('SELECT post_id FROM post_impression_metrics WHERE post_id=$1 FOR UPDATE', [id]);
 			const { rows: sketchRows } = await client.query(
 				'SELECT view_bitmap, reaction_bitmap, detail_bitmap FROM post_impression_sketches WHERE post_id = $1',
 				[id],
@@ -451,20 +454,23 @@ const methods = {
 				 SET like_count = (SELECT COUNT(*)::int FROM likes WHERE post_id = $1),
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
-				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1),
-				     impression_view_count = $2,
-				     impression_reaction_count = $3,
-				     impression_detail_count = $4
+				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1)
 				 WHERE id = $1
 				 RETURNING *`,
-				[id, viewCount, reactionCount, detailCount],
+				[id],
 			);
-			const post = normalizePostRow(rows[0] || null);
-			if (post) {
-				this._getPostCache()?.set(post.id, post);
-			}
+			const {rows: metrics} = await client.query(
+				'UPDATE post_impression_metrics SET impression_view_count=$2,impression_reaction_count=$3,impression_detail_count=$4 WHERE post_id=$1 RETURNING impression_view_count,impression_reaction_count,impression_detail_count,impression_raw_count',
+				[id,viewCount,reactionCount,detailCount],
+			);
+			const post = normalizePostRow({...rows[0],...metrics[0]});
 			return post;
 		});
+		if (repaired) {
+			this._getPostCache()?.delete(id);
+			this._getPostMetricsCache()?.delete(id);
+		}
+		return repaired;
 	},
 
 	async getPostMetricsBatch(postIds, currentUserId = null) {
@@ -561,12 +567,12 @@ const methods = {
 				COALESCE(p.star_count, 0)::int AS star_count,
 				COALESCE(p.repost_count, 0)::int AS repost_count,
 				COALESCE(p.reply_count, 0)::int AS reply_count,
-				COALESCE(p.impression_view_count, 0)::int AS impression_view_count,
-				COALESCE(p.impression_reaction_count, 0)::int AS impression_reaction_count,
-				COALESCE(p.impression_detail_count, 0)::int AS impression_detail_count,
-				COALESCE(p.impression_raw_count, 0)::int AS impression_raw_count,
+				COALESCE(m.impression_view_count, 0)::int AS impression_view_count,
+				COALESCE(m.impression_reaction_count, 0)::int AS impression_reaction_count,
+				COALESCE(m.impression_detail_count, 0)::int AS impression_detail_count,
+				COALESCE(m.impression_raw_count, 0)::int AS impression_raw_count,
 				${viewerReactionColumns}
-			   FROM posts p
+			   FROM posts p JOIN post_impression_metrics m ON m.post_id=p.id
 			   ${viewerReactionJoins}
 			   WHERE p.id = ANY($1::int[])`;
 
@@ -684,7 +690,7 @@ const methods = {
 
 	async publishScheduledPost(postId, now = new Date().toISOString()) {
 		const published = await this._withTransaction(async client => {
-			const { rows } = await client.query('UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = $1 AND scheduled_at IS NOT NULL AND scheduled_at <= $2 RETURNING *', [Number(postId), now]);
+			const { rows } = await client.query(`UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = $1 AND scheduled_at IS NOT NULL AND scheduled_at <= $2 RETURNING *, ${postImpressionProjection()}`, [Number(postId), now]);
 			const post = normalizePostRow(rows[0]);
 			if (!post) return null;
 			if (post.replyTo) await client.query('UPDATE posts SET reply_count = reply_count + 1 WHERE id = $1', [post.replyTo]);
@@ -786,7 +792,7 @@ const methods = {
 			if (fields.attachments !== undefined) await trackRemoval(client);
 			const updateValues = [...values, Number(postId)];
 			const { rows } = await client.query(
-				`UPDATE posts SET ${sets.join(', ')} WHERE id = $${updateValues.length} RETURNING *`,
+				`UPDATE posts SET ${sets.join(', ')} WHERE id = $${updateValues.length} RETURNING *, ${postImpressionProjection()}`,
 				updateValues,
 			);
 			const updated = normalizePostRow(rows[0] || null);
@@ -989,7 +995,7 @@ const methods = {
 			const targetGenreIds = targetRows.length > 0 ? normalizePostGenres(targetRows[0].genres).map((genre) => genre.id) : [];
 			const parentId = Number(parentPostId);
 			const want = normalizedOffset + normalizedLimit + 1;
-			const sumSql = '(COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0))';
+			const sumSql = relatedImpressionSumSql('m');
 			// スコアは共通タグ数×4＋共通ジャンル数×2＋関与数の合計÷3。
 			// 共通分には上限があるため、関与数の合計の降順に辿れば、
 			// 残りが取得範囲へ入り得なくなった時点で止められる。
@@ -1001,8 +1007,8 @@ const methods = {
 				const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
 					viewerFlags);
 				({ rows } = await this.pool.query(
-					`SELECT p.id, p.created_at FROM posts p WHERE p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
-					 ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+					`SELECT m.post_id AS id,m.created_at FROM post_impression_metrics m ${viewerClause?'JOIN posts p ON p.id=m.post_id':''} WHERE m.reply_to = $1${viewerClause?' AND p.reply_to=$1 AND '+viewerClause:''}
+					 ORDER BY ${sumSql} DESC, m.created_at DESC, m.post_id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
 					[...values, normalizedLimit + 1, normalizedOffset],
 				));
 			} else {
@@ -1022,19 +1028,17 @@ const methods = {
 					const values = [parentId, batchSize];
 					const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
 						viewerFlags);
-					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values);
+					const scoreSql = relatedScoreSql('p', targetTags, targetGenreIds, values,'m');
 					let cursorSql = '';
 					if (cursor) {
 						values.push(cursor.sum, cursor.createdAt, cursor.id);
-						cursorSql = ` AND (${sumSql}, p.created_at, p.id) < ($${values.length - 2}, $${values.length - 1}, $${values.length})`;
+						cursorSql = ` AND (${sumSql}, m.created_at, m.post_id) < ($${values.length - 2}, $${values.length - 1}, $${values.length})`;
 					}
 					const { rows: batch } = await this.pool.query(
-						`SELECT p.id, p.created_at, ${sumSql} AS impression_sum,
-							${scoreSql} AS related_score
-						FROM posts p
-						WHERE p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}${cursorSql}
-						ORDER BY ${sumSql} DESC, p.created_at DESC, p.id DESC
-						LIMIT $2`,
+						`SELECT m.post_id AS id,m.created_at,${sumSql} AS impression_sum,${scoreSql} AS related_score
+						FROM post_impression_metrics m JOIN posts p ON p.id=m.post_id
+						WHERE m.reply_to = $1 AND p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}${cursorSql}
+						ORDER BY ${sumSql} DESC,m.created_at DESC,m.post_id DESC LIMIT $2`,
 						values,
 					);
 					if (batch.length === 0) { proven = true; break; }
@@ -1086,12 +1090,12 @@ const methods = {
 				const values = [parentId];
 				const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
 					viewerFlags);
-				const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
+				const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values,'m');
 				values.push(normalizedLimit + 1, normalizedOffset);
 				({ rows } = await this.pool.query(
 					`SELECT p.id, p.created_at
-					FROM posts p
-					WHERE p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
+					FROM post_impression_metrics m JOIN posts p ON p.id=m.post_id
+					WHERE m.reply_to = $1 AND p.reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
 					ORDER BY ${scoreSql} DESC, p.created_at DESC, p.id DESC
 					LIMIT $${values.length - 1} OFFSET $${values.length}`,
 					values,
@@ -1108,12 +1112,12 @@ const methods = {
 			// 好評順は平均関与ユーザー数（3経路の平均）の降順。オフセットでページングする。
 			const normalizedOffset = Math.max(0, Number(offset) || 0);
 			const values = [Number(parentPostId)];
-			const viewerClause = this._viewerPostExclusionSql('', values, options?.viewerId,
+			const viewerClause = this._viewerPostExclusionSql('p', values, options?.viewerId,
 				viewerFlags);
 			const { rows } = await this.pool.query(
-				`SELECT id, created_at FROM posts WHERE reply_to = $1${viewerClause ? ' AND ' + viewerClause : ''}
-				 ORDER BY (COALESCE(impression_view_count, 0) + COALESCE(impression_reaction_count, 0) + COALESCE(impression_detail_count, 0)) DESC,
-				 created_at DESC, id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+				`SELECT m.post_id AS id,m.created_at FROM post_impression_metrics m ${viewerClause?'JOIN posts p ON p.id=m.post_id':''} WHERE m.reply_to = $1${viewerClause?' AND p.reply_to=$1 AND '+viewerClause:''}
+				 ORDER BY ${relatedImpressionSumSql('m')} DESC,
+				 m.created_at DESC, m.post_id DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
 				[...values, normalizedLimit + 1, normalizedOffset],
 			);
 			const selectedRows = rows.slice(0, normalizedLimit);

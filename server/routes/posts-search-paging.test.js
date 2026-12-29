@@ -190,3 +190,24 @@ test('検索は不可視投稿の長い連なりの先にある公開投稿に�
   const seen = await traverseCursor(ctx, { limit: 2 });
   assertComplete(seen, pubIds);
 });
+
+test('単純検索の時間切れは両方の入口で混雑503となり、0件扱いしない', async t => {
+  const config = require('../config');
+  const rateLimitEnabled = config.rateLimit.enabled;
+  config.rateLimit.enabled = false;
+  t.after(() => { config.rateLimit.enabled = rateLimitEnabled; });
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  t.mock.method(ctx.db, 'searchPostIds', async () => {
+    throw Object.assign(new Error('search timed out'), { code: '57014', statusCode: 503 });
+  });
+  for (const suffix of ['/search?q=%E5%86%82&limit=8', '/page?mode=search&q=%E5%86%82&limit=8']) {
+    const res = await fetch(`http://127.0.0.1:${ctx.server.address().port}/posts${suffix}`, {
+      headers: { authorization: `Bearer ${ctx.token}` },
+    });
+    assert.equal(res.status, 503);
+    const body = await res.json();
+    assert.match(body.error, /混み合っています/);
+    assert.equal(body.posts, undefined);
+  }
+});

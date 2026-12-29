@@ -15,6 +15,7 @@ const {
 } = require('./postVisibility');
 const { getUserReactions, invalidateUserReactions } = require('./UserReactionCache');
 const { extractViewContent } = require('./viewContent');
+const { translationNoopHints } = require('./translationLanguage');
 const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
 const { isMuting } = require('./muteRelationship');
@@ -1446,6 +1447,9 @@ async function serializePostsBatch(
 			community_notes: noteSummariesByPostId.get(postId)?.notes || [],
 			community_notes_eligible: noteSummariesByPostId.get(postId)?.eligible || false,
 		};
+		// 判定は返却した本文・表示されるマスク理由にのみ結び付ける。
+		// 記事プレビューや非公開の本文に元データのヒントを漏らさない。
+		Object.assign(serialized, translationNoopHints(serialized.content, serialized.mask_reason));
 		if (lightPayload) {
 			delete serialized.user;
 			delete serialized.view_content;
@@ -1539,7 +1543,7 @@ async function serializeReply(db, post, currentUserId = null, publicUrl = null) 
 	const ageFields = ageFieldsForPost(post, post.userId, replyViewer, currentUserId);
 	if (ageFields.age_penalty === 'hide') return null;
 
-	return {
+	const serialized = {
 			id: post.id,
 			userid: post.userId,
 				content: post.isArticle ? articlePreview(post) : post.content,
@@ -1569,6 +1573,8 @@ async function serializeReply(db, post, currentUserId = null, publicUrl = null) 
 		reply_to_user_nyaitter_id: replyToUser ? getUserNyaitterId(replyToUser) : null,
 		reply_to_user_name: replyToUser ? replyToUser.name : null,
 	};
+	Object.assign(serialized, translationNoopHints(serialized.content, serialized.mask_reason));
+	return serialized;
 }
 
 async function serializePostsByIds(

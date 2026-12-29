@@ -7,7 +7,7 @@ const RECENT_VIEWS_MAX = 1000;
 // インプレッションの書き込みは必ず投稿ID順にロックする。
 async function lockExistingPostIds(client, ids) {
 	const { rows } = await client.query(
-		'SELECT id FROM posts WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE',
+		'SELECT id FROM posts WHERE id = ANY($1::int[]) ORDER BY id FOR KEY SHARE',
 		[ids],
 	);
 	return rows.map(row => Number(row.id));
@@ -45,22 +45,29 @@ const methods = {
 		});
 		const ids = [...new Set([...byPost.keys(), ...rawById.keys()])];
 		if (ids.length === 0) return { recorded: [], rawRecorded: [] };
-		const { recorded, rawRecorded, countsById } = await this._withTransaction(async (client) => {
+		const { recorded, rawRecorded, changed } = await this._withTransaction(async (client) => {
 			const lockedIds = await lockExistingPostIds(client, ids);
+			if (lockedIds.length > 0) {
+				const { rows: metricsRows } = await client.query('SELECT post_id FROM post_impression_metrics WHERE post_id = ANY($1::bigint[]) ORDER BY post_id FOR UPDATE', [lockedIds]);
+				if (metricsRows.length !== lockedIds.length) throw new Error('Missing post impression metrics');
+			}
 			const locked = new Set(lockedIds);
 			const sketchIds = lockedIds.filter(id => byPost.has(id));
 			const countsById = new Map();
+			const changed = [];
 			const result = {
 				recorded: [...byPost.keys()].filter(id => locked.has(id)),
-				rawRecorded: [...rawById.keys()].filter(id => locked.has(id)), countsById,
+				rawRecorded: [...rawById.keys()].filter(id => locked.has(id)), changed,
 			};
 			if (lockedIds.length === 0) return result;
 			if (sketchIds.length === 0) {
-				await client.query(
-					`UPDATE posts p SET impression_raw_count = impression_raw_count + d.delta
-					 FROM unnest($1::int[], $2::int[]) AS d(id, delta) WHERE p.id = d.id`,
+				const {rows: updated} = await client.query(
+					`UPDATE post_impression_metrics p SET impression_raw_count = impression_raw_count + d.delta
+					 FROM unnest($1::int[], $2::int[]) AS d(id, delta) WHERE p.post_id = d.id
+					 RETURNING p.post_id,p.impression_view_count,p.impression_reaction_count,p.impression_detail_count,p.impression_raw_count`,
 					[lockedIds, lockedIds.map(id => rawById.get(id))],
 				);
+				changed.push(...updated);
 				return result;
 			}
 			// ロック待ち中に確定したスケッチを読み、投稿ごとに全閲覧者をまとめる。
@@ -86,23 +93,25 @@ const methods = {
 				}
 				countsById.set(id, counts);
 			}
-			await client.query(
-				`UPDATE posts p
+			const {rows: updated} = await client.query(
+				`UPDATE post_impression_metrics p
 				 SET impression_view_count = COALESCE(d.view_count, p.impression_view_count),
 				     impression_reaction_count = COALESCE(d.reaction_count, p.impression_reaction_count),
 				     impression_detail_count = COALESCE(d.detail_count, p.impression_detail_count),
 				     impression_raw_count = p.impression_raw_count + d.raw_delta
 				 FROM unnest($1::int[], $2::int[], $3::int[], $4::int[], $5::int[])
 				   AS d(id, view_count, reaction_count, detail_count, raw_delta)
-				 WHERE p.id = d.id AND (d.raw_delta <> 0 OR
+				 WHERE p.post_id = d.id AND (d.raw_delta <> 0 OR
 				   (p.impression_view_count, p.impression_reaction_count, p.impression_detail_count)
 				   IS DISTINCT FROM (COALESCE(d.view_count,p.impression_view_count),
-				     COALESCE(d.reaction_count,p.impression_reaction_count),COALESCE(d.detail_count,p.impression_detail_count)))`,
+				     COALESCE(d.reaction_count,p.impression_reaction_count),COALESCE(d.detail_count,p.impression_detail_count)))
+				 RETURNING p.post_id,p.impression_view_count,p.impression_reaction_count,p.impression_detail_count,p.impression_raw_count`,
 				[lockedIds, lockedIds.map(id => countsById.get(id)?.view ?? null),
 				 lockedIds.map(id => countsById.get(id)?.reaction ?? null),
 				 lockedIds.map(id => countsById.get(id)?.detail ?? null),
 				 lockedIds.map(id => rawById.get(id) || 0)],
 			);
+			changed.push(...updated);
 			await client.query(
 				`INSERT INTO post_impression_sketches (post_id, view_bitmap, reaction_bitmap, detail_bitmap)
 				 SELECT * FROM unnest($1::int[], $2::bytea[], $3::bytea[], $4::bytea[])
@@ -116,18 +125,22 @@ const methods = {
 			return result;
 		});
 		const postCache = this._getPostCache?.();
-		for (const id of recorded) {
-			const counts = countsById.get(id);
-			if (!counts) continue;
-			const metrics = {
-				impression_view_count: counts.view,
-				impression_reaction_count: counts.reaction,
-				impression_detail_count: counts.detail,
-			};
-			const cachedPost = postCache?.get(id);
-			if (cachedPost) postCache.set(id, { ...cachedPost, ...metrics,
-				impressionViewCount: counts.view, impressionReactionCount: counts.reaction, impressionDetailCount: counts.detail });
-			this._updateCachedPostMetrics?.(id, metrics);
+		const metricsCache = this._getPostMetricsCache?.();
+		for (const row of changed) {
+			const id = Number(row.post_id);
+			const cachedPost = postCache?.get(id), cachedMetrics = metricsCache?.get(id);
+			const merge = cached => Object.fromEntries(['view','reaction','detail','raw'].map(kind => {
+				const key = `impression_${kind}_count`;
+				// Concurrent commits must not move a monotonic count backwards.
+				return [key,Math.max(Number(cached?.[key])||0,Number(row[key])||0)];
+			}));
+			if (cachedPost) {
+				const metrics = merge(cachedPost);
+				postCache.set(id,{...cachedPost,...metrics,impressionViewCount:metrics.impression_view_count,
+					impressionReactionCount:metrics.impression_reaction_count,impressionDetailCount:metrics.impression_detail_count,
+					impressionRawCount:metrics.impression_raw_count});
+			}
+			if (cachedMetrics) this._updateCachedPostMetrics?.(id,merge(cachedMetrics));
 		}
 		return { recorded, rawRecorded };
 	},
@@ -175,7 +188,7 @@ const methods = {
 
 	async getImpressionCounts(postId) {
 		const { rows } = await this.pool.query(
-			'SELECT impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count FROM posts WHERE id = $1',
+			'SELECT impression_view_count, impression_reaction_count, impression_detail_count, impression_raw_count FROM post_impression_metrics WHERE post_id = $1',
 			[Number(postId)],
 		);
 		return {

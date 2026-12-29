@@ -17,6 +17,8 @@ const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
 // フォロー補完・親和性チャネルの結果は30秒を新しさの目安にし、期限切れ直後は
 // 前回結果を返して裏で引き直す（stale-while-revalidate）。入力の署名が
 // 変わったときは従来どおりその場で引き直す。
+// 疎な関連候補ではメトリクスの主キー参照、密な候補では一括結合を選ぶ。
+const RELATED_METRIC_LOOKUP_LIMIT = 8192;
 const CHANNEL_ROWS_FRESH_MS = 30 * 1000;
 const CHANNEL_ROWS_STALE_MS = 5 * 60 * 1000;
 // 反応（いいね・スター）による親和度の増減はまとめてから書き込む。
@@ -49,16 +51,16 @@ function relatedImpressionSumSql(alias) {
 	return `(COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0))`;
 }
 
-function relatedScoreSql(alias, targetTags, targetGenreIds, values) {
+function relatedScoreSql(alias, targetTags, targetGenreIds, values, metricAlias = alias) {
 	return `(${relatedCommonScoreSql(alias, targetTags, targetGenreIds, values)} * 2`
-		+ ` + ${relatedImpressionSumSql(alias)} / 3.0)`;
+		+ ` + ${relatedImpressionSumSql(metricAlias)} / 3.0)`;
 }
 
 // 並び替えだけに使う場合は、スコアを3倍した整数で比べると順序が一致し、
 // 候補ごとの小数演算を避けられる。
-function relatedScoreTimes3Sql(alias, targetTags, targetGenreIds, values) {
+function relatedScoreTimes3Sql(alias, targetTags, targetGenreIds, values, metricAlias = alias) {
 	return `(${relatedCommonScoreSql(alias, targetTags, targetGenreIds, values)} * 6`
-		+ ` + ${relatedImpressionSumSql(alias)})`;
+		+ ` + ${relatedImpressionSumSql(metricAlias)})`;
 }
 
 // 関連順の並び。スコア降順、同点は新しい順、最後は ID 降順。
@@ -1310,7 +1312,7 @@ const methods = {
 							`SELECT a.user_id, COALESCE(s.views, 0)::float AS views
 							 FROM unnest($1::int[]) AS a(user_id)
 							 LEFT JOIN LATERAL (
-								SELECT SUM(impression_view_count) AS views FROM posts
+								SELECT SUM(impression_view_count) AS views FROM post_impression_metrics
 								WHERE user_id = a.user_id AND created_at > NOW() - INTERVAL '30 days'
 							 ) s ON TRUE`,
 							[refreshIds],
@@ -1521,7 +1523,7 @@ const methods = {
 		const want = normalizedOffset + normalizedLimit + 1;
 		if (!keysetMode && want <= 16384 && await this._relatedScanReady()) {
 			const maxBonus = targetTags.length * 4 + targetGenreIds.length * 2;
-			const sumSql = '((COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)))';
+			const sumSql = relatedImpressionSumSql('m');
 			const bucketSql = `(${sumSql} / 100)`;
 			const ancestorIds = new Set();
 			if (targetRows[0].reply_to != null) {
@@ -1548,13 +1550,13 @@ const methods = {
 				const candidateSql = targetTags.length > 0
 					? '(p.tags ?| $1::text[])'
 					: '(p.genres @> ANY($1::jsonb[]))';
-				const batchScoreSql = relatedScoreSql('p', targetTags, targetGenreIds, batchValues);
+				const batchScoreSql = relatedScoreSql('p', targetTags, targetGenreIds, batchValues,'m');
 				batchValues.push(batchSize);
 				const limitIdx = batchValues.length;
 				let cursorSql = '';
 				if (cursor) {
 					batchValues.push(cursor.bucket, cursor.createdAt, cursor.id);
-					cursorSql = ` AND (${bucketSql}, p.created_at, p.id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
+					cursorSql = ` AND (${bucketSql}, m.created_at, m.post_id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
 				}
 				const viewerClause = this._viewerPostExclusionSql('p', batchValues, viewerId,
 					viewerFlags);
@@ -1563,9 +1565,9 @@ const methods = {
 						${sumSql} AS impression_sum,
 						${candidateSql} AS is_candidate,
 						CASE WHEN ${candidateSql} THEN ${batchScoreSql} ELSE 0 END AS related_score
-					FROM posts p
-					WHERE p.reply_to IS NULL AND ${bucketSql} > 0${viewerClause ? ` AND ${viewerClause}` : ''}${cursorSql}
-					ORDER BY ${bucketSql} DESC, p.created_at DESC, p.id DESC
+					FROM post_impression_metrics m JOIN posts p ON p.id=m.post_id
+					WHERE m.reply_to IS NULL AND ${bucketSql} > 0${viewerClause ? ` AND ${viewerClause}` : ''}${cursorSql}
+					ORDER BY ${bucketSql} DESC, m.created_at DESC, m.post_id DESC
 					LIMIT $${limitIdx}`,
 					batchValues,
 				);
@@ -1642,7 +1644,21 @@ const methods = {
 			// スコアは候補を絞る段階で計算し、タグとジャンルの本体は
 			// 候補の保持へ持ち込まない。候補の実体化は、順序走査で
 			// 全件にタグ判定を掛ける計画へ化けないために残す。
-			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values);
+			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values,'m');
+			// タグ・ジャンル索引だけで上界を測り、全候補を二重に実体化しない。
+			const candidateProbe = await this.pool.query(
+				`SELECT count(*) AS count FROM (
+					SELECT 1 FROM posts WHERE
+					 (${targetTags.length>0 ? 'tags ?| $1::text[]' : 'genres @> ANY($1::jsonb[])'})
+					LIMIT $2
+				) probe`, [targetTags.length>0?targetTags:genreProbes,RELATED_METRIC_LOOKUP_LIMIT+1],
+			);
+			const useLookup = Number(candidateProbe.rows[0]?.count || 0) <= RELATED_METRIC_LOOKUP_LIMIT;
+			const joinSql = useLookup
+				? `JOIN LATERAL (SELECT impression_view_count,impression_reaction_count,impression_detail_count
+					FROM post_impression_metrics WHERE post_id=p.id OFFSET 0) m ON true`
+				: `JOIN (SELECT post_id,impression_view_count,impression_reaction_count,impression_detail_count
+					FROM post_impression_metrics OFFSET 0) m ON m.post_id=p.id`;
 			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
 				viewerFlags);
 			({ rows } = await this.pool.query(
@@ -1653,7 +1669,7 @@ const methods = {
 			),
 			candidates AS MATERIALIZED (
 				SELECT p.id, p.created_at, p.repost_to, ${scoreSql} AS related_score
-				FROM posts p
+				FROM posts p ${joinSql}
 				WHERE p.reply_to IS NULL
 				  AND p.id <> $1
 				  AND p.id NOT IN (SELECT id FROM ancestor_ids)
@@ -2042,4 +2058,4 @@ const methods = {
 	async addPostRecommendationPenalty(...args) { return this.updatePostRecommendationPenalty(...args); },
 };
 
-module.exports = { methods, relatedScoreSql, relatedScoreTimes3Sql, compareRelatedRows };
+module.exports = { methods, relatedImpressionSumSql, relatedScoreSql, relatedScoreTimes3Sql, compareRelatedRows };

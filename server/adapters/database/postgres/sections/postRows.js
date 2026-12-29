@@ -25,15 +25,18 @@ const POST_ROW_COLUMNS = [
 	'mask_reason', 'language', 'lock', 'age_rating', 'announcement',
 	'group_id', 'group_announcement', 'scheduled_at', 'reply_control',
 	'reply_to', 'repost_to', 'like_count', 'star_count', 'repost_count',
-	'reply_count', 'impression_view_count', 'impression_reaction_count',
-	'impression_detail_count', 'impression_raw_count',
+	'reply_count',
 	'recommendation_penalty', 'created_at', 'post_options',
 ];
 
+function postImpressionProjection(alias = 'posts') {
+	return `(SELECT ARRAY[m.impression_view_count,m.impression_reaction_count,m.impression_detail_count,m.impression_raw_count]
+		FROM post_impression_metrics m WHERE m.post_id=${alias}.id) AS impression_counts`;
+}
+
 function postRowColumns(alias = null) {
-	return alias
-		? POST_ROW_COLUMNS.map((column) => `${alias}.${column}`).join(', ')
-		: POST_ROW_COLUMNS.join(', ');
+	const columns = alias ? POST_ROW_COLUMNS.map(column => `${alias}.${column}`).join(', ') : POST_ROW_COLUMNS.join(', ');
+	return `${columns}, ${postImpressionProjection(alias || 'posts')}`;
 }
 
 function normalizePostRow(row) {
@@ -124,14 +127,14 @@ function normalizePostRow(row) {
 		repostCount: Math.max(0, Number(row.repost_count ?? row.repostCount) || 0),
 		reply_count: Math.max(0, Number(row.reply_count ?? row.replyCount) || 0),
 		replyCount: Math.max(0, Number(row.reply_count ?? row.replyCount) || 0),
-		impression_view_count: Math.max(0, Number(row.impression_view_count ?? row.impressionViewCount) || 0),
-		impressionViewCount: Math.max(0, Number(row.impression_view_count ?? row.impressionViewCount) || 0),
-		impression_reaction_count: Math.max(0, Number(row.impression_reaction_count ?? row.impressionReactionCount) || 0),
-		impressionReactionCount: Math.max(0, Number(row.impression_reaction_count ?? row.impressionReactionCount) || 0),
-		impression_detail_count: Math.max(0, Number(row.impression_detail_count ?? row.impressionDetailCount) || 0),
-		impressionDetailCount: Math.max(0, Number(row.impression_detail_count ?? row.impressionDetailCount) || 0),
-		impression_raw_count: Math.max(0, Number(row.impression_raw_count ?? row.impressionRawCount) || 0),
-		impressionRawCount: Math.max(0, Number(row.impression_raw_count ?? row.impressionRawCount) || 0),
+		impression_view_count: Math.max(0, Number(row.impression_counts?.[0] ?? row.impression_view_count ?? row.impressionViewCount) || 0),
+		impressionViewCount: Math.max(0, Number(row.impression_counts?.[0] ?? row.impression_view_count ?? row.impressionViewCount) || 0),
+		impression_reaction_count: Math.max(0, Number(row.impression_counts?.[1] ?? row.impression_reaction_count ?? row.impressionReactionCount) || 0),
+		impressionReactionCount: Math.max(0, Number(row.impression_counts?.[1] ?? row.impression_reaction_count ?? row.impressionReactionCount) || 0),
+		impression_detail_count: Math.max(0, Number(row.impression_counts?.[2] ?? row.impression_detail_count ?? row.impressionDetailCount) || 0),
+		impressionDetailCount: Math.max(0, Number(row.impression_counts?.[2] ?? row.impression_detail_count ?? row.impressionDetailCount) || 0),
+		impression_raw_count: Math.max(0, Number(row.impression_counts?.[3] ?? row.impression_raw_count ?? row.impressionRawCount) || 0),
+		impressionRawCount: Math.max(0, Number(row.impression_counts?.[3] ?? row.impression_raw_count ?? row.impressionRawCount) || 0),
 		recommendation_penalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		recommendationPenalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		...(row.liked_by_me !== undefined ? { liked_by_me: Boolean(row.liked_by_me) } : {}),
@@ -142,4 +145,4 @@ function normalizePostRow(row) {
 	};
 }
 
-module.exports = { normalizePostTags, postRowColumns, normalizePostRow };
+module.exports = { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow };

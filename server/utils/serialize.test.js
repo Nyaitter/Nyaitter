@@ -362,3 +362,43 @@ test('ユーザー検索は一時的なバッジ取得失敗をキャッシュ�
     assert.equal(reads, i === 0 ? 1 : 2);
   }
 });
+
+test('翻訳不要ヒントは返却本文と表示するマスク理由だけから得る', async () => {
+  const { serializePostsBatch, serializeReply, clearImmutablePostCache } = require('./serialize');
+  const { translationNoopHints } = require('./translationLanguage');
+  const db = new InMemoryAdapter();
+  db.users.set(2, { id: 2, name: 'author', handle_id: 'author', settings: {}, block: [] });
+  db.users.set(3, { id: 3, name: 'viewer', handle_id: 'viewer', settings: {}, block: [] });
+  const now = '2026-12-01T00:00:00.000Z';
+  const posts = [
+    { id: 991, content: 'こんにちは、世界', mask: true, mask_reason: '주의하세요' },
+    { id: 992, content: 'This is an English sentence', mask: false, mask_reason: 'これは非表示の理由です' },
+    { id: 993, content: '[attach=@url-v1 /]\n日本語の本文です', mask: false },
+    { id: 994, content: 'See this code: `こんにちは、世界`', mask: false },
+    { id: 995, content: 'Hello world', mask: true, mask_reason: '  これは日本語の理由です  ' },
+  ].map(p => ({ userId: 2, user_id: 2, createdAt: now, updated_at: now, ...p }));
+  for (const p of posts) db.posts.set(p.id,p);
+  clearImmutablePostCache();
+  const serialized = await serializePostsBatch(db, posts, 3);
+  assert.equal(serialized.length, 5);
+  assert.equal(serialized[0].translation_noop_language, 'ja');
+  assert.equal(serialized[0].translation_noop_mask_language, 'ko');
+  assert.equal(serialized[1].translation_noop_language,null);
+  assert.equal(serialized[1].translation_noop_mask_language,null);
+  assert.equal(serialized[1].mask_reason,null);
+  assert.equal(serialized[2].translation_noop_language,null);
+  assert.equal(serialized[3].translation_noop_language,null);
+  assert.equal(serialized[4].translation_noop_language,null);
+  assert.equal(serialized[4].translation_noop_mask_language,'ja');
+  const reply = await serializeReply(db, posts[0],3);
+  assert.equal(reply.translation_noop_language,'ja');
+  assert.equal(reply.translation_noop_mask_language,'ko');
+  const updated={...posts[0],content:'A different English sentence',updated_at:'2026-12-02T00:00:00.000Z'};
+  db.posts.set(updated.id,updated);
+  const [after]=await serializePostsBatch(db,[updated],3);
+  assert.equal(after.translation_noop_language,null);
+  assert.equal(after.translation_noop_mask_language,'ko');
+  assert.deepEqual(translationNoopHints('短い',null),{translation_noop_language:null,translation_noop_mask_language:null});
+  assert.deepEqual(translationNoopHints('한국어로 작성했습니다',null),{translation_noop_language:'ko',translation_noop_mask_language:null});
+  assert.deepEqual(translationNoopHints('こんにちは、世界'.repeat(1000),null),{translation_noop_language:null,translation_noop_mask_language:null});
+});

@@ -161,7 +161,7 @@ async function buildPg() {
   const db = new PostgresAdapter({ connectionString: PG_URL });
   await db.connect();
   await db.pool.query(`
-    DROP TABLE IF EXISTS likes, stars, reposts, follows, posts, users;
+    DROP TABLE IF EXISTS post_impression_metrics CASCADE; DROP FUNCTION IF EXISTS ny_sync_post_impression_identity() CASCADE; DROP TABLE IF EXISTS likes, stars, reposts, follows, posts, users;
     CREATE TABLE users (id INT PRIMARY KEY, scid TEXT, name TEXT, handle_id TEXT, icon_data TEXT, shadow BOOLEAN DEFAULT false, auth_provider TEXT, "freeze" TEXT);
     CREATE TABLE follows (follower_id INT, following_id INT);
     CREATE TABLE posts (id INT PRIMARY KEY, user_id INT, content TEXT, view_content TEXT, attachments JSONB DEFAULT '[]', mask BOOLEAN DEFAULT false, mask_reason TEXT, language TEXT, lock BOOLEAN DEFAULT false, age_rating INT DEFAULT 0, announcement BOOLEAN DEFAULT false, group_id TEXT, group_announcement BOOLEAN DEFAULT false, reply_to INT, repost_to INT, tags JSONB DEFAULT '[]', genres JSONB DEFAULT '[]', tags_generated_at TIMESTAMPTZ, extraction_version INT DEFAULT 0, reply_control TEXT DEFAULT 'everyone', like_count INT DEFAULT 0, star_count INT DEFAULT 0, repost_count INT DEFAULT 0, reply_count INT DEFAULT 0, impression_view_count INT DEFAULT 0, impression_reaction_count INT DEFAULT 0, impression_detail_count INT DEFAULT 0, impression_raw_count INT DEFAULT 0, recommendation_penalty FLOAT DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW(), scheduled_at TIMESTAMPTZ);
@@ -177,6 +177,7 @@ async function buildPg() {
   await db.pool.query('INSERT INTO stars (user_id,post_id) VALUES (3,201)');
   // 実運用では反応の付け外しと同時に投稿のカウンタ列も更新されるため、同じ状態にする。
   await db.pool.query(`UPDATE posts SET like_count = (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id), star_count = (SELECT COUNT(*) FROM stars WHERE stars.post_id = posts.id)`);
+  await db.pool.query('BEGIN;'+require('node:fs').readFileSync(path.join(__dirname,'../../migrations/135_post_impression_metrics.sql'),'utf8')+'COMMIT;');
   return db;
 }
 
@@ -263,7 +264,7 @@ test('トレンド: Postgres でも年齢と予約投稿の情報が残る', { s
 test('トレンド: Postgres でもインプレッションと推薦ペナルティが残る', { skip: !PG_URL }, async () => {
   const db = await buildPg();
   try {
-    await db.pool.query(`INSERT INTO posts (id,user_id,content,impression_view_count,impression_reaction_count,impression_detail_count,impression_raw_count,recommendation_penalty) VALUES (903,1,'counted',10,4,2,7,0.5)`);
+    await db.pool.query(`INSERT INTO posts (id,user_id,content,recommendation_penalty) VALUES (903,1,'counted',0.5); UPDATE post_impression_metrics SET impression_view_count=10,impression_reaction_count=4,impression_detail_count=2,impression_raw_count=7 WHERE post_id=903`);
     const trending = await db.getTrendingPosts(20);
     const counted = trending.find((p) => p.id === 903);
     assert.ok(counted, '対象ポストがトレンドに載る');

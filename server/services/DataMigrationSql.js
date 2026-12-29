@@ -3,6 +3,7 @@ const { shouldImportUserRow } = require('../utils/userIds');
 
 const {
   TABLES,
+  TABLE_SPECS,
   INSERT_ORDER,
   RESET_ORDER,
   TABLE_COLUMNS,
@@ -22,13 +23,11 @@ const os = require('node:os');
 const path = require('path');
 const { createPrivateTemporaryFile } = require('../utils/privateOutputFile');
 
-// JSON(B) 列は PostgreSQL へは文字列で渡してキャストする。
-const JSON_COLUMNS = new Set([
-  'external_profile', 'settings', 'block', 'attachments', 'tags', 'genres', 'stage_settings', 'post', 'unread', 'target',
-  'target_snapshot', 'excluded_admin_ids', 'resolution', 'permissions', 'provider_profile', 'options', 'scopes',
-  'latest_message', 'response_message', 'post_options',
-]);
-const ARRAY_COLUMNS = new Set(['participants', 'member']);
+// スナップショットの型定義をSQL値にも使う。kdf_paramsだけは既存のTEXT形式。
+const JSON_TEXT_COLUMNS = new Set(['kdf_params']);
+const JSON_COLUMNS = new Set(Object.values(TABLE_SPECS).flatMap(spec=>spec.json || [])
+  .filter(column=>!JSON_TEXT_COLUMNS.has(column)));
+const ARRAY_COLUMNS = new Set(Object.values(TABLE_SPECS).flatMap(spec=>spec.arrays || []));
 const DATE_COLUMNS = new Set([
   'created_at', 'updated_at', 'tags_generated_at', 'expires_at', 'last_used_at', 'decided_at', 'consumed_at',
   'sent_at', 'read_at', 'time', 'assigned_at', 'resolved_at', 'claimed_at', 'log_time', 'deleted_at', 'joined_at',
@@ -43,7 +42,7 @@ function quoteIdentifier(identifier) {
 
 function valueForColumn(column, value) {
   if (value == null) return null;
-  if (JSON_COLUMNS.has(column)) return JSON.stringify(value);
+  if (JSON_COLUMNS.has(column) || JSON_TEXT_COLUMNS.has(column)) return JSON.stringify(value);
   if (column === 'expiration_time') return new Date(Number(value));
   if (DATE_COLUMNS.has(column)) return value;
   if (ARRAY_COLUMNS.has(column)) return Array.isArray(value) ? value.map(Number) : [];

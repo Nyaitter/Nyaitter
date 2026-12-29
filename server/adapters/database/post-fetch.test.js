@@ -164,6 +164,7 @@ test('通知の送信者と対象投稿は一括取得と一致し、宛先の�
       SELECT 1000 - id, 1, 10, 'like', id FROM posts;
     INSERT INTO notifications (id, user_id, type) VALUES (1, 1, 'admin_notice');
   `);
+  await pg.exec('BEGIN;'+require('node:fs').readFileSync(require('node:path').join(__dirname,'../../migrations/135_post_impression_metrics.sql'),'utf8')+'COMMIT;');
   const adapter = new PostgresAdapter();
   const query = (sql, params) => params ? pg.query(sql, params) : pg.exec(sql);
   adapter.pool = { query, connect: async () => ({ query, release() {} }) };
@@ -618,7 +619,7 @@ test('関連ポストのジャンルは包含判定で数える', async () => {
   assert.ok(values.includes('[{"id":"daily"}]'));
 });
 
-function relatedScanAdapter({ roots, ancestorIds = [], threadRepostIds = [] }) {
+function relatedScanAdapter({ roots, ancestorIds = [], threadRepostIds = [], probeCount = 0 }) {
   const adapter = new PostgresAdapter({});
   const state = { batchQueries: 0, fullQueries: 0 };
   const bySum = [...roots].sort((a, b) =>
@@ -631,8 +632,10 @@ function relatedScanAdapter({ roots, ancestorIds = [], threadRepostIds = [] }) {
         return { rows: [{ tags: ['tag1'], genres: [], reply_to: ancestorIds.length > 0 ? ancestorIds[0] : null }] };
       }
       if (sql.includes('pg_indexes')) return { rows: [{ '?column?': 1 }] };
+      if (sql.includes('SELECT count(*) AS count FROM (')) return {rows:[{count:probeCount}]};
       if (sql.includes('candidates AS MATERIALIZED')) {
         state.fullQueries += 1;
+        state.finalSql=sql;
         return { rows: [{ id: 9 }] };
       }
       if (sql.includes('SELECT id FROM ancestor_ids')) {
@@ -708,4 +711,12 @@ test('関連ポストは候補が薄ければ候補を絞る取得へ戻る', as
   assert.deepEqual(result.ids, [9]);
   assert.equal(state.batchQueries, 1);
   assert.equal(state.fullQueries, 1);
+});
+
+test('関連ポストは索引による候補上界が多い場合、メトリクス一括結合へ切り替える', async () => {
+  const {adapter,state}=relatedScanAdapter({roots:[],probeCount:8193});
+  assert.deepEqual((await adapter.getRelatedPostIds({postId:5000,limit:30})).ids,[9]);
+  assert.equal(state.fullQueries,1);
+  assert.ok(state.finalSql.includes('FROM post_impression_metrics OFFSET 0'));
+  assert.ok(!state.finalSql.includes('JOIN LATERAL'));
 });

@@ -42,10 +42,10 @@ function snapshotSql(pg) {
         ROW_NUMBER() OVER (ORDER BY ${m} DESC,id) AS pos FROM userscores${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}`
   ).join(' UNION ALL ');
   return `WITH eligible AS MATERIALIZED (SELECT u.id FROM users u WHERE ${publicUser(pg,'u')}),
-    candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,p.impression_raw_count,
-      COALESCE(p.impression_view_count,0) AS reach,
-      (CAST(COALESCE(p.impression_reaction_count,0) AS BIGINT) + COALESCE(p.impression_detail_count,0)) AS actions
-      FROM posts p JOIN eligible e ON e.id=p.user_id WHERE ${publicPost('p')}),
+    candidate AS MATERIALIZED (SELECT p.id,p.user_id,p.reply_to,p.repost_to,p.like_count,${pg?'m':'p'}.impression_raw_count,
+      COALESCE(${pg?'m':'p'}.impression_view_count,0) AS reach,
+      (CAST(COALESCE(${pg?'m':'p'}.impression_reaction_count,0) AS BIGINT) + COALESCE(${pg?'m':'p'}.impression_detail_count,0)) AS actions
+      FROM posts p JOIN eligible e ON e.id=p.user_id ${pg?'JOIN post_impression_metrics m ON m.post_id=p.id':''} WHERE ${publicPost('p')}),
     candidate_ids AS MATERIALIZED (SELECT id FROM candidate),
     visible AS MATERIALIZED (SELECT c.* FROM candidate c
       WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.repost_to))

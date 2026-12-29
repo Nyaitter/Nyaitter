@@ -1574,6 +1574,7 @@ router.get({
 		return res.send(body);
 	} catch (err) {
 		console.error('[posts] page error:', err);
+		if (mode === 'search' && err.statusCode === 503 && err.code === '57014') return res.status(503).json({ error: '検索が混み合っています。しばらくしてから再試行してください' });
 		if (scopedSearch && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		res.status(err.statusCode === 400 ? 400 : 500).json({ error: err.statusCode === 400 ? err.message : '投稿ページの取得に失敗しました' });
 	}

@@ -3,9 +3,9 @@
 const methods = {
 	async getAccountAnalyticsPosts(userId, since, until, afterId, limit) {
 		const { rows } = await this.pool.query(
-			`SELECT id, created_at, impression_raw_count, like_count, star_count, repost_count, reply_count
-			 FROM posts WHERE user_id = $1 AND created_at >= $2 AND created_at <= $3
-			   AND id > $4 AND scheduled_at IS NULL ORDER BY id LIMIT $5`,
+			`SELECT p.id, p.created_at, m.impression_raw_count, p.like_count, p.star_count, p.repost_count, p.reply_count
+			 FROM posts p JOIN post_impression_metrics m ON m.post_id=p.id WHERE p.user_id = $1 AND p.created_at >= $2 AND p.created_at <= $3
+			   AND p.id > $4 AND p.scheduled_at IS NULL ORDER BY p.id LIMIT $5`,
 			[userId, since, until, afterId, limit],
 		);
 		return rows;

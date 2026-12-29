@@ -225,11 +225,13 @@ async function postgresFixture(t) {
   const pg=new Pool({connectionString:uri,options:'-c search_path='+temp,max:4});
   t.after(async()=>{await pg.end();await setup.query('DROP SCHEMA '+temp+' CASCADE');await setup.end();});
   await pg.query(schema(true)+migration+seed());
+  await pg.query('ALTER TABLE posts ADD COLUMN created_at timestamptz DEFAULT NOW()');
+  await pg.query('BEGIN;'+require('node:fs').readFileSync(require('node:path').join(__dirname,'../migrations/135_post_impression_metrics.sql'),'utf8')+'COMMIT;');
   const db=new Postgres({connectionString:uri});db.pool=pg;
   return {db,pg};
 }
 // Raw adapter rows carry presentation data for the latest card, not for the six older chart points.
-async function assertHistoryProjection(db,exec,build) {
+async function assertHistoryProjection(db,exec,build,postgres=false) {
   const viewer={id:1}, days=['2026-05-08','2026-05-09','2026-05-10'];
   await exec("UPDATE users SET icon_data='fixture://avatar' WHERE id=1");
   await build(days[0]);await build(days[1]);
@@ -244,7 +246,7 @@ async function assertHistoryProjection(db,exec,build) {
     if(scope==='posts')assert.equal(own[1].content,'sample');
   }
   // No ranking for the viewer on the latest day must not promote an older card to "me".
-  await exec("UPDATE posts SET impression_view_count=0 WHERE id=101");await build(days[2]);
+  await exec(postgres?'UPDATE post_impression_metrics SET impression_view_count=0 WHERE post_id=101':'UPDATE posts SET impression_view_count=0 WHERE id=101');await build(days[2]);
   for(const scope of ['users','posts']) {
     const r=await readBoard(db,scope,'aneus_rate',viewer);
     assert.equal(r.me,null);assert.deepEqual(r.history.map(p=>p.score),scope==='users'?[60,60,null]:[50,50,null]);
@@ -265,7 +267,7 @@ test('D1: ranking history returns only chart values from older eligible dates',a
 });
 test('PostgreSQL: ranking history returns only chart values from older eligible dates',{skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{
   const {db,pg}=await postgresFixture(t);
-  await assertHistoryProjection(db,q=>pg.query(q),day=>db.refreshDailyRanking(day,day+'T00:00:00Z','2026-05-04'));
+  await assertHistoryProjection(db,q=>pg.query(q),day=>db.refreshDailyRanking(day,day+'T00:00:00Z','2026-05-04'),true);
 });
 
 test('PostgreSQL: real HTTP sessions, durable bounded snapshots, frozen changes, duplicate builds and best historical post', {skip:!process.env.DAILY_RANKING_TEST_PG_URL},async t=>{

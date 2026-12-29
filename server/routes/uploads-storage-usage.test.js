@@ -267,6 +267,7 @@ test('Postgres アダプタはファイルごとの参照先とアプリの出�
   `);
   await pool.exec(assetFunctions);
   await pool.exec(await readFile(path.join(__dirname, '../migrations/129_attachment_sources.sql'), 'utf8'));
+  await pool.exec('BEGIN;' + await readFile(path.join(__dirname, '../migrations/135_post_impression_metrics.sql'), 'utf8') + 'COMMIT;');
 
   const adapter = Object.create(PostgresAdapter.prototype);
   adapter.pool = pool;

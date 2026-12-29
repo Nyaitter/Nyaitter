@@ -1012,3 +1012,60 @@ test('詳細検索は再実行も制限時間を超えたら順序走査で引�
   assert.equal(state.fallbackSelects, 2);
   assert.equal(state.orderedSelects, 2);
 });
+
+function exactJpAdapter({ estimatedRows = 12, exactRows = [], failExact = false, failOrdered = false } = {}) {
+  const adapter = new PostgresAdapter({});
+  adapter._getTagRelations = async () => null;
+  const statements = [];
+  const timeout = () => Object.assign(new Error('statement timeout'), { code: '57014' });
+  const client = {
+    async query(sql, values) {
+      statements.push({ sql, values });
+      if (sql.startsWith('EXPLAIN')) return { rows: [{ 'QUERY PLAN':
+        'Bitmap Heap Scan on post_search_jp_chars  (cost=1..10 rows=2 width=8)\n'
+        + `  ->  Bitmap Index Scan on idx_post_search_jp_chars  (cost=0.00..1.00 rows=${estimatedRows} width=0)` }] };
+      if (sql.startsWith('WITH jp_matches')) {
+        if (failExact) throw timeout();
+        return { rows: exactRows };
+      }
+      if (sql.startsWith('SELECT') && sql.includes('position(lower(')) {
+        if (failOrdered) throw timeout();
+        return { rows: [{ id: 7, created_at: '2026-01-01T00:00:00.000Z' }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+  adapter.pool = { connect: async () => client, query: (...args) => client.query(...args) };
+  return { adapter, statements };
+}
+
+test('単字の希少候補は狭い索引から主キー参照し、0件でも投稿の順序全走査をしない', async () => {
+  const { adapter, statements } = exactJpAdapter();
+  const result = await adapter.searchPostIds('冂', 30, 0, null, 1);
+  assert.deepEqual(result, { ids: [], has_more: false, next_cursor: null });
+  const exact = statements.find(entry => entry.sql.startsWith('WITH jp_matches'));
+  assert.ok(exact);
+  assert.equal(exact.values[0], '冂'.codePointAt(0) - 12288);
+  assert.equal(exact.values[1], '冂');
+  assert.match(exact.sql, /CROSS JOIN LATERAL/);
+  assert.match(exact.sql, /posts\.id = jp_matches\.post_id/);
+  assert.match(exact.sql, /position\(lower\(\$2\) in view_content_lower\)/);
+  assert.ok(!statements.some(entry => entry.sql.startsWith('SELECT') && entry.sql.includes('position(lower(')));
+});
+
+test('単字の多数候補は順序走査だけを行い、候補集合を読み込まない', async () => {
+  const { adapter, statements } = exactJpAdapter({ estimatedRows: 90453 });
+  assert.deepEqual((await adapter.searchPostIds('猫', 30, 0, null, 1)).ids, [7]);
+  assert.equal(statements.filter(entry => entry.sql.startsWith('SELECT') && entry.sql.includes('position(lower(')).length, 1);
+  assert.ok(!statements.some(entry => entry.sql.startsWith('WITH jp_matches')));
+});
+
+test('単字の確定プランが時間切れなら全件再走査なしで既存の混雑エラーを返す', async () => {
+  for (const options of [{ failExact: true }, { estimatedRows: 90453, failOrdered: true }]) {
+    const { adapter, statements } = exactJpAdapter(options);
+    await assert.rejects(adapter.searchPostIds('冂', 30, 0, null, 1), error => error.statusCode === 503);
+    assert.equal(statements.filter(entry => entry.sql.startsWith('WITH jp_matches') || (entry.sql.startsWith('SELECT') && entry.sql.includes('position(lower('))).length, 1);
+    assert.ok(!statements.some(entry => /statement_timeout = '30000ms'/.test(entry.sql)));
+  }
+});

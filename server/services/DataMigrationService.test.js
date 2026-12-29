@@ -573,3 +573,14 @@ test('D1 state_version trigger ignores unread-only and explicit-version updates 
   assert.equal(version(), 43);
   sqlite.close();
 });
+
+test('PostgreSQL JSON serialization follows the common snapshot schema, except existing JSON text fields', () => {
+  const {TABLE_SPECS}=require('./DataMigrationSchema');
+  const {JSON_COLUMNS,ARRAY_COLUMNS}=require('./DataMigrationSql');
+  const json=new Set(Object.values(TABLE_SPECS).flatMap(spec=>spec.json||[]).filter(c=>c!=='kdf_params'));
+  assert.deepEqual(JSON_COLUMNS,json);
+  assert.ok(JSON_COLUMNS.has('reward_badges'));
+  assert.ok(JSON_COLUMNS.has('actors'));
+  assert.ok(!JSON_COLUMNS.has('kdf_params'));
+  assert.deepEqual(ARRAY_COLUMNS,new Set(Object.values(TABLE_SPECS).flatMap(spec=>spec.arrays||[])));
+});

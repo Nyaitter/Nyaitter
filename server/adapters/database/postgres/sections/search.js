@@ -15,6 +15,7 @@ const SEARCH_MAX_CONCURRENT = 3;
 const SEARCH_PLAN_PROBE_TTL_MS = 600000;
 const SPACED_FIRST_MAX_INDEX_ROWS = 512;
 const SPACED_FIRST_TIMEOUT_MS = 1000;
+const JP_EXACT_SEARCH_TIMEOUT_MS = 3000;
 const PUBLIC_SEARCH_ACL = { block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true };
 const SPLIT_PUBLIC_SEARCH_ACL = { ...PUBLIC_SEARCH_ACL, publicSearchLateAlias: 'visible_post' };
 
@@ -59,9 +60,17 @@ function bitmapProbeKey(mode, sql, values) {
 	return `${mode}\n${sql}\n${(values || []).join('\n')}`;
 }
 
-function preferredSpacedPlan(plan) {
-	if (!plan?.usesBitmap || !Number.isFinite(plan.spacedIndexRows)) return null;
-	return plan.spacedIndexRows <= SPACED_FIRST_MAX_INDEX_ROWS ? 'spaced' : 'ordered-dense-spaced';
+// 136 の文字集合に含まれる範囲と、同じ smallint の符号化を使う。
+function jpSingleSearchToken(word) {
+	if (!mayPreferSparseSpacedPlan(word) || !/^[ぁ-ゖァ-ヺ㐀-鿿]$/u.test(word)) return null;
+	return word.codePointAt(0) - 12288;
+}
+
+function preferredSpacedPlan(plan, exactJp = false) {
+	const rows = exactJp ? plan?.jpIndexRows : plan?.spacedIndexRows;
+	if (!(exactJp ? plan?.usesJpBitmap : plan?.usesBitmap) || !Number.isFinite(rows)) return null;
+	if (rows > SPACED_FIRST_MAX_INDEX_ROWS) return 'ordered-dense-spaced';
+	return exactJp ? 'jp-exact' : 'spaced';
 }
 
 function simpleSubstringCandidate(word) {
@@ -330,7 +339,10 @@ const methods = {
 		const usesBitmap = !plan || /Bitmap Heap Scan on (?:public\.)?posts(?: p)?(?:\s+\(cost=|\s*$)/m.test(plan);
 		const estimates = [...plan.matchAll(/Bitmap Index Scan on (?:public\.)?idx_posts_search_spaced_trgm\s+\(cost=[^\n]*? rows=(\d+) width=/g)];
 		const spacedIndexRows = estimates.length === 0 ? null : estimates.reduce((total, match) => total + Number(match[1]), 0);
-		const probe = { usesBitmap, spacedIndexRows, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS };
+		const usesJpBitmap = /Bitmap Heap Scan on (?:public\.)?post_search_jp_chars(?:\s+\(cost=|\s*$)/m.test(plan);
+		const jpEstimate = plan.match(/Bitmap Index Scan on (?:public\.)?idx_post_search_jp_chars\s+\(cost=[^\n]*? rows=(\d+) width=/);
+		const jpIndexRows = jpEstimate ? Number(jpEstimate[1]) : null;
+		const probe = { usesBitmap, spacedIndexRows, usesJpBitmap, jpIndexRows, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS };
 		if (this._searchBitmapProbeCache.size >= 256) this._searchBitmapProbeCache.clear();
 		this._searchBitmapProbeCache.set(key, probe);
 		return probe;
@@ -344,11 +356,12 @@ const methods = {
 	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues) {
 		const { sql, values } = candidate;
 		const sparseProbe = candidate.sparseProbe;
-		const key = bitmapProbeKey('spaced-selectivity', sparseProbe.sql, sparseProbe.values);
+		const exactJp = Boolean(sparseProbe.exactSearch);
+		const key = bitmapProbeKey(exactJp ? 'jp-char-selectivity' : 'spaced-selectivity', sparseProbe.sql, sparseProbe.values);
 		const cached = this._searchBitmapProbeCache?.get(key);
 		if (cached?.expiresAt > Date.now()) {
-			const selected = preferredSpacedPlan(cached);
-			if (selected !== 'spaced') return selected ? { mode: selected } : null;
+			const selected = preferredSpacedPlan(cached, exactJp);
+			if (selected !== 'spaced' && selected !== 'jp-exact') return selected ? { mode: selected } : null;
 		}
 		let mode = null;
 		try {
@@ -359,17 +372,25 @@ const methods = {
 				const probe = await this._probeSearchBitmapPlan(
 					(text, params) => client.query(text, params), key, sparseProbe.sql, sparseProbe.values,
 				);
-				mode = preferredSpacedPlan(probe);
+				mode = preferredSpacedPlan(probe, exactJp);
 				if (!mode) return null;
 				if (mode === 'ordered-dense-spaced') {
 					await client.query("SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL statement_timeout = '10000ms'");
 					const { rows } = await client.query(orderedSql, orderedValues);
 					return { mode, rows };
 				}
+				if (mode === 'jp-exact') {
+					// 狭い索引で候補IDを確定してから投稿本体の主キーを参照する。
+					await client.query(`SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = on; SET LOCAL statement_timeout = '${JP_EXACT_SEARCH_TIMEOUT_MS}ms'`);
+					const { rows } = await client.query(sparseProbe.exactSearch.sql, sparseProbe.exactSearch.values);
+					return { mode, rows };
+				}
 				const { rows } = await client.query(sql, values);
 				return { mode, rows };
 			});
 		} catch (error) {
+			// 1字の索引または順序形が時間切れのときは、全件の再走査を開始しない。
+			if (exactJp && error?.code === '57014') throw error;
 			// プランの見積が外れた場合は、同じ検索文を続けて再実行しない。
 			if (mode && error?.code === '57014') return { mode, timedOut: true };
 			return null;
@@ -710,7 +731,7 @@ const methods = {
 				return second();
 			}
 		};
-		if (candidate?.sparseProbe && !(cached?.mode === 'spaced' && cached.expiresAt > Date.now())) {
+		if (candidate?.sparseProbe && (candidate.sparseProbe.exactSearch || !(cached?.mode === 'spaced' && cached.expiresAt > Date.now()))) {
 			let preferred;
 			if (cached?.mode === 'ordered-dense-spaced' && cached.expiresAt > Date.now()) {
 				preferred = { mode: cached.mode };
@@ -718,7 +739,7 @@ const methods = {
 				preferred = await this._tryPreferredSpacedSearch(candidate, orderedSql, orderedValues);
 			}
 			if (preferred?.rows) {
-				remember(preferred.mode, preferred.mode === 'spaced' ? SPACED_FIRST_TIMEOUT_MS : 10000);
+				remember(preferred.mode, preferred.mode === 'jp-exact' ? JP_EXACT_SEARCH_TIMEOUT_MS : preferred.mode === 'spaced' ? SPACED_FIRST_TIMEOUT_MS : 10000);
 				return preferred.rows;
 			}
 			if (preferred?.mode === 'ordered-dense-spaced') {
@@ -728,7 +749,7 @@ const methods = {
 						remember(preferred.mode, 10000);
 						return rows;
 					} catch (error) {
-						if (error?.code !== '57014') throw error;
+						if (candidate.sparseProbe.exactSearch || error?.code !== '57014') throw error;
 					}
 				}
 				this._simpleSearchPlanCache.delete(key);
@@ -1100,6 +1121,25 @@ const methods = {
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 				};
+				const jpToken = jpSingleSearchToken(q);
+				if (candidate.sparseProbe && jpToken != null && queryIdx === 2) {
+					const lookup = 'SELECT post_id FROM post_search_jp_chars WHERE chars @> ARRAY[$1::smallint]';
+					const exactClauses = [...candidateClauses];
+					exactClauses[1] = 'posts.id = jp_matches.post_id';
+					candidate.sparseProbe = {
+						sql: lookup,
+						values: [jpToken],
+						exactSearch: {
+							sql: `WITH jp_matches AS MATERIALIZED (${lookup})
+								SELECT matched.id, matched.created_at FROM jp_matches
+								CROSS JOIN LATERAL (
+									SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} OFFSET 0
+								) matched
+								ORDER BY matched.created_at DESC, matched.id DESC LIMIT $${candidateLimitIdx}${offsetSql}`,
+							values: [jpToken, ...candidateValues.slice(1)],
+						},
+					};
+				}
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
 				PUBLIC_SEARCH_ACL);
