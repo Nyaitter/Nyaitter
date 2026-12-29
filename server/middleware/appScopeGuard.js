@@ -29,6 +29,7 @@ const APP_RESOURCE_SCOPES = {
     read: ['verification:read', 'read:verification'],
     write: ['verification:write', 'write:verification'],
   },
+  imposters: { read: ['imposters:manage'], write: ['imposters:manage'] },
 };
 
 // Express のルーティングは末尾のスラッシュと大文字小文字を区別しないため、

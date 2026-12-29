@@ -172,6 +172,7 @@ NyaitterAuth は OAuth 2.0 / PKCE (Proof Key for Code Exchange) に準拠した�
 | \`dm:read\` | ダイレクトメッセージの閲覧 |
 | \`dm:write\` | ダイレクトメッセージの送信 |
 | \`notifications\` | 通知一覧の取得 |
+| \`imposters:manage\` | インポスターの一覧・作成・切替・削除と共同運用者の管理 |
 
 ---
 

@@ -23,7 +23,10 @@
 | `notifications:read` | 通知を見る | いいえ |
 | `notifications:write` | 通知を送る | いいえ |
 | `storage:access` | ファイルを保存・閲覧・更新・削除する | いいえ |
+| `imposters:manage` | インポスターを一覧・作成・切替・削除し、共同運用者を管理する | いいえ |
 | `continuous_access` | バックグラウンド用の専用アクセストークンを発行する | いいえ |
+
+`imposters:manage` で操作できるのは、許可した本人が操作できるインポスターだけです。他人のインポスターは操作できません。
 
 `offline_access` は `continuous_access` の別名です。`read:profile` などの読み替え用の別名も使えます。
 

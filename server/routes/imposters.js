@@ -3,6 +3,7 @@
 const api = require('../utils/ApiRegistry');
 const config = require('../config');
 const { requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
+const { hasAppScope } = require('../utils/appScope');
 const { attachGroupBadgesToUsers, serializeUserBrief, invalidateUserBriefCache } = require('../utils/serialize');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
@@ -48,11 +49,20 @@ async function deleteStoredAttachments(storage, keys) {
   }
 }
 
-function requireInteractiveSession(req, res, next) {
-  if (req.user?.tokenType !== 'session' || !req.user?.sessionTokenHash) {
-    return res.status(403).json({ error: 'ログイン済み端末のセッションが必要です。' });
+// ログイン済み端末のセッションに加え、imposters:manage を許可された連携アプリの
+// トークンでもインポスターを管理できる。Bot トークンは使えない。
+function requireImposterManagement(req, res, next) {
+  if (req.user?.tokenType === 'session' && req.user?.sessionTokenHash) {
+    return next();
   }
-  return next();
+  if (req.user?.tokenType === 'app') {
+    if (hasAppScope(req.user, ['imposters:manage'])) return next();
+    return res.status(403).json({
+      error: 'Insufficient scope',
+      message: 'このアプリには必要な権限が許可されていません。',
+    });
+  }
+  return res.status(403).json({ error: 'ログイン済み端末のセッションが必要です。' });
 }
 
 function serializeImposter(user, operatorId, publicUrl) {
@@ -84,7 +94,7 @@ router.get({
   path: '/',
   summary: 'アクセス可能なインポスター一覧の取得',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, async (req, res) => {
+}, requireAuthAllowFrozen, requireImposterManagement, async (req, res) => {
   const db = getDbAdapter(req);
   try {
     const imposters = await listAccessibleImposters(db, req.user.id);
@@ -108,7 +118,7 @@ router.post({
   path: '/',
   summary: '新規インポスターの作成',
   auth: 'session',
-}, requireAuth, requireInteractiveSession, imposterCreateLimiter, async (req, res) => {
+}, requireAuth, requireImposterManagement, imposterCreateLimiter, async (req, res) => {
   const db = getDbAdapter(req);
   const knownParent = req.user?.visibilityUser;
   const parent = knownParent && Number(knownParent.id) === Number(req.user.id)
@@ -157,7 +167,7 @@ router.post({
   path: '/:imposterId/members',
   summary: 'インポスターに共同運用メンバーを追加',
   auth: 'session',
-}, requireAuth, requireInteractiveSession, imposterMemberAddLimiter, async (req, res) => {
+}, requireAuth, requireImposterManagement, imposterMemberAddLimiter, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.body?.user_id);
   if (!imposterId || !memberId) {
@@ -216,7 +226,7 @@ router.patch({
   path: '/:imposterId/members/:memberId',
   summary: 'インポスターの共同運用メンバーのロール変更',
   auth: 'session',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireImposterManagement, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.params.memberId);
   if (!imposterId || !memberId) {
@@ -257,7 +267,7 @@ router.delete({
   path: '/:imposterId/members/:memberId',
   summary: 'インポスターから共同運用メンバーを削除',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, imposterMemberRemoveLimiter, async (req, res) => {
+}, requireAuthAllowFrozen, requireImposterManagement, imposterMemberRemoveLimiter, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   const memberId = normalizeUserId(req.params.memberId);
   if (!imposterId || !memberId) {
@@ -297,7 +307,7 @@ router.delete({
   path: '/:imposterId',
   summary: 'インポスターの削除',
   auth: 'session',
-}, requireAuthAllowFrozen, requireInteractiveSession, async (req, res) => {
+}, requireAuthAllowFrozen, requireImposterManagement, async (req, res) => {
   const imposterId = normalizeUserId(req.params.imposterId);
   if (!imposterId) return res.status(400).json({ error: 'インポスターIDが必要です。' });
 

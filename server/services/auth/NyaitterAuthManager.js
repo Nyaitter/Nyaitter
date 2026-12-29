@@ -214,6 +214,12 @@ const STANDARD_SCOPES = {
     description: 'あなたのアカウントから認証申請を送信します。',
     defaultRequired: false,
   },
+  'imposters:manage': {
+    id: 'imposters:manage',
+    name: 'インポスターの管理',
+    description: 'あなたのアカウントのインポスターを一覧・作成・切替・削除し、共同運用者を管理します。',
+    defaultRequired: false,
+  },
   'connect:use': {
     id: 'connect:use',
     name: 'NyaitterConnect の利用',

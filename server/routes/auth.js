@@ -18,7 +18,7 @@ const { isWithinRange } = require('../utils/settingFormats');
 const { serializeUser } = require('../utils/serialize');
 const { checkOwnTenureNotification } = require('../utils/rewardBadgeNotification');
 const { getClientIp } = require('../utils/clientIp');
-const { requireAppScope } = require('../utils/appScope');
+const { requireAppScope, hasAppScope } = require('../utils/appScope');
 const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
 const {
   isImposter,
@@ -148,6 +148,22 @@ function requireInteractiveSession(req, res, next) {
     return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
   }
   return next();
+}
+
+// ログイン済み端末のセッションに加え、指定したスコープを許可された
+// 連携アプリのトークンも使える。
+function requireSessionOrAppScope(...scopes) {
+  return (req, res, next) => {
+    if (req.user?.tokenType === 'session') return next();
+    if (req.user?.tokenType === 'app') {
+      if (hasAppScope(req.user, scopes)) return next();
+      return res.status(403).json({
+        error: 'Insufficient scope',
+        message: 'このアプリには必要な権限が許可されていません。',
+      });
+    }
+    return res.status(403).json({ error: 'この操作にはログイン済み端末のセッションが必要です。' });
+  };
 }
 
 // 親アカウントのログアウトに合わせて、所有するインポスターも同時にログアウトする。
@@ -1711,7 +1727,7 @@ router.post({
 	path: '/imposters/:imposterId/switch',
 	summary: '操作対象をインポスターに切り替え',
 	auth: 'session',
-}, requireAuth, requireInteractiveSession, async (req, res) => {
+}, requireAuth, requireSessionOrAppScope('imposters:manage'), async (req, res) => {
   const imposterId = Number(req.params.imposterId);
   if (!Number.isInteger(imposterId) || imposterId <= 0) {
     return res.status(400).json({ error: 'インポスターIDが正しくありません。' });
@@ -1720,13 +1736,19 @@ router.post({
   const db = getDbAdapter(req);
   try {
     const imposter = await db.getUserById(imposterId);
-    const rememberedAccounts = await getValidRememberedAccounts(req, db);
     // 操作者は実アカウントでなければならない。インポスター同士を
     // 共同運用メンバーにすると、切替を連鎖させて権限が伝播してしまう。
-    const authorizedAccount = rememberedAccounts.find((account) => (
-      !isImposter(account.user) && canOperateImposter(imposter, account.userId)
-    ));
-    if (!imposter || !authorizedAccount) {
+    let authorized = false;
+    if (req.user?.tokenType === 'app') {
+      const operator = req.user.visibilityUser || await db.getUserById(req.user.id);
+      authorized = Boolean(operator && !isImposter(operator) && canOperateImposter(imposter, operator.id));
+    } else {
+      const rememberedAccounts = await getValidRememberedAccounts(req, db);
+      authorized = rememberedAccounts.some((account) => (
+        !isImposter(account.user) && canOperateImposter(imposter, account.userId)
+      ));
+    }
+    if (!imposter || !authorized) {
       return res.status(403).json({ error: 'このインポスターへの切替権限がありません。' });
     }
     const session = await createAuthenticatedSession(req, res, imposter, getRequestLoginMetadata(req));
