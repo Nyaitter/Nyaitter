@@ -7765,13 +7765,13 @@ export default {
 				if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isSafeInteger(months) || months < 1 || (months >= 12 && months % 12 !== 0)) {
 					return badRequest('Invalid badge progress');
 				}
-				await db.prepare(`INSERT INTO reward_tenure_notification_progress (user_id, months)
+				const result = await db.prepare(`INSERT INTO reward_tenure_notification_progress (user_id, months)
 					SELECT u.id, ? FROM users u WHERE u.id = ? AND NOT EXISTS (
 						SELECT 1 FROM json_each(u.reward_badges)
 						WHERE CASE WHEN type = 'object' THEN json_extract(value, '$.revoked_reward') END = 'reward:months_with_nyaitter')
 					ON CONFLICT(user_id) DO UPDATE SET months = excluded.months WHERE months < excluded.months`)
 					.bind(months, userId).run();
-				return json({ ok: true });
+				return json({ ok: true, recorded: Number(result?.meta?.changes || 0) > 0 });
 			}
 			if (method === 'POST' && pathname === '/notifications') {
 				const body = await request.json();

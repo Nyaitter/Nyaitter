@@ -3596,7 +3596,8 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async recordTenureBadgeNotification(userId, badge) {
-		await this._write('/rewards/tenure-notification', { userId: requireId(userId, 'userId'), months: badge.months });
+		const result = await this._write('/rewards/tenure-notification', { userId: requireId(userId, 'userId'), months: badge.months });
+		return result?.recorded === true;
 	}
 
 	async createNotification(notificationData) {

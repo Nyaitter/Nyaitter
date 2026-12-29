@@ -184,36 +184,31 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		.filter(Boolean);
 	if (normalizedNotifications.length === 0) return [];
 
-	const preloadedUsersById = new Map();
-	const preloadedPostsById = new Map();
+	const fromUsersById = new Map();
+	const targetPostsById = new Map();
 
 	for (const notification of normalizedNotifications) {
-		if (notification.fromUser && notification.fromUser.id != null) {
-			preloadedUsersById.set(Number(notification.fromUser.id), notification.fromUser);
+		if (notification.fromUser?.id != null) {
+			fromUsersById.set(Number(notification.fromUser.id), notification.fromUser);
 		}
-		if (notification.targetPost && notification.targetPost.id != null) {
-			preloadedPostsById.set(Number(notification.targetPost.id), notification.targetPost);
+		for (const user of notification.actorUsers || []) {
+			if (user.id != null) fromUsersById.set(Number(user.id), user);
+		}
+		if (notification.targetPost?.id != null) {
+			targetPostsById.set(Number(notification.targetPost.id), notification.targetPost);
 		}
 	}
-
-	const optionFromUsers = Array.isArray(options.fromUsers) ? options.fromUsers : null;
-	const coveredUserIds = new Set(preloadedUsersById.keys());
-	if (optionFromUsers) {
-		for (const user of optionFromUsers) {
-			if (user?.id != null) coveredUserIds.add(Number(user.id));
-		}
+	for (const user of options.fromUsers || []) {
+		if (user?.id != null) fromUsersById.set(Number(user.id), user);
 	}
 	const missingFromUserIds = [...new Set(normalizedNotifications
-		.flatMap((notification) => [
-			Number(notification.fromUserId),
-			...(Array.isArray(notification.actors) ? notification.actors.map(Number) : []),
-		])
-		.filter((id) => Number.isInteger(id) && !coveredUserIds.has(id)))];
+		.flatMap(({ fromUserId, actors }) => [fromUserId, ...actors])
+		.filter((id) => Number.isInteger(id) && !fromUsersById.has(id)))];
 	const missingTargetPostIds = [...new Set(normalizedNotifications
 		.map((notification) => (
 			notification.target?.kind === 'post' ? Number(notification.target.id) : null
 		))
-		.filter((postId) => Number.isInteger(postId) && postId > 0 && !preloadedPostsById.has(postId)))];
+		.filter((postId) => Number.isInteger(postId) && postId > 0 && !targetPostsById.has(postId)))];
 
 	const [fetchedFromUsers, targetPosts] = await Promise.all([
 		missingFromUserIds.length > 0 ? fetchNotificationUsersByIds(db, missingFromUserIds) : [],
@@ -221,8 +216,6 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 			? options.targetPosts
 			: (missingTargetPostIds.length > 0 ? db.getPostsByIds(missingTargetPostIds) : []),
 	]);
-	const fromUsersById = new Map(preloadedUsersById);
-	for (const user of optionFromUsers || []) fromUsersById.set(Number(user.id), user);
 	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
 	// 軽量形の通知 brief はグループバッジを持たないため、バッジ取得を省きランクだけを付ける。
 	// バッジとランクの付与は対象ポストの可視性判定と独立しているため重ねる。
@@ -231,7 +224,6 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		? attachBadgeDisplayContext(db, Array.from(fromUsersById.values()))
 		: attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
 	badgesPromise.catch(() => {});
-	const targetPostsById = new Map(preloadedPostsById);
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
 
 	// 対象ポストの本文は、宛先が今も閲覧できる場合だけ出す。
@@ -901,6 +893,16 @@ function extractPostIdFromText(text, currentPostId = null) {
 	return null;
 }
 
+async function fetchGroupMembershipStates(db, viewerId, groupIds) {
+	if (typeof db.getGroupMembershipStatesForUser !== 'function') return null;
+	try {
+		return await db.getGroupMembershipStatesForUser(viewerId, groupIds);
+	} catch (error) {
+		console.warn('[serialize] batch group membership fallback:', error.message);
+		return null;
+	}
+}
+
 /**
  * Serializes a page of posts in a bounded number of adapter operations.
  * Authors, metrics and up to two levels of reply/repost references are loaded
@@ -1188,17 +1190,18 @@ async function serializePostsBatch(
 	const postKeywordBackfillService = db?.postKeywordBackfillService;
 	const groupIds = [...new Set(allPosts.filter(post => visibleByPostId.get(Number(post.id)))
 		.map(post => post.groupId ?? post.group_id).filter(Boolean).map(String))];
-	// モデレーター判定のメンバー状態はグループ本体の取得と独立しているため先に始める。
-	const membershipStatesPromise = normalizedViewerId != null && groupIds.length > 0
-		&& typeof db.getGroupMembershipStatesForUser === 'function'
-		? db.getGroupMembershipStatesForUser(normalizedViewerId, groupIds).catch(() => null)
+	const prefetchedStates = options?.prefetchedGroupMembershipStates;
+	const missingStateIds = prefetchedStates ? groupIds.filter(id => !prefetchedStates.has(id)) : groupIds;
+	// 所属とグループ本体は並行して取得する。
+	const membershipStatesPromise = normalizedViewerId != null && missingStateIds.length > 0
+		? fetchGroupMembershipStates(db, normalizedViewerId, missingStateIds)
 		: null;
-	const groupsById = new Map();
-	if (groupIds.length > 0) {
-		// グループはページ内の出現数だけ取得する。バッチ対応アダプターでは1クエリに集約する。
+	const groupsById = new Map(options?.prefetchedGroups);
+	const unfetchedGroupIds = groupsById.size ? groupIds.filter(id => !groupsById.has(id)) : groupIds;
+	if (unfetchedGroupIds.length > 0) {
 		if (typeof db.getGroupsByIds === 'function') {
 			try {
-				const groups = await db.getGroupsByIds(groupIds);
+				const groups = await db.getGroupsByIds(unfetchedGroupIds);
 				for (const group of groups) {
 					if (group?.id != null) groupsById.set(String(group.id), group);
 				}
@@ -1206,41 +1209,37 @@ async function serializePostsBatch(
 				console.warn('[serialize] batch group fetch fallback:', error.message);
 			}
 		}
-		const missingGroupIds = groupIds.filter((id) => !groupsById.has(String(id)));
+		const missingGroupIds = unfetchedGroupIds.filter(id => !groupsById.has(id));
 		if (missingGroupIds.length > 0) {
 			const fetched = await Promise.all(missingGroupIds.map(async (id) => [
 				id,
 				await db.getGroupById(id).catch(() => null),
 			]));
 			for (const [id, group] of fetched) {
-				if (group) groupsById.set(String(id), group);
+				if (group) groupsById.set(id, group);
 			}
 		}
 	}
-	// 閲覧者が各グループのモデレーターかどうかを、投稿の属するグループごとに判定する。
-	// 画面の文脈に依らず、同じ投稿には同じ判定を付けるためのもの。
 	const groupModeratorById = new Map();
 	if (normalizedViewerId != null && groupIds.length > 0) {
-		// 一括取得に失敗したら個別判定へ後退する。
-		const membershipStates = membershipStatesPromise ? await membershipStatesPromise : null;
-		if (membershipStates instanceof Map) {
-			for (const groupId of groupIds) {
-				const group = groupsById.get(String(groupId));
-				if (!group) continue;
-				const state = membershipStates.get(String(groupId)) || {};
-				groupModeratorById.set(String(groupId), isAdmin(group, state.membership || null, state.role || null));
-			}
-		} else {
-			await Promise.all(groupIds.map(async (groupId) => {
+		let membershipStates = membershipStatesPromise ? await membershipStatesPromise : null;
+		if (missingStateIds.length > 0 && !(membershipStates instanceof Map)) {
+			membershipStates = new Map();
+			await Promise.all(missingStateIds.map(async (groupId) => {
+				const group = groupsById.get(groupId);
+				if (!group) return;
 				try {
-					const group = groupsById.get(String(groupId));
-					if (!group) return;
-					const { membership, role } = await resolveGroupMembership(db, group, normalizedViewerId);
-					groupModeratorById.set(String(groupId), isAdmin(group, membership, role));
-				} catch (_) {
-					// 判定に失敗したらモデレート不可として扱う。
+					membershipStates.set(groupId, await resolveGroupMembership(db, group, normalizedViewerId));
+				} catch (error) {
+					console.warn('[serialize] group membership fetch failed:', error.message);
 				}
 			}));
+		}
+		for (const groupId of groupIds) {
+			const group = groupsById.get(groupId);
+			if (!group) continue;
+			const state = prefetchedStates?.get(groupId) ?? membershipStates?.get(groupId);
+			groupModeratorById.set(groupId, isAdmin(group, state?.membership ?? null, state?.role ?? null));
 		}
 	}
 	if (postKeywordBackfillService) {

@@ -35,6 +35,7 @@ const {
 	filterViewablePosts,
 	filterDiscoverablePosts,
 	getFollowRelationshipSnapshot,
+	mergePostVisibilityContexts,
 	normalizeNgWords,
 	ngWordsCacheKey,
 } = require('../utils/postVisibility');
@@ -690,8 +691,9 @@ async function collectMergedSearchPage({
 			// グループ検索も全体検索と同じ発見可能性の判定を通す。
 			// 検索除外の著者・NGワードに当たる投稿は候補に入れない。
 			let visibleGroupPosts = groupPosts || [];
+			let visibilityContext = null;
 			try {
-				const visibilityContext = await createPostVisibilityContext(db, visibleGroupPosts, viewerId);
+				visibilityContext = await createPostVisibilityContext(db, visibleGroupPosts, viewerId);
 				visibleGroupPosts = await filterViewablePosts(db, visibleGroupPosts, viewerId, visibilityContext);
 				visibleGroupPosts = await filterDiscoverablePosts(db, visibleGroupPosts, viewerId, visibilityContext, { ngWords, includeJoinedGroups: true, prefetchedPosts });
 			} catch (_) {
@@ -700,7 +702,7 @@ async function collectMergedSearchPage({
 			for (const post of visibleGroupPosts) {
 				// 全体検索と重なる投稿は全体側で数える。
 				if (!post || seenGlobal.has(Number(post.id))) continue;
-				candidates.push({ source: 'g', post, tier: 0, visibilityContext: null });
+				candidates.push({ source: 'g', post, tier: 0, visibilityContext });
 			}
 		}
 		candidates.sort((left, right) => {
@@ -796,8 +798,13 @@ async function collectMergedSearchPage({
 	}
 	const groupEmitted = emitted.filter((c) => c.source === 'g');
 	if (groupEmitted.length > 0) {
-		// 候補収集時に取得済みの本体をそのまま直列化し、再取得の往復を避ける。
-		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, null, { prefetchedPosts, viewerKey });
+		// 候補収集時のコンテキストを引き継ぎつつ、取得回をまたいだ返信・引用の
+		// 参照関係を保つため、グループ分はまとめて1回で直列化する。
+		const contexts = [...new Set(groupEmitted.map((c) => c.visibilityContext).filter(Boolean))];
+		const visibilityContext = groupEmitted.every((c) => c.visibilityContext)
+			? mergePostVisibilityContexts(contexts)
+			: null;
+		const serialized = await serializePostsBatch(db, groupEmitted.map((c) => c.post), viewerId, publicUrl, knownViewer, visibilityContext, { prefetchedPosts, viewerKey });
 		for (const post of serialized || []) serializedById.set(Number(post.id), post);
 	}
 	const posts = [];

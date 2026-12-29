@@ -19,6 +19,9 @@ let base;
 let db;
 let token;
 let dmId;
+let viewerId;
+let memberId;
+let plainId;
 
 before(async () => {
   db = new InMemoryAdapter();
@@ -27,6 +30,9 @@ before(async () => {
   const blockedByViewer = await db.createUser({ scid: 'win_blocked1', name: 'Blocked1', auth_provider: 'scratch' });
   const blockingViewer = await db.createUser({ scid: 'win_blocked2', name: 'Blocked2', auth_provider: 'scratch' });
   const plain = await db.createUser({ scid: 'win_plain', name: 'Plain', auth_provider: 'scratch' });
+  viewerId = viewer.id;
+  memberId = member.id;
+  plainId = plain.id;
   await db.toggleBlock(viewer.id, blockedByViewer.id);
   await db.toggleBlock(blockingViewer.id, viewer.id);
 
@@ -59,14 +65,42 @@ before(async () => {
 
 after(() => server.close());
 
-test('窓取得ではブロック関係のある非メンバー著者の発言が両方向とも隠れる', async () => {
-  const res = await fetch(`${base}/dm/${dmId}?limit=100`, {
+async function getWindow(id) {
+  const res = await fetch(`${base}/dm/${id}?limit=100`, {
     headers: { authorization: `Bearer ${token}` },
   });
   assert.equal(res.status, 200);
-  const body = await res.json();
-  const record = body.dm[0];
+  return (await res.json()).dm[0];
+}
+
+test('窓取得ではブロック関係のある非メンバー著者の発言が両方向とも隠れる', async () => {
+  const record = await getWindow(dmId);
   assert.deepEqual(record.post.map((m) => m.content), ['msg 3', 'msg 4', 'msg 5']);
   assert.equal(record.message_count, 3);
   assert.equal(record.unread_count, 0);
+});
+
+test('1対1のDM詳細は順位付けの取得を省き、相手だけをアイコンに返す', async (t) => {
+  const profile = t.mock.method(db, 'getUserRecommendationProfile');
+  const posts = t.mock.method(db, 'getRecentPosts');
+  const follows = t.mock.method(db, 'getFollowRelationshipSnapshot');
+  const record = await getWindow(dmId);
+  assert.deepEqual(record.icon_member_ids, [memberId]);
+  assert.equal(profile.mock.callCount(), 0);
+  assert.equal(posts.mock.callCount(), 0);
+  assert.equal(follows.mock.callCount(), 0);
+});
+
+test('グループDM詳細はフォロワーをメンバー順やID順より優先する', async (t) => {
+  const [other, follower] = [memberId, plainId].sort((a, b) => b - a);
+  await db.toggleFollow(follower, viewerId);
+  const dm = await db.createGroupDm({ hostId: viewerId, member: [viewerId, other, follower] });
+  const profile = t.mock.method(db, 'getUserRecommendationProfile');
+  const posts = t.mock.method(db, 'getRecentPosts');
+  const follows = t.mock.method(db, 'getFollowRelationshipSnapshot');
+  const record = await getWindow(dm.id);
+  assert.deepEqual(record.icon_member_ids, [follower, other]);
+  assert.deepEqual(profile.mock.calls.map(c => c.arguments), [[viewerId, { extendedCandidateIds: [other, follower] }]]);
+  assert.deepEqual(posts.mock.calls.map(c => c.arguments), [[100]]);
+  assert.deepEqual(follows.mock.calls.map(c => c.arguments), [[viewerId, [other, follower]]]);
 });

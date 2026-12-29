@@ -216,16 +216,21 @@ async function getViewerRelationship(db, viewerId, authorIds) {
 				mutedIds: new Set((snapshot?.mutedIds ?? snapshot?.muted_ids ?? [])
 					.map(normalizeUserId)
 					.filter((id) => id != null)),
+				mutedLookupComplete: true,
 			};
 		} catch (error) {
 			console.warn('[postVisibility] batch viewer relationship fallback:', error.message);
 		}
 	}
+	let mutedLookupComplete = true;
 	const [followSnapshot, mutedIds] = await Promise.all([
 		getFollowRelationshipSnapshot(db, normalizedViewerId, ids),
-		findMutedTargetIds(db, normalizedViewerId, ids).catch(() => new Set()),
+		findMutedTargetIds(db, normalizedViewerId, ids).catch(() => {
+			mutedLookupComplete = false;
+			return new Set();
+		}),
 	]);
-	return { ...followSnapshot, mutedIds };
+	return { ...followSnapshot, mutedIds, mutedLookupComplete };
 }
 
 /**
@@ -768,18 +773,21 @@ function getPostSearchText(post) {
 async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityContext = null, { ngWords = null, includeJoinedGroups = false, prefetchedPosts = null } = {}) {
 	const values = (posts || []).filter(Boolean);
 	const context = visibilityContext || await createPostVisibilityContext(db, values, viewerId);
+	for (const key of ['relationshipAuthorIds', 'followingIds', 'followerIds', 'viewerMutedIds']) {
+		const ids = context[key];
+		if (!(ids instanceof Set)) context[key] = new Set(Array.isArray(ids) ? ids : []);
+	}
+	if (!(context.authorsById instanceof Map)) context.authorsById = new Map();
 	const activeNgWords = ngWords instanceof Set ? ngWords : normalizeNgWords(ngWords);
 	const matchesNgWord = activeNgWords.size > 0 ? ngWordMatcher(activeNgWords) : null;
-	const isExcludedAuthor = (author, authorId, followingIds) => {
+	const isExcludedAuthor = (author, authorId, additionalFollowingIds) => {
 		if (!author?.shadow) return false;
 		if (context.viewerId == null) return true;
-		return context.viewerId !== authorId && !followingIds.has(authorId);
+		return context.viewerId !== authorId && !context.followingIds.has(authorId) && !additionalFollowingIds?.has(authorId);
 	};
 	// リポスト・引用は、元投稿の著者が検索除外なら同じ規則で一覧から外す。
 	// 元投稿を確認できない場合は判定できないため、リポスト・引用は載せない。
-	const repostAuthorByPostId = new Map();
-	let repostMutedAuthorIds = new Set();
-	let repostFollowingIds = new Set();
+	let repostData = null;
 	let repostCheckAvailable = false;
 	const repostTargetIds = [...new Set(values.map((post) => getRepostToPostId(post)).filter((id) => id != null))];
 	if (repostTargetIds.length > 0 && typeof db?.getPostsByIds === 'function') {
@@ -799,13 +807,9 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 				const originalAuthorIds = [...new Set(originals
 					.map((post) => getPostAuthorId(post))
 					.filter((id) => id != null))];
-				const uncheckedAuthorIds = originalAuthorIds.filter((id) => !context.relationshipAuthorIds?.has(id));
+				const uncheckedAuthorIds = originalAuthorIds.filter((id) => !context.relationshipAuthorIds.has(id));
 				const snapshot = await getViewerRelationship(db, context.viewerId, uncheckedAuthorIds);
-				repostFollowingIds = new Set([...context.followingIds, ...snapshot.followingIds]);
-				repostMutedAuthorIds = new Set([...(context.viewerMutedIds || []), ...snapshot.mutedIds]);
-				for (const original of originals) {
-					repostAuthorByPostId.set(Number(original.id), originalAuthors.get(getPostAuthorId(original)) || null);
-				}
+				repostData = { byId, originalAuthors, originalAuthorIds, snapshot };
 			}
 		} catch (err) {
 			console.warn('[postVisibility] repost original lookup failed:', err?.message || err);
@@ -814,28 +818,41 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 			repostCheckAvailable = false;
 		}
 	}
-	return values.filter((post) => {
+	const discoverable = values.filter((post) => {
 		// allでは現在の参加者だけにグループ投稿を公開する。
 		if (getPostGroupId(post) && !includeJoinedGroups) return false;
 		if ((getPostGroupId(post) || hasRestrictedVisibility(post)) && !canViewPostWithContext(post, context)) return false;
 		const authorId = getPostAuthorId(post);
 		// ミュートした相手の投稿は発見系の一覧に出さない。詳細を直接開いた場合は見える。
-		if (authorId != null && context.viewerMutedIds?.has(authorId)) return false;
-		const author = context.authorsById?.get(authorId) || null;
-		if (isExcludedAuthor(author, authorId, context.followingIds)) return false;
+		if (authorId != null && context.viewerMutedIds.has(authorId)) return false;
+		const author = context.authorsById.get(authorId) || null;
+		if (isExcludedAuthor(author, authorId)) return false;
 		const repostTargetId = getRepostToPostId(post);
 		if (repostTargetId != null && repostCheckAvailable) {
-			if (!repostAuthorByPostId.has(repostTargetId)) return false;
-			const originalAuthor = repostAuthorByPostId.get(repostTargetId);
+			const original = repostData?.byId.get(repostTargetId);
+			if (!original) return false;
+			const originalAuthor = repostData.originalAuthors.get(getPostAuthorId(original));
 			// 元投稿はあるのに著者を解決できない場合も、判定不能として載せない。
 			if (!originalAuthor) return false;
 			const originalAuthorId = Number(originalAuthor.id);
-			if (repostMutedAuthorIds.has(originalAuthorId)) return false;
-			if (isExcludedAuthor(originalAuthor, originalAuthorId, repostFollowingIds)) return false;
+			if (context.viewerMutedIds.has(originalAuthorId) || repostData.snapshot.mutedIds.has(originalAuthorId)) return false;
+			if (isExcludedAuthor(originalAuthor, originalAuthorId, repostData.snapshot.followingIds)) return false;
 		}
 		if (matchesNgWord && matchesNgWord(getPostSearchText(post))) return false;
 		return true;
 	});
+	// 元著者の追加情報は候補投稿の判定後に反映する。
+	if (repostData && repostData.snapshot.mutedLookupComplete !== false) {
+		const { originalAuthors, originalAuthorIds, snapshot } = repostData;
+		for (const id of originalAuthorIds) context.relationshipAuthorIds.add(id);
+		for (const id of snapshot.followingIds) context.followingIds.add(id);
+		for (const id of snapshot.followerIds) context.followerIds.add(id);
+		for (const id of snapshot.mutedIds) context.viewerMutedIds.add(id);
+		for (const [id, author] of originalAuthors) {
+			if (!context.authorsById.has(id)) context.authorsById.set(id, author);
+		}
+	}
+	return discoverable;
 }
 
 module.exports = {

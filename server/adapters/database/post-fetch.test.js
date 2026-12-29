@@ -109,6 +109,91 @@ test('通知は取得範囲を絞ってから著者と対象ポストを結合�
   assert.ok(captured.includes('WITH top_ids AS'));
 });
 
+const pgModule = process.env.NYAITTER_TEST_PGLITE_MODULE;
+test('通知の送信者と対象投稿は一括取得と一致し、宛先の閲覧制限を守る', { skip: !pgModule }, async (t) => {
+  const { PGlite } = require(pgModule);
+  const { serializeNotifications } = require('../../utils/serialize');
+  const InMemoryAdapter = require('./InMemoryAdapter');
+  const config = require('../../config');
+  const autoMod = config.autoMod;
+  config.autoMod = { ...autoMod, mode: 'v2' };
+  t.after(() => { config.autoMod = autoMod; });
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  await pg.exec(`
+    CREATE TABLE users (
+      id int PRIMARY KEY, name text, scid text, handle text, handle_id text, icon_data text,
+      bio text, header_image text, settings jsonb DEFAULT '{}', reward_badges jsonb DEFAULT '[]',
+      block jsonb DEFAULT '[]', verify boolean, admin boolean, shadow boolean,
+      created_at timestamptz DEFAULT now(), auth_provider text, external_id text
+    );
+    CREATE TABLE posts (
+      id int PRIMARY KEY, user_id int, content text, view_content text, tags jsonb, genres jsonb,
+      tags_generated_at timestamptz, extraction_version int, attachments jsonb, mask boolean,
+      mask_reason text, language text, lock boolean, age_rating int, announcement boolean,
+      group_id text, group_announcement boolean, scheduled_at timestamptz, reply_control text,
+      reply_to int, repost_to int, like_count int, star_count int, repost_count int, reply_count int,
+      impression_view_count int, impression_reaction_count int, impression_detail_count int,
+      impression_raw_count int, recommendation_penalty real, created_at timestamptz DEFAULT now(),
+      post_options jsonb
+    );
+    CREATE TABLE user_mutes (user_id int, muted_user_id int);
+    CREATE TABLE notifications (
+      id bigint PRIMARY KEY, user_id int, from_user_id int, type text, post_id int, target jsonb,
+      actors jsonb, actor_count int, message text, read boolean, clicked boolean, created_at timestamptz DEFAULT now()
+    );
+    INSERT INTO users (id, name, handle_id, auth_provider, external_id, settings, block) VALUES
+      (1, '宛先', 'viewer', 'local', null, '{}', '[]'),
+      (2, '投稿者', 'author', 'local', null, '{}', '[]'),
+      (3, '鍵', 'locked', 'local', null, '{"lock":true}', '[]'),
+      (4, 'ブロック', 'blocked', 'local', null, '{}', '[1]'),
+      (10, '送信者', 'sender', 'nyaitter', '9876', '{"display_ranks":{"trust":"Credible"}}', '[4]');
+    INSERT INTO posts (id, user_id, content) VALUES
+      (101, 1, '返信先'), (102, 2, '返信'), (103, 2, '鍵投稿'), (104, 3, '鍵アカウント'),
+      (105, 4, 'ブロック'), (106, 2, '予約'), (107, 2, 'マスク'), (108, 2, 'グループ'),
+      (109, 2, '限定'), (110, 2, '引用'), (111, 2, '年齢制限'), (112, 2, '公開');
+    UPDATE posts SET lock = true, reply_to = 101 WHERE id = 102;
+    UPDATE posts SET lock = true WHERE id = 103;
+    UPDATE posts SET scheduled_at = now() + interval '1 day' WHERE id = 106;
+    UPDATE posts SET mask = true WHERE id = 107;
+    UPDATE posts SET group_id = 'group' WHERE id = 108;
+    UPDATE posts SET post_options = '{"visibility":"followers"}' WHERE id = 109;
+    UPDATE posts SET repost_to = 109, post_options = '{"visibilityTargets":[109]}' WHERE id = 110;
+    UPDATE posts SET age_rating = 18 WHERE id = 111;
+    INSERT INTO notifications (id, user_id, from_user_id, type, post_id)
+      SELECT 1000 - id, 1, 10, 'like', id FROM posts;
+    INSERT INTO notifications (id, user_id, type) VALUES (1, 1, 'admin_notice');
+  `);
+  const adapter = new PostgresAdapter();
+  const query = (sql, params) => params ? pg.query(sql, params) : pg.exec(sql);
+  adapter.pool = { query, connect: async () => ({ query, release() {} }) };
+  const rows = await adapter.getNotifications(1);
+  const [sender] = await adapter.getPostAuthorsByIds([10]);
+  const posts = await adapter.getPostsByIds(rows.slice(0, -1).map(row => row.postId));
+  assert.deepEqual(rows.slice(0, -1).map(row => row.targetPost), posts);
+  assert.deepEqual(rows[0].fromUser, sender);
+  assert.equal(rows.at(-1).fromUser, null);
+  assert.equal(rows.at(-1).targetPost, null);
+
+  const db = new InMemoryAdapter();
+  db.users.set(1, { id: 1, age_estimate: 10 });
+  db.getPostAuthorsByIds = adapter.getPostAuthorsByIds.bind(adapter);
+  db.getPostsByIds = adapter.getPostsByIds.bind(adapter);
+  const expected = await serializeNotifications(db, rows.map(({ fromUser, targetPost, ...row }) => row));
+  const userReads = t.mock.method(db, 'getPostAuthorsByIds');
+  const postReads = t.mock.method(db, 'getPostsByIds');
+  const output = await serializeNotifications(db, rows);
+  assert.equal(userReads.mock.callCount(), 0);
+  assert.equal(postReads.mock.callCount(), 0);
+  assert.deepEqual(output, expected);
+  assert.equal(output[0].from.handle_id, 'sender');
+  assert.equal(output[0].from.nyaitter_id, '#9876');
+  assert.deepEqual(output.map(row => row.target_post), [
+    { id: 101, content: '返信先' }, { id: 102, content: '返信' }, null, null, null, null,
+    { id: 107, content: '' }, null, null, null, null, { id: 112, content: '公開' }, null,
+  ]);
+});
+
 test('ID指定のポスト取得は著者を結合せず分けて引く', async () => {
   const adapter = new PostgresAdapter({});
   const queries = [];

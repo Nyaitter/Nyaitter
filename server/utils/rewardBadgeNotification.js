@@ -4,6 +4,8 @@ const { TENURE_REWARD_ID, isRewardRevoked } = require('./rewardBadgeState');
 const { accountTenureBadge } = require('./accountTenureBadge');
 
 const epochs = new WeakMap();
+const recordedMonths = new WeakMap();
+const MAX_RECORDED_USERS = 10000;
 
 function rewardBadgeNotification(userId, badge) {
 	return {
@@ -35,7 +37,20 @@ async function checkOwnTenureNotification(db, viewerUser) {
 	const before = accountTenureBadge(registered, installedAt);
 	const beforeMilestone = before?.years ? before.years * 12 : (before?.months || 0);
 	if (earnedAt <= beforeMilestone) return;
-	await db.recordTenureBadgeNotification(viewerUser.id, { ...badge, months: earnedAt });
+	let progress = recordedMonths.get(db);
+	if (!progress) {
+		progress = new Map();
+		recordedMonths.set(db, progress);
+	}
+	const userId = viewerUser.id;
+	if (progress.get(userId) >= earnedAt) return;
+	const recorded = await db.recordTenureBadgeNotification(userId, { ...badge, months: earnedAt });
+	if (recorded === true) {
+		if (!progress.has(userId) && progress.size >= MAX_RECORDED_USERS) {
+			progress.delete(progress.keys().next().value);
+		}
+		progress.set(userId, Math.max(progress.get(userId) || 0, earnedAt));
+	}
 }
 
 module.exports = { rewardBadgeNotification, checkOwnTenureNotification };

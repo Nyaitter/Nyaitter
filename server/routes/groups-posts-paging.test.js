@@ -46,7 +46,7 @@ async function setup({ blockedCount = 40, visibleCount = 10, announcements = fal
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
-  return { server, token: session.token, visibleIds };
+  return { server, token: session.token, visibleIds, db, viewer, other };
 }
 
 async function getPosts(ctx, params) {
@@ -106,3 +106,80 @@ test('グループお知らせはブロック相手の投稿が新しい側を�
   const seen = await collectByCursor(ctx, { limit: '3', mode: 'announcements' });
   assert.deepEqual(seen, [...ctx.visibleIds].reverse());
 });
+
+for (const mode of ['all', 'announcements', 'recommended']) {
+  test(`グループ投稿（${mode}）はグループ・所属・ロールを一度だけ取得する`, async (t) => {
+    const ctx = await setup({ blockedCount: 0, visibleCount: 2, announcements: mode === 'announcements' });
+    t.after(() => ctx.server.close());
+    const { db, viewer } = ctx;
+    await db.updateGroup(GROUP_ID, { visibility: 'private' });
+    const role = await db.createGroupRole({ id: 'mod', groupId: GROUP_ID, name: 'mod', permissions: ['admin'] });
+    await db.updateGroupMembership(GROUP_ID, viewer.id, { roleId: role.id });
+    const group = t.mock.method(db, 'getGroupById');
+    const membership = t.mock.method(db, 'getGroupMembership');
+    const roleById = t.mock.method(db, 'getGroupRoleById');
+    const groups = t.mock.method(db, 'getGroupsByIds');
+    const states = t.mock.method(db, 'getGroupMembershipStatesForUser');
+
+    const { posts } = await getPosts(ctx, { mode });
+    assert.deepEqual(posts.map(post => post.id), [...ctx.visibleIds].reverse());
+    for (const post of posts) {
+      assert.deepEqual(post.group, { id: GROUP_ID, name: 'g', icon_data: null, can_moderate: true });
+    }
+    assert.equal(group.mock.callCount(), 1);
+    assert.equal(membership.mock.callCount(), 1);
+    assert.equal(roleById.mock.callCount(), 1);
+    assert.equal(groups.mock.callCount(), 0);
+    assert.equal(states.mock.callCount(), 0);
+  });
+}
+
+test('ロール一覧から取得した一般メンバーにはモデレート権限を付けない', async (t) => {
+  const ctx = await setup({ blockedCount: 0, visibleCount: 1 });
+  t.after(() => ctx.server.close());
+  const { db, viewer } = ctx;
+  const role = await db.createGroupRole({ id: 'member', groupId: GROUP_ID, name: 'member', permissions: ['post'] });
+  await db.updateGroupMembership(GROUP_ID, viewer.id, { roleId: role.id });
+  db.getGroupRoleById = undefined;
+  const roles = t.mock.method(db, 'getGroupRoles');
+  const { posts } = await getPosts(ctx, {});
+  assert.equal(posts[0].group.can_moderate, false);
+  assert.equal(roles.mock.callCount(), 1);
+});
+
+for (const batch of ['成功', '失敗', '未対応']) {
+  test(`別グループの引用は参照先のグループと所属だけを追加取得する（一括取得${batch}）`, async (t) => {
+    const ctx = await setup({ blockedCount: 0, visibleCount: 0 });
+    t.after(() => ctx.server.close());
+    const { db, viewer, other } = ctx;
+    const target = await db.createGroup({ id: 'target', name: 'target', ownerId: viewer.id });
+    await db.createGroupMembership({ groupId: target.id, userId: viewer.id, status: 'active' });
+    const original = await db.createPost({ userId: viewer.id, groupId: target.id, content: 'original' });
+    await db.createPost({ userId: other.id, groupId: GROUP_ID, content: 'quote', repostTo: original.id });
+    const group = t.mock.method(db, 'getGroupById');
+    const membership = t.mock.method(db, 'getGroupMembership');
+    if (batch === '未対応') {
+      db.getGroupsByIds = undefined;
+      db.getGroupMembershipStatesForUser = undefined;
+    } else if (batch === '失敗') {
+      const fail = async () => { throw new Error('batch failed'); };
+      t.mock.method(db, 'getGroupsByIds', fail);
+      t.mock.method(db, 'getGroupMembershipStatesForUser', fail);
+    } else {
+      t.mock.method(db, 'getGroupsByIds', async () => [target]);
+      t.mock.method(db, 'getGroupMembershipStatesForUser');
+    }
+
+    const { posts } = await getPosts(ctx, {});
+    assert.equal(posts[0].group.can_moderate, false);
+    assert.equal(posts[0].reposted_post.group.id, target.id);
+    assert.equal(posts[0].reposted_post.group.can_moderate, true);
+    if (batch !== '未対応') {
+      assert.deepEqual(db.getGroupsByIds.mock.calls.map(call => call.arguments[0]), [[target.id]]);
+      assert.deepEqual(db.getGroupMembershipStatesForUser.mock.calls.map(call => call.arguments[1]), [[target.id]]);
+    }
+    const individualIds = batch === '成功' ? [GROUP_ID] : [GROUP_ID, target.id];
+    assert.deepEqual(group.mock.calls.map(call => call.arguments[0]), individualIds);
+    assert.deepEqual(membership.mock.calls.map(call => call.arguments[0]), individualIds);
+  });
+}

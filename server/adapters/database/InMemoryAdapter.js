@@ -6018,9 +6018,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async recordTenureBadgeNotification(userId, badge) {
-		if (isRewardRevoked(this.users.get(userId), TENURE_REWARD_ID) || (this.rewardTenureNotifications.get(userId) || 0) >= badge.months) return;
+		if (isRewardRevoked(this.users.get(userId), TENURE_REWARD_ID) || (this.rewardTenureNotifications.get(userId) || 0) >= badge.months) return false;
 		this.rewardTenureNotifications.set(userId, badge.months);
 		await this.createNotification(rewardBadgeNotification(userId, badge));
+		return true;
 	}
 
 		async createNotification(notificationData) {

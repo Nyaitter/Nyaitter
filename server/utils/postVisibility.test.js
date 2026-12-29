@@ -9,6 +9,7 @@ const {
   createPostVisibilityContext,
   extendPostVisibilityContext,
   canViewPostWithContext,
+  filterDiscoverablePosts,
 } = require('./postVisibility');
 
 const VIEWER = { id: 999, block: [555], settings: {} };
@@ -128,4 +129,72 @@ test('返信先の著者はコンテキスト作成・拡張の1回の取得に�
   assert.equal(authorCalls, 2);
   assert.equal(extended.authorsById.has(200), true);
   assert.equal(canViewPostWithContext(reply[0], extended), true);
+});
+
+test('リポスト・引用の元著者と関係は除外判定の後も拡張時に再利用する', async (t) => {
+  const db = fakeDb();
+  const originals = [{ id: 10, userId: 200 }, { id: 11, userId: 201 }, { id: 12, userId: 202 }];
+  const posts = originals.map((original, i) => ({ ...post(i + 1, 100), repostTo: original.id }));
+  const context = await createPostVisibilityContext(db, posts, VIEWER.id);
+  context.followingIds.add(100);
+  db.getPostsByIds = async () => originals;
+  db.getPostAuthorsByIds = t.mock.fn(async (ids) => ids.map((id) => ({ id, shadow: id === 200 })));
+  db.getViewerRelationshipSnapshot = t.mock.fn(async () => ({
+    followingIds: [200], followerIds: [200], mutedIds: [201],
+  }));
+
+  const visible = await filterDiscoverablePosts(db, posts, VIEWER.id, context);
+  assert.deepEqual(visible, [posts[0], posts[2]]);
+  assert.deepEqual(context.relationshipAuthorIds, new Set([100, 200, 201, 202]));
+  assert.deepEqual(context.followingIds, new Set([100, 200]));
+  assert.deepEqual(context.followerIds, new Set([200]));
+  assert.deepEqual(context.viewerMutedIds, new Set([201]));
+  assert.deepEqual([...context.authorsById.keys()], [100, 200, 201, 202]);
+  await extendPostVisibilityContext(db, context, [...posts, ...originals], VIEWER.id);
+  assert.deepEqual(db.getViewerRelationshipSnapshot.mock.calls.map((call) => call.arguments[1]), [[200, 201, 202]]);
+  assert.deepEqual(db.getPostAuthorsByIds.mock.calls.map((call) => call.arguments[0]), [[200, 201, 202]]);
+});
+
+test('手組みのコンテキストでも既知の関係を保ち、未確認の元著者だけを調べる', async (t) => {
+  const db = fakeDb();
+  const context = { viewerId: VIEWER.id, relationshipAuthorIds: [101], followingIds: [101], viewerMutedIds: [101] };
+  db.getPostsByIds = async () => [post(10, 101), post(11, 102)];
+  db.getViewerRelationshipSnapshot = t.mock.fn(async () => ({ followingIds: [102] }));
+  const posts = [{ ...post(1, 100), repostTo: 10 }, { ...post(2, 100), repostTo: 11 }];
+  assert.deepEqual(await filterDiscoverablePosts(db, posts, VIEWER.id, context), [posts[1]]);
+  assert.deepEqual(db.getViewerRelationshipSnapshot.mock.calls.map((call) => call.arguments[1]), [[102]]);
+  assert.deepEqual(context.relationshipAuthorIds, new Set([101, 102]));
+  assert.deepEqual(context.followingIds, new Set([101, 102]));
+  assert.deepEqual(context.followerIds, new Set());
+  assert.deepEqual(context.viewerMutedIds, new Set([101]));
+  assert.equal(context.authorsById.get(102), AUTHORS.get(102));
+});
+
+test('元著者の関係を取得できなければリポストを通し、関係を確認済みにしない', async () => {
+  const db = fakeDb();
+  const posts = [{ ...post(1, 100), repostTo: 10 }];
+  const context = await createPostVisibilityContext(db, posts, VIEWER.id);
+  db.getPostsByIds = async () => [{ ...post(10, 101), author: { id: 101, shadow: true } }];
+  delete db.getFollowRelationshipSnapshot;
+  db.getFollowIds = async () => { throw new Error('lookup failed'); };
+
+  assert.deepEqual(await filterDiscoverablePosts(db, posts, VIEWER.id, context), posts);
+  assert.deepEqual(context.relationshipAuthorIds, new Set([100]));
+  assert.equal(context.authorsById.has(101), false);
+});
+
+test('ミュート取得に一時失敗した元著者は確認済みにしない', async () => {
+  const db = fakeDb();
+  db.getViewerRelationshipSnapshot = async () => { throw new Error('batch failed'); };
+  db.findMutedTargetIds = async (viewerId, ids) => {
+    if (ids.includes(200)) throw new Error('mute failed');
+    return [];
+  };
+  const original = { ...post(10, 200), author: { id: 200, block: [], settings: {} } };
+  const posts = [{ ...post(1, 100), repostTo: 10 }];
+  const context = await createPostVisibilityContext(db, posts, VIEWER.id);
+  db.getPostsByIds = async () => [original];
+
+  assert.deepEqual(await filterDiscoverablePosts(db, posts, VIEWER.id, context), posts);
+  assert.equal(context.relationshipAuthorIds.has(200), false);
 });

@@ -101,6 +101,39 @@ test('非公開グループへ招待なしでは参加できず、詳細も返�
   assert.notEqual((await db.getGroupMembership(group.id, banned.id))?.status, 'active');
 });
 
+test('投稿一覧は非公開グループの存在を隠し、招待中や未参加の所有者にも参加を求める', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const base = await startApp(t, db);
+  const ownerHeaders = await headers(db, owner.id);
+  const viewerHeaders = await headers(db, viewer.id);
+  const group = await createGroup(base, ownerHeaders, 'private');
+  const open = await createGroup(base, ownerHeaders, 'open');
+  const membership = t.mock.method(db, 'getGroupMembership');
+  const role = t.mock.method(db, 'getGroupRoleById');
+
+  async function check(groupId, auth, status) {
+    membership.mock.resetCalls();
+    const res = await fetch(`${base}/groups/${groupId}/posts?author_id=invalid`, { headers: auth });
+    assert.equal(res.status, status);
+    assert.deepEqual(await res.json(), {
+      error: status === 404 ? 'グループが見つかりません。' : 'このグループに参加している必要があります。',
+    });
+    assert.equal(membership.mock.callCount(), 1);
+  }
+
+  await check(open.id, viewerHeaders, 403);
+  await check(group.id, viewerHeaders, 404);
+  await db.createGroupInvite({ id: 'invite', groupId: group.id, inviterId: owner.id, inviteeId: viewer.id });
+  await check(group.id, viewerHeaders, 403);
+  await db.createGroupMembership({ groupId: group.id, userId: viewer.id, roleId: 'member', status: 'banned' });
+  await check(group.id, viewerHeaders, 404);
+  assert.equal(role.mock.callCount(), 0);
+  await db.updateGroupMembership(group.id, owner.id, { status: 'pending' });
+  await check(group.id, ownerHeaders, 403);
+});
+
 test('公開グループへの参加と招待制グループへの参加申請は従来どおり', async (t) => {
   const db = new InMemoryAdapter();
   const owner = await db.createUser({ name: 'owner' });

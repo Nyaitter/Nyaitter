@@ -224,6 +224,9 @@ function normalizeNotificationRecord(notification) {
     userId: Number.isInteger(Number(userId)) && userId != null ? Number(userId) : null,
     type,
     fromUserId: normalizedFromUserId,
+    fromUser: notification.fromUser,
+    actorUsers: notification.actorUsers,
+    targetPost: notification.targetPost,
     actors,
     actorCount,
     target: normalizeTarget(notification.target, {
@@ -254,10 +257,13 @@ function groupNotifications(notifications, recipientId) {
       : null;
     let group = key ? latestByTarget.get(key) : null;
     if (!group || time > group.time || group.time - time > NOTIFICATION_GROUP_WINDOW_MS) {
-      group = { raw, time, ids: [], actorIds: new Set(), unlistedActors: 0, unreadCount: 0, clicked: true };
+      group = { raw, time, ids: [], actorIds: new Set(), actorUsers: [], unlistedActors: 0, unreadCount: 0, clicked: true };
       groups.push(group);
       if (key) latestByTarget.set(key, group);
+    } else if (notification.fromUser) {
+      group.actorUsers.push(notification.fromUser);
     }
+    group.targetPost ??= notification.targetPost;
     group.ids.push(notification.id);
     for (const actor of actors.length ? actors : (fromUserId == null ? [] : [fromUserId])) {
       group.actorIds.add(actor);
@@ -266,8 +272,10 @@ function groupNotifications(notifications, recipientId) {
     group.unreadCount += Number(!notification.read);
     group.clicked &&= notification.clicked;
   }
-  return groups.map(({ raw, ids, actorIds, unlistedActors, unreadCount, clicked }) => ({
+  return groups.map(({ raw, ids, actorIds, actorUsers, targetPost, unlistedActors, unreadCount, clicked }) => ({
     ...raw,
+    actorUsers,
+    targetPost,
     actors: [...actorIds].slice(0, MAX_NOTIFICATION_ACTORS),
     actorCount: actorIds.size + unlistedActors,
     read: unreadCount === 0,

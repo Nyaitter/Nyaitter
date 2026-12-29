@@ -164,6 +164,10 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 			.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== parsedViewerId))]
 			.slice(0, Math.max(1, Math.min(Number(limit) || 3, 10)));
 	}
+	if (ids.length === 1) {
+		const [id] = ids;
+		return (targets) => Array.isArray(targets) && targets.some((target) => Number(target) === id) ? [id] : [];
+	}
 
 	const [profile, recentPosts, snapshot] = await Promise.all([
 		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids }).catch(() => emptyProfile()),

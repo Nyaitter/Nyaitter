@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const { serializePublicProfile, serializeNotifications, clearUserBriefCache } = require('./serialize');
+const { groupNotifications } = require('./notification');
 const { sdkVersionContext } = require('./sdkVersion');
 const { attachDisplayRanks, publicDisplayRanks } = require('./rankDisplay');
 
@@ -83,6 +84,54 @@ function stripBadgeKeys(value) {
   }
   return value;
 }
+
+test('通知一覧と集約通知は取得済みの送信者・投稿・著者を再取得せず同じ内容を返す', async (t) => {
+  const { db, notifications } = await notificationFixture();
+  const rows = [3, 5].map((fromUserId, i) => ({
+    ...notifications[2], id: 20 - i, userId: 1, fromUserId, read: i === 1,
+  }));
+  rows.push({ id: 1, userId: 1, type: 'admin_notice', message: 'お知らせ' });
+  const post = { ...db.posts.get(900), author: db.users.get(2) };
+  const loaded = rows.map(row => ({
+    ...row, fromUser: db.users.get(row.fromUserId), targetPost: row.target ? post : null,
+  }));
+  for (const version of ['0.2.9', '0.3.0']) {
+    for (const grouped of [false, true]) {
+      const serialize = (list) => withSdkVersion(version, () =>
+        serializeNotifications(db, grouped ? groupNotifications(list, 1) : list));
+      clearUserBriefCache();
+      const expected = await serialize(rows);
+      clearUserBriefCache();
+      const users = t.mock.method(db, 'getPostAuthorsByIds');
+      const posts = t.mock.method(db, 'getPostsByIds');
+      const output = await serialize(loaded);
+      assert.equal(users.mock.callCount(), 0);
+      assert.equal(posts.mock.callCount(), 0);
+      assert.deepEqual(output, expected);
+      assert.deepEqual(output[0].target_post, { id: 900, content: '対象ポスト本文' });
+      if (grouped) assert.deepEqual(output[0].actors.map(user => user.id), [3, 5]);
+      t.mock.restoreAll();
+    }
+  }
+});
+
+test('取得済みの通知と混在する場合は不足する送信者・いいねした人・投稿だけをまとめて取得する', async (t) => {
+  const { db, notifications } = await notificationFixture();
+  const post = { ...db.posts.get(900), author: db.users.get(2) };
+  db.posts.set(901, { ...post, id: 901, content: '別の投稿' });
+  const rows = [...notifications, { id: 4, type: 'post', fromUserId: 10, postId: 901 }];
+  const expected = await serializeNotifications(db, rows);
+  const users = t.mock.method(db, 'getPostAuthorsByIds');
+  const posts = t.mock.method(db, 'getPostsByIds');
+  const output = await serializeNotifications(db, [
+    { ...rows[0], fromUser: db.users.get(3), targetPost: post },
+    { ...rows[1], fromUser: db.users.get(5) },
+    ...rows.slice(2),
+  ]);
+  assert.deepEqual(users.mock.calls.map(call => call.arguments[0]), [[4, 6, 7, 10]]);
+  assert.deepEqual(posts.mock.calls.map(call => call.arguments[0]), [[901]]);
+  assert.deepEqual(output, expected);
+});
 
 test('通知の軽量形はグループバッジだけが省かれ、バッジ取得自体も行われない', async () => {
   const { db, notifications } = await notificationFixture();

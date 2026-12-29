@@ -6,9 +6,16 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { getRecommendedUsers } = require('./UserRecommendationService');
+const { buildMemberRanker, getRecommendedUsers } = require('./UserRecommendationService');
 
 const BASE_TIME = Date.UTC(2026, 0, 1, 0, 0, 0);
+
+test('本人と重複を除いて候補が1人なら、対象に含まれる場合だけ返す', async () => {
+  const rank = await buildMemberRanker({}, 1, [1, '2', 2]);
+  assert.deepEqual(rank([3, '2', 2, 1], 1), [2]);
+  assert.deepEqual(rank([1, 3]), []);
+  assert.deepEqual(rank(null), []);
+});
 
 async function setup() {
   const db = new InMemoryAdapter();

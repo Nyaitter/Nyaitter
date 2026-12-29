@@ -187,7 +187,7 @@ function decodeVisibleCursor(rawCursor) {
 
 // 候補ページを辿り、閲覧者に表示できる投稿だけを数えてページを組み立てる。
 // 並びが latest 以外ではアダプタがカーソルを返さないため、窓の前進は候補の消費件数で管理する。
-async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId, rawCursor, viewerId, publicUrl, visibilityUser, order = 'latest', viewerKey = null }) {
+async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId, rawCursor, viewerId, publicUrl, visibilityUser, order = 'latest', serializeOptions }) {
   const windowSize = Math.min(limit * 4, 100);
   const useOffsetAdvance = order !== 'latest';
   const resumed = decodeVisibleCursor(rawCursor);
@@ -199,12 +199,13 @@ async function getVisibleGroupPostPage(db, fetchPage, { limit, offset, beforeId,
   let hasMore = false;
   let nextCursor = null;
   const visibilityContextOut = { context: null };
+  const options = { ...serializeOptions, visibilityContextOut };
 
   for (let windowIndex = 0; windowIndex < VISIBLE_MAX_WINDOWS; windowIndex += 1) {
     const isLastWindow = windowIndex === VISIBLE_MAX_WINDOWS - 1;
     const candidatePage = await fetchPage({ limit: windowSize, offset: windowOffset, beforeId: windowBeforeId, cursor: windowCursor });
     const candidateIds = candidatePage.ids || [];
-    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser, visibilityContextOut.context, { visibilityContextOut, viewerKey });
+    const serialized = await serializePostsByIds(db, candidateIds, viewerId, publicUrl, visibilityUser, visibilityContextOut.context, options);
     const visibleById = new Map(serialized.map((post) => [Number(post.id), post]));
     const visible = candidateIds.map((id) => visibleById.get(Number(id))).filter(Boolean);
     const remaining = visible.slice(skip);
@@ -311,12 +312,12 @@ async function getGroupOr404(req, res) {
 }
 // 非公開グループは、参加中のメンバー、所有者、招待中の人だけが扱える。
 // 詳細取得と同じ規則を他の経路にも適用し、存在を秘匿する。
-async function assertPrivateGroupVisible(req, group) {
+async function assertPrivateGroupVisible(req, group, membership) {
 	if (group.visibility !== 'private') return true;
 	const viewerId = req.user?.id ?? null;
 	if (viewerId == null) return false;
 	const db = getDb(req);
-	const membership = await db.getGroupMembership(group.id, viewerId);
+	if (membership === undefined) membership = await db.getGroupMembership(group.id, viewerId);
 	if (membership?.status === 'active') return true;
 	if (isOwner(group, viewerId)) return true;
 	if (membership?.status === 'banned') return false;
@@ -1357,8 +1358,10 @@ router.get({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
-    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
-    await requireActiveMembership(getDb(req), group, req.user.id);
+    const db = getDb(req);
+    const membership = (await db.getGroupMembership(group.id, req.user.id)) ?? null;
+    if (!await assertPrivateGroupVisible(req, group, membership)) return res.status(404).json({ error: 'グループが見つかりません。' });
+    const membershipState = await requireActiveMembership(db, group, req.user.id, membership);
     const limit = normalizeLimit(req.query.limit, 30, 100);
     const beforeId = normalizePostId(req.query.before_id);
     const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
@@ -1368,22 +1371,31 @@ router.get({
     const subType = req.query.sub_type === 'replies_only' ? 'replies_only' : 'posts_only';
     const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
     const mode = String(req.query.mode || 'all');
+    const prefetchedGroupMembershipStates = new Map();
+    if ((membership?.roleId ?? membership?.role_id ?? null) == null || membershipState.role != null) {
+      prefetchedGroupMembershipStates.set(group.id, membershipState);
+    }
+    const serializeOptions = {
+      viewerKey: viewerKeyForRequest(req, req.user.id),
+      prefetchedGroups: new Map([[group.id, group]]),
+      prefetchedGroupMembershipStates,
+    };
     let page;
     if (mode === 'recommended') {
-      page = await getRecommendedGroupPostPage(getDb(req), group.id, {
+      page = await getRecommendedGroupPostPage(db, group.id, {
         limit, offset, beforeId, authorId, subType, rawCursor, viewerId: req.user.id, order,
       });
-      const posts = await serializePostsByIds(getDb(req), page.ids || [], req.user.id, getPublicUrl(req), req.user.visibilityUser || null, null, { viewerKey: viewerKeyForRequest(req, req.user.id) });
+      const posts = await serializePostsByIds(db, page.ids || [], req.user.id, getPublicUrl(req), req.user.visibilityUser || null, null, serializeOptions);
       return res.json({ posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
     }
     const fetchPage = mode === 'announcements'
-      ? (windowParams) => getDb(req).getGroupAnnouncementPostIds(group.id, { ...windowParams, viewerId: req.user.id })
-      : (windowParams) => getDb(req).getGroupPostIds(group.id, { ...windowParams, authorId, subType, order, viewerId: req.user.id });
-    page = await getVisibleGroupPostPage(getDb(req), fetchPage, {
+      ? (windowParams) => db.getGroupAnnouncementPostIds(group.id, { ...windowParams, viewerId: req.user.id })
+      : (windowParams) => db.getGroupPostIds(group.id, { ...windowParams, authorId, subType, order, viewerId: req.user.id });
+    page = await getVisibleGroupPostPage(db, fetchPage, {
       limit, offset, beforeId, rawCursor,
       viewerId: req.user.id, publicUrl: getPublicUrl(req), visibilityUser: req.user.visibilityUser || null,
       order: mode === 'announcements' ? 'latest' : order,
-      viewerKey: viewerKeyForRequest(req, req.user.id),
+      serializeOptions,
     });
     res.json({ posts: page.posts, has_next: Boolean(page.has_more), next_cursor: page.next_cursor || null });
   } catch (error) {

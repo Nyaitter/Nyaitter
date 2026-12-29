@@ -103,6 +103,45 @@ test('検索マージは交互配置でもカーソル遍歴で全件に到達�
   assertComplete(seen, ids);
 });
 
+test('全体とグループの検索は順序を保ち、各回の関係・所属・著者・元投稿を再利用する', async (t) => {
+  const ctx = await setup();
+  const { db, author, group } = ctx;
+  t.after(() => ctx.server.close());
+  const first = await db.createUser({ name: 'first' });
+  const second = await db.createUser({ name: 'second' });
+  const original = await db.createPost({ userId: first.id, content: 'original' });
+  const quoted = await db.createPost({ userId: second.id, content: 'quoted' });
+  const repost = await db.createPost({
+    userId: author.id, groupId: group.id, content: '', viewContent: Q,
+    repostTo: original.id, createdAt: new Date(BASE + 1000),
+  });
+  const globalId = await addPost(ctx, { t: 2, groupPost: false });
+  const quote = await db.createPost({
+    userId: author.id, groupId: group.id, content: `${Q} quote`,
+    repostTo: quoted.id, createdAt: new Date(BASE + 3000),
+  });
+
+  const searchGroups = db.searchGroupPostIds.bind(db);
+  t.mock.method(db, 'searchGroupPostIds', (viewerId, query, options) =>
+    searchGroups(viewerId, query, { ...options, limit: 1 }));
+  const relationships = t.mock.method(db, 'getViewerRelationshipSnapshot');
+  const memberships = t.mock.method(db, 'getUserGroupIds');
+  const authors = t.mock.method(db, 'getPostAuthorsByIds');
+  const references = t.mock.method(db, 'getPostReferencesByIds');
+
+  const page = await searchPage(ctx, { limit: '3' });
+  assert.deepEqual(page.posts.map((p) => [p.id, p.reposted_post?.id]), [
+    [quote.id, quoted.id], [globalId, undefined], [repost.id, original.id],
+  ]);
+  assert.equal(page.has_next, false);
+  assert.equal(page.next_cursor, null);
+  assert.equal(references.mock.callCount(), 0);
+  assert.equal(memberships.mock.callCount(), 2);
+  const expected = [[author.id], [author.id], [second.id], [author.id], [first.id]];
+  assert.deepEqual(relationships.mock.calls.map((call) => call.arguments[1]), expected);
+  assert.deepEqual(authors.mock.calls.map((call) => call.arguments[0]), expected);
+});
+
 test('検索マージは片方のソースが先に尽きても残りに到達できる', async (t) => {
   const ctx = await setup();
   t.after(() => ctx.server.close());

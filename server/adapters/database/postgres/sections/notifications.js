@@ -3,6 +3,16 @@
 const { rewardBadgeNotification } = require('../../../../utils/rewardBadgeNotification');
 const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } = require('../../../../utils/notification');
 const { parseJsonSafe, toIsoString } = require('./rowUtils');
+const { postRowColumns, normalizePostRow } = require('./postRows');
+const { normalizeUserRow } = require('./userRows');
+
+const authorColumns = [
+	'id', 'name', 'scid', 'handle', 'handle_id', 'icon_data', 'bio', 'header_image',
+	'verify', 'admin', 'settings', 'reward_badges', 'block', 'created_at', 'shadow',
+];
+const senderColumns = [...authorColumns, 'auth_provider', 'external_id'];
+const senderSelect = senderColumns.map((key) => `u.${key} AS from_user_${key}`).join(', ');
+const authorSelect = authorColumns.map((key) => `a.${key} AS author_${key}`).join(', ');
 
 const methods = {
 	async getRewardBadgeNotificationEpoch() {
@@ -12,17 +22,25 @@ const methods = {
 
 	async recordTenureBadgeNotification(userId, badge) {
 		const event = rewardBadgeNotification(userId, badge);
-		await this.pool.query(
-			`WITH earned AS (
+		const { rows } = await this.pool.query(
+			`WITH recorded AS (
+				SELECT 1 FROM reward_tenure_notification_progress
+				WHERE user_id = $1 AND months >= $2
+			), earned AS (
 				INSERT INTO reward_tenure_notification_progress(user_id, months)
 				SELECT u.id, $2 FROM users u WHERE u.id = $1
-				AND NOT (u.reward_badges @> '[{"revoked_reward":"reward:months_with_nyaitter"}]'::jsonb) FOR UPDATE
+				AND NOT EXISTS (SELECT 1 FROM recorded)
+				AND NOT (u.reward_badges @> '[{"revoked_reward":"reward:months_with_nyaitter"}]'::jsonb)
+				FOR UPDATE
 				ON CONFLICT(user_id) DO UPDATE SET months = EXCLUDED.months
 				WHERE reward_tenure_notification_progress.months < EXCLUDED.months RETURNING user_id
+			), notified AS (
+				INSERT INTO notifications(user_id, type, message, target)
+				SELECT user_id, 'badge_earned', $3, $4::jsonb FROM earned
 			)
-			INSERT INTO notifications(user_id, type, message, target)
-			SELECT user_id, 'badge_earned', $3, $4::jsonb FROM earned`,
+			SELECT EXISTS (SELECT 1 FROM recorded) OR EXISTS (SELECT 1 FROM earned) AS recorded`,
 			[Number(userId), badge.months, event.message, JSON.stringify(event.target)]);
+		return rows[0].recorded;
 	},
 
 	async createNotification(notificationData) {
@@ -219,49 +237,42 @@ const methods = {
 					ORDER BY n.created_at DESC, n.id DESC
 					LIMIT $${values.length - 1} OFFSET $${values.length}
 				 )
-				 SELECT n.*,
-				        u.id AS from_user_id, u.name AS from_user_name, u.scid AS from_user_scid, u.handle AS from_user_handle, u.icon_data AS from_user_icon_data, u.settings AS from_user_settings, u.admin AS from_user_admin, u.verify AS from_user_verify, u.reward_badges AS from_user_reward_badges, u.block AS from_user_block, u.created_at AS from_user_created_at,
-				        p.id AS target_post_id, p.content AS target_post_content, p.view_content AS target_post_view_content, p.created_at AS target_post_created_at
+				 SELECT n.id AS notification_id, n.user_id AS recipient_id, n.type, n.post_id,
+				        n.target, n.actors, n.actor_count, n.message, n.read, n.clicked,
+				        n.created_at AS notification_created_at,
+				        ${senderSelect}, ${postRowColumns('p')}, ${authorSelect}
 				 FROM top_ids t
 				 JOIN notifications n ON n.id = t.id
 				 LEFT JOIN users u ON u.id = n.from_user_id
 				 LEFT JOIN posts p ON p.id = n.post_id
+				 LEFT JOIN users a ON a.id = p.user_id
 				 ORDER BY t.created_at DESC, t.id DESC`,
 				values,
 			);
 			return result.rows;
 		});
+		const postsById = new Map();
+		for (const row of rows) {
+			if (row.id != null) postsById.set(row.id, row);
+		}
+		await this._applyPostBodyArchive([...postsById.values()]);
+		for (const [id, row] of postsById) postsById.set(id, normalizePostRow(row));
+
 		return rows.map((r) => {
-			const fromUser = r.from_user_id != null ? {
-				id: Number(r.from_user_id),
-				name: r.from_user_name,
-				scid: r.from_user_scid,
-				handle: r.from_user_handle,
-				icon_data: r.from_user_icon_data,
-				settings: r.from_user_settings,
-				admin: r.from_user_admin,
-				verify: r.from_user_verify,
-				reward_badges: r.from_user_reward_badges,
-				block: r.from_user_block,
-				created_at: toIsoString(r.from_user_created_at),
-			} : null;
-			const targetPost = r.target_post_id != null ? {
-				id: Number(r.target_post_id),
-				content: r.target_post_content,
-				view_content: r.target_post_view_content,
-				created_at: toIsoString(r.target_post_created_at),
-			} : null;
+			const fromUser = r.from_user_id == null ? null : normalizeUserRow(
+				Object.fromEntries(senderColumns.map((key) => [key, r[`from_user_${key}`]])),
+			);
 			return {
-				id: Number(r.id),
-				userId: Number(r.user_id),
-				user_id: Number(r.user_id),
+				id: Number(r.notification_id),
+				userId: Number(r.recipient_id),
+				user_id: Number(r.recipient_id),
 				type: r.type,
 				fromUserId: r.from_user_id != null ? Number(r.from_user_id) : null,
 				from_user_id: r.from_user_id != null ? Number(r.from_user_id) : null,
 				fromUser,
 				postId: r.post_id != null ? Number(r.post_id) : null,
 				post_id: r.post_id != null ? Number(r.post_id) : null,
-				targetPost,
+				targetPost: postsById.get(r.id) ?? null,
 				target: parseJsonSafe(r.target, null),
 				actors: normalizeNotificationActors(r.actors),
 				actorCount: r.actor_count != null ? Number(r.actor_count) : null,
@@ -269,8 +280,8 @@ const methods = {
 				message: r.message || null,
 				read: Boolean(r.read),
 				clicked: Boolean(r.clicked),
-				createdAt: toIsoString(r.created_at),
-				created_at: toIsoString(r.created_at),
+				createdAt: toIsoString(r.notification_created_at),
+				created_at: toIsoString(r.notification_created_at),
 			};
 		});
 	},

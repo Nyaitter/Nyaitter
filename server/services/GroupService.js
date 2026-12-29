@@ -60,9 +60,9 @@ function hasPermission(group, membership, role, permission) {
   return permissions.includes('admin') || permissions.includes(permission);
 }
 
-async function resolveGroupMembership(db, group, userId) {
+async function resolveGroupMembership(db, group, userId, membership) {
   if (!group || userId == null) return { membership: null, role: null };
-  const membership = await db.getGroupMembership(group.id, userId);
+  if (membership === undefined) membership = await db.getGroupMembership(group.id, userId);
   const roleId = membership?.roleId ?? membership?.role_id ?? null;
   let role = null;
   if (roleId != null) {
@@ -86,8 +86,8 @@ async function requireGroupPermission(db, group, userId, permission) {
   return membershipState;
 }
 
-async function requireActiveMembership(db, group, userId) {
-  const membershipState = await resolveGroupMembership(db, group, userId);
+async function requireActiveMembership(db, group, userId, membership) {
+  const membershipState = await resolveGroupMembership(db, group, userId, membership);
   if (!membershipState.membership || membershipState.membership.status !== 'active') {
     const error = new Error('このグループに参加している必要があります。');
     error.statusCode = 403;
