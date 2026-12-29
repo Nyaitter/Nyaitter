@@ -720,3 +720,18 @@ test('関連ポストは索引による候補上界が多い場合、メトリ�
   assert.ok(state.finalSql.includes('FROM post_impression_metrics OFFSET 0'));
   assert.ok(!state.finalSql.includes('JOIN LATERAL'));
 });
+
+test('疎な関連ポストはタグ・ジャンルの絞り込みをルート投稿全体の索引走査から分離する', async () => {
+  const { adapter, state } = relatedScanAdapter({ roots: [], probeCount: 2025 });
+  assert.deepEqual((await adapter.getRelatedPostIds({ postId: 5000, limit: 30 })).ids, [9]);
+  assert.equal(state.fullQueries, 1);
+  const sql = state.finalSql;
+  assert.match(sql, /FROM \(SELECT p\.\* FROM posts p WHERE/);
+  assert.match(sql, /OFFSET 0\) p JOIN LATERAL/);
+  assert.equal((sql.match(/p\.tags \?\| \$2::text\[\]/g) || []).length, 1);
+  assert.equal((sql.match(/p\.genres @> ANY\(\$5::jsonb\[\]\)/g) || []).length, 1);
+  assert.ok(sql.includes('WHERE p.reply_to IS NULL'));
+  assert.ok(sql.includes('p.id NOT IN (SELECT id FROM ancestor_ids)'));
+  assert.ok(sql.includes('WITH RECURSIVE up(id)'));
+  assert.ok(sql.includes('ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC'));
+});

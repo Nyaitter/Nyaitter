@@ -1661,6 +1661,20 @@ const methods = {
 					FROM post_impression_metrics OFFSET 0) m ON m.post_id=p.id`;
 			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
 				viewerFlags);
+			const candidateMatchSql = `(
+					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
+					OR (
+						COALESCE(array_length($2::text[], 1), 0) = 0
+						AND p.genres @> ANY($5::jsonb[])
+					)
+				)`;
+			// 疎な候補だけはタグ・ジャンル索引から必要な行を先に取得する。
+			// ルート投稿全体の索引を BitmapAnd で走査する必要はない。
+			// OFFSET 0 はこの絞り込みと後続のルート/閲覧条件を分離し、
+			// 元の述語・同じSQLスナップショット内で結果を変えずに先に絞る。
+			const candidateSourceSql = useLookup
+				? `(SELECT p.* FROM posts p WHERE ${candidateMatchSql} OFFSET 0) p`
+				: 'posts p';
 			({ rows } = await this.pool.query(
 			`WITH RECURSIVE ancestor_ids AS (
 				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -1669,17 +1683,11 @@ const methods = {
 			),
 			candidates AS MATERIALIZED (
 				SELECT p.id, p.created_at, p.repost_to, ${scoreSql} AS related_score
-				FROM posts p ${joinSql}
+				FROM ${candidateSourceSql} ${joinSql}
 				WHERE p.reply_to IS NULL
 				  AND p.id <> $1
 				  AND p.id NOT IN (SELECT id FROM ancestor_ids)
-				  AND (
-					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
-					OR (
-						COALESCE(array_length($2::text[], 1), 0) = 0
-						AND p.genres @> ANY($5::jsonb[])
-					)
-				  )
+				  ${useLookup ? '' : `AND ${candidateMatchSql}`}
 				  ${viewerClause ? `AND ${viewerClause}` : ''}
 			)
 			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}

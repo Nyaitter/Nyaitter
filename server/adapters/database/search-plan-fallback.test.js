@@ -1069,3 +1069,68 @@ test('単字の確定プランが時間切れなら全件再走査なしで既�
     assert.ok(!statements.some(entry => /statement_timeout = '30000ms'/.test(entry.sql)));
   }
 });
+
+
+test('初回の単字索引を通常の続きのカーソルでも使い、境界・閲覧条件を維持する', async () => {
+  const firstRows = [
+    {id: 43, created_at: '2026-01-01T00:00:00.000Z'},
+    {id: 42, created_at: '2026-01-01T00:00:00.000Z'},
+  ];
+  const { adapter, statements } = exactJpAdapter({ exactRows: firstRows });
+  const first = await adapter.searchPostIds('冂', 1, 0, null, 1);
+  assert.ok(first.next_cursor);
+  await adapter.searchPostIds('冂', 1, 0, null, 1, { cursor: first.next_cursor });
+  const exact = statements.filter(entry => entry.sql.startsWith('WITH jp_matches'));
+  assert.equal(exact.length, 2);
+  const continuation = exact[1];
+  assert.equal(continuation.values[0], '冂'.codePointAt(0) - 12288);
+  assert.equal(continuation.values[1], '冂');
+  assert.equal(new Date(continuation.values[2]).toISOString(), firstRows[0].created_at);
+  assert.equal(continuation.values[3], firstRows[0].id);
+  assert.equal(continuation.values[4], 2);
+  assert.match(continuation.sql, /\(created_at, id\) < \(\$3, \$4\)/);
+  assert.match(continuation.sql, /position\(lower\(\$2\) in view_content_lower\)/);
+  assert.match(continuation.sql, /posts\.id = jp_matches\.post_id/);
+  assert.match(continuation.sql, /ORDER BY matched\.created_at DESC, matched\.id DESC LIMIT \$5/);
+  assert.ok(continuation.sql.includes('user_mutes'));
+  assert.ok(continuation.sql.includes('follows'));
+  assert.ok(continuation.sql.includes('scheduled_at'));
+  assert.equal(statements.filter(e => e.sql.startsWith('EXPLAIN')).length, 1, 'the same token selectivity probe is reused');
+  assert.ok(!statements.some(e => e.sql.startsWith('SELECT') && e.sql.includes('position(lower(')));
+});
+
+test('単字カーソルの初回アクセスも希少/密な形を適切に選び、時間切れを再走査しない', async () => {
+  const cursor = { cursorCreatedAt: '2026-01-01T00:00:00.000Z', cursorId: 42 };
+  for (const [opts, exact] of [[{}, true], [{estimatedRows: 90000}, false]]) {
+    const { adapter, statements } = exactJpAdapter(opts);
+    await adapter.searchPostIds('冂', 30, 0, null, 1, cursor);
+    assert.equal(statements.filter(e => e.sql.startsWith('WITH jp_matches')).length, exact ? 1 : 0);
+    assert.equal(statements.filter(e => e.sql.startsWith('SELECT') && e.sql.includes('position(lower(')).length, exact ? 0 : 1);
+  }
+  for (const opts of [{failExact: true}, {estimatedRows: 90000, failOrdered: true}]) {
+    const { adapter, statements } = exactJpAdapter(opts);
+    await assert.rejects(adapter.searchPostIds('冂', 30, 0, null, 1, cursor), error => error.statusCode === 503);
+    assert.equal(statements.filter(e => e.sql.startsWith('WITH jp_matches') || (e.sql.startsWith('SELECT') && e.sql.includes('position(lower('))).length, 1);
+    assert.ok(!statements.some(e => /statement_timeout = '30000ms'/.test(e.sql)));
+  }
+});
+
+test('単字の拡張は通常カーソルのみで従来のoffset・ID・対象外の候補計画を変えない', async () => {
+  const adapter = new PostgresAdapter({});
+  adapter._getTagRelations = async () => null;
+  const plans = [];
+  adapter._runSimpleSearchQuery = async (_sql, _values, _orderedSql, _orderedValues, candidate) => {
+    plans.push(candidate); return [];
+  };
+  for (const [query, extra] of [
+    ['冂', {normalizedOffset: 100}],
+    ['冂', {normalizedBeforeId: 42}],
+    ['二字', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}}],
+    ['%_', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}}],
+    ['猫', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}, cursorTier:0}],
+  ]) {
+    plans.length = 0;
+    await adapter._searchSimplePostIdsUncached(query, {normalizedLimit:30, normalizedOffset:0, normalizedBeforeId:null, decodedCursor:null, cursorTier:null, viewerId:1, ...extra});
+    assert.ok(plans.every(p => !p?.sparseProbe?.exactSearch), query);
+  }
+});

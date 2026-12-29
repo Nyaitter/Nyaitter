@@ -1122,7 +1122,10 @@ const methods = {
 					values: candidateValues,
 				};
 				const jpToken = jpSingleSearchToken(q);
-				if (candidate.sparseProbe && jpToken != null && queryIdx === 2) {
+				// 通常の単字カーソル検索も初回と同じ候補索引を使う。
+				// 候補条件には既に (created_at,id) の厳密な継続境界があり、
+				// 索引候補の全件は同じ文でそこまで絞ってから並べる。
+				if (jpToken != null && queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
 					const lookup = 'SELECT post_id FROM post_search_jp_chars WHERE chars @> ARRAY[$1::smallint]';
 					const exactClauses = [...candidateClauses];
 					exactClauses[1] = 'posts.id = jp_matches.post_id';
