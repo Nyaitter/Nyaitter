@@ -1,4 +1,6 @@
 'use strict';
+const { isUserId, assertOrdinaryUserId } = require('../../../../utils/userIds');
+
 
 const crypto = require('crypto');
 const { trackRemoval } = require('../AttachmentCleanup');
@@ -11,7 +13,7 @@ const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { normalizeNotificationActors } = require('../../../../utils/notification');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
-const { parseUserSearchQuery, buildUserSearchSql } = require('../../../../utils/userGroupSearchQuery');
+const { parseUserSearchQuery, allowsSystemUserSearch, buildUserSearchSql } = require('../../../../utils/userGroupSearchQuery');
 const { parseJsonSafe, toIsoString } = require('./rowUtils');
 const { normalizeUserRow } = require('./userRows');
 
@@ -169,7 +171,7 @@ const methods = {
 	async getUserById(id, { fresh = false } = {}) {
 		if (id == null) return null;
 		const userId = Number(id);
-		if (!Number.isSafeInteger(userId) || userId <= 0) return null;
+		if (!isUserId(userId)) return null;
 
 		const cache = this._getUserCache();
 		const cached = fresh ? null : cache?.get(userId);
@@ -190,7 +192,7 @@ const methods = {
 
 	async getUsersByIds(userIds) {
 		const ids = [...new Set((userIds || []).map(Number)
-			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+			.filter((id) => isUserId(id)))];
 		if (ids.length === 0) return [];
 
 		const cache = this._getUserCache();
@@ -318,7 +320,7 @@ const methods = {
 
 	async getPostAuthorsByIds(userIds) {
 		const ids = [...new Set((userIds || []).map(Number)
-			.filter((id) => Number.isSafeInteger(id) && id > 0))];
+			.filter((id) => isUserId(id)))];
 		if (ids.length === 0) return [];
 
 		// 著者表示に要る列だけを読む。完全レコード用キャッシュには
@@ -401,9 +403,10 @@ const methods = {
 
 	async _insertUser(userData, client, inTransaction = false) {
 		const provider = userData.auth_provider || 'local';
+		if (provider === 'system') throw new Error('System accounts are reserved');
 		const now = new Date().toISOString();
 
-		const countResult = await client.query('SELECT COUNT(*)::bigint AS count FROM users');
+		const countResult = await client.query('SELECT COUNT(*)::bigint AS count FROM users WHERE id > 0');
 		const count = Number(countResult.rows[0].count);
 		const digits = Math.max(4, String(Math.max(count, 1)).length);
 
@@ -475,6 +478,7 @@ const methods = {
 				sql += ` OR CAST(id AS TEXT) LIKE $${values.length}`;
 			}
 			sql += `)`;
+			if (!allowsSystemUserSearch(parsed)) sql += ' AND id > 0';
 			if (excludeSearchExcluded) sql += ` AND (shadow IS NULL OR shadow = false) AND (COALESCE("freeze", '') = '')`;
 
 			if (targetId != null) {
@@ -498,6 +502,7 @@ const methods = {
 		} else {
 			values = [];
 			const clauses = buildUserSearchSql(parsed, { dialect: 'postgres', values });
+			if (!allowsSystemUserSearch(parsed)) clauses.push('id > 0');
 			if (excludeSearchExcluded) {
 				clauses.push('(shadow IS NULL OR shadow = false)');
 				clauses.push(`(COALESCE("freeze", '') = '')`);
@@ -767,6 +772,7 @@ const methods = {
 	},
 
 	async beginAccountOperation(userId, operation) {
+		assertOrdinaryUserId(userId);
 		if (!['deleting'].includes(operation)) throw new Error('Invalid account operation');
 		const { rows } = await this.pool.query(
 			`UPDATE users
@@ -820,7 +826,7 @@ const methods = {
 					 UNION ALL SELECT MAX(created_at) FROM sessions WHERE user_id = u.id
 				 ) s
 			 ) write_activity ON true
-			 WHERE NOT COALESCE(u.admin, false)
+			 WHERE u.id > 0 AND NOT COALESCE(u.admin, false)
 				 AND COALESCE(u."freeze", '') = ''
 				 AND u.account_operation IS NULL
 				 AND u.auth_provider <> 'nyaitter'
@@ -850,6 +856,7 @@ const methods = {
 	},
 
 	async deleteAccount(userId) {
+		assertOrdinaryUserId(userId);
 		this._invalidateUserCache(userId);
 		this._invalidateImposterCache();
 		return this._withTransaction(async (client) => {

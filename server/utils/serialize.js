@@ -1,3 +1,4 @@
+const { isUserId } = require('./userIds');
 const { articlePreview } = require('./postOptions');
 const {
 	formatNyaitterId,
@@ -1017,13 +1018,13 @@ async function serializePostsBatch(
 	for (const post of allPosts) {
 		const authorObj = post?.author || post?.user;
 		const authorId = Number(authorObj?.id ?? post?.userId ?? post?.user_id ?? post?.userid);
-		if (authorObj && Number.isInteger(authorId) && authorId > 0 && !knownAuthorsById.has(authorId)) {
+		if (authorObj && isUserId(authorId) && !knownAuthorsById.has(authorId)) {
 			knownAuthorsById.set(authorId, authorObj);
 		}
 	}
 	const missingAuthorIds = [...new Set(allPosts
 		.map((post) => Number(post?.userId ?? post?.user_id ?? post?.userid ?? post?.author?.id ?? post?.user?.id))
-		.filter((authorId) => Number.isInteger(authorId) && authorId > 0 && !knownAuthorsById.has(authorId)))];
+		.filter((authorId) => isUserId(authorId) && !knownAuthorsById.has(authorId)))];
 	const briefUsersById = new Map();
 	const visitingPostIds = new Set();
 	const rootPostsById = new Map();

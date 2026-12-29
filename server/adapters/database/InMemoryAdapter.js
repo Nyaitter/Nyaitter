@@ -1,3 +1,4 @@
+const { SYSTEM_USERS, isUserId, isOrdinaryUserId, assertOrdinaryUserId, shouldImportUserRow } = require('../../utils/userIds');
 const { readPostOptions, visibilityDependencies, hasRestrictedVisibility } = require('../../utils/postOptions');
 const { classifySearchWindow, reactionTable } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
@@ -32,7 +33,7 @@ const RoaringBitmap = require('../../utils/roaringBitmap');
 const RECENT_VIEWS_MAX = 1000;
 const { isFuzzyMatch, calculateStringSimilarity } = require('../../utils/fuzzySearch');
 const { encodePostCursor, decodePostCursor } = require('../../utils/postCursor');
-const { parseUserSearchQuery, resolveGroupSearchQuery, matchesUserSearch, matchesGroupSearch } = require('../../utils/userGroupSearchQuery');
+const { parseUserSearchQuery, allowsSystemUserSearch, resolveGroupSearchQuery, matchesUserSearch, matchesGroupSearch } = require('../../utils/userGroupSearchQuery');
 
 function filterHubRecords(records, { ownerId = null, likedById = null, query = null } = {}) {
 	const needle = query ? String(query).toLowerCase() : null;
@@ -324,7 +325,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.retiredUserIds = new Set();
 		this.postAgeEstimates = new Map(); // postId -> { post_id, user_id, band, created_at }
 		this.scidToId = new Map(); // scid -> id
-		this.handleToId = new Map(); // lower(handle_id) -> id
+		this.handleToId = new Map();
+		for (const system of Object.values(SYSTEM_USERS)) {
+			this.users.set(system.id, { ...system, settings: {}, block: [], reward_badges: [], created_at: new Date() });
+			this.handleToId.set(system.handle_id.toLowerCase(), system.id);
+		} // lower(handle_id) -> id
 					this.sessions = new Map(); // token -> { userId, expiresAt, ... }
 			this.trustedLoginIps = new Map(); // `${userId}:${ipHash}` -> trust record
 			this.loginApprovals = new Map(); // approvalId -> pending login approval
@@ -624,6 +629,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			: data.tables.mod_logs.map(require('./modLogs').mapRow);
 
 		for (const row of data.tables.users) {
+			if (!shouldImportUserRow(row)) continue;
 			const user = {
 				...row,
 				me: row.bio,
@@ -1503,7 +1509,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async getUserById(id) {
-		return this._normalizeUserBlockList(this.users.get(id));
+		return isUserId(id) ? this._normalizeUserBlockList(this.users.get(Number(id))) : null;
 	}
 
 	async getUserByExternalId(authProvider, externalId) {
@@ -1828,6 +1834,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createUser(userData) {
+		if (userData.auth_provider === "system") throw new Error("System accounts are reserved");
 		this.attachmentCleanup.check(userData);
 		const id = this._allocateUserId();
 		const handle = formatNyaitterId(id);
@@ -1873,16 +1880,16 @@ class InMemoryAdapter extends DatabaseAdapter {
 		while (this.users.size >= 10 ** digits) digits += 1;
 		const upperBound = 10 ** digits;
 		for (let attempt = 0; attempt < 100; attempt += 1) {
-			const id = crypto.randomInt(0, upperBound);
+			const id = crypto.randomInt(1, upperBound);
 			if (!this.users.has(id) && !this.retiredUserIds.has(id)) return id;
 		}
-		for (let id = 0; id < upperBound; id += 1) {
+		for (let id = 1; id < upperBound; id += 1) {
 			if (!this.users.has(id) && !this.retiredUserIds.has(id)) return id;
 		}
 		digits += 1;
-		let fallbackId = crypto.randomInt(0, 10 ** digits);
+		let fallbackId = crypto.randomInt(1, 10 ** digits);
 		while (this.users.has(fallbackId) || this.retiredUserIds.has(fallbackId)) {
-			fallbackId = crypto.randomInt(0, 10 ** digits);
+			fallbackId = crypto.randomInt(1, 10 ** digits);
 		}
 		return fallbackId;
 	}
@@ -1938,6 +1945,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const filtered = [];
 		for (const user of results) {
+			if (!isOrdinaryUserId(user.id) && !allowsSystemUserSearch(parsed)) continue;
 			if (targetId != null) {
 				if (parsed.advanced && (parsed.sort === 'newest' || parsed.sort === 'oldest')) {
 					const userTime = new Date(user.created_at ?? user.createdAt ?? 0).getTime() || 0;
@@ -2050,7 +2058,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const excludedId = excludedUserId != null ? Number(excludedUserId) : null;
 		return Array.from(this.users.values())
-			.filter((user) => user && !user.shadow && !user.freeze && user.auth_provider !== 'imposter'
+			.filter((user) => user && isOrdinaryUserId(user.id) && !user.shadow && !user.freeze && user.auth_provider !== 'imposter'
 				&& (excludedId == null || Number(user.id) !== excludedId))
 			.sort((a, b) => new Date(b.created_at || b.createdAt || 0) - new Date(a.created_at || a.createdAt || 0)
 				|| Number(a.id) - Number(b.id))
@@ -2093,6 +2101,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async createSession(userId, meta = {}) {
+		assertOrdinaryUserId(userId);
 		const token = typeof meta.token === 'string' && meta.token
 			? meta.token
 			: crypto.randomBytes(config.auth.sessionTokenBytes).toString('hex');
@@ -6764,7 +6773,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 		const rows = [];
 		for (const user of this.users.values()) {
-			if (user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
+			if (!isOrdinaryUserId(user.id) || user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			let value = 0;
 			if (type === 'followers') value = (this.followerIdsByUser.get(uid) || new Set()).size;
@@ -6809,12 +6818,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		else myValue = reactionMap.get(targetId) || 0;
 
 		const target = this.users.get(targetId);
-		if (target.shadow || target.freeze || target.auth_provider === 'imposter') {
+		if (!isOrdinaryUserId(target.id) || target.shadow || target.freeze || target.auth_provider === 'imposter') {
 			return { rank: null, [metricField]: myValue };
 		}
 		let higherCount = 0;
 		for (const user of this.users.values()) {
-			if (user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
+			if (!isOrdinaryUserId(user.id) || user.shadow || user.freeze || user.auth_provider === 'imposter') continue;
 			const uid = Number(user.id);
 			if (uid === targetId) continue;
 			let userValue = 0;
@@ -7681,6 +7690,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async beginAccountOperation(userId, operation) {
+		assertOrdinaryUserId(userId);
 		if (!['deleting'].includes(operation)) throw new Error('Invalid account operation');
 		const user = this.users.get(Number(userId));
 		if (!user || user.auth_provider === 'nyaitter' || user.account_operation) return null;
@@ -7765,7 +7775,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		const candidates = [];
 		for (const user of this.users.values()) {
-			if (user.admin || (user.freeze ?? '') !== '' || user.account_operation
+			if (!isOrdinaryUserId(user.id) || user.admin || (user.freeze ?? '') !== '' || user.account_operation
 				|| user.auth_provider === 'nyaitter') continue;
 			const lastActivity = timeOf(user.last_active_at)
 				?? lastWriteByUser.get(Number(user.id)) ?? null;
@@ -8010,6 +8020,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	async deleteAccount(userId) {
+		assertOrdinaryUserId(userId);
 		const normalizedUserId = Number(userId);
 		const user = this.users.get(normalizedUserId);
 		if (!user || user.account_operation !== 'deleting') return false;

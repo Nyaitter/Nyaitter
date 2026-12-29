@@ -1,3 +1,4 @@
+const { isOrdinaryUserId, assertOrdinaryUserId } = require('../../utils/userIds');
 const crypto = require('crypto');
 const config = require('../../config');
 
@@ -18,6 +19,7 @@ class SessionManager {
   }
 
   async createSession(userId, meta = {}) {
+    assertOrdinaryUserId(userId);
     if (!this.db || !this.db.createSession) {
       throw new Error('DatabaseAdapterがセッション機能に対応していません');
     }
@@ -41,7 +43,7 @@ class SessionManager {
     if (!this.db || !this.db.getSessionByToken || !token) return null;
 
     const session = await this.db.getSessionByToken(hashSessionToken(token));
-    if (!session) return null;
+    if (!session || !isOrdinaryUserId(session.userId)) return null;
 
     return {
       userId: session.userId,

@@ -1,3 +1,4 @@
+const { isUserId, parseUserId } = require('../utils/userIds');
 const express = require('express');
 const { optionalAuth, requireAuth, requireAuthAllowFrozen } = require('../middleware/auth');
 const { requireSignedInForBrowsing } = require('../middleware/guestBrowsing');
@@ -521,7 +522,7 @@ function redirectToDefaultIcon(req, res) {
 async function handleUserIcon(req, res) {
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
-	if (!Number.isInteger(userId) || userId <= 0) {
+	if (!isUserId(userId)) {
 		return redirectToDefaultIcon(req, res);
 	}
 
@@ -767,11 +768,11 @@ router.get({
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const rawParam = String(req.params.userId || '').trim();
-	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+	let userId = parseUserId(rawParam);
 	let userByHandle = null;
 
 	if (userId === null) {
-		if (!rawParam) {
+		if (!rawParam || /^-?\d+$/.test(rawParam)) {
 			return res.status(400).json({ error: 'Invalid user id' });
 		}
 		// ハンドルで引いた行はそのままプロフィールの対象行なので、IDで引き直さない。
@@ -868,11 +869,11 @@ router.get({
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
 	const rawParam = String(req.params.userId || '').trim();
-	let userId = /^\d+$/.test(rawParam) ? parseInt(rawParam, 10) : null;
+	let userId = parseUserId(rawParam);
 	let userExists = false;
 
 	if (userId === null) {
-		if (!rawParam) {
+		if (!rawParam || /^-?\d+$/.test(rawParam)) {
 			return res.status(400).json({ error: 'Invalid user id' });
 		}
 		// ハンドルで引けた時点で存在は確定するので、IDで引き直さない。
@@ -975,7 +976,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 
-	if (!Number.isInteger(userId) || userId < 0) {
+	if (!isUserId(userId)) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
 
@@ -1076,7 +1077,7 @@ router.get({
 		return res.status(400).json({ error: 'Invalid type parameter' });
 	}
 
-	if (!Number.isInteger(userId) || userId < 0) {
+	if (!isUserId(userId)) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
 
@@ -1222,7 +1223,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 
-	if (!Number.isInteger(userId) || userId < 0) {
+	if (!isUserId(userId)) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
 
@@ -1521,7 +1522,7 @@ router.get({
 	const section = req.params.section;
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
-	if (!Number.isInteger(userId) || userId < 0) return res.status(400).json({ error: 'Invalid user id' });
+	if (!isUserId(userId)) return res.status(400).json({ error: 'Invalid user id' });
 
 	try {
 		const user = await db.getUserById(userId);
@@ -1664,7 +1665,7 @@ for (const [section, method, label] of [
 				}
 			}
 			const userId = await resolveUserIdValue(db, req.params.userId);
-			if (!Number.isInteger(userId) || userId < 0) return res.status(400).json({ error: 'Invalid user id' });
+			if (!isUserId(userId)) return res.status(400).json({ error: 'Invalid user id' });
 			const target = await db.getUserById(userId);
 			if (!target) return res.status(404).json({ error: 'User not found' });
 			const viewerId = req.user?.id ?? null;
@@ -1714,7 +1715,7 @@ router.get({
 	const offset = !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
 	const mode = req.query.mode || 'all';
 
-	if (!Number.isInteger(userId) || userId < 0) {
+	if (!isUserId(userId)) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
 
@@ -1842,7 +1843,7 @@ router.get({
 	const db = getDbAdapter(req);
 	const userId = await resolveUserIdValue(db, req.params.userId);
 
-	if (!Number.isInteger(userId) || userId < 0) {
+	if (!isUserId(userId)) {
 		return res.status(400).json({ error: 'Invalid user id' });
 	}
 

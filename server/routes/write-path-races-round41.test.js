@@ -80,7 +80,8 @@ test('認証プロバイダーの初回ログインを同時に投げてもア�
     provider.resolveUser(db, authResult, context),
   ]);
   assert.equal(new Set(resolved.map((u) => u.id)).size, 1);
-  assert.equal(db.users.size, 1);
+  assert.equal([...db.users.keys()].filter(id => id > 0).length, 1);
+  assert.equal((await db.getUserById(-1)).auth_provider, "system");
 });
 
 test('Nyaitter認証の初回ログインを同時に投げてもアカウントは1つだけできる', async () => {
@@ -105,7 +106,8 @@ test('Nyaitter認証の初回ログインを同時に投げてもアカウント
     provider.resolveUser(db, authResult, context),
   ]);
   assert.equal(new Set(resolved.map((u) => u.id)).size, 1);
-  assert.equal(db.users.size, 1);
+  assert.equal([...db.users.keys()].filter(id => id > 0).length, 1);
+  assert.equal((await db.getUserById(-1)).auth_provider, "system");
 });
 
 test('グループへの同時参加でも参加者数の上限を超えない', async (t) => {

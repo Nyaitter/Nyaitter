@@ -1,3 +1,5 @@
+import userIdNamespace from '../../../server/utils/userIds.js';
+const { isUserId, isSystemUserId, shouldImportUserRow } = userIdNamespace;
 import collectionQueries from '../../../server/adapters/database/collectionQueries.js';
 import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.js';
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
@@ -21,7 +23,7 @@ import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
 const { buildPostSearchSql, matchesPostSearch } = postSearchQuery;
-const { parseUserSearchQuery, resolveGroupSearchQuery, buildUserSearchSql, buildGroupSearchSql, groupSortOrder } = userGroupSearchQuery;
+const { parseUserSearchQuery, allowsSystemUserSearch, resolveGroupSearchQuery, buildUserSearchSql, buildGroupSearchSql, groupSortOrder } = userGroupSearchQuery;
 const {
 	TABLE_SPECS,
 	INSERT_ORDER,
@@ -61,7 +63,8 @@ function internalError(error) {
 
 function formatNyaitterId(id) {
 	const num = Number(id);
-	if (!Number.isSafeInteger(num) || num < 0) return '#0000';
+	if (!isUserId(num)) return '#?';
+	if (isSystemUserId(num)) return `#${num}`;
 	return `#${String(num).padStart(4, '0')}`;
 }
 
@@ -1020,7 +1023,7 @@ async function importMigrationSnapshot(db, snapshot) {
 	// SQLite は文ごとに外部キーを即時検査するため、親（参照される側）から消す。
 	const { parentFirst } = orderDeletions(deleteTargets, foreignKeys);
 	for (const table of parentFirst) {
-		addStatement(`DELETE FROM ${table}`);
+		addStatement(`DELETE FROM ${table}${table === "users" ? " WHERE id > 0" : ""}`);
 	}
 	for (const table of MIGRATION_INSERT_ORDER) {
 		if (!included.has(table)) continue;
@@ -1028,6 +1031,7 @@ async function importMigrationSnapshot(db, snapshot) {
 		if (!columns.length) continue;
 		const rows = Array.isArray(snapshot.tables[table]) ? snapshot.tables[table] : [];
 		for (const originalRow of rows) {
+			if (table === "users" && !shouldImportUserRow(originalRow)) continue;
 			const row = table === 'posts'
 				? { ...originalRow, reply_to: null, repost_to: null }
 				: originalRow;
@@ -2630,12 +2634,12 @@ export default {
 				if (row) return json(normalizeUserRow(row));
 
 				const handle = formatNyaitterId(externalId);
-				const countRow = await db.prepare('SELECT COUNT(*) as count FROM users').first();
+				const countRow = await db.prepare('SELECT COUNT(*) as count FROM users WHERE id > 0').first();
 				const count = Number(countRow?.count || 0);
 				const digits = Math.max(4, String(Math.max(count, 1)).length);
 				let id = null;
 				for (let attempt = 0; attempt < 20 && id === null; attempt += 1) {
-					const candidate = Math.floor(Math.random() * (10 ** digits));
+					const candidate = 1 + Math.floor(Math.random() * (10 ** digits - 1));
 					const collision = await db.prepare('SELECT 1 FROM users WHERE id = ? LIMIT 1').bind(candidate).first();
 					if (collision) continue;
 					const retired = await db.prepare('SELECT 1 FROM retired_user_ids WHERE id = ? LIMIT 1').bind(candidate).first();
@@ -2663,12 +2667,13 @@ export default {
 			if (method === 'POST' && pathname === '/users') {
 				const userData = await request.json();
 				const provider = userData.auth_provider || 'local';
+				if (provider === 'system') return badRequest('System accounts are reserved');
 
 				for (let attempt = 0; attempt < 20; attempt += 1) {
-					const countRow = await db.prepare('SELECT COUNT(*) as count FROM users').first();
+					const countRow = await db.prepare('SELECT COUNT(*) as count FROM users WHERE id > 0').first();
 					const count = Number(countRow?.count || 0);
 					const digits = Math.max(4, String(Math.max(count, 1)).length);
-						const id = Math.floor(Math.random() * (10 ** digits));
+						const id = 1 + Math.floor(Math.random() * (10 ** digits - 1));
 						const retired = await db.prepare('SELECT 1 FROM retired_user_ids WHERE id = ? LIMIT 1').bind(id).first();
 						if (retired) continue;
 						const handle = formatNyaitterId(selectNyaitterId(id, provider, userData.external_id));
@@ -2709,12 +2714,13 @@ export default {
 					const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 					const withNextCursor = url.searchParams.get('withNextCursor') === 'true';
 					const excludeSearchExcluded = url.searchParams.get('excludeSearchExcluded') === 'true';
-					const searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = \'\')' : '';
+					let searchExcludedCondition = excludeSearchExcluded ? ' AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = \'\')' : '';
 					const displayHandle = `CASE WHEN auth_provider = 'nyaitter' AND instr(external_id, ':') > 0
 						AND COALESCE(handle, '') IN ('', '#0000') THEN printf('#%04d', id)
 						ELSE COALESCE(handle, '') END`;
 					const columns = 'id, name, scid, handle, handle_id, nyaitter_address, auth_provider, provider_domain, external_id, icon_data, bio, header_image, created_at, verify, admin, admin_request_excluded, settings, reward_badges, shadow, block, account_operation, external_profile, uuid, freeze, age_estimate, age_source, age_estimated_at, age_samples';
 					const parsed = parseUserSearchQuery(q);
+					if (!allowsSystemUserSearch(parsed)) searchExcludedCondition += ' AND id > 0';
 					let rows;
 					if (!parsed.advanced) {
 						const queryPattern = `%${q.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
@@ -2751,6 +2757,7 @@ export default {
 					} else {
 						const values = [];
 						const clauses = buildUserSearchSql(parsed, { dialect: 'sqlite', values, handleExpression: displayHandle });
+						if (!allowsSystemUserSearch(parsed)) clauses.push('id > 0');
 						if (excludeSearchExcluded) clauses.push('(shadow IS NULL OR shadow = 0)', "(freeze IS NULL OR freeze = '')");
 						let orderBy = 'id ASC';
 						if (parsed.sort === 'newest' || parsed.sort === 'oldest') {
@@ -2798,7 +2805,7 @@ export default {
 			}
 			if (method === 'POST' && pathname === '/users/batch') {
 				const body = await request.json();
-				const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isSafeInteger) : [];
+				const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(isUserId) : [];
 				if (ids.length === 0) return json([]);
 
 				const placeholders = ids.map(() => '?').join(', ');
@@ -2889,8 +2896,8 @@ export default {
 				const excludedRaw = url.searchParams.get('excludedUserId');
 				const excludedId = excludedRaw != null && Number.isSafeInteger(Number(excludedRaw)) ? Number(excludedRaw) : null;
 				const stmt = excludedId != null
-					? db.prepare("SELECT * FROM users WHERE id <> ? AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
-					: db.prepare("SELECT * FROM users WHERE (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
+					? db.prepare("SELECT * FROM users WHERE id > 0 AND id <> ? AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(excludedId, limit)
+					: db.prepare("SELECT * FROM users WHERE id > 0 AND (shadow IS NULL OR shadow = 0) AND (freeze IS NULL OR freeze = '') AND (auth_provider IS NULL OR auth_provider <> 'imposter') ORDER BY created_at DESC, id ASC LIMIT ?").bind(limit);
 				const { results } = await stmt.all();
 				return json((results || []).map(normalizeUserRow));
 			}
@@ -3298,7 +3305,7 @@ export default {
 					return json(normalizeUserRow(row));
 				}
 
-				if (method === 'GET' && pathname.match(/^\/users\/(\d+)$/)) {
+				if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)$/)) {
 					const userId = Number(pathname.split('/')[2]);
 					const row = await db.prepare('SELECT * FROM users WHERE id = ?').bind(userId).first();
 					return json(normalizeUserRow(row));
@@ -3739,7 +3746,7 @@ export default {
 				return json({ following_ids, follower_ids });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/following$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/following$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 100), 500);
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
@@ -3783,7 +3790,7 @@ export default {
 				return json(users);
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/followers$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/followers$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 100), 500);
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
@@ -3827,19 +3834,19 @@ export default {
 				return json(users);
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/following\/count$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/following\/count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT COUNT(*) as count FROM follows WHERE follower_id = ?').bind(userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/followers\/count$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/followers\/count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT COUNT(*) as count FROM follows WHERE following_id = ?').bind(userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/profile-stats$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/profile-stats$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare(
 					`SELECT
@@ -4030,7 +4037,7 @@ export default {
 				return row ? json(normalizeGroupRow(row)) : notFound('Group not found');
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/groups$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const status = String(url.searchParams.get('status') || 'active');
 				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200));
@@ -4060,7 +4067,7 @@ export default {
 				return json((results || []).map((row) => ({ id: row.id, name: row.name || '', icon_data: row.icon_data, iconData: row.icon_data, visibility: row.visibility, ...(row.badge_summary ? { badge_summary: row.badge_summary } : {}) })));
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/groups\/count$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/groups\/count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const status = String(url.searchParams.get('status') || 'active');
 				const row = await db.prepare(`SELECT COUNT(*) AS count
@@ -4068,7 +4075,7 @@ export default {
 				return json({ count: Number(row?.count || 0) });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/mutual-groups$/)) {
 				const userId1 = Number(pathname.split('/')[2]);
 				const userId2 = Number(url.searchParams.get('targetUserId') || 0);
 				const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200));
@@ -4085,7 +4092,7 @@ export default {
 				return json((results || []).map((row) => ({ ...normalizeGroupRow(row), hasPosts: Boolean(row.has_posts), has_posts: Boolean(row.has_posts) })));
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/mutual-groups\/count$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/mutual-groups\/count$/)) {
 				const userId1 = Number(pathname.split('/')[2]);
 				const userId2 = Number(url.searchParams.get('targetUserId') || 0);
 				if (!userId1 || !userId2) return json({ count: 0 });
@@ -4188,7 +4195,7 @@ export default {
 				const { results } = await db.prepare(
 					`SELECT u.id, ${lastActivity} AS last_activity_at
 					 FROM users u
-					 WHERE NOT COALESCE(u.admin, 0)
+					 WHERE u.id > 0 AND NOT COALESCE(u.admin, 0)
 						 AND COALESCE(u."freeze", '') = ''
 						 AND u.account_operation IS NULL
 						 AND u.auth_provider <> 'nyaitter'
@@ -5520,7 +5527,7 @@ export default {
 				return json((results || []).map(normalizePostRow));
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/posts$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/posts$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Number(url.searchParams.get('limit') || 50), 100);
 				const offset = Math.max(Number(url.searchParams.get('offset') || 0), 0);
@@ -5690,15 +5697,15 @@ export default {
 					if (decodedCursor) {
 						queryRes = await db.prepare(
 							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE (group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = posts.group_id AND gm.user_id = ? AND gm.status = 'active')) AND reply_to IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`
-						).bind(viewerId ?? -1, decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, limit + 1).all();
+						).bind(viewerId ?? null, decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, limit + 1).all();
 					} else if (beforeId != null) {
 						queryRes = await db.prepare(
 							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE (group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = posts.group_id AND gm.user_id = ? AND gm.status = 'active')) AND reply_to IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?`
-						).bind(viewerId ?? -1, beforeId, limit + 1).all();
+						).bind(viewerId ?? null, beforeId, limit + 1).all();
 					} else {
 						queryRes = await db.prepare(
 							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE (group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = posts.group_id AND gm.user_id = ? AND gm.status = 'active')) AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
-						).bind(viewerId ?? -1, limit + 1, offset).all();
+						).bind(viewerId ?? null, limit + 1, offset).all();
 					}
 					results = queryRes.results || [];
 				}
@@ -5936,8 +5943,12 @@ export default {
 					});
 				}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/post-ids$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/post-ids$/)) {
 				const userId = Number(pathname.split('/')[2]);
+				if (!isUserId(userId)) return badRequest('Invalid user ID');
+				const rawViewerId = url.searchParams.get('viewerId');
+				const viewerId = rawViewerId == null ? null : Number(rawViewerId);
+				if (viewerId != null && (!Number.isSafeInteger(viewerId) || viewerId <= 0)) return badRequest('Invalid viewer ID');
 				const order = ['oldest','recommended'].includes(url.searchParams.get('order')) ? url.searchParams.get('order') : 'latest';
 				const orderSql = order === 'oldest' ? 'created_at ASC, id ASC' : order === 'recommended' ? '(COALESCE(like_count,0)*2 + COALESCE(star_count,0)*3 + COALESCE(repost_count,0)*4 + COALESCE(reply_count,0)) DESC, created_at DESC, id DESC' : 'created_at DESC, id DESC';
 				const subType = url.searchParams.get('subType') || 'all';
@@ -6571,13 +6582,13 @@ export default {
 				return json({ hashtags });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/posts\/count$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/posts\/count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT COUNT(*) as count FROM posts WHERE user_id = ?').bind(userId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/media\/count$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/media\/count$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare(
 					`SELECT COUNT(*) AS count FROM posts
@@ -6592,7 +6603,7 @@ export default {
 				return json({ count: Number(row?.count || 0) });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/media$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/media$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 15), 1), 100);
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
@@ -6797,7 +6808,7 @@ export default {
 				return json({ success: true });
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/pinned$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/pinned$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
 					`SELECT p.* FROM posts p JOIN pinned_posts pp ON pp.post_id = p.id
@@ -6806,7 +6817,7 @@ export default {
 				return json((results || []).map(normalizePostRow));
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/pinned\/id$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/pinned\/id$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const row = await db.prepare('SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(userId).first();
 				return json({ postId: row?.post_id || null });
@@ -6843,7 +6854,7 @@ export default {
 				return json(normalizePostRow(created));
 			}
 
-			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/reposts$/)) {
+			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/reposts$/)) {
 				const userId = Number(pathname.split('/')[2]);
 				const { results } = await db.prepare(
 					`SELECT p.* FROM posts p JOIN reposts r ON r.post_id = p.repost_to
@@ -8080,24 +8091,24 @@ export default {
 				if (type === 'followers') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(f.follower_id) AS follower_count
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY follower_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COUNT(p.id) AS post_count
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY post_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.like_count), 0) AS like_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY like_count DESC, u.id ASC LIMIT ?`;
 				} else if (type === 'stars') {
 					sql = `SELECT u.id AS user_id, u.name, u.scid, u.handle_id, u.icon_data,
 						   COALESCE(SUM(p.star_count), 0) AS star_count
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id ORDER BY star_count DESC, u.id ASC LIMIT ?`;
 				} else {
 					return badRequest('Invalid ranking type');
@@ -8119,20 +8130,20 @@ export default {
 					sql = `SELECT rank, follower_count FROM (
 						   SELECT u.id, COUNT(f.follower_id) AS follower_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(f.follower_id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
+						   FROM users u LEFT JOIN follows f ON f.following_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'posts') {
 					sql = `SELECT rank, post_count FROM (
 						   SELECT u.id, COUNT(p.id) AS post_count,
 						     ROW_NUMBER() OVER (ORDER BY COUNT(p.id) DESC, u.id ASC) AS rank
-						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
+						   FROM users u LEFT JOIN posts p ON p.user_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter') GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'likes') {
 					sql = `SELECT rank, like_count FROM (
 						   SELECT u.id, COALESCE(SUM(p.like_count), 0) AS like_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.like_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else if (type === 'stars') {
@@ -8140,7 +8151,7 @@ export default {
 						   SELECT u.id, COALESCE(SUM(p.star_count), 0) AS star_count,
 						     ROW_NUMBER() OVER (ORDER BY COALESCE(SUM(p.star_count), 0) DESC, u.id ASC) AS rank
 						   FROM users u
-						   LEFT JOIN posts p ON p.user_id = u.id WHERE (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
+						   LEFT JOIN posts p ON p.user_id = u.id WHERE u.id > 0 AND (u.shadow IS NULL OR u.shadow = 0) AND (u.freeze IS NULL OR u.freeze = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')
 						   GROUP BY u.id
 					) WHERE id = ?`;
 				} else {

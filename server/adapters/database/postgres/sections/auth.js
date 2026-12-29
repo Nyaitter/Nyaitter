@@ -1,4 +1,6 @@
 'use strict';
+const { assertOrdinaryUserId } = require('../../../../utils/userIds');
+
 
 const crypto = require('crypto');
 const appConfig = require('../../../../config');
@@ -503,6 +505,7 @@ const methods = {
 	},
 
 	async createSession(userId, meta = {}) {
+		assertOrdinaryUserId(userId);
 		const token = typeof meta.token === 'string' && meta.token
 			? meta.token
 			: crypto.randomBytes(appConfig.auth.sessionTokenBytes).toString('hex');

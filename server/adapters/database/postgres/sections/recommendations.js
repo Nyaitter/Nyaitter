@@ -74,7 +74,7 @@ const methods = {
 	async getRecommendedUsers(limit = 3, excludedUserId = null) {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 3, 1), 100);
 		const values = [normalizedLimit];
-		const conditions = ["(shadow IS NULL OR shadow = false)", "(COALESCE(\"freeze\", '') = '')", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
+		const conditions = ["id > 0", "(shadow IS NULL OR shadow = false)", "(COALESCE(\"freeze\", '') = '')", "(auth_provider IS NULL OR auth_provider <> 'imposter')"];
 		if (excludedUserId != null && Number.isSafeInteger(Number(excludedUserId))) {
 			conditions.push(`id <> $${values.push(Number(excludedUserId))}`);
 		}

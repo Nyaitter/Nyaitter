@@ -17,7 +17,7 @@ function profileSetting(pg, alias, key) {
   return pg ? `${alias}.settings->>'${key}'` : `json_extract(${alias}.settings, '$.${key}')`;
 }
 function publicUser(pg, u) {
-  return `NOT COALESCE(${u}.shadow,FALSE) AND COALESCE(${u}.freeze,'')=''
+  return `${u}.id > 0 AND NOT COALESCE(${u}.shadow,FALSE) AND COALESCE(${u}.freeze,'')=''
     AND COALESCE(${u}.auth_provider,'') <> 'imposter' AND ${u}.account_operation IS NULL
     AND COALESCE(CAST(${profileSetting(pg,u,'lock')} AS TEXT),'false') IN ('false','0')`;
 }

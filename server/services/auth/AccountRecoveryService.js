@@ -1,4 +1,5 @@
 'use strict';
+const { assertOrdinaryUserId } = require('../../utils/userIds');
 
 const crypto = require('crypto');
 const {
@@ -126,6 +127,7 @@ class AccountRecoveryService {
    * @returns {Promise<{ request: object, token: string, resumed: boolean }>}
    */
   async startRecovery({ user, metadata, approval }) {
+    assertOrdinaryUserId(user?.id);
     if (!this.recoveryConfig.enabled) {
       const err = new Error('アカウントアクセスの復旧は現在利用できません。');
       err.status = 403;

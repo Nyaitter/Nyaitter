@@ -1,3 +1,4 @@
+const { isUserId, isSystemUserId, parseUserId } = require('./userIds');
 const config = require('../config');
 const { hasTrustedProxyPeer } = require('./clientIp');
 const { selectNyaitterId } = require('./nyaitterId');
@@ -9,10 +10,10 @@ const DEFAULT_PORTS = new Map([
 
 function formatNyaitterId(value) {
   const id = Number(value);
-  if (!Number.isSafeInteger(id) || id < 0) {
-    throw new Error('Nyaitter ID must be a non-negative integer');
+  if (!isUserId(id)) {
+    throw new Error('Invalid Nyaitter ID');
   }
-  return `#${String(id).padStart(4, '0')}`;
+  return isSystemUserId(id) ? `#${id}` : `#${String(id).padStart(4, '0')}`;
 }
 
 function normalizePublicUrl(value) {
@@ -205,16 +206,13 @@ function validateHandleId(value) {
 	if (handle === null) return null;
 	if (handle.length > config.limits.handleIdLength) return `HandleIDは${config.limits.handleIdLength}文字以内で入力してください`;
 	if (!/^[\x21-\x7E]+$/.test(handle) || HANDLE_ID_FORBIDDEN.test(handle)) return 'HandleIDに使えない文字が含まれています';
-	if (/^\d+$/.test(handle)) return '数字だけのHandleIDは使えません';
+	if (/^-?\d+$/.test(handle)) return '数字だけのHandleIDは使えません';
 	return null;
 }
 
 async function resolveUserIdValue(db, value) {
   const raw = String(value ?? '').trim().replace(/^@/, '');
-  if (/^\d+$/.test(raw)) {
-    const id = Number(raw);
-    return Number.isSafeInteger(id) ? id : NaN;
-  }
+  if (/^-?\d+$/.test(raw)) return parseUserId(raw) ?? NaN;
   if (!raw || typeof db?.getUserByHandleId !== 'function') return NaN;
   const user = await db.getUserByHandleId(raw).catch(() => null);
   return user ? Number(user.id) : NaN;

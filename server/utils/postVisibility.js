@@ -1,4 +1,5 @@
 'use strict';
+const { isUserId, isOrdinaryUserId } = require('./userIds');
 
 const { hasRestrictedVisibility } = require('./postOptions');
 const { normalizeBlockList } = require('./blockList');
@@ -48,7 +49,7 @@ function isAgeHiddenPost(post, authorId, context) {
 function getPostAuthorId(post) {
 	const value = post?.userId ?? post?.user_id ?? post?.userid;
 	const id = Number(value);
-	return Number.isInteger(id) && id > 0 ? id : null;
+	return isUserId(id) ? id : null;
 }
 
 function getReplyToPostId(post) {
@@ -71,7 +72,7 @@ function getPostGroupId(post) {
 function normalizeUserId(value) {
 	if (value == null || value === '') return null;
 	const id = Number(value);
-	return Number.isInteger(id) && id > 0 ? id : null;
+	return isUserId(id) ? id : null;
 }
 
 function buildAuthorBlockedViewerIds(authorsById, viewerId, viewer = null) {
@@ -157,7 +158,7 @@ function normalizeFollowRelationshipSnapshot(value) {
  * 非対応の場合は個別取得へ後退する。
  */
 async function getFollowRelationshipSnapshot(db, viewerId, authorIds) {
-	const normalizedViewerId = normalizeUserId(viewerId);
+	const normalizedViewerId = isOrdinaryUserId(viewerId) ? Number(viewerId) : null;
 	const ids = [...new Set((authorIds || [])
 		.map(normalizeUserId)
 		.filter((id) => id != null && id !== normalizedViewerId))];
@@ -201,7 +202,7 @@ async function getFollowRelationshipSnapshot(db, viewerId, authorIds) {
  * 非対応の場合は従来の2取得を並行して行う。
  */
 async function getViewerRelationship(db, viewerId, authorIds) {
-	const normalizedViewerId = normalizeUserId(viewerId);
+	const normalizedViewerId = isOrdinaryUserId(viewerId) ? Number(viewerId) : null;
 	const ids = [...new Set((authorIds || [])
 		.map(normalizeUserId)
 		.filter((id) => id != null && id !== normalizedViewerId))];
@@ -276,7 +277,7 @@ async function createPostVisibilityContext(
 	knownViewer = null,
 ) {
 	const values = (posts || []).filter(Boolean);
-	const normalizedViewerId = normalizeUserId(viewerId);
+	const normalizedViewerId = isOrdinaryUserId(viewerId) ? Number(viewerId) : null;
 	const visibilityTargets = values.some((post) => post.visibilityTargets?.length)
 		? await loadVisibilityTargets(db, values)
 		: new Map();
@@ -378,7 +379,7 @@ async function extendPostVisibilityContext(
 	authorsById = null,
 	knownViewer = null,
 ) {
-	const normalizedViewerId = normalizeUserId(viewerId);
+	const normalizedViewerId = isOrdinaryUserId(viewerId) ? Number(viewerId) : null;
 	if (!visibilityContext || visibilityContext.viewerId !== normalizedViewerId) {
 		return createPostVisibilityContext(db, posts, viewerId, authorsById, knownViewer);
 	}

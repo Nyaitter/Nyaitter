@@ -103,7 +103,7 @@ test('Postgres replacement only deletes tables the snapshot actually contains', 
   const report = await importPostgresSnapshot(pool, legacy, { replace: true });
   assert.equal(queries.some((sql) => sql === 'DELETE FROM "polls"'), false);
   assert.equal(queries.some((sql) => sql === 'DELETE FROM "account_recovery_requests"'), false);
-  assert.equal(queries.includes('DELETE FROM "users"'), true);
+  assert.equal(queries.includes('DELETE FROM "users" WHERE id > 0'), true);
   assert.equal(report.preserved_tables.includes('polls'), true);
   assert.equal(report.imported_tables.includes('polls'), false);
   assert.equal(Object.hasOwn(report.imported, 'polls'), true);
@@ -372,6 +372,7 @@ test('D1 replacement does not cascade-delete snapshot tables into tables it does
   });
   // 親行が消えるため、polls / poll_votes / post_feedback / community_notes は連鎖削除される。
   // これは「黙って消える」のではなく、結果として報告される。
+  assert.equal(sqlite.prepare('SELECT name FROM users WHERE id=-1').get().name, 'Unknown_User');
   assert.equal(count('polls'), 0);
   assert.equal(count('poll_votes'), 0);
   assert.equal(count('post_feedback'), 0);

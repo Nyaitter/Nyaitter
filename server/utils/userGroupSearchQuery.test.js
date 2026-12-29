@@ -160,7 +160,7 @@ test('グループの owner: はユーザーID・Nyaitter ID・ハンドルか�
     };
     const search = await resolveGroupSearchQuery(db, 'owner:@alice owner:7 owner:scratcher owner:missing');
     const owners = search.tokens.filter((token) => token.type === 'owner').map((token) => token.userId);
-    assert.deepEqual(owners, [9, 7, 8, -1]);
+    assert.deepEqual(owners, [9, 7, 8, 0]);
 });
 
 test('SQLite でユーザー演算子の SQL が実際の行を絞り込める', () => {

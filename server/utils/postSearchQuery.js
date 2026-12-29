@@ -1,4 +1,5 @@
 'use strict';
+const { parseUserId } = require('./userIds');
 
 const { extractViewContent } = require('./viewContent');
 
@@ -80,12 +81,13 @@ async function resolvePostSearchQuery(db, query) {
         if (!resolvedUsers.has(identifier)) {
             const numeric = identifier.replace(/^#/, '');
             let user = null;
-            if (/^\d+$/.test(numeric) && Number.isSafeInteger(Number(numeric))) {
-                user = await db.getUserById(Number(numeric));
+            if (/^-?\d+$/.test(numeric)) {
+                const id = parseUserId(numeric);
+                if (id !== null) user = await db.getUserById(id);
             } else {
                 user = await db.getUserByScid(identifier) || await db.getUserByHandleId?.(identifier);
             }
-            resolvedUsers.set(identifier, user ? Number(user.id) : -1);
+            resolvedUsers.set(identifier, user ? Number(user.id) : 0);
         }
         token.userId = resolvedUsers.get(identifier);
     }

@@ -1,7 +1,9 @@
 'use strict';
+const { isOrdinaryUserId } = require('../../utils/userIds');
+
 
 const {metrics}=require('./dailyRankingSql');
-const publicUser=u=>u && !u.shadow && !u.freeze && !u.account_operation && u.auth_provider!=='imposter' && !u.settings?.lock;
+const publicUser=u=>u && isOrdinaryUserId(u.id) && !u.shadow && !u.freeze && !u.account_operation && u.auth_provider!=='imposter' && !u.settings?.lock;
 const basePost=(db,p)=>p && publicUser(db.users.get(p.userId)) && !p.groupId && !p.mask && !p.lock && !p.ageRating && !p.scheduledAt;
 const visiblePost=(db,p)=>basePost(db,p) && [p.repostTo,p.replyTo].every(id=>id==null || basePost(db,db.posts.get(id)));
 function refresh(db,day,asOf,cutoff) {

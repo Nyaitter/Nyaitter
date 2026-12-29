@@ -1,4 +1,6 @@
 'use strict';
+const { isUserId } = require('./userIds');
+
 
 const { encodePostCursor } = require('./postCursor');
 
@@ -81,7 +83,7 @@ class TimelineCacheManager {
 			visited.add(id);
 			postIds.add(id);
 			const authorId = Number(post.author?.id ?? post.user?.id ?? post.userid ?? post.userId ?? post.user_id);
-			if (Number.isInteger(authorId) && authorId > 0) authorIds.add(authorId);
+			if (isUserId(authorId)) authorIds.add(authorId);
 			visit(post.reply_to_post);
 			visit(post.reposted_post);
 		};
@@ -129,7 +131,7 @@ class TimelineCacheManager {
 
 	_authorIdOf(post) {
 		const authorId = Number(post?.userId ?? post?.user_id ?? post?.userid ?? post?.author?.id ?? post?.user?.id);
-		return Number.isInteger(authorId) && authorId > 0 ? authorId : null;
+		return isUserId(authorId) ? authorId : null;
 	}
 
 	_indexIdsEntry(key, entry) {

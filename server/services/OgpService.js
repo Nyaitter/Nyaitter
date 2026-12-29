@@ -9,7 +9,8 @@ const { extractViewContent } = require('../utils/viewContent');
 const crypto = require('node:crypto');
 const { isIP } = require('node:net');
 const config = require('../config');
-const { attachmentFileUrl, getConfiguredApiPublicUrl, normalizePublicUrl } = require('../utils/nyaitterAddress');
+const { isUserId } = require('../utils/userIds');
+const { attachmentFileUrl, getConfiguredApiPublicUrl, normalizePublicUrl, formatNyaitterId } = require('../utils/nyaitterAddress');
 const { isPublicAddress } = require('../utils/publicAddress');
 
 const BOT_USER_AGENTS = [
@@ -339,8 +340,9 @@ function renderDecoratedContentHtml(content, publicUrl = '') {
 	});
 
 	// メンション @123 または @name
-	text = replaceOutsideGeneratedTags(text, /@(\d+)/g, (_, userId) => {
-		return `<a href="${escapeHtml(publicUrl)}/#profile/${userId}" style="color:#79529c;font-weight:600;text-decoration:none;">@#${userId.padStart(4, '0')}</a>`;
+	text = replaceOutsideGeneratedTags(text, /@(-?\d+)/g, (match, userId) => {
+		if (!isUserId(userId)) return match;
+		return `<a href="${escapeHtml(publicUrl)}/#profile/${userId}" style="color:#79529c;font-weight:600;text-decoration:none;">@${formatNyaitterId(userId)}</a>`;
 	});
 
 	// ハッシュタグ #tag

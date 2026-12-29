@@ -1,3 +1,4 @@
+const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
 const DatabaseAdapter = require('../DatabaseAdapter');
 
 const { normalizeBlockList } = require('../../../utils/blockList');
@@ -16,6 +17,11 @@ function boundedInteger(value, fallback, minimum, maximum) {
 	const parsed = Number(value);
 	if (!Number.isFinite(parsed)) return fallback;
 	return Math.min(maximum, Math.max(minimum, Math.floor(parsed)));
+}
+
+function requireReadUserId(value) {
+	if (!isUserId(value)) throw new Error('Invalid user ID');
+	return Number(value);
 }
 
 function requireId(value, fieldName = 'id', minimum = 0) {
@@ -856,6 +862,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async createSession(userId, meta = {}) {
+		assertOrdinaryUserId(userId);
 		const session = await this._write('/sessions', {
 			userId: requireId(userId, 'userId'),
 			...meta,
@@ -1272,7 +1279,8 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getUserById(id, { fresh = false } = {}) {
-		const userId = requireId(id, 'id');
+		const userId = Number(id);
+		if (!isUserId(userId)) return null;
 		if (fresh) return normalizeUser(await this._request(`/users/${userId}`, { retry: true }));
 		return normalizeUser(await this._read(`/users/${userId}`));
 	}
@@ -1488,6 +1496,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async createUser(userData) {
+		if (userData.auth_provider === "system") throw new Error("System accounts are reserved");
 		return normalizeUser(await this._write('/users', userData));
 	}
 
@@ -1511,7 +1520,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getUsersByIds(userIds) {
-		const ids = this._normalizeIds(userIds);
+		const ids = [...new Set((userIds || []).map(Number).filter(isUserId))];
 		if (ids.length === 0) return [];
 		const users = await this._fetchBatched(ids, (chunk) => this._read('/users/batch', { body: { ids: chunk } }));
 		return users.map(normalizeUser).filter(Boolean);
@@ -1542,7 +1551,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getPostAuthorsByIds(userIds) {
-		const ids = this._normalizeIds(userIds);
+		const ids = [...new Set((userIds || []).map(Number).filter(isUserId))];
 		if (ids.length === 0) return [];
 		const users = await this._fetchBatched(ids, (chunk) => this._read('/users/batch', {
 			body: { ids: chunk, projection: 'post_author' },
@@ -1675,6 +1684,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async beginAccountOperation(userId, operation) {
+		assertOrdinaryUserId(userId);
 		return normalizeUser(await this._write(
 			`/users/${requireId(userId, 'userId')}/account-operation/begin`,
 			{ operation },
@@ -1694,6 +1704,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async deleteAccount(userId) {
+		assertOrdinaryUserId(userId);
 		await this._assertDesignatedImageCustody();
 		const result = await this._write(`/users/${requireId(userId, 'userId')}/account/delete`);
 		return result === true || Boolean(result?.success);
@@ -1869,17 +1880,17 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getFollowingCount(userId) {
-		const res = await this._read(`/users/${requireId(userId, 'userId')}/following/count`, { cacheSeconds: 0 });
+		const res = await this._read(`/users/${requireReadUserId(userId)}/following/count`, { cacheSeconds: 0 });
 		return Number(res?.count ?? res ?? 0);
 	}
 
 	async getFollowerCount(userId) {
-		const res = await this._read(`/users/${requireId(userId, 'userId')}/followers/count`, { cacheSeconds: 0 });
+		const res = await this._read(`/users/${requireReadUserId(userId)}/followers/count`, { cacheSeconds: 0 });
 		return Number(res?.count ?? res ?? 0);
 	}
 
 	async getPublicProfileStats(userId) {
-		const stats = await this._read(`/users/${requireId(userId, 'userId')}/profile-stats`, { cacheSeconds: 0 });
+		const stats = await this._read(`/users/${requireReadUserId(userId)}/profile-stats`, { cacheSeconds: 0 });
 		return {
 			followingCount: Number(stats?.following_count ?? stats?.followingCount ?? 0),
 			followerCount: Number(stats?.follower_count ?? stats?.followerCount ?? 0),
@@ -1963,7 +1974,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getUserGroups(userId, { status = 'active', limit = 100, offset = 0 } = {}) {
-		const groups = await this._read(this._query(`/users/${requireId(userId, 'userId')}/groups`, {
+		const groups = await this._read(this._query(`/users/${requireReadUserId(userId)}/groups`, {
 			status, limit: this._limit(limit, 100, 200), offset: Math.max(0, Number(offset) || 0),
 		}), { cacheSeconds: 0 });
 		return Array.isArray(groups) ? groups.map((group) => ({ ...normalizeGroup(group), membership: normalizeGroupMembership(group.membership) })) : [];
@@ -1989,7 +2000,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async countUserGroups(userId, { status = 'active' } = {}) {
-		const result = await this._read(this._query(`/users/${requireId(userId, 'userId')}/groups/count`, {
+		const result = await this._read(this._query(`/users/${requireReadUserId(userId)}/groups/count`, {
 			status,
 		}), { cacheSeconds: 0 });
 		return Number(result?.count) || 0;
@@ -2741,7 +2752,7 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getPostsByUserId(userId, limit = 50, currentUserId = null, offset = 0) {
-		const posts = await this._read(this._query(`/users/${requireId(userId, 'userId')}/posts`, {
+		const posts = await this._read(this._query(`/users/${requireReadUserId(userId)}/posts`, {
 			limit: this._limit(limit, 50),
 			offset: this._offset(offset),
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),
@@ -2991,13 +3002,14 @@ class D1Adapter extends DatabaseAdapter {
 		};
 	}
 
-	async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	async getProfilePostIds({ userId, subType = 'all', order = 'latest', limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, viewerId = null } = {}) {
 		if (order !== 'latest') { beforeId = null; cursor = null; cursorCreatedAt = null; cursorId = null; }
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
 			: (typeof cursor === 'string' && cursor.trim() ? decodePostCursor(cursor.trim()) : null);
-		return this._read(this._query(`/users/${requireId(userId, 'userId')}/post-ids`, {
+		return this._read(this._query(`/users/${requireReadUserId(userId)}/post-ids`, {
 			order,
+			viewerId: viewerId == null ? null : assertOrdinaryUserId(viewerId),
 			subType: String(subType || 'all'),
 			limit: this._limit(limit, 30),
 			offset: (decodedCursor || (beforeId != null && Number(beforeId) > 0)) ? 0 : this._offset(offset),
@@ -3123,12 +3135,12 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getPostCount(userId) {
-		const res = await this._read(`/users/${requireId(userId, 'userId')}/posts/count`, { cacheSeconds: 0 });
+		const res = await this._read(`/users/${requireReadUserId(userId)}/posts/count`, { cacheSeconds: 0 });
 		return Number(res?.count ?? res ?? 0);
 	}
 
 	async getMediaCount(userId) {
-		const res = await this._read(`/users/${requireId(userId, 'userId')}/media/count`, { cacheSeconds: 0 });
+		const res = await this._read(`/users/${requireReadUserId(userId)}/media/count`, { cacheSeconds: 0 });
 		return Number(res?.count ?? res ?? 0);
 	}
 
@@ -3219,12 +3231,12 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getPinnedPosts(userId) {
-		const posts = await this._read(`/users/${requireId(userId, 'userId')}/pinned`, { cacheSeconds: 0 });
+		const posts = await this._read(`/users/${requireReadUserId(userId)}/pinned`, { cacheSeconds: 0 });
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
 	}
 
 	async getPinnedPostId(userId) {
-		const res = await this._read(`/users/${requireId(userId, 'userId')}/pinned/id`, { cacheSeconds: 0 });
+		const res = await this._read(`/users/${requireReadUserId(userId)}/pinned/id`, { cacheSeconds: 0 });
 		if (res == null) return null;
 		if (typeof res === 'number') return res;
 		return res.postId != null ? Number(res.postId) : (res.id != null ? Number(res.id) : null);

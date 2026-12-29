@@ -1,4 +1,5 @@
 'use strict';
+const { isOrdinaryUserId } = require('../utils/userIds');
 
 // TrustRank v2 のサービス層。
 // Phase 0〜1 では v1 の書き込み・読み取りを正とし、その成功後に shadow で v2 台帳を更新する。
@@ -125,6 +126,7 @@ async function computePostTrustV2(db, postId, preloaded = {}) {
     : await Promise.all([db.getPostById(postId), db.listNotesByPost(postId)]);
   if (!post) return null;
   const authorId = Number(post.userId ?? post.user_id);
+  if (!isOrdinaryUserId(authorId)) return null;
   const createdAt = post.createdAt || post.created_at;
   const day = trustV2.todayUtc(new Date(createdAt || Date.now()));
   let positive = 0;

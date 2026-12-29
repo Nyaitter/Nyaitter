@@ -1,10 +1,10 @@
 'use strict';
+const { SYSTEM_USERS, isSystemUserId, isUserId, parseUserId } = require('./userIds');
 
 const { formatNyaitterId, getUserNyaitterId } = require('./nyaitterAddress');
 
 const MAX_SEARCH_QUERY_LENGTH = 1000;
 const MAX_SEARCH_TOKENS = 100;
-const MAX_USER_ID = 2147483647;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const USER_OPERATORS = new Set(['id', 'handle', 'name', 'bio', 'is', 'has', 'at', 'since', 'until', 'sort']);
@@ -85,9 +85,9 @@ function parseEntitySearchQuery(query, kind) {
             parseDate(value, key);
         } else if (key === 'id') {
             if (isUser) {
-                const digits = /^#?(\d+)$/.exec(value);
+                const digits = /^#?(-?\d+)$/.exec(value);
                 const numeric = digits ? Number(digits[1]) : NaN;
-                if (!digits || !Number.isSafeInteger(numeric) || numeric < 0 || numeric > MAX_USER_ID) {
+                if (!digits || !isUserId(numeric)) {
                     throw invalid('id: は数字で指定してください');
                 }
                 token.userId = numeric;
@@ -147,7 +147,25 @@ function parseEntitySearchQuery(query, kind) {
 }
 
 function parseUserSearchQuery(query) {
+    const text = String(query ?? '').trim();
+    if (/^#?-\d+$/.test(text)) {
+        const id = parseUserId(text.replace(/^#/, ''));
+        if (text.length > MAX_SEARCH_QUERY_LENGTH) throw invalid('検索クエリが長すぎます');
+        return { advanced: true, tokens: [{ type: 'id', value: text, negative: false, userId: id ?? 0 }], sort: null };
+    }
     return parseEntitySearchQuery(query, 'user');
+}
+
+function allowsSystemUserSearch(search) {
+    const identities = new Set(Object.values(SYSTEM_USERS).flatMap(user => [user.name.toLowerCase(), user.handle_id.toLowerCase()]));
+    return search.tokens.some(token => {
+        if (token.negative) return false;
+        if (token.type === 'id') return isSystemUserId(token.userId);
+        if (['text', 'handle', 'name'].includes(token.type)) {
+            return identities.has(String(token.value).toLowerCase().replace(/^@/, ''));
+        }
+        return false;
+    });
 }
 
 function parseGroupSearchQuery(query) {
@@ -164,15 +182,13 @@ async function resolveGroupSearchQuery(db, query) {
             const identifier = token.value.replace(/^@/, '');
             const numeric = identifier.replace(/^#/, '');
             let user = null;
-            if (/^\d+$/.test(numeric)) {
-                const id = Number(numeric);
-                user = Number.isSafeInteger(id) && id >= 0 && id <= MAX_USER_ID
-                    ? await db.getUserById(id)
-                    : null;
+            if (/^-?\d+$/.test(numeric)) {
+                const id = parseUserId(numeric);
+                user = id !== null ? await db.getUserById(id) : null;
             } else {
                 user = await db.getUserByScid(identifier) || await db.getUserByHandleId?.(identifier);
             }
-            resolved.set(token.value, user ? Number(user.id) : -1);
+            resolved.set(token.value, user ? Number(user.id) : 0);
         }
         token.userId = resolved.get(token.value);
     }
@@ -480,6 +496,7 @@ function groupSortOrder(sort) {
 
 module.exports = {
     parseUserSearchQuery,
+    allowsSystemUserSearch,
     parseGroupSearchQuery,
     resolveGroupSearchQuery,
     matchesUserSearch,

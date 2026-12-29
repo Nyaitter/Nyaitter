@@ -1,4 +1,6 @@
 'use strict';
+const { isOrdinaryUserId } = require('../utils/userIds');
+
 
 const SessionManager = require('../services/auth/SessionManager');
 const BotTokenManager = require('../services/auth/BotTokenManager');
@@ -104,7 +106,7 @@ async function getSessionPrincipal(req, token) {
       const sessionInfo = await new SessionManager({ dbAdapter: db }).validateToken(token);
       return sessionInfo ? db.getUserById(sessionInfo.userId) : null;
     })();
-  if (!user) {
+  if (!user || !isOrdinaryUserId(user.id)) {
     return null;
   }
 
@@ -194,7 +196,7 @@ async function resolveAuthenticatedPrincipal(req) {
     const botInfo = await botManager.validateBotToken(token);
     if (botInfo) {
       const owner = await req.app.locals.dbAdapter.getUserById(botInfo.userId);
-      if (!owner) return null;
+      if (!owner || !isOrdinaryUserId(owner.id)) return null;
       const principal = {
         id: botInfo.userId,
         tokenType: 'bot',
@@ -222,7 +224,7 @@ async function resolveAuthenticatedPrincipal(req) {
     const appAuth = await authManager.validateAccessToken(token, req.app.locals.dbAdapter);
     if (appAuth) {
       const owner = await req.app.locals.dbAdapter.getUserById(appAuth.userId);
-      if (!owner) return null;
+      if (!owner || !isOrdinaryUserId(owner.id)) return null;
       const principal = {
         id: appAuth.userId,
         tokenType: 'app',

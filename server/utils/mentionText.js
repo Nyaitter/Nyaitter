@@ -1,8 +1,9 @@
 'use strict';
+const { isUserId } = require('./userIds');
 
 const { forEachWithConcurrency } = require('./boundedAsync');
 
-const NUMERIC_HASHTAG_REGEX = /#(\d+)(?=$|[<>\/@#\s])/g;
+const NUMERIC_HASHTAG_REGEX = /#(-?\d+)(?=$|[<>\/@#\s])/g;
 const MENTION_HANDLE_PATTERN = /@([A-Za-z0-9._~!$()*,-]{1,32})/y;
 const NUMERIC_HASHTAG_PATTERN = new RegExp(NUMERIC_HASHTAG_REGEX.source, 'y');
 const URL_PATTERN = /https?:\/\/[^\s<>"']+/y;
@@ -15,7 +16,7 @@ function extractNumericHashtagUserIds(content) {
   let match;
   while ((match = NUMERIC_HASHTAG_REGEX.exec(String(content))) !== null) {
     const id = Number(match[1]);
-    if (Number.isSafeInteger(id) && id > 0) ids.add(id);
+    if (isUserId(id)) ids.add(id);
   }
   return [...ids];
 }
@@ -23,7 +24,7 @@ function extractNumericHashtagUserIds(content) {
 function isMentionedInText(content, userId) {
   if (content == null || userId == null) return false;
   const id = Number(userId);
-  if (!Number.isSafeInteger(id) || id <= 0) return false;
+  if (!isUserId(id)) return false;
   const text = String(content);
   if (new RegExp(`@${id}\\b`).test(text)) return true;
   return extractNumericHashtagUserIds(text).includes(id);
@@ -88,14 +89,14 @@ function scanMentionOccurrences(source) {
           continue;
         }
         const token = match[1];
-        if (/^\d+$/.test(token)) {
+        if (/^-?\d+$/.test(token)) {
           index += match[0].length;
           continue;
         }
         let end = index + match[0].length;
         let number = null;
         if (line[end] === '#') {
-          const digits = /^#(\d+)/.exec(line.slice(end));
+          const digits = /^#(-?\d+)/.exec(line.slice(end));
           if (digits) {
             number = Number(digits[1]);
             end += digits[0].length;
@@ -136,7 +137,7 @@ async function resolveHandleIds(db, handles) {
     for (const user of users || []) {
       if (!user || user.handle_id == null) continue;
       const id = Number(user.id);
-      if (Number.isSafeInteger(id) && id > 0) map.set(String(user.handle_id).toLowerCase(), id);
+      if (isUserId(id)) map.set(String(user.handle_id).toLowerCase(), id);
     }
   };
   if (typeof db.getUsersByHandleIds === 'function') {
@@ -158,14 +159,14 @@ async function resolveHandleIds(db, handles) {
 
 async function resolveExistingIds(db, ids) {
   const found = new Set();
-  const unique = [...new Set((ids || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  const unique = [...new Set((ids || []).map(Number).filter((id) => isUserId(id)))];
   if (unique.length === 0 || !db) return found;
   if (typeof db.getUsersByIds === 'function') {
     try {
       const users = (await db.getUsersByIds(unique)) || [];
       for (const user of users) {
         const id = Number(user?.id);
-        if (Number.isSafeInteger(id) && id > 0) found.add(id);
+        if (isUserId(id)) found.add(id);
       }
       return found;
     } catch (_) {

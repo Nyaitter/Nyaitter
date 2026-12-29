@@ -1,6 +1,6 @@
 'use strict';
 
-const RANKING_ELIGIBLE_USER_SQL = "(u.shadow IS NULL OR u.shadow = false) AND (COALESCE(u.freeze, '') = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')";
+const RANKING_ELIGIBLE_USER_SQL = "u.id > 0 AND (u.shadow IS NULL OR u.shadow = false) AND (COALESCE(u.freeze, '') = '') AND (u.auth_provider IS NULL OR u.auth_provider <> 'imposter')";
 
 const methods = {
 	// ランキングの集計は対象利用者ごとに索引の範囲だけを数える。

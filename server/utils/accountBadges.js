@@ -1,4 +1,5 @@
 'use strict';
+const { isOrdinaryUserId } = require('./userIds');
 
 const { postGroupBadges, publicGroupBadge } = require('./groupBadgeDisplay');
 const { BADGE_ID: CONTRIBUTOR_ID, hasContributor } = require('../services/ContributorBadgeService');
@@ -68,6 +69,7 @@ function isBadgeGroup(group) {
 
 // 所属判定済みの公開グループのみを渡す。所属・権限そのものは保存しない。
 function availableBadges(user, groups, db) {
+	if (user?.id != null && !isOrdinaryUserId(user.id)) return [];
 	const badges = [];
 	if (user.admin === true) badges.push(ADMIN);
 	if (user.verify === true) badges.push(VERIFIED);
@@ -143,7 +145,7 @@ function mergeBadgeSelection(next, incoming, groups) {
 }
 
 function awardPublishedPost(user, post) {
-	if (!user || isRewardRevoked(user, FIRST_POST.id) || user.shadow || user.freeze || user.settings?.lock || post.lock || post.groupId != null
+	if (!user || !isOrdinaryUserId(user.id) || isRewardRevoked(user, FIRST_POST.id) || user.shadow || user.freeze || user.settings?.lock || post.lock || post.groupId != null
 		|| post.replyTo != null || post.repostTo != null || post.scheduledAt != null) return;
 	if (!user.reward_badges) user.reward_badges = [];
 	if (user.reward_badges.includes(FIRST_POST.id)) return null;

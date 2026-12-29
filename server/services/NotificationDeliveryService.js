@@ -1,3 +1,4 @@
+const { isOrdinaryUserId } = require('../utils/userIds');
 const { mapWithConcurrency } = require('../utils/boundedAsync');
 const {
 	hasBlockRelationship,
@@ -108,6 +109,7 @@ async function publishNotification(db, userId, notification) {
  * bypassBlockCheck は運営からの通知など、ブロック関係に関わらず必ず届ける場合に使う。
  */
 async function createNotificationIfAllowed(db, notificationData, { bypassBlockCheck = false } = {}) {
+	if (!isOrdinaryUserId(notificationData?.userId)) return null;
 	const claim = claimRepeatNotification(notificationData);
 	if (claim === false) return null;
 	const recipientId = normalizeUserId(notificationData?.userId);
@@ -199,6 +201,7 @@ async function createNotificationsIfAllowed(db, notificationDataList, {
 	if (items.length === 0) return [];
 	const pending = new Map();
 	items.forEach((item, index) => {
+		if (!isOrdinaryUserId(item?.userId)) return;
 		const claim = claimRepeatNotification(item);
 		if (claim !== false) pending.set(index, claim);
 	});

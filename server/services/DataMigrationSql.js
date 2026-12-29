@@ -1,3 +1,4 @@
+const { shouldImportUserRow } = require('../utils/userIds');
 'use strict';
 
 const {
@@ -251,7 +252,7 @@ async function resetPostgresDestination(client, plan) {
   const cascaded = tablesToClear(plan.includedTables, available, plan.foreignKeys, { scope: TABLES });
   const targets = [...plan.includedTables].filter((table) => plan.clientColumns.get(table)).concat(cascaded);
   const { deleteOrder } = orderDeletions(targets, plan.foreignKeys);
-  for (const table of deleteOrder) await client.query(`DELETE FROM ${quoteIdentifier(table)}`);
+  for (const table of deleteOrder) await client.query(`DELETE FROM ${quoteIdentifier(table)}${table === "users" ? " WHERE id > 0" : ""}`);
   const staticEdges = [...loadMigrationCascadeEdges(), ...loadPostgresTriggerDeletes()];
   const staticCascade = new Set();
   const affected = new Set([...plan.includedTables, ...cascaded]);
@@ -274,6 +275,7 @@ const INSERT_BATCH_ROWS = 1000;
 const MAX_STATEMENT_PARAMS = 60000;
 
 async function insertRows(client, table, rows, columns) {
+  if (table === "users") rows = rows.filter(shouldImportUserRow);
   if (table === 'posts' && !columns.includes('post_options') && rows.some(({ post_options: options }) =>
     options && (options.visibility !== 'public' || options.visibilityTargets?.length || options.isArticle))) {
     throw new Error('Destination requires post options migration');

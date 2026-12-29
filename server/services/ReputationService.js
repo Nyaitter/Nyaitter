@@ -1,4 +1,5 @@
 'use strict';
+const { isOrdinaryUserId } = require('../utils/userIds');
 
 const config = require('../config');
 const { trustRank } = require('../utils/reputationPolicy');
@@ -294,6 +295,7 @@ async function computePostTrust(db,postId) {
   const [post,notes]=await Promise.all([db.getPostById(postId),db.listNotesByPost(postId)]);
   if (!post) return null;
   const authorId=Number(post.userId ?? post.user_id);
+  if (!isOrdinaryUserId(authorId)) return null;
   const day=new Date(post.createdAt || post.created_at || Date.now()).toISOString().slice(0,10);
   let positive=0;
   const visible=[];
