@@ -1,6 +1,7 @@
 'use strict';
 
 const { classifySearchWindow, orderedSearchSql } = require('../../../../utils/orderedSearchWindow');
+const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { buildPostSearchSql } = require('../../../../utils/postSearchQuery');
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../../utils/relatedWords');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
@@ -233,10 +234,7 @@ function searchDepthBucket(depth) {
 	return 'l';
 }
 
-// 単純検索のキャッシュは limit に依らない深さで保持する。
-// canonicalRows は取得した順の行で、経路の上限 100 件に番兵 1 件を
-// 足した 102 行まで入る。要求ごとの limit で切り直して返すため、
-// has_more と next_cursor はここで作り直す。
+// キャッシュ済みの取得範囲から要求件数を切り出し、カーソルを作る。
 function sliceSimpleSearchResult(canonical, limit) {
 	const rows = canonical.rows.slice(0, limit);
 	const ids = rows.map((row) => Number(row.id));
@@ -310,7 +308,7 @@ const methods = {
 		if (cached && cached.expiresAt > now) return cached.usesBitmap;
 		const { rows } = await runQuery(`EXPLAIN ${sql}`, values);
 		const plan = rows.map((row) => row['QUERY PLAN'] || '').join('\n');
-		const usesBitmap = !plan || plan.includes('Bitmap');
+		const usesBitmap = !plan || /Bitmap Heap Scan on (?:public\.)?posts(?: p)?(?:\s+\(cost=|\s*$)/m.test(plan);
 		if (this._searchBitmapProbeCache.size >= 256) this._searchBitmapProbeCache.clear();
 		this._searchBitmapProbeCache.set(key, { usesBitmap, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS });
 		return usesBitmap;
@@ -453,20 +451,10 @@ const methods = {
 	// 残りをすぐ始める。負けた方は接続を保持したまま打ち切りを送るため、
 	// 打ち切りが別のクエリに当たることはない。
 	async _raceSearchPlans(specs, earlyDelayMs = 8) {
-		try {
-			await Promise.all(specs.map(async (spec) => {
-				spec.client = await this.pool.connect();
-			}));
-		} catch (_) {
-			for (const spec of specs) spec.client?.release();
-			const error = new Error('search plan race could not connect');
-			error.connectFailed = true;
-			throw error;
-		}
 		const run = (spec) => (async () => {
 			const { client, settings } = spec;
-			if (settings) await client.query(settings);
 			try {
+				if (settings) await client.query(settings);
 				if (spec.requireBitmap) {
 					// 候補を索引で引く形にならない場合は実行しない。
 					// EXPLAIN の結果は条件ごとにキャッシュして再実行しない。
@@ -499,6 +487,8 @@ const methods = {
 			promise: null,
 			started: false,
 			done: false,
+			consumed: false,
+			abandoned: false,
 			timer: null,
 			startDelayMs: spec.startDelayMs ?? (spec.early ? 0 : earlyDelayMs),
 		}));
@@ -506,16 +496,23 @@ const methods = {
 			if (attempt.started || attempt.done) return;
 			attempt.started = true;
 			if (attempt.timer) clearTimeout(attempt.timer);
-			if (attempt.cancelAfterMs > 0) {
-				attempt.cancelTimer = setTimeout(() => {
-					attempt.budgetCancelled = true;
-					if (attempt.client.processID) {
-						this.pool.query('SELECT pg_cancel_backend($1)', [attempt.client.processID])
-							.catch(() => {});
-					}
-				}, attempt.cancelAfterMs);
-			}
-			attempt.promise = run(attempt);
+			attempt.promise = (async () => {
+				try {
+					attempt.client = await this.pool.connect();
+				} catch (cause) {
+					throw Object.assign(new Error('search plan could not connect', { cause }), {connectFailed: true});
+				}
+				if (attempt.abandoned) return { mode: attempt.mode, rows: [] };
+				if (attempt.cancelAfterMs > 0) {
+					attempt.cancelTimer = setTimeout(() => {
+						attempt.budgetCancelled = true;
+						if (attempt.client.processID) {
+							this.pool.query('SELECT pg_cancel_backend($1)', [attempt.client.processID]).catch(() => {});
+						}
+					}, attempt.cancelAfterMs);
+				}
+				return run(attempt);
+			})();
 			attempt.settled = attempt.promise.then(
 				(result) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: true, mode: attempt.mode, rows: result.rows }; },
 				(error) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: false, mode: attempt.mode, error, budgetCancelled: Boolean(attempt.budgetCancelled), skipped: Boolean(error?.planSkipped) }; },
@@ -525,7 +522,7 @@ const methods = {
 			for (const attempt of attempts) {
 				if (attempt.timer) clearTimeout(attempt.timer);
 				if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer);
-				attempt.client.release();
+				attempt.client?.release();
 			}
 		};
 		const raceStartedAt = Date.now();
@@ -536,7 +533,7 @@ const methods = {
 		let first = null;
 		const failures = [];
 		while (!first) {
-			const pending = attempts.filter((attempt) => attempt.started && !attempt.done);
+			const pending = attempts.filter((attempt) => attempt.started && !attempt.consumed);
 			const waiting = attempts.filter((attempt) => !attempt.started && !attempt.done);
 			if (pending.length === 0 && waiting.length === 0) break;
 			const racers = pending.map((attempt) => attempt.settled);
@@ -550,6 +547,7 @@ const methods = {
 			const settled = await Promise.race(racers);
 			if (timer) clearTimeout(timer);
 			if (!settled) continue;
+			attempts.find(attempt => attempt.mode === settled.mode).consumed = true;
 			if (settled.ok) {
 				first = settled;
 			} else {
@@ -561,6 +559,7 @@ const methods = {
 			releaseAll();
 			const error = new Error('all search plans failed');
 			error.failures = failures;
+			error.connectFailed = failures.some(failure => failure.error?.connectFailed);
 			throw error;
 		}
 		const winner = attempts.find((attempt) => attempt.mode === first.mode);
@@ -569,23 +568,24 @@ const methods = {
 		// あるため、採用結果の再利用は短時間に限る。
 		const inconclusive = attempts.some((attempt) => attempt.mode !== first.mode
 			&& (attempt.budgetCancelled || (attempt.started && !attempt.done)));
-		winner.client.release();
+		winner.client?.release();
 		for (const loser of attempts) {
 			if (loser.mode === first.mode) continue;
 			if (loser.timer) clearTimeout(loser.timer);
 			if (loser.cancelTimer) clearTimeout(loser.cancelTimer);
 			if (!loser.started || loser.done) {
 				loser.done = true;
-				loser.client.release();
+				loser.client?.release();
 				continue;
 			}
+			loser.abandoned = true;
 			(async () => {
-				if (loser.client.processID) {
+				if (loser.client?.processID) {
 					await this.pool.query('SELECT pg_cancel_backend($1)', [loser.client.processID])
 						.catch(() => {});
 				}
 				await loser.settled;
-				loser.client.release();
+				loser.client?.release();
 			})().catch(() => {});
 		}
 		return { ...first, inconclusive };
@@ -862,7 +862,7 @@ const methods = {
 				offsetSql = ` OFFSET $${values.length}`;
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
 			if (viewerClause) clauses.push(viewerClause);
 			return {
 				sql: `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
@@ -893,41 +893,37 @@ const methods = {
 		};
 	},
 
-	// 単純検索。照合対象は表示本文（view_content）とタグだけ。
-	// 関連語がある場合は、検索語そのものの一致を先、関連語の一致を後に並べる。
-	// 一致件数が多い語は索引の候補を全件確認するため、同じ条件の結果を
-	// 30秒だけ保持して繰り返しの検索で引き直さない。鍵に limit は入れず、
-	// 未キャッシュ時は経路の上限 100 件に番兵 1 件を足した深さで引き、
-	// 要求ごとの limit で切り直す。offset・beforeId・カーソル・段・
-	// 閲覧者は鍵に残す。
+	// 単純検索の結果は要求された深さだけ取得し、同じ条件の同時取得もまとめる。
 	async _searchSimplePostIds(q, options) {
-		if (!this._simpleSearchCache) this._simpleSearchCache = new Map();
+		const cache = this._simpleSearchCache || (this._simpleSearchCache = new MemoryBoundedCache({maxSize: 512, ttlMs: 30000}));
 		const { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId } = options;
-		const key = [
-			q, normalizedOffset, normalizedBeforeId ?? '',
-			decodedCursor ? `${decodedCursor.createdAt}|${decodedCursor.id}` : '',
-			cursorTier ?? '',
-			viewerId ?? '',
-		].join('\n');
-		const cached = this._simpleSearchCache.get(key);
-		if (cached && cached.expiresAt > Date.now()) {
-			return sliceSimpleSearchResult(cached.result, normalizedLimit);
+		const key = JSON.stringify([q, normalizedOffset, normalizedBeforeId ?? null,
+			decodedCursor ? [decodedCursor.createdAt, decodedCursor.id] : null,
+			cursorTier ?? null, viewerId ?? null]);
+		while (true) {
+			const cached = cache.get(key);
+			if (cached?.promise) {
+				await cached.promise;
+				continue;
+			}
+			if (cached && (cached.limit >= normalizedLimit || cached.result.rows.length <= cached.limit)) {
+				return sliceSimpleSearchResult(cached.result, normalizedLimit);
+			}
+			const entry = { promise: Promise.resolve().then(() => this._searchSimplePostIdsUncached(q, options)) };
+			cache.set(key, entry);
+			try {
+				const result = await entry.promise;
+				if (cache.get(key) === entry) cache.set(key, { result, limit: normalizedLimit });
+				return sliceSimpleSearchResult(result, normalizedLimit);
+			} catch (error) {
+				if (cache.get(key) === entry) cache.delete(key);
+				throw error;
+			}
 		}
-		const result = await this._searchSimplePostIdsUncached(q, {
-			...options,
-			normalizedLimit: 101,
-			requestedLimit: normalizedLimit,
-		});
-		if (this._simpleSearchCache.size >= 512) this._simpleSearchCache.clear();
-		this._simpleSearchCache.set(key, { result, expiresAt: Date.now() + 30000 });
-		return sliceSimpleSearchResult(result, normalizedLimit);
 	},
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, requestedLimit }) {
-		// normalizedLimit は常に canonical な深さ 101。要求された limit は
-		// requestedLimit に残し、プラン選択の深さ区分と競走の予算だけに使う。
-		// 取得する行数・切り捨ては canonical な深さで行う。
-		const planDepth = normalizedOffset + (requestedLimit ?? normalizedLimit);
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
+		const planDepth = normalizedOffset + normalizedLimit;
 		const relations = await this._getTagRelations();
 		const relatedWords = findRelatedWords(relations, q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
@@ -977,7 +973,7 @@ const methods = {
 				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
 				const candidateOffsetIdx = candidateValues.length;
 				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
-					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
 				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
 				candidate = {
 					mode: substring ? 'substring' : 'spaced',
@@ -986,7 +982,7 @@ const methods = {
 				};
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
 			if (viewerClause) {
 				clauses.push(viewerClause);
 				orderedClauses.push(viewerClause);
@@ -1017,9 +1013,7 @@ const methods = {
 				: 'FALSE';
 		};
 		const want = normalizedLimit + 1;
-		// プラン選択の深さは要求された limit から決める。段ごとの取得は
-		// canonical な深さで行うため、段1の深さも段0と同じ要求値を使う。
-		const planWant = (requestedLimit ?? normalizedLimit) + 1;
+		const planWant = want;
 		const planNeed = decodedCursor || normalizedBeforeId != null
 			? planWant
 			: normalizedOffset + planWant;
@@ -1075,7 +1069,7 @@ const methods = {
 				}
 				const candidateLimitIdx = candidateValues.length;
 				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
-					{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+					{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
 				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
 				candidate = {
 					mode: useSpaced ? 'spaced' : 'substring',
@@ -1084,7 +1078,7 @@ const methods = {
 				};
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-				{ block: true, locked: true, scheduled: true, shadow: true, muted: true });
+				{ block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true });
 			if (viewerClause) {
 				where.push(viewerClause);
 				orderedWhere.push(viewerClause);
@@ -1129,8 +1123,6 @@ const methods = {
 			}
 			combined = combined.slice(normalizedOffset, normalizedOffset + want);
 		}
-		// canonical な深さで引いた行をそのまま返す。呼び出し側が
-		// 要求ごとの limit で切り直し、has_more・next_cursor・tiers を作る。
 		return { rows: combined };
 	},
 

@@ -690,10 +690,10 @@ const methods = {
 			if (post.replyTo) await client.query('UPDATE posts SET reply_count = reply_count + 1 WHERE id = $1', [post.replyTo]);
 			if (post.repostTo) await client.query('UPDATE posts SET repost_count = repost_count + 1 WHERE id = $1', [post.repostTo]);
 			this._getPostCache()?.delete(Number(postId));
-			this._invalidateProfileStatsCache(post.userId);
 			await this.enqueuePostEvent('post.created', { postId: Number(postId), userId: post.userId }, { postId: Number(postId), client });
 			return post;
 		});
+		if (published) this._invalidateProfileStatsCache(published.userId);
 		this._invalidateNewReward(published);
 		return published;
 	},
@@ -776,7 +776,7 @@ const methods = {
 		if (sets.length === 0) {
 			return this.getPostById(postId);
 		}
-		return this._withTransaction(async (client) => {
+		const result = await this._withTransaction(async (client) => {
 			const existingResult = await client.query(
 				'SELECT user_id, tags, genres FROM posts WHERE id = $1 FOR UPDATE',
 				[Number(postId)],
@@ -806,13 +806,18 @@ const methods = {
 			}
 			return updated;
 		});
+		if (result && (fields.tags !== undefined || fields.genres !== undefined)) this._invalidateAffinityCaches(result.userId);
+		if (result && (fields.attachments !== undefined || fields.postOptions !== undefined)) {
+			this._invalidateProfileStatsCache(result.userId);
+		}
+		return result;
 	},
 
 	async deletePost(postId, userId) {
 		const targetId = Number(postId);
 		this._getPostCache()?.delete(targetId);
 		this._getPostMetricsCache()?.delete(targetId);
-		return this._withTransaction(async (client) => {
+		const deleted = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT user_id, reply_to, repost_to FROM posts WHERE id = $1 FOR UPDATE', [targetId]);
 			if (!rows[0] || Number(rows[0].user_id) !== Number(userId)) {
 				return false;
@@ -858,11 +863,10 @@ const methods = {
 			await client.query('DELETE FROM pinned_posts WHERE post_id = $1', [targetId]);
 			await trackRemoval(client);
 			const result = await client.query('DELETE FROM posts WHERE id = $1', [targetId]);
-			if (result.rowCount > 0 && userId) {
-				this._invalidateProfileStatsCache(userId);
-			}
 			return result.rowCount > 0;
 		});
+		if (deleted) this._invalidateProfileStatsCache(userId);
+		return deleted;
 	},
 
 	async adminDeletePost(postId) {
@@ -870,7 +874,7 @@ const methods = {
 		this._getPostCache()?.delete(targetId);
 		this._getPostMetricsCache()?.delete(targetId);
 		let authorId = null;
-		return this._withTransaction(async (client) => {
+		const deleted = await this._withTransaction(async (client) => {
 			const { rows } = await client.query('SELECT user_id, reply_to, repost_to FROM posts WHERE id = $1 FOR UPDATE', [targetId]);
 			if (rows[0]) {
 				const post = rows[0];
@@ -917,11 +921,10 @@ const methods = {
 			await client.query('DELETE FROM pinned_posts WHERE post_id = $1', [Number(postId)]);
 			await trackRemoval(client);
 			const result = await client.query('DELETE FROM posts WHERE id = $1', [Number(postId)]);
-			if (result.rowCount > 0 && authorId) {
-				this._invalidateProfileStatsCache(authorId);
-			}
 			return result.rowCount > 0;
 		});
+		if (deleted && authorId != null) this._invalidateProfileStatsCache(authorId);
+		return deleted;
 	},
 
 	async getRecentPosts(limit = 30) {

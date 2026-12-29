@@ -1,6 +1,7 @@
 'use strict';
 
 const appConfig = require('../../../../config');
+const RefreshAheadCache = require('../../../../utils/RefreshAheadCache');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../../../utils/recommendation');
 const { TRUST_DECAY_TAU_DAYS } = require('../../../../utils/reputationPolicy');
@@ -103,6 +104,28 @@ const methods = {
 		return rows;
 	},
 
+	_invalidateAffinityCaches(userId = null, kind = null) {
+		const caches = kind === 'keyword' ? [this._affinityCache]
+			: kind === 'genre' ? [this._genreAffinityCache] : [this._affinityCache,this._genreAffinityCache];
+		for (const cache of caches) {
+			if (userId == null) cache?.clear();
+			else cache?.invalidate(Number(userId));
+		}
+	},
+
+	_getTopAffinityRows(userId, kind) {
+		const genre = kind === 'genre';
+		const field = genre ? '_genreAffinityCache' : '_affinityCache';
+		const cache = this[field] || (this[field] = new RefreshAheadCache({freshMs:60000, staleMs:60000, maxEntries:256}));
+		const sql = genre
+			? 'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200'
+			: 'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200';
+		return cache.get(Number(userId), async () => {
+			const {rows} = await this.pool.query(sql, [Number(userId)]);
+			return {rows};
+		});
+	},
+
 	async getUserRecommendationProfile(userId, options = {}) {
 		await this.flushPendingAffinityWrites?.();
 		const id = Number(userId);
@@ -159,14 +182,8 @@ const methods = {
 				[id],
 			);
 		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
-			this.pool.query(
-				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-				[id],
-			),
-			this.pool.query(
-				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-				[id],
-			).catch(() => ({ rows: [] })),
+			this._getTopAffinityRows(id, 'keyword'),
+			this._getTopAffinityRows(id, 'genre').catch(() => ({rows: []})),
 			followPromise,
 			extendedPromise,
 			this.pool.query(
@@ -280,14 +297,8 @@ const methods = {
 				if (firstPage.length < 500) return firstPage;
 				return firstPage.concat(await fallbackFollows(500));
 			}) : fallbackFollows(),
-			this.pool.query(
-				'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-				[id],
-			),
-			this.pool.query(
-				'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-				[id],
-			).catch(() => ({ rows: [] })),
+			this._getTopAffinityRows(id, 'keyword'),
+			this._getTopAffinityRows(id, 'genre').catch(() => ({rows: []})),
 			relationship ? relationship.then((row) => (
 				row && Object.hasOwn(row, 'block') ? row.block : fallbackBlocks()
 			)) : fallbackBlocks(),
@@ -443,8 +454,7 @@ const methods = {
 				 SELECT user_id, key, score, COALESCE(updated_at, NOW()) FROM _affinity_derived WHERE kind = 'genre'`,
 			);
 			await client.query('COMMIT');
-			this._affinityCache?.clear();
-			this._genreAffinityCache?.clear();
+			this._invalidateAffinityCaches();
 			return summary;
 		} catch (error) {
 			try { await client.query('ROLLBACK'); } catch (_) { /* 接続側の失敗時は無視する */ }
@@ -534,8 +544,6 @@ const methods = {
 		// giving personalization enough candidates to make a meaningful difference.
 		const candidateLimit = Math.min(800, Math.max(240, normalizedLimit * 8)) + 1;
 
-		if (!this._affinityCache) this._affinityCache = new Map();
-		if (!this._genreAffinityCache) this._genreAffinityCache = new Map();
 		if (!this._followCache) this._followCache = new Map();
 		if (!this._reactionCache) this._reactionCache = new Map();
 		if (!this._feedbackCache) this._feedbackCache = new Map();
@@ -558,16 +566,12 @@ const methods = {
 		let mutedAuthors = new Set();
 
 		if (validViewerId != null) {
-			const cachedAffinity = this._affinityCache.get(validViewerId);
-			const cachedGenreAffinity = this._genreAffinityCache.get(validViewerId);
 			const cachedFollows = this._followCache.get(validViewerId);
 			const cachedReactions = this._reactionCache.get(validViewerId);
 			const cachedFeedback = this._feedbackCache.get(validViewerId);
 			const cachedBlock = this._blockCache.get(validViewerId);
 			const cachedMute = this._muteCache.get(validViewerId);
 
-			if (cachedAffinity && cachedAffinity.expiresAt > now) keywordProfile = cachedAffinity.profile;
-			if (cachedGenreAffinity && cachedGenreAffinity.expiresAt > now) genreProfile = cachedGenreAffinity.profile;
 			if (cachedFollows && cachedFollows.expiresAt > now) directFollows = cachedFollows.follows;
 			if (cachedReactions && cachedReactions.expiresAt > now) reactedPostIds = cachedReactions.posts;
 			if (cachedFeedback && cachedFeedback.expiresAt > now) {
@@ -579,111 +583,88 @@ const methods = {
 			if (cachedBlock && cachedBlock.expiresAt > now) blockedAuthors = cachedBlock.blocks;
 			if (cachedMute && cachedMute.expiresAt > now) mutedAuthors = cachedMute.mutes;
 
-			const needsAffinity = !cachedAffinity || cachedAffinity.expiresAt <= now;
-			const needsGenreAffinity = !cachedGenreAffinity || cachedGenreAffinity.expiresAt <= now;
 			const needsFollows = !cachedFollows || cachedFollows.expiresAt <= now;
 			const needsReactions = !cachedReactions || cachedReactions.expiresAt <= now;
 			const needsFeedback = !cachedFeedback || cachedFeedback.expiresAt <= now;
 			const needsBlock = !cachedBlock || cachedBlock.expiresAt <= now;
 			const needsMute = !cachedMute || cachedMute.expiresAt <= now;
 
-			if (needsAffinity || needsGenreAffinity || needsFollows || needsReactions || needsFeedback || needsBlock || needsMute) {
-				const [
-					affinityRows,
-					genreAffinityRows,
-					followRows,
-					reactionRows,
-					feedbackRows,
-					viewer,
-					muteIds,
-				] = await Promise.all([
-					needsAffinity
-						? this.pool.query(
-							'SELECT keyword, score, updated_at FROM user_keyword_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-							[validViewerId],
-						)
-						: Promise.resolve({ rows: [] }),
-					needsGenreAffinity
-						? this.pool.query(
-							'SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = $1 ORDER BY score DESC LIMIT 200',
-							[validViewerId],
-						).catch(() => ({ rows: [] }))
-						: Promise.resolve({ rows: [] }),
-					needsFollows
-						? this._getAllFollowIdRows(validViewerId).then((rows) => ({ rows }))
-						: Promise.resolve({ rows: [] }),
-					needsReactions
-						? this.pool.query(
-							`SELECT post_id FROM (
-								(SELECT post_id, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
-								UNION ALL
-								(SELECT post_id, created_at FROM stars WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
-								UNION ALL
-								(SELECT post_id, created_at FROM reposts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
-							) _r`,
-							[validViewerId],
-						)
-						: Promise.resolve({ rows: [] }),
-					(needsFeedback && typeof this.getPostFeedbackForUser === 'function')
-						? this.getPostFeedbackForUser(validViewerId).catch(() => ({ postIds: [], authorIds: [] }))
-						: Promise.resolve(null),
-					needsBlock
-						? this.getUserById(validViewerId).catch(() => null)
-						: Promise.resolve(null),
-					needsMute
-						? this.getMuteIds(validViewerId).catch(() => [])
-						: Promise.resolve([]),
-				]);
+			const [
+				affinityRows,
+				genreAffinityRows,
+				followRows,
+				reactionRows,
+				feedbackRows,
+				viewer,
+				muteIds,
+			] = await Promise.all([
+				this._getTopAffinityRows(validViewerId, 'keyword'),
+				this._getTopAffinityRows(validViewerId, 'genre').catch(() => ({rows: []})),
+				needsFollows
+					? this._getAllFollowIdRows(validViewerId).then((rows) => ({ rows }))
+					: Promise.resolve({ rows: [] }),
+				needsReactions
+					? this.pool.query(
+						`SELECT post_id FROM (
+							(SELECT post_id, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+							UNION ALL
+							(SELECT post_id, created_at FROM stars WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+							UNION ALL
+							(SELECT post_id, created_at FROM reposts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+						) _r`,
+						[validViewerId],
+					)
+					: Promise.resolve({ rows: [] }),
+				(needsFeedback && typeof this.getPostFeedbackForUser === 'function')
+					? this.getPostFeedbackForUser(validViewerId).catch(() => ({ postIds: [], authorIds: [] }))
+					: Promise.resolve(null),
+				needsBlock
+					? this.getUserById(validViewerId).catch(() => null)
+					: Promise.resolve(null),
+				needsMute
+					? this.getMuteIds(validViewerId).catch(() => [])
+					: Promise.resolve([]),
+			]);
 
-				if (needsAffinity) {
-					// 古い興味を自然に退役させるため updated_at で時間減衰（半減期14日）し、
-					// 減衰後の上位25件だけをプロファイルに残す。
-					keywordProfile = buildAffinityProfile(affinityRows.rows, { now, limit: 25 });
-					if (this._affinityCache.size >= 2000) this._affinityCache.clear();
-					this._affinityCache.set(validViewerId, { profile: keywordProfile, expiresAt: Date.now() + 60000 });
-				}
-				if (needsGenreAffinity) {
-					genreProfile = buildAffinityProfile(
-						(genreAffinityRows.rows || []).map((row) => ({ keyword: row.genre, score: row.score, updated_at: row.updated_at })),
-						{ now, limit: 40 },
-					);
-					if (this._genreAffinityCache.size >= 2000) this._genreAffinityCache.clear();
-					this._genreAffinityCache.set(validViewerId, { profile: genreProfile, expiresAt: Date.now() + 60000 });
-				}
-				if (needsFollows) {
-					directFollows = new Set((followRows.rows || []).map((r) => Number(r.following_id)));
-					if (this._followCache.size >= 2000) this._followCache.clear();
-					this._followCache.set(validViewerId, { follows: directFollows, expiresAt: Date.now() + 60000 });
-				}
-				if (needsReactions) {
-					reactedPostIds = new Set((reactionRows.rows || []).map((r) => Number(r.post_id)));
-					if (this._reactionCache.size >= 2000) this._reactionCache.clear();
-					this._reactionCache.set(validViewerId, { posts: reactedPostIds, expiresAt: Date.now() + 60000 });
-				}
-				if (needsFeedback && feedbackRows) {
-					dislikedPostIds = new Set((feedbackRows.postIds || []).map(Number).filter(Number.isInteger));
-					dislikedAuthors = new Set((feedbackRows.authorIds || []).map(Number).filter(Number.isInteger));
-					dislikedAuthorCounts = feedbackRows.authorCounts instanceof Map ? feedbackRows.authorCounts : new Map();
-					negativeTagCounts = feedbackRows.tagCounts instanceof Map ? feedbackRows.tagCounts : new Map();
-					if (this._feedbackCache.size >= 2000) this._feedbackCache.clear();
-					this._feedbackCache.set(validViewerId, {
-						postIds: dislikedPostIds,
-						authorIds: dislikedAuthors,
-						authorCounts: dislikedAuthorCounts,
-						tagCounts: negativeTagCounts,
-						expiresAt: Date.now() + 60000,
-					});
-				}
-				if (needsBlock) {
-					blockedAuthors = new Set(Array.isArray(viewer?.block) ? viewer.block.map(Number).filter(Number.isInteger) : []);
-					if (this._blockCache.size >= 2000) this._blockCache.clear();
-					this._blockCache.set(validViewerId, { blocks: blockedAuthors, expiresAt: Date.now() + 60000 });
-				}
-				if (needsMute) {
-					mutedAuthors = new Set((muteIds || []).map(Number).filter(Number.isInteger));
-					if (this._muteCache.size >= 2000) this._muteCache.clear();
-					this._muteCache.set(validViewerId, { mutes: mutedAuthors, expiresAt: Date.now() + 60000 });
-				}
+			// 時間減衰と上位件数の計算は共通取得した元スコアに適用する。
+			keywordProfile = buildAffinityProfile(affinityRows.rows, { now, limit: 25 });
+			genreProfile = buildAffinityProfile(
+				(genreAffinityRows.rows || []).map(row => ({keyword:row.genre,score:row.score,updated_at:row.updated_at})),
+				{now,limit:40},
+			);
+			if (needsFollows) {
+				directFollows = new Set((followRows.rows || []).map((r) => Number(r.following_id)));
+				if (this._followCache.size >= 2000) this._followCache.clear();
+				this._followCache.set(validViewerId, { follows: directFollows, expiresAt: Date.now() + 60000 });
+			}
+			if (needsReactions) {
+				reactedPostIds = new Set((reactionRows.rows || []).map((r) => Number(r.post_id)));
+				if (this._reactionCache.size >= 2000) this._reactionCache.clear();
+				this._reactionCache.set(validViewerId, { posts: reactedPostIds, expiresAt: Date.now() + 60000 });
+			}
+			if (needsFeedback && feedbackRows) {
+				dislikedPostIds = new Set((feedbackRows.postIds || []).map(Number).filter(Number.isInteger));
+				dislikedAuthors = new Set((feedbackRows.authorIds || []).map(Number).filter(Number.isInteger));
+				dislikedAuthorCounts = feedbackRows.authorCounts instanceof Map ? feedbackRows.authorCounts : new Map();
+				negativeTagCounts = feedbackRows.tagCounts instanceof Map ? feedbackRows.tagCounts : new Map();
+				if (this._feedbackCache.size >= 2000) this._feedbackCache.clear();
+				this._feedbackCache.set(validViewerId, {
+					postIds: dislikedPostIds,
+					authorIds: dislikedAuthors,
+					authorCounts: dislikedAuthorCounts,
+					tagCounts: negativeTagCounts,
+					expiresAt: Date.now() + 60000,
+				});
+			}
+			if (needsBlock) {
+				blockedAuthors = new Set(Array.isArray(viewer?.block) ? viewer.block.map(Number).filter(Number.isInteger) : []);
+				if (this._blockCache.size >= 2000) this._blockCache.clear();
+				this._blockCache.set(validViewerId, { blocks: blockedAuthors, expiresAt: Date.now() + 60000 });
+			}
+			if (needsMute) {
+				mutedAuthors = new Set((muteIds || []).map(Number).filter(Number.isInteger));
+				if (this._muteCache.size >= 2000) this._muteCache.clear();
+				this._muteCache.set(validViewerId, { mutes: mutedAuthors, expiresAt: Date.now() + 60000 });
 			}
 		}
 
@@ -1777,9 +1758,27 @@ const methods = {
 		this._queueAffinityDelta('genre', userId, genreAffinityKeys(genres), delta);
 	},
 
-	async flushPendingAffinityWrites() {
+	flushPendingAffinityWrites() {
+		if (this._affinityFlushPromise) {
+			this._affinityFlushAgain = true;
+			return this._affinityFlushPromise;
+		}
+		this._affinityFlushPromise = Promise.resolve().then(async () => {
+			do {
+				this._affinityFlushAgain = false;
+				if (!await this._flushPendingAffinityBatch()) break;
+			} while (this._affinityFlushAgain && (this._pendingKeywordAffinityDeltas?.size || this._pendingGenreAffinityDeltas?.size));
+		}).finally(() => {
+			this._affinityFlushPromise = null;
+			if (this._pendingKeywordAffinityDeltas?.size || this._pendingGenreAffinityDeltas?.size) this._scheduleAffinityFlush();
+		});
+		return this._affinityFlushPromise;
+	},
+
+	async _flushPendingAffinityBatch() {
 		if (this._affinityFlushTimer) clearTimeout(this._affinityFlushTimer);
 		this._affinityFlushTimer = null;
+		let complete = true;
 		const batches = [
 			['keyword', '_pendingKeywordAffinityDeltas', 'user_keyword_affinities', 'keyword'],
 			['genre', '_pendingGenreAffinityDeltas', 'user_genre_affinities', 'genre'],
@@ -1824,9 +1823,9 @@ const methods = {
 						[userIds, keys, deltas],
 					);
 				});
-				const cache = kind === 'genre' ? this._genreAffinityCache : this._affinityCache;
-				if (cache) for (const id of new Set(userIds)) cache.delete(id);
+				for (const id of new Set(userIds)) this._invalidateAffinityCaches(id,kind);
 			} catch (error) {
+				complete = false;
 				// 失敗した分は取りこぼさず次のフラッシュへ合算して持ち越す。
 				const target = this[field] || (this[field] = new Map());
 				for (const entry of entries) {
@@ -1839,6 +1838,7 @@ const methods = {
 				console.warn(`[affinity] deferred flush failed (${kind}):`, error.message);
 			}
 		}
+		return complete;
 	},
 
 	async _adjustUserKeywordAffinitiesForTags(client, userId, tags, delta) {
@@ -1932,10 +1932,9 @@ const methods = {
 	async dislikePost(userId, postId) {
 		const uId = Number(userId);
 		const pId = Number(postId);
-		this._affinityCache?.delete(uId);
-		this._genreAffinityCache?.delete(uId);
+		this._invalidateAffinityCaches(uId);
 		this._feedbackCache?.delete(uId);
-		return this._withTransaction(async (client) => {
+		const result = await this._withTransaction(async (client) => {
 			const { rows } = await client.query(
 				'SELECT tags, genres, content, view_content FROM posts WHERE id = $1 LIMIT 1',
 				[pId],
@@ -1962,6 +1961,8 @@ const methods = {
 			await this._adjustUserGenreAffinitiesForGenres(client, uId, post.genres, -15);
 			return true;
 		});
+		this._invalidateAffinityCaches(uId);
+		return result;
 	},
 
 	async recordPostFeedback(userId, postId, kind = 'not_interested') {

@@ -265,3 +265,61 @@ test('PostgreSQL実DB: rawとbitmapの並行更新を同順で直列化し、増
     }
   }
 });
+
+test('複数人の閲覧と生表示を一つのロック・一つの投稿更新にまとめる', async () => {
+ const store=sketchStore();
+ const {adapter,calls}=recordingAdapter((sql,params)=>store.handler(sql,params));
+ const result=await adapter.recordImpressionBatch([
+   {userId:7,postIds:[11,12,11],kind:'view'},
+   {userId:8,postIds:[11],kind:'view'},
+   {userId:7,postIds:[11],kind:'reaction'},
+ ],[11,13,11],[3,2,999]);
+ assert.deepEqual(result,{recorded:[11,12],rawRecorded:[11,13]});
+ const updates=calls.filter(c=>c.sql.includes('UPDATE posts'));
+ assert.equal(updates.length,1);
+ assert.deepEqual(updates[0].params,[[11,12,13],[2,1,null],[1,0,null],[0,0,null],[3,0,2]]);
+ assert.equal(calls.filter(c=>c.sql.includes('FOR UPDATE')).length,1);
+ assert.equal(RoaringBitmap.deserialize(store.get(11).view).cardinality(),2);
+ assert.equal(store.get(13),null);
+ assert.match(updates[0].sql,/IS DISTINCT FROM/);
+});
+
+test('PostgreSQL実DB: 統合書込・重複sketch・raw単独・存在しない投稿・並行更新', { skip: !impressionTestPgUrl }, async (t) => {
+ const {Pool}=require('pg');
+ const schema='impression_merged_'+require('node:crypto').randomBytes(8).toString('hex');
+ const control=new Pool({connectionString:impressionTestPgUrl,max:1});
+ await control.query(`CREATE SCHEMA "${schema}"`);
+ const pool=new Pool({connectionString:impressionTestPgUrl,max:5,options:`-c search_path=${schema} -c deadlock_timeout=40ms -c statement_timeout=10000ms`});
+ t.after(async()=>{await pool.end();await control.query(`DROP SCHEMA "${schema}" CASCADE`);await control.end()});
+ await pool.query(`
+ CREATE TABLE posts(id int PRIMARY KEY,impression_raw_count int NOT NULL DEFAULT 0,impression_view_count int NOT NULL DEFAULT 0,impression_reaction_count int NOT NULL DEFAULT 0,impression_detail_count int NOT NULL DEFAULT 0);
+ CREATE TABLE post_impression_sketches(post_id int PRIMARY KEY REFERENCES posts(id),view_bitmap bytea,reaction_bitmap bytea,detail_bitmap bytea);
+ CREATE TABLE writes(kind text NOT NULL);
+ CREATE FUNCTION count_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO writes VALUES(TG_TABLE_NAME);RETURN NEW;END $$;
+ CREATE TRIGGER p_write AFTER UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION count_write();
+ CREATE TRIGGER s_write AFTER INSERT OR UPDATE ON post_impression_sketches FOR EACH ROW EXECUTE FUNCTION count_write();
+ INSERT INTO posts(id) VALUES (1),(2),(3);
+ `);
+ const adapter=new PostgresAdapter({});adapter.pool=pool;adapter.transactionRetries=0;
+ const events=[{userId:11,postIds:[2,1,999],kind:'view'},{userId:12,postIds:[1,2],kind:'view'}];
+ assert.deepEqual(await adapter.recordImpressionBatch(events,[1,3,999],[5,2,1]),{recorded:[2,1],rawRecorded:[1,3]});
+ const rows=()=>pool.query('SELECT id,impression_raw_count AS raw,impression_view_count AS v,impression_reaction_count AS r,impression_detail_count AS d FROM posts ORDER BY id').then(r=>r.rows);
+ assert.deepEqual(await rows(),[{id:1,raw:5,v:2,r:0,d:0},{id:2,raw:0,v:2,r:0,d:0},{id:3,raw:2,v:0,r:0,d:0}]);
+ const count=async()=>Number((await pool.query('SELECT COUNT(*) FROM writes')).rows[0].count);
+ const before=await count(); assert.equal(before,5);
+ await adapter.recordImpressionBatch(events,[],null);
+ assert.equal(await count(),before,'既に数えた閲覧では投稿もスケッチも書き換えない');
+ await Promise.all([
+   adapter.recordImpressionBatch([{userId:13,postIds:[2,1],kind:'view'}],[1,2],[2,3]),
+   adapter.addRawImpressions([2,1],[4,1]),
+   adapter.recordImpressions(22,[1,2],'reaction'),
+   adapter.recordImpressions(33,[2,1],'detail'),
+ ]);
+ assert.deepEqual(await rows(),[{id:1,raw:8,v:3,r:1,d:1},{id:2,raw:7,v:3,r:1,d:1},{id:3,raw:2,v:0,r:0,d:0}]);
+ const sketches=(await pool.query('SELECT * FROM post_impression_sketches ORDER BY post_id')).rows;
+ assert.equal(sketches.length,2);
+ for(const row of sketches){
+   const view=RoaringBitmap.deserialize(row.view_bitmap);
+   assert.equal(view.cardinality(),3);assert.ok(view.has(11)&&view.has(12)&&view.has(13));
+ }
+});

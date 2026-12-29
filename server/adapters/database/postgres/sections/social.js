@@ -75,7 +75,7 @@ const methods = {
 			throw Object.assign(new Error('Cannot block yourself'), { statusCode: 400 });
 		}
 
-		return this._withTransaction(async (client) => {
+		const result = await this._withTransaction(async (client) => {
 			const userRes = await client.query('SELECT id, "block" FROM users WHERE id = $1 FOR UPDATE', [u1]);
 			if (userRes.rows.length === 0) {
 				throw Object.assign(new Error('User not found'), { statusCode: 400 });
@@ -100,14 +100,15 @@ const methods = {
 
 			this._updateCachedUser(u1, { block: normalized });
 			this._invalidateImposterCache();
-			this._invalidateProfileStatsCache(u1);
-			this._invalidateProfileStatsCache(u2);
 
 			return {
 				blocked: !isBlocked,
 				block: normalized,
 			};
 		});
+		this._invalidateProfileStatsCache(u1);
+		this._invalidateProfileStatsCache(u2);
+		return result;
 	},
 
 	async toggleMute(userId, targetUserId) {

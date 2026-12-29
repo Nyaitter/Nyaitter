@@ -10,6 +10,7 @@ const {
 const { selectNyaitterId } = require('../../../../utils/nyaitterId');
 const appConfig = require('../../../../config');
 const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
+const RefreshAheadCache = require('../../../../utils/RefreshAheadCache');
 const { normalizeNotificationActors } = require('../../../../utils/notification');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
@@ -25,6 +26,12 @@ const IMPOSTER_USER_COLUMNS = [
 	'account_operation', 'age_estimate', 'age_source', 'age_estimated_at', 'age_samples',
 	'last_active_at', 'created_at',
 ].join(', ');
+
+const PUBLIC_PROFILE_POST = `group_id IS NULL AND scheduled_at IS NULL
+ AND COALESCE(post_options->>'visibility', 'public') = 'public'
+ AND COALESCE(post_options->'visibilityTargets', '[]'::jsonb) = '[]'::jsonb`;
+const PROFILE_MEDIA = `jsonb_typeof(attachments) = 'array'
+ AND (attachments @> '[{"type":"image"}]'::jsonb OR attachments @> '[{"type":"video"}]'::jsonb)`;
 
 function imposterSettingsOf(user) {
 	const imposter = user?.settings?.imposter;
@@ -150,9 +157,10 @@ const methods = {
 
 	_getProfileStatsCache() {
 		if (!this._profileStatsCache) {
-			this._profileStatsCache = new MemoryBoundedCache({
-				maxSize: 3000,
-				ttlMs: 30000,
+			this._profileStatsCache = new RefreshAheadCache({
+				maxEntries: 3000,
+				freshMs: 30000,
+				staleMs: 30000,
 			});
 		}
 		return this._profileStatsCache;
@@ -161,7 +169,7 @@ const methods = {
 	_invalidateProfileStatsCache(userId) {
 		if (this._profileStatsCache) {
 			if (userId != null) {
-				this._profileStatsCache.delete(Number(userId));
+				this._profileStatsCache.invalidate(Number(userId));
 			} else {
 				this._profileStatsCache.clear();
 			}
@@ -377,13 +385,7 @@ const methods = {
 				this._authorCache.clear();
 			}
 		}
-		if (this._affinityCache) {
-			if (userId != null) {
-				this._affinityCache.delete(Number(userId));
-			} else {
-				this._affinityCache.clear();
-			}
-		}
+		this._invalidateAffinityCaches(userId);
 		if (this._followCache) {
 			if (userId != null) {
 				this._followCache.delete(Number(userId));
@@ -1034,36 +1036,24 @@ const methods = {
 
 	async getPublicProfileStats(userId) {
 		const targetUserId = Number(userId);
-		if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+		if (!isUserId(targetUserId)) {
 			return {
 				followingCount: 0, followerCount: 0, postCount: 0, mediaCount: 0, pinnedPostId: null,
 				following_count: 0, follower_count: 0, post_count: 0, media_count: 0, pinned_post_id: null,
 			};
 		}
 
-		const cache = this._getProfileStatsCache();
-		const cached = cache?.get(targetUserId);
-		if (cached) return cached;
+		return this._getProfileStatsCache().get(targetUserId, () => this._loadPublicProfileStats(targetUserId));
+	},
 
+	async _loadPublicProfileStats(targetUserId) {
 		const { rows } = await this.pool.query(
 			`SELECT
 				(SELECT COUNT(*)::int FROM follows WHERE follower_id = $1) AS following_count,
 				(SELECT COUNT(*)::int FROM follows WHERE following_id = $1) AS follower_count,
-				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND group_id IS NULL AND scheduled_at IS NULL
-				 AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0) AS post_count,
-				(WITH media_ids AS MATERIALIZED (
-					SELECT id FROM posts WHERE user_id = $1 AND scheduled_at IS NULL AND (search_flags & 1) <> 0
-					 AND COALESCE(post_options->>'visibility', 'public') = 'public' AND COALESCE(jsonb_array_length(post_options->'visibilityTargets'), 0) = 0
-				 )
-				 SELECT COUNT(*)::int FROM media_ids m
-				 JOIN posts p ON p.id = m.id
-					WHERE p.group_id IS NULL
-						AND p.attachments IS NOT NULL
-						AND jsonb_typeof(p.attachments) = 'array'
-						AND EXISTS (
-							SELECT 1 FROM jsonb_array_elements(p.attachments) AS attachment(file)
-							WHERE COALESCE(attachment.file->>'type', 'file') IN ('image', 'video')
-						)) AS media_count,
+				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND ${PUBLIC_PROFILE_POST}) AS post_count,
+				(SELECT COUNT(*)::int FROM posts WHERE user_id = $1 AND ${PUBLIC_PROFILE_POST}
+				 AND ${PROFILE_MEDIA}) AS media_count,
 				(SELECT post_id FROM pinned_posts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1) AS pinned_post_id,
 				COALESCE((
 					SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', g.id, 'name', g.name, 'icon_data', g.icon_data, 'badge_summary', NULLIF(g.badge_summary, ''))))
@@ -1097,7 +1087,6 @@ const methods = {
 			groupBadges,
 			group_badges: groupBadges,
 		};
-		cache?.set(targetUserId, stats);
 		return stats;
 	},
 

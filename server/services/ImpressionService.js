@@ -11,48 +11,92 @@ const IMPRESSION_KINDS = Object.freeze(['view', 'reaction', 'detail']);
 const RECORDED_TTL_MS = 10 * 60 * 1000;
 const RECORDED_MAX = 100000;
 const recordedUntilByKey = new Map();
-// 生の表示回数は参考値のため、短時間分をまとめて1回の加算にする。
-const RAW_FLUSH_MS = 5000;
-const RAW_FLUSH_MAX_POSTS = 1000;
-const RAW_FLUSH_MAX_TOTAL = 5000;
-const rawPendingByDb = new WeakMap();
-// 生の表示回数の加算が終わったときに呼ぶ。閲覧での変化を購読中へ送るため。
+// 同じ窓の閲覧と表示回数を共有し、重なる投稿への書き込みを一回にまとめる。
+const FLUSH_MS = 5000;
+const FLUSH_MAX_POSTS = 1000;
+const FLUSH_MAX_ENTRIES = 5000;
+const pendingByDb = new WeakMap();
 let rawFlushListener = null;
 function setRawImpressionsFlushedListener(listener) {
 	rawFlushListener = typeof listener === 'function' ? listener : null;
 }
-// view の関与は読み取りページの返却ごとに書き込まず、短い窓でまとめる。
-const VIEW_FLUSH_MS = 5000;
-const VIEW_FLUSH_MAX_ENTRIES = 5000;
-const viewPendingByDb = new WeakMap();
 
-function flushViewImpressions(db) {
-	const pending = viewPendingByDb.get(db);
-	if (!pending || pending.viewers.size === 0) return Promise.resolve();
-	if (pending.timer) {
-		clearTimeout(pending.timer);
-		pending.timer = null;
+function getPending(db) {
+	let pending = pendingByDb.get(db);
+	if (!pending) {
+		pending = { viewers: new Map(), viewTotal: 0, counts: new Map(), rawTotal: 0,
+			posts: new Set(), timer: null, inFlight: null, flushAgain: false };
+		pendingByDb.set(db, pending);
 	}
-	const batches = [...pending.viewers.entries()].map(([viewerId, ids]) => [viewerId, [...ids]]);
+	return pending;
+}
+function resetFailedViews(events) {
+	for (const {userId, postIds} of events) {
+		for (const id of postIds) recordedUntilByKey.delete(`${userId}:view:${id}`);
+	}
+}
+async function notifyRawFlush(db, ids) {
+	if (!ids.length || !rawFlushListener) return;
+	try { await rawFlushListener(db, ids); }
+	catch (_) { /* 配信は記録から独立している。 */ }
+}
+async function flushPendingBatch(db, pending) {
+	if (pending.posts.size === 0) return;
+	if (pending.timer) clearTimeout(pending.timer);
+	pending.timer = null;
+	const events = [...pending.viewers].map(([userId, ids]) => ({userId, postIds: [...ids], kind:'view'}));
+	const rawIds = [...pending.counts.keys()];
+	const rawCounts = rawIds.map(id => pending.counts.get(id));
 	pending.viewers.clear();
-	pending.total = 0;
-	return (async () => {
-		for (const [viewerId, ids] of batches) {
-			try {
-				await db.recordImpressions(viewerId, ids, 'view');
-			} catch (_) {
-				for (const id of ids) recordedUntilByKey.delete(`${viewerId}:view:${id}`);
-			}
-		}
-	})();
+	pending.counts.clear();
+	pending.posts.clear();
+	pending.viewTotal = pending.rawTotal = 0;
+	if (typeof db.recordImpressionBatch === 'function') {
+		let result;
+		try { result = await db.recordImpressionBatch(events, rawIds, rawCounts); }
+		catch (_) { resetFailedViews(events); return; }
+		await notifyRawFlush(db, result.rawRecorded);
+		return;
+	}
+	for (const event of events) {
+		try { await db.recordImpressions(event.userId, event.postIds, event.kind); }
+		catch (_) { resetFailedViews([event]); }
+	}
+	if (rawIds.length) {
+		try { await db.addRawImpressions(rawIds, rawCounts); }
+		catch (_) { return; }
+		await notifyRawFlush(db, rawIds);
+	}
+}
+function flushImpressions(db) {
+	const pending = pendingByDb.get(db);
+	if (!pending) return Promise.resolve();
+	if (pending.inFlight) {
+		pending.flushAgain = true;
+		return pending.inFlight;
+	}
+	if (pending.posts.size === 0) return Promise.resolve();
+	pending.inFlight = Promise.resolve().then(async () => {
+		do {
+			pending.flushAgain = false;
+			await flushPendingBatch(db, pending);
+		} while (pending.flushAgain && pending.posts.size > 0);
+	}).finally(() => { pending.inFlight = null; });
+	return pending.inFlight;
 }
 
-function enqueueViewImpressions(db, viewerId, ids) {
-	let pending = viewPendingByDb.get(db);
-	if (!pending) {
-		pending = { viewers: new Map(), total: 0, timer: null };
-		viewPendingByDb.set(db, pending);
+function scheduleFlush(db, pending) {
+	if (pending.posts.size >= FLUSH_MAX_POSTS || pending.viewTotal >= FLUSH_MAX_ENTRIES || pending.rawTotal >= FLUSH_MAX_ENTRIES) {
+		return flushImpressions(db);
 	}
+	if (!pending.timer) {
+		pending.timer = setTimeout(() => { void flushImpressions(db); }, FLUSH_MS);
+		pending.timer.unref?.();
+	}
+	return Promise.resolve();
+}
+function enqueueViewImpressions(db, viewerId, ids) {
+	const pending = getPending(db);
 	let viewerIds = pending.viewers.get(viewerId);
 	if (!viewerIds) {
 		viewerIds = new Set();
@@ -61,16 +105,10 @@ function enqueueViewImpressions(db, viewerId, ids) {
 	for (const id of ids) {
 		if (viewerIds.has(id)) continue;
 		viewerIds.add(id);
-		pending.total += 1;
+		pending.posts.add(id);
+		pending.viewTotal += 1;
 	}
-	if (pending.total >= VIEW_FLUSH_MAX_ENTRIES) {
-		void flushViewImpressions(db);
-		return;
-	}
-	if (!pending.timer) {
-		pending.timer = setTimeout(() => { void flushViewImpressions(db); }, VIEW_FLUSH_MS);
-		pending.timer.unref?.();
-	}
+	void scheduleFlush(db, pending);
 }
 
 // 反応の配信に生の値を載せないための抜き出し。いいねでは生の値は変わらない。
@@ -161,32 +199,6 @@ function recordPostImpressionsInBackground(db, userId, kind, targets) {
 	void recordPostImpressions(db, userId, kind, targets);
 }
 
-async function flushRawImpressions(db) {
-	const pending = rawPendingByDb.get(db);
-	if (!pending || pending.counts.size === 0) return;
-	if (pending.timer) {
-		clearTimeout(pending.timer);
-		pending.timer = null;
-	}
-	const ids = [...pending.counts.keys()];
-	const counts = ids.map((id) => pending.counts.get(id));
-	pending.counts.clear();
-	pending.total = 0;
-	try {
-		await db.addRawImpressions(ids, counts);
-	} catch (_) {
-		// 記録の失敗で表示を止めない。
-		return;
-	}
-	if (rawFlushListener) {
-		try {
-			await rawFlushListener(db, ids);
-		} catch (_) {
-			// 配信の失敗で記録を止めない。
-		}
-	}
-}
-
 // 生の表示回数は識別しない参考値のため、同じ表示の繰り返しは
 // まとめて1回の加算にする。呼び出し側が viewerKey を渡した場合は、
 // その鍵と投稿ごとに RECORDED_TTL_MS の間は1回だけ数える。
@@ -213,23 +225,13 @@ async function recordRawImpressions(db, targets, viewerKey = null) {
 			}
 			if (freshIds.length === 0) return;
 		}
-		let pending = rawPendingByDb.get(db);
-		if (!pending) {
-			pending = { counts: new Map(), total: 0, timer: null };
-			rawPendingByDb.set(db, pending);
-		}
+		const pending = getPending(db);
 		for (const id of freshIds) {
-			pending.counts.set(id, (pending.counts.get(id) || 0) + 1);
-			pending.total += 1;
+			pending.counts.set(id,(pending.counts.get(id) || 0)+1);
+			pending.posts.add(id);
+			pending.rawTotal += 1;
 		}
-		if (pending.counts.size >= RAW_FLUSH_MAX_POSTS || pending.total >= RAW_FLUSH_MAX_TOTAL) {
-			await flushRawImpressions(db);
-			return;
-		}
-		if (!pending.timer) {
-			pending.timer = setTimeout(() => { void flushRawImpressions(db); }, RAW_FLUSH_MS);
-			pending.timer.unref?.();
-		}
+		await scheduleFlush(db,pending);
 	} catch (_) {
 		// 記録の失敗で表示を止めない。
 	}
@@ -271,8 +273,7 @@ module.exports = {
 	recordPostImpressionsInBackground,
 	recordRawImpressions,
 	recordRawImpressionsInBackground,
-	flushRawImpressions,
-	flushViewImpressions,
+	flushImpressions,
 	setRawImpressionsFlushedListener,
 	withoutRawImpressionCount,
 };

@@ -54,13 +54,16 @@ const methods = {
 			if (!post) return;
 			await this._adjustUserKeywordAffinitiesForTags(client, post.userId, post.tags, 1);
 			await this._adjustUserGenreAffinitiesForGenres(client, post.userId, post.genres, 1);
+			return post.userId;
 		};
 		if (hasEventId) {
-			await this._withTransaction(apply);
+			const userId = await this._withTransaction(apply);
+			if (userId != null) this._invalidateAffinityCaches(userId);
 			// 完了の更新まで済ませたので、呼び出し側の完了処理は省く。
 			return { postEventCompleted: true };
 		}
-		await apply(this.pool);
+		const userId = await apply(this.pool);
+		if (userId != null) this._invalidateAffinityCaches(userId);
 	},
 
 	async enqueuePostEvent(eventType, payload, { postId = null, availableAt = null, client = null } = {}) {

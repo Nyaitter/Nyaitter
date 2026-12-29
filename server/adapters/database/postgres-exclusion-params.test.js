@@ -67,10 +67,13 @@ test('タイムラインの除外作者IDは配列パラメータで渡され、
   assert.deepEqual(calls[0].params, [1, 0]);
 });
 
-function seedViewerCaches(adapter, { blocks }) {
+async function seedViewerCaches(adapter, { blocks }) {
   const expiresAt = Date.now() + 60000;
-  adapter._affinityCache = new Map([[1, { profile: new Map([['猫', 1]]), expiresAt }]]);
-  adapter._genreAffinityCache = new Map([[1, { profile: new Map(), expiresAt }]]);
+  const Cache = require('../../utils/RefreshAheadCache');
+  adapter._affinityCache = new Cache({freshMs:60000,staleMs:60000});
+  adapter._genreAffinityCache = new Cache({freshMs:60000,staleMs:60000});
+  await adapter._affinityCache.get(1,()=>({rows:[{keyword:'猫',score:1,updated_at:new Date()}]}));
+  await adapter._genreAffinityCache.get(1,()=>({rows:[]}));
   adapter._followCache = new Map([[1, { follows: new Set(), expiresAt }]]);
   adapter._reactionCache = new Map([[1, { posts: new Set(), expiresAt }]]);
   adapter._feedbackCache = new Map([[1, {
@@ -82,7 +85,7 @@ function seedViewerCaches(adapter, { blocks }) {
 
 test('おすすめの除外作者IDは候補・親和性チャネルの両方で配列パラメータになり、SQLが除外集合に依らない', async () => {
   const { adapter, calls } = recordingAdapter();
-  seedViewerCaches(adapter, { blocks: [5, 6] });
+  await seedViewerCaches(adapter, { blocks: [5, 6] });
   await adapter.getRecommendedPostIds({ viewerId: 1, limit: 10 });
   const exclusionCalls = calls.filter((call) => call.sql.includes('<> ALL('));
   assert.ok(exclusionCalls.length >= 2, `候補と親和性チャネルの両方で除外する (${exclusionCalls.length})`);
@@ -100,7 +103,7 @@ test('おすすめの除外作者IDは候補・親和性チャネルの両方で
   calls.length = 0;
   adapter._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
   adapter._channelRowsCache = new Map();
-  seedViewerCaches(adapter, { blocks: [7, 8, 9, 10, 11] });
+  await seedViewerCaches(adapter, { blocks: [7, 8, 9, 10, 11] });
   await adapter.getRecommendedPostIds({ viewerId: 1, limit: 10 });
   const secondExclusionCalls = calls.filter((call) => call.sql.includes('<> ALL('));
   const secondCandidate = secondExclusionCalls.find((call) => call.sql.includes('p.reply_to IS NULL AND p.user_id != $1'));

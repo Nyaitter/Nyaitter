@@ -1,0 +1,105 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const PostgresAdapter = require('./postgres/PostgresAdapter');
+let PGlite;
+for (const candidate of ['@electric-sql/pglite', process.env.NYAITTER_TEST_PGLITE_MODULE].filter(Boolean)) {
+  try { ({ PGlite } = require(candidate)); break; } catch (_) { /* try next */ }
+}
+
+test('public search ACL sets preserve every original visibility boundary', { skip: !PGlite }, async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.waitReady;
+  await db.exec(`
+    CREATE TABLE users (id bigint PRIMARY KEY, "block" jsonb NOT NULL DEFAULT '[]', settings jsonb NOT NULL DEFAULT '{}', shadow boolean NOT NULL DEFAULT false);
+    CREATE TABLE posts(id bigint PRIMARY KEY,user_id bigint NOT NULL,group_id int,lock boolean,scheduled_at timestamptz,reply_to bigint);
+    CREATE TABLE follows(follower_id bigint NOT NULL,following_id bigint NOT NULL);
+    CREATE TABLE user_mutes(user_id bigint NOT NULL,muted_user_id bigint NOT NULL);
+    INSERT INTO users(id) SELECT generate_series(1,16);
+    INSERT INTO users(id) VALUES(-1);
+    UPDATE users SET "block"='[2,"3",4.0,"005",null,{},[6]]' WHERE id=1;
+    UPDATE users SET "block"='[1]' WHERE id=6;
+    UPDATE users SET "block"='["1"]' WHERE id=7;
+    UPDATE users SET settings='{"lock":true}' WHERE id IN (9,10,11);
+    UPDATE users SET shadow=true WHERE id IN (12,13);
+    INSERT INTO follows VALUES (1,10),(10,1),(1,13);
+    INSERT INTO user_mutes VALUES (1,14);
+    INSERT INTO posts(id,user_id,group_id,lock,scheduled_at,reply_to) VALUES
+      (1,1,NULL,false,NOW(),NULL),
+      (2,2,NULL,false,NULL,NULL),(3,3,NULL,false,NULL,NULL),(4,4,NULL,false,NULL,NULL),
+      (5,5,NULL,false,NULL,NULL),(6,6,NULL,false,NULL,NULL),(7,7,NULL,false,NULL,NULL),
+      (8,8,NULL,true,NULL,NULL),(9,9,NULL,false,NULL,NULL),(10,10,NULL,false,NULL,NULL),
+      (11,11,NULL,false,NULL,1),(12,12,NULL,false,NULL,NULL),(13,13,NULL,false,NULL,NULL),
+      (14,14,NULL,false,NULL,NULL),(15,15,NULL,false,NOW(),NULL),(16,16,NULL,false,NULL,NULL),
+      (17,-1,NULL,false,NULL,NULL),(18,1,1,false,NULL,NULL),
+      (19,9,NULL,false,NULL,8),(20,9,NULL,false,NULL,9999);
+  `);
+  const adapter = new PostgresAdapter({});
+  const flags = {block:true,locked:true,scheduled:true,shadow:true,muted:true};
+  const read = async (viewer, publicSearch) => {
+    const values=[];
+    const acl=adapter._viewerPostExclusionSql('p',values,viewer,{...flags,...(publicSearch?{publicSearch}: {})});
+    return (await db.query(`SELECT p.id FROM posts p WHERE p.group_id IS NULL${acl ? ' AND '+acl : ''} ORDER BY p.id`,values)).rows.map(row=>Number(row.id));
+  };
+  assert.deepEqual(await read(1,true),[1,5,10,11,13,16,17]);
+  for (const viewer of [1,2,5,6,9,10,12,13,14,16,null]) assert.deepEqual(await read(viewer,true),await read(viewer,false),`viewer ${viewer}`);
+});
+
+test('simple search retrieves only the requested depth, shares concurrent misses, and reuses complete or deeper results', async () => {
+  const adapter = new PostgresAdapter({});
+  const calls=[];
+  adapter._searchSimplePostIdsUncached = async (_q, options) => {
+    calls.push(options.normalizedLimit);
+    await new Promise(resolve=>setImmediate(resolve));
+    return {rows:Array.from({length:Math.min(44,options.normalizedLimit+1)},(_,i)=>({id:100-i,created_at:'2026-01-01T00:00:00.000Z'}))};
+  };
+  const opt={normalizedLimit:30,normalizedOffset:0,normalizedBeforeId:null,decodedCursor:null,cursorTier:null,viewerId:1};
+  const simultaneous=await Promise.all(Array.from({length:12},()=>adapter._searchSimplePostIds('猫',opt)));
+  assert.deepEqual(calls,[30]);
+  assert.ok(simultaneous.every(result=>result.ids.length===30&&result.has_more));
+  assert.equal((await adapter._searchSimplePostIds('猫',{...opt,normalizedLimit:10})).ids.length,10);
+  assert.deepEqual(calls,[30]);
+  const more=await Promise.all([50,60].map(normalizedLimit=>adapter._searchSimplePostIds('猫',{...opt,normalizedLimit})));
+  assert.deepEqual(calls,[30,50]);
+  assert.ok(more.every(result=>result.ids.length===44&&!result.has_more));
+  await adapter._searchSimplePostIds('猫',{...opt,viewerId:2});
+  assert.deepEqual(calls,[30,50,30]);
+});
+
+test('the winning early plan never reserves a connection for a delayed plan', async () => {
+  const adapter=new PostgresAdapter({});
+  let connects=0,releases=0;
+  adapter.pool={connect:async()=>{++connects;return {query:async()=>({rows:[{id:1}]}),release:()=>{++releases;}}}};
+  const result=await adapter._raceSearchPlans([{mode:'first',early:true,sql:'first'},{mode:'delayed',sql:'delayed',startDelayMs:50}]);
+  assert.equal(result.mode,'first');
+  assert.equal(connects,1);
+  assert.equal(releases,1);
+});
+
+test('queued candidate with a saturated pool is released without executing after ordered wins', async () => {
+  const adapter=new PostgresAdapter({});
+  let connects=0,releases=0,candidateQueries=0,resolveWaiting;
+  const client={query:async()=>({rows:[{id:2}]}),release:()=>{++releases;resolveWaiting?.();}};
+  adapter.pool={connect:async()=>{
+    if (++connects===1) return client;
+    await new Promise(resolve=>{resolveWaiting=resolve;});
+    return {query:async()=>{++candidateQueries;return {rows:[]}},release:()=>{++releases;}};
+  }};
+  const result=await adapter._raceSearchPlans([{mode:'first',early:true,sql:'first'},{mode:'queued',sql:'queued',startDelayMs:0}]);
+  assert.equal(result.mode,'first');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(connects,2);
+  assert.equal(candidateQueries,0);
+  assert.equal(releases,2);
+});
+
+
+test('bitmap probes only recognize a bitmap scan of search posts, not ACL subplans', async () => {
+  const adapter=new PostgresAdapter({});
+  const probe=(key,plan)=>adapter._probePlanUsesBitmap(async()=>({rows:plan.split('\n').map(line=>({'QUERY PLAN':line}))}),key,'SELECT id FROM posts',[]);
+  assert.equal(await probe('ordered', 'Index Scan using idx_posts_search_ordered on posts  (cost=1..2 rows=10 width=12)\n  -> Bitmap Heap Scan on posts parent_post  (cost=1..2 rows=10 width=12)\n  -> Bitmap Heap Scan on users  (cost=1..2 rows=10 width=12)'),false);
+  assert.equal(await probe('bitmap','Bitmap Heap Scan on posts  (cost=1..2 rows=10 width=12)'),true);
+  assert.equal(await probe('group','Bitmap Heap Scan on posts p  (cost=1..2 rows=10 width=12)'),true);
+});

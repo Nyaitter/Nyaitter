@@ -436,7 +436,7 @@ test('ハッシュタグ候補のゲストキャッシュは残し、ログイ�
 });
 
 test('143: ゲストの詳細閲覧の繰り返しは生の表示回数を水増ししない', async () => {
-  const { flushRawImpressions } = require('../services/ImpressionService');
+  const { flushImpressions } = require('../services/ImpressionService');
   const db = new InMemoryAdapter();
   const { users, tokens } = await makeUsers(db, ['author', 'viewer']);
   const post = await db.createPost({ userId: users.author.id, content: 'hello 143' });
@@ -447,7 +447,7 @@ test('143: ゲストの詳細閲覧の繰り返しは生の表示回数を水増
     for (let i = 0; i < 5; i += 1) {
       assert.equal((await call(base, 'POST', `/posts/${post.id}/detail-view`)).status, 204);
     }
-    await flushRawImpressions(db);
+    await flushImpressions(db);
     const activity = await call(base, 'GET', `/posts/${post.id}/activity`);
     assert.equal(activity.body.impressions.raw, 1, '同じゲストの5回は1回に数える');
     assert.equal(activity.body.impressions.average, 0, '3経路平均は触らない');
@@ -455,13 +455,13 @@ test('143: ゲストの詳細閲覧の繰り返しは生の表示回数を水増
     for (let i = 0; i < 3; i += 1) {
       await call(base, 'POST', `/posts/${post.id}/detail-view`, tokens.viewer);
     }
-    await flushRawImpressions(db);
+    await flushImpressions(db);
     const activity2 = await call(base, 'GET', `/posts/${post.id}/activity`);
     assert.equal(activity2.body.impressions.raw, 2);
     assert.equal(activity2.body.impressions.detail, 1);
     // スレッド取得は主投稿の raw を増やさない。
     await call(base, 'GET', `/posts/${post.id}`);
-    await flushRawImpressions(db);
+    await flushImpressions(db);
     const activity3 = await call(base, 'GET', `/posts/${post.id}/activity`);
     assert.equal(activity3.body.impressions.raw, 2);
   } finally { server.close(); calls.dispose(); }

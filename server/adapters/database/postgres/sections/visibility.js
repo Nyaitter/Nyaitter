@@ -19,7 +19,16 @@ const methods = {
 		const vs = values.length;
 		const parts = [];
 		if (flags.block) {
-			if (Array.isArray(flags.viewerBlockIds)) {
+			if (flags.publicSearch) {
+				parts.push(`(${a}user_id = $${v} OR (${a}user_id::text NOT IN (
+					SELECT CASE WHEN jsonb_typeof(blocked.value) = 'number'
+						THEN trim_scale((blocked.value #>> '{}')::numeric)::text ELSE blocked.value #>> '{}' END
+					FROM users viewer_user CROSS JOIN LATERAL jsonb_array_elements(viewer_user."block") blocked(value)
+					WHERE viewer_user.id = $${v} AND jsonb_typeof(blocked.value) IN ('number', 'string')
+				) AND ${a}user_id NOT IN (
+					SELECT id FROM users WHERE "block" @> $${vj}::jsonb OR "block" @> $${vs}::jsonb
+				)))`);
+			} else if (Array.isArray(flags.viewerBlockIds)) {
 				values.push([...flags.viewerBlockIds]);
 				const vb = values.length;
 				parts.push(`(${a}user_id = $${v} OR (NOT (${a}user_id = ANY($${vb}::int[]))
@@ -38,7 +47,18 @@ const methods = {
 				)))`);
 			}
 		}
-		if (flags.locked) {
+		if (flags.locked && flags.publicSearch) {
+			parts.push(`(${a}user_id = $${v}
+				OR NOT (COALESCE(${a}lock, false) OR ${a}user_id IN (
+					SELECT id FROM users WHERE COALESCE((settings ->> 'lock')::boolean, false)
+				))
+				OR ${a}user_id IN (
+					SELECT f1.following_id FROM follows f1 JOIN follows f2
+					  ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
+					WHERE f1.follower_id = $${v}
+				)
+				OR ${a}reply_to IN (SELECT id FROM posts WHERE user_id = $${v}))`);
+		} else if (flags.locked) {
 			parts.push(`(${a}group_id IS NOT NULL OR ${a}user_id = $${v}
 				OR NOT (COALESCE(${a}lock, false) OR EXISTS (
 					SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id
@@ -51,13 +71,21 @@ const methods = {
 		if (flags.scheduled) {
 			parts.push(`(${a}scheduled_at IS NULL OR ${a}user_id = $${v})`);
 		}
-		if (flags.shadow) {
+		if (flags.shadow && flags.publicSearch) {
+			parts.push(`(${a}user_id = $${v} OR ${a}user_id NOT IN (
+				SELECT id FROM users WHERE COALESCE(shadow, false)
+			) OR ${a}user_id IN (SELECT following_id FROM follows WHERE follower_id = $${v}))`);
+		} else if (flags.shadow) {
 			parts.push(`(${a}user_id = $${v} OR NOT EXISTS (
 				SELECT 1 FROM users author_user WHERE author_user.id = ${a}user_id AND COALESCE(author_user.shadow, false)
 			) OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $${v} AND f.following_id = ${a}user_id))`);
 		}
 		if (flags.muted) {
-			if (Array.isArray(flags.viewerMuteIds)) {
+			if (flags.publicSearch) {
+				parts.push(`(${a}user_id = $${v} OR ${a}user_id NOT IN (
+					SELECT muted_user_id FROM user_mutes WHERE user_id = $${v}
+				))`);
+			} else if (Array.isArray(flags.viewerMuteIds)) {
 				values.push([...flags.viewerMuteIds]);
 				const vm = values.length;
 				parts.push(`(${a}user_id = $${v} OR NOT (${a}user_id = ANY($${vm}::int[])))`);

@@ -183,7 +183,7 @@ const methods = {
 	},
 
 	async deleteGroup(groupId) {
-		return this._withTransaction(async (client) => {
+		const deleted = await this._withTransaction(async (client) => {
 			const normalizedGroupId = String(groupId);
 			const { rows } = await client.query(
 				`UPDATE groups SET deleted_at = NOW(), updated_at = NOW()
@@ -212,10 +212,13 @@ const methods = {
 				}
 			}
 
-			this._groupBadgesCache?.clear();
-			this._invalidateProfileStatsCache();
 			return normalizeGroupRow(rows[0]);
 		});
+		if (deleted) {
+			this._groupBadgesCache?.clear();
+			this._invalidateProfileStatsCache();
+		}
+		return deleted;
 	},
 
 	async transferGroupOwnership(groupId, newOwnerId) {

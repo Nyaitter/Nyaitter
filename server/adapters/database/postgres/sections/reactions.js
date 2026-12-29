@@ -162,12 +162,12 @@ const methods = {
 		if (tags && (liked || unliked)) {
 			const delta = liked ? 1 : -1;
 			this.queueUserKeywordAffinityDelta(uId, tags, delta);
-			this._affinityCache?.delete(uId);
+			this._invalidateAffinityCaches(uId,'keyword');
 		}
 		if (liked || unliked) {
 			const delta = liked ? 1 : -1;
 			this.queueUserGenreAffinityDelta(uId, genres, delta);
-			this._genreAffinityCache?.delete(uId);
+			this._invalidateAffinityCaches(uId,'genre');
 		}
 		this._reactionCache?.delete(uId);
 		this._likeWeightCache?.delete(pId);
@@ -262,12 +262,12 @@ const methods = {
 		if (tags && (starred || unstarred)) {
 			const delta = starred ? 3 : -3;
 			this.queueUserKeywordAffinityDelta(uId, tags, delta);
-			this._affinityCache?.delete(uId);
+			this._invalidateAffinityCaches(uId,'keyword');
 		}
 		if (starred || unstarred) {
 			const delta = starred ? 3 : -3;
 			this.queueUserGenreAffinityDelta(uId, genres, delta);
-			this._genreAffinityCache?.delete(uId);
+			this._invalidateAffinityCaches(uId,'genre');
 		}
 		this._reactionCache?.delete(uId);
 

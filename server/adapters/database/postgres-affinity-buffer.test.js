@@ -82,3 +82,36 @@ test('バッファ書き込みに失敗した差分は失わず次のフラッ�
   assert.deepEqual(upsert.params[2], [2], '失敗分と新しい分を合算して再送する');
   assert.equal(adapter._pendingKeywordAffinityDeltas.size, 0);
 });
+
+test('親和性取得を同一利用者・種類で共通化し、書込み後は新しい値を取る', async () => {
+ let score=2;
+ const {adapter,queries}=recordingAdapter((sql,params)=>{
+   if(sql.startsWith('SELECT keyword, score'))return {rows:[{keyword:'cat',score:String(params[0]===7?score:9),updated_at:new Date(0)}]};
+   if(sql.includes('INSERT INTO user_keyword_affinities'))score+=2;
+   return {rows:[],rowCount:1};
+ });
+ const results=await Promise.all(Array.from({length:12},()=>adapter._getTopAffinityRows(7,'keyword')));
+ assert.ok(results.every(r=>r.rows[0].score==='2'));
+ assert.equal(queries.filter(c=>c.sql.startsWith('SELECT keyword, score')).length,1);
+ assert.equal((await adapter._getTopAffinityRows(8,'keyword')).rows[0].score,'9');
+ adapter.queueUserKeywordAffinityDelta(7,['cat'],2);
+ await Promise.all([adapter.flushPendingAffinityWrites(),adapter.flushPendingAffinityWrites()]);
+ assert.equal((await adapter._getTopAffinityRows(7,'keyword')).rows[0].score,'4');
+ assert.equal((await adapter._getTopAffinityRows(8,'keyword')).rows[0].score,'9');
+ assert.equal(queries.filter(c=>c.sql.startsWith('SELECT keyword, score')&&c.params[0]===7).length,2);
+ assert.equal(queries.filter(c=>c.sql.startsWith('SELECT keyword, score')&&c.params[0]===8).length,1);
+ assert.equal(queries.filter(c=>c.sql.includes('INSERT INTO user_keyword_affinities')).length,1);
+});
+
+test('親和性取得失敗をキャッシュせず、次の要求で再取得する', async () => {
+ let attempts=0;
+ const {adapter}=recordingAdapter(sql=>{
+   if(sql.startsWith('SELECT keyword, score')){
+     if(++attempts===1)throw Error('unavailable');
+     return {rows:[{keyword:'cat',score:'2',updated_at:new Date(0)}]};
+   }
+ });
+ await assert.rejects(adapter._getTopAffinityRows(7,'keyword'),/unavailable/);
+ assert.equal((await adapter._getTopAffinityRows(7,'keyword')).rows[0].score,'2');
+ assert.equal(attempts,2);
+});

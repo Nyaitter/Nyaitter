@@ -411,7 +411,9 @@ test('107: Postgres のおすすめ候補取得は鍵・検索除外著者を候
   };
   adapter._applyPostBodyArchive = async () => {};
   // 親和度チャンネルを走らせるためキーワード親和性を用意する。
-  adapter._affinityCache = new Map([[7, { profile: new Map([['猫', 5]]), expiresAt: Date.now() + 60000 }]]);
+  const Cache = require('../utils/RefreshAheadCache');
+  adapter._affinityCache = new Cache({freshMs:60000,staleMs:60000});
+  await adapter._affinityCache.get(7,()=>({rows:[{keyword:'猫',score:5,updated_at:new Date()}]}));
   const page = await adapter.getRecommendedPostIds({ viewerId: 7, limit: 30 });
   assert.deepEqual(page.ids, []);
   // 主窓と親和度チャンネルは users 結合＋フォロー有無で可視性を絞る。

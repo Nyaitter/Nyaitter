@@ -14,17 +14,26 @@ const methods = {
 	async findTranslationCandidates({ targetLanguage, sourceLanguage = null, terms = [], termCount = 0, minLength = 0, maxLength = Number.MAX_SAFE_INTEGER } = {}) {
 		if (!terms.length) return [];
 		const { rows } = await this.pool.query(
-			`SELECT t.source_text AS "sourceText", t.source_normalized AS "sourceNormalized", t.source_language AS "sourceLanguage", t.target_language AS "targetLanguage", t.translated_text AS "translatedText", COUNT(*)::int AS shared
-			 FROM translation_terms tt
-			 JOIN translations t ON t.id = tt.translation_id
-			 WHERE tt.term = ANY($1::text[])
-			   AND t.target_language = $2
-			   AND ($3::text IS NULL OR t.source_language = $3)
-			   AND t.norm_length BETWEEN $4 AND $5
-			 GROUP BY t.id
-			 HAVING COUNT(*) * 10 >= 3 * ($6 + t.bigram_count)
-			 ORDER BY shared DESC
-			 LIMIT 50`,
+			`WITH candidates AS MATERIALIZED (
+			   SELECT t.id, COUNT(*)::int AS shared
+			   FROM translation_terms tt
+			   JOIN translations t ON t.id = tt.translation_id
+			   WHERE tt.term IN (SELECT unnest($1::text[]))
+			     AND t.target_language = $2
+			     AND ($3::text IS NULL OR t.source_language = $3)
+			     AND t.norm_length BETWEEN $4 AND $5
+			   GROUP BY t.id, t.bigram_count
+			   HAVING COUNT(*) * 10 >= 3 * ($6 + t.bigram_count)
+			   ORDER BY shared DESC, t.id
+			   LIMIT 50
+			 )
+			 SELECT t.source_text AS "sourceText", t.source_normalized AS "sourceNormalized", t.source_language AS "sourceLanguage", t.target_language AS "targetLanguage", t.translated_text AS "translatedText", c.shared
+			 FROM candidates c
+			 CROSS JOIN LATERAL (
+			   SELECT source_text, source_normalized, source_language, target_language, translated_text
+			   FROM translations WHERE id = c.id LIMIT 1
+			 ) t
+			 ORDER BY c.shared DESC, c.id`,
 			[terms, String(targetLanguage), sourceLanguage ? String(sourceLanguage) : null, Number(minLength) || 0, Number(maxLength) || Number.MAX_SAFE_INTEGER, Number(termCount) || 0],
 		);
 		return rows;

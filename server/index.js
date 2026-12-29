@@ -264,7 +264,7 @@ const realtimeServer = new WebSocketServer({
 app.locals.realtime = realtimeConnections;
 // 生の表示回数の加算が終わったら、その値を購読中へ送る。反応の配信には
 // 生の値を載せないため、閲覧での変化はここからのみ届く。
-const { setRawImpressionsFlushedListener, averageEngagementCount, flushRawImpressions, flushViewImpressions } = require('./services/ImpressionService');
+const { setRawImpressionsFlushedListener, averageEngagementCount, flushImpressions } = require('./services/ImpressionService');
 setRawImpressionsFlushedListener(async (db, postIds) => {
 	const ids = [...new Set((postIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 100);
 	if (ids.length === 0) return;
@@ -1499,8 +1499,7 @@ async function shutdown(signal) {
         await dbAdapter.flushPendingAffinityWrites?.().catch(() => {});
         try {
             await require('./services/ReputationService').flushPostTrust(dbAdapter);
-            await flushRawImpressions(dbAdapter);
-            await flushViewImpressions(dbAdapter);
+            await flushImpressions(dbAdapter);
         } catch (_) {
             // 残りの書き込みを待てない場合は終了を優先する。
         }
