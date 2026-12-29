@@ -521,3 +521,225 @@ test('holds a POST and forwards its body unchanged after the backend returns', a
     assert.equal(res.status, 200);
     assert.equal(res.body, '{"a":1}');
 });
+
+async function until(condition, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+        if (Date.now() >= deadline) throw new Error('condition did not become true');
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+}
+
+test('health stays available when all ordinary upstream connections are occupied', async (t) => {
+    const active = new Set();
+    const backend = http.createServer((req, res) => {
+        if (['/health', '/ready', '/status'].includes(req.url)) return res.end('ok');
+        active.add(res);
+        res.once('close', () => active.delete(res));
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.write('start');
+    });
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { gate, publicPort } = await startGate({ internalPort: backend.address().port }, { backendTimeoutMs: 300 });
+    const upstreamLimit = gate.states[0].agent.maxSockets;
+    const clients = [];
+    t.after(async () => {
+        for (const req of clients) req.destroy();
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    for (let i = 0; i < upstreamLimit; i++) {
+        const req = http.get({ host: '127.0.0.1', port: publicPort, path: '/stream', agent: false }, res => res.resume());
+        req.on('error', () => {});
+        clients.push(req);
+    }
+    await until(() => active.size === upstreamLimit);
+    const healthDirect = await httpRequest(backend.address().port, { path: '/health' });
+    assert.equal(healthDirect.status, 200);
+    const health = await httpRequest(publicPort, { path: '/health' });
+    assert.equal(health.status, 200);
+    const ready = await httpRequest(publicPort, { path: '/ready' });
+    assert.equal(ready.status, 200);
+    // Ordinary requests also recover promptly without restarting the gate.
+    const status = httpRequest(publicPort, { path: '/status' });
+    await until(() => Object.values(gate.states[0].agent.requests).some(queue => queue.length));
+    for (const req of clients) req.destroy();
+    assert.equal((await status).status, 200);
+    await until(() => active.size === 0);
+});
+
+test('closing the downstream during a partial response releases the upstream socket', async (t) => {
+    let active = 0;
+    const backend = http.createServer((req, res) => {
+        active++;
+        res.once('close', () => active--);
+        res.writeHead(200);
+        res.write('partial response');
+        // The upstream intentionally never completes.
+    });
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { gate, publicPort } = await startGate({ internalPort: backend.address().port }, { backendTimeoutMs: 300 });
+    let client;
+    t.after(async () => {
+        client?.destroy();
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    await new Promise((resolve, reject) => {
+        client = http.get({ host: '127.0.0.1', port: publicPort, agent: false }, res => {
+            res.on('error', () => {});
+            res.once('data', resolve);
+        });
+        client.once('error', reject);
+    });
+    assert.equal(active, 1);
+    client.destroy();
+    await until(() => active === 0, 500);
+});
+
+test('an aborted partial health probe cannot prevent restart recovery', async (t) => {
+    const internalPort = await freePort();
+    const { gate, publicPort } = await startGate({ internalPort }, { maxWaitMs: 1500 });
+    let firstProbe = true;
+    const pending = httpRequest(publicPort, { path: '/held' });
+    await until(() => !gate.states[0].backendUp);
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/health' && firstProbe) {
+            firstProbe = false;
+            res.writeHead(200, { 'Content-Length': '10' });
+            res.write('x', () => setTimeout(() => res.socket?.destroy(), 10));
+            return;
+        }
+        res.end('ok');
+    });
+    t.after(async () => {
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    await new Promise(resolve => backend.listen(internalPort, '127.0.0.1', resolve));
+    const result = await pending;
+    assert.equal(result.status, 200);
+    assert.equal(gate.states[0].backendUp, true);
+});
+
+
+test('abandoned requests before response headers release their connection for ordinary traffic', async (t) => {
+    let active = 0;
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/status') return res.end('ok');
+        active++;
+        res.once('close', () => active--);
+    });
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { gate, publicPort } = await startGate({ internalPort: backend.address().port }, { backendTimeoutMs: 1000 });
+    gate.states[0].agent.maxSockets = 2;
+    const clients = [];
+    t.after(async () => {
+        for (const req of clients) req.destroy();
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    for (let i = 0; i < 2; i++) {
+        const req = http.get({ host: '127.0.0.1', port: publicPort, agent: false });
+        req.on('error', () => {});
+        clients.push(req);
+    }
+    await until(() => active === 2);
+    const status = httpRequest(publicPort, { path: '/status' });
+    await until(() => Object.values(gate.states[0].agent.requests).some(queue => queue.length));
+    for (const req of clients) req.destroy();
+    assert.equal((await status).status, 200);
+    await until(() => active === 0);
+});
+
+test('overloaded ordinary admission rejects beyond the finite queue budget', async (t) => {
+    let active = 0;
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/health' || req.url === '/status') return res.end('ok');
+        active++;
+        res.once('close', () => active--);
+    });
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { gate, publicPort } = await startGate({ internalPort: backend.address().port }, { backendTimeoutMs: 1000, maxQueued: 1 });
+    gate.states[0].agent.maxSockets = 1;
+    const client = http.get({ host: '127.0.0.1', port: publicPort, agent: false });
+    client.on('error', () => {});
+    t.after(async () => {
+        client.destroy();
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    await until(() => active === 1);
+    const pending = httpRequest(publicPort, { path: '/status' });
+    await until(() => Object.values(gate.states[0].agent.requests).some(queue => queue.length));
+    assert.equal((await httpRequest(publicPort, { path: '/status' })).status, 503);
+    assert.equal((await httpRequest(publicPort, { path: '/health' })).status, 200);
+    client.destroy();
+    assert.equal((await pending).status, 200);
+});
+
+test('readiness waiting for the database cannot consume health capacity', async (t) => {
+    let active = 0;
+    const backend = http.createServer((req, res) => {
+        if (req.url === '/ready') {
+            active++;
+            res.once('close', () => active--);
+            return;
+        }
+        res.end('ok');
+    });
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { gate, publicPort } = await startGate({ internalPort: backend.address().port }, { backendTimeoutMs: 400 });
+    t.after(async () => {
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    const pending = Array.from({ length: gate.states[0].readyAgent.maxSockets }, () => httpRequest(publicPort, { path: '/ready' }));
+    await until(() => active === gate.states[0].readyAgent.maxSockets);
+    assert.equal((await httpRequest(publicPort, { path: '/health' })).status, 200);
+    assert.equal((await httpRequest(publicPort, { path: '/ready' })).status, 503);
+    assert.deepEqual((await Promise.all(pending)).map(result => result.status), [504, 504]);
+    await until(() => active === 0);
+});
+
+test('simultaneous request bodies share a finite replay budget but stream unchanged', async (t) => {
+    const received = [];
+    const pendingResponses = [];
+    const backend = http.createServer((req, res) => {
+        const chunks = [];
+        req.on('data', chunk => chunks.push(chunk));
+        req.on('end', () => {
+            received.push(Buffer.concat(chunks).toString());
+            pendingResponses.push(res);
+        });
+    });
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { gate, publicPort } = await startGate({ internalPort: backend.address().port }, {
+        maxHeldBodyBytes: 16, maxTotalHeldBodyBytes: 16, backendTimeoutMs: 1000,
+    });
+    t.after(async () => {
+        backend.closeAllConnections?.();
+        backend.close();
+        await gate.close();
+    });
+    const bodies = ['first-123456', 'second-12345'];
+    const post = body => httpRequest(publicPort, {
+        method: 'POST', body, headers: { 'Content-Length': String(Buffer.byteLength(body)) },
+    });
+    const first = post(bodies[0]);
+    await until(() => received.length === 1);
+    assert.equal(gate.states[0].retainedBodyBytes, 12);
+    const second = post(bodies[1]);
+    await until(() => received.length === 2);
+    assert.equal(gate.states[0].retainedBodyBytes, 12);
+    assert.deepEqual(received, bodies);
+    for (const res of pendingResponses) res.end('ok');
+    assert.deepEqual((await Promise.all([first, second])).map(result => result.status), [200, 200]);
+    assert.equal(gate.states[0].retainedBodyBytes, 0);
+});

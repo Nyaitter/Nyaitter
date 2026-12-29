@@ -90,6 +90,10 @@ function createRestartGate({
         readyPath: route.readyPath !== undefined ? route.readyPath : readyPath,
         queue: [],
         heldBodyBytes: 0,
+        retainedBodyBytes: 0,
+        probePromise: null,
+        healthAgent: new http.Agent({ keepAlive: false, maxSockets: 2 }),
+        readyAgent: new http.Agent({ keepAlive: false, maxSockets: 2 }),
         probeTimer: null,
         probing: false,
         server: null,
@@ -109,6 +113,14 @@ function createRestartGate({
     // 復旧はヘルス応答で見る。TCP 接続だけでは起動途中と区別できない。
     // ヘルスを持たない経路は TCP 接続で見る。
     function probeBackend(state) {
+        // A wave of failed requests must not itself open a wave of probe sockets.
+        if (!state.probePromise) {
+            state.probePromise = runBackendProbe(state).finally(() => { state.probePromise = null; });
+        }
+        return state.probePromise;
+    }
+
+    function runBackendProbe(state) {
         if (!state.healthPath) {
             return new Promise((resolve) => {
                 const socket = net.connect(state.internalPort, state.host);
@@ -128,21 +140,35 @@ function createRestartGate({
             });
         }
         return new Promise((resolve) => {
-            const req = http.request({
+            let settled = false;
+            let req;
+            const finish = (healthy) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(healthy);
+            };
+            // An absolute deadline covers connection, headers, streaming and
+            // partial responses. An inactivity timer alone is insufficient.
+            const timer = setTimeout(() => {
+                finish(false);
+                req?.destroy();
+            }, 500);
+            req = http.request({
                 host: state.host,
                 port: state.internalPort,
                 method: 'GET',
                 path: state.healthPath,
                 agent: false,
             }, (res) => {
+                res.on('end', () => finish(res.statusCode === 200));
+                res.once('aborted', () => finish(false));
+                res.once('error', () => finish(false));
+                res.once('close', () => finish(false));
                 res.resume();
-                res.on('end', () => resolve(res.statusCode === 200));
             });
-            req.setTimeout(500, () => {
-                req.destroy();
-                resolve(false);
-            });
-            req.once('error', () => resolve(false));
+            req.once('error', () => finish(false));
+            req.once('close', () => finish(false));
             req.end();
         });
     }
@@ -199,9 +225,20 @@ function createRestartGate({
         flushQueue(state);
     }
 
+    // The same replay budget applies before and after admission to the held
+    // queue. A request exceeding it may still stream, but cannot be replayed.
+    function releaseReplayBody(entry) {
+        entry.state.retainedBodyBytes -= entry.bufferedBytes;
+        entry.chunks = [];
+        entry.body = null;
+        entry.bufferedBytes = 0;
+        entry.replayReleased = true;
+    }
+
     function sendError(entry, statusCode, reason, error, message, extraHeaders = {}) {
         if (entry.settled) return;
         entry.settled = true;
+        releaseReplayBody(entry);
         const res = entry.res;
         try {
             if (!res.destroyed && !res.headersSent) {
@@ -237,6 +274,7 @@ function createRestartGate({
     }
 
     function enqueue(state, entry) {
+        if (closed || entry.settled || entry.res.destroyed) return false;
         if (state.queue.length >= maxQueued) {
             send503(entry, 'queue full');
             return false;
@@ -252,12 +290,6 @@ function createRestartGate({
             send503(entry, 'wait timeout');
         }, maxWaitMs);
         entry.waitTimer.unref?.();
-        entry.res.on('close', () => {
-            if (!entry.settled) {
-                entry.settled = true;
-                dropFromQueue(state, entry);
-            }
-        });
         state.queue.push(entry);
         state.heldBodyBytes += bodyBytes;
         return true;
@@ -321,23 +353,35 @@ function createRestartGate({
     function attemptProxy(state, entry, { fresh = false } = {}) {
         const headers = appendForwardedFor(stripHopByHop(entry.headers), entry.req);
         if (fresh) headers.connection = 'close';
+        const health = isHealthCheck(state, entry.url);
+        const pathname = String(entry.url || '').split('?')[0];
+        // Health and readiness cannot wait behind file downloads/long polls,
+        // or behind each other. Limit their concurrent connections separately.
+        const agent = pathname === state.healthPath ? state.healthAgent
+            : pathname === state.readyPath ? state.readyAgent : (fresh ? false : state.agent);
+        if (agent) {
+            const active = Object.values(agent.sockets).reduce((n, sockets) => n + sockets.length, 0);
+            const queued = Object.values(agent.requests).reduce((n, requests) => n + requests.length, 0);
+            if ((health && active >= agent.maxSockets)
+                || (!health && active >= agent.maxSockets && queued >= maxQueued)) {
+                send503(entry, 'upstream request capacity exhausted');
+                return;
+            }
+        }
         const backendReq = http.request({
             host: state.host,
             port: state.internalPort,
             method: entry.method,
             path: entry.url,
             headers,
-            agent: fresh ? false : state.agent,
+            agent,
         });
         let headersReceived = false;
         let failed = false;
         let headersTimer = null;
+        let upstreamResponse = null;
 
-        const releaseHeldBody = () => {
-            entry.chunks = [];
-            entry.bufferedBytes = 0;
-            entry.body = null;
-        };
+        const releaseHeldBody = () => releaseReplayBody(entry);
 
         const clearHeadersTimer = () => {
             if (headersTimer) {
@@ -346,14 +390,35 @@ function createRestartGate({
             }
         };
 
+        // req.aborted only describes an incomplete request body. A client
+        // can also leave after sending its complete GET or during a response.
+        // Always stop the matching upstream attempt on that downstream close.
+        const detachCancellation = () => {
+            entry.res.off('close', onDownstreamClose);
+            entry.req.off('aborted', onDownstreamClose);
+        };
+        function onDownstreamClose() {
+            detachCancellation();
+            failed = true;
+            clearHeadersTimer();
+            releaseHeldBody();
+            entry.req.unpipe(backendReq);
+            upstreamResponse?.destroy();
+            backendReq.destroy();
+        }
+        entry.res.once('close', onDownstreamClose);
+        entry.req.once('aborted', onDownstreamClose);
+
         // 応答ヘッダーを待つ間だけ制限する。ヘッダーが届いた後のストリーミング
         // （SSE など）は対象外なので、長時間の配信は切られない。
-        if (backendTimeoutMs > 0) {
+        const attemptTimeout = health ? Math.min(backendTimeoutMs || 2000, 2000) : backendTimeoutMs;
+        if (attemptTimeout > 0) {
             headersTimer = setTimeout(() => {
                 headersTimer = null;
-                if (headersReceived || failed) return;
+                if ((!health && headersReceived) || failed) return;
                 failed = true;
-                try { backendReq.destroy(); } catch (_) {}
+                detachCancellation();
+                try { upstreamResponse?.destroy(); backendReq.destroy(); } catch (_) {}
                 releaseHeldBody();
                 sendError(entry, 504, 'backend timeout', 'Gateway Timeout', 'The server did not respond in time. Please try again shortly.');
                 if (closed) return;
@@ -361,7 +426,7 @@ function createRestartGate({
                 probeBackend(state).then((alive) => {
                     if (!closed && !alive) markBackendDown(state);
                 });
-            }, backendTimeoutMs);
+            }, attemptTimeout);
             headersTimer.unref?.();
         }
 
@@ -432,6 +497,7 @@ function createRestartGate({
             if (headersReceived || failed) return;
             failed = true;
             clearHeadersTimer();
+            detachCancellation();
             try { backendReq.destroy(); } catch (_) {}
             const code = err && err.code;
 
@@ -466,10 +532,12 @@ function createRestartGate({
         };
 
         backendReq.once('response', (backendRes) => {
+            upstreamResponse = backendRes;
             headersReceived = true;
-            clearHeadersTimer();
+            if (!health) clearHeadersTimer();
             if (entry.settled || entry.res.destroyed) {
-                backendRes.resume();
+                backendRes.destroy();
+                detachCancellation();
                 try { entry.res.destroy(); } catch (_) {}
                 return;
             }
@@ -482,16 +550,10 @@ function createRestartGate({
             }
             backendRes.pipe(entry.res);
             backendRes.once('error', () => entry.res.destroy());
-            backendRes.once('end', () => { entry.settled = true; });
+            backendRes.once('aborted', () => entry.res.destroy());
+            backendRes.once('end', () => { entry.settled = true; clearHeadersTimer(); detachCancellation(); });
         });
         backendReq.once('error', failBeforeHeaders);
-        entry.req.once('aborted', () => {
-            if (!headersReceived) {
-                failed = true;
-                clearHeadersTimer();
-                try { backendReq.destroy(); } catch (_) {}
-            }
-        });
 
         if (entry.body) {
             backendReq.end(entry.body);
@@ -524,6 +586,7 @@ function createRestartGate({
             res,
             chunks: [],
             bufferedBytes: 0,
+            replayReleased: false,
             bodyTooLarge: false,
             body: null,
             bodyComplete: false,
@@ -536,14 +599,15 @@ function createRestartGate({
         const canBufferBody = entry.method !== 'GET' && entry.method !== 'HEAD';
         if (canBufferBody) {
             req.on('data', (chunk) => {
-                if (failed || entry.bodyTooLarge) return;
-                if (entry.bufferedBytes + chunk.length <= maxHeldBodyBytes) {
+                if (failed || entry.settled || entry.replayReleased || entry.bodyTooLarge) return;
+                if (entry.bufferedBytes + chunk.length <= maxHeldBodyBytes
+                    && state.retainedBodyBytes + chunk.length <= maxTotalHeldBodyBytes) {
                     entry.chunks.push(chunk);
                     entry.bufferedBytes += chunk.length;
+                    state.retainedBodyBytes += chunk.length;
                 } else {
                     entry.bodyTooLarge = true;
-                    entry.chunks = [];
-                    entry.bufferedBytes = 0;
+                    releaseReplayBody(entry);
                 }
             });
             req.once('end', () => {
@@ -555,6 +619,14 @@ function createRestartGate({
             entry.bodyComplete = true;
         }
         req.once('error', () => { failed = true; });
+        res.once('close', () => {
+            if (!entry.settled) {
+                entry.settled = true;
+                failed = true;
+                dropFromQueue(state, entry);
+                releaseReplayBody(entry);
+            }
+        });
         if (!state.backendUp) {
             if (isHealthCheck(state, entry.url)) {
                 send503(entry, 'health check not held');
@@ -576,7 +648,9 @@ function createRestartGate({
         }
         const backend = net.connect(state.internalPort, state.host);
         let connected = false;
+        const connectTimer = setTimeout(() => backend.destroy(new Error('backend connect timeout')), 2000);
         backend.once('connect', () => {
+            clearTimeout(connectTimer);
             connected = true;
             const lines = [`${req.method} ${req.url} HTTP/1.1`];
             const raw = req.rawHeaders || [];
@@ -610,6 +684,8 @@ function createRestartGate({
             socket.destroy();
         });
         socket.once('error', () => backend.destroy());
+        socket.once('close', () => { clearTimeout(connectTimer); backend.destroy(); });
+        backend.once('close', () => { clearTimeout(connectTimer); socket.destroy(); });
     }
 
     async function start() {
@@ -641,11 +717,15 @@ function createRestartGate({
                 send503(entry, 'gate shutting down');
             }
             state.heldBodyBytes = 0;
-            if (state.server) {
-                await new Promise((resolve) => state.server.close(() => resolve()));
-                state.server.closeAllConnections?.();
-            }
             state.agent?.destroy();
+            state.healthAgent?.destroy();
+            state.readyAgent?.destroy();
+            if (state.server) {
+                await new Promise((resolve) => {
+                    state.server.close(resolve);
+                    state.server.closeAllConnections?.();
+                });
+            }
         }
     }
 
