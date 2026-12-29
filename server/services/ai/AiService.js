@@ -269,12 +269,19 @@ function isReasoningEffortError(error) {
   return /reasoning/.test(error.code || '') || /reasoning/.test(error.detailMessage || '');
 }
 
+// Only an explicit rejection of the entire tools parameter is a missing capability.
+// A bad function schema, choice, or credential must remain an error.
+function isToolsUnsupported(error) {
+  return [400, 422].includes(error?.statusCode)
+    && error.param === 'tools' && error.code === 'unsupported_parameter';
+}
+
 // Providers declare how tool calls are sent in their definition
 // (toolcall: 'required' always forces a call in the generic form).
 // The retry with that form below is only a safety net for providers
 // whose definition does not declare it.
 function isToolChoiceRejection(error) {
-  return [400, 422].includes(error?.statusCode);
+  return [400, 422].includes(error?.statusCode) && !isToolsUnsupported(error);
 }
 
 // A request that already carries tool results continues a tool
@@ -577,4 +584,4 @@ function getAiService() {
   return sharedService;
 }
 
-module.exports = { AiService, getAiService, parseToolCalls, REASONING_EFFORT_VALUES, resolveReasoningEffort, isValidReasoningEffort, modelOmitsReasoningEffort, isReasoningEffortError, parseRetryAfterMs, rateLimitDelayMs };
+module.exports = { AiService, getAiService, parseToolCalls, REASONING_EFFORT_VALUES, resolveReasoningEffort, isValidReasoningEffort, modelOmitsReasoningEffort, isReasoningEffortError, isToolsUnsupported, parseRetryAfterMs, rateLimitDelayMs };

@@ -84,12 +84,32 @@ class CompositeStorageAdapter extends StorageAdapter {
       this.primary.listFiles(folder, { limit: 1000, offset: 0 }),
       this.fallback.listFiles(folder, { limit: 1000, offset: 0 }),
     ]);
+    return this._mergeFiles(primaryFiles, fallbackFiles).slice(safeOffset, safeOffset + maxItems);
+  }
+
+  async getInventory(folder, { limit = 5000 } = {}) {
+    const readPrimary = this.primary.getInventory || StorageAdapter.prototype.getInventory;
+    const [{ usedBytes, files: primaryFiles }, fallbackFiles] = await Promise.all([
+      readPrimary.call(this.primary, folder, { limit: 1000 }),
+      this.fallback.listFiles(folder, { limit: 1000, offset: 0 }),
+    ]);
+    return { usedBytes, files: this._mergeFiles(primaryFiles, fallbackFiles).slice(0, limit) };
+  }
+
+  async findFilesByName(folder, name, { limit = 1 } = {}) {
+    const maxItems = Math.min(5000, Math.max(1, Math.floor(Number(limit) || 1)));
+    const lookup = adapter => (adapter.findFilesByName || StorageAdapter.prototype.findFilesByName)
+      .call(adapter, folder, name, { limit: 1000 });
+    const [primaryFiles, fallbackFiles] = await Promise.all([lookup(this.primary), lookup(this.fallback)]);
+    return this._mergeFiles(primaryFiles, fallbackFiles).slice(0, maxItems);
+  }
+
+  _mergeFiles(primaryFiles, fallbackFiles) {
     const byId = new Map();
     for (const file of fallbackFiles) byId.set(file.id, file);
     for (const file of primaryFiles) byId.set(file.id, file);
     return [...byId.values()]
-      .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')))
-      .slice(safeOffset, safeOffset + maxItems);
+      .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')));
   }
 }
 

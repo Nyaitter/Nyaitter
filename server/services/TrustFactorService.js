@@ -466,16 +466,21 @@ function httpError(message, statusCode = 400) {
   return error;
 }
 
-async function getSummary(db, userId) {
+async function readStatusSnapshot(db, userId) {
   const today = trustV2.todayUtc();
   const state = typeof db.getTrustV2State === 'function'
-    ? (await db.getTrustV2State(Number(userId))) || { axes: {}, categories: [], rank: null, version: 0 }
-    : { axes: {}, categories: [], rank: null, version: 0 };
-  return trustV2.buildSummaryView({ state, today, policy });
+    ? await db.getTrustV2State(Number(userId))
+    : null;
+  return { state: state || { axes: {}, categories: [], rank: null, version: 0 }, today };
 }
 
-async function getStatusReputation(db, userId) {
-  const summary = await getSummary(db, userId);
+async function getSummary(db, userId) {
+  const snapshot = await readStatusSnapshot(db, userId);
+  return trustV2.buildSummaryView({ ...snapshot, policy });
+}
+
+function statusReputationFromSnapshot(snapshot) {
+  const summary = trustV2.buildSummaryView({ ...snapshot, policy });
   return {
     trust: {
       score: summary.trust.score, rank: summary.trust.rank,
@@ -550,5 +555,5 @@ module.exports = {
   shadowPostTrust, shadowClearPostScopes, noteRejectionR30, buildNoteWriterFactorV2,
   syncReviewerOutcomeShadow, shadowNoteEvaluation, shadowNoteDeleted, shadowNoteRetraction,
   shadowReport, shadowManualBan, shadowOperatorAdjustment, ratingWeightFor, getSummary,
-  getStatusReputation, getFactorsPage, archiveExpired, rebuildTrustState,
+  readStatusSnapshot, statusReputationFromSnapshot, getFactorsPage, archiveExpired, rebuildTrustState,
 };

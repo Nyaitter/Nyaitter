@@ -192,6 +192,17 @@ test('通知の送信者と対象投稿は一括取得と一致し、宛先の�
     { id: 101, content: '返信先' }, { id: 102, content: '返信' }, null, null, null, null,
     { id: 107, content: '' }, null, null, null, null, { id: 112, content: '公開' }, null,
   ]);
+
+  // 本人情報の bootstrap も同じ通知・権限制御を通す。
+  adapter.getUserAccountState = async () => ({follow: [2], like: [], star: [], pin: null});
+  adapter.getUsersGroupBadgesBatch = async () => new Map();
+  const bootstrap = await adapter.getUserBootstrapData(1);
+  const bootstrapped = await serializeNotifications(db, bootstrap.notifications);
+  assert.deepEqual(bootstrapped, output);
+  assert.deepEqual(bootstrap.follow, [2]);
+  await pg.query('INSERT INTO user_mutes VALUES (1,10)');
+  const mutedBootstrap = await adapter.getUserBootstrapData(1);
+  assert.deepEqual(mutedBootstrap.notifications.map(row => row.type), ['admin_notice']);
 });
 
 test('ID指定のポスト取得は著者を結合せず分けて引く', async () => {

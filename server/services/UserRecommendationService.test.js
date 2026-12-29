@@ -55,3 +55,39 @@ test('アダプタのおすすめ取得は除外を LIMIT の前に適用する'
   );
   assert.ok(users.every((user) => !user.shadow && user.auth_provider !== 'imposter'));
 });
+
+test('おすすめ著者情報とフォロー確認は並行し、ブロック・非表示・フォロー済みを除く', async (t) => {
+  const db = new InMemoryAdapter();
+  const [viewer, recommended, blocked, shadow, followed] = await Promise.all(
+    ['viewer', 'recommended', 'blocked', 'shadow', 'followed'].map(name => db.createUser({ name }))
+  );
+  db.users.get(blocked.id).block = [viewer.id];
+  db.users.get(shadow.id).shadow = true;
+  await db.toggleFollow(viewer.id, followed.id);
+  for (const user of [recommended, blocked, shadow, followed]) {
+    await db.createPost({ userId: user.id, content: 'candidate' });
+  }
+  const events = [];
+  let releaseUsers;
+  const waiting = new Promise(resolve => { releaseUsers = resolve; });
+  t.after(() => releaseUsers());
+  const getUsers = db.getUsersByIds.bind(db);
+  db.getUsersByIds = async ids => {
+    events.push('users:start');
+    await waiting;
+    return getUsers(ids);
+  };
+  const snapshot = db.getFollowRelationshipSnapshot.bind(db);
+  db.getFollowRelationshipSnapshot = async (...args) => {
+    events.push('snapshot:start');
+    return snapshot(...args);
+  };
+  const pending = getRecommendedUsers(db, viewer.id, 3);
+  const deadline = Date.now() + 500;
+  while (!events.includes('snapshot:start') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  const parallel = events.includes('users:start') && events.includes('snapshot:start');
+  releaseUsers();
+  const result = await pending;
+  assert.equal(parallel, true);
+  assert.deepEqual(result.map(user => user.id), [recommended.id]);
+});

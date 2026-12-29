@@ -8,7 +8,6 @@ const {
 const { selectNyaitterId } = require('../../../../utils/nyaitterId');
 const appConfig = require('../../../../config');
 const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
-const { normalizeNotificationActors } = require('../../../../utils/notification');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
 const { parseUserSearchQuery, buildUserSearchSql } = require('../../../../utils/userGroupSearchQuery');
@@ -1148,84 +1147,17 @@ const methods = {
 	async getUserBootstrapData(userId, notificationLimit = 200) {
 		const normalizedLimit = Math.min(Math.max(Number(notificationLimit) || 200, 1), 200);
 		const targetId = Number(userId);
-		// 各部は互いに独立しているため並行に引く。1つのクエリに束ねて
-		// JSON へ集約する形は、通知の著者まで含めた全行の変換が直列に
-		// 効いてしまう。返す形と並びは従来と同じにする。
-		const [accountState, notificationRows, unreadCount, badgeRows] = await Promise.all([
+		const [accountState, notifications, unreadCount, groupBadgeMap] = await Promise.all([
 			this.getUserAccountState(targetId),
-			this.pool.query(
-				`SELECT * FROM notifications
-				 WHERE user_id = $1
-				 ORDER BY created_at DESC, id DESC
-				 LIMIT $2`,
-				[targetId, normalizedLimit],
-			).then((result) => result.rows),
-			this.pool.query(
-				'SELECT COUNT(*)::int AS count FROM notifications WHERE user_id = $1 AND read = false',
-				[targetId],
-			).then((result) => Math.max(0, Number(result.rows[0]?.count) || 0)),
-			this.pool.query(
-				`SELECT g.id, g.name, g.icon_data, g.description AS badge_summary
-				 FROM group_memberships gm
-				 JOIN groups g ON g.id = gm.group_id
-				 WHERE gm.user_id = $1 AND gm.status = 'active'
-				   AND g.deleted_at IS NULL AND g.icon_data IS NOT NULL AND g.icon_data <> ''
-				   AND g.visibility IN ('open', 'open_invite')
-				 ORDER BY gm.joined_at DESC NULLS LAST, g.created_at DESC`,
-				[targetId],
-			).then((result) => result.rows),
+			this.getNotifications(targetId, normalizedLimit),
+			this.getUnreadNotificationCount(targetId),
+			this.getUsersGroupBadgesBatch([targetId]),
 		]);
-		const fromUserIds = [...new Set(notificationRows
-			.map((row) => Number(row.from_user_id))
-			.filter((id) => Number.isSafeInteger(id) && id > 0))];
-		const targetPostIds = [...new Set(notificationRows
-			.map((row) => Number(row.post_id))
-			.filter((id) => Number.isSafeInteger(id) && id > 0))];
-		const [notificationUsers, notificationPostRows] = await Promise.all([
-			this.getUsersByIds(fromUserIds),
-			targetPostIds.length > 0
-				? this.pool.query(
-					'SELECT id, content FROM posts WHERE id = ANY($1::int[])',
-					[targetPostIds],
-				).then((result) => result.rows)
-				: Promise.resolve([]),
-		]);
-		const postById = new Map(notificationPostRows.map((row) => [Number(row.id), row]));
 		return {
-			follow: accountState.follow,
-			like: accountState.like,
-			star: accountState.star,
-			pin: accountState.pin,
+			...accountState,
 			unreadCount,
-			group_badges: badgeRows.map((gb) => ({
-				id: String(gb.id),
-				name: String(gb.name || ''),
-				icon_data: gb.icon_data,
-				...(gb.badge_summary ? { badge_summary: gb.badge_summary } : {}),
-			})),
-			notifications: notificationRows.map((r) => ({
-				id: Number(r.id),
-				userId: Number(r.user_id),
-				user_id: Number(r.user_id),
-				type: r.type,
-				fromUserId: r.from_user_id != null ? Number(r.from_user_id) : null,
-				from_user_id: r.from_user_id != null ? Number(r.from_user_id) : null,
-				postId: r.post_id != null ? Number(r.post_id) : null,
-				post_id: r.post_id != null ? Number(r.post_id) : null,
-				target: parseJsonSafe(r.target, null),
-				actors: normalizeNotificationActors(r.actors),
-				actorCount: r.actor_count != null ? Number(r.actor_count) : null,
-				actor_count: r.actor_count != null ? Number(r.actor_count) : null,
-				message: r.message || null,
-				read: Boolean(r.read),
-				clicked: Boolean(r.clicked),
-				createdAt: toIsoString(r.created_at),
-				created_at: toIsoString(r.created_at),
-			})),
-			notificationUsers,
-			notificationPosts: targetPostIds
-				.map((id) => postById.get(id))
-				.filter(Boolean),
+			group_badges: groupBadgeMap.get(targetId) || [],
+			notifications,
 		};
 	},
 };

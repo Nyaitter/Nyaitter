@@ -364,16 +364,72 @@ class R2StorageAdapter extends StorageAdapter {
     } while (continuationToken);
   }
 
+  async _scanInventory(folder, window, nameFilter = null) {
+    const newestFirst = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''));
+    let usedBytes = 0;
+    const files = [];
+    for await (const page of this._listObjectPages(folder)) {
+      for (const object of page) {
+        const size = Math.max(0, Number(object.Size) || 0);
+        usedBytes += size;
+        if (!window || !object.Key || String(object.Key).endsWith('/')) continue;
+        const name = getOriginalFileNameFromStorageKey(object.Key);
+        if (nameFilter !== null && name !== nameFilter) continue;
+        files.push({
+          id: normalizeStorageKey(object.Key),
+          name,
+          size,
+          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
+        });
+      }
+      if (window && files.length >= window * 2) {
+        files.sort(newestFirst);
+        files.length = window;
+      }
+    }
+    return { usedBytes, files: files.sort(newestFirst).slice(0, window) };
+  }
+
+  async getInventory(folder, { limit = 5000 } = {}) {
+    const window = Math.min(5000, Math.max(0, Math.floor(Number(limit) || 0)));
+    const prefix = this._getFolderPrefix(folder);
+    const usedBytes = this._getCachedInventory(this.usageCache, prefix);
+    if (usedBytes !== undefined) {
+      const files = [];
+      let complete = true;
+      for (let offset = 0; offset < window; offset += 1000) {
+        const size = Math.min(1000, window - offset);
+        const page = this._getCachedInventory(this.listFilesCache, `${prefix}|${size}|${offset}`);
+        if (page === undefined) { complete = false; break; }
+        files.push(...page);
+        if (page.length < size) break;
+      }
+      if (complete) return { usedBytes, files };
+    }
+    const result = await this._scanInventory(folder, window);
+    this._setCachedInventory(this.usageCache, prefix, result.usedBytes);
+    // 既存の一覧キャッシュをそのまま更新する。
+    for (let offset = 0; offset < window; offset += 1000) {
+      const size = Math.min(1000, window - offset);
+      const page = result.files.slice(offset, offset + size);
+      this._setCachedInventory(this.listFilesCache, `${prefix}|${size}|${offset}`, page);
+      if (page.length < size) break;
+    }
+    return result;
+  }
+
+  async findFilesByName(folder, name, { limit = 1 } = {}) {
+    const window = Math.min(5000, Math.max(1, Math.floor(Number(limit) || 1)));
+    return (await this._scanInventory(folder, window, name)).files;
+  }
+
   async getUsage(folder) {
     const prefix = this._getFolderPrefix(folder);
     const cached = this._getCachedInventory(this.usageCache, prefix);
     if (cached !== undefined) return cached;
-    let total = 0;
-    for await (const page of this._listObjectPages(folder)) {
-      for (const object of page) total += Math.max(0, Number(object.Size) || 0);
-    }
-    this._setCachedInventory(this.usageCache, prefix, total);
-    return total;
+    const { usedBytes } = await this._scanInventory(folder, 0);
+    this._setCachedInventory(this.usageCache, prefix, usedBytes);
+    return usedBytes;
   }
 
   async listFiles(folder, { limit = 500, offset = 0 } = {}) {
@@ -383,27 +439,8 @@ class R2StorageAdapter extends StorageAdapter {
     const cacheKey = `${prefix}|${maxItems}|${safeOffset}`;
     const cached = this._getCachedInventory(this.listFilesCache, cacheKey);
     if (cached !== undefined) return cached.slice();
-    const window = safeOffset + maxItems;
-    const newestFirst = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''));
-    const files = [];
-    for await (const page of this._listObjectPages(folder)) {
-      for (const object of page) {
-        if (!object.Key || String(object.Key).endsWith('/')) continue;
-        files.push({
-          id: normalizeStorageKey(object.Key),
-          name: getOriginalFileNameFromStorageKey(object.Key),
-          size: Math.max(0, Number(object.Size) || 0),
-          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
-        });
-      }
-      // 後のページで順位が上がることはないので、要求範囲より古い行は保持しない。
-      // 安定ソートにより更新日時が等しい行は R2 の元の順番を保つ。
-      if (files.length >= window * 2) {
-        files.sort(newestFirst);
-        files.length = window;
-      }
-    }
-    const result = files.sort(newestFirst).slice(safeOffset, window);
+    const { files } = await this._scanInventory(folder, safeOffset + maxItems);
+    const result = files.slice(safeOffset);
     this._setCachedInventory(this.listFilesCache, cacheKey, result);
     return result.slice();
   }

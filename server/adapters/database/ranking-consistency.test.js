@@ -193,7 +193,7 @@ test('ランキング: Postgres も同じ結果になる', { skip: !PG_URL }, as
       assert.deepEqual(await db.getUserRanking(type, 999999), { rank: null, [FIELD[type]]: 0 });
     }
   } finally {
-    await db.pool.end();
+    await db.disconnect();
   }
 });
 
@@ -221,7 +221,7 @@ test('ランキング: Postgres の一括取得は対象、同点、対象外、
       assert.deepEqual(await db.getUserRankings(id), Object.fromEntries(separate));
     }
   } finally {
-    await db.pool.end();
+    await db.disconnect();
   }
 });
 
@@ -256,7 +256,7 @@ test('トレンド: Postgres でも年齢と予約投稿の情報が残る', { s
     assert.equal(adult.age_rating, 18);
     assert.ok(scheduled.scheduledAt, '予約投稿は scheduledAt を保持し、表示側で隠せる');
   } finally {
-    await db.pool.end();
+    await db.disconnect();
   }
 });
 
@@ -273,7 +273,7 @@ test('トレンド: Postgres でもインプレッションと推薦ペナルテ
     assert.equal(counted.impression_raw_count, 7);
     assert.equal(counted.recommendation_penalty, 0.5);
   } finally {
-    await db.pool.end();
+    await db.disconnect();
   }
 });
 

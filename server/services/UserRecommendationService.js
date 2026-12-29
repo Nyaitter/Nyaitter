@@ -85,7 +85,18 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	}
 	if (postsByAuthor.size === 0) return [];
 
-	const users = await db.getUsersByIds([...postsByAuthor.keys()]);
+	const candidateIds = [...postsByAuthor.keys()];
+	const [users, snapshot, viewerUser] = await Promise.all([
+		db.getUsersByIds(candidateIds),
+		db.getFollowRelationshipSnapshot(parsedViewerId, candidateIds)
+			.catch(() => ({ followingIds: [], followerIds: [] })),
+		isAgeFeaturesActive(appConfig.autoMod) && typeof db.getUserById === 'function'
+			? db.getUserById(parsedViewerId).catch(err => {
+				console.warn('[recommendations] viewer age lookup failed:', err?.message || err);
+				return null;
+			})
+			: null,
+	]);
 	const usersById = new Map((users || []).map((user) => [Number(user.id), user]));
 	const candidates = [];
 	for (const [authorId, posts] of postsByAuthor.entries()) {
@@ -96,25 +107,14 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	}
 	if (candidates.length === 0) return [];
 
-	const snapshot = await db.getFollowRelationshipSnapshot(
-		parsedViewerId,
-		candidates.map((candidate) => Number(candidate.user.id)),
-	).catch(() => ({ followingIds: [], followerIds: [] }));
-	const snapshotFollowing = normalizeIds(snapshot?.followingIds);
+	const allowedIds = new Set(candidates.map(candidate => Number(candidate.user.id)));
+	const snapshotFollowing = normalizeIds(snapshot?.followingIds?.filter(id => allowedIds.has(Number(id))));
 	for (const id of snapshotFollowing) following.add(id);
 	const mutualFollowers = normalizeIds(snapshot?.followerIds);
 	const visibleCandidates = candidates.filter((candidate) => !following.has(Number(candidate.user.id)));
 	if (visibleCandidates.length === 0) return [];
 	const keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
-	let viewerAgeEstimate = null;
-	if (!isAgeFeaturesActive(appConfig.autoMod)) {
-		// AutoMod V2 が無効なら年齢系は使わない。
-	} else try {
-		const viewerUser = typeof db.getUserById === 'function' ? await db.getUserById(parsedViewerId) : null;
-		if (viewerUser?.age_estimate != null) viewerAgeEstimate = Number(viewerUser.age_estimate);
-	} catch (err) {
-		console.warn('[recommendations] viewer age lookup failed:', err?.message || err);
-	}
+	const viewerAgeEstimate = viewerUser?.age_estimate != null ? Number(viewerUser.age_estimate) : null;
 	const authorAgeEstimates = new Map();
 	if (viewerAgeEstimate != null) {
 		for (const [authorId, user] of usersById.entries()) {

@@ -83,3 +83,60 @@ test('R2 は後続ページの失敗を部分的な一覧・容量として返�
     await assert.rejects(adapter[method]('attachments/7'), e => e === failure);
   }
 });
+
+test('ストレージ画面の全容量と5000ファイルを1回の走査で取得する', async () => {
+  const entries = Array.from({length: 6203}, (_, i) => ({
+    Key: `attachments/7/${i}.bin`, Size: 100 + (i % 13), LastModified: new Date(2026, 0, 1 + (i % 27)),
+  }));
+  const pages = Array.from({length: 7}, (_, i) => entries.slice(i * 1000, (i + 1) * 1000));
+  const {adapter, requests} = pagedListing(pages);
+  const inventory = await adapter.getInventory('attachments/7');
+  assert.equal(inventory.files.length, 5000);
+  assert.equal(inventory.usedBytes, entries.reduce((sum, row) => sum + row.Size, 0));
+  assert.deepEqual(requests, [0,1,2,3,4,5,6]);
+  const baseline = pagedListing(pages);
+  const priorUsage = await baseline.adapter.getUsage('attachments/7');
+  const priorFiles = [];
+  for (let offset = 0; offset < 5000; offset += 1000) {
+    priorFiles.push(...await baseline.adapter.listFiles('attachments/7', {limit:1000, offset}));
+  }
+  assert.equal(baseline.requests.length, 42);
+  assert.equal(inventory.usedBytes, priorUsage);
+  assert.deepEqual(inventory.files, priorFiles);
+});
+
+test('R2 の再表示は既存キャッシュを使い、無効化後は1回走査して更新する', async () => {
+  const pages = [[{Key:'attachments/7/a.bin',Size: 2}]];
+  const {adapter, requests} = pagedListing(pages);
+  adapter.inventoryCacheTtlMs = 30000;
+  adapter.inventoryCacheMaxEntries = 20;
+  adapter.usageCache = new Map();
+  adapter.listFilesCache = new Map();
+  assert.equal((await adapter.getInventory('attachments/7')).usedBytes, 2);
+  assert.equal((await adapter.getInventory('attachments/7')).usedBytes, 2);
+  assert.deepEqual(requests, [0]);
+  pages[0].push({Key:'attachments/7/b.bin',Size:3});
+  adapter._invalidateInventoryCacheForKey('attachments/7/b.bin');
+  const latest = await adapter.getInventory('attachments/7');
+  assert.equal(latest.usedBytes, 5);
+  assert.equal(latest.files.length, 2);
+  assert.deepEqual(requests, [0,0]);
+});
+
+test('R2 のファイル名検索は保存キーではなく元の名前を完全一致で探し、最新を返す', async () => {
+  const {createStorageFileName} = require('../safeStoragePath');
+  const name = 'nyaitter-advanced-themes.json';
+  const row = (id,name,date) => ({
+    Key: 'attachments/7/' + createStorageFileName(id.repeat(32), name, 'application/json'),
+    Size: 2, LastModified: new Date(date),
+  });
+  const older = row('a',name,'2026-01-01');
+  const newer = row('b',name,'2026-01-02');
+  const unrelated = row('c',name+'.bak','2026-01-03');
+  const {adapter,requests} = pagedListing([[older,unrelated],[newer]]);
+  const selected = await adapter.findFilesByName('attachments/7', name);
+  assert.equal(selected.length,1);
+  assert.equal(selected[0].id,newer.Key);
+  assert.equal(selected[0].name,name);
+  assert.deepEqual(requests,[0,1]);
+});

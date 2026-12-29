@@ -187,3 +187,39 @@ test('DM や限定グループの添付は検証子があっても no-store の�
   assert.equal(again.headers.get('cache-control'), 'private, no-store');
   await again.text();
 });
+
+test('同一添付の複数参照で投稿著者を一括取得し、公開・本人・範囲外の判定を維持する', async () => {
+  const { authorizeAttachmentAccess } = require('../utils/attachmentAccess');
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'viewer' });
+  const key = 'attachments/' + viewer.id + '/multi.png';
+  const posts = [];
+  const authors = [];
+  for (let i = 0; i < 10; i++) {
+    const author = await db.createUser({name: 'author-' + i});
+    authors.push(author);
+    db.users.get(author.id).settings = {lock: true};
+    const post = await db.createPost({userId: author.id, content: 'limited', attachments: [{id: key}]});
+    posts.push(post);
+  }
+  db.findAttachmentReferences = async (_, {includePosts = true} = {}) => ({posts: includePosts ? posts : [], groups: [], groupDms: []});
+  db.findDesignatedImageCustody = async () => ({groups: [], groupDms: []});
+  let batches = 0;
+  const read = db.getPostAuthorsByIds.bind(db);
+  db.getPostAuthorsByIds = async ids => { batches++; return read(ids); };
+  const principal = {id: viewer.id, tokenType: 'session', visibilityUser: await db.getUserById(viewer.id)};
+  assert.equal((await authorizeAttachmentAccess(db, key, null)).allowed, false);
+  assert.equal(batches, 1);
+  batches = 0;
+  assert.equal((await authorizeAttachmentAccess(db, key, principal)).allowed, false);
+  assert.equal(batches, 1);
+  await db.toggleFollow(viewer.id, authors[9].id);
+  await db.toggleFollow(authors[9].id, viewer.id);
+  batches = 0;
+  const shared = await authorizeAttachmentAccess(db, key, principal);
+  assert.equal(shared.allowed, true);
+  assert.equal(shared.isPublic, false);
+  assert.equal(batches, 1);
+  await db.toggleFollow(viewer.id, authors[9].id);
+  assert.equal((await authorizeAttachmentAccess(db, key, principal)).allowed, false);
+});

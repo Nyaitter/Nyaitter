@@ -1,6 +1,6 @@
 'use strict';
 
-const { getAiService, parseToolCalls } = require('./ai/AiService');
+const { getAiService, parseToolCalls, isToolsUnsupported } = require('./ai/AiService');
 const { boundedStringSimilarity } = require('../utils/fuzzySearch');
 const { protectTranslationMarkup } = require('../utils/translationMarkup');
 const {
@@ -359,7 +359,7 @@ class TranslationService {
         }],
       });
     } catch (error) {
-      if (!error || error.code !== 'AI_CAPABILITY') throw error;
+      if (error?.code !== 'AI_CAPABILITY' && !isToolsUnsupported(error)) throw error;
       toolMode = false;
       response = await this.ai.generate({ ...request, system: this._translationSystem(job, false) });
     }

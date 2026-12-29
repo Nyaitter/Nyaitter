@@ -71,6 +71,9 @@ test('getUserBootstrapData / getUserAccountState のフォロー・いいね・�
       };
     },
   };
+  adapter.getNotifications = async () => [];
+  adapter.getUnreadNotificationCount = async () => 0;
+  adapter.getUsersGroupBadgesBatch = async () => new Map();
   await adapter.getUserAccountState(1);
   const bootstrap = await adapter.getUserBootstrapData(1, 200);
   assert.deepEqual(bootstrap.follow, [2]);

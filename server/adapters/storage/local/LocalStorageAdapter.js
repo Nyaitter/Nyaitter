@@ -180,34 +180,49 @@ class LocalStorageAdapter extends StorageAdapter {
     }
   }
 
-  async getUsage(folder) {
-    const { resolvedPath } = this._resolveFolder(folder);
-    let total = 0;
-    await this._walkFiles(resolvedPath, async (filePath) => {
-      const stat = await fs.stat(filePath);
-      total += stat.size;
-    });
-    return total;
-  }
-
-  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
+  async _scanInventory(folder, window, nameFilter = null) {
     const { normalizedFolder, resolvedPath } = this._resolveFolder(folder);
-    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
-    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    let usedBytes = 0;
     const files = [];
-    await this._walkFiles(resolvedPath, async (filePath, fileName) => {
-      const stat = await fs.stat(filePath);
-      const relativePath = path.relative(resolvedPath, filePath).split(path.sep).join('/');
+    await this._walkFiles(resolvedPath, async (filePath) => {
+      const id = window ? `${normalizedFolder}/${path.relative(resolvedPath, filePath).split(path.sep).join('/')}` : null;
+      const name = window ? getOriginalFileNameFromStorageKey(id) : null;
+      if (nameFilter !== null && name !== nameFilter) return;
+      const stat = await fs.stat(filePath).catch(error => {
+        if (nameFilter !== null && error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (!stat || !stat.isFile()) return;
+      usedBytes += stat.size;
+      if (!window) return;
       files.push({
-        id: `${normalizedFolder}/${relativePath}`,
-        name: getOriginalFileNameFromStorageKey(`${normalizedFolder}/${relativePath}`),
+        id, name,
         size: stat.size,
         updatedAt: stat.mtime.toISOString(),
       });
     });
-    return files
-      .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
-      .slice(safeOffset, safeOffset + maxItems);
+    return { usedBytes, files: files.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))).slice(0, window) };
+  }
+
+  async getInventory(folder, { limit = 5000 } = {}) {
+    const window = Math.min(5000, Math.max(0, Math.floor(Number(limit) || 0)));
+    return this._scanInventory(folder, window);
+  }
+
+  async findFilesByName(folder, name, { limit = 1 } = {}) {
+    const window = Math.min(5000, Math.max(1, Math.floor(Number(limit) || 1)));
+    return (await this._scanInventory(folder, window, name)).files;
+  }
+
+  async getUsage(folder) {
+    return (await this._scanInventory(folder, 0)).usedBytes;
+  }
+
+  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
+    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const { files } = await this._scanInventory(folder, safeOffset + maxItems);
+    return files.slice(safeOffset);
   }
 }
 

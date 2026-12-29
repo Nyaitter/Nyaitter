@@ -94,6 +94,33 @@ async function withFakeOpenAi(run, onChat, providerExtra = {}) {
   }
 }
 
+test('translation retries without tools only for an explicit tools capability rejection', async () => {
+  const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
+  const { TranslationService } = require('../TranslationService');
+  for (const [status, code, param, recover] of [
+    [400, 'unsupported_parameter', 'tools', true],
+    [422, 'unsupported_parameter', 'tools', true],
+    [401, 'unsupported_parameter', 'tools', false],
+    [400, 'invalid_function_parameters', 'tools', false],
+    [400, 'unsupported_parameter', 'max_tokens', false],
+  ]) {
+    await withFakeOpenAi(async (ai, requests) => {
+      const translation = new TranslationService({
+        dbAdapter: new InMemoryAdapter(), aiService: ai,
+        translationConfig: { provider: 'fake', model: 'gpt-5' },
+      });
+      const attempt = translation.translate({ text: 'Hello there.', targetLanguage: 'ja' });
+      if (recover) assert.equal((await attempt).translatedText, 'こんにちは。');
+      else await assert.rejects(attempt, (e) => e.statusCode === status);
+      const chats = requests.filter(({ url }) => url.endsWith('/chat/completions'));
+      assert.deepEqual(chats.map(({ body }) => Boolean(body.tools)), recover ? [true, false] : [true]);
+      assert.ok(chats.every(({ body }) => body.model === 'gpt-5'));
+    }, (body) => body.tools
+      ? { status, payload: { error: { code, param } } }
+      : { status: 200, payload: { choices: [{ message: { content: 'en\nこんにちは。' }, finish_reason: 'stop' }] } });
+  }
+});
+
 test('generate sends reasoning_effort for OpenAI chat completions', async () => {
   await withFakeOpenAi(async (service, requests) => {
     await service.generate({ provider: 'fake', model: 'gpt-5', text: 'hi', reasoningEffort: 'medium' });

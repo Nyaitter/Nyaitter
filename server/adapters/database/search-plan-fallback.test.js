@@ -49,7 +49,8 @@ function adapterWithAdvancedPlan({
           if (mode !== 'fallback') state[`${mode}Sql`].push(sql);
           if (mode === 'candidate') state.candidateValues.push(values);
           const delayMs = mode === 'ordered' ? orderedDelayMs : mode === 'candidate' ? candidateDelayMs : 0;
-          await new Promise((resolve, reject) => {
+          // The fast ordered stub is already settled, even on a busy test host.
+          if (mode !== 'ordered' || delayMs > 0) await new Promise((resolve, reject) => {
             const timer = setTimeout(resolve, delayMs);
             pendingByPid.set(client.processID, () => {
               clearTimeout(timer);

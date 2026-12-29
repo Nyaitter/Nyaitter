@@ -83,14 +83,12 @@ router.get({path:'/me/status',summary:'自分の利用状態',auth:'required'},r
 	try {
 		const db = getDbAdapter(req);
 		const knownUser = req.user?.visibilityUser;
-		const [status, user, reputationBlock] = await Promise.all([
-			reputation.getStatus(db, req.user.id),
+		const [status, user] = await Promise.all([
+			reputation.getStatus(db, req.user.id, { includeReputation: true }),
 			knownUser && Number(knownUser.id) === Number(req.user.id) ? knownUser : db.getUserById(req.user.id),
-			trustFactors.getStatusReputation(db, req.user.id).catch(() => null),
 		]);
 		const actual = { trust: status.trust.rank };
 		const payload = { ...status, estimated_age: user?.age_estimate ?? null, display_ranks: displayRanks(actual, user?.settings?.display_ranks), display_rank_options: displayOptions(actual), display_settings: ownDisplaySettings(user?.settings, actual) };
-		if (reputationBlock) payload.reputation = reputationBlock;
 		res.set('Cache-Control','no-store');
 		return res.json(payload);
 	}

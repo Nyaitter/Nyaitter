@@ -2,6 +2,7 @@
 
 const config = require('../config');
 const { trustRank } = require('../utils/reputationPolicy');
+const { v2ReadEnabled, v2ProfileFromState } = require('../adapters/database/trustV2');
 const { canViewPost, canViewPostWithContext, isPrivatePost } = require('../utils/postVisibility');
 const { identityIdsOf } = require('../utils/blockRelationship');
 const { normalizeBlockList } = require('../utils/blockList');
@@ -189,8 +190,18 @@ const noteBenefits=rules=>rules.disabledFeatures.includes('notes')?[]:[
 const noteRestrictions=['自分のノートは評価できません','同じ投稿にノートを作成できるのは一度だけです',`1つの投稿に作成できるノートは全員で${policy.notes.maxNotesPerPost}件までです`,'公開前のノートの閲覧範囲は、見る人の信頼ランクで広がります','公開後も、投稿の公開範囲やブロックによる閲覧制限は変わりません','反応していない投稿の公開前のノートは通知されません'];
 const rateLimitLabels={general:'全体の操作',auth:'ログイン・認証',authAttempt:'ログイン試行',postWrite:'投稿',profileUpdate:'プロフィールの変更',dmSend:'メッセージ送信',upload:'アップロード',notification:'通知の確認',reportCreate:'通報',reportAction:'通報への対応',verificationApplication:'認証の申請'};
 
-async function getStatus(db,userId) {
-  const profile=await db.getReputationProfile(userId);
+async function getStatus(db,userId,{includeReputation=false}={}) {
+  let profile;
+  let snapshot;
+  if (includeReputation && v2ReadEnabled(policy)) {
+    snapshot = await trustFactors.readStatusSnapshot(db,userId);
+    profile = v2ProfileFromState(snapshot.state, { today: snapshot.today, policy }) || {};
+  } else {
+    [profile,snapshot] = await Promise.all([
+      db.getReputationProfile(userId),
+      includeReputation ? trustFactors.readStatusSnapshot(db,userId).catch(() => null) : null,
+    ]);
+  }
   const trustRanks=['Trusted','Reliable','Credible','Neutral','Nuisance','Banned'].map(rank=>{
     const rules=policy.trust[rank];
     const { hasFeatureAccess } = require('../utils/featureAccess');
@@ -205,7 +216,9 @@ async function getStatus(db,userId) {
     return {rank,label:`${rank} User`,description:trustDescriptions[rank],benefits:[...features.filter(f=>f.allowed).map(f=>`${f.label}を利用できます`),...queue, ...limits, ...noteBenefits(rules)],restrictions:[...features.filter(f=>!f.allowed).map(f=>`${f.label}は利用できません`),...noteRestrictions,'短時間に操作が集中すると、一時的に利用が制限されることがあります']};
   });
   const category=(ranks,rank)=>({...ranks.find(r=>r.rank===rank),ranks});
-  return {trust:category(trustRanks,trustRank(profile,policy))};
+  const status = {trust:category(trustRanks,trustRank(profile,policy))};
+  if (snapshot) status.reputation = trustFactors.statusReputationFromSnapshot(snapshot);
+  return status;
 }
 
 async function independenceContext(db,ids) {

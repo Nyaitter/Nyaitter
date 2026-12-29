@@ -48,13 +48,14 @@ async function setup() {
       mask INTEGER DEFAULT 0, mask_reason TEXT, lock INTEGER DEFAULT 0, announcement INTEGER DEFAULT 0,
       reply_to INTEGER, repost_to INTEGER, tags TEXT, tags_generated_at TEXT, group_id TEXT,
       group_announcement INTEGER DEFAULT 0, created_at TEXT, scheduled_at TEXT, language TEXT,
-      genres TEXT, extraction_version INTEGER DEFAULT 0, age_rating INTEGER DEFAULT 0,
+      genres TEXT, age_rating INTEGER DEFAULT 0,
       scheduled_origin TEXT
     );
     CREATE TABLE likes (post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (post_id, user_id));
     CREATE TABLE stars (post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (post_id, user_id));
     CREATE TABLE reposts (post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (post_id, user_id));
   `);
+	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0045_post_extraction_version.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0050_add_post_reply_control.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0075_post_options.sql'), 'utf8'));
 	sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0041_post_impressions.sql'), 'utf8'));
@@ -139,4 +140,20 @@ test('人気順の返信一覧は posts の関与カウンタで並ぶ', async (
 	const listed = await call('GET', `/posts/${parentId}/reply-ids?order=popular`);
 	assert.equal(listed.status, 200);
 	assert.deepEqual(listed.body.ids, [highId, lowId]);
+});
+
+
+test('関連投稿・返信の共通タグは実列なしで計算される', async (t) => {
+	const { sqlite, call } = await setup();
+	t.after(() => sqlite.close());
+	const insert = sqlite.prepare('INSERT INTO posts (id, user_id, reply_to, tags, genres, created_at) VALUES (?, 1, ?, ?, ?, ?)');
+	for (const [id, parentId, tag] of [[1, null, 'target'], [2, null, 'target'], [3, 1, 'other'], [4, 1, 'target']]) {
+		insert.run(id, parentId, JSON.stringify([tag]), '[]', '2026-01-01T00:00:00.000Z');
+	}
+	const related = await call('GET', '/posts/1/related');
+	assert.equal(related.status, 200);
+	assert.deepEqual(related.body.ids, [2]);
+	const replies = await call('GET', '/posts/1/reply-ids?order=related');
+	assert.equal(replies.status, 200);
+	assert.deepEqual(replies.body.ids, [4, 3]);
 });

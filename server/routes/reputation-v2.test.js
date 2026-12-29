@@ -231,6 +231,43 @@ test('TRUSTRANK_MODE=v2: /me/status と /users/:id のランク・スコアが�
   assert.equal(back.body.trust.rank, 'Neutral');
 });
 
+test('/me/status の v2 内訳とランクは新鮮な1回のDB読み取りから作る', async (t) => {
+  const { db, user, server, get } = await setup();
+  t.after(() => server.close());
+  const wasEnabled = config.reputation.v2.enabled;
+  config.reputation.v2.enabled = true;
+  t.after(() => { config.reputation.v2.enabled = wasEnabled; });
+  const now = today();
+  const scope = 'post-trust:123';
+  const factor = {
+    userId: user.id, axis: 'trust', category: 'post_reactions', points: 200,
+    occurredAt: `${now}T00:00:00.000Z`, occurredDay: now,
+    sourceType: 'post', sourceId: 123, sourceKey: 'same',
+  };
+  await db.replaceTrustScope(scope, { today: now, factors: [factor] });
+  assert.equal((await get('/users/me/status')).status, 200);
+  const read = db.getTrustV2State.bind(db);
+  const requests = [];
+  db.getTrustV2State = async (id) => {
+    requests.push(Number(id));
+    return read(id);
+  };
+  const first = await get('/users/me/status');
+  assert.equal(first.status, 200);
+  assert.deepEqual(requests, [user.id]);
+  assert.equal(first.body.trust.rank, first.body.reputation.trust.rank);
+  assert.equal(first.body.trust.rank, 'Credible');
+  requests.length = 0;
+  await db.replaceTrustScope(scope, { today: now, factors: [] });
+  requests.length = 0;
+  // A new request must not reuse the previous display snapshot.
+  const second = await get('/users/me/status');
+  assert.equal(second.status, 200);
+  assert.equal(second.body.trust.rank, second.body.reputation.trust.rank);
+  assert.equal(second.body.reputation.trust.score, 0);
+  assert.ok(requests.length >= 1);
+});
+
 test('シャドー書き込み: 投稿反応・ノート評価・通報・利用制限が v1 を壊さず v2 台帳に載る', async (t) => {
   const db = new InMemoryAdapter();
   t.after(() => { config.reputation.v2.shadow = true; });

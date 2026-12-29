@@ -26,6 +26,7 @@ const {
 	assertPostingUserWritable,
 } = require('../services/auth/PostAsUserService');
 const { resolveStoragePoolUserIds } = require('../services/ImposterService');
+const StorageAdapter = require('../adapters/storage/StorageAdapter');
 const {
 	resolveAttachmentOwnerIds,
 	isAttachmentKeyOwnedBy,
@@ -168,20 +169,6 @@ async function recordAttachmentSourceForUpload(req, storageKey, userId) {
 	} catch (error) {
 		console.warn('[uploads] attachment source record failed:', error?.code || error?.name);
 	}
-}
-
-// 一覧はアプリの絞り込みを正確にページ分けするため、対象フォルダのファイルをまとめて読む。
-async function listAllStorageFiles(storage, folder) {
-	const pageSize = 1000;
-	const maxFiles = 5000;
-	const files = [];
-	while (files.length < maxFiles) {
-		const page = await storage.listFiles(folder, { limit: pageSize, offset: files.length });
-		const list = Array.isArray(page) ? page : [];
-		files.push(...list);
-		if (list.length < pageSize) break;
-	}
-	return files.slice(0, maxFiles);
 }
 
 function filePolicyHeaders(res) {
@@ -617,13 +604,32 @@ router.get({
 	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 	const appFilter = appFilterValue(req.query.app);
 	try {
+		if (req.query.lookup_name !== undefined) {
+			const name = req.query.lookup_name;
+			if (typeof name !== 'string' || !name || Buffer.byteLength(name, 'utf8') > 255 || /[\x00-\x1f\x7f]/.test(name)) {
+				return res.status(400).json({ error: 'Invalid file name' });
+			}
+			const lookup = storage.findFilesByName || StorageAdapter.prototype.findFilesByName;
+			const files = await lookup.call(storage, folder, name, { limit: appFilter === 'all' ? 1 : 5000 });
+			let file = files[0] || null;
+			if (appFilter !== 'all' && files.length > 0) {
+				const sources = typeof db.getAttachmentSources === 'function'
+					? await db.getAttachmentSources(files.map(file => file.id))
+					: {};
+				file = files.find(file => appKeyForSourceRecord(sources?.[file.id]) === appFilter) || null;
+			}
+			res.set('Cache-Control', 'private, no-store');
+			return res.json({ file });
+		}
 		const poolIds = await resolveStoragePoolUserIds(db, req.user.id);
 		const poolFolders = poolIds.length > 0 ? poolIds.map((id) => `attachments/${id}`) : [folder];
-		const [poolUsage, allFiles] = await Promise.all([
-			Promise.all(poolFolders.map((poolFolder) => storage.getUsage(poolFolder))),
-			listAllStorageFiles(storage, folder),
+		const readInventory = storage.getInventory || StorageAdapter.prototype.getInventory;
+		const [inventory, otherUsage] = await Promise.all([
+			readInventory.call(storage, folder, { limit: 5000 }),
+			Promise.all(poolFolders.filter(poolFolder => poolFolder !== folder).map(poolFolder => storage.getUsage(poolFolder))),
 		]);
-		const usedBytes = poolUsage.reduce((sum, value) => sum + Math.max(0, Number(value) || 0), 0);
+		const allFiles = inventory.files;
+		const usedBytes = [poolFolders.includes(folder) ? inventory.usedBytes : 0, ...otherUsage].reduce((sum, value) => sum + Math.max(0, Number(value) || 0), 0);
 		const fileKeys = allFiles.map((file) => (file && typeof file.id === 'string' ? file.id : null)).filter(Boolean);
 		let sources = {};
 		if (typeof db?.getAttachmentSources === 'function') {

@@ -63,10 +63,10 @@ test('batched relationships preserve all viewer-specific fields, order and 499/5
   assert.deepEqual(newProfiles[1].blockedAuthors, [1]);
   assert.deepEqual(newProfiles.map((row) => row.follows.length), [0, 499, 500, 501, 1000]);
   assert.deepEqual(after.calls.filter(([kind]) => kind === 'follow'), [
-    ['follow',4,500], ['follow',5,500], ['follow',6,500], ['follow',6,1000],
+    ['follow',4,500], ['follow',5,500], ['follow',6,500],
   ]);
-  assert.equal(before.calls.length, 24);
-  assert.equal(after.calls.length, 15);
+  assert.equal(before.calls.length, ids.length * 4);
+  assert.equal(after.calls.length, 1 + ids.length * 2 + 3);
   for (const kind of ['keyword', 'genre']) {
     assert.deepEqual(after.calls.filter(([name]) => name === kind), before.calls.filter(([name]) => name === kind));
   }
@@ -200,7 +200,7 @@ test('reconnect joins in-flight read across TTL, and isolated processes refresh 
           assert.deepEqual(waveCalls.filter(([name]) => name === kind).map(([, id]) => id).sort((x, y) => x - y), ids);
         }
         const pages = waveCalls.filter(([kind]) => kind === 'follow').map(([, id, offset]) => `${id}:${offset}`);
-        assert.equal(pages.length, 20);
+        assert.deepEqual(pages.sort(), ids.map((id) => `${id}:0`).sort());
         assert.equal(new Set(pages).size, pages.length);
       }
       const cached = await a.publish();
@@ -217,10 +217,10 @@ test('reconnect joins in-flight read across TTL, and isolated processes refresh 
   assert.deepEqual(after.initialDelivery, before.initialDelivery);
   assert.deepEqual(after.sentA, before.sentA);
   assert.deepEqual(after.sentB, before.sentB);
-  assert.deepEqual(before.cold, [68, 68]);
-  assert.deepEqual(after.cold, [38, 38]);
-  assert.deepEqual(before.readWaves, [[68,15,15], [68,15,15], [68,15,15], [68,15,15]]);
-  assert.deepEqual(after.readWaves, [[70,15,15], [69,15,15], [53,15,15], [38,15,15]]);
+  assert.deepEqual(before.cold, [64, 64]);
+  assert.deepEqual(after.cold, [37, 37]);
+  assert.deepEqual(before.readWaves, [[64,15,15], [64,15,15], [64,15,15], [64,15,15]]);
+  assert.deepEqual(after.readWaves, [[66,15,15], [65,15,15], [52,15,15], [37,15,15]]);
 });
 
 test('late success never erases a more recent cooldown; recovery is one probe per adapter', async (t) => {

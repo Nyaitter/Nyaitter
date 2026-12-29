@@ -172,6 +172,16 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     return this.storageAdapter.getUsage(folder);
   }
 
+  async getInventory(folder, options = {}) {
+    const inventory = this.storageAdapter.getInventory || StorageAdapter.prototype.getInventory;
+    return inventory.call(this.storageAdapter, folder, options);
+  }
+
+  async findFilesByName(folder, name, options = {}) {
+    const lookup = this.storageAdapter.findFilesByName || StorageAdapter.prototype.findFilesByName;
+    return lookup.call(this.storageAdapter, folder, name, options);
+  }
+
   async listFiles(folder, options = {}) {
     return this.storageAdapter.listFiles(folder, options);
   }

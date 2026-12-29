@@ -362,3 +362,65 @@ test('ユーザー検索は一時的なバッジ取得失敗をキャッシュ�
     assert.equal(reads, i === 0 ? 1 : 2);
   }
 });
+
+test('個別投稿のメトリクス・ノートはバッジ取得完了を待たず、表示はすべての取得完了を待つ', async (t) => {
+  const { serializePost } = require('./serialize');
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ id: 81230, name: 'viewer' });
+  const author = await db.createUser({ id: 81231, name: 'author' });
+  const post = await db.createPost({ userId: author.id, content: 'detail' });
+  clearUserBriefCache(author.id);
+  const events = [];
+  let releaseBadges;
+  const waitBadges = new Promise(resolve => { releaseBadges = resolve; });
+  t.after(() => releaseBadges());
+  const badges = db.getUsersGroupBadgesBatch.bind(db);
+  db.getUsersGroupBadgesBatch = async ids => {
+    events.push('badges:start');
+    await waitBadges;
+    events.push('badges:end');
+    return badges(ids);
+  };
+  const notes = db.listNotesByPostIds.bind(db);
+  db.listNotesByPostIds = async (...args) => {
+    events.push('notes:start');
+    return notes(...args);
+  };
+  let completed = false;
+  const pending = serializePost(db, post, viewer.id, 0, null, await db.getUserById(viewer.id), { fullArticle: true })
+    .then(result => { completed = true; return result; });
+  // バッジが未解決でも、可視投稿のノートは開始済みである。
+  const deadline = Date.now() + 500;
+  while (!events.includes('notes:start') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  const ranInParallel = events.includes('badges:start') && events.includes('notes:start');
+  assert.equal(completed, false);
+  releaseBadges();
+  const result = await pending;
+  assert.equal(ranInParallel, true);
+  assert.equal(result.id, post.id);
+  assert.equal(result.author.id, author.id);
+  assert.ok(events.indexOf('notes:start') < events.indexOf('badges:end'));
+});
+
+test('候補探索で取得した多数の非表示著者にはバッジ取得を行わない', async () => {
+  const { serializePostsBatch } = require('./serialize');
+  const { createPostVisibilityContext } = require('./postVisibility');
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'viewer' });
+  const publicAuthor = await db.createUser({name: 'public'});
+  const publicPost = await db.createPost({ userId: publicAuthor.id, content: 'visible' });
+  const posts = [publicPost];
+  for (let i = 0; i < 50; i++) {
+    const author = await db.createUser({ name: 'private-' + i });
+    db.users.get(author.id).settings = {lock: true};
+    posts.push(await db.createPost({userId: author.id, content:'private'}));
+  }
+  const context = await createPostVisibilityContext(db, posts, viewer.id);
+  clearUserBriefCache();
+  const fetched = [];
+  const original = db.getUsersGroupBadgesBatch.bind(db);
+  db.getUsersGroupBadgesBatch = async ids => { fetched.push(...ids); return original(ids); };
+  const output = await serializePostsBatch(db, posts, viewer.id, null, await db.getUserById(viewer.id), context);
+  assert.deepEqual(output.map(post => post.id), [publicPost.id]);
+  assert.deepEqual(fetched, [publicAuthor.id]);
+});

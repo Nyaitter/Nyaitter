@@ -346,8 +346,8 @@ async function serializeUser(db, user, viewerId = null, publicUrl = null, { incl
 		accountState = bootstrap || {};
 		notifications = accountState.notifications || [];
 		unreadCount = accountState.unreadCount || 0;
-		notificationUsers = accountState.notificationUsers || [];
-		notificationPosts = accountState.notificationPosts || [];
+		notificationUsers = accountState.notificationUsers || null;
+		notificationPosts = accountState.notificationPosts || null;
 		dmUnreadCount = dmUnread;
 	} else {
 		const accountStatePromise = typeof db.getUserAccountState === 'function'
@@ -903,6 +903,64 @@ async function fetchGroupMembershipStates(db, viewerId, groupIds) {
 	}
 }
 
+async function loadVisiblePostGroups(db, visiblePosts, viewerId, options) {
+	const groupIds = [...new Set(visiblePosts
+		.map(post => post.groupId ?? post.group_id).filter(Boolean).map(String))];
+	const prefetchedStates = options?.prefetchedGroupMembershipStates;
+	const missingStateIds = prefetchedStates ? groupIds.filter(id => !prefetchedStates.has(id)) : groupIds;
+	// 所属とグループ本体は並行して取得する。
+	const membershipStatesPromise = viewerId != null && missingStateIds.length > 0
+		? fetchGroupMembershipStates(db, viewerId, missingStateIds)
+		: null;
+	const groupsById = new Map(options?.prefetchedGroups);
+	const unfetchedGroupIds = groupsById.size ? groupIds.filter(id => !groupsById.has(id)) : groupIds;
+	if (unfetchedGroupIds.length > 0) {
+		if (typeof db.getGroupsByIds === 'function') {
+			try {
+				const groups = await db.getGroupsByIds(unfetchedGroupIds);
+				for (const group of groups) {
+					if (group?.id != null) groupsById.set(String(group.id), group);
+				}
+			} catch (error) {
+				console.warn('[serialize] batch group fetch fallback:', error.message);
+			}
+		}
+		const missingGroupIds = unfetchedGroupIds.filter(id => !groupsById.has(id));
+		if (missingGroupIds.length > 0) {
+			const fetched = await Promise.all(missingGroupIds.map(async (id) => [
+				id,
+				await db.getGroupById(id).catch(() => null),
+			]));
+			for (const [id, group] of fetched) {
+				if (group) groupsById.set(id, group);
+			}
+		}
+	}
+	const groupModeratorById = new Map();
+	if (viewerId != null && groupIds.length > 0) {
+		let membershipStates = membershipStatesPromise ? await membershipStatesPromise : null;
+		if (missingStateIds.length > 0 && !(membershipStates instanceof Map)) {
+			membershipStates = new Map();
+			await Promise.all(missingStateIds.map(async (groupId) => {
+				const group = groupsById.get(groupId);
+				if (!group) return;
+				try {
+					membershipStates.set(groupId, await resolveGroupMembership(db, group, viewerId));
+				} catch (error) {
+					console.warn('[serialize] group membership fetch failed:', error.message);
+				}
+			}));
+		}
+		for (const groupId of groupIds) {
+			const group = groupsById.get(groupId);
+			if (!group) continue;
+			const state = prefetchedStates?.get(groupId) ?? membershipStates?.get(groupId);
+			groupModeratorById.set(groupId, isAdmin(group, state?.membership ?? null, state?.role ?? null));
+		}
+	}
+	return { groupsById, groupModeratorById };
+}
+
 /**
  * Serializes a page of posts in a bounded number of adapter operations.
  * Authors, metrics and up to two levels of reply/repost references are loaded
@@ -1077,19 +1135,14 @@ async function serializePostsBatch(
 	const additionalUsers = await fetchUsersByIds(db, missingAuthorIds, { attachBadges: false });
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	// バッジ・ランク付与と可視性コンテキストの拡張は独立しているため重ねる。
-	// バッジとランクは著者全員分を1回に束ねて付与する。
-	const [, visibilityContext] = await Promise.all([
-		attachGroupBadgesToUsers(db, Array.from(usersById.values())),
-		extendPostVisibilityContext(
-			db,
-			knownVisibilityContext,
-			allPosts,
-			currentUserId,
-			usersById,
-			knownViewer,
-		),
-	]);
+	const visibilityContext = await extendPostVisibilityContext(
+		db,
+		knownVisibilityContext,
+		allPosts,
+		currentUserId,
+		usersById,
+		knownViewer,
+	);
 	// 呼び出し側が窓をまたいで使い回すため、拡張済みのコンテキストを返す。
 	if (options?.visibilityContextOut) options.visibilityContextOut.context = visibilityContext;
 	const visibleByPostId = new Map(allPosts.map((post) => [
@@ -1099,6 +1152,14 @@ async function serializePostsBatch(
 	// メトリクス・投票・ノートは可視と判定された投稿だけを対象に取る。
 	// 可視性判定で落ちる投稿の分まで先に取らない。
 	const visiblePosts = allPosts.filter((post) => visibleByPostId.get(Number(post.id)));
+	// 候補探索で蓄積した非表示著者のバッジやランクは取得しない。
+	const visibleAuthors = [...new Set(visiblePosts.map(post =>
+		Number(post.userId ?? post.user_id ?? post.userid ?? post.author?.id ?? post.user?.id)
+	))].map(id => usersById.get(id)).filter(Boolean);
+	const badgesPromise = attachGroupBadgesToUsers(db, visibleAuthors);
+	badgesPromise.catch(() => {});
+	const groupsPromise = loadVisiblePostGroups(db, visiblePosts, normalizedViewerId, options);
+	groupsPromise.catch(() => {});
 	const visiblePostIds = visiblePosts.map((p) => Number(p.id)).filter((id) => Number.isInteger(id) && id > 0);
 	const pollIds = [...new Set(visiblePosts.flatMap((p) => (Array.isArray(p.attachments) ? p.attachments : [])
 		.filter((a) => a && a.type === 'poll' && a.poll_id !== undefined)
@@ -1188,60 +1249,7 @@ async function serializePostsBatch(
 		}));
 	}
 	const postKeywordBackfillService = db?.postKeywordBackfillService;
-	const groupIds = [...new Set(allPosts.filter(post => visibleByPostId.get(Number(post.id)))
-		.map(post => post.groupId ?? post.group_id).filter(Boolean).map(String))];
-	const prefetchedStates = options?.prefetchedGroupMembershipStates;
-	const missingStateIds = prefetchedStates ? groupIds.filter(id => !prefetchedStates.has(id)) : groupIds;
-	// 所属とグループ本体は並行して取得する。
-	const membershipStatesPromise = normalizedViewerId != null && missingStateIds.length > 0
-		? fetchGroupMembershipStates(db, normalizedViewerId, missingStateIds)
-		: null;
-	const groupsById = new Map(options?.prefetchedGroups);
-	const unfetchedGroupIds = groupsById.size ? groupIds.filter(id => !groupsById.has(id)) : groupIds;
-	if (unfetchedGroupIds.length > 0) {
-		if (typeof db.getGroupsByIds === 'function') {
-			try {
-				const groups = await db.getGroupsByIds(unfetchedGroupIds);
-				for (const group of groups) {
-					if (group?.id != null) groupsById.set(String(group.id), group);
-				}
-			} catch (error) {
-				console.warn('[serialize] batch group fetch fallback:', error.message);
-			}
-		}
-		const missingGroupIds = unfetchedGroupIds.filter(id => !groupsById.has(id));
-		if (missingGroupIds.length > 0) {
-			const fetched = await Promise.all(missingGroupIds.map(async (id) => [
-				id,
-				await db.getGroupById(id).catch(() => null),
-			]));
-			for (const [id, group] of fetched) {
-				if (group) groupsById.set(id, group);
-			}
-		}
-	}
-	const groupModeratorById = new Map();
-	if (normalizedViewerId != null && groupIds.length > 0) {
-		let membershipStates = membershipStatesPromise ? await membershipStatesPromise : null;
-		if (missingStateIds.length > 0 && !(membershipStates instanceof Map)) {
-			membershipStates = new Map();
-			await Promise.all(missingStateIds.map(async (groupId) => {
-				const group = groupsById.get(groupId);
-				if (!group) return;
-				try {
-					membershipStates.set(groupId, await resolveGroupMembership(db, group, normalizedViewerId));
-				} catch (error) {
-					console.warn('[serialize] group membership fetch failed:', error.message);
-				}
-			}));
-		}
-		for (const groupId of groupIds) {
-			const group = groupsById.get(groupId);
-			if (!group) continue;
-			const state = prefetchedStates?.get(groupId) ?? membershipStates?.get(groupId);
-			groupModeratorById.set(groupId, isAdmin(group, state?.membership ?? null, state?.role ?? null));
-		}
-	}
+	const { groupsById, groupModeratorById } = await groupsPromise;
 	if (postKeywordBackfillService) {
 		for (const post of allPosts) {
 			if (!visibleByPostId.get(Number(post.id))) continue;
@@ -1461,6 +1469,7 @@ async function serializePostsBatch(
 		return serialized;
 	}
 
+	await badgesPromise;
 	const serializedPosts = initialPosts.map((post) => compose(post)).filter(Boolean);
 	recordSerializedImpressions(db, serializedPosts, currentUserId, options);
 	return serializedPosts;

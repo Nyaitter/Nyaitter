@@ -14,7 +14,7 @@ const BotTokenManager = require('../services/auth/BotTokenManager');
 const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
 const uploads = require('./uploads');
 
-async function setup(t) {
+async function setup(t, { scoped = false } = {}) {
   const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'nyaitter-storage-'));
   const storage = new LocalStorageAdapter({ uploadDir, publicEndpoint: '/files' });
   const db = new InMemoryAdapter();
@@ -22,6 +22,7 @@ async function setup(t) {
   app.use(express.json({ limit: '2mb' }));
   app.locals.dbAdapter = db;
   app.locals.storageAdapter = storage;
+  if (scoped) app.use('/uploads', require('../middleware/appScopeGuard').createAppScopeGuard('uploads'));
   app.use('/uploads', uploads);
   const server = await new Promise((resolve) => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
@@ -295,4 +296,56 @@ test('Postgres アダプタはファイルごとの参照先とアプリの出�
   });
   assert.equal(await adapter.deleteAttachmentSources(['attachments/1/post.png']), 1);
   assert.deepEqual(await adapter.getAttachmentSources(['attachments/1/post.png']), {});
+});
+
+test('ファイル名の完全一致検索は自分の所有領域だけを読み、新しい同名ファイルを返す', async (t) => {
+  const { utimes } = require('node:fs/promises');
+  const { db, storage, origin, session, cookieAuth } = await setup(t, { scoped: true });
+  const owner = await db.createUser({ name: 'lookup-owner' });
+  const stranger = await db.createUser({ name: 'lookup-stranger' });
+  const headers = cookieAuth(await session(owner.id));
+  const name = 'nyaitter-advanced-themes.json';
+  const oldFile = await uploadFile(origin, headers, name, '{"old":true}');
+  const newFile = await uploadFile(origin, headers, name, '{"new":true}');
+  const almost = await uploadFile(origin, headers, name + '.backup');
+  const otherHeaders = cookieAuth(await session(stranger.id));
+  const otherFile = await uploadFile(origin, otherHeaders, name);
+  const setTime = (file, time) => utimes(path.join(storage.uploadDir, file.key), time, time);
+  await setTime(oldFile, new Date('2026-01-01'));
+  await setTime(newFile, new Date('2026-01-02'));
+  await setTime(almost, new Date('2026-01-03'));
+  await setTime(otherFile, new Date('2026-01-04'));
+  let fullInventoryCalls = 0;
+  storage.getInventory = async () => { fullInventoryCalls++; throw new Error('unexpected full inventory'); };
+  storage.getUsage = async () => { throw new Error('unexpected usage scan'); };
+  db.findStorageUsageForFiles = async () => { throw new Error('unexpected usage query'); };
+  const url = `${origin}/uploads/storage?lookup_name=${encodeURIComponent(name)}`;
+  const lookup = async (requestHeaders, suffix='') => {
+    const response = await fetch(url+suffix, {headers: requestHeaders});
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('cache-control'), /private, no-store/);
+    return (await response.json()).file;
+  };
+  const found = await lookup(headers);
+  assert.equal(found.id, newFile.key);
+  assert.equal(found.name, name);
+  assert.equal(found.updatedAt, '2026-01-02T00:00:00.000Z');
+  assert.equal(found.size, Buffer.byteLength('{"new":true}'));
+  assert.equal((await lookup(otherHeaders)).id, otherFile.key);
+  assert.equal((await fetch(url)).status, 401);
+  await db.createAuthorizedApp(owner.id, 'lookup-readonly',
+    crypto.createHash('sha256').update('lookup-password').digest('hex'),
+    'Read Only', null, ['profile:read'], 'lookupgrant',
+    crypto.createHash('sha256').update('lookuprsecret').digest('hex'));
+  assert.equal((await fetch(url, {headers:{authorization:'Bearer nyauth_lookupgrant_lookuprsecret'}})).status, 403);
+  // アプリごとの絞り込みは既存の出どころを使う。
+  await db.recordAttachmentSource(newFile.key,{userId: owner.id, kind:'app',sourceId:'theme-app',sourceName:'Theme App'});
+  assert.equal((await lookup(headers, '&app=nyaitter')).id, oldFile.key);
+  assert.equal((await lookup(headers, '&app=app:theme-app')).id, newFile.key);
+  assert.equal(await lookup(headers, '&app=app:unknown'), null);
+  await storage.delete(newFile.key);
+  assert.equal((await lookup(headers)).id, oldFile.key);
+  await storage.delete(oldFile.key);
+  assert.equal(await lookup(headers), null);
+  assert.equal(fullInventoryCalls, 0);
 });

@@ -1,6 +1,6 @@
 'use strict';
 
-const { canViewPost } = require('./postVisibility');
+const { createPostVisibilityContext, canViewPostWithContext } = require('./postVisibility');
 const { findBlockedTargetIds } = require('./blockRelationship');
 const { findMutedTargetIds } = require('./muteRelationship');
 const { hasDmKeyAccess } = require('./dmKeyProof');
@@ -61,12 +61,14 @@ async function authorizeAttachmentAccess(db, fileId, principal) {
   try {
     const postRefs = await db.findAttachmentReferences(fileId, { includeDms: false, includeGroups: true });
     if (!postRefs || !Array.isArray(postRefs.posts) || !Array.isArray(postRefs.groups)) return denied;
-    for (const post of postRefs.posts) {
-      if (await canViewPost(db, post, null)) return publicAccess;
-    }
-    if (viewer && hasAppScope(viewer, ['posts:read', 'read:posts'])) {
-      for (const post of postRefs.posts) {
-        if (await canViewPost(db, post, viewerId, null, null, viewer.visibilityUser)) return privateAccess;
+    if (postRefs.posts.length > 0) {
+      const publicContext = await createPostVisibilityContext(db, postRefs.posts, null);
+      if (postRefs.posts.some(post => canViewPostWithContext(post, publicContext))) return publicAccess;
+      if (viewer && hasAppScope(viewer, ['posts:read', 'read:posts'])) {
+        const privateContext = await createPostVisibilityContext(
+          db, postRefs.posts, viewerId, publicContext.authorsById, viewer.visibilityUser,
+        );
+        if (postRefs.posts.some(post => canViewPostWithContext(post, privateContext))) return privateAccess;
       }
     }
     // アイコン・ヘッダーは添付と保存先を共有するが、表示範囲は指定元に従う。

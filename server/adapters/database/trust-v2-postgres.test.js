@@ -255,6 +255,8 @@ async function seedBackfillFixture(pg) {
 test('Postgres(bigint): バックフィル dry-run の内訳・apply の冪等性・verify', { skip: !PGlite }, async (t) => {
   const { pg, adapter } = await createAdapter();
   t.after(() => pg.close());
+  // The fixture measures decay 45 days after the November 10 report.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-25T12:00:00Z') });
   await seedBackfillFixture(pg);
 
   const dry = await runTrustBackfill(adapter, { mode: 'dry-run', sampleLimit: 5, policy });
