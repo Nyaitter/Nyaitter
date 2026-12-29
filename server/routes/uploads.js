@@ -404,6 +404,35 @@ async function openAttachment(storage, fileId, options) {
 	};
 }
 
+function opaqueEntityTag(value) {
+	const text = String(value || '').trim();
+	return text.startsWith('W/') ? text.slice(2) : text;
+}
+
+function matchesIfNoneMatch(header, etag) {
+	if (header == null || !etag) return false;
+	for (const part of String(header).split(',')) {
+		const candidate = part.trim();
+		if (!candidate) continue;
+		if (candidate === '*') return true;
+		if (opaqueEntityTag(candidate) === opaqueEntityTag(etag)) return true;
+	}
+	return false;
+}
+
+// 画面に入っている同じファイルの再取得は、本文を送らずに変わっていないと答える。
+function isNotModifiedRequest(headers, etag, lastModifiedMs) {
+	if (headers['if-none-match'] !== undefined) return matchesIfNoneMatch(headers['if-none-match'], etag);
+	if (headers['if-modified-since'] === undefined || lastModifiedMs == null) return false;
+	const since = Date.parse(String(headers['if-modified-since']));
+	if (Number.isNaN(since)) return false;
+	return Math.floor(lastModifiedMs / 1000) * 1000 <= since;
+}
+
+function discardReadStream(stream) {
+	if (stream && typeof stream.destroy === 'function') stream.destroy();
+}
+
 function serveAttachment({ download = false } = {}) {
 	return async (req, res) => {
 		filePolicyHeaders(res);
@@ -425,14 +454,25 @@ function serveAttachment({ download = false } = {}) {
 			if (!file || !head && file.length !== 0 && !file.stream) {
 				return res.status(404).json({ error: 'File not found' });
 			}
+			const etag = typeof file.etag === 'string' && file.etag ? file.etag : null;
+			const lastModifiedMs = Number.isFinite(file.lastModifiedMs) ? file.lastModifiedMs : null;
+			const cacheControl = access.isPublic && (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
+				? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE;
+			if (etag) res.set('ETag', etag);
+			if (lastModifiedMs != null) res.set('Last-Modified', new Date(lastModifiedMs).toUTCString());
+			if (isNotModifiedRequest(req.headers, etag, lastModifiedMs)) {
+				discardReadStream(file.stream);
+				res.set('Cache-Control', cacheControl);
+				res.append('Server-Timing', `media-open;dur=${openMs}`);
+				return res.status(304).end();
+			}
 			const declaredType = normalizeContentType(file.contentType);
 			const type = CONTENT_TYPE_EXTENSIONS.has(declaredType) ? declaredType : 'application/octet-stream';
 			const disposition = download || !/^(?:image|audio|video)\//.test(type) ? 'attachment' : 'inline';
 			const fileName = getOriginalFileNameFromStorageKey(fileId);
 			const asciiFileName = fileName.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '_');
 			res.set({
-				'Cache-Control': access.isPublic && (req.legacyAttachmentFileId || !config.server.guestBrowsingDisabled)
-					? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
+				'Cache-Control': cacheControl,
 				'Content-Type': type,
 				'Content-Disposition': `${disposition}; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
 				'Accept-Ranges': 'bytes',

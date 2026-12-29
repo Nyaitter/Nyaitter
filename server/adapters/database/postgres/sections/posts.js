@@ -662,8 +662,15 @@ const methods = {
 
 	async getStaleExtractionPostIds(currentVersion, limit = 100) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 1000);
+		// 版が古い投稿と本文抽出がまだの投稿を、それぞれの索引で引いてから束ねる。
+		// 1本の OR 条件にすると全表の走査になる。
 		const { rows } = await this.pool.query(
-			'SELECT id FROM posts WHERE extraction_version < $1 OR view_content IS NULL ORDER BY id ASC LIMIT $2',
+			`SELECT id FROM (
+			   (SELECT id FROM posts WHERE extraction_version < $1 ORDER BY id ASC LIMIT $2)
+			   UNION
+			   (SELECT id FROM posts WHERE view_content IS NULL ORDER BY id ASC LIMIT $2)
+			 ) stale
+			 ORDER BY id ASC LIMIT $2`,
 			[Math.max(0, Math.trunc(Number(currentVersion)) || 0), safeLimit],
 		);
 		return rows.map((row) => Number(row.id));

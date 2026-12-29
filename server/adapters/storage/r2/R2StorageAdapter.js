@@ -31,6 +31,15 @@ function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+// 条件付きGETの検証子。オブジェクト応答に含まれるときだけ返す。
+function validatorFields(result) {
+  const fields = {};
+  if (typeof result?.ETag === 'string' && result.ETag) fields.etag = result.ETag;
+  const lastModified = result?.LastModified ? new Date(result.LastModified).getTime() : NaN;
+  if (Number.isFinite(lastModified)) fields.lastModifiedMs = lastModified;
+  return fields;
+}
+
 class R2StorageAdapter extends StorageAdapter {
   constructor(options = {}) {
     super();
@@ -247,7 +256,7 @@ class R2StorageAdapter extends StorageAdapter {
     const params = { Bucket: this.bucket, Key: normalizeStorageKey(fileId) };
     if (head) {
       const result = await this._send(new HeadObjectCommand(params));
-      return { stream: null, contentType: result.ContentType, length: result.ContentLength };
+      return { stream: null, contentType: result.ContentType, length: result.ContentLength, ...validatorFields(result) };
     }
     const rangeHeader = range ? `bytes=${range.start ?? ''}-${range.end ?? ''}` : undefined;
     let result;
@@ -261,6 +270,7 @@ class R2StorageAdapter extends StorageAdapter {
     return {
       stream: result.Body, contentType: result.ContentType, length: result.ContentLength,
       contentRange: result.ContentRange,
+      ...validatorFields(result),
     };
   }
 

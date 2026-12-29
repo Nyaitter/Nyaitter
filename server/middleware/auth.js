@@ -99,7 +99,7 @@ async function getSessionPrincipal(req, token) {
   // path may return a cached row and is not marked.
   const fromSessionQuery = typeof db.getUserBySessionToken === 'function';
   const user = fromSessionQuery
-    ? await db.getUserBySessionToken(tokenHash)
+    ? await getUserByCachedSession(db, tokenHash)
     : await (async () => {
       const sessionInfo = await new SessionManager({ dbAdapter: db }).validateToken(token);
       return sessionInfo ? db.getUserById(sessionInfo.userId) : null;
@@ -129,6 +129,44 @@ async function getSessionPrincipal(req, token) {
     writable: true,
   });
   return principal;
+}
+
+// 同じセッションで続けて届く要求のたびに sessions を引き直さないよう、
+// 短時間だけトークンと利用者の対応を覚える。失効・ログアウトは
+// SessionManager の通知で即座に捨てる。
+const SESSION_LOOKUP_TTL_MS = 30 * 1000;
+const SESSION_LOOKUP_MAX_ENTRIES = 5000;
+const sessionLookupCaches = new WeakMap();
+const sessionLookupCacheMaps = new Set();
+
+SessionManager.onInvalidate(() => {
+  for (const cache of sessionLookupCacheMaps) cache.clear();
+});
+
+async function getUserByCachedSession(db, tokenHash) {
+  const now = Date.now();
+  const cache = sessionLookupCaches.get(db);
+  const entry = cache?.get(tokenHash);
+  if (entry) {
+    if (entry.expiresAt > now) {
+      const user = await db.getUserById(entry.userId);
+      if (user) return user;
+    }
+    cache.delete(tokenHash);
+  }
+  const user = await db.getUserBySessionToken(tokenHash);
+  if (!user) return null;
+  let target = cache;
+  if (!target) {
+    target = new Map();
+    sessionLookupCaches.set(db, target);
+    sessionLookupCacheMaps.add(target);
+  }
+  if (target.size >= SESSION_LOOKUP_MAX_ENTRIES) {
+    target.delete(target.keys().next().value);
+  }
+  target.set(tokenHash, { userId: Number(user.id), expiresAt: now + SESSION_LOOKUP_TTL_MS });
+  return user;
 }
 
 async function getAuthenticatedPrincipal(req) {

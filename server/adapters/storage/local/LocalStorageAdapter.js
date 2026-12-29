@@ -121,12 +121,15 @@ class LocalStorageAdapter extends StorageAdapter {
       const selection = resolveByteRange(head ? null : range, stat.size);
       const length = selection ? selection.end - selection.start + 1 : stat.size;
       const contentType = CONTENT_TYPES_BY_EXTENSION.get(path.extname(normalizedKey).toLowerCase());
+      // サイズと更新時刻が変われば値も変わる検証子。再取得の問い合わせに使う。
+      const lastModifiedMs = Math.floor(stat.mtimeMs);
+      const etag = `"${stat.size.toString(16)}-${lastModifiedMs.toString(16)}"`;
       if (head || length === 0) {
         await file.close();
-        return { stream: null, contentType, length };
+        return { stream: null, contentType, length, etag, lastModifiedMs };
       }
       const options = selection && { start: selection.start, end: selection.end };
-      return { stream: file.createReadStream(options || {}), contentType, length, contentRange: selection?.contentRange };
+      return { stream: file.createReadStream(options || {}), contentType, length, contentRange: selection?.contentRange, etag, lastModifiedMs };
     } catch (error) {
       await file.close().catch(() => {});
       throw error;

@@ -48,32 +48,33 @@ const methods = {
 		if (!key) return { posts: [], groupDms: [], groups: [] };
 		const isIndexedAssetKey = /^attachments\/[0-9]+\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(key);
 		const patterns = [JSON.stringify([{ key }]), JSON.stringify([{ id: key }])];
-		let posts = [];
-		if (includePosts) {
-			const { rows } = isIndexedAssetKey
-				? await this.pool.query(
-					`SELECT ${postRowColumns('p')} FROM posts p
-					 WHERE p.attachments IS NOT NULL AND ny_attachment_keys(p.attachments) @> ARRAY[$1::text]
-					 LIMIT 10`,
+		// 投稿とグループは互いに独立なので並べて引く。
+		const [postsResult, groupsResult] = await Promise.all([
+			includePosts
+				? (isIndexedAssetKey
+					? this.pool.query(
+						`SELECT ${postRowColumns('p')} FROM posts p
+						 WHERE p.attachments IS NOT NULL AND ny_attachment_keys(p.attachments) @> ARRAY[$1::text]
+						 LIMIT 10`,
+						[key],
+					)
+					: this.pool.query(
+						`SELECT ${postRowColumns('p')} FROM posts p
+						 WHERE p.attachments @> $1::jsonb OR p.attachments @> $2::jsonb
+						 LIMIT 10`,
+						patterns,
+					))
+				: Promise.resolve({ rows: [] }),
+			includeGroups
+				? this.pool.query(
+					`SELECT id, owner_id, visibility, deleted_at FROM groups
+					 WHERE icon_data = $1 OR header_image = $1 LIMIT 10`,
 					[key],
 				)
-				: await this.pool.query(
-					`SELECT ${postRowColumns('p')} FROM posts p
-					 WHERE p.attachments @> $1::jsonb OR p.attachments @> $2::jsonb
-					 LIMIT 10`,
-					patterns,
-				);
-			posts = rows.map((row) => normalizePostRow(row)).filter(Boolean);
-		}
-		let groups = [];
-		if (includeGroups) {
-			const { rows } = await this.pool.query(
-				`SELECT id, owner_id, visibility, deleted_at FROM groups
-				 WHERE icon_data = $1 OR header_image = $1 LIMIT 10`,
-				[key],
-			);
-			groups = rows.map(({ id, owner_id, visibility, deleted_at }) => ({ id, ownerId: owner_id, visibility, deletedAt: deleted_at }));
-		}
+				: Promise.resolve({ rows: [] }),
+		]);
+		const posts = postsResult.rows.map((row) => normalizePostRow(row)).filter(Boolean);
+		const groups = groupsResult.rows.map(({ id, owner_id, visibility, deleted_at }) => ({ id, ownerId: owner_id, visibility, deletedAt: deleted_at }));
 		if (!includeDms) return { posts, groupDms: [], groups };
 		const usesMessageTable = await this._groupDmMessagesTableReady(this.pool);
 		const { rows } = usesMessageTable && isIndexedAssetKey
