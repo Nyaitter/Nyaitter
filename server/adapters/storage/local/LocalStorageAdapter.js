@@ -129,7 +129,27 @@ class LocalStorageAdapter extends StorageAdapter {
         return { stream: null, contentType, length, etag, lastModifiedMs };
       }
       const options = selection && { start: selection.start, end: selection.end };
-      return { stream: file.createReadStream(options || {}), contentType, length, contentRange: selection?.contentRange, etag, lastModifiedMs };
+      const stream = file.createReadStream(options || {});
+      // The caller owns this read, including paths that never start piping.
+      let releasePromise;
+      const release = () => releasePromise ??= (async () => {
+        let closeError;
+        if (!stream.closed) {
+          const onError = (error) => { closeError ??= error; };
+          stream.on('error', onError);
+          try {
+            const closed = new Promise((resolve) => stream.once('close', resolve));
+            stream.destroy();
+            await closed;
+          } finally {
+            stream.off('error', onError);
+          }
+        }
+        // Keep the handle alive until its stream has released it.
+        if (file.fd !== -1) await file.close();
+        if (closeError) throw closeError;
+      })();
+      return { stream, release, contentType, length, contentRange: selection?.contentRange, etag, lastModifiedMs };
     } catch (error) {
       await file.close().catch(() => {});
       throw error;

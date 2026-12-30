@@ -419,8 +419,11 @@ function isNotModifiedRequest(headers, etag, lastModifiedMs) {
 	return Math.floor(lastModifiedMs / 1000) * 1000 <= since;
 }
 
-function discardReadStream(stream) {
-	if (stream && typeof stream.destroy === 'function') stream.destroy();
+async function releaseAttachment(file) {
+	if (typeof file?.release === 'function') return file.release();
+	const stream = file?.stream;
+	if (stream && typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy();
+	else if (stream && typeof stream.cancel === 'function' && !stream.locked) await stream.cancel();
 }
 
 function serveAttachment({ download = false } = {}) {
@@ -435,11 +438,13 @@ function serveAttachment({ download = false } = {}) {
 		const access = await authorizeAttachmentAccess(req.app.locals.dbAdapter, fileId, req.user);
 		if (!access.allowed) return res.status(403).json({ error: 'File not found' });
 
+		let file;
 		try {
 			const head = req.method === 'HEAD';
 			const range = head || req.headers['if-range'] ? null : parseByteRange(req.headers.range);
 			const openStart = performance.now();
-			const file = await openAttachment(storage, fileId, { head, range });
+			file = await openAttachment(storage, fileId, { head, range });
+			if (res.destroyed) return;
 			const openMs = Math.round(performance.now() - openStart);
 			if (!file || !head && file.length !== 0 && !file.stream) {
 				return res.status(404).json({ error: 'File not found' });
@@ -454,7 +459,6 @@ function serveAttachment({ download = false } = {}) {
 			if (etag) res.set('ETag', etag);
 			if (lastModifiedMs != null) res.set('Last-Modified', new Date(lastModifiedMs).toUTCString());
 			if (isNotModifiedRequest(req.headers, etag, lastModifiedMs)) {
-				discardReadStream(file.stream);
 				res.set('Cache-Control', cacheControl);
 				res.append('Server-Timing', `media-open;dur=${openMs}`);
 				return res.status(304).end();
@@ -485,6 +489,12 @@ function serveAttachment({ download = false } = {}) {
 				console.warn('[uploads] media read failed:', error.code || error.name);
 			}
 			return res.status(404).json({ error: 'File not found' });
+		} finally {
+			try {
+				await releaseAttachment(file);
+			} catch (error) {
+				console.warn('[uploads] media release failed:', error.code || error.name);
+			}
 		}
 	};
 }

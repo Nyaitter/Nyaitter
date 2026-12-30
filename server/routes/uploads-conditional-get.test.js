@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const http = require('node:http');
 const { mkdtemp, rm, utimes } = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -20,6 +22,19 @@ async function setup(t) {
   app.use(express.json());
   app.locals.dbAdapter = db;
   app.locals.storageAdapter = storage;
+  app.use((req, res, next) => {
+    if (req.headers['x-fixture-post-open-fault'] === '1') {
+      const set = res.set.bind(res);
+      res.set = function (name, ...args) {
+        if (name === 'ETag') {
+          res.set = set;
+          throw Object.assign(new Error('synthetic post-open response failure'), { code: 'TEST_POST_OPEN_FAILURE' });
+        }
+        return set(name, ...args);
+      };
+    }
+    next();
+  });
   app.use('/uploads', uploads);
   const server = await new Promise((resolve) => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
@@ -186,4 +201,85 @@ test('DM や限定グループの添付は検証子があっても no-store の�
   assert.equal(again.status, 304);
   assert.equal(again.headers.get('cache-control'), 'private, no-store');
   await again.text();
+});
+
+
+test('Local attachment reads close their handle on all HTTP exits', { timeout: 15000 }, async t => {
+  const { db, storage, uploadDir, fileUrl } = await setup(t);
+  const owner = await db.createUser({ name: 'owner' });
+  const key = `attachments/${owner.id}/fixture.txt`, zeroKey = `attachments/${owner.id}/empty.txt`;
+  await storage.uploadToId({ key, file: Buffer.from('0123456789') });
+  await storage.uploadToId({ key: zeroKey, file: Buffer.alloc(0) });
+  await db.createPost({ userId: owner.id, content: 'fixture', attachments: [{ key }, { key: zeroKey }] });
+  const paths = new Set([filePathFor(uploadDir, key), filePathFor(uploadDir, zeroKey)]);
+  let opened = 0, closed = 0;
+  const nativeOpen = fs.open;
+  fs.open = async (...args) => {
+    const file = await nativeOpen(...args);
+    if (paths.has(args[0])) {
+      opened++;
+      let counted = false;
+      const close = file.close;
+      file.close = async (...a) => {
+        const value = await close.apply(file, a);
+        if (!counted) { counted = true; closed++; }
+        return value;
+      };
+    }
+    return file;
+  };
+  t.after(() => { fs.open = nativeOpen; });
+  const waitClosed = async expected => {
+    for (let i = 0; i < 100 && closed !== expected; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(opened, expected);
+    assert.equal(closed, expected, 'all opened file handles must be explicitly closed');
+  };
+  const url = fileUrl(key);
+  const first = await fetch(url);
+  assert.equal(first.status, 200); assert.equal(await first.text(), '0123456789');
+  const etag = first.headers.get('etag');
+  await waitClosed(1);
+  const cached = await fetch(url, { headers: { 'if-none-match': etag } });
+  assert.equal(cached.status, 304); assert.equal(await cached.text(), '');
+  await waitClosed(2);
+  const head = await fetch(url, { method: 'HEAD' });
+  assert.equal(head.status, 200); await waitClosed(3);
+  const partial = await fetch(url, { headers: { range: 'bytes=0-3' } });
+  assert.equal(partial.status, 206); assert.equal(await partial.text(), '0123');
+  await waitClosed(4);
+  const unsatisfiable = await fetch(url, { headers: { range: 'bytes=999-1000' } });
+  assert.equal(unsatisfiable.status, 416); await unsatisfiable.text();
+  await waitClosed(5);
+  const fault = await fetch(url, { headers: { 'x-fixture-post-open-fault': '1' } });
+  assert.equal(fault.status, 404); await fault.text();
+  await waitClosed(6);
+  const empty = await fetch(fileUrl(zeroKey));
+  assert.equal(empty.status, 200); assert.equal(await empty.text(), '');
+  await waitClosed(7);
+  let entered, proceed;
+  const arrived = new Promise(r => { entered = r; });
+  const gate = new Promise(r => { proceed = r; });
+  const openRead = storage.openRead.bind(storage);
+  storage.openRead = async (...args) => {
+    const result = await openRead(...args);
+    entered();
+    await gate;
+    return result;
+  };
+  t.after(() => { storage.openRead = openRead; proceed(); });
+  const req = http.get(url, res => res.resume());
+  req.on('error', () => {});
+  await arrived;
+  const disconnected = new Promise(r => req.once('close', r));
+  req.destroy();
+  await disconnected;
+  proceed();
+  await waitClosed(8);
+  storage.openRead = openRead;
+  const direct = await storage.openRead(key);
+  assert.equal(typeof direct.release, 'function');
+  const pending = direct.release();
+  assert.equal(direct.release(), pending);
+  await pending;
+  await waitClosed(9);
 });
