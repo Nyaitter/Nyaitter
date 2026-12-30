@@ -6,6 +6,8 @@ import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.j
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import userGroupSearchQuery from '../../../server/utils/userGroupSearchQuery.js';
+import profileGroupPage from '../../../server/utils/profileGroupPage.js';
+const {profileGroupPageQuery, profileGroupPageResult} = profileGroupPage;
 import groupMemberPage from '../../../server/utils/groupMemberPage.js';
 const { normalizeGroupMemberPageOptions, buildGroupMemberQuery, fetchGroupMembershipPage } = groupMemberPage;
 import viewContentUtil from '../../../server/utils/viewContent.js';
@@ -4058,6 +4060,19 @@ export default {
 				]);
 				const row = await db.prepare('SELECT * FROM groups WHERE id = ?').bind(groupId).first();
 				return row ? json(normalizeGroupRow(row)) : notFound('Group not found');
+			}
+
+			if (method === 'GET' && /^\/users\/-?\d+\/profile-groups$/.test(pathname)) {
+				const target = Number(pathname.split('/')[2]);
+				const viewer = Number(url.searchParams.get('viewer'));
+				if (!Number.isSafeInteger(viewer) || viewer <= 0) return badRequest('Invalid viewer');
+				const {text, values} = profileGroupPageQuery(target, viewer, {
+					groupId: url.searchParams.get('group_id'), hasPosts: url.searchParams.get('has_posts') === '1',
+					limit: Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 30)),
+					offset: Math.max(0, Number(url.searchParams.get('offset')) || 0),
+				}, 'sqlite');
+				const { results } = await db.prepare(text).bind(...values).all();
+				return json(profileGroupPageResult(results || []));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/groups$/)) {

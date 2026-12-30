@@ -1,5 +1,6 @@
 'use strict';
 
+const { profileGroupPageQuery, profileGroupPageResult } = require('../../../../utils/profileGroupPage');
 const { normalizeGroupMemberPageOptions, buildGroupMemberQuery, fetchGroupMembershipPage } = require('../../../../utils/groupMemberPage');
 
 const { buildPostSearchSql } = require('../../../../utils/postSearchQuery');
@@ -264,6 +265,12 @@ const methods = {
 			values,
 		);
 		return rows.map(normalizeGroupRow);
+	},
+
+	async getFilteredProfileGroups(target, viewer, options) {
+		const { text, values } = profileGroupPageQuery(target, viewer, options);
+		const { rows } = await this.pool.query(text, values);
+		return profileGroupPageResult(rows);
 	},
 
 	async getUserGroups(userId, { status = 'active', limit = 100, offset = 0 } = {}) {

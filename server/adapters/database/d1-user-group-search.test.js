@@ -173,3 +173,32 @@ test('D1 のグループ検索でテキスト演算子と属性フィルター�
   assert.equal(invalid.status, 400);
   assert.match(invalid.body.error, /min_members:/);
 });
+
+test('D1 profile group filter counts authored top-level posts and respects mutual membership', async (t) => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  const shared = '123e4567-e89b-42d3-a456-426614174000';
+  const replyOnly = '123e4567-e89b-42d3-a456-426614174001';
+  const ownOnly = '123e4567-e89b-42d3-a456-426614174002';
+  sqlite.exec(`
+    CREATE TABLE posts (group_id TEXT, user_id INTEGER, reply_to INTEGER);
+    INSERT INTO group_memberships(group_id,user_id,status) VALUES ('${ownOnly}',1,'active'), ('${ownOnly}',2,'pending'), ('${replyOnly}',1,'active');
+    INSERT INTO posts(group_id,user_id,reply_to) VALUES ('${shared}',1,NULL), ('${ownOnly}',1,NULL), ('${replyOnly}',2,NULL), ('${replyOnly}',1,1);
+  `);
+  const get = async (params) => {
+    const result = await call('GET', '/users/1/profile-groups?' + new URLSearchParams(params));
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return result.body;
+  };
+  assert.deepEqual((await get({viewer:1, has_posts:1})).groups.map(g=>g.id), [ownOnly, shared]);
+  const mutual = await get({viewer:2, has_posts:1});
+  assert.equal(mutual.total, 1);
+  assert.deepEqual(mutual.groups.map(g=>[g.id,g.member_count,g.has_posts]), [[shared,2,true]]);
+  assert.deepEqual(await get({viewer:2,has_posts:1,offset:1}), {total:1,groups:[]});
+  assert.deepEqual(await get({viewer:2,group_id:ownOnly}), {total:0,groups:[]});
+  assert.deepEqual(await get({viewer:3,group_id:shared}), {total:0,groups:[]});
+  assert.equal((await get({viewer:2,group_id:replyOnly})).groups[0].has_posts,false);
+  assert.deepEqual(await get({viewer:2,group_id:replyOnly,has_posts:1}), {total:0,groups:[]});
+  sqlite.prepare('UPDATE groups SET deleted_at = ? WHERE id = ?').run('2026-12-30', shared);
+  assert.deepEqual(await get({viewer:2,group_id:shared}), {total:0,groups:[]});
+});

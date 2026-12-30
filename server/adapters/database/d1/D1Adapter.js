@@ -1976,6 +1976,12 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(groups) ? groups.map(normalizeGroup) : [];
 	}
 
+	async getFilteredProfileGroups(target, viewer, {groupId, hasPosts, limit, offset}) {
+		return this._read(this._query(`/users/${requireReadUserId(target)}/profile-groups`, {
+			viewer: requireId(viewer), group_id: groupId, has_posts: hasPosts ? '1' : undefined, limit, offset,
+		}), { cacheSeconds: 0 });
+	}
+
 	async getUserGroups(userId, { status = 'active', limit = 100, offset = 0 } = {}) {
 		const groups = await this._read(this._query(`/users/${requireReadUserId(userId)}/groups`, {
 			status, limit: this._limit(limit, 100, 200), offset: Math.max(0, Number(offset) || 0),

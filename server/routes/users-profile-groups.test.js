@@ -260,3 +260,43 @@ test('リワードの獲得は本人へ一回だけ届き、継続月数の過�
   assert.equal(secondYear.badge_years, 2);
   assert.equal(secondYear.message, '「2 Years with Nyaitter」を獲得しました!');
 });
+
+test('filtered profile groups omit inaccessible, reply-only and other-author memberships before pagination', async (t) => {
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'viewer' });
+  const owner = await db.createUser({ name: 'owner' });
+  const outsider = await db.createUser({ name: 'outsider' });
+  const ids = Array.from({length:4}, (_,i) => '123e4567-e89b-42d3-a456-42661417400'+i);
+  for (const [i,id] of ids.entries()) {
+    await db.createGroup({ id, ownerId:owner.id, name:'group-'+i, visibility:'private' });
+    await db.createGroupMembership({groupId:id, userId:owner.id, status:'active'});
+    if (i !== 1) await db.createGroupMembership({groupId:id, userId:viewer.id, status:'active'});
+  }
+  const write = (id, userId, replyTo=null) => db.createPost({userId, groupId:id, content:'fixture', replyTo});
+  const first = await write(ids[0],owner.id);
+  await write(ids[1],owner.id);
+  await write(ids[2],owner.id,first.id);
+  await write(ids[3],viewer.id);
+  const sessions = new SessionManager({dbAdapter:db});
+  const tokens = new Map(await Promise.all([viewer,owner,outsider].map(async u=>[u.id,(await sessions.createSession(u.id,{})).token])));
+  const app = express();
+  app.locals.dbAdapter=db;
+  app.use('/users', usersRouter);
+  const server = await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+  t.after(()=>server.close());
+  const get=async(userId,q={},status=200)=>{
+    const r=await fetch('http://127.0.0.1:'+server.address().port+'/users/'+owner.id+'/groups?'+new URLSearchParams(q),{headers:userId?{authorization:'Bearer '+tokens.get(userId)}:{}});
+    const body=await r.json();assert.equal(r.status,status,JSON.stringify(body));return body;
+  };
+  const full=(await get(viewer.id)).groups.filter(g=>g.has_posts);
+  assert.deepEqual(full.map(g=>g.id),[ids[0]]);
+  assert.deepEqual((await get(viewer.id,{has_posts:1})).groups,full);
+  assert.equal((await get(owner.id,{has_posts:1})).total,2);
+  assert.equal((await get(viewer.id,{has_posts:1,offset:1})).total,1);
+  assert.deepEqual((await get(viewer.id,{group_id:ids[1]})).groups,[]);
+  assert.deepEqual((await get(outsider.id,{group_id:ids[0]})).groups,[]);
+  assert.deepEqual((await get(null,{has_posts:1})).groups,[]);
+  assert.equal((await get(viewer.id,{group_id:ids[3]})).groups[0].has_posts,false);
+  await get(viewer.id,{has_posts:'invalid'},400);
+  await get(viewer.id,{group_id:'invalid'},400);
+});

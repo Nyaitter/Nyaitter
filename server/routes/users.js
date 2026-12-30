@@ -77,6 +77,7 @@ const { actualRanks, displayRanks, displayOptions, validateDisplaySettings, ownD
 const { validateDisplayGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isBadgeGroup, validateBadgeSelection, mergeBadgeSelection } = require('../utils/accountBadges');
 const { attachContributorBadges, BADGE_ID: CONTRIBUTOR_ID } = require('../services/ContributorBadgeService');
+const { normalizeGroupId } = require('../services/GroupService');
 const { hasAppScope } = require('../utils/appScope');
 const { searchProfileReactionPosts } = require('../services/OrderedPostSearch');
 
@@ -636,8 +637,12 @@ function mapProfileGroup(group) {
 	};
 }
 
-async function fetchProfileGroupsPage(db, userId, viewerId, { limit, offset }) {
-	if (viewerId == null) return { groups: [], total: 0 };
+async function fetchProfileGroupsPage(db, userId, viewerId, { limit, offset, groupId = null, hasPosts = false }) {
+	if (viewerId == null || (viewerId !== userId && (userId <= 0 || viewerId <= 0))) return { groups: [], total: 0 };
+	if (hasPosts || groupId != null) {
+		const page = await db.getFilteredProfileGroups(userId, viewerId, { limit, offset, groupId, hasPosts });
+		return { groups: page.groups.map(mapProfileGroup), total: page.total };
+	}
 	const isSelf = Number(viewerId) === Number(userId);
 	const countFn = isSelf ? db.countUserGroups : db.countMutualUserGroups;
 	if (typeof countFn === 'function') {
@@ -864,7 +869,7 @@ router.get({
 
 router.get({
 	path: '/:userId/groups',
-	summary: 'プロフィールの所属グループ一覧の取得',
+	summary: 'プロフィールの所属グループ一覧の取得（has_posts=1: 投稿あり、group_id: UUID完全一致）',
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
@@ -891,8 +896,14 @@ router.get({
 		}
 		const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || PROFILE_GROUPS_PAGE_SIZE, 100));
 		const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
-		const viewerId = req.user ? req.user.id : null;
-		const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit, offset });
+		const viewerId = hasAppScope(req.user, ['groups:read', 'read:groups']) ? req.user?.id : null;
+		const hasPosts = req.query.has_posts === '1';
+		const groupId = req.query.group_id == null ? null : normalizeGroupId(req.query.group_id);
+		if ((req.query.has_posts != null && !hasPosts) ||
+			(req.query.group_id != null && (typeof req.query.group_id !== 'string' || !groupId))) {
+			return res.status(400).json({ error: 'Invalid group filter' });
+		}
+		const page = await fetchProfileGroupsPage(db, userId, viewerId, { limit, offset, hasPosts, groupId });
 		res.json({
 			groups: page.groups,
 			total: page.total,

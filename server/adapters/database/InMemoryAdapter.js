@@ -2943,6 +2943,24 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return false;
 	}
 
+	async getFilteredProfileGroups(target, viewer, { groupId, hasPosts, limit, offset }) {
+		const own = target === viewer;
+		const ids = groupId == null ? (this.groupIdsByUser.get(target) || []) : [groupId];
+		const matches = [];
+		for (const id of ids) {
+			const group = this.groups.get(id);
+			const member = this.groupMemberships.get(this._groupMemberKey(id, target));
+			if (!group || group.deletedAt || member?.status !== 'active') continue;
+			if (!own && this.groupMemberships.get(this._groupMemberKey(id, viewer))?.status !== 'active') continue;
+			const written = this._hasGroupPostByUser(target, id);
+			if (!hasPosts || written) matches.push({group, joined: member.joinedAt || '', written});
+		}
+		if (own) matches.sort((a, b) => String(b.joined).localeCompare(String(a.joined)));
+		return { total: matches.length, groups: matches.slice(offset, offset + limit).map(({group,written}) => ({
+			...this._cloneGroup(group), has_posts: written,
+		})) };
+	}
+
 	async getUserGroups(userId, { status = 'active', limit = 100, offset = 0 } = {}) {
 		const ids = this.groupIdsByUser.get(Number(userId)) || new Set();
 		const start = Math.max(0, Number(offset) || 0);
