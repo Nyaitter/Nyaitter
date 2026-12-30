@@ -189,10 +189,13 @@ test('PostgreSQL での特徴保存・鍵化失効・ワーカー間の原子的
     CREATE TABLE posts (
       id integer PRIMARY KEY, user_id integer NOT NULL REFERENCES users(id), content text NOT NULL,
       lock boolean NOT NULL DEFAULT false, age_rating integer, mask boolean, group_id text,
-      scheduled_at timestamptz, reply_to integer, repost_to integer, created_at timestamptz DEFAULT now()
+      scheduled_at timestamptz, reply_to integer, repost_to integer, created_at timestamptz DEFAULT now(),
+      post_options jsonb DEFAULT '{}'
     );
     INSERT INTO users (id) VALUES (1), (2);
     INSERT INTO posts (id, user_id, content, lock) VALUES (1, 1, '手料理', false), (2, 2, 'ラーメン', true);
+    INSERT INTO posts (id, user_id, content, post_options) VALUES
+      (3, 1, '手料理', '{"visibility":"private"}'), (4, 1, 'ラーメン', '{"visibilityTargets":[2]}');
   `);
   await pool.query(readFileSync(join(__dirname, '../../migrations/120_ai_recommendation_runtime.sql'), 'utf8'));
 
@@ -202,7 +205,8 @@ test('PostgreSQL での特徴保存・鍵化失効・ワーカー間の原子的
   const ai = { generate: async request => { requests.push(request); return response(request); } };
   const instanceA = new AiRecommendationService(db, { settings: settings(), ai });
   const instanceB = new AiRecommendationService(db, { settings: settings(), ai });
-  await instanceA.analyze([{ id: 1 }, { id: 2 }]);
+  await instanceA.analyze([1, 2, 3, 4].map(id => ({ id })));
+  assert.equal(JSON.parse(requests[0].text).length, 1);
   assert.equal(requests.length, 1);
   assert.equal((await instanceB.status()).cachedPosts, 1);
   assert.equal((await instanceB.status()).runtime.tokens, 300);
@@ -219,4 +223,28 @@ test('PostgreSQL での特徴保存・鍵化失効・ワーカー間の原子的
   const reservations = await Promise.all([first.reserve(20, 20), second.reserve(20, 20)]);
   assert.equal(reservations.filter(result => result.lease).length, 1);
   assert.equal(reservations.filter(result => result.blocked === 'budget').length, 1);
+});
+
+test('AI reranking preserves a strong niche interest outside the taxonomy and does not invent a topic explanation', () => {
+  const now=Date.UTC(2026,0,1), posts=Array.from({length:7},(_,i)=>({id:i+1,userId:i+11,createdAt:now,tags:i===6?['ＦｉｅｌｄＮｏｔｅｓ']:['other']}));
+  const features=new Map(posts.map(p=>[p.id,{vector:new Map(),quality:.5}]));
+  const rankWith=score=>rank(posts,features,{affinities:[{keyword:'fieldnotes',score,updated_at:now}]},{},now);
+  const strong=rankWith(12), weak=rankWith(.1);
+  assert.equal(strong[0].post.id,7);
+  assert.ok(weak[0].post.id!==7);
+  assert.ok(strong[0].reasons.some(reason=>reason.code==='topic_match'&&!reason.topic_id));
+});
+
+
+test('explicit negative topic and author feedback survives AI reranking across adapter representations', () => {
+  const now = Date.now();
+  const posts = [1, 2].map(id => ({ id, userId: id + 1, createdAt: new Date(now), tags: [id === 1 ? 'glazing' : 'etching'] }));
+  const features = new Map();
+  for (const [authors, tags] of [
+    [{ 2: 3 }, { 'ＧＬＡＺＩＮＧ': 3 }],
+    [new Map([[2, 3]]), new Map([['ＧＬＡＺＩＮＧ', 3]])],
+  ]) {
+    const profile = { dislikedAuthorCounts: authors, negativeTagCounts: tags };
+    assert.deepEqual(rank(posts, features, profile, {}, now).map(row => row.post.id), [2, 1]);
+  }
 });

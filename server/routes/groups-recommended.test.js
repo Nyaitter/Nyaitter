@@ -62,7 +62,7 @@ async function setup({ authorPosts = 0, ownPosts = 0, ownNewest = false } = {}) 
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
-  return { server, token: session.token, eligible, allIds };
+  return { server, token: session.token, eligible, allIds, db, viewer, author };
 }
 
 async function fetchPage({ server, token }, params) {
@@ -170,4 +170,20 @@ test('recommended は before_id を窓の開始位置として扱う', async (t)
   const expected = ctx.eligible.filter((id) => id < beforeId);
   const seen = await collectRecommended(ctx, { limit: 20, beforeId });
   assertComplete(seen, expected);
+});
+
+test('group recommendations prefer genuine interests to raw repost totals and leave latest alone', async t => {
+  const ctx = await setup();
+  t.after(() => new Promise(resolve => ctx.server.close(resolve)));
+  const at = new Date();
+  const add = (content, tags) => ctx.db.createPost({ userId: ctx.author.id, content, groupId: GROUP_ID, tags, createdAt: at });
+  const focus = await add('bookbinding', ['bookbinding']);
+  const popular = await add('unrelated', ['weather']);
+  ctx.db.repostCountByPost.set(popular.id, 10000);
+  ctx.db._syncPostRowCounters(popular.id);
+  ctx.db._adjustUserKeywordAffinitiesForTags(ctx.viewer.id, ['bookbinding'], 12);
+  const { posts } = await fetchPage(ctx, { mode: 'recommended', limit: '2' });
+  assert.deepEqual(posts.map(p => p.id), [focus.id, popular.id]);
+  const latest = await fetchPage(ctx, { mode: 'all', limit: '2' });
+  assert.deepEqual(latest.posts.map(p => p.id), [popular.id, focus.id]);
 });

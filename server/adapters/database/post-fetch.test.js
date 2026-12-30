@@ -10,7 +10,7 @@ const PostgresAdapter = require('./postgres/PostgresAdapter');
 
 function timelineAdapter({ authorCount, scanFails = false }) {
   const adapter = new PostgresAdapter({});
-  const state = { scanSelects: 0, lateralSelects: 0, boundedSelects: 0, timeouts: [] };
+  const state = { scanSelects: 0, lateralSelects: 0, boundedSelects: 0, prefixSelects: 0, countSelects: 0, timeouts: [] };
   const postRow = {
     id: 11, user_id: 2, content: '本文', view_content: '本文', attachments: [],
     tags: [], genres: [], created_at: '2026-01-01T00:00:00.000Z',
@@ -39,10 +39,11 @@ function timelineAdapter({ authorCount, scanFails = false }) {
       if (sql.includes('FROM follows')) {
         return { rows: Array.from({ length: authorCount }, (_, i) => ({ author_id: i + 2 })) };
       }
-      if (sql.includes('count(*)::int AS n')) return { rows: [] };
+      if (sql.includes('count(*)::int AS n')) { state.countSelects += 1; return { rows: [] }; }
       if (sql.includes('JOIN LATERAL')) {
         // 著者ごとの上限が取得範囲より小さいものが上限付き取得。
-        if (/LIMIT (?:[1-9]|\d{2})\n/.test(sql) && !sql.includes('LIMIT 31\n')) {
+        if (sql.includes('WITH prefix AS MATERIALIZED') || (/LIMIT (?:[1-9]|\d{2})\n/.test(sql) && !sql.includes('LIMIT 31\n'))) {
+          if (sql.includes('WITH prefix AS MATERIALIZED')) state.prefixSelects += 1;
           state.boundedSelects += 1;
           return {
             rows: Array.from({ length: 31 }, (_, i) => ({
@@ -78,6 +79,8 @@ test('フォロー中タイムラインの走査が制限時間を超えたら�
   assert.equal(result.ids.length, 30);
   assert.equal(state.scanSelects, 1);
   assert.equal(state.boundedSelects, 1);
+  assert.equal(state.prefixSelects, 1);
+  assert.equal(state.countSelects, 0);
   assert.equal(state.lateralSelects, 0);
 });
 
@@ -615,122 +618,40 @@ test('関連ポストのジャンルは包含判定で数える', async () => {
   const { sql, values } = queries.find((query) => query.sql.includes('candidates AS MATERIALIZED'));
   assert.ok(sql.includes('genres @>'), sql);
   assert.ok(!sql.includes('jsonb_array_elements'), sql);
-  assert.ok(values.includes('[{"id":"daily"}]'));
+  assert.ok(values.some(v => Array.isArray(v) && v.includes('[{"id":"daily"}]')));
 });
 
-function relatedScanAdapter({ roots, ancestorIds = [], threadRepostIds = [], probeCount = 0 }) {
+test('関連ポストは単語か詳細トピックで候補を絞り、表示回数を読まずに順位を決める', async () => {
   const adapter = new PostgresAdapter({});
-  const state = { batchQueries: 0, fullQueries: 0 };
-  const bySum = [...roots].sort((a, b) =>
-    b.impression_sum - a.impression_sum
-    || new Date(b.created_at) - new Date(a.created_at)
-    || b.id - a.id);
-  adapter.pool = {
-    async query(sql, values) {
-      if (sql.includes('SELECT tags, genres')) {
-        return { rows: [{ tags: ['tag1'], genres: [], reply_to: ancestorIds.length > 0 ? ancestorIds[0] : null }] };
-      }
-      if (sql.includes('pg_indexes')) return { rows: [{ '?column?': 1 }] };
-      if (sql.includes('SELECT count(*) AS count FROM (')) return {rows:[{count:probeCount}]};
-      if (sql.includes('candidates AS MATERIALIZED')) {
-        state.fullQueries += 1;
-        state.finalSql=sql;
-        return { rows: [{ id: 9 }] };
-      }
-      if (sql.includes('SELECT id FROM ancestor_ids')) {
-        return { rows: ancestorIds.map((id) => ({ id })) };
-      }
-      if (sql.includes('up(root_id, id)')) {
-        return { rows: threadRepostIds.map((id) => ({ root_id: id })) };
-      }
-      if (sql.includes('is_candidate')) {
-        state.batchQueries += 1;
-        const start = state.nextBatchStart || 0;
-        const batchSize = values.find((value) => Number.isInteger(value) && value >= 256);
-        const rows = bySum.slice(start, start + batchSize);
-        state.nextBatchStart = start + rows.length;
-        return { rows: rows.map((row) => ({ ...row })) };
-      }
-      return { rows: [] };
-    },
-  };
-  return { adapter, state };
-}
-
-test('関連ポストは関与数の降順に辿り、残りが入り得なくなれば止める', async () => {
-  const roots = Array.from({ length: 1000 }, (_, i) => ({
-    id: i + 1,
-    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
-    repost_to: null,
-    impression_sum: 30000 - i * 30,
-    is_candidate: true,
-    related_score: 4 + (30000 - i * 30) / 3,
-  }));
-  const { adapter, state } = relatedScanAdapter({ roots });
-  const result = await adapter.getRelatedPostIds({ postId: 5000, limit: 30, offset: 0 });
-  assert.deepEqual(result.ids, roots.slice(0, 30).map((row) => row.id));
-  assert.equal(result.has_more, true);
-  assert.equal(state.batchQueries, 1);
-  assert.equal(state.fullQueries, 0);
+  const queries = [];
+  adapter.pool = { async query(sql, values) {
+    queries.push({ sql, values });
+    return sql.includes('SELECT tags, genres')
+      ? { rows: [{ tags: ['seed'], genres: [{ id: 'gourmet', score: 2, minis: [{ id: 'cooking', score: 1 }] }] }] }
+      : { rows: [{ id: 7, related_score: 32, created_at: '2025-01-01T00:00:00Z' }] };
+  }};
+  const result = await adapter.getRelatedPostIds({ postId: 42, limit: 30, keyset: true });
+  assert.deepEqual(result.ids, [7]);
+  assert.equal(queries.length, 3);
+  assert.match(queries[2].sql, /p.tags \?\|.* OR p.genres @> ANY/);
+  assert.ok(queries[2].values.some(v => Array.isArray(v) && v.includes('[{"id":"gourmet","minis":[{"id":"cooking"}]}]')));
+  assert.doesNotMatch(queries[1].sql, /post_impression_metrics|impression_view_count/);
+  assert.ok(queries[1].sql.includes('p.id NOT IN (SELECT id FROM ancestor_ids)'));
 });
 
-test('関連ポストの順序走査でも対象・祖先・スレッドへのリポストを除く', async () => {
-  const roots = Array.from({ length: 40 }, (_, i) => ({
-    id: i + 1,
-    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
-    repost_to: i === 0 ? 999 : null,
-    impression_sum: 30000 - i * 30,
-    is_candidate: true,
-    related_score: 4 + (30000 - i * 30) / 3,
-  }));
-  roots[1].id = 42;
-  roots[2].id = 700;
-  const { adapter, state } = relatedScanAdapter({
-    roots,
-    ancestorIds: [700],
-    threadRepostIds: [999],
-  });
-  const result = await adapter.getRelatedPostIds({ postId: 42, limit: 30, offset: 0 });
-  assert.deepEqual(result.ids, roots.slice(3, 33).map((row) => row.id));
-  assert.equal(result.has_more, true);
-  assert.equal(state.fullQueries, 0);
-});
-
-test('関連ポストは候補が薄ければ候補を絞る取得へ戻る', async () => {
-  const roots = Array.from({ length: 1000 }, (_, i) => ({
-    id: i + 1,
-    created_at: new Date(Date.UTC(2026, 0, 1) + i * 60000).toISOString(),
-    repost_to: null,
-    impression_sum: 30000 - i * 30,
-    is_candidate: false,
-    related_score: (30000 - i * 30) / 3,
-  }));
-  const { adapter, state } = relatedScanAdapter({ roots });
-  const result = await adapter.getRelatedPostIds({ postId: 5000, limit: 30, offset: 0 });
-  assert.deepEqual(result.ids, [9]);
-  assert.equal(state.batchQueries, 1);
-  assert.equal(state.fullQueries, 1);
-});
-
-test('関連ポストは索引による候補上界が多い場合、メトリクス一括結合へ切り替える', async () => {
-  const {adapter,state}=relatedScanAdapter({roots:[],probeCount:8193});
-  assert.deepEqual((await adapter.getRelatedPostIds({postId:5000,limit:30})).ids,[9]);
-  assert.equal(state.fullQueries,1);
-  assert.ok(state.finalSql.includes('FROM post_impression_metrics OFFSET 0'));
-  assert.ok(!state.finalSql.includes('JOIN LATERAL'));
-});
-
-test('疎な関連ポストはタグ・ジャンルの絞り込みをルート投稿全体の索引走査から分離する', async () => {
-  const { adapter, state } = relatedScanAdapter({ roots: [], probeCount: 2025 });
-  assert.deepEqual((await adapter.getRelatedPostIds({ postId: 5000, limit: 30 })).ids, [9]);
-  assert.equal(state.fullQueries, 1);
-  const sql = state.finalSql;
-  assert.match(sql, /FROM \(SELECT p\.\* FROM posts p WHERE/);
-  assert.match(sql, /OFFSET 0\) p JOIN LATERAL/);
-  assert.equal((sql.match(/p\.tags \?\| \$2::text\[\]/g) || []).length, 1);
-  assert.equal((sql.match(/p\.genres @> ANY\(\$5::jsonb\[\]\)/g) || []).length, 1);
-  assert.ok(sql.includes('WHERE p.reply_to IS NULL'));
-  assert.ok(sql.includes('p.id NOT IN (SELECT id FROM ancestor_ids)'));
-  assert.ok(sql.includes('WITH RECURSIVE up(id)'));
-  assert.ok(sql.includes('ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC'));
+test('関連ポストはミニジャンルだけの上限を、ページ全体が厳密に超えた場合だけキーワード窓を確定する', async () => {
+  const { maxWithoutTags } = require('../../utils/relatedPostRank');
+  const ceiling = maxWithoutTags({minis:[{}],genres:['gourmet']});
+  for (const [floor,queriesExpected] of [[ceiling+1,2],[ceiling,3],[ceiling-1,3]]) {
+    const db = new PostgresAdapter({});
+    const queries = [];
+    db.pool = { async query(sql) {
+      queries.push(sql);
+      return sql.includes('SELECT tags, genres') ? {rows:[{tags:['recipe'],genres:[{id:'gourmet',minis:[{id:'cooking'}]}]}]} :
+        {rows:[{id:9,related_score:floor+9,created_at:'2026-01-01'},{id:8,related_score:floor,created_at:'2026-01-01'}]};
+    }};
+    const res = await db.getRelatedPostIds({postId:42,limit:1,keyset:true});
+    assert.deepEqual(res.ids,[9]); assert.ok(res.has_more);
+    assert.equal(queries.length,queriesExpected);
+  }
 });

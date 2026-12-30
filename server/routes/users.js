@@ -12,7 +12,7 @@ const {
 	serializePublicProfile,
 	serializePostsByIds,
 	serializePostsBatch,
-	fetchPostsByIds,
+	hydratePostIds,
 } = require('../utils/serialize');
 const { viewerKeyForRequest } = require('../utils/clientIp');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
@@ -1733,6 +1733,7 @@ router.get({
 		let exhausted = false;
 		let scanCapped = false;
 		let skipRemaining = offset;
+		let nextWindowLimit = Math.min(WINDOW_LIMIT, Math.max(1, limit + 1 + Math.max(0, skipRemaining)));
 		let windowCursor = rawCursor;
 		let windowOffset = 0;
 		let windowBeforeId = null;
@@ -1743,7 +1744,8 @@ router.get({
 				scanCapped = true;
 				break;
 			}
-			const windowLimit = Math.min(WINDOW_LIMIT, MAX_SCAN - scannedRaw);
+			const windowLimit = Math.min(nextWindowLimit, MAX_SCAN - scannedRaw);
+			nextWindowLimit = Math.min(WINDOW_LIMIT, windowLimit * 2);
 			const result = await db.getProfilePostIds({
 				userId,
 				subType,
@@ -1764,10 +1766,7 @@ router.get({
 			}
 			// 可視性で落ちる投稿の分まで直列化しないよう、窓の投稿を先に可視性で絞る。
 			// 直列化と同じ判定を使うため、返す投稿は変わらない。
-			const windowPostsById = new Map(
-				(await fetchPostsByIds(db, ids)).map((post) => [Number(post.id), post]),
-			);
-			const orderedWindowPosts = ids.map((id) => windowPostsById.get(id)).filter(Boolean);
+			const orderedWindowPosts = await hydratePostIds(db, ids, result.posts);
 			visibilityContextOut.context = visibilityContextOut.context
 				? await extendPostVisibilityContext(db, visibilityContextOut.context, orderedWindowPosts, currentUserId, null, knownViewer)
 				: await createPostVisibilityContext(db, orderedWindowPosts, currentUserId, null, knownViewer);

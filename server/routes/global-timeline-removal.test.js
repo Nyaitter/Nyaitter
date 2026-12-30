@@ -130,7 +130,10 @@ test('real D1 worker rejects retired or absent tabs without SQL and keeps scoped
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
   sqlite.exec(`
+    CREATE TABLE users(id INTEGER PRIMARY KEY, auth_provider TEXT, shadow INTEGER, freeze TEXT, account_operation TEXT, settings TEXT DEFAULT '{}');
+    INSERT INTO users(id) VALUES(1),(2),(9),(10);
     CREATE TABLE posts(id INTEGER, user_id INTEGER, group_id TEXT, reply_to INTEGER, announcement INTEGER, created_at TEXT,
+      repost_to INTEGER, lock INTEGER, scheduled_at TEXT, post_options TEXT DEFAULT '{}',
       content TEXT DEFAULT 'raw body', attachments TEXT DEFAULT '[{}]',
       like_count INTEGER DEFAULT 2, star_count INTEGER DEFAULT 3, repost_count INTEGER DEFAULT 1, reply_count INTEGER DEFAULT 4,
       tags TEXT DEFAULT '["fixture"]', genres TEXT DEFAULT '[]', recommendation_penalty REAL DEFAULT 0.5);
@@ -172,6 +175,12 @@ test('real D1 worker rejects retired or absent tabs without SQL and keeps scoped
     assert.equal(response.status,200);
     return response.json();
   };
+  assert.deepEqual(await adapter.getRecentPostScoringRows(2),rows);
+  sqlite.exec(`INSERT INTO posts(id,user_id,created_at,post_options) VALUES(4,9,'2030-01-01','{"visibility":"private"}');
+    INSERT INTO posts(id,user_id,created_at,scheduled_at) VALUES(5,9,'2030-01-02','2031-01-01');
+    INSERT INTO posts(id,user_id,created_at,repost_to) VALUES(6,9,'2030-01-03',1);
+    UPDATE users SET settings='{"lock":true}' WHERE id=10;
+    INSERT INTO posts(id,user_id,created_at) VALUES(7,10,'2030-01-04');`);
   assert.deepEqual(await adapter.getRecentPostScoringRows(2),rows);
   for(const [tab,expected] of [['following',[1]],['friends',[1]],['announce',[2]]]) {
     const response=await call(tab);

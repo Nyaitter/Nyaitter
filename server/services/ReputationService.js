@@ -9,6 +9,7 @@ const { normalizeBlockList } = require('../utils/blockList');
 const { isImposter, getImposterMetadata } = require('./ImposterService');
 const policy = config.reputation;
 const trustFactors = require('./TrustFactorService');
+const { reactionEvidenceWeight } = require('../utils/reactionSelectivity');
 const locks = new WeakMap();
 
 async function serialized(db,key,run) {
@@ -224,22 +225,10 @@ async function independenceContext(db,ids) {
   return {byId:new Map(snapshot.users.filter(Boolean).map(u=>[Number(u.id),u])),profiles:snapshot.profiles,edges};
 }
 
-// 信頼スコアによる割引は重み 0.25 で止める。
-const REACTOR_TRUST_SPAN=50;
-
-function reactorWeight(user,profile,rules,now) {
-  const ageDays=(now-new Date(user.created_at || user.createdAt).getTime())/86400000;
-  if (!Number.isFinite(ageDays)) return 0;
-  const ageFactor=rules.minAgeDays>0?Math.min(1,Math.max(0,ageDays)/rules.minAgeDays):1;
-  const score=Number(profile?.trust?.score || 0);
-  const trustFactor=Math.min(1,Math.max(0.25,1+(score-rules.minTrust)/REACTOR_TRUST_SPAN));
-  return ageFactor*trustFactor;
-}
-
 // 反応の証拠量。関係のある反応者はひとかたまりとして数え、人数に対する増分を逓減させる。
-async function positivePostEvidence(db,post,authorId,ids) {
+async function positivePostEvidence(db,post,authorId,ids,activity,now) {
   if (ids.length===0) return 0;
-  const {byId,profiles,edges}=await independenceContext(db,[...ids,authorId]);
+  const [{byId,profiles,edges}, reactionActivity] = await Promise.all([independenceContext(db,[...ids,authorId]), activity]);
   const author=byId.get(authorId);
   if (!author) return 0;
   const authorIdentities=identityIdsOf(author);
@@ -248,14 +237,13 @@ async function positivePostEvidence(db,post,authorId,ids) {
   const blockSets=new Map();
   const authorBlocks=new Set(normalizeBlockList(author.block,authorId));
   const weights=new Map();
-  const now=Date.now();
   for (const uid of ids) {
     const user=byId.get(uid);
     if (!user || user.freeze || isImposter(user) || authorIdentities.has(uid)) continue;
     if (trustRank(profiles[uid] || {},policy)==='Banned') continue;
     const blocks=new Set(normalizeBlockList(user.block,uid));
     if (blocks.has(authorId) || authorBlocks.has(uid)) continue;
-    const weight=reactorWeight(user,profiles[uid] || {},policy.positivePost,now);
+    const weight=reactionEvidenceWeight(user,profiles[uid]?.trust?.score,policy.positivePost,now,reactionActivity[uid]);
     if (weight<=0) continue;
     blockSets.set(uid,blocks);
     weights.set(uid,weight);
@@ -299,16 +287,20 @@ async function computePostTrust(db,postId) {
   const day=new Date(post.createdAt || post.created_at || Date.now()).toISOString().slice(0,10);
   let positive=0;
   const visible=[];
+  const now=Date.now();
+  let reactionActivity = {};
   const {award,halfSaturation}=policy.positivePost;
   if (award>0 && !post.lock && !post.groupId && !post.group_id && !(post.scheduledAt ?? post.scheduled_at)) {
     const sampled=await db.listPositivePostUsers(postId,policy.notes.maxRatings,authorId);
     const ids=[...new Set(sampled.map(Number).filter(uid=>Number.isSafeInteger(uid) && uid>0 && uid!==authorId))];
     visible.push(...ids);
-    const evidence=await positivePostEvidence(db,post,authorId,ids);
+    const activity = ids.length ? db.getTrustReactionActivity(ids, now) : Promise.resolve({});
+    const evidence=await positivePostEvidence(db,post,authorId,ids,activity,now);
+    reactionActivity = await activity;
     positive=award*evidence/(evidence+halfSaturation);
   }
   const penalty=notes.some(n=>n.status==='public')?policy.penalties.publicNote:0;
-  return {authorId,day,positive,penalty,post,notes,visibleReactorIds:visible};
+  return {authorId,day,positive,penalty,post,notes,visibleReactorIds:visible,reactionActivity,now};
 }
 
 async function runPostTrust(db,postId) {
@@ -323,7 +315,7 @@ async function runPostTrust(db,postId) {
     const {authorId,day,positive,penalty}=computed;
     await replaceScopeEvents(db,`post-trust:${postId}`,positive?[event('post',authorId,'trust',positive,0,day)]:[]);
     await replaceScopeEvents(db,`post-trust-penalty:${postId}`,penalty?[event('post-penalty',authorId,'trust',penalty,0,day)]:[]);
-    const shadow=await trustFactors.shadowPostTrust(db, postId, { post: computed.post, notes: computed.notes, reactorIds: computed.visibleReactorIds });
+    const shadow=await trustFactors.shadowPostTrust(db, postId, { post: computed.post, notes: computed.notes, reactorIds: computed.visibleReactorIds, reactionActivity: computed.reactionActivity, now: computed.now });
     invalidateEffectivePolicy(db, authorId);
     // v2 台帳が計算済みのランクを持っていれば、保存ランクの再取得は省く。
     const knownRank=policy.v2?.enabled?shadow?.ranks?.[authorId]:null;

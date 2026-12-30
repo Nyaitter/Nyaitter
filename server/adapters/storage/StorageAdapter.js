@@ -1,4 +1,4 @@
-const { INVENTORY_LIMIT, readWindow } = require('./inventory');
+const { INVENTORY_LIMIT, PAGE_SIZE, newestFirst, readWindow } = require('./inventory');
 
 class StorageAdapter {
   /**
@@ -86,6 +86,18 @@ class StorageAdapter {
   async listFiles(folder, options = {}) {
     throw new Error('listFiles() must be implemented');
   }
+  async findFilesByName(folder, name) {
+    const matches = [];
+    for (let offset = 0; ;) {
+      const page = await this.listFiles(folder, { limit: PAGE_SIZE, offset });
+      const files = Array.isArray(page) ? page : [];
+      matches.push(...files.filter(file => file.name === name));
+      if (files.length < PAGE_SIZE) break;
+      offset += files.length;
+    }
+    return matches.sort(newestFirst);
+  }
+
   // 容量は全件を数え、一覧だけを指定された件数に制限する。
   // 個別取得だけを実装するアダプタには既存のページ取得を使う。
   async getInventory(folder, { limit = INVENTORY_LIMIT } = {}) {

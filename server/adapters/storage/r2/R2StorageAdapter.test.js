@@ -188,3 +188,33 @@ test('同時刻の重複はページの大きさで位置を変えない', async
     assert.deepEqual(await storage.listFiles('fixture',{limit:1,offset}),all.slice(offset,offset+1));
   }
 });
+
+test('完全一致検索は全ページの一致ファイルだけを保持し、複合ストレージの主側を優先する', async () => {
+  const CompositeStorageAdapter = require('../composite/CompositeStorageAdapter');
+  const { createStorageFileName } = require('../safeStoragePath');
+  const folder = 'attachments/7';
+  const key = (n, name) => `${folder}/${createStorageFileName(n.toString(16).padStart(32, '0'), name, 'text/plain')}`;
+  const objects = [
+    { Key: key(1, 'exact.json'), Size: 1, LastModified: new Date(1000) },
+    { Key: key(2, 'exact.json.more'), Size: 2, LastModified: new Date(3000) },
+    { Key: key(3, 'exact.json'), Size: 3, LastModified: new Date(2000) },
+  ];
+  const adapter = new R2StorageAdapter({ bucket: 'fixture', inventoryCacheTtlMs: 0 });
+  let calls = 0;
+  adapter._send = async command => {
+    calls++;
+    assert.equal(command.input.Prefix, folder + '/');
+    return command.input.ContinuationToken
+      ? { Contents: objects.slice(2) }
+      : { Contents: objects.slice(0, 2), IsTruncated: true, NextContinuationToken: 'page2' };
+  };
+  const matches = await adapter.findFilesByName(folder, 'exact.json');
+  assert.equal(calls, 2);
+  assert.deepEqual(matches.map(file => file.id), [objects[2].Key, objects[0].Key]);
+  const fallback = { async findFilesByName() { return [
+    { ...matches[0], size: 300, updatedAt: new Date(5000).toISOString() },
+    { id: key(4,'exact.json'), name:'exact.json', size:4, updatedAt:new Date(3000).toISOString() },
+  ]; } };
+  const merged = await new CompositeStorageAdapter({ primary: adapter, fallback }).findFilesByName(folder,'exact.json');
+  assert.deepEqual(merged.map(file => file.size), [4, 3, 1]);
+});

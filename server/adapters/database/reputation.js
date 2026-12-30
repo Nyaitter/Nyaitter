@@ -3,6 +3,9 @@
 const {noteIdFromScope,reviewerGroup,splitNoteEvents,compareCandidates,isTrustBasis,trustBasisQuery}=require('../../utils/noteReputation');
 const { trustDecayFactor } = require('../../utils/reputationPolicy');
 const { v2ReadEnabled, v2ProfileFromState } = require('./trustV2');
+const { REACTION_ACTIVITY, reactionActivityWindow } = require('../../utils/reactionSelectivity');
+const reactionActivity = require('./positiveReactionActivity');
+const { hasRestrictedVisibility } = require('../../utils/postOptions');
 
 // TRUSTRANK_MODE=v2 のとき、読み取りを v2 台帳へ切り替える。
 // v1 / shadow では従来の v1 読み取りのまま。
@@ -361,6 +364,31 @@ function installMemory(Adapter) {
   Adapter.prototype.listNotesForPosts = async function(ids) {
     return ids.map(Number).flatMap(pid=>[...(this.noteIdsByPost.get(pid) || [])]).map(id=>this.communityNotes.get(id)).filter(Boolean).map(n => this._formatNote(n,this._getNoteRatingSummary(n.id)));
   };
+  Adapter.prototype.getTrustReactionActivity = async function(ids, now = Date.now()) {
+    const { nowMs, dayFromMs, weekFromMs } = reactionActivityWindow(now);
+    const result = {};
+    for (const uid of reactionActivity.normalizeReactionActivityIds(ids)) {
+      const day = new Set();
+      const week = new Set();
+      for (const [index, reactions] of [[this.likedPostIdsByUser, this.likes], [this.starredPostIdsByUser, this.stars]]) {
+        for (const postId of index.get(uid) || []) {
+          const timestamp = new Date(reactions.get(`${uid}:${postId}`)).getTime();
+          if (!Number.isFinite(timestamp) || timestamp < weekFromMs || timestamp > nowMs) continue;
+          const post = this.posts.get(postId);
+          const author = Number(post?.userId ?? post?.user_id);
+          if (!(author > 0) || author === uid || !this.users.has(author) || this.users.get(author).settings?.lock
+            || post.lock || post.groupId || post.group_id || (post.scheduledAt ?? post.scheduled_at) || hasRestrictedVisibility(post)
+            || (post.visibilityTargets != null && !Array.isArray(post.visibilityTargets))) continue;
+          if (week.size < REACTION_ACTIVITY.week.cap) week.add(postId);
+          if (timestamp >= dayFromMs && day.size < REACTION_ACTIVITY.day.cap) day.add(postId);
+          if (week.size === REACTION_ACTIVITY.week.cap && day.size === REACTION_ACTIVITY.day.cap) break;
+        }
+        if (week.size === REACTION_ACTIVITY.week.cap && day.size === REACTION_ACTIVITY.day.cap) break;
+      }
+      result[uid] = { dayCount: day.size, weekCount: week.size };
+    }
+    return result;
+  };
   Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
     const ids = new Set([...(this.likedUserIdsByPost.get(Number(postId)) || []),...(this.starredUserIdsByPost.get(Number(postId)) || [])]);
     ids.delete(Number(authorId));
@@ -468,6 +496,9 @@ function installPostgres(Adapter) {
     const {rows}=await this.pool.query('SELECT * FROM community_notes WHERE post_id=ANY($1::int[])', [ids.map(Number)]);
     return Promise.all(rows.map(row=>this._formatNote(row,{helpfulCount:0,totalRatingCount:0,myRating:null},[])));
   };
+  Adapter.prototype.getTrustReactionActivity = async function(ids, now = Date.now()) {
+    return reactionActivity.readPostgresReactionActivity(this.pool, ids, now);
+  };
   Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
     const safeLimit = Math.min(Math.max(Number(limit) || 200, 1), 1000);
     return (await this.pool.query(positivePostSampleQuery('postgres'),[Number(postId),Number(authorId),positivePostSampleOffset(postId),safeLimit])).rows.map(r=>Number(r.user_id));
@@ -514,6 +545,14 @@ function installD1(Adapter) {
   };
   Adapter.prototype.getNoteReviewData = async function(noteId) { return this._read(`/community-notes/${Number(noteId)}/review-data`,{cacheSeconds:0}); };
   Adapter.prototype.listNotesForPosts = async function(ids) { return this._write('/community-notes/by-posts',{ids:ids.map(Number)}); };
+  Adapter.prototype.getTrustReactionActivity = async function(ids, now = Date.now()) {
+    const unique = reactionActivity.normalizeReactionActivityIds(ids);
+    const result = {};
+    for (let offset = 0; offset < unique.length; offset += 32) {
+      Object.assign(result, await this._read('/reputation/reaction-activity', { body: { ids: unique.slice(offset, offset + 32), now }, cacheSeconds: 0 }));
+    }
+    return result;
+  };
   Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
     return this._read(`/posts/${Number(postId)}/positive-users?limit=${Number(limit)}&authorId=${Number(authorId)}`,{cacheSeconds:0});
   };

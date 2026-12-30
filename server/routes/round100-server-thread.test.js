@@ -360,7 +360,7 @@ test('related は関与数が上がってカーソルを越えた投稿を続き
   const viewer = await db.createUser({ name: 'viewer' });
   const first = await get(server, `/posts/${root.id}/related?limit=20`);
   const belowCursor = related[4];
-  await db.recordImpressions(viewer.id, [belowCursor.id], 'view');
+  await db.toggleStar(viewer.id, belowCursor.id);
   const second = await get(server, `/posts/${root.id}/related?limit=20&cursor=${encodeURIComponent(first.next_cursor)}`);
   const secondIds = second.posts.map((p) => p.id);
   assert.ok(!secondIds.includes(belowCursor.id), '関与数が上がってカーソルより前へ移った投稿は続きに出ないこと');
@@ -383,5 +383,8 @@ test('related は不正なカーソルを 400 で返す', async (t) => {
   const { db, root } = await setupRelated({ count: 5 });
   const server = await startApp(db);
   t.after(() => server.close());
-  await get(server, `/posts/${root.id}/related?cursor=rel1.bogus`, 400);
+  await get(server, `/posts/${root.id}/related?cursor=rel2.bogus`, 400);
+  const previousScale = require('../utils/signedCursor').encodeSignedCursor('rel1.', {s:123,c:new Date(BASE_TIME).toISOString(),i:2});
+  const rejected = await get(server, `/posts/${root.id}/related?cursor=${previousScale}`, 400);
+  assert.equal(rejected.code, 'INVALID_RELATED_CURSOR');
 });

@@ -8,6 +8,7 @@ const { isOrdinaryUserId } = require('../utils/userIds');
 const config = require('../config');
 const policy = config.reputation;
 const trustV2 = require('../utils/trustRankingV2');
+const { reactionEvidenceWeight } = require('../utils/reactionSelectivity');
 const { normalizeTrustFactors, resolvePolicy } = require('../adapters/database/trustV2');
 const { isImposter, getImposterMetadata } = require('./ImposterService');
 
@@ -71,23 +72,14 @@ async function shadowReplaceScope(db, scope, payload) {
 
 // ---------- 投稿反応（§3.5） ----------
 
-const REACTOR_TRUST_SPAN = 50;
-
-function reactorWeightV2(user, trustScore, rules) {
-  const ageDays = (Date.now() - new Date(user.created_at || user.createdAt).getTime()) / 86400000;
-  if (!Number.isFinite(ageDays)) return 0;
-  const ageFactor = rules.minAgeDays > 0 ? Math.min(1, Math.max(0, ageDays) / rules.minAgeDays) : 1;
-  const trustFactor = Math.min(1, Math.max(0.25, 1 + (Number(trustScore || 0) - rules.minTrust) / REACTOR_TRUST_SPAN));
-  return ageFactor * trustFactor;
-}
-
-async function positivePostEvidenceV2(db, authorId, ids) {
+async function positivePostEvidenceV2(db, authorId, ids, { reactionActivity, now = Date.now() } = {}) {
   const wanted = [...new Set([...ids.map(Number), Number(authorId)])];
   const imposterUsersPromise = typeof db.getImpostersRelatedToUserIds === 'function'
     ? db.getImpostersRelatedToUserIds(wanted)
     : (typeof db.getImposterUsers === 'function' ? db.getImposterUsers() : []);
-  const [imposterUsers, users, snapshot, states] = await Promise.all([
+  const [imposterUsers, users, snapshot, states, activity] = await Promise.all([
     imposterUsersPromise, db.getUsersByIds(wanted), db.getTrustGraphSnapshot(wanted), db.getTrustV2RankStates(wanted),
+    reactionActivity ?? db.getTrustReactionActivity(ids, now),
   ]);
   const byId = new Map((users || []).filter(Boolean).map(u => [Number(u.id), u]));
   const author = byId.get(Number(authorId));
@@ -110,7 +102,7 @@ async function positivePostEvidenceV2(db, authorId, ids) {
     const state = states[uid];
     if (state?.banned || state?.rank === 'Banned') continue;
     if ((user.block || []).map(Number).includes(Number(authorId)) || (author?.block || []).map(Number).includes(uid)) continue;
-    const weight = reactorWeightV2(user, state?.trustScore || 0, policy.positivePost);
+    const weight = reactionEvidenceWeight(user, state?.trustScore, policy.positivePost, now, activity[uid]);
     if (weight > 0) reactors.push({ userId: uid, weight });
   }
   return trustV2.computeReactorEvidenceV2({
@@ -135,7 +127,7 @@ async function computePostTrustV2(db, postId, preloaded = {}) {
       ? preloaded.reactorIds.map(Number).filter(uid => uid !== authorId)
       : (await db.listPositivePostUsers(postId, policy.notes.maxRatings)).map(Number).filter(uid => uid !== authorId);
     if (ids.length) {
-      const evidence = await positivePostEvidenceV2(db, authorId, ids);
+      const evidence = await positivePostEvidenceV2(db, authorId, ids, preloaded);
       positive = trustV2.postAward(evidence, policy.v2.postAward);
     }
   }

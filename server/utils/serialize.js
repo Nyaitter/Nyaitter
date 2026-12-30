@@ -561,6 +561,16 @@ async function fetchPostsByIds(db, postIds) {
 	return (await Promise.all(ids.map((id) => db.getPostById(id)))).filter(Boolean);
 }
 
+async function hydratePostIds(db, ids, posts = []) {
+	const byId = new Map((Array.isArray(posts) ? posts : [])
+		.filter(Boolean).map((post) => [Number(post.id), post]));
+	const missingIds = (ids || []).filter((id) => !byId.has(Number(id)));
+	for (const post of await fetchPostsByIds(db, missingIds)) {
+		if (post) byId.set(Number(post.id), post);
+	}
+	return (ids || []).map((id) => byId.get(Number(id))).filter(Boolean);
+}
+
 const userGroupBadgesCache = new Map();
 const BADGES_CACHE_TTL_MS = 60000;
 const MAX_BADGES_CACHE_ENTRIES = 5000;
@@ -1614,4 +1624,5 @@ module.exports = {
 	serializePostsBatch,
 	serializePostsByIds,
 	fetchPostsByIds,
+	hydratePostIds,
 };

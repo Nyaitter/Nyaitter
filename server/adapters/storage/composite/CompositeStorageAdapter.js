@@ -74,6 +74,13 @@ class CompositeStorageAdapter extends StorageAdapter {
     });
   }
 
+  async findFilesByName(folder, name) {
+    const find = adapter => (adapter.findFilesByName || StorageAdapter.prototype.findFilesByName).call(adapter, folder, name);
+    const [primary, fallback] = await Promise.all([find(this.primary), find(this.fallback)]);
+    const primaryIds = new Set(primary.map(file => file.id));
+    return fallback.filter(file => !primaryIds.has(file.id)).concat(primary).sort(newestFirst);
+  }
+
   async getUsage(folder) {
     return this.primary.getUsage(folder);
   }

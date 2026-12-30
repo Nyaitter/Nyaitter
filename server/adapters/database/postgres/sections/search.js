@@ -3,7 +3,7 @@
 const { classifySearchWindow, orderedSearchSql } = require('../../../../utils/orderedSearchWindow');
 const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { buildPostSearchSql } = require('../../../../utils/postSearchQuery');
-const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../../utils/relatedWords');
+const { findRelatedWords, normalizeWordKey, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = require('../../../../utils/relatedWords');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
 const { escapeLikePattern } = require('./queryUtils');
 const { parseJsonSafe } = require('./rowUtils');
@@ -341,8 +341,8 @@ const methods = {
 		const estimates = [...plan.matchAll(/Bitmap Index Scan on (?:public\.)?idx_posts_search_spaced_trgm\s+\(cost=[^\n]*? rows=(\d+) width=/g)];
 		const spacedIndexRows = estimates.length === 0 ? null : estimates.reduce((total, match) => total + Number(match[1]), 0);
 		const usesJpBitmap = /Bitmap Heap Scan on (?:public\.)?post_search_jp_chars(?:\s+\(cost=|\s*$)/m.test(plan);
-		const jpEstimate = plan.match(/Bitmap Index Scan on (?:public\.)?idx_post_search_jp_chars\s+\(cost=[^\n]*? rows=(\d+) width=/);
-		const jpIndexRows = jpEstimate ? Number(jpEstimate[1]) : null;
+		const jpEstimates = [...plan.matchAll(/Bitmap Index Scan on (?:public\.)?idx_post_search_jp_chars\s+\(cost=[^\n]*? rows=(\d+) width=/g)];
+		const jpIndexRows = jpEstimates.length ? jpEstimates.reduce((total, match) => total + Number(match[1]), 0) : null;
 		const probe = { usesBitmap, spacedIndexRows, usesJpBitmap, jpIndexRows, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS };
 		if (this._searchBitmapProbeCache.size >= 256) this._searchBitmapProbeCache.clear();
 		this._searchBitmapProbeCache.set(key, probe);
@@ -1047,6 +1047,40 @@ const methods = {
 			ORDER BY matched.created_at DESC, matched.id DESC ${tail}`;
 	},
 
+	// 日本語の短語候補は文字集合で絞り、投稿本体の厳密な一致と閲覧条件で確認する。
+	_buildJpExactSearchProbe(words, clauses, orderedValues, tail, viewerId) {
+		const tokens = words.map(jpSearchTokens);
+		if (!tokens.length || tokens.some(word => word == null)) return null;
+		const lookupValues = [];
+		const predicates = [];
+		for (const word of tokens) {
+			const value = word.length > 1 ? word : word[0];
+			if (lookupValues.some(existing => JSON.stringify(existing) === JSON.stringify(value))) continue;
+			lookupValues.push(value);
+			const param = `$${lookupValues.length}`;
+			predicates.push(word.length > 1 ? `chars @> ${param}::smallint[]` : `chars @> ARRAY[${param}::smallint]`);
+		}
+		const lookup = `SELECT post_id FROM post_search_jp_chars WHERE ${predicates.join(' OR ')}`;
+		const values = [...lookupValues, ...orderedValues];
+		const shift = (sql) => sql.replace(/\$(\d+)/g, (_, n) => `$${Number(n) + lookupValues.length}`);
+		const exactClauses = ['posts.id = jp_matches.post_id', ...clauses.map(shift)];
+		const acl = this._viewerPostExclusionSql('', values, viewerId, PUBLIC_SEARCH_ACL);
+		if (acl) exactClauses.push(acl);
+		return {
+			sql: lookup,
+			values: lookupValues,
+			exactSearch: {
+				sql: `WITH jp_matches AS MATERIALIZED (${lookup})
+					SELECT matched.id, matched.created_at FROM jp_matches
+					CROSS JOIN LATERAL (
+						SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} OFFSET 0
+					) matched
+					ORDER BY matched.created_at DESC, matched.id DESC ${shift(tail)}`,
+				values,
+			},
+		};
+	},
+
 	// 単純検索の結果は要求された深さだけ取得し、同じ条件の同時取得もまとめる。
 	async _searchSimplePostIds(q, options) {
 		const cache = this._simpleSearchCache || (this._simpleSearchCache = new MemoryBoundedCache({maxSize: 512, ttlMs: 30000}));
@@ -1078,8 +1112,9 @@ const methods = {
 
 	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
 		const planDepth = normalizedOffset + normalizedLimit;
-		const relations = await this._getTagRelations();
-		const relatedWords = findRelatedWords(relations, q);
+		const relatedWords = (normalizeWordKey(q)?.length || 0) >= 2
+			? findRelatedWords(await this._getTagRelations(), q)
+			: [];
 		const tiered = relatedWords.length > 0 || cursorTier != null;
 
 		if (!tiered) {
@@ -1140,32 +1175,14 @@ const methods = {
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 				};
-				const jpTokens = jpSearchTokens(q);
-				// 通常カーソルでも同じ候補索引を使う。候補条件には既に厳密な
-				// 継続境界があり、全文の部分文字列一致と閲覧条件は省略しない。
-				if (jpTokens != null && queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
-					const multipleTokens = jpTokens.length > 1;
-					const lookup = multipleTokens
-						? 'SELECT post_id FROM post_search_jp_chars WHERE chars @> $1::smallint[]'
-						: 'SELECT post_id FROM post_search_jp_chars WHERE chars @> ARRAY[$1::smallint]';
-					const lookupValue = multipleTokens ? jpTokens : jpTokens[0];
-					const exactClauses = [...candidateClauses];
-					exactClauses[1] = 'posts.id = jp_matches.post_id';
-					const exactProbe = {
-						sql: lookup,
-						values: [lookupValue],
-						exactSearch: {
-							sql: `WITH jp_matches AS MATERIALIZED (${lookup})
-								SELECT matched.id, matched.created_at FROM jp_matches
-								CROSS JOIN LATERAL (
-									SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} OFFSET 0
-								) matched
-								ORDER BY matched.created_at DESC, matched.id DESC LIMIT $${candidateLimitIdx}${offsetSql}`,
-							values: [lookupValue, ...candidateValues.slice(1)],
-						},
-					};
-					if ([...q].length === 1) candidate.sparseProbe = exactProbe;
-					else candidate.jpPairProbe = exactProbe;
+				// カーソルでも候補索引を利用し、厳密な継続境界を維持する。
+				if (queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
+					const probe = this._buildJpExactSearchProbe([q], orderedClauses, orderedValues,
+						`LIMIT $${limitIdx}${offsetSql}`, viewerId);
+					if (probe) {
+						if ([...q].length === 1) candidate.sparseProbe = probe;
+						else candidate.jpPairProbe = probe;
+					}
 				}
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
@@ -1221,29 +1238,23 @@ const methods = {
 			values.push(need);
 			const limitIdx = values.length;
 			const orderedValues = [...words.slice(0, wordCount), ...values.slice(wordCount)];
-			// 候補確認プラン。段の語が全て対象の場合だけ候補条件を足す。
-			// 候補は段の語の部分文字列か、trigram を作れない語では文字間に 0 を
-			// 挟んだ形のいずれかで、厳密条件は段そのもの。
+			// 候補は段で肯定する語だけから引き、厳密条件で段全体を判定する。
 			const tierWords = words.slice(0, wordCount);
-			const substrings = tierWords.map((word) => simpleSubstringCandidate(word));
-			const spacedPatterns = tierWords.map((word) => spacedSearchPatterns(word));
+			const positiveWords = tier === 0 ? [q] : relatedWords;
+			const substrings = positiveWords.map(simpleSubstringCandidate);
+			const spacedPatterns = positiveWords.map(spacedSearchPatterns);
 			let candidate = null;
-			if (substrings.every(Boolean) || spacedPatterns.every(Boolean)) {
+			if (positiveWords.length > 0 && (substrings.every(Boolean) || spacedPatterns.every(Boolean))) {
 				const useSpaced = !substrings.every(Boolean);
-				const candidateWords = tier === 0 ? [1] : relatedWords.map((_, i) => i + 2);
 				const candidateValues = [];
-				let candidateClause;
-				if (useSpaced) {
-					const parts = [];
-					tierWords.forEach((word, index) => {
-						const clause = spacedLikeClause('', spacedPatterns[index], candidateValues);
-						if (candidateWords.includes(index + 1)) parts.push(clause);
+				const parts = useSpaced
+					? spacedPatterns.map(patterns => spacedLikeClause('', patterns, candidateValues))
+					: positiveWords.map((word, i) => {
+						candidateValues.push(`%${escapeLikePattern(substrings[i])}%`);
+						const param = `$${candidateValues.length}`;
+						return `(view_content ILIKE ${param} OR ${simpleTagMatchColumn(word)} ILIKE ${param})`;
 					});
-					candidateClause = `(${parts.join(' OR ')})`;
-				} else {
-					candidateClause = `(${candidateWords.map((i) => matchFor(i)).join(' OR ')})`;
-					candidateValues.push(...substrings.map((substring) => `%${escapeLikePattern(substring)}%`));
-				}
+				const candidateClause = `(${parts.join(' OR ')})`;
 				const patternCount = candidateValues.length;
 				const exactMatchFor = (i) => orderedMatchFor(i + patternCount, i);
 				const candidateWhere = ['group_id IS NULL', candidateClause, tierMatch(tier, exactMatchFor)];
@@ -1262,6 +1273,10 @@ const methods = {
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
 					values: candidateValues,
 				};
+				if (relatedWords.length > 0 && (decodedCursor || (normalizedBeforeId == null && normalizedOffset === 0))) {
+					const probe = this._buildJpExactSearchProbe(positiveWords, orderedWhere, orderedValues, `LIMIT $${limitIdx}`, viewerId);
+					if (probe) candidate.jpPairProbe = probe;
+				}
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
 				PUBLIC_SEARCH_ACL);

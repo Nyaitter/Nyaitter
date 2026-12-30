@@ -189,6 +189,61 @@ const methods = {
 				let perAuthor = scanFallback
 					? Math.max(1, Math.ceil((rangeLimit / authorIds.length) * 1.5))
 					: Math.ceil((rangeLimit / authorIds.length) * 1.3) + 8;
+				// 浅い取得は最初の候補と追加分を同じスナップショットで集める。
+				// 先頭の取得範囲に上限分すべてが現れた著者だけが、まだ新しい
+				// 候補を持ち得る。追加分も取得範囲以上には必要ない。
+				if (perAuthor < rangeLimit && rangeLimit <= 512) {
+					const extrasSql = (withCutoff) => `
+						SELECT id, created_at FROM posts
+						WHERE user_id = b.author_id AND group_id IS NULL AND reply_to IS NULL
+						  AND (created_at, id) < (b.created_at, b.id)
+						  ${pagingCondition}
+						  ${withCutoff ? 'AND (created_at, id) > (c.created_at, c.id)' : ''}
+						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit - perAuthor}`;
+					const { rows } = await this.pool.query(`
+						WITH prefix AS MATERIALIZED (
+							SELECT p.id, p.created_at, a.author_id
+							FROM unnest($1::int[]) AS a(author_id)
+							JOIN LATERAL (
+								SELECT id, created_at FROM posts
+								WHERE user_id = a.author_id AND group_id IS NULL AND reply_to IS NULL
+								  ${pagingCondition}
+								ORDER BY created_at DESC, id DESC LIMIT ${perAuthor}
+							) p ON TRUE
+							ORDER BY p.created_at DESC, p.id DESC LIMIT ${rangeLimit}
+						),
+						cutoff AS MATERIALIZED (
+							SELECT id, created_at FROM prefix
+							ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ${rangeLimit - 1}
+						),
+						hot AS (
+							SELECT author_id FROM prefix GROUP BY author_id HAVING count(*) = ${perAuthor}
+						),
+						bounds AS (
+							SELECT DISTINCT ON (p.author_id) p.author_id, p.created_at, p.id
+							FROM prefix p JOIN hot h USING(author_id)
+							ORDER BY p.author_id, p.created_at ASC, p.id ASC
+						),
+						top_ids AS (
+							SELECT id, created_at FROM (
+								SELECT id, created_at FROM prefix
+								UNION ALL
+								SELECT p.id, p.created_at
+								FROM bounds b CROSS JOIN cutoff c
+								JOIN LATERAL (${extrasSql(true)}) p ON TRUE
+								UNION ALL
+								SELECT p.id, p.created_at
+								FROM bounds b
+								JOIN LATERAL (${extrasSql(false)}) p ON TRUE
+								WHERE NOT EXISTS (SELECT 1 FROM cutoff)
+							) merged
+							ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+						)
+						${outerFromTopIds}`,
+						values,
+					);
+					return rows;
+				}
 				while (perAuthor < rangeLimit
 					&& authorIds.length * perAuthor <= rangeLimit * 4 + 50000) {
 					const boundedSelect = `

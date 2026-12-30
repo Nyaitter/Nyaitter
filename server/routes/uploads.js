@@ -614,6 +614,15 @@ router.get({
 	const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 	const appFilter = appFilterValue(req.query.app);
 	try {
+		if (req.query.lookup_name !== undefined) {
+			const name = req.query.lookup_name;
+			if (typeof name !== 'string' || !name || Buffer.byteLength(name, 'utf8') > 512 || name.includes('\0')) {
+				return res.status(400).json({ error: 'Invalid file name' });
+			}
+			const find = storage.findFilesByName || StorageAdapter.prototype.findFilesByName;
+			const files = await find.call(storage, folder, name);
+			return res.json({ file: files[0] || null });
+		}
 		const poolIds = await resolveStoragePoolUserIds(db, req.user.id);
 		const poolFolders = poolIds.length > 0 ? poolIds.map((id) => `attachments/${id}`) : [folder];
 		const readInventory = storage.getInventory || StorageAdapter.prototype.getInventory;

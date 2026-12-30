@@ -10,7 +10,7 @@ const {
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const StorageAdapter = require('../StorageAdapter');
-const { collector, pageWindow, PAGE_SIZE } = require('../inventory');
+const { collector, newestFirst, pageWindow, PAGE_SIZE } = require('../inventory');
 const { forEachWithConcurrency } = require('../../../utils/boundedAsync');
 const crypto = require('crypto');
 const {
@@ -400,6 +400,24 @@ class R2StorageAdapter extends StorageAdapter {
     } finally {
       if (this.pendingScans.get(prefix) === scan) this.pendingScans.delete(prefix);
     }
+  }
+
+  async findFilesByName(folder, name) {
+    const cached = this.inventoryCache.get(this._getFolderPrefix(folder));
+    if (cached && cached.expiresAt > Date.now() && cached.files.length === cached.count) {
+      return cached.files.filter(file => file.name === name);
+    }
+    const matches = [];
+    for await (const page of this._listObjectPages(folder)) {
+      for (const object of page) {
+        if (!object.Key || String(object.Key).endsWith('/')) continue;
+        const id = normalizeStorageKey(object.Key);
+        if (getOriginalFileNameFromStorageKey(id) !== name) continue;
+        matches.push({ id, name, size: Math.max(0, Number(object.Size) || 0),
+          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null });
+      }
+    }
+    return matches.sort(newestFirst);
   }
 
   async getUsage(folder) {

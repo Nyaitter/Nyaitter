@@ -316,3 +316,19 @@ test('表示範囲に入った元投稿は別の純リポストでも一時減�
   assert.equal(seenFactor(head,4,{sourceId:null}),1);
   assert.equal(seenFactor(null,2,{sourceId:1}),1);
 });
+
+test('focused topics beat incidental tag matches; diversity covers multiple genuine interests without resetting a short page', () => {
+  const now=Date.UTC(2026,0,1);
+  const posts=Array.from({length:8},(_,i)=>({id:20-i,userId:40+i,createdAt:now-i*1000,tags:[`head${i}`,i===6?'printmaking':'birding']}));
+  posts[7].tags=['gardening'];
+  const options={viewerId:1,now,keywordProfile:new Map([['birding',12],['printmaking',12]]),authorDecayPerExtra:.7,authorDecayFloor:.3};
+  const page=scoreRecommendedPosts(posts,{...options,limit:posts.length});
+  assert.equal(page[0].id,20);
+  assert.ok(page.slice(0,3).some(item=>item.id===14));
+  assert.equal(page.at(-1).id,13);
+  const same={id:1,userId:2,createdAt:now,tags:['birding']};
+  const cluttered={...same,id:2,userId:3,tags:['birding','cars','travel','arts','weather','boats','pets','cooking']};
+  const [focused,other]=scoreRecommendedPosts([cluttered,same],{...options,limit:2});
+  assert.equal(focused.id,1);
+  assert.ok(focused.score>other.score);
+});

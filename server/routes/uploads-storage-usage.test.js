@@ -407,3 +407,36 @@ test('正規化ラッパーを内側に置いても旧式の空ページと予�
   assert.deepEqual(await primary.getInventory('attachments/1'), {usedBytes:12,files:[]});
   assert.deepEqual(await storage.getInventory('attachments/1'), {usedBytes:12,files:[{id:'f'}]});
 });
+
+test('ファイル名の完全一致検索は所有者の最新ファイルだけを返し、全一覧の集計を省略する', async t => {
+  const { utimes } = require('node:fs/promises');
+  const { db, storage, origin, session, cookieAuth } = await setup(t, { wrapStorage: true });
+  const owner = await db.createUser({ name: 'lookup-owner' });
+  const outsider = await db.createUser({ name: 'lookup-outsider' });
+  const ownerAuth = cookieAuth(await session(owner.id));
+  const otherAuth = cookieAuth(await session(outsider.id));
+  const older = await uploadFile(origin, ownerAuth, 'exact.json');
+  const newer = await uploadFile(origin, ownerAuth, 'exact.json');
+  await uploadFile(origin, ownerAuth, 'exact.json.backup');
+  await uploadFile(origin, otherAuth, 'exact.json');
+  await utimes(storage._resolveStorageKey(older.id).resolvedPath, new Date(1000), new Date(1000));
+  await utimes(storage._resolveStorageKey(newer.id).resolvedPath, new Date(2000), new Date(2000));
+  const expected = { id: newer.id, name: 'exact.json', size: 7, updatedAt: new Date(2000).toISOString() };
+  // 既存一覧と一致し、名前検索だけでは容量・出どころ・使用箇所を取得しない。
+  const before = await fetch(origin + '/uploads/storage', { headers: ownerAuth }).then(r => r.json());
+  assert.equal(before.files.find(file => file.name === 'exact.json').id, expected.id);
+  let fullCalls = 0;
+  for (const method of ['getUsage', 'listFiles', 'readInventoryWindow']) {
+    storage[method] = async () => { fullCalls++; throw new Error('unexpected inventory'); };
+  }
+  db.getAttachmentSources = async () => { fullCalls++; throw new Error('unexpected source lookup'); };
+  const request = async (name, headers = ownerAuth) => fetch(origin + '/uploads/storage?lookup_name=' + encodeURIComponent(name), { headers });
+  assert.deepEqual(await (await request('exact.json')).json(), { file: expected });
+  assert.deepEqual(await (await request('exact')).json(), { file: null });
+  assert.equal((await (await request('exact.json', otherAuth)).json()).file.id.startsWith(`attachments/${outsider.id}/`), true);
+  assert.equal((await request('exact.json', {})).status, 401);
+  assert.equal((await request('')).status, 400);
+  assert.equal((await request('x'.repeat(513))).status, 400);
+  assert.equal((await fetch(origin + '/uploads/storage?lookup_name=x&lookup_name=y', { headers: ownerAuth })).status, 400);
+  assert.equal(fullCalls, 0);
+});

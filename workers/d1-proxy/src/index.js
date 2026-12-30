@@ -1,3 +1,4 @@
+import relatedPostRank from '../../../server/utils/relatedPostRank.js';
 import userIdNamespace from '../../../server/utils/userIds.js';
 const { isUserId, isSystemUserId, shouldImportUserRow } = userIdNamespace;
 import collectionQueries from '../../../server/adapters/database/collectionQueries.js';
@@ -19,6 +20,7 @@ const { isNamespacedNyaitterId, selectNyaitterId } = nyaitterId;
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
+import reactionActivity from '../../../server/adapters/database/positiveReactionActivity.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
 import trustV2Storage from '../../../server/adapters/database/trustV2.js';
 import { RoaringBitmap } from './sketches.js';
@@ -1481,6 +1483,16 @@ function normalizeModerationReportRow(row) {
 		claimedAt: row.claimed_at || null,
 	};
 }
+
+const publicRecommendationPostSql = alias => `${alias}.group_id IS NULL AND COALESCE(${alias}.lock,0) = 0
+	AND ${alias}.scheduled_at IS NULL
+	AND (CASE WHEN json_valid(${alias}.post_options) THEN
+		COALESCE(json_extract(${alias}.post_options,'$.visibility'),'public') = 'public'
+		AND (json_type(${alias}.post_options,'$.visibilityTargets') IS NULL OR
+			(json_type(${alias}.post_options,'$.visibilityTargets')='array' AND json_array_length(${alias}.post_options,'$.visibilityTargets')=0)) ELSE 0 END)`;
+const publicRecommendationActorSql = alias => `${alias}.id > 0 AND COALESCE(${alias}.shadow,0)=0
+	AND COALESCE(${alias}.freeze,'')='' AND COALESCE(${alias}.account_operation,'')=''
+	AND COALESCE(CASE WHEN json_valid(${alias}.settings) THEN json_extract(${alias}.settings,'$.lock') END,0) IN (0,'false')`;
 
 export default {
 	async fetch(request, env, ctx) {
@@ -5552,9 +5564,12 @@ export default {
 			// Internal user recommendation input: never return a raw global post list.
 			if (method === 'GET' && pathname === '/recommendations/users/scoring-posts') {
 				const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 30, 1), 100);
-				const { results } = await db.prepare(`SELECT id, user_id, created_at, like_count, star_count, repost_count,
-					reply_count, tags, genres, recommendation_penalty
-					FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT ?`).bind(limit).all();
+				const { results } = await db.prepare(`SELECT p.id, p.user_id, p.created_at, p.like_count, p.star_count, p.repost_count,
+					p.reply_count, p.tags, p.genres, p.recommendation_penalty
+					FROM posts p JOIN users u ON u.id=p.user_id
+					WHERE p.reply_to IS NULL AND p.repost_to IS NULL AND ${publicRecommendationPostSql('p')}
+					  AND ${publicRecommendationActorSql('u')} AND COALESCE(u.auth_provider,'')<>'imposter'
+					ORDER BY p.created_at DESC, p.id DESC LIMIT ?`).bind(limit).all();
 				return json((results || []).map(row => ({
 					...row, tags: normalizePostTags(row.tags), genres: normalizePostGenres(row.genres),
 				})));
@@ -5761,22 +5776,14 @@ export default {
 						AND (${alias}.attachments IS NULL OR CASE WHEN json_valid(${alias}.attachments)
 							THEN json_type(${alias}.attachments) = 'null' OR (json_type(${alias}.attachments) = 'array' AND json_array_length(${alias}.attachments) = 0) ELSE 0 END)
 						AND COALESCE(CASE WHEN json_valid(${alias}.post_options) THEN json_extract(${alias}.post_options,'$.isArticle') END,0) NOT IN (1,'true')`;
-					const publicPost = alias => `${alias}.group_id IS NULL AND COALESCE(${alias}.lock,0) = 0
-						AND ${alias}.scheduled_at IS NULL
-						AND (CASE WHEN json_valid(${alias}.post_options) THEN
-							COALESCE(json_extract(${alias}.post_options,'$.visibility'),'public') = 'public'
-							AND (json_type(${alias}.post_options,'$.visibilityTargets') IS NULL OR
-								(json_type(${alias}.post_options,'$.visibilityTargets')='array' AND json_array_length(${alias}.post_options,'$.visibilityTargets')=0)) ELSE 0 END)`;
-					const publicActor = alias => `${alias}.id > 0 AND COALESCE(${alias}.shadow,0)=0
-						AND COALESCE(${alias}.freeze,'')='' AND COALESCE(${alias}.account_operation,'')=''
-						AND COALESCE(CASE WHEN json_valid(${alias}.settings) THEN json_extract(${alias}.settings,'$.lock') END,0) IN (0,'false')`;
+
 					const recentReposts = actor => `(SELECT MIN(32,COUNT(DISTINCT r.repost_to)) FROM (
 						SELECT p.* FROM posts p WHERE p.user_id=${actor}
 							AND julianday(p.created_at) >= julianday('now','-30 days')
 						ORDER BY julianday(p.created_at) DESC,p.id DESC LIMIT 64
 					) r JOIN users ru ON ru.id=r.user_id JOIN posts src ON src.id=r.repost_to JOIN users su ON su.id=src.user_id
-						WHERE ${plain('r')} AND ${publicPost('r')} AND ${publicActor('ru')}
-							AND ${publicPost('src')} AND ${publicActor('su')}
+						WHERE ${plain('r')} AND ${publicRecommendationPostSql('r')} AND ${publicRecommendationActorSql('ru')}
+							AND ${publicRecommendationPostSql('src')} AND ${publicRecommendationActorSql('su')}
 							AND r.user_id != src.user_id AND r.id != src.id)`;
 					const {results} = await db.prepare(`
 						WITH candidates AS MATERIALIZED (
@@ -5794,8 +5801,8 @@ export default {
 									) r JOIN users ru ON ru.id=r.user_id
 										JOIN posts src ON src.id=r.repost_to JOIN users su ON su.id=src.user_id
 									WHERE r.user_id != p.user_id AND r.user_id != src.user_id AND r.id != src.id
-										AND ${plain('r')} AND ${publicPost('r')} AND ${publicActor('ru')}
-										AND ${publicPost('src')} AND ${publicActor('su')}
+										AND ${plain('r')} AND ${publicRecommendationPostSql('r')} AND ${publicRecommendationActorSql('ru')}
+										AND ${publicRecommendationPostSql('src')} AND ${publicRecommendationActorSql('su')}
 								)
 								) WHERE rn=1 ORDER BY at DESC,id DESC LIMIT 8
 							)) AS actor_ids FROM candidates p
@@ -5905,66 +5912,69 @@ export default {
 					const targetRow = await db.prepare('SELECT tags, genres FROM posts WHERE id = ? LIMIT 1').bind(relatedPostId).first();
 					if (!targetRow) return json(emptyPage);
 					const targetTags = normalizePostTags(targetRow.tags);
-					const targetGenreIds = normalizePostGenres(targetRow.genres).map((genre) => genre.id);
-					if (targetTags.length === 0 && targetGenreIds.length === 0) return json(emptyPage);
-					const targetTagsJson = JSON.stringify(targetTags);
-					const targetGenreIdsJson = JSON.stringify(targetGenreIds);
-					const keysetSql = cursorId != null ? 'WHERE (score3, created_at, id) < (?, ?, ?)' : '';
-					const keysetBinds = cursorId != null
-						? [cursorScore, new Date(cursorTime).toISOString(), cursorId]
-						: [];
-					// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
-					const { results } = await db.prepare(
-						`WITH RECURSIVE thread_ids(id) AS (
-							SELECT id FROM posts WHERE id = ?
-							UNION
-							SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
-						),
-						ancestor_ids(id) AS (
-							SELECT reply_to FROM posts WHERE id = ? AND reply_to IS NOT NULL
-							UNION
-							SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
-						),
-						excluded_ids(id) AS (
-							SELECT id FROM thread_ids
-							UNION
-							SELECT id FROM ancestor_ids
-						)
-						SELECT id, created_at, score3 FROM (
-							SELECT id, created_at, ((shared_tags * 2 + shared_genres) * 6 + impression_sum) AS score3 FROM (
-								SELECT p.id,
-									strftime('%Y-%m-%dT%H:%M:%fZ', p.created_at) AS created_at,
-									(SELECT COUNT(*) FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?))) AS shared_tags,
-									(SELECT COUNT(*) FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?))) AS shared_genres,
-									(COALESCE(p.impression_view_count, 0) + COALESCE(p.impression_reaction_count, 0) + COALESCE(p.impression_detail_count, 0)) AS impression_sum
-								FROM posts p
-								WHERE p.reply_to IS NULL
-								  AND p.id NOT IN (SELECT id FROM excluded_ids)
-								  AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids))
-								  AND (
-									EXISTS (SELECT 1 FROM json_each(p.tags) AS t WHERE t.value IN (SELECT value FROM json_each(?)))
-									OR (
-										json_array_length(?) = 0
-										AND EXISTS (SELECT 1 FROM json_each(p.genres) AS g WHERE json_extract(g.value, '$.id') IN (SELECT value FROM json_each(?)))
-									)
-								  )
+					const target = relatedPostRank.targetFeatures(targetTags, normalizePostGenres(targetRow.genres));
+					if (!target.tags.length && !target.genres.length) return json(emptyPage);
+					const keysetSql = cursorId != null ? 'WHERE (related_score, created_at, id) < (?, ?, ?)' : '';
+					const keysetBinds = cursorId != null ? [cursorScore, new Date(cursorTime).toISOString(), cursorId] : [];
+					const score = relatedPostRank.rankSql({ tags: 'shared_tags', minis: 'shared_minis', genres: 'shared_genres',
+						lead: 'lead', breadth: 'breadth', likes: 'like_count', stars: 'star_count' }, 'sqlite');
+					const tagInSeed = expr => `${expr} IN (SELECT value FROM seed_tags)`;
+					const firstTag = "json_extract(p.tags,'$[0]')", secondTag = "json_extract(p.tags,'$[1]')";
+					const hasTag = `(${tagInSeed(firstTag)} OR (json_array_length(p.tags)>1 AND EXISTS (
+						SELECT 1 FROM json_each(p.tags) t WHERE ${tagInSeed('t.value')})))`;
+					// Short arrays need no virtual-table walk or temporary DISTINCT tree.
+					const tagCount = `CASE json_array_length(p.tags)
+						WHEN 0 THEN 0 WHEN 1 THEN (${tagInSeed(firstTag)})
+						WHEN 2 THEN (${tagInSeed(firstTag)}) + (${firstTag} <> ${secondTag} AND ${tagInSeed(secondTag)})
+						ELSE (SELECT count(DISTINCT t.value) FROM json_each(p.tags) t WHERE ${tagInSeed('t.value')}) END`;
+					const hasGenre = "EXISTS (SELECT 1 FROM json_each(p.genres) g WHERE json_extract(g.value,'$.id') IN (SELECT value FROM seed_genres))";
+					const hasMini = `(p.genres <> '[]' AND EXISTS (SELECT 1 FROM json_each(p.genres) g, json_each(g.value,'$.minis') m
+						WHERE (json_extract(g.value,'$.id'),json_extract(m.value,'$.id')) IN (SELECT genre,mini FROM seed_minis)))`;
+					const rows = await relatedPostRank.relatedWindow(target, cursorScore, limit, async includeMinis => {
+						const eligible = target.tags.length ? (includeMinis && target.minis.length ? `(${hasTag} OR ${hasMini})` : hasTag) : hasGenre;
+						const { results } = await db.prepare(
+							`WITH RECURSIVE thread_ids(id) AS (
+								SELECT id FROM posts WHERE id = ?
+								UNION
+								SELECT p.id FROM posts p JOIN thread_ids t ON p.reply_to = t.id
+							), ancestor_ids(id) AS (
+								SELECT reply_to FROM posts WHERE id = ? AND reply_to IS NOT NULL
+								UNION
+								SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+							), excluded_ids(id) AS (
+								SELECT id FROM thread_ids UNION SELECT id FROM ancestor_ids
+							), seed_tags AS (SELECT value FROM json_each(?)),
+							seed_genres AS (SELECT value FROM json_each(?)),
+							seed_minis AS (SELECT json_extract(value,'$.genre') AS genre,json_extract(value,'$.mini') AS mini FROM json_each(?)),
+							matches AS (
+								SELECT p.id, strftime('%Y-%m-%dT%H:%M:%fZ', p.created_at) AS created_at,
+									p.like_count, p.star_count, json_array_length(p.tags) AS breadth,
+									COALESCE(json_extract(p.tags,'$[0]') = ?,0) AS lead,
+									${target.tags.length ? tagCount : '0'} AS shared_tags,
+									${target.genres.length ? `CASE WHEN p.genres <> '[]' THEN ${hasGenre} ELSE 0 END` : '0'} AS shared_genres,
+									${target.minis.length ? `CASE WHEN p.genres <> '[]' THEN (SELECT count(*) FROM seed_minis s WHERE EXISTS (SELECT 1 FROM json_each(p.genres) g, json_each(g.value,'$.minis') m
+										WHERE json_extract(g.value,'$.id')=s.genre AND json_extract(m.value,'$.id')=s.mini)) ELSE 0 END` : '0'} AS shared_minis
+								FROM posts p WHERE p.reply_to IS NULL AND p.id NOT IN (SELECT id FROM excluded_ids)
+								AND (p.repost_to IS NULL OR p.repost_to NOT IN (SELECT id FROM excluded_ids)) AND ${eligible}
+							), scored AS (
+								SELECT id,created_at,${score} AS related_score FROM matches
 							)
-						)
-						${keysetSql}
-						ORDER BY score3 DESC, created_at DESC, id DESC
-						LIMIT ? OFFSET ?`
-					).bind(relatedPostId, relatedPostId, targetTagsJson, targetGenreIdsJson, targetTagsJson, targetTagsJson, targetGenreIdsJson, ...keysetBinds, limit + 1, offset).all();
-					const rows = results || [];
+							SELECT id, created_at, related_score FROM scored ${keysetSql}
+							ORDER BY related_score DESC, created_at DESC, id DESC LIMIT ? OFFSET ?`
+						).bind(relatedPostId, relatedPostId, JSON.stringify(target.tags), JSON.stringify(target.genres), JSON.stringify(target.minis),
+							target.tags[0] ?? null, ...keysetBinds, limit + 1, offset).all();
+						return results || [];
+					});
 					const pageRows = rows.slice(0, limit);
 					const ids = pageRows.map((row) => Number(row.id));
 					const tiers = {};
-					for (const row of pageRows) tiers[Number(row.id)] = Number(row.score3);
+					for (const row of pageRows) tiers[Number(row.id)] = Number(row.related_score);
 					const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
 					return json({
 						ids,
 						has_more: rows.length > limit,
 						next_cursor: rows.length > limit && lastRow
-							? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }, Number(lastRow.score3))
+							? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }, Number(lastRow.related_score))
 							: null,
 						next_offset: offset + ids.length,
 						use_offset_pagination: true,
@@ -8719,6 +8729,14 @@ export default {
 				if (!ids.length) return json([]);
 				const rows=await db.prepare(`SELECT * FROM community_notes WHERE post_id IN (${ids.map(()=>'?').join(',')}) ORDER BY created_at DESC`).bind(...ids).all();
 				return json(await formatCommunityNoteRows(rows.results, currentUserId));
+			}
+			if (method === 'POST' && pathname === '/reputation/reaction-activity') {
+				const body = await request.json();
+				if (!Array.isArray(body.ids) || body.ids.length > 32
+					|| !Number.isFinite(body.now) || body.now < 0 || !Number.isFinite(new Date(body.now).getTime())) return badRequest('Invalid reaction activity request');
+				const args = reactionActivity.reactionActivityArgs(body.ids, body.now, 'sqlite');
+				const query = await db.prepare(reactionActivity.reactionActivityQuery('sqlite')).bind(...args).all();
+				return json(reactionActivity.reactionActivityFromRows(query.results));
 			}
 			if (method === 'GET' && /^\/posts\/\d+\/positive-users$/.test(pathname)) {
 				const id=Number(pathname.split('/')[2]);

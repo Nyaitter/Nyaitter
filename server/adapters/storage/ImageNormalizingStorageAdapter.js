@@ -169,6 +169,11 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
     return this.storageAdapter.copy(sourceFileId, destinationFileId);
   }
 
+  async findFilesByName(folder, name) {
+    const find = this.storageAdapter.findFilesByName || StorageAdapter.prototype.findFilesByName;
+    return find.call(this.storageAdapter, folder, name);
+  }
+
   async getUsage(folder) {
     return this.storageAdapter.getUsage(folder);
   }

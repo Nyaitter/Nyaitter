@@ -45,6 +45,7 @@ class DatabaseAdapter {
 	async getNoteReviewData(noteId) { throw new Error('getNoteReviewData() must be implemented'); }
 	async listNotesForPosts(postIds) { throw new Error('listNotesForPosts() must be implemented'); }
 	async listPositivePostUsers(postId, limit, authorId) { throw new Error('listPositivePostUsers() must be implemented'); }
+	async getTrustReactionActivity(ids, now) { throw new Error('getTrustReactionActivity() must be implemented'); }
 	
 	async connect() {
 		throw new Error('connect() must be implemented');

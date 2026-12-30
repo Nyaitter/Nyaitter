@@ -1,3 +1,4 @@
+const { targetFeatures, rankValue } = require('../../utils/relatedPostRank');
 const { readValueEvidence } = require('../../utils/recommendationValue');
 const { normalizeGroupMemberPageOptions, matchesGroupMember, compareGroupMemberships, membershipPage } = require('../../utils/groupMemberPage');
 const { SYSTEM_USERS, isUserId, isOrdinaryUserId, assertOrdinaryUserId, shouldImportUserRow } = require('../../utils/userIds');
@@ -4733,12 +4734,21 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
+	_isPublicRecommendationPost(post) {
+		if (!post || (post.scheduledAt ?? post.scheduled_at) || (post.groupId ?? post.group_id)
+			|| post.lock || (post.visibility && post.visibility !== 'public')
+			|| (post.visibilityTargets != null && (!Array.isArray(post.visibilityTargets) || post.visibilityTargets.length))) return false;
+		const actor = this.users.get(Number(post.userId ?? post.user_id));
+		return !!actor && Number(actor.id) > 0 && !actor.shadow && !actor.freeze && !actor.account_operation && !actor.settings?.lock;
+	}
+
 	async getRecentPostScoringRows(limit = 30) {
 		const normalizedLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
 		const posts = [];
 		for (const id of this.postIdsNewest) {
 			const post = this.posts.get(id);
-			if (!post || post.groupId || post.group_id || post.replyTo != null) continue;
+			if (!this._isPublicRecommendationPost(post) || (post.replyTo ?? post.reply_to) != null
+				|| (post.repostTo ?? post.repost_to) != null || this.users.get(Number(post.userId ?? post.user_id))?.auth_provider === 'imposter') continue;
 			posts.push({
 				id: post.id, userId: post.userId ?? post.user_id, createdAt: post.createdAt ?? post.created_at,
 				tags: post.tags, genres: post.genres,
@@ -7056,7 +7066,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
 					.filter((tag) => tag.length > 0 && tag.length <= 48));
 				const genreIdSetOf = (post) => new Set(normalizePostGenres(post?.genres).map((genre) => genre.id));
-				const targetTags = tagSetOf(target);
+				const targetTags = new Set([...tagSetOf(target)].slice(0, 10));
 				const targetGenreIds = genreIdSetOf(target);
 				const relatedScore = (post) => {
 					let sharedTags = 0;
@@ -7151,10 +7161,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const tagSetOf = (post) => new Set((Array.isArray(post?.tags) ? post.tags : [])
 				.map((tag) => String(tag || '').trim().toLocaleLowerCase('ja-JP'))
 				.filter((tag) => tag.length > 0 && tag.length <= 48));
-			const genreIdSetOf = (post) => new Set(normalizePostGenres(post?.genres).map((genre) => genre.id));
-			const targetTags = tagSetOf(target);
-			const targetGenreIds = genreIdSetOf(target);
-			if (targetTags.size === 0 && targetGenreIds.size === 0) return emptyPage;
+			const targetTags = new Set([...tagSetOf(target)].slice(0, 10));
+			const seed = targetFeatures([...targetTags], normalizePostGenres(target.genres));
+			const targetGenreIds = new Set(seed.genres);
+			const targetMinis = new Set(seed.minis.map(({ genre, mini }) => `${genre}/${mini}`));
+			if (!targetTags.size && !targetGenreIds.size) return emptyPage;
 
 			// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
 			const excluded = new Set([normalizedPostId]);
@@ -7165,17 +7176,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 				excluded.add(Number(ancestorId));
 				ancestorId = ancestorPost.replyTo ?? ancestorPost.reply_to ?? null;
 			}
-			const childrenByParent = new Map();
-			for (const post of this.posts.values()) {
-				const parentId = post.replyTo ?? post.reply_to ?? null;
-				if (parentId == null) continue;
-				if (!childrenByParent.has(Number(parentId))) childrenByParent.set(Number(parentId), []);
-				childrenByParent.get(Number(parentId)).push(Number(post.id));
-			}
 			const queue = [normalizedPostId];
-			while (queue.length > 0) {
-				const current = queue.shift();
-				for (const childId of childrenByParent.get(current) || []) {
+			for (let i = 0; i < queue.length; i++) {
+				for (const childId of this.replyIdsByParent.get(queue[i]) || []) {
 					if (excluded.has(childId)) continue;
 					excluded.add(childId);
 					queue.push(childId);
@@ -7191,37 +7194,42 @@ class InMemoryAdapter extends DatabaseAdapter {
 					{ block: true, locked: true, scheduled: true, shadow: true, muted: true })) continue;
 				const repostTo = post.repostTo ?? post.repost_to ?? null;
 				if (repostTo != null && excluded.has(Number(repostTo))) continue;
-				let sharedTags = 0;
-				for (const tag of tagSetOf(post)) if (targetTags.has(tag)) sharedTags += 1;
-				let sharedGenres = 0;
-				for (const genreId of genreIdSetOf(post)) if (targetGenreIds.has(genreId)) sharedGenres += 1;
-				if (sharedTags === 0 && !(targetTags.size === 0 && sharedGenres > 0)) continue;
-				const counts = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
+				const tags = [...tagSetOf(post)];
+				const sharedTags = tags.filter(tag => targetTags.has(tag)).length;
+				const genres = normalizePostGenres(post.genres);
+				let sharedGenres = 0, sharedMinis = 0;
+				for (const g of genres) {
+					if (!targetGenreIds.has(g.id)) continue;
+					sharedGenres++;
+					for (const m of g.minis) if (targetMinis.has(`${g.id}/${m.id}`)) sharedMinis++;
+				}
+				if (!sharedTags && !sharedMinis && (targetTags.size || !sharedGenres)) continue;
 				scored.push({
 					id,
-					// 関係性と関与数の合計を3倍した整数で並べる。浮動小数にしない。
-					score3: (sharedTags * 2 + sharedGenres) * 6 + counts.view + counts.reaction + counts.detail,
+					rank: rankValue({ tags: sharedTags, minis: sharedMinis, genres: sharedGenres,
+						lead: tags.length > 0 && tags[0] === seed.tags[0], breadth: tags.length,
+						likes: this.likeCountByPost.get(id), stars: this.starCountByPost.get(id) }),
 					createdAt: new Date(post.createdAt || post.created_at || 0).getTime(),
 				});
 			}
-			scored.sort((a, b) => b.score3 - a.score3 || b.createdAt - a.createdAt || b.id - a.id);
+			scored.sort((a, b) => b.rank - a.rank || b.createdAt - a.createdAt || b.id - a.id);
 			if (keysetMode) {
 				const afterCursor = cursorId == null
 					? scored
-					: scored.filter((entry) => entry.score3 < cursorScore
-						|| (entry.score3 === cursorScore
+					: scored.filter((entry) => entry.rank < cursorScore
+						|| (entry.rank === cursorScore
 							&& (entry.createdAt < cursorTime
 								|| (entry.createdAt === cursorTime && entry.id < cursorId))));
 				const window = afterCursor.slice(0, normalizedLimit + 1);
 				const page = window.slice(0, normalizedLimit);
 				const lastEntry = page.length > 0 ? page[page.length - 1] : null;
 				const tiers = {};
-				for (const entry of page) tiers[entry.id] = entry.score3;
+				for (const entry of page) tiers[entry.id] = entry.rank;
 				return {
 					ids: page.map((entry) => entry.id),
 					has_more: window.length > normalizedLimit,
 					next_cursor: window.length > normalizedLimit && lastEntry
-						? (encodePostCursor({ id: lastEntry.id, createdAt: lastEntry.createdAt }, lastEntry.score3) || null)
+						? (encodePostCursor({ id: lastEntry.id, createdAt: lastEntry.createdAt }, lastEntry.rank) || null)
 						: null,
 					next_offset: null,
 					use_offset_pagination: false,
@@ -7356,18 +7364,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 					&& !(post.scheduledAt ?? post.scheduled_at) && post.isArticle !== true && !String(post.content ?? '').trim()
 					&& (post.attachments == null || (Array.isArray(post.attachments) && !post.attachments.length)) ? source : null;
 			};
-			const publicPost = post => {
-				if (!post || (post.scheduledAt ?? post.scheduled_at) || (post.groupId ?? post.group_id)
-					|| post.lock || (post.visibility && post.visibility !== 'public')
-					|| (post.visibilityTargets != null && (!Array.isArray(post.visibilityTargets) || post.visibilityTargets.length))) return false;
-				const actor = this.users.get(Number(post.userId ?? post.user_id));
-				return !!actor && !actor.shadow && !actor.freeze && !actor.account_operation && !actor.settings?.lock;
-			};
+
 			const publicWrapper = post => {
 				const source = plainSource(post);
-				if (source == null || !publicPost(post)) return null;
+				if (source == null || !this._isPublicRecommendationPost(post)) return null;
 				const original = this.posts.get(source);
-				if (!publicPost(original) || Number(original.userId ?? original.user_id) === Number(post.userId ?? post.user_id)) return null;
+				if (!this._isPublicRecommendationPost(original) || Number(original.userId ?? original.user_id) === Number(post.userId ?? post.user_id)) return null;
 				return source;
 			};
 			const countRecent = actorId => {

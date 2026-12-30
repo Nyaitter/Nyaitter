@@ -1,6 +1,7 @@
 'use strict';
 
 const { recommendationValue, shareFactor, seenFactor } = require('../../utils/recommendationValue');
+const { buildAffinityProfile, prepareKeywordInterest, prepareNegativeFeedback, toCountMap } = require('../../utils/recommendation');
 const { localSignals, unitVector, topics, genres } = require('./PostAnalysis');
 
 function similarity(a, b) {
@@ -25,18 +26,27 @@ function rank(posts, features, profile, trust, now, observations = [], recommend
     for (const [key, value] of vector) add(key, weight * value);
   }
   const interest = unitVector(weights);
-  const strength = (weights.size + observations.length) / (weights.size + observations.length + 10);
+  // Repeated evidence for one niche is still evidence, even without a broad taxonomy profile.
+  const mass = [...weights.values()].reduce((sum, value) => sum + Math.abs(value), 0);
+  const strength = mass / (mass + 8);
+  const keyword = prepareKeywordInterest(posts, buildAffinityProfile(profile.affinities, { now }));
+  const negativeTopicStrength = prepareNegativeFeedback(profile.negativeTagCounts);
+  const dislikedAuthorCounts = toCountMap(profile.dislikedAuthorCounts, { numericKeys: true });
   const following = new Set(profile.follows || []);
   const network = new Set(profile.extendedFollows || []);
   const disliked = new Set(profile.dislikedPostIds || []);
   const reacted = new Set(profile.reacted || []);
   const excluded = new Set([...(profile.blockedAuthors || []), ...(profile.mutedAuthors || [])]);
-  const candidates = posts.filter(post => !disliked.has(Number(post.id)) && !excluded.has(authorId(post))).map((post, index) => {
+  const candidates = posts.flatMap((post, index) => {
     const id = Number(post.id);
     const author = authorId(post);
+    if (disliked.has(id) || excluded.has(author)) return [];
     const feature = features.get(id);
     const vector = feature?.vector || new Map();
-    const affinity = similarity(vector, interest) * strength;
+    const semantic = similarity(vector, interest) * strength;
+    const exact = keyword.match(index);
+    const positiveMatch = semantic < 0 ? semantic + exact.score : Math.max(semantic, exact.score);
+    const affinity = positiveMatch - 0.5 * negativeTopicStrength(keyword.tags[index]);
     const fresh = decay(post.createdAt ?? post.created_at, 18);
     const graph = following.has(author) ? 1 : network.has(author) ? 0.4 : 0;
     const popularity = recommendationValue(post, valueEvidence?.get(id),
@@ -44,7 +54,7 @@ function rank(posts, features, profile, trust, now, observations = [], recommend
     const matchingTopic = [...vector].filter(([key]) => topics.has(key) && interest.get(key) > 0)
       .sort((a, b) => b[1] * interest.get(b[0]) - a[1] * interest.get(a[0]))[0]?.[0];
     const signals = [
-      { code: 'topic_match', topic_id: matchingTopic, score: 0.34 * affinity },
+      { code: 'topic_match', topic_id: matchingTopic && semantic >= exact.score ? matchingTopic : undefined, score: 0.34 * affinity },
       { code: 'recent', score: 0.17 * fresh },
       { code: graph === 1 ? 'following' : 'follow_network', score: 0.15 * graph },
       { code: 'popular', score: 0.12 * popularity },
@@ -57,13 +67,13 @@ function rank(posts, features, profile, trust, now, observations = [], recommend
     const baseScore = signals.reduce((sum, signal) => sum + signal.score, 0) +
       0.12 / (1 + index / 8) + 0.10 * (feature?.quality ?? 0.5) - demotion - Math.max(0, -affinity) * 0.2 -
       (feature?.sensitive ? 0.04 : 0) - (reacted.has(id) ? 0.06 : 0) -
-      Math.min(0.12, 0.04 * (profile.dislikedAuthorCounts?.get(author) || 0));
+      Math.min(0.12, 0.04 * (dislikedAuthorCounts.get(author) || 0));
     const evidence = valueEvidence?.get(id);
     const viewFactor = seenFactor(recommendationHead, id, evidence) * shareFactor(evidence);
     const score = baseScore - Math.abs(baseScore) * (1 - viewFactor);
     const reasons = signals.filter(signal => signal.score > 0).sort((a, b) => b.score - a.score).slice(0, 2)
       .map(({ code, topic_id }) => topic_id ? { code, topic_id } : { code });
-    return { post, author, vector, topic: feature?.topic, score, reasons, overlap: 0 };
+    return { post, author, vector, topic: exact.facet ? 'tag:' + exact.facet : feature?.topic, score, reasons, overlap: 0 };
   });
 
   const selected = [];

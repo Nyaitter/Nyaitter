@@ -395,3 +395,48 @@ test('D1 repost counts use published post rows and legacy trigger does not doubl
   assert.equal((await call('POST',`/posts/${legacy.body.id}/delete`,{userId:3})).body.success,true);
   await check(0,false);
 });
+
+test('関連ポストは到達数よりトピックを優先し、Memory と D1 で順位・カーソルが一致する', async () => {
+  const { sqlite, call } = await setup();
+  const InMemoryAdapter = require('./InMemoryAdapter');
+  const memory = new InMemoryAdapter();
+  const author = await memory.createUser({ name: 'related' });
+  sqlite.exec('ALTER TABLE posts ADD COLUMN like_count INTEGER DEFAULT 0; ALTER TABLE posts ADD COLUMN star_count INTEGER DEFAULT 0; ALTER TABLE posts ADD COLUMN impression_view_count INTEGER DEFAULT 0;');
+  const cooking = [{ id: 'gourmet', minis: [{ id: 'cooking' }] }];
+  const other = [{ id: 'gourmet', minis: [{ id: 'drinks' }] }];
+  const ins = sqlite.prepare('INSERT INTO posts(id,user_id,tags,genres,created_at,reply_to,repost_to,like_count,star_count,impression_view_count) VALUES(?,?,?,?,?,?,?,?,?,?)');
+  // Date/ID deliberately favor the broad and stuffed candidates. Popularity
+  // must not buy a stronger topical band, nor make an unrelated post eligible.
+  for (const [id,tags,genres,likes=0,stars=0,views=0,replyTo=null,repostTo=null] of [
+    [1,['bread','oven'],cooking], [2,['bread','oven'],cooking],
+    [3,['bread'],[],0,0,1000000], [4,['bread','x','y','z'],[],990,990,1000000],
+    [5,['別表記'],cooking], [6,['beer'],other,990,990,1000000], [7,['bread','oven'],cooking,1],
+    [8,['bread'],[],0,0,0], [9,['bread','oven'],cooking,0,0,0,1],
+    [10,['bread','oven'],cooking,0,0,0,null,9], [11,['bread','oven'],cooking,0,0,0,null,1],
+  ]) {
+    const createdAt = new Date(Date.UTC(2025,0,1,0,0,id)).toISOString();
+    ins.run(id,author.id,JSON.stringify(tags),JSON.stringify(genres),createdAt,replyTo,repostTo,likes,stars,views);
+    await memory.createPost({id,userId:author.id,content:'body',tags,genres,createdAt,replyTo,repostTo});
+    memory.likeCountByPost.set(id,likes);
+    memory.starCountByPost.set(id,stars);
+    memory.impressionCountsByPost.set(id,{view:views,reaction:0,detail:0});
+  }
+  const expected = [7,2,8,3,4,5];
+  const all = await memory.getRelatedPostIds({postId:1,keyset:true});
+  assert.deepEqual(all.ids,expected);
+  const full = await call('GET','/posts/1/related?limit=30');
+  assert.equal(full.status,200);
+  assert.deepEqual(full.body.ids,expected);
+  assert.deepEqual(full.body.tiers,all.tiers);
+  assert.equal(all.tiers[3],all.tiers[8], 'passive reach is not a positive reaction');
+  const one = await call('GET','/posts/1/related?limit=2');
+  assert.deepEqual(one.body.ids,expected.slice(0,2));
+  assert.deepEqual((await call('GET','/posts/1/related?limit=2&cursor='+encodeURIComponent(one.body.next_cursor))).body.ids,expected.slice(2,4));
+  assert.deepEqual((await call('GET','/posts/1/related?limit=2&offset=4')).body.ids,expected.slice(4));
+  // Genre-only seeds still discover posts in the same main category, detailed
+  // matches ahead of broad fallback. No metadata is not a recommendation.
+  sqlite.prepare('UPDATE posts SET tags=? WHERE id=1').run('[]');
+  assert.equal((await call('GET','/posts/1/related?limit=30')).body.ids.at(-1),6);
+  sqlite.prepare('UPDATE posts SET genres=? WHERE id=1').run('[]');
+  assert.deepEqual((await call('GET','/posts/1/related?limit=30')).body.ids,[]);
+});

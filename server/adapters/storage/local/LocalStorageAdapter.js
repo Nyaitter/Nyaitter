@@ -1,4 +1,4 @@
-const { collector, pageWindow } = require('../inventory');
+const { collector, newestFirst, pageWindow } = require('../inventory');
 const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
@@ -225,6 +225,22 @@ class LocalStorageAdapter extends StorageAdapter {
       });
     });
     return result.finish(usedBytes);
+  }
+
+  async findFilesByName(folder, name) {
+    const { normalizedFolder, resolvedPath } = this._resolveFolder(folder);
+    const matches = [];
+    await this._walkFiles(resolvedPath, async filePath => {
+      const relativePath = path.relative(resolvedPath, filePath).split(path.sep).join('/');
+      const id = `${normalizedFolder}/${relativePath}`;
+      if (getOriginalFileNameFromStorageKey(id) !== name) return;
+      const stat = await fs.stat(filePath).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (stat?.isFile()) matches.push({ id, name, size: stat.size, updatedAt: stat.mtime.toISOString() });
+    });
+    return matches.sort(newestFirst);
   }
 
   async getUsage(folder) {

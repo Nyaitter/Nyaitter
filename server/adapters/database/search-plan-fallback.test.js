@@ -1203,3 +1203,82 @@ test('疎な2字の確定索引時間切れは元の広い順序形で再走査�
   assert.ok(!statements.some(e=>e.sql.startsWith('SELECT') && e.sql.includes('position(lower(')));
   assert.ok(!statements.some(e=>/statement_timeout = '30000ms'/.test(e.sql)));
 });
+
+test('関連語検索の両段は疎な日本語候補を別々に絞り、続きでも厳密一致・閲覧条件を保つ', async () => {
+  const { adapter, statements } = exactJpAdapter({estimatedRows: 2, exactRows: [
+    {id:43,created_at:'2026-01-01T00:00:00.000Z'},
+  ]});
+  adapter._getTagRelations = async () => require('../../utils/relatedWords').buildTagRelations([
+    ['冂龘','鿿龘','鼐鼑'],['冂龘','鿿龘','鼐鼑'],
+  ]);
+  const result = await adapter.searchPostIds('冂龘', 1, 0, null, 1);
+  assert.deepEqual(result.ids,[43]);
+  assert.ok(result.next_cursor);
+  const exact = statements.filter(e=>e.sql.startsWith('WITH jp_matches'));
+  assert.equal(exact.length,2);
+  assert.match(exact[0].sql,/chars @> \$1::smallint\[\]/);
+  assert.equal(exact[0].values[1],'冂龘');
+  assert.match(exact[1].sql,/chars @> \$1::smallint\[\] OR chars @> \$2::smallint\[\]/);
+  assert.equal(exact[1].values[2],'冂龘');
+  assert.match(exact[1].sql,/AND NOT \(COALESCE\(position\(lower\(\$3\) in view_content_lower\)/);
+  for (const e of exact) {
+    assert.match(e.sql,/posts\.id = jp_matches\.post_id/);
+    assert.match(e.sql,/group_id IS NULL/);
+    assert.ok(e.sql.includes('user_mutes'));
+    assert.ok(e.sql.includes('follows'));
+    assert.ok(e.sql.includes('scheduled_at'));
+  }
+  await adapter.searchPostIds('冂龘',1,0,null,1,{cursor:result.next_cursor});
+  const cont = statements.filter(e=>e.sql.startsWith('WITH jp_matches')).slice(2);
+  assert.equal(cont.length,2);
+  assert.match(cont[0].sql,/\(created_at, id\) < \(\$3, \$4\)/);
+  assert.equal(cont[0].values[3],43);
+  assert.doesNotMatch(cont[1].sql,/\(created_at, id\) </);
+});
+
+test('日本語OR候補の見積は全索引分の和を使い、密な段を疎と誤分類しない', async () => {
+  const adapter = new PostgresAdapter({});
+  const probe = await adapter._probeSearchBitmapPlan(async()=>({rows:[
+    {'QUERY PLAN':'Bitmap Heap Scan on post_search_jp_chars  (cost=1..10 rows=900 width=8)'},
+    {'QUERY PLAN':'  -> BitmapOr (cost=1..2 rows=900 width=0)'},
+    {'QUERY PLAN':'       -> Bitmap Index Scan on idx_post_search_jp_chars  (cost=0.00..1.00 rows=20 width=0)'},
+    {'QUERY PLAN':'       -> Bitmap Index Scan on idx_post_search_jp_chars  (cost=0.00..1.00 rows=900 width=0)'},
+  ]}),'jp-or','SELECT post_id FROM post_search_jp_chars',[]);
+  assert.equal(probe.usesJpBitmap,true);
+  assert.equal(probe.jpIndexRows,920);
+});
+
+test('正規化後も一文字の検索は関連語コーパスを読み込まない', async () => {
+  const {adapter} = exactJpAdapter();
+  let loads = 0;
+  adapter._getTagRelations = async()=>{++loads;return null;};
+  await adapter.searchPostIds('冂',30,0,null,1);
+  assert.equal(loads,0);
+  await adapter.searchPostIds('冂龘',30,0,null,1);
+  assert.equal(loads,1);
+});
+
+test('関連語候補のSQLは肯定する語だけを束縛し、否定語を厳密条件に残す', async () => {
+  const adapter = new PostgresAdapter({});
+  const {buildTagRelations} = require('../../utils/relatedWords');
+  for (const [q, related, mode] of [
+    ['冂龘',['鿿龘','鼐鼑'],'spaced'],
+    ['alpha',['bravo','charlie'],'substring'],
+    ['alpha',['鿿龘','鼐鼑'],'spaced'],
+  ]) {
+    adapter._getTagRelations = async()=>buildTagRelations([ [q,...related], [q,...related] ]);
+    const candidates=[];
+    adapter._runSimpleSearchQuery=async (_sql,_values,_orderedSql,_orderedValues,candidate)=>{
+      candidates.push(candidate);return [];
+    };
+    await adapter._searchSimplePostIdsUncached(q,{normalizedLimit:30,normalizedOffset:0,normalizedBeforeId:null,decodedCursor:null,cursorTier:null,viewerId:1});
+    assert.equal(candidates.length,2);
+    const tier=candidates[1];
+    assert.equal(tier.mode,mode);
+    const params = new Set([...tier.sql.matchAll(/\$(\d+)/g)].map(m=>Number(m[1])));
+    assert.deepEqual([...params].sort((a,b)=>a-b),Array.from({length:tier.values.length},(_,i)=>i+1));
+    assert.match(tier.sql,/AND NOT \(COALESCE\(position\(lower\(/);
+    assert.equal(tier.values[2],q);
+    if(mode==='substring') assert.deepEqual(tier.values.slice(0,2),['%ravo%','%harlie%']);
+  }
+});

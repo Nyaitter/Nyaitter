@@ -14,6 +14,8 @@ const fs = require('node:fs');
 
 const trustV2 = require('../utils/trustRankingV2');
 const { buildPolicy } = require('../utils/reputationPolicy');
+const { reactionEvidenceWeight } = require('../utils/reactionSelectivity');
+const { normalizeReactionActivityIds, readPostgresReactionActivity } = require('../adapters/database/positiveReactionActivity');
 
 const REASONS = [
   'migrated', 'excluded_source_missing', 'excluded_no_evidence', 'excluded_day_unknown',
@@ -60,12 +62,23 @@ function createLoader(pool, policy) {
   const cache = new Map();
   const userCache = new Map();
   const userLoaded = new Set();
+  const now = Date.now();
+  const reactionActivityCache = new Map();
   const memo = (key, load) => {
     if (!cache.has(key)) cache.set(key, load());
     return cache.get(key);
   };
   return {
-    policy,
+    policy, now,
+    getReactionActivity: async ids => {
+      const unique = normalizeReactionActivityIds(ids);
+      const missing = unique.filter(id => !reactionActivityCache.has(id));
+      if (missing.length) {
+        const activity = await readPostgresReactionActivity(pool, missing, now);
+        for (const id of missing) reactionActivityCache.set(id, activity[id] || {});
+      }
+      return Object.fromEntries(unique.map(id => [id, reactionActivityCache.get(id)]));
+    },
     getPost: id => memo(`post:${id}`, async () => {
       const { rows } = await pool.query('SELECT id, user_id, created_at, lock, group_id, scheduled_at FROM posts WHERE id=$1', [Number(id)]);
       return rows[0] || null;
@@ -154,14 +167,6 @@ function createLoader(pool, policy) {
   };
 }
 
-function reactorWeightV2(user, state, rules) {
-  const ageDays = (Date.now() - new Date(user.createdAt).getTime()) / 86400000;
-  if (!Number.isFinite(ageDays)) return 0;
-  const ageFactor = rules.minAgeDays > 0 ? Math.min(1, Math.max(0, ageDays) / rules.minAgeDays) : 1;
-  const trustFactor = Math.min(1, Math.max(0.25, 1 + (Number(state?.trustScore || 0) - rules.minTrust) / 50));
-  return ageFactor * trustFactor;
-}
-
 async function computePostFactorV2(loader, post) {
   const policy = loader.policy;
   const postId = Number(post.id);
@@ -169,7 +174,7 @@ async function computePostFactorV2(loader, post) {
   const reactionIds = (await loader.getPostReactionIds(postId)).filter(uid => uid !== authorId);
   if (reactionIds.length === 0) return { award: 0, evidence: 0 };
   const wanted = [...new Set([...reactionIds, authorId])];
-  const [users, states, graph] = await Promise.all([loader.getUsers(wanted), loader.getRankStates(wanted), loader.getGraph(wanted)]);
+  const [users, states, graph, activity] = await Promise.all([loader.getUsers(wanted), loader.getRankStates(wanted), loader.getGraph(wanted), loader.getReactionActivity(reactionIds)]);
   const byId = new Map(users.filter(Boolean).map(u => [u.id, u]));
   const author = byId.get(authorId);
   const blocks = [];
@@ -181,7 +186,7 @@ async function computePostFactorV2(loader, post) {
     const state = states[uid];
     if (state?.banned || state?.rank === 'Banned') continue;
     if ((user.block || []).includes(authorId) || (author?.block || []).includes(uid)) continue;
-    const weight = reactorWeightV2(user, state, policy.positivePost);
+    const weight = reactionEvidenceWeight(user, state?.trustScore, policy.positivePost, loader.now, activity[uid]);
     if (weight > 0) reactors.push({ userId: uid, weight });
   }
   const evidence = trustV2.computeReactorEvidenceV2({

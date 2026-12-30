@@ -1,5 +1,7 @@
 'use strict';
 
+const { frequencySelectivity } = require('./reactionSelectivity');
+
 const count = v => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0;
 
 // Unique reaction and detail audiences can overlap. Blend their separate rates,
@@ -13,13 +15,8 @@ function engagementRateLift(evidence) {
   return Math.tanh(lift / 0.20);
 }
 
-function shareSelectivity(recentCount) {
-  const frequency = Math.max(1, Math.min(32, count(recentCount)));
-  return 1 / (1 + 0.65 * Math.log2(1 + (frequency - 1) / 2));
-}
-
 function shareFactor(evidence) {
-  return evidence?.sourceId ? 0.65 + 0.35 * shareSelectivity(evidence.sharerRecentCount) : 1;
+  return evidence?.sourceId ? 0.65 + 0.35 * frequencySelectivity(evidence.sharerRecentCount) : 1;
 }
 
 function seenFactor(head, postId, evidence) {
@@ -43,7 +40,7 @@ function repostEndorsement(evidence, { viewerId, authorId, blockedAuthors, direc
     if (!Number.isSafeInteger(actor) || actor <= 0 || actor === authorId || actor === viewerId
         || blockedAuthors?.has(actor) || unique.has(actor)) continue;
     unique.add(actor);
-    const weight = shareSelectivity(recentCount);
+    const weight = frequencySelectivity(recentCount);
     total += weight * (directFollows?.has(actor) ? 1.2 : 1);
   }
   return Math.min(4, total);

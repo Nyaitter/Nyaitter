@@ -254,6 +254,87 @@ function recommendationTrustScore(profile, qualitySignals = false) {
 	return -Math.min(50, Math.max(-trust, risk)) || 0;
 }
 
+const NO_KEYWORD_MATCH = Object.freeze({ score: 0, facet: null });
+
+function prepareNegativeFeedback(negativeTagCounts) {
+	const negativeTags = new Map();
+	for (const [tag, count] of toCountMap(negativeTagCounts).entries()) {
+		const key = normalizeTag(tag);
+		if (key && count > (negativeTags.get(key) || 0)) negativeTags.set(key, count);
+	}
+	return tags => {
+		if (!negativeTags.size) return 0;
+		let mass = 0;
+		for (const tag of tags) mass += Math.min(1, (negativeTags.get(tag) || 0) / 3);
+		return Math.min(1, mass);
+	};
+}
+
+function prepareKeywordInterest(posts, keywordProfile) {
+	const profile = normalizeProfile(keywordProfile);
+	// 事前パス: タグのパースと正規化は候補ごとに1回だけ行い、affinity 照合・
+	// トピック判定・出現頻度 (IDF-lite) で使い回す。
+	const prepared = new Array(posts.length);
+	const tagDocumentFrequency = new Map();
+	const normalizedTagCache = new Map();
+	for (let i = 0; i < posts.length; i += 1) {
+		const post = posts[i];
+		const seen = new Set();
+		const tags = [];
+		if (post) {
+			for (const rawTag of parseTags(post.tags)) {
+				let normalizedTag = normalizedTagCache.get(rawTag);
+				if (normalizedTag === undefined) {
+					normalizedTag = normalizeTag(rawTag);
+					normalizedTagCache.set(rawTag, normalizedTag);
+				}
+				if (!normalizedTag || seen.has(normalizedTag)) continue;
+				seen.add(normalizedTag);
+				tags.push(normalizedTag);
+				tagDocumentFrequency.set(normalizedTag, (tagDocumentFrequency.get(normalizedTag) || 0) + 1);
+			}
+		}
+		prepared[i] = tags;
+	}
+	const commonTagThreshold = Math.max(COMMON_TAG_MIN_COUNT, Math.ceil(posts.length * COMMON_TAG_RATIO));
+	const tagWeightCache = new Map();
+	const weightOf = (normalizedTag) => {
+		let weight = tagWeightCache.get(normalizedTag);
+		if (weight === undefined) {
+			weight = tagWeight(normalizedTag);
+			if ((tagDocumentFrequency.get(normalizedTag) || 0) >= commonTagThreshold) weight *= COMMON_TAG_DAMPING;
+			tagWeightCache.set(normalizedTag, weight);
+		}
+		return weight;
+	};
+
+	const match = i => {
+		if (!profile.size) return NO_KEYWORD_MATCH;
+		const tags = prepared[i];
+		let mass = 0;
+		let hits = 0;
+		let strongest = 0;
+		let facet = null;
+		for (let k = 0; k < tags.length; k += 1) {
+			const tag = tags[k];
+			const affinity = profile.get(tag);
+			if (!affinity) continue;
+			const signal = affinity * weightOf(tag) * (k === 0 ? FIRST_TAG_BOOST : 1);
+			mass += signal;
+			hits += 1;
+			if (signal > strongest || (signal === strongest && tag < facet)) {
+				strongest = signal;
+				facet = tag;
+			}
+		}
+		if (!hits) return NO_KEYWORD_MATCH;
+		// Unrelated tags dilute, but never erase, a genuine topic match.
+		const focus = Math.sqrt((hits + 2) / (tags.length + 2));
+		return { score: -Math.expm1(-mass * AFFINITY_SCALE) * (0.75 + 0.25 * focus), facet };
+	};
+	return { tags: prepared, match };
+}
+
 function scoreRecommendedPosts(candidatePosts, {
 	viewerId = null,
 	keywordProfile = new Map(),
@@ -285,7 +366,6 @@ function scoreRecommendedPosts(candidatePosts, {
 	const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 	const parsedViewerId = Number(viewerId);
 	const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
-	const affinityProfile = normalizeProfile(keywordProfile);
 	const genreAffinityProfile = normalizeGenreProfile(genreProfile);
 	const authorAgeById = Number.isFinite(Number(viewerAgeEstimate)) && viewerAgeEstimate != null
 		? toCountMap(authorAgeEstimates, { numericKeys: true })
@@ -299,52 +379,12 @@ function scoreRecommendedPosts(candidatePosts, {
 		? Number(engagementScale)
 		: ENGAGEMENT_SCALE;
 	const dislikedCounts = toCountMap(dislikedAuthorCounts, { numericKeys: true });
-	const negativeTags = new Map();
-	for (const [tag, count] of toCountMap(negativeTagCounts).entries()) {
-		const key = normalizeTag(tag);
-		if (key && count > (negativeTags.get(key) || 0)) negativeTags.set(key, count);
-	}
+	const negativeTopicStrength = prepareNegativeFeedback(negativeTagCounts);
 
-	// 事前パス: タグのパースと正規化は候補ごとに1回だけ行い、affinity 照合・
-	// トピック判定・出現頻度 (IDF-lite) で使い回す。
 	const posts = Array.isArray(candidatePosts) ? candidatePosts : [];
-	const prepared = new Array(posts.length);
-	const preparedGenres = new Array(posts.length);
-	const tagDocumentFrequency = new Map();
-	const normalizedTagCache = new Map();
-	// ジャンルの親和性が無い閲覧者では、ジャンル分類の展開結果を使わない。
+	const interest = prepareKeywordInterest(posts, keywordProfile);
+	const prepared = interest.tags;
 	const hasGenreAffinity = genreAffinityProfile.size > 0;
-	for (let i = 0; i < posts.length; i += 1) {
-		const post = posts[i];
-		const seen = new Set();
-		const tags = [];
-		if (post) {
-			for (const rawTag of parseTags(post.tags)) {
-				let normalizedTag = normalizedTagCache.get(rawTag);
-				if (normalizedTag === undefined) {
-					normalizedTag = normalizeTag(rawTag);
-					normalizedTagCache.set(rawTag, normalizedTag);
-				}
-				if (!normalizedTag || seen.has(normalizedTag)) continue;
-				seen.add(normalizedTag);
-				tags.push(normalizedTag);
-				tagDocumentFrequency.set(normalizedTag, (tagDocumentFrequency.get(normalizedTag) || 0) + 1);
-			}
-		}
-		prepared[i] = tags;
-		preparedGenres[i] = hasGenreAffinity && post ? parseGenres(post.genres) : [];
-	}
-	const commonTagThreshold = Math.max(COMMON_TAG_MIN_COUNT, Math.ceil(posts.length * COMMON_TAG_RATIO));
-	const tagWeightCache = new Map();
-	const weightOf = (normalizedTag) => {
-		let weight = tagWeightCache.get(normalizedTag);
-		if (weight === undefined) {
-			weight = tagWeight(normalizedTag);
-			if ((tagDocumentFrequency.get(normalizedTag) || 0) >= commonTagThreshold) weight *= COMMON_TAG_DAMPING;
-			tagWeightCache.set(normalizedTag, weight);
-		}
-		return weight;
-	};
 
 	const scored = [];
 
@@ -375,6 +415,7 @@ function scoreRecommendedPosts(candidatePosts, {
 
 		let followScore = 0;
 		let affinityScore = 0;
+		let facet = null;
 		let genreBonus = 0;
 		let ageProximity = 0;
 		let penalty = 0;
@@ -394,34 +435,17 @@ function scoreRecommendedPosts(candidatePosts, {
 
 			const tags = prepared[i];
 			if (tags.length > 0) {
-				if (affinityProfile.size > 0) {
-					let matched = 0;
-					for (let t = 0; t < tags.length; t += 1) {
-						const affinity = affinityProfile.get(tags[t]);
-						if (!affinity) continue;
-						matched += affinity * weightOf(tags[t]) * (t === 0 ? FIRST_TAG_BOOST : 1);
-					}
-					if (matched > 0) {
-						affinityScore = AFFINITY_MAX * (1 - Math.exp(-matched * AFFINITY_SCALE));
-						// 親和性は投稿の鮮度でも割り引く。古い投稿が一致だけで上位を占めないようにする。
-						if (affinityHalfLifeHours != null && affinityHalfLifeHours > 0) {
-							affinityScore *= Math.pow(2, -ageHours / affinityHalfLifeHours);
-						}
-					}
-				}
-				if (negativeTags.size > 0) {
-					let negativity = 0;
-					for (const tag of tags) {
-						const count = negativeTags.get(tag) || 0;
-						if (count > 0) negativity += Math.min(1, count / 3);
-					}
-					if (negativity > 0) penalty += NEGATIVE_TAG_MAX_PENALTY * Math.min(1, negativity);
-				}
+				const matched = interest.match(i);
+				affinityScore = AFFINITY_MAX * matched.score;
+				facet = matched.facet;
+				if (affinityHalfLifeHours > 0) affinityScore *= Math.pow(2, -ageHours / affinityHalfLifeHours);
+
+				penalty += NEGATIVE_TAG_MAX_PENALTY * negativeTopicStrength(tags);
 			}
 
 			if (hasGenreAffinity) {
 				let genreMatched = 0;
-				for (const genre of preparedGenres[i]) {
+				for (const genre of parseGenres(post.genres)) {
 					const genreAffinity = genreAffinityProfile.get(genre.id);
 					if (genreAffinity) genreMatched += genreAffinity * genreStrength(genre.score);
 					for (const mini of genre.minis) {
@@ -461,6 +485,7 @@ function scoreRecommendedPosts(candidatePosts, {
 			score: totalScore,
 			createdAt: createdAtMs,
 			topTag: prepared[i].length > 0 ? prepared[i][0] : null,
+			facet,
 			followed,
 			directFollowed,
 			post,
@@ -472,7 +497,6 @@ function scoreRecommendedPosts(candidatePosts, {
 	scored.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || (b.id || 0) - (a.id || 0));
 	// 発見枠の発動条件は直接フォローの数だけで数える（拡張フォローは含めない）。
 	const followCount = validViewerId == null ? 0 : (directFollows?.size || 0);
-	if (scored.length <= normalizedLimit) return applyExploration(scored, scored, followCount, exposureById);
 
 	if (authorDecayPerExtra != null && Number(authorDecayPerExtra) > 0 && Number(authorDecayPerExtra) < 1) {
 		return applyExploration(
@@ -518,6 +542,7 @@ function selectWithAuthorDecay(scored, normalizedLimit, decayPerExtra, decayFloo
 	const authorCounts = new Map();
 	const topicCounts = new Map();
 	const decayFactors = [Math.max(decayFloor, 1)];
+	const facets = new Map();
 	const factorOf = (item) => {
 		if (item.authorId == null) return 1;
 		const count = authorCounts.get(item.authorId) || 0;
@@ -532,7 +557,9 @@ function selectWithAuthorDecay(scored, normalizedLimit, decayPerExtra, decayFloo
 		for (let i = 0; i < remaining.length; i += 1) {
 			const item = remaining[i];
 			if (item.topTag && (topicCounts.get(item.topTag) || 0) >= TOPIC_CAP) continue;
-			const effective = item.score * factorOf(item);
+			// Give another established interest a turn without promoting unrelated posts.
+			const repetitions = item.facet ? facets.get(item.facet) || 0 : 0;
+			const effective = item.score * factorOf(item) * (1 - 0.20 * repetitions / (2 + repetitions));
 			if (effective > bestEffective) {
 				bestEffective = effective;
 				bestIndex = i;
@@ -541,6 +568,7 @@ function selectWithAuthorDecay(scored, normalizedLimit, decayPerExtra, decayFloo
 		if (bestIndex < 0) break;
 		const [item] = remaining.splice(bestIndex, 1);
 		selected.push(item);
+		if (item.facet) facets.set(item.facet, (facets.get(item.facet) || 0) + 1);
 		if (item.authorId != null) authorCounts.set(item.authorId, (authorCounts.get(item.authorId) || 0) + 1);
 		if (item.topTag) topicCounts.set(item.topTag, (topicCounts.get(item.topTag) || 0) + 1);
 	}
@@ -573,10 +601,22 @@ function buildAffinityProfile(rows, { now = Date.now(), halfLifeDays = 14, limit
 	);
 }
 
+function interestOptions(profile, now = Date.now()) {
+	return {
+		keywordProfile: buildAffinityProfile(profile.affinities, { now }),
+		genreProfile: buildAffinityProfile((profile.genreAffinities || []).map(({ genre, score, updated_at }) =>
+			({ keyword: genre, score, updated_at })), { now, limit: 40 }),
+	};
+}
+
 module.exports = {
+	toCountMap,
+	prepareNegativeFeedback,
+	interestOptions,
 	recommendationTrustScore,
 	scoreRecommendedPosts,
 	buildAffinityProfile,
+	prepareKeywordInterest,
 	ageProximityScore,
 	AGE_PROXIMITY_MAX,
 	DISLIKED_POST_SCORE_FACTOR,

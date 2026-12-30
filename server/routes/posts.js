@@ -21,6 +21,7 @@ const {
 	serializePostsBatch,
 	serializePostsByIds,
 	fetchPostsByIds,
+	hydratePostIds,
 } = require('../utils/serialize');
 const {
 	validateAttachmentReferences,
@@ -451,7 +452,7 @@ async function getThreadReplyPostIds(db, postId, limit, offset) {
 
 const REPLY_PAGE_CURSOR_PREFIX = 'prep1.';
 const THREAD_PAGE_CURSOR_PREFIX = 'pthr1.';
-const RELATED_CURSOR_PREFIX = 'rel1.';
+const RELATED_CURSOR_PREFIX = 'rel2.';
 const REPLY_PAGE_MAX_WINDOWS = 20;
 
 function encodeReplyPageCursor(prefix, state) {
@@ -470,7 +471,7 @@ function decodeReplyPageCursor(prefix, rawCursor) {
 	};
 }
 
-// 関連一覧の再開位置はスコア×3・作成日時・IDの三つ組。共通層が返す
+// 関連一覧の再開位置は関連度・作成日時・IDの三つ組。共通層が返す
 // カーソルは投稿カーソルか、塊上限での再開用トークンのどちらか。
 function decodeRelatedCursor(rawCursor) {
 	const parsed = decodeSignedCursor(RELATED_CURSOR_PREFIX, rawCursor);
@@ -1408,6 +1409,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 
 	try {
 		let result = cachedResult;
+		let initialProfilePostIds = null;
 		if (!result) {
 			if (scopedSearch) {
 				result = await orderedPostSearch(db, {
@@ -1441,20 +1443,14 @@ async function servePostPage(req, res, recommendationHead = null) {
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
 				if (Array.isArray(result.ids) && result.ids.length > 0 && typeof db.getPostsByIds === 'function') {
-					const knownPosts = new Map((Array.isArray(result.posts) ? result.posts : [])
-						.map((post) => [Number(post.id), post]));
-					const missingIds = result.ids.filter((id) => !knownPosts.has(Number(id)));
-					const fetchedPosts = missingIds.length > 0 ? await db.getPostsByIds(missingIds) : [];
-					const idPosts = [...knownPosts.values(), ...(fetchedPosts || [])];
-					const scheduledIds = new Set((idPosts || [])
-						.filter((post) => post && (post.scheduledAt ?? post.scheduled_at))
+					initialProfilePostIds = new Set((Array.isArray(result.posts) ? result.posts : [])
+						.filter(Boolean).map((post) => Number(post.id)));
+					const idPosts = await hydratePostIds(db, result.ids, result.posts);
+					const scheduledIds = new Set(idPosts
+						.filter((post) => post.scheduledAt ?? post.scheduled_at)
 						.map((post) => Number(post.id)));
-					if (scheduledIds.size > 0) {
-						result.ids = result.ids.filter((id) => !scheduledIds.has(Number(id)));
-						if (Array.isArray(result.posts)) {
-							result.posts = result.posts.filter((post) => !scheduledIds.has(Number(post.id)));
-						}
-					}
+					result.ids = result.ids.filter((id) => !scheduledIds.has(Number(id)));
+					result.posts = idPosts.filter((post) => !scheduledIds.has(Number(post.id)));
 				}
 			} else if (mode === 'ids') {
 				const ids = String(query.ids || '')
@@ -1491,9 +1487,11 @@ async function servePostPage(req, res, recommendationHead = null) {
 				&& result.ids.every((id) => providedPostMap.has(Number(id)))
 				? result.ids.map((id) => providedPostMap.get(Number(id)))
 				: null;
-			const discoveredPosts = providedPosts;
-			const discoveredPostIds = discoveredPosts
-				? discoveredPosts.map((post) => Number(post.id))
+			const discoveredPosts = providedPosts || (initialProfilePostIds ? result.posts : null);
+			const countProvidedPosts = providedPosts && (!initialProfilePostIds
+				|| result.ids.every((id) => initialProfilePostIds.has(Number(id))));
+			const discoveredPostIds = countProvidedPosts
+				? providedPosts.map((post) => Number(post.id))
 				: null;
 			// serializePostsBatch() は可視性判定まで一括で行う。
 			// ここでの事前判定を省くことで、著者・閲覧者・フォロー関係の重複取得を防ぐ。
@@ -2229,7 +2227,7 @@ router.get({
 		const rawCursor = typeof req.query.cursor === 'string' ? req.query.cursor.trim() : null;
 		const relatedCursor = rawCursor ? decodeRelatedCursor(rawCursor) : null;
 		if (rawCursor && !relatedCursor) {
-			return res.status(400).json({ error: 'Invalid cursor' });
+			return res.status(400).json({ error: 'Invalid cursor', code: 'INVALID_RELATED_CURSOR' });
 		}
 		// カーソル付きか先頭ページはキーセットで進み、途中からの
 		// offset 指定だけが従来の位置指定になる。

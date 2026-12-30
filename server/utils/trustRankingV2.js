@@ -253,7 +253,7 @@ function ratingWeightWithAccuracy({ rankWeight, correctSum = 0, wrongSum = 0, no
 
 // 影響カテゴリの表示定義（ai-rule: 内部用語を利用者向けに出さない）。
 const CATEGORY_CATALOG = {
-  post_reactions: { axis: 'trust', label: '投稿への良い反応', detail: 'あなたの投稿に反応がありました。つながりの近い人ばかりの反応は小さく数えます。', kind: 'award', visibility: 'detail' },
+  post_reactions: { axis: 'trust', label: '投稿への良い反応', detail: 'あなたの投稿に反応がありました。つながりの近い人ばかりの反応や、多数の投稿への反応は小さく数えます。', kind: 'award', visibility: 'detail' },
   post_trust_penalty: { axis: 'trust', label: '公開されたノートがある投稿', detail: '公開されたノートが付いた投稿です。', kind: 'penalty', visibility: 'detail' },
   note_public: { axis: 'trust', label: '役に立ったノート', detail: 'あなたのノートが公開されました。', kind: 'award', visibility: 'detail' },
   note_rejected: { axis: 'trust', label: '内容が不十分とされたノート', detail: 'あなたのノートが内容が不十分と判定されました。', kind: 'penalty', visibility: 'detail' },

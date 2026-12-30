@@ -40,6 +40,8 @@ const { transferConnectHostIfNeeded } = require('../services/ConnectService');
 const api = require('../utils/ApiRegistry');
 const { isAcceptableDesignatedImageValue, normalizeDesignatedImageValue } = require('../utils/designatedImage');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
+const { interestOptions, scoreRecommendedPosts } = require('../utils/recommendation');
+const { readValueEvidence } = require('../utils/recommendationValue');
 
 const router = api.createRouter({
   tag: 'groups',
@@ -91,14 +93,9 @@ function decodeRecommendedCursor(rawCursor) {
     cursor: typeof parsed.c === 'string' && parsed.c ? parsed.c : null,
     beforeId: Number.isInteger(Number(parsed.b)) && Number(parsed.b) > 0 ? Number(parsed.b) : null,
     offset: Math.max(0, Number(parsed.o) || 0),
+    rankedAt: Number.isSafeInteger(parsed.t) && parsed.t > 0 ? parsed.t : null,
     returned: Math.max(0, Number(parsed.n) || 0),
   };
-}
-
-function recommendedScore(post) {
-  return Number(post.like_count ?? post.likeCount ?? 0)
-    + Number(post.star_count ?? post.starCount ?? 0) * 2
-    + Number(post.repost_count ?? post.repostCount ?? 0) * 3;
 }
 
 async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeId, authorId, subType, rawCursor, viewerId, order = 'latest' }) {
@@ -111,6 +108,20 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
   let windowBeforeId = resumed ? resumed.beforeId : (useOffsetAdvance ? null : beforeId);
   let windowOffset = resumed ? resumed.offset : offset;
   let skip = resumed ? resumed.returned : 0;
+  const now = resumed?.rankedAt || Date.now();
+  // A cursor must rank its window against the same clock on the next page.
+  const saveCursor = state => encodeRecommendedCursor({ ...state, t: now });
+  let scoringOptions;
+  const getScoringOptions = () => scoringOptions ||= db.getUserRecommendationProfile(viewerId, { extendedCandidateIds: [] })
+    .then(profile => ({
+      ...interestOptions(profile, now),
+      directFollows: new Set(profile.follows),
+      reactedPostIds: new Set(profile.reacted),
+      dislikedPostIds: new Set(profile.dislikedPostIds),
+      dislikedAuthorCounts: profile.dislikedAuthorCounts,
+      negativeTagCounts: profile.negativeTagCounts,
+      blockedAuthors: new Set([...(profile.blockedAuthors || []), ...(profile.mutedAuthors || [])]),
+    }));
   const ids = [];
   let hasMore = false;
   let nextCursor = null;
@@ -122,10 +133,15 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
       viewerId, excludeViewerPosts: true,
     });
     const candidatePosts = await db.getPostsByIds(candidatePage.ids || []);
-    const rankedIds = (candidatePosts || [])
-      .filter((post) => Number(post.userId ?? post.user_id) !== Number(viewerId))
-      .sort((left, right) => recommendedScore(right) - recommendedScore(left) || Number(right.id) - Number(left.id))
-      .map((post) => Number(post.id));
+    // Page the existing, membership-scoped candidate source; never retrieve global posts here.
+    const candidates = (candidatePosts || []).filter(post => Number(post.userId ?? post.user_id) !== Number(viewerId));
+    let rankedIds = [];
+    if (candidates.length) {
+      const [options, valueEvidence] = await Promise.all([getScoringOptions(), readValueEvidence(db, candidates)]);
+      rankedIds = scoreRecommendedPosts(candidates, {
+        ...options, viewerId, now, valueEvidence, limit: windowSize,
+      }).map(row => row.id);
+    }
     const remaining = rankedIds.slice(skip);
     const rawNext = candidatePage.next_cursor;
     const nextWindowCursor = !useOffsetAdvance && typeof rawNext === 'string' && rawNext ? rawNext : null;
@@ -140,10 +156,10 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
       // ページは埋まっている。未返却の適格投稿が残る位置を探す。
       if (remaining.length > 0) {
         hasMore = true;
-        nextCursor = encodeRecommendedCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip });
+        nextCursor = saveCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip });
       } else if (canAdvance && isLastWindow) {
         hasMore = true;
-        nextCursor = encodeRecommendedCursor(nextWindowState);
+        nextCursor = saveCursor(nextWindowState);
       }
       if (remaining.length > 0 || !canAdvance || isLastWindow) break;
     } else {
@@ -151,13 +167,13 @@ async function getRecommendedGroupPostPage(db, groupId, { limit, offset, beforeI
       ids.push(...take);
       if (ids.length >= limit && take.length < remaining.length) {
         hasMore = true;
-        nextCursor = encodeRecommendedCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip + take.length });
+        nextCursor = saveCursor({ c: windowCursor, b: windowBeforeId, o: windowOffset, n: skip + take.length });
         break;
       }
       if (!canAdvance) break;
       if (isLastWindow) {
         hasMore = true;
-        nextCursor = encodeRecommendedCursor(nextWindowState);
+        nextCursor = saveCursor(nextWindowState);
         break;
       }
     }

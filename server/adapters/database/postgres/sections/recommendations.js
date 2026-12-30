@@ -7,6 +7,7 @@ const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../../../utils/recommendation');
 const { TRUST_DECAY_TAU_DAYS } = require('../../../../utils/reputationPolicy');
+const { targetFeatures, rankSql, relatedWindow } = require('../../../../utils/relatedPostRank');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../../services/AgeEstimateService');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
@@ -19,8 +20,6 @@ const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
 // フォロー補完・親和性チャネルの結果は30秒を新しさの目安にし、期限切れ直後は
 // 前回結果を返して裏で引き直す（stale-while-revalidate）。入力の署名が
 // 変わったときは従来どおりその場で引き直す。
-// 疎な関連候補ではメトリクスの主キー参照、密な候補では一括結合を選ぶ。
-const RELATED_METRIC_LOOKUP_LIMIT = 8192;
 const CHANNEL_ROWS_FRESH_MS = 30 * 1000;
 const CHANNEL_ROWS_STALE_MS = 5 * 60 * 1000;
 // 反応（いいね・スター）による親和度の増減はまとめてから書き込む。
@@ -485,7 +484,8 @@ const methods = {
 			u.auth_provider, f.revision AS feature_revision, f.feature
 			FROM posts p JOIN users u ON u.id = p.user_id
 			LEFT JOIN post_recommendation_features f ON f.post_id = p.id AND f.generation = $2
-				AND f.expires_at > now() WHERE p.id = ANY($1::int[])`;
+				AND f.expires_at > now() WHERE p.id = ANY($1::int[])
+			  AND ${publicForValue('p')} AND ${publicValueAuthor('u')}`;
 		const read = async (client, suffix, store) => {
 			const { rows } = await client.query(query + suffix, [ids, generation]);
 			return consume(rows.map(row => ({
@@ -533,10 +533,18 @@ const methods = {
 	// おすすめ採点用に、採点が読む列だけを返す。
 	async getRecentPostScoringRows(limit = 30) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
+		// Walk recent roots in index order. Check the author only for eligible posts;
+		// driving from users and sorting every author's posts scales with the whole corpus.
 		const { rows } = await this.pool.query(
-			`SELECT id, user_id, created_at, like_count, star_count, repost_count, reply_count,
-				tags, genres, recommendation_penalty
-			 FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
+			`SELECT p.id, p.user_id, p.created_at, p.like_count, p.star_count, p.repost_count, p.reply_count,
+				p.tags, p.genres, p.recommendation_penalty
+			 FROM posts p
+			 WHERE p.group_id IS NULL AND p.reply_to IS NULL
+			   AND CASE WHEN p.repost_to IS NULL AND ${publicForValue('p')} THEN EXISTS (
+			       SELECT 1 FROM users u WHERE u.id=p.user_id AND ${publicValueAuthor('u')}
+			         AND u.auth_provider IS DISTINCT FROM 'imposter'
+			   ) ELSE false END
+			 ORDER BY p.created_at DESC, p.id DESC LIMIT $1`,
 			[safeLimit],
 		);
 		return rows.map(normalizePostRow);
@@ -1613,221 +1621,60 @@ const methods = {
 		};
 
 		const { rows: targetRows } = await this.pool.query(
-			'SELECT tags, genres, reply_to FROM posts WHERE id = $1 LIMIT 1',
+			'SELECT tags, genres FROM posts WHERE id = $1 LIMIT 1',
 			[normalizedPostId],
 		);
 		if (targetRows.length === 0) return emptyPage;
 		const targetTags = normalizePostTags(targetRows[0].tags);
-		const targetGenreIds = normalizePostGenres(targetRows[0].genres).map((genre) => genre.id);
-		if (targetTags.length === 0 && targetGenreIds.length === 0) return emptyPage;
+		const target = targetFeatures(targetTags, normalizePostGenres(targetRows[0].genres));
+		if (!target.tags.length && !target.genres.length) return emptyPage;
+		const miniProbes = target.minis.map(({ genre, mini }) => JSON.stringify([{ id: genre, minis: [{ id: mini }] }]));
+		const fetchRows = async includeMinis => {
+			const values = [normalizedPostId];
+			const bind = value => { values.push(value); return `$${values.length}`; };
 
-		// 対象ポスト自身・祖先・スレッド内の返信と、それらへのリポストは関連から除く。
-		// 候補はルート投稿だけなので、スレッド内の返信そのものは候補にならない。
-		// 除外が要るのは対象と祖先、およびそれらとスレッド内返信へのリポストだけであり、
-		// スレッド全体は列挙しない。リポスト先がスレッド内かどうかは、リポスト先から
-		// 親を辿って対象へ届くかで判定する。
-		const genreProbes = targetGenreIds.map((id) => JSON.stringify([{ id }]));
-
-		// スコアは共通タグ数×4＋共通ジャンル数×2＋関与数の合計÷3で、共通分には
-		// 上限がある。関与数の合計を100単位の段に分けた降順でルート投稿を
-		// 辿れば、残りの候補が取得範囲へ入り得なくなった時点で止められ、
-		// 候補全体を読まずに済む。段が0の候補は共通分の上限に100÷3を足した
-		// 値を超えないため、その値より高い取得範囲が確定すれば辿らなくてよい。
-		// 証明できない場合は候補を GIN インデックスで絞る従来の取得へ戻る。
-		let rows = null;
-		const want = normalizedOffset + normalizedLimit + 1;
-		if (!keysetMode && want <= 16384 && await this._relatedScanReady()) {
-			const maxBonus = targetTags.length * 4 + targetGenreIds.length * 2;
-			const sumSql = relatedImpressionSumSql('m');
-			const bucketSql = `(${sumSql} / 100)`;
-			const ancestorIds = new Set();
-			if (targetRows[0].reply_to != null) {
-				const { rows: ancestorRows } = await this.pool.query(
-					`WITH RECURSIVE ancestor_ids AS (
-						SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
-						UNION
-						SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
-					)
-					SELECT id FROM ancestor_ids`,
-					[normalizedPostId],
-				);
-				for (const row of ancestorRows) ancestorIds.add(Number(row.id));
-			}
-			const scanCap = Math.min(want + 8192, 16384);
-			const candidates = [];
-			let scanned = 0;
-			let cursor = null;
-			let proven = false;
-			let exhausted = false;
-			while (scanned < scanCap) {
-				const batchSize = Math.min(8192, scanCap - scanned, Math.max(256, want - candidates.length));
-				const batchValues = [targetTags.length > 0 ? targetTags : genreProbes];
-				const candidateSql = targetTags.length > 0
-					? '(p.tags ?| $1::text[])'
-					: '(p.genres @> ANY($1::jsonb[]))';
-				const batchScoreSql = relatedScoreSql('p', targetTags, targetGenreIds, batchValues,'m');
-				batchValues.push(batchSize);
-				const limitIdx = batchValues.length;
-				let cursorSql = '';
-				if (cursor) {
-					batchValues.push(cursor.bucket, cursor.createdAt, cursor.id);
-					cursorSql = ` AND (${bucketSql}, m.created_at, m.post_id) < ($${batchValues.length - 2}, $${batchValues.length - 1}, $${batchValues.length})`;
-				}
-				const viewerClause = this._viewerPostExclusionSql('p', batchValues, viewerId,
-					viewerFlags);
-				const { rows: batch } = await this.pool.query(
-					`SELECT p.id, p.created_at, p.repost_to,
-						${sumSql} AS impression_sum,
-						${candidateSql} AS is_candidate,
-						CASE WHEN ${candidateSql} THEN ${batchScoreSql} ELSE 0 END AS related_score
-					FROM post_impression_metrics m JOIN posts p ON p.id=m.post_id
-					WHERE m.reply_to IS NULL AND ${bucketSql} > 0${viewerClause ? ` AND ${viewerClause}` : ''}${cursorSql}
-					ORDER BY ${bucketSql} DESC, m.created_at DESC, m.post_id DESC
-					LIMIT $${limitIdx}`,
-					batchValues,
-				);
-				if (batch.length === 0) { exhausted = true; break; }
-				scanned += batch.length;
-				const last = batch[batch.length - 1];
-				cursor = {
-					bucket: Math.trunc((Number(last.impression_sum) || 0) / 100),
-					createdAt: last.created_at,
-					id: Number(last.id),
-				};
-
-				const fresh = [];
-				for (const row of batch) {
-					const id = Number(row.id);
-					if (!row.is_candidate || id === normalizedPostId || ancestorIds.has(id)) continue;
-					const repostTo = row.repost_to == null ? null : Number(row.repost_to);
-					if (repostTo != null && (repostTo === normalizedPostId || ancestorIds.has(repostTo))) continue;
-					row.related_score = Number(row.related_score);
-					row.related_time = new Date(row.created_at).getTime();
-					fresh.push(row);
-				}
-				// リポスト先がスレッド内の返信である候補を除く。判定は
-				// リポスト先から親を辿って対象へ届くかで、候補分だけ行う。
-				const repostTargets = [...new Set(fresh
-					.map((row) => (row.repost_to == null ? null : Number(row.repost_to)))
-					.filter((id) => id != null))];
-				if (repostTargets.length > 0) {
-					const { rows: threadRows } = await this.pool.query(
-						`WITH RECURSIVE up(root_id, id) AS (
-							SELECT p.id, p.reply_to FROM posts p
-							WHERE p.id = ANY($1::int[]) AND p.reply_to IS NOT NULL
-							UNION
-							SELECT up.root_id, p.reply_to FROM posts p
-							JOIN up ON p.id = up.id WHERE p.reply_to IS NOT NULL
-						)
-						SELECT DISTINCT root_id FROM up WHERE id = $2`,
-						[repostTargets, normalizedPostId],
-					);
-					const threadIds = new Set(threadRows.map((row) => Number(row.root_id)));
-					for (const row of fresh) {
-						if (row.repost_to == null || !threadIds.has(Number(row.repost_to))) candidates.push(row);
-					}
-				} else {
-					candidates.push(...fresh);
-				}
-
-				if (batch.length < batchSize) { exhausted = true; break; }
-				if (candidates.length >= want) {
-					const scores = candidates.map((row) => row.related_score).sort((x, y) => y - x);
-					if (((cursor.bucket + 1) * 100) / 3 + maxBonus < scores[want - 1] - 1e-9) { proven = true; break; }
-				} else if (candidates.length === 0
-					|| scanned + Math.ceil(((want - candidates.length) * scanned) / candidates.length) > scanCap) {
-					// この密度では上限まで辿っても取得範囲に届かないため、
-					// 早めに従来の取得へ戻る。
-					break;
-				}
-			}
-			if (!proven && exhausted && candidates.length >= want) {
-				const scores = candidates.map((row) => row.related_score).sort((x, y) => y - x);
-				if (scores[want - 1] > maxBonus + 100 / 3 + 1e-9) proven = true;
-			}
-			if (proven) {
-				rows = [...candidates].sort(compareRelatedRows)
-					.slice(normalizedOffset, normalizedOffset + normalizedLimit + 1);
-			}
-		}
-		if (!rows) {
-			const hasKeysetCursor = keysetMode && cursorId != null;
-			const values = hasKeysetCursor
-				? [normalizedPostId, targetTags, normalizedLimit + 1, 0, genreProbes,
-					cursorScore, new Date(cursorTime).toISOString(), cursorId]
-				: [normalizedPostId, targetTags, normalizedLimit + 1, keysetMode ? 0 : normalizedOffset, genreProbes];
-			// スコアは候補を絞る段階で計算し、タグとジャンルの本体は
-			// 候補の保持へ持ち込まない。候補の実体化は、順序走査で
-			// 全件にタグ判定を掛ける計画へ化けないために残す。
-			const scoreSql = relatedScoreTimes3Sql('p', targetTags, targetGenreIds, values,'m');
-			// タグ・ジャンル索引だけで上界を測り、全候補を二重に実体化しない。
-			const candidateProbe = await this.pool.query(
-				`SELECT count(*) AS count FROM (
-					SELECT 1 FROM posts WHERE
-					 (${targetTags.length>0 ? 'tags ?| $1::text[]' : 'genres @> ANY($1::jsonb[])'})
-					LIMIT $2
-				) probe`, [targetTags.length>0?targetTags:genreProbes,RELATED_METRIC_LOOKUP_LIMIT+1],
-			);
-			const useLookup = Number(candidateProbe.rows[0]?.count || 0) <= RELATED_METRIC_LOOKUP_LIMIT;
-			const joinSql = useLookup
-				? `JOIN LATERAL (SELECT impression_view_count,impression_reaction_count,impression_detail_count
-					FROM post_impression_metrics WHERE post_id=p.id OFFSET 0) m ON true`
-				: `JOIN (SELECT post_id,impression_view_count,impression_reaction_count,impression_detail_count
-					FROM post_impression_metrics OFFSET 0) m ON m.post_id=p.id`;
-			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId,
-				viewerFlags);
-			const candidateMatchSql = `(
-					(COALESCE(array_length($2::text[], 1), 0) > 0 AND p.tags ?| $2::text[])
-					OR (
-						COALESCE(array_length($2::text[], 1), 0) = 0
-						AND p.genres @> ANY($5::jsonb[])
-					)
-				)`;
-			// 疎な候補だけはタグ・ジャンル索引から必要な行を先に取得する。
-			// ルート投稿全体の索引を BitmapAnd で走査する必要はない。
-			// OFFSET 0 はこの絞り込みと後続のルート/閲覧条件を分離し、
-			// 元の述語・同じSQLスナップショット内で結果を変えずに先に絞る。
-			const candidateSourceSql = useLookup
-				? `(SELECT p.* FROM posts p WHERE ${candidateMatchSql} OFFSET 0) p`
-				: 'posts p';
-			({ rows } = await this.pool.query(
-			`WITH RECURSIVE ancestor_ids AS (
-				SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
-				UNION
-				SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
-			),
-			candidates AS MATERIALIZED (
-				SELECT p.id, p.created_at, p.repost_to, ${scoreSql} AS related_score
-				FROM ${candidateSourceSql} ${joinSql}
-				WHERE p.reply_to IS NULL
-				  AND p.id <> $1
-				  AND p.id NOT IN (SELECT id FROM ancestor_ids)
-				  ${useLookup ? '' : `AND ${candidateMatchSql}`}
-				  ${viewerClause ? `AND ${viewerClause}` : ''}
-			)
-			SELECT ${keysetMode ? 'c.id, c.related_score, c.created_at' : 'c.id'}
-			FROM candidates c
-			WHERE (c.repost_to IS NULL
-			   OR (
-				c.repost_to <> $1
-				AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
-				AND NOT EXISTS (
-					WITH RECURSIVE up(id) AS (
-						SELECT p.reply_to FROM posts p
-						WHERE p.id = c.repost_to AND p.reply_to IS NOT NULL
-						UNION
-						SELECT p.reply_to FROM posts p JOIN up ON p.id = up.id
-						WHERE p.reply_to IS NOT NULL
-					)
-					SELECT 1 FROM up WHERE up.id = $1
+			const genreProbes = target.genres.map(id => JSON.stringify([{ id }]));
+			const alternatives = [];
+			if (target.tags.length) alternatives.push(`p.tags ?| ${bind(target.tags)}::text[]`);
+			else alternatives.push(`p.genres @> ANY(${bind(genreProbes)}::jsonb[])`);
+			if (includeMinis && target.tags.length && miniProbes.length) alternatives.push(`p.genres @> ANY(${bind(miniProbes)}::jsonb[])`);
+			const sum = terms => terms.length ? terms.join(' + ') : '0';
+			const tags = sum(target.tags.map(t => `(p.tags ? ${bind(t)})::int`));
+			const minis = sum(miniProbes.map(m => `(p.genres @> ${bind(m)}::jsonb)::int`));
+			const genres = genreProbes.length ? `(p.genres @> ANY(${bind(genreProbes)}::jsonb[]))::int` : '0';
+			const lead = target.tags.length ? `COALESCE((p.tags->>0 = ${bind(target.tags[0])})::int,0)` : '0';
+			const score = rankSql({ tags, minis, genres, lead, breadth: 'jsonb_array_length(p.tags)', likes: 'p.like_count', stars: 'p.star_count' }, 'postgres');
+			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId, viewerFlags);
+			const hasCursor = keysetMode && cursorId != null;
+			const cursorClause = hasCursor ? `AND (c.related_score, c.created_at, c.id) < (${bind(cursorScore)}, ${bind(new Date(cursorTime).toISOString())}, ${bind(cursorId)})` : '';
+			return (await this.pool.query(
+				`WITH RECURSIVE ancestor_ids AS (
+					SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
+					UNION
+					SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
+				), candidates AS MATERIALIZED (
+					SELECT p.id, p.created_at, p.repost_to, ${score} AS related_score
+					FROM (SELECT p.* FROM posts p WHERE ${alternatives.join(' OR ')} OFFSET 0) p
+					WHERE p.reply_to IS NULL AND p.id <> $1 AND p.id NOT IN (SELECT id FROM ancestor_ids)
+					${viewerClause ? `AND ${viewerClause}` : ''}
 				)
-			   ))
-			${hasKeysetCursor ? 'AND (c.related_score, c.created_at, c.id) < ($6, $7, $8)' : ''}
-			ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
-			LIMIT $3 OFFSET $4`,
+				SELECT c.id, c.related_score, c.created_at FROM candidates c
+				WHERE (c.repost_to IS NULL OR (
+					c.repost_to <> $1 AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
+					AND NOT EXISTS (
+						WITH RECURSIVE up(id) AS (
+							SELECT p.reply_to FROM posts p WHERE p.id=c.repost_to AND p.reply_to IS NOT NULL
+							UNION
+							SELECT p.reply_to FROM posts p JOIN up ON p.id=up.id WHERE p.reply_to IS NOT NULL
+						) SELECT 1 FROM up WHERE id=$1
+					)
+				)) ${cursorClause}
+				ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
+				LIMIT ${bind(normalizedLimit + 1)} OFFSET ${bind(keysetMode ? 0 : normalizedOffset)}`,
 				values,
-			));
-		}
+			)).rows;
+		};
+		const rows = await relatedWindow(target, cursorScore, normalizedLimit, fetchRows);
 		const pageRows = rows.slice(0, normalizedLimit);
 		if (keysetMode) {
 			const tiers = {};
@@ -2160,24 +2007,6 @@ const methods = {
 			}
 		}
 		return { postIds, authorIds: [...authorIds], authorCounts, tagCounts };
-	},
-
-	// 関連ポストの順序走査に使う索引の有無。マイグレーション前の DB では
-	// 候補を絞る従来の取得に落とす。
-	async _relatedScanReady() {
-		const cached = this._relatedScanIndexState;
-		if (cached && (cached.ready || Date.now() - cached.checkedAt < 60000)) return cached.ready;
-		let ready = false;
-		try {
-			const { rows } = await this.pool.query(
-				"SELECT 1 FROM pg_indexes WHERE indexname = 'idx_posts_root_impression_related' LIMIT 1",
-			);
-			ready = rows.length > 0;
-		} catch (_) {
-			ready = false;
-		}
-		this._relatedScanIndexState = { ready, checkedAt: Date.now() };
-		return ready;
 	},
 
 	async updatePostRecommendationPenalty(postId, delta = 0.1, max = 1) {

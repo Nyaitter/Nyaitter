@@ -22,10 +22,10 @@ async function createAdapter() {
   const pg = new PGlite();
   await pg.waitReady;
   await pg.exec(`
-    CREATE TABLE users (id BIGINT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "freeze" TEXT, block JSONB NOT NULL DEFAULT '[]'::jsonb);
-    CREATE TABLE posts (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), lock BOOLEAN NOT NULL DEFAULT FALSE, group_id TEXT, scheduled_at TIMESTAMPTZ);
-    CREATE TABLE likes (user_id BIGINT NOT NULL, post_id BIGINT NOT NULL, PRIMARY KEY(user_id, post_id));
-    CREATE TABLE stars (user_id BIGINT NOT NULL, post_id BIGINT NOT NULL, PRIMARY KEY(user_id, post_id));
+    CREATE TABLE users (id BIGINT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), "freeze" TEXT, block JSONB NOT NULL DEFAULT '[]'::jsonb, settings JSONB NOT NULL DEFAULT '{}'::jsonb);
+    CREATE TABLE posts (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), lock BOOLEAN NOT NULL DEFAULT FALSE, group_id TEXT, scheduled_at TIMESTAMPTZ, post_options JSONB NOT NULL DEFAULT '{}'::jsonb);
+    CREATE TABLE likes (user_id BIGINT NOT NULL, post_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(user_id, post_id));
+    CREATE TABLE stars (user_id BIGINT NOT NULL, post_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(user_id, post_id));
     CREATE TABLE follows (follower_id BIGINT NOT NULL, following_id BIGINT NOT NULL, PRIMARY KEY(follower_id, following_id));
     CREATE TABLE group_memberships (group_id TEXT NOT NULL, user_id BIGINT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(group_id, user_id));
     CREATE TABLE community_notes (id BIGINT PRIMARY KEY, post_id BIGINT NOT NULL, user_id BIGINT NOT NULL, status TEXT NOT NULL DEFAULT 'limited', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), rating_version INTEGER NOT NULL DEFAULT 0);
@@ -319,7 +319,8 @@ test('Postgres(bigint): バックフィル dry-run の内訳・apply の冪等�
   // 移行結果の状態とランク
   const state1 = await adapter.getTrustV2State(1);
   assert.equal(state1.axes.risk.value, 15);
-  assert.ok(Math.abs(state1.rank.riskScore - 15 * Math.exp(-45 / 3650)) < 0.01);
+  const riskAge = Math.max(0, (Date.parse(applied.today) - Date.parse('2026-11-10')) / 86400000);
+  assert.ok(Math.abs(state1.rank.riskScore - 15 * Math.exp(-riskAge / 3650)) < 0.01);
   assert.ok(state1.axes.trust.activeCount >= 4);
   const rank30 = (await adapter.getTrustV2State(30)).rank;
   assert.equal(rank30.trustRank, 'Banned');

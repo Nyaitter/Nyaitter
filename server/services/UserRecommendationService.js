@@ -1,6 +1,6 @@
 'use strict';
 
-const { buildAffinityProfile, scoreRecommendedPosts } = require('../utils/recommendation');
+const { interestOptions, scoreRecommendedPosts } = require('../utils/recommendation');
 const { isAgeFeaturesActive } = require('./AgeEstimateService');
 const appConfig = require('../config');
 const { normalizeBlockList } = require('../utils/blockList');
@@ -22,6 +22,14 @@ function emptyProfile() {
 		negativeTagCounts: {},
 		blockedAuthors: [],
 	};
+}
+
+function authorEvidence(posts, options) {
+	const ranked = scoreRecommendedPosts(posts, options);
+	if (!ranked.length) return 0;
+	const scores = ranked.map(item => item.score).sort((a, b) => b - a);
+	// Recommend an author for a good match, not just for filling the recent-post window.
+	return scores[0] + 0.2 * scores.slice(1).reduce((sum, score) => sum + score, 0) / (RECOMMENDED_POSTS_PER_USER - 1);
 }
 
 function normalizeIds(values) {
@@ -53,7 +61,6 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		.filter((id) => Number.isSafeInteger(id) && id > 0))];
 	const profile = await db.getUserRecommendationProfile(parsedViewerId, {
 		extendedCandidateIds: candidateAuthorIds,
-		includeGenreAffinities: false,
 	}).catch(() => emptyProfile());
 	const following = normalizeIds(profile.follows);
 	// 「興味なし」は2回以上で初めて著者ごと除外し、1回は採点側のペナルティに留める。
@@ -101,7 +108,6 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	const mutualFollowers = normalizeIds(snapshot?.followerIds);
 	const visibleCandidates = candidates.filter((candidate) => !following.has(Number(candidate.user.id)));
 	if (visibleCandidates.length === 0) return [];
-	const keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
 	let viewerAgeEstimate = null;
 	if (!isAgeFeaturesActive(appConfig.autoMod)) {
 		// AutoMod V2 が無効なら年齢系は使わない。
@@ -119,7 +125,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	}
 	const scoringOptions = {
 		viewerId: parsedViewerId,
-		keywordProfile,
+		...interestOptions(profile),
 		directFollows: following,
 		extendedFollows: normalizeIds(profile.extendedFollows),
 		reactedPostIds: normalizeIds(profile.reacted),
@@ -134,8 +140,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 	};
 
 	const ranked = visibleCandidates.map((candidate) => {
-		const scoredPosts = scoreRecommendedPosts(candidate.posts, scoringOptions);
-		const postScore = scoredPosts.reduce((total, item) => total + item.score, 0);
+		const postScore = authorEvidence(candidate.posts, scoringOptions);
 		const mutualBonus = mutualFollowers.has(Number(candidate.user.id)) ? MUTUAL_FOLLOW_BONUS : 0;
 		const latestPostAt = Math.max(0, ...candidate.posts.map((post) => new Date(post.createdAt || post.created_at || 0).getTime() || 0));
 		return { user: candidate.user, score: postScore + mutualBonus, latestPostAt };
@@ -166,7 +171,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 	}
 
 	const [profile, recentPosts, snapshot] = await Promise.all([
-		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids, includeGenreAffinities: false }).catch(() => emptyProfile()),
+		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids }).catch(() => emptyProfile()),
 		db.getRecentPostScoringRows(100).catch(() => []),
 		db.getFollowRelationshipSnapshot(parsedViewerId, ids)
 			.catch(() => ({ followingIds: [], followerIds: [] })),
@@ -183,10 +188,9 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 		postsByAuthor.get(authorId).push(post);
 	}
 	const mutualFollowers = normalizeIds(snapshot?.followerIds);
-	const keywordProfile = buildAffinityProfile(profile.affinities, { limit: 25 });
 	const scoringOptions = {
 		viewerId: parsedViewerId,
-		keywordProfile,
+		...interestOptions(profile),
 		directFollows: following,
 		extendedFollows: normalizeIds(profile.extendedFollows),
 		reactedPostIds: normalizeIds(profile.reacted),
@@ -199,8 +203,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 	};
 	const scored = new Map(ids.map((id) => {
 		const posts = (postsByAuthor.get(id) || []).slice(0, MAX_CANDIDATE_POSTS);
-		const postScore = scoreRecommendedPosts(posts, scoringOptions)
-			.reduce((total, item) => total + item.score, 0);
+		const postScore = authorEvidence(posts, scoringOptions);
 		const mutualBonus = mutualFollowers.has(id) ? MUTUAL_FOLLOW_BONUS : 0;
 		const latestPostAt = Math.max(0, ...posts.map((post) => new Date(post.createdAt || post.created_at || 0).getTime() || 0));
 		return [id, { score: postScore + mutualBonus, latestPostAt }];

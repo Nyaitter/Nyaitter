@@ -55,3 +55,26 @@ test('アダプタのおすすめ取得は除外を LIMIT の前に適用する'
   );
   assert.ok(users.every((user) => !user.shadow && user.auth_provider !== 'imposter'));
 });
+
+test('a single focused public author can outrank prolific unrelated posting, including a genre-only interest', async () => {
+  const now=Date.now(), genre='gourmet', target=8, prolific=9;
+  const posts=[{id:11,userId:target,createdAt:now-1000,tags:['spectra'],genres:[{id:genre,score:4}]},
+    ...Array.from({length:6},(_,i)=>({id:i+1,userId:prolific,createdAt:now,tags:['weather']}))];
+  const db={getRecentPostScoringRows:async()=>posts,
+    getUserRecommendationProfile:async()=>({follows:[],affinities:[],genreAffinities:[{genre,score:12}]}),
+    getUsersByIds:async ids=>ids.map(id=>({id})),
+    getFollowRelationshipSnapshot:async()=>({followingIds:[],followerIds:[]})};
+  assert.deepEqual((await getRecommendedUsers(db,1,2)).map(u=>u.id),[target,prolific]);
+  const rankMembers=await buildMemberRanker(db,1,[prolific,target]);
+  assert.deepEqual(rankMembers([prolific,target]),[target,prolific]);
+});
+
+test('scheduled, locked, restricted and shared posts cannot provide evidence for author discovery', async () => {
+  const db=new InMemoryAdapter();
+  for(let i=1;i<=3;i++) db.users.set(i,{id:i,settings:i===3?{lock:true}:{}});
+  const rows=[{id:1,userId:1},{id:2,userId:2,scheduledAt:new Date()},{id:3,userId:2,lock:true},
+    {id:4,userId:2,visibility:'private'},{id:5,userId:3},{id:6,userId:2,repostTo:1}];
+  for(const row of rows) db.posts.set(row.id,row);
+  db.postIdsNewest=rows.map(p=>p.id).reverse();
+  assert.deepEqual((await db.getRecentPostScoringRows(1)).map(p=>p.id),[1]);
+});
