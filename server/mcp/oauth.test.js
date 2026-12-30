@@ -73,6 +73,19 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   const form=(path,body,authorization)=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',...(authorization?{Authorization:authorization}:{})},body:new URLSearchParams(body),redirect:'manual'});
   const mcpProbe=await json('/mcp','POST',{jsonrpc:'2.0',id:1,method:'ping'});
   assert.equal(mcpProbe.status,401);assert.match(mcpProbe.headers.get('WWW-Authenticate'),/resource_metadata=/);
+  const callbackOrigin=new URL(callback).origin;
+  const browserProbe=await fetch(url,{method:'POST',headers:{Origin:callbackOrigin,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'ping'})});
+  assert.equal(browserProbe.status,401);
+  assert.equal(browserProbe.headers.get('access-control-allow-origin'),callbackOrigin);
+  assert.match(browserProbe.headers.get('access-control-expose-headers'),/WWW-Authenticate/);
+  assert.equal(browserProbe.headers.get('access-control-allow-credentials'),null);
+  const preflight=await fetch(url,{method:'OPTIONS',headers:{Origin:callbackOrigin,'Access-Control-Request-Method':'POST','Access-Control-Request-Headers':'authorization,content-type,mcp-protocol-version'}});
+  assert.equal(preflight.status,204);
+  assert.match(preflight.headers.get('access-control-allow-methods'),/GET/);
+  assert.equal(preflight.headers.get('access-control-allow-credentials'),null);
+  const rejected=await fetch(url,{method:'POST',headers:{Origin:'https://evil.test','Content-Type':'application/json'},body:'{}'});
+  assert.equal(rejected.status,403);
+
   assert.equal((await fetch(origin+'/.well-known/oauth-protected-resource/mcp')).status,200);
   assert.deepEqual((await (await fetch(origin+'/.well-known/oauth-authorization-server')).json()).code_challenge_methods_supported,['S256']);
   assert.equal((await json('/oauth/register','POST',{redirect_uris:['https://evil.test/redirect'],token_endpoint_auth_method:'none'})).status,400);
@@ -213,6 +226,25 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   assert.equal(sdkConsent.searchParams.get('state'),sdkState);
   assert.equal(await sdkAuth(provider,{...sdkOptions,authorizationCode:sdkConsent.searchParams.get('code'),iss:sdkConsent.searchParams.get('iss')}),'AUTHORIZED');
   assert.ok(await oauth.validateAccessToken(db,url,sdkTokens.access_token));
+  const browserHeaders={Origin:callbackOrigin,Authorization:'Bearer '+sdkTokens.access_token,'Content-Type':'application/json',Accept:'application/json, text/event-stream'};
+  const initialize=await fetch(url,{method:'POST',headers:browserHeaders,body:JSON.stringify({jsonrpc:'2.0',id:7,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'browser-fixture',version:'1'}}})});
+  assert.equal(initialize.status,200);
+  const rpcResponse=async response=>{
+    if(response.headers.get('content-type')?.includes('text/event-stream')){
+      const body=await response.text();
+      return JSON.parse(body.split(/\r?\n/).find(line=>line.startsWith('data: ')).slice(6));
+    }
+    return response.json();
+  };
+  const initialized=await rpcResponse(initialize);
+  assert.equal(initialized.result.serverInfo.name,'nyaitter');
+  const tools=await fetch(url,{method:'POST',headers:{...browserHeaders,'MCP-Protocol-Version':initialized.result.protocolVersion},body:JSON.stringify({jsonrpc:'2.0',id:8,method:'tools/list',params:{}})});
+  assert.equal(tools.status,200);
+  assert.ok((await rpcResponse(tools)).result.tools.some(tool=>tool.name==='nyaitter_read'));
+  const rejectedLegacy=await fetch(url,{method:'POST',headers:{...browserHeaders,Authorization:'Bearer nyauth_fixture_legacy'},body:'{}'});
+  assert.equal(rejectedLegacy.status,403);
+  const rejectedCookie=await fetch(url,{method:'POST',headers:{...browserHeaders,Cookie:'session=not-a-token'},body:'{}'});
+  assert.equal(rejectedCookie.status,400);
   const sdkMcp=await connect(sdkTokens.access_token);
   assert.equal((await sdkMcp.callTool({name:'nyaitter_read',arguments:{operation:'users_me'}})).structuredContent.data.user.id,owner.id);
   assert.equal((await sdkMcp.callTool({name:'nyaitter_write',arguments:{operation:'posts_create',confirm:'posts_create',body:{content:'authorized in fixture'}}})).isError,false);
