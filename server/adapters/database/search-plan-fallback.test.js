@@ -24,12 +24,18 @@ function adapterWithAdvancedPlan({
     orderedSql: [], candidateSql: [], candidateValues: [], cancels: [], settings: [],
   };
   const pendingByPid = new Map();
+  const cancelBackend = values => {
+    state.cancels.push(values[0]);
+    pendingByPid.get(values[0])?.();
+    return { rows: [{ pg_cancel_backend: true }] };
+  };
   let nextPid = 2000;
   const makeClient = () => {
     const client = {
       processID: nextPid++,
       settings: [],
       async query(sql, values) {
+        if (sql.includes('pg_cancel_backend')) return cancelBackend(values);
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
         if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
           client.settings.push(sql);
@@ -83,11 +89,7 @@ function adapterWithAdvancedPlan({
   adapter.pool = {
     async connect() { return makeClient(); },
     async query(sql, values) {
-      if (sql.includes('pg_cancel_backend')) {
-        state.cancels.push(values[0]);
-        pendingByPid.get(values[0])?.();
-        return { rows: [{ pg_cancel_backend: true }] };
-      }
+      if (sql.includes('pg_cancel_backend')) return cancelBackend(values);
       throw new Error('pool.query must not be used for advanced search');
     },
   };
@@ -224,11 +226,17 @@ function adapterWithSimplePlan({
     orderedSql: [], plainSql: [], substringSql: [], substringValues: [], spacedSql: [], spacedValues: [], cancels: [], releases: 0,
   };
   const pendingByPid = new Map();
+  const cancelBackend = values => {
+    state.cancels.push(values[0]);
+    pendingByPid.get(values[0])?.();
+    return { rows: [{ pg_cancel_backend: true }] };
+  };
   let nextPid = 1000;
   const makeClient = () => {
     const client = {
       processID: nextPid++,
       async query(sql, values) {
+        if (sql.includes('pg_cancel_backend')) return cancelBackend(values);
         if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
         if (sql.startsWith('BEGIN;') || sql.startsWith('SET LOCAL')) {
           state.settings.push(sql);
@@ -307,11 +315,7 @@ function adapterWithSimplePlan({
         state.explains += 1;
         return { rows: [{ 'QUERY PLAN': plan }] };
       }
-      if (sql.includes('pg_cancel_backend')) {
-        state.cancels.push(values[0]);
-        pendingByPid.get(values[0])?.();
-        return { rows: [{ pg_cancel_backend: true }] };
-      }
+      if (sql.includes('pg_cancel_backend')) return cancelBackend(values);
       if (sql.startsWith('SELECT')) {
         state.plainSelects += 1;
         state.plainSql.push(sql);
@@ -1362,4 +1366,91 @@ test('関連語の語頭記号候補は各段の肯定語と否定する元語�
     const set=new Set([...sql.matchAll(/\$(\d+)/g)].map(m=>Number(m[1])));
     assert.deepEqual([...set].sort((a,b)=>a-b),Array.from({length:state.spacedValues[i].length},(_,j)=>j+1));
   }
+});
+
+test('疎の記号候補見積が古く実際に密なら順序走査が勝ち、次回の候補競走は抑える', async () => {
+  const {adapter,state}=adapterWithSimplePlan({candidatePlan:shortSearchBitmapPlan(24),spacedDelayMs:80,orderedDelayMs:0,failMode:'ok'});
+  const q='@hotdenseproto';
+  assert.deepEqual((await adapter.searchPostIds(q,51,0)).ids,[7]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state.spacedSelects,1);
+  assert.equal(state.orderedSelects,1);
+  assert.ok(state.cancels.length>=1);
+  adapter._simpleSearchCache.clear();
+  assert.deepEqual((await adapter.searchPostIds(q,51,0)).ids,[7]);
+  assert.equal(state.spacedSelects,1);
+  assert.equal(state.orderedSelects,2);
+  assert.equal(state.candidateExplains,1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state.releases,5); // probe, winner, loser, cancel connection, cached ordered
+});
+
+test('記号候補と順序走査の双方が時間切れなら既存の通常計画を使い、検索結果を失わない', async () => {
+  const {adapter,state}=adapterWithSimplePlan({candidatePlan:shortSearchBitmapPlan(24),spacedFailMode:'timeout',failMode:'timeout'});
+  assert.deepEqual((await adapter.searchPostIds('@fixtureabcdef',51,0)).ids,[7]);
+  assert.equal(state.spacedSelects,1);
+  assert.equal(state.orderedSelects,1);
+  assert.equal(state.plainSelects,1);
+});
+
+
+test('単一接続でもrollback済みの失敗計画を解放し、待機側が同じ結果を返せる', {timeout:1000}, async () => {
+  const adapter=new PostgresAdapter({});
+  let active=false,releases=0,acquires=0;
+  const queue=[];
+  adapter.pool={async connect(){
+    if(active)await new Promise(resolve=>queue.push(resolve));
+    assert.equal(active,false);active=true;acquires++;
+    return {async query(sql){
+      if(sql==='first')throw Object.assign(new Error('statement timeout'),{code:'57014'});
+      return {rows:sql==='second'?[{id:7}]:[]};
+    },release(){assert.equal(active,true);active=false;releases++;queue.shift()?.();}};
+  }};
+  const winner=await adapter._raceSearchPlans([
+    {mode:'leading-symbol',sql:'first',settings:'BEGIN',early:true},
+    {mode:'ordered',sql:'second',settings:'BEGIN',early:false},
+  ]);
+  assert.equal(winner.mode,'ordered');assert.deepEqual(winner.rows,[{id:7}]);
+  assert.equal(acquires,2);assert.equal(releases,2);assert.equal(active,false);assert.equal(queue.length,0);
+});
+
+
+test('取消接続が待つ間に先行が終了した場合は再利用PIDへ送信しない', {timeout:1000}, async () => {
+  const adapter=new PostgresAdapter({});
+  const queue=[];let active=false,cancels=0,releases=0;
+  adapter.pool={async connect(){
+    if(active)await new Promise(resolve=>queue.push(resolve));
+    assert.equal(active,false);active=true;
+    return {processID:123,async query(sql){
+      if(sql.includes('pg_cancel_backend')){cancels++;throw new Error('late cancellation');}
+      if(sql==='first'){await new Promise(resolve=>setTimeout(resolve,25));throw undefined;}
+      if(sql==='second'){await new Promise(resolve=>setTimeout(resolve,10));return {rows:[{id:9}]};}
+      return {rows:[]};
+    },release(){assert.equal(active,true);active=false;releases++;queue.shift()?.();}};
+  }};
+  const winner=await adapter._raceSearchPlans([
+    {mode:'substring',sql:'first',settings:'BEGIN',early:true,cancelAfterMs:5},
+    {mode:'ordered',sql:'second',settings:'BEGIN',early:false},
+  ]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(winner.mode,'ordered');assert.deepEqual(winner.rows,[{id:9}]);
+  assert.equal(cancels,0);assert.equal(releases,3);assert.equal(active,false);assert.equal(queue.length,0);
+});
+
+test('取消送信が失敗した場合は結果側を保ち、対象と取消接続を再利用しない', {timeout:1000}, async () => {
+  const adapter=new PostgresAdapter({});let pid=0;
+  const releases=[];
+  adapter.pool={async connect(){const id=++pid;return {processID:id,async query(sql){
+    if(sql==='first'){await new Promise(resolve=>setTimeout(resolve,40));return {rows:[{id:1}]};}
+    if(sql==='second')return {rows:[{id:2}]};
+    if(sql.includes('pg_cancel_backend'))throw undefined;
+    return {rows:[]};
+  },release(destroy){releases.push({id,destroy:Boolean(destroy)});}};}};
+  const winner=await adapter._raceSearchPlans([
+    {mode:'leading-symbol',sql:'first',settings:'BEGIN',early:true},
+    {mode:'ordered',sql:'second',settings:'BEGIN',early:false},
+  ]);
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.equal(winner.mode,'ordered');assert.deepEqual(winner.rows,[{id:2}]);
+  assert.deepEqual(releases.sort((a,b)=>a.id-b.id),[{id:1,destroy:true},{id:2,destroy:false},{id:3,destroy:true}]);
 });

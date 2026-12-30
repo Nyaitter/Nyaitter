@@ -379,7 +379,7 @@ const methods = {
 	},
 
 	// 候補が少ない初回は短語索引だけで完了できる。0件も結果として扱う。
-	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues, { sparseOnly = false } = {}) {
+	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues, { sparseOnly = false, probeOnly = false } = {}) {
 		const { sql, values } = candidate;
 		const sparseProbe = candidate.sparseProbe;
 		const exactJp = Boolean(sparseProbe.exactSearch);
@@ -390,6 +390,7 @@ const methods = {
 			const selected = preferredSpacedPlan(cached, exactJp);
 			if (sparseOnly && (selected !== sparseMode || cached.retryAfter > Date.now())) return null;
 			if (selected !== 'spaced' && selected !== 'jp-exact') return selected ? { mode: selected } : null;
+			if (probeOnly) return { mode: selected, probeKey: key };
 		}
 		let mode = null;
 		try {
@@ -402,6 +403,7 @@ const methods = {
 				);
 				mode = preferredSpacedPlan(probe, exactJp);
 				if (!mode || (sparseOnly && mode !== sparseMode)) return null;
+				if (probeOnly) return { mode, probeKey: key };
 				if (mode === 'ordered-dense-spaced') {
 					await client.query("SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL statement_timeout = '10000ms'");
 					const { rows } = await client.query(orderedSql, orderedValues);
@@ -610,6 +612,33 @@ const methods = {
 			timer: null,
 			startDelayMs: spec.startDelayMs ?? (spec.early ? 0 : earlyDelayMs),
 		}));
+		const cancelAttempt = (attempt) => {
+			if (attempt.cancelPromise) return attempt.cancelPromise;
+			const target = attempt.client;
+			if (!target?.processID || attempt.done) return Promise.resolve();
+			attempt.cancelPromise = (async () => {
+				let connection;
+				try {
+					connection = await this.pool.connect();
+					// 接続待ちの間に対象が終了していれば、再利用済みのPIDへ取消を送らない。
+					if (attempt.done || attempt.client !== target) return;
+					attempt.cancelSent = true;
+					await connection.query('SELECT pg_cancel_backend($1)', [target.processID]);
+				} catch (_) {
+					if (attempt.cancelSent) attempt.cancelFailed = true;
+				} finally {
+					connection?.release(attempt.cancelFailed ? true : undefined);
+				}
+			})();
+			return attempt.cancelPromise;
+		};
+		const releaseAttempt = async (attempt) => {
+			// 送信前なら接続を返せる。送信済みの取消だけは完了後に対象接続を解放する。
+			if (attempt.cancelSent) await attempt.cancelPromise;
+			const client = attempt.client;
+			attempt.client = null;
+			client?.release(attempt.cancelFailed ? true : undefined);
+		};
 		const startAttempt = (attempt) => {
 			if (attempt.started || attempt.done) return;
 			attempt.started = true;
@@ -624,9 +653,7 @@ const methods = {
 				if (attempt.cancelAfterMs > 0) {
 					attempt.cancelTimer = setTimeout(() => {
 						attempt.budgetCancelled = true;
-						if (attempt.client.processID) {
-							this.pool.query('SELECT pg_cancel_backend($1)', [attempt.client.processID]).catch(() => {});
-						}
+						void cancelAttempt(attempt);
 					}, attempt.cancelAfterMs);
 				}
 				return run(attempt);
@@ -636,12 +663,12 @@ const methods = {
 				(error) => { attempt.done = true; if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer); return { ok: false, mode: attempt.mode, error, budgetCancelled: Boolean(attempt.budgetCancelled), skipped: Boolean(error?.planSkipped) }; },
 			);
 		};
-		const releaseAll = () => {
+		const releaseAll = async () => {
 			for (const attempt of attempts) {
 				if (attempt.timer) clearTimeout(attempt.timer);
 				if (attempt.cancelTimer) clearTimeout(attempt.cancelTimer);
-				attempt.client?.release();
 			}
+			await Promise.all(attempts.map(releaseAttempt));
 		};
 		const raceStartedAt = Date.now();
 		for (const attempt of attempts) {
@@ -665,16 +692,18 @@ const methods = {
 			const settled = await Promise.race(racers);
 			if (timer) clearTimeout(timer);
 			if (!settled) continue;
-			attempts.find(attempt => attempt.mode === settled.mode).consumed = true;
+			const finished = attempts.find(attempt => attempt.mode === settled.mode);
+			finished.consumed = true;
 			if (settled.ok) {
 				first = settled;
 			} else {
+				await releaseAttempt(finished);
 				failures.push(settled);
 				for (const attempt of waiting) startAttempt(attempt);
 			}
 		}
 		if (!first) {
-			releaseAll();
+			await releaseAll();
 			const error = new Error('all search plans failed');
 			error.failures = failures;
 			error.connectFailed = failures.some(failure => failure.error?.connectFailed);
@@ -686,24 +715,22 @@ const methods = {
 		// あるため、採用結果の再利用は短時間に限る。
 		const inconclusive = attempts.some((attempt) => attempt.mode !== first.mode
 			&& (attempt.budgetCancelled || (attempt.started && !attempt.done)));
-		winner.client?.release();
+		await releaseAttempt(winner);
 		for (const loser of attempts) {
 			if (loser.mode === first.mode) continue;
 			if (loser.timer) clearTimeout(loser.timer);
 			if (loser.cancelTimer) clearTimeout(loser.cancelTimer);
 			if (!loser.started || loser.done) {
 				loser.done = true;
-				loser.client?.release();
+				await releaseAttempt(loser);
 				continue;
 			}
 			loser.abandoned = true;
 			(async () => {
-				if (loser.client?.processID) {
-					await this.pool.query('SELECT pg_cancel_backend($1)', [loser.client.processID])
-						.catch(() => {});
-				}
+				const cancellation = cancelAttempt(loser);
 				await loser.settled;
-				loser.client?.release();
+				await releaseAttempt(loser);
+				await cancellation;
 			})().catch(() => {});
 		}
 		return { ...first, inconclusive };
@@ -767,8 +794,11 @@ const methods = {
 			}
 		};
 		if (candidate?.leadingSymbolProbe) {
-			const preferred = await this._tryPreferredSpacedSearch(candidate.leadingSymbolProbe, orderedSql, orderedValues, { sparseOnly: true });
-			if (preferred?.rows) return preferred.rows;
+			const preferred = await this._tryPreferredSpacedSearch(candidate.leadingSymbolProbe, orderedSql, orderedValues, { sparseOnly: true, probeOnly: true });
+			if (preferred?.mode === 'spaced') {
+				return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth,
+					{ candidate: candidate.leadingSymbolProbe, probeKey: preferred.probeKey });
+			}
 		}
 		// 2字は両字共起が多くても隣接する語が少ない場合がある。文字集合で
 		// 希少と判定できた場合だけこの索引を採用し、それ以外は従来の候補/順序選択を保つ。
@@ -870,14 +900,22 @@ const methods = {
 		return this._raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth);
 	},
 
-	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth = 0) {
+	async _raceSimpleSearchPlans(sql, values, orderedSql, orderedValues, candidate, remember, runPlain, runOrdered, depth = 0, leadingSymbol = null) {
 		// 候補確認は、候補が多い語では確認自体が重く制限時間を超える。
 		// その場合に順序走査まで止めると、残りのプランが終わるのを
 		// 待つか順序走査をやり直すことになる。順序走査は予算で止めず
 		// 最後まで走らせ、試行として打ち切るのは候補確認だけにする。
+		// 疎の見積が古くても密な候補だけを待たないよう、順序走査を遅れて開始する。
+		const raceCandidate = leadingSymbol?.candidate || candidate;
+		const raceMode = leadingSymbol ? 'leading-symbol' : raceCandidate?.mode;
+		const coolSymbol = () => {
+			if (!leadingSymbol) return;
+			const probe = this._searchBitmapProbeCache?.get(leadingSymbol.probeKey);
+			if (probe) probe.retryAfter = Date.now() + 60000;
+		};
 		const specs = [
 			{
-				mode: 'ordered', sql: orderedSql, values: orderedValues, early: true,
+				mode: 'ordered', sql: orderedSql, values: orderedValues, early: !leadingSymbol,
 				cancelAfterMs: 0,
 				settings: "BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '10000ms'",
 			},
@@ -885,23 +923,25 @@ const methods = {
 		// 競走は最大2本（順序走査＋候補確認、候補が無ければ順序走査＋通常プラン）。
 		// 3本以上を同時に走らせると検索の集中時にプールの接続を奪い合うため、
 		// 通常プランは競走から外し、候補確認が使えない・時間切れのときだけ使う。
-		if (candidate) {
+		if (raceCandidate) {
 			specs.push({
-				mode: candidate.mode, sql: candidate.sql, values: candidate.values,
-				early: false,
+				mode: raceMode, sql: raceCandidate.sql, values: raceCandidate.values,
+				early: Boolean(leadingSymbol),
 				// 索引で候補を引けない場合は候補確認を競走に加えない。
-				requireBitmap: true,
+				requireBitmap: !leadingSymbol,
 				// 部分文字列の候補が膨らむ語では、候補確認自体が他の
 				// プランを遅くするため、予算内に終わらなければ止める。
 				// 深い取得では順序走査自体が長くなるため、部分文字列の
 				// 候補確認には深さに応じた予算を与える。文字間に 0 を
 				// 挟んだ候補確認は、一致が多い語では確認自体が桁違いに
 				// 重く、深い取得でも短時間の試行に限る。
-				cancelAfterMs: candidate.mode === 'substring'
+				cancelAfterMs: leadingSymbol ? 0 : raceCandidate.mode === 'substring'
 					? (depth > 3000 ? 700 : depth > 100 ? 160 : 120)
 					: (depth > 100 ? 160 : 120),
-				startDelayMs: candidate.mode === 'substring' && depth <= 100 ? 0 : 8,
-				settings: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
+				startDelayMs: leadingSymbol || (raceCandidate.mode === 'substring' && depth <= 100) ? 0 : 8,
+				settings: leadingSymbol
+					? "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '1000ms'"
+					: "BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '1000ms'",
 			});
 		} else {
 			specs.push({
@@ -912,6 +952,13 @@ const methods = {
 		}
 		try {
 			const winner = await this._raceSearchPlans(specs);
+			if (leadingSymbol) {
+				if (winner.mode === 'ordered') {
+					coolSymbol();
+					remember('ordered', 10000, 60000);
+				}
+				return winner.rows;
+			}
 			remember(
 				winner.mode,
 				winner.mode === 'plain' ? 250 : winner.mode === 'ordered' ? 10000 : 1000,
@@ -919,6 +966,7 @@ const methods = {
 			);
 			return winner.rows;
 		} catch (error) {
+			coolSymbol();
 			if (candidate?.mode === 'spaced') {
 				// 候補確認が使えない環境でも順序走査で同じ結果を返す。
 				// 冷態の順序走査は通常の上限を超えることがあるため、
@@ -936,7 +984,7 @@ const methods = {
 				}
 			}
 			const failures = error?.failures || [];
-			const candidateFailure = failures.find((failure) => failure.mode === candidate?.mode);
+			const candidateFailure = failures.find((failure) => failure.mode === raceMode);
 			if (candidateFailure && (candidateFailure.skipped || candidateFailure.error?.code === '42883')) {
 				// 候補確認が索引を使えない・関数が無い環境では、通常プランを
 				// 本来の上限で試してから順序走査へ落とす。
