@@ -126,6 +126,34 @@ test('リストのタイムラインはメンバーの閲覧可能な投稿だ�
     assert.deepEqual([...members.member_ids, ...otherMembers.member_ids], [member.id, locked.id].sort((a, b) => a - b));
 });
 
+test('空のリストを返し、メンバー削除前のカーソルでも閲覧制限を守る', async (t) => {
+    const { db, user, call } = await setup(t);
+    const owner = await user('owner');
+    const member = await user('member');
+    const viewer = await user('viewer');
+    const { id } = await call(owner, 'POST', '/lists', 201, { name: 'empty' });
+    const list = `/lists/${id}`;
+    const timeline = `${list}/timeline?limit=1`;
+    const empty = { posts: [], next_cursor: null };
+    const memberPath = `${list}/members/${member.id}`;
+    assert.deepEqual(await call(null, 'GET', timeline, 200), empty);
+    assert.deepEqual(await call(viewer, 'GET', timeline, 200), empty);
+
+    await db.createPost({ userId: member.id, content: 'old' });
+    const recent = await db.createPost({ userId: member.id, content: 'recent' });
+    await call(owner, 'PUT', memberPath, 204);
+    const first = await call(viewer, 'GET', timeline, 200);
+    assert.deepEqual(first.posts.map(post => post.id), [recent.id]);
+    assert.ok(first.next_cursor);
+    const cursorPage = `${timeline}&cursor=${encodeURIComponent(first.next_cursor)}`;
+    await call(owner, 'DELETE', memberPath, 204);
+    assert.deepEqual(await call(viewer, 'GET', cursorPage, 200), empty);
+    await call(owner, 'PATCH', list, 200, { is_private: true });
+    assert.deepEqual(await call(owner, 'GET', timeline, 200), empty);
+    await call(viewer, 'GET', cursorPage, 404);
+    await call(null, 'GET', timeline, 404);
+});
+
 test('フォルダ間の移動と削除は従来のスター一覧・解除と両立する', async (t) => {
     const { db, user, call } = await setup(t);
     const owner = await user('owner');

@@ -10,6 +10,7 @@ const { Pool } = require('pg');
 const InMemoryAdapter = require('./InMemoryAdapter');
 const PostgresAdapter = require('./postgres/PostgresAdapter');
 const D1Adapter = require('./d1/D1Adapter');
+const { collectionQuery } = require('./collectionQueries');
 
 const pgMigrations = join(__dirname, '../../migrations');
 const d1Root = join(__dirname, '../../../workers/d1-proxy');
@@ -97,6 +98,8 @@ async function verifyCollections({ db, owner, viewer, post, unstar }) {
     await run('createList', list, owner, 'list', 0);
     assert.equal((await run('getList', list, null))[0].name, 'list');
     assert.equal((await run('ownerLists', owner, null, '', 10)).length, 1);
+    assert.deepEqual(await run('listPosts', list, null, null, 10), []);
+    assert.deepEqual(await run('listPosts', list, owner, post, 10), []);
     assert.deepEqual(await run('updateList', list, viewer, 'wrong owner', null), []);
     assert.deepEqual(await run('addMember', list, viewer, viewer), []);
     await run('addMember', list, owner, viewer);
@@ -130,6 +133,37 @@ test('D1 Worker とマイグレーションの永続化契約', async (t) => {
 const port = Number(process.env.NYAITTER_TEST_PG_PORT);
 test('PostgreSQL のマイグレーションと永続化契約', { skip: !port }, async (t) => {
     await verifyCollections(await postgresFixture(t, port));
+});
+
+test('空になったリストのタイムラインは投稿を走査しない', { skip: !port }, async (t) => {
+    const { db, owner } = await postgresFixture(t, port);
+    const list = randomUUID();
+    await db.queryCollection('createList', list, owner, 'empty', 0);
+    await db.pool.query(`INSERT INTO users (id, name)
+            SELECT id, 'author' FROM generate_series(10, 309) id;
+        INSERT INTO posts (id, user_id, content)
+            SELECT id, 10 + id % 300, 'post' FROM generate_series(1000, 20999) id;`);
+    await db.pool.query(`INSERT INTO user_list_members (list_id, user_id)
+        SELECT $1, id FROM generate_series(10, 309) id`, [list]);
+    await db.pool.query('ANALYZE posts; ANALYZE user_lists; ANALYZE user_list_members');
+    await db.pool.query('DELETE FROM user_list_members WHERE list_id = $1', [list]);
+    const client = await db.pool.connect();
+    try {
+        await client.query('SET enable_sort = off');
+        for (const before of [null, 10000]) {
+            const { rows } = await client.query(
+                `EXPLAIN (ANALYZE, FORMAT JSON) ${collectionQuery('listPosts')}`, [list, null, before, 50],
+            );
+            const plan = rows[0]['QUERY PLAN'][0].Plan;
+            const nodes = (node) => [node, ...(node.Plans || []).flatMap(nodes)];
+            const postScans = nodes(plan).filter(node => node['Relation Name'] === 'posts');
+            assert.equal(plan['Actual Rows'], 0);
+            assert.ok(postScans.length > 0);
+            assert.ok(postScans.every(node => node['Actual Loops'] === 0));
+        }
+    } finally {
+        client.release();
+    }
 });
 
 test('スナップショット往復でリスト・購読・分類を保持し、投稿やアカウントの削除で片付ける', async () => {

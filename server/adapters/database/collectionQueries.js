@@ -29,9 +29,15 @@ const queries = {
         SELECT l.id, $2 FROM user_lists l WHERE l.id = $1 AND ${visibleList}
         ON CONFLICT (list_id, user_id) DO NOTHING RETURNING user_id`,
     unsubscribe: 'DELETE FROM user_list_subscriptions WHERE list_id = $1 AND user_id = $2 RETURNING user_id',
-    listPosts: `SELECT p.id AS post_id, p.user_id FROM user_lists l
-        JOIN user_list_members m ON m.list_id = l.id JOIN posts p ON p.user_id = m.user_id
-        WHERE l.id = $1 AND ${visibleList} AND (CAST($3 AS INTEGER) IS NULL OR p.id < $3)
+    // 公開範囲とメンバーの有無を先に確定し、対象がないときは投稿を走査しない。
+    listPosts: `SELECT p.id AS post_id, p.user_id FROM user_list_members m
+        JOIN posts p ON p.user_id = m.user_id
+        WHERE m.list_id = $1
+        AND EXISTS (
+            SELECT 1 FROM user_lists l WHERE l.id = $1 AND ${visibleList}
+              AND EXISTS (SELECT 1 FROM user_list_members member WHERE member.list_id = l.id)
+        )
+        AND (CAST($3 AS INTEGER) IS NULL OR p.id < $3)
         ORDER BY p.id DESC LIMIT $4`,
     createFolder: `INSERT INTO bookmark_folders (id, owner_id, name) VALUES ($1, $2, $3) RETURNING *`,
     updateFolder: 'UPDATE bookmark_folders SET name = $3 WHERE id = $1 AND owner_id = $2 RETURNING *',
