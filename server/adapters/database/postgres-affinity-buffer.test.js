@@ -115,3 +115,54 @@ test('親和性取得失敗をキャッシュせず、次の要求で再取得�
  assert.equal((await adapter._getTopAffinityRows(7,'keyword')).rows[0].score,'2');
  assert.equal(attempts,2);
 });
+
+test('ユーザー推薦は無関係の親和性書込みを待たず、本人のキーワードを反映する', async () => {
+  let releaseWrite;
+  let beginWrite;
+  const blocked = new Promise(resolve => { releaseWrite = resolve; });
+  const started = new Promise(resolve => { beginWrite = resolve; });
+  const { adapter, queries } = recordingAdapter((sql) => {
+    if (sql.includes('INSERT INTO user_keyword_affinities')) {
+      beginWrite();
+      return blocked.then(() => ({rows:[], rowCount:1}));
+    }
+    return {rows:[],rowCount:0};
+  });
+  adapter.queueUserKeywordAffinityDelta(9, ['cat'], 1);
+  const flushing = adapter.flushPendingAffinityWrites();
+  await started;
+  try {
+    const unrelated = adapter.getUserRecommendationProfile(7, {
+      extendedCandidateIds: [], includeGenreAffinities: false,
+    });
+    const viewer = adapter.getUserRecommendationProfile(9, {
+      extendedCandidateIds: [], includeGenreAffinities: false,
+    });
+    let unrelatedDone = false;
+    let viewerDone = false;
+    unrelated.then(() => { unrelatedDone = true; });
+    viewer.then(() => { viewerDone = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unrelatedDone, true);
+    assert.equal(viewerDone, false);
+    assert.ok(!queries.some(q => q.sql.includes('SELECT genre, score')));
+    const profile = await unrelated;
+    assert.deepEqual(profile.genreAffinities, []);
+  } finally {
+    releaseWrite();
+    await flushing;
+  }
+});
+
+test('本人のキーワード書込みが残るときは推薦の読み取りを後に行い、完全な取得はジャンルも読む', async () => {
+  const {adapter, queries} = recordingAdapter(() => ({rows:[], rowCount:1}));
+  adapter.queueUserKeywordAffinityDelta(7,['cat'],1);
+  adapter.queueUserGenreAffinityDelta(7, [{id:'other'}],1);
+  await adapter.getUserRecommendationProfile(7,{extendedCandidateIds:[],includeGenreAffinities:false});
+  const write = queries.findIndex(q => q.sql.includes('INSERT INTO user_keyword_affinities'));
+  const read = queries.findIndex(q => q.sql.includes('SELECT keyword, score'));
+  assert.ok(write >= 0 && read > write);
+  assert.ok(!queries.some(q=>q.sql.includes('SELECT genre, score')));
+  await adapter.getUserRecommendationProfile(7,{extendedCandidateIds:[]});
+  assert.ok(queries.some(q=>q.sql.includes('SELECT genre, score')));
+});

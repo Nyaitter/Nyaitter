@@ -337,3 +337,39 @@ test('a transferred private group image keeps its bytes and is replaced via the 
   assert.equal(await (await fetch(fileUrl(replacement), { headers: nextAuth })).text(), 'replacement fixture');
   assert.equal((await fetch(fileUrl(key), { headers: nextAuth })).status, 403);
 });
+
+test('ストレージ一覧の1000件以降も主ストレージの所有分を優先し、古い複製を混ぜない', async t => {
+  const { app, db, storage, origin, session, auth } = await setup(t);
+  const owner = await db.createUser({ name: 'inventory-owner' });
+  const folder = 'attachments/' + owner.id;
+  const localKey = folder + '/local.bin';
+  await storage.uploadToId({ key: localKey, file: Buffer.alloc(7) });
+  const remote = new R2StorageAdapter({ bucket: 'fixture', inventoryCacheTtlMs: 60000 });
+  const objects = Array.from({ length: 6203 }, (_, i) => ({
+    Key: folder + '/' + i + '.bin', Size: 9, LastModified: new Date(Date.UTC(2020, 0, 1) + i * 1000),
+  }));
+  objects.push({ Key: localKey, Size: 99, LastModified: new Date('2099-01-01') });
+  const calls = [];
+  remote._send = async ({ input }) => {
+    assert.equal(input.Prefix, folder + '/');
+    const i = Number(input.ContinuationToken || 0);
+    calls.push(i);
+    return { Contents: objects.slice(i * 1000, (i + 1) * 1000), IsTruncated: (i+1)*1000 < objects.length,
+      NextContinuationToken: String(i + 1) };
+  };
+  app.locals.storageAdapter = new CompositeStorageAdapter({ primary: storage, fallback: remote });
+  const headers = auth(await session(owner.id));
+  async function getPage(offset) {
+    const response = await fetch(origin + '/uploads/storage?limit=3&offset=' + offset, { headers });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  const later = await getPage(4500);
+  assert.equal(later.used_bytes, 7);
+  assert.equal(later.total_files, 5000);
+  assert.deepEqual(later.files.map(file => file.id), [1703, 1702, 1701].map(id => folder + '/' + id + '.bin'));
+  const first = await getPage(0);
+  assert.equal(first.files[0].id, localKey);
+  assert.equal(first.files[0].size, 7);
+  assert.deepEqual(calls, [0, 1, 2, 3, 4, 5, 6]);
+});

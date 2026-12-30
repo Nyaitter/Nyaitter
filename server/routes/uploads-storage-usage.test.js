@@ -397,3 +397,13 @@ test('従来型ストレージのinventoryは使用量と既存ページの結�
     ['list','attachments/1',1000,2000],
   ]);
 });
+
+test('正規化ラッパーを内側に置いても旧式の空ページと予備側の容量未実装を扱う', async () => {
+  const ImageNormalizingStorageAdapter = require('../adapters/storage/ImageNormalizingStorageAdapter');
+  const CompositeStorageAdapter = require('../adapters/storage/composite/CompositeStorageAdapter');
+  const primary = new ImageNormalizingStorageAdapter({getUsage: async () => 12, listFiles: async () => null});
+  const fallback = new ImageNormalizingStorageAdapter({listFiles: async () => [{id:'f'}]});
+  const storage = new CompositeStorageAdapter({primary, fallback});
+  assert.deepEqual(await primary.getInventory('attachments/1'), {usedBytes:12,files:[]});
+  assert.deepEqual(await storage.getInventory('attachments/1'), {usedBytes:12,files:[{id:'f'}]});
+});

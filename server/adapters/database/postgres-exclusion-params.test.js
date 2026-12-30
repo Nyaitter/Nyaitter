@@ -113,3 +113,53 @@ test('おすすめの除外作者IDは候補・親和性チャネルの両方で
   assert.deepEqual(paramAt(secondCandidate.sql, secondCandidate.params, 'candidate2'), [7, 8, 9, 10, 11]);
   assert.deepEqual(paramAt(secondChannel.sql, secondChannel.params, 'channel2'), [7, 8, 9, 10, 11]);
 });
+
+test('おすすめの日時カーソルは複合索引の範囲で取得する', async () => {
+  const createdAt = '2026-12-01T00:00:00.000Z';
+  for (const viewerId of [null, 1]) {
+    const { adapter, calls } = recordingAdapter();
+    if (viewerId) await seedViewerCaches(adapter, { blocks: [5, 6] });
+    await adapter.getRecommendedPostIds({ viewerId, limit: 10, cursorCreatedAt: createdAt, cursorId: 99 });
+    const cursorCall = calls.find(call => call.sql.includes('ORDER BY p.created_at DESC, p.id DESC'));
+    assert.ok(cursorCall);
+    const [first, second] = viewerId ? [2, 3] : [1, 2];
+    assert.ok(cursorCall.sql.includes(`(p.created_at, p.id) < ($${first}, $${second})`));
+    assert.deepEqual(cursorCall.params.slice(first - 1, second), [createdAt, 99]);
+  }
+});
+
+test('人気候補の更新中は同時のおすすめ取得を待たせず集計を重複しない', async () => {
+  const { adapter } = recordingAdapter();
+  const previous = { id: 10, user_id: 3, created_at: new Date(), tags: [], genres: [] };
+  adapter._popularPostsCache = { posts: [previous], expiresAt: Date.now() - 10 };
+  let aggregateCalls = 0;
+  const { promise, resolve } = Promise.withResolvers();
+  adapter.pool.query = async (sql) => {
+    if (sql.includes("INTERVAL '7 days'")) {
+      aggregateCalls++;
+      return promise;
+    }
+    return { rows: [] };
+  };
+  let first, second;
+  try {
+    first = await adapter.getRecommendedPostIds({ limit: 5 });
+    const pending = adapter.getRecommendedPostIds({ limit: 5 });
+    let finished = false;
+    pending.then(() => { finished = true; });
+    await new Promise(setImmediate);
+    assert.equal(aggregateCalls, 1);
+    assert.equal(finished, true);
+    second = await pending;
+    assert.deepEqual(first.ids, second.ids);
+  } finally {
+    resolve({ rows: [] });
+  }
+});
+
+test('人気候補が空でも有効期限内に再集計しない', async () => {
+  const { adapter, calls } = recordingAdapter();
+  await adapter.getRecommendedPostIds({ limit: 5 });
+  await adapter.getRecommendedPostIds({ limit: 5 });
+  assert.equal(calls.filter(call => call.sql.includes("INTERVAL '7 days'")).length, 1);
+});

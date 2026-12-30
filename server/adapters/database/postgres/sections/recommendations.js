@@ -129,7 +129,6 @@ const methods = {
 	},
 
 	async getUserRecommendationProfile(userId, options = {}) {
-		await this.flushPendingAffinityWrites?.();
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return {
@@ -137,6 +136,9 @@ const methods = {
 				dislikedPostIds: [], dislikedAuthors: [], blockedAuthors: [],
 			};
 		}
+		const includeGenreAffinities = options.includeGenreAffinities !== false;
+		if (includeGenreAffinities) await this.flushPendingAffinityWrites?.();
+		else await this._flushPendingAffinityForUser(id, 'keyword');
 		const followPromise = this._getAllFollowIdRows(id).then((rows) => ({ rows }));
 		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
 		// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
@@ -185,7 +187,7 @@ const methods = {
 			);
 		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
 			this._getTopAffinityRows(id, 'keyword'),
-			this._getTopAffinityRows(id, 'genre').catch(() => ({rows: []})),
+			includeGenreAffinities ? this._getTopAffinityRows(id, 'genre').catch(() => ({rows: []})) : { rows: [] },
 			followPromise,
 			extendedPromise,
 			this.pool.query(
@@ -719,7 +721,7 @@ const methods = {
 				       SELECT 1 FROM group_memberships gm
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
 				     ))${exclusionSql}${visibilityExclusionSql}
-				     AND (p.created_at < $2 OR (p.created_at = $2 AND p.id < $3))
+				     AND (p.created_at, p.id) < ($2, $3)
 				   ORDER BY p.created_at DESC, p.id DESC
 				   LIMIT $4`;
 				params = [validViewerId, decodedCursor.createdAt, decodedCursor.id, candidateLimit];
@@ -768,7 +770,7 @@ const methods = {
 			   FROM posts p
 			   LEFT JOIN users u ON u.id = p.user_id
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
-			     AND (p.created_at < $1 OR (p.created_at = $1 AND p.id < $2))
+			     AND (p.created_at, p.id) < ($1, $2)
 			   ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $3`;
 			params = [decodedCursor.createdAt, decodedCursor.id, candidateLimit];
@@ -988,10 +990,11 @@ const methods = {
 				return rows;
 			};
 			const cache = this._popularPostsCache;
-			if (cache.posts.length > 0 && cache.expiresAt > now) {
+			if (cache.expiresAt > now) {
 				return cache.posts;
 			}
-			if (cache.posts.length > 0 && now - cache.expiresAt < POPULAR_STALE_MS && !cache.refreshing) {
+			if (cache.posts.length > 0 && now - cache.expiresAt < POPULAR_STALE_MS) {
+				if (cache.refreshing) return cache.posts;
 				cache.refreshing = true;
 				loadPopular()
 					.then((rows) => {
@@ -1782,6 +1785,14 @@ const methods = {
 		this._queueAffinityDelta('genre', userId, genreAffinityKeys(genres), delta);
 	},
 
+	async _flushPendingAffinityForUser(userId, kind) {
+		const pending = kind === 'genre' ? this._pendingGenreAffinityDeltas : this._pendingKeywordAffinityDeltas;
+		if (this._affinityFlushUsers?.[kind]?.has(userId)) return this.flushPendingAffinityWrites();
+		for (const entry of pending?.values() || []) {
+			if (entry.userId === userId) return this.flushPendingAffinityWrites();
+		}
+	},
+
 	flushPendingAffinityWrites() {
 		if (this._affinityFlushPromise) {
 			this._affinityFlushAgain = true;
@@ -1813,6 +1824,8 @@ const methods = {
 			this[field] = new Map();
 			const entries = [...pending.values()].sort((a, b) => (a.userId - b.userId) || a.key.localeCompare(b.key));
 			const userIds = entries.map((entry) => entry.userId);
+			this._affinityFlushUsers ||= {};
+			this._affinityFlushUsers[kind] = new Set(userIds);
 			const keys = entries.map((entry) => entry.key);
 			const deltas = entries.map((entry) => entry.delta);
 			try {
@@ -1860,6 +1873,8 @@ const methods = {
 				}
 				this._scheduleAffinityFlush();
 				console.warn(`[affinity] deferred flush failed (${kind}):`, error.message);
+			} finally {
+				delete this._affinityFlushUsers[kind];
 			}
 		}
 		return complete;

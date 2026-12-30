@@ -53,6 +53,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 		.filter((id) => Number.isSafeInteger(id) && id > 0))];
 	const profile = await db.getUserRecommendationProfile(parsedViewerId, {
 		extendedCandidateIds: candidateAuthorIds,
+		includeGenreAffinities: false,
 	}).catch(() => emptyProfile());
 	const following = normalizeIds(profile.follows);
 	// 「興味なし」は2回以上で初めて著者ごと除外し、1回は採点側のペナルティに留める。
@@ -165,7 +166,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 	}
 
 	const [profile, recentPosts, snapshot] = await Promise.all([
-		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids }).catch(() => emptyProfile()),
+		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids, includeGenreAffinities: false }).catch(() => emptyProfile()),
 		db.getRecentPostScoringRows(100).catch(() => []),
 		db.getFollowRelationshipSnapshot(parsedViewerId, ids)
 			.catch(() => ({ followingIds: [], followerIds: [] })),

@@ -10,7 +10,7 @@ const {
 	canViewPostWithContext,
 	createPostVisibilityContext,
 	extendPostVisibilityContext,
-	getFollowRelationshipSnapshot,
+	getViewerRelationship,
 	isPrivatePost,
 } = require('./postVisibility');
 const { getUserReactions, invalidateUserReactions } = require('./UserReactionCache');
@@ -18,7 +18,6 @@ const { extractViewContent } = require('./viewContent');
 const { translationNoopHints } = require('./translationLanguage');
 const { isLightPayload } = require('./sdkVersion');
 const { getVisibleDmUnreadCount } = require('../services/DmVisibilityService');
-const { isMuting } = require('./muteRelationship');
 const { publicSettings, publicProfileSettings } = require('./protectedStatus');
 const { attachDisplayRanks, publicDisplayRanks, ownDisplaySettingsForUser } = require('./rankDisplay');
 const { postGroupBadges, publicGroupBadge } = require('./groupBadgeDisplay');
@@ -445,13 +444,10 @@ async function serializePublicProfile(
 	const ranksPromise = attachBadgeDisplayContext(db, [user]);
 	ranksPromise.catch(() => {});
 	const isSelf = viewerId != null && Number(viewerId) === Number(user.id);
-	const followSnapshotPromise = viewerId != null && !isSelf
-		? getFollowRelationshipSnapshot(db, viewerId, [user.id])
+	const relationshipPromise = viewerId != null && !isSelf
+		? getViewerRelationship(db, viewerId, [user.id])
 		: null;
-	followSnapshotPromise?.catch(() => {});
-	const isMutedPromise = viewerId != null && !isSelf
-		? isMuting(db, viewerId, user.id).catch(() => false)
-		: Promise.resolve(false);
+	relationshipPromise?.catch(() => {});
 	const settings = user.settings || {};
 	const state = (enabled) => (isSelf || enabled ? 'public' : 'private');
 	const visibility = {
@@ -482,15 +478,11 @@ async function serializePublicProfile(
 			mediaCount,
 			pinnedPostId,
 		}));
-	const [viewer, stats] = await Promise.all([viewerPromise, statsPromise]);
-	const isMuted = await isMutedPromise;
+	const [viewer, stats, relationship] = await Promise.all([viewerPromise, statsPromise, relationshipPromise]);
+	const isMuted = relationship?.mutedIds.has(Number(user.id)) || false;
 	const viewerBlocksProfile = Boolean(viewer?.block?.map(Number).includes(Number(user.id)));
 	const profileBlocksViewer = Boolean(viewerId != null && user.block?.map(Number).includes(Number(viewerId)));
-	let followsViewer = null;
-	if (followSnapshotPromise) {
-		const { followerIds } = await followSnapshotPromise;
-		followsViewer = followerIds.has(Number(user.id));
-	}
+	const followsViewer = relationship ? relationship.followerIds.has(Number(user.id)) : null;
 	const followingCount = stats?.followingCount || 0;
 	const followerCount = stats?.followerCount || 0;
 	const postCount = stats?.postCount || 0;

@@ -1,3 +1,4 @@
+const { collector, pageWindow } = require('../inventory');
 const fs = require('fs').promises;
 const path = require('path');
 const crypto = require('crypto');
@@ -202,10 +203,10 @@ class LocalStorageAdapter extends StorageAdapter {
 
   // 容量・一覧は同じフォルダを再走査せず、同じ stat 結果から求める。
   // 一覧の上限にかかわらず容量は全ファイル分を集計する。
-  async _scanInventory(folder, window) {
+  async readInventoryWindow(folder, window, withIds = false, skip = null) {
     const { normalizedFolder, resolvedPath } = this._resolveFolder(folder);
     let usedBytes = 0;
-    const files = [];
+    const result = collector(window, withIds, skip);
     await this._walkFiles(resolvedPath, async (filePath) => {
       const stat = await fs.stat(filePath).catch(error => {
         if (error.code === 'ENOENT') return null;
@@ -213,36 +214,27 @@ class LocalStorageAdapter extends StorageAdapter {
       });
       if (!stat || !stat.isFile()) return;
       usedBytes += stat.size;
-      if (!window) return;
+      if (!window && !withIds) return;
       const relativePath = path.relative(resolvedPath, filePath).split(path.sep).join('/');
       const id = `${normalizedFolder}/${relativePath}`;
-      files.push({
+      result.add({
         id,
         name: getOriginalFileNameFromStorageKey(id),
         size: stat.size,
         updatedAt: stat.mtime.toISOString(),
       });
     });
-    return {
-      usedBytes,
-      files: files.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))).slice(0, window),
-    };
-  }
-
-  async getInventory(folder, { limit = 5000 } = {}) {
-    const window = Math.min(5000, Math.max(0, Math.floor(Number(limit) || 0)));
-    return this._scanInventory(folder, window);
+    return result.finish(usedBytes);
   }
 
   async getUsage(folder) {
-    return (await this._scanInventory(folder, 0)).usedBytes;
+    return (await this.readInventoryWindow(folder, 0)).usedBytes;
   }
 
-  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
-    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
-    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
-    const { files } = await this._scanInventory(folder, safeOffset + maxItems);
-    return files.slice(safeOffset);
+  async listFiles(folder, options) {
+    const { window, offset } = pageWindow(options);
+    const { files } = await this.readInventoryWindow(folder, window);
+    return files.slice(offset);
   }
 }
 

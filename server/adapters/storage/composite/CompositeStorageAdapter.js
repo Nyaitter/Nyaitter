@@ -1,3 +1,4 @@
+const { newestFirst, pageWindow, readWindow } = require('../inventory');
 const StorageAdapter = require('../StorageAdapter');
 
 class CompositeStorageAdapter extends StorageAdapter {
@@ -77,19 +78,23 @@ class CompositeStorageAdapter extends StorageAdapter {
     return this.primary.getUsage(folder);
   }
 
-  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
-    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
-    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
-    const [primaryFiles, fallbackFiles] = await Promise.all([
-      this.primary.listFiles(folder, { limit: 1000, offset: 0 }),
-      this.fallback.listFiles(folder, { limit: 1000, offset: 0 }),
-    ]);
-    const byId = new Map();
-    for (const file of fallbackFiles) byId.set(file.id, file);
-    for (const file of primaryFiles) byId.set(file.id, file);
-    return [...byId.values()]
-      .sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || '')))
-      .slice(safeOffset, safeOffset + maxItems);
+  async readInventoryWindow(folder, window, withIds = false, skip = null, needUsage = true) {
+    if (!window && !withIds) return { usedBytes: needUsage ? await this.getUsage(folder) : 0, files: [], ids: null };
+    // 主側の全キーで古い複製を除く。予備側のメタデータを全件保持しない。
+    const primary = await readWindow(this.primary, folder, window, true, needUsage, skip);
+    const fallback = await readWindow(this.fallback, folder, window, withIds, false,
+      id => primary.ids.has(id) || !!skip?.(id));
+    // 同時刻は予備側の固有分、主側の順。ページの大きさで順序を変えない。
+    const merged = fallback.files.concat(primary.files).sort(newestFirst);
+    const ids = withIds ? new Set(primary.ids) : null;
+    if (ids) for (const id of fallback.ids) ids.add(id);
+    return { usedBytes: primary.usedBytes, files: merged.slice(0, window), ids };
+  }
+
+  async listFiles(folder, options) {
+    const { window, offset } = pageWindow(options);
+    const { files } = await this.readInventoryWindow(folder, window);
+    return files.slice(offset);
   }
 }
 

@@ -10,6 +10,7 @@ const {
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const StorageAdapter = require('../StorageAdapter');
+const { collector, pageWindow, PAGE_SIZE } = require('../inventory');
 const { forEachWithConcurrency } = require('../../../utils/boundedAsync');
 const crypto = require('crypto');
 const {
@@ -69,8 +70,8 @@ class R2StorageAdapter extends StorageAdapter {
     this.signedUrlCache = new Map();
     this.inventoryCacheTtlMs = Math.max(0, Number(r2Config.inventoryCacheTtlMs ?? 30000));
     this.inventoryCacheMaxEntries = Math.min(2000, Math.max(1, Math.floor(Number(r2Config.inventoryCacheMaxEntries) || 500)));
-    this.usageCache = new Map();
-    this.listFilesCache = new Map();
+    this.inventoryCache = new Map();
+    this.pendingScans = new Map();
     // テスト時のみ差し替え可能。通常はAWS SDKの署名関数を使用する。
     this.signUrl = options.getSignedUrl || getSignedUrl;
 
@@ -287,6 +288,7 @@ class R2StorageAdapter extends StorageAdapter {
         ? 'private, no-store'
         : this._cacheControlForKey(destinationKey),
     }));
+    this._invalidateInventoryCacheForKey(destinationKey);
     return {
       id: destinationKey,
       key: destinationKey,
@@ -308,45 +310,28 @@ class R2StorageAdapter extends StorageAdapter {
   }
 
   _invalidateInventoryCacheForKey(key) {
-    if (!this.usageCache && !this.listFilesCache) return;
-    const slash = String(key || '').lastIndexOf('/');
-    if (slash <= 0) {
-      this.usageCache?.clear();
-      this.listFilesCache?.clear();
-      return;
-    }
-    const prefix = `${key.slice(0, slash)}/`;
-    this.usageCache?.delete(prefix);
-    if (this.listFilesCache) {
-      for (const cacheKey of this.listFilesCache.keys()) {
-        if (cacheKey.startsWith(`${prefix}|`)) {
-          this.listFilesCache.delete(cacheKey);
-        }
+    for (const cache of [this.inventoryCache, this.pendingScans]) {
+      if (!cache) continue;
+      for (const prefix of cache.keys()) {
+        if (key.startsWith(prefix)) cache.delete(prefix);
       }
     }
   }
 
-  _getCachedInventory(cache, key) {
-    if (!cache || !(this.inventoryCacheTtlMs > 0)) return undefined;
-    const entry = cache.get(key);
-    if (!entry) return undefined;
-    if (entry.expiresAt <= Date.now()) {
+  _storeSnapshot(prefix, result) {
+    const files = result.files.slice(0, PAGE_SIZE * this.inventoryCacheMaxEntries);
+    const weight = Math.max(1, Math.ceil(files.length / PAGE_SIZE));
+    const cache = this.inventoryCache;
+    cache.delete(prefix);
+    let total = weight;
+    for (const entry of cache.values()) total += entry.weight;
+    for (const [key, entry] of cache) {
+      if (total <= this.inventoryCacheMaxEntries) break;
       cache.delete(key);
-      return undefined;
+      total -= entry.weight;
     }
-    return entry.value;
-  }
-
-  _setCachedInventory(cache, key, value) {
-    if (!cache || !(this.inventoryCacheTtlMs > 0)) return;
-    if (cache.size >= this.inventoryCacheMaxEntries && !cache.has(key)) {
-      const oldestKey = cache.keys().next().value;
-      if (oldestKey !== undefined) cache.delete(oldestKey);
-    }
-    cache.set(key, {
-      value,
-      expiresAt: Date.now() + this.inventoryCacheTtlMs,
-    });
+    cache.set(prefix, { usedBytes: result.usedBytes, files, count: result.count, weight,
+      expiresAt: Date.now() + this.inventoryCacheTtlMs });
   }
 
   async *_listObjectPages(folder) {
@@ -364,48 +349,67 @@ class R2StorageAdapter extends StorageAdapter {
     } while (continuationToken);
   }
 
-  async getUsage(folder) {
-    const prefix = this._getFolderPrefix(folder);
-    const cached = this._getCachedInventory(this.usageCache, prefix);
-    if (cached !== undefined) return cached;
-    let total = 0;
-    for await (const page of this._listObjectPages(folder)) {
-      for (const object of page) total += Math.max(0, Number(object.Size) || 0);
-    }
-    this._setCachedInventory(this.usageCache, prefix, total);
-    return total;
-  }
-
-  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
-    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
-    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
-    const prefix = this._getFolderPrefix(folder);
-    const cacheKey = `${prefix}|${maxItems}|${safeOffset}`;
-    const cached = this._getCachedInventory(this.listFilesCache, cacheKey);
-    if (cached !== undefined) return cached.slice();
-    const window = safeOffset + maxItems;
-    const newestFirst = (left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''));
-    const files = [];
+  async _scanInventory(folder, window, withIds, skip, rawWindow = 0) {
+    const result = collector(window, withIds, skip);
+    const raw = rawWindow ? collector(rawWindow) : null;
+    let usedBytes = 0;
     for await (const page of this._listObjectPages(folder)) {
       for (const object of page) {
-        if (!object.Key || String(object.Key).endsWith('/')) continue;
-        files.push({
-          id: normalizeStorageKey(object.Key),
-          name: getOriginalFileNameFromStorageKey(object.Key),
-          size: Math.max(0, Number(object.Size) || 0),
-          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null,
-        });
-      }
-      // 後のページで順位が上がることはないので、要求範囲より古い行は保持しない。
-      // 安定ソートにより更新日時が等しい行は R2 の元の順番を保つ。
-      if (files.length >= window * 2) {
-        files.sort(newestFirst);
-        files.length = window;
+        const size = Math.max(0, Number(object.Size) || 0);
+        usedBytes += size;
+        if ((!window && !withIds) || !object.Key || String(object.Key).endsWith('/')) continue;
+        const id = normalizeStorageKey(object.Key);
+        const file = { id, name: getOriginalFileNameFromStorageKey(id), size,
+          updatedAt: object.LastModified ? new Date(object.LastModified).toISOString() : null };
+        result.add(file);
+        raw?.add(file);
       }
     }
-    const result = files.sort(newestFirst).slice(safeOffset, window);
-    this._setCachedInventory(this.listFilesCache, cacheKey, result);
-    return result.slice();
+    const snapshot = result.finish(usedBytes);
+    if (!window && !withIds) snapshot.count = null;
+    if (raw) snapshot.raw = raw.finish(usedBytes);
+    return snapshot;
+  }
+
+  async readInventoryWindow(folder, window, withIds = false, skip = null) {
+    if (!(this.inventoryCacheTtlMs > 0)) return this._scanInventory(folder, window, withIds, skip);
+    const prefix = this._getFolderPrefix(folder);
+    const cached = this.inventoryCache.get(prefix);
+    if (cached && cached.expiresAt > Date.now()) {
+      const complete = cached.files.length === cached.count;
+      const eligible = skip ? cached.files.filter(f => !skip(f.id)) : cached.files;
+      if ((complete || window <= eligible.length) && (!withIds || complete)) {
+        return { usedBytes: cached.usedBytes, files: eligible.slice(0, window),
+          ids: withIds ? new Set(cached.files.map(file => file.id)) : null };
+      }
+    }
+    const pending = this.pendingScans.get(prefix);
+    if (pending && pending.skip === skip && pending.window >= window && (!withIds || pending.withIds)) {
+      const result = await pending.promise;
+      return { usedBytes: result.usedBytes, files: result.files.slice(0, window), ids: withIds ? result.ids : null };
+    }
+    // 予備側を絞り込む場合も、生の上位だけを共有する。所有者のキー数でメモリを増やさない。
+    const rawWindow = skip ? Math.min(window + PAGE_SIZE, PAGE_SIZE * this.inventoryCacheMaxEntries) : 0;
+    const scan = { window, withIds, skip, promise: this._scanInventory(folder, window, withIds, skip, rawWindow) };
+    this.pendingScans.set(prefix, scan);
+    try {
+      const result = await scan.promise;
+      // 途中で書き換わったフォルダには古い結果を再登録しない。
+      if (this.pendingScans.get(prefix) === scan) this._storeSnapshot(prefix, result.raw || result);
+      return result;
+    } finally {
+      if (this.pendingScans.get(prefix) === scan) this.pendingScans.delete(prefix);
+    }
+  }
+
+  async getUsage(folder) {
+    return (await this.readInventoryWindow(folder, 0)).usedBytes;
+  }
+
+  async listFiles(folder, options) {
+    const { window, offset } = pageWindow(options);
+    const { files } = await this.readInventoryWindow(folder, window);
+    return files.slice(offset);
   }
 
   async getSignedUploadUrl(key, contentType, expiresInSeconds = 3600) {

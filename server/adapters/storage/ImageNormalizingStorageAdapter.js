@@ -1,4 +1,5 @@
 const StorageAdapter = require('./StorageAdapter');
+const { readWindow } = require('./inventory');
 const { normalizeImageUpload, inferContentType, isSupportedImage } = require('../../services/ImageUploadProcessor');
 const { normalizeFolder } = require('./safeStoragePath');
 const { createKeyedLock } = require('../../utils/keyedLock');
@@ -170,6 +171,10 @@ class ImageNormalizingStorageAdapter extends StorageAdapter {
 
   async getUsage(folder) {
     return this.storageAdapter.getUsage(folder);
+  }
+
+  async readInventoryWindow(folder, window, withIds, skip, needUsage) {
+    return readWindow(this.storageAdapter, folder, window, withIds, needUsage, skip);
   }
 
   async getInventory(folder, options = {}) {

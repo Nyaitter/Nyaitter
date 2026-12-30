@@ -100,7 +100,7 @@ test('PostgreSQL: 参照と削除の排他、削除失敗の再試行', { skip: 
   const db = new PostgresAdapter({ connectionString: root + name });
   t.after(async () => {
     db.attachmentCleanup.stop();
-    await db.pool?.end();
+    await db.disconnect();
     try { await admin.query('DROP DATABASE ' + name); } finally { await admin.end(); }
   });
   const migrate = (...args) => execFileSync(process.execPath, [require.resolve('../migrations/migrate'), ...args], {

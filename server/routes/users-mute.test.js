@@ -279,3 +279,21 @@ test('DMは一覧に出ず未読も数えず、相手の送信は通常どおり
   const targetContents = targetDetail.body.dm[0].post.map((message) => message.content);
   assert.ok(targetContents.includes('hello from target'));
 });
+
+test('プロフィールのフォローとミュートは候補を限定した1回の関係取得で返す', async t => {
+  const {db, viewer, target, server, call} = await setup();
+  t.after(() => server.close());
+  await db.toggleMute(viewer.id, target.id);
+  await db.toggleFollow(target.id, viewer.id);
+  const calls = [];
+  for (const name of ['getViewerRelationshipSnapshot', 'getFollowRelationshipSnapshot', 'findMutedTargetIds']) {
+    const original = db[name].bind(db);
+    db[name] = (...args) => { calls.push([name, ...args]); return original(...args); };
+  }
+  const {status,body} = await call('GET', '/users/'+target.id, viewer.id);
+  assert.equal(status,200);
+  assert.equal(body.user.follows_viewer,true);
+  assert.equal(body.user.is_muted,true);
+  assert.equal(calls.filter(c=>c[0]==='getViewerRelationshipSnapshot').length,1);
+  assert.deepEqual(calls[0],['getViewerRelationshipSnapshot',viewer.id,[target.id]]);
+});
