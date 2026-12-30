@@ -9,6 +9,7 @@ const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const ConnectionManager = require('../services/realtime/ConnectionManager');
+const { deliverDmEvent } = require('../utils/dmDelivery');
 const config = require('../config');
 const crypto = require('node:crypto');
 const dmRouter = require('./dm');
@@ -139,6 +140,31 @@ test('平文メッセージは証明済みの接続にだけ届く', async () =>
   assert.equal(edits(bobProvedSocket).length, 1);
   assert.equal(edits(bobUnprovedSocket).length, 0);
   assert.equal(edits(carolSocket).length, 0);
+});
+
+test('グループDMは証明済みの全接続への同一イベントを一度だけJSONにする', async () => {
+  const manager = new ConnectionManager();
+  const recipients = Array.from({ length: 100 }, (_, index) => index + 1);
+  const provedSockets = recipients.map((userId) => {
+    const socket = fakeSocket();
+    manager.register(userId, socket, `proved-${userId}`);
+    return socket;
+  });
+  const unprovedSocket = fakeSocket();
+  manager.register(recipients[0], unprovedSocket, 'unproved');
+  const adapter = {
+    async getDmKeyProofState(userId, key) {
+      return { configured: true, version: 1, proved_version: key === `proved-${userId}` ? 1 : 0 };
+    },
+  };
+  const payload = { type: 'dm_message', dm_id: 'group-dm', message: { content: '本文' } };
+  let serializations = 0;
+  const event = { ...payload, toJSON() { serializations += 1; return payload; } };
+
+  await deliverDmEvent(adapter, manager, recipients, event, payload.message);
+  assert.equal(serializations, 1);
+  for (const socket of provedSockets) assert.deepEqual(dmMessages(socket), [payload]);
+  assert.deepEqual(dmMessages(unprovedSocket), []);
 });
 
 test('DMのリアクションと削除を許可された接続に送り、送信者だけに送信リクエストIDを返す', async (t) => {
@@ -391,18 +417,28 @@ test('typing event is ephemeral, checks accepted members and sends only to inter
   const before = config.dm.e2eEnabled;
   config.dm.e2eEnabled = false;
   t.after(() => { config.dm.e2eEnabled = before; });
+  const additionalMember = await db.createUser({ name: 'typing-member' });
+  const additionalToken = (await new SessionManager({ dbAdapter: db }).createSession(additionalMember.id, {})).token;
   const dm = await db.createGroupDm({
-    hostId: aliceId, member: [aliceId, bobId, carolId], accepted: [aliceId, bobId], title: 'typing-fixture',
+    hostId: aliceId, member: [aliceId, bobId, carolId, additionalMember.id],
+    accepted: [aliceId, bobId, additionalMember.id], title: 'typing-fixture',
   });
-  const alice = fakeSocket(), bob = fakeSocket(), bobBot = fakeSocket(), pending = fakeSocket();
+  const alice = fakeSocket(), bob = fakeSocket(), bobBot = fakeSocket(), pending = fakeSocket(), additional = fakeSocket();
   realtime.register(aliceId, alice, SessionManager.hashToken(aliceToken));
   realtime.register(bobId, bob, SessionManager.hashToken(bobToken));
   realtime.register(bobId, bobBot, 'bot:typing-fixture');
   realtime.register(carolId, pending, SessionManager.hashToken(carolToken));
+  realtime.register(additionalMember.id, additional, SessionManager.hashToken(additionalToken));
   const stream_id = randomUUID();
   const path = `/dm/${dm.id}/typing`;
   const events = socket => socket.received.filter(event => event.type === 'dm_typing');
   const beforeMessages = (await db.getGroupDm(dm.id)).post;
+  let serializations = 0;
+  const stringify = JSON.stringify;
+  t.mock.method(JSON, 'stringify', (value, ...args) => {
+    if (value?.type === 'dm_typing') serializations += 1;
+    return stringify(value, ...args);
+  });
   assert.equal((await call('POST', path, carolToken, { active: true, stream_id, seq: 1, preview: 'pending fixture' })).status, 403);
   assert.equal((await call('POST', path, aliceToken, { active: true, stream_id, seq: 2, preview: 'not yet sent' })).status, 204);
   assert.equal(events(bob)[0].preview, 'not yet sent');
@@ -411,6 +447,8 @@ test('typing event is ephemeral, checks accepted members and sends only to inter
   assert.equal((await call('POST', path, aliceToken, { active: false, stream_id, seq: 3, preview: 'must be dropped' })).status, 204);
   assert.equal(events(bob)[1].active, false);
   assert.equal(events(bob)[1].preview, undefined);
+  assert.deepEqual(events(additional), events(bob));
+  assert.equal(serializations, 2);
   assert.deepEqual((await db.getGroupDm(dm.id)).post, beforeMessages);
 });
 

@@ -18,7 +18,7 @@ const { normalizeContentType } = require('../adapters/storage/safeStoragePath');
 const { resolveAttachmentOwnerIds, isAttachmentKeyOwnedBy } = require('../utils/attachmentOwnership');
 const { isAcceptableDesignatedImageValue } = require('../utils/designatedImage');
 const { isDmKeyProved, dmKeyProofSubject: principalDmKeyProofSubject, hasDmKeyAccess } = require('../utils/dmKeyProof');
-const { deliverDmEvent } = require('../utils/dmDelivery');
+const { createDmSessionEventSender, deliverDmEvent } = require('../utils/dmDelivery');
 const { normalizeReactionEmoji, normalizeDmReactions, normalizeDmReaction } = require('../utils/dmReactions');
 const { createNotificationIfAllowed } = require('../services/NotificationDeliveryService');
 
@@ -2163,11 +2163,12 @@ router.post({
 				event.preview = req.body.preview;
 			}
 		}
+		const send = createDmSessionEventSender(realtime, event);
 		await Promise.all(recipients.filter(id => !blocked.has(id) && !muted.has(id) && !muters.has(id)).map(async (id) => {
 			const eligible = await Promise.all(sessions.get(id).map(async (key) =>
 				!config.dm.e2eEnabled || await isDmKeyProved(db, id, key) ? key : null));
 			const allowed = new Set(eligible.filter(Boolean));
-			if (allowed.size) realtime.sendToUserSessions(id, allowed, event);
+			if (allowed.size) send(id, allowed);
 		}));
 		return res.status(204).end();
 	} catch (_) {

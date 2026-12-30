@@ -31,7 +31,7 @@ async function get(server, path) {
   return body;
 }
 
-async function setupLikes({ pubCount = 0, lockedCount = 0, lockedFirst = true } = {}) {
+async function setupLikes({ pubCount = 0, lockedCount = 0 } = {}) {
   const db = new InMemoryAdapter();
   const liker = await db.createUser({ name: 'liker', settings: { show_like: true, show_star: true } });
   const pub = await db.createUser({ name: 'pub' });
@@ -43,15 +43,15 @@ async function setupLikes({ pubCount = 0, lockedCount = 0, lockedFirst = true } 
   };
   const pubPosts = [];
   const lockedPosts = [];
-  const order = lockedFirst
-    ? [...Array(lockedCount).fill('l'), ...Array(pubCount).fill('p')]
-    : [...Array(pubCount).fill('p'), ...Array(lockedCount).fill('l')];
-  // 作成順にいいねする。一覧はいいねの新しい順（≒作成の逆順）になる。
+  const order = [...Array(pubCount).fill('p'), ...Array(lockedCount).fill('l')];
   for (const kind of order) {
     const post = await mk(kind === 'l' ? locked : pub);
     (kind === 'l' ? lockedPosts : pubPosts).push(post);
     await db.toggleLike(liker.id, post.id);
     await db.toggleStar(liker.id, post.id);
+    const reactedAt = new Date(BASE_TIME + seq * 1000).toISOString();
+    db.likes.set(`${liker.id}:${post.id}`, reactedAt);
+    db.stars.set(`${liker.id}:${post.id}`, reactedAt);
   }
   return { db, liker, pubPosts, lockedPosts };
 }
@@ -78,7 +78,7 @@ test('stars は鍵アカウントの投稿が新しい側を占有しても空�
 });
 
 test('likes は offset が表示可能な投稿基準で全ページに到達できる', async (t) => {
-  const { db, liker, pubPosts } = await setupLikes({ pubCount: 5, lockedCount: 3, lockedFirst: false });
+  const { db, liker, pubPosts } = await setupLikes({ pubCount: 5, lockedCount: 3 });
   const server = await startApp(db);
   t.after(() => server.close());
   const expected = [...pubPosts].reverse().map((p) => p.id);
@@ -113,6 +113,27 @@ test('likes は全て表示可能な通常ケースで従来どおりページ�
   const page2 = await get(server, `/users/${liker.id}/likes?limit=2&offset=2`);
   assert.deepEqual(page2.posts.map((p) => p.id), expected.slice(2));
   assert.equal(page2.has_more, false);
+});
+
+test('likes と stars は同時刻の反応を投稿 ID の昇順でページ送りする', async (t) => {
+  const { db, liker, pubPosts } = await setupLikes({ pubCount: 4 });
+  const [first, second, third, last] = pubPosts.map((post) => post.id);
+  const timestamp = new Date(BASE_TIME).toISOString();
+  for (const reactions of [db.likes, db.stars]) {
+    for (const id of [first, second, third]) reactions.set(`${liker.id}:${id}`, timestamp);
+    reactions.set(`${liker.id}:${last}`, null);
+  }
+  const server = await startApp(db);
+  t.after(() => server.close());
+  for (const section of ['likes', 'stars']) {
+    const url = `/users/${liker.id}/${section}?limit=2`;
+    const page1 = await get(server, url);
+    assert.deepEqual(page1.posts.map((post) => post.id), [first, second]);
+    assert.ok(page1.next_cursor);
+    const page2 = await get(server, `${url}&cursor=${encodeURIComponent(page1.next_cursor)}`);
+    assert.deepEqual(page2.posts.map((post) => post.id), [third, last]);
+    assert.equal(page2.has_more, false);
+  }
 });
 
 async function setupMedia({ pubCount = 0, groupCount = 0, groupFirst = true } = {}) {

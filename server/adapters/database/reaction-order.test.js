@@ -55,3 +55,36 @@ test('getStarsOfPost は新しい順で starred_at を持つ', async () => {
   assert.deepEqual(stars.map((star) => star.id), expected);
   assert.equal(typeof stars[0].starred_at, 'string');
 });
+
+test('反応のページ取得は必要な候補だけを可視性判定する', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const author = await db.createUser({ name: 'author' });
+  const ids = [];
+  for (let i = 0; i < 64; i++) {
+    const { id } = await db.createPost({ userId: author.id, content: '本文' });
+    await db.toggleLike(owner.id, id);
+    await db.toggleStar(owner.id, id);
+    const date = new Date(Date.UTC(2026, 0, 1, 0, 0, (i * 23) % 64)).toISOString();
+    db.likes.set(`${owner.id}:${id}`, date);
+    db.stars.set(`${owner.id}:${id}`, date);
+    ids.push(id);
+  }
+  const visible = t.mock.method(db, '_isPostHiddenFromViewerForList');
+  const expected = ids.toSorted((a, b) => db.likes.get(`${owner.id}:${b}`).localeCompare(db.likes.get(`${owner.id}:${a}`)));
+  for (const [section, method] of [['likes', 'getLikeIds'], ['stars', 'getStarIds']]) {
+    visible.mock.resetCalls();
+    const reactions = db[section];
+    reactions.get = t.mock.fn(reactions.get.bind(reactions));
+    const options = { viewerId: owner.id, limit: 3, offset: 4 };
+    assert.deepEqual(await db[method](owner.id, options), expected.slice(4, 7));
+    assert.equal(visible.mock.callCount(), 7);
+    assert.equal(reactions.get.mock.callCount(), ids.length);
+    reactions.get.mock.resetCalls();
+
+    const window = await db.orderedSearchWindow({ ...options, profileReaction: { ownerId: owner.id, section } });
+    assert.deepEqual(window.points.map((point) => point.id), expected.slice(0, 3));
+    assert.ok(window.more);
+    assert.equal(reactions.get.mock.callCount(), ids.length);
+  }
+});

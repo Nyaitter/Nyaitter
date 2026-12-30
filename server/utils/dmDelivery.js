@@ -22,6 +22,11 @@ async function sessionKeyGatePassed(db, userId, sessionKey) {
   return isDmKeyProved(db, userId, sessionKey);
 }
 
+function createDmSessionEventSender(realtime, event) {
+  return realtime.createSessionEventSender?.(event)
+    ?? ((userId, allowed) => realtime.sendToUserSessions(userId, allowed, event));
+}
+
 async function deliverDmEvent(db, realtime, userIds, event, message) {
   if (!realtime) return;
   if (!dmMessageNeedsProofGate(message)) {
@@ -42,6 +47,7 @@ async function deliverDmEvent(db, realtime, userIds, event, message) {
     console.warn('[dm] realtime delivery skipped: session filtering is unavailable');
     return;
   }
+  const send = createDmSessionEventSender(realtime, event);
   await Promise.all(userIds.map(async (userId) => {
     const sessionKeys = realtime.getSessionKeys(userId);
     const allowed = new Set();
@@ -52,8 +58,8 @@ async function deliverDmEvent(db, realtime, userIds, event, message) {
         console.warn('[dm] key proof check failed for realtime delivery:', error.message);
       }
     }));
-    if (allowed.size > 0) realtime.sendToUserSessions(userId, allowed, event);
+    if (allowed.size > 0) send(userId, allowed);
   }));
 }
 
-module.exports = { dmMessageNeedsProofGate, deliverDmEvent };
+module.exports = { createDmSessionEventSender, dmMessageNeedsProofGate, deliverDmEvent };

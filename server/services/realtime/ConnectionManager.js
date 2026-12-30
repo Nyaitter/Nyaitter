@@ -370,27 +370,34 @@ class ConnectionManager {
     return [...keys];
   }
 
-  // 指定したセッションキーの接続にだけ送る。
   sendToUserSessions(userId, sessionKeys, event) {
-    const normalizedUserId = Number(userId);
-    const sockets = this.connectionsByUser.get(normalizedUserId);
-    if (!sockets || sockets.size === 0) return false;
+    return this.createSessionEventSender(event)(userId, sessionKeys);
+  }
+
+  // セッションごとに送信先を確認し、同じイベントの JSON を使い回す。
+  createSessionEventSender(event) {
+    const eventType = event?.type;
     let serialized;
-    try {
-      serialized = JSON.stringify(event);
-    } catch (error) {
-      console.warn('[realtime] Event serialization failed:', error.message);
-      return false;
-    }
-    let delivered = false;
-    for (const socket of Array.from(sockets)) {
-      const sessionKey = this.sessionHashBySocket.get(socket) || null;
-      if (!sessionKeys.has(sessionKey)) continue;
-      if (this._sendSerializedToSocket(normalizedUserId, socket, serialized, event?.type)) {
-        delivered = true;
+    return (userId, sessionKeys) => {
+      const normalizedUserId = Number(userId);
+      const sockets = this.connectionsByUser.get(normalizedUserId);
+      if (!sockets?.size) return false;
+      try {
+        serialized ??= JSON.stringify(event);
+      } catch (error) {
+        console.warn('[realtime] Event serialization failed:', error.message);
+        return false;
       }
-    }
-    return delivered;
+      let delivered = false;
+      for (const socket of Array.from(sockets)) {
+        const sessionKey = this.sessionHashBySocket.get(socket) || null;
+        if (!sessionKeys.has(sessionKey)) continue;
+        if (this._sendSerializedToSocket(normalizedUserId, socket, serialized, eventType)) {
+          delivered = true;
+        }
+      }
+      return delivered;
+    };
   }
 
   // ==================== Spaces ====================

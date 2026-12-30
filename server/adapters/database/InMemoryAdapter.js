@@ -6768,39 +6768,40 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._normalizeUserBlockList(user);
 	}
 
-		_orderedReactionIds(index, reactions, userId) {
-			const ids = [...(index.get(Number(userId)) || [])];
-			return ids.sort((a,b) => String(reactions.get(`${userId}:${b}`) ?? '').localeCompare(String(reactions.get(`${userId}:${a}`) ?? '')) || a-b);
+		_orderedReactions(index, reactions, userId) {
+			const entries = Array.from(index.get(Number(userId)) || [], (id) => ({
+				id,
+				at: reactions.get(`${userId}:${id}`) ?? null,
+			}));
+			return entries.sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')) || a.id - b.id);
+		}
+
+		_visibleReactionIds(index, reactions, userId, options) {
+			const limit = Number(options?.limit);
+			const paginated = Number.isSafeInteger(limit) && limit > 0;
+			const offset = Number(options?.offset);
+			let skip = paginated && Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
+			const ids = [];
+			for (const { id } of this._orderedReactions(index, reactions, userId)) {
+				const post = this.posts.get(Number(id));
+				if (post && this._isPostHiddenFromViewerForList(post, options?.viewerId,
+					{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
+				if (skip > 0) {
+					skip--;
+					continue;
+				}
+				ids.push(id);
+				if (paginated && ids.length === limit) break;
+			}
+			return ids;
 		}
 
 		async getLikeIds(userId, options = {}) {
-			const all = this._orderedReactionIds(this.likedPostIdsByUser, this.likes, userId)
-				.filter((postId) => {
-					const post = this.posts.get(Number(postId));
-					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
-						{ block: true, locked: true, scheduled: true, groupMember: true });
-				});
-			const limit = Number(options?.limit);
-			if (Number.isSafeInteger(limit) && limit > 0) {
-				const offset = Number(options?.offset);
-				return all.slice(Number.isSafeInteger(offset) && offset > 0 ? offset : 0, (Number.isSafeInteger(offset) && offset > 0 ? offset : 0) + limit);
-			}
-			return all;
+			return this._visibleReactionIds(this.likedPostIdsByUser, this.likes, userId, options);
 		}
 
 		async getStarIds(userId, options = {}) {
-			const all = this._orderedReactionIds(this.starredPostIdsByUser, this.stars, userId)
-				.filter((postId) => {
-					const post = this.posts.get(Number(postId));
-					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
-						{ block: true, locked: true, scheduled: true, groupMember: true });
-				});
-			const limit = Number(options?.limit);
-			if (Number.isSafeInteger(limit) && limit > 0) {
-				const offset = Number(options?.offset);
-				return all.slice(Number.isSafeInteger(offset) && offset > 0 ? offset : 0, (Number.isSafeInteger(offset) && offset > 0 ? offset : 0) + limit);
-			}
-			return all;
+			return this._visibleReactionIds(this.starredPostIdsByUser, this.stars, userId, options);
 		}
 
 		async getFollowIds(userId) {
@@ -7664,15 +7665,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const index = isLike ? this.likedPostIdsByUser : this.starredPostIdsByUser;
 				const reactions = isLike ? this.likes : this.stars;
 				const rows = [];
-				for (const id of this._orderedReactionIds(index, reactions, profileReaction.ownerId)) {
-					const search_at = reactions.get(`${profileReaction.ownerId}:${id}`) || null;
+				for (const { id, at } of this._orderedReactions(index, reactions, profileReaction.ownerId)) {
+					const search_at = at || null;
 					if (after && (after.at == null
 						? search_at != null || id <= after.id
 						: search_at != null && (search_at > after.at || (search_at === after.at && id <= after.id)))) continue;
 					const post = this.posts.get(id);
 					if (!post || this._isPostHiddenFromViewerForList(post, viewerId,
 						{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
-					rows.push({ ...post, search_at });
+					rows.push(options.query || options.filters ? { ...post, search_at } : { id, search_at });
 					if (rows.length > limit) break;
 				}
 				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId);
