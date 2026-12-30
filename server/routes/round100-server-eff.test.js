@@ -126,6 +126,28 @@ test('146: 見える投稿ばかりのページは窓を広げず1回の取得�
 	assert.equal(counts.getTimelinePostIds, 1);
 });
 
+test('タイムラインは取得済みの引用元を再取得せずに表示する', async (t) => {
+	const db = new InMemoryAdapter();
+	const { users, tokens } = await makeUsers(db, ['viewer', 'author', 'quoter']);
+	await db.toggleFollow(users.viewer.id, users.quoter.id);
+	const original = await db.createPost({ userId: users.author.id, content: 'original', createdAt: at(0) });
+	const quote = await db.createPost({
+		userId: users.quoter.id, content: 'quote', repostTo: original.id, createdAt: at(1),
+	});
+	const originals = t.mock.method(db, 'getPostsByIds');
+	const references = t.mock.method(db, 'getPostReferencesByIds');
+	const { server, base } = await listen(mount(db));
+	t.after(() => server.close());
+
+	const result = await call(base, 'GET', '/posts?tab=following', tokens.viewer);
+	assert.equal(result.status, 200);
+	assert.deepEqual(result.body.posts.map((post) => post.id), [quote.id]);
+	assert.equal(result.body.posts[0].reposted_post.id, original.id);
+	assert.equal(result.body.posts[0].reposted_post.content, 'original');
+	assert.equal(originals.mock.calls.filter((call) => call.arguments[0].includes(original.id)).length, 1);
+	assert.equal(references.mock.callCount(), 0);
+});
+
 test('147: 鍵アカウントのプロフィールは不可視の窓を直列化せず0件を返す', async (t) => {
 	const db = new InMemoryAdapter();
 	const counts = countCalls(db, ['getProfilePostIds', 'getPostsByIds', 'getReputationProfiles', 'getUsersGroupBadgesBatch']);

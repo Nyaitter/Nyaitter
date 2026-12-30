@@ -170,6 +170,21 @@ test('手組みのコンテキストでも既知の関係を保ち、未確認�
   assert.equal(context.authorsById.get(102), AUTHORS.get(102));
 });
 
+test('同じ引用元が次の窓に現れても未取得の元投稿だけを取得する', async (t) => {
+  const db = fakeDb();
+  const originals = new Map([[10, post(10, 100)], [11, post(11, 100)]]);
+  db.getPostsByIds = t.mock.fn(async (ids) => ids.map((id) => originals.get(id)).filter(Boolean));
+  const first = [{ ...post(1, 100), repostTo: 10 }];
+  const second = [{ ...post(2, 100), repostTo: 10 }, { ...post(3, 100), repostTo: 11 }];
+  const context = await createPostVisibilityContext(db, first, VIEWER.id);
+  const prefetchedPosts = new Map();
+
+  assert.deepEqual(await filterDiscoverablePosts(db, first, VIEWER.id, context, { prefetchedPosts }), first);
+  assert.deepEqual(await filterDiscoverablePosts(db, second, VIEWER.id, context, { prefetchedPosts }), second);
+  assert.deepEqual(prefetchedPosts, originals);
+  assert.deepEqual(db.getPostsByIds.mock.calls.map((call) => call.arguments[0]), [[10], [11]]);
+});
+
 test('元著者の関係を取得できなければリポストを通し、関係を確認済みにしない', async () => {
   const db = fakeDb();
   const posts = [{ ...post(1, 100), repostTo: 10 }];

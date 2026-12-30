@@ -1072,6 +1072,7 @@ router.get({
 		const {
 			posts: discoveredPosts = [],
 			visibilityContext,
+			prefetchedPosts,
 			has_more,
 			next_cursor,
 			recommendationReasons,
@@ -1099,7 +1100,7 @@ router.get({
 			getPublicUrl(req),
 			knownViewer,
 			visibilityContext,
-			{ viewerKey: viewerKeyForRequest(req, currentUserId) },
+			{ prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
 
 		const extras = await timelineExtras(req, enriched);

@@ -795,6 +795,11 @@ async function filterDiscoverablePosts(db, posts, viewerId = null, visibilityCon
 		repostCheckAvailable = true;
 		try {
 			const byId = new Map(values.map((post) => [Number(post.id), post]));
+			if (prefetchedPosts instanceof Map) {
+				for (const id of repostTargetIds) {
+					if (!byId.has(id) && prefetchedPosts.has(id)) byId.set(id, prefetchedPosts.get(id));
+				}
+			}
 			const missingIds = repostTargetIds.filter((id) => !byId.has(id));
 			const fetched = missingIds.length > 0 ? await db.getPostsByIds(missingIds) : [];
 			for (const post of fetched || []) byId.set(Number(post.id), post);

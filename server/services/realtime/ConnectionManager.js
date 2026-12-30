@@ -934,17 +934,22 @@ class ConnectionManager {
     const targets = Array.from(sockets)
       .map((socket) => ({ socket, userId: this.userIdBySocket.get(socket) }))
       .filter(({ userId }) => userId !== undefined);
-    const active = await Promise.all(targets.map(({ userId }) =>
-      dbAdapter.getGroupMembership(groupId, userId)
-        .then((membership) => membership?.status === 'active')
-        .catch(() => false),
-    ));
+    const activeUserIds = new Set();
+    const userIds = new Set(targets.map(({ userId }) => userId));
+    await Promise.all([...userIds].map(async (userId) => {
+      try {
+        const membership = await dbAdapter.getGroupMembership(groupId, userId);
+        if (membership?.status === 'active') activeUserIds.add(userId);
+      } catch (_) {
+        // 資格を確認できない場合も購読を解除する。
+      }
+    }));
     let removed = 0;
-    targets.forEach(({ socket }, index) => {
-      if (active[index]) return;
+    for (const { socket, userId } of targets) {
+      if (activeUserIds.has(userId)) continue;
       this.unsubscribeTimeline(socket, stream);
       removed += 1;
-    });
+    }
     return removed;
   }
 
@@ -1173,8 +1178,9 @@ class ConnectionManager {
     }
   }
 
-  _deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent, muterIds = new Set()) {
-    const socketsByUserId = this._socketsByUserId(streamSockets);
+  _deliverTimelinePost(socketsByUserId, recipientIds, usersById, authorId, serializedEvent, muterIds) {
+    const activeSockets = this.socketsByTimelineStream.get('following');
+    if (!activeSockets?.size) return 0;
     let deliveredCount = 0;
     for (const recipientId of recipientIds) {
       const recipient = usersById.get(recipientId);
@@ -1186,42 +1192,13 @@ class ConnectionManager {
       // 著者をミュートしている相手へは配信しない.
       if (muterIds.has(recipientId)) continue;
       for (const socket of socketsByUserId.get(recipientId) || []) {
+        if (!activeSockets.has(socket)) continue;
         if (this._sendSerializedToSocket(recipientId, socket, serializedEvent, 'timeline_post')) {
           deliveredCount += 1;
         }
       }
     }
     return deliveredCount;
-  }
-
-  // 'following' ストリームの宛先。フォロー関係の取得に失敗したら null を返す。
-  async _followingStreamRecipients(authorId, dbAdapter, streamSockets) {
-    const connectedUserIds = [...new Set(
-      streamSockets
-        .map((socket) => this.userIdBySocket.get(socket))
-        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
-    )];
-    if (connectedUserIds.length === 0) return [];
-
-    let recipientIds = [];
-    try {
-      if (typeof dbAdapter.getFollowRelationshipSnapshot === 'function') {
-        const snapshot = await dbAdapter.getFollowRelationshipSnapshot(
-          authorId,
-          connectedUserIds,
-        );
-        recipientIds = Array.isArray(snapshot?.followerIds)
-          ? snapshot.followerIds.map(Number).filter(Number.isInteger)
-          : [];
-      }
-    } catch (error) {
-      console.warn('[realtime] Failed to determine post recipients:', error.message);
-      return null;
-    }
-
-    return [...new Set(recipientIds)].filter((recipientId) =>
-      this.connectionsByUser.has(recipientId),
-    );
   }
 
   // 非公開ポストかどうか。投稿自体の lock は投稿オブジェクトで判定し、
@@ -1248,27 +1225,6 @@ class ConnectionManager {
     return (await this._authorVisibility(dbAdapter, post, authorId, usersById)).privatePost;
   }
 
-  // 候補のうち著者と相互フォローの関係にあるユーザーだけを返す。
-  async _mutualFollowerIds(authorId, dbAdapter, candidateIds) {
-    try {
-      if (typeof dbAdapter.getFollowRelationshipSnapshot === 'function') {
-        const snapshot = await dbAdapter.getFollowRelationshipSnapshot(authorId, candidateIds);
-        const followingIds = new Set((snapshot?.followingIds || []).map(Number).filter(Number.isInteger));
-        const followerIds = new Set((snapshot?.followerIds || []).map(Number).filter(Number.isInteger));
-        return candidateIds.filter((id) => followingIds.has(id) && followerIds.has(id));
-      }
-      if (typeof dbAdapter.getFollowIds === 'function') {
-        const followingIds = new Set(
-          (await dbAdapter.getFollowIds(authorId)).map(Number).filter(Number.isInteger),
-        );
-        return candidateIds.filter((id) => followingIds.has(id));
-      }
-    } catch (error) {
-      console.warn('[realtime] Failed to determine mutual followers:', error.message);
-    }
-    return [];
-  }
-
   async publishPostToFollowers(authorUserId, dbAdapter, post) {
     if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
       return 0;
@@ -1280,9 +1236,23 @@ class ConnectionManager {
     }
 
     // フォローのタイムラインを開いている接続だけが配信対象。
-    const streamSockets = this._socketsSubscribedToStream('following');
-    const recipientIds = await this._followingStreamRecipients(authorId, dbAdapter, streamSockets);
-    if (!recipientIds || recipientIds.length === 0) return 0;
+    const streamSockets = this.socketsByTimelineStream.get('following');
+    if (!streamSockets?.size || typeof dbAdapter.getFollowRelationshipSnapshot !== 'function') return 0;
+    const socketsByUserId = this._socketsByUserId(streamSockets);
+    const candidateIds = [...socketsByUserId.keys()].filter((id) => id !== authorId);
+    if (candidateIds.length === 0) return 0;
+
+    let snapshot;
+    try {
+      snapshot = await dbAdapter.getFollowRelationshipSnapshot(authorId, candidateIds);
+    } catch (error) {
+      console.warn('[realtime] Failed to determine post recipients:', error.message);
+      return 0;
+    }
+    const followerIds = Array.isArray(snapshot?.followerIds) ? snapshot.followerIds : [];
+    const recipientIds = [...new Set(followerIds.map(Number))].filter((id) =>
+      id !== authorId && socketsByUserId.has(id) && this.connectionsByUser.has(id));
+    if (recipientIds.length === 0) return 0;
 
     let usersById;
     try {
@@ -1296,7 +1266,8 @@ class ConnectionManager {
     if (hasRestrictedVisibility(post)) {
       targetIds = await this._visiblePostRecipients(dbAdapter, post, recipientIds);
     } else if (await this._isPrivatePost(dbAdapter, post, authorId, usersById)) {
-      targetIds = await this._mutualFollowerIds(authorId, dbAdapter, recipientIds);
+      const followingIds = new Set(Array.isArray(snapshot?.followingIds) ? snapshot.followingIds.map(Number) : []);
+      targetIds = recipientIds.filter((id) => followingIds.has(id));
       if (targetIds.length === 0) return 0;
     }
 
@@ -1309,13 +1280,10 @@ class ConnectionManager {
     if (serializedEvent == null) return 0;
 
     const muterIds = await findMuterIds(dbAdapter, authorId, targetIds).catch(() => new Set());
-    return this._deliverTimelinePost(streamSockets, targetIds, usersById, authorId, serializedEvent, muterIds);
+    return this._deliverTimelinePost(socketsByUserId, targetIds, usersById, authorId, serializedEvent, muterIds);
   }
 
-  async _foryouRelevanceEntry(userId, dbAdapter, readProfile) {
-    const now = Date.now();
-    const cached = this.foryouRelevanceCache.get(userId);
-    if (cached && cached.expiresAt > now) return cached;
+  async _readForyouRelevanceEntry(userId, dbAdapter, now, readProfile) {
     // 同じユーザーへの同時ミスはプロフィール取得を1回に集約する。
     const pending = this.foryouRelevancePending.get(userId);
     if (pending) return pending;
@@ -1405,8 +1373,8 @@ class ConnectionManager {
     }
 
     const relevantIds = new Set();
-    const markRelevant = async (userId, readProfile) => {
-      const entry = await this._foryouRelevanceEntry(userId, dbAdapter, readProfile);
+    const checks = [];
+    const markRelevant = (userId, entry) => {
       if (entry.blockedAuthorIds.has(authorId)) return;
       for (const key of postKeys) {
         if (entry.keys.has(key)) {
@@ -1415,9 +1383,18 @@ class ConnectionManager {
         }
       }
     };
+    const checkRelevance = (userId, readProfile) => {
+      const now = Date.now();
+      const cached = this.foryouRelevanceCache.get(userId);
+      if (cached && cached.expiresAt > now) {
+        markRelevant(userId, cached);
+        return;
+      }
+      checks.push(this._readForyouRelevanceEntry(userId, dbAdapter, now, readProfile)
+        .then((entry) => markRelevant(userId, entry)));
+    };
 
     if (typeof dbAdapter.getForyouRelevanceProfiles === 'function') {
-      const checks = [];
       for (let i = 0; i < candidateIds.length; i += FORYOU_RELEVANCE_BATCH_SIZE) {
         const misses = [];
         let batch;
@@ -1431,13 +1408,13 @@ class ConnectionManager {
           );
         };
         for (const id of candidateIds.slice(i, i + FORYOU_RELEVANCE_BATCH_SIZE)) {
-          checks.push(markRelevant(id, readProfile));
+          checkRelevance(id, readProfile);
         }
       }
-      await Promise.all(checks);
     } else {
-      await Promise.all(candidateIds.map((id) => markRelevant(id)));
+      for (const id of candidateIds) checkRelevance(id);
     }
+    await Promise.all(checks);
     if (relevantIds.size === 0) return 0;
 
     let serializedEvent;

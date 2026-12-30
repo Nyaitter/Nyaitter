@@ -152,6 +152,69 @@ test('著者設定が鍵のポストも合図は相互フォロワーにだけ�
   assert.equal(sockets[4].sent.length, 0);
 });
 
+test('鍵ポストは複数接続の購読者にもフォロー関係の一括取得1回で配信する', async () => {
+  const { manager, dbAdapter, sockets } = timelineSetup();
+  const allowedApp = fakeSocket();
+  const deniedApp = fakeSocket();
+  manager.register(2, allowedApp, 'app:1', { tokenType: 'app', scopes: ['posts:read'] });
+  manager.register(2, deniedApp, 'app:2', { tokenType: 'app', scopes: ['profile:read'] });
+  manager.subscribeTimeline(2, allowedApp, 'following');
+  manager.subscribeTimeline(2, deniedApp, 'following');
+
+  const reads = [];
+  const getSnapshot = dbAdapter.getFollowRelationshipSnapshot.bind(dbAdapter);
+  dbAdapter.getFollowRelationshipSnapshot = async (authorId, candidateIds) => {
+    reads.push([authorId, candidateIds]);
+    return getSnapshot(authorId, candidateIds);
+  };
+  assert.equal(await manager.publishPostToFollowers(1, dbAdapter, { id: 105, userId: 1, lock: true }), 2);
+  assert.deepEqual(reads, [[1, [2, 3]]]);
+  assert.deepEqual(allowedApp.sent, sockets[2].sent);
+  assert.equal(deniedApp.sent.length, 0);
+  assert.equal(sockets[3].sent.length, 0);
+});
+
+test('フォロー関係の取得中に購読を解除した接続には合図を送らない', async () => {
+  const { manager, dbAdapter, sockets } = timelineSetup();
+  const getSnapshot = dbAdapter.getFollowRelationshipSnapshot.bind(dbAdapter);
+  dbAdapter.getFollowRelationshipSnapshot = async (...args) => {
+    manager.unsubscribeTimeline(sockets[2], 'following');
+    return getSnapshot(...args);
+  };
+  assert.equal(await manager.publishPostToFollowers(1, dbAdapter, { id: 105, userId: 1 }), 1);
+  assert.equal(sockets[2].sent.length, 0);
+  assert.equal(sockets[3].sent.length, 1);
+});
+
+test('グループ購読の見直しは複数接続があっても利用者単位で資格を取得する', async () => {
+  const manager = new ConnectionManager();
+  const groupId = '123e4567-e89b-42d3-a456-426614174002';
+  const stream = `group:${groupId}`;
+  const member = fakeSocket();
+  manager.register(1, member);
+  manager.subscribeTimeline(1, member, stream);
+  for (const userId of [2, 3]) {
+    for (let i = 0; i < 10; i += 1) {
+      const socket = fakeSocket();
+      manager.register(userId, socket);
+      manager.subscribeTimeline(userId, socket, stream);
+    }
+  }
+  const reads = [];
+  const db = {
+    async getGroupMembership(id, userId) {
+      assert.equal(id, groupId);
+      reads.push(userId);
+      if (userId === 3) throw new Error('lookup failed');
+      return { status: userId === 1 ? 'active' : 'pending' };
+    },
+  };
+
+  assert.equal(await manager.revalidateGroupStreamSubscriptions(groupId, db), 20);
+  assert.deepEqual(reads, [1, 2, 3]);
+  assert.deepEqual([...manager.socketsByTimelineStream.get(stream)], [member]);
+});
+
 test('公開ポストの合図はフォロー・おすすめへ届き、廃止したallには届かない', async () => {
   const { manager, dbAdapter, sockets } = timelineSetup();
   const post = { id: 102, userId: 1, lock: false };

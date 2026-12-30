@@ -822,8 +822,9 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 		(knownViewer && Array.isArray(knownViewer.like) && typeof db.getViewerPostReactions !== 'function') ||
 		viewerReactions instanceof Map
 	)) {
-		const likedSet = new Set((knownViewer?.like || []).map(Number));
-		const starredSet = new Set((knownViewer?.star || []).map(Number));
+		const needsViewerReactionSets = !hasViewerReactionState && !(viewerReactions instanceof Map);
+		const likedSet = needsViewerReactionSets ? new Set((knownViewer?.like || []).map(Number)) : null;
+		const starredSet = needsViewerReactionSets ? new Set((knownViewer?.star || []).map(Number)) : null;
 		const metrics = allPosts.map((post) => {
 			const postId = Number(post.id);
 			const reaction = viewerReactions?.get(postId);

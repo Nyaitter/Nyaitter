@@ -7,7 +7,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { serializePublicProfile, serializeNotifications, clearUserBriefCache } = require('./serialize');
+const { serializePublicProfile, serializeNotifications, serializePostsBatch, clearUserBriefCache } = require('./serialize');
 const { groupNotifications } = require('./notification');
 const { sdkVersionContext } = require('./sdkVersion');
 const { attachDisplayRanks, publicDisplayRanks } = require('./rankDisplay');
@@ -43,6 +43,39 @@ test('本人のバッジは従来どおり全グループで、共有キャッ�
   assert.deepEqual(self.group_badges.map((b) => b.name), ['open-group', 'secret-group', 'invite-group']);
   const guest = await serializePublicProfile(db, user, null, 'http://localhost', null, null);
   assert.deepEqual(guest.group_badges.map((b) => b.name), ['open-group']);
+});
+
+test('投稿一覧の反応フラグは本人の全履歴を走査せず取得する', async (t) => {
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({ name: 'viewer' });
+  const author = await db.createUser({ name: 'author' });
+  const post = await db.createPost({ userId: author.id, content: '本文' });
+  const like = [String(post.id)];
+  const star = [];
+  const likeScan = like.map = t.mock.fn(like.map.bind(like));
+  const starScan = star.map = t.mock.fn(star.map.bind(star));
+  const knownViewer = { ...viewer, like, star };
+  const reactions = t.mock.method(db, 'getViewerPostReactions', async () => [
+    { post_id: post.id, liked_by_me: true, starred_by_me: false, reposted_by_me: false },
+  ]);
+
+  const [inline] = await serializePostsBatch(db, [
+    { ...post, liked_by_me: false, starred_by_me: true, reposted_by_me: true },
+  ], viewer.id, null, knownViewer);
+  assert.equal(reactions.mock.callCount(), 0);
+  assert.deepEqual([inline.liked_by_me, inline.starred_by_me, inline.reposted_by_me], [false, true, true]);
+
+  const [queried] = await serializePostsBatch(db, [post], viewer.id, null, knownViewer);
+  assert.equal(reactions.mock.callCount(), 1);
+  assert.deepEqual([queried.liked_by_me, queried.starred_by_me, queried.reposted_by_me], [true, false, false]);
+  assert.equal(likeScan.mock.callCount(), 0);
+  assert.equal(starScan.mock.callCount(), 0);
+
+  db.getViewerPostReactions = undefined;
+  const [fallback] = await serializePostsBatch(db, [post], viewer.id, null, knownViewer);
+  assert.deepEqual([fallback.liked_by_me, fallback.starred_by_me], [true, false]);
+  assert.equal(likeScan.mock.callCount(), 1);
+  assert.equal(starScan.mock.callCount(), 1);
 });
 
 function withSdkVersion(version, fn) {
