@@ -41,7 +41,6 @@ function validHost(header, hosts) {
 }
 
 function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings = null) {
-  const callbackOrigins = new Set((settings?.redirects || []).map(uri => new URL(uri).origin));
   let logWindow = 0, logCount = 0;
   return (req, res, next) => {
     res.setHeader('Cache-Control', 'private, no-store');
@@ -50,23 +49,23 @@ function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings
     const { origin, authorization, host } = req.headers;
     const canonical = oauth.matchesHost(host, settings);
     const oauthBearer = typeof authorization === 'string' && authorization.startsWith('Bearer ' + OAUTH_ACCESS_PREFIX);
-    const callbackOrigin = canonical && callbackOrigins.has(origin);
+    const publicOAuthOrigin = canonical && oauth.validPublicOrigin(origin);
     if (canonical) {
       res.once('finish', () => {
         const rpc = ['initialize', 'notifications/initialized', 'tools/list', 'ping'].includes(req.body?.method) ? req.body.method : 'other';
-        if (!oauthBearer && !callbackOrigin) return;
+        if (!oauthBearer && !publicOAuthOrigin) return;
         if (res.statusCode < 400 && rpc === 'other') return;
         const minute = Math.floor(Date.now() / 60000);
         if (minute !== logWindow) { logWindow = minute; logCount = 0; }
         if (logCount++ >= 30) return;
-        const originKind = origin === undefined ? 'absent' : callbackOrigin ? 'callback' : origins.has(origin) ? 'trusted' : 'untrusted';
+        const originKind = origin === undefined ? 'absent' : publicOAuthOrigin ? 'public-oauth' : origins.has(origin) ? 'trusted' : 'untrusted';
         console.info('[mcp-connect]', req.method, rpc, res.statusCode, originKind, oauthBearer ? 'oauth' : authorization ? 'other' : 'none');
       });
     }
     if (!canonical && !validHost(host, hosts)) return res.status(403).json({ error: 'Host not allowed' });
     if (origin !== undefined) {
-      // OAuth redirect origins are not trusted for legacy tokens or browser sessions.
-      if (!origins.has(origin) && !(callbackOrigin && (!authorization || oauthBearer))) {
+      // The public host only accepts bearer authorization, never ambient browser sessions.
+      if (!origins.has(origin) && !(publicOAuthOrigin && (!authorization || oauthBearer))) {
         return res.status(403).json({ error: 'Origin not allowed' });
       }
       res.setHeader('Access-Control-Allow-Origin', origin);

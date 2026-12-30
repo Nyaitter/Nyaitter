@@ -7,7 +7,6 @@ const { OAUTH_APP_PREFIX, OAUTH_ACCESS_PREFIX } = require('./oauthContext');
 const { createRateLimiter, getClientIp } = require('../middleware/rateLimit');
 const { claimLastUsedWrite } = require('../utils/lastUsedWriteThrottle');
 
-const DEFAULT_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const ACCESS_SECONDS = 3600;
 const REFRESH_SECONDS = 30 * 86400;
 const REQUEST_SECONDS = 900;
@@ -29,7 +28,7 @@ function protocolUrl(value, allowLoopback = false) {
   } catch { return null; }
 }
 
-// The issuer, callback allowlist and client UI are deployment settings, never Host/forwarding input.
+// The issuer and client UI are deployment settings, never Host/forwarding input.
 function oauthConfig(env = process.env, appConfig = config) {
   if (!env.NYAITTER_MCP_PUBLIC_URL) return null;
   const resource = protocolUrl(env.NYAITTER_MCP_PUBLIC_URL, true);
@@ -38,11 +37,9 @@ function oauthConfig(env = process.env, appConfig = config) {
   const local = resource.protocol === 'http:' && isLoopback(resource.hostname);
   const ui = protocolUrl(env.NYAITTER_MCP_CLIENT_URL || appConfig.client?.publicUrl || appConfig.federation?.publicUrl, local);
   if (!ui || ui.search) throw new Error('MCP OAuth requires a configured Nyaitter client public URL');
-  const redirects = [...new Set((env.NYAITTER_MCP_OAUTH_REDIRECT_URIS || DEFAULT_CALLBACK).split(',').map(x=>x.trim()).filter(Boolean))];
-  if (!redirects.length || redirects.some(x=>{const u=protocolUrl(x,local);return !u||u.href!==x||u.search;})) throw new Error('MCP OAuth redirects must be exact HTTPS URLs');
   return {resource:resource.href,issuer:resource.origin,host:resource.host,path:resource.pathname,
     metadataPath:`/.well-known/oauth-protected-resource${resource.pathname}`,
-    authMetadataPath:'/.well-known/oauth-authorization-server',ui:ui.href,redirects};
+    authMetadataPath:'/.well-known/oauth-authorization-server',ui:ui.href};
 }
 function matchesHost(header, settings) {
   if (!settings || typeof header !== 'string' || !/^(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\])(?::\d{1,5})?$/.test(header)) return false;
@@ -65,9 +62,9 @@ function authorizationMetadata(settings) {
     revocation_endpoint_auth_methods_supported:AUTH_METHODS,scopes_supported:[...scopesSupported(),...CONTINUING]};
 }
 class OAuthError extends Error {
-  constructor(code,status=400,description=code,callback=null){super(description);this.code=code;this.status=status;this.callback=callback;}
+  constructor(code,status=400,description=code){super(description);this.code=code;this.status=status;}
 }
-function fail(code,status=400,description=code,callback=null){throw new OAuthError(code,status,description,callback);}
+function fail(code,status=400,description=code){throw new OAuthError(code,status,description);}
 function str(value,max=2048){return typeof value==='string'&&value.length>0&&value.length<=max?value:null;}
 function equalHash(a,b){return typeof a==='string'&&typeof b==='string'&&a.length===b.length&&crypto.timingSafeEqual(Buffer.from(a),Buffer.from(b));}
 function parseScopes(value,{defaultProfile=true}={}){
@@ -80,10 +77,32 @@ function parseScopes(value,{defaultProfile=true}={}){
 function assertStore(db){if(!db||typeof db.getMcpOAuthClient!=='function'||typeof db.validateMcpOAuthAccessToken!=='function')fail('temporarily_unavailable',503);}
 const appId = clientId => OAUTH_APP_PREFIX + clientId;
 const appHash = clientId => hash(`mcp-oauth:${clientId}`);
-function safeName(name,redirect){
+function safeName(name){
   const base=str(name,80);
   if(base&&/[\u0000-\u001f\u007f-\u009f\p{Cf}]/u.test(base))fail('invalid_client_metadata');
-  return `${base||'MCP application'} (${new URL(redirect).hostname})`.slice(0,100);
+  return base||'MCP application';
+}
+const reservedResponseParameters = new Set(['code','state','iss','error','error_description','error_uri']);
+function validRedirectUri(value) {
+  if (!str(value) || !/^https?:\/\//i.test(value) || /[\s\\#\x00-\x1f\x7f]/.test(value)) return false;
+  if (/%(?![a-f0-9]{2})/i.test(value)) return false;
+  const u=protocolUrl(value,true);
+  if (!u || (u.protocol==='http:' && !/^http:\/\/(?:127\.0\.0\.1|\[::1\]|localhost)(?::[0-9]+)?(?:[/?]|$)/i.test(value))) return false;
+  return [...u.searchParams.keys()].every(k=>!reservedResponseParameters.has(k));
+}
+function validPublicOrigin(origin) {
+  if (typeof origin !== 'string') return false;
+  const u=protocolUrl(origin,true);
+  return Boolean(u && u.origin===origin && u.pathname==='/' && !u.search);
+}
+function allowPublicCors(req,res) {
+  const origin=req.headers.origin;
+  if (origin===undefined) return true;
+  if (!validPublicOrigin(origin)) return false;
+  res.vary('Origin');
+  res.set('Access-Control-Allow-Origin',origin);
+  res.set('Access-Control-Expose-Headers','WWW-Authenticate');
+  return true;
 }
 function callbackUri(settings,redirect,state,fields){
   const u=new URL(redirect);for(const [k,v] of Object.entries({...fields,iss:settings.issuer,state}))if(v!=null)u.searchParams.set(k,v);
@@ -104,13 +123,12 @@ async function authenticateClient(db,body,authorization){
 }
 async function registerClient(db,settings,body){
   assertStore(db);
-  if(!Array.isArray(body.redirect_uris)||!body.redirect_uris.length||body.redirect_uris.length>10||body.redirect_uris.some(uri=>!settings.redirects.includes(uri)))fail('invalid_redirect_uri');
-  if(new Set(body.redirect_uris.map(uri=>new URL(uri).origin)).size!==1)fail('invalid_redirect_uri');
+  if(!Array.isArray(body.redirect_uris)||!body.redirect_uris.length||body.redirect_uris.length>10||body.redirect_uris.some(uri=>!validRedirectUri(uri)))fail('invalid_redirect_uri');
   if(body.grant_types!==undefined && (!Array.isArray(body.grant_types)||!body.grant_types.includes('authorization_code')||body.grant_types.some(x=>!authorizationMetadata(settings).grant_types_supported.includes(x))))fail('invalid_client_metadata');
   if(body.response_types!==undefined&&(!Array.isArray(body.response_types)||body.response_types.length!==1||body.response_types[0]!=='code'))fail('invalid_client_metadata');
   const authMethod=body.token_endpoint_auth_method??'client_secret_basic';
   if(!AUTH_METHODS.includes(authMethod))fail('invalid_client_metadata');
-  const name=safeName(body.client_name,body.redirect_uris[0]);
+  const name=safeName(body.client_name);
   if(body.scope!==undefined)parseScopes(body.scope);
   const clientId=opaque('mcp_client_'),secret=authMethod==='none'?null:opaque('mcp_secret_');
   const redirects=[...new Set(body.redirect_uris)];
@@ -121,9 +139,8 @@ async function registerClient(db,settings,body){
 }
 async function initiate(db,settings,query){
   const client=await getClient(db,query.client_id),redirect=str(query.redirect_uri),state=str(query.state,512);
-  if(!redirect||!client.redirect_uris.includes(redirect)||!settings.redirects.includes(redirect))fail('invalid_request');
-  const callback={redirect,state};
-  const invalid=code=>fail(code,400,code,callback);
+  if(!redirect||!client.redirect_uris.includes(redirect)||!validRedirectUri(redirect))fail('invalid_request');
+  const invalid=code=>fail(code);
   if(!state||query.response_type!=='code'||query.resource!==settings.resource)invalid('invalid_request');
   if(query.code_challenge_method!=='S256'||typeof query.code_challenge!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(query.code_challenge)||Buffer.from(query.code_challenge,'base64url').toString('base64url')!==query.code_challenge)invalid('invalid_request');
   let scopes;try{scopes=parseScopes(query.scope);}catch(e){invalid(e.code||'invalid_scope');}
@@ -135,7 +152,7 @@ async function initiate(db,settings,query){
 function isOAuthRequestId(id){return typeof id==='string'&&id.startsWith(REQUEST_PREFIX);}
 async function getRequest(db,settings,id,userId){
   assertStore(db);const req=await db.getMcpOAuthRequest(id);
-  if(!req||req.resource!==settings.resource||!settings.redirects.includes(req.redirect_uri))fail('request_not_found',404);
+  if(!req||req.resource!==settings.resource||!validRedirectUri(req.redirect_uri))fail('request_not_found',404);
   const idForApp=appId(req.client_id),tokenHash=appHash(req.client_id);
   const current=userId?await db.getAuthorizedAppByUserAndAppToken(userId,idForApp,tokenHash):null;
   const scopes=[...req.requested_scopes];
@@ -143,7 +160,7 @@ async function getRequest(db,settings,id,userId){
   if(!scopes.some(s=>CONTINUING.includes(s)))scopes.push('continuous_access');
   const definitions=new NyaitterAuthManager().normalizeRequestedScopes(scopes);
   const previous=current?.scopes||[];
-  return {request_id:req.request_id,app_id:idForApp,application_id:tokenHash,name:req.client_name,icon_url:null,publisher:new URL(req.redirect_uri).origin,
+  return {request_id:req.request_id,app_id:idForApp,application_id:tokenHash,name:req.client_name.endsWith(` (${new URL(req.redirect_uri).hostname})`)?req.client_name:`${safeName(req.client_name.slice(0,80))} (${new URL(req.redirect_uri).hostname})`.slice(0,100),icon_url:null,publisher:new URL(req.redirect_uri).origin,
     redirect_uri:req.redirect_uri,scopes:definitions,already_authorized:Boolean(current),existing_scopes:previous,
     has_scope_changes:Boolean(current)&&definitions.some(s=>!previous.includes(s.scope)),new_scopes:definitions.filter(s=>!previous.includes(s.scope)),
     can_pass_through:false,expires_at:new Date(req.expires_at).toISOString()};
@@ -171,7 +188,7 @@ async function exchange(db,settings,body,authorization){
   let secret,challenge,redirectUri,requestedScopes=null;
   if(kind==='code'){
     secret=str(body.code,256);redirectUri=str(body.redirect_uri);const verifier=body.code_verifier;
-    if(!secret||!secret.startsWith('mcp_code_')||!redirectUri||!client.redirect_uris.includes(redirectUri)||!settings.redirects.includes(redirectUri)||typeof verifier!=='string'||!verifierPattern.test(verifier))fail('invalid_grant');
+    if(!secret||!secret.startsWith('mcp_code_')||!redirectUri||!client.redirect_uris.includes(redirectUri)||!validRedirectUri(redirectUri)||typeof verifier!=='string'||!verifierPattern.test(verifier))fail('invalid_grant');
     challenge=crypto.createHash('sha256').update(verifier).digest('base64url');
     if(body.scope!==undefined)fail('invalid_request');
   }else{
@@ -200,18 +217,24 @@ function registerRoutes(app,settings){
   const guard=(req,res,next)=>{
     if(!matchesHost(req.headers.host,settings))return res.status(404).end();
     res.set('Cache-Control','no-store');res.set('Pragma','no-cache');
+    if(!allowPublicCors(req,res))return res.status(403).json({error:'invalid_request'});
+    if(req.method==='OPTIONS'){
+      res.set('Access-Control-Allow-Methods','GET, POST, OPTIONS');
+      res.set('Access-Control-Allow-Headers','Authorization, Content-Type, Accept');
+      return res.status(204).end();
+    }
     if(req.method==='POST'&&(req.headers.cookie||req.url.includes('?')))return res.status(400).json({error:'invalid_request'});
     next();
   };
   const limiter=createRateLimiter({windowMs:60000,max:30,keyGenerator:req=>`ip:${getClientIp(req)}`});
-  const handle=(fn,{redirect=false}={})=>async(req,res)=>{
+  const handle=fn=>async(req,res)=>{
     try{await fn(req,res,req.app.locals.dbAdapter);}catch(e){
       if(!(e instanceof OAuthError)){console.error('[mcp-oauth] request failed');return res.status(500).json({error:'server_error'});}
-      if(redirect&&e.callback)return res.redirect(302,callbackUri(settings,e.callback.redirect,e.callback.state,{error:e.code}));
       if(e.status===401)res.set('WWW-Authenticate','Basic realm="MCP OAuth"');
       return res.status(e.status).json({error:e.code});
     }
   };
+  app.options(['/oauth/register','/oauth/token','/oauth/revoke','/oauth/authorize','/.well-known/oauth-protected-resource',settings.metadataPath,settings.authMetadataPath],guard);
   app.get('/.well-known/oauth-protected-resource',guard,(req,res)=>res.json(protectedMetadata(settings)));
   app.get(settings.metadataPath,guard,(req,res)=>res.json(protectedMetadata(settings)));
   app.get(settings.authMetadataPath,guard,(req,res)=>res.json(authorizationMetadata(settings)));
@@ -222,8 +245,8 @@ function registerRoutes(app,settings){
   const json = safeParser(require('express').json({limit:'16kb'}));
   const form = safeParser(require('express').urlencoded({extended:false,limit:'16kb',parameterLimit:32}));
   app.post('/oauth/register',guard,limiter,json,handle(async(req,res,db)=>{if(!req.is('application/json'))fail('invalid_request');res.status(201).json(await registerClient(db,settings,req.body||{}));}));
-  app.get('/oauth/authorize',guard,limiter,handle(async(req,res,db)=>res.redirect(302,await initiate(db,settings,req.query)),{redirect:true}));
+  app.get('/oauth/authorize',guard,limiter,handle(async(req,res,db)=>res.redirect(302,await initiate(db,settings,req.query))));
   app.post('/oauth/token',guard,limiter,form,handle(async(req,res,db)=>{if(!req.is('application/x-www-form-urlencoded'))fail('invalid_request');res.json(await exchange(db,settings,req.body||{},req.headers.authorization));}));
   app.post('/oauth/revoke',guard,limiter,form,handle(async(req,res,db)=>{if(!req.is('application/x-www-form-urlencoded'))fail('invalid_request');await revoke(db,settings,req.body||{},req.headers.authorization);res.status(200).end();}));
 }
-module.exports={OAuthError,oauthConfig,matchesHost,scopesSupported,challengeHeader,protectedMetadata,authorizationMetadata,isOAuthRequestId,getRequest,approve,deny,validateAccessToken,registerRoutes,registerClient,initiate,exchange,revoke};
+module.exports={OAuthError,oauthConfig,matchesHost,validPublicOrigin,validRedirectUri,scopesSupported,challengeHeader,protectedMetadata,authorizationMetadata,isOAuthRequestId,getRequest,approve,deny,validateAccessToken,registerRoutes,registerClient,initiate,exchange,revoke};

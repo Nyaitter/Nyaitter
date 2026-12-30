@@ -18,7 +18,7 @@ const {createGate,createEndpoint,bindingRoutes,oauth}=require('./index');
 const {operations}=require('./catalog');
 const {oauthInternal}=require('./oauthContext');
 
-const callback='https://chatgpt.com/connector_platform_oauth_redirect';
+const callback='https://client-one.example.test/callback';
 const verifier=()=>crypto.randomBytes(48).toString('base64url');
 const challenge=v=>crypto.createHash('sha256').update(v).digest('base64url');
 const endpoint=process.env.MCP_OAUTH_TEST_DATABASE_URL;
@@ -36,7 +36,11 @@ test('OAuth metadata pins a canonical resource and rejects unsafe configured ori
   assert.equal(oauth.matchesHost('evil.test',settings),false);
   assert.equal(oauth.matchesHost('mcp.example.test@evil.test',settings),false);
   assert.throws(()=>oauth.oauthConfig({...env,NYAITTER_MCP_PUBLIC_URL:'http://mcp.example.test/mcp'},{server:{apiEndpoint:'/server'},client:{}}));
-  assert.throws(()=>oauth.oauthConfig({...env,NYAITTER_MCP_OAUTH_REDIRECT_URIS:'https://evil.test/callback?query=x'},{server:{apiEndpoint:'/server'},client:{}}));
+  for(const valid of ['https://any-provider.example.test/callback','https://another.example.test/r/123?app=one','http://127.0.0.1:5001/callback']) assert.equal(oauth.validRedirectUri(valid),true,valid);
+  for(const bad of ['http://external.example.test/callback','javascript:alert(1)','https://example.test/callback#','https://user@example.test/callback','https://example.test/callback?code=old','https://example.test/callback?%73tate=old','https://example.test\\evil','https://example.test/%xx','http://2130706433/callback','/callback']) assert.equal(oauth.validRedirectUri(bad),false,bad);
+  assert.equal(oauth.validPublicOrigin('https://independent.example.test'),true);
+  for(const bad of ['null','https://example.test/path','http://external.example.test','https://user@example.test'])assert.equal(oauth.validPublicOrigin(bad),false);
+
 });
 
 test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped MCP and revocation', {skip:!endpoint}, async t=>{
@@ -51,9 +55,9 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   app.locals.realtime={inboxWakeups:new InboxWakeups()};
   const http=app.listen(0,'127.0.0.1');await once(http,'listening');t.after(()=>{http.closeAllConnections();http.close();});
   const origin=`http://127.0.0.1:${http.address().port}`,url=`${origin}/mcp`;
-  const envKeys=['NYAITTER_MCP_ENABLED','NYAITTER_MCP_PUBLIC_URL','NYAITTER_MCP_CLIENT_URL','NYAITTER_MCP_OAUTH_REDIRECT_URIS'];
+  const envKeys=['NYAITTER_MCP_ENABLED','NYAITTER_MCP_PUBLIC_URL','NYAITTER_MCP_CLIENT_URL'];
   const saved=Object.fromEntries(envKeys.map(k=>[k,process.env[k]]));t.after(()=>{for(const k of envKeys){if(saved[k]===undefined)delete process.env[k];else process.env[k]=saved[k];}});
-  Object.assign(process.env,{NYAITTER_MCP_ENABLED:'true',NYAITTER_MCP_PUBLIC_URL:url,NYAITTER_MCP_CLIENT_URL:`${origin}/`,NYAITTER_MCP_OAUTH_REDIRECT_URIS:callback});
+  Object.assign(process.env,{NYAITTER_MCP_ENABLED:'true',NYAITTER_MCP_PUBLIC_URL:url,NYAITTER_MCP_CLIENT_URL:`${origin}/`});
   const settings=oauth.oauthConfig();
   oauth.registerRoutes(app,settings);
   const prefix='/api',apiPath=suffix=>prefix+suffix;
@@ -93,25 +97,52 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   assert.equal(preflight.status,204);
   assert.match(preflight.headers.get('access-control-allow-methods'),/GET/);
   assert.equal(preflight.headers.get('access-control-allow-credentials'),null);
-  const rejected=await fetch(url,{method:'POST',headers:{Origin:'https://evil.test','Content-Type':'application/json'},body:'{}'});
+    const publicProbe=await fetch(url,{method:'POST',headers:{Origin:'https://independent.example.test','Content-Type':'application/json'},body:'{}'});
+  assert.equal(publicProbe.status,401);
+  assert.equal(publicProbe.headers.get('access-control-allow-origin'),'https://independent.example.test');
+  const rejected=await fetch(url,{method:'POST',headers:{Origin:'null','Content-Type':'application/json'},body:'{}'});
   assert.equal(rejected.status,403);
 
   assert.equal((await fetch(origin+'/.well-known/oauth-protected-resource/mcp')).status,200);
   assert.deepEqual((await (await fetch(origin+'/.well-known/oauth-authorization-server')).json()).code_challenge_methods_supported,['S256']);
-  assert.equal((await json('/oauth/register','POST',{redirect_uris:['https://evil.test/redirect'],token_endpoint_auth_method:'none'})).status,400);
+  assert.equal((await json('/oauth/register','POST',{redirect_uris:['http://evil.test/redirect'],token_endpoint_auth_method:'none'})).status,400);
+  assert.equal((await json('/oauth/register','POST',{redirect_uris:['https://evil.test/redirect?code=collision'],token_endpoint_auth_method:'none'})).status,400);
+  const independentCallback='https://independent.example.test/r/app?flow=integration';
+  const independent=await json('/oauth/register','POST',{redirect_uris:[independentCallback,'https://other.example.test/return'],client_name:'Independent fixture',token_endpoint_auth_method:'none'});
+  assert.equal(independent.status,201);
+  const independentClient=(await independent.json()).client_id;
+  const independentVerifier=verifier(),independentState='independent-state';
+  const authParams={client_id:independentClient,response_type:'code',redirect_uri:independentCallback,resource:url,scope:'profile:read',state:independentState,code_challenge:challenge(independentVerifier),code_challenge_method:'S256'};
+  const independentConsent=await fetch(origin+'/oauth/authorize?'+new URLSearchParams(authParams),{redirect:'manual'});
+  assert.equal(independentConsent.status,302);
+  const independentRequest=new URLSearchParams(new URL(independentConsent.headers.get('location')).hash.split('?')[1]).get('request_id');
+  const independentApproval=await json(`${prefix}/nyaitter-auth/approve`,'POST',{request_id:independentRequest,granted_scopes:['profile:read']},session.token);
+  assert.equal(independentApproval.status,200);
+  const independentReturn=new URL((await independentApproval.json()).redirect_uri);
+  assert.equal(independentReturn.origin,'https://independent.example.test');
+  assert.equal(independentReturn.searchParams.get('flow'),'integration');
+  assert.equal(independentReturn.searchParams.get('state'),independentState);
+  const independentToken=await form('/oauth/token',{grant_type:'authorization_code',client_id:independentClient,redirect_uri:independentCallback,resource:url,code_verifier:independentVerifier,code:independentReturn.searchParams.get('code')});
+  assert.equal(independentToken.status,200);
+  const independentGrant=await independentToken.json();
+  const independentTransport=await fetch(origin+'/',{method:'POST',headers:{Origin:'https://independent-app.example.test',Authorization:'Bearer '+independentGrant.access_token,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:47,method:'tools/list',params:{}})});
+  assert.equal(independentTransport.status,200);
+  const noConsentError=await fetch(origin+'/oauth/authorize?'+new URLSearchParams({...authParams,code_challenge_method:'plain'}),{redirect:'manual'});
+  assert.equal(noConsentError.status,400);assert.equal(noConsentError.headers.get('location'),null);
+
   const reg=await json('/oauth/register','POST',{redirect_uris:[callback],client_name:'MCP fixture',token_endpoint_auth_method:'none',grant_types:['authorization_code','refresh_token'],response_types:['code']});
   assert.equal(reg.status,201);const client=(await reg.json()).client_id;assert.ok(client);
   const another=(await (await json('/oauth/register','POST',{redirect_uris:[callback],token_endpoint_auth_method:'none'})).json()).client_id;
   const v=verifier(),state='unique-state',scope='profile:read posts:read notifications:read imposters:manage';
   const makeAuth=(changes={})=>origin+'/oauth/authorize?'+new URLSearchParams({client_id:client,response_type:'code',redirect_uri:callback,resource:url,scope,state,code_challenge:challenge(v),code_challenge_method:'S256',...changes});
   for(const bad of [{redirect_uri:'https://evil.test/'},{resource:'https://evil.test/mcp'},{code_challenge_method:'plain'},{state:''},{scope:'login-methods:request'}]){
-    const r=await fetch(makeAuth(bad),{redirect:'manual'});assert.ok([400,302].includes(r.status));
-    if(r.status===302){const redir=new URL(r.headers.get('Location'));assert.equal(redir.origin,'https://chatgpt.com');assert.ok(redir.searchParams.get('error'));assert.equal(redir.searchParams.get('iss'),origin);}
+    const r=await fetch(makeAuth(bad),{redirect:'manual'});assert.equal(r.status,400);
+    assert.equal(r.headers.get('location'),null);
   }
   const auth=await fetch(makeAuth(),{redirect:'manual'});assert.equal(auth.status,302);const location=new URL(auth.headers.get('Location'));assert.equal(location.origin,origin);
   const id=new URLSearchParams(location.hash.split('?')[1]).get('request_id');assert.ok(id.startsWith('mcp_req_'));
   const request=await (await json(`${prefix}/nyaitter-auth/requests/${id}`,'GET',undefined,session.token)).json();assert.equal(request.request.can_pass_through,false);
-  assert.ok(request.request.scopes.some(s=>s.scope==='continuous_access'));assert.equal(request.request.publisher,'https://chatgpt.com');
+  assert.ok(request.request.scopes.some(s=>s.scope==='continuous_access'));assert.equal(request.request.publisher,new URL(callback).origin);
   assert.equal((await json(`${prefix}/nyaitter-auth/approve`,'POST',{request_id:id,granted_scopes:['profile:read']})).status,401);
   assert.equal((await json(`${prefix}/nyaitter-auth/approve`,'POST',{request_id:id,granted_scopes:['profile:read']},bot.token)).status,403);
   assert.equal((await json(`${prefix}/nyaitter-auth/auto-pass`,'POST',{request_id:id},session.token)).status,400);
@@ -120,7 +151,7 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   const approvals=await Promise.all([1,2].map(()=>json(`${prefix}/nyaitter-auth/approve`,'POST',{request_id:id,granted_scopes:selected},session.token)));
   assert.equal(approvals.filter(r=>r.status===200).length,1);
   const approved=await approvals.find(r=>r.status===200).json();const redirect=new URL(approved.redirect_uri);
-  assert.equal(redirect.origin,'https://chatgpt.com');assert.equal(redirect.searchParams.get('state'),state);assert.equal(redirect.searchParams.get('iss'),origin);assert.equal(redirect.searchParams.has('token'),false);
+  assert.equal(redirect.origin,new URL(callback).origin);assert.equal(redirect.searchParams.get('state'),state);assert.equal(redirect.searchParams.get('iss'),origin);assert.equal(redirect.searchParams.has('token'),false);
   const code=redirect.searchParams.get('code');assert.ok(code.startsWith('mcp_code_'));
   const codeFields={grant_type:'authorization_code',client_id:client,code,redirect_uri:callback,resource:url,code_verifier:v};
   for(const invalid of [{code_verifier:verifier()},{redirect_uri:'https://evil.test/'},{client_id:another},{resource:'https://evil.test/mcp'}])assert.equal((await form('/oauth/token',{...codeFields,...invalid})).status,400);
