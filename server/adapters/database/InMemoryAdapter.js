@@ -7282,7 +7282,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
-		async getRecommendedPostIds({ viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+		async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const decodedCursor = cursorCreatedAt && cursorId
 				? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -7307,6 +7307,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const post = this.posts.get(id);
 				if (
 					!post
+					|| recommendationHead?.presentIds.has(Number(id))
 					|| post.replyTo != null
 					|| (normalizedViewerId != null && Number(post.userId ?? post.user_id) === normalizedViewerId)
 					|| (normalizedBeforeId != null && Number(id) >= normalizedBeforeId)
@@ -7436,7 +7437,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
 			// 直近閲覧を候補分だけ引く。失敗してもおすすめ自体は止めない。
 			let viewedPostIds = new Set();
-			if (normalizedViewerId != null && candidates.length > 0) {
+			if (!recommendationHead && normalizedViewerId != null && candidates.length > 0) {
 				try {
 					viewedPostIds = await this.getViewedPostIds(
 						normalizedViewerId,
@@ -7448,6 +7449,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 			const scored = scoreRecommendedPosts(candidates, {
+				recommendationHead,
 				viewerId: normalizedViewerId,
 				keywordProfile: keywordAffinities,
 				genreProfile: genreAffinities,

@@ -52,6 +52,7 @@ const {
 	processEditPostAction,
 } = require('../services/PostActionProcessor');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
+const { readRecommendationHead } = require('../utils/recommendationHead');
 const { assertTimelineTab } = require('../utils/timelineTabs');
 const { APP_RESOURCE_SCOPES } = require('../middleware/appScopeGuard');
 const { listTimelineStages } = require('../services/TimelineStages');
@@ -370,6 +371,7 @@ async function getDiscoverableModePage(
 		ngWords = null,
 		order = 'latest',
 		searchFilters: providedSearchFilters = undefined,
+		recommendationHead = null,
 	},
 ) {
 	if (mode === 'timeline') {
@@ -379,6 +381,7 @@ async function getDiscoverableModePage(
 	const searchFilters = providedSearchFilters !== undefined
 		? providedSearchFilters
 		: (mode === 'search' ? await resolvePostSearchQuery(db, query) : null);
+	const sentCandidateIds = recommendationHead ? new Set() : null;
 	const page = getDiscoverablePostPage({
 		db,
 		viewerId,
@@ -389,6 +392,8 @@ async function getDiscoverableModePage(
 		cursor,
 		ngWords,
 		order,
+		// 更新は直近の候補を２窓まで。追加分がないときも履歴全体を掘らない。
+		...(recommendationHead ? { maxChunks: 2, keyset: true } : {}),
 		// おすすめは候補窓の広さ自体が採点に効くため従来の取得量を保つ。
 		candidateSlack: mode === 'recommended' ? null : Math.ceil((Number(limit) || 30) / 4),
 		fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset, beforeId: candidateBeforeId, cursor: candidateCursor, cursorCreatedAt, cursorId }) => {
@@ -406,7 +411,8 @@ async function getDiscoverableModePage(
 				});
 			}
 			if (mode === 'recommended') {
-				return db.getRecommendedPostIds({
+				const result = await db.getRecommendedPostIds({
+					recommendationHead,
 					viewerId,
 					limit: candidateLimit,
 					offset: candidateOffset,
@@ -415,6 +421,12 @@ async function getDiscoverableModePage(
 					cursorCreatedAt,
 					cursorId,
 				});
+				// 補完チャネルの古い投稿が次の主窓に入る場合も一度だけ返す。
+				if (sentCandidateIds) {
+					result.ids = result.ids.filter(id => !sentCandidateIds.has(id));
+					for (const id of result.ids) sentCandidateIds.add(id);
+				}
+				return result;
 			}
 			if (mode === 'search') {
 				return db.searchPostIds(query, candidateLimit, candidateOffset, candidateBeforeId, viewerId, { cursor: candidateCursor, cursorCreatedAt, cursorId, searchFilters });
@@ -423,7 +435,7 @@ async function getDiscoverableModePage(
 		},
 	});
 	return usesAiRecommendations(mode, tab)
-		? getRecommendationService(db).rerank(await page, viewerId)
+		? getRecommendationService(db).rerank(await page, viewerId, recommendationHead)
 		: page;
 }
 
@@ -1302,51 +1314,65 @@ router.get({
 	path: '/page',
 	summary: '投稿一覧のページネーション取得',
 	auth: 'optional',
-}, optionalAuth, authorizePostContext, async (req, res) => {
+}, optionalAuth, authorizePostContext, (req, res) => servePostPage(req, res));
+
+router.post({
+	path: '/recommended/head',
+	summary: 'おすすめの先頭に追加する投稿を取得',
+	auth: 'optional',
+}, requireSignedInForBrowsing, optionalAuth, authorizePostContext, (req, res) => {
+	res.set('Cache-Control', 'private, no-store');
+	const head = readRecommendationHead(req.body);
+	if (!head) return res.status(400).json({ error: 'Invalid recommendation head' });
+	return servePostPage(req, res, head);
+});
+
+async function servePostPage(req, res, recommendationHead = null) {
+	const query = recommendationHead ? { mode: 'recommended', limit: recommendationHead.limit } : req.query;
 	const db = getDbAdapter(req);
-	const mode = String(req.query.mode || 'timeline');
+	const mode = String(query.mode || 'timeline');
 	if (mode === 'search') {
 		let passed = false;
 		await searchLimiter(req, res, () => { passed = true; });
 		if (!passed) return;
 	}
 	const tab = mode === 'timeline'
-		? readTimelineTab(req.query.tab, res)
-		: String(req.query.tab || 'foryou');
+		? readTimelineTab(query.tab, res)
+		: String(query.tab || 'foryou');
 	if (mode === 'timeline' && tab == null) return;
 	const isDiscoverableMode = [
 		'timeline',
 		'recommended',
 		'search',
 	].includes(mode);
-	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
-	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
-	const rawSinceId = safeParsePostId(req.query.since_id || req.query.sinceId || req.query.after);
-	const offset = (beforeId == null && rawSinceId == null && !rawCursor) ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
+	const limit = Math.min(Math.max(parseInt(query.limit, 10) || 30, 1), 100);
+	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(query);
+	const rawSinceId = safeParsePostId(query.since_id || query.sinceId || query.after);
+	const offset = (beforeId == null && rawSinceId == null && !rawCursor) ? Math.max(parseInt(query.offset, 10) || 0, 0) : 0;
 	const currentUserId = req.user ? req.user.id : null;
 	const knownViewer = req.user?.visibilityUser || null;
 	const ngWords = getViewerNgWords(req);
 
 	const ngWordsKey = ngWordsCacheKey(ngWords);
-	const userIdParam = req.query.user_id || req.query.userId || '';
-	const subTypeParam = req.query.sub_type || req.query.subType || '';
-	const pinIdParam = req.query.pin_id || req.query.pinId || '';
-	const idsParam = req.query.ids || '';
-	const order = ['latest', 'oldest', 'recommended'].includes(req.query.order) ? req.query.order : 'latest';
-	const liked = req.query.liked === '1';
-	const bookmarked = req.query.bookmarked === '1';
-	const searchCursor = req.query.cursor ?? req.query.before_id;
-	const scopedSearch = mode === 'search' && (liked || bookmarked || req.query.order != null
+	const userIdParam = query.user_id || query.userId || '';
+	const subTypeParam = query.sub_type || query.subType || '';
+	const pinIdParam = query.pin_id || query.pinId || '';
+	const idsParam = query.ids || '';
+	const order = ['latest', 'oldest', 'recommended'].includes(query.order) ? query.order : 'latest';
+	const liked = query.liked === '1';
+	const bookmarked = query.bookmarked === '1';
+	const searchCursor = query.cursor ?? query.before_id;
+	const scopedSearch = mode === 'search' && (liked || bookmarked || query.order != null
 		|| (typeof searchCursor === 'string' && searchCursor.startsWith(SEARCH_PAGE_PREFIX)));
 	if (scopedSearch) {
 		res.set('Cache-Control', 'private, no-store');
 		if (!Number.isSafeInteger(offset)) return res.status(400).json({ error: 'Invalid search offset' });
 		if ((liked || bookmarked) && !currentUserId) return res.status(401).json({ error: 'Login required' });
-		if (req.query.order != null && req.query.order !== order) return res.status(400).json({ error: 'Invalid search order' });
+		if (query.order != null && query.order !== order) return res.status(400).json({ error: 'Invalid search order' });
 	}
 	// 検索語などに区切り文字が含まれても境界がずれないよう、キー全体を構造化する。
 	const cacheKey = JSON.stringify([
-		mode, tab, order, String(req.query.q || ''), String(userIdParam), String(subTypeParam),
+		mode, tab, order, String(query.q || ''), String(userIdParam), String(subTypeParam),
 		String(pinIdParam), String(idsParam), currentUserId || 0, ngWordsKey, limit, offset,
 		beforeId || 0, rawSinceId || 0, rawCursor || '', isLightPayload() ? 'light' : 'full',
 	]);
@@ -1355,7 +1381,7 @@ router.get({
 		mode,
 		tab,
 		order,
-		query: String(req.query.q || ''),
+		query: String(query.q || ''),
 		profileUserId: userIdParam,
 		subType: subTypeParam,
 		viewerId: currentUserId,
@@ -1364,7 +1390,7 @@ router.get({
 	// shadow だけ有効なときは並べ替えを返さず、応答は通常の一覧と同じ。
 	const aiReordersResponse = aiRecommendations && config.aiRecommendations.enabled;
 	const includePostContext = wantsPostContext(req, 'include_notes') || wantsPostContext(req, 'include_stages');
-	const skipCache = scopedSearch || aiReordersResponse || includePostContext;
+	const skipCache = Boolean(recommendationHead) || scopedSearch || aiReordersResponse || includePostContext;
 	if (aiReordersResponse) res.set('Cache-Control', 'private, no-store');
 	const cachedPayload = !skipCache && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
@@ -1378,15 +1404,16 @@ router.get({
 		if (!result) {
 			if (scopedSearch) {
 				result = await orderedPostSearch(db, {
-					viewerId: currentUserId, knownViewer, ngWords, query: String(req.query.q || '').trim(),
+					viewerId: currentUserId, knownViewer, ngWords, query: String(query.q || '').trim(),
 					order, liked, bookmarked, limit, offset, beforeId, sinceId: rawSinceId,
 					cursor: searchCursor && !/^\d+$/.test(searchCursor) ? searchCursor : null,
 				});
 			} else if (isDiscoverableMode) {
 				result = await getDiscoverableModePage(db, {
+					recommendationHead,
 					mode,
 					tab,
-					query: String(req.query.q || ''),
+					query: String(query.q || ''),
 					viewerId: currentUserId,
 					knownViewer,
 					limit,
@@ -1397,13 +1424,13 @@ router.get({
 					order,
 				});
 			} else if (mode === 'profile') {
-				const userId = safeParsePostId(req.query.user_id);
+				const userId = safeParsePostId(query.user_id);
 				if (!userId) return res.status(400).json({ error: 'user_id is required' });
-				const subType = ['all', 'posts_only', 'replies_only'].includes(req.query.sub_type)
-					? req.query.sub_type
+				const subType = ['all', 'posts_only', 'replies_only'].includes(query.sub_type)
+					? query.sub_type
 					: 'all';
 				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor, viewerId: currentUserId });
-				const pinId = safeParsePostId(req.query.pin_id);
+				const pinId = safeParsePostId(query.pin_id);
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
 				if (Array.isArray(result.ids) && result.ids.length > 0 && typeof db.getPostsByIds === 'function') {
@@ -1423,7 +1450,7 @@ router.get({
 					}
 				}
 			} else if (mode === 'ids') {
-				const ids = String(req.query.ids || '')
+				const ids = String(query.ids || '')
 					.split(',')
 					.map(safeParsePostId)
 					.filter(Boolean)
@@ -1518,7 +1545,7 @@ router.get({
 
 		const cachePayload = !skipCache && !posts.some(hasPrivatePostInTree);
 		if (!cachePayload) res.set('Cache-Control', 'private, no-store');
-		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || req.query.stream === '1';
+		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || query.stream === '1';
 		if (isNdjson) {
 			if (cachePayload) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
@@ -1544,7 +1571,7 @@ router.get({
 		if (scopedSearch && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		res.status(err.statusCode === 400 ? 400 : 500).json({ error: err.statusCode === 400 ? err.message : '投稿ページの取得に失敗しました' });
 	}
-});
+}
 
 router.get({
 	path: '/ids',

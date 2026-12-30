@@ -8,7 +8,7 @@ function similarity(a, b) {
   return sum;
 }
 
-function rank(posts, features, profile, trust, now, observations = []) {
+function rank(posts, features, profile, trust, now, observations = [], recommendationHead = null) {
   const weights = new Map();
   const add = (key, weight) => weights.set(key, (weights.get(key) || 0) + weight);
   const decay = (at, hours) => 2 ** (-Math.max(0, now - (Date.parse(at) || now)) / (hours * 3600000));
@@ -53,10 +53,12 @@ function rank(posts, features, profile, trust, now, observations = []) {
       Math.min(1, Math.max(0, -(authorTrust?.trust?.score || 0) / 50)),
       Math.min(1, Math.max(0, (authorTrust?.risk?.score || 0) / 50)),
     ) * 0.15;
-    const score = signals.reduce((sum, signal) => sum + signal.score, 0) +
+    const baseScore = signals.reduce((sum, signal) => sum + signal.score, 0) +
       0.12 / (1 + index / 8) + 0.10 * (feature?.quality ?? 0.5) - demotion - Math.max(0, -affinity) * 0.2 -
       (feature?.sensitive ? 0.04 : 0) - (reacted.has(id) ? 0.06 : 0) -
       Math.min(0.12, 0.04 * (profile.dislikedAuthorCounts?.get(author) || 0));
+    const viewFactor = recommendationHead?.seenFactors.get(id) ?? 1;
+    const score = baseScore - Math.abs(baseScore) * (1 - viewFactor);
     const reasons = signals.filter(signal => signal.score > 0).sort((a, b) => b.score - a.score).slice(0, 2)
       .map(({ code, topic_id }) => topic_id ? { code, topic_id } : { code });
     return { post, author, vector, topic: feature?.topic, score, reasons, overlap: 0 };

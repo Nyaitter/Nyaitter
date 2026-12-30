@@ -139,7 +139,7 @@ function requiredScopesFor(resourcePath, method, rawRequestPath) {
   }
   // 読み取り専用の POST は読み取りスコープで判定する。
   if (method === 'POST') {
-    if (resourcePath === 'posts' && (requestPath === '/ids' || requestPath === '/hydrate')) {
+    if (resourcePath === 'posts' && (requestPath === '/ids' || requestPath === '/hydrate' || requestPath === '/recommended/head')) {
       return policy.read;
     }
     if (resourcePath === 'notes' && requestPath === '/bulk') return policy.read;

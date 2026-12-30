@@ -275,6 +275,7 @@ function scoreRecommendedPosts(candidatePosts, {
 	likeWeights = null,
 	engagementScale = null,
 	viewedPostIds = null,
+	recommendationHead = null,
 	authorDecayPerExtra = null,
 	authorDecayFloor = null,
 	authorExposureCounts = null,
@@ -349,6 +350,7 @@ function scoreRecommendedPosts(candidatePosts, {
 		const post = posts[i];
 		if (!post) continue;
 		const postId = Number(post.id);
+		if (recommendationHead?.presentIds.has(postId)) continue;
 		const authorId = Number(post.userId ?? post.user_id);
 		if (validViewerId != null && authorId === validViewerId) continue;
 		if (blockedAuthors?.has(authorId)) continue;
@@ -451,10 +453,12 @@ function scoreRecommendedPosts(candidatePosts, {
 		}
 
 		let totalScoreRaw = Math.max(0, recencyScore + engagementScore + followScore + affinityScore + genreBonus + ageProximity - penalty);
-		if (validViewerId != null && reactedPostIds?.has(postId)) totalScoreRaw *= REACTED_SCORE_FACTOR;
-		// 見たが反応しなかった投稿は、既に見て素通りした分だけ再浮上の価値を下げる。
-		// 反応済みとは重ねない（反応した時点で表示済みでもあるため）。
-		else if (validViewerId != null && viewedPostIds?.has(postId)) totalScoreRaw *= VIEWED_SCORE_FACTOR;
+		// 表示範囲に入った投稿と、API が返しただけの投稿を区別する。
+		const viewFactor = recommendationHead
+			? recommendationHead.seenFactors.get(postId) ?? 1
+			: validViewerId != null && viewedPostIds?.has(postId) ? VIEWED_SCORE_FACTOR : 1;
+		const reactionFactor = validViewerId != null && reactedPostIds?.has(postId) ? REACTED_SCORE_FACTOR : 1;
+		totalScoreRaw *= Math.min(viewFactor, reactionFactor);
 		if (validViewerId != null && dislikedPostIds?.has(postId)) totalScoreRaw *= DISLIKED_POST_SCORE_FACTOR;
 		const recommendationPenalty = Math.max(0, Math.min(1, Number(post?.recommendation_penalty ?? post?.recommendationPenalty) || 0));
 		const authorTrust = authorTrustById.get(authorId);

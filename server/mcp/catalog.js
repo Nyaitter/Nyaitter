@@ -147,6 +147,7 @@ const definitions = [
   ['posts_trending', 'GET', '/posts/trending', 'optional', 'read', 'トレンド投稿一覧の取得', 'limit:integer'],
   ['posts_search', 'GET', '/posts/search', 'optional', 'read', '投稿キーワード検索', '!q limit:integer offset:integer cursor before_id:integer'],
   ['posts_recommended', 'GET', '/posts/recommended', 'optional', 'read', 'おすすめ投稿一覧の取得', 'limit:integer offset:integer cursor before_id:integer include_stages:boolean include_notes:boolean'],
+  ['posts_recommended_head', 'POST', '/posts/recommended/head', 'optional', 'read', 'おすすめの先頭に追加する投稿を取得', 'limit:integer present_ids:array seen:array'],
   ['posts_page', 'GET', '/posts/page', 'optional', 'read', '投稿一覧・絞り込み検索。mode は timeline、recommended、search、profile、ids など。全体Recentは廃止、timelineのtabはforyou/following/friends/announce', 'mode tab limit:integer since_id:integer cursor before_id:integer offset:integer user_id:integer sub_type pin_id:integer ids order q liked:boolean bookmarked:boolean include_stages:boolean include_notes:boolean'],
   ['posts_ids', 'GET', '/posts/ids', 'optional', 'read', 'おすすめ・フォロー中・相互フォロー・お知らせの投稿ID一覧取得', 'tab limit:integer cursor offset:integer'],
   ['posts_trending_hashtags', 'GET', '/posts/trending-hashtags', 'optional', 'read', 'トレンドハッシュタグ・キーワード取得', 'limit:integer type'],
@@ -228,6 +229,8 @@ const fieldHelp = {
   order: 'In search mode: latest, oldest, or recommended.',
   tab: 'Timeline tab: foryou (default), following, friends, or announce. Global all/Recent is removed.',
   post_ids: 'Array of numeric post IDs.',
+  present_ids: 'Up to 1,024 post IDs already in the feed; these will not be returned.',
+  seen: 'Up to 256 viewed posts with numeric id and non-negative integer age_seconds.',
   target_kind: 'post, user, dm, dm_message, hub_emoji_set or hub_theme',
 };
 

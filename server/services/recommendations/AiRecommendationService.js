@@ -192,11 +192,11 @@ class AiRecommendationService {
     return page;
   }
 
-  async rerank(page, viewerId) {
+  async rerank(page, viewerId, recommendationHead = null) {
     if (!this.configured) return page;
     if (!this.ready) return this.fallback(page, 'configuration');
     try {
-      const result = await withDeadline(this.rankPage(page, viewerId), 100);
+      const result = await withDeadline(this.rankPage(page, viewerId, recommendationHead), 100);
       if (typeof result === 'string') return this.fallback(page, result);
       if (this.settings.shadow) {
         this.metrics.shadow++;
@@ -209,7 +209,7 @@ class AiRecommendationService {
     }
   }
 
-  async rankPage(page, viewerId) {
+  async rankPage(page, viewerId, recommendationHead = null) {
     const posts = page.posts || [];
     if (!posts.length) return 'empty';
     const features = new Map();
@@ -258,7 +258,7 @@ class AiRecommendationService {
         const feature = this.cacheEntry(Number(post.id), revision(post), stored)?.feature;
         return feature ? [{ vector: feature.vector, weight: negative.has(Number(post.id)) ? -6 : 1 }] : [];
       })) : [];
-    const ranked = rank(posts, features, profile, trust, this.now(), observations);
+    const ranked = rank(posts, features, profile, trust, this.now(), observations, recommendationHead);
     return {
       ...page, posts: ranked.map(entry => entry.post), ids: ranked.map(entry => Number(entry.post.id)),
       recommendationReasons: new Map(ranked.map(entry => [Number(entry.post.id), entry.reasons])),

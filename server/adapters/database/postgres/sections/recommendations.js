@@ -137,8 +137,7 @@ const methods = {
 			};
 		}
 		const includeGenreAffinities = options.includeGenreAffinities !== false;
-		if (includeGenreAffinities) await this.flushPendingAffinityWrites?.();
-		else await this._flushPendingAffinityForUser(id, 'keyword');
+		await this._flushPendingAffinityForUser(id, includeGenreAffinities ? null : 'keyword');
 		const followPromise = this._getAllFollowIdRows(id).then((rows) => ({ rows }));
 		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
 		// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
@@ -283,11 +282,11 @@ const methods = {
 	},
 
 	async _getForyouRelevanceProfile(userId, relationships = null) {
-		await this.flushPendingAffinityWrites?.();
 		const id = Number(userId);
 		if (!Number.isSafeInteger(id) || id <= 0) {
 			return { follows: [], affinities: [], genreAffinities: [], blockedAuthors: [] };
 		}
+		await this._flushPendingAffinityForUser(id);
 		const fallbackFollows = (offset = 0) => this._getAllFollowIdRows(id, offset)
 			.then((rows) => rows.map((row) => Number(row.following_id)));
 		// ブロックが確認できなければおすすめ合図を送らない。空リストとして扱わない。
@@ -531,8 +530,7 @@ const methods = {
 		return rows.map(normalizePostRow);
 	},
 
-	async getRecommendedPostIds({ viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
-		await this.flushPendingAffinityWrites?.();
+	async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -543,6 +541,7 @@ const methods = {
 			: null;
 		const parsedViewerId = Number(viewerId);
 		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		if (validViewerId != null) await this._flushPendingAffinityForUser(validViewerId);
 
 		// Score a wider, bounded recent window. This keeps DB work predictable while
 		// giving personalization enough candidates to make a meaningful difference.
@@ -703,6 +702,8 @@ const methods = {
 			OR COALESCE((u.settings ->> 'lock')::boolean, false)
 		)`;
 
+		const omitPresent = recommendationHead?.presentIds.size > 0;
+		const presentSql = omitPresent ? ' AND p.id <> ALL($PRESENT_POSTS::int[])' : '';
 		let query;
 		let params;
 
@@ -722,7 +723,7 @@ const methods = {
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
 				     ))${exclusionSql}${visibilityExclusionSql}
 				     AND (p.created_at, p.id) < ($2, $3)
-				   ORDER BY p.created_at DESC, p.id DESC
+				   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
 				   LIMIT $4`;
 				params = [validViewerId, decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 			} else if (normalizedBeforeId != null) {
@@ -739,7 +740,7 @@ const methods = {
 				       SELECT 1 FROM group_memberships gm
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
 				     ))
-				   ORDER BY p.created_at DESC, p.id DESC
+				   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
 				   LIMIT $3`;
 				params = [validViewerId, normalizedBeforeId, candidateLimit];
 			} else {
@@ -756,7 +757,7 @@ const methods = {
 				       SELECT 1 FROM group_memberships gm
 				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
 				     ))
-				   ORDER BY p.created_at DESC, p.id DESC
+				   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
 				   LIMIT $2 OFFSET $3`;
 				params = [validViewerId, candidateLimit, normalizedOffset];
 			}
@@ -771,7 +772,7 @@ const methods = {
 			   LEFT JOIN users u ON u.id = p.user_id
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
 			     AND (p.created_at, p.id) < ($1, $2)
-			   ORDER BY p.created_at DESC, p.id DESC
+			   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $3`;
 			params = [decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 		} else if (normalizedBeforeId != null) {
@@ -784,7 +785,7 @@ const methods = {
 			   FROM posts p
 			   LEFT JOIN users u ON u.id = p.user_id
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1${guestVisibilityExclusionSql}
-			   ORDER BY p.created_at DESC, p.id DESC
+			   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $2`;
 			params = [normalizedBeforeId, candidateLimit];
 		} else {
@@ -797,7 +798,7 @@ const methods = {
 			   FROM posts p
 			   LEFT JOIN users u ON u.id = p.user_id
 			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
-			   ORDER BY p.created_at DESC, p.id DESC
+			   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
 			   LIMIT $1 OFFSET $2`;
 			params = [candidateLimit, normalizedOffset];
 		}
@@ -806,18 +807,24 @@ const methods = {
 			params = [...params, excludedAuthorIds];
 			query = query.replace('$EXCLUDED_AUTHORS', `$${params.length}`);
 		}
+		if (omitPresent) {
+			params.push([...recommendationHead.presentIds]);
+			query = query.replace('$PRESENT_POSTS', `$${params.length}`);
+		}
 		let candidateRows = [];
 		let hasMore = false;
 
+		const shareCandidateWindow = !omitPresent && validViewerId == null && !decodedCursor
+			&& normalizedBeforeId == null && normalizedOffset === 0;
 		const candidateTask = (async () => {
-			if (validViewerId == null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0 && this._candidatePostsCache.expiresAt > now && this._candidatePostsCache.posts.length > 0) {
+			if (shareCandidateWindow && this._candidatePostsCache.expiresAt > now && this._candidatePostsCache.posts.length > 0) {
 				candidateRows = this._candidatePostsCache.posts;
 				hasMore = this._candidatePostsCache.hasMore === true;
 			} else {
 				const { rows } = await this.pool.query(query, params);
 				hasMore = rows.length >= candidateLimit;
 				candidateRows = rows.slice(0, candidateLimit - 1);
-				if (validViewerId == null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0) {
+				if (shareCandidateWindow) {
 					this._candidatePostsCache = { posts: candidateRows, hasMore, expiresAt: now + 30000 };
 				}
 			}
@@ -1057,7 +1064,7 @@ const methods = {
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
 		if (followedRows.length > 0) {
 			// 取得は 300 件固定のため、使う分だけ先に切ってから合流する。
-			const effectiveFollowedRows = followedRows.slice(0, followLimit);
+			const effectiveFollowedRows = (omitPresent ? followedRows.filter(row => !recommendationHead.presentIds.has(Number(row.id))) : followedRows).slice(0, followLimit);
 			const merged = new Map();
 			for (const row of candidateRows) merged.set(Number(row.id), row);
 			for (const row of effectiveFollowedRows) {
@@ -1261,7 +1268,7 @@ const methods = {
 		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
 			const viewedTask = (async () => {
 			let viewedPostIds = new Set();
-			if (validViewerId != null && candidateRows.length > 0) {
+			if (!recommendationHead && validViewerId != null && candidateRows.length > 0) {
 				try {
 					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					viewedPostIds = await this.getViewedPostIds(validViewerId, postIds);
@@ -1432,6 +1439,7 @@ const methods = {
 		// 反応数の飽和スケールは、重み付きいいねが典型的に生カウントの約3分の1に
 		// 圧縮される分に合わせて 8 から 3 に置く。
 		const scored = scoreRecommendedPosts(candidateRows, {
+			recommendationHead,
 			viewerId: validViewerId,
 			keywordProfile,
 			genreProfile,
@@ -1785,11 +1793,13 @@ const methods = {
 		this._queueAffinityDelta('genre', userId, genreAffinityKeys(genres), delta);
 	},
 
-	async _flushPendingAffinityForUser(userId, kind) {
-		const pending = kind === 'genre' ? this._pendingGenreAffinityDeltas : this._pendingKeywordAffinityDeltas;
-		if (this._affinityFlushUsers?.[kind]?.has(userId)) return this.flushPendingAffinityWrites();
-		for (const entry of pending?.values() || []) {
-			if (entry.userId === userId) return this.flushPendingAffinityWrites();
+	async _flushPendingAffinityForUser(userId, kind = null) {
+		for (const key of kind ? [kind] : ['keyword', 'genre']) {
+			if (this._affinityFlushUsers?.[key]?.has(userId)) return this.flushPendingAffinityWrites();
+			const pending = key === 'genre' ? this._pendingGenreAffinityDeltas : this._pendingKeywordAffinityDeltas;
+			for (const entry of pending?.values() || []) {
+				if (entry.userId === userId) return this.flushPendingAffinityWrites();
+			}
 		}
 	},
 

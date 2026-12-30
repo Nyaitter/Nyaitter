@@ -131,3 +131,17 @@ test('おすすめ候補は未ログインでも鍵・検索除外著者を除�
   assert.equal(res.status, 200);
   assert.deepEqual(res.body.posts.map((post) => post.id), [10]);
 });
+
+test('おすすめ候補の表示済み除外はD1のLIMITより前に適用する', async () => {
+  const { sqlite, call } = await setup();
+  sqlite.prepare('INSERT INTO users (id,shadow,settings) VALUES (2,0,?)').run('{}');
+  const insert = sqlite.prepare('INSERT INTO posts (id,user_id,content,created_at) VALUES (?,2,?,?)');
+  for (let id = 1; id <= 8; id++) insert.run(id,'fixture','2026-01-01T00:00:00Z');
+  const path = '/posts/recommended/candidates?viewerId=1&limit=2';
+  const known = [8,7,6,5];
+  const next = await call('POST',path,{present_ids:known});
+  assert.equal(next.status,200);
+  assert.deepEqual(next.body.ids,[4,3]);
+  assert.deepEqual((await call('GET',path)).body.ids,[8,7]);
+  assert.equal((await call('POST',path,{present_ids:['1']})).status,400);
+});

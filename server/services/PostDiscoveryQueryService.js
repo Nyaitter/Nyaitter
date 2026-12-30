@@ -41,6 +41,7 @@ async function getDiscoverablePostPage({
 	candidateSlack = null,
 	fetchCandidatePage,
 	keyset = false,
+	maxChunks = MAX_CHUNK_ATTEMPTS,
 }) {
 	if (typeof fetchCandidatePage !== 'function') {
 		throw new Error('fetchCandidatePage is required');
@@ -90,7 +91,7 @@ async function getDiscoverablePostPage({
 	let lastCandidatePost = null;
 	let lastChunkHasMore = false;
 
-	while (chunkAttempts < MAX_CHUNK_ATTEMPTS) {
+	while (chunkAttempts < maxChunks) {
 		chunkAttempts += 1;
 		if (growNextChunk) {
 			candidateLimit = Math.min(100, candidateLimit * 2);
@@ -246,7 +247,7 @@ async function getDiscoverablePostPage({
 	// チャンク反復の上限で打ち切った場合も、候補側に続きが残っていれば
 	// 終端と偽らない。走査済み候補の末尾まで表示分は全て返却済みなので、
 	// 再開位置は最後に走査した候補に置ける。
-	const hitChunkCap = chunkAttempts >= MAX_CHUNK_ATTEMPTS
+	const hitChunkCap = chunkAttempts >= maxChunks
 		&& lastChunkHasMore
 		&& !hasMore
 		&& collectedPosts.length <= normalizedLimit;

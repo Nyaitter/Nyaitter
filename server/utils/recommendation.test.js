@@ -221,3 +221,25 @@ test('optional quality scoring caps single-action floods and applies bounded aut
 	assert.equal(recommendationTrustScore({ trust: { score: 100 } }, true), 0);
 	assert.equal(recommendationTrustScore({ trust: { score: -25 }, risk: { score: 20 } }, true), -25);
 });
+
+test('a recommendation refresh excludes present rows but decays viewport history without excluding seen posts', () => {
+  const { readRecommendationHead } = require('./recommendationHead');
+  const now = Date.parse('2026-01-01T01:00:00Z');
+  const head = readRecommendationHead({
+    present_ids: [1, 1], seen: [{id: 2, age_seconds: 21600}, {id: 2, age_seconds: 0},
+      {id: 3, age_seconds: 21600}, {id: 4, age_seconds: 259200}],
+  });
+  const rows = [1,2,3,4,5].map(id => post(id, id + 100));
+  const ranked = scoreRecommendedPosts(rows, { viewerId: 9, recommendationHead: head, now });
+  assert.deepEqual(ranked.map(row => row.id), [5,4,3,2]);
+  // This is a hint for one request, not a persistent dislike or a new impression.
+  assert.deepEqual(scoreRecommendedPosts(rows, { viewerId: 9, now }).map(row => row.id), [5,4,3,2,1]);
+  assert.equal(scoreRecommendedPosts([rows[1]], { recommendationHead: head, now }).length, 1);
+  const { rank } = require('../services/recommendations/RecommendationRanker');
+  const aiRows = rank([rows[1],rows[3]], new Map(), {}, {}, now, [], head);
+  assert.deepEqual(aiRows.map(entry => entry.post.id), [4,2]);
+  for (const bad of [{present_ids:[0]}, {present_ids:['1']}, {present_ids:Array(1025).fill(1)},
+    {seen:[{id:2,age_seconds:-1}]}, {seen:Array(257).fill({id:2,age_seconds:0})}, {limit:101}]) {
+    assert.equal(readRecommendationHead(bad), null);
+  }
+});

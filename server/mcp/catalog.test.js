@@ -65,8 +65,8 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 307);
-  assert.equal(allowed.size, 168);
+  assert.equal(registered.size, 308);
+  assert.equal(allowed.size, 169);
   assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 16, moderation: 24, media: 7, externalFetch: 1, registry: 2, collections: 18 });
 });
 
@@ -96,8 +96,8 @@ test('unique operations define all placeholders, no unknown types or duplicate f
 
 test('read operations do not send messages, create views or mark receipts', () => {
   assert.deepEqual(operations.filter(op => op.access === 'read' && op.method !== 'GET').map(op => op.id).sort(),
-    ['hub_emoji_lookup', 'notes_bulk', 'posts_hydrate', 'posts_metrics', 'users_presence']);
-  assert.equal(operations.filter(op => op.access === 'read').length, 92);
+    ['hub_emoji_lookup', 'notes_bulk', 'posts_hydrate', 'posts_metrics', 'posts_recommended_head', 'users_presence']);
+  assert.equal(operations.filter(op => op.access === 'read').length, 93);
   assert.equal(operations.filter(op => op.access === 'write').length, 53);
   assert.equal(operations.filter(op => op.access === 'destructive').length, 24);
   assert.ok(operations.filter(op => op.method === 'DELETE').every(op => op.access === 'destructive'));
@@ -113,7 +113,7 @@ test('read operations do not send messages, create views or mark receipts', () =
 test('application scope hints follow the mounted guard, including exceptions', () => {
   for (const [id, scope] of Object.entries({
     users_me: 'profile:read', ranking_me: 'profile:read', notes_list: 'notes:read',
-    groups_posts: 'posts:read', users_likes: 'posts:read', users_stars: 'posts:read',
+    posts_recommended_head: 'posts:read', groups_posts: 'posts:read', users_likes: 'posts:read', users_stars: 'posts:read',
     notifications_delete: 'notifications:write', notifications_mark_read: 'notifications:read',
     uploads_create: 'storage:access', calls_dm: 'dm:read', stages_get: 'spaces:read',
     stages_create: 'spaces:write', connect_list: 'connect:use', connect_remove_participant: 'connect:use', dm_send: 'dm:write', imposters_list: 'imposters:manage', ranking_daily: 'profile:read',

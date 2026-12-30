@@ -2810,7 +2810,7 @@ class D1Adapter extends DatabaseAdapter {
 		return this._read('/posts/timeline/ids', { body, cacheSeconds: 0 });
 	}
 
-	async getRecommendedPostIds({ viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		const normalizedLimit = this._limit(limit, 30);
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -2824,7 +2824,10 @@ class D1Adapter extends DatabaseAdapter {
 			offset: (decodedCursor || (beforeId != null && Number(beforeId) > 0)) ? 0 : this._offset(offset),
 			beforeId: beforeId == null ? null : requireId(beforeId, 'beforeId', 1),
 			cursor: decodedCursor ? encodePostCursor(decodedCursor) : (cursor || null),
-		}), { cacheSeconds: 0 });
+		}), {
+			body: recommendationHead?.presentIds.size ? { present_ids: [...recommendationHead.presentIds] } : null,
+			cacheSeconds: 0,
+		});
 		const profilePromise = viewerId != null
 			? this._read(`/users/${requireId(viewerId, 'viewerId')}/recommendation-profile`, { cacheSeconds: 30 }).catch(() => null)
 			: Promise.resolve(null);
@@ -2903,6 +2906,7 @@ class D1Adapter extends DatabaseAdapter {
 		await Promise.all([ageTask, trustTask]);
 
 		const scored = scoreRecommendedPosts(candidates, {
+			recommendationHead,
 			viewerId: viewerId == null ? null : Number(viewerId),
 			keywordProfile,
 			genreProfile,

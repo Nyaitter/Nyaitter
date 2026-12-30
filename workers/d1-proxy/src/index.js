@@ -5745,10 +5745,13 @@ export default {
 				});
 			}
 
-				if (method === 'GET' && pathname === '/posts/recommended/candidates') {
+				if ((method === 'GET' || method === 'POST') && pathname === '/posts/recommended/candidates') {
 					// 採点は Node.js サーバー側で行うため、ここでは候補行だけを軽量に返す。
 					const windowSize = Math.min(Math.max(Number(url.searchParams.get('limit') || 240), 1), 800);
 					const candidateLimit = windowSize + 1;
+					const present = method === 'POST' ? (await request.json())?.present_ids : [];
+					if (!Array.isArray(present) || present.length > 1024
+						|| !present.every(id => Number.isSafeInteger(id) && id > 0)) return badRequest('Invalid present IDs');
 					const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 					const beforeId = Number.isSafeInteger(Number(url.searchParams.get('beforeId'))) && Number(url.searchParams.get('beforeId')) > 0
 						? Number(url.searchParams.get('beforeId'))
@@ -5759,12 +5762,13 @@ export default {
 					const rawViewerId = Number(url.searchParams.get('viewerId'));
 					const scopeViewerId = Number.isSafeInteger(rawViewerId) && rawViewerId > 0 ? rawViewerId : -1;
 					const membershipExists = "(p.group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = p.group_id AND gm.user_id = ? AND gm.status = 'active'))";
-					const candidateHead = `${membershipExists} AND p.reply_to IS NULL AND p.user_id != ?`;
+					const omitPresent = present.length ? ' AND p.id NOT IN (SELECT value FROM json_each(?))' : '';
+					const candidateHead = `${membershipExists} AND p.reply_to IS NULL AND p.user_id != ?${omitPresent}`;
 					// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
 					// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
 					// 未ログインは -1 に正規化されており、フォロー判定は常に不成立になる。
 					const visibilityExclusion = ` AND (EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = p.user_id) OR NOT (COALESCE(u.shadow, 0) != 0 OR (p.group_id IS NULL AND (COALESCE(p.lock, 0) != 0 OR COALESCE(CASE WHEN json_valid(u.settings) THEN json_extract(u.settings, '$.lock') END, 0) NOT IN (0, 'false')))))`;
-					const viewerBindings = [scopeViewerId, scopeViewerId];
+					const viewerBindings = [scopeViewerId, scopeViewerId, ...(present.length ? [JSON.stringify(present)] : [])];
 					const candidateWhere = decodedCursor
 						? `${candidateHead} AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))${visibilityExclusion}`
 						: (beforeId != null ? `${candidateHead} AND p.id < ?${visibilityExclusion}` : `${candidateHead}${visibilityExclusion}`);

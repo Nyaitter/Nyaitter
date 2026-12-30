@@ -175,3 +175,39 @@ test('AI 推薦が shadow だけのときは応答を変えず、ペイロード
   assert.equal(recommendationCalls, 1, '2回目はキャッシュから返す');
   assert.deepEqual(secondBody.posts.map(post => post.id), firstBody.posts.map(post => post.id));
 });
+
+test('おすすめの上への追加は表示済みIDを採点窓の前に除外し、他人や従来のページには影響しない', async t => {
+  const db = new InMemoryAdapter();
+  const [viewer, author] = await Promise.all(['viewer', 'author'].map(name => db.createUser({name})));
+  const at = '2026-12-01T00:00:00.000Z';
+  for (let id = 1; id <= 1124; id++) {
+    const post = { id, userId: author.id, createdAt: at, content: 'fixture', tags: [] };
+    db.posts.set(id, post); db._addPostIndexes(post);
+  }
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.use(express.json()); app.use('/posts', postsRouter);
+  const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+  t.after(() => server.close());
+  const session = new SessionManager({ dbAdapter: db });
+  const token = (await session.createSession(viewer.id)).token;
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const head = async (body, qs = '') => {
+    const response = await fetch(origin + '/posts/recommended/head' + qs, {
+      method:'POST', headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body),
+    });
+    return {status:response.status, cache:response.headers.get('cache-control'), data:await response.json()};
+  };
+  const present_ids = Array.from({length:1024}, (_, i) => 101+i);
+  const a = await head({ limit: 5, present_ids }, '?mode=ids&ids=1124');
+  assert.equal(a.status, 200);
+  assert.equal(a.cache, 'private, no-store');
+  assert.equal(a.data.posts.length, 5);
+  assert.ok(a.data.posts.every(p => p.id <= 100));
+  const b = await head({limit:5});
+  assert.deepEqual(b.data.posts.map(p => p.id), [1124,1123,1122,1121,1120]);
+  const c = await head({limit:5,seen:b.data.posts.map(p=>({id:p.id,age_seconds:0}))});
+  assert.equal(c.data.posts.length,5);
+  assert.ok(c.data.posts.every(p=>p.id<1120));
+  assert.equal((await head({present_ids:[-1]})).status,400);
+});

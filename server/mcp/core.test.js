@@ -190,6 +190,26 @@ test('MCP profile search uses the existing filtered and paginated REST reads', a
   assert.notEqual(viewer.id, profile.id);
 });
 
+test('MCP recommendation head is a scoped read and returns only feed additions', async t => {
+  const { connect, owner, db } = await fixture(t);
+  const author = await db.createUser({ name: 'author' });
+  const present = await db.createPost({ userId: author.id, content: 'shown' });
+  const added = await db.createPost({ userId: author.id, content: 'unseen' });
+  const client = await connect();
+  const args = { operation: 'posts_recommended_head', body: { limit: 10,
+    present_ids: [Number(present.id)], seen: [{ id: Number(added.id), age_seconds: 60 }] } };
+  const reply = await call(client, 'read', args);
+  assert.deepEqual(reply.data.posts.map(post => Number(post.id)), [Number(added.id)]);
+
+  const secret = randomUUID();
+  db.getAuthorizedAppByAccessTokenId = async () => ({
+    userId: owner.id, id: owner.id, appId: 'test', scopes: ['posts:write'],
+    accessTokenHash: createHash('sha256').update(secret).digest('hex'),
+  });
+  const writer = await connect('auto', 'Bearer nyauth_test_' + secret);
+  assert.equal((await call(writer, 'read', args, true)).code, 'INSUFFICIENT_SCOPE');
+});
+
 test('scoped app identities do not inherit Bot privileges', async t => {
   const { connect, owner, db } = await fixture(t, { NYAITTER_MCP_WRITE_GROUPS: '*' });
   const secret = randomUUID();
