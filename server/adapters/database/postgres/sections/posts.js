@@ -421,7 +421,7 @@ const methods = {
 				 SET like_count = (SELECT COUNT(*)::int FROM likes WHERE post_id = $1),
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
 				     repost_count = (SELECT COUNT(*)::int FROM posts WHERE repost_to = $1 AND scheduled_at IS NULL),
-				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1)
+				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1 AND scheduled_at IS NULL)
 				 WHERE id = $1
 				 RETURNING *`,
 				[id],
@@ -732,9 +732,18 @@ const methods = {
 		return result;
 	},
 
+	// 予約のまま消えた返信は公開数に加算されていない。
+	async _decrementPublishedReplyCount(client, post) {
+		if (!post.reply_to || post.scheduled_at != null) return null;
+		const parentId = Number(post.reply_to);
+		await client.query('UPDATE posts SET reply_count = GREATEST(0, reply_count - 1) WHERE id = $1', [parentId]);
+		return parentId;
+	},
+
 	async deletePost(postId, userId) {
 		const targetId = Number(postId);
 		let repostTarget = null;
+		let replyTarget = null;
 		this._getPostCache()?.delete(targetId);
 		this._getPostMetricsCache()?.delete(targetId);
 		const deleted = await this._withTransaction(async (client) => {
@@ -744,21 +753,7 @@ const methods = {
 			}
 			const post = rows[0];
 			await client.query('DELETE FROM post_age_estimates WHERE post_id = $1', [targetId]);
-			if (post.reply_to) {
-				const parentId = Number(post.reply_to);
-				await client.query('UPDATE posts SET reply_count = GREATEST(0, reply_count - 1) WHERE id = $1', [parentId]);
-				const cachedParent = this._getPostCache()?.get(parentId);
-				if (cachedParent) {
-					const replyCount = Math.max(0, (Number(cachedParent.reply_count ?? cachedParent.replyCount) || 0) - 1);
-					this._getPostCache()?.set(parentId, { ...cachedParent, reply_count: replyCount, replyCount });
-				}
-				const cachedMetrics = this._getPostMetricsCache()?.get(parentId);
-				if (cachedMetrics) {
-					this._updateCachedPostMetrics(parentId, {
-						reply_count: Math.max(0, (Number(cachedMetrics.reply_count) || 0) - 1),
-					});
-				}
-			}
+			replyTarget = await this._decrementPublishedReplyCount(client, post);
 			if (post.repost_to && post.scheduled_at == null) {
 				const parentId = repostTarget = Number(post.repost_to);
 				await client.query('UPDATE posts SET repost_count = GREATEST(0, repost_count - 1) WHERE id = $1', [parentId]);
@@ -786,6 +781,10 @@ const methods = {
 			return result.rowCount > 0;
 		});
 		if (deleted) this._invalidateProfileStatsCache(userId);
+		if (deleted && replyTarget != null) {
+			this._getPostCache()?.delete(replyTarget);
+			this._getPostMetricsCache()?.delete(replyTarget);
+		}
 		if (deleted && repostTarget != null) this._invalidateRepostEvidence(repostTarget);
 		return deleted;
 	},
@@ -793,6 +792,7 @@ const methods = {
 	async adminDeletePost(postId) {
 		const targetId = Number(postId);
 		let repostTarget = null;
+		let replyTarget = null;
 		this._getPostCache()?.delete(targetId);
 		this._getPostMetricsCache()?.delete(targetId);
 		let authorId = null;
@@ -801,21 +801,7 @@ const methods = {
 			if (rows[0]) {
 				const post = rows[0];
 				authorId = post.user_id ? Number(post.user_id) : null;
-				if (post.reply_to) {
-					const parentId = Number(post.reply_to);
-					await client.query('UPDATE posts SET reply_count = GREATEST(0, reply_count - 1) WHERE id = $1', [parentId]);
-					const cachedParent = this._getPostCache()?.get(parentId);
-					if (cachedParent) {
-						const replyCount = Math.max(0, (Number(cachedParent.reply_count ?? cachedParent.replyCount) || 0) - 1);
-						this._getPostCache()?.set(parentId, { ...cachedParent, reply_count: replyCount, replyCount });
-					}
-					const cachedMetrics = this._getPostMetricsCache()?.get(parentId);
-					if (cachedMetrics) {
-						this._updateCachedPostMetrics(parentId, {
-							reply_count: Math.max(0, (Number(cachedMetrics.reply_count) || 0) - 1),
-						});
-					}
-				}
+				replyTarget = await this._decrementPublishedReplyCount(client, post);
 				if (post.repost_to && post.scheduled_at == null) {
 					const parentId = repostTarget = Number(post.repost_to);
 					await client.query('UPDATE posts SET repost_count = GREATEST(0, repost_count - 1) WHERE id = $1', [parentId]);
@@ -846,6 +832,10 @@ const methods = {
 			return result.rowCount > 0;
 		});
 		if (deleted && authorId != null) this._invalidateProfileStatsCache(authorId);
+		if (deleted && replyTarget != null) {
+			this._getPostCache()?.delete(replyTarget);
+			this._getPostMetricsCache()?.delete(replyTarget);
+		}
 		if (deleted && repostTarget != null) this._invalidateRepostEvidence(repostTarget);
 		return deleted;
 	},
@@ -1088,7 +1078,7 @@ const methods = {
 
 	async getReplyCount(postId) {
 		const { rows } = await this.pool.query(
-			'SELECT COUNT(*)::int AS count FROM posts WHERE reply_to = $1',
+			'SELECT COUNT(*)::int AS count FROM posts WHERE reply_to = $1 AND scheduled_at IS NULL',
 			[Number(postId)],
 		);
 		return Number(rows[0]?.count || 0);

@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const config = require('../config');
+const { startPostPageTrace } = require('../utils/slowPostPageTrace');
 
 const REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{8,128}$/;
 
@@ -47,15 +48,18 @@ function requestLogger(req, res, next) {
   const start = Date.now();
   const { method } = req;
   const path = (req.originalUrl || req.url || '').split('?')[0];
+  const postPageTrace = startPostPageTrace(req, config.logging.slowPostPageMs);
 
   res.on('finish', () => {
     const duration = Date.now() - start;
+    const slowPage = postPageTrace?.finish(res.statusCode);
     const level = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
     const reqPrefix = req.id ? `[${req.id}] ` : '';
 
     console.log(
       `${level} ${reqPrefix}${method} ${path} ${res.statusCode} ${duration}ms`
     );
+    if (slowPage) console.log(`INFO [slow-post-page] ${JSON.stringify(slowPage)}`);
   });
 
   next();

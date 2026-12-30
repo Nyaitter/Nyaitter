@@ -358,7 +358,8 @@
   "logging": {
     "level": "",
     "pretty": false,
-    "requestIdHeader": ""
+    "requestIdHeader": "",
+    "slowPostPageMs": 1000
   },
   "rateLimit": {
     "enabled": false,

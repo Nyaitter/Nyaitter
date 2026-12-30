@@ -140,7 +140,7 @@ async function recomputeDerivedColumns(client, clientColumns) {
     if (postsColumns.has('like_count')) assignments.push('like_count = (SELECT COUNT(*)::int FROM likes WHERE likes.post_id = posts.id)');
     if (postsColumns.has('star_count')) assignments.push('star_count = (SELECT COUNT(*)::int FROM stars WHERE stars.post_id = posts.id)');
     if (postsColumns.has('repost_count')) assignments.push('repost_count = (SELECT COUNT(*)::int FROM reposts WHERE reposts.post_id = posts.id)');
-    if (postsColumns.has('reply_count')) assignments.push('reply_count = (SELECT COUNT(*)::int FROM posts replies WHERE replies.reply_to = posts.id)');
+    if (postsColumns.has('reply_count')) assignments.push(`reply_count = (SELECT COUNT(*)::int FROM posts replies WHERE replies.reply_to = posts.id${postsColumns.has('scheduled_at') ? ' AND replies.scheduled_at IS NULL' : ''})`);
     if (assignments.length) await client.query(`UPDATE posts SET ${assignments.join(', ')}`);
   }
   if (clientColumns.has('user_like_totals') && clientColumns.has('user_like_daily_counts') && clientColumns.has('user_like_totals_state')) {

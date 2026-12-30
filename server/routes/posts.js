@@ -57,6 +57,7 @@ const {
 const timelineCacheManager = require('../utils/TimelineCacheManager');
 const { readRecommendationHead } = require('../utils/recommendationHead');
 const { assertTimelineTab } = require('../utils/timelineTabs');
+const { Stage, getPostPageTrace, traceCandidateRetriever } = require('../utils/slowPostPageTrace');
 const { APP_RESOURCE_SCOPES } = require('../middleware/appScopeGuard');
 const { listTimelineStages } = require('../services/TimelineStages');
 const { attachPublishedNotes, distributeTimelineInBackground } = require('../services/CommunityNoteService');
@@ -375,6 +376,7 @@ async function getDiscoverableModePage(
 		order = 'latest',
 		searchFilters: providedSearchFilters = undefined,
 		recommendationHead = null,
+		trace = null,
 	},
 ) {
 	if (mode === 'timeline') {
@@ -401,7 +403,7 @@ async function getDiscoverableModePage(
 		candidateSlack: mode === 'recommended' ? null : Math.ceil((Number(limit) || 30) / 4),
 		groupRecommendations: mode === 'recommended',
 		existingRecommendationIds: recommendationHead?.presentIds,
-		fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset, beforeId: candidateBeforeId, cursor: candidateCursor, cursorCreatedAt, cursorId }) => {
+		fetchCandidatePage: traceCandidateRetriever(trace, async ({ limit: candidateLimit, offset: candidateOffset, beforeId: candidateBeforeId, cursor: candidateCursor, cursorCreatedAt, cursorId }) => {
 			if (mode === 'timeline') {
 				return db.getTimelinePostIds({
 					tab,
@@ -437,7 +439,7 @@ async function getDiscoverableModePage(
 				return db.searchPostIds(query, candidateLimit, candidateOffset, candidateBeforeId, viewerId, { cursor: candidateCursor, cursorCreatedAt, cursorId, searchFilters });
 			}
 			throw new Error(`Unsupported discoverable mode: ${mode}`);
-		},
+		}),
 	});
 	return usesAiRecommendations(mode, tab)
 		? getRecommendationService(db).rerank(await page, viewerId, recommendationHead)
@@ -1339,6 +1341,8 @@ async function servePostPage(req, res, recommendationHead = null) {
 	const query = recommendationHead ? { mode: 'recommended', limit: recommendationHead.limit } : req.query;
 	const db = getDbAdapter(req);
 	const mode = String(query.mode || 'timeline');
+	const trace = getPostPageTrace(req);
+	trace?.begin(mode);
 	if (mode === 'search') {
 		let passed = false;
 		await searchLimiter(req, res, () => { passed = true; });
@@ -1347,6 +1351,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 	const tab = mode === 'timeline'
 		? readTimelineTab(query.tab, res)
 		: String(query.tab || 'foryou');
+	trace?.setTab(tab);
 	if (mode === 'timeline' && tab == null) return;
 	const isDiscoverableMode = [
 		'timeline',
@@ -1402,15 +1407,23 @@ async function servePostPage(req, res, recommendationHead = null) {
 	if (aiReordersResponse) res.set('Cache-Control', 'private, no-store');
 	const cachedPayload = !skipCache && timelineCacheManager.getPayload(cacheKey);
 	if (cachedPayload) {
+		trace?.setCache('payload_hit');
+		trace?.step(Stage.cached_reactions);
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,cachedPayload.posts.map(p=>Number(p.id)),currentUserId);
-		return res.json(await applyUserReactionsToPayload(db,cachedPayload,currentUserId));
+		const payload = await applyUserReactionsToPayload(db,cachedPayload,currentUserId);
+		trace?.step(Stage.serialization);
+		const response = res.json(payload);
+		trace?.step(Stage.response);
+		return response;
 	}
 	const cachedResult = !skipCache && timelineCacheManager.getIds(cacheKey);
+	trace?.setCache(skipCache ? 'bypass' : cachedResult ? 'ids_hit' : 'miss');
 
 	try {
 		let result = cachedResult;
 		let initialProfilePostIds = null;
 		if (!result) {
+			trace?.step(Stage.discovery);
 			if (scopedSearch) {
 				result = await orderedPostSearch(db, {
 					viewerId: currentUserId, knownViewer, ngWords, query: String(query.q || '').trim(),
@@ -1420,6 +1433,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 			} else if (isDiscoverableMode) {
 				result = await getDiscoverableModePage(db, {
 					recommendationHead,
+					trace,
 					mode,
 					tab,
 					query: String(query.q || ''),
@@ -1438,13 +1452,16 @@ async function servePostPage(req, res, recommendationHead = null) {
 				const subType = ['all', 'posts_only', 'replies_only'].includes(query.sub_type)
 					? query.sub_type
 					: 'all';
+				trace?.step(Stage.candidate_retrieval);
 				result = await db.getProfilePostIds({ userId, subType, order, limit, offset, beforeId, cursor: rawCursor, viewerId: currentUserId });
+				trace?.step(Stage.context);
 				const pinId = safeParsePostId(query.pin_id);
 				if (beforeId == null && offset === 0 && pinId && !result.ids.includes(pinId)) result.ids.push(pinId);
 				// 予約中ポストは通常のプロフィール一覧には出さず、専用の「予約済み」タブでのみ表示する。
 				if (Array.isArray(result.ids) && result.ids.length > 0 && typeof db.getPostsByIds === 'function') {
 					initialProfilePostIds = new Set((Array.isArray(result.posts) ? result.posts : [])
 						.filter(Boolean).map((post) => Number(post.id)));
+					trace?.step(Stage.hydration);
 					const idPosts = await hydratePostIds(db, result.ids, result.posts);
 					const scheduledIds = new Set(idPosts
 						.filter((post) => post.scheduledAt ?? post.scheduled_at)
@@ -1464,6 +1481,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 			}
 		}
 
+		trace?.step(Stage.context);
 		if (rawSinceId != null) {
 			if (Array.isArray(result.posts)) {
 				result.posts = result.posts.filter((post) => Number(post.id) > rawSinceId);
@@ -1495,6 +1513,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 				: null;
 			// serializePostsBatch() は可視性判定まで一括で行う。
 			// ここでの事前判定を省くことで、著者・閲覧者・フォロー関係の重複取得を防ぐ。
+			trace?.step(Stage.hydration);
 			const posts = discoveredPosts
 				? await serializePostsBatch(
 					db,
@@ -1514,12 +1533,15 @@ async function servePostPage(req, res, recommendationHead = null) {
 					null,
 					{ prefetchedPosts: result.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
+			trace?.step(Stage.context);
 			const requestedPostCount = discoveredPostIds?.length ?? posts.length;
 		const postContext = collectPostContext(posts);
 		if (['timeline','recommended'].includes(mode)) distributeTimelineInBackground(db,discoveredPosts || posts.map(p=>Number(p.id)),currentUserId);
 		const contextUsers = isLightPayload() ? [] : Array.from(postContext.authors.values());
 
+		if (includePostContext) trace?.step(Stage.extras);
 		const extras = includePostContext ? await timelineExtras(req, posts) : {};
+		trace?.step(Stage.context);
 		const payload = {
 			posts,
 			...extras,
@@ -1551,6 +1573,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 		const cachePayload = !skipCache && !posts.some(hasPrivatePostInTree);
 		if (!cachePayload) res.set('Cache-Control', 'private, no-store');
 		const isNdjson = req.headers.accept?.includes('application/x-ndjson') || query.stream === '1';
+		trace?.step(Stage.serialization);
 		if (isNdjson) {
 			if (cachePayload) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta);
 			res.writeHead(200, {
@@ -1562,6 +1585,7 @@ async function servePostPage(req, res, recommendationHead = null) {
 			for (const post of posts) {
 				res.write(JSON.stringify({ type: 'post', post }) + '\n');
 			}
+			trace?.step(Stage.response);
 			return res.end();
 		}
 
@@ -1569,8 +1593,10 @@ async function servePostPage(req, res, recommendationHead = null) {
 		const body = JSON.stringify(payload);
 		if (cachePayload) timelineCacheManager.setPayload(cacheKey, payload, null, cacheMeta, Buffer.byteLength(body));
 		res.set('Content-Type', 'application/json; charset=utf-8');
+		trace?.step(Stage.response);
 		return res.send(body);
 	} catch (err) {
+		trace?.step(Stage.response);
 		console.error('[posts] page error:', err);
 		if (mode === 'search' && err.statusCode === 503 && err.code === '57014') return res.status(503).json({ error: '検索が混み合っています。しばらくしてから再試行してください' });
 		if (scopedSearch && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });

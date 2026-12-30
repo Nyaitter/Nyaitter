@@ -1671,6 +1671,12 @@ const config = {
     level: process.env.LOG_LEVEL || get('logging.level', 'info'),
     pretty: get('logging.pretty', true),
     requestIdHeader: get('logging.requestIdHeader', 'x-request-id'),
+    slowPostPageMs: exactIntegerSetting(
+      'slow post page threshold ms',
+      ['NYAITTER_SLOW_POST_PAGE_MS'],
+      ['logging.slowPostPageMs'],
+      1000,
+    ),
   },
 
   rateLimit: {

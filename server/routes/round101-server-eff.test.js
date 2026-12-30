@@ -190,6 +190,18 @@ test('151: グループ投稿一覧は見えない投稿の窓を辿らず1回�
 	assert.equal(counts.getGroupPostIds, 1);
 });
 
+test('151: グループ投稿一覧 oldest は見える投稿を古い順に1回の取得で返す', async (t) => {
+	const db = new InMemoryAdapter();
+	const counts = countCalls(db, ['getGroupPostIds']);
+	const fx = await buildFixture(db);
+	const { server, base } = await listen(mount(db));
+	t.after(() => server.close());
+	const res = await call(base, 'GET', `/groups/${fx.gA.id}/posts?limit=5&mode=all&order=oldest`, fx.token);
+	assert.equal(res.status, 200);
+	assert.deepEqual(res.body.posts.map((p) => p.id), fx.groupVisible.slice(0, 5));
+	assert.equal(counts.getGroupPostIds, 1);
+});
+
 test('151: グループアナウンス一覧は見えない投稿の窓を辿らず1回の取得で済む', async (t) => {
 	const db = new InMemoryAdapter();
 	const counts = countCalls(db, ['getGroupAnnouncementPostIds']);
@@ -202,16 +214,40 @@ test('151: グループアナウンス一覧は見えない投稿の窓を辿ら
 	assert.equal(counts.getGroupAnnouncementPostIds, 1);
 });
 
-test('193: グループ投稿一覧おすすめモードは最初のページから見える投稿を返す', async (t) => {
+test('193: グループ投稿一覧おすすめモードは可視投稿だけを初回から欠けずに辿れる', async (t) => {
 	const db = new InMemoryAdapter();
 	const counts = countCalls(db, ['getGroupPostIds']);
 	const fx = await buildFixture(db);
 	const { server, base } = await listen(mount(db));
 	t.after(() => server.close());
-	const res = await call(base, 'GET', `/groups/${fx.gA.id}/posts?limit=5&mode=recommended`, fx.token);
-	assert.equal(res.status, 200);
-	assert.deepEqual(res.body.posts.map((p) => p.id), newestFirst(fx.groupVisible, 5));
-	assert.equal(counts.getGroupPostIds, 1);
+	const eligible = new Set(fx.groupVisible);
+	const seen = new Set();
+	const limit = 5;
+	let cursor = null;
+	let page = 0;
+	while (seen.size < eligible.size) {
+		const path = `/groups/${fx.gA.id}/posts?mode=recommended&limit=${limit}`
+			+ (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
+		const res = await call(base, 'GET', path, fx.token);
+		assert.equal(res.status, 200);
+		if (page++ === 0) assert.equal(counts.getGroupPostIds, 1);
+		assert.equal(res.body.posts.length, Math.min(limit, eligible.size - seen.size));
+		for (const post of res.body.posts) {
+			assert.equal(post.group.id, fx.gA.id);
+			assert.ok(eligible.has(post.id), `対象外の投稿: ${post.id}`);
+			assert.ok(!seen.has(post.id), `重複した投稿: ${post.id}`);
+			seen.add(post.id);
+		}
+		assert.equal(res.body.has_next, seen.size < eligible.size);
+		if (res.body.has_next) {
+			assert.ok(res.body.next_cursor);
+			assert.notEqual(res.body.next_cursor, cursor);
+			cursor = res.body.next_cursor;
+		} else {
+			assert.equal(res.body.next_cursor, null);
+		}
+	}
+	assert.deepEqual(seen, eligible);
 });
 
 test('150: グループ投稿の検索マージは見えない投稿の窓を辿らず1回の取得で済む', async (t) => {

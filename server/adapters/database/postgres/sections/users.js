@@ -855,7 +855,8 @@ const methods = {
 		assertOrdinaryUserId(userId);
 		this._invalidateUserCache(userId);
 		this._invalidateImposterCache();
-		return this._withTransaction(async (client) => {
+		const affectedReplyParents = new Set();
+		const deleted = await this._withTransaction(async (client) => {
 			const { rows: userRows } = await client.query(
 				`SELECT id FROM users WHERE id = $1 AND account_operation = 'deleting' FOR UPDATE`,
 				[Number(userId)],
@@ -864,17 +865,18 @@ const methods = {
 
 			await trackRemoval(client);
 			await client.query('DELETE FROM post_age_estimates WHERE user_id = $1 OR post_id IN (SELECT id FROM posts WHERE user_id = $1)', [userId]);
-			const { rows: postRows } = await client.query('SELECT id, reply_to, repost_to FROM posts WHERE user_id = $1', [userId]);
+			const { rows: postRows } = await client.query('SELECT id FROM posts WHERE user_id = $1 ORDER BY id FOR UPDATE', [userId]);
 			const postIds = postRows.map((row) => Number(row.id));
 			if (postIds.length > 0) {
 				// Decrement reply/repost counters on parents of posts created by this user
-				await client.query(
+				const { rows: replyParents } = await client.query(
 					`UPDATE posts p SET reply_count = GREATEST(0, p.reply_count - c.n)
 					 FROM (SELECT reply_to AS parent_id, COUNT(*)::int AS n FROM posts
-					       WHERE user_id = $1 AND reply_to IS NOT NULL GROUP BY reply_to) c
-					 WHERE p.id = c.parent_id`,
+					       WHERE user_id = $1 AND reply_to IS NOT NULL AND scheduled_at IS NULL GROUP BY reply_to) c
+					 WHERE p.id = c.parent_id RETURNING p.id`,
 					[userId],
 				);
+				for (const row of replyParents) affectedReplyParents.add(Number(row.id));
 				await client.query(
 					`UPDATE posts p SET repost_count = GREATEST(0, p.repost_count - c.n)
 					 FROM (SELECT repost_to AS parent_id, COUNT(*)::int AS n FROM posts
@@ -990,6 +992,13 @@ const methods = {
 			}
 			return result.rowCount > 0;
 		});
+		if (deleted) {
+			for (const id of affectedReplyParents) {
+				this._getPostCache()?.delete(id);
+				this._getPostMetricsCache()?.delete(id);
+			}
+		}
+		return deleted;
 	},
 
 	async getAccountAttachmentKeys(userId) {

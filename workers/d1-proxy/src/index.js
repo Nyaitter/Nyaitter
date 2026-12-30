@@ -878,7 +878,7 @@ async function derivedRepairStatements(db) {
 				like_count = (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id),
 				star_count = (SELECT COUNT(*) FROM stars WHERE stars.post_id = posts.id),
 				repost_count = (SELECT COUNT(*) FROM posts references_post WHERE references_post.repost_to = posts.id${postColumns.has('scheduled_at') ? ' AND references_post.scheduled_at IS NULL' : ''}),
-				reply_count = (SELECT COUNT(*) FROM posts replies WHERE replies.reply_to = posts.id)`,
+				reply_count = (SELECT COUNT(*) FROM posts replies WHERE replies.reply_to = posts.id${postColumns.has('scheduled_at') ? ' AND replies.scheduled_at IS NULL' : ''})`,
 		));
 	}
 	const groupDmColumns = new Set(await tableColumnNames(db, 'group_dms'));
@@ -5141,7 +5141,6 @@ export default {
 				const body = await request.json();
 				const now = new Date(body.now || Date.now()).toISOString();
 				const published = await db.prepare('UPDATE posts SET created_at = scheduled_at, scheduled_at = NULL WHERE id = ? AND scheduled_at IS NOT NULL AND scheduled_at <= ? RETURNING *').bind(postId, now).first();
-				if (published?.reply_to) await db.prepare('UPDATE posts SET reply_count = reply_count + 1 WHERE id = ?').bind(published.reply_to).run();
 				if (published?.repost_to) await db.prepare('UPDATE posts SET repost_count = repost_count + 1 WHERE id = ?').bind(published.repost_to).run();
 				if (published) await adjustUserKeywordAffinitiesForTags(db, Number(published.user_id), normalizePostTags(published.tags), 1);
 				if (published) await adjustUserGenreAffinitiesForGenres(db, Number(published.user_id), normalizePostGenres(published.genres), 1);
@@ -5323,6 +5322,7 @@ export default {
 						), reply_counts AS (
 							SELECT posts.reply_to AS post_id, COUNT(*) AS count
 							FROM posts JOIN requested ON requested.id = posts.reply_to
+							WHERE posts.scheduled_at IS NULL
 							GROUP BY posts.reply_to
 						), impression_view_counts AS (
 							SELECT post_rows.id AS post_id, COALESCE(post_rows.impression_view_count, 0) AS count
@@ -5676,7 +5676,7 @@ export default {
 					 SET like_count = (SELECT COUNT(*) FROM likes WHERE post_id = ?),
 					     star_count = (SELECT COUNT(*) FROM stars WHERE post_id = ?),
 					     repost_count = (SELECT COUNT(*) FROM posts WHERE repost_to = ? AND scheduled_at IS NULL),
-					     reply_count = (SELECT COUNT(*) FROM posts WHERE reply_to = ?)
+					     reply_count = (SELECT COUNT(*) FROM posts WHERE reply_to = ? AND scheduled_at IS NULL)
 					 WHERE id = ?`
 				).bind(postId, postId, postId, postId, postId).run();
 				const row = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(postId).first();
@@ -6795,7 +6795,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/replies\/count$/)) {
 				const postId = Number(pathname.split('/')[2]);
-				const row = await db.prepare('SELECT COUNT(*) as count FROM posts WHERE reply_to = ?').bind(postId).first();
+				const row = await db.prepare('SELECT COUNT(*) as count FROM posts WHERE reply_to = ? AND scheduled_at IS NULL').bind(postId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 

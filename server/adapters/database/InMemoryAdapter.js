@@ -4465,7 +4465,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			let replies = 0;
 			for (const candidate of this.posts.values()) {
-				if (Number(candidate.replyTo) === id) replies += 1;
+				if (Number(candidate.replyTo) === id && (candidate.scheduledAt ?? candidate.scheduled_at) == null) replies += 1;
 			}
 			const sketch = this.impressionSketches.get(id);
 			const impressions = {
