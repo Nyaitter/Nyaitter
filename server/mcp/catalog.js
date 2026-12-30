@@ -98,7 +98,7 @@ const definitions = [
   ['groups_join_requests', 'GET', '/groups/:groupId/join-requests', 'required', 'read', 'グループ参加申請一覧の取得', 'status limit:integer offset:integer'],
   ['groups_respond_request', 'POST', '/groups/:groupId/join-requests/:requestId/respond', 'required', 'write', 'グループ参加申請に approve または decline で応答', '!decision'],
   ['groups_roles', 'GET', '/groups/:groupId/roles', 'required', 'read', 'グループロール一覧の取得'],
-  ['groups_members', 'GET', '/groups/:groupId/members', 'required', 'read', 'グループメンバー一覧の取得', 'status limit:integer offset:integer'],
+  ['groups_members', 'GET', '/groups/:groupId/members', 'required', 'read', 'グループメンバー一覧。qは表示名と数値IDの文字通りの部分検索。has_moreとnext_offsetで次ページを取得', 'status q limit:integer offset:integer'],
   ['groups_posts', 'GET', '/groups/:groupId/posts', 'required', 'read', 'グループ内タイムライン投稿一覧の取得', 'limit:integer before_id:integer cursor offset:integer author_id:integer sub_type order mode'],
 
   ['hub_emoji_sets', 'GET', '/hub/emoji-sets', 'optional', 'read', 'CustomEmojiセット一覧の取得', 'sort q limit:integer offset:integer'],

@@ -142,6 +142,13 @@ test('representative tools describe the actual REST request shapes', () => {
     assert.equal(field.type, 'boolean');
     assert.equal(field.required, false);
   }
+  const groupMembers = opById.get('groups_members');
+  assert.deepEqual(groupMembers.query.map(({name,type,required}) => ({name,type,required})), [
+    {name:'status',type:'string',required:false},
+    {name:'q',type:'string',required:false},
+    {name:'limit',type:'integer',required:false},
+    {name:'offset',type:'integer',required:false},
+  ]);
   assert.equal(opById.get('groups_update').body.find(x => x.name === 'icon_data').nullable, true);
   assert.equal(opById.get('users_likes').path, '/users/:userId/likes');
   assert.equal(opById.get('users_stars').path, '/users/:userId/stars');

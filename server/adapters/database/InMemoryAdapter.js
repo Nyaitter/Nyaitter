@@ -1,3 +1,4 @@
+const { normalizeGroupMemberPageOptions, matchesGroupMember, compareGroupMemberships, membershipPage } = require('../../utils/groupMemberPage');
 const { SYSTEM_USERS, isUserId, isOrdinaryUserId, assertOrdinaryUserId, shouldImportUserRow } = require('../../utils/userIds');
 const { assertTimelineTab } = require('../../utils/timelineTabs');
 const { readPostOptions, visibilityDependencies, hasRestrictedVisibility } = require('../../utils/postOptions');
@@ -3141,14 +3142,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return states;
 	}
 
-	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
+	_readGroupMemberships(groupId, { status, q }) {
 		const userIds = this.groupMemberIdsByGroup.get(String(groupId)) || new Set();
-		const start = Math.max(0, Number(offset) || 0);
-		const end = start + Math.max(1, Math.min(Number(limit) || 100, 200));
-		return [...userIds].map((id) => this.groupMemberships.get(this._groupMemberKey(groupId, id))).filter(Boolean)
-			.filter((membership) => !status || membership.status === status)
-			.sort((a, b) => String(a.joinedAt || '').localeCompare(String(b.joinedAt || '')) || a.userId - b.userId)
-			.slice(start, end).map((membership) => this._cloneGroupMembership(membership));
+		return [...userIds].map(id => this.groupMemberships.get(this._groupMemberKey(groupId, id))).filter(Boolean)
+			.filter(member => !status || member.status === status)
+			.filter(member => !q || matchesGroupMember(this.users.get(Number(member.userId))?.name, member.userId, q))
+			.sort(compareGroupMemberships);
+	}
+
+	async getGroupMemberships(groupId, params = {}) {
+		const options = normalizeGroupMemberPageOptions(params);
+		return this._readGroupMemberships(groupId, { ...options, q: '' })
+			.slice(options.offset, options.offset + options.limit).map(member => this._cloneGroupMembership(member));
+	}
+
+	async getGroupMembershipPage(groupId, params = {}) {
+		const options = normalizeGroupMemberPageOptions(params);
+		const rows = this._readGroupMemberships(groupId, options).slice(options.offset, options.offset + options.limit + 1);
+		const result = membershipPage(rows, options);
+		return { ...result, memberships: result.memberships.map(member => this._cloneGroupMembership(member)) };
 	}
 
 	async createGroupMembership(membershipData) {

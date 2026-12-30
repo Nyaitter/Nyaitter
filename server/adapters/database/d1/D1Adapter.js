@@ -1,3 +1,4 @@
+const { normalizeGroupMemberPageOptions } = require('../../../utils/groupMemberPage');
 const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
 const { assertTimelineTab } = require('../../../utils/timelineTabs');
 const DatabaseAdapter = require('../DatabaseAdapter');
@@ -2151,11 +2152,29 @@ class D1Adapter extends DatabaseAdapter {
 		return normalizeGroupMembership(await this._read(`/groups/${this._groupPath(groupId)}/members/${requireId(userId, 'userId')}`, { cacheSeconds: 0 }));
 	}
 
-	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
+	async getGroupMemberships(groupId, params = {}) {
+		const options = normalizeGroupMemberPageOptions(params);
 		const memberships = await this._read(this._query(`/groups/${this._groupPath(groupId)}/members`, {
-			status: status || undefined, limit: this._limit(limit, 100, 200), offset: Math.max(0, Number(offset) || 0),
+			status: options.status, limit: options.limit, offset: options.offset,
 		}), { cacheSeconds: 0 });
 		return Array.isArray(memberships) ? memberships.map(normalizeGroupMembership) : [];
+	}
+
+	async getGroupMembershipPage(groupId, params = {}) {
+		const options = normalizeGroupMemberPageOptions(params);
+		const result = await this._read(this._query(`/groups/${this._groupPath(groupId)}/members`, {
+			page: 1, status: options.status, q: options.q, limit: options.limit, offset: options.offset,
+		}), { cacheSeconds: 0 });
+		// Old workers returned an array and ignored q/page. Never treat that
+		// unfiltered result as a successful member search or truncated page.
+		if (!result || result.group_member_page_version !== 1 || !Array.isArray(result.memberships) || typeof result.has_more !== 'boolean'
+			|| result.memberships.length > options.limit
+			|| (result.has_more
+				? result.memberships.length !== options.limit || result.next_offset !== options.offset + options.limit
+				: result.next_offset !== null)) {
+			throw Object.assign(new Error('D1 group member page format unavailable'), { statusCode: 503 });
+		}
+		return { memberships: result.memberships.map(normalizeGroupMembership), has_more: result.has_more, next_offset: result.next_offset };
 	}
 
 	async createGroupMembership(membershipData) {

@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeGroupMemberPageOptions, buildGroupMemberQuery, fetchGroupMembershipPage } = require('../../../../utils/groupMemberPage');
+
 const { buildPostSearchSql } = require('../../../../utils/postSearchQuery');
 const { resolveGroupSearchQuery, buildGroupSearchSql, groupSortOrder } = require('../../../../utils/userGroupSearchQuery');
 const { trackRemoval } = require('../AttachmentCleanup');
@@ -613,19 +615,23 @@ const methods = {
 		return states;
 	},
 
-	async getGroupMemberships(groupId, { status = null, limit = 100, offset = 0 } = {}) {
-		const safeLimit = Math.max(1, Math.min(Number(limit) || 100, 200));
-		const safeOffset = Math.max(0, Number(offset) || 0);
-		const values = [String(groupId)];
-		let where = 'group_id = $1';
-		if (status) { values.push(String(status)); where += ` AND status = $${values.length}`; }
-		values.push(safeLimit, safeOffset);
-		const { rows } = await this.pool.query(
-			`SELECT * FROM group_memberships WHERE ${where}
-			 ORDER BY joined_at ASC NULLS LAST, user_id ASC LIMIT $${values.length - 1} OFFSET $${values.length}`,
-			values,
-		);
+	async _readGroupMembershipRows(groupId, options, page) {
+		const { text, values } = buildGroupMemberQuery(groupId, options, page);
+		const { rows } = await this.pool.query(text, values);
+		return rows;
+	},
+
+	async getGroupMemberships(groupId, params = {}) {
+		const options = normalizeGroupMemberPageOptions(params);
+		// Preserve the internal list contract; the scoped page method owns searching.
+		const rows = await this._readGroupMembershipRows(groupId, { ...options, q: '' }, { take: options.limit, offset: options.offset });
 		return rows.map(normalizeGroupMembershipRow);
+	},
+
+	async getGroupMembershipPage(groupId, params = {}) {
+		const options = normalizeGroupMemberPageOptions(params);
+		const result = await fetchGroupMembershipPage(options, page => this._readGroupMembershipRows(groupId, options, page));
+		return { ...result, memberships: result.memberships.map(normalizeGroupMembershipRow) };
 	},
 
 	async createGroupMembership(membershipData) {

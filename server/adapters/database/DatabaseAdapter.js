@@ -333,6 +333,7 @@ class DatabaseAdapter {
 	async deleteGroupRole(roleId) { throw new Error('deleteGroupRole() must be implemented'); }
 	async getGroupMembership(groupId, userId) { throw new Error('getGroupMembership() must be implemented'); }
 	async getGroupMemberships(groupId, params = {}) { throw new Error('getGroupMemberships() must be implemented'); }
+	async getGroupMembershipPage(groupId, params = {}) { throw new Error('getGroupMembershipPage() must be implemented'); }
 	async createGroupMembership(membershipData) { throw new Error('createGroupMembership() must be implemented'); }
 	async updateGroupMembership(groupId, userId, fields) { throw new Error('updateGroupMembership() must be implemented'); }
 	async createGroupInvite(inviteData) { throw new Error('createGroupInvite() must be implemented'); }

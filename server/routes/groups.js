@@ -1,5 +1,7 @@
 'use strict';
 
+const { normalizeGroupMemberPageOptions } = require('../utils/groupMemberPage');
+
 const { publicDisplayRanks } = require('../utils/rankDisplay');
 
 const crypto = require('crypto');
@@ -1178,11 +1180,15 @@ router.get({
     } else {
       await requireGroupPermission(getDb(req), group, req.user.id, 'ban');
     }
-    const memberships = await getDb(req).getGroupMemberships(group.id, { status: requestedStatus, limit: normalizeLimit(req.query.limit, 200, 200), offset: normalizeOffset(req.query.offset) });
-    const users = await getDb(req).getUsersByIds(memberships.map((membership) => membership.userId ?? membership.user_id));
-    await attachGroupBadgesToUsers(getDb(req), users);
+    const { memberships, has_more, next_offset } = await getDb(req).getGroupMembershipPage(group.id,
+      normalizeGroupMemberPageOptions({
+        status: requestedStatus, q: req.query.q, limit: req.query.limit, offset: req.query.offset,
+      }, 200));
+    const users = memberships.length > 0
+      ? await getDb(req).getUsersByIds(memberships.map((membership) => membership.userId ?? membership.user_id)) : [];
+    if (users.length > 0) await attachGroupBadgesToUsers(getDb(req), users);
     const usersById = new Map(users.map((user) => [Number(user.id), serializeUserBrief(user, getPublicUrl(req))]));
-    res.json({ members: memberships.map((membership) => ({ membership: membershipPayload(membership), user: usersById.get(Number(membership.userId ?? membership.user_id)) || null })) });
+    res.json({ members: memberships.map((membership) => ({ membership: membershipPayload(membership), user: usersById.get(Number(membership.userId ?? membership.user_id)) || null })), has_more, next_offset });
   } catch (error) {
     errorResponse(res, error, 'member list error');
   }

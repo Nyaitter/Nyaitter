@@ -5,6 +5,8 @@ import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.j
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import userGroupSearchQuery from '../../../server/utils/userGroupSearchQuery.js';
+import groupMemberPage from '../../../server/utils/groupMemberPage.js';
+const { normalizeGroupMemberPageOptions, buildGroupMemberQuery, fetchGroupMembershipPage } = groupMemberPage;
 import viewContentUtil from '../../../server/utils/viewContent.js';
 import relatedWordsUtil from '../../../server/utils/relatedWords.js';
 import nyaitterId from '../../../server/utils/nyaitterId.js';
@@ -4858,9 +4860,29 @@ export default {
 			}
 
 			if (method === 'GET' && pathname.match(/^\/groups\/[^/]+\/members$/)) {
-				const groupId = decodeURIComponent(pathname.split('/')[2]); const status = url.searchParams.get('status'); const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 100), 200)); const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
-				const stmt = status ? db.prepare('SELECT * FROM group_memberships WHERE group_id = ? AND status = ? ORDER BY joined_at ASC, user_id ASC LIMIT ? OFFSET ?').bind(groupId, status, limit, offset) : db.prepare('SELECT * FROM group_memberships WHERE group_id = ? ORDER BY joined_at ASC, user_id ASC LIMIT ? OFFSET ?').bind(groupId, limit, offset);
-				const { results } = await stmt.all(); return json((results || []).map(normalizeGroupMembershipRow));
+				const groupId = decodeURIComponent(pathname.split('/')[2]);
+				let options;
+				try {
+					options = normalizeGroupMemberPageOptions({
+						status: url.searchParams.get('status'), q: url.searchParams.get('q'),
+						limit: url.searchParams.has('limit') ? url.searchParams.get('limit') : undefined,
+						offset: url.searchParams.get('offset'),
+					});
+				} catch (error) {
+					if (error.statusCode === 400) return badRequest(error.message);
+					throw error;
+				}
+				const fetchRows = async page => {
+					const { text, values } = buildGroupMemberQuery(groupId, options, { ...page, dialect: 'sqlite' });
+					const { results } = await db.prepare(text).bind(...values).all();
+					return results || [];
+				};
+				if (url.searchParams.get('page') === '1' || url.searchParams.has('q')) {
+					const page = await fetchGroupMembershipPage(options, fetchRows);
+					return json({ group_member_page_version: 1, ...page, memberships: page.memberships.map(normalizeGroupMembershipRow) });
+				}
+				// Existing internal callers retain the unfiltered array contract.
+				return json((await fetchRows({ take: options.limit, offset: options.offset })).map(normalizeGroupMembershipRow));
 			}
 
 			if (method === 'POST' && pathname.match(/^\/groups\/[^/]+\/members$/)) {
