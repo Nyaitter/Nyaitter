@@ -93,6 +93,18 @@ function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings
   };
 }
 
+// The dedicated OAuth hostname exposes one resource at its configured path and root.
+function bindingRoutes(apiPath, settings) {
+  const legacyPath = apiPath('/mcp');
+  const routes = [{ path: legacyPath, guard: [] }];
+  if (settings && settings.path !== legacyPath) routes.push({ path: settings.path, guard: [] });
+  if (settings && !routes.some(route => route.path === '/')) {
+    const canonicalRoot = (req, res, next) => oauth.matchesHost(req.headers.host, settings) ? next() : next('route');
+    routes.push({ path: '/', guard: [canonicalRoot] });
+  }
+  return routes;
+}
+
 // Bound validation work before passing parsed JSON to the protocol validators.
 // express.json() enforces server.jsonBodyLimit on the original bytes.
 function acceptable(value, depth = 0) {
@@ -150,4 +162,4 @@ function createEndpoint({ apiPath, operations, env = process.env, settings = nul
   }];
 }
 
-module.exports = { createGate, createEndpoint, oauth };
+module.exports = { createGate, createEndpoint, bindingRoutes, oauth };

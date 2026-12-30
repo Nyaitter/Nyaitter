@@ -84,6 +84,24 @@ class StorageAdapter {
   async listFiles(folder, options = {}) {
     throw new Error('listFiles() must be implemented');
   }
+  // 容量は全件を数え、一覧だけを指定された件数に制限する。
+  // 個別取得だけを実装するアダプタには既存のページ取得を使う。
+  async getInventory(folder, { limit = 5000 } = {}) {
+    const maxItems = Math.min(5000, Math.max(0, Math.floor(Number(limit) || 0)));
+    const readFiles = async () => {
+      const files = [];
+      while (files.length < maxItems) {
+        const size = Math.min(1000, maxItems - files.length);
+        const page = await this.listFiles(folder, { limit: size, offset: files.length });
+        const list = Array.isArray(page) ? page : [];
+        files.push(...list);
+        if (list.length < size) break;
+      }
+      return files.slice(0, maxItems);
+    };
+    const [usedBytes, files] = await Promise.all([this.getUsage(folder), readFiles()]);
+    return { usedBytes, files };
+  }
 }
 
 module.exports = StorageAdapter;

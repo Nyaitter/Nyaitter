@@ -307,9 +307,10 @@ app.use(httpCompression);
 // エラーを返した場合も、エラーレスポンスに CORS ヘッダーを残すため。
 const mcp = process.env.NYAITTER_MCP_ENABLED === 'true' ? require('./mcp') : null;
 const mcpOAuth = mcp ? mcp.oauth.oauthConfig() : null;
+const mcpRoutes = mcp ? mcp.bindingRoutes(apiPath,mcpOAuth) : [];
 if (mcpOAuth) {
     const { oauthInternal } = require('./mcp/oauthContext');
-    const allowed = new Set([mcpOAuth.path, mcpOAuth.metadataPath, mcpOAuth.authMetadataPath,
+    const allowed = new Set(['/', mcpOAuth.path, mcpOAuth.metadataPath, mcpOAuth.authMetadataPath,
         '/.well-known/oauth-protected-resource','/oauth/authorize','/oauth/token','/oauth/register','/oauth/revoke']);
     app.use((req,res,next)=>{
         if (!req[oauthInternal] && mcp.oauth.matchesHost(req.headers.host,mcpOAuth) && !allowed.has(req.path)) return res.status(404).end();
@@ -319,8 +320,7 @@ if (mcpOAuth) {
 }
 if (mcp) {
     const gate=mcp.createGate(undefined,undefined,mcpOAuth);
-    app.all(apiPath('/mcp'),gate);
-    if(mcpOAuth&&mcpOAuth.path!==apiPath('/mcp'))app.all(mcpOAuth.path,gate);
+    for (const {path,guard} of mcpRoutes) app.all(path,...guard,gate);
 }
 app.use(connectCors);
 app.use(flexibleCors);
@@ -333,8 +333,8 @@ const preParseLimiter = createRateLimiter({
     keyGenerator: (req) => `ip:${getClientIp(req)}`,
 });
 app.use(API_ENDPOINT, preParseLimiter);
-const separateMcpPath = mcpOAuth && mcpOAuth.path !== apiPath('/mcp');
-if (separateMcpPath) app.use(mcpOAuth.path, preParseLimiter);
+const separateMcpRoutes = mcpRoutes.filter(route => route.path !== apiPath('/mcp'));
+for (const {path,guard} of separateMcpRoutes) app.all(path,...guard,preParseLimiter);
 // ルート直下の共有・埋め込み表示も接続元で数える。
 const embedLimiter = createRateLimiter({
     windowMs: 60 * 1000,
@@ -372,7 +372,7 @@ const apiRateGuard = (req, res, next) => {
     });
 };
 app.use(API_ENDPOINT, apiRateGuard);
-if (separateMcpPath) app.use(mcpOAuth.path, apiRateGuard);
+for (const {path,guard} of separateMcpRoutes) app.all(path,...guard,apiRateGuard);
 // Bound deep OFFSET requests before they reach SQL-backed listing routes.
 app.use(API_ENDPOINT, normalizePaginationParams);
 const authAttemptGuard = (options) => (req, res, next) => {
@@ -984,9 +984,9 @@ app.use(apiPath('/auth'), require('./routes/auth'));
 if (mcp) {
     const { operations } = require('./mcp/catalog');
     const endpoint=mcp.createEndpoint({ apiPath, operations, settings: mcpOAuth });
-    app.post(apiPath('/mcp'),...endpoint);
-    if(mcpOAuth&&mcpOAuth.path!==apiPath('/mcp')){
-        app.post(mcpOAuth.path,express.json({limit:config.server.jsonBodyLimit}),...endpoint);
+    for (const {path,guard} of mcpRoutes) {
+        const parser = path === apiPath('/mcp') ? [] : [express.json({limit:config.server.jsonBodyLimit})];
+        app.post(path,...guard,...parser,...endpoint);
     }
 }
 

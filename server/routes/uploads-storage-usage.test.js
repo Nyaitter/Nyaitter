@@ -14,14 +14,15 @@ const BotTokenManager = require('../services/auth/BotTokenManager');
 const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
 const uploads = require('./uploads');
 
-async function setup(t) {
+async function setup(t, { wrapStorage = false } = {}) {
   const uploadDir = await mkdtemp(path.join(os.tmpdir(), 'nyaitter-storage-'));
   const storage = new LocalStorageAdapter({ uploadDir, publicEndpoint: '/files' });
   const db = new InMemoryAdapter();
   const app = express();
   app.use(express.json({ limit: '2mb' }));
   app.locals.dbAdapter = db;
-  app.locals.storageAdapter = storage;
+  const ImageNormalizingStorageAdapter = require('../adapters/storage/ImageNormalizingStorageAdapter');
+  app.locals.storageAdapter = wrapStorage ? new ImageNormalizingStorageAdapter(storage) : storage;
   app.use('/uploads', uploads);
   const server = await new Promise((resolve) => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
@@ -296,4 +297,103 @@ test('Postgres アダプタはファイルごとの参照先とアプリの出�
   });
   assert.equal(await adapter.deleteAttachmentSources(['attachments/1/post.png']), 1);
   assert.deepEqual(await adapter.getAttachmentSources(['attachments/1/post.png']), {});
+});
+
+test('ローカル一覧は一度の走査で全容量・5000件上限・ページ・プールを維持する', async (t) => {
+  const { mkdir, writeFile, utimes } = require('node:fs/promises');
+  const { db, storage, origin, session, cookieAuth } = await setup(t, { wrapStorage: true });
+  const owner = await db.createUser({ name: 'inventory-owner' });
+  const imposter = await db.createUser({
+    name: 'inventory-imposter', auth_provider: 'imposter',
+    settings: { imposter: { parent_id: owner.id, members: [] } },
+  });
+  const outsider = await db.createUser({ name: 'inventory-outsider' });
+  // 実際のプール解決処理を通す。自身の一覧に共有先のファイルは混ぜない。
+  assert.deepEqual(
+    (await require('../services/ImposterService').resolveStoragePoolUserIds(db, owner.id)).sort((a,b)=>a-b),
+    [owner.id, imposter.id].sort((a,b)=>a-b),
+  );
+  const count = 5003;
+  const folder = 'attachments/' + owner.id;
+  const dir = path.join(storage.uploadDir, folder);
+  await mkdir(dir, { recursive: true });
+  for (let base = 0; base < count; base += 100) {
+    await Promise.all(Array.from({length: Math.min(100,count-base)}, async (_,i) => {
+      const idx = base+i, filename = path.join(dir, 'file-' + idx + '.txt');
+      await writeFile(filename, Buffer.alloc(3));
+      const updatedAt = new Date(1700000000000 + idx*1000);
+      await utimes(filename, updatedAt, updatedAt);
+    }));
+  }
+  const childKey = 'attachments/' + imposter.id + '/child.txt';
+  await storage.uploadToId({ key: childKey, file: Buffer.alloc(17) });
+  await storage.uploadToId({ key: 'attachments/' + outsider.id + '/private.txt', file: Buffer.alloc(97) });
+
+  let ownVisits = 0, childVisits = 0;
+  const walk = storage._walkFiles.bind(storage);
+  storage._walkFiles = (directory, visit) => walk(directory, (filename, basename) => {
+    if (filename.startsWith(dir + path.sep)) ownVisits++;
+    if (filename.endsWith('/child.txt')) childVisits++;
+    return visit(filename, basename);
+  });
+  const headers = cookieAuth(await session(owner.id));
+  const payload = await fetch(origin+'/uploads/storage?limit=3&offset=999', { headers }).then(async response => {
+    assert.equal(response.status, 200);
+    return response.json();
+  });
+  assert.equal(ownVisits, count, '自身の全ファイルを二度以上走査しない');
+  assert.equal(childVisits, 1, 'プールの別フォルダは容量だけを1回取得');
+  assert.equal(payload.used_bytes, count*3+17);
+  assert.equal(payload.total_files, 5000);
+  assert.deepEqual(payload.files.map(row=>row.id), [4003,4002,4001].map(id=>folder+'/file-'+id+'.txt'));
+  assert.equal(payload.apps.find(a=>a.id==='nyaitter').file_count,5000);
+  assert.equal(payload.apps.find(a=>a.id==='nyaitter').total_bytes,5000*3);
+
+  // 次のリクエストでは更新後の容量・一覧。リクエスト間キャッシュは置かない。
+  const newest = folder+'/newest.txt';
+  await storage.uploadToId({ key: newest, file: Buffer.alloc(5) });
+  await storage.delete(folder+'/file-5002.txt');
+  ownVisits = childVisits = 0;
+  const after = await fetch(origin+'/uploads/storage?limit=1', {headers}).then(r=>r.json());
+  assert.equal(after.used_bytes,count*3+17+5-3);
+  assert.equal(after.files[0].id,newest);
+  assert.equal(ownVisits,count);
+  assert.equal(childVisits,1);
+});
+
+test('ローカルの一覧中に削除されたファイルは容量にも一覧にも含めない', async (t) => {
+  const uploadDir = await mkdtemp(path.join(os.tmpdir(),'nyaitter-inventory-delete-'));
+  t.after(()=>rm(uploadDir,{recursive:true,force:true}));
+  const storage = new LocalStorageAdapter({uploadDir});
+  const folder='attachments/1';
+  const removed=await storage.upload({folder,file:Buffer.from('gone'),fileName:'gone.txt'});
+  const kept=await storage.upload({folder,file:Buffer.from('kept'),fileName:'kept.txt'});
+  const walk=storage._walkFiles.bind(storage);
+  storage._walkFiles=(directory,visit)=>walk(directory,async(filename,name)=>{
+    if(filename===path.join(uploadDir,removed.id)) await storage.delete(removed.id);
+    return visit(filename,name);
+  });
+  const inventory=await storage.getInventory(folder);
+  assert.equal(inventory.usedBytes,4);
+  assert.deepEqual(inventory.files.map(file=>file.id),[kept.id]);
+});
+
+test('従来型ストレージのinventoryは使用量と既存ページの結果を維持する', async () => {
+  const StorageAdapter = require('../adapters/storage/StorageAdapter');
+  const ImageNormalizingStorageAdapter = require('../adapters/storage/ImageNormalizingStorageAdapter');
+  const rows=Array.from({length:2001},(_,i)=>({id:String(i),size:8}));
+  const calls=[];
+  const legacy={
+    async getUsage(folder){calls.push(['usage',folder]);return 2001*8;},
+    async listFiles(folder,{limit,offset}){calls.push(['list',folder,limit,offset]);return rows.slice(offset,offset+limit);},
+  };
+  const wrapper=new ImageNormalizingStorageAdapter(legacy);
+  assert.equal(wrapper instanceof StorageAdapter,true);
+  const inventory=await wrapper.getInventory('attachments/1');
+  assert.deepEqual(inventory,{usedBytes:2001*8,files:rows});
+  assert.deepEqual(calls.filter(x=>x[0]==='usage'),[['usage','attachments/1']]);
+  assert.deepEqual(calls.filter(x=>x[0]==='list'),[
+    ['list','attachments/1',1000,0],['list','attachments/1',1000,1000],
+    ['list','attachments/1',1000,2000],
+  ]);
 });

@@ -216,7 +216,10 @@ const methods = {
 
 		if (indexedKeys.length > 0) {
 			const { rows: postRows } = await this.pool.query(
-				`SELECT ${postRowColumns('p')}, ny_attachment_keys(p.attachments) AS _attachment_keys
+				// 一覧用は参照先 ID と canViewPostWithContext が判定する列だけ必要。
+				// 本文・タグ・インプレッションは返却しないので、別表の行ごとの探索も不要。
+				`SELECT p.id, p.user_id, p.lock, p.age_rating, p.group_id, p.scheduled_at,
+				        p.reply_to, p.repost_to, p.post_options, ny_attachment_keys(p.attachments) AS _attachment_keys
 				 FROM posts p
 				 WHERE p.attachments IS NOT NULL AND ny_attachment_keys(p.attachments) && $1::text[]
 				 LIMIT 1000`,

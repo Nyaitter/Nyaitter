@@ -14,7 +14,7 @@ const NyaitterAuthManager=require('../services/auth/NyaitterAuthManager');
 const {createAppScopeGuard}=require('../middleware/appScopeGuard');
 const {requireAuth,csrfProtection,apiCachePolicy}=require('../middleware/auth');
 const api=require('../utils/ApiRegistry');
-const {createGate,createEndpoint,oauth}=require('./index');
+const {createGate,createEndpoint,bindingRoutes,oauth}=require('./index');
 const {operations}=require('./catalog');
 const {oauthInternal}=require('./oauthContext');
 
@@ -56,9 +56,11 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   Object.assign(process.env,{NYAITTER_MCP_ENABLED:'true',NYAITTER_MCP_PUBLIC_URL:url,NYAITTER_MCP_CLIENT_URL:`${origin}/`,NYAITTER_MCP_OAUTH_REDIRECT_URIS:callback});
   const settings=oauth.oauthConfig();
   oauth.registerRoutes(app,settings);
-  app.all('/mcp',createGate(new Set(),new Set(['127.0.0.1']),settings));
-  app.use(express.json({limit:'128kb'})); app.use(apiCachePolicy,csrfProtection);
   const prefix='/api',apiPath=suffix=>prefix+suffix;
+  const bindings=bindingRoutes(apiPath,settings);
+  const gate=createGate(new Set(),new Set(['127.0.0.1']),settings);
+  for(const {path,guard} of bindings)app.all(path,...guard,gate);
+  app.use(express.json({limit:'128kb'})); app.use(apiCachePolicy,csrfProtection);
   const sent=[],deleted=[];const posts=api.createRouter({tag:'posts',basePath:'/posts'});
   posts.get({path:'/search',summary:'Search fixture',auth:'optional'},requireAuth,(req,res)=>res.json({id:req.user.id,query:req.query.q}));
   posts.post({path:'/',summary:'Create fixture',auth:'required'},requireAuth,(req,res)=>{sent.push({id:req.user.id,body:req.body.content});res.json({post:sent.at(-1)});});
@@ -68,11 +70,19 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   app.use(apiPath('/notifications'),createAppScopeGuard('notifications'),require('../routes/notifications'));
   app.use(apiPath('/imposters'),createAppScopeGuard('imposters'),require('../routes/imposters'));
   app.use(apiPath('/nyaitter-auth'),require('../routes/nyaitterAuth'));
-  app.post('/mcp',...createEndpoint({apiPath,operations,env:{},settings}));
+  const mcpEndpoint=createEndpoint({apiPath,operations,env:{},settings});
+  for(const {path,guard} of bindings)app.post(path,...guard,...mcpEndpoint);
+  app.post('/',(req,res)=>res.json({ordinaryRoot:true}));
   const json=(path,method,body,token)=>fetch(origin+path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body),redirect:'manual'});
   const form=(path,body,authorization)=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',...(authorization?{Authorization:authorization}:{})},body:new URLSearchParams(body),redirect:'manual'});
   const mcpProbe=await json('/mcp','POST',{jsonrpc:'2.0',id:1,method:'ping'});
   assert.equal(mcpProbe.status,401);assert.match(mcpProbe.headers.get('WWW-Authenticate'),/resource_metadata=/);
+  const rootProbe=await json('/','POST',{jsonrpc:'2.0',id:1,method:'ping'});
+  assert.equal(rootProbe.status,401);
+  assert.equal(rootProbe.headers.get('WWW-Authenticate'),mcpProbe.headers.get('WWW-Authenticate'));
+  const ordinaryRoot=await new Promise((resolve,reject)=>{const r=require('node:http').request(origin+'/',{method:'POST',headers:{Host:'ordinary.example.test','Content-Type':'application/json'}},response=>{let body='';response.on('data',d=>body+=d);response.on('end',()=>resolve({status:response.statusCode,body}));});r.on('error',reject);r.end('{}');});
+  assert.equal(ordinaryRoot.status,200);assert.equal(JSON.parse(ordinaryRoot.body).ordinaryRoot,true);
+
   const callbackOrigin=new URL(callback).origin;
   const browserProbe=await fetch(url,{method:'POST',headers:{Origin:callbackOrigin,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'ping'})});
   assert.equal(browserProbe.status,401);
@@ -241,6 +251,13 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   const tools=await fetch(url,{method:'POST',headers:{...browserHeaders,'MCP-Protocol-Version':initialized.result.protocolVersion},body:JSON.stringify({jsonrpc:'2.0',id:8,method:'tools/list',params:{}})});
   assert.equal(tools.status,200);
   assert.ok((await rpcResponse(tools)).result.tools.some(tool=>tool.name==='nyaitter_read'));
+  const rootInit=await fetch(origin+'/',{method:'POST',headers:browserHeaders,body:JSON.stringify({jsonrpc:'2.0',id:9,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'root-fixture',version:'1'}}})});
+  assert.equal(rootInit.status,200);
+  const rootProtocol=(await rpcResponse(rootInit)).result.protocolVersion;
+  const rootTools=await fetch(origin+'/',{method:'POST',headers:{...browserHeaders,'MCP-Protocol-Version':rootProtocol},body:JSON.stringify({jsonrpc:'2.0',id:10,method:'tools/list',params:{}})});
+  assert.equal(rootTools.status,200);
+  assert.ok((await rpcResponse(rootTools)).result.tools.some(tool=>tool.name==='nyaitter_read'));
+
   const rejectedLegacy=await fetch(url,{method:'POST',headers:{...browserHeaders,Authorization:'Bearer nyauth_fixture_legacy'},body:'{}'});
   assert.equal(rejectedLegacy.status,403);
   const rejectedCookie=await fetch(url,{method:'POST',headers:{...browserHeaders,Cookie:'session=not-a-token'},body:'{}'});

@@ -180,34 +180,49 @@ class LocalStorageAdapter extends StorageAdapter {
     }
   }
 
-  async getUsage(folder) {
-    const { resolvedPath } = this._resolveFolder(folder);
-    let total = 0;
-    await this._walkFiles(resolvedPath, async (filePath) => {
-      const stat = await fs.stat(filePath);
-      total += stat.size;
-    });
-    return total;
-  }
-
-  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
+  // 容量・一覧は同じフォルダを再走査せず、同じ stat 結果から求める。
+  // 一覧の上限にかかわらず容量は全ファイル分を集計する。
+  async _scanInventory(folder, window) {
     const { normalizedFolder, resolvedPath } = this._resolveFolder(folder);
-    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
-    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    let usedBytes = 0;
     const files = [];
-    await this._walkFiles(resolvedPath, async (filePath, fileName) => {
-      const stat = await fs.stat(filePath);
+    await this._walkFiles(resolvedPath, async (filePath) => {
+      const stat = await fs.stat(filePath).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (!stat || !stat.isFile()) return;
+      usedBytes += stat.size;
+      if (!window) return;
       const relativePath = path.relative(resolvedPath, filePath).split(path.sep).join('/');
+      const id = `${normalizedFolder}/${relativePath}`;
       files.push({
-        id: `${normalizedFolder}/${relativePath}`,
-        name: getOriginalFileNameFromStorageKey(`${normalizedFolder}/${relativePath}`),
+        id,
+        name: getOriginalFileNameFromStorageKey(id),
         size: stat.size,
         updatedAt: stat.mtime.toISOString(),
       });
     });
-    return files
-      .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))
-      .slice(safeOffset, safeOffset + maxItems);
+    return {
+      usedBytes,
+      files: files.sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt))).slice(0, window),
+    };
+  }
+
+  async getInventory(folder, { limit = 5000 } = {}) {
+    const window = Math.min(5000, Math.max(0, Math.floor(Number(limit) || 0)));
+    return this._scanInventory(folder, window);
+  }
+
+  async getUsage(folder) {
+    return (await this._scanInventory(folder, 0)).usedBytes;
+  }
+
+  async listFiles(folder, { limit = 500, offset = 0 } = {}) {
+    const maxItems = Math.min(1000, Math.max(1, Math.floor(Number(limit) || 500)));
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const { files } = await this._scanInventory(folder, safeOffset + maxItems);
+    return files.slice(safeOffset);
   }
 }
 
