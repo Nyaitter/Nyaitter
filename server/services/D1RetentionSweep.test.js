@@ -8,7 +8,7 @@ const { test } = require('node:test');
 
 // D1 プロキシの保持掃除が、Postgres 実装と同じ対象・同じ条件で
 // 削除することを、実物の Worker を SQLite スタブで実行して固定する。
-function d1Binding(sqlite) {
+function d1Binding(sqlite, onRun = () => {}) {
   return {
     prepare(sql) {
       let args = [];
@@ -16,6 +16,7 @@ function d1Binding(sqlite) {
         bind(...values) { args = values; return this; },
         async run() {
           const info = sqlite.prepare(sql).run(...args);
+          onRun(sql, Number(info.changes));
           return { meta: { changes: info.changes } };
         },
         async all() { return { results: sqlite.prepare(sql).all(...args) }; },
@@ -48,7 +49,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
     CREATE TABLE login_approvals (id INTEGER PRIMARY KEY, expires_at TEXT);
     CREATE TABLE device_login_requests (id INTEGER PRIMARY KEY, expires_at TEXT);
     CREATE TABLE translations (id INTEGER PRIMARY KEY, created_at INTEGER);
-    CREATE TABLE translation_terms (translation_id INTEGER);
+    CREATE TABLE translation_terms (translation_id INTEGER NOT NULL REFERENCES translations(id) ON DELETE CASCADE, term TEXT NOT NULL, PRIMARY KEY (translation_id, term));
     CREATE TABLE post_events (id TEXT PRIMARY KEY, status TEXT, processed_at TEXT, created_at TEXT);
     CREATE TABLE account_recovery_requests (id INTEGER PRIMARY KEY, status TEXT, consumed_at TEXT, decided_at TEXT, started_at TEXT);
     CREATE TABLE logs (id INTEGER PRIMARY KEY, log_time TEXT);
@@ -63,8 +64,9 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
   // 期限切れ（消える）と新しい（残る）を1件ずつ入れる。
   sqlite.prepare('INSERT INTO translations (id, created_at) VALUES (?, ?)').run(1, now - 200 * DAY);
   sqlite.prepare('INSERT INTO translations (id, created_at) VALUES (?, ?)').run(2, now);
-  sqlite.prepare('INSERT INTO translation_terms (translation_id) VALUES (?)').run(1);
-  sqlite.prepare('INSERT INTO translation_terms (translation_id) VALUES (?)').run(2);
+  const insertTerm = sqlite.prepare('INSERT INTO translation_terms (translation_id, term) VALUES (?, ?)');
+  for (let i = 0; i < 5; i += 1) insertTerm.run(1, String(i));
+  insertTerm.run(2, 'live');
   sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e1', 'completed', iso(now - 40 * DAY), iso(now - 40 * DAY));
   sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e2', 'completed', iso(now), iso(now));
   sqlite.prepare('INSERT INTO post_events (id, status, processed_at, created_at) VALUES (?, ?, ?, ?)').run('e3', 'failed', iso(now), iso(now - 100 * DAY));
@@ -119,14 +121,19 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
       groupDmSendRequestsBefore: iso(now - 30 * DAY),
       groupHistoryBefore: iso(now - 180 * DAY),
       expiredBefore: iso(now),
-      batchSize: 1000,
+      batchSize: 2,
     }),
   });
-  const response = await worker.fetch(request, { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' }, {});
+  const termBatches = [];
+  const binding = d1Binding(sqlite, (sql, count) => {
+    if (/^\s*DELETE FROM translation_terms\b/i.test(sql)) termBatches.push(count);
+  });
+  const response = await worker.fetch(request, { DB: binding, AUTH_TOKEN: 'test-token' }, {});
   assert.equal(response.status, 200);
   const counts = await response.json();
   assert.equal(counts.translations, 1);
-  assert.equal(counts.translationTerms, 1);
+  assert.equal(counts.translationTerms, 5);
+  assert.deepEqual(termBatches, [2, 2, 1]);
   assert.equal(counts.postEventsCompleted, 1);
   assert.equal(counts.postEventsFailed, 1);
   assert.equal(counts.accountRecoveryRequests, 1);
@@ -140,6 +147,7 @@ test('D1 の保持掃除は全対象を Postgres と同じ条件で削除する'
 
   const remaining = (table) => sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
   assert.equal(remaining('translations'), 1);
+  assert.equal(remaining('translation_terms'), 1);
   assert.equal(remaining('post_events'), 2);
   assert.equal(remaining('account_recovery_requests'), 1);
   assert.equal(remaining('logs'), 1);

@@ -7,6 +7,16 @@ const {
 const { normalizeSnapshot } = require('../../../../services/DataMigrationService');
 const { toIsoString } = require('./rowUtils');
 
+function retentionDeleteSql(table, keyColumn, condition) {
+	if (!Array.isArray(keyColumn)) {
+		return `DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT $2)`;
+	}
+	const keys = keyColumn.join(', ');
+	const match = keyColumn.map(column => `target.${column} = picked.${column}`).join(' AND ');
+	return `WITH picked AS MATERIALIZED (SELECT ${keys} FROM ${table} WHERE ${condition} LIMIT $2)
+	        DELETE FROM ${table} target USING picked WHERE ${match}`;
+}
+
 const methods = {
 	async exportDataSnapshot() {
 		if (!this.pool) throw new Error('PostgreSQL adapter is not connected');
@@ -54,7 +64,7 @@ const methods = {
 			['modLogs', 'mod_logs', 'id', `action = 'moderate_post_retry' AND created_at < $1`, modLogRetryBefore],
 			['modLogSuccess', 'mod_logs', 'id', `result = 'success' AND created_at < $1`, modLogSuccessBefore],
 			['notifications', 'notifications', 'id', 'created_at < $1', notificationsBefore],
-			['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < $1)', translationTermsBefore,
+			['translationTerms', 'translation_terms', ['translation_id', 'term'], 'translation_id IN (SELECT id FROM translations WHERE created_at < $1)', translationTermsBefore,
 				(cutoffIso) => String(new Date(cutoffIso).getTime())],
 			['translations', 'translations', 'id', 'created_at < $1', translationsBefore,
 				(cutoffIso) => String(new Date(cutoffIso).getTime())],
@@ -73,12 +83,10 @@ const methods = {
 			if (cutoff == null) { counts[key] = 0; continue; }
 			const cutoffIso = toIsoString(cutoff) || new Date(cutoff).toISOString();
 			const cutoffValue = transformCutoff ? transformCutoff(cutoffIso) : cutoffIso;
+			const sql = retentionDeleteSql(table, keyColumn, condition);
 			let total = 0;
 			for (;;) {
-				const { rowCount } = await this.pool.query(
-					`DELETE FROM ${table} WHERE ${keyColumn} IN (SELECT ${keyColumn} FROM ${table} WHERE ${condition} LIMIT $2)`,
-					[cutoffValue, limit],
-				);
+				const { rowCount } = await this.pool.query(sql, [cutoffValue, limit]);
 				const deleted = Number(rowCount) || 0;
 				total += deleted;
 				if (deleted < limit) break;

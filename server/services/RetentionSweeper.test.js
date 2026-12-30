@@ -235,3 +235,66 @@ test('いいね集計の失敗は別に記録し、実行中は重複せず、�
     ['delete'], ['expire'],
   ]);
 });
+
+
+test('翻訳用語の保持削除は共通用語と独立した締め切りを維持する', async () => {
+  const now = Date.UTC(2026, 0, 1);
+  const db = new InMemoryAdapter();
+  const entries = [['old', 200], ['mid', 40], ['cascade', 25], ['edge', 20], ['live', 0]];
+  for (const [hash, age] of entries) {
+    await db.saveTranslation({
+      sourceHash: hash, sourceText: hash, sourceNormalized: hash, bigramCount: 2,
+      sourceLanguage: 'ja', targetLanguage: 'en', translatedText: hash, terms: ['shared', hash],
+    });
+    db.translationCreatedAt.set(`${hash}|en`, now - age * DAY);
+  }
+  const counts = await db.deleteExpiredRetentionRows({
+    translationTermsBefore: new Date(now - 30 * DAY).toISOString(),
+    translationsBefore: new Date(now - 20 * DAY).toISOString(),
+  });
+  assert.equal(counts.translationTerms, 4);
+  assert.equal(counts.translations, 3);
+  assert.deepEqual([...db.translationTerms.get('shared')].sort(), ['edge|en', 'live|en']);
+  assert.equal(db.translationTerms.has('cascade'), false);
+  assert.equal(db.translationCreatedAt.has('edge|en'), true);
+});
+
+test('Postgres の翻訳用語保持掃除は複合キーで行上限を守る', {
+  skip: !process.env.RETENTION_SWEEP_TEST_DATABASE_URL,
+}, async t => {
+  const { Pool } = require('pg');
+  const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
+  const pool = new Pool({ connectionString: process.env.RETENTION_SWEEP_TEST_DATABASE_URL, max: 1 });
+  const client = await pool.connect();
+  t.after(async () => { await client.query('ROLLBACK'); client.release(); await pool.end(); });
+  await client.query(`BEGIN;
+    CREATE TEMP TABLE translations (id TEXT PRIMARY KEY, created_at BIGINT NOT NULL) ON COMMIT DROP;
+    CREATE TEMP TABLE translation_terms (translation_id TEXT NOT NULL REFERENCES translations(id) ON DELETE CASCADE, term TEXT NOT NULL, PRIMARY KEY (translation_id, term)) ON COMMIT DROP;
+    CREATE TEMP TABLE reputation_notice_claims (notice_key TEXT PRIMARY KEY) ON COMMIT DROP;
+    CREATE TEMP TABLE community_notes (id INTEGER PRIMARY KEY) ON COMMIT DROP;
+  `);
+  const now = Date.UTC(2026, 0, 1);
+  for (const [id, age, count] of [['old', 200, 5], ['mid', 40, 2], ['edge', 30, 1], ['live', 0, 1]]) {
+    await client.query('INSERT INTO translations(id,created_at) VALUES ($1,$2)', [id, now - age * DAY]);
+    await client.query('INSERT INTO translation_terms SELECT $1, i::text FROM generate_series(1,$2::int) i', [id, count]);
+  }
+  const db = new PostgresAdapter();
+  const termBatches = [];
+  db.pool = {
+    async query(sql, args) {
+      const result = await client.query(sql, args);
+      if (/DELETE FROM translation_terms\b/i.test(sql)) termBatches.push(result.rowCount);
+      return result;
+    },
+  };
+  const counts = await db.deleteExpiredRetentionRows({
+    translationTermsBefore: new Date(now - 30 * DAY).toISOString(),
+    translationsBefore: new Date(now - 180 * DAY).toISOString(),
+    batchSize: 2,
+  });
+  assert.equal(counts.translationTerms, 7);
+  assert.equal(counts.translations, 1);
+  assert.deepEqual(termBatches, [2, 2, 2, 1]);
+  assert.deepEqual((await client.query('SELECT id FROM translations ORDER BY id')).rows.map(row => row.id), ['edge', 'live', 'mid']);
+  assert.deepEqual((await client.query('SELECT translation_id FROM translation_terms ORDER BY translation_id')).rows.map(row => row.translation_id), ['edge', 'live']);
+});

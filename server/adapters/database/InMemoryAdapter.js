@@ -4056,28 +4056,31 @@ class InMemoryAdapter extends DatabaseAdapter {
 		counts.modLogSuccess = modLogsSuccessBefore - this.modLogs.length;
 
 		const termsCutoffMs = new Date(translationTermsBefore).getTime();
-		if (Number.isFinite(termsCutoffMs)) {
-			for (const [key, createdAt] of [...(this.translationCreatedAt || new Map()).entries()]) {
-				if (!(createdAt < termsCutoffMs)) continue;
-				for (const [term, keys] of [...(this.translationTerms || new Map()).entries()]) {
-					if (keys.delete(key)) {
-						counts.translationTerms += 1;
-						if (keys.size === 0) this.translationTerms.delete(term);
-					}
-				}
-			}
-		}
-
 		const translationsCutoffMs = new Date(translationsBefore).getTime();
-		if (Number.isFinite(translationsCutoffMs)) {
-			for (const [key, createdAt] of [...(this.translationCreatedAt || new Map()).entries()]) {
-				if (!(createdAt < translationsCutoffMs)) continue;
-				if ((this.translations || new Map()).delete(key)) {
-					counts.translations += 1;
+		const sweepTerms = Number.isFinite(termsCutoffMs);
+		const sweepTranslations = Number.isFinite(translationsCutoffMs);
+		if (sweepTerms || sweepTranslations) {
+			const expiredTermKeys = new Set();
+			const expiredTranslationKeys = new Set();
+			for (const [key, createdAt] of this.translationCreatedAt || []) {
+				if (sweepTerms && createdAt < termsCutoffMs) expiredTermKeys.add(key);
+				if (sweepTranslations && createdAt < translationsCutoffMs) expiredTranslationKeys.add(key);
+			}
+			if (expiredTermKeys.size || expiredTranslationKeys.size) {
+				for (const [term, keys] of this.translationTerms || []) {
+					let removed = false;
+					for (const key of keys) {
+						const expiredTerm = expiredTermKeys.has(key);
+						if (!expiredTerm && !expiredTranslationKeys.has(key)) continue;
+						keys.delete(key);
+						removed = true;
+						if (expiredTerm) counts.translationTerms += 1;
+					}
+					if (removed && keys.size === 0) this.translationTerms.delete(term);
 				}
-				this.translationCreatedAt.delete(key);
-				for (const [term, keys] of [...(this.translationTerms || new Map()).entries()]) {
-					if (keys.delete(key) && keys.size === 0) this.translationTerms.delete(term);
+				for (const key of expiredTranslationKeys) {
+					if (this.translations?.delete(key)) counts.translations += 1;
+					this.translationCreatedAt.delete(key);
 				}
 			}
 		}

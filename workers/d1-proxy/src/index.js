@@ -4286,7 +4286,7 @@ export default {
 				if (body.translationTermsBefore) {
 					const termsCutoffMs = new Date(body.translationTermsBefore).getTime();
 					if (Number.isFinite(termsCutoffMs)) {
-						targets.push(['translationTerms', 'translation_terms', 'translation_id', 'translation_id IN (SELECT id FROM translations WHERE created_at < ?)', termsCutoffMs]);
+						targets.push(['translationTerms', 'translation_terms', 'rowid', 'translation_id IN (SELECT id FROM translations WHERE created_at < ?)', termsCutoffMs]);
 					}
 				}
 				if (body.translationsBefore) {
