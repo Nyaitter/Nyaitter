@@ -213,17 +213,42 @@ function spacedSearchPatterns(word) {
 	return [...new Set(patterns.map((pattern) => `%${pattern}0%`))];
 }
 
+// 語頭の記号は通常の trigram から外れるため、記号を含む候補も索引で確認する。
+// タグの JSON 表記を検索する語には、タグ検索用テキストの索引を適用しない。
+function leadingSymbolWindow(word) {
+	if (!simpleSubstringCandidate(word) || !SPACED_ASCII_SYMBOLS.includes(word[0])
+		|| /\s/.test(word[0]) || simpleTagMatchColumn(word) !== 'tags_search_text') return null;
+	return [word.slice(0, 8)];
+}
+
 function spacedSearchExpr(alias = '') {
 	return `nyaitter_search_spaced(COALESCE(${alias}view_content_lower, '') || chr(1) || COALESCE(${alias}tags_search_text_lower, ''))`;
 }
 
 // 候補条件の節。形の候補が複数ある場合は OR でつなぐ。
-function spacedLikeClause(alias, patterns, values) {
+function spacedLikeClause(alias, patterns, values, encodeWindow = false) {
 	const parts = patterns.map((pattern) => {
 		values.push(pattern);
-		return `${spacedSearchExpr(alias)} LIKE $${values.length}`;
+		const param = `$${values.length}`;
+		// 符号化も厳密照合と同じDBのlowerを使う。
+		const bound = encodeWindow ? `('%' || nyaitter_search_spaced(lower(${param}::text)) || '%')` : param;
+		return `${spacedSearchExpr(alias)} LIKE ${bound}`;
 	});
 	return parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`;
+}
+
+function simpleCandidateText(words, substrings, patterns, wrap = false, encodeWindow = false) {
+	const values = [];
+	const parts = patterns ? patterns.map(p => spacedLikeClause('', p, values, encodeWindow)) : words.map((word, i) => {
+		values.push(`%${escapeLikePattern(substrings[i])}%`);
+		const param = `$${values.length}`;
+		return `(view_content ILIKE ${param} OR ${simpleTagMatchColumn(word)} ILIKE ${param})`;
+	});
+	return { values, clause: wrap || parts.length > 1 ? `(${parts.join(' OR ')})` : parts[0] };
+}
+
+function sparseTextProbe(clause, values, patternCount) {
+	return { sql: `SELECT id FROM posts WHERE group_id IS NULL AND ${clause}`, values: values.slice(0, patternCount) };
 }
 
 // 詳細検索の候補確認の条件。OR のまとまりごとに、厳密条件と、その
@@ -358,11 +383,12 @@ const methods = {
 		const { sql, values } = candidate;
 		const sparseProbe = candidate.sparseProbe;
 		const exactJp = Boolean(sparseProbe.exactSearch);
+		const sparseMode = exactJp ? 'jp-exact' : 'spaced';
 		const key = bitmapProbeKey(exactJp ? 'jp-char-selectivity' : 'spaced-selectivity', sparseProbe.sql, sparseProbe.values);
 		const cached = this._searchBitmapProbeCache?.get(key);
 		if (cached?.expiresAt > Date.now()) {
 			const selected = preferredSpacedPlan(cached, exactJp);
-			if (sparseOnly && selected !== 'jp-exact') return null;
+			if (sparseOnly && (selected !== sparseMode || cached.retryAfter > Date.now())) return null;
 			if (selected !== 'spaced' && selected !== 'jp-exact') return selected ? { mode: selected } : null;
 		}
 		let mode = null;
@@ -375,7 +401,7 @@ const methods = {
 					(text, params) => client.query(text, params), key, sparseProbe.sql, sparseProbe.values,
 				);
 				mode = preferredSpacedPlan(probe, exactJp);
-				if (!mode || (sparseOnly && mode !== 'jp-exact')) return null;
+				if (!mode || (sparseOnly && mode !== sparseMode)) return null;
 				if (mode === 'ordered-dense-spaced') {
 					await client.query("SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL statement_timeout = '10000ms'");
 					const { rows } = await client.query(orderedSql, orderedValues);
@@ -391,9 +417,14 @@ const methods = {
 				return { mode, rows };
 			});
 		} catch (error) {
-			// 2字の候補数を確認する段階だけが失敗した場合は元の選択に戻す。
+			// 疎候補を確認できなければ元の選択に戻す。
 			// 確定した希少候補の実行が時間切れなら全件再走査を開始しない。
-			if (sparseOnly && mode !== 'jp-exact') return null;
+			if (sparseOnly && mode !== sparseMode) return null;
+			if (sparseOnly && !exactJp && error?.code === '57014') {
+				const failed = this._searchBitmapProbeCache?.get(key);
+				if (failed) failed.retryAfter = Date.now() + 60000;
+				return null;
+			}
 			if (exactJp && error?.code === '57014') throw error;
 			// プランの見積が外れた場合は、同じ検索文を続けて再実行しない。
 			if (mode && error?.code === '57014') return { mode, timedOut: true };
@@ -735,6 +766,10 @@ const methods = {
 				return second();
 			}
 		};
+		if (candidate?.leadingSymbolProbe) {
+			const preferred = await this._tryPreferredSpacedSearch(candidate.leadingSymbolProbe, orderedSql, orderedValues, { sparseOnly: true });
+			if (preferred?.rows) return preferred.rows;
+		}
 		// 2字は両字共起が多くても隣接する語が少ない場合がある。文字集合で
 		// 希少と判定できた場合だけこの索引を採用し、それ以外は従来の候補/順序選択を保つ。
 		if (candidate?.jpPairProbe) {
@@ -1142,13 +1177,9 @@ const methods = {
 			// 長い語は部分文字列、trigram を作れない語は文字間に 0 を挟んだ形で引く。
 			const substring = simpleSubstringCandidate(q);
 			const spacedPatterns = substring ? null : spacedSearchPatterns(q);
-			let candidate = null;
-			if (substring || spacedPatterns) {
-				const candidateValues = [];
-				const candidateClause = substring
-					? `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`
-					: spacedLikeClause('', spacedPatterns, candidateValues);
-				if (substring) candidateValues.push(`%${escapeLikePattern(substring)}%`);
+			const buildCandidate = (patterns, sparse = false, encodeWindow = false) => {
+				const { values: candidateValues, clause: candidateClause } = simpleCandidateText([q], [substring], patterns ? [patterns] : null, false, encodeWindow);
+				const patternCount = candidateValues.length;
 				candidateValues.push(q);
 				const queryIdx = candidateValues.length;
 				const candidateClauses = [
@@ -1161,22 +1192,24 @@ const methods = {
 				else if (normalizedBeforeId != null) candidateClauses.push(`id < $${queryIdx + 1}`);
 				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
 				const candidateOffsetIdx = candidateValues.length;
-				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
-					PUBLIC_SEARCH_ACL);
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
-				candidate = {
-					mode: substring ? 'substring' : 'spaced',
-					// 候補数の見積には閲覧条件や並び順のプランニングを含めない。
-					sparseProbe: spacedPatterns && !decodedCursor && normalizedBeforeId == null
-						&& normalizedOffset === 0 && mayPreferSparseSpacedPlan(q) ? {
-							sql: `SELECT id FROM posts WHERE group_id IS NULL AND ${candidateClause}`,
-							values: candidateValues.slice(0, queryIdx - 1),
-						} : null,
+				return {
+					mode: patterns ? 'spaced' : 'substring',
+					sparseProbe: sparse ? sparseTextProbe(candidateClause, candidateValues, patternCount) : null,
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
+					queryIdx,
 				};
+			};
+			let candidate = null;
+			if (substring || spacedPatterns) {
+				candidate = buildCandidate(spacedPatterns, Boolean(spacedPatterns && !decodedCursor && normalizedBeforeId == null
+					&& normalizedOffset === 0 && mayPreferSparseSpacedPlan(q)));
+				const symbolPatterns = leadingSymbolWindow(q);
+				if (symbolPatterns) candidate.leadingSymbolProbe = buildCandidate(symbolPatterns, true, true);
 				// カーソルでも候補索引を利用し、厳密な継続境界を維持する。
-				if (queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
+				if (candidate.queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
 					const probe = this._buildJpExactSearchProbe([q], orderedClauses, orderedValues,
 						`LIMIT $${limitIdx}${offsetSql}`, viewerId);
 					if (probe) {
@@ -1243,18 +1276,8 @@ const methods = {
 			const positiveWords = tier === 0 ? [q] : relatedWords;
 			const substrings = positiveWords.map(simpleSubstringCandidate);
 			const spacedPatterns = positiveWords.map(spacedSearchPatterns);
-			let candidate = null;
-			if (positiveWords.length > 0 && (substrings.every(Boolean) || spacedPatterns.every(Boolean))) {
-				const useSpaced = !substrings.every(Boolean);
-				const candidateValues = [];
-				const parts = useSpaced
-					? spacedPatterns.map(patterns => spacedLikeClause('', patterns, candidateValues))
-					: positiveWords.map((word, i) => {
-						candidateValues.push(`%${escapeLikePattern(substrings[i])}%`);
-						const param = `$${candidateValues.length}`;
-						return `(view_content ILIKE ${param} OR ${simpleTagMatchColumn(word)} ILIKE ${param})`;
-					});
-				const candidateClause = `(${parts.join(' OR ')})`;
+			const buildCandidate = (patterns, sparse = false, encodeWindow = false) => {
+				const { values: candidateValues, clause: candidateClause } = simpleCandidateText(positiveWords, substrings, patterns, true, encodeWindow);
 				const patternCount = candidateValues.length;
 				const exactMatchFor = (i) => orderedMatchFor(i + patternCount, i);
 				const candidateWhere = ['group_id IS NULL', candidateClause, tierMatch(tier, exactMatchFor)];
@@ -1265,14 +1288,20 @@ const methods = {
 					candidateWhere.push(`id < $${patternCount + wordCount + 1}`);
 				}
 				const candidateLimitIdx = candidateValues.length;
-				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId,
-					PUBLIC_SEARCH_ACL);
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
-				candidate = {
-					mode: useSpaced ? 'spaced' : 'substring',
+				return {
+					mode: patterns ? 'spaced' : 'substring',
+					sparseProbe: sparse ? sparseTextProbe(candidateClause, candidateValues, patternCount) : null,
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
 					values: candidateValues,
 				};
+			};
+			let candidate = null;
+			if (positiveWords.length > 0 && (substrings.every(Boolean) || spacedPatterns.every(Boolean))) {
+				candidate = buildCandidate(substrings.every(Boolean) ? null : spacedPatterns);
+				const symbolPatterns = positiveWords.map(leadingSymbolWindow);
+				if (symbolPatterns.every(Boolean)) candidate.leadingSymbolProbe = buildCandidate(symbolPatterns, true, true);
 				if (relatedWords.length > 0 && (decodedCursor || (normalizedBeforeId == null && normalizedOffset === 0))) {
 					const probe = this._buildJpExactSearchProbe(positiveWords, orderedWhere, orderedValues, `LIMIT $${limitIdx}`, viewerId);
 					if (probe) candidate.jpPairProbe = probe;

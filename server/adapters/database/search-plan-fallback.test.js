@@ -1282,3 +1282,84 @@ test('関連語候補のSQLは肯定する語だけを束縛し、否定語を�
     if(mode==='substring') assert.deepEqual(tier.values.slice(0,2),['%ravo%','%harlie%']);
   }
 });
+
+test('語頭記号の疎候補は記号を保つ索引で0件を確定し、通常走査を開始しない', async () => {
+  const { adapter, state } = adapterWithSimplePlan({candidatePlan: shortSearchBitmapPlan(24), spacedRows: []});
+  adapter._simpleSearchPlanCache = new Map([['simple\n@fixtureabcdef\ns', {mode:'ordered',timeoutMs:10000,expiresAt:Date.now()+60000}]]);
+  const result = await adapter.searchPostIds('@fixtureabcdef',51,0);
+  assert.deepEqual(result,{ids:[],has_more:false,next_cursor:null});
+  assert.equal(state.candidateExplains,1);
+  assert.equal(state.spacedSelects,1);
+  assert.equal(state.substringSelects,0);
+  assert.equal(state.orderedSelects,0);
+  assert.equal(state.plainSelects,0);
+  assert.equal(state.spacedValues[0][1],'@fixtureabcdef');
+  assert.equal(state.spacedValues[0][0],'@fixture');
+  assert.match(state.spacedSql[0],/nyaitter_search_spaced\(lower\(\$1::text\)\)/);
+  assert.match(state.spacedSql[0],/nyaitter_search_spaced/);
+  assert.match(state.spacedSql[0],/position\(lower\(\$2\)/);
+});
+
+test('語頭記号の密候補、索引欠如、タグJSON互換語は従来計画のまま', async () => {
+  for (const [word,plan] of [
+    ['#fixtureabcdef',shortSearchBitmapPlan(7000)],
+    ['@fixtureabcdef',shortSearchBitmapPlan(24,'idx_unrelated')],
+    ['%fixtureabcdef',shortSearchBitmapPlan(24)],
+    ['_fixtureabcdef',shortSearchBitmapPlan(24)],
+    ['[fixtureabcdef',shortSearchBitmapPlan(24)],
+    ['fixtureabcdef',shortSearchBitmapPlan(24)],
+  ]) {
+    const {adapter,state}=adapterWithSimplePlan({candidatePlan:plan,failMode:'ok'});
+    assert.deepEqual((await adapter.searchPostIds(word,51,0)).ids,[7],word);
+    assert.equal(state.spacedSelects,0,word);
+    assert.equal(state.orderedSelects,1,word);
+  }
+});
+
+test('語頭記号の疎候補が時間切れなら元の検索に戻り、同じ失敗を連続試行しない', async () => {
+  const {adapter,state}=adapterWithSimplePlan({candidatePlan:shortSearchBitmapPlan(24),spacedFailMode:'timeout',failMode:'ok'});
+  for(let i=0;i<2;i++){
+    adapter._simpleSearchCache?.clear();
+    assert.deepEqual((await adapter.searchPostIds('@fixtureabcdef',51,0)).ids,[7]);
+  }
+  assert.equal(state.spacedSelects,1);
+  assert.equal(state.orderedSelects,2);
+  assert.equal(state.candidateExplains,1);
+});
+
+test('語頭記号の疎候補はoffsetとcursorでも全検索語・閲覧条件・継続境界を保つ', async () => {
+  const rows=[{id:7,created_at:'2026-01-01T00:00:00Z'},{id:6,created_at:'2025-12-31T00:00:00Z'}];
+  const {adapter,state}=adapterWithSimplePlan({candidatePlan:shortSearchBitmapPlan(24),spacedRows:rows});
+  const page=await adapter.searchPostIds('@fixtureabcdef',1,0,null,1);
+  assert.ok(page.next_cursor);
+  await adapter.searchPostIds('@fixtureabcdef',1,5,null,1);
+  await adapter.searchPostIds('@fixtureabcdef',1,0,null,1,{cursor:page.next_cursor});
+  assert.equal(state.spacedSelects,3);
+  assert.equal(state.orderedSelects,0);
+  assert.match(state.spacedSql[1],/OFFSET \$4/);
+  assert.match(state.spacedSql[2],/\(created_at, id\) < \(\$3, \$4\)/);
+  assert.ok(state.spacedSql.every(sql=>sql.includes('group_id IS NULL')&&sql.includes('users')));
+  assert.ok(state.spacedValues.every(values=>values[1]==='@fixtureabcdef'));
+  assert.equal(state.spacedValues[1][3],5);
+  assert.equal(state.spacedValues[2][3],7);
+});
+
+
+test('関連語の語頭記号候補は各段の肯定語と否定する元語を正確に束縛する', async () => {
+  const {adapter,state}=adapterWithSimplePlan({candidatePlan:shortSearchBitmapPlan(24),spacedRows:[]});
+  const {buildTagRelations}=require('../../utils/relatedWords');
+  adapter._getTagRelations=async()=>buildTagRelations([
+    ['@tierfixtureab','@relatedprobea','@relatedprobeb'],
+    ['@tierfixtureab','@relatedprobea','@relatedprobeb'],
+  ]);
+  const r=await adapter.searchPostIds('@tierfixtureab',51,0,null,1);
+  assert.deepEqual(r.ids,[]);
+  assert.equal(state.spacedSelects,2);
+  assert.equal(state.orderedSelects,0);
+  assert.match(state.spacedSql[1],/AND NOT \(COALESCE\(position\(lower\(/);
+  assert.deepEqual(state.spacedValues[1].slice(2,5),['@tierfixtureab','@relatedprobea','@relatedprobeb']);
+  for(const [i,sql] of state.spacedSql.entries()){
+    const set=new Set([...sql.matchAll(/\$(\d+)/g)].map(m=>Number(m[1])));
+    assert.deepEqual([...set].sort((a,b)=>a-b),Array.from({length:state.spacedValues[i].length},(_,j)=>j+1));
+  }
+});
