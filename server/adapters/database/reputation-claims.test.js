@@ -140,6 +140,7 @@ test('G-1/G-2 evaluate: InMemory 実アダプタの claim 解放で却下通知�
     async getNote(id) { return Number(id) === 1 ? { ...state.note } : null; },
     async getPostById() { return { id: 10, userId: POST_AUTHOR, createdAt: '2026-01-01T00:00:00.000Z' }; },
     async getNoteVoteEvidence() { return evidence; },
+    async getNoteConsensusHistories() { return []; },
     async listNoteDistributionsByNote() { return []; },
     async getReputationProfile() { return {}; },
     async setStoredTrustRank() { return true; },

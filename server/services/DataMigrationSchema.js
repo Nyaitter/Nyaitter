@@ -495,6 +495,7 @@ const EXCLUDED_TABLES = Object.freeze([
   { table: 'note_reason_tag_defs', reason: '未対応: migration のシードで再生成できる定義表' },
   { table: 'note_reason_tags', reason: '未対応: community_notes に従属' },
   { table: 'note_distribution', reason: '未対応: community_notes に従属' },
+  { table: 'note_rating_requests', reason: 'ノートの配布と通知に従属' },
   { table: 'note_rating_reasons', reason: '未対応: community_notes に従属' },
   { table: 'note_vote_admissions', reason: '未対応: community_notes に従属' },
   { table: 'note_creation_claims', reason: '未対応: community_notes から再構築できる' },

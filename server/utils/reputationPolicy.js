@@ -26,6 +26,8 @@ const defaults = {
     reviewRatio: 0.7, publicRatio: 0.75, rejectRatio: 0.7, quorumRate: 0.1,
     minIndependentAgeDays: 7, minLaterVotes: 5, laterRatio: 0.7, maxRatings: 200,
     maxCandidates: 500, maxNotesPerPost: 20, maxWeight: 1.3, penalty: 0.1,
+    requestActiveDays: 14, requestHistoryDays: 180, requestCandidateLimit: 80, requestUpperRate: 0.6,
+    requestRate: 0.25, requestMaxRecipients: 12, requestExpiryDays: 7, requestCooldownHours: 12,
   },
   dailyCaps: { trust: null, ban: 1 },
   trust: {
@@ -91,6 +93,10 @@ function buildPolicy(input = {}) {
   if (policy.notes.penalty > 1 || policy.notes.minPublicSample > policy.notes.maxRatings) throw new Error('Unsafe reputation note limits');
   for (const key of ['minReviewVotes','minPublicSample','minLaterVotes','maxRatings','maxCandidates','maxNotesPerPost']) if (!Number.isInteger(policy.notes[key]) || policy.notes[key]<1) throw new Error(`Invalid reputation.notes.${key}`);
   for (const key of ['reviewRatio','publicRatio','rejectRatio','laterRatio']) if (policy.notes[key]<=0.5) throw new Error(`Unsafe reputation.notes.${key}`);
+  for (const [key,max] of Object.entries({requestActiveDays:30,requestHistoryDays:365,requestCandidateLimit:500,requestMaxRecipients:30,requestExpiryDays:14,requestCooldownHours:168})) {
+    if (!Number.isInteger(policy.notes[key])||policy.notes[key]<1||policy.notes[key]>max) throw new Error(`Invalid reputation.notes.${key}`);
+  }
+  if(policy.notes.requestUpperRate<=0)throw new Error('Invalid reputation.notes.requestUpperRate');
   if (policy.notes.reviewEngagedRate<policy.notes.engagedRate || policy.notes.reviewIncidentalRate<policy.notes.incidentalRate || policy.notes.reviewRelevanceLimit<policy.notes.relevanceLimit) throw new Error('Review distribution must not shrink');
   const benefitOrder = ['Neutral', 'Credible', 'Reliable', 'Trusted'];
   for (const rank of Object.values(policy.trust)) {

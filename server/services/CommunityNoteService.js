@@ -10,6 +10,7 @@ const trustFactors=require('./TrustFactorService');
 const {policy,event,serialized}=reputation;
 const { attachDisplayRanks, publicDisplayRanks } = require('../utils/rankDisplay');
 const noteEvaluation=require('../utils/noteEvaluation');
+const {analyzeConsensus}=require('../utils/noteConsensus');
 const sharedGroupRelevance=0.2;
 
 function batchRelevance(userId,authorId,context) {
@@ -228,6 +229,7 @@ async function canRead(db,note,userId,post=null,cache=null) {
   if (await computeNoteRelevance(db,note,uid,engaged,null,null,cache,post)) return true;
   // 通知の最低一人選択も、保存済みシードではなく現在の閲覧条件から再計算する。
   if (!engaged) return false;
+  if(cache?.engagedFallback?.has(Number(note.id)))return cache.engagedFallback.get(Number(note.id)).has(uid);
   try {
     return (await selectEngagedCandidates(db,note,post)).some(candidate=>candidate.uid===uid);
   } catch (error) {
@@ -467,14 +469,7 @@ async function distributeEngaged(db,note) {
   const fresh=candidates.filter(candidate=>!existing.has(candidate.uid));
   const distributions=fresh.map(candidate=>({noteId:Number(note.id),userId:candidate.uid,tier:review?2:1,notified:false}));
   await writeDistributions(db,distributions);
-  for (const c of fresh) {
-    const uid=c.uid;
-    await notifyWithClaim(db,{
-      claim:()=>db.claimNoteNotification(note.id,uid),
-      release:typeof db.releaseNoteNotification==='function'?()=>db.releaseNoteNotification(note.id,uid):null,
-      payload:{userId:uid,type:'community_note',fromUserId:note.userId,postId:note.postId,message:'コミュニティノートへの評価をお願いします。'},
-    });
-  }
+  return candidates;
 }
 
 // タイムライン表示のたびに呼ばれる配布では、対象投稿のノート有無を毎回
@@ -622,22 +617,27 @@ async function evaluate(noteId,db,audit=null) {
       for (const read of reads) if (read.status==='rejected') throw read.reason;
       const [{data,summary,snapshot,empty=false},distSummary,profile,basis]=reads.map(read=>read.value);
       const count=summary.count,helpful=summary.helpfulCount,ratio=summary.ratio,weighted=summary.weightedRatio;
-      const votes=snapshot.votes.filter(vote=>summary.selectedUserIds.includes(vote.userId));
+      const voters=new Set(summary.selectedUserIds);
+      const votes=snapshot.votes.filter(vote=>voters.has(vote.userId));
+      const histories=count>=Math.min(policy.notes.minPublicSample,policy.notes.minReviewVotes,policy.notes.minLaterVotes)
+        ? await db.getNoteConsensusHistories({noteId:Number(note.id),postId:Number(note.postId),before:note.createdAt,userIds:summary.selectedUserIds})
+        : [];
+      const consensus=analyzeConsensus(votes,histories,policy.notes.maxWeight,[note.userId,postAuthor]);
       const distCount=Number(distSummary.count ?? (distSummary.userIds||[]).length ?? 0);
       const quorum=Math.max(policy.notes.minReviewVotes,Math.ceil(distCount*policy.notes.quorumRate));
       const basisRank=trustRank({...profile,trust:basis.trust},policy);
       const publicRatio=policy.notes.publicRatio-policy.trust[basisRank].publicRatioReduction;
       let status='limited';
       // 公開は割合優先の仕様に基づき、quorum ではなく minPublicSample を最低標本とする意図的な非対称（却下・審査は quorum 必須）。
-      if (count>=quorum && (1-ratio)>=policy.notes.rejectRatio && (1-weighted)>=policy.notes.rejectRatio) status='rejected';
-      else if (count>=policy.notes.minPublicSample && ratio>=publicRatio && weighted>=publicRatio) status='public';
+      if (consensus.overall.negative && count>=quorum && (1-ratio)>=policy.notes.rejectRatio && (1-weighted)>=policy.notes.rejectRatio) status='rejected';
+      else if (consensus.overall.positive && count>=policy.notes.minPublicSample && ratio>=publicRatio && weighted>=publicRatio) status='public';
       else if (count>=quorum && ratio>=policy.notes.reviewRatio && weighted>=policy.notes.reviewRatio) status='review';
       else if (note.status==='review' || note.status==='public') status='review';
       // 票が全て消えた場合は根拠がないため、公開・審査の状態を保持しない。
       if (empty) status='limited';
       const day=new Date(note.createdAt).toISOString().slice(0,10);
       const events=[];
-      if (status==='public') events.push(event('writer',note.userId,'trust',2+policy.trust[basisRank].publicBonus,1,day,{independentWriter:count>=policy.notes.minPublicSample && ratio>=policy.notes.publicRatio && weighted>=policy.notes.publicRatio}));
+      if (status==='public') events.push(event('writer',note.userId,'trust',2+policy.trust[basisRank].publicBonus,1,day,{independentWriter:consensus.overall.positive && count>=policy.notes.minPublicSample && ratio>=policy.notes.publicRatio && weighted>=policy.notes.publicRatio}));
       if (status==='rejected') {
         events.push(event('writer',note.userId,'trust',-2,0,day));
         events.push(event('rejected',note.userId,'trust',policy.penalties.rejectedNote,0,day));
@@ -645,15 +645,13 @@ async function evaluate(noteId,db,audit=null) {
       const reviewerGroups=[];
       for (const rating of votes) {
         const uid=Number(rating.userId);
-        // 後続一致判定も公開/却下と同じ独立集合に限定し、重み付き比率で測る。
-        const laterVotes=votes.filter(r=>Number(r.userId)!==uid && Date.parse(r.castAt)>Date.parse(rating.castAt));
-        if (laterVotes.length<policy.notes.minLaterVotes) continue;
-        const weightOf=r=>Math.min(policy.notes.maxWeight,Number(r.weight)||1);
-        const totalWeight=laterVotes.reduce((sum,r)=>sum+weightOf(r),0);
-        if (!totalWeight) continue;
-        const agreement=laterVotes.reduce((sum,r)=>sum+(r.helpful?weightOf(r):0),0)/totalWeight;
-        if (agreement<policy.notes.laterRatio && agreement>1-policy.notes.laterRatio) continue;
-        const correct=Boolean(rating.helpful)===(agreement>=policy.notes.laterRatio);
+        const later=consensus.laterByUser.get(uid);
+        if (!later || later.count<policy.notes.minLaterVotes) continue;
+        const agreement=later.weightedRatio;
+        const positive=later.positive&&agreement>=policy.notes.laterRatio;
+        const negative=later.negative&&(1-agreement)>=policy.notes.laterRatio;
+        if (!positive&&!negative) continue;
+        const correct=Boolean(rating.helpful)===positive;
         const ratingDay=new Date(rating.castAt).toISOString().slice(0,10);
         reviewerGroups.push({userId:uid,authorId:Number(note.userId),day:ratingDay});
         events.push(event(`reviewer:${uid}`,uid,'trust',correct?1:-1,correct?1:0,ratingDay,{authorId:Number(note.userId),noteId:Number(note.id),day:ratingDay,ratedAt:rating.castAt,wd:Math.round((0.25+0.75*Math.abs(2*agreement-1))*10000)/10000}));

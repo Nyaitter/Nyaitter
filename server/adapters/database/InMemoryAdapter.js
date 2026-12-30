@@ -410,6 +410,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.noteRatingReasons = new Map(); // `${noteId}:${userId}:${code}` -> rating reason
 		this.noteReasonTags = new Map(); // `${noteId}:${side}:${code}` -> tag
 		this.noteReasonTagDefs = this._loadNoteReasonTagDefs(); // code -> definition
+		this.noteRatingRequests = new Map();
 		this.noteDistributions = new Map(); // `${noteId}:${userId}` -> distribution
 		this.nextCommunityNoteId = 1;
 
@@ -598,7 +599,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const NOTE_REPUTATION_FIELDS = [
 			'communityNotes', 'noteIdsByPost', 'noteCreationDaysByUser', 'noteRatingUsersByNote',
 			'noteDistributionUsersByNote', 'noteRatings', 'noteRatingReasons', 'noteReasonTags',
-			'noteReasonTagDefs', 'noteDistributions', 'nextCommunityNoteId', 'noteCreationClaims',
+			'noteReasonTagDefs', 'noteDistributions', 'noteRatingRequests', 'nextCommunityNoteId', 'noteCreationClaims',
 			'noteVoteAdmissions', 'noteSelectionKeys', 'reputationEvents', 'reputationDaily',
 			'reputationProfiles', 'reputationNoticeClaims', 'reviewerOutcomeCandidates', 'reviewerOutcomeClaims',
 		];
@@ -8820,6 +8821,38 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return { version:note.ratingVersion||0,ratings, admissions: admissions.map(row => ({ ...row })) };
 	}
 
+	async getNoteConsensusHistories(input) {
+		const {historyInput,HISTORY_NOTES_MAX,HISTORY_SCAN_MAX,HISTORY_PER_VOTER_MAX}=require('./noteConsensusHistory');
+		const {noteId,postId,before,userIds}=historyInput(input.noteId,input.postId,input.before,input.userIds);
+		const until=Date.parse(before), selected=new Set(userIds);
+		const recent=[...this.communityNotes.values()].filter(n=>Number(n.id)<noteId)
+			.sort((a,b)=>Number(b.id)-Number(a.id)).slice(0,HISTORY_SCAN_MAX)
+			.filter(n=>Number(n.postId)!==postId&&Date.parse(n.createdAt)<until&&['public','rejected'].includes(n.status));
+		const histories=[],counts=new Map(),candidates=new Map();let publicNotes=0;
+		for(const note of recent){
+			const post=this.posts.get(Number(note.postId));
+			if(!post || post.groupId || post.group_id || post.scheduledAt || post.scheduled_at || post.lock) continue;
+			if(hasRestrictedVisibility(post))continue;
+			const postAuthor=Number(post.userId??post.user_id);
+			const owner=this.users.get(postAuthor);
+			if(!owner || [true,1,'true','1'].includes(owner.settings?.lock))continue;
+			if(++publicNotes>HISTORY_NOTES_MAX)break;
+			for(const id of [...(this.noteRatingUsersByNote.get(Number(note.id))||[])].map(Number).sort((a,b)=>a-b)){
+				if(!selected.has(id) || id===Number(note.userId) || id===postAuthor || (counts.get(id)||0)>=HISTORY_PER_VOTER_MAX)continue;
+				if((candidates.get(id)||0)>=HISTORY_PER_VOTER_MAX+16)continue;
+				candidates.set(id,(candidates.get(id)||0)+1);
+				const key=`${note.id}:${id}`, rating=this.noteRatings.get(key);
+				const admissions=this.noteVoteAdmissions?.get(key)||[];
+				const admission=admissions.reduce((latest,row)=>!latest||row.revision>latest.revision?row:latest,null);
+				if(!rating||!admission?.authorized||admission.legacy||!admission.evidenceRef||!admission.relationManifest
+					||Date.parse(admission.admittedAt)>=until||Date.parse(admission.admittedAt)!==Date.parse(rating.updatedAt))continue;
+				counts.set(id,(counts.get(id)||0)+1);
+				histories.push({noteId:Number(note.id),postId:Number(note.postId),noteAuthor:Number(note.userId),userId:id,helpful:Boolean(rating.helpful)});
+			}
+		}
+		return histories;
+	}
+
 	async getRatingsSummary(noteIdOrObj, userId = null) {
 		let noteId = noteIdOrObj;
 		let uid = userId;
@@ -8855,6 +8888,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (Number(String(k).split(':')[0]) === nId) this.noteDistributions.delete(k);
 		}
 		this.noteDistributionUsersByNote.delete(nId);
+		for (const [key,row] of this.noteRatingRequests) if(row.noteId===nId)this.noteRatingRequests.delete(key);
 		if (this.noteVoteAdmissions) {
 			for (const k of [...this.noteVoteAdmissions.keys()]) {
 				if (Number(String(k).split(':')[0]) === nId) this.noteVoteAdmissions.delete(k);
@@ -9181,4 +9215,5 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 require('./reputation').installMemory(InMemoryAdapter);
 require('./trustV2').installMemory(InMemoryAdapter);
+require('./noteRatingRequests').installMemory(InMemoryAdapter);
 module.exports = InMemoryAdapter;

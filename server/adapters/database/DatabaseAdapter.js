@@ -1117,6 +1117,7 @@ class DatabaseAdapter {
 
 	// Community Notes Phase 2 helpers
 	async getNoteVoteEvidence(noteId) { throw new Error('getNoteVoteEvidence() must be implemented'); }
+	async getNoteConsensusHistories(input) { throw new Error('getNoteConsensusHistories() must be implemented'); }
 	async listEngagedUsersByPost(postId) { throw new Error('listEngagedUsersByPost() must be implemented'); }
 	async listEngagedUsersByPostPage(postId, options) { throw new Error('listEngagedUsersByPostPage() must be implemented'); }
 	async getNoteRelevanceContext(userIds, authorId) { throw new Error('getNoteRelevanceContext() must be implemented'); }

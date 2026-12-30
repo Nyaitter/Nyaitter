@@ -338,4 +338,5 @@ for (const methods of sections) {
 
 require('../reputation').installPostgres(PostgresAdapter);
 require('../trustV2').installPostgres(PostgresAdapter);
+require('../noteRatingRequests').installPostgres(PostgresAdapter);
 module.exports = PostgresAdapter;

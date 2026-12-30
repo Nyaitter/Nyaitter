@@ -21,10 +21,12 @@ const { isHashtagQuery, searchHashtagsInRows } = hashtagSearchUtil;
 const { isNamespacedNyaitterId, selectNyaitterId } = nyaitterId;
 const { findRelatedWords, TagRelationsCache, RELATIONS_CORPUS_LIMIT } = relatedWordsUtil;
 import modLogs from '../../../server/adapters/database/modLogs.js';
+import noteConsensusHistory from '../../../server/adapters/database/noteConsensusHistory.js';
 import reputationStorage from '../../../server/adapters/database/reputation.js';
 import reactionActivity from '../../../server/adapters/database/positiveReactionActivity.js';
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
 import trustV2Storage from '../../../server/adapters/database/trustV2.js';
+import noteRatingRequests from '../../../server/adapters/database/noteRatingRequests.js';
 import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
@@ -8585,6 +8587,10 @@ export default {
 				const relevanceByUser={},sharedUserIds=[];for(const row of relations.results||[]){const id=Number(row.user_id),union=Number(row.user_total)+Number(row.author_total)-Number(row.overlap),shared=Boolean(row.shared);if(shared)sharedUserIds.push(id);relevanceByUser[id]=(union?Number(row.overlap)/union:0)+(shared?0.2:0);}
 				return json({users:(users.results||[]).map(user=>({...user,settings:parseJsonMaybe(user.settings,{}),block:parseJsonMaybe(user.block,[])})),relevanceByUser,sharedUserIds});
 			}
+			if(method==='POST' && pathname.startsWith('/note-rating-requests/')) {
+				const result=await noteRatingRequests.handleD1(db,pathname.slice('/note-rating-requests/'.length),await request.json());
+				return result===undefined?badRequest():json(result);
+			}
 			if (method==='POST' && pathname==='/reputation/claim-note-notification') {
 				const body=await request.json(); const result=await db.prepare('UPDATE note_distribution SET notified=1 WHERE note_id=? AND user_id=? AND notified=0 AND tier<>0').bind(Number(body.noteId),Number(body.userId)).run();
 				return json(result.meta.changes>0);
@@ -8738,6 +8744,15 @@ export default {
 				if (!note.results[0]) return json(null);
 				return json({version:Number(note.results[0].rating_version),ratings:ratings.results.map(row=>({userId:Number(row.user_id),helpful:Boolean(row.helpful),weight:Number(row.weight),revision:row.vote_legacy||row.revision==null?null:Number(row.revision),castAt:row.vote_legacy?null:row.cast_at,createdAt:row.created_at,updatedAt:row.updated_at})),admissions:admissions.results.map(row=>({noteId,userId:Number(row.user_id),revision:Number(row.revision),admittedAt:row.admitted_at,authorized:Boolean(row.authorized),weight:Number(row.weight),evidenceRef:row.evidence_ref,relationManifest:parseJsonMaybe(row.relation_manifest,null),legacy:Boolean(row.legacy)}))});
 			}
+			if (method === 'POST' && pathname === '/community-notes/consensus-history') {
+				const body=await request.json();
+				let query;
+				try { query=noteConsensusHistory.historyQuery(body,'sqlite'); }
+				catch (error) { return badRequest(error.message); }
+				const rows=await db.prepare(query.sql).bind(...query.values).all();
+				return json(noteConsensusHistory.mapHistoryRows(rows.results));
+			}
+
 			if (method === 'POST' && pathname === '/community-notes/by-posts') {
 				const body=await request.json(); const ids=[...new Set((body.ids || []).map(Number).filter(id=>Number.isSafeInteger(id)&&id>0))];
 				const currentUserId=body.currentUserId != null ? Number(body.currentUserId) : null;

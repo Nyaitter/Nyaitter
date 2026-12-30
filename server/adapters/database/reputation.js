@@ -88,11 +88,11 @@ function reputationProfileQuery(dialect, multiple = false, excludeScope = false)
         d.uncapped_successes-COALESCE(e.uncapped_successes,0) AS uncapped_successes
       FROM reputation_daily d LEFT JOIN excluded e ON e.dimension=d.dimension AND e.day=d.day
       WHERE d.user_id=${user}
-    ) SELECT user_id,dimension,SUM(${decayFor('day')}*(${dayScore})) AS score,
+    ) SELECT external_daily.user_id,dimension,SUM(${decayFor('day')}*(${dayScore})) AS score,
       SUM(${daySuccesses}) AS successes,
       SUM(CASE WHEN positive>0 AND (${dayScore})>0 THEN 1 ELSE 0 END) AS positive_days,
       MAX(t.rank) AS trust_rank
-      FROM external_daily LEFT JOIN trust_ranks t ON t.user_id=external_daily.user_id GROUP BY user_id,dimension`;
+      FROM external_daily LEFT JOIN trust_ranks t ON t.user_id=external_daily.user_id GROUP BY external_daily.user_id,dimension`;
   }
   const filter = pg
     ? (multiple ? 'd.user_id=ANY($1::int[])' : 'd.user_id=$1')

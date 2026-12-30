@@ -4184,6 +4184,12 @@ class D1Adapter extends DatabaseAdapter {
 		return this._read(`/community-notes/${requireId(noteId, 'noteId')}/vote-evidence`, { cacheSeconds: 0 });
 	}
 
+	async getNoteConsensusHistories(input) {
+		const {historyInput}=require('../noteConsensusHistory');
+		const body=historyInput(input.noteId,input.postId,input.before,input.userIds);
+		return this._read('/community-notes/consensus-history',{body,cacheSeconds:0});
+	}
+
 	async getRatingsSummary(noteIdOrObj, userId = null) {
 		let noteId = noteIdOrObj;
 		let uid = userId;
@@ -4390,4 +4396,5 @@ class D1Adapter extends DatabaseAdapter {
 }
 require('../reputation').installD1(D1Adapter);
 require('../trustV2').installD1(D1Adapter);
+require('../noteRatingRequests').installD1(D1Adapter);
 module.exports = D1Adapter;

@@ -174,7 +174,8 @@ router.post({
 
     // 作成の成否と配布の成否は分離する。配布の失敗で作成済みノートを失敗扱いにしない。
     try {
-      await notesService.distributeEngaged(db,note);
+      const engagedCandidates=await notesService.distributeEngaged(db,note);
+      await require('../services/NoteRatingRequestService').requestRatings(db,note,{engagedCandidates:engagedCandidates||[]});
     } catch (error) {
       console.error('[notes] create distribution error:', error.message);
     }

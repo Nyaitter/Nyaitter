@@ -18,7 +18,7 @@ const { containsProtectedStatus, publicSettings } = require('../utils/protectedS
 const NOTE_AUTHOR = 100;
 const POST_AUTHOR = 200;
 
-function makeDb({ noteStatus = 'limited', votes = [], edges = [], reasons = [] } = {}) {
+function makeDb({ noteStatus = 'limited', votes = [], edges = [], reasons = [], histories = [] } = {}) {
   const state = {
     note: { id: 1, postId: 10, userId: NOTE_AUTHOR, status: noteStatus, createdAt: '2026-01-01T00:00:00.000Z' },
     events: new Map(),
@@ -44,6 +44,7 @@ function makeDb({ noteStatus = 'limited', votes = [], edges = [], reasons = [] }
     async getNote(id) { return Number(id) === 1 ? { ...state.note } : null; },
     async getPostById() { return { id: 10, userId: POST_AUTHOR, createdAt: '2026-01-01T00:00:00.000Z' }; },
     async getNoteVoteEvidence() { return evidence; },
+    async getNoteConsensusHistories() { return histories; },
     async listNoteDistributionsByNote() { return []; },
     async getReputationProfile() { return {}; },
     async setStoredTrustRank() { return true; },
@@ -518,4 +519,18 @@ test('削除したノートは同じ投稿へ作り直せる（他人の作成�
   assert.equal(await notesService.deleteNote(db, again, { retract: true, adminId: postAuthor.id }), true);
   const third = await db.createNote({ postId: post.id, userId: first.id, content: 'three', status: 'limited' });
   assert.ok(third?.id, '管理者の削除後も同じ投稿へ作り直せる');
+});
+
+
+test('高い賛成率でも過去に反対傾向を示した複数の評価者が支持しなければ審査を続ける', async () => {
+  const votes=Array.from({length:12},(_,i)=>({userId:i+1,helpful:i<10,castAt:'2026-01-03T00:00:00.000Z'}));
+  const histories=[];
+  for(let n=1;n<=4;n++)for(let i=1;i<=12;i++)histories.push({
+    noteId:n,postId:n+50,noteAuthor:n+500,userId:i,helpful:i<=10,
+  });
+  const contested=makeDb({votes,histories});
+  assert.equal((await notesService.evaluate(1,contested.db)).status,'review');
+  assert.equal((contested.state.events.get('note:1')||[]).some(v=>v.key==='writer'),false);
+  const agreed=makeDb({votes:votes.map(v=>({...v,helpful:true})),histories});
+  assert.equal((await notesService.evaluate(1,agreed.db)).status,'public');
 });

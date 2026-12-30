@@ -1,5 +1,6 @@
 'use strict';
 
+const { historyQuery, mapHistoryRows } = require('../../noteConsensusHistory');
 const { parseJsonSafe, toIsoString } = require('./rowUtils');
 
 const methods = {
@@ -309,6 +310,12 @@ const methods = {
 				admissions:admissions.rows.map(row=>({noteId:nId,userId:Number(row.user_id),revision:Number(row.revision),admittedAt:toIsoString(row.admitted_at),authorized:Boolean(row.authorized),weight:Number(row.weight),evidenceRef:row.evidence_ref,relationManifest:typeof row.relation_manifest==='string'?JSON.parse(row.relation_manifest):row.relation_manifest,legacy:Boolean(row.legacy)})),
 			};
 		});
+	},
+
+	async getNoteConsensusHistories(input) {
+		const {sql,values}=historyQuery(input,'postgres');
+		const {rows}=await this.pool.query(sql,values);
+		return mapHistoryRows(rows);
 	},
 
 	async getRatingsSummary(noteIdOrObj, userId = null) {
