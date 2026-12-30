@@ -75,3 +75,59 @@ test('空の共有を確認済みの通常投稿だけは共有を再走査せ�
   await read(post);
   assert.doesNotMatch(calls.at(-1).sql,/cached_empty_public_reposts/);
 });
+
+test('recommendation exposure uses one nonblocking author aggregate and caches missing values as zero', { timeout: 5000 }, async t => {
+  const config = require('../../config');
+  const prior = config.recommendationQualitySignals;
+  config.recommendationQualitySignals = false;
+  t.after(() => { config.recommendationQualitySignals = prior; });
+  const db = new PostgresAdapter({});
+  const candidates = [101, 102, 103].map((id, index) => ({
+    id, user_id: index === 2 ? 12 : 11, created_at: new Date(), tags: [], genres: [],
+    repost_to: null, like_count: 0, star_count: 0, repost_count: 0, reply_count: 0, recommendation_penalty: 0,
+  }));
+  t.mock.method(db, '_flushPendingAffinityForUser', async () => {});
+  t.mock.method(db, '_getTopAffinityRows', async () => ({ rows: [] }));
+  t.mock.method(db, '_getAllFollowIdRows', async () => [2, 3, 4, 5, 6].map(following_id => ({ following_id })));
+  t.mock.method(db, 'getPostFeedbackForUser', async () => ({ postIds: [], authorIds: [] }));
+  t.mock.method(db, 'getUserById', async () => ({ block: [] }));
+  t.mock.method(db, 'getMuteIds', async () => []);
+  t.mock.method(db, '_likeTotalsReady', async () => true);
+  t.mock.method(db, 'getViewedPostIds', async () => new Set());
+  t.mock.method(db, 'getRecommendationValueEvidence', async () => new Map());
+  let finishExposure;
+  const pendingExposure = new Promise(resolve => { finishExposure = resolve; });
+  let exposureCalls = 0;
+  db.pool = {
+    async query(sql, params) {
+      if (sql.includes('SUM(impression_view_count)') && sql.includes('post_impression_metrics')) {
+        exposureCalls += 1;
+        assert.match(sql, /WHERE user_id = ANY\(\$1::int\[\]\) AND created_at > NOW\(\) - INTERVAL '30 days'/);
+        assert.match(sql, /GROUP BY user_id/);
+        assert.deepEqual(params, [[11, 12]]);
+        return pendingExposure;
+      }
+      if (sql.includes('FROM posts p') && sql.includes('LEFT JOIN users u')) return { rows: candidates };
+      return { rows: [] };
+    },
+  };
+  const params = { viewerId: 1, limit: 15 };
+  try {
+    const cold = await db.getRecommendedPostIds(params);
+    assert.equal(exposureCalls, 1);
+    assert.deepEqual(cold.ids.slice().sort((a,b) => a-b), [101, 102, 103]);
+    assert.equal(db._authorExposureCache.get(11).refreshing, true);
+    assert.equal(db._authorExposureCache.get(12).refreshing, true);
+    await db.getRecommendedPostIds(params);
+    assert.equal(exposureCalls, 1, '同じ著者の更新を重複させない');
+    finishExposure({ rows: [{ user_id: 11, views: 42 }] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(db._authorExposureCache.get(11).views, 42);
+    assert.equal(db._authorExposureCache.get(12).views, 0);
+    assert.equal(db._authorExposureCache.get(12).refreshing, undefined);
+    await db.getRecommendedPostIds(params);
+    assert.equal(exposureCalls, 1);
+  } finally {
+    finishExposure({ rows: [] });
+  }
+});

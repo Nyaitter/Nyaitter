@@ -1427,15 +1427,12 @@ const methods = {
 							if (entry) entry.refreshing = true;
 							else exposureCache.set(id, { views: 0, expiresAt: now + 5000, refreshing: true });
 						}
-						// 著者ごとに索引だけで合計する。まとめて引く形は
-						// 投稿本体の読み取りに化ける場合がある。
+						// 著者ごとの集計を一括し、更新済みヒープページの再走査を避ける。
 						void this.pool.query(
-							`SELECT a.user_id, COALESCE(s.views, 0)::float AS views
-							 FROM unnest($1::int[]) AS a(user_id)
-							 LEFT JOIN LATERAL (
-								SELECT SUM(impression_view_count) AS views FROM post_impression_metrics
-								WHERE user_id = a.user_id AND created_at > NOW() - INTERVAL '30 days'
-							 ) s ON TRUE`,
+							`SELECT user_id, SUM(impression_view_count)::float AS views
+							 FROM post_impression_metrics
+							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
+							 GROUP BY user_id`,
 							[refreshIds],
 						).then(({ rows: exposureRows }) => {
 							const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
