@@ -8,7 +8,7 @@ const os = require('node:os');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
-const { postRowColumns } = require('../adapters/database/postgres/sections/postRows');
+const { postRowColumns, normalizePostRow } = require('../adapters/database/postgres/sections/postRows');
 const LocalStorageAdapter = require('../adapters/storage/local/LocalStorageAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const uploads = require('./uploads');
@@ -84,20 +84,34 @@ test('添付参照の狭い投影は認証済みHTTP利用箇所の表示契約�
       [row.id,row.user,'long synthetic body '+row.label,JSON.stringify([{key}]),Boolean(row.lock),row.group||null,row.scheduled||null,row.reply||null,JSON.stringify(row.options||{})]);
   }
   await storage.uploadToId({key:folder+'orphan.png',file:Buffer.from('orphan')});
+  // Old DB-only attachment names can be queried by reference cleanup, but are
+  // not valid storage paths on the media API. Keep this fixture SQL-only.
+  const legacyKey=folder+'_legacy.png';
+  await pool.query('INSERT INTO posts(id,user_id,content,attachments,post_options) VALUES($1,$2,$3,$4::jsonb,$5::jsonb)',
+    [12,author.id,'legacy fixture',JSON.stringify([{key:legacyKey}]),JSON.stringify({visibility:'followers'})]);
+
   // The complete old projection is used as a same-database reference; both paths use the same authorization.
   const candidate=Object.create(PostgresAdapter.prototype), old=Object.create(PostgresAdapter.prototype);
   let observedSql='';
+  const observedSingles=[];
   const isBatch=q=>typeof q==='string'&&q.includes(' AS _attachment_keys')&&q.includes('FROM posts p');
-  candidate.pool={query(q,params){if(isBatch(q))observedSql=q;return pool.query(q,params);}};
+  const isSingle=q=>typeof q==='string'&&q.includes('FROM posts p')&&q.includes('LIMIT 10')&&!isBatch(q)
+    && (q.includes('ny_attachment_keys(p.attachments) @>')||q.includes('p.attachments @>'));
+  candidate.pool={query(q,params){if(isBatch(q))observedSql=q;if(isSingle(q))observedSingles.push(q);return pool.query(q,params);}};
   old.pool={query(q,params){
-    if(isBatch(q)){
+    if(isBatch(q)||isSingle(q)){
       const from=q.indexOf('FROM posts p');
-      q=`SELECT ${postRowColumns('p')}, ny_attachment_keys(p.attachments) AS _attachment_keys `+q.slice(from);
+      q=`SELECT ${postRowColumns('p')}${isBatch(q)?', ny_attachment_keys(p.attachments) AS _attachment_keys':''} `+q.slice(from);
     }
     return pool.query(q,params);
   }};
   let adapter=old;
   db.findAttachmentUsageBatch=(...args)=>adapter.findAttachmentUsageBatch(...args);
+  db.findAttachmentReferences=(...args)=>adapter.findAttachmentReferences(...args);
+  // Single-file authorization can load a referenced post or reply parent.
+  // Provide the same real SQL fixture rows to both old and new projections.
+  db.getPostsByIds=async ids=>ids.length?(await pool.query(`SELECT ${postRowColumns('p')} FROM posts p WHERE p.id = ANY($1::int[])`,[ids])).rows.map(normalizePostRow):[];
+  db.getPostById=async id=>(await db.getPostsByIds([id]))[0]||null;
   const app=express();
   app.use(express.json());app.locals.dbAdapter=db;app.locals.storageAdapter=storage;app.use('/uploads',uploads);
   const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
@@ -119,4 +133,42 @@ test('添付参照の狭い投影は認証済みHTTP利用箇所の表示契約�
     assert.deepEqual(item.usages,fixture.visible?[{type:'post',id:String(fixture.id)}]:[],fixture.label);
   }
   assert.equal(files.get(folder+'orphan.png').usage_count,0);
+  // The media endpoint uses the same authorization logic on single references,
+  // including both the indexed and legacy-key queries. Compare the actual GET
+  // body, headers and conditional GET result through the real endpoint.
+  async function readMedia(fileId, etag=undefined){
+    const headers={cookie:'nyaitter_session='+session.token};
+    if(etag!==undefined)headers['if-none-match']=etag;
+    const res=await fetch(origin+'/uploads/file?file_id='+encodeURIComponent(fileId),{headers});
+    return {status:res.status,etag:res.headers.get('etag'),cache:res.headers.get('cache-control'),
+      type:res.headers.get('content-type'),body:await res.text()};
+  }
+  for(const fixture of [...fixtures,{label:'orphan'}]){
+    const key=folder+fixture.label+'.png';
+    adapter=old;
+    const before=await readMedia(key);
+    const beforeRevalidate=await readMedia(key,before.etag||'*');
+    adapter=candidate;
+    const after=await readMedia(key);
+    const afterRevalidate=await readMedia(key,after.etag||'*');
+    assert.deepEqual(after,before,fixture.label);
+    assert.deepEqual(afterRevalidate,beforeRevalidate,fixture.label+' conditional');
+    if(after.status===200)assert.equal(afterRevalidate.status,304,fixture.label);
+    if(after.status===403)assert.equal(afterRevalidate.status,403,fixture.label);
+  }
+  const legacyOld=await old.findAttachmentReferences(legacyKey,{includeDms:false});
+  const legacyNext=await candidate.findAttachmentReferences(legacyKey,{includeDms:false});
+  const relevant=({id,userId,visibility,visibilityTargets,lock,ageRating,groupId,scheduledAt,replyTo,repostTo})=>({id,userId,visibility,visibilityTargets,lock,ageRating,groupId,scheduledAt,replyTo,repostTo});
+  assert.deepEqual(legacyNext.posts.map(relevant),legacyOld.posts.map(relevant));
+  assert.equal(legacyNext.posts[0]?.id,12);
+  assert.ok(observedSingles.some(q=>q.includes('ny_attachment_keys(p.attachments) @>')));
+  assert.ok(observedSingles.some(q=>q.includes('p.attachments @>')));
+  for(const sql of observedSingles){
+    // The reference-query WHERE clause still necessarily uses attachments;
+    // the SELECT projection must not include any body/metric/attachment fields.
+    const projection=sql.slice(0,sql.indexOf('FROM posts p'));
+    assert.match(projection,/p\.post_options/);
+    assert.doesNotMatch(projection,/\bpost_impression_metrics\b|p\.content\b|p\.view_content\b|p\.tags\b|p\.attachments\b/);
+  }
+
 });

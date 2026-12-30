@@ -1,7 +1,14 @@
 'use strict';
 
 const { parseJsonSafe } = require('./rowUtils');
-const { postRowColumns, normalizePostRow } = require('./postRows');
+const { normalizePostRow } = require('./postRows');
+
+// Both individual attachment reads and the storage usage list need only the
+// post ID and the same visibility inputs. Full post content, tags, attachments,
+// and the independent impression metrics row are not used by any reference
+// consumer; reading them for every media revalidation wastes IO.
+const ATTACHMENT_POST_REFERENCE_COLUMNS =
+	'p.id, p.user_id, p.lock, p.age_rating, p.group_id, p.scheduled_at, p.reply_to, p.repost_to, p.post_options';
 
 const methods = {
 	async findDesignatedImageCustody(key) {
@@ -53,13 +60,13 @@ const methods = {
 			includePosts
 				? (isIndexedAssetKey
 					? this.pool.query(
-						`SELECT ${postRowColumns('p')} FROM posts p
+						`SELECT ${ATTACHMENT_POST_REFERENCE_COLUMNS} FROM posts p
 						 WHERE p.attachments IS NOT NULL AND ny_attachment_keys(p.attachments) @> ARRAY[$1::text]
 						 LIMIT 10`,
 						[key],
 					)
 					: this.pool.query(
-						`SELECT ${postRowColumns('p')} FROM posts p
+						`SELECT ${ATTACHMENT_POST_REFERENCE_COLUMNS} FROM posts p
 						 WHERE p.attachments @> $1::jsonb OR p.attachments @> $2::jsonb
 						 LIMIT 10`,
 						patterns,
@@ -218,8 +225,7 @@ const methods = {
 			const { rows: postRows } = await this.pool.query(
 				// 一覧用は参照先 ID と canViewPostWithContext が判定する列だけ必要。
 				// 本文・タグ・インプレッションは返却しないので、別表の行ごとの探索も不要。
-				`SELECT p.id, p.user_id, p.lock, p.age_rating, p.group_id, p.scheduled_at,
-				        p.reply_to, p.repost_to, p.post_options, ny_attachment_keys(p.attachments) AS _attachment_keys
+				`SELECT ${ATTACHMENT_POST_REFERENCE_COLUMNS}, ny_attachment_keys(p.attachments) AS _attachment_keys
 				 FROM posts p
 				 WHERE p.attachments IS NOT NULL AND ny_attachment_keys(p.attachments) && $1::text[]
 				 LIMIT 1000`,
