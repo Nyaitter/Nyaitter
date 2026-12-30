@@ -8,6 +8,7 @@ const { canViewPost, canViewPostWithContext, createPostVisibilityContext, isPriv
 const { findMuterIds } = require('../../utils/muteRelationship');
 const { findBlockedTargetIds, hasBlockBetween } = require('../../utils/blockRelationship');
 const { genreAffinityKeys } = require('../PostGenreService');
+const { averageEngagementCount } = require('../ImpressionService');
 const { normalizeSpaceId } = require('../SpaceService');
 const { normalizeGroupId } = require('../GroupService');
 
@@ -20,12 +21,13 @@ const MAX_SPACE_SUBSCRIPTIONS_PER_USER = 500;
 
 // 連携アプリの接続へ届けるイベントは、REST と同じスコープで区切る。
 // 対応が分からないイベントはアプリ接続へ届けない。
+const POST_READ_SCOPES = ['posts:read', 'read:posts'];
 const EVENT_SCOPES = [
   [/^dm_/, ['dm:read', 'read:dm']],
   [/^notification_/, ['notifications:read', 'read:notifications']],
   [/^connect[_:]/, ['connect:use']],
   [/^(space[_:]|call:)/, ['spaces:read', 'read:spaces', 'spaces:use', 'spaces:write', 'write:spaces']],
-  [/^(timeline_|post_|poll_)/, ['posts:read', 'read:posts']],
+  [/^(timeline_|post_|poll_)/, POST_READ_SCOPES],
 ];
 const GROUP_STREAM_SCOPES = ['groups:read', 'read:groups'];
 
@@ -998,8 +1000,7 @@ class ConnectionManager {
     this.userIdBySocket.delete(socket);
   }
 
-  _sendToPostSubscribers(postId, event, excludedUserIds = null, viewerEvent = null) {
-    const sockets = this.socketsByPostId.get(Number(postId));
+  _sendToPostSubscribers(sockets, event, excludedUserIds = null, viewerEvent = null) {
     if (!sockets || sockets.size === 0) return 0;
     let serialized;
     let viewerSerialized;
@@ -1016,7 +1017,7 @@ class ConnectionManager {
       if (userId === undefined) continue;
       if (excludedUserIds?.has(userId)) continue;
       const payload = viewerSerialized && Number(userId) === viewerEvent.userId ? viewerSerialized : serialized;
-      if (this._sendSerializedToSocket(userId, socket, payload, event?.type)) delivered += 1;
+      if (this._sendSerializedToSocket(userId, socket, payload, event.type, POST_READ_SCOPES)) delivered += 1;
     }
     return delivered;
   }
@@ -1025,6 +1026,8 @@ class ConnectionManager {
   publishPostMetrics(postId, metrics) {
     const normalizedPostId = Number(postId);
     if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || !metrics) return 0;
+    const sockets = this.socketsByPostId.get(normalizedPostId);
+    if (!sockets?.size) return 0;
     const payload = { type: 'post_metrics', post_id: normalizedPostId };
     for (const key of ['like_count', 'star_count', 'reply_count', 'repost_count']) {
       const value = Number(metrics[key]);
@@ -1039,7 +1042,41 @@ class ConnectionManager {
       if (Number.isFinite(value)) payload[key] = Math.max(0, Math.trunc(value));
     }
     if (Object.keys(payload).length <= 2) return 0;
-    return this._sendToPostSubscribers(normalizedPostId, payload);
+    return this._sendToPostSubscribers(sockets, payload);
+  }
+
+  async publishRawImpressionMetrics(db, postIds) {
+    const ids = [...new Set((postIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))]
+      .slice(0, 100)
+      .filter((id) => this.socketsByPostId.has(id));
+    if (ids.length === 0) return;
+
+    const metrics = typeof db.getPostMetricsBatch === 'function'
+      ? await db.getPostMetricsBatch(ids)
+      : await Promise.all(ids.map(async (id) => {
+        const counts = await db.getImpressionCounts(id);
+        return {
+          post_id: id,
+          impression_view_count: counts.view,
+          impression_reaction_count: counts.reaction,
+          impression_detail_count: counts.detail,
+          impression_raw_count: counts.raw,
+        };
+      }));
+    for (const metric of metrics || []) {
+      const postId = Number(metric?.post_id ?? metric?.postId);
+      if (!Number.isSafeInteger(postId) || postId <= 0) continue;
+      const view = Math.max(0, Number(metric.impression_view_count) || 0);
+      const reaction = Math.max(0, Number(metric.impression_reaction_count) || 0);
+      const detail = Math.max(0, Number(metric.impression_detail_count) || 0);
+      this.publishPostMetrics(postId, {
+        impression_count: averageEngagementCount(view, reaction, detail),
+        impression_view_count: view,
+        impression_reaction_count: reaction,
+        impression_detail_count: detail,
+        impression_raw_count: Math.max(0, Number(metric.impression_raw_count) || 0),
+      });
+    }
   }
 
   /** 編集の発生を、そのポストを表示している接続にだけ知らせる。 */
@@ -1050,7 +1087,7 @@ class ConnectionManager {
     const viewerEvent = Number.isSafeInteger(editorId) && editorId > 0 && echo?.editRequestId
       ? { userId: editorId, fields: { edit_request_id: echo.editRequestId } }
       : null;
-    return this._sendToPostSubscribers(normalizedPostId, {
+    return this._sendToPostSubscribers(this.socketsByPostId.get(normalizedPostId), {
       type: 'post_updated',
       post_id: normalizedPostId,
     }, null, viewerEvent);
@@ -1060,7 +1097,7 @@ class ConnectionManager {
   publishPollUpdated(postId, pollId) {
     const normalizedPostId = Number(postId);
     if (!Number.isInteger(normalizedPostId) || normalizedPostId < 1 || pollId == null || String(pollId) === '') return 0;
-    return this._sendToPostSubscribers(normalizedPostId, {
+    return this._sendToPostSubscribers(this.socketsByPostId.get(normalizedPostId), {
       type: 'poll_updated',
       poll_id: String(pollId),
       post_id: normalizedPostId,
@@ -1097,7 +1134,7 @@ class ConnectionManager {
       const visible = new Set(await this._visiblePostRecipients(dbAdapter, replyPost, subscriberIds));
       for (const userId of subscriberIds) if (!visible.has(userId)) excludedUserIds.add(userId);
     }
-    return this._sendToPostSubscribers(normalizedParentId, {
+    return this._sendToPostSubscribers(this.socketsByPostId.get(normalizedParentId), {
       type: 'post_reply',
       post_id: normalizedParentId,
       reply_id: replyId,

@@ -194,6 +194,24 @@ test('通知の軽量形はグループバッジだけが省かれ、バッジ�
   assert.deepEqual(light[0].from.display_ranks, full[0].from.display_ranks);
 });
 
+test('集約通知は表示する利用者だけを取得し、反応の総数は保つ', async (t) => {
+  const { db } = await notificationFixture();
+  const actors = Array.from({ length: 100 }, (_, index) => index + 1);
+  for (const id of actors.slice(10)) db.users.set(id, { id, name: `user${id}`, settings: {} });
+  const sender = { id: 101, name: 'sender', settings: {} };
+  db.users.set(sender.id, sender);
+  const notifications = [{ id: 1, type: 'like', fromUserId: sender.id, actors, actorCount: 185 }];
+  const users = t.mock.method(db, 'getPostAuthorsByIds');
+  for (const [version, limit] of [['0.2.9', 10], ['0.3.0', 2]]) {
+    users.mock.resetCalls();
+    const [notification] = await withSdkVersion(version, () => serializeNotifications(db, notifications));
+    assert.deepEqual(users.mock.calls.map((call) => call.arguments[0]), [[sender.id, ...actors.slice(0, limit)]]);
+    assert.equal(notification.from.id, sender.id);
+    assert.deepEqual(notification.actors.map((actor) => actor.id), actors.slice(0, limit));
+    assert.equal(notification.actor_count, 185);
+  }
+});
+
 test('attachDisplayRanks は settings を持つ行では利用者を再取得せず、結果は従来経路と一致する', async () => {
   const { db } = await notificationFixture();
   const users = [];

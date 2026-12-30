@@ -185,10 +185,17 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		.filter(Boolean);
 	if (normalizedNotifications.length === 0) return [];
 
+	const light = isLightPayload();
+	const actorLimit = light ? 2 : 10;
+	const displayedUserIds = new Set();
 	const fromUsersById = new Map();
 	const targetPostsById = new Map();
 
 	for (const notification of normalizedNotifications) {
+		notification.actors = notification.type === 'like' || notification.group
+			? notification.actors.slice(0, actorLimit) : [];
+		if (notification.fromUserId != null) displayedUserIds.add(notification.fromUserId);
+		for (const actorId of notification.actors) displayedUserIds.add(actorId);
 		if (notification.fromUser?.id != null) {
 			fromUsersById.set(Number(notification.fromUser.id), notification.fromUser);
 		}
@@ -202,9 +209,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	for (const user of options.fromUsers || []) {
 		if (user?.id != null) fromUsersById.set(Number(user.id), user);
 	}
-	const missingFromUserIds = [...new Set(normalizedNotifications
-		.flatMap(({ fromUserId, actors }) => [fromUserId, ...actors])
-		.filter((id) => Number.isInteger(id) && !fromUsersById.has(id)))];
+	const missingFromUserIds = [...displayedUserIds].filter((id) => !fromUsersById.has(id));
 	const missingTargetPostIds = [...new Set(normalizedNotifications
 		.map((notification) => (
 			notification.target?.kind === 'post' ? Number(notification.target.id) : null
@@ -220,10 +225,10 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 	for (const user of fetchedFromUsers) fromUsersById.set(Number(user.id), user);
 	// 軽量形の通知 brief はグループバッジを持たないため、バッジ取得を省きランクだけを付ける。
 	// バッジとランクの付与は対象ポストの可視性判定と独立しているため重ねる。
-	const light = isLightPayload();
+	const displayedUsers = [...displayedUserIds].map((id) => fromUsersById.get(id)).filter(Boolean);
 	const badgesPromise = light
-		? attachBadgeDisplayContext(db, Array.from(fromUsersById.values()))
-		: attachGroupBadgesToUsers(db, Array.from(fromUsersById.values()));
+		? attachBadgeDisplayContext(db, displayedUsers)
+		: attachGroupBadgesToUsers(db, displayedUsers);
 	badgesPromise.catch(() => {});
 	for (const post of targetPosts || []) targetPostsById.set(Number(post.id), post);
 
@@ -251,7 +256,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 				: null;
 			let context = null;
 			try {
-				context = await createPostVisibilityContext(db, postList, recipientId, knownAuthors);
+				context = await createPostVisibilityContext(db, postList, recipientId, knownAuthors, options.knownViewer);
 			} catch (error) {
 				console.warn('[serialize] notification visibility check failed:', error.message);
 			}
@@ -286,8 +291,7 @@ async function serializeNotifications(db, notifications, publicUrl = null, optio
 		),
 		...(notification.type === 'like' || notification.group
 			? {
-				actors: (Array.isArray(notification.actors) ? notification.actors : [])
-					.slice(0, light ? 2 : 10)
+				actors: notification.actors
 					.map((actorId) => serializeUserBrief(fromUsersById.get(Number(actorId)) || null, publicUrl, { includeGroupBadges: !light, db }))
 					.filter(Boolean),
 				actor_count: notification.actorCount,

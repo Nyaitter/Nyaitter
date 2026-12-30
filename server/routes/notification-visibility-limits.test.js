@@ -114,6 +114,45 @@ test('閲覧できない投稿へのメンション通知は作れない', async
   assert.equal(allowed.body.notification.target_post.content, `@${third.id} hello`);
 });
 
+test('通知一覧は認証済みの宛先を再取得せず投稿本文と次のページを返す', async (t) => {
+  const posts = [];
+  for (const content of ['first public post', 'second public post']) {
+    const post = await db.createPost({ userId: other.id, content });
+    posts.push(post);
+    await db.createNotification({
+      userId: owner.id, fromUserId: other.id, type: 'mention',
+      target: { kind: 'post', id: post.id },
+    });
+  }
+  const expectedUnreadCount = await db.getUnreadNotificationCount(owner.id);
+  let listing = false;
+  const getNotifications = db.getNotifications.bind(db);
+  t.mock.method(db, 'getNotifications', async (...args) => {
+    listing = true;
+    return getNotifications(...args);
+  });
+  const getUser = db.getUserById.bind(db);
+  let recipientLookups = 0;
+  t.mock.method(db, 'getUserById', async (id, ...args) => {
+    if (listing && Number(id) === owner.id) recipientLookups++;
+    return getUser(id, ...args);
+  });
+  const url = `/notifications?limit=1&types=mention&from_user_ids=${other.id}`;
+  const first = await call('GET', url);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.notifications[0].target_post.id, posts[1].id);
+  assert.equal(first.body.notification_unread_count, expectedUnreadCount);
+  assert.ok(first.body.next_cursor);
+
+  listing = false;
+  const second = await call('GET', `${url}&cursor=${encodeURIComponent(first.body.next_cursor)}`);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.notifications[0].target_post.id, posts[0].id);
+  assert.equal(second.body.notification_unread_count, expectedUnreadCount);
+  assert.equal(second.body.has_more, false);
+  assert.equal(recipientLookups, 0);
+});
+
 test('DMの名前とメンバー数に上限が効く', async () => {
   const longTitle = await call('POST', '/dm', {
     member: [owner.id, other.id],

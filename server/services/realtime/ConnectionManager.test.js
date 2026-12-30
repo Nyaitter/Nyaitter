@@ -434,6 +434,82 @@ test('post_metrics はインプレッション平均と内訳と引用数を載�
   });
 });
 
+test('購読のないポストの配信では指標を読み取らない', () => {
+  const manager = new ConnectionManager();
+  let metricReads = 0;
+  const metrics = new Proxy({ like_count: 1 }, {
+    get(target, property) {
+      metricReads += 1;
+      return target[property];
+    },
+  });
+  assert.equal(manager.publishPostMetrics(42, metrics), 0);
+  assert.equal(metricReads, 0);
+});
+
+test('表示回数の配信は購読があるポストだけをまとめて取得する', async () => {
+  const manager = new ConnectionManager();
+  const member = fakeSocket();
+  manager.register(1, member);
+  manager.setPostSubscriptions(1, member, [42]);
+  const denied = fakeSocket();
+  manager.register(2, denied, 'app:1', { tokenType: 'app', scopes: ['profile:read'] });
+  manager.setPostSubscriptions(2, denied, [42]);
+  const allowed = fakeSocket();
+  manager.register(3, allowed, 'app:2', { tokenType: 'app', scopes: ['read:posts'] });
+  manager.setPostSubscriptions(3, allowed, [42]);
+  const leaving = fakeSocket();
+  manager.register(4, leaving);
+  manager.setPostSubscriptions(4, leaving, [42]);
+  const reads = [];
+  const db = {
+    async getPostMetricsBatch(ids) {
+      reads.push(ids);
+      manager.setPostSubscriptions(4, leaving, []);
+      return ids.map((postId) => ({
+        post_id: postId,
+        impression_view_count: 10,
+        impression_reaction_count: 2,
+        impression_detail_count: 1,
+        impression_raw_count: 99,
+      }));
+    },
+  };
+  await manager.publishRawImpressionMetrics(db, Array.from({ length: 100 }, (_, index) => index + 1));
+  assert.deepEqual(reads, [[42]]);
+  assert.deepEqual(member.sent.map(JSON.parse), [{
+    type: 'post_metrics',
+    post_id: 42,
+    impression_count: 4.33,
+    impression_view_count: 10,
+    impression_reaction_count: 2,
+    impression_detail_count: 1,
+    impression_raw_count: 99,
+  }]);
+  assert.deepEqual(allowed.sent, member.sent);
+  assert.deepEqual(denied.sent, []);
+  assert.deepEqual(leaving.sent, []);
+});
+
+test('表示回数の個別取得も購読があるポストだけを読む', async () => {
+  const manager = new ConnectionManager();
+  const socket = fakeSocket();
+  manager.register(1, socket);
+  manager.setPostSubscriptions(1, socket, [2, 101]);
+  const reads = [];
+  const db = {
+    async getImpressionCounts(id) {
+      reads.push(id);
+      return { view: 1, reaction: 2, detail: 3, raw: 4 };
+    },
+  };
+  await manager.publishRawImpressionMetrics(db, [1, 3]);
+  assert.deepEqual(reads, []);
+  await manager.publishRawImpressionMetrics(db, Array.from({ length: 101 }, (_, index) => index + 1));
+  assert.deepEqual(reads, [2]);
+  assert.deepEqual(socket.sent.map((value) => JSON.parse(value).post_id), [2]);
+});
+
 test('only subscribed editor connections receive the edit request ID', () => {
   const manager = new ConnectionManager();
   const writer = fakeSocket(), otherWriterTab = fakeSocket(), reader = fakeSocket(), notSubscribed = fakeSocket();

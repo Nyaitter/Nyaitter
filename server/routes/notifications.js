@@ -266,7 +266,10 @@ router.get({
 		}
 
 		const [serializedNotifications, unreadCount] = await Promise.all([
-			serializeNotifications(db, req.query.grouped === 'true' ? groupNotifications(notifications, userId) : notifications, null, { viewerId: userId }),
+			serializeNotifications(
+				db, req.query.grouped === 'true' ? groupNotifications(notifications, userId) : notifications,
+				null, { viewerId: userId, knownViewer: req.user.visibilityUser },
+			),
 			db.getUnreadNotificationCount(userId),
 		]);
 
