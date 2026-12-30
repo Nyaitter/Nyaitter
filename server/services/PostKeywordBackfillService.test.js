@@ -169,10 +169,10 @@ test('補完後はタイムラインキャッシュに古い genres が残らな
   timelineCacheManager.clear();
   timelineCacheManager.setPayload('tl:payload',
     { posts: [{ id: 42, userId: 5, tags: ['ゲーム'], genres: [] }], has_more: false, next_cursor: null },
-    null, { mode: 'timeline', tab: 'all', viewerId: 7 });
+    null, { mode: 'timeline', tab: 'foryou', viewerId: 7 });
   timelineCacheManager.setIds('tl:ids',
     { ids: [42], posts: [{ id: 42, userId: 5, tags: ['ゲーム'], genres: [] }], has_more: false, next_cursor: null },
-    null, { mode: 'timeline', tab: 'all', viewerId: 7 });
+    null, { mode: 'timeline', tab: 'foryou', viewerId: 7 });
 
   assert.equal(service.enqueue(db, post), true);
   while (jobs.length > 0) await jobs.shift()();

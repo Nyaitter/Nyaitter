@@ -22,7 +22,7 @@ test('setPayload は既知バイト数をそのまま会計し、ペイロード
   timelineCacheManager.clear();
   const payload = samplePayload();
   const body = JSON.stringify(payload);
-  timelineCacheManager.setPayload('known:1', payload, null, { mode: 'timeline', tab: 'all', viewerId: 0 }, Buffer.byteLength(body));
+  timelineCacheManager.setPayload('known:1', payload, null, { mode: 'timeline', tab: 'foryou', viewerId: 0 }, Buffer.byteLength(body));
   assert.equal(timelineCacheManager.totalBytes, Buffer.byteLength(body));
   assert.equal(timelineCacheManager.getPayload('known:1'), payload);
   timelineCacheManager.clear();
@@ -32,11 +32,11 @@ test('setPayload は既知バイト数をそのまま会計し、ペイロード
 test('setPayload はバイト数未指定なら従来どおり実測で会計する', () => {
   timelineCacheManager.clear();
   const payload = samplePayload();
-  timelineCacheManager.setPayload('estimated:1', payload, null, { mode: 'timeline', tab: 'all', viewerId: 0 });
+  timelineCacheManager.setPayload('estimated:1', payload, null, { mode: 'timeline', tab: 'foryou', viewerId: 0 });
   const estimated = timelineCacheManager.totalBytes;
   assert.ok(estimated > 0);
   timelineCacheManager.clear();
-  timelineCacheManager.setPayload('known:1', payload, null, { mode: 'timeline', tab: 'all', viewerId: 0 }, Buffer.byteLength(JSON.stringify(payload)));
+  timelineCacheManager.setPayload('known:1', payload, null, { mode: 'timeline', tab: 'foryou', viewerId: 0 }, Buffer.byteLength(JSON.stringify(payload)));
   assert.equal(timelineCacheManager.totalBytes, estimated);
   timelineCacheManager.clear();
 });
@@ -44,13 +44,13 @@ test('setPayload はバイト数未指定なら従来どおり実測で会計す
 test('setPayload は不正な既知バイト数を実測見積もりへ落とす', () => {
   timelineCacheManager.clear();
   const payload = samplePayload();
-  timelineCacheManager.setPayload('estimated:1', payload, null, { mode: 'timeline', tab: 'all', viewerId: 0 });
+  timelineCacheManager.setPayload('estimated:1', payload, null, { mode: 'timeline', tab: 'foryou', viewerId: 0 });
   const estimated = timelineCacheManager.totalBytes;
   timelineCacheManager.clear();
-  timelineCacheManager.setPayload('bad:1', payload, null, { mode: 'timeline', tab: 'all', viewerId: 0 }, -1);
+  timelineCacheManager.setPayload('bad:1', payload, null, { mode: 'timeline', tab: 'foryou', viewerId: 0 }, -1);
   assert.equal(timelineCacheManager.totalBytes, estimated);
   timelineCacheManager.clear();
-  timelineCacheManager.setPayload('bad:2', payload, null, { mode: 'timeline', tab: 'all', viewerId: 0 }, 1.5);
+  timelineCacheManager.setPayload('bad:2', payload, null, { mode: 'timeline', tab: 'foryou', viewerId: 0 }, 1.5);
   assert.equal(timelineCacheManager.totalBytes, estimated);
   timelineCacheManager.clear();
 });

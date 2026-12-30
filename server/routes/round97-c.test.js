@@ -270,21 +270,21 @@ test('89: ブロック著者の投稿が多いタイムラインでも1回の候
   await db.toggleBlock(viewer.id, blocked.id);
   const visibleIds = [];
   for (let i = 0; i < 35; i += 1) {
-    const post = await db.createPost({ userId: visible.id, content: `v${i}`, createdAt: new Date(BASE_TIME + i * 1000) });
+    const post = await db.createPost({ userId: visible.id, announcement: true, content: `v${i}`, createdAt: new Date(BASE_TIME + i * 1000) });
     visibleIds.push(post.id);
   }
   for (let i = 0; i < 2000; i += 1) {
-    await db.createPost({ userId: blocked.id, content: `b${i}`, createdAt: new Date(BASE_TIME + 100000 + i * 1000) });
+    await db.createPost({ userId: blocked.id, announcement: true, content: `b${i}`, createdAt: new Date(BASE_TIME + 100000 + i * 1000) });
   }
   const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
   const fetches = countCalls(db, 'getTimelinePostIds');
   const server = await startApp(db);
   t.after(() => server.close());
-  const page1 = await get(server, '/posts/page?mode=timeline&tab=all&limit=30', session.token);
+  const page1 = await get(server, '/posts/page?mode=timeline&tab=announce&limit=30', session.token);
   assert.equal(page1.posts.length, 30);
   assert.equal(fetches.calls, 1, '候補取得は1回で済むこと');
   assert.ok(page1.posts.every((p) => p.author && Number(p.author.id) === visible.id));
-  const page2 = await get(server, `/posts/page?mode=timeline&tab=all&limit=30&cursor=${encodeURIComponent(page1.next_cursor)}`, session.token);
+  const page2 = await get(server, `/posts/page?mode=timeline&tab=announce&limit=30&cursor=${encodeURIComponent(page1.next_cursor)}`, session.token);
   assert.equal(page2.posts.length, 5);
   const seen = [...page1.posts, ...page2.posts].map((p) => Number(p.id));
   assert.deepEqual(new Set(seen), new Set(visibleIds));
@@ -297,16 +297,16 @@ test('89: ミュート著者も候補の段階で除かれる', async (t) => {
   const visible = await db.createUser({ name: 'visible89m' });
   await db.toggleMute(viewer.id, muted.id);
   for (let i = 0; i < 10; i += 1) {
-    await db.createPost({ userId: visible.id, content: `v${i}`, createdAt: new Date(BASE_TIME + i * 1000) });
+    await db.createPost({ userId: visible.id, announcement: true, content: `v${i}`, createdAt: new Date(BASE_TIME + i * 1000) });
   }
   for (let i = 0; i < 500; i += 1) {
-    await db.createPost({ userId: muted.id, content: `m${i}`, createdAt: new Date(BASE_TIME + 100000 + i * 1000) });
+    await db.createPost({ userId: muted.id, announcement: true, content: `m${i}`, createdAt: new Date(BASE_TIME + 100000 + i * 1000) });
   }
   const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
   const fetches = countCalls(db, 'getTimelinePostIds');
   const server = await startApp(db);
   t.after(() => server.close());
-  const page = await get(server, '/posts/page?mode=timeline&tab=all&limit=30', session.token);
+  const page = await get(server, '/posts/page?mode=timeline&tab=announce&limit=30', session.token);
   assert.equal(page.posts.length, 10);
   assert.equal(fetches.calls, 1);
 });
@@ -326,12 +326,13 @@ test('89: Postgres のタイムライン取得はブロック著者を候補ク�
     },
   };
   adapter._applyPostBodyArchive = async () => {};
-  // tab=all: 公開分とグループ分の両枝に除外が入る。
-  await adapter.getTimelinePostIds({ tab: 'all', viewerId: 7, limit: 30 });
+  // tab=announce: お知らせに除外が入る。
+  await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 7, limit: 30 });
   assert.ok(calls.length >= 1);
   const allSql = calls.map((c) => c.sql).join('\n');
   const exclusions = allSql.match(/user_id <> ALL\(\$\d+::int\[\]\)/g) || [];
-  assert.equal(exclusions.length, 2, '公開分とグループ分の両方に除外があること');
+  assert.equal(exclusions.length, 1, 'お知らせ候補に除外があること');
+  assert.ok(allSql.includes('announcement = TRUE'));
   const exclusionPlaceholder = /\$(\d+)::int\[\]/.exec(allSql);
   assert.ok(exclusionPlaceholder, '除外著者は配列パラメータで渡される');
   assert.deepEqual(calls[0].params[Number(exclusionPlaceholder[1]) - 1], [11, 13, 17]);

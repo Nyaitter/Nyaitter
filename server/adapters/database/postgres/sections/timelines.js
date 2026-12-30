@@ -1,15 +1,11 @@
 'use strict';
 
+const { assertTimelineTab } = require('../../../../utils/timelineTabs');
+
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
 const { postRowColumns, normalizePostRow } = require('./postRows');
 
 const methods = {
-	async getTimelinePosts(params = {}) {
-		const limit = Math.min(Math.max(Number(params.limit) || 30, 1), 100);
-		const posts = await this.getRecentPosts(limit);
-		return { posts, hasMore: posts.length === limit };
-	},
-
 	// タイムライン候補の段階で除く著者（閲覧者がブロック／ミュートした相手）。
 	// 下流の可視性判定でも必ず落ちるため、候補から除いても表示は変わらない。
 	// getRecommendedPostIds と同じく 300 件で有界化し、60 秒キャッシュする。
@@ -73,6 +69,8 @@ const methods = {
 	},
 
 	async getTimelinePostIds({ tab = 'foryou', followIds = [], viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+		assertTimelineTab(tab);
+		if (tab === 'foryou') return this.getRecommendedPostIds({ viewerId, limit, offset, beforeId, cursor, cursorCreatedAt, cursorId });
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -357,54 +355,23 @@ const methods = {
 			const pageLimit = Math.trunc(normalizedLimit) + 1;
 			const pageOffset = Math.trunc(normalizedOffset);
 			let pagingCondition = '';
-			let rangeLimit = pageLimit;
 			let offsetClause = '';
 			const pagingValues = [];
 			if (decodedCursor) {
-				pagingCondition = 'AND (created_at, id) < ($P1, $P2)';
+				pagingCondition = 'AND (created_at, id) < ($1, $2)';
 				pagingValues.push(decodedCursor.createdAt, decodedCursor.id);
 			} else if (normalizedBeforeId != null) {
-				pagingCondition = 'AND id < $P1';
+				pagingCondition = 'AND id < $1';
 				pagingValues.push(normalizedBeforeId);
 			} else {
-				rangeLimit = pageOffset + pageLimit;
-				offsetClause = ' OFFSET $POFFSET';
+				offsetClause = ' OFFSET $1';
 			}
-			// 位置指定の値を、前に置く値の数だけずらして埋める。
-			const fillPaging = (sql, leadingCount) => sql
-				.replaceAll('$P1', `$${leadingCount + 1}`)
-				.replaceAll('$P2', `$${leadingCount + 2}`)
-				.replaceAll('$POFFSET', `$${leadingCount + pagingValues.length + 1}`);
-			if (tab === 'announce' || validViewerId == null) {
-				const condition = tab === 'announce'
-					? 'group_id IS NULL AND announcement = TRUE AND reply_to IS NULL'
-					: 'group_id IS NULL AND reply_to IS NULL';
-				query = wrapTopIds(fillPaging(`
-					SELECT id, created_at FROM posts
-					WHERE ${condition} ${pagingCondition}${exclusionSql}
-					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
-				`, 0));
-				values = [...pagingValues, ...(offsetClause ? [pageOffset] : [])];
-			} else {
-				// 公開分と所属グループ分を分けて拾い、新しい順に混ぜる。
-				// どちらも必要な件数だけを索引で拾える形に閉じる。
-				query = wrapTopIds(fillPaging(`
-					(SELECT id, created_at FROM posts
-					 WHERE group_id IS NULL AND reply_to IS NULL ${pagingCondition}${exclusionSql}
-					 ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit})
-					UNION ALL
-					(SELECT p.id, p.created_at
-					 FROM group_memberships gm
-					 JOIN LATERAL (
-						SELECT id, created_at FROM posts
-						WHERE group_id = gm.group_id AND reply_to IS NULL ${pagingCondition}${exclusionSql}
-						ORDER BY created_at DESC, id DESC LIMIT ${rangeLimit}
-					 ) p ON TRUE
-					 WHERE gm.user_id = $1 AND gm.status = 'active')
-					ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
-				`, 1));
-				values = [validViewerId, ...pagingValues, ...(offsetClause ? [pageOffset] : [])];
-			}
+			query = wrapTopIds(`
+				SELECT id, created_at FROM posts
+				WHERE group_id IS NULL AND announcement = TRUE AND reply_to IS NULL ${pagingCondition}${exclusionSql}
+				ORDER BY created_at DESC, id DESC LIMIT ${pageLimit}${offsetClause}
+			`);
+			values = [...pagingValues, ...(offsetClause ? [pageOffset] : [])];
 		}
 		if (excludedAuthorIdList.length > 0 && query?.includes('$PEXCLUDE')) {
 			values = [...values, excludedAuthorIdList];

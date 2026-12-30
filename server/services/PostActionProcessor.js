@@ -199,15 +199,8 @@ async function publishNewTimelinePost(context, post) {
     } else {
       // タイムライン配信とおすすめ合図は独立しているため重ねる。
       const deliveries = [];
-      if (context.realtime.publishPostToTimelineStreams) {
-        deliveries.push(context.realtime.publishPostToTimelineStreams(post.userId, context.db, post));
-      } else {
-        if (context.realtime.publishPostToFollowers) {
-          deliveries.push(context.realtime.publishPostToFollowers(post.userId, context.db, post));
-        }
-        if (context.realtime.publishPostToAllStream) {
-          deliveries.push(context.realtime.publishPostToAllStream(post.userId, context.db, post));
-        }
+      if (context.realtime.publishPostToFollowers) {
+        deliveries.push(context.realtime.publishPostToFollowers(post.userId, context.db, post));
       }
       if (context.realtime.publishPostToForyouStream) {
         deliveries.push(context.realtime.publishPostToForyouStream(post.userId, context.db, post));

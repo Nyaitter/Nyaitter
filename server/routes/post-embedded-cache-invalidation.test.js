@@ -31,7 +31,7 @@ function headersFor(session) {
 }
 
 async function fetchTimelinePost(base, headers, postId) {
-  const res = await fetch(`${base}/posts/page?mode=timeline&tab=all`, { headers });
+  const res = await fetch(`${base}/posts/page?mode=timeline&tab=following`, { headers });
   const body = await res.json();
   return (body.posts || []).find((post) => Number(post.id) === Number(postId)) || null;
 }
@@ -43,6 +43,7 @@ test('投票後にタイムラインキャッシュの投票集計が更新さ�
   db.getPostById = (id) => origGetPostById(Number(id));
   const author = await db.createUser({ name: 'author' });
   const voter = await db.createUser({ name: 'voter' });
+  await db.toggleFollow(voter.id, author.id);
   const session = await new SessionManager({ dbAdapter: db }).createSession(voter.id, {});
   const post = await db.createPost({ userId: author.id, content: 'poll post' });
   const poll = await db.createPoll({ postId: post.id, userId: author.id, title: 'Q', options: ['A', 'B'] });
@@ -74,6 +75,7 @@ test('ノート作成後にタイムラインキャッシュへノートが反�
   db.getPostById = (id) => origGetPostById(Number(id));
   const author = await db.createUser({ name: 'author' });
   const writer = await db.createUser({ name: 'writer' });
+  await db.toggleFollow(writer.id, author.id);
   const session = await new SessionManager({ dbAdapter: db }).createSession(writer.id, {});
   const post = await db.createPost({ userId: author.id, content: 'target post' });
 

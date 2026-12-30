@@ -53,8 +53,8 @@ test('投稿・グループの合図は対応する読み取りスコープの�
   const postsApp = fakeSocket();
   manager.register(2, profileApp, 'app-auth:1', appPrincipal(['profile:read']));
   manager.register(3, postsApp, 'app-auth:2', appPrincipal(['posts:read'], 2));
-  manager.subscribeTimeline(2, profileApp, 'all');
-  manager.subscribeTimeline(3, postsApp, 'all');
+  manager.subscribeTimeline(2, profileApp, 'following');
+  manager.subscribeTimeline(3, postsApp, 'following');
   manager.setPostSubscriptions(2, profileApp, [42]);
   manager.setPostSubscriptions(3, postsApp, [42]);
 
@@ -62,7 +62,8 @@ test('投稿・グループの合図は対応する読み取りスコープの�
     async getUsersByIds(ids) { return ids.map((id) => ({ id, block: [], settings: {} })); },
     async getUserById(id) { return { id, block: [], settings: {} }; },
   };
-  await manager.publishPostToAllStream(9, dbAdapter, { id: 42 });
+  dbAdapter.getFollowRelationshipSnapshot = async () => ({ followerIds: [2, 3], followingIds: [] });
+  await manager.publishPostToFollowers(9, dbAdapter, { id: 42 });
   manager.publishPostMetrics(42, { like_count: 1 });
 
   assert.deepEqual(profileApp.sent, []);

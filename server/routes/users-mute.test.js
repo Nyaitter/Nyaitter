@@ -138,9 +138,12 @@ test('タイムライン・検索・返信一覧から消え、詳細は見え�
   const targetReply = await db.createPost({ userId: target.id, content: 'target reply', replyTo: viewerPost.id });
   const otherReply = await db.createPost({ userId: other.id, content: 'other reply', replyTo: viewerPost.id });
 
+  await db.toggleFollow(viewer.id, target.id);
+  await db.toggleFollow(viewer.id, other.id);
+  await db.toggleFollow(target.id, viewer.id);
   await call('POST', `/users/${target.id}/mute`, viewer.id);
 
-  const timeline = await call('GET', '/posts/?tab=all&limit=30', viewer.id);
+  const timeline = await call('GET', '/posts/?tab=following&limit=30', viewer.id);
   assert.equal(timeline.status, 200, JSON.stringify(timeline.body).slice(0, 300));
   const timelineIds = timeline.body.posts.map((post) => post.id);
   assert.ok(!timelineIds.includes(targetPost.id), 'ミュート相手の投稿がタイムラインに出ない');
@@ -164,7 +167,7 @@ test('タイムライン・検索・返信一覧から消え、詳細は見え�
   assert.equal(detail.body.post.id, targetPost.id);
 
   // 相手視点ではこちらの投稿が見える。
-  const targetTimeline = await call('GET', '/posts/?tab=all&limit=30', target.id);
+  const targetTimeline = await call('GET', '/posts/?tab=following&limit=30', target.id);
   const targetTimelineIds = targetTimeline.body.posts.map((post) => post.id);
   assert.ok(targetTimelineIds.includes(viewerPost.id));
   const targetReplies = await call('GET', `/posts/${viewerPost.id}/replies`, target.id);

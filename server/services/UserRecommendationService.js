@@ -30,11 +30,6 @@ function normalizeIds(values) {
 		.filter((id) => Number.isSafeInteger(id) && id > 0));
 }
 
-async function fetchRecentScoringPosts(db, limit) {
-	if (typeof db.getRecentPostScoringRows === 'function') return db.getRecentPostScoringRows(limit);
-	return db.getRecentPosts(limit);
-}
-
 async function getFallbackUsers(db, limit) {
 	if (typeof db.getRecommendedUsers !== 'function') return [];
 	const users = await db.getRecommendedUsers(limit, null);
@@ -52,7 +47,7 @@ async function getRecommendedUsers(db, viewerId, limit = DEFAULT_LIMIT) {
 
 	// 拡張フォローの判定は候補の著者についてだけ行う。候補は直近の
 	// 投稿の著者に限られるため、先にそちらを引いてから渡す。
-	const recentPosts = await fetchRecentScoringPosts(db, 100);
+	const recentPosts = await db.getRecentPostScoringRows(100);
 	const candidateAuthorIds = [...new Set((recentPosts || [])
 		.map((post) => Number(post?.userId ?? post?.user_id))
 		.filter((id) => Number.isSafeInteger(id) && id > 0))];
@@ -171,7 +166,7 @@ async function buildMemberRanker(db, viewerId, memberIds) {
 
 	const [profile, recentPosts, snapshot] = await Promise.all([
 		db.getUserRecommendationProfile(parsedViewerId, { extendedCandidateIds: ids }).catch(() => emptyProfile()),
-		fetchRecentScoringPosts(db, 100).catch(() => []),
+		db.getRecentPostScoringRows(100).catch(() => []),
 		db.getFollowRelationshipSnapshot(parsedViewerId, ids)
 			.catch(() => ({ followingIds: [], followerIds: [] })),
 	]);

@@ -716,7 +716,7 @@ class ConnectionManager {
   subscribeTimeline(userId, socket, stream) {
     const normalizedUserId = Number(userId);
     if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0 || !socket || !stream) return;
-    if (stream !== 'following' && stream !== 'all' && stream !== 'foryou') {
+    if (stream !== 'following' && stream !== 'foryou') {
       const groupId = typeof stream === 'string' && stream.startsWith('group:')
         ? normalizeGroupId(stream.slice('group:'.length))
         : null;
@@ -1269,14 +1269,6 @@ class ConnectionManager {
     return [];
   }
 
-  _allStreamRecipients(authorId, streamSockets) {
-    return [...new Set(
-      streamSockets
-        .map((socket) => this.userIdBySocket.get(socket))
-        .filter((userId) => Number.isInteger(userId) && userId !== authorId),
-    )];
-  }
-
   async publishPostToFollowers(authorUserId, dbAdapter, post) {
     if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
       return 0;
@@ -1318,118 +1310,6 @@ class ConnectionManager {
 
     const muterIds = await findMuterIds(dbAdapter, authorId, targetIds).catch(() => new Set());
     return this._deliverTimelinePost(streamSockets, targetIds, usersById, authorId, serializedEvent, muterIds);
-  }
-
-  /** 全体タイムラインを開いている接続へ、新規ポストの発生を知らせる。 */
-  async publishPostToAllStream(authorUserId, dbAdapter, post) {
-    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
-      return 0;
-    }
-    const postId = Number(post && typeof post === 'object' ? post.id : post);
-    const authorId = Number(authorUserId);
-    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1 || !dbAdapter) {
-      return 0;
-    }
-
-    const streamSockets = this._socketsSubscribedToStream('all');
-    const recipientIds = this._allStreamRecipients(authorId, streamSockets);
-    if (recipientIds.length === 0) return 0;
-
-    let usersById;
-    try {
-      usersById = await this._loadBlockListUsersById(dbAdapter, [authorId, ...recipientIds]);
-    } catch (error) {
-      console.warn('[realtime] Failed to load post recipient visibility:', error.message);
-      return 0;
-    }
-
-    const visibility = await this._authorVisibility(dbAdapter, post, authorId, usersById);
-    if (visibility.privatePost || visibility.shadow) return 0;
-
-    const serializedEvent = this._serializeTimelinePostEvent({
-      timeline: 'all',
-      stream: 'all',
-      author_id: authorId,
-      post_id: Number(postId),
-    });
-    if (serializedEvent == null) return 0;
-
-    const muterIds = await findMuterIds(dbAdapter, authorId, recipientIds).catch(() => new Set());
-    return this._deliverTimelinePost(streamSockets, recipientIds, usersById, authorId, serializedEvent, muterIds);
-  }
-
-  /**
-   * 'following' と 'all' の両ストリームへまとめて配信する。
-   * ブロック判定のユーザー取得は両ストリームの宛先を合わせて一度だけ行う。
-   */
-  async publishPostToTimelineStreams(authorUserId, dbAdapter, post) {
-    if (post && typeof post === 'object' && (post.replyTo != null || post.reply_to != null)) {
-      return 0;
-    }
-    const postId = Number(post && typeof post === 'object' ? post.id : post);
-    const authorId = Number(authorUserId);
-    if (!Number.isInteger(authorId) || authorId < 0 || !Number.isInteger(postId) || postId < 1 || !dbAdapter) {
-      return 0;
-    }
-
-    const followingSockets = this._socketsSubscribedToStream('following');
-    const followingRecipientIds = await this._followingStreamRecipients(authorId, dbAdapter, followingSockets);
-    const allSockets = this._socketsSubscribedToStream('all');
-    const allRecipientIds = this._allStreamRecipients(authorId, allSockets);
-    const hasFollowing = Array.isArray(followingRecipientIds) && followingRecipientIds.length > 0;
-    const hasAll = allRecipientIds.length > 0;
-    if (!hasFollowing && !hasAll) return 0;
-
-    let usersById;
-    try {
-      const userIds = [...new Set([
-        authorId,
-        ...(hasFollowing ? followingRecipientIds : []),
-        ...allRecipientIds,
-      ])];
-      usersById = await this._loadBlockListUsersById(dbAdapter, userIds);
-    } catch (error) {
-      console.warn('[realtime] Failed to load post recipient visibility:', error.message);
-      return 0;
-    }
-
-    const { privatePost, shadow } = await this._authorVisibility(dbAdapter, post, authorId, usersById);
-    const muterIds = await findMuterIds(dbAdapter, authorId, [
-      ...(hasFollowing ? followingRecipientIds : []),
-      ...allRecipientIds,
-    ]).catch(() => new Set());
-
-    let deliveredCount = 0;
-    if (hasFollowing) {
-      const targetIds = hasRestrictedVisibility(post)
-        ? await this._visiblePostRecipients(dbAdapter, post, followingRecipientIds)
-        : privatePost
-          ? await this._mutualFollowerIds(authorId, dbAdapter, followingRecipientIds)
-          : followingRecipientIds;
-      if (targetIds.length > 0) {
-        const serializedEvent = this._serializeTimelinePostEvent({
-          timeline: 'following',
-          stream: 'following',
-          author_id: authorId,
-          post_id: Number(postId),
-        });
-        if (serializedEvent != null) {
-          deliveredCount += this._deliverTimelinePost(followingSockets, targetIds, usersById, authorId, serializedEvent, muterIds);
-        }
-      }
-    }
-    if (hasAll && !privatePost && !shadow) {
-      const serializedEvent = this._serializeTimelinePostEvent({
-        timeline: 'all',
-        stream: 'all',
-        author_id: authorId,
-        post_id: Number(postId),
-      });
-      if (serializedEvent != null) {
-        deliveredCount += this._deliverTimelinePost(allSockets, allRecipientIds, usersById, authorId, serializedEvent, muterIds);
-      }
-    }
-    return deliveredCount;
   }
 
   async _foryouRelevanceEntry(userId, dbAdapter, readProfile) {

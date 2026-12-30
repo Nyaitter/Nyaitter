@@ -214,12 +214,13 @@ function adapterWithSimplePlan({
   plainFailTimes = Infinity,
   orderedFailTimes = Infinity,
   candidatePlan = 'Bitmap Heap Scan on posts',
+  jpPlan = 'Seq Scan on post_search_jp_chars',
   spacedRows,
 } = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
   const state = {
-    settings: [], orderedSelects: 0, plainSelects: 0, substringSelects: 0, spacedSelects: 0, explains: 0, candidateExplains: 0,
+    settings: [], orderedSelects: 0, plainSelects: 0, substringSelects: 0, spacedSelects: 0, explains: 0, candidateExplains: 0, jpExplains: 0,
     orderedSql: [], plainSql: [], substringSql: [], substringValues: [], spacedSql: [], spacedValues: [], cancels: [], releases: 0,
   };
   const pendingByPid = new Map();
@@ -234,6 +235,10 @@ function adapterWithSimplePlan({
           return { rows: [] };
         }
         if (sql.startsWith('EXPLAIN')) {
+          if (sql.includes('post_search_jp_chars')) {
+            state.jpExplains += 1;
+            return { rows: [{ 'QUERY PLAN': jpPlan }] };
+          }
           state.candidateExplains += 1;
           return { rows: [{ 'QUERY PLAN': candidatePlan }] };
         }
@@ -1125,12 +1130,76 @@ test('単字の拡張は通常カーソルのみで従来のoffset・ID・対象
   for (const [query, extra] of [
     ['冂', {normalizedOffset: 100}],
     ['冂', {normalizedBeforeId: 42}],
-    ['二字', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}}],
+    ['二字', {normalizedOffset: 100}],
+    ['二字', {normalizedBeforeId: 42}],
+    ['猫A', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}}],
+    ['三文字', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}}],
     ['%_', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}}],
     ['猫', {decodedCursor: {createdAt:'2026-01-01T00:00:00.000Z', id:42}, cursorTier:0}],
   ]) {
     plans.length = 0;
     await adapter._searchSimplePostIdsUncached(query, {normalizedLimit:30, normalizedOffset:0, normalizedBeforeId:null, decodedCursor:null, cursorTier:null, viewerId:1, ...extra});
-    assert.ok(plans.every(p => !p?.sparseProbe?.exactSearch), query);
+    assert.ok(plans.every(p => !p?.sparseProbe?.exactSearch && !p?.jpPairProbe), query);
   }
+});
+
+test('希少な2字は136の文字集合ANDと厳密な連続部分文字列条件で初回・カーソルを引く', async () => {
+  const rows = [{id:43,created_at:'2026-01-01T00:00:00.000Z'}, {id:42,created_at:'2026-01-01T00:00:00.000Z'}];
+  const {adapter,statements}=exactJpAdapter({estimatedRows:2,exactRows:rows});
+  const term='冂龘';
+  const first=await adapter.searchPostIds(term,1,0,null,1);
+  assert.ok(first.next_cursor);
+  await adapter.searchPostIds(term,1,0,null,1,{cursor:first.next_cursor});
+  const exact=statements.filter(e=>e.sql.startsWith('WITH jp_matches'));
+  assert.equal(exact.length,2);
+  const codes=[...term].map(ch=>ch.codePointAt(0)-12288).sort((a,b)=>a-b);
+  for(const entry of exact){
+    assert.match(entry.sql,/chars @> \$1::smallint\[\]/);
+    assert.deepEqual(entry.values[0],codes);
+    assert.equal(entry.values[1],term);
+    assert.match(entry.sql,/position\(lower\(\$2\) in view_content_lower\)/);
+    assert.match(entry.sql,/position\(lower\(\$2\) in tags_search_text_lower\)/);
+    assert.match(entry.sql,/posts\.id = jp_matches\.post_id/);
+    assert.match(entry.sql,/group_id IS NULL/);
+    assert.ok(entry.sql.includes('user_mutes'));
+    assert.ok(entry.sql.includes('follows'));
+    assert.ok(entry.sql.includes('scheduled_at'));
+  }
+  assert.match(exact[1].sql,/\(created_at, id\) < \(\$3, \$4\)/);
+  assert.equal(exact[1].values[3],43);
+  assert.equal(statements.filter(e=>e.sql.startsWith('EXPLAIN')).length,1);
+  assert.ok(!statements.some(e=>e.sql.startsWith('SELECT') && e.sql.includes('position(lower(')));
+});
+
+test('2字の同一文字は1文字集合で候補を引くが2字の厳密一致を省かない',async()=>{
+  const {adapter,statements}=exactJpAdapter({estimatedRows:0});
+  assert.deepEqual((await adapter.searchPostIds('冂冂',30,0,null,1)).ids,[]);
+  const exact=statements.find(e=>e.sql.startsWith('WITH jp_matches'));
+  assert.ok(exact);
+  assert.equal(exact.values[0],'冂'.codePointAt(0)-12288);
+  assert.equal(exact.values[1],'冂冂');
+  assert.match(exact.sql,/position\(lower\(\$2\) in view_content_lower\)/);
+  assert.ok(!statements.some(e=>e.sql.startsWith('SELECT') && e.sql.includes('position(lower(')));
+});
+
+test('2字共起が密なときは元のspaced見積を保持し、隣接語の希少を無視しない',async()=>{
+  const jpPlan='Bitmap Heap Scan on post_search_jp_chars  (cost=1..10 rows=2 width=8)\n'
+       +'  ->  Bitmap Index Scan on idx_post_search_jp_chars  (cost=0.00..1.00 rows=9000 width=0)';
+  const {adapter,state}=adapterWithSimplePlan({jpPlan,candidatePlan:shortSearchBitmapPlan(24),spacedRows:[]});
+  assert.deepEqual((await adapter.searchPostIds('猫又',30,0,null,1)).ids,[]);
+  assert.equal(state.jpExplains,1);
+  assert.equal(state.candidateExplains,1);
+  assert.equal(state.spacedSelects,1);
+  assert.equal(state.orderedSelects,0);
+  adapter._simpleSearchCache.clear();
+  assert.deepEqual((await adapter.searchPostIds('猫又',30,0,null,1)).ids,[]);
+  assert.equal(state.jpExplains,1,'共起候補数の見積も再利用');
+});
+
+test('疎な2字の確定索引時間切れは元の広い順序形で再走査しない',async()=>{
+  const {adapter,statements}=exactJpAdapter({estimatedRows:2,failExact:true});
+  await assert.rejects(adapter.searchPostIds('冂龘',30,0,null,1),e=>e.statusCode===503);
+  assert.equal(statements.filter(e=>e.sql.startsWith('WITH jp_matches')).length,1);
+  assert.ok(!statements.some(e=>e.sql.startsWith('SELECT') && e.sql.includes('position(lower(')));
+  assert.ok(!statements.some(e=>/statement_timeout = '30000ms'/.test(e.sql)));
 });

@@ -132,10 +132,10 @@ function timelineSetup(authorSettings = {}) {
   return { manager, dbAdapter, sockets };
 }
 
-test('鍵ポストの合図は相互フォロワーにだけ届き、all と foryou には届かない', async () => {
+test('鍵ポストの合図は相互フォロワーにだけ届き、foryou には届かない', async () => {
   const { manager, dbAdapter, sockets } = timelineSetup();
   const post = { id: 100, userId: 1, lock: true };
-  assert.equal(await manager.publishPostToTimelineStreams(1, dbAdapter, post), 1);
+  assert.equal(await manager.publishPostToFollowers(1, dbAdapter, post), 1);
   assert.equal(await manager.publishPostToForyouStream(1, dbAdapter, post), 0);
   assert.equal(sockets[2].sent.length, 1);
   assert.equal(sockets[3].sent.length, 0);
@@ -146,18 +146,20 @@ test('鍵ポストの合図は相互フォロワーにだけ届き、all と for
 test('著者設定が鍵のポストも合図は相互フォロワーにだけ届く', async () => {
   const { manager, dbAdapter, sockets } = timelineSetup({ lock: true });
   const post = { id: 101, userId: 1, lock: false };
-  assert.equal(await manager.publishPostToTimelineStreams(1, dbAdapter, post), 1);
+  assert.equal(await manager.publishPostToFollowers(1, dbAdapter, post), 1);
   assert.equal(sockets[2].sent.length, 1);
   assert.equal(sockets[3].sent.length, 0);
   assert.equal(sockets[4].sent.length, 0);
 });
 
-test('公開ポストの合図は従来どおり全ストリームへ届く', async () => {
+test('公開ポストの合図はフォロー・おすすめへ届き、廃止したallには届かない', async () => {
   const { manager, dbAdapter, sockets } = timelineSetup();
   const post = { id: 102, userId: 1, lock: false };
-  assert.equal(await manager.publishPostToTimelineStreams(1, dbAdapter, post), 3);
+  assert.equal(await manager.publishPostToFollowers(1, dbAdapter, post), 2);
   assert.equal(await manager.publishPostToForyouStream(1, dbAdapter, post), 1);
-  for (const userId of [2, 3, 4, 5]) assert.equal(sockets[userId].sent.length, 1);
+  for (const userId of [2, 3, 5]) assert.equal(sockets[userId].sent.length, 1);
+  assert.equal(sockets[4].sent.length, 0);
+  assert.equal(manager.socketsByTimelineStream.has('all'), false);
 });
 
 test('unregister で空になったボイスロスターはエントリごと消える', () => {
@@ -251,7 +253,7 @@ test('購読の判定と登録の間に表示できなくなったポストは�
   assert.equal(manager.socketsByPostId.has(Number(post.id)), false, '購読が消えている');
 });
 
-test('全体タイムラインの合図は遮断した相手のインポスター人格にも届かない', async () => {
+test('フォロータイムラインの合図は遮断した相手のインポスター人格にも届かない', async () => {
   const InMemoryAdapter = require('../../adapters/database/InMemoryAdapter');
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'author' });
@@ -270,12 +272,13 @@ test('全体タイムラインの合図は遮断した相手のインポスタ�
   for (const user of [imposter, normal]) {
     const socket = fakeSocket();
     manager.register(user.id, socket);
-    manager.subscribeTimeline(user.id, socket, 'all');
+    await db.toggleFollow(user.id, author.id);
+    manager.subscribeTimeline(user.id, socket, 'following');
     sockets[user.id] = socket;
   }
   const post = await db.createPost({ userId: author.id, content: 'hello' });
 
-  const delivered = await manager.publishPostToAllStream(author.id, db, post);
+  const delivered = await manager.publishPostToFollowers(author.id, db, post);
   assert.equal(delivered, 1, '通常の受信者にだけ届く');
   assert.equal(sockets[imposter.id].sent.length, 0, '遮断した相手の人格には届かない');
   assert.equal(sockets[normal.id].sent.length, 1, '通常の受信者には届く');

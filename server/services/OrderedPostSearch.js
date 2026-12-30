@@ -16,6 +16,11 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 	const state = cursor ? decodeOpaqueCursor(PREFIX, cursor) : null;
 	if (cursor && (!state || state.scope !== scope || (beforeId && beforeId !== state.beforeId)
 		|| (sinceId && sinceId !== state.sinceId))) throw Object.assign(new Error('検索条件とカーソルが一致しません'), { statusCode: 400 });
+	// The empty global search is not another chronological timeline. Explicit
+	// keyword/operator searches, reaction filters and profile lists retain their scope.
+	if (!query.trim() && !liked && !bookmarked && !profileReaction) {
+		return { ids: [], posts: [], has_more: false, next_cursor: null };
+	}
 	const filters = await resolvePostSearchQuery(db, query);
 	const tiered = order === 'recommended' && !filters && Boolean(query);
 	let phase = state?.phase || (tiered || profileReaction ? 'direct' : 'all');

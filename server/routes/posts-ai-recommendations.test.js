@@ -91,7 +91,7 @@ test('おすすめの全入口で従来応答、降格、表示理由、管理�
   assert.ok(status.body.fallbackRates.budget > 0);
 });
 
-test('再ランキングから従来順位への切り替え後も同じカーソルで次のページを取得できる', async t => {
+test('再ランキングから従来順位への切り替え後もおすすめのoffsetで次のページを取得できる', async t => {
   const db = new InMemoryAdapter();
   const app = express();
   app.locals.dbAdapter = db;
@@ -112,11 +112,11 @@ test('再ランキングから従来順位への切り替え後も同じカー�
     const post = await db.createPost({ userId: user.id, content: '料理', createdAt: new Date(Date.now() - 60000 * (4 - index)) });
     service.store(Number(post.id), revision(post), { vector: new Map(), quality: 0.5 });
   }
-  const get = async cursor => {
+  const get = async offset => {
     const url = new URL(`http://127.0.0.1:${server.address().port}/posts/page`);
     url.searchParams.set('mode', 'timeline');
     url.searchParams.set('limit', '2');
-    if (cursor) url.searchParams.set('cursor', cursor);
+    if (offset) url.searchParams.set('offset', offset);
     const response = await fetch(url);
     assert.equal(response.status, 200);
     return response.json();
@@ -124,9 +124,10 @@ test('再ランキングから従来順位への切り替え後も同じカー�
   const first = await get();
   assert.equal(first.posts.length, 2);
   assert.ok(first.posts.every(post => post.why.length > 0));
-  assert.ok(first.next_cursor);
+  assert.equal(first.has_more,true);
+  assert.equal(first.next_cursor,null);
   config.aiRecommendations.dailyTokens = 0;
-  const next = await get(first.next_cursor);
+  const next = await get(first.posts.length);
   assert.equal(next.posts.length, 2);
   assert.equal(new Set([...first.posts, ...next.posts].map(post => post.id)).size, 4);
   assert.ok(next.posts.every(post => !post.why));
@@ -156,21 +157,21 @@ test('AI 推薦が shadow だけのときは応答を変えず、ペイロード
   });
   const service = getRecommendationService(db);
   service.ai = { generate: async () => ({ choices: [{ message: { content: '{"items":[]}' } }] }) };
-  let timelineCalls = 0;
-  const originalGetTimeline = db.getTimelinePostIds.bind(db);
-  db.getTimelinePostIds = async (...args) => { timelineCalls += 1; return originalGetTimeline(...args); };
+  let recommendationCalls = 0;
+  const originalGetRecommendation = db.getRecommendedPostIds.bind(db);
+  db.getRecommendedPostIds = async (...args) => { recommendationCalls += 1; return originalGetRecommendation(...args); };
   const get = async () => fetch(`http://127.0.0.1:${server.address().port}/posts/page?mode=timeline&tab=foryou&limit=3`);
 
   const first = await get();
   assert.equal(first.status, 200);
   assert.notEqual(first.headers.get('cache-control'), 'private, no-store');
   const firstBody = await first.json();
-  assert.equal(timelineCalls, 1);
+  assert.equal(recommendationCalls, 1);
   assert.ok(firstBody.posts.length > 0);
   assert.ok(firstBody.posts.every(post => !post.why));
 
   const second = await get();
   const secondBody = await second.json();
-  assert.equal(timelineCalls, 1, '2回目はキャッシュから返す');
+  assert.equal(recommendationCalls, 1, '2回目はキャッシュから返す');
   assert.deepEqual(secondBody.posts.map(post => post.id), firstBody.posts.map(post => post.id));
 });

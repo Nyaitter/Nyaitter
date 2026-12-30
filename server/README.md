@@ -223,3 +223,15 @@ node server/cli.js maintenance disable
 - 連携アプリにはステージの読み取り権限、またはノートの読み取り権限も許可してください。
 
 おすすめの反応評価を有効にするには `RECOMMENDATION_QUALITY_SIGNALS=true` を指定します。
+
+### Timeline API
+
+`GET /posts`, `GET /posts/page?mode=timeline` and `GET /posts/ids` accept
+`tab=foryou` (default), `following`, `friends` or `announce`. Omitting the
+tab uses the recommendation feed, not a chronological feed of all posts.
+The retired global Recent timeline (`tab=all` or `tab=recent`) returns
+HTTP 410 with `code: "global_timeline_removed"`; an unknown tab returns
+HTTP 400 with `code: "invalid_timeline_tab"`. The `all` realtime stream
+is no longer available; following, recommendation and group streams remain.
+Profile, group, explicit search, reaction-filtered search and individual
+post retrieval retain their own scopes and pagination.

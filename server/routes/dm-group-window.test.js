@@ -82,7 +82,7 @@ test('窓取得ではブロック関係のある非メンバー著者の発言�
 
 test('1対1のDM詳細は順位付けの取得を省き、相手だけをアイコンに返す', async (t) => {
   const profile = t.mock.method(db, 'getUserRecommendationProfile');
-  const posts = t.mock.method(db, 'getRecentPosts');
+  const posts = t.mock.method(db, 'getRecentPostScoringRows');
   const follows = t.mock.method(db, 'getFollowRelationshipSnapshot');
   const record = await getWindow(dmId);
   assert.deepEqual(record.icon_member_ids, [memberId]);
@@ -96,7 +96,7 @@ test('グループDM詳細はフォロワーをメンバー順やID順より優�
   await db.toggleFollow(follower, viewerId);
   const dm = await db.createGroupDm({ hostId: viewerId, member: [viewerId, other, follower] });
   const profile = t.mock.method(db, 'getUserRecommendationProfile');
-  const posts = t.mock.method(db, 'getRecentPosts');
+  const posts = t.mock.method(db, 'getRecentPostScoringRows');
   const follows = t.mock.method(db, 'getFollowRelationshipSnapshot');
   const record = await getWindow(dm.id);
   assert.deepEqual(record.icon_member_ids, [follower, other]);

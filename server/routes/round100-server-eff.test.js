@@ -98,12 +98,13 @@ test('146: 可視性落ちの多いタイムラインは候補取得の往復が
 	const counts = countCalls(db, ['getTimelinePostIds', 'getPostsByIds']);
 	const { users, tokens } = await makeUsers(db, ['viewer', 'pub1', 'pub2']);
 	const locked = await db.createUser({ name: 'locked', settings: { lock: true } });
+	for (const author of [locked, users.pub1, users.pub2]) await db.toggleFollow(users.viewer.id, author.id);
 	await seedPosts(db, locked.id, 100, 1000);
 	await seedPosts(db, users.pub1.id, 3, 100);
 	await seedPosts(db, users.pub2.id, 2, 200);
 	const { server, base } = await listen(mount(db));
 	t.after(() => server.close());
-	const res = await call(base, 'GET', '/posts/page?mode=timeline&tab=all&limit=20', tokens.viewer);
+	const res = await call(base, 'GET', '/posts/page?mode=timeline&tab=following&limit=20', tokens.viewer);
 	assert.equal(res.status, 200);
 	assert.deepEqual(res.body.posts.map((p) => p.id), [105, 104, 103, 102, 101]);
 	assert.equal(res.body.has_more, false);
@@ -115,10 +116,11 @@ test('146: 見える投稿ばかりのページは窓を広げず1回の取得�
 	const db = new InMemoryAdapter();
 	const counts = countCalls(db, ['getTimelinePostIds']);
 	const { users, tokens } = await makeUsers(db, ['viewer', 'pub1']);
+	await db.toggleFollow(users.viewer.id, users.pub1.id);
 	await seedPosts(db, users.pub1.id, 30, 0);
 	const { server, base } = await listen(mount(db));
 	t.after(() => server.close());
-	const res = await call(base, 'GET', '/posts/page?mode=timeline&tab=all&limit=20', tokens.viewer);
+	const res = await call(base, 'GET', '/posts/page?mode=timeline&tab=following&limit=20', tokens.viewer);
 	assert.equal(res.status, 200);
 	assert.equal(res.body.posts.length, 20);
 	assert.equal(counts.getTimelinePostIds, 1);

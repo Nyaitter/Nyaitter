@@ -29,7 +29,7 @@ function paramAt(sql, params, name) {
 test('タイムラインの除外作者IDは配列パラメータで渡され、SQL文字列が除外集合に依らない', async () => {
   const { adapter, calls } = recordingAdapter();
   adapter._getTimelineExcludedAuthorIds = async () => new Set([5, 6]);
-  const result = await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10 });
+  const result = await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 1, limit: 10 });
   assert.deepEqual(result.ids, []);
   assert.equal(calls.length, 1);
   assert.ok(calls[0].sql.includes('user_id <> ALL('));
@@ -40,17 +40,17 @@ test('タイムラインの除外作者IDは配列パラメータで渡され、
   // 除外集合が変わっても、プレースホルダ番号は同じなので SQL は完全に一致する。
   calls.length = 0;
   adapter._getTimelineExcludedAuthorIds = async () => new Set([7, 8, 9, 10]);
-  await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10 });
+  await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 1, limit: 10 });
   assert.equal(calls[0].sql, firstSql, '除外集合が変わっても同じ SQL 文字列');
   assert.deepEqual(paramAt(calls[0].sql, calls[0].params, 'timeline2'), [7, 8, 9, 10]);
-  assert.deepEqual(calls[0].params.slice(0, -1), [1, 0]);
+  assert.deepEqual(calls[0].params.slice(0, -1), [0]);
 
   // カーソル付き（位置指定あり）でも番号が正しく付く。
   calls.length = 0;
-  await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10, cursorCreatedAt: '2026-12-01T00:00:00.000Z', cursorId: 99 });
+  await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 1, limit: 10, cursorCreatedAt: '2026-12-01T00:00:00.000Z', cursorId: 99 });
   assert.equal(calls.length, 1);
   assert.deepEqual(paramAt(calls[0].sql, calls[0].params, 'timeline cursor'), [7, 8, 9, 10]);
-  assert.deepEqual(calls[0].params.slice(0, -1), [1, '2026-12-01T00:00:00.000Z', 99]);
+  assert.deepEqual(calls[0].params.slice(0, -1), ['2026-12-01T00:00:00.000Z', 99]);
 
   // announce タブ（先頭に viewerId が無い値配列）でも番号が正しい。
   calls.length = 0;
@@ -62,9 +62,9 @@ test('タイムラインの除外作者IDは配列パラメータで渡され、
   // 除外が無いときはプレースホルダ自体を出さない。
   calls.length = 0;
   adapter._getTimelineExcludedAuthorIds = async () => new Set();
-  await adapter.getTimelinePostIds({ tab: 'foryou', viewerId: 1, limit: 10 });
+  await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 1, limit: 10 });
   assert.ok(!calls[0].sql.includes('<> ALL('));
-  assert.deepEqual(calls[0].params, [1, 0]);
+  assert.deepEqual(calls[0].params, [0]);
 });
 
 async function seedViewerCaches(adapter, { blocks }) {

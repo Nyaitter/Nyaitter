@@ -933,16 +933,6 @@ const methods = {
 		return deleted;
 	},
 
-	async getRecentPosts(limit = 30) {
-		const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
-		const { rows } = await this.pool.query(
-			`SELECT ${postRowColumns()} FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT $1`,
-			[safeLimit],
-		);
-		await this._applyPostBodyArchive(rows);
-		return rows.map(normalizePostRow);
-	},
-
 	async getPostsByUserId(userId, limit = 50, _currentUserId = null, offset = 0) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 		const safeOffset = Math.max(0, Number(offset) || 0);

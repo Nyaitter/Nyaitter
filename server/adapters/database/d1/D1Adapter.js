@@ -1,4 +1,5 @@
 const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
+const { assertTimelineTab } = require('../../../utils/timelineTabs');
 const DatabaseAdapter = require('../DatabaseAdapter');
 
 const { normalizeBlockList } = require('../../../utils/blockList');
@@ -2732,9 +2733,9 @@ class D1Adapter extends DatabaseAdapter {
 		return typeof result === 'boolean' ? result : !!result?.success;
 	}
 
-	async getRecentPosts(limit = 30) {
-		const posts = await this._read(this._query('/posts/recent', { limit: this._limit(limit, 30) }));
-		return Array.isArray(posts) ? posts.map(normalizePost) : [];
+	async getRecentPostScoringRows(limit = 30) {
+		const posts = await this._read(this._query('/recommendations/users/scoring-posts', { limit: this._limit(limit, 30) }));
+		return Array.isArray(posts) ? posts.map(post => ({ ...post, genres: normalizePostGenres(post.genres) })) : [];
 	}
 
 	async getAccountAnalyticsPosts(userId, since, until, afterId, limit) {
@@ -2769,13 +2770,10 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(posts) ? posts.map(normalizePost) : [];
 	}
 
-	async getTimelinePosts(params = {}) {
-		const limit = this._limit(params.limit, 30);
-		const posts = await this.getRecentPosts(limit);
-		return { posts, hasMore: posts.length === limit };
-	}
 
 	async getTimelinePostIds({ tab = 'foryou', followIds = [], viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+		assertTimelineTab(tab);
+		if (tab === 'foryou') return this.getRecommendedPostIds({ viewerId, limit, offset, beforeId, cursor, cursorCreatedAt, cursorId });
 		const resolvedFollowIds = this._normalizeIds(followIds);
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }

@@ -79,14 +79,14 @@ test('live Stage discovery respects follows, blocks and visibility for REST, Bot
     const discovery = await request('/calls/stages/live', bot);
     assert.equal(discovery.response.headers.get('cache-control'), 'private, no-store');
     assert.deepEqual(discovery.json().stages, expected);
-    for (const path of ['/posts?tab=all&', '/posts/recommended?', '/posts/page?tab=all&']) {
+    for (const path of ['/posts?tab=foryou&', '/posts/recommended?', '/posts/page?tab=foryou&']) {
         assert.deepEqual((await request(path + 'include_stages=true', viewer)).json().live_stages, expected);
     }
-    assert.ok(!Object.hasOwn((await request('/posts?tab=all', viewer)).json(), 'live_stages'));
-    const ndjson = await request('/posts/page?tab=all&include_stages=1&stream=1', viewer);
+    assert.ok(!Object.hasOwn((await request('/posts?tab=foryou', viewer)).json(), 'live_stages'));
+    const ndjson = await request('/posts/page?tab=foryou&include_stages=1&stream=1', viewer);
     assert.deepEqual(JSON.parse(ndjson.text.split('\n')[0]).live_stages, expected);
     await db.updateSpace(live.id, { stage_settings: JSON.stringify({ version: 1, status: 'ended' }) });
-    assert.deepEqual((await request('/posts/page?tab=all&include_stages=1', viewer)).json().live_stages, []);
+    assert.deepEqual((await request('/posts/page?tab=foryou&include_stages=1', viewer)).json().live_stages, []);
 });
 
 test('only the host can change Stage controls and disabled actions are rejected in the room', async t => {
@@ -139,7 +139,7 @@ test('published Notes attach only to readable posts and respect blocks and app s
     assert.deepEqual(notes.map(note => note.id), [published.id]);
     assert.ok(!Object.hasOwn(notes[0], 'distributionKey'));
     assert.ok(Object.hasOwn(notes[0], 'author_display_ranks'));
-    const timeline = await request('/posts/page?tab=all&include_notes=true', viewer);
+    const timeline = await request('/posts/page?tab=foryou&include_notes=true', viewer);
     assert.equal(timeline.response.headers.get('cache-control'), 'private, no-store');
     assert.deepEqual(timeline.json().posts.find(item => item.id === post.id).published_community_notes, notes);
 

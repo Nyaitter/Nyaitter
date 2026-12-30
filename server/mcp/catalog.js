@@ -143,12 +143,12 @@ const definitions = [
 
   ['posts_embed', 'GET', '/oembed', 'none', 'read', '投稿 URL からの oEmbed 埋め込みメタデータ取得', '!url'],
   ['posts_create', 'POST', '/posts', 'required', 'write', '投稿・返信・引用・予約。content、attachments、repost_to のいずれかが必要', 'content attachments:array mask:boolean mask_reason lock:boolean group_id group_announcement:boolean scheduled_at reply_to:integer repost_to:integer reply_control client_nonce'],
-  ['posts_timeline', 'GET', '/posts', 'optional', 'read', '最新投稿一覧の取得', 'limit:integer since_id:integer cursor before_id:integer offset:integer tab order include_stages:boolean include_notes:boolean'],
+  ['posts_timeline', 'GET', '/posts', 'optional', 'read', 'おすすめ・フォロー中・相互フォロー・お知らせのタイムライン（全体Recentは廃止）', 'limit:integer since_id:integer cursor before_id:integer offset:integer tab order include_stages:boolean include_notes:boolean'],
   ['posts_trending', 'GET', '/posts/trending', 'optional', 'read', 'トレンド投稿一覧の取得', 'limit:integer'],
   ['posts_search', 'GET', '/posts/search', 'optional', 'read', '投稿キーワード検索', '!q limit:integer offset:integer cursor before_id:integer'],
   ['posts_recommended', 'GET', '/posts/recommended', 'optional', 'read', 'おすすめ投稿一覧の取得', 'limit:integer offset:integer cursor before_id:integer include_stages:boolean include_notes:boolean'],
-  ['posts_page', 'GET', '/posts/page', 'optional', 'read', '投稿一覧・絞り込み検索。mode は timeline、recommended、search、profile、ids など', 'mode tab limit:integer since_id:integer cursor before_id:integer offset:integer user_id:integer sub_type pin_id:integer ids order q liked:boolean bookmarked:boolean include_stages:boolean include_notes:boolean'],
-  ['posts_ids', 'GET', '/posts/ids', 'optional', 'read', 'タイムラインの投稿ID一覧取得', 'tab limit:integer cursor offset:integer'],
+  ['posts_page', 'GET', '/posts/page', 'optional', 'read', '投稿一覧・絞り込み検索。mode は timeline、recommended、search、profile、ids など。全体Recentは廃止、timelineのtabはforyou/following/friends/announce', 'mode tab limit:integer since_id:integer cursor before_id:integer offset:integer user_id:integer sub_type pin_id:integer ids order q liked:boolean bookmarked:boolean include_stages:boolean include_notes:boolean'],
+  ['posts_ids', 'GET', '/posts/ids', 'optional', 'read', 'おすすめ・フォロー中・相互フォロー・お知らせの投稿ID一覧取得', 'tab limit:integer cursor offset:integer'],
   ['posts_trending_hashtags', 'GET', '/posts/trending-hashtags', 'optional', 'read', 'トレンドハッシュタグ・キーワード取得', 'limit:integer type'],
   ['posts_search_hashtags', 'GET', '/posts/hashtags/search', 'optional', 'read', 'ハッシュタグの前方一致検索', '!q limit:integer'],
   ['posts_hydrate', 'POST', '/posts/hydrate', 'optional', 'read', '投稿IDリストから投稿オブジェクトを一括生成', '!post_ids:array'],
@@ -226,6 +226,7 @@ const fieldHelp = {
   liked: 'Only posts liked by the authenticated account. Requires mode: search.',
   bookmarked: 'Only posts bookmarked by the authenticated account. Requires mode: search.',
   order: 'In search mode: latest, oldest, or recommended.',
+  tab: 'Timeline tab: foryou (default), following, friends, or announce. Global all/Recent is removed.',
   post_ids: 'Array of numeric post IDs.',
   target_kind: 'post, user, dm, dm_message, hub_emoji_set or hub_theme',
 };

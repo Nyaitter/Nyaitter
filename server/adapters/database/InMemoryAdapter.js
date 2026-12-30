@@ -1,4 +1,5 @@
 const { SYSTEM_USERS, isUserId, isOrdinaryUserId, assertOrdinaryUserId, shouldImportUserRow } = require('../../utils/userIds');
+const { assertTimelineTab } = require('../../utils/timelineTabs');
 const { readPostOptions, visibilityDependencies, hasRestrictedVisibility } = require('../../utils/postOptions');
 const { classifySearchWindow, reactionTable } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
@@ -4648,13 +4649,19 @@ class InMemoryAdapter extends DatabaseAdapter {
 	}
 
 	
-	async getRecentPosts(limit = config.limits.timelinePageSize) {
-		const normalizedLimit = Math.max(0, Number(limit) || 0);
+	async getRecentPostScoringRows(limit = 30) {
+		const normalizedLimit = Math.min(Math.max(Number(limit) || 30, 1), 100);
 		const posts = [];
 		for (const id of this.postIdsNewest) {
 			const post = this.posts.get(id);
 			if (!post || post.groupId || post.group_id || post.replyTo != null) continue;
-			posts.push(post);
+			posts.push({
+				id: post.id, userId: post.userId ?? post.user_id, createdAt: post.createdAt ?? post.created_at,
+				tags: post.tags, genres: post.genres,
+				like_count: post.likeCount ?? post.like_count, star_count: post.starCount ?? post.star_count,
+				repost_count: post.repostCount ?? post.repost_count, reply_count: post.replyCount ?? post.reply_count,
+				recommendation_penalty: post.recommendationPenalty ?? post.recommendation_penalty,
+			});
 			if (posts.length >= normalizedLimit) break;
 		}
 		return posts;
@@ -7192,6 +7199,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async getTimelinePostIds({ tab = 'foryou', followIds = [], viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+			assertTimelineTab(tab);
+			if (tab === 'foryou') return this.getRecommendedPostIds({ viewerId, limit, offset, beforeId, cursor, cursorCreatedAt, cursorId });
 			const normalizedLimit = Math.max(1, Number(limit) || 30);
 			const decodedCursor = cursorCreatedAt && cursorId
 				? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -7215,10 +7224,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 					if (!followerSet.has(id)) followSet.delete(id);
 				}
 			}
-			const activeGroupIds = viewerId == null
-				? new Set()
-				: new Set([...(this.groupIdsByUser.get(Number(viewerId)) || new Set())].filter((groupId) =>
-					this.groupMemberships.get(this._groupMemberKey(groupId, viewerId))?.status === 'active'));
 			// ブロック／ミュートした著者は下流でも必ず落ちるため、候補の段階で除く。
 			const excludedAuthorIds = new Set();
 			if (viewerId != null) {
@@ -7237,7 +7242,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (!post || post.replyTo != null) continue;
 				if (excludedAuthorIds.has(Number(post.userId ?? post.user_id))) continue;
 				const groupId = post.groupId ?? post.group_id ?? null;
-				if (groupId && (tab === 'following' || tab === 'friends' || tab === 'announce' || !activeGroupIds.has(String(groupId)))) continue;
+				if (groupId) continue;
 				if (decodedCursor && targetCreatedAt != null && targetId != null) {
 					const postTime = new Date(post.createdAt || 0).getTime();
 					if (postTime > targetCreatedAt) continue;
@@ -7247,9 +7252,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 				const matches = tab === 'following' || tab === 'friends'
 					? followSet.has(Number(post.userId))
-					: tab === 'announce'
-						? post.announcement === true
-						: true;
+					: post.announcement === true;
 				if (!matches) continue;
 				matched.push(id);
 				if (matched.length >= normalizedOffset + normalizedLimit + 1) break;

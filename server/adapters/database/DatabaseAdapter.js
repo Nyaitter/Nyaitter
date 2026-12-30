@@ -491,13 +491,8 @@ class DatabaseAdapter {
 	}
 
 	
-	async getTimelinePosts(params) {
-		throw new Error('getTimelinePosts() must be implemented');
-	}
-
-	
-	async getRecentPosts(limit = 30) {
-		throw new Error('getRecentPosts() must be implemented');
+	async getRecentPostScoringRows(limit = 30) {
+		throw new Error('getRecentPostScoringRows() must be implemented');
 	}
 
 	

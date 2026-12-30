@@ -5521,10 +5521,15 @@ export default {
 				return json({ success: true });
 			}
 
-			if (method === 'GET' && pathname === '/posts/recent') {
-				const limit = Math.min(Number(url.searchParams.get('limit') || 30), 100);
-				const { results } = await db.prepare('SELECT * FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT ?').bind(limit).all();
-				return json((results || []).map(normalizePostRow));
+			// Internal user recommendation input: never return a raw global post list.
+			if (method === 'GET' && pathname === '/recommendations/users/scoring-posts') {
+				const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 30, 1), 100);
+				const { results } = await db.prepare(`SELECT id, user_id, created_at, like_count, star_count, repost_count,
+					reply_count, tags, genres, recommendation_penalty
+					FROM posts WHERE group_id IS NULL AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT ?`).bind(limit).all();
+				return json((results || []).map(row => ({
+					...row, tags: normalizePostTags(row.tags), genres: normalizePostGenres(row.genres),
+				})));
 			}
 
 			if (method === 'GET' && pathname.match(/^\/users\/(-?\d+)\/posts$/)) {
@@ -5620,7 +5625,14 @@ export default {
 
 			if (method === 'POST' && pathname === '/posts/timeline/ids') {
 				const body = await request.json();
-				const tab = body.tab || 'foryou';
+				const tab = body.tab;
+				if (tab === 'all' || tab === 'recent') {
+					return json({ error: 'Global recent timeline has been removed', code: 'global_timeline_removed' }, 410);
+				}
+				// The Node adapter handles ForYou via the recommendation candidate endpoint.
+				if (!['following', 'friends', 'announce'].includes(tab)) {
+					return json({ error: 'Invalid timeline tab', code: 'invalid_timeline_tab' }, 400);
+				}
 				const followIds = Array.isArray(body.followIds) ? body.followIds.map(Number).filter(Number.isSafeInteger) : [];
 				const viewerId = body.viewerId != null && Number.isSafeInteger(Number(body.viewerId))
 					? Number(body.viewerId)
@@ -5690,22 +5702,6 @@ export default {
 						queryRes = await db.prepare(
 							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE group_id IS NULL AND announcement = 1 AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 						).bind(limit + 1, offset).all();
-					}
-					results = queryRes.results || [];
-				} else {
-					let queryRes;
-					if (decodedCursor) {
-						queryRes = await db.prepare(
-							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE (group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = posts.group_id AND gm.user_id = ? AND gm.status = 'active')) AND reply_to IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`
-						).bind(viewerId ?? null, decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, limit + 1).all();
-					} else if (beforeId != null) {
-						queryRes = await db.prepare(
-							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE (group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = posts.group_id AND gm.user_id = ? AND gm.status = 'active')) AND reply_to IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?`
-						).bind(viewerId ?? null, beforeId, limit + 1).all();
-					} else {
-						queryRes = await db.prepare(
-							`SELECT ${includePosts ? '*' : 'id'} FROM posts WHERE (group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm WHERE gm.group_id = posts.group_id AND gm.user_id = ? AND gm.status = 'active')) AND reply_to IS NULL ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
-						).bind(viewerId ?? null, limit + 1, offset).all();
 					}
 					results = queryRes.results || [];
 				}

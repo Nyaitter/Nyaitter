@@ -118,7 +118,7 @@ test('グループの保留中招待は総量上限を超えて作れない', as
   assert.equal(pending.length, 1);
 });
 
-test('検索除外の著者の新着は全体とおすすめへ配信されない', async () => {
+test('検索除外の著者の新着はおすすめへ配信されない', async () => {
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'author' });
   await db.setUserStatus(author.id, { shadow: true });
@@ -132,7 +132,7 @@ test('検索除外の著者の新着は全体とおすすめへ配信されな�
   manager.subscribeTimeline(viewer.id, socket, 'foryou');
   db.getUserRecommendationProfile = async () => ({ follows: [author.id], affinities: [], genreAffinities: [], blockedAuthors: [] });
 
-  assert.equal(await manager.publishPostToAllStream(author.id, db, post), 0);
+  assert.equal(manager.socketsByTimelineStream.has('all'), false);
   assert.equal(await manager.publishPostToForyouStream(author.id, db, post), 0);
   assert.deepEqual(sent, []);
 });

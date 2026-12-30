@@ -88,10 +88,10 @@ test('深いオフセットの残り件数と疎な一致を再開時に引き�
 	// A fixed fixture without generating rewards or timeline events for every row.
 	const at = '2026-01-01T00:00:00.000Z';
 	for (let id = 1; id <= 2300; id++) {
-		const p = {id, userId:author.id, createdAt:at, content:id === 2100 ? 'needle' : 'hay', tags:[]};
+		const p = {id, userId:author.id, createdAt:at, content:id === 2100 ? 'fixture needle' : 'fixture hay', tags:[]};
 		db.posts.set(id, p); db._addPostIndexes(p);
 	}
-	const deep = {order:'oldest',offset:2200,limit:1};
+	const deep = {order:'oldest',q:'fixture',offset:2200,limit:1};
 	const a = await page(deep);
 	assert.equal(a.status, 200);
 	assert.deepEqual(a.ids, []); assert.ok(a.body.has_more);

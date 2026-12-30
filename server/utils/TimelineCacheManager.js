@@ -21,7 +21,7 @@ const PAYLOAD_COUNT_KEYS = [
  * 1. O(1) post ingestion using Array.prototype.push() instead of unshift().
  *    Posts are appended chronologically and returned in reverse (newest first).
  * 2. Strict per-tab and per-viewer timeline mapping so new posts appear instantly
- *    on relevant timelines (all, foryou, following, groups) without stale reads.
+ *    on relevant timelines (foryou, following, groups) without stale reads.
  * 3. Bounded memory with LRU cleanup and TTL support.
  */
 
@@ -30,7 +30,6 @@ class TimelineCacheManager {
 		this.ttlMs = options.ttlMs ?? 600000;
 		this.maxEntries = options.maxEntries ?? 300;
 		this.maxTimelineSize = options.maxTimelineSize ?? 60;
-		this.ringBufferSize = options.ringBufferSize ?? 500;
 		// Hard byte budget for cached payloads/post bodies. Entry-count caps
 		// alone cannot bound memory: one entry can hold up to
 		// maxTimelineSize fully serialized posts. Eviction is LRU (the Map
@@ -50,26 +49,6 @@ class TimelineCacheManager {
 		// post/author updates must not walk every post of every entry.
 		this.idsPostIndex = new Map();
 		this.idsAuthorIndex = new Map();
-		// In-Memory Ring Buffer for Zero-Latency Public Timeline
-		this.publicRingBuffer = []; // array of { id: number, created_at: string }
-		this.publicRingSet = new Set();
-	}
-
-	_isPublicRingPost(post, author = null) {
-		if (!post || typeof post !== 'object') return false;
-		if (post.groupId ?? post.group_id) return false;
-		if (post.replyTo ?? post.reply_to) return false;
-		if (post.lock || post.private) return false;
-		if (post.scheduledAt ?? post.scheduled_at) return false;
-		const knownAuthor = author || post.author || post.user || null;
-		if (knownAuthor?.shadow || knownAuthor?.settings?.lock) return false;
-		return true;
-	}
-
-	_removeFromPublicRing(postId) {
-		const id = Number(postId);
-		if (!this.publicRingSet.delete(id)) return;
-		this.publicRingBuffer = this.publicRingBuffer.filter((entry) => entry.id !== id);
 	}
 
 	_collectPayloadRefs(payload) {
@@ -233,55 +212,6 @@ class TimelineCacheManager {
 			if (entry && !entry.payload) entries.push([key, entry]);
 		}
 		return entries;
-	}
-
-	seedPublicRingBuffer(posts) {
-		if (!Array.isArray(posts) || posts.length === 0) return;
-		for (const item of posts) {
-			if (!this._isPublicRingPost(item)) continue;
-			const id = Number(item.id);
-			if (!Number.isSafeInteger(id) || id <= 0 || this.publicRingSet.has(id)) continue;
-			this.publicRingBuffer.push({
-				id,
-				authorId: Number(item.userId ?? item.user_id ?? item.author?.id) || null,
-				created_at: item.createdAt || item.created_at || new Date().toISOString(),
-			});
-			this.publicRingSet.add(id);
-		}
-		// Sort newest first
-		this.publicRingBuffer.sort((a, b) => b.id - a.id);
-		while (this.publicRingBuffer.length > this.ringBufferSize) {
-			const removed = this.publicRingBuffer.pop();
-			if (removed) this.publicRingSet.delete(removed.id);
-		}
-	}
-
-	getPublicRingBufferPage(limit = 30, beforeId = null) {
-		if (this.publicRingBuffer.length === 0) return null;
-		let list = this.publicRingBuffer;
-		if (beforeId != null) {
-			const idx = list.findIndex((p) => p.id === beforeId);
-			if (idx === -1) {
-				// beforeId is older than ring buffer
-				if (list.length > 0 && list[list.length - 1].id >= beforeId) return null;
-				list = list.filter((p) => p.id < beforeId);
-			} else {
-				list = list.slice(idx + 1);
-			}
-		}
-		// Only return from ring buffer if we have enough items to fulfill the requested limit,
-		// or if we have accumulated a substantial buffer.
-		if (list.length < limit && this.publicRingBuffer.length < this.ringBufferSize) {
-			return null;
-		}
-		if (list.length === 0) return null;
-		const sliced = list.slice(0, limit);
-		const hasMore = list.length > limit || this.publicRingBuffer.length >= this.ringBufferSize;
-		return {
-			ids: sliced.map((p) => p.id),
-			has_more: hasMore,
-			next_cursor: sliced.length > 0 ? String(sliced[sliced.length - 1].id) : null,
-		};
 	}
 
 	getPayload(key) {
@@ -449,11 +379,6 @@ class TimelineCacheManager {
 		this.cache.set(key, entry);
 		this._indexIdsEntry(key, entry);
 		this._evictToByteCap(key);
-
-		// Auto seed ring buffer for public timelines
-		if (key.startsWith('timeline:all:') || key.startsWith('timeline:foryou:')) {
-			this.seedPublicRingBuffer(posts);
-		}
 	}
 
 	_appendPost(key, entry, postId, post, maxSize = this.maxTimelineSize) {
@@ -483,7 +408,6 @@ class TimelineCacheManager {
 		if (!post || post.id == null) return;
 		const postId = Number(post.id);
 		if (!Number.isInteger(postId) || postId <= 0) return;
-		if (!this._isPublicRingPost(post)) this._removeFromPublicRing(postId);
 		// Payload entries cannot be patched reliably because their shape varies by
 		// endpoint/viewer. Drop only the entries that contain the post, including
 		// nested reply/repost targets, so the next read is rebuilt from the DB.
@@ -561,9 +485,6 @@ class TimelineCacheManager {
 	invalidateAuthorEntries(userId) {
 		const targetUserId = Number(userId);
 		if (!Number.isInteger(targetUserId) || targetUserId <= 0) return;
-		for (const entry of [...this.publicRingBuffer]) {
-			if (entry.authorId === targetUserId) this._removeFromPublicRing(entry.id);
-		}
 		this._deletePayloadEntriesIndexedAt(this.payloadAuthorIndex, targetUserId);
 		const keys = this.idsAuthorIndex.get(targetUserId);
 		if (keys) {
@@ -665,22 +586,6 @@ class TimelineCacheManager {
 		const isReply = Boolean(post.replyTo ?? post.reply_to);
 		const now = Date.now();
 
-		// Add to public Ring Buffer
-		if (this._isPublicRingPost(post, author)) {
-			if (!this.publicRingSet.has(postId)) {
-				this.publicRingBuffer.unshift({
-					id: postId,
-					authorId: postAuthorId || null,
-					created_at: post.createdAt || new Date(now).toISOString(),
-				});
-				this.publicRingSet.add(postId);
-				if (this.publicRingBuffer.length > this.ringBufferSize) {
-					const removed = this.publicRingBuffer.pop();
-					if (removed) this.publicRingSet.delete(removed.id);
-				}
-			}
-		}
-
 		const replyTargetId = Number(post.replyTo ?? post.reply_to);
 		if (isReply && Number.isInteger(replyTargetId) && replyTargetId > 0) {
 			const parentEntries = this._idsEntriesIndexedAt(this.idsPostIndex, replyTargetId)
@@ -751,7 +656,7 @@ class TimelineCacheManager {
 				}
 
 				// Public post
-				if (tab === 'all' || tab === 'foryou' || tab === 'friends') {
+				if (tab === 'foryou' || tab === 'friends') {
 					// Discoverable timelines are filtered per viewer (search
 					// exclusion, NG words) when they are computed. A newly
 					// appended post has not passed that filter, so drop the
@@ -784,7 +689,6 @@ class TimelineCacheManager {
 	onPostDeleted(postId) {
 		const pId = Number(postId);
 		const now = Date.now();
-		this._removeFromPublicRing(pId);
 
 		// Payload entries that contain the deleted post (including nested
 		// reply/repost targets) cannot be patched; drop just those.
@@ -809,8 +713,6 @@ class TimelineCacheManager {
 	 * Invalidate all cached timeline keys.
 	 */
 	clear() {
-		this.publicRingBuffer = [];
-		this.publicRingSet.clear();
 		this.cache.clear();
 		this.payloadPostIndex.clear();
 		this.payloadAuthorIndex.clear();

@@ -91,7 +91,7 @@ test('公開範囲を詳細・一覧・検索・埋め込み・参照に適用�
       assert.equal(response.status, i < expected ? 200 : 404);
       if (i < expected) assert.equal((await response.json()).post.visibility, post.visibility);
     }
-    for (const path of ['/posts?tab=all', '/posts/page?mode=search&q=aquarium&order=latest', `/users/${author.id}/posts`]) {
+    for (const path of ['/posts/page?mode=search&q=aquarium&order=latest', `/users/${author.id}/posts`]) {
       const response = await request(path, viewer);
       assert.equal(response.status, 200, path);
       const { posts: listed } = await response.json();
@@ -113,10 +113,10 @@ test('公開範囲を詳細・一覧・検索・埋め込み・参照に適用�
   }
   assert.deepEqual(await db.searchHashtags('secretprivate'), []);
   assert.equal((await request(`/posts/${quote.id}`, follower)).status, 200);
-  assert.ok((await (await request('/posts/page?mode=timeline&tab=all', follower)).json()).posts.some(({ id }) => id === root.id));
+  assert.ok((await (await request('/posts/page?mode=timeline&tab=following', follower)).json()).posts.some(({ id }) => id === root.id));
   await db.toggleFollow(follower.id, author.id);
   assert.equal((await request(`/posts/${quote.id}`, follower)).status, 404);
-  assert.ok(!(await (await request('/posts/page?mode=timeline&tab=all', follower)).json()).posts.some(({ id }) => id === root.id));
+  assert.ok(!(await (await request('/posts/page?mode=timeline&tab=following', follower)).json()).posts.some(({ id }) => id === root.id));
 });
 
 test('記事の上限・一覧プレビュー・詳細全文と添付の代替テキスト編集を往復する', async (t) => {

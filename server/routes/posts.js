@@ -52,6 +52,7 @@ const {
 	processEditPostAction,
 } = require('../services/PostActionProcessor');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
+const { assertTimelineTab } = require('../utils/timelineTabs');
 const { APP_RESOURCE_SCOPES } = require('../middleware/appScopeGuard');
 const { listTimelineStages } = require('../services/TimelineStages');
 const { attachPublishedNotes, distributeTimelineInBackground } = require('../services/CommunityNoteService');
@@ -343,6 +344,17 @@ function addRecommendationReasons(posts, reasons) {
 	return { recommendation_reasons: visible };
 }
 
+// Reject retired and unknown tabs before reading or reusing a timeline page.
+function readTimelineTab(value, res) {
+	try {
+		return assertTimelineTab(value);
+	} catch (error) {
+		res.set('Cache-Control', 'private, no-store');
+		res.status(error.statusCode || 400).json({ error: error.message, code: error.code });
+		return null;
+	}
+}
+
 async function getDiscoverableModePage(
 	db,
 	{
@@ -360,6 +372,10 @@ async function getDiscoverableModePage(
 		searchFilters: providedSearchFilters = undefined,
 	},
 ) {
+	if (mode === 'timeline') {
+		assertTimelineTab(tab);
+		if (tab === 'foryou') mode = 'recommended';
+	}
 	const searchFilters = providedSearchFilters !== undefined
 		? providedSearchFilters
 		: (mode === 'search' ? await resolvePostSearchQuery(db, query) : null);
@@ -372,7 +388,6 @@ async function getDiscoverableModePage(
 		beforeId,
 		cursor,
 		ngWords,
-		includeJoinedGroups: mode === 'timeline' && tab === 'all',
 		order,
 		// おすすめは候補窓の広さ自体が採点に効くため従来の取得量を保つ。
 		candidateSlack: mode === 'recommended' ? null : Math.ceil((Number(limit) || 30) / 4),
@@ -986,7 +1001,7 @@ router.post({
 
 router.get({
 	path: '/',
-	summary: '最新投稿一覧の取得',
+	summary: 'タイムラインの取得（おすすめ・フォロー中・相互フォロー・お知らせ）',
 	auth: 'optional',
 }, optionalAuth, authorizePostContext, async (req, res) => {
 	const db = getDbAdapter(req);
@@ -994,7 +1009,8 @@ router.get({
 	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
 	const rawSinceId = safeParsePostId(req.query.since_id || req.query.sinceId || req.query.after);
 	const offset = beforeId == null && rawSinceId == null && !rawCursor ? Math.max(parseInt(req.query.offset, 10) || 0, 0) : 0;
-	const tab = req.query.tab || 'foryou';
+	const tab = readTimelineTab(req.query.tab, res);
+	if (tab == null) return;
 	const currentUserId = req.user ? req.user.id : null;
 	const knownViewer = req.user?.visibilityUser || null;
 	const mode = tab === 'foryou' ? 'recommended' : 'timeline';
@@ -1294,7 +1310,10 @@ router.get({
 		await searchLimiter(req, res, () => { passed = true; });
 		if (!passed) return;
 	}
-	const tab = String(req.query.tab || 'foryou');
+	const tab = mode === 'timeline'
+		? readTimelineTab(req.query.tab, res)
+		: String(req.query.tab || 'foryou');
+	if (mode === 'timeline' && tab == null) return;
 	const isDiscoverableMode = [
 		'timeline',
 		'recommended',
@@ -1355,28 +1374,7 @@ router.get({
 	const cachedResult = !skipCache && timelineCacheManager.getIds(cacheKey);
 
 	try {
-		let result;
-		let fromRingBuffer = false;
-		if (cachedResult) {
-			result = cachedResult;
-		} else if (
-			!aiRecommendations &&
-			mode === 'timeline' &&
-			(tab === 'all' || tab === 'foryou') &&
-			(tab !== 'all' || currentUserId == null) &&
-			!req.query.q &&
-			!ngWordsKey &&
-			order === 'latest' &&
-			rawSinceId == null &&
-			offset === 0
-		) {
-			const ringResult = timelineCacheManager.getPublicRingBufferPage(limit, beforeId);
-			if (ringResult && ringResult.ids.length >= limit) {
-				result = ringResult;
-				fromRingBuffer = true;
-			}
-		}
-
+		let result = cachedResult;
 		if (!result) {
 			if (scopedSearch) {
 				result = await orderedPostSearch(db, {
@@ -1398,11 +1396,6 @@ router.get({
 					ngWords,
 					order,
 				});
-				if (result?.posts && currentUserId == null && mode === 'timeline' && (tab === 'all' || tab === 'foryou')) {
-					// この直後に同じキーへ setPayload するため、ID 形式の保存は
-					// 上書きされて残らない。残る効果は公開リングバッファへの投入だけ。
-					timelineCacheManager.seedPublicRingBuffer(result.posts);
-				}
 			} else if (mode === 'profile') {
 				const userId = safeParsePostId(req.query.user_id);
 				if (!userId) return res.status(400).json({ error: 'user_id is required' });
@@ -1448,33 +1441,6 @@ router.get({
 			if (Array.isArray(result.ids)) {
 				result.ids = result.ids.filter((id) => Number(id) > rawSinceId);
 			}
-		}
-
-		// リングバッファは著者情報を持たないため、検索除外（shadow）とNGワードの
-		// 発見可能性フィルタはここで明示的に適用する（通常経路は取得時に適用済み）。
-		if (fromRingBuffer && Array.isArray(result.ids) && result.ids.length > 0) {
-			const ringPosts = await db.getPostsByIds(result.ids);
-			const ringPrefetchedPosts = new Map();
-			const discoverableRingPosts = await filterDiscoverablePosts(
-				db,
-				ringPosts,
-				currentUserId,
-				null,
-				{ ngWords, includeJoinedGroups: tab === 'all', prefetchedPosts: ringPrefetchedPosts },
-			);
-			const discoverableIds = new Set(discoverableRingPosts.map((post) => Number(post.id)));
-			// 通常はリングバッファ側のカーソルを引き継ぐ。カーソルが無い経路では
-			// フィルタ前の末尾IDで補い、ページ全件が除外されても次へ進めるようにする。
-			const pageEndCursor = result.has_more && result.next_cursor == null && result.ids.length > 0
-				? result.ids[result.ids.length - 1]
-				: result.next_cursor;
-			result = {
-				...result,
-				ids: result.ids.filter((id) => discoverableIds.has(Number(id))),
-				posts: discoverableRingPosts,
-				prefetchedPosts: ringPrefetchedPosts,
-				next_cursor: pageEndCursor,
-			};
 		}
 
 			const nextCursor = result.next_cursor ?? (
@@ -1586,7 +1552,8 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
-	const tab = req.query.tab || 'foryou';
+	const tab = readTimelineTab(req.query.tab, res);
+	if (tab == null) return;
 	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
 	const rawCursor = req.query.cursor ? String(req.query.cursor).trim() : null;
 	const offset = rawCursor ? 0 : parseInt(req.query.offset, 10) || 0;

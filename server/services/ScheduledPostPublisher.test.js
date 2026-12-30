@@ -9,7 +9,7 @@ test('予約投稿を公開すると作成日時は予約日時になる', async
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'scheduler' });
   const scheduledAt = '2030-05-01T12:00:00.000Z';
-  const post = await db.createPost({ userId: author.id, content: 'scheduled body', scheduledAt });
+  const post = await db.createPost({ userId: author.id, content: 'scheduled body', announcement: true, scheduledAt });
   assert.equal(post.scheduledAt, scheduledAt);
   assert.notEqual(post.createdAt, scheduledAt);
 
@@ -22,21 +22,21 @@ test('予約投稿を公開すると作成日時は予約日時になる', async
 test('公開された予約投稿はタイムラインで作成日時の位置に入る', async () => {
   const db = new InMemoryAdapter();
   const author = await db.createUser({ name: 'scheduler4' });
-  const first = await db.createPost({ userId: author.id, content: 'first body' });
+  const first = await db.createPost({ userId: author.id, content: 'first body', announcement: true });
   const scheduled = await db.createPost({
     userId: author.id,
-    content: 'scheduled body',
+    content: 'scheduled body', announcement: true,
     scheduledAt: '2020-01-01T00:00:00.000Z',
   });
-  const latest = await db.createPost({ userId: author.id, content: 'latest body' });
+  const latest = await db.createPost({ userId: author.id, content: 'latest body', announcement: true });
 
   const published = await db.publishScheduledPost(scheduled.id, '2020-01-02T00:00:00.000Z');
   assert.ok(published);
   assert.deepEqual(db.postIdsNewest.map(Number), [Number(latest.id), Number(first.id), Number(scheduled.id)]);
 
-  const page1 = await db.getTimelinePostIds({ tab: 'all', limit: 1 });
+  const page1 = await db.getTimelinePostIds({ tab: 'announce', limit: 1 });
   assert.deepEqual(page1.ids.map(Number), [Number(latest.id)]);
-  const page2 = await db.getTimelinePostIds({ tab: 'all', limit: 2, cursor: page1.next_cursor });
+  const page2 = await db.getTimelinePostIds({ tab: 'announce', limit: 2, cursor: page1.next_cursor });
   assert.deepEqual(page2.ids.map(Number), [Number(first.id), Number(scheduled.id)]);
 });
 

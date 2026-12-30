@@ -249,7 +249,7 @@ test('フォロー中タイムラインの深い取得は取得分だけを返�
   assert.ok(lateral.includes('ORDER BY p.created_at DESC, p.id DESC LIMIT 31 OFFSET $2'));
 });
 
-test('全体タイムラインは公開分と所属グループ分を分けて拾う', async () => {
+test('お知らせタイムラインはお知らせだけを取得し、グループ一覧を混ぜない', async () => {
   const adapter = new PostgresAdapter({});
   let captured = '';
   let capturedValues = null;
@@ -261,12 +261,11 @@ test('全体タイムラインは公開分と所属グループ分を分けて�
     },
   };
   adapter._applyPostBodyArchive = async () => {};
-  await adapter.getTimelinePostIds({ tab: 'all', viewerId: 1000, limit: 30, offset: 3000 });
-  assert.ok(captured.includes('UNION ALL'));
-  assert.ok(captured.includes('gm.user_id = $1'));
-  assert.ok(captured.includes('LIMIT 3031'));
-  assert.ok(captured.includes('LIMIT 31 OFFSET $2'));
-  assert.deepEqual(capturedValues, [1000, 3000]);
+  await adapter.getTimelinePostIds({ tab: 'announce', viewerId: 1000, limit: 30, offset: 3000 });
+  assert.ok(!captured.includes('UNION ALL'));
+  assert.ok(captured.includes('group_id IS NULL AND announcement = TRUE'));
+  assert.ok(captured.includes('LIMIT 31 OFFSET $1'));
+  assert.deepEqual(capturedValues, [3000]);
   assert.ok(!captured.includes('EXISTS (SELECT 1 FROM likes'));
 });
 

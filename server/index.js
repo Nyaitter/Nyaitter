@@ -598,7 +598,7 @@ async function handleRealtimeSubscriptionMessage(webSocket, userId, message, pri
             realtimeConnections.unsubscribeTimeline(webSocket, stream || null);
             return;
         }
-        if (stream === 'following' || stream === 'all' || stream === 'foryou') {
+        if (stream === 'following' || stream === 'foryou') {
             if (!hasScope(['posts:read', 'read:posts'])) return;
             realtimeConnections.subscribeTimeline(userId, webSocket, stream);
             return;

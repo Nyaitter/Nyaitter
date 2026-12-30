@@ -118,20 +118,12 @@ test('見られない投稿の通報は存在しない投稿と同じ応答に�
   }
 });
 
-test('公開リングに非公開と予約の投稿は入らない', () => {
+test('廃止した全体タイムラインの公開リングを新着・更新で再作成しない', () => {
   timelineCacheManager.clear();
-  timelineCacheManager.onPostCreated({ id: 101, userId: 1, lock: true });
-  timelineCacheManager.onPostCreated({
-    id: 102, userId: 1, scheduledAt: new Date(Date.now() + 3600000).toISOString(),
-  });
-  timelineCacheManager.seedPublicRingBuffer([103]);
   timelineCacheManager.onPostCreated({ id: 104, userId: 1, content: 'open' });
-  assert.equal(timelineCacheManager.publicRingSet.has(101), false);
-  assert.equal(timelineCacheManager.publicRingSet.has(102), false);
-  assert.equal(timelineCacheManager.publicRingSet.has(103), false);
-  assert.equal(timelineCacheManager.publicRingSet.has(104), true);
   timelineCacheManager.updatePost({ id: 104, userId: 1, lock: true });
-  assert.equal(timelineCacheManager.publicRingSet.has(104), false);
+  assert.equal(timelineCacheManager.publicRingBuffer, undefined);
+  assert.equal(timelineCacheManager.getPublicRingBufferPage, undefined);
   timelineCacheManager.clear();
 });
 

@@ -61,9 +61,10 @@ function bitmapProbeKey(mode, sql, values) {
 }
 
 // 136 の文字集合に含まれる範囲と、同じ smallint の符号化を使う。
-function jpSingleSearchToken(word) {
-	if (!mayPreferSparseSpacedPlan(word) || !/^[ぁ-ゖァ-ヺ㐀-鿿]$/u.test(word)) return null;
-	return word.codePointAt(0) - 12288;
+// 2字の場合も全文に両方の文字が含まれることは部分文字列一致の必要条件。
+function jpSearchTokens(word) {
+	if (!mayPreferSparseSpacedPlan(word) || !/^[ぁ-ゖァ-ヺ㐀-鿿]{1,2}$/u.test(word)) return null;
+	return [...new Set([...word].map(ch => ch.codePointAt(0) - 12288))].sort((a, b) => a - b);
 }
 
 function preferredSpacedPlan(plan, exactJp = false) {
@@ -353,7 +354,7 @@ const methods = {
 	},
 
 	// 候補が少ない初回は短語索引だけで完了できる。0件も結果として扱う。
-	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues) {
+	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues, { sparseOnly = false } = {}) {
 		const { sql, values } = candidate;
 		const sparseProbe = candidate.sparseProbe;
 		const exactJp = Boolean(sparseProbe.exactSearch);
@@ -361,6 +362,7 @@ const methods = {
 		const cached = this._searchBitmapProbeCache?.get(key);
 		if (cached?.expiresAt > Date.now()) {
 			const selected = preferredSpacedPlan(cached, exactJp);
+			if (sparseOnly && selected !== 'jp-exact') return null;
 			if (selected !== 'spaced' && selected !== 'jp-exact') return selected ? { mode: selected } : null;
 		}
 		let mode = null;
@@ -373,7 +375,7 @@ const methods = {
 					(text, params) => client.query(text, params), key, sparseProbe.sql, sparseProbe.values,
 				);
 				mode = preferredSpacedPlan(probe, exactJp);
-				if (!mode) return null;
+				if (!mode || (sparseOnly && mode !== 'jp-exact')) return null;
 				if (mode === 'ordered-dense-spaced') {
 					await client.query("SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL statement_timeout = '10000ms'");
 					const { rows } = await client.query(orderedSql, orderedValues);
@@ -389,7 +391,9 @@ const methods = {
 				return { mode, rows };
 			});
 		} catch (error) {
-			// 1字の索引または順序形が時間切れのときは、全件の再走査を開始しない。
+			// 2字の候補数を確認する段階だけが失敗した場合は元の選択に戻す。
+			// 確定した希少候補の実行が時間切れなら全件再走査を開始しない。
+			if (sparseOnly && mode !== 'jp-exact') return null;
 			if (exactJp && error?.code === '57014') throw error;
 			// プランの見積が外れた場合は、同じ検索文を続けて再実行しない。
 			if (mode && error?.code === '57014') return { mode, timedOut: true };
@@ -693,7 +697,7 @@ const methods = {
 	async _runSimpleSearchQueryUnlocked(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
 		if (!this._simpleSearchPlanCache) this._simpleSearchPlanCache = new Map();
 		const key = planKey || `${sql}\n${values.join('\n')}`;
-		const cached = this._simpleSearchPlanCache.get(key);
+		let cached = this._simpleSearchPlanCache.get(key);
 		const remember = (mode, timeoutMs = 250, ttlMs = 600000) => {
 			if (this._simpleSearchPlanCache.size >= 512) this._simpleSearchPlanCache.clear();
 			this._simpleSearchPlanCache.set(key, { mode, timeoutMs, expiresAt: Date.now() + ttlMs });
@@ -731,6 +735,21 @@ const methods = {
 				return second();
 			}
 		};
+		// 2字は両字共起が多くても隣接する語が少ない場合がある。文字集合で
+		// 希少と判定できた場合だけこの索引を採用し、それ以外は従来の候補/順序選択を保つ。
+		if (candidate?.jpPairProbe) {
+			const preferred = await this._tryPreferredSpacedSearch(
+				{ ...candidate, sparseProbe: candidate.jpPairProbe }, orderedSql, orderedValues, { sparseOnly: true },
+			);
+			if (preferred?.rows) {
+				remember('jp-exact', JP_EXACT_SEARCH_TIMEOUT_MS);
+				return preferred.rows;
+			}
+			if (cached?.mode === 'jp-exact') {
+				this._simpleSearchPlanCache.delete(key);
+				cached = null;
+			}
+		}
 		if (candidate?.sparseProbe && (candidate.sparseProbe.exactSearch || !(cached?.mode === 'spaced' && cached.expiresAt > Date.now()))) {
 			let preferred;
 			if (cached?.mode === 'ordered-dense-spaced' && cached.expiresAt > Date.now()) {
@@ -1121,17 +1140,20 @@ const methods = {
 					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 				};
-				const jpToken = jpSingleSearchToken(q);
-				// 通常の単字カーソル検索も初回と同じ候補索引を使う。
-				// 候補条件には既に (created_at,id) の厳密な継続境界があり、
-				// 索引候補の全件は同じ文でそこまで絞ってから並べる。
-				if (jpToken != null && queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
-					const lookup = 'SELECT post_id FROM post_search_jp_chars WHERE chars @> ARRAY[$1::smallint]';
+				const jpTokens = jpSearchTokens(q);
+				// 通常カーソルでも同じ候補索引を使う。候補条件には既に厳密な
+				// 継続境界があり、全文の部分文字列一致と閲覧条件は省略しない。
+				if (jpTokens != null && queryIdx === 2 && (candidate.sparseProbe || decodedCursor)) {
+					const multipleTokens = jpTokens.length > 1;
+					const lookup = multipleTokens
+						? 'SELECT post_id FROM post_search_jp_chars WHERE chars @> $1::smallint[]'
+						: 'SELECT post_id FROM post_search_jp_chars WHERE chars @> ARRAY[$1::smallint]';
+					const lookupValue = multipleTokens ? jpTokens : jpTokens[0];
 					const exactClauses = [...candidateClauses];
 					exactClauses[1] = 'posts.id = jp_matches.post_id';
-					candidate.sparseProbe = {
+					const exactProbe = {
 						sql: lookup,
-						values: [jpToken],
+						values: [lookupValue],
 						exactSearch: {
 							sql: `WITH jp_matches AS MATERIALIZED (${lookup})
 								SELECT matched.id, matched.created_at FROM jp_matches
@@ -1139,9 +1161,11 @@ const methods = {
 									SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} OFFSET 0
 								) matched
 								ORDER BY matched.created_at DESC, matched.id DESC LIMIT $${candidateLimitIdx}${offsetSql}`,
-							values: [jpToken, ...candidateValues.slice(1)],
+							values: [lookupValue, ...candidateValues.slice(1)],
 						},
 					};
+					if ([...q].length === 1) candidate.sparseProbe = exactProbe;
+					else candidate.jpPairProbe = exactProbe;
 				}
 			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,

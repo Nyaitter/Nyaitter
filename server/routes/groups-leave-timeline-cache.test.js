@@ -1,7 +1,6 @@
 'use strict';
 
-// グループ脱退後もタイムラインキャッシュにグループ投稿が残ることへの
-// 回帰テスト。脱退・禁止で閲覧者のキャッシュを無効化する。
+// グループの投稿はグループの一覧から閲覧し、廃止した全体タイムラインには混ぜない。
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
@@ -18,11 +17,13 @@ async function setup() {
   const owner = await db.createUser({ name: 'owner' });
   const author = await db.createUser({ name: 'author' });
   const member = await db.createUser({ name: 'member' });
-  const group = await db.createGroup({ id: GROUP_ID, ownerId: owner.id, name: 'g', visibility: 'open' });
+  const group = await db.createGroup({ id: GROUP_ID, ownerId: owner.id, name: 'g', visibility: 'private' });
   for (const user of [owner, author, member]) {
     await db.createGroupMembership({ groupId: group.id, userId: user.id, status: 'active' });
   }
-  const groupPost = await db.createPost({ userId: author.id, content: 'group hello', groupId: group.id });
+  await db.toggleFollow(member.id, author.id);
+  await db.toggleFollow(author.id, member.id);
+  const groupPost = await db.createPost({ userId: author.id, content: 'group hello', groupId: group.id, announcement: true });
   const session = await new SessionManager({ dbAdapter: db }).createSession(member.id, {});
   const app = express();
   app.use(express.json());
@@ -35,8 +36,8 @@ async function setup() {
   return { db, server, token: session.token, group, groupPost };
 }
 
-async function timelineIds(ctx) {
-  const res = await fetch(`http://127.0.0.1:${ctx.server.address().port}/posts/page?mode=timeline&tab=all&limit=30`, {
+async function timelineIds(ctx, tab) {
+  const res = await fetch(`http://127.0.0.1:${ctx.server.address().port}/posts/page?mode=timeline&tab=${tab}&limit=30`, {
     headers: { authorization: `Bearer ${ctx.token}` },
   });
   const body = await res.json();
@@ -44,12 +45,19 @@ async function timelineIds(ctx) {
   return (body.posts || []).map((post) => Number(post.id));
 }
 
-test('脱退したグループの投稿はタイムラインから消える', async (t) => {
+test('脱退前後を問わずグループ投稿は通常タイムラインに混ざらない', async (t) => {
   const ctx = await setup();
   t.after(() => ctx.server.close());
-  const before = await timelineIds(ctx);
-  assert.ok(before.includes(Number(ctx.groupPost.id)), '脱退前はグループ投稿が見える');
+  for (const tab of ['following', 'friends', 'foryou', 'announce']) {
+    const before = await timelineIds(ctx, tab);
+    assert.ok(!before.includes(Number(ctx.groupPost.id)), '所属グループでも通常一覧に混ざらない');
+  }
 
+  const groupPath = `http://127.0.0.1:${ctx.server.address().port}/groups/${ctx.group.id}/posts`;
+  const groupHeaders = { authorization: `Bearer ${ctx.token}` };
+  const groupBefore = await fetch(groupPath, { headers: groupHeaders });
+  assert.equal(groupBefore.status, 200);
+  assert.ok((await groupBefore.json()).posts.some(post => Number(post.id) === Number(ctx.groupPost.id)));
   const leave = await fetch(`http://127.0.0.1:${ctx.server.address().port}/groups/${ctx.group.id}/leave`, {
     method: 'POST',
     headers: { authorization: `Bearer ${ctx.token}`, 'content-type': 'application/json' },
@@ -57,6 +65,10 @@ test('脱退したグループの投稿はタイムラインから消える', as
   });
   assert.equal(leave.status, 200, await leave.text());
 
-  const after = await timelineIds(ctx);
-  assert.ok(!after.includes(Number(ctx.groupPost.id)), '脱退後はグループ投稿が見えない');
+  const groupAfter = await fetch(groupPath, { headers: groupHeaders });
+  assert.equal(groupAfter.status, 404);
+  for (const tab of ['following', 'friends', 'foryou', 'announce']) {
+    const after = await timelineIds(ctx, tab);
+    assert.ok(!after.includes(Number(ctx.groupPost.id)), '脱退後はグループ投稿が見えない');
+  }
 });
