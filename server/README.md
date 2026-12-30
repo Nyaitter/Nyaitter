@@ -222,7 +222,9 @@ node server/cli.js maintenance disable
 - 投稿一覧または個別投稿に `include_notes=1` を付けると、合意済みのノートが投稿の `published_community_notes` に最大3件入ります。ノートの提案と評価は `POST /posts/:postId/notes` と `POST /notes/:noteId/ratings` で行います。評価が確定すると応答の `status` でノートの状態を確認できます。
 - 連携アプリにはステージの読み取り権限、またはノートの読み取り権限も許可してください。
 
-おすすめの反応評価を有効にするには `RECOMMENDATION_QUALITY_SIGNALS=true` を指定します。
+おすすめでは興味のある話題、フォロー、新しさを優先します。届いた人数に対する反応や詳細閲覧も参考にし、人数が少ない間は影響を小さくします。単なる再読み込みは加点しません。リポストは人数だけでなく、誰がどれだけ選んで共有しているかも考慮します。リポストが多い人の通常の投稿まで下げることはありません。
+
+投稿者のリスク評価も考慮するには `RECOMMENDATION_QUALITY_SIGNALS=true` を指定します。
 
 ### Timeline API
 

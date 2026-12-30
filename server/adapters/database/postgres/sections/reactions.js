@@ -182,7 +182,6 @@ const methods = {
 			});
 		}
 		this._updateCachedPostMetrics(pId, { like_count: result.count });
-		this._updateCachedPostReaction(pId, uId, 'like', result.liked);
 		return result;
 	},
 
@@ -281,7 +280,6 @@ const methods = {
 			});
 		}
 		this._updateCachedPostMetrics(pId, { star_count: result.count });
-		this._updateCachedPostReaction(pId, uId, 'star', result.starred);
 		return result;
 	},
 
@@ -402,6 +400,7 @@ const methods = {
 			}
 			return post;
 		});
+		this._invalidateRepostEvidence(postId);
 		this._reactionCache?.delete(normalizedUserId);
 		return repost;
 	},

@@ -7,7 +7,7 @@ const { hasFeatureAccess } = require('../utils/featureAccess');
 const { assertPostingUserWritable } = require('./auth/PostAsUserService');
 const { requireGroupPermission, hasPermission } = require('./GroupService');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
-const { publishNewTimelinePost, publishNewPostReply } = require('./PostActionProcessor');
+const { publishNewTimelinePost, publishNewPostReply, syncParentPostMetrics } = require('./PostActionProcessor');
 const { assertScheduledOriginStillValid } = require('../utils/scheduledPostOrigin');
 const { canViewPost } = require('../utils/postVisibility');
 const { isMentionedInText } = require('../utils/mentionText');
@@ -169,6 +169,7 @@ function startScheduledPostPublisher(
             : null;
           timelineCacheManager.onPostCreated(published, publishedAuthor);
           getRecommendationService(dbAdapter).enqueue(postId, { priority: true });
+          await syncParentPostMetrics({ db: dbAdapter, realtime: realtimeConnections }, published);
           await publishNewTimelinePost({
             db: dbAdapter,
             realtime: realtimeConnections,

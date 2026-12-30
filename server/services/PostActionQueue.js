@@ -107,7 +107,7 @@ class PostActionQueue {
 
   async _runJob(job) {
     try {
-      await job.run();
+      await job.run(job.actionId);
     } catch (error) {
       console.error(
         `[post-actions] ${job.type} action=${job.actionId} failed:`,

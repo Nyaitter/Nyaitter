@@ -48,6 +48,8 @@ const {
 } = require('../services/NotificationDeliveryService');
 const {
 	processCreatePostAction,
+	withRepostActionResult,
+	syncParentPostMetrics,
 	processDeletePostAction,
 	processEditPostAction,
 } = require('../services/PostActionProcessor');
@@ -396,6 +398,8 @@ async function getDiscoverableModePage(
 		...(recommendationHead ? { maxChunks: 2, keyset: true } : {}),
 		// おすすめは候補窓の広さ自体が採点に効くため従来の取得量を保つ。
 		candidateSlack: mode === 'recommended' ? null : Math.ceil((Number(limit) || 30) / 4),
+		groupRecommendations: mode === 'recommended',
+		existingRecommendationIds: recommendationHead?.presentIds,
 		fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset, beforeId: candidateBeforeId, cursor: candidateCursor, cursorCreatedAt, cursorId }) => {
 			if (mode === 'timeline') {
 				return db.getTimelinePostIds({
@@ -988,7 +992,7 @@ router.post({
 
 	try {
 		const context = createPostActionContext(req);
-		const actionId = queue.enqueue('create', () => processCreatePostAction(context, {
+		const run = () => processCreatePostAction(context, {
 			...postOptions,
 			content: normalizedContent,
 			attachments,
@@ -1004,7 +1008,10 @@ router.post({
 			replyControl: normalizedReplyControl,
 			postAsUserId: post_as_user_id,
 			clientNonce: clientNonce ?? client_nonce,
-		}), req.trustPolicy);
+		});
+		const actionId = queue.enqueue('create',
+			normalizedRepostTo ? withRepostActionResult(context, run, normalizedRepostTo) : run,
+			req.trustPolicy);
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
 		return res.status(error.statusCode || 503).json({ error: error.message });
@@ -2456,10 +2463,10 @@ router.delete({
 	try {
 		const context = createPostActionContext(req);
 		const userId = Number(req.user.id);
-		const actionId = queue.enqueue('delete', () => processDeletePostAction(
+		const actionId = queue.enqueue('delete', withRepostActionResult(context, () => processDeletePostAction(
 			context,
 			{ postId, userId },
-		), req.trustPolicy, { postId });
+		)), req.trustPolicy, { postId });
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
 		return res.status(error.statusCode || 503).json({ error: error.message });
@@ -2487,10 +2494,10 @@ router.delete({
 	try {
 		const context = createPostActionContext(req);
 		const userId = Number(req.user.id);
-		const actionId = queue.enqueue('admin-delete', () => processDeletePostAction(
+		const actionId = queue.enqueue('admin-delete', withRepostActionResult(context, () => processDeletePostAction(
 			context,
 			{ postId, userId, admin: true },
-		), req.trustPolicy, { postId });
+		)), req.trustPolicy, { postId });
 
 		return res.status(202).json({ success: true, queued: true, action_id: actionId });
 	} catch (error) {
@@ -2752,21 +2759,13 @@ router.post({
 		const originalAuthor = visibilityContext?.authorsById?.get(
 			Number(original.userId ?? original.user_id),
 		) || null;
-		const repostCountBefore = (Number(original.repost_count ?? original.repostCount) || 0);
 		const repost = await db.repostPost(userId, postId, {
 			...original,
 			lock: Boolean(original.lock || originalAuthor?.settings?.lock),
 		});
 		await recordPostImpressions(db, userId, 'reaction', [original]);
 		timelineCacheManager.onPostCreated(repost, knownViewer);
-		const newRepostCount = repostCountBefore + 1;
-		const impressions = await getImpressionMetrics(db, postId);
-		timelineCacheManager.updatePostMetrics(postId, {
-			repost_count: newRepostCount,
-			repostCount: newRepostCount,
-			...impressionCountPatch(impressions),
-		});
-		publishPostMetricsEvent(req, postId, { repost_count: newRepostCount, ...withoutRawImpressionCount(impressions) });
+		await syncParentPostMetrics(createPostActionContext(req), repost);
 		res.status(201).json({
 			success: true,
 			post: await serializePost(db, repost, userId, 0, getPublicUrl(req), knownViewer, { visibilityContext, viewerKey: viewerKeyForRequest(req, userId) }),

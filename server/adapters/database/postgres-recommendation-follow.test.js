@@ -54,3 +54,24 @@ test('おすすめの親和性は本人分だけ待ち、ゲストや他ユー�
   await adapter.getRecommendedPostIds({...params,viewerId:9});
   assert.equal(count,2);
 });
+
+
+test('空の共有を確認済みの通常投稿だけは共有を再走査せず、到達数は毎回読み取る', async () => {
+  const rows=[{id:1,public:true,actors:[],impression_view_count:4}];
+  const {adapter,calls}=recordingAdapter(rows);
+  const post={id:1,user_id:2,repost_count:0,repost_to:null};
+  const read=async input=>(await adapter.getRecommendationValueEvidence([input])).get(1);
+  assert.equal((await read(post)).reach,4);
+  assert.match(calls.at(-1).sql,/FROM posts r WHERE r.repost_to=c.id/);
+  rows[0].impression_view_count=6;
+  assert.equal((await read(post)).reach,6);
+  assert.match(calls.at(-1).sql,/cached_empty_public_reposts/);
+  await read({...post,repost_to:3});
+  assert.doesNotMatch(calls.at(-1).sql,/cached_empty_public_reposts/);
+  const {repost_to,...unknown}=post;
+  await read(unknown);
+  assert.doesNotMatch(calls.at(-1).sql,/cached_empty_public_reposts/);
+  adapter._invalidateRepostEvidence(post.id);
+  await read(post);
+  assert.doesNotMatch(calls.at(-1).sql,/cached_empty_public_reposts/);
+});

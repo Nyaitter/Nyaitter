@@ -1,7 +1,9 @@
 'use strict';
 
+const { readValueEvidence } = require('../../../../utils/recommendationValue');
 const appConfig = require('../../../../config');
 const RefreshAheadCache = require('../../../../utils/RefreshAheadCache');
+const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../../../utils/recommendation');
 const { TRUST_DECAY_TAU_DAYS } = require('../../../../utils/reputationPolicy');
@@ -46,6 +48,16 @@ function relatedCommonScoreSql(alias, targetTags, targetGenreIds, values) {
 		: '0';
 	return `((${tagScore}) * 2 + ${genreScore})`;
 }
+
+const plainShare = a => `${a}.repost_to IS NOT NULL AND ${a}.id<>${a}.repost_to AND ${a}.scheduled_at IS NULL
+	AND trim(COALESCE(${a}.content,''))='' AND COALESCE(${a}.attachments, 'null'::jsonb) IN ('null'::jsonb,'[]'::jsonb)
+	AND COALESCE(${a}.post_options->>'isArticle','false') <> 'true'`;
+const publicForValue = a => `${a}.group_id IS NULL AND ${a}.scheduled_at IS NULL AND NOT COALESCE(${a}.lock,false)
+	AND COALESCE(${a}.post_options->>'visibility','public')='public'
+	AND COALESCE(${a}.post_options->'visibilityTargets','[]'::jsonb)='[]'::jsonb`;
+const publicValueAuthor = a => `${a}.id>0 AND NOT COALESCE(${a}.shadow,false)
+	AND COALESCE(${a}."freeze",'')='' AND ${a}.account_operation IS NULL
+	AND COALESCE(${a}.settings->>'lock','false') NOT IN ('true','1')`;
 
 function relatedImpressionSumSql(alias) {
 	return `(COALESCE(${alias}.impression_view_count, 0) + COALESCE(${alias}.impression_reaction_count, 0) + COALESCE(${alias}.impression_detail_count, 0))`;
@@ -530,6 +542,97 @@ const methods = {
 		return rows.map(normalizePostRow);
 	},
 
+	_invalidateRepostEvidence(postId) {
+		if (!this._repostEvidenceCache) return;
+		this._repostEvidenceCache.delete(Number(postId));
+		this._repostEvidenceEpoch = (this._repostEvidenceEpoch || 0) + 1;
+	},
+
+	async getRecommendationValueEvidence(posts) {
+		const epoch = this._repostEvidenceEpoch;
+		const authors = new Map();
+		const sample = new Map();
+		const repostCounts = new Map();
+		const saved = new Map();
+		const inspect = [];
+		this._repostEvidenceCache ||= new MemoryBoundedCache({ maxSize: 4096, ttlMs: 15000 });
+		for (const p of posts) {
+			const id = Number(p.id);
+			if (!Number.isSafeInteger(id) || id <= 0 || authors.has(id)) continue;
+			const author = Number(p.user_id ?? p.userId) || 0;
+			const declared = p.repost_count ?? p.repostCount;
+			const total = declared == null ? null : Number(declared);
+			authors.set(id, author);
+			repostCounts.set(id, total);
+			const entry = this._repostEvidenceCache.get(id);
+			if (entry && entry.total === total && entry.author === author) saved.set(id, entry.reposts);
+			else sample.set(id, author);
+			if ((p.repost_to ?? p.repostTo) != null || (!Object.hasOwn(p,'repost_to') && !Object.hasOwn(p,'repostTo'))
+				|| saved.get(id)?.length) inspect.push(id);
+		}
+		if (!authors.size) return new Map();
+		// A recent verified empty endorsement sample on known non-wrappers needs
+		// only live impression metrics. A missing/deferred projection never qualifies.
+		const ids = [...authors.keys()];
+		const { rows } = !sample.size && !inspect.length ? await this.pool.query(`
+			/* cached_empty_public_reposts */
+			SELECT req.id,m.impression_view_count,m.impression_reaction_count,m.impression_detail_count
+			FROM unnest($1::int[]) req(id) LEFT JOIN LATERAL (
+				SELECT impression_view_count,impression_reaction_count,impression_detail_count
+				FROM post_impression_metrics WHERE post_id=req.id LIMIT 1
+			) m ON true`, [ids]) : await this.pool.query(`
+			WITH sampled AS MATERIALIZED (
+				SELECT c.id,c.author,r.* FROM unnest($2::int[], $3::int[]) c(id, author)
+				CROSS JOIN LATERAL (SELECT r.id AS event,r.user_id,r.created_at,${plainShare('r')} AND ${publicForValue('r')} AS eligible
+					FROM posts r WHERE r.repost_to=c.id ORDER BY r.created_at DESC,r.id DESC LIMIT 32) r
+			), candidates AS MATERIALIZED (
+				SELECT candidate.id, p.user_id, CASE WHEN ${plainShare('p')} THEN p.repost_to END AS source,
+					${publicForValue('p')} AND ${publicValueAuthor('au')} AS public
+				FROM (SELECT id FROM sampled UNION SELECT unnest($4::int[])) candidate
+				JOIN LATERAL (SELECT p.id,p.user_id,p.repost_to,p.content,p.attachments,p.scheduled_at,p.post_options,p.group_id,p.lock
+					FROM posts p WHERE p.id=candidate.id LIMIT 1) p ON true LEFT JOIN users au ON au.id=p.user_id
+			), distinct_shares AS (
+				SELECT DISTINCT ON(s.id,s.user_id) s.id,s.user_id,s.created_at,s.event
+				FROM sampled s JOIN users u ON u.id=s.user_id JOIN candidates c ON c.id=s.id
+				WHERE s.eligible AND c.public AND s.user_id<>s.author AND ${publicValueAuthor('u')}
+				ORDER BY s.id,s.user_id,s.created_at DESC,s.event DESC
+			), endorsements AS MATERIALIZED (
+				SELECT * FROM (SELECT d.*,row_number() OVER(PARTITION BY id ORDER BY created_at DESC,event DESC) AS r
+					FROM distinct_shares d) ranked WHERE r<=8
+			), share_actor_ids AS MATERIALIZED (
+				SELECT user_id FROM endorsements UNION SELECT user_id FROM candidates WHERE source IS NOT NULL
+			), actor_history AS MATERIALIZED (
+				SELECT a.user_id,h.repost_to,h.eligible FROM share_actor_ids a
+				CROSS JOIN LATERAL (SELECT p.repost_to,${plainShare('p')} AND ${publicForValue('p')} AS eligible
+					FROM posts p WHERE p.user_id=a.user_id AND p.created_at>now()-interval '30 days'
+					ORDER BY p.created_at DESC,p.id DESC LIMIT 64) h
+			), frequency AS MATERIALIZED (
+				SELECT v.user_id,LEAST(32,count(DISTINCT v.repost_to))::int AS n FROM actor_history v
+				JOIN posts src ON src.id=v.repost_to JOIN users su ON su.id=src.user_id JOIN users ru ON ru.id=v.user_id
+				WHERE v.eligible AND v.user_id<>src.user_id AND ${publicForValue('src')} AND ${publicValueAuthor('su')} AND ${publicValueAuthor('ru')}
+				GROUP BY v.user_id
+			), repost_value AS (
+				SELECT e.id,json_agg(json_build_array(e.user_id,f.n) ORDER BY e.user_id) AS actors
+				FROM endorsements e LEFT JOIN frequency f USING(user_id) GROUP BY e.id
+			)
+			SELECT req.id,c.public,c.source,w.n AS sharer_count,m.impression_view_count,m.impression_reaction_count,
+				m.impression_detail_count,v.actors FROM unnest($1::int[]) req(id) LEFT JOIN candidates c ON c.id=req.id LEFT JOIN LATERAL (
+				SELECT impression_view_count,impression_reaction_count,impression_detail_count
+				FROM post_impression_metrics WHERE post_id=req.id LIMIT 1
+			) m ON true LEFT JOIN repost_value v ON v.id=c.id
+			LEFT JOIN frequency w ON c.source IS NOT NULL AND w.user_id=c.user_id`,
+			[ids, [...sample.keys()], [...sample.values()], inspect],
+		);
+		return new Map(rows.map(row => {
+			const id = Number(row.id);
+			const reposts = !row.public ? [] : saved.get(id) ?? (row.actors || []).map(([actorId, recentCount]) => ({ actorId: Number(actorId), recentCount }));
+			if (!saved.has(id) && epoch === this._repostEvidenceEpoch) this._repostEvidenceCache.set(id, { total: repostCounts.get(id), author: authors.get(id), reposts });
+			return [id, { reach: Number(row.impression_view_count) || 0, reactors: Number(row.impression_reaction_count) || 0,
+				details: Number(row.impression_detail_count) || 0, sourceId: Number(row.source) || null,
+				sharerRecentCount: Number(row.sharer_count) || 0, reposts }];
+		}));
+	},
+
 	async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
@@ -709,7 +812,7 @@ const methods = {
 
 		if (validViewerId != null) {
 			if (decodedCursor) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
 				          COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -727,7 +830,7 @@ const methods = {
 				   LIMIT $4`;
 				params = [validViewerId, decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 			} else if (normalizedBeforeId != null) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
 				          COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -744,7 +847,7 @@ const methods = {
 				   LIMIT $3`;
 				params = [validViewerId, normalizedBeforeId, candidateLimit];
 			} else {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 				          COALESCE(p.like_count, 0)::int AS like_count,
 				          COALESCE(p.star_count, 0)::int AS star_count,
 				          COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -762,7 +865,7 @@ const methods = {
 				params = [validViewerId, candidateLimit, normalizedOffset];
 			}
 		} else if (decodedCursor) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
 			          COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -776,7 +879,7 @@ const methods = {
 			   LIMIT $3`;
 			params = [decodedCursor.createdAt, decodedCursor.id, candidateLimit];
 		} else if (normalizedBeforeId != null) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
 			          COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -789,7 +892,7 @@ const methods = {
 			   LIMIT $2`;
 			params = [normalizedBeforeId, candidateLimit];
 		} else {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 			          COALESCE(p.like_count, 0)::int AS like_count,
 			          COALESCE(p.star_count, 0)::int AS star_count,
 			          COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -870,7 +973,7 @@ const methods = {
 			if (followIds.length === 0) return [];
 			try {
 				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -921,7 +1024,7 @@ const methods = {
 			const exclusionChannelSql = excludedAuthorIds.length > 0
 				? exclusionSql.replace('$EXCLUDED_AUTHORS', `$${exclusionParamIdx}`)
 				: '';
-			const channelSelect = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+			const channelSelect = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -974,7 +1077,7 @@ const methods = {
 		const popularityChannelTask = (async () => {
 			// 人気チャネル: 直近7日の高反応投稿の共有リスト（全閲覧者共通）を合流する。
 			// 共有のためグループ投稿は含めず、閲覧者ごとの除外は合流時に適用する。
-			// 並びは採点の反応数と同じ重み（いいね×1・スター×1.5・リポスト×3）で決める。
+			// ここは既存の索引に一致させる候補抽出用の順序。件数は最終評価に流用せず、後段で公開された共有と個人の興味に基づいて採点する。
 			// 集計クエリが重いため、結果は裏で更新する（stale-while-revalidate）。
 			// 7日窓の集計なので、鮮度は fresh 2分・stale 1時間でも利用者への影響は小さい。
 			if (decodedCursor || normalizedBeforeId != null || normalizedOffset !== 0) return [];
@@ -982,7 +1085,7 @@ const methods = {
 			const POPULAR_STALE_MS = 3600000;
 			const loadPopular = async () => {
 				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres,
+					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
 					        COALESCE(p.like_count, 0)::int AS like_count,
 					        COALESCE(p.star_count, 0)::int AS star_count,
 					        COALESCE(p.repost_count, 0)::int AS repost_count,
@@ -1430,7 +1533,8 @@ const methods = {
 			viewedPostIds,
 			authorExposureCounts,
 			extendedFollowIds,
-		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, exposureTask, extendedTask]);
+			valueEvidence,
+		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, exposureTask, extendedTask, readValueEvidence(this, candidateRows)]);
 		extendedFollows = extendedFollowIds;
 
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
@@ -1439,6 +1543,7 @@ const methods = {
 		// 反応数の飽和スケールは、重み付きいいねが典型的に生カウントの約3分の1に
 		// 圧縮される分に合わせて 8 から 3 に置く。
 		const scored = scoreRecommendedPosts(candidateRows, {
+			valueEvidence,
 			recommendationHead,
 			viewerId: validViewerId,
 			keywordProfile,
@@ -1453,7 +1558,6 @@ const methods = {
 			viewerAgeEstimate,
 			authorAgeEstimates,
 			authorTrustScores,
-			qualitySignals: appConfig.recommendationQualitySignals,
 			now,
 			limit: normalizedLimit,
 			affinityHalfLifeHours: 48,

@@ -751,6 +751,7 @@ async function fetchPostMetrics(db, allPosts, currentUserId, knownViewer = null)
 		post && typeof post === 'object'
 		&& Object.prototype.hasOwnProperty.call(post, 'liked_by_me')
 		&& Object.prototype.hasOwnProperty.call(post, 'starred_by_me')
+		&& Object.prototype.hasOwnProperty.call(post, 'reposted_by_me')
 	));
 	const hasCounters = posts.length > 0 && posts.every((post) => (
 		post && typeof post === 'object'
@@ -789,10 +790,11 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 	// 一覧アダプターが本人リアクションまで同梱した場合も追加取得しない。
 	const hasInlineViewerReaction = currentUserId != null && allPosts.every((post) => (
 		Object.prototype.hasOwnProperty.call(post, 'liked_by_me') &&
-		Object.prototype.hasOwnProperty.call(post, 'starred_by_me')
+		Object.prototype.hasOwnProperty.call(post, 'starred_by_me') &&
+		Object.prototype.hasOwnProperty.call(post, 'reposted_by_me')
 	));
 	// If viewer reaction state is known or user is not logged in, assemble purely in-memory
-	const hasViewerReactionState = currentUserId == null || hasInlineViewerReaction || (knownViewer && Array.isArray(knownViewer.like));
+	const hasViewerReactionState = currentUserId == null || hasInlineViewerReaction;
 
 	let viewerReactions = null;
 	if (hasCounters && currentUserId != null && !hasViewerReactionState && typeof db.getViewerPostReactions === 'function') {
@@ -807,7 +809,7 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 	if (hasCounters && (
 		currentUserId == null ||
 		hasInlineViewerReaction ||
-		(knownViewer && Array.isArray(knownViewer.like)) ||
+		(knownViewer && Array.isArray(knownViewer.like) && typeof db.getViewerPostReactions !== 'function') ||
 		viewerReactions instanceof Map
 	)) {
 		const likedSet = new Set((knownViewer?.like || []).map(Number));
@@ -831,6 +833,8 @@ async function fetchPostMetricsFromAdapter(db, allPosts, currentUserId, knownVie
 				starred_by_me: currentUserId != null
 					? (hasInlineViewerReaction ? Boolean(post.starred_by_me) : viewerReactions instanceof Map ? Boolean(reaction?.starred_by_me) : starredSet.has(postId))
 					: false,
+				reposted_by_me: currentUserId == null ? false : hasInlineViewerReaction
+					? Boolean(post.reposted_by_me) : reaction?.reposted_by_me,
 			};
 		});
 		return fillImpressionCounts(db, metrics);
@@ -1432,6 +1436,8 @@ async function serializePostsBatch(
 			impression_raw_count: Number(metric.impression_raw_count || 0),
 			liked_by_me: !!metric.liked_by_me,
 			starred_by_me: !!metric.starred_by_me,
+			...(currentUserId == null || metric.reposted_by_me !== undefined
+				? { reposted_by_me: Boolean(metric.reposted_by_me) } : {}),
 			// コミュニティノート公開時の推薦スコア減衰。キャッシュ対象外の値なので
 			// 毎回投稿から読み直す。
 			recommendation_penalty: Math.max(0, Math.min(1, Number(post.recommendation_penalty ?? post.recommendationPenalty) || 0)),

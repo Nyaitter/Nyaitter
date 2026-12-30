@@ -1,3 +1,4 @@
+const { readValueEvidence } = require('../../../utils/recommendationValue');
 const { normalizeGroupMemberPageOptions } = require('../../../utils/groupMemberPage');
 const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
 const { assertTimelineTab } = require('../../../utils/timelineTabs');
@@ -2604,6 +2605,7 @@ class D1Adapter extends DatabaseAdapter {
 		const viewerId = currentUserId == null ? null : requireId(currentUserId, 'currentUserId');
 		return this._fetchBatched(ids, (chunk) => this._read('/posts/metrics/batch', {
 			body: { ids: chunk, currentUserId: viewerId },
+			...(viewerId != null ? { cacheSeconds: 0 } : {}),
 		}));
 	}
 
@@ -2613,6 +2615,7 @@ class D1Adapter extends DatabaseAdapter {
 		const viewerId = currentUserId == null ? null : requireId(currentUserId, 'currentUserId');
 		return this._fetchBatched(ids, (chunk) => this._read('/posts/reactions/batch', {
 			body: { ids: chunk, currentUserId: viewerId },
+			cacheSeconds: 0,
 		}));
 	}
 
@@ -2810,6 +2813,14 @@ class D1Adapter extends DatabaseAdapter {
 		return this._read('/posts/timeline/ids', { body, cacheSeconds: 0 });
 	}
 
+	async getRecommendationValueEvidence(posts) {
+		const ids = [...new Set((posts || []).map(post => Number(post.id)).filter(id => Number.isSafeInteger(id) && id > 0))];
+		if (ids.length === 0) return new Map();
+		const rows = await this._read('/posts/recommended/value', {body: {ids}, cacheSeconds: 0});
+		return new Map(rows.map(({id, reach, reactors, details, reposts, sourceId, sharerRecentCount}) =>
+			[Number(id), {reach, reactors, details, reposts, sourceId, sharerRecentCount}]));
+	}
+
 	async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 		const normalizedLimit = this._limit(limit, 30);
 		const decodedCursor = cursorCreatedAt && cursorId
@@ -2903,9 +2914,10 @@ class D1Adapter extends DatabaseAdapter {
 				authorTrustScores = new Map();
 			}
 		})();
-		await Promise.all([ageTask, trustTask]);
+		const [, , valueEvidence] = await Promise.all([ageTask, trustTask, readValueEvidence(this, candidates)]);
 
 		const scored = scoreRecommendedPosts(candidates, {
+			valueEvidence,
 			recommendationHead,
 			viewerId: viewerId == null ? null : Number(viewerId),
 			keywordProfile,
@@ -2920,7 +2932,6 @@ class D1Adapter extends DatabaseAdapter {
 			viewerAgeEstimate,
 			authorAgeEstimates,
 			authorTrustScores,
-			qualitySignals: appConfig.recommendationQualitySignals,
 			limit: normalizedLimit,
 		});
 

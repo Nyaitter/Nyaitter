@@ -12,7 +12,7 @@ const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCu
 const RoaringBitmap = require('../../../../utils/roaringBitmap');
 const { relatedImpressionSumSql, relatedScoreSql, relatedScoreTimes3Sql, compareRelatedRows } = require('./recommendations');
 const { toIsoString } = require('./rowUtils');
-const { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow } = require('./postRows');
+const { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow, publishedRepostSql } = require('./postRows');
 
 const methods = {
 	_normalizePost(post) {
@@ -130,6 +130,7 @@ const methods = {
 			}
 			return post;
 		});
+		if (createdPost?.repostTo && !createdPost.scheduledAt) this._invalidateRepostEvidence(createdPost.repostTo);
 		if (createdPost?.userId) {
 			this._invalidateProfileStatsCache(createdPost.userId);
 			this._invalidateNewReward(createdPost);
@@ -162,17 +163,6 @@ const methods = {
 		return this._postMetricsCache;
 	},
 
-	_getPostReactionCache() {
-		if (!this._postReactionCache) {
-			this._postReactionCache = new MemoryBoundedCache({
-				maxSize: 8000,
-				ttlMs: 3600000,
-				maxHeapMb: appConfig.cache?.memoryCacheMaxHeapMb || 0,
-			});
-		}
-		return this._postReactionCache;
-	},
-
 	_updateCachedPostMetrics(postId, metrics) {
 		const cache = this._getPostMetricsCache();
 		const normalizedPostId = Number(postId);
@@ -180,29 +170,6 @@ const methods = {
 		const cached = cache.get(normalizedPostId);
 		if (!cached) return;
 		cache.set(normalizedPostId, { ...cached, ...metrics, post_id: normalizedPostId });
-	},
-
-	_updateCachedPostReaction(postId, userId, type, active) {
-		const cache = this._getPostMetricsCache();
-		const normalizedPostId = Number(postId);
-		const normalizedUserId = Number(userId);
-		if (!Number.isSafeInteger(normalizedPostId) || !Number.isSafeInteger(normalizedUserId)) return;
-		const reactionCache = this._getPostReactionCache();
-		const reactionKey = `${normalizedPostId}:${normalizedUserId}`;
-		const reaction = reactionCache?.get(reactionKey);
-		if (reaction) {
-			reactionCache.set(reactionKey, {
-				liked: type === 'star' ? reaction.liked : Boolean(active),
-				starred: type === 'star' ? Boolean(active) : reaction.starred,
-			});
-		}
-		const cached = cache?.get(normalizedPostId);
-		if (!cached || !cached.reactionStateReady) return;
-		const key = type === 'star' ? 'starredBy' : 'likedBy';
-		const users = new Set(cached[key] || []);
-		if (active) users.add(normalizedUserId);
-		else users.delete(normalizedUserId);
-		cache.set(normalizedPostId, { ...cached, [key]: [...users] });
 	},
 
 	getPostForEmbed(id) {
@@ -453,7 +420,7 @@ const methods = {
 				`UPDATE posts
 				 SET like_count = (SELECT COUNT(*)::int FROM likes WHERE post_id = $1),
 				     star_count = (SELECT COUNT(*)::int FROM stars WHERE post_id = $1),
-				     repost_count = (SELECT COUNT(*)::int FROM reposts WHERE post_id = $1),
+				     repost_count = (SELECT COUNT(*)::int FROM posts WHERE repost_to = $1 AND scheduled_at IS NULL),
 				     reply_count = (SELECT COUNT(*)::int FROM posts WHERE reply_to = $1)
 				 WHERE id = $1
 				 RETURNING *`,
@@ -484,79 +451,40 @@ const methods = {
 			: null;
 
 		const metricsCache = this._getPostMetricsCache();
-		const reactionCache = this._getPostReactionCache();
 		const metricsByPostId = new Map();
 		const missingIds = [];
 		const reactionOnlyIds = [];
 		for (const id of ids) {
 			const cached = metricsCache?.get(id);
-			if (cached && viewerId == null) {
-				metricsByPostId.set(id, {
-					...cached,
-					liked_by_me: false,
-					starred_by_me: false,
-				});
-			} else if (cached?.reactionStateReady) {
-				metricsByPostId.set(id, {
-					...cached,
-					liked_by_me: viewerId != null ? cached.likedBy?.includes(viewerId) : false,
-					starred_by_me: viewerId != null ? cached.starredBy?.includes(viewerId) : false,
-				});
-			} else if (cached?.countersReady && viewerId != null) {
-				const reaction = reactionCache?.get(`${id}:${viewerId}`);
-				if (reaction) {
-					metricsByPostId.set(id, {
-						...cached,
-						liked_by_me: Boolean(reaction.liked),
-						starred_by_me: Boolean(reaction.starred),
-					});
-				} else {
-					metricsByPostId.set(id, {
-						...cached,
-						liked_by_me: false,
-						starred_by_me: false,
-					});
-					reactionOnlyIds.push(id);
-				}
-			} else {
+			if (!cached || (viewerId != null && !cached.countersReady)) {
 				missingIds.push(id);
+				continue;
 			}
+			metricsByPostId.set(id, {
+				...cached,
+				liked_by_me: false,
+				starred_by_me: false,
+				reposted_by_me: false,
+			});
+			if (viewerId != null) reactionOnlyIds.push(id);
 		}
 
+		// 投稿の公開・削除・所有者変更を反映するため、個人の反応だけを現行行からまとめて取得する。
 		if (reactionOnlyIds.length > 0) {
-			const reactionQuery = `SELECT p.id AS post_id,
-				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
-				(s_viewer.post_id IS NOT NULL) AS starred_by_me
-				FROM posts p
-				LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = $2
-				LEFT JOIN stars s_viewer ON s_viewer.post_id = p.id AND s_viewer.user_id = $2
-				WHERE p.id = ANY($1::int[])`;
-			for (let offset = 0; offset < reactionOnlyIds.length; offset += 500) {
-				const chunk = reactionOnlyIds.slice(offset, offset + 500);
-				const { rows: reactionRows } = await this.pool.query(reactionQuery, [chunk, viewerId]);
-				for (const row of reactionRows) {
-					const id = Number(row.post_id);
-					const current = metricsByPostId.get(id);
-					if (current) {
-						metricsByPostId.set(id, {
-							...current,
-							liked_by_me: Boolean(row.liked_by_me),
-							starred_by_me: Boolean(row.starred_by_me),
-						});
-					}
-					reactionCache?.set(`${id}:${viewerId}`, {
-						liked: Boolean(row.liked_by_me),
-						starred: Boolean(row.starred_by_me),
-					});
-				}
+			const reactionRows = await this.getViewerPostReactions(reactionOnlyIds, viewerId);
+			for (const row of reactionRows) {
+				const id = Number(row.post_id);
+				const current = metricsByPostId.get(id);
+				if (current) metricsByPostId.set(id, { ...current, ...row });
 			}
 		}
 		if (missingIds.length === 0) return ids.map((id) => metricsByPostId.get(id));
 
 		const viewerReactionColumns = viewerId == null
-			? `FALSE AS liked_by_me, FALSE AS starred_by_me`
+			? `FALSE AS liked_by_me, FALSE AS starred_by_me, FALSE AS reposted_by_me`
 			: `(l_viewer.post_id IS NOT NULL) AS liked_by_me,
-				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me,
+				${publishedRepostSql('p.id', '$2')} AS reposted_by_me`;
 		const viewerReactionJoins = viewerId == null
 			? ''
 			: `LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = $2
@@ -593,23 +521,15 @@ const methods = {
 					impression_reaction_count: Math.max(0, Number(row?.impression_reaction_count) || 0),
 					impression_detail_count: Math.max(0, Number(row?.impression_detail_count) || 0),
 					impression_raw_count: Math.max(0, Number(row?.impression_raw_count) || 0),
-					likedBy: [],
-					starredBy: [],
-					reactionStateReady: false,
 					countersReady: true,
 				};
 				metricsByPostId.set(id, {
 					...value,
 					liked_by_me: viewerId != null ? Boolean(row?.liked_by_me) : false,
 					starred_by_me: viewerId != null ? Boolean(row?.starred_by_me) : false,
+					reposted_by_me: viewerId != null ? Boolean(row?.reposted_by_me) : false,
 				});
 				metricsCache?.set(id, value);
-				if (viewerId != null && row) {
-					reactionCache?.set(`${id}:${viewerId}`, {
-						liked: Boolean(row.liked_by_me),
-						starred: Boolean(row.starred_by_me),
-					});
-				}
 			}
 		}
 		return ids.map((id) => {
@@ -622,39 +542,20 @@ const methods = {
 			.filter((id) => Number.isSafeInteger(id) && id > 0))];
 		const viewerId = Number(currentUserId);
 		if (ids.length === 0 || !Number.isSafeInteger(viewerId) || viewerId <= 0) return [];
-		const reactionCache = this._getPostReactionCache();
-		const byId = new Map();
-		const missingIds = [];
-		for (const id of ids) {
-			const cached = reactionCache?.get(`${id}:${viewerId}`);
-			if (cached) {
-				byId.set(id, {
-					post_id: id,
-					liked_by_me: Boolean(cached.liked),
-					starred_by_me: Boolean(cached.starred),
-				});
-			} else {
-				missingIds.push(id);
-			}
-		}
-		if (missingIds.length > 0) {
+		const result = [];
+		for (let offset = 0; offset < ids.length; offset += 500) {
+			const chunk = ids.slice(offset, offset + 500);
 			const { rows } = await this.pool.query(
 				`SELECT requested.post_id,
 					EXISTS (SELECT 1 FROM likes WHERE post_id = requested.post_id AND user_id = $2) AS liked_by_me,
-					EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = $2) AS starred_by_me
+					EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = $2) AS starred_by_me,
+					${publishedRepostSql('requested.post_id', '$2')} AS reposted_by_me
 				 FROM unnest($1::int[]) AS requested(post_id)`,
-				[missingIds, viewerId],
+				[chunk, viewerId],
 			);
-			for (const row of rows) {
-				const id = Number(row.post_id);
-				byId.set(id, row);
-				reactionCache?.set(`${id}:${viewerId}`, {
-					liked: Boolean(row.liked_by_me),
-					starred: Boolean(row.starred_by_me),
-				});
-			}
+			result.push(...rows);
 		}
-		return ids.map((id) => byId.get(id)).filter(Boolean);
+		return result;
 	},
 
 	async getDueScheduledPosts(now = new Date().toISOString(), limit = 100) {
@@ -699,7 +600,14 @@ const methods = {
 			await this.enqueuePostEvent('post.created', { postId: Number(postId), userId: post.userId }, { postId: Number(postId), client });
 			return post;
 		});
-		if (published) this._invalidateProfileStatsCache(published.userId);
+		if (published) {
+			if (published.repostTo) this._invalidateRepostEvidence(published.repostTo);
+			this._invalidateProfileStatsCache(published.userId);
+			for (const parentId of [published.replyTo, published.repostTo].filter(Boolean)) {
+				this._getPostCache()?.delete(Number(parentId));
+				this._getPostMetricsCache()?.delete(Number(parentId));
+			}
+		}
 		this._invalidateNewReward(published);
 		return published;
 	},
@@ -812,6 +720,11 @@ const methods = {
 			}
 			return updated;
 		});
+		if (result && (fields.content !== undefined || fields.attachments !== undefined
+			|| fields.postOptions !== undefined || fields.lock !== undefined)) {
+			this._invalidateRepostEvidence(result.id);
+			if (result.repostTo) this._invalidateRepostEvidence(result.repostTo);
+		}
 		if (result && (fields.tags !== undefined || fields.genres !== undefined)) this._invalidateAffinityCaches(result.userId);
 		if (result && (fields.attachments !== undefined || fields.postOptions !== undefined)) {
 			this._invalidateProfileStatsCache(result.userId);
@@ -821,10 +734,11 @@ const methods = {
 
 	async deletePost(postId, userId) {
 		const targetId = Number(postId);
+		let repostTarget = null;
 		this._getPostCache()?.delete(targetId);
 		this._getPostMetricsCache()?.delete(targetId);
 		const deleted = await this._withTransaction(async (client) => {
-			const { rows } = await client.query('SELECT user_id, reply_to, repost_to FROM posts WHERE id = $1 FOR UPDATE', [targetId]);
+			const { rows } = await client.query('SELECT user_id, reply_to, repost_to, scheduled_at FROM posts WHERE id = $1 FOR UPDATE', [targetId]);
 			if (!rows[0] || Number(rows[0].user_id) !== Number(userId)) {
 				return false;
 			}
@@ -845,8 +759,8 @@ const methods = {
 					});
 				}
 			}
-			if (post.repost_to) {
-				const parentId = Number(post.repost_to);
+			if (post.repost_to && post.scheduled_at == null) {
+				const parentId = repostTarget = Number(post.repost_to);
 				await client.query('UPDATE posts SET repost_count = GREATEST(0, repost_count - 1) WHERE id = $1', [parentId]);
 				await client.query('DELETE FROM reposts WHERE user_id = $1 AND post_id = $2', [Number(userId), parentId]);
 				const cachedParent = this._getPostCache()?.get(parentId);
@@ -872,16 +786,18 @@ const methods = {
 			return result.rowCount > 0;
 		});
 		if (deleted) this._invalidateProfileStatsCache(userId);
+		if (deleted && repostTarget != null) this._invalidateRepostEvidence(repostTarget);
 		return deleted;
 	},
 
 	async adminDeletePost(postId) {
 		const targetId = Number(postId);
+		let repostTarget = null;
 		this._getPostCache()?.delete(targetId);
 		this._getPostMetricsCache()?.delete(targetId);
 		let authorId = null;
 		const deleted = await this._withTransaction(async (client) => {
-			const { rows } = await client.query('SELECT user_id, reply_to, repost_to FROM posts WHERE id = $1 FOR UPDATE', [targetId]);
+			const { rows } = await client.query('SELECT user_id, reply_to, repost_to, scheduled_at FROM posts WHERE id = $1 FOR UPDATE', [targetId]);
 			if (rows[0]) {
 				const post = rows[0];
 				authorId = post.user_id ? Number(post.user_id) : null;
@@ -900,8 +816,8 @@ const methods = {
 						});
 					}
 				}
-				if (post.repost_to) {
-					const parentId = Number(post.repost_to);
+				if (post.repost_to && post.scheduled_at == null) {
+					const parentId = repostTarget = Number(post.repost_to);
 					await client.query('UPDATE posts SET repost_count = GREATEST(0, repost_count - 1) WHERE id = $1', [parentId]);
 					if (post.user_id) {
 						await client.query('DELETE FROM reposts WHERE user_id = $1 AND post_id = $2', [Number(post.user_id), parentId]);
@@ -930,6 +846,7 @@ const methods = {
 			return result.rowCount > 0;
 		});
 		if (deleted && authorId != null) this._invalidateProfileStatsCache(authorId);
+		if (deleted && repostTarget != null) this._invalidateRepostEvidence(repostTarget);
 		return deleted;
 	},
 
@@ -1573,7 +1490,7 @@ const methods = {
 
 	async getRepostCount(postId) {
 		const { rows } = await this.pool.query(
-			'SELECT COUNT(*)::int as count FROM reposts WHERE post_id = $1',
+			'SELECT COUNT(*)::int as count FROM posts WHERE repost_to = $1 AND scheduled_at IS NULL',
 			[Number(postId)],
 		);
 		return Number(rows[0]?.count || 0);

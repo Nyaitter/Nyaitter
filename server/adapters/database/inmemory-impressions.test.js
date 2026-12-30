@@ -98,3 +98,64 @@ test('監査は 3 経路とも bitmap から数え直す', async () => {
 	assert.equal(healed.impression_reaction_count, 1);
 	assert.equal(healed.impression_detail_count, 1);
 });
+
+test('recommendation evidence uses canonical public wrappers, excluding duplicates, private, future and expressive quotes', async () => {
+	const {db, author, viewer, post} = await setupPost();
+	await db.recordImpressions(viewer.id,[post.id],'view');
+	await db.recordImpressions(viewer.id,[post.id],'view');
+	await db.recordImpressions(viewer.id,[post.id],'reaction');
+	await db.recordImpressions(viewer.id,[post.id],'detail');
+	post.impression_raw_count=40000;
+	const wrapper=await db.repostPost(viewer.id,post.id);
+	const now=Date.now();
+	const actors=[viewer];
+	for(let i=0;i<10;i++) actors.push(await db.createUser({name:'actor'+i}));
+	const put=(actor,source,offset,other={})=>db.createPost({userId:actor.id,repostTo:source,content:'',createdAt:new Date(now+offset),...other});
+	for(let i=1;i<actors.length;i++) await put(actors[i],post.id,-i*100);
+	const duplicate=await put(viewer,post.id,10);
+	await put(author,post.id,20);
+	const special=[];
+	for(let i=0;i<5;i++) special.push(await db.createUser({name:'special'+i}));
+	const text=await put(special[0],post.id,20,{content:'quote'});
+	const media=await put(special[1],post.id,20,{attachments:[{url:'image'}]});
+	const future=await put(special[2],post.id,20,{scheduledAt:new Date(now+999999).toISOString()});
+	await put(special[3],post.id,20,{visibility:'followers'});
+	db.users.get(special[4].id).shadow=true;
+	await put(special[4],post.id,20);
+	for(let i=0;i<40;i++) {
+		const target=await db.createPost({userId:author.id,content:'target'+i});
+		await put(viewer,target.id,-10000);
+		if(i===0) await put(actors[1],target.id,-31*86400000);
+	}
+	let evidence=(await db.getRecommendationValueEvidence([post,post])).get(post.id);
+	assert.deepEqual(evidence,{
+		reach:1,reactors:1,details:1,sourceId:null,sharerRecentCount:0,
+		reposts:actors.slice(0,8).map((actor,index)=>({actorId:actor.id,recentCount:index===0?32:1})),
+	});
+	const rows=await db.getRecommendationValueEvidence([wrapper,text,media,future]);
+	assert.equal(rows.get(wrapper.id).sourceId,post.id);
+	assert.equal(rows.get(wrapper.id).sharerRecentCount,32);
+	for(const q of [text,media,future]) assert.equal(rows.get(q.id).sourceId,null);
+	await db.deletePost(wrapper.id,viewer.id);
+	await db.deletePost(duplicate.id,viewer.id);
+	evidence=(await db.getRecommendationValueEvidence([post])).get(post.id);
+	assert.equal(evidence.reposts.some(r=>r.actorId===viewer.id),false);
+	await db.repostPost(viewer.id,post.id);
+	evidence=(await db.getRecommendationValueEvidence([post])).get(post.id);
+	assert.equal(evidence.reposts.filter(r=>r.actorId===viewer.id).length,1);
+});
+
+test('physical caps apply before scoring and protect the oldest hidden/quote-heavy cases', async () => {
+	const {db,author,viewer,post}=await setupPost();
+	const other=await db.createUser({name:'other'});
+	const now=Date.now();
+	const wrapper=await db.createPost({userId:viewer.id,repostTo:post.id,content:'',createdAt:new Date(now-2000)});
+	const article=await db.createPost({userId:other.id,repostTo:post.id,isArticle:true,content:'',createdAt:new Date(now-1000)});
+	for(let i=0;i<40;i++) await db.createPost({userId:other.id,repostTo:post.id,content:'quote',createdAt:new Date(now+i)});
+	for(let i=0;i<64;i++) await db.createPost({userId:viewer.id,content:'own',createdAt:new Date(now+i)});
+	const rows=await db.getRecommendationValueEvidence([post,wrapper,article]);
+	assert.deepEqual(rows.get(post.id).reposts,[]);
+	assert.equal(rows.get(wrapper.id).sourceId,post.id);
+	assert.equal(rows.get(wrapper.id).sharerRecentCount,0);
+	assert.equal(rows.get(article.id).sourceId,null);
+});

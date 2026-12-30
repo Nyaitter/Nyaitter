@@ -90,6 +90,7 @@ async function applyUserReactionsToPayload(db,payload,userId) {
 
   let likedSet = null;
   let starredSet = null;
+  const repostedById = new Map();
   if (ids.size > 0 && typeof db?.getViewerPostReactions === 'function') {
     try {
       const rows = await db.getViewerPostReactions([...ids], id);
@@ -100,6 +101,7 @@ async function applyUserReactionsToPayload(db,payload,userId) {
         if (!Number.isSafeInteger(postId)) continue;
         if (row?.liked_by_me) likedSet.add(postId);
         if (row?.starred_by_me) starredSet.add(postId);
+        if (row?.reposted_by_me !== undefined) repostedById.set(postId, Boolean(row.reposted_by_me));
       }
     } catch (_) {
       likedSet = null;
@@ -108,9 +110,10 @@ async function applyUserReactionsToPayload(db,payload,userId) {
   }
   if (!likedSet || !starredSet) {
     const snapshot = await getUserReactions(db,id);
-    if (!snapshot) return payload;
-    likedSet = snapshot.like;
-    starredSet = snapshot.star;
+    if (snapshot) {
+      likedSet = snapshot.like;
+      starredSet = snapshot.star;
+    }
   }
 
   const copied = new WeakMap();
@@ -118,7 +121,13 @@ async function applyUserReactionsToPayload(db,payload,userId) {
     if (!post || typeof post !== 'object') return post;
     if (copied.has(post)) return copied.get(post);
     const postId = Number(post.id);
-    const value = {...post,liked_by_me:likedSet.has(postId),starred_by_me:starredSet.has(postId)};
+    const value = { ...post,
+      ...(likedSet ? { liked_by_me: likedSet.has(postId) } : {}),
+      ...(starredSet ? { starred_by_me: starredSet.has(postId) } : {}),
+    };
+    // Cached payloads may have been built for another viewer. Never reuse their repost state.
+    if (repostedById.has(postId)) value.reposted_by_me = repostedById.get(postId);
+    else delete value.reposted_by_me;
     copied.set(post,value);
     for (const key of ['reply_to_post','reposted_post']) {
       if (post[key]) value[key] = decorate(post[key]);

@@ -3,7 +3,7 @@
 const { assertTimelineTab } = require('../../../../utils/timelineTabs');
 
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
-const { postRowColumns, normalizePostRow } = require('./postRows');
+const { postRowColumns, normalizePostRow, publishedRepostSql } = require('./postRows');
 
 const methods = {
 	// タイムライン候補の段階で除く著者（閲覧者がブロック／ミュートした相手）。
@@ -95,7 +95,8 @@ const methods = {
 			? `${postRowColumns('p')}, ${authorSelect}`
 			: `${postRowColumns('p')}, ${authorSelect},
 				(l_viewer.post_id IS NOT NULL) AS liked_by_me,
-				(s_viewer.post_id IS NOT NULL) AS starred_by_me`;
+				(s_viewer.post_id IS NOT NULL) AS starred_by_me,
+				${publishedRepostSql('p.id', validViewerId)} AS reposted_by_me`;
 		const viewerReactionJoins = validViewerId == null
 			? ''
 			: `LEFT JOIN likes l_viewer ON l_viewer.post_id = p.id AND l_viewer.user_id = ${validViewerId}

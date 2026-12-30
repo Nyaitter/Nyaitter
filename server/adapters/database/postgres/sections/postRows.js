@@ -139,10 +139,16 @@ function normalizePostRow(row) {
 		recommendationPenalty: Number(row.recommendation_penalty ?? row.recommendationPenalty ?? 0) || 0,
 		...(row.liked_by_me !== undefined ? { liked_by_me: Boolean(row.liked_by_me) } : {}),
 		...(row.starred_by_me !== undefined ? { starred_by_me: Boolean(row.starred_by_me) } : {}),
+		...(row.reposted_by_me !== undefined ? { reposted_by_me: Boolean(row.reposted_by_me) } : {}),
 		...(author ? { author } : {}),
 		createdAt,
 		created_at: createdAt,
 	};
 }
 
-module.exports = { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow };
+function publishedRepostSql(postId, viewerId) {
+	return `EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = ${postId}
+		AND own_repost.user_id = ${viewerId} AND own_repost.scheduled_at IS NULL)`;
+}
+
+module.exports = { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow, publishedRepostSql };

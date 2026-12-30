@@ -206,14 +206,13 @@ test('scoreRecommendedPosts: 見た投稿は割り引かれて下がる', () => 
   assert.equal(viewed[1].score, plain[1].score * 0.7);
 });
 
-test('optional quality scoring caps single-action floods and applies bounded author risk', () => {
+test('unverified repost totals cannot inflate a post and author risk stays optional', () => {
 	const { scoreRecommendedPosts, recommendationTrustScore } = require('./recommendation');
 	const now = Date.now();
 	const viral = { id: 2, userId: 2, createdAt: now, repostCount: 10000 };
 	const balanced = { id: 1, userId: 1, createdAt: now, likeCount: 3, starCount: 2, replyCount: 2 };
 	const ids = (posts, options) => scoreRecommendedPosts(posts, { now, ...options }).map(post => post.id);
-	assert.deepEqual(ids([viral, balanced], {}), [2, 1]);
-	assert.deepEqual(ids([viral, balanced], { qualitySignals: true }), [1, 2]);
+	assert.deepEqual(ids([viral, balanced], {}), [1, 2]);
 
 	const profile = { trust: { score: -12 }, risk: { score: 100 } };
 	assert.equal(recommendationTrustScore(profile), -12);
@@ -242,4 +241,78 @@ test('a recommendation refresh excludes present rows but decays viewport history
     {seen:[{id:2,age_seconds:-1}]}, {seen:Array(257).fill({id:2,age_seconds:0})}, {limit:101}]) {
     assert.equal(readRecommendationHead(bad), null);
   }
+});
+
+test('おすすめの価値は到達人数で平滑化し、実反応・選択的なリポストだけを加味する', () => {
+  const { recommendationValue, repostEndorsement, engagementRateLift } = require('./recommendationValue');
+  const p = {id:4,userId:8,likeCount:2};
+  const none = {reach:0,reactors:0,details:0,reposts:[]};
+  const rates = (reach,reactors,details=0) => ({...none,reach,reactors,details});
+  const value = e => recommendationValue(p,e,{viewerId:10,authorId:8});
+  assert.equal(engagementRateLift({...rates(0,100,100),raw:5000}),0);
+  assert.equal(value(none),value({...none,raw:1e9,impression_raw_count:1e9}));
+  assert.ok(value(rates(30,12,8)) > value(rates(300,12,8)));
+  assert.ok(engagementRateLift(rates(1,1,1)) < engagementRateLift(rates(80,30,25)));
+  assert.ok(value(rates(200,60)) > value(rates(200,0)));
+  assert.ok(value(rates(80,0,40)) > value(rates(80,0,0)));
+  assert.equal(engagementRateLift(rates(6,100,100)), engagementRateLift(rates(6,6,6)));
+  const endorsement = (actorId, recentCount) => ({actorId,recentCount});
+  const score = (rows, extra) => repostEndorsement({...none,reposts:rows}, {viewerId:10,authorId:8,...extra});
+  assert.ok(score([endorsement(9,1)]) > score([endorsement(9,32)]));
+  assert.equal(score([endorsement(9,1),endorsement(9,1)]),score([endorsement(9,1)]));
+  assert.equal(score([endorsement(8,1),endorsement(10,1),endorsement(13,1)],{blockedAuthors:new Set([13])}),0);
+  assert.ok(score([endorsement(9,1)],{directFollows:new Set([9])})>score([endorsement(9,1)]));
+  assert.equal(recommendationValue({...p,repostCount:1000000},none),recommendationValue(p,none));
+  assert.ok(score(Array.from({length:8},(_,i)=>endorsement(20+i,1))) <= 4);
+});
+
+test('強い関心一致を維持し、その中で届いた相手から反応のあった投稿が上がる', () => {
+  const now=Date.now();
+  const posts=[{id:1,userId:1,tags:['料理'],createdAt:now},{id:2,userId:2,tags:['料理'],createdAt:now},
+    {id:3,userId:3,tags:['音楽'],createdAt:now,likeCount:100,repostCount:1000}];
+  const sig=(reach,reactors)=>({reach,reactors,details:0,reposts:[]});
+  const valueEvidence = new Map([[1,sig(70,2)],[2,sig(70,34)],[3,sig(1000,900)]]);
+  const ids=topic=>scoreRecommendedPosts(posts,{viewerId:10,keywordProfile:new Map([[topic,12]]),valueEvidence,now}).map(p=>p.id);
+  assert.deepEqual(ids('料理'),[2,1,3]);
+  assert.equal(ids('音楽')[0],3);
+  const noInterest=scoreRecommendedPosts(posts,{viewerId:10,valueEvidence,now,blockedAuthors:new Set([3])});
+  assert.deepEqual(noInterest.map(p=>p.id),[2,1]);
+
+  const {rank}=require('../services/recommendations/RecommendationRanker');
+  const features=new Map(posts.map(post=>[post.id,{vector:new Map([[post.id===3?'music':'food',1]])}]));
+  const profile={genreAffinities:[{genre:'food',score:20,updated_at:new Date(now).toISOString()}]};
+  const observations=Array.from({length:8},()=>({vector:new Map([['food',1]]),weight:1}));
+  const ranked=rank([...posts],features,profile,{},now,observations,null,valueEvidence,10);
+  assert.equal(ranked[0].post.id,2);
+  assert.ok(ranked.findIndex(e=>e.post.id===2)<ranked.findIndex(e=>e.post.id===3));
+});
+
+test('頻繁な共有の補正は通常投稿・引用ではなく純リポストだけにかかる', () => {
+  const { shareFactor, recommendationIdentity } = require('./recommendationValue');
+  const now=Date.now();
+  const base={id:501,userId:4,createdAt:now,content:'',repostTo:80};
+  assert.equal(recommendationIdentity(base),80);
+  assert.equal(recommendationIdentity({...base,attachments:[{url:'photo'}]}),501);
+  assert.equal(recommendationIdentity({...base,content:'感想'}),501);
+  assert.equal(recommendationIdentity({...base,isArticle:true}),501);
+  assert.equal(shareFactor({sourceId:80,sharerRecentCount:1}),1);
+  assert.ok(shareFactor({sourceId:80,sharerRecentCount:32})<0.85);
+  assert.equal(shareFactor({sourceId:null,sharerRecentCount:32}),1);
+  const posts=[base,{...base,id:502,userId:5},{...base,id:503,content:'通常投稿',repostTo:null}];
+  const e=(sourceId,sharerRecentCount)=>({sourceId,sharerRecentCount,reach:0,reactors:0,details:0,reposts:[]});
+  const valueEvidence=new Map([[501,e(80,32)],[502,e(80,1)],[503,e(null,32)]]);
+  const ranked=scoreRecommendedPosts(posts,{now,valueEvidence});
+  const score=id=>ranked.find(r=>r.id===id).score;
+  assert.ok(score(501)<score(502));
+  assert.equal(score(503),score(502));
+});
+
+
+test('表示範囲に入った元投稿は別の純リポストでも一時減点し、独立した引用には及ばない', () => {
+  const {seenFactor}=require('./recommendationValue');
+  const head={seenFactors:new Map([[1,0.25],[2,0.6]])};
+  assert.equal(seenFactor(head,2,{sourceId:1}),0.25);
+  assert.equal(seenFactor(head,3,{sourceId:1}),0.25);
+  assert.equal(seenFactor(head,4,{sourceId:null}),1);
+  assert.equal(seenFactor(null,2,{sourceId:1}),1);
 });

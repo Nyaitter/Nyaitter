@@ -1,5 +1,6 @@
 'use strict';
 
+const { readValueEvidence } = require('../../utils/recommendationValue');
 const config = require('../../config');
 const { getAiService } = require('../ai/AiService');
 const RecommendationRuntime = require('./RecommendationRuntime');
@@ -244,9 +245,10 @@ class AiRecommendationService {
     const status = await this.runtime.status();
     if (status.blocked) return status.blocked;
     const authors = [...new Set(posts.map(authorId))];
-    const [profile, trust] = await Promise.all([
+    const [profile, trust, valueEvidence] = await Promise.all([
       viewerId == null ? {} : this.db.getUserRecommendationProfile(viewerId, { extendedCandidateIds: authors }),
       this.db.getReputationProfiles(authors),
+      readValueEvidence(this.db, posts),
     ]);
     const negative = new Set((profile.dislikedPostIds || []).slice(0, 40).map(Number));
     const historyIds = [...new Set([...(profile.reacted || []).slice(0, 60).map(Number), ...negative])]
@@ -258,7 +260,7 @@ class AiRecommendationService {
         const feature = this.cacheEntry(Number(post.id), revision(post), stored)?.feature;
         return feature ? [{ vector: feature.vector, weight: negative.has(Number(post.id)) ? -6 : 1 }] : [];
       })) : [];
-    const ranked = rank(posts, features, profile, trust, this.now(), observations, recommendationHead);
+    const ranked = rank(posts, features, profile, trust, this.now(), observations, recommendationHead, valueEvidence, viewerId);
     return {
       ...page, posts: ranked.map(entry => entry.post), ids: ranked.map(entry => Number(entry.post.id)),
       recommendationReasons: new Map(ranked.map(entry => [Number(entry.post.id), entry.reasons])),

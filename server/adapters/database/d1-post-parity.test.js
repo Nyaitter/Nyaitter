@@ -337,3 +337,61 @@ test('D1 analytics and sitemap use account metrics and public entries', async t 
   assert.deepEqual(sitemap.body.posts.map(({ id }) => id), [1]);
   assert.deepEqual(sitemap.body.users.map(({ id }) => id), [1]);
 });
+
+test('D1 repost counts use published post rows and legacy trigger does not double count', async t => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE likes (post_id INTEGER, user_id INTEGER, PRIMARY KEY(post_id,user_id));
+    CREATE TABLE stars (post_id INTEGER, user_id INTEGER, PRIMARY KEY(post_id,user_id));
+    CREATE TABLE reposts (user_id INTEGER, post_id INTEGER, created_at TEXT, PRIMARY KEY(user_id,post_id));
+    CREATE TABLE pinned_posts (user_id INTEGER, post_id INTEGER);
+    CREATE TABLE post_feedback (user_id INTEGER, post_id INTEGER);
+    CREATE TABLE post_age_estimates (post_id INTEGER, user_id INTEGER);
+    ALTER TABLE posts ADD COLUMN impression_view_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN impression_reaction_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN impression_detail_count INTEGER DEFAULT 0;
+    ALTER TABLE posts ADD COLUMN impression_raw_count INTEGER DEFAULT 0;
+  `);
+  sqlite.exec(fs.readFileSync(path.join(__dirname, '../../../workers/d1-proxy/migrations/0008_add_post_counters.sql'), 'utf8'));
+  async function create(body) {
+    const result = await call('POST','/posts',body);
+    assert.equal(result.status,200,JSON.stringify(result.body));
+    return result.body.id;
+  }
+  const parent = await create({userId:1,content:'root'});
+  const scheduledAt = '2099-01-01T00:00:00.000Z';
+  async function check(count, active) {
+    assert.equal(sqlite.prepare('SELECT repost_count FROM posts WHERE id=?').get(parent).repost_count,count);
+    const metrics = await call('POST','/posts/metrics/batch',{ids:[parent],currentUserId:2});
+    assert.equal(metrics.status,200,JSON.stringify(metrics.body));
+    assert.equal(metrics.body[0].repost_count,count);
+    assert.equal(metrics.body[0].reposted_by_me,active);
+    assert.equal((await call('GET',`/posts/${parent}/reposts/count`)).body.count,count);
+  }
+  const plain = await create({userId:2,repostTo:parent});
+  await check(1,true);
+  const quote = await create({userId:2,repostTo:parent,content:'quote'});
+  await check(2,true);
+  const future = await create({userId:2,repostTo:parent,content:'future',scheduledAt});
+  const cancelled = await create({userId:2,repostTo:parent,content:'cancelled',scheduledAt});
+  await check(2,true);
+  assert.equal((await call('POST',`/posts/${cancelled}/delete`,{userId:2})).body.success,true);
+  await check(2,true);
+  const legacy = await call('POST',`/posts/${parent}/repost`,{userId:3});
+  assert.equal(legacy.status,200,JSON.stringify(legacy.body));
+  await check(3,true);
+  const audited = await call('POST',`/posts/${parent}/audit-counters`,{});
+  assert.equal(audited.status,200);
+  await check(3,true);
+  assert.equal((await call('POST',`/posts/${plain}/delete`,{userId:2})).body.success,true);
+  await check(2,true);
+  assert.equal((await call('POST',`/posts/${quote}/delete`,{userId:2})).body.success,true);
+  await check(1,false);
+  assert.equal((await call('POST',`/posts/${future}/publish-scheduled`,{now:scheduledAt})).status,200);
+  await check(2,true);
+  assert.equal((await call('POST',`/posts/${future}/admin-delete`,{})).body.success,true);
+  await check(1,false);
+  assert.equal((await call('POST',`/posts/${legacy.body.id}/delete`,{userId:3})).body.success,true);
+  await check(0,false);
+});

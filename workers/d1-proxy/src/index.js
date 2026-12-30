@@ -847,6 +847,15 @@ async function migrationColumnsFor(db, table) {
 	return declared.filter((column) => available.has(column) && !derived.has(column));
 }
 
+async function deletePostRows(db, postId) {
+	return db.batch([
+		db.prepare('UPDATE posts SET repost_count = MAX(0, repost_count - 1) WHERE id = (SELECT repost_to FROM posts WHERE id = ? AND scheduled_at IS NULL)').bind(postId),
+		...['likes', 'stars', 'reposts', 'pinned_posts', 'post_feedback', 'post_age_estimates'].map(table =>
+			db.prepare(`DELETE FROM ${table} WHERE post_id = ?`).bind(postId)),
+		db.prepare('DELETE FROM posts WHERE id = ?').bind(postId),
+	]);
+}
+
 // 派生列（カウンタ・集約キャッシュ）を実データから再計算する。
 // 投入値を使わないのでトリガーと二重計上にならず、既存のずれも自己修復する。
 // 派生列（カウンタ・集約キャッシュ）を実データから再計算する。
@@ -862,7 +871,7 @@ async function derivedRepairStatements(db) {
 			`UPDATE posts SET
 				like_count = (SELECT COUNT(*) FROM likes WHERE likes.post_id = posts.id),
 				star_count = (SELECT COUNT(*) FROM stars WHERE stars.post_id = posts.id),
-				repost_count = (SELECT COUNT(*) FROM reposts WHERE reposts.post_id = posts.id),
+				repost_count = (SELECT COUNT(*) FROM posts references_post WHERE references_post.repost_to = posts.id${postColumns.has('scheduled_at') ? ' AND references_post.scheduled_at IS NULL' : ''}),
 				reply_count = (SELECT COUNT(*) FROM posts replies WHERE replies.reply_to = posts.id)`,
 		));
 	}
@@ -5143,19 +5152,23 @@ export default {
 				const hasExplicitId = postData.id != null && Number.isSafeInteger(Number(postData.id)) && Number(postData.id) > 0;
 
 				let createdId;
+				let insertPost;
 				if (hasExplicitId) {
 					createdId = Number(postData.id);
-					await db.prepare(
+					insertPost = db.prepare(
 						`INSERT INTO posts (id, user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin, post_options)
 						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions).run();
+					).bind(createdId, userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions);
 				} else {
-					const res = await db.prepare(
+					insertPost = db.prepare(
 						`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, announcement, reply_to, repost_to, tags, tags_generated_at, group_id, group_announcement, reply_control, created_at, scheduled_at, language, genres, extraction_version, scheduled_origin, post_options)
 						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions).run();
-					createdId = res.meta.last_row_id;
+					).bind(userId, content, attachments, mask, maskReason, lock, announcement, replyTo, repostTo, tags, tagsGeneratedAt, groupId, groupAnnouncement, replyControl, now, scheduledAt, language, genres, extractionVersion, scheduledOriginJson, postOptions);
 				}
+				const insertResult = repostTo && !scheduledAt
+					? (await db.batch([insertPost, db.prepare('UPDATE posts SET repost_count = repost_count + 1 WHERE id = ?').bind(repostTo)]))[0]
+					: await insertPost.run();
+				if (!hasExplicitId) createdId = insertResult.meta.last_row_id;
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(createdId).first();
 				if (!scheduledAt) await adjustUserKeywordAffinitiesForTags(db, userId, normalizedTags, 1);
@@ -5257,10 +5270,11 @@ export default {
 				const requestedValues = ids.map(() => '(?)').join(', ');
 				const viewerColumns = currentUserId
 					? `EXISTS (SELECT 1 FROM likes viewer_likes WHERE viewer_likes.post_id = requested.id AND viewer_likes.user_id = ?) AS liked_by_me,
-						EXISTS (SELECT 1 FROM stars viewer_stars WHERE viewer_stars.post_id = requested.id AND viewer_stars.user_id = ?) AS starred_by_me`
-					: '0 AS liked_by_me, 0 AS starred_by_me';
+						EXISTS (SELECT 1 FROM stars viewer_stars WHERE viewer_stars.post_id = requested.id AND viewer_stars.user_id = ?) AS starred_by_me,
+						EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = requested.id AND own_repost.user_id = ? AND own_repost.scheduled_at IS NULL) AS reposted_by_me`
+					: '0 AS liked_by_me, 0 AS starred_by_me, 0 AS reposted_by_me';
 				const bindings = currentUserId
-					? [...ids, currentUserId, currentUserId]
+					? [...ids, currentUserId, currentUserId, currentUserId]
 					: ids;
 				const { results } = await db.prepare(
 					`WITH requested(id) AS (VALUES ${requestedValues}),
@@ -5273,9 +5287,10 @@ export default {
 							FROM stars JOIN requested ON requested.id = stars.post_id
 							GROUP BY stars.post_id
 						), repost_counts AS (
-							SELECT reposts.post_id, COUNT(*) AS count
-							FROM reposts JOIN requested ON requested.id = reposts.post_id
-							GROUP BY reposts.post_id
+							SELECT references_post.repost_to AS post_id, COUNT(*) AS count
+							FROM posts references_post JOIN requested ON requested.id = references_post.repost_to
+							WHERE references_post.scheduled_at IS NULL
+							GROUP BY references_post.repost_to
 						), reply_counts AS (
 							SELECT posts.reply_to AS post_id, COUNT(*) AS count
 							FROM posts JOIN requested ON requested.id = posts.reply_to
@@ -5323,6 +5338,7 @@ export default {
 					impression_raw_count: Number(row.impression_raw_count) || 0,
 					liked_by_me: Boolean(row.liked_by_me),
 					starred_by_me: Boolean(row.starred_by_me),
+					reposted_by_me: Boolean(row.reposted_by_me),
 				}]));
 				const metrics = ids.map((id) => metricsById.get(id) || {
 					post_id: id,
@@ -5336,6 +5352,7 @@ export default {
 					impression_raw_count: 0,
 					liked_by_me: false,
 					starred_by_me: false,
+					reposted_by_me: false,
 				});
 				return json(metrics);
 			}
@@ -5452,9 +5469,10 @@ export default {
 					`WITH requested(post_id) AS (VALUES ${requestedValues})
 					 SELECT requested.post_id,
 						EXISTS (SELECT 1 FROM likes WHERE post_id = requested.post_id AND user_id = ?) AS liked_by_me,
-						EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = ?) AS starred_by_me
+						EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = ?) AS starred_by_me,
+						EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = requested.post_id AND own_repost.user_id = ? AND own_repost.scheduled_at IS NULL) AS reposted_by_me
 					 FROM requested`,
-				).bind(...ids, currentUserId, currentUserId).all();
+				).bind(...ids, currentUserId, currentUserId, currentUserId).all();
 				return json(results || []);
 			}
 
@@ -5521,25 +5539,13 @@ export default {
 				if (!post || Number(post.user_id) !== userId) {
 					return json({ success: false });
 				}
-				await db.prepare('DELETE FROM likes WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM stars WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM reposts WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM pinned_posts WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM post_feedback WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM post_age_estimates WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM posts WHERE id = ?').bind(postId).run();
+				await deletePostRows(db, postId);
 				return json({ success: true });
 			}
 
 			if (method === 'POST' && pathname.match(/^\/posts\/(\d+)\/admin-delete$/)) {
 				const postId = Number(pathname.split('/')[2]);
-				await db.prepare('DELETE FROM likes WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM stars WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM reposts WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM pinned_posts WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM post_feedback WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM post_age_estimates WHERE post_id = ?').bind(postId).run();
-				await db.prepare('DELETE FROM posts WHERE id = ?').bind(postId).run();
+				await deletePostRows(db, postId);
 				return json({ success: true });
 			}
 
@@ -5637,7 +5643,7 @@ export default {
 					`UPDATE posts
 					 SET like_count = (SELECT COUNT(*) FROM likes WHERE post_id = ?),
 					     star_count = (SELECT COUNT(*) FROM stars WHERE post_id = ?),
-					     repost_count = (SELECT COUNT(*) FROM reposts WHERE post_id = ?),
+					     repost_count = (SELECT COUNT(*) FROM posts WHERE repost_to = ? AND scheduled_at IS NULL),
 					     reply_count = (SELECT COUNT(*) FROM posts WHERE reply_to = ?)
 					 WHERE id = ?`
 				).bind(postId, postId, postId, postId, postId).run();
@@ -5744,6 +5750,77 @@ export default {
 					next_cursor: nextCursor,
 				});
 			}
+
+				if (method === 'POST' && pathname === '/posts/recommended/value') {
+					const ids = (await request.json())?.ids;
+					if (!Array.isArray(ids) || ids.length > 1200
+						|| !ids.every(id => Number.isSafeInteger(id) && id > 0)) return badRequest('Invalid post IDs');
+					if (ids.length === 0) return json([]);
+					const plain = alias => `${alias}.repost_to IS NOT NULL AND ${alias}.scheduled_at IS NULL
+						AND trim(COALESCE(${alias}.content, '')) = ''
+						AND (${alias}.attachments IS NULL OR CASE WHEN json_valid(${alias}.attachments)
+							THEN json_type(${alias}.attachments) = 'null' OR (json_type(${alias}.attachments) = 'array' AND json_array_length(${alias}.attachments) = 0) ELSE 0 END)
+						AND COALESCE(CASE WHEN json_valid(${alias}.post_options) THEN json_extract(${alias}.post_options,'$.isArticle') END,0) NOT IN (1,'true')`;
+					const publicPost = alias => `${alias}.group_id IS NULL AND COALESCE(${alias}.lock,0) = 0
+						AND ${alias}.scheduled_at IS NULL
+						AND (CASE WHEN json_valid(${alias}.post_options) THEN
+							COALESCE(json_extract(${alias}.post_options,'$.visibility'),'public') = 'public'
+							AND (json_type(${alias}.post_options,'$.visibilityTargets') IS NULL OR
+								(json_type(${alias}.post_options,'$.visibilityTargets')='array' AND json_array_length(${alias}.post_options,'$.visibilityTargets')=0)) ELSE 0 END)`;
+					const publicActor = alias => `${alias}.id > 0 AND COALESCE(${alias}.shadow,0)=0
+						AND COALESCE(${alias}.freeze,'')='' AND COALESCE(${alias}.account_operation,'')=''
+						AND COALESCE(CASE WHEN json_valid(${alias}.settings) THEN json_extract(${alias}.settings,'$.lock') END,0) IN (0,'false')`;
+					const recentReposts = actor => `(SELECT MIN(32,COUNT(DISTINCT r.repost_to)) FROM (
+						SELECT p.* FROM posts p WHERE p.user_id=${actor}
+							AND julianday(p.created_at) >= julianday('now','-30 days')
+						ORDER BY julianday(p.created_at) DESC,p.id DESC LIMIT 64
+					) r JOIN users ru ON ru.id=r.user_id JOIN posts src ON src.id=r.repost_to JOIN users su ON su.id=src.user_id
+						WHERE ${plain('r')} AND ${publicPost('r')} AND ${publicActor('ru')}
+							AND ${publicPost('src')} AND ${publicActor('su')}
+							AND r.user_id != src.user_id AND r.id != src.id)`;
+					const {results} = await db.prepare(`
+						WITH candidates AS MATERIALIZED (
+							SELECT p.id,p.user_id,p.impression_view_count,p.impression_reaction_count,p.impression_detail_count,
+								CASE WHEN ${plain('p')} AND p.id != p.repost_to THEN p.repost_to END AS source_id
+							FROM json_each(?) requests JOIN posts p ON p.id = requests.value
+						)
+						, samples AS MATERIALIZED (
+							SELECT p.*, (SELECT json_group_array(actor_id) FROM (
+								SELECT actor_id FROM (
+									SELECT *, row_number() OVER(PARTITION BY actor_id ORDER BY at DESC,id DESC) AS rn FROM (
+									SELECT r.user_id AS actor_id,julianday(r.created_at) AS at,r.id FROM (
+										SELECT r.* FROM posts r WHERE r.repost_to=p.id
+										ORDER BY julianday(r.created_at) DESC,r.id DESC LIMIT 32
+									) r JOIN users ru ON ru.id=r.user_id
+										JOIN posts src ON src.id=r.repost_to JOIN users su ON su.id=src.user_id
+									WHERE r.user_id != p.user_id AND r.user_id != src.user_id AND r.id != src.id
+										AND ${plain('r')} AND ${publicPost('r')} AND ${publicActor('ru')}
+										AND ${publicPost('src')} AND ${publicActor('su')}
+								)
+								) WHERE rn=1 ORDER BY at DESC,id DESC LIMIT 8
+							)) AS actor_ids FROM candidates p
+						), actors AS (
+							SELECT actor.value AS id FROM samples p JOIN json_each(p.actor_ids) actor
+							UNION SELECT user_id FROM samples WHERE source_id IS NOT NULL
+						), frequency AS MATERIALIZED (
+							SELECT a.id,${recentReposts('a.id')} AS recent_count FROM actors a
+						)
+						SELECT p.id, p.impression_view_count AS reach, p.impression_reaction_count AS reactors,
+							p.impression_detail_count AS details,p.source_id,
+							CASE WHEN p.source_id IS NULL THEN 0 ELSE COALESCE(sharer.recent_count,0) END AS sharer_recent_count,
+							(SELECT json_group_array(json_object('actorId',actor_id,'recentCount',recent_count)) FROM (
+								SELECT actor.value AS actor_id,f.recent_count FROM json_each(p.actor_ids) actor
+								JOIN frequency f ON f.id=actor.value ORDER BY actor.key
+							)) AS reposts
+						FROM samples p LEFT JOIN frequency sharer ON sharer.id=p.user_id
+					`).bind(JSON.stringify([...new Set(ids)])).all();
+					return json((results || []).map(row => ({
+						id: Number(row.id), reach: Number(row.reach) || 0,
+						reactors: Number(row.reactors) || 0, details: Number(row.details) || 0,
+						reposts: JSON.parse(row.reposts), sourceId: row.source_id == null ? null : Number(row.source_id),
+						sharerRecentCount: Number(row.sharer_recent_count) || 0,
+					})));
+				}
 
 				if ((method === 'GET' || method === 'POST') && pathname === '/posts/recommended/candidates') {
 					// 採点は Node.js サーバー側で行うため、ここでは候補行だけを軽量に返す。
@@ -6857,7 +6934,7 @@ export default {
 				if (existing) return badRequest('Already reposted');
 
 				const now = new Date().toISOString();
-				await db.prepare('INSERT INTO reposts (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
+				const legacyInsert = db.prepare('INSERT INTO reposts (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now);
 
 				// 純粋なリポスト行は content を空文字・attachments を NULL のまま保つ。
 				// 元投稿の本文/添付を複製するとクライアントに引用ポストとして扱われるため。
@@ -6867,10 +6944,11 @@ export default {
 					...(options.visibility && options.visibility !== 'public' ? [postId] : []),
 					...(options.visibilityTargets ?? []),
 				])];
-				const res = await db.prepare(
+				const insertPost = db.prepare(
 					`INSERT INTO posts (user_id, content, attachments, mask, mask_reason, lock, repost_to, created_at, group_id, post_options)
 					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null, JSON.stringify({ visibilityTargets })).run();
+				).bind(userId, '', null, original.mask, original.mask_reason ?? null, lock, postId, now, original.group_id ?? null, JSON.stringify({ visibilityTargets }));
+				const [, res] = await db.batch([legacyInsert, insertPost]);
 
 				const created = await db.prepare('SELECT * FROM posts WHERE id = ?').bind(res.meta.last_row_id).first();
 				return json(normalizePostRow(created));
@@ -6915,7 +6993,7 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/posts\/(\d+)\/reposts\/count$/)) {
 				const postId = Number(pathname.split('/')[2]);
-				const row = await db.prepare('SELECT COUNT(*) as count FROM reposts WHERE post_id = ?').bind(postId).first();
+				const row = await db.prepare('SELECT COUNT(*) as count FROM posts WHERE repost_to = ? AND scheduled_at IS NULL').bind(postId).first();
 				return json({ count: Number(row?.count || 0) });
 			}
 

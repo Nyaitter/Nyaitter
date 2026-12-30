@@ -139,9 +139,47 @@ async function fetchExistingUserIds(db, ids) {
   return found;
 }
 
+// 結果は操作した本人の接続だけに返し、公開カウンタに含めない。
+function publishRepostState(context, userId, event) {
+  try {
+    context.realtime?.sendToUser?.(userId, { type: 'post_repost_state', ...event });
+  } catch (error) {
+    console.warn('[post-actions] repost state delivery failed:', error.message);
+  }
+}
+
+function withRepostActionResult(context, run, requestedTargetId = null) {
+  return async actionId => {
+    context.repostActionId = actionId;
+    context.repostActionTargetId = normalizeTargetPostId(requestedTargetId);
+    const actorId = Number(context.authRequest?.user?.id);
+    try {
+      const result = await run();
+      if (actionId && !context.repostActionResultSent) {
+        publishRepostState(context, actorId, {
+          action_id: actionId, success: true,
+          ...(context.repostActionTargetId ? { post_id: context.repostActionTargetId } : {}),
+        });
+      }
+      return result;
+    } catch (error) {
+      if (actionId && !context.repostActionResultSent) {
+        publishRepostState(context, actorId, {
+          action_id: actionId, success: false,
+          ...(context.repostActionTargetId ? { post_id: context.repostActionTargetId } : {}),
+        });
+      }
+      throw error;
+    }
+  };
+}
+
 async function syncParentPostMetrics(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
+  const ownerId = Number(post?.userId ?? post?.user_id);
+  const isActor = ownerId === Number(context.authRequest?.user?.id);
+  if (repostTo && isActor) context.repostActionTargetId = repostTo;
   const targets = [];
   if (replyTo) targets.push({ targetId: replyTo, key: 'reply_count', camelKey: 'replyCount' });
   if (repostTo) targets.push({ targetId: repostTo, key: 'repost_count', camelKey: 'repostCount' });
@@ -150,8 +188,19 @@ async function syncParentPostMetrics(context, post) {
   // 返信数とリポスト数は投稿本体の表示と同じカウンタに揃える。
   try {
     if (typeof context.db.getPostMetricsBatch === 'function') {
-      const metrics = await context.db.getPostMetricsBatch([...new Set(targets.map((t) => t.targetId))]);
+      const viewerId = repostTo && Number.isSafeInteger(ownerId) && ownerId > 0 && context.realtime?.sendToUser
+        ? ownerId : null;
+      const metrics = await context.db.getPostMetricsBatch([...new Set(targets.map((t) => t.targetId))], viewerId);
       const byId = new Map((metrics || []).map((metric) => [Number(metric?.post_id ?? metric?.postId), metric]));
+      const repostState = byId.get(repostTo)?.reposted_by_me;
+      if (viewerId != null && typeof repostState === 'boolean') {
+        const actionId = isActor ? context.repostActionId : null;
+        publishRepostState(context, viewerId, {
+          post_id: repostTo, reposted_by_me: repostState,
+          ...(actionId ? { action_id: actionId, success: true } : {}),
+        });
+        if (actionId) context.repostActionResultSent = true;
+      }
       for (const { targetId, key, camelKey } of targets) {
         const metric = byId.get(targetId);
         if (!metric || metric[key] == null) continue;
@@ -776,6 +825,9 @@ async function runDeletePostAction(context, { postId, userId, admin = false }) {
   const postToDelete = await context.db.getPostById(postId);
   if (!postToDelete) throw new Error('Post not found');
   const effectiveOwnerId = Number(postToDelete.userId);
+  if (effectiveOwnerId === Number(userId)) {
+    context.repostActionTargetId = normalizeTargetPostId(postToDelete.repostTo ?? postToDelete.repost_to);
+  }
   if (!admin && effectiveOwnerId !== Number(userId)) {
     // 未公開の予約投稿は、委譲した本人も取り消せる。アプリ等と併用した
     // post_as_user の委譲元は postAsUser の中に入っている。
@@ -1092,6 +1144,8 @@ async function processEditPostAction(context, payload) {
 module.exports = {
   publishNewTimelinePost,
   publishNewPostReply,
+  syncParentPostMetrics,
+  withRepostActionResult,
   notifyPostAction,
   processCreatePostAction,
   processDeletePostAction,

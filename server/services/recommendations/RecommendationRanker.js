@@ -1,5 +1,6 @@
 'use strict';
 
+const { recommendationValue, shareFactor, seenFactor } = require('../../utils/recommendationValue');
 const { localSignals, unitVector, topics, genres } = require('./PostAnalysis');
 
 function similarity(a, b) {
@@ -8,7 +9,7 @@ function similarity(a, b) {
   return sum;
 }
 
-function rank(posts, features, profile, trust, now, observations = [], recommendationHead = null) {
+function rank(posts, features, profile, trust, now, observations = [], recommendationHead = null, valueEvidence = null, viewerId = null) {
   const weights = new Map();
   const add = (key, weight) => weights.set(key, (weights.get(key) || 0) + weight);
   const decay = (at, hours) => 2 ** (-Math.max(0, now - (Date.parse(at) || now)) / (hours * 3600000));
@@ -38,8 +39,8 @@ function rank(posts, features, profile, trust, now, observations = [], recommend
     const affinity = similarity(vector, interest) * strength;
     const fresh = decay(post.createdAt ?? post.created_at, 18);
     const graph = following.has(author) ? 1 : network.has(author) ? 0.4 : 0;
-    const popularity = Math.min(1, Math.log1p((post.like_count || 0) + 2 * (post.star_count || 0) +
-      (post.repost_count || 0) + (post.reply_count || 0)) / Math.log(100));
+    const popularity = recommendationValue(post, valueEvidence?.get(id),
+      { viewerId, authorId: author, blockedAuthors: excluded, directFollows: following });
     const matchingTopic = [...vector].filter(([key]) => topics.has(key) && interest.get(key) > 0)
       .sort((a, b) => b[1] * interest.get(b[0]) - a[1] * interest.get(a[0]))[0]?.[0];
     const signals = [
@@ -57,7 +58,8 @@ function rank(posts, features, profile, trust, now, observations = [], recommend
       0.12 / (1 + index / 8) + 0.10 * (feature?.quality ?? 0.5) - demotion - Math.max(0, -affinity) * 0.2 -
       (feature?.sensitive ? 0.04 : 0) - (reacted.has(id) ? 0.06 : 0) -
       Math.min(0.12, 0.04 * (profile.dislikedAuthorCounts?.get(author) || 0));
-    const viewFactor = recommendationHead?.seenFactors.get(id) ?? 1;
+    const evidence = valueEvidence?.get(id);
+    const viewFactor = seenFactor(recommendationHead, id, evidence) * shareFactor(evidence);
     const score = baseScore - Math.abs(baseScore) * (1 - viewFactor);
     const reasons = signals.filter(signal => signal.score > 0).sort((a, b) => b.score - a.score).slice(0, 2)
       .map(({ code, topic_id }) => topic_id ? { code, topic_id } : { code });

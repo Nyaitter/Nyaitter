@@ -140,3 +140,31 @@ test('人気順の返信一覧は posts の関与カウンタで並ぶ', async (
 	assert.equal(listed.status, 200);
 	assert.deepEqual(listed.body.ids, [highId, lowId]);
 });
+
+test('D1 batch viewer repost state follows published post rows, not legacy reactions', async () => {
+	const { sqlite, call } = await setup();
+	sqlite.exec(`INSERT INTO posts(id,user_id,content,repost_to,scheduled_at) VALUES
+		(1,1,'root',NULL,NULL),(2,2,'',1,NULL),(3,2,'quote',1,NULL),
+		(4,2,'scheduled',1,'2099-01-01'),(5,3,'other',1,NULL),
+		(6,1,'other original',NULL,NULL);
+		INSERT INTO reposts(post_id,user_id) VALUES(6,2);`);
+	async function check(viewer, expected) {
+		for (const endpoint of ['/posts/metrics/batch', '/posts/reactions/batch']) {
+			const result = await call('POST', endpoint, { ids: [1,6], currentUserId: viewer });
+			assert.equal(result.status, 200, JSON.stringify(result.body));
+			assert.deepEqual(result.body.map(row => Boolean(row.reposted_by_me)), [expected,false]);
+		}
+	}
+	await check(2,true);
+	await check(3,true);
+	await check(1,false);
+	sqlite.exec('DELETE FROM posts WHERE id=2');
+	await check(2,true);
+	sqlite.exec('DELETE FROM posts WHERE id=3');
+	await check(2,false);
+	sqlite.exec('UPDATE posts SET scheduled_at=NULL WHERE id=4');
+	await check(2,true);
+	sqlite.exec('DELETE FROM posts WHERE id=4');
+	await check(2,false);
+	await check(3,true);
+});

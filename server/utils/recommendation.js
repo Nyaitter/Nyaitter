@@ -1,3 +1,5 @@
+const { recommendationValue, shareFactor, seenFactor } = require('./recommendationValue');
+
 /**
  * Shared in-memory post recommendation scoring utility.
  * Keeps databases focused purely on data delivery while Node.js performs scoring.
@@ -267,12 +269,12 @@ function scoreRecommendedPosts(candidatePosts, {
 	viewerAgeEstimate = null,
 	authorAgeEstimates = null,
 	authorTrustScores = null,
-	qualitySignals = false,
 	now = Date.now(),
 	limit = 30,
 	affinityHalfLifeHours = null,
 	genreHalfLifeHours = null,
 	likeWeights = null,
+	valueEvidence = null,
 	engagementScale = null,
 	viewedPostIds = null,
 	recommendationHead = null,
@@ -365,24 +367,11 @@ function scoreRecommendedPosts(candidatePosts, {
 		const ageHours = Math.max(0, (now - createdAtMs) / (1000 * 3600));
 		const recencyScore = RECENCY_MAX * Math.pow(2, -ageHours / RECENCY_HALF_LIFE_HOURS);
 
-		const lCount = Math.max(0, Number(post.likeCount ?? post.like_count) || 0);
-		const sCount = Math.max(0, Number(post.starCount ?? post.star_count) || 0);
-		const rCount = Math.max(0, Number(post.repostCount ?? post.repost_count) || 0);
-		const replyCount = Math.max(0, Number(post.replyCount ?? post.reply_count) || 0);
-		// いいねは、付けた人の選択性で重み付けした合計が渡された場合はそちらを使う。
-		// 重みは「多く配る人の1件は情報量が小さい」という評価価値の換算で、
-		// 表示件数そのものには影響しない。
-		const weightedLikes = likeWeightById.get(postId);
-		const likeComponent = weightedLikes != null && Number.isFinite(weightedLikes)
-			? Math.max(0, weightedLikes)
-			: lCount;
-		const engagementRaw = qualitySignals
-			? Math.min(likeComponent, 2 * effectiveEngagementScale)
-				+ 1.5 * Math.min(sCount, effectiveEngagementScale)
-				+ Math.min(rCount, effectiveEngagementScale / 2)
-				+ Math.min(replyCount, effectiveEngagementScale / 2)
-			: likeComponent + 1.5 * sCount + 3 * rCount + 1.5 * replyCount;
-		const engagementScore = ENGAGEMENT_MAX * (1 - Math.exp(-engagementRaw / effectiveEngagementScale));
+		const evidence = valueEvidence?.get(postId);
+		if (evidence?.sourceId && recommendationHead?.presentIds.has(evidence.sourceId)) continue;
+		const engagementScore = ENGAGEMENT_MAX * recommendationValue(post, evidence,
+			{ viewerId: validViewerId, authorId, blockedAuthors, directFollows },
+			{ likeWeight: likeWeightById.get(postId), scale: effectiveEngagementScale });
 
 		let followScore = 0;
 		let affinityScore = 0;
@@ -455,10 +444,10 @@ function scoreRecommendedPosts(candidatePosts, {
 		let totalScoreRaw = Math.max(0, recencyScore + engagementScore + followScore + affinityScore + genreBonus + ageProximity - penalty);
 		// 表示範囲に入った投稿と、API が返しただけの投稿を区別する。
 		const viewFactor = recommendationHead
-			? recommendationHead.seenFactors.get(postId) ?? 1
+			? seenFactor(recommendationHead, postId, evidence)
 			: validViewerId != null && viewedPostIds?.has(postId) ? VIEWED_SCORE_FACTOR : 1;
 		const reactionFactor = validViewerId != null && reactedPostIds?.has(postId) ? REACTED_SCORE_FACTOR : 1;
-		totalScoreRaw *= Math.min(viewFactor, reactionFactor);
+		totalScoreRaw *= Math.min(viewFactor, reactionFactor) * shareFactor(evidence);
 		if (validViewerId != null && dislikedPostIds?.has(postId)) totalScoreRaw *= DISLIKED_POST_SCORE_FACTOR;
 		const recommendationPenalty = Math.max(0, Math.min(1, Number(post?.recommendation_penalty ?? post?.recommendationPenalty) || 0));
 		const authorTrust = authorTrustById.get(authorId);

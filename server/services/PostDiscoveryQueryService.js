@@ -8,6 +8,7 @@ const {
 	encodePostCursor,
 	decodePostCursor,
 } = require('../utils/postCursor');
+const { recommendationIdentity } = require('../utils/recommendationValue');
 const { encodeOpaqueCursor, decodeOpaqueCursor } = require('../utils/signedCursor');
 
 const RESUME_CURSOR_PREFIX = 'pres1.';
@@ -42,6 +43,8 @@ async function getDiscoverablePostPage({
 	fetchCandidatePage,
 	keyset = false,
 	maxChunks = MAX_CHUNK_ATTEMPTS,
+	groupRecommendations = false,
+	existingRecommendationIds = null,
 }) {
 	if (typeof fetchCandidatePage !== 'function') {
 		throw new Error('fetchCandidatePage is required');
@@ -81,6 +84,7 @@ async function getDiscoverablePostPage({
 	let candidateCursor = decodedCursor;
 	let visibleOffset = 0;
 	const collectedPosts = [];
+	const accepted = groupRecommendations ? new Set(existingRecommendationIds) : null;
 	const postTiers = {};
 	// 可視性判定で取得済みの元投稿は、直列化での再取得を省くため返す。
 	const prefetchedPosts = new Map();
@@ -194,6 +198,11 @@ async function getDiscoverablePostPage({
 
 		const collectedBeforeChunk = collectedPosts.length;
 		for (const post of discoverablePosts) {
+			if (accepted) {
+				const source = recommendationIdentity(post);
+				if (accepted.has(source)) continue;
+				accepted.add(source);
+			}
 			if (visibleOffset < normalizedOffset) {
 				visibleOffset += 1;
 				continue;

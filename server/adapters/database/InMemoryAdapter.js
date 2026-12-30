@@ -1,3 +1,4 @@
+const { readValueEvidence } = require('../../utils/recommendationValue');
 const { normalizeGroupMemberPageOptions, matchesGroupMember, compareGroupMemberships, membershipPage } = require('../../utils/groupMemberPage');
 const { SYSTEM_USERS, isUserId, isOrdinaryUserId, assertOrdinaryUserId, shouldImportUserRow } = require('../../utils/userIds');
 const { assertTimelineTab } = require('../../utils/timelineTabs');
@@ -359,6 +360,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.groupAnnouncementPostIdsByGroup = new Map(); // groupId -> newest -> oldest post IDs
 		this.repostsByPost = new Map(); // postId -> Set(userId)
 		this.repostsByUser = new Map(); // userId -> Set(postId)
+		this.repostPostsBySource = new Map();
+		this.recommendationPostsByAuthor = new Map();
 		this.userPostCount = new Map(); // userId -> count
 		this.replyIdsByParent = new Map(); // parent post ID -> newest -> oldest reply IDs
 		this.replyCountByParent = new Map(); // post ID -> direct/indirect descendant reply count
@@ -783,8 +786,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 				likeCount: Math.max(0, Number(row.like_count ?? row.likeCount) || 0),
 				star_count: Math.max(0, Number(row.star_count ?? row.starCount) || 0),
 				starCount: Math.max(0, Number(row.star_count ?? row.starCount) || 0),
-				repost_count: Math.max(0, Number(row.repost_count ?? row.repostCount) || 0),
-				repostCount: Math.max(0, Number(row.repost_count ?? row.repostCount) || 0),
+				repost_count: 0,
+				repostCount: 0,
+				scheduledAt: row.scheduled_at ?? row.scheduledAt ?? null,
 				reply_count: 0,
 				replyCount: 0,
 				createdAt: row.created_at,
@@ -895,13 +899,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 				if (!this.postFeedbackByUser.has(userId)) this.postFeedbackByUser.set(userId, new Map());
 				this.postFeedbackByUser.get(userId).set(postId, String(row.kind || 'not_interested'));
 			}
-			for (const [table, target, countMap] of [
-				['reposts', this.reposts, this.repostCountByPost],
-			['pinned_posts', this.pinnedPosts, null],
+			for (const [table, target] of [
+				['reposts', this.reposts],
+			['pinned_posts', this.pinnedPosts],
 		]) {
 			for (const row of data.tables[table]) {
 				target.set(`${row.user_id}:${row.post_id}`, row.created_at);
-				if (countMap) countMap.set(row.post_id, (countMap.get(row.post_id) || 0) + 1);
 				if (table === 'reposts') this._updateRepostIndexes(row.user_id, row.post_id, true);
 			}
 		}
@@ -1078,12 +1081,42 @@ class InMemoryAdapter extends DatabaseAdapter {
 		};
 	}
 
+		_updateRepostPostIndexes(post, active) {
+			const source = Number(post.repostTo ?? post.repost_to);
+			const id = Number(post.id);
+			const author = Number(post.userId ?? post.user_id);
+			const at = new Date(post.createdAt ?? post.created_at).getTime() || 0;
+			const indexes = [[this.recommendationPostsByAuthor,author]];
+			if (Number.isSafeInteger(source) && source > 0) indexes.push([this.repostPostsBySource,source]);
+			for (const [index,key] of indexes) {
+				if (!active) {
+					const ids = index.get(key);
+					const i = ids?.indexOf(id) ?? -1;
+					if (i >= 0) ids.splice(i,1);
+					if (ids?.length === 0) index.delete(key);
+					continue;
+				}
+				if (!index.has(key)) index.set(key,[]);
+				const ids = index.get(key);
+				let low=0, high=ids.length;
+				while (low < high) {
+					const mid=(low+high)>>1;
+					const other=this.posts.get(ids[mid]);
+					const otherAt=new Date(other?.createdAt ?? other?.created_at).getTime() || 0;
+					if (otherAt > at || (otherAt === at && ids[mid] > id)) low=mid+1;
+					else high=mid;
+				}
+				if (ids[low] !== id) ids.splice(low,0,id);
+			}
+		}
+
 		_addPostIndexes(post) {
 		this.orderedSearchIds = null;
 			if (!post || !Number.isInteger(Number(post.id))) return;
 		const postId = Number(post.id);
 		const userId = Number(post.userId);
 		this.postIdsNewest.unshift(postId);
+		this._updateRepostPostIndexes(post, true);
 		if (!this.postIdsByUser.has(userId)) this.postIdsByUser.set(userId, []);
 		this.postIdsByUser.get(userId).unshift(postId);
 		if (!post.repostTo && !post.repost_to && !(post.scheduledAt ?? post.scheduled_at)) {
@@ -1119,6 +1152,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost.set(postId, this.likeCountByPost.get(postId) || 0);
 		this.starCountByPost.set(postId, this.starCountByPost.get(postId) || 0);
 		this.repostCountByPost.set(postId, this.repostCountByPost.get(postId) || 0);
+		post.repost_count = this.repostCountByPost.get(postId);
+		post.repostCount = post.repost_count;
+		this._changePublishedRepostCount(post, 1);
 	}
 
 	_removePostIndexes(post) {
@@ -1130,6 +1166,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (index >= 0) items.splice(index, 1);
 		};
 		removeId(this.postIdsNewest);
+		this._updateRepostPostIndexes(post, false);
 		const userId = Number(post.userId);
 		removeId(this.postIdsByUser.get(userId));
 		if (!post.repostTo && !post.repost_to && !(post.scheduledAt ?? post.scheduled_at)) {
@@ -1171,6 +1208,25 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.likeCountByPost.delete(postId);
 		this.starCountByPost.delete(postId);
 		this.repostCountByPost.delete(postId);
+		this._changePublishedRepostCount(post, -1);
+	}
+
+	_publishedRepostTargetId(post) {
+		if (!post || (post.scheduledAt ?? post.scheduled_at) != null) return null;
+		const target = Number(post.repostTo ?? post.repost_to);
+		return Number.isSafeInteger(target) && target > 0 ? target : null;
+	}
+
+	_changePublishedRepostCount(post, delta) {
+		const target = this._publishedRepostTargetId(post);
+		if (target == null) return;
+		const count = Math.max(0, (this.repostCountByPost.get(target) || 0) + delta);
+		this.repostCountByPost.set(target, count);
+		const original = this.posts.get(target);
+		if (original) {
+			original.repost_count = count;
+			original.repostCount = count;
+		}
 	}
 
 	_addGroupDmMemberIndexes(dm) {
@@ -4347,8 +4403,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 		if (this.reposts.has(key)) return;
 		this.reposts.set(key, createdAt ? new Date(createdAt).toISOString() : new Date().toISOString());
 		this._updateRepostIndexes(userId, originalId, true);
-		this.repostCountByPost.set(originalId, (this.repostCountByPost.get(originalId) || 0) + 1);
-		this._syncPostRowCounters(originalId);
 	}
 
 	_syncPostRowCounters(postId) {
@@ -4387,7 +4441,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			let reposts = 0;
 			for (const candidate of this.posts.values()) {
-				if (Number(candidate.repostTo) === id) reposts += 1;
+				if (this._publishedRepostTargetId(candidate) === id) reposts += 1;
 			}
 			let replies = 0;
 			for (const candidate of this.posts.values()) {
@@ -4431,8 +4485,22 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
+		_getPublishedRepostTargets(postIds, currentUserId) {
+			const targets = new Set(postIds);
+			const reposted = new Set();
+			const viewerId = Number(currentUserId);
+			if (!Number.isSafeInteger(viewerId) || viewerId <= 0) return reposted;
+			for (const id of this.postIdsByUser.get(viewerId) || []) {
+				const targetId = this._publishedRepostTargetId(this.posts.get(id));
+				if (targets.has(targetId)) reposted.add(targetId);
+				if (reposted.size === targets.size) break;
+			}
+			return reposted;
+		}
+
 		async getPostMetricsBatch(postIds, currentUserId = null) {
 			const ids = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
+			const reposted = this._getPublishedRepostTargets(ids, currentUserId);
 			return ids.map((id) => {
 				const impressions = this.impressionCountsByPost.get(id) || { view: 0, reaction: 0, detail: 0 };
 				const post = this.posts.get(id);
@@ -4448,6 +4516,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					impression_raw_count: Number(post?.impression_raw_count ?? post?.impressionRawCount) || 0,
 					liked_by_me: currentUserId != null && this.likes.has(`${Number(currentUserId)}:${id}`),
 					starred_by_me: currentUserId != null && this.stars.has(`${Number(currentUserId)}:${id}`),
+					reposted_by_me: reposted.has(id),
 				};
 			});
 		}
@@ -4535,10 +4604,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		async getViewerPostReactions(postIds, currentUserId) {
 			const viewerId = Number(currentUserId);
 			if (!Number.isInteger(viewerId) || viewerId <= 0) return [];
-			return [...new Set((postIds || []).map(Number).filter(Number.isInteger))].map((postId) => ({
+			const ids = [...new Set((postIds || []).map(Number).filter(Number.isInteger))];
+			const reposted = this._getPublishedRepostTargets(ids, viewerId);
+			return ids.map((postId) => ({
 				post_id: postId,
 				liked_by_me: this.likes.has(`${viewerId}:${postId}`),
 				starred_by_me: this.stars.has(`${viewerId}:${postId}`),
+				reposted_by_me: reposted.has(postId),
 			}));
 		}
 
@@ -5784,13 +5856,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.posts.delete(postId);
 		this.postAgeEstimates.delete(Number(postId));
 		this._removePostIndexes(post);
-		if (post.repostTo != null) {
-			const repostKey = `${post.userId}:${post.repostTo}`;
-			if (this.reposts.delete(repostKey)) {
-				const originalId = Number(post.repostTo);
+		const originalId = this._publishedRepostTargetId(post);
+		if (originalId != null && !this._getPublishedRepostTargets([originalId], post.userId).has(originalId)) {
+			if (this.reposts.delete(`${post.userId}:${originalId}`)) {
 				this._updateRepostIndexes(post.userId, originalId, false);
-				this.repostCountByPost.set(originalId, Math.max(0, (this.repostCountByPost.get(originalId) || 1) - 1));
-				this._syncPostRowCounters(originalId);
 			}
 		}
 
@@ -5834,13 +5903,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.posts.delete(postId);
 		this.postAgeEstimates.delete(Number(postId));
 		this._removePostIndexes(post);
-		if (post.repostTo != null) {
-			const repostKey = `${post.userId}:${post.repostTo}`;
-			if (this.reposts.delete(repostKey)) {
-				const originalId = Number(post.repostTo);
+		const originalId = this._publishedRepostTargetId(post);
+		if (originalId != null && !this._getPublishedRepostTargets([originalId], post.userId).has(originalId)) {
+			if (this.reposts.delete(`${post.userId}:${originalId}`)) {
 				this._updateRepostIndexes(post.userId, originalId, false);
-				this.repostCountByPost.set(originalId, Math.max(0, (this.repostCountByPost.get(originalId) || 1) - 1));
-				this._syncPostRowCounters(originalId);
 			}
 		}
 
@@ -5922,8 +5988,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 
 			this.reposts.set(key, new Date().toISOString());
 			this._updateRepostIndexes(userId, postId, true);
-			this.repostCountByPost.set(postId, (this.repostCountByPost.get(postId) || 0) + 1);
-			this._syncPostRowCounters(postId);
 
 		const repostId = this.nextPostId++;
 		const repost = {
@@ -7282,6 +7346,68 @@ class InMemoryAdapter extends DatabaseAdapter {
 			};
 		}
 
+		async getRecommendationValueEvidence(posts) {
+			const evidence = new Map();
+			const actorCounts = new Map();
+			const cutoff = Date.now() - 30 * 86400000;
+			const plainSource = post => {
+				const source = Number(post?.repostTo ?? post?.repost_to);
+				return Number.isSafeInteger(source) && source > 0 && source !== Number(post.id)
+					&& !(post.scheduledAt ?? post.scheduled_at) && post.isArticle !== true && !String(post.content ?? '').trim()
+					&& (post.attachments == null || (Array.isArray(post.attachments) && !post.attachments.length)) ? source : null;
+			};
+			const publicPost = post => {
+				if (!post || (post.scheduledAt ?? post.scheduled_at) || (post.groupId ?? post.group_id)
+					|| post.lock || (post.visibility && post.visibility !== 'public')
+					|| (post.visibilityTargets != null && (!Array.isArray(post.visibilityTargets) || post.visibilityTargets.length))) return false;
+				const actor = this.users.get(Number(post.userId ?? post.user_id));
+				return !!actor && !actor.shadow && !actor.freeze && !actor.account_operation && !actor.settings?.lock;
+			};
+			const publicWrapper = post => {
+				const source = plainSource(post);
+				if (source == null || !publicPost(post)) return null;
+				const original = this.posts.get(source);
+				if (!publicPost(original) || Number(original.userId ?? original.user_id) === Number(post.userId ?? post.user_id)) return null;
+				return source;
+			};
+			const countRecent = actorId => {
+				if (!actorCounts.has(actorId)) {
+					const sources = new Set();
+					for (const wrapperId of (this.recommendationPostsByAuthor.get(actorId) || []).slice(0,64)) {
+						const wrapper=this.posts.get(wrapperId);
+						if (new Date(wrapper?.createdAt ?? wrapper?.created_at).getTime() < cutoff) break;
+						const source=publicWrapper(wrapper);
+						if (source != null) sources.add(source);
+						if (sources.size >= 32) break;
+					}
+					actorCounts.set(actorId,sources.size);
+				}
+				return actorCounts.get(actorId);
+			};
+			for (const post of posts || []) {
+				const id = Number(post.id);
+				if (!Number.isSafeInteger(id) || id <= 0 || evidence.has(id)) continue;
+				const stored = this.posts.get(id);
+				if (!stored) continue;
+				const authorId = Number(stored.userId ?? stored.user_id);
+				const impressions = this.impressionCountsByPost.get(id) || {};
+				const actors = new Set();
+				for (const wrapperId of (this.repostPostsBySource.get(id) || []).slice(0,32)) {
+					const wrapper=this.posts.get(wrapperId);
+					if (publicWrapper(wrapper) !== id) continue;
+					actors.add(Number(wrapper.userId ?? wrapper.user_id));
+					if (actors.size >= 8) break;
+				}
+				const sourceId = plainSource(stored);
+				evidence.set(id, {
+					reach: impressions.view || 0, reactors: impressions.reaction || 0, details: impressions.detail || 0,
+					reposts: [...actors].map(actorId => ({actorId, recentCount: countRecent(actorId)})),
+					sourceId, sharerRecentCount: sourceId == null ? 0 : countRecent(authorId),
+				});
+			}
+			return evidence;
+		}
+
 		async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
 			const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 			const decodedCursor = cursorCreatedAt && cursorId
@@ -7449,6 +7575,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 
 			const scored = scoreRecommendedPosts(candidates, {
+				valueEvidence: await readValueEvidence(this, candidates),
 				recommendationHead,
 				viewerId: normalizedViewerId,
 				keywordProfile: keywordAffinities,
@@ -7464,7 +7591,6 @@ class InMemoryAdapter extends DatabaseAdapter {
 				viewerAgeEstimate,
 				authorAgeEstimates,
 				authorTrustScores,
-				qualitySignals: config.recommendationQualitySignals,
 				limit: normalizedLimit,
 			});
 

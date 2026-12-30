@@ -211,3 +211,32 @@ test('おすすめの上への追加は表示済みIDを採点窓の前に除外
   assert.ok(c.data.posts.every(p=>p.id<1120));
   assert.equal((await head({present_ids:[-1]})).status,400);
 });
+
+test('公開済み純リポストは元投稿一件として返し、引用は独立して表示する', async t => {
+  const db=new InMemoryAdapter();
+  const users=[];
+  for(const name of ['source','sharer','second','viewer'])users.push(await db.createUser({name}));
+  const original=await db.createPost({userId:users[0].id,content:'元の投稿'});
+  await db.repostPost(users[1].id,original.id);
+  const wrapper=await db.createPost({userId:users[2].id,content:'',repostTo:original.id});
+  const quote=await db.createPost({userId:users[2].id,content:'自分の解説',repostTo:original.id});
+  const app=express(); app.locals.dbAdapter=db; app.use(express.json()); app.use('/posts',postsRouter);
+  const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+  t.after(()=>server.close());
+  const token=(await new SessionManager({dbAdapter:db}).createSession(users[3].id)).token;
+  const head=async present=>{
+    const res=await fetch('http://127.0.0.1:'+server.address().port+'/posts/recommended/head',{
+      method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
+      body:JSON.stringify({limit:20,present_ids:present}),
+    });
+    assert.equal(res.status,200);return (await res.json()).posts;
+  };
+  const first=await head([]);
+  const { recommendationIdentity }=require('../utils/recommendationValue');
+  assert.deepEqual(first.map(recommendationIdentity).sort((a,b)=>a-b),[original.id,quote.id]);
+  const next=await head([original.id, wrapper.id]);
+  assert.deepEqual(next.map(p=>p.id),[quote.id]);
+  t.mock.method(db,'getRecommendationValueEvidence',async()=>{throw new Error('synthetic metrics unavailable');});
+  assert.deepEqual((await head([original.id])).map(p=>p.id),[quote.id],
+    'メトリクス障害でも表示済みの元投稿を再配信せず、独立した引用は取得できる');
+});
