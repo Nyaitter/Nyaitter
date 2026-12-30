@@ -33,7 +33,7 @@ function classifySearchWindow(rows, options, related = [], getReplyAuthor) {
 	};
 }
 
-function orderedSearchSql(options, dialect, profileVisibility = null, { legacyProfileOrder = false } = {}) {
+function orderedSearchSql(options, dialect, profileVisibility = null, { legacyProfileOrder = false, postColumns = null } = {}) {
 	const pg = dialect === 'postgres';
 	const { after, beforeId, sinceId, viewerId, liked, bookmarked, oldest, filters, profileReaction } = options;
 	const values = [];
@@ -85,11 +85,11 @@ function orderedSearchSql(options, dialect, profileVisibility = null, { legacyPr
 	}
 	const dir = oldest ? 'ASC' : 'DESC';
 	const order = profileTable && !legacyProfileOrder ? profileReactionOrderSql(t, rowId, after?.at === null) : `${t} ${dir}, ${rowId} ${dir}`;
-	const select = 'p.id, p.created_at' + (pg ? `, ${relationTime}::text AS search_at`
-		: profileTable ? ', CASE WHEN julianday(r.created_at) IS NOT NULL THEN r.created_at END AS search_at' : '')
-		+ (options.query || filters ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
+	const matchColumns = (options.query || filters ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
 		+ (filters ? ', p.user_id, p.attachments, p.reply_to, p.repost_to' : '')
-		+ (filters?.tokens.some(token => token.type === 'lang') ? ', p.language' : '')
+		+ (filters?.tokens.some(token => token.type === 'lang') ? ', p.language' : '');
+	const select = (postColumns || 'p.id, p.created_at' + matchColumns) + (pg ? `, ${relationTime}::text AS search_at`
+		: profileTable ? ', CASE WHEN julianday(r.created_at) IS NOT NULL THEN r.created_at END AS search_at' : '')
 		+ (filters?.tokens.some(token => token.type === 'to')
 			? ', (SELECT parent.user_id FROM posts parent WHERE parent.id = p.reply_to) AS reply_author_id' : '');
 	const limit = Math.min(MAX_WINDOW, Math.max(1, Math.trunc(options.limit) || 1));

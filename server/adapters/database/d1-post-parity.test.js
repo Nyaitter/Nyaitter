@@ -6,6 +6,8 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
+const D1Adapter = require('./d1/D1Adapter');
+const { searchProfileReactionPosts } = require('../../services/OrderedPostSearch');
 
 // D1 プロキシの投稿作成・予約投稿・返信制限・ユーザー検索が
 // Postgres 実装と同じ形を返すことを、実物の Worker を SQLite スタブで実行して固定する。
@@ -71,6 +73,44 @@ async function setup() {
   }
   return { sqlite, call };
 }
+
+test('D1 の反応一覧は検索窓で取得済みの投稿を再取得せず順序と可視性を保つ', async (t) => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE likes (post_id INTEGER, user_id INTEGER, created_at TEXT);
+    INSERT INTO posts (id, user_id, content, created_at, lock) VALUES
+      (1, 2, 'first', '2026-01-01', 0), (2, 2, 'locked', '2026-01-02', 1),
+      (3, 2, 'last', '2026-01-03', 0);
+    INSERT INTO likes VALUES (1, 7, '2026-02-01'), (2, 7, '2026-02-02'), (3, 7, '2026-02-03');
+  `);
+  const adapter = new D1Adapter({ workerUrl: 'https://d1-proxy.test' });
+  adapter.getPostAuthorsByIds = async () => [{ id: 2, settings: {}, block: [] }];
+  const read = t.mock.method(adapter, '_read', async (pathname, { body } = {}) => {
+    const response = await call('POST', pathname, body);
+    assert.equal(response.status, 200);
+    return response.body;
+  });
+  const params = { viewerId: null, ownerId: 7, section: 'likes', query: '', limit: 1, offset: 0 };
+  const first = await searchProfileReactionPosts(adapter, params);
+  const second = await searchProfileReactionPosts(adapter, { ...params, cursor: first.next_cursor });
+  assert.deepEqual(first.ids, [3]);
+  assert.deepEqual(second.ids, [1]);
+  assert.equal(second.has_more, false);
+  assert.deepEqual(read.mock.calls.map((entry) => entry.arguments[0]), Array(2).fill('/posts/search/profile-reactions/window'));
+
+  // 投稿本体を同梱しない Worker でも同じページを返す。
+  const getWindow = adapter.orderedSearchWindow.bind(adapter);
+  adapter.orderedSearchWindow = (options) => getWindow({ ...options, includePosts: false });
+  read.mock.resetCalls();
+  const legacy = await searchProfileReactionPosts(adapter, params);
+  assert.deepEqual(legacy.ids, first.ids);
+  assert.deepEqual(legacy.posts, first.posts);
+  assert.equal(legacy.has_more, first.has_more);
+  assert.deepEqual(read.mock.calls.map((entry) => entry.arguments[0]), ['/posts/search/profile-reactions/window', '/posts/batch']);
+  adapter.orderedSearchWindow = getWindow;
+  assert.deepEqual((await searchProfileReactionPosts(adapter, { ...params, cursor: legacy.next_cursor })).ids, second.ids);
+});
 
 test('ID なしの投稿作成が成功し、返信制限の既定値が返る', async () => {
   const { call } = await setup();

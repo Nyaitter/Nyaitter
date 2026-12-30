@@ -8,6 +8,34 @@ for (const candidate of ['@electric-sql/pglite', process.env.NYAITTER_TEST_PGLIT
   try { ({ PGlite } = require(candidate)); break; } catch (_) { /* try next */ }
 }
 
+test('PostgreSQL の検索窓は一致した投稿本体だけを返し、疎な検索では列を絞る', async (t) => {
+  const adapter = new PostgresAdapter({});
+  const rows = [
+    { id: 1, user_id: 2, content: 'needle', search_at: '2026-02-03', view_content: 'needle' },
+    { id: 2, user_id: 2, content: 'other', search_at: '2026-02-02', view_content: 'other' },
+    { id: 3, user_id: 2, content: 'needle', search_at: '2026-02-01', view_content: 'needle' },
+  ];
+  const query = t.mock.fn(async () => ({ rows: rows.map((row) => ({ ...row })) }));
+  adapter.pool = { query };
+  const archive = t.mock.method(adapter, '_applyPostBodyArchive', async (matchingRows) => {
+    for (const row of matchingRows) row.content = 'archived content';
+  });
+  adapter._getTagRelations = async () => new Map();
+  const options = { query: 'needle', phase: 'direct', limit: 2, includePosts: true };
+  const window = await adapter.orderedSearchWindow(options);
+  assert.equal(query.mock.callCount(), 1);
+  assert.deepEqual(window.points.map(({ id, match }) => [id, match]), [[1, true], [2, false]]);
+  assert.equal(window.more, true);
+  assert.deepEqual(window.posts.map(({ id, content }) => [id, content]), [[1, 'archived content']]);
+  assert.match(query.mock.calls[0].arguments[0], /p\.post_options/);
+  assert.deepEqual(archive.mock.calls[0].arguments[0].map(({ id }) => id), [1]);
+
+  const sparse = await adapter.orderedSearchWindow({ ...options, phase: 'all' });
+  assert.equal(sparse.posts, undefined);
+  assert.doesNotMatch(query.mock.calls[1].arguments[0], /p\.post_options/);
+  assert.equal(archive.mock.callCount(), 1);
+});
+
 test('public search ACL sets preserve every original visibility boundary', { skip: !PGlite }, async t => {
   const db = new PGlite();
   t.after(() => db.close());

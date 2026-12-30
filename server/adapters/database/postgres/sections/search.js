@@ -1020,13 +1020,20 @@ const methods = {
 	},
 
 	async orderedSearchWindow(options) {
+		const includePosts = options.includePosts && (!options.query || options.filters || options.phase === 'direct');
 		const { sql, values } = orderedSearchSql(options, 'postgres', (params) => this._viewerPostExclusionSql(
 			'p', params, options.viewerId, { block: true, locked: true, scheduled: true, groupMember: true },
-		));
+		), { postColumns: includePosts ? postRowColumns('p') : null });
 		const { rows } = await this.pool.query(sql, values);
 		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 		const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
-		return classifySearchWindow(rows, options, related);
+		const window = classifySearchWindow(rows, options, related);
+		if (includePosts) {
+			const matchingRows = rows.filter((_, index) => window.points[index]?.match);
+			await this._applyPostBodyArchive(matchingRows);
+			window.posts = matchingRows.map(normalizePostRow);
+		}
+		return window;
 	},
 
 	async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {

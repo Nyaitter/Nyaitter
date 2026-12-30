@@ -1615,13 +1615,18 @@ for (const [section, method, label] of [
 			const users = Array.isArray(result) ? result : (result?.users || []);
 			const hasMore = Array.isArray(result) ? users.length > limit : !!result?.has_more;
 			const slice = Array.isArray(result) ? users.slice(0, limit) : users;
+			// 本人のフォロワー・フレンドには一覧自体に閲覧者への辺がある。
+			const knownFollowers = userId > 0 && Number(viewerId) === userId && section !== 'following';
 			const [, followerIds] = await Promise.all([
 				attachGroupBadgesToUsers(db, slice),
-				viewerFollowerIdSet(db, viewerId, slice),
+				knownFollowers ? null : viewerFollowerIdSet(db, viewerId, slice),
 			]);
 			res.json({
 				[section]: slice.map(u => serializeUserCard(u, null, {
-					db, followsViewer: followerIds ? followerIds.has(Number(u.id)) : null,
+					db,
+					followsViewer: knownFollowers
+						? isUserId(u.id) && Number(u.id) !== userId
+						: followerIds ? followerIds.has(Number(u.id)) : null,
 				})),
 				has_more: hasMore,
 				next_cursor: result?.next_cursor || null,

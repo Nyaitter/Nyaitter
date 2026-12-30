@@ -6142,11 +6142,16 @@ export default {
 					return badRequest('Invalid profile reaction order');
 				}
 				const legacyProfileOrder = profileWindow && version == null;
-				const { sql, values } = orderedWindowUtil.orderedSearchSql(options, 'sqlite', null, { legacyProfileOrder });
+				const includePosts = options.includePosts === true && !options.query && !options.filters;
+				const { sql, values } = orderedWindowUtil.orderedSearchSql(options, 'sqlite', null, {
+					legacyProfileOrder, postColumns: includePosts ? 'p.*' : null,
+				});
 				const { results } = await db.prepare(sql).bind(...values).all();
 				const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 				const related = needsRelated ? findRelatedWords(await getWorkerTagRelations(db), options.query) : [];
-				const window = orderedWindowUtil.classifySearchWindow(results || [], options, related);
+				const rows = results || [];
+				const window = orderedWindowUtil.classifySearchWindow(rows, options, related);
+				if (includePosts) window.posts = rows.slice(0, options.limit).map(normalizePostRow);
 				return json(profileWindow && !legacyProfileOrder ? { ...window, reaction_order: orderedWindowUtil.PROFILE_REACTION_ORDER_VERSION } : window);
 			}
 

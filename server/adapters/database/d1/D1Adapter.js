@@ -833,10 +833,10 @@ class D1Adapter extends DatabaseAdapter {
 
 	// Worker へのバッチ取得は batchMaxItems 件ずつに分け、同時実行数を
 	// 抑えながら重ねて集める。結果の順序は入力順のまま保つ。
-	async _fetchBatched(ids, fetchChunk) {
+	async _fetchBatched(ids, fetchChunk, batchSize = this.batchMaxItems) {
 		const chunks = [];
-		for (let offset = 0; offset < ids.length; offset += this.batchMaxItems) {
-			chunks.push(ids.slice(offset, offset + this.batchMaxItems));
+		for (let offset = 0; offset < ids.length; offset += batchSize) {
+			chunks.push(ids.slice(offset, offset + batchSize));
 		}
 		const fetched = new Array(chunks.length);
 		let nextIndex = 0;
@@ -2079,39 +2079,36 @@ class D1Adapter extends DatabaseAdapter {
 	}
 
 	async getUsersGroupBadgesBatch(userIds) {
-		const result = new Map();
 		const ids = [...new Set((userIds || []).map(Number).filter(Number.isInteger))];
-		if (ids.length === 0) return result;
-		ids.forEach((id) => result.set(id, []));
-
-		try {
-			const res = await this._read('/groups/user-badges-batch', { body: { user_ids: ids }, cacheSeconds: 0 });
-			if (res && res.badges) {
-				for (const [uid, badges] of Object.entries(res.badges)) {
-					result.set(Number(uid), Array.isArray(badges) ? badges : []);
-				}
-				return result;
-			}
-		} catch (_) {
-			// Fallback to per-user retrieval below
-		}
-
-		await Promise.all(ids.map(async (userId) => {
+		const result = new Map(ids.map((id) => [id, []]));
+		// Worker の SQL は利用者 ID ごとに D1 のバインド変数を1つ使う。
+		const rows = await this._fetchBatched(ids, async (chunk) => {
 			try {
-				const groups = await this.getUserGroups(userId, { status: 'active', limit: 100 });
-				const badges = (groups || [])
-					.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
-					.map((g) => ({
-						id: String(g.id),
-						name: String(g.name || ''),
-						icon_data: g.icon_data || g.iconData,
-					}));
-				result.set(userId, badges);
+				const res = await this._read('/groups/user-badges-batch', { body: { user_ids: chunk }, cacheSeconds: 0 });
+				if (res && res.badges) {
+					return Object.entries(res.badges).map(([id, badges]) => [Number(id), Array.isArray(badges) ? badges : []]);
+				}
 			} catch (_) {
-				// 1ユーザー分の取得失敗はバッジ無しとして扱う。
+				// 取得できなかった範囲だけ、利用者ごとに取り直す。
 			}
-		}));
 
+			return Promise.all(chunk.map(async (userId) => {
+				try {
+					const groups = await this.getUserGroups(userId, { status: 'active', limit: 100 });
+					const badges = (groups || [])
+						.filter((g) => Boolean(g.icon_data || g.iconData) && (g.visibility === 'open' || g.visibility === 'open_invite'))
+						.map((g) => ({
+							id: String(g.id),
+							name: String(g.name || ''),
+							icon_data: g.icon_data || g.iconData,
+						}));
+					return [userId, badges];
+				} catch (_) {
+					return [userId, []];
+				}
+			}));
+		}, Math.min(this.batchMaxItems, 100));
+		for (const [id, badges] of rows) result.set(id, badges);
 		return result;
 	}
 
@@ -3074,6 +3071,7 @@ class D1Adapter extends DatabaseAdapter {
 			|| (options.profileReaction && window.reaction_order !== PROFILE_REACTION_ORDER_VERSION)) {
 			throw Object.assign(new Error('D1 worker does not support ordered search windows'), { statusCode: 503 });
 		}
+		if (Array.isArray(window.posts)) window.posts = window.posts.map(normalizePost).filter(Boolean);
 		return window;
 	}
 

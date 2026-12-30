@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const SessionManager = require('../services/auth/SessionManager');
 const usersRouter = require('./users');
 
 const BASE_TIME = Date.UTC(2026, 0, 1, 0, 0, 0);
@@ -24,12 +25,51 @@ async function startApp(db) {
   return server;
 }
 
-async function get(server, path) {
-  const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`);
+async function get(server, path, token) {
+  const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
   const body = await res.json();
   assert.equal(res.status, 200, JSON.stringify(body));
   return body;
 }
+
+test('本人のフォロワーとフレンドは一覧の関係を使い、表示順とブロックを保つ', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner', settings: { show_follow: true, show_follower: true, lock: true } });
+  const mutual = await db.createUser({ name: 'mutual' });
+  const incoming = await db.createUser({ name: 'incoming' });
+  const outgoing = await db.createUser({ name: 'outgoing' });
+  const blocked = await db.createUser({ name: 'blocked' });
+  const links = [
+    [owner, mutual, 1], [mutual, owner, 2], [incoming, owner, 3],
+    [owner, outgoing, 5], [blocked, owner, 6],
+  ];
+  for (const [from, to, time] of links) {
+    await db.toggleFollow(from.id, to.id);
+    db.follows.set(`${from.id}:${to.id}`, new Date(BASE_TIME + time * 1000).toISOString());
+  }
+  await db.toggleBlock(owner.id, blocked.id);
+  const sessions = new SessionManager({ dbAdapter: db });
+  const { token } = await sessions.createSession(owner.id, {});
+  const snapshot = t.mock.method(db, 'getFollowRelationshipSnapshot');
+  const server = await startApp(db);
+  t.after(() => server.close());
+  const path = `/users/${owner.id}`;
+
+  const followers = await get(server, `${path}/followers?limit=1`, token);
+  assert.deepEqual(followers.followers.map((u) => [u.id, u.follows_viewer]), [[incoming.id, true]]);
+  assert.equal(followers.has_more, true);
+  const next = await get(server, `${path}/followers?cursor=${encodeURIComponent(followers.next_cursor)}`, token);
+  assert.deepEqual(next.followers.map((u) => [u.id, u.follows_viewer]), [[mutual.id, true]]);
+  const friends = await get(server, `${path}/friends`, token);
+  assert.deepEqual(friends.friends.map((u) => [u.id, u.follows_viewer]), [[mutual.id, true]]);
+  assert.equal(snapshot.mock.callCount(), 0);
+
+  const following = await get(server, `${path}/following`, token);
+  assert.deepEqual(following.following.map((u) => [u.id, u.follows_viewer]), [[outgoing.id, false], [mutual.id, true]]);
+  assert.equal(snapshot.mock.callCount(), 1);
+});
 
 async function setupLikes({ pubCount = 0, lockedCount = 0 } = {}) {
   const db = new InMemoryAdapter();

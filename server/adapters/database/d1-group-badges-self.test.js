@@ -5,15 +5,16 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
+const D1Adapter = require('./d1/D1Adapter');
 
 // D1 プロキシの本人向けバッジ取得が、公開範囲やアイコンの有無で選別せず、
 // 参加順（新しい順）に全所属グループのバッジ項目だけを返すことを固定する。
-function d1Binding(sqlite) {
+function d1Binding(sqlite, checkBindings = () => {}) {
   return {
     prepare(sql) {
       let args = [];
       return {
-        bind(...values) { args = values; return this; },
+        bind(...values) { checkBindings(values); args = values; return this; },
         async run() {
           const info = sqlite.prepare(sql).run(...args);
           return { meta: { changes: info.changes } };
@@ -55,4 +56,62 @@ test('group-badges-self は選別なしで参加順にバッジ項目を返す',
     { id: 'g2', name: '非公開', icon_data: null, iconData: null, visibility: 'private' },
     { id: 'g1', name: '公開', icon_data: 'icon-1', iconData: 'icon-1', visibility: 'open' },
   ]);
+});
+
+test('公開プロフィール1000件のバッジをD1のバインド変数上限内で取得する', async (t) => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT, description TEXT, icon_data TEXT, visibility TEXT, deleted_at TEXT, created_at TEXT);
+    CREATE TABLE group_memberships (group_id TEXT, user_id INTEGER, status TEXT, joined_at TEXT);
+    INSERT INTO groups VALUES ('public', '公開', '紹介', 'public-icon', 'open', NULL, '2026-01-01'),
+      ('private', '非公開', '', 'private-icon', 'private', NULL, '2026-01-02');
+    INSERT INTO group_memberships VALUES ('public', 1, 'active', '2026-02-01'),
+      ('private', 1, 'active', '2026-02-02'), ('public', 500, 'pending', '2026-02-03'),
+      ('public', 1000, 'active', '2026-02-01');
+  `);
+  const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
+  const worker = (await import(workerUrl)).default;
+  const queries = [];
+  const env = {
+    DB: d1Binding(sqlite, (ids) => {
+      assert.ok(ids.length <= 100);
+      queries.push(ids);
+    }),
+    AUTH_TOKEN: 'test-token',
+  };
+  const adapter = new D1Adapter({
+    workerUrl: 'https://d1-proxy.test',
+    authToken: env.AUTH_TOKEN,
+    batchMaxItems: 500,
+    fetch: (url, options) => worker.fetch(new Request(url, options), env, {}),
+  });
+  const fallback = t.mock.method(adapter, 'getUserGroups');
+  const ids = Array.from({ length: 1000 }, (_, index) => index + 1);
+  const result = await adapter.getUsersGroupBadgesBatch(ids);
+
+  assert.deepEqual(queries.map((query) => query.length), Array(10).fill(100));
+  assert.deepEqual(queries.flat().sort((a, b) => a - b), ids);
+  assert.deepEqual([...result.keys()], ids);
+  const expected = [{ id: 'public', name: '公開', icon_data: 'public-icon', badge_summary: '紹介' }];
+  assert.deepEqual(result.get(1), expected);
+  assert.deepEqual(result.get(1000), expected);
+  assert.deepEqual(result.get(500), []);
+  assert.equal(fallback.mock.callCount(), 0);
+});
+
+test('D1のバッジ一括取得の失敗時はその範囲だけ個別に取得する', async (t) => {
+  const adapter = new D1Adapter({ batchMaxItems: 2 });
+  t.mock.method(adapter, '_read', async (_path, { body: { user_ids: ids } }) => {
+    if (ids.includes(3)) throw new Error('unavailable');
+    return { badges: { 1: [{ id: 'batch' }] } };
+  });
+  const fallback = t.mock.method(adapter, 'getUserGroups', async () => [
+    { id: 'public', visibility: 'open', icon_data: 'public-icon' },
+    { id: 'private', visibility: 'private', icon_data: 'private-icon' },
+  ]);
+  const result = await adapter.getUsersGroupBadgesBatch([1, 2, 3, 4]);
+  assert.deepEqual(fallback.mock.calls.map(({ arguments: [id] }) => id), [3, 4]);
+  const publicBadge = { id: 'public', name: '', icon_data: 'public-icon' };
+  assert.deepEqual([...result], [[1, [{ id: 'batch' }]], [2, []], [3, [publicBadge]], [4, [publicBadge]]]);
 });

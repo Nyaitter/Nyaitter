@@ -46,7 +46,7 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 	let size = Math.min(MAX_WINDOW, Math.max(limit + 1, 16, Math.min(skip, MAX_WINDOW)));
 	for (let n = 0; (n < MAX_WINDOWS || legacyOffset) && more; n++) {
 		const window = await db.orderedSearchWindow({ viewerId, query: query.toLowerCase(), filters, phase, after,
-			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size,
+			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size, includePosts: true,
 			...(profileReaction && { profileReaction }) });
 		if (profileReaction && window.more && (window.points.length === 0
 			|| (after && window.points[0].id === after.id && window.points[0].at === after.at))) {
@@ -55,7 +55,9 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 		const ids = window.points.filter(p => p.match).map(p => p.id);
 		let visible = new Map();
 		if (ids.length) {
-			const rows = (await db.getPostsByIds(ids)).filter(Boolean);
+			const inlinePosts = Array.isArray(window.posts) && window.posts.length === ids.length
+				&& ids.every((id, index) => Number(window.posts[index]?.id) === id);
+			const rows = inlinePosts ? window.posts : (await db.getPostsByIds(ids)).filter(Boolean);
 			visibilityContext = await extendPostVisibilityContext(db, visibilityContext, rows, viewerId, null, knownViewer);
 			const viewable = await filterViewablePosts(db, rows, viewerId, visibilityContext);
 			// A profile list is not a discovery feed: retain the existing profile
