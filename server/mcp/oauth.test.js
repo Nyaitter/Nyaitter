@@ -43,6 +43,19 @@ test('OAuth metadata pins a canonical resource and rejects unsafe configured ori
 
 });
 
+test('root metadata advertises an identifier the official SDK accepts at the configured root', async () => {
+  const { selectResourceURL } = require('@modelcontextprotocol/client');
+  const settings=oauth.oauthConfig({NYAITTER_MCP_PUBLIC_URL:'https://mcp.example.test/mcp',NYAITTER_MCP_CLIENT_URL:'https://client.example.test/'},{server:{apiEndpoint:'/server'},client:{}});
+  const canonical=oauth.protectedMetadata(settings);
+  await assert.rejects(()=>selectResourceURL(settings.issuer,{},canonical), /does not match expected/);
+  const root=oauth.protectedMetadata(settings,settings.issuer);
+  assert.equal((await selectResourceURL(settings.issuer,{},root)).origin,settings.issuer);
+  assert.equal((await selectResourceURL(settings.issuer+'/',{},root)).origin,settings.issuer);
+  assert.equal((await selectResourceURL(settings.resource,{},canonical)).href,settings.resource);
+  assert.deepEqual(oauth.requestAudiences(settings,'/'),[settings.issuer,settings.resource]);
+  assert.deepEqual(oauth.requestAudiences(settings,'/mcp'),[settings.resource]);
+});
+
 test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped MCP and revocation', {skip:!endpoint}, async t=>{
   assert.ok(['127.0.0.1','localhost'].includes(new URL(endpoint).hostname),'test DB must be local');
   const db=new PostgresAdapter({});
@@ -83,7 +96,10 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   assert.equal(mcpProbe.status,401);assert.match(mcpProbe.headers.get('WWW-Authenticate'),/resource_metadata=/);
   const rootProbe=await json('/','POST',{jsonrpc:'2.0',id:1,method:'ping'});
   assert.equal(rootProbe.status,401);
-  assert.equal(rootProbe.headers.get('WWW-Authenticate'),mcpProbe.headers.get('WWW-Authenticate'));
+  assert.match(rootProbe.headers.get('WWW-Authenticate'),new RegExp(oauth.ROOT_METADATA_PATH+'"'));
+  assert.notEqual(rootProbe.headers.get('WWW-Authenticate'),mcpProbe.headers.get('WWW-Authenticate'));
+  assert.equal((await (await fetch(origin+oauth.ROOT_METADATA_PATH)).json()).resource,origin);
+  assert.equal((await (await fetch(origin+oauth.ROOT_METADATA_PATH+'/')).json()).resource,origin);
   const ordinaryRoot=await new Promise((resolve,reject)=>{const r=require('node:http').request(origin+'/',{method:'POST',headers:{Host:'ordinary.example.test','Content-Type':'application/json'}},response=>{let body='';response.on('data',d=>body+=d);response.on('end',()=>resolve({status:response.statusCode,body}));});r.on('error',reject);r.end('{}');});
   assert.equal(ordinaryRoot.status,200);assert.equal(JSON.parse(ordinaryRoot.body).ordinaryRoot,true);
 
@@ -301,6 +317,73 @@ test('native PostgreSQL OAuth authorization, exact client/resource/PKCE, scoped 
   assert.equal(deleted.length,0);
   assert.equal((await sdkMcp.callTool({name:'nyaitter_destructive',arguments:{operation:'posts_delete',params:{id:'1'},confirm:'posts_delete'}})).isError,false);
   assert.deepEqual(deleted,['1']);
+
+});
+
+test('native root OAuth SDK discovery issues exact root grants without widening the canonical endpoint', {skip:!endpoint}, async t=>{
+  assert.ok(['127.0.0.1','localhost'].includes(new URL(endpoint).hostname),'test DB must be local');
+  const db=new PostgresAdapter({}),pool=new Pool({connectionString:endpoint,max:4});
+  db.pool=pool;t.after(()=>pool.end());
+  const owner=await db.createUser({name:'OAuth root owner'});
+  const app=express();app.locals.dbAdapter=db;
+  const listener=app.listen(0,'127.0.0.1');await once(listener,'listening');
+  t.after(()=>{listener.closeAllConnections();listener.close();});
+  const origin=`http://127.0.0.1:${listener.address().port}`,url=origin+'/mcp';
+  const settings=oauth.oauthConfig({NYAITTER_MCP_PUBLIC_URL:url,NYAITTER_MCP_CLIENT_URL:origin+'/'});
+  oauth.registerRoutes(app,settings);
+  const apiPath=suffix=>'/api'+suffix;
+  const bindings=bindingRoutes(apiPath,settings);
+  const gate=createGate(new Set(),new Set(['127.0.0.1']),settings);
+  for(const {path,guard} of bindings)app.all(path,...guard,gate);
+  app.use(express.json({limit:'128kb'}));app.use(apiCachePolicy,csrfProtection);
+  app.use(apiPath('/auth'),require('../routes/auth'));
+  const mcpEndpoint=createEndpoint({apiPath,operations,env:{},settings});
+  for(const {path,guard} of bindings)app.post(path,...guard,...mcpEndpoint);
+  const json=(path,method,body,token)=>fetch(origin+path,{method,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body===undefined?undefined:JSON.stringify(body),redirect:'manual'});
+  const form=(path,body)=>fetch(origin+path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(body),redirect:'manual'});
+  const mcpProbe=await json('/mcp','POST',{jsonrpc:'2.0',id:1,method:'ping'});
+  const callback='https://independent.example.test/callback';
+  const { auth:sdkAuth }=require('@modelcontextprotocol/client');
+  // A newly configured strict SDK client enters at the root, not at /mcp.
+  let rootClientInfo,rootTokens,rootVerifier,rootRedirect,rootDiscovery;
+  const rootState=crypto.randomBytes(16).toString('hex');
+  const rootProvider={
+    redirectUrl:callback,clientMetadata:{redirect_uris:[callback],token_endpoint_auth_method:'none',client_name:'SDK root fixture'},
+    state:()=>rootState,clientInformation:()=>rootClientInfo,saveClientInformation:c=>{rootClientInfo=c;},
+    tokens:()=>rootTokens,saveTokens:x=>{rootTokens=x;},
+    saveCodeVerifier:v=>{rootVerifier=v;},codeVerifier:()=>rootVerifier,
+    redirectToAuthorization:u=>{rootRedirect=u;},discoveryState:()=>rootDiscovery,saveDiscoveryState:d=>{rootDiscovery=d;},
+    sdkLogger:{},
+  };
+  const rootOptions={serverUrl:origin+'/',scope:'profile:read',resourceMetadataUrl:new URL(origin+oauth.ROOT_METADATA_PATH)};
+  assert.equal(await sdkAuth(rootProvider,rootOptions),'REDIRECT');
+  assert.equal(rootRedirect.searchParams.get('resource'),origin);
+  const rootAuthorize=await fetch(rootRedirect,{redirect:'manual'});
+  assert.equal(rootAuthorize.status,302);
+  const pendingRoot=new URLSearchParams(new URL(rootAuthorize.headers.get('Location')).hash.split('?')[1]).get('request_id');
+  const rootConsent=new URL((await oauth.approve(db,settings,pendingRoot,owner.id,['profile:read','continuous_access'])).redirect_uri);
+  assert.equal(rootConsent.searchParams.get('state'),rootState);
+  const rootCode=rootConsent.searchParams.get('code');
+  assert.equal((await form('/oauth/token',{grant_type:'authorization_code',client_id:rootClientInfo.client_id,code:rootCode,redirect_uri:callback,code_verifier:rootVerifier,resource:url})).status,400);
+  assert.equal(await sdkAuth(rootProvider,{...rootOptions,authorizationCode:rootCode,iss:rootConsent.searchParams.get('iss')}),'AUTHORIZED');
+  assert.ok(await oauth.validateAccessToken(db,origin,rootTokens.access_token));
+  assert.equal(await oauth.validateAccessToken(db,url,rootTokens.access_token),null);
+  const strictRootClient=new Client({name:'strict-root',version:'1.0.0'});
+  await strictRootClient.connect(new StreamableHTTPClientTransport(new URL(origin+'/'),{requestInit:{headers:{authorization:'Bearer '+rootTokens.access_token}}}));
+  t.after(()=>strictRootClient.close());
+  assert.ok((await strictRootClient.listTools()).tools.some(tool=>tool.name==='nyaitter_read'));
+  assert.equal((await strictRootClient.callTool({name:'nyaitter_read',arguments:{operation:'users_me'}})).structuredContent.data.user.id,owner.id);
+  const rejectedCanonical=await json('/mcp','POST',{jsonrpc:'2.0',id:11,method:'tools/list'},rootTokens.access_token);
+  assert.equal(rejectedCanonical.status,401);
+  assert.equal(rejectedCanonical.headers.get('WWW-Authenticate'),mcpProbe.headers.get('WWW-Authenticate'));
+  const refresh={grant_type:'refresh_token',client_id:rootClientInfo.client_id,refresh_token:rootTokens.refresh_token};
+  assert.equal((await form('/oauth/token',{...refresh,resource:url})).status,400);
+  const rotatedRoot=await form('/oauth/token',{...refresh,resource:origin+'/'});
+  assert.equal(rotatedRoot.status,200);const rotatedRootTokens=await rotatedRoot.json();
+  assert.ok(await oauth.validateAccessToken(db,origin,rotatedRootTokens.access_token));
+  assert.equal(await oauth.validateAccessToken(db,url,rotatedRootTokens.access_token),null);
+  assert.equal((await form('/oauth/revoke',{client_id:rootClientInfo.client_id,token:rotatedRootTokens.access_token})).status,200);
+  assert.equal(await oauth.validateAccessToken(db,origin,rotatedRootTokens.access_token),null);
 
 });
 

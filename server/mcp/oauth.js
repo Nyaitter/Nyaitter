@@ -48,11 +48,31 @@ function matchesHost(header, settings) {
 function scopesSupported() {
   return Object.keys(NyaitterAuthManager.getStandardScopes()).filter(s=> !s.startsWith('read:') && !s.startsWith('write:') && !CONTINUING.includes(s) && s !== 'login-methods:request');
 }
-function challengeHeader(settings) {
-  return settings ? `Bearer resource_metadata="${settings.issuer}${settings.metadataPath}", scope="${scopesSupported().join(' ')}"` : 'Bearer realm="NyaitterMCP"';
+const ROOT_METADATA_PATH = '/.well-known/oauth-protected-resource';
+
+function normalizeResource(settings, value) {
+  if (value === settings.resource) return settings.resource;
+  // The pathless origin and its URL serialization identify the same root resource.
+  if (value === settings.issuer || value === `${settings.issuer}/`) return settings.issuer;
+  return null;
 }
-function protectedMetadata(settings) {
-  return {resource:settings.resource,authorization_servers:[settings.issuer],scopes_supported:scopesSupported(),bearer_methods_supported:['header']};
+
+function resourceAudiences(settings) {
+  return [settings.resource, settings.issuer];
+}
+
+function requestAudiences(settings, path) {
+  // Root previously accepted canonical-path tokens. They remain valid on this
+  // alias; a root grant does not authorize the separate canonical-path endpoint.
+  return path === '/' ? [settings.issuer, settings.resource] : [settings.resource];
+}
+
+function challengeHeader(settings, resource = settings?.resource) {
+  const metadataPath = resource === settings?.issuer ? ROOT_METADATA_PATH : settings?.metadataPath;
+  return settings ? `Bearer resource_metadata="${settings.issuer}${metadataPath}", scope="${scopesSupported().join(' ')}"` : 'Bearer realm="NyaitterMCP"';
+}
+function protectedMetadata(settings, resource = settings.resource) {
+  return {resource,authorization_servers:[settings.issuer],scopes_supported:scopesSupported(),bearer_methods_supported:['header']};
 }
 function authorizationMetadata(settings) {
   return {issuer:settings.issuer,authorization_endpoint:`${settings.issuer}/oauth/authorize`,token_endpoint:`${settings.issuer}/oauth/token`,
@@ -141,18 +161,19 @@ async function initiate(db,settings,query){
   const client=await getClient(db,query.client_id),redirect=str(query.redirect_uri),state=str(query.state,512);
   if(!redirect||!client.redirect_uris.includes(redirect)||!validRedirectUri(redirect))fail('invalid_request');
   const invalid=code=>fail(code);
-  if(!state||query.response_type!=='code'||query.resource!==settings.resource)invalid('invalid_request');
+  const resource=normalizeResource(settings,query.resource);
+  if(!state||query.response_type!=='code'||!resource)invalid('invalid_request');
   if(query.code_challenge_method!=='S256'||typeof query.code_challenge!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(query.code_challenge)||Buffer.from(query.code_challenge,'base64url').toString('base64url')!==query.code_challenge)invalid('invalid_request');
   let scopes;try{scopes=parseScopes(query.scope);}catch(e){invalid(e.code||'invalid_scope');}
   if(!scopes.some(s=>scopesSupported().includes(s)))invalid('invalid_scope');
   const id=opaque(REQUEST_PREFIX);
-  if(!await db.createMcpOAuthRequest({id,clientId:client.client_id,redirectUri:redirect,resource:settings.resource,state,challenge:query.code_challenge,scopes,expiresAt:nowPlus(REQUEST_SECONDS)}))invalid('temporarily_unavailable');
+  if(!await db.createMcpOAuthRequest({id,clientId:client.client_id,redirectUri:redirect,resource,state,challenge:query.code_challenge,scopes,expiresAt:nowPlus(REQUEST_SECONDS)}))invalid('temporarily_unavailable');
   const ui=new URL(settings.ui);ui.hash=`nyaitter-auth?request_id=${encodeURIComponent(id)}`;return ui.href;
 }
 function isOAuthRequestId(id){return typeof id==='string'&&id.startsWith(REQUEST_PREFIX);}
 async function getRequest(db,settings,id,userId){
   assertStore(db);const req=await db.getMcpOAuthRequest(id);
-  if(!req||req.resource!==settings.resource||!validRedirectUri(req.redirect_uri))fail('request_not_found',404);
+  if(!req||!normalizeResource(settings,req.resource)||!validRedirectUri(req.redirect_uri))fail('request_not_found',404);
   const idForApp=appId(req.client_id),tokenHash=appHash(req.client_id);
   const current=userId?await db.getAuthorizedAppByUserAndAppToken(userId,idForApp,tokenHash):null;
   const scopes=[...req.requested_scopes];
@@ -182,7 +203,7 @@ async function deny(db,settings,id){
 }
 async function exchange(db,settings,body,authorization){
   const client=await authenticateClient(db,body,authorization);
-  if(body.resource!==settings.resource)fail('invalid_target');
+  const resource=normalizeResource(settings,body.resource);if(!resource)fail('invalid_target');
   const kind=body.grant_type==='authorization_code'?'code':body.grant_type==='refresh_token'?'refresh':null;
   if(!kind)fail('unsupported_grant_type');
   let secret,challenge,redirectUri,requestedScopes=null;
@@ -196,15 +217,17 @@ async function exchange(db,settings,body,authorization){
     if(body.scope!==undefined)requestedScopes=parseScopes(body.scope,{defaultProfile:false});
   }
   const access=opaque(OAUTH_ACCESS_PREFIX),refresh=opaque('nymcpr_');
-  const result=await db.exchangeMcpOAuthGrant({kind,hash:hash(secret),clientId:client.client_id,resource:settings.resource,redirectUri,challenge,requestedScopes,
+  const result=await db.exchangeMcpOAuthGrant({kind,hash:hash(secret),clientId:client.client_id,resource,redirectUri,challenge,requestedScopes,
     accessHash:hash(access),accessExpiresAt:nowPlus(ACCESS_SECONDS),refreshHash:hash(refresh),refreshExpiresAt:nowPlus(REFRESH_SECONDS)});
   if(result.error)fail(result.error);
   return {access_token:access,token_type:'Bearer',expires_in:ACCESS_SECONDS,scope:result.scopes.join(' '),...(result.continuing?{refresh_token:refresh}:{})};
 }
 async function revoke(db,settings,body,authorization){
-  const client=await authenticateClient(db,body,authorization);if(body.resource!==undefined&&body.resource!==settings.resource)fail('invalid_target');
+  const client=await authenticateClient(db,body,authorization);
+  const resource=body.resource===undefined?null:normalizeResource(settings,body.resource);
+  if(body.resource!==undefined&&!resource)fail('invalid_target');
   const token=str(body.token,256);if(!token)fail('invalid_request');
-  await db.revokeMcpOAuthToken(hash(token),client.client_id,settings.resource);
+  await db.revokeMcpOAuthToken(hash(token),client.client_id,resource?[resource]:resourceAudiences(settings));
 }
 async function validateAccessToken(db,resource,token){
   if(typeof token!=='string'||!/^nymcp_[A-Za-z0-9_-]{43}$/.test(token)||!db?.validateMcpOAuthAccessToken)return null;
@@ -234,8 +257,8 @@ function registerRoutes(app,settings){
       return res.status(e.status).json({error:e.code});
     }
   };
-  app.options(['/oauth/register','/oauth/token','/oauth/revoke','/oauth/authorize','/.well-known/oauth-protected-resource',settings.metadataPath,settings.authMetadataPath],guard);
-  app.get('/.well-known/oauth-protected-resource',guard,(req,res)=>res.json(protectedMetadata(settings)));
+  app.options(['/oauth/register','/oauth/token','/oauth/revoke','/oauth/authorize',ROOT_METADATA_PATH,settings.metadataPath,settings.authMetadataPath],guard);
+  app.get(ROOT_METADATA_PATH,guard,(req,res)=>res.json(protectedMetadata(settings,settings.issuer)));
   app.get(settings.metadataPath,guard,(req,res)=>res.json(protectedMetadata(settings)));
   app.get(settings.authMetadataPath,guard,(req,res)=>res.json(authorizationMetadata(settings)));
   const safeParser = parser => (req,res,next) => parser(req,res,error=>{
@@ -249,4 +272,4 @@ function registerRoutes(app,settings){
   app.post('/oauth/token',guard,limiter,form,handle(async(req,res,db)=>{if(!req.is('application/x-www-form-urlencoded'))fail('invalid_request');res.json(await exchange(db,settings,req.body||{},req.headers.authorization));}));
   app.post('/oauth/revoke',guard,limiter,form,handle(async(req,res,db)=>{if(!req.is('application/x-www-form-urlencoded'))fail('invalid_request');await revoke(db,settings,req.body||{},req.headers.authorization);res.status(200).end();}));
 }
-module.exports={OAuthError,oauthConfig,matchesHost,validPublicOrigin,validRedirectUri,scopesSupported,challengeHeader,protectedMetadata,authorizationMetadata,isOAuthRequestId,getRequest,approve,deny,validateAccessToken,registerRoutes,registerClient,initiate,exchange,revoke};
+module.exports={OAuthError,oauthConfig,matchesHost,validPublicOrigin,validRedirectUri,scopesSupported,challengeHeader,requestAudiences,protectedMetadata,ROOT_METADATA_PATH,authorizationMetadata,isOAuthRequestId,getRequest,approve,deny,validateAccessToken,registerRoutes,registerClient,initiate,exchange,revoke};

@@ -311,7 +311,7 @@ const mcpRoutes = mcp ? mcp.bindingRoutes(apiPath,mcpOAuth) : [];
 if (mcpOAuth) {
     const { oauthInternal } = require('./mcp/oauthContext');
     const allowed = new Set(['/', mcpOAuth.path, mcpOAuth.metadataPath, mcpOAuth.authMetadataPath,
-        '/.well-known/oauth-protected-resource','/oauth/authorize','/oauth/token','/oauth/register','/oauth/revoke']);
+        mcp.oauth.ROOT_METADATA_PATH,`${mcp.oauth.ROOT_METADATA_PATH}/`,'/oauth/authorize','/oauth/token','/oauth/register','/oauth/revoke']);
     app.use((req,res,next)=>{
         if (!req[oauthInternal] && mcp.oauth.matchesHost(req.headers.host,mcpOAuth) && !allowed.has(req.path)) return res.status(404).end();
         return next();

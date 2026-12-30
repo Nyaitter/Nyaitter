@@ -48,6 +48,7 @@ function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings
     res.vary('Origin');
     const { origin, authorization, host } = req.headers;
     const canonical = oauth.matchesHost(host, settings);
+    const audiences = canonical ? oauth.requestAudiences(settings, req.path) : null;
     const oauthBearer = typeof authorization === 'string' && authorization.startsWith('Bearer ' + OAUTH_ACCESS_PREFIX);
     const publicOAuthOrigin = canonical && oauth.validPublicOrigin(origin);
     if (canonical) {
@@ -76,7 +77,7 @@ function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id');
       return res.status(204).end();
     }
-    const challenge = () => res.set('WWW-Authenticate', oauth.challengeHeader(canonical ? settings : null)).status(401).json({error:'Bearer token required'});
+    const challenge = () => res.set('WWW-Authenticate', oauth.challengeHeader(canonical ? settings : null, audiences?.[0])).status(401).json({error:'Bearer token required'});
     if (req.method !== 'POST') {
       if (canonical && req.method === 'GET' && !authorization) return challenge();
       return res.set('Allow', 'POST, OPTIONS').status(405).end();
@@ -86,7 +87,7 @@ function createGate(origins = trustedOrigins(), hosts = trustedHosts(), settings
     }
     const prefixes = [config.auth.botTokenPrefix, 'nyauth_', ...(canonical ? [OAUTH_ACCESS_PREFIX] : [])];
     if (!/^Bearer [^\s,]{1,4096}$/.test(authorization || '') || !prefixes.some(prefix => authorization.startsWith('Bearer ' + prefix))) return challenge();
-    if (canonical) req[oauthResource] = settings.resource;
+    if (canonical) req[oauthResource] = audiences;
     if (!req.is('application/json')) return res.status(415).json({ error: 'JSON required' });
     return next();
   };
@@ -122,7 +123,8 @@ function createEndpoint({ apiPath, operations, env = process.env, settings = nul
   const legacyPolicy = policyFromEnv(env);
   const oauthPolicy = policyFromEnv(env, true);
   return [(req,res,next)=>{
-    res.set('WWW-Authenticate',oauth.challengeHeader(req[oauthResource] ? settings : null));
+    const audiences = req[oauthResource];
+    res.set('WWW-Authenticate',oauth.challengeHeader(audiences ? settings : null, Array.isArray(audiences) ? audiences[0] : audiences));
     return requireAuth(req,res,()=>{res.removeHeader('WWW-Authenticate');next();});
   }, async (req, res) => {
     if (!['bot', 'app'].includes(req.user?.tokenType)) {

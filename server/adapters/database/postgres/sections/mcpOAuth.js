@@ -86,7 +86,7 @@ const methods = {
   },
   async validateMcpOAuthAccessToken(hash,resource) {
     const {rows}=await this.pool.query(`SELECT g.granted_scopes,a.* FROM mcp_oauth_grants g JOIN authorized_apps a ON a.id=g.authorized_app_id
-      WHERE g.access_hash=$1 AND g.resource=$2 AND g.access_expires_at>NOW()`,[hash,resource]);
+      WHERE g.access_hash=$1 AND g.resource=ANY($2::text[]) AND g.access_expires_at>NOW()`,[hash,Array.isArray(resource)?resource:[resource]]);
     const row=rows[0];
     if(!row || !row.app_id.startsWith(OAUTH_APP_PREFIX)) return null;
     const app=this._mapAuthorizedApp(row);
@@ -106,7 +106,7 @@ const methods = {
   },
   async revokeMcpOAuthToken(hash,clientId,resource) {
     await this.pool.query(`DELETE FROM authorized_apps a USING mcp_oauth_grants g WHERE a.id=g.authorized_app_id
-      AND g.client_id=$2 AND g.resource=$3 AND (g.access_hash=$1 OR g.refresh_hash=$1)`,[hash,clientId,resource]);
+      AND g.client_id=$2 AND g.resource=ANY($3::text[]) AND (g.access_hash=$1 OR g.refresh_hash=$1)`,[hash,clientId,Array.isArray(resource)?resource:[resource]]);
   },
 };
 module.exports={methods};
