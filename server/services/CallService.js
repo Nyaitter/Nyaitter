@@ -927,6 +927,12 @@ class CallService {
         const entry = room?.get(userId);
         if (!entry || entry.socket !== socket) fail(403, '通話に参加してください。');
         if (entry.role !== info.role) { await this.refreshStageUnlocked(id); fail(409, '発言権が変更されました。'); }
+        // DM 通話で独立した一時チャットに書き込むと通常のメッセージに届かない。
+        // 旧クライアントにも成功を返さず、通常のメッセージの操作へ案内する。
+        // ステージのコメント・その管理と、両通話の文字起こしは従来どおり。
+        if (kind === 'dm' && ['call:chat', 'call:chat-delete', 'call:chat-clear'].includes(message.type)) {
+            fail(409, 'DM通話のチャットはメッセージに統合されました。クライアントを更新し、通常のメッセージを使用してください。');
+        }
         if (message.type === 'call:ring') {
             if (kind !== 'dm') fail(400, '操作が正しくありません。');
             const accepted = (info.dm.accepted ?? info.dm.unread?._accepted ?? info.dm.member).map(Number);

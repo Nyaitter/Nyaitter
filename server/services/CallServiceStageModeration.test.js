@@ -241,3 +241,53 @@ test('挙手の宛先、リアクションの権限、音声接続のリセッ�
   await act(audienceSocket, audience, 'call:signal', { to: owner.id, data: { reset: true } });
   assert.deepEqual(sentOfType(hostSocket, 'call:signal'), [{ type: 'call:signal', room: `stage:${stageId}`, from: audience.id, data: { reset: true } }]);
 });
+
+
+test('ステージのコメント送信・削除・消去・ホスト制限・文字起こしは従来どおり', async t => {
+  const {svc, owner, speaker, stageId, db} = await setup();
+  t.after(() => svc.dispose());
+  const before = await stageSettings(db, stageId);
+  await db.updateSpace(stageId,{stage_settings:JSON.stringify({...before,speaker_ids:[speaker.id]})});
+  let now = Date.now();
+  svc.now = () => now;
+  const host = fakeSocket();
+  const member = fakeSocket();
+  await join(svc,host,owner.id,stageId);
+  await join(svc,member,speaker.id,stageId);
+  const key = `stage:${stageId}`;
+  const act = (socket,user,type,payload={}) => svc.handle(socket,user.id,{kind:'stage',id:stageId,type,...payload});
+
+  await act(member,speaker,'call:chat',{text:'stage comment'});
+  const comment=sentOfType(host,'call:chat').at(-1);
+  assert.equal(comment.text,'stage comment');
+  assert.equal(sentOfType(member,'call:chat').at(-1).id,comment.id);
+  await act(member,speaker,'call:chat-delete',{message_id:comment.id});
+  assert.equal(sentOfType(host,'call:chat-delete').at(-1).id,comment.id);
+  assert.ok(!svc.chatMessages.has(comment.id));
+
+  now += 1000;
+  await act(member,speaker,'call:chat',{text:'stage comment for host'});
+  const second=sentOfType(host,'call:chat').at(-1);
+  await act(host,owner,'call:chat-delete',{message_id:second.id});
+  assert.equal(sentOfType(member,'call:chat-delete').at(-1).id,second.id);
+
+  now += 1000;
+  await act(host,owner,'call:chat',{text:'host comment'});
+  const third=sentOfType(member,'call:chat').at(-1);
+  await act(member,speaker,'call:chat-clear');
+  assert.match(sentOfType(member,'call:error').at(-1).message,/ホストだけ/);
+  assert.ok(svc.chatMessages.has(third.id));
+  await act(host,owner,'call:chat-clear');
+  assert.equal(sentOfType(member,'call:chat-clear').at(-1).room,key);
+  assert.equal(svc.chatMessages.size,0);
+
+  await act(host,owner,'call:moderate',{action:'chat',target:speaker.id});
+  assert.equal(sentOfType(member,'call:moderated').at(-1).value,true);
+  now += 1000;
+  await act(member,speaker,'call:chat',{text:'disabled'});
+  assert.match(sentOfType(member,'call:error').at(-1).message,/チャットが無効/);
+  await act(member,speaker,'call:state',{muted:false});
+  await act(host,owner,'call:state',{muted:false,transcription_enabled:true});
+  await act(member,speaker,'call:transcript',{text:'stage transcript'});
+  assert.equal(sentOfType(host,'call:transcript').at(-1).text,'stage transcript');
+});

@@ -9,6 +9,9 @@ const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const config = require('../config');
 const dmRouter = require('./dm');
+const { CallService } = require('../services/CallService');
+const ConnectionManager = require('../services/realtime/ConnectionManager');
+const crypto = require('node:crypto');
 
 const b64 = (char, length) => char.repeat(length);
 const material = (seed) => ({
@@ -20,6 +23,7 @@ const material = (seed) => ({
 });
 
 let server;
+let app;
 let base;
 let db;
 let aliceId;
@@ -39,7 +43,7 @@ before(async () => {
   aliceToken = (await sessions.createSession(aliceId, {})).token;
   bobToken = (await sessions.createSession(bobId, {})).token;
 
-  const app = express();
+  app = express();
   app.use(express.json());
   app.locals.dbAdapter = db;
   app.use('/dm', dmRouter);
@@ -169,4 +173,78 @@ test('平文メッセージへ封筒の編集はできない', async () => {
     e2e: { v: 2, kv: 1, iv: b64('j', 16), data: b64('e', 120) },
   });
   assert.equal(edited.status, 403);
+});
+
+
+test('DM通話に参加中も通常の暗号化メッセージの送信・返信・編集・反応・削除を同じ履歴と配信で扱う', async t => {
+  const realtime = new ConnectionManager();
+  const service = new CallService(realtime, () => db, {recover:false});
+  app.locals.realtime = realtime;
+  app.locals.calls = service;
+  function socket() {
+    return {readyState:1, bufferedAmount:0, received:[], on(){},
+      send(data){this.received.push(JSON.parse(String(data)));}, close(){}, terminate(){}};
+  }
+  const a=socket(),b=socket();
+  realtime.register(aliceId,a,SessionManager.hashToken(aliceToken));
+  realtime.register(bobId,b,SessionManager.hashToken(bobToken));
+  t.after(() => {
+    realtime.unregister(aliceId,a);realtime.unregister(bobId,b);
+    service.dispose();
+    delete app.locals.realtime;delete app.locals.calls;
+  });
+  const act=(ws,uid,type,payload={})=>service.handle(ws,uid,{type,kind:'dm',id:dmId,...payload});
+  await act(a,aliceId,'call:join');
+  await act(b,bobId,'call:join');
+  assert.ok(a.received.some(event=>event.type==='call:joined'));
+  assert.ok(b.received.some(event=>event.type==='call:joined'));
+  const historyBefore=structuredClone((await db.getGroupDm(dmId)).post);
+  await act(a,aliceId,'call:chat',{text:'old plaintext fixture',request_id:'wrong-chat'});
+  assert.match(a.received.find(event=>event.type==='call:error'&&event.request_id==='wrong-chat')?.message,/通常のメッセージ/);
+  assert.ok(!b.received.some(event=>event.type==='call:chat'));
+  assert.deepEqual((await db.getGroupDm(dmId)).post,historyBefore);
+
+  const key=`attachments/${aliceId}/fedcba9876543210fedcba9876543210--n-YWJj.nye`;
+  const envelope={v:2,kv:1,iv:b64('i',16),data:b64('z',100)};
+  const request_id=crypto.randomUUID();
+  const payload={message:{type:'user',content:'',e2e:envelope,attachments:[{id:key,e2e:{v:1,kv:1}}]},request_id};
+  const sent=await call('POST',`/dm/${dmId}/messages`,aliceToken,payload);
+  assert.equal(sent.status,201);
+  const messageId=sent.data.message.id;
+  const replay=await call('POST',`/dm/${dmId}/messages`,aliceToken,payload);
+  assert.equal(replay.status,201);
+  assert.equal(replay.data.message.id,messageId);
+  assert.equal(b.received.filter(event=>event.type==='dm_message'&&event.message?.id===messageId).length,1);
+  const delivered=b.received.find(event=>event.type==='dm_message'&&event.message?.id===messageId);
+  assert.deepEqual(delivered.message.e2e,envelope);
+  assert.equal(delivered.message.content,'');
+  assert.deepEqual(delivered.message.attachments,[{id:key,e2e:{v:1,kv:1}}]);
+  const get=await call('GET',`/dm/${dmId}`,bobToken);
+  assert.equal(get.status,200);
+  assert.deepEqual(get.data.dm[0].post.find(m=>m.id===messageId).e2e,envelope);
+
+  await act(a,aliceId,'call:chat-delete',{message_id:messageId,request_id:'wrong-delete'});
+  await act(a,aliceId,'call:chat-clear',{request_id:'wrong-clear'});
+  for(const id of ['wrong-delete','wrong-clear'])assert.match(a.received.find(event=>event.type==='call:error'&&event.request_id===id)?.message,/通常のメッセージ/);
+  assert.ok((await db.getGroupDm(dmId)).post.some(m=>m.id===messageId));
+
+  const reply=await call('POST',`/dm/${dmId}/messages`,bobToken,{message:{type:'user',content:'',e2e:{v:2,kv:1,iv:b64('r',16),data:b64('q',100)},reply_to:messageId}});
+  assert.equal(reply.status,201);
+  assert.equal(reply.data.message.reply_to,messageId);
+  assert.ok(a.received.some(event=>event.type==='dm_message'&&event.message?.id===reply.data.message.id));
+  const changed={v:2,kv:1,iv:b64('j',16),data:b64('v',100)};
+  const edited=await call('PATCH',`/dm/${dmId}/messages/${messageId}`,aliceToken,{e2e:changed});
+  assert.equal(edited.status,200);
+  assert.deepEqual(edited.data.message.e2e,changed);
+  assert.deepEqual(b.received.find(event=>event.type==='dm_message_edited'&&event.message?.id===messageId)?.message.e2e,changed);
+  const reaction=await call('POST',`/dm/${dmId}/messages/${messageId}/reactions`,bobToken,{reaction:'👍'});
+  assert.equal(reaction.status,200);
+  assert.ok(a.received.some(event=>event.type==='dm_message_reaction'&&event.message_id===messageId));
+  const deleted=await call('DELETE',`/dm/${dmId}/messages/${messageId}`,aliceToken);
+  assert.equal(deleted.status,200);
+  assert.ok(b.received.some(event=>event.type==='dm_message_deleted'&&event.message_id===messageId));
+  assert.ok(!(await db.getGroupDm(dmId)).post.some(m=>m.id===messageId));
+  assert.equal(service.rooms.get(`dm:${dmId}`).size,2);
+  assert.ok(!a.received.some(event=>event.type==='call:chat'||event.type==='call:chat-delete'||event.type==='call:chat-clear'));
+  assert.ok(!b.received.some(event=>event.type==='call:chat'||event.type==='call:chat-delete'||event.type==='call:chat-clear'));
 });
