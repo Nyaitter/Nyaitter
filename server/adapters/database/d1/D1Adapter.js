@@ -3346,8 +3346,11 @@ class D1Adapter extends DatabaseAdapter {
 		return Array.isArray(list) ? list.map((item) => serializeGroupDm(item, userId)) : [];
 	}
 
-	async getGroupDmVisibilityDataForUser(userId) {
-		const list = await this._read(`/users/${requireId(userId, 'userId')}/group-dms/visibility`, { cacheSeconds: 2 });
+	async getGroupDmVisibilityDataForUser(userId, dmIds = null) {
+		const path = `/users/${requireId(userId, 'userId')}/group-dms/visibility`;
+		const ids = dmIds == null ? null : [...new Set(dmIds.map(String))].sort();
+		if (ids?.length === 0) return [];
+		const list = await this._read(ids ? this._query(path, { dmIds: JSON.stringify(ids) }) : path, { cacheSeconds: 2 });
 		return Array.isArray(list) ? list : [];
 	}
 

@@ -14,6 +14,90 @@ function fakeSocket() {
   };
 }
 
+test('認証単位の上限では同じ認証の最古の接続と購読だけを外す', () => {
+  const manager = new ConnectionManager();
+  manager.maxConnectionsPerUser = 2;
+  const groupId = '123e4567-e89b-42d3-a456-426614174002';
+  const spaceId = '123e4567-e89b-42d3-a456-426614174003';
+  const channelId = '123e4567-e89b-42d3-a456-426614174004';
+  const closed = [];
+  const session = fakeSocket();
+  const otherApp = fakeSocket();
+  const first = fakeSocket();
+  const second = fakeSocket();
+  const third = fakeSocket();
+  first.close = (code) => { closed.push(code); };
+
+  manager.register(1, session);
+  manager.register(1, otherApp, 'app:2', { tokenType: 'app' });
+  manager.register(1, first, 'app:1', { tokenType: 'app' });
+  manager.register(1, second, 'app:1', { tokenType: 'app' });
+  manager.setPostSubscriptions(1, first, [42]);
+  manager.subscribeTimeline(1, first, `group:${groupId}`);
+  manager.subscribeToSpace(1, spaceId);
+  manager.joinSpaceVoice(1, spaceId, channelId, first);
+  manager.joinConnect(1, 'test-instance', first);
+
+  manager.register(1, third, 'app:1', { tokenType: 'app' });
+  assert.deepEqual(closed, [1008]);
+  assert.deepEqual([...manager.connectionsByUser.get(1)], [session, otherApp, second, third]);
+  assert.equal(manager.socketsByPostId.has(42), false);
+  assert.equal(manager.socketsByTimelineStream.has(`group:${groupId}`), false);
+  assert.deepEqual(manager.getSpaceVoiceRoster(spaceId, channelId), []);
+  assert.deepEqual(manager.getConnectRoster('test-instance'), []);
+  assert.deepEqual([...manager.spaceSubscriptionsByUser.get(1)], [spaceId]);
+
+  manager.unregister(1, second);
+  const fourth = fakeSocket();
+  manager.register(1, fourth, 'app:1', { tokenType: 'app' });
+  assert.deepEqual([...manager.connectionsByUser.get(1)], [session, otherApp, third, fourth]);
+});
+
+test('本人の接続確認は別の認証のソケットを読み取らない', () => {
+  const manager = new ConnectionManager();
+  let appChecks = 0;
+  for (let index = 0; index < 100; index += 1) {
+    const socket = fakeSocket();
+    Object.defineProperty(socket, 'readyState', {
+      get() { appChecks += 1; return 1; },
+    });
+    manager.register(1, socket, `app:${index}`, { tokenType: 'app' });
+  }
+  const session = fakeSocket();
+  manager.register(1, session, 'session');
+  assert.equal(manager.hasActiveSessionConnection(1), true);
+  session.readyState = 3;
+  assert.equal(manager.hasActiveSessionConnection(1), false);
+  assert.equal(manager.connectionsByUser.get(1).size, 100);
+  assert.equal(appChecks, 0);
+});
+
+test('ハートビートは途中の接続を外しても残りの接続を確認する', (t) => {
+  const manager = new ConnectionManager();
+  let heartbeat;
+  t.mock.method(globalThis, 'setInterval', (callback) => {
+    heartbeat = callback;
+    return { unref() {} };
+  });
+  const events = [];
+  const closed = fakeSocket();
+  const live = fakeSocket();
+  const failed = fakeSocket();
+  const last = fakeSocket();
+  closed.terminate = () => events.push('closed');
+  live.ping = () => events.push('live');
+  failed.ping = () => { throw new Error('ping failed'); };
+  failed.terminate = () => events.push('failed');
+  last.ping = () => events.push('last');
+  for (const socket of [closed, live, failed, last]) manager.register(1, socket);
+  closed.readyState = 3;
+
+  manager.startHeartbeat();
+  heartbeat();
+  assert.deepEqual(events, ['closed', 'live', 'failed', 'last']);
+  assert.deepEqual([...manager.connectionsByUser.get(1)], [live, last]);
+});
+
 test('broadcastToSpace はメンバーが200人を超えても全員へ配信する', async () => {
   const manager = new ConnectionManager();
   const memberCount = 250;

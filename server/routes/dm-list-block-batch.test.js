@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { test, before, after } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
 const SessionManager = require('../services/auth/SessionManager');
 const config = require('../config');
 const dmRouter = require('./dm');
@@ -16,10 +17,13 @@ let base;
 let db;
 let token;
 let blockedMessageId;
+let viewerId;
+let firstDmId;
 
 before(async () => {
   db = new InMemoryAdapter();
   const viewer = await db.createUser({ scid: 'list_viewer', name: 'Viewer', auth_provider: 'scratch' });
+  viewerId = viewer.id;
   const members = [];
   for (let i = 1; i <= 5; i += 1) {
     members.push(await db.createUser({ scid: `list_member${i}`, name: `Member${i}`, auth_provider: 'scratch' }));
@@ -41,6 +45,12 @@ before(async () => {
   await db.updateGroupDm(dmC.id, { post: [
     { id: 'lc1', userid: members[4].id, content: 'hello c', type: 'user', time: new Date(1700000004000).toISOString() },
   ] });
+  for (const [index, dm] of [dmA, dmB, dmC].entries()) {
+    const stored = db.groupDms.get(dm.id);
+    stored.time = new Date(1700000000000 - index * 1000).toISOString();
+    stored.unread[viewer.id] = 1;
+  }
+  firstDmId = dmA.id;
 
   const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
   token = session.token;
@@ -79,4 +89,44 @@ test('GET /dm はブロック判定を一括で行い、ブロック相手の発
   } finally {
     db.getUsersBlockListsByIds = original;
   }
+});
+
+test('DM 一覧は表示ページに含まれる会話の未読著者だけを取得する', async (t) => {
+  const lookup = t.mock.method(db, 'getGroupDmVisibilityDataForUser');
+  const res = await fetch(`${base}/dm?limit=1`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(lookup.mock.calls.map((call) => call.arguments), [[viewerId, [String(firstDmId)]]]);
+  assert.deepEqual(body.dm.map((dm) => [dm.id, dm.unread_count]), [[firstDmId, 1]]);
+  assert.equal(body.unread_total, 1);
+  assert.equal((await lookup.mock.calls[0].result).length, 1);
+  assert.equal((await db.getGroupDmVisibilityDataForUser(viewerId)).length, 3);
+});
+
+test('全会話の未読著者が返ってもページ外の著者はブロック照会に加えない', async (t) => {
+  const page = await db.getGroupDmsForUser(viewerId, { limit: 1 });
+  const visibility = await db.getGroupDmVisibilityDataForUser(viewerId);
+  assert.ok(visibility.flatMap((row) => row.unread_author_ids).some((id) => !page[0].member.includes(id)));
+  t.mock.method(db, 'getGroupDmVisibilityDataForUser', async () => visibility);
+  const blocks = t.mock.method(db, 'getUsersBlockListsByIds');
+  const res = await fetch(`${base}/dm?limit=1`, { headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(blocks.mock.calls.map((call) => new Set(call.arguments[0])), [new Set(page[0].member)]);
+});
+
+test('PostgreSQL はメンバー条件を保って対象会話を SQL で絞る', async (t) => {
+  const db = new PostgresAdapter({});
+  db._groupDmMessagesTableReady = async () => true;
+  const query = t.mock.fn(async () => ({ rows: [] }));
+  db.pool = { query };
+  await db.getGroupDmVisibilityDataForUser(7, ['b', 'a', 'b']);
+  await db.getGroupDmVisibilityDataForUser(7);
+  await db.getGroupDmVisibilityDataForUser(7, []);
+  assert.equal(query.mock.callCount(), 2);
+  const [[pageSql, pageParams], [allSql, allParams]] = query.mock.calls.map((call) => call.arguments);
+  assert.match(pageSql, /member @> ARRAY\[\$1\]/);
+  assert.match(pageSql, /id = ANY\(\$3::text\[\]\)/);
+  assert.deepEqual(pageParams, [7, '7', ['a', 'b']]);
+  assert.doesNotMatch(allSql, /id = ANY/);
+  assert.deepEqual(allParams, [7, '7']);
 });

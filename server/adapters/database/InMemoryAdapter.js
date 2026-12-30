@@ -5107,12 +5107,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return result.slice(safeOffset, safeOffset + safeLimit);
 	}
 
-	async getGroupDmVisibilityDataForUser(userId) {
-		const dmIds = this.groupDmIdsByMember.get(Number(userId)) || new Set();
-		return [...dmIds].filter((dmId) => Number(this.groupDms.get(dmId)?.unread?.[userId] ?? this.groupDms.get(dmId)?.unread?.[String(userId)] ?? 0) > 0).map((dmId) => {
+	async getGroupDmVisibilityDataForUser(userId, dmIds = null) {
+		const memberDmIds = this.groupDmIdsByMember.get(Number(userId)) || new Set();
+		const ids = dmIds == null ? [...memberDmIds] : [...new Set(dmIds.map(Number))].filter((id) => memberDmIds.has(id));
+		return ids.map((dmId) => {
 			const dm = this.groupDms.get(dmId);
 			const unreadCount = Number(dm?.unread?.[userId] ?? dm?.unread?.[String(userId)] ?? 0);
-			return dm ? {
+			return dm && unreadCount > 0 ? {
 				id: dm.id,
 				member: (dm.member || []).map(Number),
 				accepted: Array.isArray(dm.accepted) ? dm.accepted.map(Number) : (dm.member || []).map(Number),

@@ -498,8 +498,11 @@ async function buildDmPayload(db, dms, userId, { includePosts = true, messageLim
 	if (!includePosts && typeof db.getGroupDmVisibilityDataForUser === 'function'
 		&& (dms || []).some((dm) => Number(dm.unread?.[userId] ?? dm.unread?.[String(userId)] ?? dm.unread_count ?? 0) > 0)) {
 		try {
-			const visibility = await db.getGroupDmVisibilityDataForUser(userId);
-			unreadAuthorsByDm = new Map((visibility || []).map((entry) => [String(entry.id), entry.unread_author_ids || []]));
+			const pageIds = new Set(dms.map((dm) => String(dm.id)));
+			const visibility = await db.getGroupDmVisibilityDataForUser(userId, [...pageIds]);
+			unreadAuthorsByDm = new Map((visibility || [])
+				.filter((entry) => pageIds.has(String(entry.id)))
+				.map((entry) => [String(entry.id), entry.unread_author_ids || []]));
 		} catch (_) {
 			// 未読著者が取れない場合は従来の判定で返す。
 		}

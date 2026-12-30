@@ -329,8 +329,11 @@ const methods = {
 		});
 	},
 
-	async getGroupDmVisibilityDataForUser(userId) {
-		return this._cachedGroupDmRead(`visibility:${Number(userId)}`, async () => {
+	async getGroupDmVisibilityDataForUser(userId, dmIds = null) {
+		const ids = dmIds == null ? null : [...new Set(dmIds.map(String))].sort();
+		if (ids?.length === 0) return [];
+		const cacheKey = ids ? `visibility:${Number(userId)}:${JSON.stringify(ids)}` : `visibility:${Number(userId)}`;
+		return this._cachedGroupDmRead(cacheKey, async () => {
 			// 未読分の著者だけを返す。退出済みの送信者の判定に使う。
 			const unreadAuthorsExpr = await this._groupDmMessagesTableReady(this.pool)
 				? `COALESCE((SELECT array_agg(DISTINCT sender_id) FROM (
@@ -345,8 +348,8 @@ const methods = {
 						   AND elem ->> 'userid' ~ '^[0-9]+$'
 					) tail), ARRAY[]::int[])`;
 			const { rows } = await this.pool.query(
-				`SELECT id, member, unread, ${unreadAuthorsExpr} AS unread_author_ids FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0`,
-				[Number(userId), String(userId)],
+				`SELECT id, member, unread, ${unreadAuthorsExpr} AS unread_author_ids FROM group_dms WHERE member @> ARRAY[$1]::int[] AND (unread ->> $2) ~ '^[0-9]+$' AND (unread ->> $2)::int > 0${ids ? ' AND id = ANY($3::text[])' : ''}`,
+				ids ? [Number(userId), String(userId), ids] : [Number(userId), String(userId)],
 			);
 			return rows.map((row) => ({
 				id: String(row.id),

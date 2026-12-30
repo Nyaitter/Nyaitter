@@ -5,6 +5,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { DatabaseSync } = require('node:sqlite');
 const { test } = require('node:test');
+const D1Adapter = require('./d1/D1Adapter');
 
 // セッション一括取得でセッション側の作成日時がユーザー側の作成日時に
 // 上書きされないことと、グループ一括取得が単体取得と同じ形を返すことを、
@@ -90,8 +91,30 @@ async function setup() {
     }), env, {});
     return { status: response.status, body: await response.json() };
   }
-  return { call };
+  return { call, sqlite };
 }
+
+test('D1 は対象会話の未読著者だけを返し、メンバーでない会話を返さない', async (t) => {
+  const { call, sqlite } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec('CREATE TABLE group_dms (id TEXT PRIMARY KEY, host_id INTEGER, member TEXT, unread TEXT, post TEXT)');
+  const insert = sqlite.prepare('INSERT INTO group_dms VALUES (?, ?, ?, ?, ?)');
+  for (let i = 1; i <= 50; i++) {
+    insert.run(`visible-${i}`, 8, '[7,8]', '{"7":1}', '[{"userid":8},{"userid":9}]');
+  }
+  insert.run('private', 8, '[8,9]', '{"7":1}', '[{"userid":8}]');
+  insert.run('read', 8, '[7,8]', '{"7":0}', '[{"userid":8}]');
+  const adapter = new D1Adapter({ baseUrl: 'https://d1-proxy.test' });
+  adapter._read = async (pathname) => {
+    const response = await call('GET', pathname);
+    assert.equal(response.status, 200);
+    return response.body;
+  };
+  assert.equal((await adapter.getGroupDmVisibilityDataForUser(7)).length, 50);
+  const restricted = await adapter.getGroupDmVisibilityDataForUser(7, ['visible-2', 'private', 'read', 'visible-2']);
+  assert.deepEqual(restricted.map((row) => [row.id, row.unread_author_ids]), [['visible-2', [9]]]);
+  assert.deepEqual(await adapter.getGroupDmVisibilityDataForUser(7, []), []);
+});
 
 test('セッション一括取得はセッションとユーザーの作成日時を取り違えない', async () => {
   const { call } = await setup();

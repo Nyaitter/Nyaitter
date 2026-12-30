@@ -42,6 +42,7 @@ function requiredScopesForEvent(eventType) {
 class ConnectionManager {
   constructor() {
     this.connectionsByUser = new Map();
+    this.connectionsByCredentialGroup = new WeakMap(); // userSockets -> Map<group, Set<socket>>
     this.inboxWakeups = new InboxWakeups();
     // 生のセッショントークンを保持せず、Push購読に保存されている値と同じハッシュだけを紐付ける。
     this.sessionHashBySocket = new WeakMap();
@@ -101,33 +102,33 @@ class ConnectionManager {
     // 接続数の上限は認証の単位ごとに数える。連携アプリや Bot の接続で
     // 本人のセッション接続を追い出さない。
     const group = tokenType === 'session' ? 'session' : `${tokenType}:${credentialKey}`;
+    let userSockets = this.connectionsByUser.get(normalizedUserId);
+    if (!userSockets) {
+      userSockets = new Set();
+      this.connectionsByUser.set(normalizedUserId, userSockets);
+      this.connectionsByCredentialGroup.set(userSockets, new Map());
+    }
+    const groups = this.connectionsByCredentialGroup.get(userSockets);
+    const previousGroup = userSockets.has(socket) ? this.principalBySocket.get(socket)?.group : undefined;
+    if (previousGroup !== undefined && previousGroup !== group) {
+      this._removeFromCredentialGroup(userSockets, previousGroup, socket);
+    }
+    let groupSockets = groups.get(group);
+    if (!groupSockets) {
+      groupSockets = new Set();
+      groups.set(group, groupSockets);
+    }
+    const oldestSocket = !groupSockets.has(socket) && groupSockets.size >= this.maxConnectionsPerUser
+      ? groupSockets.values().next().value
+      : null;
+
     this.principalBySocket.set(socket, {
       tokenType,
       scopes: new Set(Array.isArray(principal?.scopes) ? principal.scopes.filter((scope) => typeof scope === 'string') : []),
       group,
     });
-
-    if (!this.connectionsByUser.has(normalizedUserId)) {
-      this.connectionsByUser.set(normalizedUserId, new Set());
-    }
-    const userSockets = this.connectionsByUser.get(normalizedUserId);
-
-    const groupSockets = [...userSockets].filter(
-      (entry) => this.principalBySocket.get(entry)?.group === group,
-    );
-    if (groupSockets.length >= this.maxConnectionsPerUser) {
-      const oldestSocket = groupSockets[0];
-      userSockets.delete(oldestSocket);
-      this.sessionHashBySocket.delete(oldestSocket);
-      this.principalBySocket.delete(oldestSocket);
-      try {
-        oldestSocket.close(1008, 'Max concurrent connections exceeded');
-      } catch (_) {
-        // 既に切断済みのソケットは閉じられなくても問題ない。
-      }
-    }
-
     userSockets.add(socket);
+    groupSockets.add(socket);
     this.userIdBySocket.set(socket, normalizedUserId);
     if (credentialKey) {
       this.sessionHashBySocket.set(socket, credentialKey);
@@ -135,6 +136,20 @@ class ConnectionManager {
     if (tokenType !== 'app') {
       this.lastActivityByUser.set(normalizedUserId, Date.now());
     }
+    if (oldestSocket) {
+      this.unregister(normalizedUserId, oldestSocket);
+      try {
+        oldestSocket.close(1008, 'Max concurrent connections exceeded');
+      } catch (_) {
+        // 既に切断済みのソケットは閉じられなくても問題ない。
+      }
+    }
+  }
+
+  _removeFromCredentialGroup(userSockets, group, socket) {
+    const groups = this.connectionsByCredentialGroup.get(userSockets);
+    const groupSockets = groups.get(group);
+    if (groupSockets?.delete(socket) && groupSockets.size === 0) groups.delete(group);
   }
 
   // 連携アプリの接続は、承認されたスコープに対応するイベントだけ受け取る。
@@ -167,7 +182,7 @@ class ConnectionManager {
       const sockets = this.connectionsByUser.get(normalizedUserId);
       let connected = false;
       if (sockets) {
-        for (const socket of Array.from(sockets)) {
+        for (const socket of sockets) {
           if (!socket || socket.readyState !== 1) {
             this.unregister(normalizedUserId, socket);
             continue;
@@ -191,7 +206,9 @@ class ConnectionManager {
     const sockets = this.connectionsByUser.get(normalizedUserId);
     if (!sockets) return;
 
-    sockets.delete(socket);
+    if (sockets.delete(socket)) {
+      this._removeFromCredentialGroup(sockets, this.principalBySocket.get(socket)?.group, socket);
+    }
     this.sessionHashBySocket.delete(socket);
     this.principalBySocket.delete(socket);
     if (sockets.size === 0) {
@@ -255,8 +272,8 @@ class ConnectionManager {
     const normalizedUserId = Number(userId);
     if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) return false;
     const sockets = this.connectionsByUser.get(normalizedUserId);
-    if (!sockets || sockets.size === 0) return false;
-    for (const socket of Array.from(sockets)) {
+    if (!sockets?.size) return false;
+    for (const socket of sockets) {
       if (socket && socket.readyState === 1) return true;
       this.unregister(normalizedUserId, socket);
     }
@@ -268,13 +285,14 @@ class ConnectionManager {
     const normalizedUserId = Number(userId);
     if (!Number.isInteger(normalizedUserId) || normalizedUserId < 0) return false;
     const sockets = this.connectionsByUser.get(normalizedUserId);
-    if (!sockets || sockets.size === 0) return false;
-    for (const socket of Array.from(sockets)) {
+    const sessionSockets = sockets && this.connectionsByCredentialGroup.get(sockets).get('session');
+    if (!sessionSockets?.size) return false;
+    for (const socket of sessionSockets) {
       if (!socket || socket.readyState !== 1) {
         this.unregister(normalizedUserId, socket);
         continue;
       }
-      if (this.principalBySocket.get(socket)?.tokenType === 'session') return true;
+      return true;
     }
     return false;
   }
@@ -1576,7 +1594,7 @@ class ConnectionManager {
     if (this._heartbeatTimer) return;
     this._heartbeatTimer = setInterval(() => {
       for (const [userId, sockets] of this.connectionsByUser.entries()) {
-        for (const socket of Array.from(sockets)) {
+        for (const socket of sockets) {
           if (!socket || socket.readyState !== 1 || socket.isAlive === false) {
             this.unregister(userId, socket);
             try { socket.terminate(); } catch (_) {}

@@ -7179,6 +7179,13 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/users\/(\d+)\/group-dms\/visibility$/)) {
 				const userId = Number(pathname.split('/')[2]);
+				const rawDmIds = url.searchParams.get('dmIds');
+				const dmIds = rawDmIds == null ? null : parseJsonSafe(rawDmIds, null);
+				if (rawDmIds != null && (!Array.isArray(dmIds) || dmIds.length > 100
+					|| dmIds.some((id) => typeof id !== 'string' || !id))) {
+					return badRequest('Invalid dmIds');
+				}
+				if (dmIds?.length === 0) return json([]);
 				const { results } = await db.prepare(
 					`SELECT id, member, unread,
 						(SELECT json_group_array(author_id) FROM (
@@ -7192,8 +7199,9 @@ export default {
 					 WHERE (host_id = ? OR EXISTS (
 						SELECT 1 FROM json_each(group_dms.member)
 						WHERE CAST(json_each.value AS INTEGER) = ?
-					 )) AND CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) > 0`,
-				).bind(String(userId), userId, userId, String(userId)).all();
+					 )) AND CAST(COALESCE(json_extract(unread, '$.' || ?), 0) AS INTEGER) > 0
+					 ${dmIds ? 'AND id IN (SELECT value FROM json_each(?))' : ''}`,
+				).bind(String(userId), userId, userId, String(userId), ...(dmIds ? [rawDmIds] : [])).all();
 				return json((results || []).map((row) => {
 					const unread = parseJsonSafe(row.unread, {});
 					const member = parseJsonSafe(row.member, []);
