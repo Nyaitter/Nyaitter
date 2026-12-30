@@ -372,7 +372,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.impressionSketches = new Map(); // postId -> { view, reaction, detail: RoaringBitmap }
 		this.recentViews = new Map(); // userId -> Map(postId -> viewedAt), newest last
 		this.impressionCountsByPost = new Map(); // postId -> { view, reaction, detail }
-		this.likes = new Map(); // `${userId}:${postId}` -> true
+		this.likes = new Map(); // `${userId}:${postId}` -> reaction timestamp or null
 		this.likedUserIdsByPost = new Map();
 		this.starredUserIdsByPost = new Map();
 		this.stars = new Map();
@@ -1476,8 +1476,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 					this.getPostFeedbackForUser(id),
 				]);
 				const reacted = new Set([
-					...likeIds,
-					...starIds,
+					...likeIds.filter(postId => this.likes.get(`${id}:${postId}`) != null),
+					...starIds.filter(postId => this.stars.get(`${id}:${postId}`) != null),
 					...(this.repostsByUser.get(id) || []),
 				]);
 				const user = this.users.get(id);
@@ -3987,6 +3987,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 		const scanReactions = (store, delta) => {
 			for (const [key, createdAt] of store.entries()) {
+				if (createdAt == null) continue;
 				const [userId, postId] = String(key).split(':').map(Number);
 				const post = this.posts.get(postId);
 				if (!post) continue;
@@ -4858,6 +4859,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async toggleLike(userId, postId) {
 		const key = `${userId}:${postId}`;
 		const currentlyLiked = this.likes.has(key);
+		const hadKnownTime = this.likes.get(key) != null;
 		this._updateUserReactionIndex(this.likedUserIdsByPost, Number(postId), Number(userId), !currentlyLiked);
 
 		const currentCount = this.likeCountByPost.get(postId) || 0;
@@ -4865,8 +4867,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this.likes.delete(key);
 				this._updateUserReactionIndex(this.likedPostIdsByUser, userId, postId, false);
 				this.likeCountByPost.set(postId, Math.max(0, currentCount - 1));
-				this._adjustUserKeywordAffinities(userId, postId, -1);
-				this._adjustUserGenreAffinities(userId, postId, -1);
+				if (hadKnownTime) {
+					this._adjustUserKeywordAffinities(userId, postId, -1);
+					this._adjustUserGenreAffinities(userId, postId, -1);
+				}
 							} else {
 					this.likes.set(key, new Date().toISOString());
 					this._updateUserReactionIndex(this.likedPostIdsByUser, userId, postId, true);
@@ -4904,6 +4908,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async toggleStar(userId, postId) {
 		const key = `${userId}:${postId}`;
 		const currentlyStarred = this.stars.has(key);
+		const hadKnownTime = this.stars.get(key) != null;
 		this._updateUserReactionIndex(this.starredUserIdsByPost, Number(postId), Number(userId), !currentlyStarred);
 
 		const currentCount = this.starCountByPost.get(postId) || 0;
@@ -4912,8 +4917,10 @@ class InMemoryAdapter extends DatabaseAdapter {
 				this.stars.delete(key);
 				this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, false);
 				this.starCountByPost.set(postId, Math.max(0, currentCount - 1));
-				this._adjustUserKeywordAffinities(userId, postId, -3);
-				this._adjustUserGenreAffinities(userId, postId, -3);
+				if (hadKnownTime) {
+					this._adjustUserKeywordAffinities(userId, postId, -3);
+					this._adjustUserGenreAffinities(userId, postId, -3);
+				}
 							} else {
 					this.stars.set(key, new Date().toISOString());
 					this._updateUserReactionIndex(this.starredPostIdsByUser, userId, postId, true);
@@ -6758,8 +6765,13 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._normalizeUserBlockList(user);
 	}
 
+		_orderedReactionIds(index, reactions, userId) {
+			const ids = [...(index.get(Number(userId)) || [])];
+			return ids.sort((a,b) => String(reactions.get(`${userId}:${b}`) ?? '').localeCompare(String(reactions.get(`${userId}:${a}`) ?? '')) || a-b);
+		}
+
 		async getLikeIds(userId, options = {}) {
-			const all = [...(this.likedPostIdsByUser.get(Number(userId)) || [])].reverse()
+			const all = this._orderedReactionIds(this.likedPostIdsByUser, this.likes, userId)
 				.filter((postId) => {
 					const post = this.posts.get(Number(postId));
 					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
@@ -6774,7 +6786,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		}
 
 		async getStarIds(userId, options = {}) {
-			const all = [...(this.starredPostIdsByUser.get(Number(userId)) || [])].reverse()
+			const all = this._orderedReactionIds(this.starredPostIdsByUser, this.stars, userId)
 				.filter((postId) => {
 					const post = this.posts.get(Number(postId));
 					return !post || !this._isPostHiddenFromViewerForList(post, options?.viewerId,
@@ -7514,8 +7526,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const reactedPostIds = normalizedViewerId == null
 				? new Set()
 				: new Set([
-					...(this.likedPostIdsByUser.get(normalizedViewerId) || []),
-					...(this.starredPostIdsByUser.get(normalizedViewerId) || []),
+					...[...(this.likedPostIdsByUser.get(normalizedViewerId) || [])].filter(postId => this.likes.get(`${normalizedViewerId}:${postId}`) != null),
+					...[...(this.starredPostIdsByUser.get(normalizedViewerId) || [])].filter(postId => this.stars.get(`${normalizedViewerId}:${postId}`) != null),
 					...(this.repostsByUser.get(normalizedViewerId) || []),
 				]);
 

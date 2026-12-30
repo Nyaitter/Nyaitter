@@ -1105,21 +1105,21 @@ const methods = {
 					) recent_follows
 				), ARRAY[]::INTEGER[]) AS follow_ids,
 				COALESCE((
-					SELECT array_agg(post_id ORDER BY created_at DESC)
+					SELECT array_agg(post_id ORDER BY created_at DESC NULLS LAST, post_id ASC)
 					FROM (
 						SELECT post_id, created_at
 						FROM likes
 						WHERE user_id = $1
-						ORDER BY created_at DESC
+						ORDER BY created_at DESC NULLS LAST, post_id ASC
 					) recent_likes
 				), ARRAY[]::INTEGER[]) AS like_ids,
 				COALESCE((
-					SELECT array_agg(post_id ORDER BY created_at DESC)
+					SELECT array_agg(post_id ORDER BY created_at DESC NULLS LAST, post_id ASC)
 					FROM (
 						SELECT post_id, created_at
 						FROM stars
 						WHERE user_id = $1
-						ORDER BY created_at DESC
+						ORDER BY created_at DESC NULLS LAST, post_id ASC
 					) recent_stars
 				), ARRAY[]::INTEGER[]) AS star_ids,
 				(

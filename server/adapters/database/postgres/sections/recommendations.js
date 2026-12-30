@@ -202,9 +202,9 @@ const methods = {
 			extendedPromise,
 			this.pool.query(
 				`SELECT post_id FROM (
-					(SELECT post_id, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+					(SELECT post_id, created_at FROM likes WHERE user_id = $1 AND created_at IS NOT NULL ORDER BY created_at DESC NULLS LAST LIMIT 100)
 					UNION ALL
-					(SELECT post_id, created_at FROM stars WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+					(SELECT post_id, created_at FROM stars WHERE user_id = $1 AND created_at IS NOT NULL ORDER BY created_at DESC NULLS LAST LIMIT 100)
 					UNION ALL
 					(SELECT post_id, created_at FROM reposts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
 				) _r`,
@@ -382,10 +382,10 @@ const methods = {
 					[kind],
 				);
 			};
-			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM likes', 'COUNT(*)::numeric');
-			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM likes', 'COUNT(*)::numeric');
-			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM stars', '(3 * COUNT(*))::numeric');
-			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM stars', '(3 * COUNT(*))::numeric');
+			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM likes WHERE created_at IS NOT NULL', 'COUNT(*)::numeric');
+			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM likes WHERE created_at IS NOT NULL', 'COUNT(*)::numeric');
+			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM stars WHERE created_at IS NOT NULL', '(3 * COUNT(*))::numeric');
+			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM stars WHERE created_at IS NOT NULL', '(3 * COUNT(*))::numeric');
 			await insertContrib('keyword', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
 			await insertContrib('genre', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
 
@@ -720,9 +720,9 @@ const methods = {
 				needsReactions
 					? this.pool.query(
 						`SELECT post_id FROM (
-							(SELECT post_id, created_at FROM likes WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+							(SELECT post_id, created_at FROM likes WHERE user_id = $1 AND created_at IS NOT NULL ORDER BY created_at DESC NULLS LAST LIMIT 100)
 							UNION ALL
-							(SELECT post_id, created_at FROM stars WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
+							(SELECT post_id, created_at FROM stars WHERE user_id = $1 AND created_at IS NOT NULL ORDER BY created_at DESC NULLS LAST LIMIT 100)
 							UNION ALL
 							(SELECT post_id, created_at FROM reposts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
 						) _r`,

@@ -399,12 +399,12 @@ test('TrustScore: 自分の反応を上限の外に置き、いいねとスタ�
   const users = [author];
   for (let index = 0; index < 12; index++) users.push(await trustUser(adapter));
   const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec('CREATE TABLE likes(user_id INTEGER,post_id INTEGER); CREATE TABLE stars(user_id INTEGER,post_id INTEGER)');
+  sqlite.exec('CREATE TABLE likes(user_id INTEGER,post_id INTEGER,created_at TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE stars(user_id INTEGER,post_id INTEGER,created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
   for (const user of users) {
     await adapter.toggleLike(user.id, post.id);
     await adapter.toggleStar(user.id, post.id);
-    sqlite.prepare('INSERT INTO likes VALUES(?,?)').run(user.id,post.id);
-    sqlite.prepare('INSERT INTO stars VALUES(?,?)').run(user.id,post.id);
+    sqlite.prepare('INSERT INTO likes(user_id,post_id) VALUES(?,?)').run(user.id,post.id);
+    sqlite.prepare('INSERT INTO stars(user_id,post_id) VALUES(?,?)').run(user.id,post.id);
   }
   const first = await adapter.listPositivePostUsers(post.id,4,author.id);
   const again = await adapter.listPositivePostUsers(post.id,4,author.id);

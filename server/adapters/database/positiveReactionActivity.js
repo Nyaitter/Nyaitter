@@ -32,7 +32,7 @@ function reactionActivityQuery(dialect, { grouped = false } = {}) {
     SELECT r.post_id, ${timestamp} AS occurred_at FROM ${table} r JOIN posts p ON p.id = r.post_id JOIN users u ON u.id = p.user_id
     WHERE r.user_id = ${actor} AND ${timestamp} >= ${weekFrom} AND ${timestamp} <= ${now}
       AND p.user_id <> r.user_id AND ${publicEligible}
-    ORDER BY ${timestamp} DESC, r.post_id
+    ORDER BY ${timestamp} DESC${pg ? ' NULLS LAST' : ''}, r.post_id
     LIMIT ${REACTION_ACTIVITY.week.cap}
   ) AS selected`;
   const requested = pg ? 'unnest($1::bigint[]) AS requested(user_id)' : 'json_each(?1) requested';
@@ -55,7 +55,7 @@ function reactionActivityQuery(dialect, { grouped = false } = {}) {
     FROM wanted requested CROSS JOIN LATERAL (
       SELECT r.post_id, r.created_at AS occurred_at FROM ${table} r
       WHERE r.user_id = requested.user_id AND r.created_at >= ${weekFrom} AND r.created_at <= ${now}
-      ORDER BY r.created_at DESC, r.post_id LIMIT ${REACTION_ACTIVITY.week.cap + 1}
+      ORDER BY r.created_at DESC NULLS LAST, r.post_id LIMIT ${REACTION_ACTIVITY.week.cap + 1}
     ) selected`;
   // Public visibility JSON selectivity must not cause a whole-post scan per target.
   return `WITH wanted AS MATERIALIZED (SELECT user_id FROM ${requested}),

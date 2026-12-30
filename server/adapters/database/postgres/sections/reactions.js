@@ -36,7 +36,7 @@ const methods = {
 	// 期限切れの差し引き済みの日（swept_through_day 以前）の分は
 	// カウンタに含まれていないため、減らすときも触らない。
 	async _adjustLikeTotal(client, userId, delta, likeCreatedAt) {
-		if (!(await this._likeTotalsReady(client))) return;
+		if (likeCreatedAt == null || !(await this._likeTotalsReady(client))) return;
 		await client.query(
 			`WITH bounds AS (
 				SELECT swept_through_day FROM user_like_totals_state WHERE id = 1
@@ -65,7 +65,7 @@ const methods = {
 			`WITH removed AS (
 				SELECT user_id, (created_at AT TIME ZONE 'UTC')::date AS day, COUNT(*)::int AS n
 				FROM likes
-				WHERE post_id = ANY($1::int[]) AND ($2::int IS NULL OR user_id <> $2)
+				WHERE post_id = ANY($1::int[]) AND created_at IS NOT NULL AND ($2::int IS NULL OR user_id <> $2)
 				GROUP BY user_id, (created_at AT TIME ZONE 'UTC')::date
 			), bucketed AS (
 				UPDATE user_like_daily_counts b
@@ -126,7 +126,7 @@ const methods = {
 		const pId = Number(postId);
 		const now = new Date().toISOString();
 
-		const { liked, unliked, count, tags, genres } = await this._withTransaction(async (client) => {
+		const { liked, affinityDelta, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
 				'DELETE FROM likes WHERE user_id = $1 AND post_id = $2 RETURNING created_at',
 				[uId, pId],
@@ -140,9 +140,9 @@ const methods = {
 				added = inserted.rowCount > 0;
 			}
 			const delta = removed.rowCount > 0 ? -1 : (added ? 1 : 0);
-			if (delta !== 0) {
-				await this._adjustLikeTotal(client, uId, delta, removed.rows[0]?.created_at || now);
-			}
+			const reactionAt = added ? now : removed.rows[0]?.created_at;
+			const affinityDelta = reactionAt == null ? 0 : delta;
+			if (affinityDelta !== 0) await this._adjustLikeTotal(client, uId, affinityDelta, reactionAt);
 			const updated = await client.query(
 				`UPDATE posts
 				 SET like_count = GREATEST(0, like_count + $1)
@@ -152,21 +152,19 @@ const methods = {
 			);
 			return {
 				liked: added,
-				unliked: removed.rowCount > 0,
+				affinityDelta,
 				count: Math.max(0, Number(updated.rows[0]?.like_count) || 0),
 				tags: updated.rows[0]?.tags,
 				genres: updated.rows[0]?.genres,
 			};
 		});
 
-		if (tags && (liked || unliked)) {
-			const delta = liked ? 1 : -1;
-			this.queueUserKeywordAffinityDelta(uId, tags, delta);
+		if (tags && affinityDelta) {
+			this.queueUserKeywordAffinityDelta(uId, tags, affinityDelta);
 			this._invalidateAffinityCaches(uId,'keyword');
 		}
-		if (liked || unliked) {
-			const delta = liked ? 1 : -1;
-			this.queueUserGenreAffinityDelta(uId, genres, delta);
+		if (affinityDelta) {
+			this.queueUserGenreAffinityDelta(uId, genres, affinityDelta);
 			this._invalidateAffinityCaches(uId,'genre');
 		}
 		this._reactionCache?.delete(uId);
@@ -211,13 +209,13 @@ const methods = {
 			? ` JOIN posts p ON p.id = likes.post_id AND ${viewerClause}` : '';
 		if (Number.isSafeInteger(limit) && limit > 0) {
 			const { rows } = await this.pool.query(
-				`SELECT likes.post_id FROM likes${joinClause} WHERE likes.user_id = $1 ORDER BY likes.created_at DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+				`SELECT likes.post_id FROM likes${joinClause} WHERE likes.user_id = $1 ORDER BY likes.created_at DESC NULLS LAST, likes.post_id ASC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
 				[...values, limit, Number.isSafeInteger(offset) && offset > 0 ? offset : 0],
 			);
 			return rows.map((row) => Number(row.post_id));
 		}
 		const { rows } = await this.pool.query(
-			`SELECT likes.post_id FROM likes${joinClause} WHERE likes.user_id = $1 ORDER BY likes.created_at DESC`,
+			`SELECT likes.post_id FROM likes${joinClause} WHERE likes.user_id = $1 ORDER BY likes.created_at DESC NULLS LAST, likes.post_id ASC`,
 			values,
 		);
 		return rows.map((row) => Number(row.post_id));
@@ -228,9 +226,9 @@ const methods = {
 		const pId = Number(postId);
 		const now = new Date().toISOString();
 
-		const { starred, unstarred, count, tags, genres } = await this._withTransaction(async (client) => {
+		const { starred, affinityDelta, count, tags, genres } = await this._withTransaction(async (client) => {
 			const removed = await client.query(
-				'DELETE FROM stars WHERE user_id = $1 AND post_id = $2 RETURNING 1',
+				'DELETE FROM stars WHERE user_id = $1 AND post_id = $2 RETURNING created_at',
 				[uId, pId],
 			);
 			let added = false;
@@ -251,21 +249,19 @@ const methods = {
 			);
 			return {
 				starred: added,
-				unstarred: removed.rowCount > 0,
+				affinityDelta: (added || removed.rows[0]?.created_at != null) ? delta * 3 : 0,
 				count: Math.max(0, Number(updated.rows[0]?.star_count) || 0),
 				tags: updated.rows[0]?.tags,
 				genres: updated.rows[0]?.genres,
 			};
 		});
 
-		if (tags && (starred || unstarred)) {
-			const delta = starred ? 3 : -3;
-			this.queueUserKeywordAffinityDelta(uId, tags, delta);
+		if (tags && affinityDelta) {
+			this.queueUserKeywordAffinityDelta(uId, tags, affinityDelta);
 			this._invalidateAffinityCaches(uId,'keyword');
 		}
-		if (starred || unstarred) {
-			const delta = starred ? 3 : -3;
-			this.queueUserGenreAffinityDelta(uId, genres, delta);
+		if (affinityDelta) {
+			this.queueUserGenreAffinityDelta(uId, genres, affinityDelta);
 			this._invalidateAffinityCaches(uId,'genre');
 		}
 		this._reactionCache?.delete(uId);
@@ -309,13 +305,13 @@ const methods = {
 			? ` JOIN posts p ON p.id = stars.post_id AND ${viewerClause}` : '';
 		if (Number.isSafeInteger(limit) && limit > 0) {
 			const { rows } = await this.pool.query(
-				`SELECT stars.post_id FROM stars${joinClause} WHERE stars.user_id = $1 ORDER BY stars.created_at DESC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+				`SELECT stars.post_id FROM stars${joinClause} WHERE stars.user_id = $1 ORDER BY stars.created_at DESC NULLS LAST, stars.post_id ASC LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
 				[...values, limit, Number.isSafeInteger(offset) && offset > 0 ? offset : 0],
 			);
 			return rows.map((row) => Number(row.post_id));
 		}
 		const { rows } = await this.pool.query(
-			`SELECT stars.post_id FROM stars${joinClause} WHERE stars.user_id = $1 ORDER BY stars.created_at DESC`,
+			`SELECT stars.post_id FROM stars${joinClause} WHERE stars.user_id = $1 ORDER BY stars.created_at DESC NULLS LAST, stars.post_id ASC`,
 			values,
 		);
 		return rows.map((row) => Number(row.post_id));
@@ -464,13 +460,13 @@ const methods = {
 			`WITH top_ids AS (
 				SELECT user_id, created_at FROM likes
 				WHERE post_id = $1
-				ORDER BY created_at DESC, user_id DESC
+				ORDER BY created_at DESC NULLS LAST, user_id DESC
 				LIMIT $2 OFFSET $3
 			)
 			SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, t.created_at as liked_at
 			FROM top_ids t
 			JOIN users u ON u.id = t.user_id
-			ORDER BY t.created_at DESC, t.user_id DESC`,
+			ORDER BY t.created_at DESC NULLS LAST, t.user_id DESC`,
 			[Number(postId), safeLimit, safeOffset],
 		);
 		return rows.map((r) => ({
@@ -492,13 +488,13 @@ const methods = {
 			`WITH top_ids AS (
 				SELECT user_id, created_at FROM stars
 				WHERE post_id = $1
-				ORDER BY created_at DESC, user_id DESC
+				ORDER BY created_at DESC NULLS LAST, user_id DESC
 				LIMIT $2
 			)
 			SELECT u.id as user_id, u.name, u.handle, u.icon_data, u.verify, u.admin, u.bio, t.created_at as starred_at
 			FROM top_ids t
 			JOIN users u ON u.id = t.user_id
-			ORDER BY t.created_at DESC, t.user_id DESC`,
+			ORDER BY t.created_at DESC NULLS LAST, t.user_id DESC`,
 			[Number(postId), safeLimit],
 		);
 		return rows.map((r) => ({

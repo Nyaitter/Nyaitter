@@ -4781,8 +4781,8 @@ export default {
 					badgesRes,
 				] = await db.batch([
 					db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC, following_id ASC').bind(userId),
-					db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC').bind(userId),
-					db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC').bind(userId),
+					db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC NULLS LAST, post_id ASC').bind(userId),
+					db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC NULLS LAST, post_id ASC').bind(userId),
 					db.prepare('SELECT post_id FROM pinned_posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(userId),
 					db.prepare('SELECT * FROM notifications WHERE user_id = ? AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id) ORDER BY created_at DESC, id DESC LIMIT ?').bind(userId, userId, notifLimit),
 					db.prepare('SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read = 0 AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = notifications.from_user_id)').bind(userId, userId),
@@ -6006,11 +6006,11 @@ export default {
 						db.prepare('SELECT genre, score, updated_at FROM user_genre_affinities WHERE user_id = ? ORDER BY score DESC LIMIT 200').bind(profileUserId).all().catch(() => ({ results: [] })),
 						db.prepare('SELECT following_id FROM follows WHERE follower_id = ? ORDER BY created_at DESC, following_id ASC').bind(profileUserId).all(),
 						db.prepare(`SELECT post_id FROM (
-								(SELECT post_id, created_at FROM likes WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
+								SELECT post_id FROM (SELECT post_id, created_at FROM likes WHERE user_id = ? AND created_at IS NOT NULL ORDER BY created_at DESC LIMIT 100)
 								UNION ALL
-								(SELECT post_id, created_at FROM stars WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
+								SELECT post_id FROM (SELECT post_id, created_at FROM stars WHERE user_id = ? AND created_at IS NOT NULL ORDER BY created_at DESC LIMIT 100)
 								UNION ALL
-								(SELECT post_id, created_at FROM reposts WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
+								SELECT post_id FROM (SELECT post_id, created_at FROM reposts WHERE user_id = ? ORDER BY created_at DESC LIMIT 100)
 							) _r`).bind(profileUserId, profileUserId, profileUserId).all(),
 						db.prepare(`SELECT pf.post_id, p.user_id AS author_id, p.tags
 							FROM post_feedback pf JOIN posts p ON p.id = pf.post_id
@@ -6810,11 +6810,13 @@ export default {
 				const body = await request.json();
 				const userId = Number(body.userId);
 
-				const existing = await db.prepare('SELECT 1 FROM likes WHERE user_id = ? AND post_id = ?').bind(userId, postId).first();
+				const existing = await db.prepare('SELECT created_at FROM likes WHERE user_id = ? AND post_id = ?').bind(userId, postId).first();
 				if (existing) {
 					await db.prepare('DELETE FROM likes WHERE user_id = ? AND post_id = ?').bind(userId, postId).run();
-					await adjustUserKeywordAffinities(db, userId, postId, -1);
-					await adjustUserGenreAffinities(db, userId, postId, -1);
+					if (existing.created_at != null) {
+						await adjustUserKeywordAffinities(db, userId, postId, -1);
+						await adjustUserGenreAffinities(db, userId, postId, -1);
+					}
 				} else {
 					const now = new Date().toISOString();
 					await db.prepare('INSERT INTO likes (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
@@ -6845,8 +6847,8 @@ export default {
 				const rawOffset = Number(url.searchParams.get('offset'));
 				const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
 				const { results } = paged
-					? await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(userId, rawLimit, offset).all()
-					: await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+					? await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC NULLS LAST, post_id ASC LIMIT ? OFFSET ?').bind(userId, rawLimit, offset).all()
+					: await db.prepare('SELECT post_id FROM likes WHERE user_id = ? ORDER BY created_at DESC NULLS LAST, post_id ASC').bind(userId).all();
 				return json((results || []).map((r) => r.post_id));
 			}
 
@@ -6855,11 +6857,13 @@ export default {
 				const body = await request.json();
 				const userId = Number(body.userId);
 
-				const existing = await db.prepare('SELECT 1 FROM stars WHERE user_id = ? AND post_id = ?').bind(userId, postId).first();
+				const existing = await db.prepare('SELECT created_at FROM stars WHERE user_id = ? AND post_id = ?').bind(userId, postId).first();
 				if (existing) {
 					await db.prepare('DELETE FROM stars WHERE user_id = ? AND post_id = ?').bind(userId, postId).run();
-					await adjustUserKeywordAffinities(db, userId, postId, -3);
-					await adjustUserGenreAffinities(db, userId, postId, -3);
+					if (existing.created_at != null) {
+						await adjustUserKeywordAffinities(db, userId, postId, -3);
+						await adjustUserGenreAffinities(db, userId, postId, -3);
+					}
 				} else {
 					const now = new Date().toISOString();
 					await db.prepare('INSERT INTO stars (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, postId, now).run();
@@ -6890,8 +6894,8 @@ export default {
 				const rawOffset = Number(url.searchParams.get('offset'));
 				const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
 				const { results } = paged
-					? await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?').bind(userId, rawLimit, offset).all()
-					: await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC').bind(userId).all();
+					? await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC NULLS LAST, post_id ASC LIMIT ? OFFSET ?').bind(userId, rawLimit, offset).all()
+					: await db.prepare('SELECT post_id FROM stars WHERE user_id = ? ORDER BY created_at DESC NULLS LAST, post_id ASC').bind(userId).all();
 				return json((results || []).map((r) => r.post_id));
 			}
 
@@ -8514,7 +8518,7 @@ export default {
 					 FROM likes l
 					 JOIN users u ON u.id = l.user_id
 					 WHERE l.post_id = ?
-					 ORDER BY l.created_at DESC LIMIT ? OFFSET ?`
+					 ORDER BY l.created_at DESC NULLS LAST, l.user_id DESC LIMIT ? OFFSET ?`
 				).bind(postId, limit, offset).all();
 				return json((results || []).map((row) => ({
 					user_id: Number(row.user_id),

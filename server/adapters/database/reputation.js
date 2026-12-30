@@ -28,8 +28,8 @@ function positivePostSampleQuery(dialect) {
   const [postId, authorId, offset, limit] = dialect === 'postgres'
     ? ['$1', '$2', '$3', '$4'] : ['?1', '?2', '?3', '?4'];
   return `SELECT user_id FROM (
-    SELECT user_id FROM likes WHERE post_id=${postId} AND user_id<>${authorId}
-    UNION SELECT user_id FROM stars WHERE post_id=${postId} AND user_id<>${authorId}
+    SELECT user_id FROM likes WHERE post_id=${postId} AND user_id<>${authorId} AND created_at IS NOT NULL
+    UNION SELECT user_id FROM stars WHERE post_id=${postId} AND user_id<>${authorId} AND created_at IS NOT NULL
   ) AS positive_users
   ORDER BY (((CAST(user_id AS BIGINT) % ${REACTION_SAMPLE_PRIME}) * ${REACTION_SAMPLE_FACTOR}) + ${offset}) % ${REACTION_SAMPLE_PRIME}, user_id
   LIMIT ${limit}`;
@@ -372,7 +372,9 @@ function installMemory(Adapter) {
       const week = new Set();
       for (const [index, reactions] of [[this.likedPostIdsByUser, this.likes], [this.starredPostIdsByUser, this.stars]]) {
         for (const postId of index.get(uid) || []) {
-          const timestamp = new Date(reactions.get(`${uid}:${postId}`)).getTime();
+          const occurredAt = reactions.get(`${uid}:${postId}`);
+          if (occurredAt == null) continue;
+          const timestamp = new Date(occurredAt).getTime();
           if (!Number.isFinite(timestamp) || timestamp < weekFromMs || timestamp > nowMs) continue;
           const post = this.posts.get(postId);
           const author = Number(post?.userId ?? post?.user_id);
@@ -390,7 +392,10 @@ function installMemory(Adapter) {
     return result;
   };
   Adapter.prototype.listPositivePostUsers = async function(postId,limit=200,authorId=0) {
-    const ids = new Set([...(this.likedUserIdsByPost.get(Number(postId)) || []),...(this.starredUserIdsByPost.get(Number(postId)) || [])]);
+    const ids = new Set();
+    for (const [index, reactions] of [[this.likedUserIdsByPost,this.likes],[this.starredUserIdsByPost,this.stars]]) {
+      for (const uid of index.get(Number(postId)) || []) if (reactions.get(`${uid}:${postId}`) != null) ids.add(uid);
+    }
     ids.delete(Number(authorId));
     const offset = BigInt(positivePostSampleOffset(postId));
     return [...ids].map(id => ({id, order:Number((BigInt(id) * REACTION_SAMPLE_FACTOR + offset) % REACTION_SAMPLE_PRIME)}))
