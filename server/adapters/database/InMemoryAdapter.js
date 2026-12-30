@@ -7661,19 +7661,20 @@ class InMemoryAdapter extends DatabaseAdapter {
 			const { oldest, after, liked, bookmarked, viewerId, beforeId, sinceId, limit, profileReaction } = options;
 			if (profileReaction) {
 				const isLike = reactionTable(profileReaction) === 'likes';
-				const idSet = (isLike ? this.likedPostIdsByUser : this.starredPostIdsByUser).get(profileReaction.ownerId) || [];
+				const index = isLike ? this.likedPostIdsByUser : this.starredPostIdsByUser;
 				const reactions = isLike ? this.likes : this.stars;
-				const epoch = '1970-01-01T00:00:00.000Z';
 				const rows = [];
-				for (const id of idSet) {
+				for (const id of this._orderedReactionIds(index, reactions, profileReaction.ownerId)) {
+					const search_at = reactions.get(`${profileReaction.ownerId}:${id}`) || null;
+					if (after && (after.at == null
+						? search_at != null || id <= after.id
+						: search_at != null && (search_at > after.at || (search_at === after.at && id <= after.id)))) continue;
 					const post = this.posts.get(id);
 					if (!post || this._isPostHiddenFromViewerForList(post, viewerId,
 						{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
-					const search_at = reactions.get(`${profileReaction.ownerId}:${id}`) || epoch;
-					if (after && (search_at > after.at || (search_at === after.at && id >= after.id))) continue;
 					rows.push({ ...post, search_at });
+					if (rows.length > limit) break;
 				}
-				rows.sort((a, b) => (a.search_at === b.search_at ? b.id - a.id : (a.search_at < b.search_at ? 1 : -1)));
 				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId);
 			}
 			const rows = [];

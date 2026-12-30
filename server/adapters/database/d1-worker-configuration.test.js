@@ -94,3 +94,16 @@ test('an old D1 Worker never runs a global search in place of profile reaction s
   assert.deepEqual(calls,[['/posts/search/profile-reactions/window','POST']]);
   assert.deepEqual(await adapter.orderedSearchWindow(opts), {points:[{id:11,match:true}],more:false});
 });
+
+
+test('profile reaction cursors reject a Worker that responds in the previous ordering', async () => {
+  for (const reaction_order of [undefined, 'old-order', 'dated-desc-post-asc-v2']) {
+    const adapter = new D1Adapter({workerUrl:'https://worker.example.test',fetch:async(url,init)=>{
+      assert.equal(JSON.parse(init.body).profileReaction.order_version,'dated-desc-post-asc-v2');
+      return Response.json({points:[{id:99,at:null,match:true}],more:false,...(reaction_order && {reaction_order})});
+    }});
+    const operation=adapter.orderedSearchWindow({query:'',viewerId:1,limit:10,profileReaction:{ownerId:9,section:'likes'}});
+    if (reaction_order==='dated-desc-post-asc-v2') assert.equal((await operation).points[0].id,99);
+    else await assert.rejects(operation,{statusCode:503});
+  }
+});

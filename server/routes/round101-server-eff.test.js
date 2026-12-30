@@ -125,7 +125,11 @@ async function buildFixture(db) {
 	for (let i = 0; i < 15; i += 1) likeTargets.push(await mk(blockedByViewer, `like blocked ${i}`));
 	for (let i = 0; i < 15; i += 1) likeTargets.push(await mk(locked, `like locked ${i}`));
 	for (let i = 0; i < 15; i += 1) likeTargets.push(await mk(schedAuthor, `like scheduled ${i}`, { scheduledAt: future }));
-	for (const p of likeTargets) { await db.toggleLike(plain.id, p.id); await db.toggleStar(plain.id, p.id); }
+	for (const [index, p] of likeTargets.entries()) {
+		await db.toggleLike(plain.id, p.id); await db.toggleStar(plain.id, p.id);
+		const at = new Date(Date.UTC(2026,0,1,0,0,index)).toISOString();
+		db.likes.set(`${plain.id}:${p.id}`, at); db.stars.set(`${plain.id}:${p.id}`, at);
+	}
 
 	const root = await mk(plain, 'reply root');
 	const replyVisible = [];
@@ -276,26 +280,26 @@ test('181: メディア一覧は予約投稿の窓を辿らず1回の取得で�
 
 test('182: いいね一覧は見えない投稿の窓を辿らず1回の取得で済む', async (t) => {
 	const db = new InMemoryAdapter();
-	const counts = countCalls(db, ['getLikeIds']);
+	const counts = countCalls(db, ['orderedSearchWindow']);
 	const fx = await buildFixture(db);
 	const { server, base } = await listen(mount(db));
 	t.after(() => server.close());
 	const res = await call(base, 'GET', `/users/${fx.plain.id}/likes?limit=5`, fx.token);
 	assert.equal(res.status, 200);
 	assert.deepEqual(res.body.posts.map((p) => p.id), newestFirst(fx.likeVisible, 5));
-	assert.equal(counts.getLikeIds, 1);
+	assert.equal(counts.orderedSearchWindow, 1);
 });
 
 test('182: スター一覧は見えない投稿の窓を辿らず1回の取得で済む', async (t) => {
 	const db = new InMemoryAdapter();
-	const counts = countCalls(db, ['getStarIds']);
+	const counts = countCalls(db, ['orderedSearchWindow']);
 	const fx = await buildFixture(db);
 	const { server, base } = await listen(mount(db));
 	t.after(() => server.close());
 	const res = await call(base, 'GET', `/users/${fx.plain.id}/stars?limit=5`, fx.token);
 	assert.equal(res.status, 200);
 	assert.deepEqual(res.body.posts.map((p) => p.id), newestFirst(fx.likeVisible, 5));
-	assert.equal(counts.getStarIds, 1);
+	assert.equal(counts.orderedSearchWindow, 1);
 });
 
 test('183: 返信一覧は見えない返信の窓を辿らず1回の取得で済む', async (t) => {

@@ -6136,11 +6136,18 @@ export default {
 					|| ((options.liked || options.bookmarked) && !(Number.isSafeInteger(options.viewerId) && options.viewerId > 0))) {
 					return badRequest('Invalid search window');
 				}
-				const { sql, values } = orderedWindowUtil.orderedSearchSql(options, 'sqlite');
+				// Worker-first upgrades retain the prior ordering for callers without a version.
+				const version = options.profileReaction?.order_version;
+				if (profileWindow && version != null && version !== orderedWindowUtil.PROFILE_REACTION_ORDER_VERSION) {
+					return badRequest('Invalid profile reaction order');
+				}
+				const legacyProfileOrder = profileWindow && version == null;
+				const { sql, values } = orderedWindowUtil.orderedSearchSql(options, 'sqlite', null, { legacyProfileOrder });
 				const { results } = await db.prepare(sql).bind(...values).all();
 				const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 				const related = needsRelated ? findRelatedWords(await getWorkerTagRelations(db), options.query) : [];
-				return json(orderedWindowUtil.classifySearchWindow(results || [], options, related));
+				const window = orderedWindowUtil.classifySearchWindow(results || [], options, related);
+				return json(profileWindow && !legacyProfileOrder ? { ...window, reaction_order: orderedWindowUtil.PROFILE_REACTION_ORDER_VERSION } : window);
 			}
 
 			if (method === 'GET' && pathname === '/posts/search/ids') {

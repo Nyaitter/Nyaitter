@@ -3,8 +3,10 @@
 const { matchesPostSearch, buildPostSearchSql } = require('./postSearchQuery');
 const { extractViewContent } = require('./viewContent');
 const { isFuzzyMatch } = require('./fuzzySearch');
+const { isUserId } = require('./userIds');
 
 const MAX_WINDOW = 100;
+const PROFILE_REACTION_ORDER_VERSION = 'dated-desc-post-asc-v2';
 
 function matchRow(post, { query, filters, phase }, related, getReplyAuthor) {
 	if (filters) return matchesPostSearch(post, filters, getReplyAuthor);
@@ -31,7 +33,7 @@ function classifySearchWindow(rows, options, related = [], getReplyAuthor) {
 	};
 }
 
-function orderedSearchSql(options, dialect, profileVisibility = null) {
+function orderedSearchSql(options, dialect, profileVisibility = null, { legacyProfileOrder = false } = {}) {
 	const pg = dialect === 'postgres';
 	const { after, beforeId, sinceId, viewerId, liked, bookmarked, oldest, filters, profileReaction } = options;
 	const values = [];
@@ -43,14 +45,19 @@ function orderedSearchSql(options, dialect, profileVisibility = null) {
 	const rowId = profileTable ? 'r.post_id' : 'p.id';
 	const t = pg ? relationTime : `julianday(${relationTime})`;
 	if (after) {
-		if (profileTable && after.at == null) {
-			// Match each backend's existing DESC ordering of legacy undated reactions.
-			const remainingNulls = `(${t} IS NULL AND ${rowId} < ${bind(after.id)})`;
-			clauses.push(pg ? `(${remainingNulls} OR ${t} IS NOT NULL)` : remainingNulls);
+		if (profileTable && !legacyProfileOrder) {
+			// 日時不明の反応は末尾、同時刻と日時不明同士は投稿IDの昇順。
+			if (after.at == null) clauses.push(`(${t} IS NULL AND ${rowId} > ${bind(after.id)})`);
+			else {
+				const bindTime = () => pg ? bind(after.at) : `julianday(${bind(after.at)})`;
+				clauses.push(`(${t} < ${bindTime()} OR (${t} = ${bindTime()} AND ${rowId} > ${bind(after.id)}) OR ${t} IS NULL)`);
+			}
+		} else if (profileTable && after.at == null) {
+			clauses.push(`(${t} IS NULL AND ${rowId} < ${bind(after.id)})`);
 		} else {
 			const key = bind(after.at);
 			const remainder = `(${t}, ${rowId}) ${oldest ? '>' : '<'} (${pg ? key : 'julianday(' + key + ')'}, ${bind(after.id)})`;
-			clauses.push(profileTable && !pg ? `(${remainder} OR ${t} IS NULL)` : remainder);
+			clauses.push(profileTable ? `(${remainder} OR ${t} IS NULL)` : remainder);
 		}
 	}
 	if (beforeId) clauses.push('p.id < ' + bind(beforeId));
@@ -59,7 +66,7 @@ function orderedSearchSql(options, dialect, profileVisibility = null) {
 		clauses.push(`EXISTS (SELECT 1 FROM ${table} r WHERE r.user_id = ${bind(viewerId)} AND r.post_id = p.id)`);
 	}
 	// Postgres has indexed display text. D1 may derive display text only when reading the post.
-	if (pg && (filters || options.phase === 'direct')) {
+	if (pg && (filters || (options.phase === 'direct' && options.query))) {
 		const directFilters = filters || { tokens: [{ type: 'text', value: options.query }] };
 		// 直接の語だけを述語にする段は、小文字化済みの列だけで判定する
 		// position 形にする。演算子付きの検索は filters 側の従来形のまま。
@@ -77,6 +84,7 @@ function orderedSearchSql(options, dialect, profileVisibility = null) {
 		if (viewerClause) clauses.push(viewerClause);
 	}
 	const dir = oldest ? 'ASC' : 'DESC';
+	const order = profileTable && !legacyProfileOrder ? profileReactionOrderSql(t, rowId, after?.at === null) : `${t} ${dir}, ${rowId} ${dir}`;
 	const select = 'p.id, p.created_at' + (pg ? `, ${relationTime}::text AS search_at`
 		: profileTable ? ', CASE WHEN julianday(r.created_at) IS NOT NULL THEN r.created_at END AS search_at' : '')
 		+ (options.query || filters ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
@@ -86,14 +94,18 @@ function orderedSearchSql(options, dialect, profileVisibility = null) {
 			? ', (SELECT parent.user_id FROM posts parent WHERE parent.id = p.reply_to) AS reply_author_id' : '');
 	const limit = Math.min(MAX_WINDOW, Math.max(1, Math.trunc(options.limit) || 1));
 	return { sql: `SELECT ${select} FROM ${source} WHERE ${clauses.join(' AND ')}
-		ORDER BY ${t} ${dir}, ${rowId} ${dir} LIMIT ${bind(limit + 1)}`, values };
+		ORDER BY ${order} LIMIT ${bind(limit + 1)}`, values };
+}
+
+function profileReactionOrderSql(time, id, undatedOnly = false) {
+	return undatedOnly ? `${id} ASC` : `${time} DESC NULLS LAST, ${id} ASC`;
 }
 
 function reactionTable({ ownerId, section }) {
-	if (!Number.isSafeInteger(ownerId) || ownerId < 0 || !['likes', 'stars'].includes(section)) {
+	if (!Number.isSafeInteger(ownerId) || !isUserId(ownerId) || !['likes', 'stars'].includes(section)) {
 		throw new TypeError('Invalid profile reaction search scope');
 	}
 	return section;
 }
 
-module.exports = { MAX_WINDOW, classifySearchWindow, orderedSearchSql, reactionTable };
+module.exports = { MAX_WINDOW, PROFILE_REACTION_ORDER_VERSION, classifySearchWindow, orderedSearchSql, reactionTable };

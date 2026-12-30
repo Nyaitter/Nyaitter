@@ -1522,8 +1522,8 @@ router.get({
 		return res.status(400).json({ error: 'Invalid search query' });
 	}
 	const query = req.query.q?.trim() || '';
+	res.set('Cache-Control', 'private, no-store');
 	if (query) {
-		res.set('Cache-Control', 'private, no-store');
 		let passed = false;
 		await searchLimiter(req, res, () => { passed = true; });
 		if (!passed) return;
@@ -1546,104 +1546,26 @@ router.get({
 		}
 		if (!isProfileSectionVisible(user, req.user?.id ?? null, section, req.user?.visibilityUser || req.user)) return sendPrivateProfileSection(res, section);
 		if (!await isLockedRelationshipListVisible(db, user, req.user?.id ?? null)) return sendPrivateProfileSection(res, section);
-		if (query) {
-			if (!Number.isSafeInteger(offset) || limit < 1 || (req.query.cursor != null && typeof req.query.cursor !== 'string')) {
-				return res.status(400).json({ error: 'Invalid profile search page' });
-			}
-			if (typeof db.orderedSearchWindow !== 'function') {
-				return res.status(503).json({ error: '現在この検索条件を利用できません' });
-			}
-			const viewerId = req.user?.id ?? null;
-			const knownViewer = req.user?.visibilityUser || null;
-			const result = await searchProfileReactionPosts(db, {
-				ownerId: userId, section, viewerId, knownViewer, query, limit, offset,
-				cursor: req.query.cursor || null,
-			});
-			const posts = await serializePostsBatch(
-				db, result.posts, viewerId, getPublicUrl(req), knownViewer, result.visibilityContext,
-				{ viewerKey: viewerKeyForRequest(req, viewerId) },
-			);
-			return res.json({ posts, has_more: result.has_more, next_cursor: result.next_cursor });
+		if (!Number.isSafeInteger(offset) || limit < 1 || (req.query.cursor != null && typeof req.query.cursor !== 'string')) {
+			return res.status(400).json({ error: 'Invalid profile reaction page' });
 		}
-		// offset は表示可能な投稿を基準に数える。ソースをチャンクで辿り、
-		// 表示可能なものだけを数えてページを組み立てる。
-		const fetchIds = section === 'likes'
-			? (options) => db.getLikeIds(userId, options)
-			: (options) => db.getStarIds(userId, options);
-		const CHUNK_SIZE = 100;
-		const MAX_SCAN = 5000;
-		const collected = [];
-		const seenIds = new Set();
-		let hasMore = false;
-		let skipRemaining = offset;
-		let scanned = 0;
-		let sourceOffset = 0;
-		let sourceList = null;
-		let sourceDone = false;
-		const visibilityContextOut = { context: null };
-		while (collected.length <= limit && !sourceDone) {
-			if (scanned >= MAX_SCAN) {
-				// 走査上限では、残りがあるものとして返す（前進保証）。
-				hasMore = true;
-				break;
-			}
-			// 必要な表示可能件数だけを取る。余分に取ると捨てる分の
-			// シリアライズまで走る。
-			const want = Math.min(CHUNK_SIZE, MAX_SCAN - scanned, skipRemaining + limit + 1 - collected.length);
-			let chunkIds;
-			if (sourceList) {
-				chunkIds = sourceList.slice(sourceOffset, sourceOffset + want);
-				sourceOffset += chunkIds.length;
-				if (sourceOffset >= sourceList.length) sourceDone = true;
-			} else {
-				const fetched = await fetchIds({ limit: want, offset: sourceOffset, viewerId: req.user?.id || null });
-				const fetchedIds = Array.isArray(fetched) ? fetched : [];
-				if (fetchedIds.length > want) {
-					// ページ取得に対応しないアダプタは全件を返すため、受け取った一覧をソースとして辿る。
-					sourceList = fetchedIds;
-					chunkIds = sourceList.slice(sourceOffset, sourceOffset + want);
-					sourceOffset += chunkIds.length;
-					if (sourceOffset >= sourceList.length) sourceDone = true;
-				} else {
-					chunkIds = fetchedIds;
-					sourceOffset += fetchedIds.length;
-					if (fetchedIds.length < want) sourceDone = true;
-				}
-			}
-			const freshIds = chunkIds.filter((id) => {
-				const key = Number(id);
-				if (seenIds.has(key)) return false;
-				seenIds.add(key);
-				return true;
-			});
-			if (freshIds.length === 0) break;
-			scanned += freshIds.length;
-			const serialized = await serializePostsByIds(
-				db,
-				freshIds,
-				req.user?.id ?? null,
-				getPublicUrl(req),
-				req.user?.visibilityUser || null,
-				visibilityContextOut.context,
-				{ visibilityContextOut, viewerKey: viewerKeyForRequest(req, req.user?.id ?? null) },
-			);
-			for (const post of serialized) {
-				if (skipRemaining > 0) {
-					skipRemaining -= 1;
-					continue;
-				}
-				collected.push(post);
-				if (collected.length > limit) break;
-			}
+		if (typeof db.orderedSearchWindow !== 'function') {
+			return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		}
-		if (collected.length > limit) hasMore = true;
-		res.json({
-			posts: collected.slice(0, limit),
-			has_more: hasMore,
+		const viewerId = req.user?.id ?? null;
+		const knownViewer = req.user?.visibilityUser || null;
+		const result = await searchProfileReactionPosts(db, {
+			ownerId: userId, section, viewerId, knownViewer, query, limit, offset,
+			cursor: req.query.cursor || null,
 		});
+		const posts = await serializePostsBatch(
+			db, result.posts, viewerId, getPublicUrl(req), knownViewer, result.visibilityContext,
+			{ viewerKey: viewerKeyForRequest(req, viewerId) },
+		);
+		return res.json({ posts, has_more: result.has_more, next_cursor: result.next_cursor });
 	} catch (err) {
-		if (query && err.statusCode === 400) return res.status(400).json({ error: err.message });
-		if (query && err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
+		if (err.statusCode === 400) return res.status(400).json({ error: err.message });
+		if (err.statusCode === 503) return res.status(503).json({ error: '現在この検索条件を利用できません' });
 		console.error(`[users] ${section} error:`, err);
 		res.status(500).json({ error: 'プロフィール投稿の取得に失敗しました' });
 	}

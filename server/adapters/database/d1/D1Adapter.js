@@ -2,6 +2,7 @@ const { readValueEvidence } = require('../../../utils/recommendationValue');
 const { normalizeGroupMemberPageOptions } = require('../../../utils/groupMemberPage');
 const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
 const { assertTimelineTab } = require('../../../utils/timelineTabs');
+const { PROFILE_REACTION_ORDER_VERSION } = require('../../../utils/orderedSearchWindow');
 const DatabaseAdapter = require('../DatabaseAdapter');
 
 const { normalizeBlockList } = require('../../../utils/blockList');
@@ -3062,11 +3063,15 @@ class D1Adapter extends DatabaseAdapter {
 		try {
 			// A worker too old to understand this scope must fail closed, not run global search.
 			const path = options.profileReaction ? '/posts/search/profile-reactions/window' : '/posts/search/window';
-			window = await this._read(path, { body: options, cacheSeconds: 0 });
+			const body = options.profileReaction
+				? { ...options, profileReaction: { ...options.profileReaction, order_version: PROFILE_REACTION_ORDER_VERSION } }
+				: options;
+			window = await this._read(path, { body, cacheSeconds: 0 });
 		} catch (error) {
 			if (error.status !== 404) throw error;
 		}
-		if (!Array.isArray(window?.points) || typeof window.more !== 'boolean') {
+		if (!Array.isArray(window?.points) || typeof window.more !== 'boolean'
+			|| (options.profileReaction && window.reaction_order !== PROFILE_REACTION_ORDER_VERSION)) {
 			throw Object.assign(new Error('D1 worker does not support ordered search windows'), { statusCode: 503 });
 		}
 		return window;

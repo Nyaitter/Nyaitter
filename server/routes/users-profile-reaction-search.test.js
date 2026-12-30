@@ -1,11 +1,14 @@
 'use strict';
+process.env.NYAITTER_RATE_LIMIT_PROFILE_UPDATE_MAX = '400';
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
+const { encodeOpaqueCursor } = require('../utils/signedCursor');
+const { ngWordsCacheKey } = require('../utils/postVisibility');
 const { Pool } = require('pg');
-process.env.NYAITTER_RATE_LIMIT_PROFILE_UPDATE_MAX = '400';
+const D1Adapter = require('../adapters/database/d1/D1Adapter');
 
 const usersRouter = require('./users');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
@@ -71,8 +74,8 @@ test('profile reaction search uses the owner and selected reaction; matches and 
 	assert.equal((await read('likes', { q: '猫 MOON', cursor: first.body.next_cursor }, owner.id, alternateToken)).status, 400);
 	assert.equal((await read('likes', { q: '"開いたまま' })).status, 400);
 	const noSearch = await read('likes', { limit: 3 });
-	assert.ok(noSearch.ids.includes(16)); assert.ok(!('next_cursor' in noSearch.body));
-	assert.ok(list.mock.callCount() > 0);
+	assert.ok(noSearch.ids.includes(16)); assert.equal(noSearch.body.next_cursor, null);
+	assert.equal(list.mock.callCount(), 0);
 });
 
 test('profile reaction search applies private, locked, block and member-only visibility just like the list', async t => {
@@ -123,7 +126,9 @@ test('search preserves app scope for private owner lists and does not fall back 
 	const permitted = await appToken(['profile:read', 'users:read', 'continuous_access']);
 	const no = await read('stars', { q:'test' }, owner.id, limited);
 	assert.equal(no.status, 403); assert.equal(no.body.visibility, 'private');
+	assert.equal((await read('stars', {}, owner.id, limited)).status, 403);
 	assert.deepEqual((await read('stars', { q:'test' }, owner.id, permitted)).ids, [1]);
+	assert.deepEqual((await read('stars', {}, owner.id, permitted)).ids, [1]);
 	const list = t.mock.method(db, 'getStarIds');
 	db.orderedSearchWindow = async () => ({ points: [], more: true });
 	const stalled = await read('stars', { q:'test' }, owner.id, permitted);
@@ -167,12 +172,87 @@ test('PostgreSQL: search scope and text are selected before LIMIT; cursor handle
 	const db = new PostgresAdapter({ connectionString: pgURL }); db.pool = conn;
 	const opts = { viewerId: 1, query: '猫 moon', phase: 'direct', limit:1, profileReaction:{ ownerId: 9, section:'likes' } };
 	const a = await db.orderedSearchWindow(opts);
-	assert.deepEqual(a.points, [{id:2,at:null,match:true}]); assert.equal(a.more,true);
+	assert.deepEqual(a.points.map(x=>x.id), [3]); assert.equal(a.more,true);
 	const b = await db.orderedSearchWindow({ ...opts, after:a.points[0] });
 	assert.deepEqual(b.points, [{id:1,at:null,match:true}]); assert.equal(b.more,true);
 	const c = await db.orderedSearchWindow({ ...opts, after:b.points[0] });
-	assert.deepEqual(c.points.map(x=>x.id),[3]); assert.equal(c.more,false);
+	assert.deepEqual(c.points,[{id:2,at:null,match:true}]); assert.equal(c.more,false);
 	const other = await db.orderedSearchWindow({ ...opts, profileReaction:{ownerId:9,section:'stars'} });
 	assert.deepEqual(other.points.map(x=>x.id),[7]); assert.equal(other.more,false);
 	assert.deepEqual(await db.orderedSearchWindow({ ...opts, query:'no such term' }),{points:[],more:false});
+});
+
+test('large undated reaction archives progress beyond 5,000 visible posts', { timeout: 90000 }, async t => {
+	const { db, owner, add, read } = await fixture(t);
+	const ids = [];
+	for (let id = 1; id <= 5200; id++) {
+		await add(id, 'archive');
+		ids.push(id);
+		db.likes.set(owner.id + ':' + id, null);
+		db.stars.set(owner.id + ':' + id, null);
+	}
+	db.likedPostIdsByUser.set(owner.id, new Set(ids));
+	db.starredPostIdsByUser.set(owner.id, new Set(ids));
+	// Existing public offset contract counts visibility-filtered posts.
+	const start = performance.now();
+	const likes = await read('likes', { limit: 5, offset: 5000 });
+	console.log('# isolated deep offset ms', Math.round(performance.now() - start), 'rows', likes.ids.length, 'has_more', likes.body.has_more);
+	assert.equal(likes.status, 200);
+	assert.deepEqual(likes.ids, [5001, 5002, 5003, 5004, 5005]);
+	assert.equal(likes.body.has_more, true);
+	assert.ok(likes.body.next_cursor);
+	const next = await read('likes', { limit: 5, cursor: likes.body.next_cursor });
+	assert.deepEqual(next.ids, [5006, 5007, 5008, 5009, 5010]);
+	assert.equal((await read('stars', { limit: 5, cursor: likes.body.next_cursor })).status, 400);
+	assert.deepEqual((await read('likes', { offset: 90000, limit: 5 })).body, { posts: [], has_more: false, next_cursor: null });
+	const stars = await read('stars', { limit: 5, offset: 5198 });
+	assert.deepEqual(stars.ids, [5199, 5200]);
+	assert.equal(stars.body.has_more, false);
+});
+
+
+test('normal and search reactions share dated-first order, cursor scope and final visibility checks', async t => {
+	const { db, owner, viewer, alternateToken, add, read } = await fixture(t);
+	const blocked = await db.createUser({ name: 'Blocked' });
+	const lock = await db.createUser({ name: 'Locked', settings: { lock: true } });
+	await add(1,'fixture'); await add(2,'fixture'); await add(3,'fixture');
+	await add(4,'fixture'); await add(5,'fixture',{userId:blocked.id});
+	await add(6,'fixture',{userId:lock.id}); await add(7,'fixture');
+	await add(8,'fixture',{visibilityTargets:[5]});
+	await add(9,'fixture',{visibility:'followers'});
+	const times = new Map([[1,null],[2,'2026-01-01T00:00:00.000Z'],[3,'2026-01-01T00:00:00.000Z'],
+		[4,'2026-01-02T00:00:00.000Z'],[5,'2026-01-03T00:00:00.000Z'],[6,'2026-01-04T00:00:00.000Z'],[7,null],
+		[8,'2026-01-05T00:00:00.000Z'],[9,'2026-01-06T00:00:00.000Z']]);
+	for (const [id,time] of times) {
+		await db.toggleLike(owner.id,id);
+		await db.toggleStar(owner.id,id);
+		db.likes.set(owner.id+':'+id,time); db.stars.set(owner.id+':'+id,time);
+	}
+	await db.toggleBlock(viewer.id,blocked.id);
+	for (const section of ['likes','stars']) {
+		const first = await read(section,{limit:2}); assert.deepEqual(first.ids,[4,2]); assert.ok(first.body.next_cursor);
+		const second = await read(section,{limit:2,cursor:first.body.next_cursor}); assert.deepEqual(second.ids,[3,1]); assert.ok(second.body.next_cursor);
+		const third = await read(section,{limit:2,cursor:second.body.next_cursor}); assert.deepEqual(third.ids,[7]); assert.equal(third.body.next_cursor,null);
+		assert.deepEqual((await read(section,{limit:7,q:'fixture'})).ids,[4,2,3,1,7]);
+		assert.equal((await read(section,{limit:2,q:'fixture',cursor:first.body.next_cursor})).status,400);
+		assert.equal((await read(section,{limit:2,cursor:first.body.next_cursor},owner.id,alternateToken)).status,400);
+		assert.deepEqual((await read(section,{limit:2,offset:2})).ids,[3,1]);
+		const oldIdentity=[viewer.id,'fixture','latest',undefined,undefined,ngWordsCacheKey(undefined),owner.id,section];
+		const oldScope=createHash('sha256').update(JSON.stringify(oldIdentity)).digest('base64url');
+		const previousCursor=encodeOpaqueCursor('spage1.',{scope:oldScope,phase:'direct',after:{id:2,at:times.get(2)},skip:0});
+		assert.equal((await read(section,{limit:2,q:'fixture',cursor:previousCursor})).status,400);
+	}
+});
+
+
+test('new server fails closed at the public profile route if a configured D1 Worker has the old order', async t => {
+	const {db,owner,read} = await fixture(t);
+	const worker = new D1Adapter({workerUrl:'https://worker.example.test',fetch:async()=>Response.json({
+		points:[{id:99,at:null,match:true}],more:false,
+	})});
+	db.orderedSearchWindow=options=>worker.orderedSearchWindow(options);
+	const list=t.mock.method(db,'getLikeIds');
+	assert.equal((await read('likes', {}, owner.id)).status,503);
+	assert.equal((await read('likes', {q:'fixture'}, owner.id)).status,503);
+	assert.equal(list.mock.callCount(),0);
 });

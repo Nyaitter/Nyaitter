@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { encodeOpaqueCursor, decodeOpaqueCursor } = require('../utils/signedCursor');
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
-const { MAX_WINDOW } = require('../utils/orderedSearchWindow');
+const { MAX_WINDOW, PROFILE_REACTION_ORDER_VERSION } = require('../utils/orderedSearchWindow');
 const { extendPostVisibilityContext, filterViewablePosts, filterDiscoverablePosts, ngWordsCacheKey } = require('../utils/postVisibility');
 
 const PREFIX = 'spage1.';
@@ -11,7 +11,7 @@ const MAX_WINDOWS = 20;
 
 async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, order, liked, bookmarked, cursor, beforeId, sinceId, limit, offset, profileReaction = null }) {
 	const identity = [viewerId, query, order, liked, bookmarked, ngWordsCacheKey(ngWords)];
-	if (profileReaction) identity.push(profileReaction.ownerId, profileReaction.section);
+	if (profileReaction) identity.push(profileReaction.ownerId, profileReaction.section, PROFILE_REACTION_ORDER_VERSION);
 	const scope = createHash('sha256').update(JSON.stringify(identity)).digest('base64url');
 	const state = cursor ? decodeOpaqueCursor(PREFIX, cursor) : null;
 	if (cursor && (!state || state.scope !== scope || (beforeId && beforeId !== state.beforeId)
@@ -34,8 +34,17 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 	const posts = [];
 	const makeCursor = () => encodeOpaqueCursor(PREFIX, { scope, phase, after, skip, beforeId, sinceId });
 	let next = null;
+	// 既存のoffset APIは表示可能件数を基準にする。範囲外の深いoffsetは
+	// 生の反応一覧でも不足する時点で打ち切り、残りは可視性だけを確認する。
+	const legacyOffset = profileReaction && !query && !cursor;
+	if (legacyOffset && profileReaction.ownerId > 0 && skip >= MAX_WINDOW * MAX_WINDOWS) {
+		const fetchIds = profileReaction.section === 'likes' ? db.getLikeIds.bind(db) : db.getStarIds.bind(db);
+		if (!(await fetchIds(profileReaction.ownerId, { limit: 1, offset: skip, viewerId })).length) {
+			return { ids: [], posts: [], has_more: false, next_cursor: null };
+		}
+	}
 	let size = Math.min(MAX_WINDOW, Math.max(limit + 1, 16, Math.min(skip, MAX_WINDOW)));
-	for (let n = 0; n < MAX_WINDOWS && more; n++) {
+	for (let n = 0; (n < MAX_WINDOWS || legacyOffset) && more; n++) {
 		const window = await db.orderedSearchWindow({ viewerId, query: query.toLowerCase(), filters, phase, after,
 			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size,
 			...(profileReaction && { profileReaction }) });
