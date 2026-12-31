@@ -56,6 +56,38 @@ test('opening a notification twice marks both flags without double-counting', as
   assert.deepEqual(updates, [[owner.id, 1], [owner.id, 1]]);
 });
 
+test('全件取得した既読一覧は未読照会を省き、絞り込み中は全体の件数を返す', async (t) => {
+  const db = new InMemoryAdapter();
+  const { owner, request } = await fixture(t, db);
+  const muted = await db.createUser({ name: 'muted' });
+  await db.toggleMute(owner.id, muted.id);
+  const count = t.mock.method(db, 'getUnreadNotificationCount');
+  const read = await db.createNotification({ userId: owner.id, type: 'admin_notice' });
+  await db.markNotificationAsRead(read.id);
+  await db.createNotification({ userId: owner.id, fromUserId: muted.id, type: 'mention' });
+  await db.createNotification({ userId: muted.id, type: 'admin_notice' });
+
+  const complete = await request('/?grouped=true');
+  assert.equal(complete.status, 200);
+  assert.deepEqual(complete.body.notifications.map((notification) => notification.id), [read.id]);
+  assert.equal(complete.body.notification_unread_count, 0);
+  assert.equal(count.mock.callCount(), 0);
+
+  const unread = await db.createNotification({ userId: owner.id, type: 'mention' });
+  const filtered = await request('/?types=admin_notice');
+  assert.equal(filtered.status, 200);
+  assert.deepEqual(filtered.body.notifications.map((notification) => notification.id), [read.id]);
+  assert.equal(filtered.body.notification_unread_count, 1);
+  const partial = await request('/?limit=1');
+  assert.equal(partial.status, 200);
+  assert.ok(partial.body.next_cursor);
+  assert.deepEqual(partial.body.notifications.map((notification) => notification.id), [unread.id]);
+  const tail = await request(`/?cursor=${encodeURIComponent(partial.body.next_cursor)}`);
+  assert.equal(tail.status, 200);
+  assert.equal(tail.body.notification_unread_count, 1);
+  assert.equal(count.mock.callCount(), 3);
+});
+
 test('D1 clicks remain compatible with the existing Worker API', async () => {
   const db = Object.create(D1Adapter.prototype);
   const paths = [];

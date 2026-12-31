@@ -265,12 +265,14 @@ router.get({
 			notifications = notifications.filter(n => new Date(n.created_at || n.createdAt) > since);
 		}
 
+		const allRead = !hasMore && offset === 0 && Object.keys(filters).length === 0
+			&& rawNotifications.every((notification) => notification.read === true);
 		const [serializedNotifications, unreadCount] = await Promise.all([
 			serializeNotifications(
 				db, req.query.grouped === 'true' ? groupNotifications(notifications, userId) : notifications,
 				null, { viewerId: userId, knownViewer: req.user.visibilityUser },
 			),
-			db.getUnreadNotificationCount(userId),
+			allRead ? 0 : db.getUnreadNotificationCount(userId),
 		]);
 
 		// 再開位置は返した末尾の通知に置く。since で末尾が落ちた場合は
