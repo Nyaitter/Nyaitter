@@ -1,7 +1,9 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { hasBlockRelationship, findBlockedTargetIds } = require('../utils/blockRelationship');
+const {
+    hasBlockRelationship, findBlockedTargetIds, fetchBlockUsers, hasBlockBetween, normalizeUserId,
+} = require('../utils/blockRelationship');
 const {
     collectionRouter, register, invalid, missing, validCollectionId, parseId, parseName,
     pageQuery, readPage, visiblePostRows, serializePagePosts,
@@ -150,12 +152,15 @@ for (const [method, operation, summary] of [
 }
 
 async function excludeBlockedMembers(db, ownerId, viewerId, rows) {
-    const ids = rows.map(({ user_id }) => user_id);
-    const [ownerBlocks, viewerBlocks] = await Promise.all([
-        findBlockedTargetIds(db, ownerId, ids),
-        ownerId === viewerId ? new Set() : findBlockedTargetIds(db, viewerId, ids),
-    ]);
-    return rows.filter(({ user_id }) => !ownerBlocks.has(user_id) && !viewerBlocks.has(user_id));
+    const sources = [...new Set([ownerId, viewerId].map(normalizeUserId))].filter((id) => id !== null);
+    const targets = rows.map(({ user_id }) => normalizeUserId(user_id)).filter((id) => id !== null);
+    const ids = new Set([...sources, ...targets]);
+    if (!sources.length || !targets.length || ids.size < 2) return rows;
+    const usersById = await fetchBlockUsers(db, [...ids]);
+    return rows.filter(({ user_id }) => {
+        const target = normalizeUserId(user_id);
+        return target === null || sources.every((source) => !hasBlockBetween(usersById, source, target));
+    });
 }
 
 register(router, 'get', '/:listId/timeline', 'リストのタイムラインを取得', async (req, res, db, viewerId) => {

@@ -171,6 +171,36 @@ test('リストのタイムラインはメンバーの閲覧可能な投稿だ�
     assert.deepEqual([...members.member_ids, ...otherMembers.member_ids], [member.id, locked.id].sort((a, b) => a - b));
 });
 
+test('リストのメンバー取得は所有者と閲覧者のブロックをまとめて照会する', async (t) => {
+    const { db, user, call } = await setup(t);
+    const owner = await user('owner');
+    const viewer = await user('viewer');
+    const first = await user('first');
+    const blockedByOwner = await user('blocked by owner');
+    const last = await user('last');
+    const parent = await user('parent');
+    const imposter = await user('imposter', { imposter: { parent_id: parent.id } });
+    const { id } = await call(owner, 'POST', '/lists', 201, { name: 'members' });
+    const path = `/lists/${id}/members`;
+    const members = [first.id, blockedByOwner.id, last.id, imposter.id].sort((a, b) => a - b);
+    const visibleMembers = [first.id, last.id].sort((a, b) => a - b);
+    for (const memberId of members) await call(owner, 'PUT', `${path}/${memberId}`, 204);
+    await db.toggleBlock(owner.id, blockedByOwner.id);
+    await db.toggleBlock(parent.id, viewer.id);
+    const lookups = t.mock.method(db, 'getUsersBlockListsByIds');
+    const expectedLookups = [[viewer.id, owner.id], [owner.id, viewer.id, ...members], [parent.id], [viewer.id, owner.id]];
+
+    assert.deepEqual(await call(viewer, 'GET', path, 200), {
+        member_ids: visibleMembers, next_cursor: null,
+    });
+    assert.deepEqual(lookups.mock.calls.map(({ arguments: [ids] }) => ids), expectedLookups);
+    lookups.mock.resetCalls();
+
+    const match = `${path}/match?ids=${[...members].reverse().join(',')}`;
+    assert.deepEqual(await call(viewer, 'GET', match, 200), { member_ids: visibleMembers });
+    assert.deepEqual(lookups.mock.calls.map(({ arguments: [ids] }) => ids), expectedLookups);
+});
+
 test('空のリストを返し、メンバー削除前のカーソルでも閲覧制限を守る', async (t) => {
     const { db, user, call } = await setup(t);
     const owner = await user('owner');
