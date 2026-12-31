@@ -6,7 +6,7 @@ const notesService = require('../services/CommunityNoteService');
 const trustFactors = require('../services/TrustFactorService');
 const { policy } = require('../services/ReputationService');
 const { trustRank } = require('../utils/reputationPolicy');
-const { canViewPost } = require('../utils/postVisibility');
+const { canViewPost, createPostVisibilityContext, filterViewablePosts } = require('../utils/postVisibility');
 const { collectUnique, MAX_SCAN } = require('../utils/boundedUniqueList');
 const config = require('../config');
 const { createRateLimiter } = require('../middleware/rateLimit');
@@ -273,8 +273,6 @@ router.post({
 
   const db = getDbAdapter(req);
   try {
-    // 投稿とノートは一括取得し、閲覧判定は投稿単位で並行に進める。
-    // 応答の並びと missing の順序は従来どおり postIds の指定順を保つ。
     const [posts, notesMap] = await Promise.all([
       typeof db.getPostsByIds === 'function'
         ? db.getPostsByIds(postIds)
@@ -283,21 +281,27 @@ router.post({
         ? db.listNotesByPostIds(postIds, req.user.id)
         : null,
     ]);
-    const postsById = new Map((Array.isArray(posts) ? posts : []).filter(Boolean).map((post) => [Number(post.id), post]));
+    const viewerId = req.user.id;
+    const candidates = (Array.isArray(posts) ? posts : []).filter(Boolean);
+    const context = candidates.length
+      ? await createPostVisibilityContext(db, candidates, viewerId, null, req.user.visibilityUser)
+      : null;
+    const viewable = context ? await filterViewablePosts(db, candidates, viewerId, context) : [];
+    const postsById = new Map(viewable.map((post) => [Number(post.id), post]));
+    const notesByPostId = new Map();
     const readCache = notesService.createReadCache();
     if (notesMap) {
-      await notesService.primeReadCache(db,readCache,req.user.id,[...notesMap.values()].flat());
+      for (const postId of postsById.keys()) {
+        // 一括取得でも、一覧と同じ先頭100件を判定する。
+        notesByPostId.set(postId, (notesMap.get(postId) || []).slice(0, 100));
+      }
+      await notesService.primeReadCache(db, readCache, viewerId, [...notesByPostId.values()].flat(), [...postsById.keys()]);
     }
     const results = await Promise.all(postIds.map(async (postId) => {
-      const post = postsById.get(Number(postId));
-      if (!post || !await canViewPost(db, post, req.user.id)) {
-        return { postId, missing: true };
-      }
-      // 一括取得は件数上限を持たないため、従来の一覧取得と同じ先頭100件にそろえる。
-      const notes = notesMap
-        ? (notesMap.get(Number(postId)) || []).slice(0, 100)
-        : await db.listNotesByPost(postId, req.user.id);
-      await notesService.primeReadCache(db,readCache,req.user.id,notes,[postId]);
+      const post = postsById.get(postId);
+      if (!post) return { postId, missing: true };
+      const notes = notesMap ? notesByPostId.get(postId) : await db.listNotesByPost(postId, viewerId);
+      if (!notesMap) await notesService.primeReadCache(db, readCache, viewerId, notes, [postId]);
       const readable = await Promise.all(notes.map((note) => notesService.canRead(db, note, req.user.id, post, readCache)));
       const filtered = [];
       notes.forEach((note, index) => {

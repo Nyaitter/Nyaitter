@@ -203,3 +203,37 @@ test('評価理由: positive と negative のタグを同時に保存でき、cr
   assert.equal(createOnly.res.status, 200, JSON.stringify(createOnly.body));
   assert.deepEqual(createOnly.body.reasons, [], 'create タグは評価理由として保存されない');
 });
+
+test('ノート一括取得は投稿の閲覧条件をまとめて照会し、非公開の投稿とノートを除外する', async (t) => {
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  const { db, post, pub, users } = ctx;
+  const group = await db.createGroup({
+    id: '123e4567-e89b-42d3-a456-426614174009', ownerId: users.postAuthor.id, name: 'group', visibility: 'private',
+  });
+  await db.createGroupMembership({ groupId: group.id, userId: users.third.id, status: 'active' });
+  const create = (fields) => db.createPost({ userId: users.postAuthor.id, content: 'post', ...fields });
+  const grouped = await create({ groupId: group.id });
+  const restricted = await create({ visibility: 'followers' });
+  const blocked = await create({ userId: users.limAuthor.id });
+  await db.toggleBlock(users.limAuthor.id, users.third.id);
+  await db.createNote({ postId: grouped.id, userId: users.pubAuthor.id, content: 'group note', status: 'public' });
+  const postIds = [restricted.id, grouped.id, blocked.id, post.id];
+  const relationship = t.mock.method(db, 'getViewerRelationshipSnapshot');
+  const bulk = () => getJson(`http://127.0.0.1:${ctx.server.address().port}/notes/bulk`, ctx.headers.third, {
+    method: 'POST', body: JSON.stringify({ post_ids: postIds }),
+  });
+
+  const first = await bulk();
+  assert.equal(first.res.status, 200);
+  assert.deepEqual(first.body.missing_post_ids, [restricted.id, blocked.id]);
+  assert.deepEqual(first.body.notes_by_post[grouped.id].notes.map(note => note.content), ['group note']);
+  assert.ok(first.body.notes_by_post[post.id].notes.some(note => Number(note.id) === Number(pub.id)));
+  assert.ok(!first.body.notes_by_post[post.id].notes.some(note => Number(note.id) === Number(ctx.lim.id)));
+  assert.equal(relationship.mock.callCount(), 1);
+
+  await db.updateGroupMembership(group.id, users.third.id, { status: 'left' });
+  const second = await bulk();
+  assert.equal(second.res.status, 200);
+  assert.deepEqual(second.body.missing_post_ids, [restricted.id, grouped.id, blocked.id]);
+});
