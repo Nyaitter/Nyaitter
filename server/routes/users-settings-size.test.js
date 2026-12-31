@@ -64,3 +64,35 @@ test('上限を超えた保存済み設定でも、増やさない更新は従�
   const stored = await db.getUserById(user.id);
   assert.equal(stored.settings.bulk, 'small');
 });
+
+test('画像・設定・ブロックの同時更新では保存済みプロフィールを再利用する', async (t) => {
+  const { db, user, server, put } = await setup({ show_follow: true });
+  t.after(() => server.close());
+  const legacyBlock = Array.from({ length: 10001 }, (_, i) => user.id + i + 1);
+  await db.updateUserProfile(user.id, { block: legacyBlock });
+  const readUser = t.mock.method(db, 'getUserById');
+
+  const result = await put({
+    header_image: null,
+    settings: { show_follower: false },
+    block: legacyBlock,
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body).slice(0, 200));
+  assert.equal(result.body.user.header_image, null);
+  assert.equal(result.body.user.settings.show_follow, true);
+  assert.equal(result.body.user.settings.show_follower, false);
+  assert.deepEqual(result.body.user.block, legacyBlock);
+  assert.equal(readUser.mock.callCount(), 3);
+});
+
+test('ブロックを解除・追加した相手だけを順にキャッシュから外す', async (t) => {
+  const { db, user, server, put } = await setup({});
+  t.after(() => server.close());
+  const [a, b, c, d] = [1, 2, 3, 4].map(n => user.id + n);
+  await db.updateUserProfile(user.id, { block: [b, c] });
+  const invalidate = t.mock.method(require('../utils/TimelineCacheManager'), 'invalidateRelationshipEntries');
+  const result = await put({ block: [d, a, c, a, user.id] });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body.user.block, [a, c, d]);
+  assert.deepEqual(invalidate.mock.calls.map(call => call.arguments), [[user.id, b], [user.id, a], [user.id, d]]);
+});

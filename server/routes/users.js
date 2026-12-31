@@ -1911,6 +1911,8 @@ async function updateOwnProfile(req, res) {
 	const { name, me, bio, header_image, icon_data, handle_id, settings, block } =
 		req.body;
 	if (containsProtectedStatus(req.body)) return res.status(400).json({error:'利用状態はプロフィール設定から変更できません'});
+	let currentUserPromise;
+	const getCurrentUser = () => currentUserPromise ??= db.getUserById(userId);
 	const errors = [...new Set([
 		...collectProfileTextErrors(name, '名前', config.limits.userNameLength),
 		...collectProfileTextErrors(me, '自己紹介', config.limits.profileBioLength, { allowLineBreaks: true }),
@@ -1919,7 +1921,7 @@ async function updateOwnProfile(req, res) {
 
 	// 画像の差し替え時だけ検証する。保存済みの値はそのまま引き継げる。
 	if (icon_data !== undefined || header_image !== undefined) {
-		const currentForImages = await db.getUserById(userId);
+		const currentForImages = await getCurrentUser();
 		const ownerIdsForImages = await resolveAttachmentOwnerIds(db, userId, { user: currentForImages });
 		if (icon_data !== undefined
 			&& ((icon_data !== null && typeof icon_data !== 'string')
@@ -1952,7 +1954,7 @@ async function updateOwnProfile(req, res) {
 	let nextSettings = settings;
 	let previousLock = false;
 	if (settings !== undefined) {
-		const [current, profile] = await Promise.all([db.getUserById(userId), db.getReputationProfile(userId)]);
+		const [current, profile] = await Promise.all([getCurrentUser(), db.getReputationProfile(userId)]);
 		previousLock = Boolean(current?.settings?.lock);
 		const displayError = validateDisplaySettings(settings, actualRanks(profile));
 		if (displayError) errors.push(displayError);
@@ -2013,16 +2015,17 @@ async function updateOwnProfile(req, res) {
 		}
 	}
 	let nextBlock;
+	let previousBlock = null;
 	if (block !== undefined) {
 		if (!Array.isArray(block) || block.length > MAX_SCAN) {
 			errors.push('ブロック一覧の指定が正しくありません');
 		} else {
 			nextBlock = normalizeBlockList(block, userId);
 			if (nextBlock.length > MAX_BLOCKED_USERS) {
-				const current = await db.getUserById(userId);
-				const currentLength = normalizeBlockList(current?.block, userId).length;
+				const current = await getCurrentUser();
+				previousBlock = normalizeBlockList(current?.block, userId);
 				// 上限を超えた保存済み一覧は、増やさない更新だけを通す。
-				if (nextBlock.length > currentLength) {
+				if (nextBlock.length > previousBlock.length) {
 					errors.push('ブロックできる人数の上限に達しています。');
 				}
 			}
@@ -2030,9 +2033,8 @@ async function updateOwnProfile(req, res) {
 	}
 	if (errors.length > 0) return res.status(400).json({ error: errors[0], errors });
 
-	let previousBlock = null;
-	if (block !== undefined) {
-		const current = await db.getUserById(userId);
+	if (block !== undefined && previousBlock === null) {
+		const current = await getCurrentUser();
 		previousBlock = normalizeBlockList(current?.block, userId);
 	}
 
@@ -2053,10 +2055,12 @@ async function updateOwnProfile(req, res) {
 		invalidateUserBriefCache(userId);
 		if (previousBlock) {
 			const nextBlock = normalizeBlockList(updated.block, userId);
-			const changedTargetIds = [
-				...previousBlock.filter((id) => !nextBlock.includes(id)),
-				...nextBlock.filter((id) => !previousBlock.includes(id)),
-			];
+			const removed = new Set(previousBlock);
+			const added = [];
+			for (const id of nextBlock) {
+				if (!removed.delete(id)) added.push(id);
+			}
+			const changedTargetIds = [...removed, ...added];
 			for (const targetId of changedTargetIds) {
 				timelineCacheManager.invalidateRelationshipEntries(userId, targetId);
 			}
