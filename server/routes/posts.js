@@ -1847,9 +1847,12 @@ router.get({
 				: (['popular', 'related'].includes(req.query.order) ? req.query.order : 'latest');
 			const listLimit = Math.min(Math.max(parseInt(req.query.list_limit, 10) || 20, 1), 100);
 			const rootPromise = db.getPostById(postId);
-			const ancestorsPromise = typeof db.getPostAncestors === 'function'
-				? db.getPostAncestors(postId, 50).catch(() => null)
-				: Promise.resolve(null);
+			const ancestorsPromise = rootPromise.then((root) => {
+				if ((root?.replyTo ?? root?.reply_to ?? root?.reply_id) == null) return [];
+				return typeof db.getPostAncestors === 'function'
+					? db.getPostAncestors(postId, 50).catch(() => null)
+					: null;
+			});
 			const listPagePromise = listOrder
 				? collectVisibleReplyPage({
 					db,
@@ -1861,7 +1864,7 @@ router.get({
 						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder, viewerId: currentUserId }),
 				})
 				: Promise.resolve(null);
-			const [replyPage, listPage] = await Promise.all([
+			const [replyPage, listPage, walkedAncestors, root] = await Promise.all([
 				collectVisibleReplyPage({
 					db,
 					viewerId: currentUserId,
@@ -1877,8 +1880,9 @@ router.get({
 					},
 				}),
 				listPagePromise,
+				ancestorsPromise,
+				rootPromise,
 			]);
-			const root = await rootPromise;
 			const orderedReplyPosts = replyPage.posts;
 			const replyNextCursor = replyPage.has_more && replyPage.resume
 				? encodeReplyPageCursor(THREAD_PAGE_CURSOR_PREFIX, {
@@ -1930,7 +1934,6 @@ router.get({
 
 		// 先祖の解決
 		let ancestorPosts;
-		const walkedAncestors = await ancestorsPromise;
 		if (Array.isArray(walkedAncestors)) {
 			const walked = walkedAncestors;
 			const seenParentIds = new Set([postId]);

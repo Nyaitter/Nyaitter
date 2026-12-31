@@ -223,6 +223,28 @@ test('thread は入れ子の非表示返信をまたいで表示可能な返信�
   assert.equal(pageOffset.has_more, false);
 });
 
+test('thread は返信投稿を開いたときだけ祖先を取得する', async (t) => {
+  const { db, root, a, c } = await setupThread();
+  const readAncestors = t.mock.fn(async (postId) => postId === c.id ? [a, root] : []);
+  db.getPostAncestors = readAncestors;
+  const server = await startApp(db);
+  t.after(() => server.close());
+
+  const top = await get(server, `/posts/${root.id}/thread`);
+  assert.deepEqual(top.ancestors, []);
+  assert.equal(readAncestors.mock.callCount(), 0);
+
+  const nested = await get(server, `/posts/${c.id}/thread`);
+  assert.deepEqual(nested.ancestors.map((post) => post.id), [root.id, a.id]);
+  assert.deepEqual(readAncestors.mock.calls.map((call) => call.arguments), [[c.id, 50]]);
+
+  await db.deletePost(root.id, root.userId);
+  const deleted = await get(server, `/posts/${root.id}/thread`);
+  assert.equal(deleted.post.unknown, true);
+  await get(server, '/posts/999999/thread', 404);
+  assert.equal(readAncestors.mock.callCount(), 1);
+});
+
 test('thread は削除済みの親でも表示可能な返信があれば仮想表示し、無ければ 404 になる', async (t) => {
   const { db, root, a } = await setupThread();
   const server = await startApp(db);
