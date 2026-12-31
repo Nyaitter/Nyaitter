@@ -22,6 +22,7 @@ let dmId;
 let viewerId;
 let memberId;
 let plainId;
+let blockedIds;
 
 before(async () => {
   db = new InMemoryAdapter();
@@ -30,6 +31,7 @@ before(async () => {
   const blockedByViewer = await db.createUser({ scid: 'win_blocked1', name: 'Blocked1', auth_provider: 'scratch' });
   const blockingViewer = await db.createUser({ scid: 'win_blocked2', name: 'Blocked2', auth_provider: 'scratch' });
   const plain = await db.createUser({ scid: 'win_plain', name: 'Plain', auth_provider: 'scratch' });
+  blockedIds = [blockedByViewer.id, blockingViewer.id];
   viewerId = viewer.id;
   memberId = member.id;
   plainId = plain.id;
@@ -73,11 +75,34 @@ async function getWindow(id) {
   return (await res.json()).dm[0];
 }
 
-test('窓取得ではブロック関係のある非メンバー著者の発言が両方向とも隠れる', async () => {
+test('窓取得ではブロック関係のある非メンバー著者の発言が両方向とも隠れる', async (t) => {
+  const counts = t.mock.method(db, 'getGroupDmAuthorCounts');
   const record = await getWindow(dmId);
   assert.deepEqual(record.post.map((m) => m.content), ['msg 3', 'msg 4', 'msg 5']);
   assert.equal(record.message_count, 3);
   assert.equal(record.unread_count, 0);
+  assert.deepEqual(counts.mock.calls.map(c => c.arguments[1]), [blockedIds]);
+});
+
+test('メンバーのうちミュートした著者だけを非メンバーの候補とともに集計する', async (t) => {
+  t.mock.method(db, 'getMuteIds', async () => [memberId]);
+  const counts = t.mock.method(db, 'getGroupDmAuthorCounts');
+  const record = await getWindow(dmId);
+  assert.deepEqual(record.post.map(m => m.content), ['msg 3', 'msg 5']);
+  assert.equal(record.message_count, 2);
+  assert.deepEqual(counts.mock.calls.map(c => c.arguments[1]), [[memberId, ...blockedIds]]);
+});
+
+test('ブロック元一覧の取得に失敗した窓取得では、全著者一覧を一度だけ読む', async (t) => {
+  t.mock.method(db, 'getBlockerUserIds', async () => {
+    throw new Error('blocker lookup unavailable');
+  });
+  const authors = t.mock.method(db, 'getGroupDmAuthorIds');
+  const record = await getWindow(dmId);
+  assert.deepEqual(record.post.map((m) => m.content), ['msg 3', 'msg 4', 'msg 5']);
+  assert.equal(record.message_count, 3);
+  assert.equal(record.unread_count, 0);
+  assert.deepEqual(authors.mock.calls.map(c => c.arguments), [[dmId]]);
 });
 
 test('1対1のDM詳細は順位付けの取得を省き、相手だけをアイコンに返す', async (t) => {

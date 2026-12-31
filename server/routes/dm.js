@@ -1158,6 +1158,16 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	for (const memberId of meta.member || []) {
 		if (mutedIds.has(Number(memberId))) blockedMemberIds.add(Number(memberId));
 	}
+	let allAuthorIds = null;
+	const fetchAllAuthorIds = async () => {
+		if (allAuthorIds === null) {
+			allAuthorIds = await db.getGroupDmAuthorIds(meta.id);
+			for (const authorId of allAuthorIds || []) {
+				if (mutedIds.has(Number(authorId))) blockedMemberIds.add(Number(authorId));
+			}
+		}
+		return allAuthorIds;
+	};
 	// メンバーでない著者とのブロック関係は、閲覧者とブロック関係にあるユーザー全体
 	// （閲覧者のブロック一覧と、閲覧者をブロックしているユーザー）との積集合で決まる。
 	const candidateIds = new Set();
@@ -1177,7 +1187,7 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 			// 候補なしとはせず全著者で個別確認する従来経路へ戻る。
 			blockersKnown = false;
 			candidateIds.clear();
-			const authorIds = await db.getGroupDmAuthorIds(meta.id);
+			const authorIds = await fetchAllAuthorIds();
 			for (const value of authorIds || []) {
 				const id = Number(value);
 				if (Number.isInteger(id)) candidateIds.add(id);
@@ -1200,20 +1210,10 @@ async function serializeGroupDmWindow(db, meta, userId, { messageLimit = null, m
 	};
 	const useAuthorCounts = blockersKnown && typeof db.getGroupDmAuthorCounts === 'function';
 	let authorCounts = null;
-	let allAuthorIds = null;
-	const fetchAllAuthorIds = async () => {
-		if (allAuthorIds === null) {
-			allAuthorIds = await db.getGroupDmAuthorIds(meta.id);
-			for (const authorId of allAuthorIds || []) {
-				if (mutedIds.has(Number(authorId))) blockedMemberIds.add(Number(authorId));
-			}
-		}
-		return allAuthorIds;
-	};
 	if (useAuthorCounts) {
 		if (mutedIds.size > 0 || candidateIds.size > 0 || blockedMemberIds.size > 0) {
 			authorCounts = await fetchAuthorCounts([
-				...(meta.member || []), ...mutedIds, ...candidateIds,
+				...blockedMemberIds, ...mutedIds, ...candidateIds,
 			]);
 			for (const authorId of authorCounts.keys()) {
 				if (mutedIds.has(authorId)) blockedMemberIds.add(authorId);
