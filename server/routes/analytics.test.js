@@ -42,4 +42,16 @@ test('analytics limits post metrics and follower history to the signed-in accoun
 	assert.deepEqual(result.top_posts.map(({ post_id }) => post_id), [post.id]);
 	await db.toggleFollow(reader.id, author.id);
 	assert.equal((await (await request('/overview')).json()).daily.at(-1).followers, 0);
+
+	const rows = Array.from({ length: 95 }, (_, i) => ({
+		id: i + 1, created_at: post.createdAt ?? post.created_at,
+		impression_raw_count: '10', like_count: i >= 93 ? 4 : 1, star_count: 1,
+	}));
+	db.getAccountAnalyticsPosts = async (_userId, _since, _until, after, size) => rows.slice(after, after + size);
+	const overview = await (await request('/overview')).json();
+	assert.equal(overview.totals.posts, 95);
+	assert.equal(overview.totals.engagements, 196);
+	assert.equal(overview.daily.at(-1).bookmarks, 95);
+	const { posts } = await (await request('/posts?limit=2')).json();
+	assert.deepEqual(posts.map(p => [p.post_id, p.engagement_rate]), [[95, 0.5], [94, 0.5]]);
 });

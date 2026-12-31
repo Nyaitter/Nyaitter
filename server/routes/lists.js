@@ -164,11 +164,12 @@ register(router, 'get', '/:listId/timeline', 'リストのタイムラインを�
     if (!validCollectionId(id) || !page) return invalid(res);
     const list = await getVisibleList(db, id, viewerId);
     if (!list) return missing(res);
+    const visibility = { context: null };
     const { items, next_cursor } = await readPage(page,
         (after, limit) => db.queryCollection('listPosts', id, viewerId, after, limit),
         ({ post_id }) => post_id, async (rows) => visiblePostRows(req, db, viewerId,
-            await excludeBlockedMembers(db, list.owner_id, viewerId, rows), true));
-    const posts = await serializePagePosts(req, db, viewerId, items);
+            await excludeBlockedMembers(db, list.owner_id, viewerId, rows), true, visibility));
+    const posts = await serializePagePosts(req, db, viewerId, items, visibility.context);
     if (!await getVisibleList(db, id, viewerId)) return missing(res);
     res.json({ posts, next_cursor });
 }, publicRead);

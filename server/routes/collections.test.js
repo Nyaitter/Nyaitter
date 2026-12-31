@@ -347,3 +347,59 @@ test('ブックマークは複数の取得窓で閲覧条件を照会し直さ�
         await db.updateGroupMembership(group.id, viewer.id, { status: 'active' });
     }
 });
+
+test('リストのタイムラインは複数の取得窓で閲覧条件を再利用し、次のページでミュートを再判定する', async (t) => {
+    const { db, user, call } = await setup(t);
+    const owner = await user('list owner');
+    const viewer = await user('viewer', { ng_words: ['hiddenword'] });
+    const author = await user('group author');
+    const muted = await user('muted member');
+    const ownerBlocked = await user('blocked member');
+    const group = await db.createGroup({
+        id: '123e4567-e89b-42d3-a456-426614174002',
+        ownerId: author.id,
+        name: 'group',
+        visibility: 'open',
+    });
+    await db.createGroupMembership({ groupId: group.id, userId: viewer.id, status: 'active' });
+    const { id } = await call(owner, 'POST', '/lists', 201, { name: 'list' });
+    for (const member of [author, muted, ownerBlocked]) {
+        await call(owner, 'PUT', `/lists/${id}/members/${member.id}`, 204);
+    }
+    await db.toggleBlock(ownerBlocked.id, owner.id);
+    await db.toggleMute(viewer.id, muted.id);
+
+    const create = (userId, fields = {}) => db.createPost({ userId, content: 'post', ...fields });
+    const older = await create(author.id, { groupId: group.id });
+    const newer = await create(author.id, { groupId: group.id });
+    for (let index = 0; index < 51; index += 1) await create(muted.id);
+    await create(author.id, { groupId: group.id, content: 'hiddenword' });
+    await create(author.id, { scheduledAt: '2090-01-01T00:00:00Z' });
+    await create(ownerBlocked.id);
+
+    const counts = {};
+    for (const method of ['getViewerRelationshipSnapshot', 'getUserGroupIds', 'getPostAuthorsByIds']) {
+        const original = db[method].bind(db);
+        counts[method] = 0;
+        db[method] = (...args) => {
+            counts[method] += 1;
+            return original(...args);
+        };
+    }
+    const path = `/lists/${id}/timeline?limit=1`;
+    const first = await call(viewer, 'GET', path, 200);
+    assert.deepEqual(first.posts.map(post => post.id), [newer.id]);
+    assert.ok(first.next_cursor);
+    assert.deepEqual(counts, {
+        getViewerRelationshipSnapshot: 1,
+        getUserGroupIds: 1,
+        getPostAuthorsByIds: 1,
+    });
+
+    const next = `${path}&cursor=${encodeURIComponent(first.next_cursor)}`;
+    const second = await call(viewer, 'GET', next, 200);
+    assert.deepEqual(second.posts.map(post => post.id), [older.id]);
+    assert.equal(second.next_cursor, null);
+    await db.toggleMute(viewer.id, author.id);
+    assert.deepEqual(await call(viewer, 'GET', next, 200), { posts: [], next_cursor: null });
+});

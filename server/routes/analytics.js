@@ -11,13 +11,13 @@ const router = api.createRouter({
 
 const DAY_MS = 86400000;
 const PAGE_SIZE = 90;
-const counters = {
+const counters = Object.entries({
 	impressions: 'impression_raw_count',
 	likes: 'like_count',
 	reposts: 'repost_count',
 	replies: 'reply_count',
 	bookmarks: 'star_count',
-};
+});
 
 function emptyTotals() {
 	return { posts: 0, impressions: 0, likes: 0, reposts: 0, replies: 0, bookmarks: 0, engagements: 0 };
@@ -57,14 +57,18 @@ async function collect(db, userId, days, limit, now) {
 			const timestamp = new Date(row.created_at);
 			const day = daily[Math.floor((timestamp.getTime() - start) / DAY_MS)];
 			const post = { post_id: Number(row.id), created_at: timestamp.toISOString() };
-			for (const [key, column] of Object.entries(counters)) post[key] = Number(row[column]) || 0;
-			post.engagements = post.likes + post.reposts + post.replies + post.bookmarks;
-			for (const bucket of [totals, day]) {
-				bucket.posts++;
-				for (const key of Object.keys(counters)) bucket[key] += post[key];
-				bucket.engagements += post.engagements;
+			totals.posts++;
+			day.posts++;
+			for (const [key, column] of counters) {
+				const count = Number(row[column]) || 0;
+				post[key] = count;
+				totals[key] += count;
+				day[key] += count;
 			}
-			top.push(withRate(post));
+			post.engagements = post.likes + post.reposts + post.replies + post.bookmarks;
+			totals.engagements += post.engagements;
+			day.engagements += post.engagements;
+			top.push(post);
 		}
 		top.sort((a, b) => b.engagements - a.engagements || b.impressions - a.impressions
 			|| b.created_at.localeCompare(a.created_at) || b.post_id - a.post_id);
@@ -72,7 +76,7 @@ async function collect(db, userId, days, limit, now) {
 		if (page.length < PAGE_SIZE) break;
 		afterId = Number(page.at(-1).id);
 	}
-	return { days, since, until, totals: withRate(totals), daily: daily.map(withRate), top_posts: top };
+	return { days, since, until, totals: withRate(totals), daily: daily.map(withRate), top_posts: top.map(withRate) };
 }
 
 function analytics(postsOnly) {
