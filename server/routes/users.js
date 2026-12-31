@@ -1566,7 +1566,7 @@ router.get({
 		});
 		const posts = await serializePostsBatch(
 			db, result.posts, viewerId, getPublicUrl(req), knownViewer, result.visibilityContext,
-			{ viewerKey: viewerKeyForRequest(req, viewerId) },
+			{ viewerKey: viewerKeyForRequest(req, viewerId), prefetchedPosts: result.visibilityContext?.visibilityTargets },
 		);
 		return res.json({ posts, has_more: result.has_more, next_cursor: result.next_cursor });
 	} catch (err) {

@@ -256,3 +256,39 @@ test('new server fails closed at the public profile route if a configured D1 Wor
 	assert.equal((await read('likes', {q:'fixture'}, owner.id)).status,503);
 	assert.equal(list.mock.callCount(),0);
 });
+
+test('reaction pages reuse quoted posts loaded for visibility and recheck access on the next page', async t => {
+	const { db, owner, viewer, add, read } = await fixture(t);
+	const quotedAuthor = await db.createUser({ name: 'Quoted author' });
+	const privateAuthor = await db.createUser({ name: 'Private author', settings: { lock: true } });
+	await add(1, 'public original', { userId: quotedAuthor.id });
+	await add(2, 'private original', { userId: privateAuthor.id });
+	await add(3, 'matching quote', { repostTo: 1, visibilityTargets: [1] });
+	await add(4, 'matching quote', { repostTo: 1, visibilityTargets: [1] });
+	await add(5, 'matching quote', { repostTo: 2, visibilityTargets: [2] });
+	for (const id of [3, 4, 5]) {
+		await db.toggleLike(owner.id, id);
+		db.likes.set(owner.id + ':' + id, new Date(Date.UTC(2026, 0, id)).toISOString());
+	}
+	const references = t.mock.method(db, 'getPostReferencesByIds');
+	const posts = t.mock.method(db, 'getPostsByIds');
+	for (const params of [{}, { q: 'matching' }]) {
+		references.mock.resetCalls();
+		posts.mock.resetCalls();
+		const first = await read('likes', { ...params, limit: 1 });
+		assert.equal(first.status, 200);
+		assert.deepEqual(first.ids, [4]);
+		assert.equal(Number(first.body.posts[0].reposted_post?.id), 1);
+		assert.ok(first.body.next_cursor);
+		assert.equal(posts.mock.calls.filter(call => call.arguments[0].includes(1)).length, 1);
+		assert.equal(references.mock.callCount(), 0);
+
+		const next = { ...params, limit: 1, cursor: first.body.next_cursor };
+		const second = await read('likes', next);
+		assert.deepEqual(second.ids, [3]);
+		assert.equal(second.body.next_cursor, null);
+		await db.toggleBlock(quotedAuthor.id, viewer.id);
+		assert.deepEqual((await read('likes', next)).body, { posts: [], has_more: false, next_cursor: null });
+		await db.toggleBlock(quotedAuthor.id, viewer.id);
+	}
+});
