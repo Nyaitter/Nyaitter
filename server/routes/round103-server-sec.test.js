@@ -123,8 +123,22 @@ test('224: InMemory の getPostById は文字列IDを引ける。投票の取得
   const base = await startApp(t, db, [['/polls', 'polls']]);
   const getPoll = await call(base, 'GET', `/polls/${poll.id}`, tokens.voter);
   assert.equal(getPoll.status, 200);
-  const vote = await call(base, 'POST', `/polls/${poll.id}/vote`, tokens.voter, { option_ids: [1] });
+  let fullPollReads = 0;
+  t.mock.method(db, 'getPollById', (...args) => {
+    fullPollReads += 1;
+    return InMemoryAdapter.prototype.getPollById.call(db, ...args);
+  });
+  const votePath = `/polls/${poll.id}/vote`;
+  await db.toggleBlock(users.author.id, users.voter.id);
+  const denied = await call(base, 'POST', votePath, tokens.voter, { option_ids: [2] });
+  assert.equal(denied.status, 404);
+  await db.toggleBlock(users.author.id, users.voter.id);
+
+  const vote = await call(base, 'POST', votePath, tokens.voter, { option_ids: [1] });
   assert.equal(vote.status, 200);
+  assert.deepEqual(vote.body.poll.my_votes, [1]);
+  assert.equal(vote.body.poll.total_votes, 1);
+  assert.equal(fullPollReads, 0);
 });
 
 test('238: 同一身元の繰り返し検証で PendingSignups は埋め尽くされない', async () => {

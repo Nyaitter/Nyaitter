@@ -1087,6 +1087,10 @@ class DatabaseAdapter {
 		throw new Error('createPoll() must be implemented');
 	}
 
+	async getPollPostId(pollId) {
+		throw new Error('getPollPostId() must be implemented');
+	}
+
 	async getPollById(pollId, currentUserId = null) {
 		throw new Error('getPollById() must be implemented');
 	}

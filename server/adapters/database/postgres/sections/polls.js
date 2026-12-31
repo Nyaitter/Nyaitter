@@ -219,6 +219,13 @@ const methods = {
 		return this._formatPoll(rows[0], [], uId);
 	},
 
+	async getPollPostId(pollId) {
+		const pId = pollId != null ? String(pollId).trim() : '';
+		if (!/^[A-Za-z0-9_-]+$/.test(pId)) return null;
+		const { rows } = await this.pool.query('SELECT post_id FROM polls WHERE id::text = $1', [pId]);
+		return rows[0]?.post_id == null ? null : String(rows[0].post_id);
+	},
+
 	async getPollById(pollId, currentUserId = null) {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		if (!/^[A-Za-z0-9_-]+$/.test(pId)) return null;

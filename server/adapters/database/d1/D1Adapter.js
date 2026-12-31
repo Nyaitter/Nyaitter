@@ -3957,6 +3957,13 @@ class D1Adapter extends DatabaseAdapter {
 		return this._write('/polls', payload);
 	}
 
+	async getPollPostId(pollId) {
+		const poll = await this._read(this._query(`/polls/${requireId(pollId, 'pollId')}`, {
+			postIdOnly: 'true',
+		}), { cacheSeconds: 0 });
+		return poll?.post_id ?? null;
+	}
+
 	async getPollById(pollId, currentUserId = null) {
 		return this._read(this._query(`/polls/${requireId(pollId, 'pollId')}`, {
 			currentUserId: currentUserId == null ? null : requireId(currentUserId, 'currentUserId'),

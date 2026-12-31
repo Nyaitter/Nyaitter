@@ -123,3 +123,14 @@ test('票の全件取得クエリを発行しない', async () => {
   }
   assert.ok(calls.some((c) => c.sql.includes('COUNT(DISTINCT user_id)')));
 });
+
+test('投票先の投稿IDは投票集計を取得せずに照会できる', async () => {
+  const { adapter, calls } = adapterWithFixture();
+  assert.equal((await adapter.getPollById('p1', 99)).post_id, '11');
+  assert.equal(calls.length, 4);
+
+  calls.length = 0;
+  assert.equal(await adapter.getPollPostId('p1'), '11');
+  assert.deepEqual(calls, [{ sql: 'SELECT post_id FROM polls WHERE id::text = $1', params: ['p1'] }]);
+  assert.equal(await adapter.getPollPostId('missing'), null);
+});

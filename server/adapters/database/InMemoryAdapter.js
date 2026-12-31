@@ -8483,6 +8483,12 @@ class InMemoryAdapter extends DatabaseAdapter {
 		return this._formatPoll(poll, [], uId);
 	}
 
+	async getPollPostId(pollId) {
+		const pId = pollId != null ? String(pollId).trim() : '';
+		const poll = this.polls.get(pId) ?? this.polls.get(Number(pId));
+		return poll?.post_id == null ? null : String(poll.post_id);
+	}
+
 	async getPollById(pollId, currentUserId = null) {
 		const pId = pollId != null ? String(pollId).trim() : '';
 		const poll = this.polls.get(pId) ?? this.polls.get(Number(pId));

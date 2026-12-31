@@ -8374,6 +8374,10 @@ export default {
 
 			if (method === 'GET' && pathname.match(/^\/polls\/(\d+)$/)) {
 				const pollId = Number(pathname.split('/')[2]);
+				if (url.searchParams.get('postIdOnly') === 'true') {
+					const poll = await db.prepare('SELECT post_id FROM polls WHERE id = ?').bind(pollId).first();
+					return poll ? json(poll) : notFound('Poll not found');
+				}
 				const currentUserId = url.searchParams.get('currentUserId') != null ? Number(url.searchParams.get('currentUserId')) : null;
 				const poll = await db.prepare('SELECT * FROM polls WHERE id = ?').bind(pollId).first();
 				if (!poll) return notFound('Poll not found');

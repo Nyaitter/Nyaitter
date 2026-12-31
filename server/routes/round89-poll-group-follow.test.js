@@ -107,8 +107,10 @@ test('D1でも投票前は結果の集計を返さず、選択肢IDは連番に�
     CREATE TABLE poll_votes (id INTEGER PRIMARY KEY, poll_id INTEGER, user_id INTEGER, option_id INTEGER,
       other_text TEXT, created_at TEXT);
   `);
+  const queries = [];
   const binding = {
     prepare(sql) {
+      queries.push(sql);
       let args = [];
       return {
         bind(...values) { args = values; return this; },
@@ -154,10 +156,19 @@ test('D1でも投票前は結果の集計を返さず、選択肢IDは連番に�
   assert.equal(hidden.total_votes, 0);
   assert.equal(hidden.total_voters, 0);
 
+  queries.length = 0;
+  const postIdRes = await worker.fetch(new Request('https://d1-proxy.test/polls/501?postIdOnly=true', {
+    headers: authHeaders,
+  }), env, {});
+  assert.deepEqual(await postIdRes.json(), { post_id: 11 });
+  assert.deepEqual(queries, ['SELECT post_id FROM polls WHERE id = ?']);
+
+  queries.length = 0;
   const voterRes = await worker.fetch(new Request('https://d1-proxy.test/polls/501?currentUserId=2', {
     headers: authHeaders,
   }), env, {});
   const voter = await voterRes.json();
+  assert.equal(queries.length, 5);
   assert.equal(voter.total_votes, 2);
   assert.equal(voter.other_count, 1);
 });
