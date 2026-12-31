@@ -73,11 +73,11 @@ test('候補79: 返信一覧は窓をまたいで関係の取得を繰り返さ�
   const expected = [...visibleIds].reverse();
 
   // 1ページ目は窓1回（鍵返信はアダプタ段階で除外され、公開返信の窓だけを辿る）。
-  // 関係の取得は新規の著者分だけになる: 公開著者3人の窓1回、返信の直列化で1回の計2回。
+  // 返信の直列化でも閲覧判定時に取得した関係を再利用する。
   const page1 = await getJson(server, `/posts/${root.id}/replies?limit=2&offset=0`, session.token);
   assert.deepEqual(page1.replies.map((p) => p.id), expected.slice(0, 2));
   assert.equal(page1.has_more, true);
-  assert.equal(counts.getViewerRelationshipSnapshot, 2);
+  assert.equal(counts.getViewerRelationshipSnapshot, 1);
 
   const seen = [...page1.replies.map((p) => p.id)];
   let cursor = page1.next_cursor;
