@@ -64,12 +64,13 @@ register(router, 'get', '/:folderId/posts', 'フォルダ内のブックマー�
     if ((id !== 'unfiled' && !validCollectionId(id)) || !page) return invalid(res);
     const unfiled = id === 'unfiled';
     if (!unfiled && !(await db.queryCollection('getFolder', id, viewerId)).length) return missing(res);
+    const visibility = { context: null };
     const { items, next_cursor } = await readPage(page,
         (after, limit) => unfiled
             ? db.queryCollection('unfiledPosts', viewerId, after, limit)
             : db.queryCollection('folderPosts', viewerId, id, after, limit),
-        ({ post_id }) => post_id, (rows) => visiblePostRows(req, db, viewerId, rows, false));
-    const posts = await serializePagePosts(req, db, viewerId, items);
+        ({ post_id }) => post_id, (rows) => visiblePostRows(req, db, viewerId, rows, false, visibility));
+    const posts = await serializePagePosts(req, db, viewerId, items, visibility.context);
     res.json({ posts, next_cursor });
 });
 

@@ -281,3 +281,69 @@ test('PostgreSQL bigint の投稿IDで未分類とフォルダを取得する', 
     const filed = await call(owner, 'GET', `${base}/${folder.id}/posts`, 200);
     assert.deepEqual(filed.posts.map(post => post.id), [assigned.id]);
 });
+
+test('ブックマークは複数の取得窓で閲覧条件を照会し直さず、次のリクエストで権限変更を反映する', async (t) => {
+    const { db, user, call } = await setup(t);
+    const viewer = await user('bookmark owner');
+    const author = await user('group author');
+    const locked = await user('locked', { lock: true });
+    const blocked = await user('blocked');
+    const referenceAuthor = await user('reference author', { lock: true });
+    const group = await db.createGroup({
+        id: '123e4567-e89b-42d3-a456-426614174001',
+        ownerId: author.id,
+        name: 'reading',
+        visibility: 'open',
+    });
+    await db.createGroupMembership({ groupId: group.id, userId: viewer.id, status: 'active' });
+    await db.toggleBlock(blocked.id, viewer.id);
+    const create = (userId, fields = {}) => db.createPost({ userId, content: 'post', ...fields });
+    const reference = await create(referenceAuthor.id, { content: 'private reference' });
+    const older = await create(author.id, { groupId: group.id });
+    const newer = await create(author.id, { groupId: group.id, replyTo: reference.id });
+    const hidden = [];
+    for (let index = 0; index < 51; index += 1) hidden.push(await create(locked.id));
+    hidden.push(await create(blocked.id, { groupId: group.id }));
+    hidden.push(await create(author.id, { groupId: group.id, visibility: 'followers' }));
+
+    const base = '/bookmark-folders';
+    const folder = await call(viewer, 'POST', base, 201, { name: 'folder' });
+    const bookmarks = [older, newer, ...hidden];
+    for (const { id } of bookmarks) await db.toggleStar(viewer.id, id);
+
+    const lookups = {};
+    for (const method of ['getViewerRelationshipSnapshot', 'getUserGroupIds', 'getPostAuthorsByIds']) {
+        const original = db[method].bind(db);
+        lookups[method] = [];
+        db[method] = (...args) => {
+            lookups[method].push(args);
+            return original(...args);
+        };
+    }
+
+    for (const destination of ['unfiled', folder.id]) {
+        if (destination === folder.id) {
+            for (const { id } of bookmarks) {
+                await call(viewer, 'PUT', `${base}/posts/${id}`, 204, { folder_id: folder.id });
+            }
+        }
+        for (const calls of Object.values(lookups)) calls.length = 0;
+        const path = `${base}/${destination}/posts?limit=1`;
+        const first = await call(viewer, 'GET', path, 200);
+        assert.deepEqual(first.posts.map(post => post.id), [newer.id]);
+        assert.equal(first.posts[0].reply_to_post, null);
+        assert.ok(first.next_cursor);
+        assert.deepEqual(lookups.getViewerRelationshipSnapshot.map(([, ids]) => [...ids].sort((a, b) => a - b)), [
+            [author.id, locked.id, blocked.id].sort((a, b) => a - b),
+            [referenceAuthor.id],
+        ]);
+        assert.equal(lookups.getUserGroupIds.length, 1);
+        assert.equal(lookups.getPostAuthorsByIds.length, 2);
+
+        const next = `${path}&cursor=${encodeURIComponent(first.next_cursor)}`;
+        assert.deepEqual((await call(viewer, 'GET', next, 200)).posts.map(post => post.id), [older.id]);
+        await db.updateGroupMembership(group.id, viewer.id, { status: 'left' });
+        assert.deepEqual(await call(viewer, 'GET', next, 200), { posts: [], next_cursor: null });
+        await db.updateGroupMembership(group.id, viewer.id, { status: 'active' });
+    }
+});

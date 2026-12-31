@@ -6,7 +6,7 @@ const { denyAppToken } = require('../utils/appScope');
 const { viewerKeyForRequest } = require('../utils/clientIp');
 const { getPublicUrl } = require('../utils/nyaitterAddress');
 const { decodeOpaqueCursor, encodeOpaqueCursor } = require('../utils/signedCursor');
-const { createPostVisibilityContext, filterViewablePosts, filterDiscoverablePosts } = require('../utils/postVisibility');
+const { extendPostVisibilityContext, filterViewablePosts, filterDiscoverablePosts } = require('../utils/postVisibility');
 const { serializePostsBatch } = require('../utils/serialize');
 
 const CURSOR_PREFIX = 'collections1.';
@@ -87,11 +87,12 @@ async function readPage(page, fetchRows, rowKey, mapVisible = async (rows) => ro
     return { items, next_cursor: encodeOpaqueCursor(CURSOR_PREFIX, { key: page.key, after }) };
 }
 
-async function visiblePostRows(req, db, viewerId, rows, timeline) {
+async function visiblePostRows(req, db, viewerId, rows, timeline, visibility) {
     if (!rows.length) return [];
     const posts = await db.getPostsByIds(rows.map(({ post_id }) => post_id));
     const viewer = req.user?.visibilityUser || null;
-    const context = await createPostVisibilityContext(db, posts, viewerId, null, viewer);
+    const context = await extendPostVisibilityContext(db, visibility?.context, posts, viewerId, null, viewer);
+    if (visibility) visibility.context = context;
     const viewable = await filterViewablePosts(db, posts, viewerId, context);
     const visible = timeline
         ? await filterDiscoverablePosts(db, viewable.filter((post) => !(post.scheduledAt ?? post.scheduled_at)), viewerId, context, {
@@ -107,9 +108,9 @@ async function visiblePostRows(req, db, viewerId, rows, timeline) {
     });
 }
 
-async function serializePagePosts(req, db, viewerId, rows) {
+async function serializePagePosts(req, db, viewerId, rows, context = null) {
     const viewer = req.user?.visibilityUser || null;
-    return serializePostsBatch(db, rows.map(({ post }) => post), viewerId, getPublicUrl(req), viewer, null, {
+    return serializePostsBatch(db, rows.map(({ post }) => post), viewerId, getPublicUrl(req), viewer, context, {
         viewerKey: viewerKeyForRequest(req, viewerId),
     });
 }
