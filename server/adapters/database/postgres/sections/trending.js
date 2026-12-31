@@ -7,8 +7,12 @@ const { parseJsonSafe } = require('./rowUtils');
 const { postRowColumns, normalizePostRow } = require('./postRows');
 
 const methods = {
-	async getTrendingPosts(limit = 20) {
+	async getTrendingPosts(limit = 20, { idsOnly = false } = {}) {
 		const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
+		const projection = idsOnly
+			? 'SELECT t.id FROM top_posts t'
+			: `SELECT ${postRowColumns('p')}, t.score
+			   FROM top_posts t JOIN posts p ON p.id = t.id`;
 		// 順位は ID と作成日時だけで決め、本文は取得分だけを引く。
 		const { rows } = await this.pool.query(
 			`WITH recent_posts AS (
@@ -47,12 +51,11 @@ const methods = {
 				ORDER BY score DESC, rp.created_at DESC, rp.id DESC
 				LIMIT $1
 			)
-			SELECT ${postRowColumns('p')}, t.score
-			FROM top_posts t
-			JOIN posts p ON p.id = t.id
+			${projection}
 			ORDER BY t.score DESC, t.created_at DESC, t.id DESC`,
 			[safeLimit],
 		);
+		if (idsOnly) return rows;
 		await this._applyPostBodyArchive(rows);
 		return rows.map(normalizePostRow);
 	},

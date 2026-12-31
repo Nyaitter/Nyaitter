@@ -252,6 +252,7 @@ test('トレンド: Postgres でも年齢と予約投稿の情報が残る', { s
   try {
     await db.pool.query(`INSERT INTO posts (id,user_id,content,age_rating,scheduled_at) VALUES (901,1,'adult',18,NULL),(902,2,'scheduled',0,NOW()+INTERVAL '1 day')`);
     const trending = await db.getTrendingPosts(20);
+    assert.deepEqual(await db.getTrendingPosts(20, { idsOnly: true }), trending.map(({ id }) => ({ id })));
     const adult = trending.find((p) => p.id === 901);
     const scheduled = trending.find((p) => p.id === 902);
     assert.equal(adult.age_rating, 18);
@@ -259,6 +260,24 @@ test('トレンド: Postgres でも年齢と予約投稿の情報が残る', { s
   } finally {
     await db.pool.end();
   }
+});
+
+test('トレンド: Postgres の順位取得では投稿本体とアーカイブを読まない', async () => {
+  const PostgresAdapter = require('./postgres/PostgresAdapter');
+  const db = new PostgresAdapter({});
+  const calls = [];
+  let archiveReads = 0;
+  db.pool = { query: async (sql, args) => {
+    calls.push({ sql, args });
+    return { rows: [{ id: 8 }, { id: 3 }] };
+  } };
+  db._applyPostBodyArchive = async () => { archiveReads += 1; };
+
+  assert.deepEqual(await db.getTrendingPosts(2, { idsOnly: true }), [{ id: 8 }, { id: 3 }]);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, [2]);
+  assert.match(calls[0].sql, /SELECT t\.id FROM top_posts t\s+ORDER BY t\.score DESC, t\.created_at DESC, t\.id DESC/);
+  assert.equal(archiveReads, 0);
 });
 
 test('トレンド: Postgres でもインプレッションと推薦ペナルティが残る', { skip: !PG_URL }, async () => {

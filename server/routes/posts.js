@@ -180,7 +180,7 @@ async function getCachedTrendingPostIds(db, limit) {
 		trendingPostsCaches.set(db, cache);
 	}
 	return cache.get(`trending-posts:${limit}`, async () => {
-		const posts = await db.getTrendingPosts(limit);
+		const posts = await db.getTrendingPosts(limit, { idsOnly: true });
 		return (posts || [])
 			.map((post) => Number(post.id))
 			.filter((id) => Number.isInteger(id) && id > 0);

@@ -42,10 +42,15 @@ async function trending(ctx) {
 test('トレンドは削除された投稿を返さず、編集後の本文を返す', async (t) => {
   const ctx = await setup();
   t.after(() => ctx.server.close());
+  const rank = ctx.db.getTrendingPosts.bind(ctx.db);
+  const rankCalls = [];
+  ctx.db.getTrendingPosts = async (...args) => {
+    rankCalls.push(args);
+    return (await rank(...args)).map(({ id }) => ({ id }));
+  };
   const first = await trending(ctx);
   const firstIds = first.map((post) => Number(post.id));
-  assert.ok(firstIds.includes(Number(ctx.postA.id)), '初回は A がトレンドに入る');
-  assert.ok(firstIds.includes(Number(ctx.postB.id)), '初回は B がトレンドに入る');
+  assert.deepEqual(firstIds, [Number(ctx.postA.id), Number(ctx.postB.id)]);
 
   await ctx.db.adminDeletePost(ctx.postA.id);
   await ctx.db.updatePost(ctx.postB.id, { content: 'trending B edited', viewContent: 'trending B edited' });
@@ -58,4 +63,5 @@ test('トレンドは削除された投稿を返さず、編集後の本文を�
   const postB = second.find((post) => Number(post.id) === Number(ctx.postB.id));
   assert.ok(postB, 'B はトレンドに残る');
   assert.match(String(postB.content || ''), /edited/, 'B は編集後の本文を返す');
+  assert.deepEqual(rankCalls, [[20, { idsOnly: true }]]);
 });
