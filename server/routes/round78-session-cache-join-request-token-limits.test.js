@@ -161,3 +161,15 @@ test('Botトークンと連携アプリトークンの最終利用時刻を毎�
   assert.ok(await authManager.validateAccessToken(`nyauth_app1_${appRaw}`, appDb));
   assert.equal(appUpdates, 0);
 });
+
+test('account list reveals an imposter parent only when that parent session is present',async t=>{
+ const db=new InMemoryAdapter(), owner=await db.createUser({name:'owner'}),operator=await db.createUser({name:'operator'}),other=await db.createUser({name:'other'});
+ const makeChild=parent=>db.createUser({name:'child',auth_provider:'imposter',settings:{imposter:{parent_id:parent.id,members:[{user_id:operator.id,role:'editor'}]}}});
+ const child1=await makeChild(owner),child2=await makeChild(owner),child3=await makeChild(other);
+ const sm=new SessionManager({dbAdapter:db}); const remembered=async user=>({token:(await sm.createSession(user.id,{})).token,userId:user.id});
+ const own=await remembered(owner),op=await remembered(operator),oth=await remembered(other);
+ const {server,base}=await startApp(db);t.after(()=>server.close());
+ const get=async rows=>{const res=await fetch(base+'/auth/accounts',{headers:{cookie:rememberedCookie(rows)}});assert.equal(res.status,200);return new Map((await res.json()).accounts.map(a=>[a.id,a]));};
+ let rows=await get([op,own,oth]);assert.equal(rows.get(child1.id).imposter_parent_id,owner.id);assert.equal(rows.get(child2.id).imposter_parent_id,owner.id);assert.equal(rows.get(child3.id).imposter_parent_id,other.id);assert.equal(rows.get(owner.id).imposter_parent_id,null);assert.equal(rows.get(child1.id).automatic_imposter,true);
+ rows=await get([op]);for(const child of [child1,child2,child3]){assert.equal(rows.get(child.id).imposter_parent_id,null);assert.equal(rows.get(child.id).imposter_role,'editor');assert.equal('settings' in rows.get(child.id),false);}
+});

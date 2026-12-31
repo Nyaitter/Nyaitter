@@ -22,6 +22,7 @@ const { requireAppScope, hasAppScope } = require('../utils/appScope');
 const { isDmKeyGatePassed } = require('../utils/dmKeyProof');
 const {
   isImposter,
+  getImposterMetadata,
   getImposterRole,
   canOperateImposter,
   isImposterRequest,
@@ -1663,18 +1664,26 @@ router.get({
       }
     }
 
+    const directIds = new Set(accounts.map((account) => account.userId));
+    const visibleParentIds = new Set(accounts.filter(account => !isImposter(account.user)).map(account => Number(account.userId)));
+    const serializeRemembered = (user) => {
+      const parentId = getImposterMetadata(user)?.parent_id;
+      return {
+        ...serializeLoginUser(user, req),
+        imposter_parent_id: visibleParentIds.has(parentId) ? parentId : null,
+      };
+    };
     const directAccounts = accounts.map((account) => ({
-      ...serializeLoginUser(account.user, req),
+      ...serializeRemembered(account.user),
       imposter_role: account.user.settings?.imposter?.parent_id
         ? getImposterRole(account.user, account.user.settings.imposter.parent_id)
         : null,
       active: activeToken === account.token,
     }));
-    const directIds = new Set(accounts.map((account) => account.userId));
     const imposterAccounts = [...automaticallyAccessible.values()]
       .filter(({ user }) => !directIds.has(user.id))
       .map(({ user, role }) => ({
-        ...serializeLoginUser(user, req),
+        ...serializeRemembered(user),
         imposter_role: role,
         active: false,
         automatic_imposter: true,
