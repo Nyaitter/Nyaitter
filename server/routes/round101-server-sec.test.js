@@ -147,8 +147,20 @@ test('162: 凍結・検索除外・ブロック作者の Hub セットが見え�
   const plainDetail = await call(base, 'GET', '/hub/emoji-sets/plain-set', tokens.viewer);
   assert.equal(plainDetail.status, 200);
 
-  const lookup = await call(base, 'POST', '/hub/emoji-sets/lookup', tokens.viewer, { ids: ['frozen-set', 'plain-set'] });
-  assert.deepEqual(lookup.body.sets.map((s) => s.id), ['plain-set']);
+  await db.createHubEmojiSet({
+    ...await db.getHubEmojiSet('plain-set'), id: 'another-plain-set',
+  });
+  const setReads = t.mock.method(db, 'getHubEmojiSetsByIds');
+  const ownerReads = t.mock.method(db, 'getUsersByIds');
+  const blockReads = t.mock.method(db, 'getUsersBlockListsByIds');
+  const ids = ['plain-set', 'frozen-set', ...Array.from({ length: 198 }, (_, i) => `missing-${i}`),
+    'another-plain-set', 'shadow-set', 'blocked-set'];
+  const lookup = await call(base, 'POST', '/hub/emoji-sets/lookup', tokens.viewer, { ids });
+  assert.equal(lookup.status, 200);
+  assert.deepEqual(lookup.body.sets.map((s) => s.id), ['plain-set', 'another-plain-set']);
+  assert.deepEqual(setReads.mock.calls.map(call => call.arguments[0].length), [200, 3]);
+  assert.equal(ownerReads.mock.callCount(), 1);
+  assert.equal(blockReads.mock.callCount(), 1);
 
   const image = await call(base, 'GET', '/hub/emoji-file/frozen-set/e1');
   assert.equal(image.status, 404);

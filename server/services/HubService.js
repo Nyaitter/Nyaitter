@@ -90,12 +90,16 @@ async function listEmojiSets(db, { sort, query, viewerId, ownerId, likedById, li
 }
 
 async function getEmojiSetsByIds(db, ids, viewerId) {
-	const list = ids || [];
-	const records = typeof db.getHubEmojiSetsByIds === 'function'
-		? await db.getHubEmojiSetsByIds(list)
-		: await Promise.all(list.map((id) => db.getHubEmojiSet(id)));
-	const byId = new Map((records || []).filter(Boolean).map((set) => [set.id, set]));
-	const ordered = list.map((id) => byId.get(id)).filter(Boolean);
+	const chunks = [];
+	for (let offset = 0; offset < ids.length; offset += 200) {
+		const chunk = ids.slice(offset, offset + 200);
+		chunks.push(typeof db.getHubEmojiSetsByIds === 'function'
+			? db.getHubEmojiSetsByIds(chunk)
+			: Promise.all(chunk.map((id) => db.getHubEmojiSet(id))));
+	}
+	const records = (await Promise.all(chunks)).flat();
+	const byId = new Map(records.filter(Boolean).map((set) => [set.id, set]));
+	const ordered = ids.map((id) => byId.get(id)).filter(Boolean);
 	const visible = await filterVisibleHubRecords(db, ordered, viewerId);
 	return visible.map((set) => publicEmojiSet(set, viewerId));
 }

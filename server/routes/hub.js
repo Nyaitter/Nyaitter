@@ -232,14 +232,8 @@ router.post({
 	if (!ids) {
 		return res.status(400).json({ error: `ids は最大${MAX_LOOKUP_IDS}件までです` });
 	}
-	// 要求された ID は全件処理する。1回あたりの取得件数だけを区切る。
-	// 区切りごとの取得は独立しているため並行に進め、応答の並びは指定順に保つ。
-	const offsets = [];
-	for (let offset = 0; offset < ids.length; offset += 200) offsets.push(offset);
-	const chunks = await Promise.all(offsets.map((offset) => hub.getEmojiSetsByIds(
-		req.app.locals.dbAdapter, ids.slice(offset, offset + 200), req.user?.id,
-	)));
-	res.json({ sets: chunks.flat() });
+	const sets = await hub.getEmojiSetsByIds(req.app.locals.dbAdapter, ids, req.user?.id);
+	res.json({ sets });
 });
 
 router.get({
