@@ -61,6 +61,22 @@ test('replies は鍵アカウントの返信が新しい側を占有しても空
   assert.equal(page.next_cursor, null);
 });
 
+test('返信一覧とスレッドは読み込み済みの親投稿を可視性判定に再利用する', async (t) => {
+  const { db, root, pubReplies } = await setupReplies({ kinds: ['p', 'l'] });
+  const rootRead = t.mock.method(db, 'getPostById');
+  const batch = t.mock.method(db, 'getPostsByIds');
+  const server = await startApp(db);
+  t.after(() => server.close());
+  for (const endpoint of ['replies', 'thread?order=latest']) {
+    rootRead.mock.resetCalls();
+    batch.mock.resetCalls();
+    const body = await get(server, `/posts/${root.id}/${endpoint}`);
+    assert.deepEqual((body.list_page?.posts || body.replies).map((post) => post.id), pubReplies.map((post) => post.id));
+    assert.equal(rootRead.mock.calls.filter((call) => Number(call.arguments[0]) === root.id).length, 1);
+    assert.equal(batch.mock.calls.filter((call) => call.arguments[0].includes(root.id)).length, 0);
+  }
+});
+
 test('replies は offset が表示可能な返信基準で全ページに到達できる', async (t) => {
   const { db, root, pubReplies } = await setupReplies({ kinds: ['p', 'l', 'p', 'l', 'p', 'p', 'l', 'p'] });
   const server = await startApp(db);

@@ -290,3 +290,22 @@ test('数値メンションの一括取得が失敗しても、単件確認で�
   const notifications = await settleNotifications(db, author.id, 1);
   assert.equal(notifications.filter(({ type }) => type === 'mention').length, 1);
 });
+
+test('数値メンションとタグの宛先は一括確認し、添付なしでは所有者一覧を取り直さない', async (t) => {
+  const { db, author, actor } = await setup();
+  const tagged = await db.createUser({ name: 'tagged' });
+  const reads = t.mock.method(db, 'getUsersByIds');
+  const poolReads = t.mock.method(db, 'getImpostersByParentId');
+  const context = makeContext(db, actor.id);
+  const post = await processCreatePostAction(context, {
+    content: `@${author.id} #${author.id} #${tagged.id}`,
+  });
+  assert.deepEqual(reads.mock.calls.map(({ arguments: [ids] }) => ids), [[author.id, tagged.id]]);
+  assert.equal(poolReads.mock.callCount(), 1);
+  for (const user of [author, tagged]) {
+    const notifications = await settleNotifications(db, user.id, 1);
+    assert.equal(notifications.filter(({ type }) => type === 'mention').length, 1);
+  }
+  await processEditPostAction(context, { postId: post.id, userId: actor.id, content: 'edited', attachments: [] });
+  assert.equal(poolReads.mock.callCount(), 1);
+});

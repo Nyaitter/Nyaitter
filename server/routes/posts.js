@@ -507,6 +507,7 @@ async function collectVisibleReplyPage({
 	db,
 	viewerId = null,
 	knownViewer = null,
+	rootPromise = null,
 	limit,
 	fetchWindow,
 	startCursor = null,
@@ -555,9 +556,10 @@ async function collectVisibleReplyPage({
 				(await db.getPostsByIds(ids)).filter(Boolean).map((post) => [Number(post.id), post]),
 			);
 			const orderedPosts = ids.map((id) => postsById.get(id)).filter(Boolean);
+			const root = !visibilityContext && rootPromise ? await rootPromise : null;
 			visibilityContext = visibilityContext
 				? await extendPostVisibilityContext(db, visibilityContext, orderedPosts, viewerId, null, knownViewer)
-				: await createPostVisibilityContext(db, orderedPosts, viewerId, null, knownViewer);
+				: await createPostVisibilityContext(db, root ? [root, ...orderedPosts] : orderedPosts, viewerId, null, knownViewer);
 			const chunkContext = visibilityContext;
 			// 返信一覧ではミュートした相手の返信を出さない。
 			const viewable = (await filterViewablePosts(db, orderedPosts, viewerId, chunkContext))
@@ -1853,6 +1855,7 @@ router.get({
 					db,
 					viewerId: currentUserId,
 					knownViewer,
+					rootPromise,
 					limit: listLimit,
 					fetchWindow: async ({ limit: chunkLimit, offset: chunkOffset, cursor: chunkCursor }) =>
 						db.getReplyPostIds(postId, chunkLimit, chunkOffset, { cursor: chunkCursor, order: listOrder, viewerId: currentUserId }),
@@ -1863,6 +1866,7 @@ router.get({
 					db,
 					viewerId: currentUserId,
 					knownViewer,
+					rootPromise,
 					limit,
 					startOffset: resumed ? resumed.offset : 0,
 					startSkipInWindow: resumed ? resumed.skipInWindow : 0,
@@ -1903,7 +1907,7 @@ router.get({
 					currentUserId,
 					getPublicUrl(req),
 					knownViewer,
-					null,
+					replyPage.visibilityContext,
 					{ viewerKey: viewerKeyForRequest(req, currentUserId) },
 				);
 				if (replies.length === 0) {
@@ -2176,6 +2180,7 @@ router.get({
 			db,
 			viewerId: currentUserId,
 			knownViewer,
+			rootPromise,
 			limit,
 			startCursor: useResume ? resumed.cursor : legacyCursor,
 			startOffset: useResume ? resumed.offset : 0,

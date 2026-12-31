@@ -395,7 +395,7 @@ async function processCreatePostAction(context, payload) {
     groupAnnouncement = false;
   }
 
-  const attachmentOwnerIds = await resolveAttachmentOwnerIds(context.db, userId);
+  const attachmentOwnerIds = attachments.length ? await resolveAttachmentOwnerIds(context.db, userId) : [];
   const renamedAttachmentIds = normalizeLegacyAttachmentReferences(attachments, attachmentOwnerIds);
   content = rewriteLegacyAttachReferences(content, renamedAttachmentIds);
   validateAttachmentReferences(attachments, attachmentOwnerIds);
@@ -672,9 +672,9 @@ async function processCreatePostAction(context, payload) {
     if (!Number.isSafeInteger(mentionedUserId) || mentionedUserId <= 0) continue;
     numericMentionIds.add(mentionedUserId);
   }
-  const mentionUserIds = numericMentionIds.size > 0
-    ? await fetchExistingUserIds(context.db, [...numericMentionIds])
-    : new Set();
+  const numericHashtagIds = new Set(extractNumericHashtagUserIds(content));
+  const existingIds = await fetchExistingUserIds(context.db, [...numericMentionIds, ...numericHashtagIds]);
+  const mentionUserIds = new Set([...existingIds].filter((id) => numericMentionIds.has(id)));
   const handles = [...new Set(
     [...content.matchAll(/@([A-Za-z0-9._~!$()*,-]{1,32})/g)]
       .map((match) => match[1])
@@ -688,10 +688,8 @@ async function processCreatePostAction(context, payload) {
       }
     }
   }
-  const numericHashtagIds = extractNumericHashtagUserIds(content);
-  if (numericHashtagIds.length > 0) {
-    const existingIds = await fetchExistingUserIds(context.db, numericHashtagIds);
-    for (const id of existingIds) mentionUserIds.add(id);
+  for (const id of existingIds) {
+    if (numericHashtagIds.has(id)) mentionUserIds.add(id);
   }
 
   const needsGroupRecipientCheck = Boolean(group && (
@@ -1116,7 +1114,7 @@ async function processEditPostAction(context, payload) {
     throw error;
   }
   if (payload.attachments !== undefined) {
-    const attachmentOwnerIds = await resolveAttachmentOwnerIds(context.db, Number(user.id));
+    const attachmentOwnerIds = hasAttachments ? await resolveAttachmentOwnerIds(context.db, Number(user.id)) : [];
     const renamedAttachmentIds = normalizeLegacyAttachmentReferences(payload.attachments, attachmentOwnerIds);
     if (typeof payload.content === 'string') {
       payload.content = rewriteLegacyAttachReferences(payload.content, renamedAttachmentIds);

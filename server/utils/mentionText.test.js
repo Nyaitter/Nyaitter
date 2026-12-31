@@ -129,3 +129,11 @@ test('ハンドルの単件取得は重複を除き、同時に8件まで完了�
 
   assert.deepEqual((await lookup).map((user) => user.handle_id), [...handles.slice(2), handles[0]]);
 });
+
+test('長文中の複数の宛先を解決してもコードやリンク、未解決の宛先は保持する', async () => {
+  const { db, alice, bob } = await makeDb();
+  const untouched = ['https://example.invalid/@alice', '\\@alice', '`@alice`', '\n```\n@alice\n```\n', '@missing', '@@alice', '@#42', '##42'].join(' ');
+  const prefix = '🌸'.repeat(1000);
+  const text = prefix + ' @alice ' + untouched + ' #' + bob.id + ' @alice#' + bob.id;
+  assert.equal(await normalizeMentions(text, db), prefix + ' @' + alice.id + ' ' + untouched + ' @' + bob.id + ' @alice#' + bob.id);
+});

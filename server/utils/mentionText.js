@@ -40,6 +40,8 @@ function isMentionBoundaryBefore(source, index) {
 // それ以外の場所にあるメンションの位置を集める。
 function scanMentionOccurrences(source) {
   const occurrences = [];
+  if (!source.includes('@') && !source.includes('#')) return occurrences;
+  const candidate = /[@#]+|[\\`]|https?:\/\//g;
   const lines = source.split('\n');
   let offset = 0;
   let inFence = false;
@@ -53,7 +55,15 @@ function scanMentionOccurrences(source) {
     if (inFence) continue;
     let index = 0;
     while (index < line.length) {
+      candidate.lastIndex = index;
+      const tokenStart = candidate.exec(line);
+      if (!tokenStart) break;
+      index = tokenStart.index;
       const char = line[index];
+      if ((char === '@' || char === '#') && tokenStart[0].length > 1) {
+        index = candidate.lastIndex;
+        continue;
+      }
       const globalIndex = lineStart + index;
       if (char === '\\' && ['@', '#', '`'].includes(line[index + 1])) {
         index += 2;
@@ -200,7 +210,8 @@ async function normalizeMentions(content, db) {
     resolveHandleIds(db, handles),
     resolveExistingIds(db, numbers),
   ]);
-  let output = source;
+  const parts = [];
+  let end = source.length;
   for (let index = occurrences.length - 1; index >= 0; index -= 1) {
     const occurrence = occurrences[index];
     let replacement = null;
@@ -219,10 +230,13 @@ async function normalizeMentions(content, db) {
       }
     }
     if (replacement !== null) {
-      output = output.slice(0, occurrence.start) + replacement + output.slice(occurrence.end);
+      parts.push(source.slice(occurrence.end, end), replacement);
+    end = occurrence.start;
     }
   }
-  return output;
+  if (!parts.length) return source;
+  parts.push(source.slice(0, end));
+  return parts.reverse().join('');
 }
 
 module.exports = {
