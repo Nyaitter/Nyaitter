@@ -51,9 +51,10 @@ const PREVIEW_CACHE_MAX_ENTRIES = 100;
 const PREVIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const previewCache = new Map();
 const pendingPreviews = new Map();
+const previewStorageIds = new WeakMap();
+let nextPreviewStorageId = 0;
 // 生成は画像の読み込みと変換を伴うため、アイコン縮小と共通の枠で絞る。
 const { runImageGeneration: runPreviewGeneration } = require('../utils/imageGenerationGate');
-const previewGenerations = new Map();
 let previewCacheBytes = 0;
 
 function getCachedPreview(fileId) {
@@ -66,10 +67,11 @@ function getCachedPreview(fileId) {
 	}
 	previewCache.delete(fileId);
 	previewCache.set(fileId, entry);
-	return entry.buffer;
+	return entry;
 }
 
-function setCachedPreview(fileId, buffer) {
+function setCachedPreview(fileId, preview) {
+	const { buffer } = preview;
 	if (!Buffer.isBuffer(buffer) || buffer.length > PREVIEW_CACHE_MAX_BYTES) return;
 	const existing = previewCache.get(fileId);
 	if (existing) {
@@ -82,7 +84,7 @@ function setCachedPreview(fileId, buffer) {
 		previewCacheBytes -= previewCache.get(oldestKey).buffer.length;
 		previewCache.delete(oldestKey);
 	}
-	previewCache.set(fileId, { buffer, expiresAt: Date.now() + PREVIEW_CACHE_TTL_MS });
+	previewCache.set(fileId, { ...preview, expiresAt: Date.now() + PREVIEW_CACHE_TTL_MS });
 	previewCacheBytes += buffer.length;
 }
 
@@ -93,24 +95,20 @@ function clearPreviewCache() {
 }
 
 // 同じIDへの置き換えと削除で、古いプレビューが残らないようにする。
-// 生成中のものが後から古い内容を書き戻さないよう世代も進める。
+// 生成中のものも取り除き、完了後に古い内容が戻らないようにする。
 function invalidatePreview(fileId) {
 	let key = fileId;
 	try {
 		key = normalizeStorageKey(fileId);
 	} catch (_) {}
-	previewGenerations.set(key, (previewGenerations.get(key) || 0) + 1);
-	while (previewGenerations.size > 4096) {
-		const oldest = previewGenerations.keys().next().value;
-		if (oldest === key || pendingPreviews.has(oldest)) break;
-		previewGenerations.delete(oldest);
-	}
-	const entry = previewCache.get(key);
-	if (entry) {
-		previewCache.delete(key);
+	for (const [cacheKey, entry] of previewCache) {
+		if (cacheKey.slice(cacheKey.indexOf(':') + 1) !== key) continue;
+		previewCache.delete(cacheKey);
 		previewCacheBytes -= entry.buffer.length;
 	}
-	pendingPreviews.delete(key);
+	for (const cacheKey of pendingPreviews.keys()) {
+		if (cacheKey.slice(cacheKey.indexOf(':') + 1) === key) pendingPreviews.delete(cacheKey);
+	}
 }
 
 const { createRateLimiter } = require('../middleware/rateLimit');
@@ -326,10 +324,11 @@ router.get({
 	if (!access.allowed) return res.status(403).json({ error: 'Preview not found' });
 
 	try {
-		let preview = access.isPublic ? getCachedPreview(fileId) : null;
+		if (!previewStorageIds.has(storage)) previewStorageIds.set(storage, ++nextPreviewStorageId);
+		const cacheKey = `${previewStorageIds.get(storage)}:${fileId}`;
+		let preview = access.isPublic ? getCachedPreview(cacheKey) : null;
 		if (!preview) {
-			if (!pendingPreviews.has(fileId)) {
-				const generation = previewGenerations.get(fileId) || 0;
+			if (!pendingPreviews.has(cacheKey)) {
 				const task = runPreviewGeneration(async () => {
 					const file = await storage.read(fileId);
 					const contentType = normalizeContentType(file?.contentType);
@@ -347,17 +346,18 @@ router.get({
 						.resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true })
 						.webp({ quality: 38, effort: 3, smartSubsample: true })
 						.toBuffer();
-					if (access.isPublic && (previewGenerations.get(fileId) || 0) === generation) {
-						setCachedPreview(fileId, generated);
+					const preview = { buffer: generated, etags: new WeakMap() };
+					if (access.isPublic && pendingPreviews.get(cacheKey) === task) {
+						setCachedPreview(cacheKey, preview);
 					}
-					return generated;
+					return preview;
 				});
-				pendingPreviews.set(fileId, task);
+				pendingPreviews.set(cacheKey, task);
 				task.catch(() => {}).finally(() => {
-					if (pendingPreviews.get(fileId) === task) pendingPreviews.delete(fileId);
+					if (pendingPreviews.get(cacheKey) === task) pendingPreviews.delete(cacheKey);
 				});
 			}
-			preview = await pendingPreviews.get(fileId);
+			preview = await pendingPreviews.get(cacheKey);
 		}
 		res.set({
 			'Content-Type': 'image/webp',
@@ -366,7 +366,13 @@ router.get({
 			'Cache-Control': access.isPublic && !config.server.guestBrowsingDisabled ? PUBLIC_ATTACHMENT_CACHE : PRIVATE_ATTACHMENT_CACHE,
 			'X-Content-Type-Options': 'nosniff',
 		});
-		res.send(preview);
+		const etagFn = req.app.get('etag fn');
+		if (!res.get('ETag') && typeof etagFn === 'function') {
+			if (!preview.etags.has(etagFn)) preview.etags.set(etagFn, etagFn(preview.buffer));
+			const etag = preview.etags.get(etagFn);
+			if (etag) res.set('ETag', etag);
+		}
+		res.send(preview.buffer);
 	} catch (err) {
 		if (err?.statusCode === 415) {
 			return res.status(415).json({ error: 'Preview is only available for images' });

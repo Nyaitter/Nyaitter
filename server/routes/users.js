@@ -522,25 +522,31 @@ function redirectToDefaultIcon(req, res) {
 
 async function handleUserIcon(req, res) {
 	const db = getDbAdapter(req);
-	const userId = await resolveUserIdValue(db, req.params.userId);
+	const raw = String(req.params.userId ?? '').trim().replace(/^@/, '');
+	const numeric = /^-?\d+$/.test(raw);
+	const byHandle = !numeric && raw && typeof db?.getUserByHandleId === 'function'
+		? await db.getUserByHandleId(raw, { fresh: true }).catch(() => null)
+		: null;
+	const userId = numeric ? parseUserId(raw) : byHandle?.id;
 	if (!isUserId(userId)) {
 		return redirectToDefaultIcon(req, res);
 	}
 
 	try {
-		const user = await db.getUserById(userId);
+		const user = byHandle || await db.getUserById(userId);
 
 		if (user && user.icon_data && user.icon_data.trim() !== '') {
 			const iconData = user.icon_data.trim();
 			// インポスターのプロフィール画像は親アカウントのフォルダにあることがある。
 			// 保存先がプロフィール主のストレージプールに属する場合だけ配信する。
-			const iconOwnerIds = await resolveAttachmentOwnerIds(db, userId, { user });
+			const ownsIcon = async (key) => isOwnedIconKey(key, userId)
+				|| isOwnedIconKey(key, await resolveAttachmentOwnerIds(db, userId, { user }));
 
 			// R2/D1・ローカルストレージに保存されたアイコンはキーだけをDBへ保存する。
 			// キーを相対リダイレクトすると現在の /server/api/users/... 配下として解決されるため、
 			// 配信も公開URLへのリダイレクトも、本人（プール）のファイルの場合だけ行う。
 			if (!/^(?:https?:)?\/\//i.test(iconData) && !iconData.startsWith('/')) {
-				if (!isOwnedIconKey(iconData, iconOwnerIds)) {
+				if (!await ownsIcon(iconData)) {
 					return redirectToDefaultIcon(req, res);
 				}
 				if (await sendStoredIcon(req, res, iconData)) return;
@@ -567,7 +573,7 @@ async function handleUserIcon(req, res) {
 				let owned = false;
 				if (iconData.startsWith('/user_files/')) {
 					try {
-						owned = isOwnedIconKey(decodeURIComponent(iconData.slice('/user_files/'.length)), iconOwnerIds);
+						owned = await ownsIcon(decodeURIComponent(iconData.slice('/user_files/'.length)));
 					} catch (_) {
 						owned = false;
 					}

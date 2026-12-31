@@ -107,6 +107,34 @@ test('DMメンバー更新で重複と真偽値の化けが保存されない', 
   assert.equal(bool.status, 400);
 });
 
+test('本人の保存キーを使うアイコンはハンドル解決だけで配信する', async (t) => {
+  const db = new InMemoryAdapter();
+  const user = await db.createUser({ name: 'Avatar' });
+  const iconKey = `attachments/${user.id}/owned-avatar.gif`;
+  await db.updateUserProfile(user.id, { handle_id: 'OwnedAvatar', icon_data: iconKey });
+  const readHandle = t.mock.method(db, 'getUserByHandleId');
+  const readUser = t.mock.method(db, 'getUserById');
+  const readPool = t.mock.method(db, 'getImpostersByParentId');
+  const keys = [];
+  const storageAdapter = {
+    async read(key) {
+      keys.push(key);
+      return { buffer: Buffer.from('GIF89a'), contentType: 'image/gif' };
+    },
+  };
+  const base = await startApp(t, db, (app) => app.use('/users', usersRouter), { storageAdapter });
+  const path = `${base}/users/@OwnedAvatar/icon`;
+  const response = await fetch(path);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'GIF89a');
+  const conditional = await fetch(path, { headers: { 'if-none-match': response.headers.get('etag') } });
+  assert.equal(conditional.status, 304);
+  assert.deepEqual(keys, [iconKey]);
+  assert.equal(readHandle.mock.callCount(), 2);
+  assert.equal(readUser.mock.callCount(), 0);
+  assert.equal(readPool.mock.callCount(), 0);
+});
+
 test('アイコンキャッシュは小さい画像でも件数で頭打ちになる', async (t) => {
   const db = new InMemoryAdapter();
   const reads = new Map();
