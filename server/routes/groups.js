@@ -25,7 +25,6 @@ const {
   normalizePostId,
   isOwner,
   isAdmin,
-  resolveGroupMembership,
   requireGroupPermission,
   requireActiveMembership,
   countCreatedGroups,
@@ -663,24 +662,24 @@ router.get({
       return owner;
     })();
     ownerPromise.catch(() => {});
-    let membershipState = { membership: null };
+    let membership = null;
     let groupRoles = [];
     let pendingJoinRequest = null;
     if (req.user) {
       const postingUser = await resolvePostingUser(req, db, req.query.post_as_user_id);
-      [membershipState, pendingJoinRequest] = await Promise.all([
-        resolveGroupMembership(db, group, postingUser.id),
+      [membership, pendingJoinRequest] = await Promise.all([
+        db.getGroupMembership(group.id, postingUser.id),
         db.getGroupJoinRequests({ groupId: group.id, userId: postingUser.id, status: 'pending', limit: 1 })
           .then((requests) => requests[0] || null),
       ]);
-      if (membershipState.membership?.status === 'active') {
+      if (membership?.status === 'active') {
         groupRoles = await db.getGroupRoles(group.id);
       }
       // 非公開グループの詳細は、参加中のメンバーと招待中の人だけが見る。
       if (group.visibility === 'private'
-        && membershipState.membership?.status !== 'active'
+        && membership?.status !== 'active'
         && !isOwner(group, postingUser.id)) {
-        const invites = membershipState.membership?.status === 'banned'
+        const invites = membership?.status === 'banned'
           ? []
           : await db.getGroupInvites({
             groupId: group.id, inviteeId: postingUser.id, status: 'pending', limit: 1,
@@ -694,8 +693,8 @@ router.get({
     res.json({
       group: groupPayload(group, {
         owner: owner ? { id: owner.id, name: owner.name || '', nyaitter_id: owner.handle || null, icon_data: owner.icon_data || null, display_ranks: publicDisplayRanks(owner), badges: serializeUserBrief(owner).badges } : null,
-        membership: membershipPayload(membershipState.membership),
-        roles: membershipState.membership?.status === 'active' ? groupRoles.filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) : undefined,
+        membership: membershipPayload(membership),
+        roles: membership?.status === 'active' ? groupRoles.filter((role) => !isDefaultOwnerRole(role)).map(rolePayload) : undefined,
       }),
       join_request: pendingJoinRequest,
     });

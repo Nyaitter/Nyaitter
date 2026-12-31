@@ -101,6 +101,34 @@ test('非公開グループへ招待なしでは参加できず、詳細も返�
   assert.notEqual((await db.getGroupMembership(group.id, banned.id))?.status, 'active');
 });
 
+test('参加中のグループ詳細は参加情報と表示用ロール一覧をそれぞれ一度取得する', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const base = await startApp(t, db);
+  const group = await createGroup(base, await headers(db, owner.id), 'private');
+  const viewerHeaders = await headers(db, viewer.id);
+  const roles = await db.getGroupRoles(group.id);
+  const memberRole = roles.find((role) => role.name === 'member');
+  await db.createGroupRole({ id: 'owner-role', groupId: group.id, name: 'owner', isSystem: true });
+  const joinedAt = '2026-01-01T00:00:00.000Z';
+  await db.createGroupMembership({ groupId: group.id, userId: viewer.id, roleId: memberRole.id, status: 'active', joinedAt });
+
+  const membership = t.mock.method(db, 'getGroupMembership');
+  const roleList = t.mock.method(db, 'getGroupRoles');
+  const individualRole = t.mock.method(db, 'getGroupRoleById');
+  const res = await fetch(`${base}/groups/${group.id}`, { headers: viewerHeaders });
+  assert.equal(res.status, 200);
+  const detail = await res.json();
+  assert.deepEqual(detail.group.membership, {
+    group_id: group.id, user_id: viewer.id, role_id: memberRole.id, status: 'active', joined_at: joinedAt,
+  });
+  assert.deepEqual(detail.group.roles.map((role) => role.id), roles.map((role) => role.id));
+  assert.equal(membership.mock.callCount(), 1);
+  assert.equal(roleList.mock.callCount(), 1);
+  assert.equal(individualRole.mock.callCount(), 0);
+});
+
 test('投稿一覧は非公開グループの存在を隠し、招待中や未参加の所有者にも参加を求める', async (t) => {
   const db = new InMemoryAdapter();
   const owner = await db.createUser({ name: 'owner' });
