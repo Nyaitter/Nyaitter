@@ -64,8 +64,8 @@ test('slow post pages record only fixed route labels and elapsed stages, includi
 			const row = JSON.parse(raw);
 			assert.deepEqual(Object.keys(row), ['timestamp', 'route', 'status', 'mode', 'tab', 'cache', 'total_ms', 'candidate_retrievals', 'stages_ms']);
 			assert.equal(new Date(row.timestamp).toISOString(), row.timestamp);
-			assert.ok(['/posts/page', '/posts/recommended/head'].includes(row.route));
-			assert.ok(['timeline', 'recommended', 'search', 'profile', 'ids', 'other', 'not_reached'].includes(row.mode));
+			assert.ok(['/posts/page', '/posts/recommended/head', '/posts/:id/related'].includes(row.route));
+			assert.ok(['timeline', 'recommended', 'search', 'profile', 'ids', 'related', 'other', 'not_reached'].includes(row.mode));
 			assert.ok(['foryou', 'following', 'friends', 'announce', 'other', 'not_applicable'].includes(row.tab));
 			assert.ok(['miss', 'payload_hit', 'ids_hit', 'bypass', 'not_reached'].includes(row.cache));
 			assert.deepEqual(Object.keys(row.stages_ms), [
@@ -231,4 +231,51 @@ test('slow post pages record only fixed route labels and elapsed stages, includi
 	assert.equal(head.route, '/posts/recommended/head');
 	assert.equal(head.mode, 'recommended');
 	assert.equal(head.cache, 'bypass');
+	const relatedPath = '/posts/' + post.id + '/related?q=Fixture_private_query';
+	const originalRelated = db.getRelatedPostIds.bind(db);
+	let relatedCalls = 0;
+	t.mock.method(db, 'getRelatedPostIds', async (...args) => {
+		relatedCalls++;
+		await delay(60);
+		return originalRelated(...args);
+	});
+	config.logging.slowPostPageMs = 0;
+	const baselineRelated = await get(relatedPath);
+	readRecords(0);
+	config.logging.slowPostPageMs = 10000;
+	assert.deepEqual(await get(relatedPath), baselineRelated);
+	readRecords(0);
+	config.logging.slowPostPageMs = 30;
+	assert.deepEqual(await get(relatedPath), baselineRelated);
+	const [related] = readRecords(1);
+	assert.equal(related.route, '/posts/:id/related');
+	assert.equal(related.mode, 'related');
+	assert.equal(related.status, 200);
+	assert.equal(related.candidate_retrievals, 1);
+	assert.ok(related.stages_ms.candidate_retrieval >= 45);
+	assert.equal(relatedCalls, 3);
+	// A burst must keep the original API behavior without emitting a trace per request.
+	await Promise.all([get(relatedPath), get(relatedPath)]);
+	assert.equal(relatedCalls, 5);
+	readRecords(0);
+
+});
+
+test('related sample budget reopens after ten seconds and is shared across post IDs', t => {
+	const { performance } = require('node:perf_hooks');
+	const { startPostPageTrace } = require('../utils/slowPostPageTrace');
+	let clock = performance.now() + 60_000;
+	t.mock.method(performance, 'now', () => clock);
+	function measured(id, duration = 50) {
+		const trace = startPostPageTrace({ method: 'GET', path: '/posts/' + id + '/related' }, 30);
+		trace.begin('related');
+		clock += duration;
+		return trace.finish(200);
+	}
+	assert.equal(measured(101, 10), null);
+	assert.equal(measured(101).route, '/posts/:id/related');
+	assert.equal(measured(202), null);
+	clock += 10_000;
+	assert.equal(measured(202).route, '/posts/:id/related');
+	assert.equal(startPostPageTrace({method:'GET',path:'/posts/non-numeric/related'},30),null);
 });

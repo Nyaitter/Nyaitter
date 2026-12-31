@@ -12,6 +12,14 @@ function targetFeatures(tags, genres) {
     minis: genres.flatMap(g => g.minis.map(m => ({ genre: g.id, mini: m.id }))),
   };
 }
+// Signed cursors and the in-memory comparator both use JavaScript milliseconds.
+function rankTimeSql(column, dialect) {
+  if (dialect === 'postgres') return `date_trunc('milliseconds', ${column})`;
+  // SQLite rounds fractional seconds; discard the extra digits before converting offsets to UTC.
+  const stamp = `CASE WHEN length(${column})>24 AND substr(${column},20,1)='.' AND substr(${column},24,1) BETWEEN '0' AND '9'
+    THEN substr(${column},1,23)||ltrim(substr(${column},24),'0123456789') ELSE ${column} END`;
+  return `CAST(round((julianday(${stamp})-julianday('1970-01-01'))*86400000) AS INTEGER)`;
+}
 function rankValue({ tags, minis, genres, lead, breadth, likes, stars }) {
   const topic = weights.tag * tags + weights.mini * Math.min(bounds.minis, minis) +
     weights.genre * Math.min(bounds.genres, genres) + weights.lead * Number(lead);
@@ -45,4 +53,4 @@ function rankSql({ tags, minis, genres, lead, breadth, likes, stars }, dialect) 
   const positive = `${min}(${bounds.likes},${max}(0,COALESCE(${likes},0)))+2*${min}(${bounds.stars},${max}(0,COALESCE(${stars},0)))`;
   return `((${other}*${BAND}+${tagBand})*${BAND}+${positive})`;
 }
-module.exports = { targetFeatures, rankValue, rankSql, maxWithoutTags, relatedWindow };
+module.exports = { targetFeatures, rankValue, rankSql, rankTimeSql, maxWithoutTags, relatedWindow };

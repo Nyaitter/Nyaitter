@@ -9,6 +9,7 @@ const {
 
 const router = collectionRouter('lists', '/lists', 'リスト');
 const publicRead = { publicRead: true };
+const MAX_MATCH_MEMBER_IDS = 100;
 
 function listResponse(row) {
     return {
@@ -118,6 +119,21 @@ register(router, 'get', '/:listId/members', 'リストのメンバーを取得',
         ({ user_id }) => user_id, (rows) => excludeBlockedMembers(db, list.owner_id, viewerId, rows));
     if (!await getVisibleList(db, id, viewerId)) return missing(res);
     res.json({ member_ids: items.map(({ user_id }) => user_id), next_cursor });
+}, publicRead);
+
+register(router, 'get', '/:listId/members/match', '指定したユーザーのリスト所属を確認', async (req, res, db, viewerId) => {
+    const id = req.params.listId;
+    const raw = req.query.ids;
+    if (!validCollectionId(id) || typeof raw !== 'string' || raw.length > MAX_MATCH_MEMBER_IDS * 11 - 1
+        || req.query.cursor !== undefined || req.query.limit !== undefined) return invalid(res);
+    const ids = raw.split(',').map(parseId);
+    if (ids.length > MAX_MATCH_MEMBER_IDS || ids.some(userId => !userId)) return invalid(res);
+    const list = await getVisibleList(db, id, viewerId);
+    if (!list) return missing(res);
+    const rows = await db.queryCollection('matchMembers', id, viewerId, JSON.stringify([...new Set(ids)]));
+    const items = await excludeBlockedMembers(db, list.owner_id, viewerId, rows);
+    if (!await getVisibleList(db, id, viewerId)) return missing(res);
+    res.json({ member_ids: items.map(({ user_id }) => user_id) });
 }, publicRead);
 
 for (const [method, operation, summary] of [

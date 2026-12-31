@@ -7,7 +7,7 @@ const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { normalizeBlockList } = require('../../../../utils/blockList');
 const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../../../utils/recommendation');
 const { TRUST_DECAY_TAU_DAYS } = require('../../../../utils/reputationPolicy');
-const { targetFeatures, rankSql, relatedWindow } = require('../../../../utils/relatedPostRank');
+const { targetFeatures, rankSql, rankTimeSql, relatedWindow } = require('../../../../utils/relatedPostRank');
 const { normalizePostGenres, genreAffinityKeys } = require('../../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../../services/AgeEstimateService');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
@@ -82,6 +82,35 @@ function compareRelatedRows(a, b) {
 		- (a.related_time ?? new Date(a.created_at).getTime());
 	if (timeDiff !== 0) return timeDiff;
 	return Number(b.id) - Number(a.id);
+}
+
+// Only follow/affinity rows share work. Main windows, visibility and scoring stay per request.
+function recommendationChannels(cache, viewerId, inputs, now, load) {
+	const signature = JSON.stringify(inputs);
+	let entry = cache.get(viewerId);
+	if (entry?.signature !== signature) {
+		if (!entry && cache.size >= 256) cache.delete(cache.keys().next().value);
+		entry = { signature, rows: null, expiresAt: 0, pending: null };
+		cache.set(viewerId, entry);
+	}
+	if (entry.rows && entry.expiresAt > now) return entry.rows;
+	const usable = entry.rows && entry.expiresAt > now - CHANNEL_ROWS_STALE_MS;
+	if (!entry.pending) {
+		const pending = Promise.resolve().then(load).then(({ rows, cacheable }) => {
+			if (cacheable && cache.get(viewerId) === entry) {
+				entry.rows = rows;
+				entry.expiresAt = now + CHANNEL_ROWS_FRESH_MS;
+			}
+			return rows;
+		}).finally(() => {
+			entry.pending = null;
+			if (!entry.rows && cache.get(viewerId) === entry) cache.delete(viewerId);
+		});
+		entry.pending = pending;
+		// Detached refreshes have no waiting HTTP request to receive a rejection.
+		if (usable) pending.catch(() => {});
+	}
+	return usable ? entry.rows : entry.pending;
 }
 
 const methods = {
@@ -959,15 +988,6 @@ const methods = {
 			? [...new Set([...genreProfile.keys()].map((key) => String(key || '').split('/')[0]).filter(Boolean))].slice(0, 40)
 			: [];
 		if (!this._channelRowsCache) this._channelRowsCache = new Map();
-		const channelSignature = channelsApplicable
-			? [channelFollowIds.join(','), channelKeywords.join(','), channelGenreIds.join(','), excludedAuthorIds.join(',')].join('|')
-			: null;
-		const cachedChannels = channelsApplicable ? this._channelRowsCache.get(validViewerId) : null;
-		const channelSignatureMatch = Boolean(cachedChannels && cachedChannels.signature === channelSignature);
-		const channelCacheHit = channelSignatureMatch && cachedChannels.expiresAt > now;
-		const channelCacheStale = channelSignatureMatch && !channelCacheHit
-			&& cachedChannels.expiresAt > now - CHANNEL_ROWS_STALE_MS;
-		const useCachedChannels = channelCacheHit || channelCacheStale;
 		let channelFetchOk = true;
 		// 要求ごとのフォロー補完の上限。取得は常に最大値 300 件で行い、
 		// ここで切る。マージの後で切ると、121〜300 位のフォロー行が
@@ -1002,11 +1022,6 @@ const methods = {
 			}
 		};
 
-		const followChannelTask = (async () => {
-			if (!channelsApplicable) return [];
-			if (useCachedChannels) return cachedChannels.followedRows;
-			return fetchFollowChannelRows(channelFollowIds);
-		})();
 
 		// 親和性チャネル: 新しい順の主窓では届かない、閲覧者の上位キーワード・ジャンルに
 		// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
@@ -1076,11 +1091,13 @@ const methods = {
 			}
 		};
 
-		const affinityChannelTask = (async () => {
-			if (!channelsApplicable) return [];
-			if (useCachedChannels) return cachedChannels.affinityRows;
-			return fetchAffinityChannelRows();
-		})();
+		const supplementalTask = channelsApplicable
+			? recommendationChannels(this._channelRowsCache, validViewerId,
+				[channelFollowIds, channelKeywords, channelGenreIds, excludedAuthorIds], now, async () => {
+					const rows = await Promise.all([fetchFollowChannelRows(channelFollowIds), fetchAffinityChannelRows()]);
+					return { rows, cacheable: channelFetchOk };
+				})
+			: [[], []];
 
 		const popularityChannelTask = (async () => {
 			// 人気チャネル: 直近7日の高反応投稿の共有リスト（全閲覧者共通）を合流する。
@@ -1138,38 +1155,9 @@ const methods = {
 			return promise;
 		})();
 
-		if (channelsApplicable && channelCacheStale && !this._channelRefreshPending?.has(validViewerId)) {
-			// 期限切れの前回結果で応答しつつ、チャネルだけ裏で引き直す。
-			if (!this._channelRefreshPending) this._channelRefreshPending = new Map();
-			const refresh = Promise.all([fetchFollowChannelRows(channelFollowIds), fetchAffinityChannelRows()])
-				.then(([refreshedFollowedRows, refreshedAffinityRows]) => {
-					if (!channelFetchOk) return;
-					const current = this._channelRowsCache.get(validViewerId);
-					if (current && current.signature !== channelSignature) return;
-					if (this._channelRowsCache.size >= 256 && !this._channelRowsCache.has(validViewerId)) this._channelRowsCache.clear();
-					this._channelRowsCache.set(validViewerId, {
-						signature: channelSignature,
-						followedRows: refreshedFollowedRows,
-						affinityRows: refreshedAffinityRows,
-						expiresAt: Date.now() + CHANNEL_ROWS_FRESH_MS,
-					});
-				})
-				.catch(() => {})
-				.finally(() => { this._channelRefreshPending.delete(validViewerId); });
-			this._channelRefreshPending.set(validViewerId, refresh);
-		}
-		const [, followedRows, affinityRows, popularRows] = await Promise.all([
-			candidateTask, followChannelTask, affinityChannelTask, popularityChannelTask,
+		const [, [followedRows, affinityRows], popularRows] = await Promise.all([
+			candidateTask, supplementalTask, popularityChannelTask,
 		]);
-		if (channelsApplicable && !useCachedChannels && channelFetchOk) {
-			if (this._channelRowsCache.size >= 256) this._channelRowsCache.clear();
-			this._channelRowsCache.set(validViewerId, {
-				signature: channelSignature,
-				followedRows,
-				affinityRows,
-				expiresAt: now + CHANNEL_ROWS_FRESH_MS,
-			});
-		}
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
@@ -1650,7 +1638,7 @@ const methods = {
 					UNION
 					SELECT p.reply_to FROM posts p JOIN ancestor_ids a ON p.id = a.id WHERE p.reply_to IS NOT NULL
 				), candidates AS MATERIALIZED (
-					SELECT p.id, p.created_at, p.repost_to, ${score} AS related_score
+					SELECT p.id, ${rankTimeSql('p.created_at', 'postgres')} AS created_at, p.repost_to, ${score} AS related_score
 					FROM (SELECT p.* FROM posts p WHERE ${alternatives.join(' OR ')} OFFSET 0) p
 					WHERE p.reply_to IS NULL AND p.id <> $1 AND p.id NOT IN (SELECT id FROM ancestor_ids)
 					${viewerClause ? `AND ${viewerClause}` : ''}

@@ -383,8 +383,10 @@ test('related は不正なカーソルを 400 で返す', async (t) => {
   const { db, root } = await setupRelated({ count: 5 });
   const server = await startApp(db);
   t.after(() => server.close());
-  await get(server, `/posts/${root.id}/related?cursor=rel2.bogus`, 400);
-  const previousScale = require('../utils/signedCursor').encodeSignedCursor('rel1.', {s:123,c:new Date(BASE_TIME).toISOString(),i:2});
-  const rejected = await get(server, `/posts/${root.id}/related?cursor=${previousScale}`, 400);
-  assert.equal(rejected.code, 'INVALID_RELATED_CURSOR');
+  await get(server, `/posts/${root.id}/related?cursor=rel3.bogus`, 400);
+  for (const prefix of ['rel1.', 'rel2.']) {
+    const previous = require('../utils/signedCursor').encodeSignedCursor(prefix, {s:123,c:new Date(BASE_TIME).toISOString(),i:2});
+    const rejected = await get(server, `/posts/${root.id}/related?cursor=${previous}`, 400);
+    assert.equal(rejected.code, 'INVALID_RELATED_CURSOR');
+  }
 });

@@ -61,7 +61,16 @@ const queries = {
         ORDER BY s.post_id DESC LIMIT $3`,
 };
 
-function collectionQuery(operation) {
+function collectionQuery(operation, dialect = 'postgres') {
+    if (operation === 'matchMembers') {
+        const membership = dialect === 'sqlite'
+            ? 'm.user_id IN (SELECT CAST(value AS INTEGER) FROM json_each($3))'
+            : 'm.user_id = ANY(ARRAY(SELECT CAST(value AS INTEGER) FROM jsonb_array_elements_text(CAST($3 AS jsonb))))';
+        return `SELECT m.user_id FROM user_list_members m JOIN user_lists l ON l.id = m.list_id
+            WHERE m.list_id = $1 AND ${visibleList}
+            AND ${membership}
+            ORDER BY m.user_id`;
+    }
     if (!Object.hasOwn(queries, operation)) throw new Error('Unknown collection operation');
     return queries[operation];
 }

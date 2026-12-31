@@ -105,6 +105,8 @@ async function verifyCollections({ db, owner, viewer, post, unstar }) {
     await run('addMember', list, owner, viewer);
     assert.deepEqual(await run('addMember', list, owner, viewer), []);
     assert.deepEqual(await run('members', list, null, -1, 10), [{ user_id: viewer }]);
+    assert.deepEqual(await run('matchMembers', list, null, JSON.stringify([owner, viewer, viewer, 2147483647])), [{ user_id: viewer }]);
+    assert.deepEqual(await run('matchMembers', list, owner, JSON.stringify([owner])), []);
     assert.deepEqual(await run('listPosts', list, null, null, 10), [{ post_id: post, user_id: viewer }]);
     assert.deepEqual(await run('listPosts', list, owner, post, 10), []);
     await run('subscribe', list, viewer);
@@ -115,6 +117,8 @@ async function verifyCollections({ db, owner, viewer, post, unstar }) {
     assert.deepEqual(await run('getList', list, viewer), []);
     assert.deepEqual(await run('listPosts', list, viewer, null, 10), []);
     assert.deepEqual(await run('members', list, viewer, -1, 10), []);
+    assert.deepEqual(await run('matchMembers', list, viewer, JSON.stringify([viewer])), []);
+    assert.deepEqual(await run('matchMembers', list, owner, JSON.stringify([viewer])), [{ user_id: viewer }]);
     assert.equal((await run('getList', list, owner))[0].is_private, 1);
     await run('deleteList', list, owner);
     await run('createList', list, owner, 'recreated', 0);
@@ -164,6 +168,38 @@ test('空になったリストのタイムラインは投稿を走査しない',
     } finally {
         client.release();
     }
+});
+
+test('指定IDの所属照会は大きなリストでも候補IDのインデックスを使う', { skip: !port }, async (t) => {
+    const { db, owner } = await postgresFixture(t, port);
+    const list = randomUUID();
+    await db.queryCollection('createList', list, owner, 'large', 0);
+    await db.pool.query(`INSERT INTO users (id, name)
+        SELECT id, 'member' FROM generate_series(1000, 20999) id;`);
+    await db.pool.query(`INSERT INTO user_list_members (list_id, user_id)
+        SELECT $1, id FROM generate_series(1000, 20999) id`, [list]);
+    await db.pool.query('ANALYZE user_lists; ANALYZE user_list_members');
+    const candidates = JSON.stringify([1000, 18000, 25000, owner]);
+    assert.deepEqual(await db.queryCollection('matchMembers', list, owner, candidates), [{ user_id: 1000 }, { user_id: 18000 }]);
+    const { rows } = await db.pool.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${collectionQuery('matchMembers')}`, [list, owner, candidates]);
+    const plan = rows[0]['QUERY PLAN'][0].Plan;
+    const nodes = node => [node, ...(node.Plans || []).flatMap(nodes)];
+    const memberScans = nodes(plan).filter(node => node['Relation Name'] === 'user_list_members');
+    assert.ok(memberScans.length > 0);
+    assert.ok(memberScans.every(node => node['Index Cond']?.includes('user_id')
+        && (node['Actual Rows'] + (node['Rows Removed by Filter'] || 0)) * node['Actual Loops'] <= 4),
+        JSON.stringify(memberScans));
+    const second = randomUUID();
+    await db.queryCollection('createList', second, owner, 'also large', 0);
+    await db.pool.query(`INSERT INTO user_list_members (list_id, user_id)
+        SELECT $1, id FROM generate_series(10000, 20999) id`, [second]);
+    await db.pool.query('ANALYZE user_lists; ANALYZE user_list_members');
+    const { rows: multipleLists } = await db.pool.query(`EXPLAIN (ANALYZE, FORMAT JSON) ${collectionQuery('matchMembers')}`, [list, owner, candidates]);
+    const sharedScans = nodes(multipleLists[0]['QUERY PLAN'][0].Plan).filter(node => node['Relation Name'] === 'user_list_members');
+    assert.ok(sharedScans.length > 0);
+    assert.ok(sharedScans.every(node => node['Index Cond']?.includes('user_id')
+        && (node['Actual Rows'] + (node['Rows Removed by Filter'] || 0)) * node['Actual Loops'] <= 4),
+        JSON.stringify(sharedScans));
 });
 
 test('スナップショット往復でリスト・購読・分類を保持し、投稿やアカウントの削除で片付ける', async () => {

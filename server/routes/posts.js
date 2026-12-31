@@ -454,7 +454,7 @@ async function getThreadReplyPostIds(db, postId, limit, offset) {
 
 const REPLY_PAGE_CURSOR_PREFIX = 'prep1.';
 const THREAD_PAGE_CURSOR_PREFIX = 'pthr1.';
-const RELATED_CURSOR_PREFIX = 'rel2.';
+const RELATED_CURSOR_PREFIX = 'rel3.';
 const REPLY_PAGE_MAX_WINDOWS = 20;
 
 function encodeReplyPageCursor(prefix, state) {
@@ -2232,6 +2232,9 @@ router.get({
 	auth: 'optional',
 }, optionalAuth, async (req, res) => {
 	const db = getDbAdapter(req);
+	const trace = getPostPageTrace(req);
+	trace?.begin('related');
+	trace?.setCache('bypass');
 	const postId = safeParsePostId(req.params.id);
 	const currentUserId = req.user ? req.user.id : null;
 	const knownViewer = req.user?.visibilityUser || null;
@@ -2259,6 +2262,7 @@ router.get({
 		// カーソル付きか先頭ページはキーセットで進み、途中からの
 		// offset 指定だけが従来の位置指定になる。
 		const keysetMode = Boolean(relatedCursor) || offset === 0;
+		trace?.step(Stage.discovery);
 		const page = await getDiscoverablePostPage({
 			db,
 			viewerId: currentUserId,
@@ -2270,7 +2274,7 @@ router.get({
 				: null,
 			keyset: keysetMode,
 			ngWords: getViewerNgWords(req),
-			fetchCandidatePage: async ({ limit: candidateLimit, offset: candidateOffset, cursor: candidateCursor, cursorCreatedAt, cursorId }) => db.getRelatedPostIds({
+			fetchCandidatePage: traceCandidateRetriever(trace, async ({ limit: candidateLimit, offset: candidateOffset, cursor: candidateCursor, cursorCreatedAt, cursorId }) => db.getRelatedPostIds({
 				postId,
 				limit: candidateLimit,
 				offset: candidateOffset,
@@ -2279,8 +2283,9 @@ router.get({
 				cursorId,
 				keyset: keysetMode,
 				viewerId: currentUserId,
-			}),
+			})),
 		});
+		trace?.step(Stage.hydration);
 		const posts = await serializePostsBatch(
 			db,
 			page.posts,
@@ -2290,6 +2295,7 @@ router.get({
 			page.visibilityContext,
 			{ prefetchedPosts: page.prefetchedPosts, viewerKey: viewerKeyForRequest(req, currentUserId) },
 		);
+		trace?.step(Stage.serialization);
 		res.json({
 			posts,
 			has_more: page.has_more,
@@ -2297,6 +2303,7 @@ router.get({
 			offset,
 			limit,
 		});
+		trace?.step(Stage.response);
 	} catch (err) {
 		console.error('[posts] related error:', err);
 		res.status(500).json({ error: '関連ポストの取得に失敗しました' });

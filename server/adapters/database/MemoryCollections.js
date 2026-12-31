@@ -54,6 +54,7 @@ class MemoryCollections {
             createList: this.createList, updateList: this.updateList, deleteList: this.deleteList,
             getList: this.getList, ownerLists: this.ownerLists, subscriptions: this.subscriptions,
             addMember: this.addMember, removeMember: this.removeMember, members: this.members,
+            matchMembers: this.matchMembers,
             subscribe: this.subscribe, unsubscribe: this.unsubscribe, listPosts: this.listPosts,
             createFolder: this.createFolder, updateFolder: this.updateFolder, deleteFolder: this.deleteFolder,
             getFolder: this.getFolder, folders: this.folders, moveBookmark: this.moveBookmark,
@@ -130,6 +131,13 @@ class MemoryCollections {
         return [...this.tables.user_list_members.values()]
             .filter((row) => row.list_id === listId && row.user_id > after)
             .sort((a, b) => a.user_id - b.user_id).slice(0, limit).map(({ user_id }) => ({ user_id }));
+    }
+
+    matchMembers(listId, viewerId, encodedIds) {
+        if (!this.visibleList(this.tables.user_lists.get(listId), viewerId)) return [];
+        return [...new Set(JSON.parse(encodedIds))]
+            .filter(user_id => this.tables.user_list_members.has(`${listId}:${user_id}`))
+            .sort((a, b) => a - b).map(user_id => ({ user_id }));
     }
 
     subscribe(list_id, user_id) {

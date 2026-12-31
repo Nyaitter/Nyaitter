@@ -4,6 +4,8 @@ const { performance } = require('node:perf_hooks');
 const { TIMELINE_TABS } = require('./timelineTabs');
 
 const TRACE = Symbol('slowPostPageTrace');
+const RELATED_ROUTE = '/posts/:id/related';
+let nextRelatedTraceAt = 0;
 const MODES = ['timeline', 'recommended', 'search', 'profile', 'ids'];
 const CACHE_STATES = ['miss', 'payload_hit', 'ids_hit', 'bypass'];
 const Stage = Object.freeze({
@@ -35,7 +37,7 @@ class PostPageTrace {
 
 	begin(mode) {
 		this.step(Stage.setup);
-		this.mode = MODES.includes(mode) ? mode : 'other';
+		this.mode = this.route === RELATED_ROUTE ? 'related' : MODES.includes(mode) ? mode : 'other';
 	}
 
 	setTab(tab) {
@@ -58,6 +60,10 @@ class PostPageTrace {
 		const now = performance.now();
 		const total = now - this.started;
 		if (total < this.thresholdMs) return null;
+		if (this.route === RELATED_ROUTE) {
+			if (now < nextRelatedTraceAt) return null;
+			nextRelatedTraceAt = now + 10_000;
+		}
 		this.elapsed[this.current] += now - this.last;
 		const stages = {};
 		for (const [index, name] of STAGE_NAMES.entries()) {
@@ -84,6 +90,7 @@ function startPostPageTrace(req, thresholdMs) {
 	let route;
 	if (req.method === 'GET' && /^\/posts\/page\/?$/i.test(path)) route = '/posts/page';
 	else if (req.method === 'POST' && /^\/posts\/recommended\/head\/?$/i.test(path)) route = '/posts/recommended/head';
+	else if (req.method === 'GET' && /^\/posts\/\d+\/related\/?$/i.test(path)) route = RELATED_ROUTE;
 	else return null;
 	const trace = new PostPageTrace(route, thresholdMs);
 	req[TRACE] = trace;

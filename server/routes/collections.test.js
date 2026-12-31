@@ -95,6 +95,51 @@ test('リストの公開範囲、所有者権限、購読、ブロック、削�
     assert.deepEqual((await subscriptions()).lists, []);
 });
 
+test('指定ユーザーの所属だけを照会し、公開範囲・ブロック・更新を反映する', async (t) => {
+    const { db, user, call } = await setup(t);
+    const owner = await user('owner');
+    const viewer = await user('viewer');
+    const member = await user('member');
+    const blockedByOwner = await user('blocked by owner');
+    const blockedByViewer = await user('blocked by viewer');
+    const absent = await user('not a member');
+    const { id } = await call(owner, 'POST', '/lists', 201, { name: 'match', is_private: true });
+    const base = `/lists/${id}`;
+    for (const target of [member, blockedByOwner, blockedByViewer]) {
+        await call(owner, 'PUT', `${base}/members/${target.id}`, 204);
+    }
+    const requestedIds = [blockedByOwner.id, absent.id, member.id, member.id, blockedByViewer.id, 2147483647];
+    const match = `${base}/members/match?ids=${requestedIds.join(',')}`;
+    const enumerate = await call(owner, 'GET', `${base}/members`, 200);
+    assert.deepEqual(enumerate, { member_ids: [member.id, blockedByOwner.id, blockedByViewer.id].sort((a, b) => a-b), next_cursor: null });
+    // Fail the test if the exact lookup attempts a full membership traversal.
+    const members = db.collections.tables.user_list_members;
+    const values = members.values;
+    members.values = () => { throw new Error('Unbounded membership scan'); };
+    t.after(() => { members.values = values; });
+    const result = ids => ({ member_ids: ids.sort((a,b) => a-b) });
+    assert.deepEqual(await call(owner, 'GET', match, 200), result([member.id, blockedByOwner.id, blockedByViewer.id]));
+    await call(viewer, 'GET', match, 404);
+    await call(null, 'GET', match, 404);
+    await call(owner, 'PATCH', base, 200, { is_private: false });
+    assert.deepEqual(await call(null, 'GET', match, 200), result([member.id, blockedByOwner.id, blockedByViewer.id]));
+    await db.toggleBlock(blockedByOwner.id, owner.id);
+    await db.toggleBlock(viewer.id, blockedByViewer.id);
+    assert.deepEqual(await call(viewer, 'GET', match, 200), result([member.id]));
+    assert.deepEqual(await call(owner, 'GET', match, 200), result([member.id, blockedByViewer.id]));
+    await db.toggleBlock(viewer.id, owner.id);
+    await call(viewer, 'GET', match, 404);
+    await call(owner, 'DELETE', `${base}/members/${member.id}`, 204);
+    assert.deepEqual(await call(owner, 'GET', match, 200), result([blockedByViewer.id]));
+    for (const query of ['', '?ids=', '?ids=0', '?ids=-1', '?ids=1.5', '?ids=1,', '?ids=1,foo', '?ids=2147483648',
+        '?ids=1&ids=2', '?ids[]=1', '?ids=1&limit=1', '?ids=1&cursor=invalid',
+        '?ids=' + Array(101).fill('1').join(',')]) {
+        await call(owner, 'GET', `${base}/members/match${query}`, 400);
+    }
+    const boundary = Array(99).fill('2147483647').concat(blockedByViewer.id).join(',');
+    assert.deepEqual(await call(owner, 'GET', `${base}/members/match?ids=${boundary}`, 200), result([blockedByViewer.id]));
+});
+
 test('リストのタイムラインはメンバーの閲覧可能な投稿だけをページングする', async (t) => {
     const { db, user, call } = await setup(t);
     const owner = await user('owner');

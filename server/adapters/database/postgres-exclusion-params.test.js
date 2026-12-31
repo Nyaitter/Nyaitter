@@ -163,3 +163,87 @@ test('人気候補が空でも有効期限内に再集計しない', async () =>
   await adapter.getRecommendedPostIds({ limit: 5 });
   assert.equal(calls.filter(call => call.sql.includes("INTERVAL '7 days'")).length, 1);
 });
+
+function channelFixture() {
+  const {adapter} = recordingAdapter();
+  const expiresAt = Infinity;
+  for (const [cache, value] of [
+    ['_followCache', {follows:new Set([9])}], ['_reactionCache',{posts:new Set()}],
+    ['_feedbackCache',{postIds:new Set(),authorIds:new Set()}], ['_blockCache',{blocks:new Set()}], ['_muteCache',{mutes:new Set()}],
+  ]) adapter[cache] = new Map([1,2].map(id=>[id,{...value,expiresAt}]));
+  let tags = ['artist'];
+  adapter._getTopAffinityRows = async (_,kind) => ({rows:kind==='keyword'?tags.map(keyword=>({keyword,score:1})):[]});
+  const calls = { follow:[], affinity:[], main:[] };
+  adapter.pool.query = async (sql,params) => {
+    const channel = sql.includes("INTERVAL '30 days'") && sql.includes('p.user_id = ANY') && sql.includes('LIMIT $2') ? 'follow'
+      : sql.includes("INTERVAL '90 days'") && sql.includes('p.tags ?|') ? 'affinity' : null;
+    if (channel) {
+      return new Promise((resolve,reject)=>calls[channel].push({resolve,reject,params}));
+    }
+    if (sql.includes('p.reply_to IS NULL AND p.user_id != $1') && sql.includes('LIMIT')) calls.main.push(params);
+    return {rows:[]};
+  };
+  return {adapter,calls,setTags(next){tags=next}, run:(viewerId=1,present=[])=>adapter.getRecommendedPostIds({
+    viewerId,limit:5,recommendationHead:require('../../utils/recommendationHead').readRecommendationHead({limit:5,present_ids:present}),
+  })};
+}
+const tick = () => new Promise(setImmediate);
+const post = id => ({id,user_id:9,created_at:new Date(),tags:[],genres:[],repost_to:null,repost_count:0});
+
+test('concurrent identical supplements share SQL, not returned heads; a caller can stop waiting', async () => {
+  const {calls,run}=channelFixture();
+  const a=run(1,[123]), b=run(1,[124]), c=run(1,[125]);
+  const abort=new AbortController();
+  const abandoned=Promise.race([c,new Promise((_,reject)=>abort.signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}))]);
+  abort.abort();
+  await assert.rejects(abandoned,/cancelled/);
+  await tick();
+  assert.deepEqual([calls.follow.length,calls.affinity.length,calls.main.length],[1,1,3]);
+  calls.follow[0].resolve({rows:[post(123)]});calls.affinity[0].resolve({rows:[]});
+  const [left,right,completed]=await Promise.all([a,b,c]);
+  assert.deepEqual(left.ids,[]);assert.deepEqual(right.ids,[123]);assert.deepEqual(completed.ids,[123]);
+  assert.notEqual(right.ids,completed.ids);
+});
+
+test('a different viewer, exact keyword boundaries and a changed exclusion cannot join an existing load', async () => {
+  const {adapter,calls,run,setTags}=channelFixture();
+  setTags(['a,b']);const first=run();await tick();
+  setTags(['a','b']);const second=run();await tick();
+  const other=run(2);await tick();
+  adapter._blockCache.set(1,{blocks:new Set([85]),expiresAt:Infinity}); const newest=run();await tick();
+  assert.deepEqual([calls.follow.length,calls.affinity.length],[4,4]);
+  for (const i of [3,2,1,0]) {
+    calls.follow[i].resolve({rows:[post(21+i)]});calls.affinity[i].resolve({rows:[]});
+    await [first,second,other,newest][i];
+  }
+  assert.deepEqual((await run()).ids,[24]);
+  assert.deepEqual((await run(2)).ids,[23]);
+  assert.deepEqual([calls.follow.length,calls.affinity.length],[4,4]);
+});
+
+test('failed supplement is not cached; invalidation while a load is in progress prevents stale writeback', async () => {
+  const {adapter,calls,run}=channelFixture();
+  const a=run(), b=run();await tick();
+  calls.follow[0].reject(new Error('test'));calls.affinity[0].resolve({rows:[]});
+  assert.deepEqual((await Promise.all([a,b])).map(r=>r.ids),[[],[]]);
+  const inflight=run();await tick();
+  adapter._channelRowsCache.clear();
+  const fresh=run();await tick();
+  calls.follow[2].resolve({rows:[post(305)]}); calls.affinity[2].resolve({rows:[]});
+  await fresh;
+  calls.follow[1].resolve({rows:[post(304)]}); calls.affinity[1].resolve({rows:[]});
+  assert.deepEqual((await inflight).ids,[304]);
+  assert.deepEqual((await run()).ids,[305]);
+  assert.deepEqual([calls.follow.length,calls.affinity.length],[3,3]);
+});
+
+test('stale supplements return immediately while one refresh runs for the same viewer and scope', async () => {
+  const {adapter,calls,run}=channelFixture();
+  const first=run();await tick();calls.follow[0].resolve({rows:[post(503)]});calls.affinity[0].resolve({rows:[]});await first;
+  adapter._channelRowsCache.get(1).expiresAt=Date.now()-100;
+  const [a,b]=await Promise.all([run(),run()]);
+  assert.deepEqual([a.ids,b.ids],[[503],[503]]);
+  assert.deepEqual([calls.follow.length,calls.affinity.length],[2,2]);
+  calls.follow[1].resolve({rows:[post(504)]});calls.affinity[1].resolve({rows:[]});await tick();
+  assert.deepEqual((await run()).ids,[504]);
+});

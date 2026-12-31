@@ -496,3 +496,56 @@ test('関連ポストは到達数よりトピックを優先し、Memory と D1 
   sqlite.prepare('UPDATE posts SET genres=? WHERE id=1').run('[]');
   assert.deepEqual((await call('GET','/posts/1/related?limit=30')).body.ids,[]);
 });
+
+test('関連ポストの日時・IDによる順位とページ境界はミリ秒単位で一致する', async (t) => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec('ALTER TABLE posts ADD COLUMN like_count INTEGER DEFAULT 0; ALTER TABLE posts ADD COLUMN star_count INTEGER DEFAULT 0;');
+  const InMemoryAdapter = require('./InMemoryAdapter');
+  const memory = new InMemoryAdapter();
+  const author = await memory.createUser({ name: 'author' });
+  const d1 = new D1Adapter({ workerUrl: 'https://d1-proxy.test' });
+  d1._read = async route => {
+    const { status, body } = await call('GET',route);
+    assert.equal(status,200);
+    return body;
+  };
+  const adapters = [memory,d1];
+  let pg;
+  if (process.env.NYAITTER_TEST_PGLITE_MODULE) {
+    const { PGlite } = require(process.env.NYAITTER_TEST_PGLITE_MODULE);
+    pg = new PGlite();
+    t.after(() => pg.close());
+    await pg.exec('CREATE TABLE posts (id int PRIMARY KEY, tags jsonb, genres jsonb, created_at timestamptz, like_count int, star_count int, reply_to int, repost_to int)');
+    const PostgresAdapter = require('./postgres/PostgresAdapter');
+    const adapter = new PostgresAdapter({});
+    adapter.pool = { query: (sql, values) => pg.query(sql,values) };
+    adapters.push(adapter);
+  }
+  const stamps = ['12:00:00.100Z','12:00:00.123990Z','21:00:00.123001+09:00','12:00:00.124000Z',
+    '12:00:00.123001Z','12:00:00.122999Z','12:00:00.124100Z','12:00:00.999999Z',
+    '1970-01-01T00:00:00.000Z','1969-12-31T23:59:59.999123Z'];
+  const insert = sqlite.prepare('INSERT INTO posts(id,user_id,tags,genres,created_at,reply_to) VALUES(?,?,?,\'[]\',?,?)');
+  for (const [i,stamp] of stamps.entries()) {
+    const id = i+1, createdAt = stamp.includes('T') ? stamp : '2026-12-01T'+stamp, replyTo = id===8 ? 1 : null;
+    insert.run(id,author.id,'["topic"]',createdAt,replyTo);
+    await memory.createPost({ id,userId:author.id,content:'body',tags:['topic'],createdAt,replyTo });
+    if (pg) await pg.query('INSERT INTO posts(id,tags,genres,created_at,reply_to) VALUES($1,$2,$3,$4,$5)',[id,'["topic"]','[]',createdAt,replyTo]);
+  }
+  const expected = [7,4,5,3,2,6,9,10];
+  for (const adapter of adapters) await t.test(adapter.constructor.name, async () => {
+    const get = (limit,cursor=null) => adapter.getRelatedPostIds({postId:1,keyset:true,limit,cursor});
+    assert.deepEqual((await get(30)).ids,expected);
+    let cursor = null;
+    for (const id of expected) {
+      const page = await get(1,cursor);
+      assert.deepEqual(page.ids,[id]);
+      cursor = page.next_cursor;
+      assert.equal(Boolean(cursor), id!==expected.at(-1), adapter.constructor.name+': '+id);
+      if (id===5) {
+        const oldFormat = Buffer.from(JSON.stringify(['2026-12-01T12:00:00.123Z',5,page.tiers[5]])).toString('base64url');
+        assert.deepEqual((await get(2,oldFormat)).ids,[3,2]);
+      }
+    }
+  });
+});

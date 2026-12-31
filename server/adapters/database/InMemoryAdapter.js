@@ -7265,7 +7265,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					ids: page.map((entry) => entry.id),
 					has_more: window.length > normalizedLimit,
 					next_cursor: window.length > normalizedLimit && lastEntry
-						? (encodePostCursor({ id: lastEntry.id, createdAt: lastEntry.createdAt }, lastEntry.rank) || null)
+						? (encodePostCursor({ id: lastEntry.id, createdAt: new Date(lastEntry.createdAt) }, lastEntry.rank) || null)
 						: null,
 					next_offset: null,
 					use_offset_pagination: false,

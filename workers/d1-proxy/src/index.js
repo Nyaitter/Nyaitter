@@ -1569,7 +1569,7 @@ export default {
 				if (method === 'POST' && pathname === '/collections/query') {
 					const { operation, values } = await request.json();
 					if (typeof operation !== 'string' || !Array.isArray(values)) return badRequest();
-					const sql = collectionQueries.collectionQuery(operation).replace(/\$(\d+)/g, '?$1');
+					const sql = collectionQueries.collectionQuery(operation, 'sqlite').replace(/\$(\d+)/g, '?$1');
 					const { results } = await db.prepare(sql).bind(...values).all();
 					return json(results);
 				}
@@ -5932,7 +5932,7 @@ export default {
 					const target = relatedPostRank.targetFeatures(targetTags, normalizePostGenres(targetRow.genres));
 					if (!target.tags.length && !target.genres.length) return json(emptyPage);
 					const keysetSql = cursorId != null ? 'WHERE (related_score, created_at, id) < (?, ?, ?)' : '';
-					const keysetBinds = cursorId != null ? [cursorScore, new Date(cursorTime).toISOString(), cursorId] : [];
+					const keysetBinds = cursorId != null ? [cursorScore, cursorTime, cursorId] : [];
 					const score = relatedPostRank.rankSql({ tags: 'shared_tags', minis: 'shared_minis', genres: 'shared_genres',
 						lead: 'lead', breadth: 'breadth', likes: 'like_count', stars: 'star_count' }, 'sqlite');
 					const tagInSeed = expr => `${expr} IN (SELECT value FROM seed_tags)`;
@@ -5964,7 +5964,7 @@ export default {
 							seed_genres AS (SELECT value FROM json_each(?)),
 							seed_minis AS (SELECT json_extract(value,'$.genre') AS genre,json_extract(value,'$.mini') AS mini FROM json_each(?)),
 							matches AS (
-								SELECT p.id, strftime('%Y-%m-%dT%H:%M:%fZ', p.created_at) AS created_at,
+								SELECT p.id, ${relatedPostRank.rankTimeSql('p.created_at', 'sqlite')} AS created_at,
 									p.like_count, p.star_count, json_array_length(p.tags) AS breadth,
 									COALESCE(json_extract(p.tags,'$[0]') = ?,0) AS lead,
 									${target.tags.length ? tagCount : '0'} AS shared_tags,
@@ -5991,7 +5991,7 @@ export default {
 						ids,
 						has_more: rows.length > limit,
 						next_cursor: rows.length > limit && lastRow
-							? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }, Number(lastRow.related_score))
+							? encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at == null ? null : new Date(lastRow.created_at) }, Number(lastRow.related_score))
 							: null,
 						next_offset: offset + ids.length,
 						use_offset_pagination: true,
