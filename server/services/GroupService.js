@@ -76,8 +76,8 @@ async function resolveGroupMembership(db, group, userId, membership) {
   return { membership, role };
 }
 
-async function requireGroupPermission(db, group, userId, permission) {
-  const membershipState = await resolveGroupMembership(db, group, userId);
+async function requireGroupPermission(db, group, userId, permission, membership) {
+  const membershipState = await resolveGroupMembership(db, group, userId, membership);
   if (!hasPermission(group, membershipState.membership, membershipState.role, permission)) {
     const error = new Error('グループ操作の権限がありません。');
     error.statusCode = 403;

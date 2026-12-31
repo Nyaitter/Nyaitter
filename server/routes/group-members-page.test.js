@@ -119,6 +119,20 @@ async function assertAcl(call){
   // An active non-admin is still allowed to find active members.
   await assertHttpPage(call,{q:'match',limit:3},normalId);
 }
+test('非公開グループのメンバー一覧は参加状態を一度だけ照会する', async (t) => {
+  const db = await memoryDb();
+  const call = await mount(t, db);
+  const membership = t.mock.method(db, 'getGroupMembership');
+  for (const [viewer, status, expectedStatus] of [
+    [normalId, 'active', 200], [ownerId, 'banned', 200],
+    [normalId, 'banned', 403], [outsiderId, 'active', 404],
+  ]) {
+    membership.mock.resetCalls();
+    assert.equal((await call({ status, limit: 1 }, viewer)).status, expectedStatus);
+    assert.equal(membership.mock.calls.filter(({ arguments: [id, user] }) => id === groupId && Number(user) === viewer).length, 1);
+  }
+});
+
 test('real HTTP Memory route filters the full membership before offset, including ACL, literals and exact lookahead',async t=>{
   // Fixed expectations as well as adapter-to-adapter parity.
   assert.deepEqual(expected({q:'match',limit:200}).ids,Array.from({length:200},(_,i)=>baseId+215+i));

@@ -1186,23 +1186,27 @@ router.get({
   try {
     const group = await getGroupOr404(req, res);
     if (!group) return;
-    if (!await assertPrivateGroupVisible(req, group)) return res.status(404).json({ error: 'グループが見つかりません。' });
+    const db = getDb(req);
+    const membership = group.visibility === 'private'
+      ? await db.getGroupMembership(group.id, req.user.id)
+      : undefined;
+    if (!await assertPrivateGroupVisible(req, group, membership)) return res.status(404).json({ error: 'グループが見つかりません。' });
     const requestedStatus = String(req.query.status || 'active');
     if (!['active', 'pending', 'invited', 'banned'].includes(requestedStatus)) {
       return res.status(400).json({ error: 'メンバー状態が正しくありません。' });
     }
     if (requestedStatus === 'active') {
-      await requireActiveMembership(getDb(req), group, req.user.id);
+      await requireActiveMembership(db, group, req.user.id, membership);
     } else {
-      await requireGroupPermission(getDb(req), group, req.user.id, 'ban');
+      await requireGroupPermission(db, group, req.user.id, 'ban', membership);
     }
-    const { memberships, has_more, next_offset } = await getDb(req).getGroupMembershipPage(group.id,
+    const { memberships, has_more, next_offset } = await db.getGroupMembershipPage(group.id,
       normalizeGroupMemberPageOptions({
         status: requestedStatus, q: req.query.q, limit: req.query.limit, offset: req.query.offset,
       }, 200));
     const users = memberships.length > 0
-      ? await getDb(req).getUsersByIds(memberships.map((membership) => membership.userId ?? membership.user_id)) : [];
-    if (users.length > 0) await attachGroupBadgesToUsers(getDb(req), users);
+      ? await db.getUsersByIds(memberships.map((membership) => membership.userId ?? membership.user_id)) : [];
+    if (users.length > 0) await attachGroupBadgesToUsers(db, users);
     const usersById = new Map(users.map((user) => [Number(user.id), serializeUserBrief(user, getPublicUrl(req))]));
     res.json({ members: memberships.map((membership) => ({ membership: membershipPayload(membership), user: usersById.get(Number(membership.userId ?? membership.user_id)) || null })), has_more, next_offset });
   } catch (error) {
