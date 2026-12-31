@@ -127,6 +127,8 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
     }
     const seenIds = new Set();
     const joinedIds = new Set();
+    const checkedOwnerIds = new Set();
+    const blockedOwnerIds = new Set();
     const stages = [];
     let skipRemaining = offset;
     let scanned = 0;
@@ -160,10 +162,13 @@ router.get({ path: '/stages', auth: 'optional', summary: '参加可能なステ�
                 fresh.push(space);
             }
             if (fresh.length === 0) continue;
-            // 所有者とのブロック関係は窓分をまとめて1回で引く。
-            const blockedOwnerIds = req.user
-                ? await findBlockedTargetIds(database, req.user.id, fresh.map(s => s.ownerId ?? s.owner_id))
-                : null;
+            if (req.user) {
+                const ownerIds = [...new Set(fresh.map(space => Number(space.ownerId ?? space.owner_id)))]
+                    .filter(id => !checkedOwnerIds.has(id));
+                const blocked = await findBlockedTargetIds(database, req.user.id, ownerIds);
+                for (const id of ownerIds) checkedOwnerIds.add(id);
+                for (const id of blocked) blockedOwnerIds.add(id);
+            }
             for (const space of fresh) {
                 if (scanned >= MAX_SCAN) { scanCapped = true; break outer; }
                 scanned += 1;
@@ -283,8 +288,9 @@ router.get({ path: '/stages/:id', auth: 'optional', summary: 'ステージの参
     }
     // 退出中のホストはホスト扱いしない。猶予中の再参加は従来どおりホストに戻る。
     if (req.user && info.role === 'host' && info.stage.host_absent_since) info.role = 'audience';
-    const host = info.stage.owner_id != null ? await db(req).getUserById(info.stage.owner_id) : null;
-    const participants = await req.app.locals.calls.roster(req.app.locals.calls.rooms.get(`stage:${info.id}`) || new Map(), host ? [host] : []);
+    const { owner_id: ownerId } = info.stage;
+    const { usersById, participants } = await req.app.locals.calls.roomDetails(`stage:${info.id}`, ownerId == null ? [] : [ownerId]);
+    const host = usersById.get(ownerId);
     res.json({
         stage: info.stage, role: info.role, guest: !req.user, guest_host: Boolean(guestHost), guest_id: guestHost ? guestHost.guestId : null,
         host: { id: info.stage.owner_id, name: host?.name || (guestHost ? 'ゲスト' : 'ホスト'), display_ranks: publicDisplayRanks(host) },
@@ -418,11 +424,9 @@ router.patch({ path: '/stages/:id', auth: 'optional', summary: 'ステージの�
 
 router.get({ path: '/dm/:id', auth: 'required', summary: 'DM通話の参加情報' }, requireAuth, wrap(async (req, res) => {
     const info = await authorizeRoom(db(req), 'dm', req.params.id, req.user.id);
-    const accepted = info.dm.accepted ?? info.dm.unread?._accepted ?? info.dm.member;
-    const memberIds = info.dm.member.map(Number).filter(id => accepted.map(Number).includes(id));
-    const users = await db(req).getUsersByIds(memberIds);
-    const usersById = new Map(users.filter(Boolean).map(user => [Number(user.id), user]));
-    const participants = await req.app.locals.calls.roster(req.app.locals.calls.rooms.get(`dm:${info.id}`) || new Map(), users);
+    const accepted = new Set((info.dm.accepted ?? info.dm.unread?._accepted ?? info.dm.member).map(Number));
+    const memberIds = info.dm.member.map(Number).filter(id => accepted.has(id));
+    const { usersById, participants } = await req.app.locals.calls.roomDetails(`dm:${info.id}`, memberIds);
     const members = memberIds.map(id => {
         const user = usersById.get(id);
         return { id, name: user?.name || '参加者', display_ranks: publicDisplayRanks(user) };

@@ -8,6 +8,7 @@ const { test } = require('node:test');
 const express = require('express');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
 const callsRouter = require('./calls');
+const { CallService } = require('../services/CallService');
 
 const BASE_TIME = Date.UTC(2026, 0, 1, 0, 0, 0);
 
@@ -220,4 +221,113 @@ test('stages はグループ限定と参加済み非公開を表示し、所属�
   assert.equal(body.stages.filter((stage) => stage.joined).length, 3);
   assert.equal(membershipCalls, 0, '所属グループは取得済み集合で判定する');
   assert.equal(spaceMemberCalls, 0, '参加済みスペースは取得済み集合で判定する');
+});
+
+test('ステージ検索は同じ所有者を一度検査し、各リクエストでブロックを確認する', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  for (let i = 0; i < 150; i += 1) {
+    await db.createSpace({
+      ownerId: owner.id, name: 'stage', visibility: 'public',
+      stage_settings: { version: 1, status: 'live' },
+    });
+  }
+  let blockReads = 0;
+  const getBlocks = db.getUsersBlockListsByIds.bind(db);
+  db.getUsersBlockListsByIds = async (ids) => {
+    blockReads += 1;
+    return getBlocks(ids);
+  };
+  const request = await setupCallReads(t, db, viewer);
+  const page = await request('/stages?offset=120');
+  assert.equal(page.status, 200);
+  assert.equal(page.body.stages.length, 30);
+  assert.equal(page.body.has_more, false);
+  t.diagnostic(`stage list block reads: ${blockReads}`);
+  assert.equal(blockReads, 1);
+
+  await db.toggleBlock(owner.id, viewer.id);
+  const blocked = await request('/stages');
+  assert.equal(blocked.status, 200);
+  assert.deepEqual(blocked.body.stages, []);
+});
+
+async function setupCallReads(t, db, viewer) {
+  const calls = new CallService(null, () => db, { recover: false });
+  const app = express();
+  app.locals.dbAdapter = db;
+  app.locals.calls = calls;
+  app.use('/calls', callsRouter);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  t.after(() => server.close());
+  const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
+  return Object.assign(async path => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/calls${path}`, {
+      headers: { authorization: `Bearer ${session.token}` },
+    });
+    return { status: res.status, body: await res.json() };
+  }, { calls });
+}
+
+test('ステージ詳細とDM通話は参加者と表示用の利用者を一括取得し、権限を確認する', async (t) => {
+  const db = new InMemoryAdapter();
+  const owner = await db.createUser({ name: 'owner' });
+  const viewer = await db.createUser({ name: 'viewer' });
+  const parent = await db.createUser({ name: 'parent' });
+  const pending = await db.createUser({
+    name: 'pending',
+    auth_provider: 'imposter',
+    settings: { imposter: { parent_id: parent.id, members: [] } },
+  });
+  const stage = await db.createSpace({
+    ownerId: owner.id, name: 'stage', visibility: 'private',
+    stage_settings: { version: 1, status: 'live' },
+  });
+  const dm = await db.createGroupDm({
+    hostId: owner.id, member: [owner.id, viewer.id, pending.id], accepted: [owner.id, viewer.id],
+  });
+  const request = await setupCallReads(t, db, viewer);
+  const room = new Map([owner, viewer].map(user => [user.id, { user_id: user.id, name: user.name }]));
+  request.calls.rooms.set(`stage:${stage.id}`, room);
+  request.calls.rooms.set(`dm:${dm.id}`, room);
+  assert.equal((await request(`/stages/${stage.id}`)).status, 403);
+  await db.createSpaceMember({ spaceId: stage.id, userId: viewer.id, role: 'member' });
+
+  const userReads = [];
+  const getUser = db.getUserById.bind(db);
+  db.getUserById = async (id, ...args) => {
+    if (id === owner.id) userReads.push([id]);
+    return getUser(id, ...args);
+  };
+  const getUsers = db.getUsersByIds.bind(db);
+  db.getUsersByIds = async (ids) => {
+    userReads.push(ids);
+    return getUsers(ids);
+  };
+
+  const detail = await request(`/stages/${stage.id}`);
+  assert.equal(detail.status, 200);
+  assert.equal(detail.body.host.name, owner.name);
+  assert.deepEqual(detail.body.participants.map(user => user.user_id), [owner.id, viewer.id]);
+  assert.ok(detail.body.host.display_ranks?.trust);
+  assert.deepEqual(detail.body.participants[0].display_ranks, detail.body.host.display_ranks);
+  t.diagnostic(`stage detail user reads: ${userReads.length}`);
+  const stageReads = userReads.splice(0);
+
+  const call = await request(`/dm/${dm.id}`);
+  assert.equal(call.status, 200);
+  assert.deepEqual(call.body.members.map(user => user.id), [owner.id, viewer.id]);
+  assert.deepEqual(call.body.participants.map(user => user.user_id), [owner.id, viewer.id]);
+  assert.deepEqual(call.body.participants[0].display_ranks, call.body.members[0].display_ranks);
+  t.diagnostic(`DM call user reads: ${userReads.length}`);
+
+  await db.toggleBlock(parent.id, viewer.id);
+  assert.equal((await request(`/dm/${dm.id}`)).status, 403);
+  await db.toggleBlock(owner.id, viewer.id);
+  assert.equal((await request(`/stages/${stage.id}`)).status, 403);
+  assert.deepEqual(stageReads, [[owner.id, viewer.id]]);
+  assert.deepEqual(userReads, [[owner.id, viewer.id]]);
 });

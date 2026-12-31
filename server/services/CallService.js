@@ -398,14 +398,33 @@ class CallService {
         if (socket.readyState === 1 && socket.bufferedAmount < 1024 * 1024) socket.send(JSON.stringify(event));
     }
 
-    async roster(room = new Map(), users = []) {
+    async roster(room = new Map()) {
         const records = [...room.values()].map(entry => ({ id: entry.guest ? null : entry.user_id, entry }));
-        await attachDisplayRanks(this.getDb(), [...records, ...users]);
+        await attachDisplayRanks(this.getDb(), records);
+        return this.serializeRoster(room, records, record => record);
+    }
+
+    async roomDetails(key, userIds) {
+        const room = this.rooms.get(key) || new Map();
+        const records = [...room.values()].map(entry => ({ id: entry.guest ? null : Number(entry.user_id), entry }));
+        const ids = new Set(userIds);
+        for (const { id } of records) {
+            if (Number.isSafeInteger(id) && id > 0) ids.add(id);
+        }
+        const db = this.getDb();
+        const users = ids.size ? (await db.getUsersByIds([...ids])).filter(Boolean) : [];
+        const usersById = new Map(users.map(user => [Number(user.id), user]));
+        await attachDisplayRanks(db, users);
+        const participants = this.serializeRoster(room, records, record => usersById.get(record.id));
+        return { usersById, participants };
+    }
+
+    serializeRoster(room, records, rankRecord) {
         return records.filter(record => room.get(record.entry.user_id) === record.entry).map(record => {
             const { user_id, name, handle, nyaitterId, handleId, guest, role, muted, camera, screenStreamId, screenTrackId, screenLabel, chatDisabled, forceMuted, forceCameraOff, forcePinned } = record.entry;
             return {
                 user_id, name, handle, nyaitter_id: nyaitterId || null, handle_id: handleId || null, guest: Boolean(guest), role,
-                display_ranks: publicDisplayRanks(record),
+                display_ranks: publicDisplayRanks(rankRecord(record)),
                 muted: Boolean(muted || forceMuted), camera: Boolean(camera && !forceCameraOff),
                 chat_disabled: Boolean(chatDisabled), force_muted: Boolean(forceMuted),
                 force_camera_off: Boolean(forceCameraOff), force_pinned: Boolean(forcePinned),
