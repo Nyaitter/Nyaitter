@@ -13,14 +13,27 @@ function readAuthorExposure(adapter, ids, load, now = Date.now()) {
 	const cache = adapter._authorExposureCache ||= new Map();
 	const wanted = [...new Set(ids.map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
 	const measured = new Map();
+	const pending = adapter._authorExposurePending ||= new Map();
 	const refresh = [];
 	for (const id of wanted) {
 		const entry = cache.get(id);
 		if (entry?.expiresAt > now) {
 			if (entry.measured === true) measured.set(id, entry.views);
-		} else if (!entry?.refreshing && refresh.length < MAX_BATCH) refresh.push(id);
+		} else if (!entry?.refreshing && (pending.has(id) || pending.size < MAX_CACHE)) {
+			pending.set(id, now);
+		}
 	}
-	if (!refresh.length || adapter._authorExposureRefresh) return measured;
+	// One in-flight batch keeps storage load bounded. Preserve misses arriving
+	// during another viewer's load; otherwise repeated traffic systematically
+	// discards the same less-active viewers. Work advances only on demand.
+	if (adapter._authorExposureRefresh) return measured;
+	for (const [id, requestedAt] of pending) {
+		pending.delete(id);
+		if (now - requestedAt >= FRESH_MS || cache.get(id)?.expiresAt > now) continue;
+		refresh.push(id);
+		if (refresh.length >= MAX_BATCH) break;
+	}
+	if (!refresh.length) return measured;
 	for (const id of refresh) cache.set(id, { refreshing:true });
 	adapter._authorExposureRefresh = Promise.resolve().then(() => load(refresh)).then(rows => {
 		const fetched = new Map(rows.map(row => [Number(row.user_id), Number(row.views)]));
@@ -37,6 +50,33 @@ function readAuthorExposure(adapter, ids, load, now = Date.now()) {
 		adapter._authorExposureRefresh = null;
 	});
 	return measured;
+}
+
+// Reactions are membership facts, not a list of the viewer's latest actions.
+// Reuse the same candidate-scoped lookup as published post UI state.
+async function readCandidateReactionIds(adapter, viewerId, postIds, inlineRows = null) {
+	if (viewerId == null || !postIds.length) return new Set();
+	const wanted = new Set(postIds.map(Number));
+	try {
+		const collect = rows => {
+			const confirmed = new Set();
+			const reacted = new Set();
+			// D1's SQL EXISTS values are 0/1; PG and Memory use booleans.
+			const isBit = value => value === true || value === false || value === 0 || value === 1;
+			for (const row of rows || []) {
+				const id = Number(row.post_id ?? row.id);
+				if (!wanted.has(id)) continue;
+				if (!isBit(row.liked_by_me) || !isBit(row.starred_by_me) || !isBit(row.reposted_by_me)) continue;
+				confirmed.add(id);
+				if (row.liked_by_me || row.starred_by_me || row.reposted_by_me) reacted.add(id);
+			}
+			// Lack of reaction evidence cannot certify a new opportunity.
+			return confirmed.size === wanted.size ? reacted : null;
+		};
+		return collect(inlineRows) ?? collect(await adapter.getViewerPostReactions([...wanted], viewerId));
+	} catch (_) {
+		return null;
+	}
 }
 
 function opportunityAuthors(ids, profiles, policy, exposure) {
@@ -58,4 +98,4 @@ function opportunityBonus(reach, affinityScore, genreBonus, extendedFollowed) {
 	return MAX_BONUS * Math.max(0, relevance) * (1 - reach / LOW_EXPOSURE_REFERENCE);
 }
 
-module.exports = { readAuthorExposure, opportunityAuthors, opportunityBonus, LOOKBACK_DAYS, LOW_EXPOSURE_REFERENCE, MAX_BONUS };
+module.exports = { readAuthorExposure, readCandidateReactionIds, opportunityAuthors, opportunityBonus, LOOKBACK_DAYS, LOW_EXPOSURE_REFERENCE, MAX_BONUS };

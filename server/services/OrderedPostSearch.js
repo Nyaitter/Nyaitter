@@ -43,11 +43,14 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 			return { ids: [], posts: [], has_more: false, next_cursor: null };
 		}
 	}
+	const scan = {};
 	let size = Math.min(MAX_WINDOW, Math.max(limit + 1, 16, Math.min(skip, MAX_WINDOW)));
 	for (let n = 0; (n < MAX_WINDOWS || legacyOffset) && more; n++) {
+		// 全件が見えても返却範囲に届かない窓だけ本文を省ける。
+		const visibilityOnly = legacyOffset && skip >= size;
 		const window = await db.orderedSearchWindow({ viewerId, query: query.toLowerCase(), filters, phase, after,
 			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size, includePosts: true,
-			...(profileReaction && { profileReaction }) });
+			...(profileReaction && { profileReaction }) }, { scan, visibilityOnly });
 		if (profileReaction && window.more && (window.points.length === 0
 			|| (after && window.points[0].id === after.id && window.points[0].at === after.at))) {
 			throw Object.assign(new Error('Profile reaction search did not advance'), { statusCode: 503 });
@@ -58,8 +61,15 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 			const inlinePosts = Array.isArray(window.posts) && window.posts.length === ids.length
 				&& ids.every((id, index) => Number(window.posts[index]?.id) === id);
 			const rows = inlinePosts ? window.posts : (await db.getPostsByIds(ids)).filter(Boolean);
-			visibilityContext = await extendPostVisibilityContext(db, visibilityContext, rows, viewerId, null, knownViewer);
+			visibilityContext = await extendPostVisibilityContext(db, visibilityContext, rows, viewerId, null, knownViewer,
+				{ reuseReplyAuthors: true });
 			const viewable = await filterViewablePosts(db, rows, viewerId, visibilityContext);
+			if (window.visibilityOnly) {
+				// 同じ窓の参照先を本文付きの投稿として直列化に渡さない。
+				for (const row of rows) {
+					if (visibilityContext.visibilityTargets.get(row.id) === row) visibilityContext.visibilityTargets.delete(row.id);
+				}
+			}
 			// A profile list is not a discovery feed: retain the existing profile
 			// visibility rules (including active-member group posts).
 			const discoverable = profileReaction ? viewable

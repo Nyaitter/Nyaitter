@@ -582,6 +582,8 @@ function selectWithAuthorDecay(scored, normalizedLimit, decayPerExtra, decayFloo
 		let bestEffective = -Infinity;
 		for (let i = 0; i < remaining.length; i += 1) {
 			const item = remaining[i];
+			// 素点順で、著者係数は初回が最大、話題係数は1以下。同点は先着を優先する。
+			if (bestEffective >= 0 && item.score * decayFactors[0] <= bestEffective) break;
 			if (item.topTag && (topicCounts.get(item.topTag) || 0) >= TOPIC_CAP) continue;
 			// Give another established interest a turn without promoting unrelated posts.
 			const repetitions = item.facet ? facets.get(item.facet) || 0 : 0;

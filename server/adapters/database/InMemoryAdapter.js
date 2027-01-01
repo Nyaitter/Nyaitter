@@ -24,7 +24,7 @@ const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } 
 const { normalizeBlockList } = require('../../utils/blockList');
 const { dmReactionTarget, sameDmReactionTarget, updateDmReactions } = require('../../utils/dmReactions');
 const { stageSettings } = require('../../services/CallService');
-const { readAuthorExposure, opportunityAuthors, LOOKBACK_DAYS, LOW_EXPOSURE_REFERENCE } = require('../../utils/authorOpportunity');
+const { readAuthorExposure, readCandidateReactionIds, opportunityAuthors, LOOKBACK_DAYS, LOW_EXPOSURE_REFERENCE } = require('../../utils/authorOpportunity');
 const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { normalizeDmReactions, applyDmReaction } = require('../../utils/dmReactions');
@@ -7546,13 +7546,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					{ limit: 40 },
 				);
 
-			const reactedPostIds = normalizedViewerId == null
-				? new Set()
-				: new Set([
-					...[...(this.likedPostIdsByUser.get(normalizedViewerId) || [])].filter(postId => this.likes.get(`${normalizedViewerId}:${postId}`) != null),
-					...[...(this.starredPostIdsByUser.get(normalizedViewerId) || [])].filter(postId => this.stars.get(`${normalizedViewerId}:${postId}`) != null),
-					...(this.repostsByUser.get(normalizedViewerId) || []),
-				]);
+			const reactedPostIds = await readCandidateReactionIds(this, normalizedViewerId, candidates.map(post => Number(post.id)));
 
 			const extendedFollowIds = new Set();
 			const dislikedPostIds = new Set();
@@ -7649,7 +7643,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 					}
 					return rows;
 				}) : new Map();
-			const opportunityAuthorIds = opportunityAuthors(authorIds, authorProfiles, config.reputation, authorExposureCounts);
+			const opportunityAuthorIds = reactedPostIds ? opportunityAuthors(authorIds, authorProfiles, config.reputation, authorExposureCounts) : new Set();
 			let opportunityViewedPostIds = null;
 			if (opportunityAuthorIds.size) {
 				try {
@@ -7665,7 +7659,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				genreProfile: genreAffinities,
 				directFollows: directFollowIds,
 				extendedFollows: extendedFollowIds,
-				reactedPostIds,
+				reactedPostIds: reactedPostIds || new Set(),
 				viewedPostIds,
 				dislikedPostIds,
 				dislikedAuthorCounts,
@@ -7707,23 +7701,30 @@ class InMemoryAdapter extends DatabaseAdapter {
 			});
 		}
 
-		async orderedSearchWindow(options) {
+		async orderedSearchWindow(options, { scan = {} } = {}) {
 			const { oldest, after, liked, bookmarked, viewerId, beforeId, sinceId, limit, profileReaction } = options;
 			if (profileReaction) {
 				const isLike = reactionTable(profileReaction) === 'likes';
 				const index = isLike ? this.likedPostIdsByUser : this.starredPostIdsByUser;
 				const reactions = isLike ? this.likes : this.stars;
 				const rows = [];
-				for (const { id, at } of this._orderedReactions(index, reactions, profileReaction.ownerId)) {
+				// 並びと再開位置だけをリクエスト内で共有し、閲覧条件は窓ごとに確認する。
+				const entries = scan.entries ??= this._orderedReactions(index, reactions, profileReaction.ownerId);
+				for (let i = scan.start ?? 0; i < entries.length; i++) {
+					const { id, at } = entries[i];
 					const search_at = at || null;
 					if (after && (after.at == null
 						? search_at != null || id <= after.id
 						: search_at != null && (search_at > after.at || (search_at === after.at && id <= after.id)))) continue;
+					if (!index.get(profileReaction.ownerId)?.has(id)) continue;
 					const post = this.posts.get(id);
 					if (!post || this._isPostHiddenFromViewerForList(post, viewerId,
 						{ block: true, locked: true, scheduled: true, groupMember: true })) continue;
 					rows.push(options.query || options.filters ? { ...post, search_at } : { id, search_at });
-					if (rows.length > limit) break;
+					if (rows.length > limit) {
+						scan.start = i;
+						break;
+					}
 				}
 				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId);
 			}

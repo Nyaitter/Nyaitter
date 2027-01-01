@@ -17,7 +17,9 @@ const SPACED_FIRST_MAX_INDEX_ROWS = 512;
 const SPACED_FIRST_TIMEOUT_MS = 1000;
 const JP_EXACT_SEARCH_TIMEOUT_MS = 3000;
 const PUBLIC_SEARCH_ACL = { block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true };
+const SUBSTRING_PUBLIC_SEARCH_ACL = { ...PUBLIC_SEARCH_ACL, publicSearchCandidateLookup: true };
 const SPLIT_PUBLIC_SEARCH_ACL = { ...PUBLIC_SEARCH_ACL, publicSearchLateAlias: 'visible_post' };
+const PROFILE_VISIBILITY_COLUMNS = 'p.id, p.user_id, p.lock, p.age_rating, p.group_id, p.scheduled_at, p.reply_to, p.post_options';
 
 // 検索が全フォールバックで制限時間を超えたときは、混雑として 503 にする。
 // 呼び出し側のルートは 503 を「検索が混み合っています」として返す。
@@ -68,7 +70,7 @@ function jpSearchTokens(word) {
 }
 
 function preferredSpacedPlan(plan, exactJp = false) {
-	const rows = exactJp ? plan?.jpIndexRows : plan?.spacedIndexRows;
+	const rows = exactJp ? (plan?.measuredJpRows ?? plan?.jpIndexRows) : plan?.spacedIndexRows;
 	if (!(exactJp ? plan?.usesJpBitmap : plan?.usesBitmap) || !Number.isFinite(rows)) return null;
 	if (rows > SPACED_FIRST_MAX_INDEX_ROWS) return 'ordered-dense-spaced';
 	return exactJp ? 'jp-exact' : 'spaced';
@@ -378,6 +380,41 @@ const methods = {
 		return (await this._probeSearchBitmapPlan(runQuery, key, sql, values)).usesBitmap;
 	},
 
+	// 配列統計に載っていない文字の包含率は実測ではなく既定値になる。
+	// 大きな表では不在の文字さえ「密」と見積もられる。2字も個別の出現率
+	// からは共起の偏りが分からない。1語だけ既存GINで最大 threshold+1 件を確かめる。
+	// 候補ID自体は返さず、閲覧条件、
+	// 順序・ページ境界を持つ元の検索を省略しない（0件の測定も答えにはしない）。
+	async _checkUnlistedJpEstimate(client, probe, lookup) {
+		if (probe.jpCountChecked || !probe.usesJpBitmap || !Number.isFinite(probe.jpIndexRows) || probe.jpIndexRows <= SPACED_FIRST_MAX_INDEX_ROWS
+			|| lookup.values.length !== 1) return;
+		const tokens = Array.isArray(lookup.values[0]) ? lookup.values[0] : [lookup.values[0]];
+		if (!tokens.length || tokens.length > 2 || !tokens.every(Number.isInteger)) return;
+		const bounded = `SELECT count(*)::int AS measured FROM (${lookup.sql} LIMIT ${SPACED_FIRST_MAX_INDEX_ROWS + 1}) bounded`;
+		const common = '$2::smallint[] <@ s.most_common_elems::text::smallint[]';
+		const sql = `SELECT CASE WHEN ${common}
+			THEN NULL ELSE (${bounded}) END AS measured, (${common}) AS known
+			FROM pg_catalog.pg_stats s
+			WHERE s.schemaname = (SELECT n.nspname FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid
+				WHERE c.oid='post_search_jp_chars'::regclass)
+			AND s.tablename='post_search_jp_chars' AND s.attname='chars' AND NOT s.inherited`;
+		const { rows } = await client.query(sql, [...lookup.values, tokens]);
+		let count = rows[0]?.measured;
+		if (tokens.length === 2 && rows[0]?.known === true) {
+			// 統計にある2字は共起が密な場合も多い。新しい確認だけ短い予算にし、
+			// 従来の希少文字の確認予算には影響させない。
+			await client.query("SET LOCAL statement_timeout = '40ms'");
+			const checked = await client.query(bounded, lookup.values);
+			count = checked.rows[0]?.measured;
+			await client.query(`SET LOCAL statement_timeout = '${SPACED_FIRST_TIMEOUT_MS}ms'`);
+		}
+		if (Number.isInteger(count) && count >= 0) {
+			probe.measuredJpRows = count;
+			probe.expiresAt = Math.min(probe.expiresAt, Date.now() + 30000);
+		}
+		probe.jpCountChecked = true;
+	},
+
 	// 候補が少ない初回は短語索引だけで完了できる。0件も結果として扱う。
 	async _tryPreferredSpacedSearch(candidate, orderedSql, orderedValues, { sparseOnly = false, probeOnly = false } = {}) {
 		const { sql, values } = candidate;
@@ -393,6 +430,7 @@ const methods = {
 			if (probeOnly) return { mode: selected, probeKey: key };
 		}
 		let mode = null;
+		let checkingCount = false;
 		try {
 			return await this._withTransaction(async (client) => {
 				await client.query(
@@ -401,6 +439,11 @@ const methods = {
 				const probe = await this._probeSearchBitmapPlan(
 					(text, params) => client.query(text, params), key, sparseProbe.sql, sparseProbe.values,
 				);
+				if (exactJp) {
+					checkingCount = true;
+					await this._checkUnlistedJpEstimate(client, probe, sparseProbe);
+					checkingCount = false;
+				}
 				mode = preferredSpacedPlan(probe, exactJp);
 				if (!mode || (sparseOnly && mode !== sparseMode)) return null;
 				if (probeOnly) return { mode, probeKey: key };
@@ -419,6 +462,10 @@ const methods = {
 				return { mode, rows };
 			});
 		} catch (error) {
+			// カタログの読取り権限や計測予算がない場合、元の密判定を使う。
+			if (checkingCount && ['42501', '57014'].includes(error?.code)) {
+				return sparseOnly ? null : { mode: 'ordered-dense-spaced' };
+			}
 			// 疎候補を確認できなければ元の選択に戻す。
 			// 確定した希少候補の実行が時間切れなら全件再走査を開始しない。
 			if (sparseOnly && mode !== sparseMode) return null;
@@ -443,6 +490,11 @@ const methods = {
 			);
 			return rows.map((row) => (Array.isArray(row.tags) ? row.tags : parseJsonSafe(row.tags, [])));
 		});
+	},
+
+	async _searchRelatedWords(query) {
+		if ((normalizeWordKey(query)?.length || 0) < 2) return [];
+		return findRelatedWords(await this._getTagRelations(), query);
 	},
 
 	// 詳細検索は条件の組み合わせで、順序走査も候補確認も全件走査に化ける
@@ -573,8 +625,15 @@ const methods = {
 	async _raceSearchPlans(specs, earlyDelayMs = 8) {
 		const run = (spec) => (async () => {
 			const { client, settings } = spec;
+			// 取消が文の間に届いた場合も、次の文を開始しない。
+			const checkActive = () => {
+				if (spec.abandoned || spec.budgetCancelled) {
+					throw Object.assign(new Error('search plan cancelled'), { code: '57014' });
+				}
+			};
 			try {
 				if (settings) await client.query(settings);
+				checkActive();
 				if (spec.requireBitmap) {
 					// 候補を索引で引く形にならない場合は実行しない。
 					// EXPLAIN の結果は条件ごとにキャッシュして再実行しない。
@@ -582,6 +641,7 @@ const methods = {
 					const usesBitmap = await this._probePlanUsesBitmap(
 						(text, params) => client.query(text, params), probeKey, spec.sql, spec.values,
 					);
+					checkActive();
 					if (!usesBitmap) {
 						const skipped = new Error('candidate plan does not use an index');
 						skipped.planSkipped = true;
@@ -596,7 +656,7 @@ const methods = {
 					try {
 						await client.query('ROLLBACK');
 					} catch (_) {
-						// 元のエラーを優先する。
+						spec.rollbackFailed = true;
 					}
 				}
 				throw error;
@@ -637,7 +697,7 @@ const methods = {
 			if (attempt.cancelSent) await attempt.cancelPromise;
 			const client = attempt.client;
 			attempt.client = null;
-			client?.release(attempt.cancelFailed ? true : undefined);
+			client?.release(attempt.cancelFailed || attempt.rollbackFailed ? true : undefined);
 		};
 		const startAttempt = (attempt) => {
 			if (attempt.started || attempt.done) return;
@@ -1019,18 +1079,20 @@ const methods = {
 		}
 	},
 
-	async orderedSearchWindow(options) {
+	async orderedSearchWindow(options, { visibilityOnly = false } = {}) {
 		const includePosts = options.includePosts && (!options.query || options.filters || options.phase === 'direct');
+		const narrow = visibilityOnly && options.profileReaction && !options.query && !options.filters;
 		const { sql, values } = orderedSearchSql(options, 'postgres', (params) => this._viewerPostExclusionSql(
 			'p', params, options.viewerId, { block: true, locked: true, scheduled: true, groupMember: true },
-		), { postColumns: includePosts ? postRowColumns('p') : null });
-		const { rows } = await this.pool.query(sql, values);
+		), { postColumns: narrow ? PROFILE_VISIBILITY_COLUMNS : includePosts ? postRowColumns('p') : null });
+		const { rows } = await this.pool.query(sql, values).catch(error => { throw asSearchBusy(error); });
 		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
-		const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
+		const related = needsRelated ? await this._searchRelatedWords(options.query) : [];
 		const window = classifySearchWindow(rows, options, related);
 		if (includePosts) {
 			const matchingRows = rows.filter((_, index) => window.points[index]?.match);
-			await this._applyPostBodyArchive(matchingRows);
+			if (narrow) window.visibilityOnly = true;
+			else await this._applyPostBodyArchive(matchingRows);
 			window.posts = matchingRows.map(normalizePostRow);
 		}
 		return window;
@@ -1202,9 +1264,7 @@ const methods = {
 
 	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
 		const planDepth = normalizedOffset + normalizedLimit;
-		const relatedWords = (normalizeWordKey(q)?.length || 0) >= 2
-			? findRelatedWords(await this._getTagRelations(), q)
-			: [];
+		const relatedWords = await this._searchRelatedWords(q);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
 
 		if (!tiered) {
@@ -1247,7 +1307,7 @@ const methods = {
 				else if (normalizedBeforeId != null) candidateClauses.push(`id < $${queryIdx + 1}`);
 				const candidateLimitIdx = candidateValues.length - (offsetSql ? 1 : 0);
 				const candidateOffsetIdx = candidateValues.length;
-				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, PUBLIC_SEARCH_ACL);
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, patterns ? PUBLIC_SEARCH_ACL : SUBSTRING_PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateClauses.push(candidateViewerClause);
 				return {
 					mode: patterns ? 'spaced' : 'substring',
@@ -1343,7 +1403,7 @@ const methods = {
 					candidateWhere.push(`id < $${patternCount + wordCount + 1}`);
 				}
 				const candidateLimitIdx = candidateValues.length;
-				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, PUBLIC_SEARCH_ACL);
+				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, patterns ? PUBLIC_SEARCH_ACL : SUBSTRING_PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
 				return {
 					mode: patterns ? 'spaced' : 'substring',

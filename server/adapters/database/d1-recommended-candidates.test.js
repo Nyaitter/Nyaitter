@@ -51,6 +51,8 @@ async function setup() {
       impression_raw_count INTEGER NOT NULL DEFAULT 0, post_options TEXT NOT NULL DEFAULT '{}'
     );
     CREATE TABLE reposts (user_id INTEGER, post_id INTEGER, created_at TEXT, PRIMARY KEY(user_id,post_id));
+    CREATE TABLE likes (user_id INTEGER, post_id INTEGER, created_at TEXT, PRIMARY KEY(user_id,post_id));
+    CREATE TABLE stars (user_id INTEGER, post_id INTEGER, created_at TEXT, PRIMARY KEY(user_id,post_id));
     CREATE TABLE group_memberships (
       group_id TEXT, user_id INTEGER, status TEXT DEFAULT 'active'
     );
@@ -252,4 +254,22 @@ test('author opportunity exposure counts use recent post cohorts, not raw views 
     WHERE user_id IN (SELECT value FROM json_each(?)) AND created_at >= date('now','-30 days')
       AND julianday(created_at) > julianday('now','-30 days') GROUP BY user_id`).all('[1,2]');
   assert.ok(plan.some(row=>/SEARCH posts USING INDEX .*\(user_id=\? AND /.test(row.detail)),JSON.stringify(plan));
+});
+
+test('candidate response includes exact historical reaction state without an extra D1 batch request', async()=>{
+  const {sqlite,call,adapter,requests}=await setup();
+  sqlite.exec(`
+    INSERT INTO users(id,shadow,settings) VALUES(2,0,'{}');
+    INSERT INTO posts(id,user_id,content,tags,genres,created_at) VALUES(1,2,'one','[]','[]','2026-01-01T00:00:00Z'),(2,2,'two','[]','[]','2026-01-02T00:00:00Z');
+    INSERT INTO likes VALUES(1,1,NULL);
+    INSERT INTO stars VALUES(1,2,'2020-01-01');
+  `);
+  const result=await call('GET','/posts/recommended/candidates?viewerId=1&limit=20');
+  assert.equal(result.status,200);
+  const byId=new Map(result.body.posts.map(p=>[p.id,p]));
+  assert.equal(byId.get(1).liked_by_me,true);
+  assert.equal(byId.get(2).starred_by_me,true);
+  await adapter.getRecommendedPostIds({viewerId:1,limit:2});
+  assert.ok(requests.includes('/posts/recommended/candidates'));
+  assert.ok(!requests.includes('/posts/reactions/batch'));
 });

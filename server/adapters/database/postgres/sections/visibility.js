@@ -50,6 +50,10 @@ const methods = {
 				)))`);
 			}
 		}
+		// 候補索引で絞った行への返信先判定は、閲覧者の全投稿を読む必要がない。
+		// 主キーで返信先1件を引く。NULLも既存のWHEREでのINと同じ閲覧結果になる。
+		// 別名なしでも外側の posts を明示する。内側の返信先にも reply_to があるため。
+		const replyOwner = (prefix) => `EXISTS (SELECT 1 FROM posts parent_post WHERE parent_post.id = ${prefix || 'posts.'}reply_to AND parent_post.user_id = $${v})`;
 		if (flags.locked && flags.publicSearch) {
 			rowParts.push(`(${row}user_id = $${v}
 				OR NOT (COALESCE(${row}lock, false) OR ${row}user_id IN (
@@ -60,7 +64,7 @@ const methods = {
 					  ON f2.follower_id = f1.following_id AND f2.following_id = f1.follower_id
 					WHERE f1.follower_id = $${v}
 				)
-				OR ${row}reply_to IN (SELECT id FROM posts WHERE user_id = $${v}))`);
+				OR ${flags.publicSearchCandidateLookup ? replyOwner(row) : `${row}reply_to IN (SELECT id FROM posts WHERE user_id = $${v})`})`);
 		} else if (flags.locked) {
 			parts.push(`(${a}group_id IS NOT NULL OR ${a}user_id = $${v}
 				OR NOT (COALESCE(${a}lock, false) OR EXISTS (
@@ -69,7 +73,7 @@ const methods = {
 				))
 				OR (EXISTS (SELECT 1 FROM follows f1 WHERE f1.follower_id = $${v} AND f1.following_id = ${a}user_id)
 					AND EXISTS (SELECT 1 FROM follows f2 WHERE f2.follower_id = ${a}user_id AND f2.following_id = $${v}))
-				OR EXISTS (SELECT 1 FROM posts parent_post WHERE parent_post.id = ${a}reply_to AND parent_post.user_id = $${v}))`);
+				OR ${replyOwner(a)})`);
 		}
 		if (flags.scheduled) {
 			rowParts.push(`(${row}scheduled_at IS NULL OR ${row}user_id = $${v})`);

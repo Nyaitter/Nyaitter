@@ -378,6 +378,7 @@ async function extendPostVisibilityContext(
 	viewerId = null,
 	authorsById = null,
 	knownViewer = null,
+	{ reuseReplyAuthors = false } = {},
 ) {
 	const normalizedViewerId = isOrdinaryUserId(viewerId) ? Number(viewerId) : null;
 	if (!visibilityContext || visibilityContext.viewerId !== normalizedViewerId) {
@@ -416,7 +417,9 @@ async function extendPostVisibilityContext(
 	const replyToPostIds = [...new Set(values
 		.map(getReplyToPostId)
 		.filter((id) => id != null))];
-	const mergedReplyToAuthorIds = new Map(visibilityContext.replyToAuthorIdsByReplyId || []);
+	// 逐次処理で専有する場合だけ、過去の全投稿分のコピーを省く。
+	const mergedReplyToAuthorIds = reuseReplyAuthors && visibilityContext.replyToAuthorIdsByReplyId instanceof Map
+		? visibilityContext.replyToAuthorIdsByReplyId : new Map(visibilityContext.replyToAuthorIdsByReplyId || []);
 	for (const post of values) {
 		if (post?.id) {
 			const authorId = getPostAuthorId(post);

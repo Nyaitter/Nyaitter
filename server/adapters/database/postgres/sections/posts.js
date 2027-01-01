@@ -12,7 +12,7 @@ const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCu
 const RoaringBitmap = require('../../../../utils/roaringBitmap');
 const { relatedImpressionSumSql, relatedScoreSql, relatedScoreTimes3Sql, compareRelatedRows } = require('./recommendations');
 const { toIsoString } = require('./rowUtils');
-const { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow, publishedRepostSql } = require('./postRows');
+const { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow, publishedRepostSql, publishedRepostScope } = require('./postRows');
 
 const methods = {
 	_normalizePost(post) {
@@ -546,11 +546,23 @@ const methods = {
 		for (let offset = 0; offset < ids.length; offset += 500) {
 			const chunk = ids.slice(offset, offset + 500);
 			const { rows } = await this.pool.query(
-				`SELECT requested.post_id,
-					EXISTS (SELECT 1 FROM likes WHERE post_id = requested.post_id AND user_id = $2) AS liked_by_me,
-					EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = $2) AS starred_by_me,
-					${publishedRepostSql('requested.post_id', '$2')} AS reposted_by_me
-				 FROM unnest($1::int[]) AS requested(post_id)`,
+				// A high-activity viewer can make the per-row EXISTS plan scan
+				// entire reaction histories. Collect matched IDs once using the
+				// compound indexes; preserve the same per-requested-ID booleans,
+				// published-repost semantics and input order.
+				`WITH reactions AS MATERIALIZED (
+					SELECT post_id,bool_or(kind=1) AS liked_by_me,bool_or(kind=2) AS starred_by_me,bool_or(kind=3) AS reposted_by_me
+					FROM (
+						SELECT post_id,1 AS kind FROM likes WHERE user_id=$2 AND post_id=ANY($1::int[])
+						UNION ALL SELECT post_id,2 FROM stars WHERE user_id=$2 AND post_id=ANY($1::int[])
+						UNION ALL SELECT own_repost.repost_to,3 FROM posts own_repost
+							WHERE ${publishedRepostScope('$2')} AND own_repost.repost_to=ANY($1::int[])
+					) hits GROUP BY post_id
+				 )
+				 SELECT requested.post_id,COALESCE(r.liked_by_me,false) liked_by_me,
+					COALESCE(r.starred_by_me,false) starred_by_me,COALESCE(r.reposted_by_me,false) reposted_by_me
+				 FROM unnest($1::int[]) WITH ORDINALITY AS requested(post_id,ord)
+				 LEFT JOIN reactions r ON r.post_id=requested.post_id ORDER BY requested.ord`,
 				[chunk, viewerId],
 			);
 			result.push(...rows);

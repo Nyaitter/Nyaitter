@@ -332,3 +332,16 @@ test('focused topics beat incidental tag matches; diversity covers multiple genu
   assert.equal(focused.id,1);
   assert.ok(focused.score>other.score);
 });
+
+test('著者と話題の減衰後も同点順・別の話題・上限超過分の補充順を保つ', () => {
+  const posts = [2,2,2,2,2,2,3,3,4,5,6,7].map((author, i) => post(12 - i, author, {
+    tags: [i < 6 ? 'a' : i < 8 ? 'b' : 'c'],
+    recommendation_penalty: i < 7 ? 0 : i < 9 ? 0.2 : 1,
+  }));
+  const rank = (limit, authorDecayFloor) => scoreRecommendedPosts(posts, {
+    viewerId: 1, now: Date.UTC(2026, 0, 1), limit, authorDecayPerExtra: 0.7, authorDecayFloor,
+    keywordProfile: new Map([['a', 12], ['b', 10]]),
+  }).map(item => item.id);
+  assert.deepEqual(rank(12, 0.3), [12,6,11,5,10,4,9,3,2,1,8,7]);
+  assert.deepEqual(rank(4, 1.2), [12,6,11,10]);
+});

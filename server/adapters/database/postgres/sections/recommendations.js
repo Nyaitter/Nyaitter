@@ -1,6 +1,6 @@
 'use strict';
 
-const { readAuthorExposure, opportunityAuthors, LOW_EXPOSURE_REFERENCE } = require('../../../../utils/authorOpportunity');
+const { readAuthorExposure, readCandidateReactionIds, opportunityAuthors, LOW_EXPOSURE_REFERENCE } = require('../../../../utils/authorOpportunity');
 const { readValueEvidence } = require('../../../../utils/recommendationValue');
 const appConfig = require('../../../../config');
 const RefreshAheadCache = require('../../../../utils/RefreshAheadCache');
@@ -22,6 +22,7 @@ const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
 // 変わったときは従来どおりその場で引き直す。
 const CHANNEL_ROWS_FRESH_MS = 30 * 1000;
 const CHANNEL_ROWS_STALE_MS = 5 * 60 * 1000;
+const AFFINITY_HALF_LIFE_HOURS = 48;
 // 反応（いいね・スター）による親和度の増減はまとめてから書き込む。
 // 連打や取り消しを処理内で合算し、同じ行への UPDATE 回数を抑える。
 const AFFINITY_FLUSH_INTERVAL_MS = Math.max(1000, Math.min(300000, Number(process.env.NYAITTER_AFFINITY_FLUSH_INTERVAL_MS) || 30000));
@@ -84,7 +85,119 @@ function compareRelatedRows(a, b) {
 	return Number(b.id) - Number(a.id);
 }
 
-// Only follow/affinity rows share work. Main windows, visibility and scoring stay per request.
+// The score window, follow supplement and affinity supplement hydrate the same columns.
+const candidateFields = (timestamp = 'p.created_at') => `p.id, p.user_id, ${timestamp}, p.tags, p.genres, p.repost_to,
+	COALESCE(p.like_count, 0)::int AS like_count,
+	COALESCE(p.star_count, 0)::int AS star_count,
+	COALESCE(p.repost_count, 0)::int AS repost_count,
+	COALESCE(p.reply_count, 0)::int AS reply_count,
+	COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty`;
+const candidateOrder = 'ORDER BY p.created_at DESC, p.id DESC';
+const seenAuthorJoin = 'LEFT JOIN users u ON u.id = p.user_id';
+const deepOffsetThreshold = 16384;
+
+// A group membership grants access to locked posts, not to shadowed authors.
+// A missing author row is deliberately treated like the existing left join.
+function candidateScope(viewerId, lockText = "(u.settings ->> 'lock')") {
+	const shadow = 'COALESCE(u.shadow, false)';
+	const locked = `(COALESCE(p.lock, false) OR COALESCE(${lockText}::boolean, false))`;
+	if (viewerId == null) return `p.group_id IS NULL AND p.reply_to IS NULL AND NOT (${shadow} OR ${locked})`;
+	return `p.reply_to IS NULL AND p.user_id != $1
+		AND (p.group_id IS NULL OR EXISTS (SELECT 1 FROM group_memberships gm
+			WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'))
+		AND (EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.user_id)
+			OR NOT (${shadow} OR (p.group_id IS NULL AND ${locked})))`;
+}
+
+function candidateWindow(viewerId, cursor, beforeId, limit, offset, excludedIds, presentIds) {
+	const params = [];
+	const bind = value => `$${params.push(value)}`;
+	if (viewerId != null) bind(viewerId);
+	const deep = viewerId != null && !cursor && beforeId == null && offset >= deepOffsetThreshold;
+	// Deep OFFSET must still count every eligible row. Project only indexed fields while
+	// counting and let PG memoize the access flags of authors actually encountered.
+	// Scanning all users to build denied-ID sets regresses badly on sparse author populations.
+	const authorJoin = deep ? `LEFT JOIN LATERAL (
+		SELECT a.shadow, a.settings ->> 'lock' AS lock_text FROM users a
+		WHERE a.id = p.user_id OFFSET 0
+	) u ON true` : seenAuthorJoin;
+	let scope = candidateScope(viewerId, deep ? 'u.lock_text' : undefined);
+	if (cursor) scope += ` AND (p.created_at, p.id) < (${bind(cursor.createdAt)}, ${bind(cursor.id)})`;
+	else if (beforeId != null) scope += ` AND p.id < ${bind(beforeId)}`;
+	const tail = `LIMIT ${bind(limit)}` + (!cursor && beforeId == null ? ` OFFSET ${bind(offset)}` : '');
+	if (excludedIds.length) scope += ` AND p.user_id <> ALL(${bind(excludedIds)}::int[])`;
+	if (presentIds?.size) scope += ` AND p.id <> ALL(${bind([...presentIds])}::int[])`;
+	const window = `FROM posts p ${authorJoin} WHERE ${scope} ${candidateOrder} ${tail}`;
+	// Keep PG's exact microseconds for an internal continuation; pg's Date parser
+	// otherwise drops them. This single timestamp column still feeds the same scorer.
+	const fields = candidateFields('p.created_at::text AS created_at');
+	const query = deep
+		? `WITH page AS MATERIALIZED (SELECT p.id ${window})
+		   SELECT ${fields} FROM page JOIN posts p ON p.id = page.id ${candidateOrder}`
+		: `SELECT ${fields} ${window}`;
+	return { query, params };
+}
+
+function firstPositiveIds(values, limit) {
+	const ids = [];
+	for (const id of values) {
+		if (!Number.isSafeInteger(id) || id <= 0) continue;
+		ids.push(id);
+		if (ids.length === limit) break;
+	}
+	return ids;
+}
+
+// 配列の上限を超えたら切り捨てず、DB側でフォロー関係をたどる。
+function extendedFollowRows(pool, viewerId, follows, candidateIds, useGraph = false) {
+	const arrayLimit = 20000;
+	const followIds = firstPositiveIds(follows, arrayLimit + 1);
+	if (!followIds.length) return { rows: [] };
+	if (useGraph || followIds.length > arrayLimit) {
+		return pool.query(
+			`SELECT cand.id AS user_id
+			 FROM unnest($2::int[]) AS cand(id)
+			 WHERE EXISTS (
+			   SELECT 1 FROM follows f2
+			   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
+			   WHERE f2.following_id = cand.id
+			 )`,
+			[viewerId, candidateIds],
+		);
+	}
+	return pool.query(
+		`SELECT cand.id AS user_id
+		 FROM unnest($2::int[]) AS cand(id)
+		 WHERE EXISTS (
+		   SELECT 1 FROM follows f2
+		   WHERE f2.follower_id = ANY($1::int[]) AND f2.following_id = cand.id
+		 )`,
+		[followIds, candidateIds],
+	);
+}
+
+// ゲストの先頭窓だけ番兵込みで共有する。小さい窓で末尾まで読めた場合は大きい窓にも足りる。
+async function guestCandidateRows(cache, limit, now, load) {
+	if (cache.expiresAt > now && cache.rows.length && (cache.limit >= limit || cache.rows.length < cache.limit)) {
+		return cache.rows;
+	}
+	if (cache.pending?.limit >= limit) return cache.pending.promise;
+	const pending = { limit, promise: load() };
+	cache.pending = pending;
+	try {
+		const rows = await pending.promise;
+		if (cache.pending === pending) {
+			cache.rows = rows;
+			cache.limit = limit;
+			cache.expiresAt = now + 30000;
+		}
+		return rows;
+	} finally {
+		if (cache.pending === pending) cache.pending = null;
+	}
+}
+
+// 閲覧者別に共有するのはフォロー補完と親和性だけ。主窓・可視性・採点は要求ごとに扱う。
 function recommendationChannels(cache, viewerId, inputs, now, load) {
 	const signature = JSON.stringify(inputs);
 	let entry = cache.get(viewerId);
@@ -145,10 +258,10 @@ const methods = {
 
 	// フォローの集合を1回で取得する（配信・候補の判定に使うため切り捨てない）。
 	// 極端な件数でも1回の取得量が膨らみすぎないよう安全上限を置く。
-	async _getAllFollowIdRows(userId, startOffset = 0) {
+	async _getAllFollowIdRows(userId, startOffset = 0, maxRows = 50000) {
 		const FOLLOW_ID_ROWS_MAX = 50000;
 		const offset = Math.max(0, Math.trunc(Number(startOffset)) || 0);
-		const remaining = FOLLOW_ID_ROWS_MAX - offset;
+		const remaining = Math.min(maxRows, FOLLOW_ID_ROWS_MAX - offset);
 		if (remaining <= 0) return [];
 		const { rows } = await this.pool.query(
 			'SELECT following_id FROM follows WHERE follower_id = $1 ORDER BY created_at DESC, following_id ASC LIMIT $2 OFFSET $3',
@@ -189,7 +302,7 @@ const methods = {
 		}
 		const includeGenreAffinities = options.includeGenreAffinities !== false;
 		await this._flushPendingAffinityForUser(id, includeGenreAffinities ? null : 'keyword');
-		const followPromise = this._getAllFollowIdRows(id).then((rows) => ({ rows }));
+		const followPromise = this._getAllFollowIdRows(id).then(rows => rows.map(row => Number(row.following_id)));
 		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
 		// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
 		// 候補の著者が偶然外れる。候補が渡されない呼び出しでは従来どおり
@@ -201,31 +314,7 @@ const methods = {
 				const candidateIds = [...new Set(options.extendedCandidateIds.map(Number)
 					.filter((candidateId) => Number.isSafeInteger(candidateId) && candidateId > 0 && candidateId !== id))];
 				if (candidateIds.length === 0) return { rows: [] };
-				const followIds = ((await followPromise).rows || [])
-					.map((row) => Number(row.following_id))
-					.filter((followId) => Number.isSafeInteger(followId) && followId > 0);
-				if (followIds.length === 0) return { rows: [] };
-				if (followIds.length > 20000) {
-					return this.pool.query(
-						`SELECT cand.id AS user_id
-						 FROM unnest($2::int[]) AS cand(id)
-						 WHERE EXISTS (
-						   SELECT 1 FROM follows f2
-						   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
-						   WHERE f2.following_id = cand.id
-						 )`,
-						[id, candidateIds],
-					);
-				}
-				return this.pool.query(
-					`SELECT cand.id AS user_id
-					 FROM unnest($2::int[]) AS cand(id)
-					 WHERE EXISTS (
-					   SELECT 1 FROM follows f2
-					   WHERE f2.follower_id = ANY($1::int[]) AND f2.following_id = cand.id
-					 )`,
-					[followIds, candidateIds],
-				);
+				return extendedFollowRows(this.pool, id, await followPromise, candidateIds);
 			})()
 			: this.pool.query(
 				`SELECT DISTINCT f2.following_id AS user_id
@@ -235,7 +324,7 @@ const methods = {
 				 LIMIT 1000`,
 				[id],
 			);
-		const [affinityResult, genreAffinityResult, followResult, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
+		const [affinityResult, genreAffinityResult, follows, extendedResult, reactionResult, feedback, user, muteIds] = await Promise.all([
 			this._getTopAffinityRows(id, 'keyword'),
 			includeGenreAffinities ? this._getTopAffinityRows(id, 'genre').catch(() => ({rows: []})) : { rows: [] },
 			followPromise,
@@ -254,7 +343,6 @@ const methods = {
 			this.getUserById(id).catch(() => null),
 			this.getMuteIds(id).catch(() => []),
 		]);
-		const follows = (followResult.rows || []).map((row) => Number(row.following_id));
 		const directFollows = new Set(follows);
 		const extendedFollows = new Set();
 		for (const row of extendedResult.rows || []) {
@@ -703,19 +791,18 @@ const methods = {
 		const candidateLimit = Math.min(800, Math.max(240, normalizedLimit * 8)) + 1;
 
 		if (!this._followCache) this._followCache = new Map();
-		if (!this._reactionCache) this._reactionCache = new Map();
 		if (!this._feedbackCache) this._feedbackCache = new Map();
 		if (!this._blockCache) this._blockCache = new Map();
 		if (!this._muteCache) this._muteCache = new Map();
-		if (!this._candidatePostsCache) this._candidatePostsCache = { posts: [], hasMore: false, expiresAt: 0 };
 		if (!this._popularPostsCache) this._popularPostsCache = { posts: [], expiresAt: 0 };
 		const now = Date.now();
 
 		let keywordProfile = new Map();
 		let genreProfile = new Map();
 		let directFollows = new Set();
+		const followWindowSize = 300; // existing supplemental channel budget
+		let hasMoreFollows = false;
 		let extendedFollows = new Set();
-		let reactedPostIds = new Set();
 		let dislikedPostIds = new Set();
 		let dislikedAuthors = new Set();
 		let dislikedAuthorCounts = new Map();
@@ -725,13 +812,14 @@ const methods = {
 
 		if (validViewerId != null) {
 			const cachedFollows = this._followCache.get(validViewerId);
-			const cachedReactions = this._reactionCache.get(validViewerId);
 			const cachedFeedback = this._feedbackCache.get(validViewerId);
 			const cachedBlock = this._blockCache.get(validViewerId);
 			const cachedMute = this._muteCache.get(validViewerId);
 
-			if (cachedFollows && cachedFollows.expiresAt > now) directFollows = cachedFollows.follows;
-			if (cachedReactions && cachedReactions.expiresAt > now) reactedPostIds = cachedReactions.posts;
+			if (cachedFollows && cachedFollows.expiresAt > now) {
+				directFollows = cachedFollows.follows;
+				hasMoreFollows = cachedFollows.hasMore === true;
+			}
 			if (cachedFeedback && cachedFeedback.expiresAt > now) {
 				dislikedPostIds = cachedFeedback.postIds;
 				dislikedAuthors = cachedFeedback.authorIds;
@@ -742,7 +830,6 @@ const methods = {
 			if (cachedMute && cachedMute.expiresAt > now) mutedAuthors = cachedMute.mutes;
 
 			const needsFollows = !cachedFollows || cachedFollows.expiresAt <= now;
-			const needsReactions = !cachedReactions || cachedReactions.expiresAt <= now;
 			const needsFeedback = !cachedFeedback || cachedFeedback.expiresAt <= now;
 			const needsBlock = !cachedBlock || cachedBlock.expiresAt <= now;
 			const needsMute = !cachedMute || cachedMute.expiresAt <= now;
@@ -751,7 +838,6 @@ const methods = {
 				affinityRows,
 				genreAffinityRows,
 				followRows,
-				reactionRows,
 				feedbackRows,
 				viewer,
 				muteIds,
@@ -759,19 +845,7 @@ const methods = {
 				this._getTopAffinityRows(validViewerId, 'keyword'),
 				this._getTopAffinityRows(validViewerId, 'genre').catch(() => ({rows: []})),
 				needsFollows
-					? this._getAllFollowIdRows(validViewerId).then((rows) => ({ rows }))
-					: Promise.resolve({ rows: [] }),
-				needsReactions
-					? this.pool.query(
-						`SELECT post_id FROM (
-							(SELECT post_id, created_at FROM likes WHERE user_id = $1 AND created_at IS NOT NULL ORDER BY created_at DESC NULLS LAST LIMIT 100)
-							UNION ALL
-							(SELECT post_id, created_at FROM stars WHERE user_id = $1 AND created_at IS NOT NULL ORDER BY created_at DESC NULLS LAST LIMIT 100)
-							UNION ALL
-							(SELECT post_id, created_at FROM reposts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100)
-						) _r`,
-						[validViewerId],
-					)
+					? this._getAllFollowIdRows(validViewerId, 0, followWindowSize + 1).then((rows) => ({ rows }))
 					: Promise.resolve({ rows: [] }),
 				(needsFeedback && typeof this.getPostFeedbackForUser === 'function')
 					? this.getPostFeedbackForUser(validViewerId).catch(() => ({ postIds: [], authorIds: [] }))
@@ -793,12 +867,8 @@ const methods = {
 			if (needsFollows) {
 				directFollows = new Set((followRows.rows || []).map((r) => Number(r.following_id)));
 				if (this._followCache.size >= 2000) this._followCache.clear();
-				this._followCache.set(validViewerId, { follows: directFollows, expiresAt: Date.now() + 60000 });
-			}
-			if (needsReactions) {
-				reactedPostIds = new Set((reactionRows.rows || []).map((r) => Number(r.post_id)));
-				if (this._reactionCache.size >= 2000) this._reactionCache.clear();
-				this._reactionCache.set(validViewerId, { posts: reactedPostIds, expiresAt: Date.now() + 60000 });
+				hasMoreFollows = directFollows.size > followWindowSize;
+				this._followCache.set(validViewerId, { follows: directFollows, hasMore: hasMoreFollows, expiresAt: Date.now() + 60000 });
 			}
 			if (needsFeedback && feedbackRows) {
 				dislikedPostIds = new Set((feedbackRows.postIds || []).map(Number).filter(Number.isInteger));
@@ -832,158 +902,16 @@ const methods = {
 		// 「関連性が低いと評価」の著者は除外せず、採点側のペナルティで扱う。
 		// 除外著者は配列パラメータで渡し、組み合わせごとに SQL 文字列が変わって
 		// プランキャッシュが膨らむのを防ぐ。件数は従来どおり300件上限で有界化する。
-		const excludedAuthorIds = [...blockedAuthors]
-			.filter((id) => Number.isSafeInteger(id) && id > 0)
-			.slice(0, 300);
-		const exclusionSql = excludedAuthorIds.length > 0
-			? ' AND p.user_id <> ALL($EXCLUDED_AUTHORS::int[])'
-			: '';
-		// 鍵・検索除外の著者は、閲覧者がフォローしていない場合だけ候補から除く。
-		// 未ログインはフォロー関係が無いため、鍵・検索除外の投稿は候補に入らない。
-		// グループ投稿は参加者には鍵でも見えるため、グループ分は検索除外だけを対象にする。
-		// 著者行が無い投稿は判定材料が無いため残す。
-		const visibilityExclusionSql = validViewerId != null
-			? ` AND (
-				EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.user_id)
-				OR NOT (
-					COALESCE(u.shadow, false)
-					OR (p.group_id IS NULL AND (COALESCE(p.lock, false) OR COALESCE((u.settings ->> 'lock')::boolean, false)))
-				)
-			)`
-			: '';
-		const guestVisibilityExclusionSql = ` AND NOT (
-			COALESCE(u.shadow, false)
-			OR COALESCE(p.lock, false)
-			OR COALESCE((u.settings ->> 'lock')::boolean, false)
-		)`;
-
+		const excludedAuthorIds = firstPositiveIds(blockedAuthors, 300);
 		const omitPresent = recommendationHead?.presentIds.size > 0;
-		const presentSql = omitPresent ? ' AND p.id <> ALL($PRESENT_POSTS::int[])' : '';
-		let query;
-		let params;
-
-		if (validViewerId != null) {
-			if (decodedCursor) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-				          COALESCE(p.like_count, 0)::int AS like_count,
-				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count,
-				          COALESCE(p.reply_count, 0)::int AS reply_count,
-				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-				   FROM posts p
-				   LEFT JOIN users u ON u.id = p.user_id
-				   WHERE p.reply_to IS NULL AND p.user_id != $1
-				     AND (p.group_id IS NULL OR EXISTS (
-				       SELECT 1 FROM group_memberships gm
-				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				     ))${exclusionSql}${visibilityExclusionSql}
-				     AND (p.created_at, p.id) < ($2, $3)
-				   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
-				   LIMIT $4`;
-				params = [validViewerId, decodedCursor.createdAt, decodedCursor.id, candidateLimit];
-			} else if (normalizedBeforeId != null) {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-				          COALESCE(p.like_count, 0)::int AS like_count,
-				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count,
-				          COALESCE(p.reply_count, 0)::int AS reply_count,
-				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-				   FROM posts p
-				   LEFT JOIN users u ON u.id = p.user_id
-				   WHERE p.reply_to IS NULL AND p.user_id != $1 AND p.id < $2${exclusionSql}${visibilityExclusionSql}
-				     AND (p.group_id IS NULL OR EXISTS (
-				       SELECT 1 FROM group_memberships gm
-				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				     ))
-				   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
-				   LIMIT $3`;
-				params = [validViewerId, normalizedBeforeId, candidateLimit];
-			} else {
-				query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-				          COALESCE(p.like_count, 0)::int AS like_count,
-				          COALESCE(p.star_count, 0)::int AS star_count,
-				          COALESCE(p.repost_count, 0)::int AS repost_count,
-				          COALESCE(p.reply_count, 0)::int AS reply_count,
-				          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-				   FROM posts p
-				   LEFT JOIN users u ON u.id = p.user_id
-				   WHERE p.reply_to IS NULL AND p.user_id != $1${exclusionSql}${visibilityExclusionSql}
-				     AND (p.group_id IS NULL OR EXISTS (
-				       SELECT 1 FROM group_memberships gm
-				       WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-				     ))
-				   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
-				   LIMIT $2 OFFSET $3`;
-				params = [validViewerId, candidateLimit, normalizedOffset];
-			}
-		} else if (decodedCursor) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-			          COALESCE(p.like_count, 0)::int AS like_count,
-			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count,
-			          COALESCE(p.reply_count, 0)::int AS reply_count,
-			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-			   FROM posts p
-			   LEFT JOIN users u ON u.id = p.user_id
-			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
-			     AND (p.created_at, p.id) < ($1, $2)
-			   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
-			   LIMIT $3`;
-			params = [decodedCursor.createdAt, decodedCursor.id, candidateLimit];
-		} else if (normalizedBeforeId != null) {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-			          COALESCE(p.like_count, 0)::int AS like_count,
-			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count,
-			          COALESCE(p.reply_count, 0)::int AS reply_count,
-			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-			   FROM posts p
-			   LEFT JOIN users u ON u.id = p.user_id
-			   WHERE p.group_id IS NULL AND p.reply_to IS NULL AND p.id < $1${guestVisibilityExclusionSql}
-			   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
-			   LIMIT $2`;
-			params = [normalizedBeforeId, candidateLimit];
-		} else {
-			query = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-			          COALESCE(p.like_count, 0)::int AS like_count,
-			          COALESCE(p.star_count, 0)::int AS star_count,
-			          COALESCE(p.repost_count, 0)::int AS repost_count,
-			          COALESCE(p.reply_count, 0)::int AS reply_count,
-			          COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-			   FROM posts p
-			   LEFT JOIN users u ON u.id = p.user_id
-			   WHERE p.group_id IS NULL AND p.reply_to IS NULL${guestVisibilityExclusionSql}
-			   ${presentSql} ORDER BY p.created_at DESC, p.id DESC
-			   LIMIT $1 OFFSET $2`;
-			params = [candidateLimit, normalizedOffset];
-		}
-
-		if (excludedAuthorIds.length > 0 && query.includes('$EXCLUDED_AUTHORS')) {
-			params = [...params, excludedAuthorIds];
-			query = query.replace('$EXCLUDED_AUTHORS', `$${params.length}`);
-		}
-		if (omitPresent) {
-			params.push([...recommendationHead.presentIds]);
-			query = query.replace('$PRESENT_POSTS', `$${params.length}`);
-		}
-		let candidateRows = [];
-		let hasMore = false;
-
+		const { query, params } = candidateWindow(validViewerId, decodedCursor, normalizedBeforeId,
+			candidateLimit, normalizedOffset, excludedAuthorIds, recommendationHead?.presentIds);
 		const shareCandidateWindow = !omitPresent && validViewerId == null && !decodedCursor
 			&& normalizedBeforeId == null && normalizedOffset === 0;
-		const candidateTask = (async () => {
-			if (shareCandidateWindow && this._candidatePostsCache.expiresAt > now && this._candidatePostsCache.posts.length > 0) {
-				candidateRows = this._candidatePostsCache.posts;
-				hasMore = this._candidatePostsCache.hasMore === true;
-			} else {
-				const { rows } = await this.pool.query(query, params);
-				hasMore = rows.length >= candidateLimit;
-				candidateRows = rows.slice(0, candidateLimit - 1);
-				if (shareCandidateWindow) {
-					this._candidatePostsCache = { posts: candidateRows, hasMore, expiresAt: now + 30000 };
-				}
-			}
-		})();
+		const loadCandidates = async () => (await this.pool.query(query, params)).rows;
+		const candidateTask = shareCandidateWindow
+			? guestCandidateRows(this._candidatePostsCache ||= {}, candidateLimit, now, loadCandidates)
+			: loadCandidates();
 
 		// フォロー補完と親和性の2チャネルは閲覧者ごとに30秒保持する。
 		// 入力（フォロー先・キーワード・ジャンル・ブロック）が
@@ -993,9 +921,7 @@ const methods = {
 		// candidateLimit のまま変えない。主窓と人気チャネルは従来どおり
 		// 毎回引くため、新着の反映は主窓側で保たれる。
 		const channelsApplicable = validViewerId != null && !decodedCursor && normalizedBeforeId == null && normalizedOffset === 0;
-		const channelFollowIds = channelsApplicable
-			? [...directFollows].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 300)
-			: [];
+		const channelFollowIds = channelsApplicable ? firstPositiveIds(directFollows, followWindowSize) : [];
 		const channelKeywords = channelsApplicable
 			? [...keywordProfile.keys()].filter((key) => typeof key === 'string' && key.length > 0).slice(0, 25)
 			: [];
@@ -1016,19 +942,16 @@ const methods = {
 			if (followIds.length === 0) return [];
 			try {
 				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-					        COALESCE(p.like_count, 0)::int AS like_count,
-					        COALESCE(p.star_count, 0)::int AS star_count,
-					        COALESCE(p.repost_count, 0)::int AS repost_count,
-					        COALESCE(p.reply_count, 0)::int AS reply_count,
-					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					`SELECT ${candidateFields()}
 					 FROM posts p
 					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
-					   AND p.user_id = ANY($1::int[])
+					   AND ${hasMoreFollows
+							? 'EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = p.user_id)'
+							: 'p.user_id = ANY($1::int[])'}
 					   AND p.created_at > NOW() - INTERVAL '30 days'
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $2`,
-					[followIds, 300],
+					[hasMoreFollows ? validViewerId : followIds, followWindowSize],
 				);
 				return rows;
 			} catch (_) {
@@ -1042,9 +965,8 @@ const methods = {
 		// 一致する過去の投稿を合流する。絞り込みはタグ・ジャンルの GIN 索引が効く形で
 		// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
 		// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
-		const fetchAffinityChannelRows = async () => {
-			const keywords = channelKeywords;
-			const genreIds = channelGenreIds;
+		const affinityBudget = 200;
+		const fetchAffinityRows = async (keywords, genreIds, recentOnly = false) => {
 			if (keywords.length === 0 && genreIds.length === 0) return [];
 			const channelParams = [validViewerId];
 			const matchClauses = [];
@@ -1056,26 +978,13 @@ const methods = {
 				channelParams.push(genreIds.map((id) => JSON.stringify([{ id }])));
 				matchClauses.push(`p.genres @> ANY($${channelParams.length}::jsonb[])`);
 			}
-			channelParams.push(200);
+			channelParams.push(affinityBudget);
 			const limitParam = channelParams.length;
-			const exclusionParamIdx = excludedAuthorIds.length > 0 ? channelParams.push(excludedAuthorIds) : 0;
-			const exclusionChannelSql = excludedAuthorIds.length > 0
-				? exclusionSql.replace('$EXCLUDED_AUTHORS', `$${exclusionParamIdx}`)
-				: '';
-			const channelSelect = `SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-					        COALESCE(p.like_count, 0)::int AS like_count,
-					        COALESCE(p.star_count, 0)::int AS star_count,
-					        COALESCE(p.repost_count, 0)::int AS repost_count,
-					        COALESCE(p.reply_count, 0)::int AS reply_count,
-					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
-					 FROM posts p
-					 LEFT JOIN users u ON u.id = p.user_id
-					 WHERE p.reply_to IS NULL AND p.user_id != $1
-					   AND (p.group_id IS NULL OR EXISTS (
-					     SELECT 1 FROM group_memberships gm
-					     WHERE gm.group_id = p.group_id AND gm.user_id = $1 AND gm.status = 'active'
-					   ))${exclusionChannelSql}${visibilityExclusionSql}
-					   AND p.created_at > NOW() - INTERVAL '90 days'`;
+			const exclusionChannelSql = excludedAuthorIds.length
+				? ` AND p.user_id <> ALL($${channelParams.push(excludedAuthorIds)}::int[])` : '';
+			const channelSelect = `SELECT ${recentOnly ? 'p.id,p.created_at' : candidateFields()} FROM posts p ${seenAuthorJoin}
+					 WHERE ${candidateScope(validViewerId)}${exclusionChannelSql}
+					 AND p.created_at > NOW() - INTERVAL '${recentOnly ? AFFINITY_HALF_LIFE_HOURS + ' hours' : '90 days'}'`;
 			try {
 				// タグとジャンルの両方がある場合は分けて引いて合流する。
 				// 1つの取得で両方の判定を全候補に掛けるより軽く、
@@ -1098,7 +1007,11 @@ const methods = {
 					   AND (${matchClauses.join(' OR ')})
 					 ORDER BY p.created_at DESC, p.id DESC
 					 LIMIT $${limitParam}`;
-				const { rows } = await this.pool.query(query, channelParams);
+				const finalQuery = recentOnly
+					? `WITH covered AS MATERIALIZED (${query})
+					   SELECT ${candidateFields()} FROM covered JOIN posts p ON p.id=covered.id ORDER BY p.created_at DESC,p.id DESC`
+					: query;
+				const { rows } = await this.pool.query(finalQuery, channelParams);
 				return rows;
 			} catch (_) {
 				channelFetchOk = false;
@@ -1106,9 +1019,46 @@ const methods = {
 			}
 		};
 
+
+		// One noisy interest can otherwise fill the entire union before scoring.
+		// Use the existing channel budget and the established profile, not a
+		// per-topic post quota or an unconditional boost. Only a saturated first
+		// pass can have hidden another matching interest. Probe those uncovered
+		// interests together for one relevance half-life. The original 90-day
+		// channel remains intact; measuring every unseen interest there can
+		// turn a reply-only or absent term into a full root-index scan. Reserve
+		// representatives before filling the same 200-row window.
+		const fetchAffinityChannelRows = async () => {
+			const rows = await fetchAffinityRows(channelKeywords, channelGenreIds);
+			if (rows.length < affinityBudget) return rows;
+			const keywords = new Set(channelKeywords);
+			const genres = new Set(channelGenreIds);
+			for (const row of rows) {
+				for (const tag of Array.isArray(row.tags) ? row.tags : []) keywords.delete(tag);
+				for (const genre of Array.isArray(row.genres) ? row.genres : []) genres.delete(genre?.id);
+			}
+			if (!keywords.size && !genres.size) return rows;
+			const supplemental = await fetchAffinityRows([...keywords], [...genres], true);
+			if (!supplemental.length) return rows;
+			const representatives = [];
+			for (const row of supplemental) {
+				let novel = false;
+				for (const tag of Array.isArray(row.tags) ? row.tags : []) if (keywords.delete(tag)) novel = true;
+				for (const genre of Array.isArray(row.genres) ? row.genres : []) if (genres.delete(genre?.id)) novel = true;
+				if (novel) representatives.push(row);
+				if (!keywords.size && !genres.size) break;
+			}
+			const merged = new Map(representatives.map(row => [Number(row.id), row]));
+			for (const row of rows) {
+				if (merged.size >= affinityBudget) break;
+				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
+			}
+			return [...merged.values()].sort((a, b) => new Date(b.created_at) - new Date(a.created_at) || Number(b.id) - Number(a.id));
+		};
+
 		const supplementalTask = channelsApplicable
 			? recommendationChannels(this._channelRowsCache, validViewerId,
-				[channelFollowIds, channelKeywords, channelGenreIds, excludedAuthorIds], now, async () => {
+				[channelFollowIds, hasMoreFollows, channelKeywords, channelGenreIds, excludedAuthorIds], now, async () => {
 					const rows = await Promise.all([fetchFollowChannelRows(channelFollowIds), fetchAffinityChannelRows()]);
 					return { rows, cacheable: channelFetchOk };
 				})
@@ -1125,12 +1075,7 @@ const methods = {
 			const POPULAR_STALE_MS = 3600000;
 			const loadPopular = async () => {
 				const { rows } = await this.pool.query(
-					`SELECT p.id, p.user_id, p.created_at, p.tags, p.genres, p.repost_to,
-					        COALESCE(p.like_count, 0)::int AS like_count,
-					        COALESCE(p.star_count, 0)::int AS star_count,
-					        COALESCE(p.repost_count, 0)::int AS repost_count,
-					        COALESCE(p.reply_count, 0)::int AS reply_count,
-					        COALESCE(p.recommendation_penalty, 0)::float AS recommendation_penalty
+					`SELECT ${candidateFields()}
 					 FROM posts p
 					 WHERE p.group_id IS NULL AND p.reply_to IS NULL
 					   AND p.created_at > NOW() - INTERVAL '7 days'
@@ -1170,36 +1115,22 @@ const methods = {
 			return promise;
 		})();
 
-		const [, [followedRows, affinityRows], popularRows] = await Promise.all([
+		const [mainRows, [followedRows, affinityRows], popularRows] = await Promise.all([
 			candidateTask, supplementalTask, popularityChannelTask,
 		]);
+		const hasMore = mainRows.length >= candidateLimit;
+		let candidateRows = mainRows.slice(0, candidateLimit - 1);
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
 		// マージした後の末尾を使うと、次ページがその古い位置から再開して中間の投稿を巻き飛ばす。
 		const windowBoundaryRow = candidateRows.length > 0 ? candidateRows[candidateRows.length - 1] : null;
-		if (followedRows.length > 0) {
-			// 取得は 300 件固定のため、使う分だけ先に切ってから合流する。
-			const effectiveFollowedRows = (omitPresent ? followedRows.filter(row => !recommendationHead.presentIds.has(Number(row.id))) : followedRows).slice(0, followLimit);
-			const merged = new Map();
-			for (const row of candidateRows) merged.set(Number(row.id), row);
-			for (const row of effectiveFollowedRows) {
-				if (!merged.has(Number(row.id))) merged.set(Number(row.id), row);
-			}
-			candidateRows = [...merged.values()]
-				.sort((a, b) => {
-					const ta = a.created_at instanceof Date ? a.created_at.getTime() : new Date(a.created_at).getTime();
-					const tb = b.created_at instanceof Date ? b.created_at.getTime() : new Date(b.created_at).getTime();
-					return tb - ta || Number(b.id) - Number(a.id);
-				})
-				.slice(0, candidateLimit - 1);
-		}
-		// オフセットは主窓（＋フォロー補完）の件数だけで進める。チャネルで足した分まで
-		// 進めると、次ページが主窓の未取得範囲を飛ばしてしまう。
+		// The chronological main window is full on an active server. Sorting a
+		// union back to its original length threw away every older follow
+		// supplement before scoring. Keep the existing follow channel budget
+		// as independent candidates; never advance the raw window over them.
 		const windowRowCount = candidateRows.length;
-		// 親和性・人気チャネルは主窓の外を拾うことが目的なので、フォロー補完のような
-		// 新しい順への並べ直しと切り捨てはせず、各チャネルの上限の範囲で候補に足す。
-		// 人気チャネルは共有リストのため、自分の投稿とブロック著者は合流時に除く
-		// （グループ投稿と返信は取得時点で含まれない）。
-		const channelRows = [...affinityRows];
+		const effectiveFollowedRows = (omitPresent
+			? followedRows.filter(row => !recommendationHead.presentIds.has(Number(row.id))) : followedRows).slice(0, followLimit);
+		const channelRows = [...effectiveFollowedRows, ...affinityRows];
 		for (const row of popularRows) {
 			const authorId = Number(row.user_id);
 			if (validViewerId != null && authorId === validViewerId) continue;
@@ -1215,17 +1146,50 @@ const methods = {
 			candidateRows = [...merged.values()];
 		}
 
+		const candidateAuthorIds = [...new Set(candidateRows.map(row => Number(row.user_id)).filter(id => Number.isSafeInteger(id) && id > 0))];
+		const candidatePostIds = [...new Set(candidateRows.map(row => Number(row.id)).filter(id => Number.isSafeInteger(id) && id > 0))];
+
+		// The supplemental sample is NOT a membership limit. Resolve only authors
+		// and endorsement actors which this scorer can actually inspect. Otherwise
+		// older follows lose their direct-follow weight and can receive a false
+		// low-reach bonus. Keep the shared cached sample immutable.
+		const valueEvidenceTask = readValueEvidence(this, candidateRows);
+		const reactionTask = readCandidateReactionIds(this, validViewerId, candidatePostIds);
+		let relationshipsComplete = true;
+		if (hasMoreFollows) {
+			directFollows = new Set(directFollows);
+			const evidence = await valueEvidenceTask;
+			const wanted = new Set(candidateAuthorIds);
+			for (const item of evidence?.values() || []) {
+				for (const { actorId } of item?.reposts || []) {
+					const id = Number(actorId);
+					if (Number.isSafeInteger(id) && id > 0) wanted.add(id);
+				}
+			}
+			const unknown = [...wanted].filter(id => !directFollows.has(id));
+			if (unknown.length) {
+				try {
+					const { rows } = await this.pool.query(
+						'SELECT following_id FROM follows WHERE follower_id = $1 AND following_id = ANY($2::int[])',
+						[validViewerId, unknown]);
+					for (const row of rows) directFollows.add(Number(row.following_id));
+				} catch (_) {
+					// Unknown membership is never evidence for the opportunity bonus.
+					relationshipsComplete = false;
+				}
+			}
+		}
+
 		// 年齢近接ボーナス用に、閲覧者と候補の投稿者の推定年齢をまとめて引く。
 		// 列が無い旧 DB 等で失敗しても、おすすめ自体は止めない。
-			const ageTask = (async () => {
+		const ageTask = (async () => {
 			let viewerAgeEstimate = null;
 			let authorAgeEstimates = new Map();
-				if (isAgeFeaturesActive(appConfig.autoMod) && validViewerId != null && candidateRows.length > 0) {
+			if (isAgeFeaturesActive(appConfig.autoMod) && validViewerId != null && candidateRows.length > 0) {
 				try {
-					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					const { rows: ageRows } = await this.pool.query(
 						'SELECT id, age_estimate FROM users WHERE age_estimate IS NOT NULL AND id = ANY($1::int[])',
-						[[validViewerId, ...authorIds]],
+						[[validViewerId, ...candidateAuthorIds]],
 					);
 					const ageByUserId = new Map((ageRows || []).filter((row) => row.age_estimate != null).map((row) => [Number(row.id), Number(row.age_estimate)]));
 					viewerAgeEstimate = ageByUserId.get(validViewerId) ?? null;
@@ -1241,9 +1205,8 @@ const methods = {
 			return { viewerAgeEstimate, authorAgeEstimates };
 		})();
 
-		const candidateAuthorIds = [...new Set(candidateRows.map(row => Number(row.user_id)).filter(id => Number.isSafeInteger(id) && id > 0))];
 		const authorExposureCounts = validViewerId != null && (keywordProfile.size || genreProfile.size || directFollows.size)
-			? readAuthorExposure(this, candidateAuthorIds, async ids => {
+			? readAuthorExposure(this, candidateAuthorIds.filter(id => !directFollows.has(id)), async ids => {
 				const {rows} = await this.pool.query(
 					`SELECT user_id, SUM(impression_view_count)::float AS views
 					 FROM post_impression_metrics
@@ -1251,7 +1214,7 @@ const methods = {
 					 GROUP BY user_id`, [ids]);
 				return rows;
 			}, now) : new Map();
-		const opportunityIds = candidateAuthorIds.filter(id => !directFollows.has(id)
+		const opportunityIds = candidateAuthorIds.filter(id => relationshipsComplete && !directFollows.has(id)
 			&& authorExposureCounts.has(id) && authorExposureCounts.get(id) < LOW_EXPOSURE_REFERENCE);
 		let opportunityAuthorIds = new Set();
 
@@ -1306,7 +1269,6 @@ const methods = {
 			let likeWeights = new Map();
 			if (candidateRows.length > 0) {
 				try {
-					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					if (!this._likeWeightCache) this._likeWeightCache = new Map();
 					const likeWeightCache = this._likeWeightCache;
 					if (likeWeightCache.size > 20000) {
@@ -1317,7 +1279,7 @@ const methods = {
 					}
 					const cachedWeights = new Map();
 					const fetchIds = [];
-					for (const postId of postIds) {
+					for (const postId of candidatePostIds) {
 						const entry = likeWeightCache.get(postId);
 						if (entry && entry.expiresAt > now) {
 							if (entry.weight != null) cachedWeights.set(postId, entry.weight);
@@ -1403,13 +1365,12 @@ const methods = {
 
 		// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
 		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
-			let opportunityViewedPostIds = null;
+		let opportunityViewedPostIds = null;
 		const viewedTask = (async () => {
 			let viewedPostIds = new Set();
 			if (!recommendationHead && validViewerId != null && candidateRows.length > 0) {
 				try {
-					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-					viewedPostIds = await this.getViewedPostIds(validViewerId, postIds);
+					viewedPostIds = await this.getViewedPostIds(validViewerId, candidatePostIds);
 					opportunityViewedPostIds = viewedPostIds;
 				} catch (err) {
 					console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
@@ -1425,8 +1386,7 @@ const methods = {
 		// 判定結果は閲覧者ごとに60秒保持し、繰り返しの取得では引かない。
 		const extendedTask = (async () => {
 			if (validViewerId == null || candidateRows.length === 0) return new Set();
-			const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id))
-				.filter((id) => Number.isSafeInteger(id) && id > 0 && id !== validViewerId && !directFollows.has(id)))];
+			const authorIds = candidateAuthorIds.filter(id => id !== validViewerId && !directFollows.has(id));
 			if (authorIds.length === 0) return new Set();
 			const result = new Set();
 			const nowMs = Date.now();
@@ -1452,32 +1412,7 @@ const methods = {
 			}
 			if (unknownIds.length === 0) return result;
 			try {
-				// フォロー先の一覧を渡し、候補のフォロワーの中にいるかで判定する。
-				// 見つかった時点で止められるため、二段先の全列挙より軽い。
-				const followIds = [...directFollows]
-					.filter((followId) => Number.isSafeInteger(followId) && followId > 0);
-				const { rows } = followIds.length === 0
-					? { rows: [] }
-					: followIds.length > 20000
-						? await this.pool.query(
-							`SELECT cand.id AS user_id
-							 FROM unnest($2::int[]) AS cand(id)
-							 WHERE EXISTS (
-							   SELECT 1 FROM follows f2
-							   JOIN follows f1 ON f1.follower_id = $1 AND f1.following_id = f2.follower_id
-							   WHERE f2.following_id = cand.id
-							 )`,
-							[validViewerId, unknownIds],
-						)
-						: await this.pool.query(
-							`SELECT cand.id AS user_id
-							 FROM unnest($2::int[]) AS cand(id)
-							 WHERE EXISTS (
-							   SELECT 1 FROM follows f2
-							   WHERE f2.follower_id = ANY($1::int[]) AND f2.following_id = cand.id
-							 )`,
-							[followIds, unknownIds],
-						);
+				const { rows } = await extendedFollowRows(this.pool, validViewerId, directFollows, unknownIds, hasMoreFollows);
 				const found = new Set((rows || []).map((row) => Number(row.user_id)));
 				if (entry.known.size + unknownIds.length > 5000) entry.known.clear();
 				for (const id of unknownIds) {
@@ -1499,7 +1434,9 @@ const methods = {
 			viewedPostIds,
 			extendedFollowIds,
 			valueEvidence,
-		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, extendedTask, readValueEvidence(this, candidateRows)]);
+			reactedPostIds,
+		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, extendedTask, valueEvidenceTask, reactionTask]);
+		if (!reactedPostIds) opportunityAuthorIds = new Set();
 		extendedFollows = extendedFollowIds;
 		if (recommendationHead && opportunityAuthorIds.size) {
 			try {
@@ -1520,7 +1457,7 @@ const methods = {
 			genreProfile,
 			directFollows,
 			extendedFollows,
-			reactedPostIds,
+			reactedPostIds: reactedPostIds || new Set(),
 			dislikedPostIds,
 			dislikedAuthorCounts,
 			negativeTagCounts,
@@ -1530,8 +1467,8 @@ const methods = {
 			authorTrustScores,
 			now,
 			limit: normalizedLimit,
-			affinityHalfLifeHours: 48,
-			genreHalfLifeHours: 48,
+			affinityHalfLifeHours: AFFINITY_HALF_LIFE_HOURS,
+			genreHalfLifeHours: AFFINITY_HALF_LIFE_HOURS,
 			likeWeights,
 			engagementScale: 3,
 			viewedPostIds,
@@ -1551,6 +1488,9 @@ const methods = {
 			next_cursor: hasMore && lastCandidateId
 				? (encodePostCursor(windowBoundaryRow) || lastCandidateId)
 				: null,
+			// Internal key only: the HTTP offset counts visible ranked rows, not raw candidates.
+			...(hasMore && lastCandidateId && typeof windowBoundaryRow.created_at === 'string'
+				? { next_window_key: { createdAt: windowBoundaryRow.created_at, id: lastCandidateId } } : {}),
 			next_offset: normalizedOffset + windowRowCount,
 			use_offset_pagination: normalizedBeforeId == null && !decodedCursor,
 		};

@@ -131,6 +131,10 @@ function levenshteinDistance(a, b) {
 	return score;
 }
 
+function editLimit(length, threshold) {
+	return Math.floor((1 - threshold) * length + 1e-9);
+}
+
 // threshold 以上の類似度は正確な値を返し、未満の場合は
 // threshold 未満であることだけが分かる値を返す。
 // 閾値との比較と、閾値以上同士の順位付けは従来と一致する。
@@ -157,7 +161,7 @@ function boundedStringSimilarity(str1, str2, threshold) {
 	const best = Math.max(substringSim, diceSim);
 	const goal = Math.max(best, threshold);
 	if (goal >= 1) return best;
-	const limit = Math.floor((1 - goal) * maxLen + 1e-9);
+	const limit = editLimit(maxLen, goal);
 	// 共通バイグラムが少なすぎる文字列同士は距離が必ず limit を超える。
 	if (len1 >= 2 && len2 >= 2 && intersection < (maxLen - 1) - 2 * limit - 1) {
 		return best;
@@ -192,6 +196,8 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 
 	// 窓ごとの類似度計算では、クエリ側にもう一度先頭の # 除去が掛かる。
 	const qSim = normalizeForSimilarity(q);
+	// 2文字の語に対する窓は最長3文字。完全一致以外は各指標とも最大2/3。
+	if (qLen === 2 && qSim === q && editLimit(qLen + 1, threshold) === 0) return false;
 	if (!qSim) {
 		for (const windowLen of [qLen, qLen - 1, qLen + 1]) {
 			if (windowLen <= 0 || windowLen > target.length) continue;
@@ -267,7 +273,7 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 				const diceSim = (2 * intersection) / ((lenS - 1) + (qSim.length - 1));
 				if (diceSim >= threshold) return true;
 			}
-			const limit = Math.floor((1 - threshold) * maxLen + 1e-9);
+			const limit = editLimit(maxLen, threshold);
 			if (Math.abs(lenS - qSim.length) > limit) continue;
 			if (lenS >= 2 && qSim.length >= 2
 				&& intersection < (maxLen - 1) - 2 * limit - 1) continue;

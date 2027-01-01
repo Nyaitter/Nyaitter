@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { scoreRecommendedPosts } = require('./recommendation');
-const { readAuthorExposure, opportunityAuthors, opportunityBonus, MAX_BONUS } = require('./authorOpportunity');
+const { readAuthorExposure, readCandidateReactionIds, opportunityAuthors, opportunityBonus, MAX_BONUS } = require('./authorOpportunity');
 const { buildPolicy } = require('./reputationPolicy');
 
 const now = Date.now();
@@ -74,4 +74,34 @@ test('one background database load across viewers, unknown/failure never treated
 	await owner._authorExposureRefresh;
 	assert.equal(readAuthorExposure(owner,[999],fail).size,0);
 	assert.ok(owner._authorExposureCache.size<=5000);
+});
+
+test('overlapping viewers wait in bounded FIFO instead of repeatedly losing their exposure misses', async()=>{
+	const owner={};let release;
+	const received=[];
+	const load = ids=> {received.push(ids);return new Promise(r=>{release=r})};
+	const a=Array.from({length:256},(_,i)=>i+1);
+	const b=[1001,1002];
+	readAuthorExposure(owner,a,load);
+	readAuthorExposure(owner,b,load);
+	assert.equal(owner._authorExposurePending.size,2);
+	await Promise.resolve();
+	release([]);await owner._authorExposureRefresh;
+	const c=[2001,2002];
+	readAuthorExposure(owner,c,load);
+	await Promise.resolve();
+	assert.deepEqual(received[1], [...b,...c]);
+	assert.equal(readAuthorExposure(owner,b,load).size,0);
+	release([{user_id:1001,views:7}]);await owner._authorExposureRefresh;
+	assert.deepEqual([...readAuthorExposure(owner,b,load)],[[1001,7],[1002,0]]);
+});
+
+test('exact candidate reaction membership accepts SQLite bits and rejects incomplete evidence', async()=>{
+	const known={getViewerPostReactions:async()=>[
+		{post_id:1,liked_by_me:0,starred_by_me:1,reposted_by_me:0},
+		{post_id:2,liked_by_me:false,starred_by_me:false,reposted_by_me:false},
+	]};
+	assert.deepEqual(await readCandidateReactionIds(known,5,[1,2]),new Set([1]));
+	assert.equal(await readCandidateReactionIds(known,5,[1,2,3]),null);
+	assert.equal(await readCandidateReactionIds({getViewerPostReactions:async()=>{throw Error('offline')}},5,[1]),null);
 });

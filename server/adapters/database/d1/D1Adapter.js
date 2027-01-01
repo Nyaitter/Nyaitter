@@ -1,4 +1,4 @@
-const { readAuthorExposure, opportunityAuthors } = require('../../../utils/authorOpportunity');
+const { readAuthorExposure, readCandidateReactionIds, opportunityAuthors } = require('../../../utils/authorOpportunity');
 const { readValueEvidence } = require('../../../utils/recommendationValue');
 const { normalizeGroupMemberPageOptions } = require('../../../utils/groupMemberPage');
 const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
@@ -2969,7 +2969,10 @@ class D1Adapter extends DatabaseAdapter {
 				authorTrustScores = new Map();
 			}
 		})();
-		const [, , valueEvidence] = await Promise.all([ageTask, trustTask, readValueEvidence(this, candidates)]);
+		const [, , valueEvidence, scopedReactions] = await Promise.all([ageTask, trustTask, readValueEvidence(this, candidates),
+			readCandidateReactionIds(this, viewerId, candidates.map(post => Number(post.id)), candidates)]);
+		if (scopedReactions) reactedPostIds = scopedReactions;
+		else opportunityAuthorIds = new Set(); // failed lookup cannot certify an unseen/reacted-free opportunity
 		let opportunityViewedPostIds = null;
 		if (opportunityAuthorIds.size) {
 			try {

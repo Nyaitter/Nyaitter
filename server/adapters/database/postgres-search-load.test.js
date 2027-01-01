@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const PostgresAdapter = require('./postgres/PostgresAdapter');
+const { searchProfileReactionPosts } = require('../../services/OrderedPostSearch');
+const { buildTagRelations } = require('../../utils/relatedWords');
 let PGlite;
 for (const candidate of ['@electric-sql/pglite', process.env.NYAITTER_TEST_PGLITE_MODULE].filter(Boolean)) {
   try { ({ PGlite } = require(candidate)); break; } catch (_) { /* try next */ }
@@ -36,6 +38,73 @@ test('PostgreSQL の検索窓は一致した投稿本体だけを返し、疎な
   assert.equal(archive.mock.callCount(), 1);
 });
 
+test('反応一覧は読み飛ばす窓でも閲覧条件を保ち、返却する本文と引用元を省かない', async () => {
+  const posts = Array.from({ length: 220 }, (_, i) => ({ id: i + 1, user_id: 2, search_at: null, content: `本文${i + 1}` }));
+  posts[0].user_id = 1;
+  posts[1].post_options = { visibilityTargets: [1] };
+  posts[2].post_options = { visibility: 'private' };
+  posts[3].post_options = { visibilityTargets: [3] };
+  posts[4].group_id = 'joined';
+  posts[4].lock = true;
+  posts[5].group_id = 'left';
+  posts[6].user_id = 3;
+  posts[7].lock = true;
+  posts[8].scheduled_at = '2099-01-01';
+  posts[206].lock = true;
+  posts[206].reply_to = 1;
+  posts[206].post_options = { visibilityTargets: [1] };
+  const read = async full => {
+    const db = new PostgresAdapter({});
+    const projections = [], archived = [];
+    db.getPostAuthorsByIds = async ids => ids.map(id => ({ id, settings: {}, block: [], shadow: id === 2 }));
+    db.getViewerRelationshipSnapshot = async () => ({ mutedIds: [2] });
+    db.getUserGroupIds = async () => ['joined'];
+    db.getPostsByIds = async ids => ids.map(id => posts[id - 1]);
+    db._applyPostBodyArchive = async rows => archived.push(...rows.map(row => row.id));
+    db.pool = { async query(sql, values) {
+      const projection = sql.split(' FROM ')[0];
+      projections.push(projection);
+      const start = sql.includes('r.post_id >') ? values[1] : 0;
+      const rows = posts.slice(start, start + values.at(-1)).map(post => Object.fromEntries(
+        Object.entries(post).filter(([key]) => key === 'search_at' || projection.includes(`p.${key}`))));
+      return { rows };
+    } };
+    if (full) db.orderedSearchWindow = options => PostgresAdapter.prototype.orderedSearchWindow.call(db, options);
+    const result = await searchProfileReactionPosts(db, { ownerId: 9, section: 'stars', viewerId: 1,
+      knownViewer: { id: 1, settings: {}, block: [3] }, query: '', limit: 3, offset: 200 });
+    return { result, projections, archived };
+  };
+  const { result, projections, archived } = await read(false);
+  const baseline = await read(true);
+  assert.deepEqual(result.ids, [207, 208, 209]);
+  assert.deepEqual(result.posts, baseline.result.posts);
+  assert.ok(result.has_more && result.next_cursor);
+  assert.equal(result.visibilityContext.visibilityTargets.get(1).content, '本文1');
+  assert.doesNotMatch(projections[0], /p\.content|impression|p\.attachments/);
+  assert.match(projections[0], /p\.age_rating/);
+  assert.deepEqual(archived, baseline.archived.slice(200));
+});
+
+test('短い日本語の検索は直接一致と関連語を区別し、単字では共起表を読まない', async () => {
+  const db = new PostgresAdapter({});
+  db.pool = { query: async () => ({ rows: ['猫又', '又猫', '猫と又', '妖怪'].map((content, i) => ({ id: i + 1, content })) }) };
+  let reads = 0;
+  db._getTagRelations = async () => {
+    reads++;
+    return buildTagRelations([['猫又', '妖怪'], ['妖怪', '猫又']]);
+  };
+  const matches = async (query, phase) => (await db.orderedSearchWindow({ query, phase, limit: 10 }))
+    .points.filter(p => p.match).map(p => p.id);
+  assert.deepEqual(await matches('猫', 'all'), [1, 2, 3]);
+  assert.deepEqual(await matches('猫', 'related'), []);
+  assert.equal(reads, 0);
+  assert.deepEqual(await matches('猫又', 'direct'), [1]);
+  assert.deepEqual(await matches('猫又', 'related'), [4]);
+  assert.deepEqual(await matches('猫又', 'all'), [1, 4]);
+  db.pool.query = async () => { throw Object.assign(new Error('timeout'), { code: '57014' }); };
+  await assert.rejects(matches('猫', 'all'), { statusCode: 503, code: '57014' });
+});
+
 test('public search ACL sets preserve every original visibility boundary', { skip: !PGlite }, async t => {
   const db = new PGlite();
   t.after(() => db.close());
@@ -66,10 +135,10 @@ test('public search ACL sets preserve every original visibility boundary', { ski
   `);
   const adapter = new PostgresAdapter({});
   const flags = {block:true,locked:true,scheduled:true,shadow:true,muted:true};
-  const read = async (viewer, publicSearch) => {
+  const read = async (viewer, publicSearch, candidateLookup = false, alias = "p") => {
     const values=[];
-    const acl=adapter._viewerPostExclusionSql('p',values,viewer,{...flags,...(publicSearch?{publicSearch}: {})});
-    return (await db.query(`SELECT p.id FROM posts p WHERE p.group_id IS NULL${acl ? ' AND '+acl : ''} ORDER BY p.id`,values)).rows.map(row=>Number(row.id));
+    const acl=adapter._viewerPostExclusionSql(alias,values,viewer,{...flags,...(publicSearch?{publicSearch, publicSearchCandidateLookup:candidateLookup}: {})});
+    return (await db.query(`SELECT id FROM posts ${alias} WHERE group_id IS NULL${acl ? ' AND '+acl : ''} ORDER BY id`,values)).rows.map(row=>Number(row.id));
   };
   const readPhased = async (viewer) => {
     const values = [];
@@ -87,6 +156,10 @@ test('public search ACL sets preserve every original visibility boundary', { ski
       : 'SELECT id FROM posts WHERE group_id IS NULL ORDER BY id';
     return (await db.query(statement, values)).rows.map(row=>Number(row.id));
   };
+  for (const viewer of [1,2,3,9,16,null]) {
+    assert.deepEqual(await read(viewer,true,true),await read(viewer,true));
+    assert.deepEqual(await read(viewer,true,true,""),await read(viewer,true));
+  }
   assert.deepEqual(await read(1,true),[1,5,10,11,13,16,17]);
   for (const viewer of [1,2,5,6,9,10,12,13,14,16,null]) {
     const expected = await read(viewer,false);
@@ -143,6 +216,36 @@ test('queued candidate with a saturated pool is released without executing after
   assert.equal(releases,2);
 });
 
+
+test('候補確認中に別のプランが終わったら、取消後に本検索を始めない', async () => {
+  const db = new PostgresAdapter({});
+  const ordered = Promise.withResolvers(), probe = Promise.withResolvers();
+  const statements = [], released = [];
+  let pid = 0;
+  db.pool = { async connect() {
+    const processID = ++pid;
+    return { processID, release: discard => released.push([processID, !!discard]), async query(sql) {
+      statements.push(sql);
+      if (sql === 'ordered') await ordered.promise;
+      if (sql === 'EXPLAIN candidate') {
+        ordered.resolve();
+        await probe.promise;
+      }
+      if (sql.includes('pg_cancel_backend')) probe.resolve();
+      if (sql === 'ROLLBACK') throw new Error('rollback failed');
+      return { rows: [] };
+    } };
+  } };
+  const result = await db._raceSearchPlans([
+    { mode: 'ordered', sql: 'ordered', early: true },
+    { mode: 'candidate', sql: 'candidate', early: true, settings: 'BEGIN', requireBitmap: true },
+  ]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.mode, 'ordered');
+  assert.ok(statements.includes('ROLLBACK'));
+  assert.ok(!statements.includes('candidate'));
+  assert.deepEqual(released.sort(), [[1, false], [2, true], [3, false]]);
+});
 
 test('bitmap probes only recognize a bitmap scan of search posts, not ACL subplans', async () => {
   const adapter=new PostgresAdapter({});

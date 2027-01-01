@@ -4,6 +4,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const PostgresAdapter = require('./postgres/PostgresAdapter');
+const { decodePostCursor } = require('../../utils/postCursor');
+const { readRecommendationHead } = require('../../utils/recommendationHead');
 
 function recordingAdapter(rows = []) {
   const adapter = Object.create(PostgresAdapter.prototype);
@@ -16,6 +18,98 @@ function recordingAdapter(rows = []) {
   };
   return { adapter, calls };
 }
+
+function windowFixture(load) {
+  const { adapter } = recordingAdapter();
+  adapter._likeTotalsReady = async () => true;
+  adapter.getRecommendationValueEvidence = async () => new Map();
+  adapter.getUserById = async () => ({ block: [] });
+  adapter.getMuteIds = async () => [];
+  adapter.getPostFeedbackForUser = async () => ({});
+  const windows = [];
+  adapter.pool.query = async (sql, params) => {
+    if (!sql.includes('LEFT JOIN users u ON u.id = p.user_id') && !sql.startsWith('WITH page AS MATERIALIZED')) return { rows: [] };
+    windows.push(params);
+    return { rows: await load(params) };
+  };
+  return { windows, page: options => adapter.getRecommendedPostIds(options) };
+}
+
+test('ゲストの先頭窓は要求ごとに番兵と再開位置を決め、足りない窓だけ引き直す', async () => {
+  const created_at = new Date();
+  const rows = Array.from({length: 400}, (_, i) => ({
+    id: 400 - i, user_id: 500 - i, created_at, like_count: i === 300 ? 100 : 0,
+  }));
+  const { windows, page } = windowFixture(([limit]) => rows.slice(0, limit));
+  const small = await page({limit: 5});
+  assert.equal(small.next_offset, 240);
+  assert.equal(small.has_more, true);
+  assert.equal(decodePostCursor(small.next_cursor).id, 161);
+  assert.ok(!small.ids.includes(100));
+  const large = await page({limit: 60});
+  assert.equal(large.next_offset, 400);
+  assert.equal(large.has_more, false);
+  assert.equal(large.next_cursor, null);
+  assert.equal(large.ids[0], 100);
+  assert.deepEqual(await page({limit: 5}), small);
+  assert.equal((await page({limit: 100})).next_offset, 400);
+  assert.deepEqual(windows, [[241, 0], [481, 0]]);
+});
+
+test('ゲストの同時取得では採点と閲覧記録を共有せず、別の範囲や閲覧者は独立して読む', async () => {
+  const created_at = new Date();
+  const rows = [9, 8].map(id => ({id, user_id: id, created_at}));
+  const { windows, page } = windowFixture(() => rows);
+  const [first, second] = await Promise.all([
+    page({limit: 100}),
+    page({limit: 1, recommendationHead: readRecommendationHead({seen: [{id: 9, age_seconds: 0}]})}),
+  ]);
+  assert.deepEqual(first.ids, [9, 8]);
+  assert.deepEqual(second.ids, [8]);
+  assert.deepEqual(windows, [[801, 0]]);
+  await page({recommendationHead: readRecommendationHead({present_ids: [9]})});
+  await page({offset: 500000});
+  await page({beforeId: 8});
+  await page({cursorCreatedAt: created_at, cursorId: 9});
+  await page({viewerId: 1});
+  assert.deepEqual(windows.slice(1), [[241, 0, [9]], [241, 500000], [8, 241], [created_at, 9, 241], [1, 241, 0]]);
+});
+
+test('先頭窓の失敗後は再取得でき、遅れた小さい窓は新しい結果を上書きしない', async () => {
+  const pending = Promise.withResolvers();
+  const { windows, page } = windowFixture(([limit]) => {
+    if (windows.length === 1) throw new Error('fixture');
+    if (limit === 241) return pending.promise;
+    return [{id: 12, user_id: 3, created_at: new Date()}];
+  });
+  await assert.rejects(page({limit: 5}), /fixture/);
+  const first = page({limit: 5});
+  await page({limit: 100});
+  pending.resolve([{id: 11, user_id: 3, created_at: new Date()}]);
+  assert.deepEqual((await first).ids, [11]);
+  assert.deepEqual((await page({limit: 5})).ids, [12]);
+  assert.equal(windows.length, 3);
+});
+
+test('拡張フォローは有効な2万件までは配列、それを超えると全フォローから判定する', async () => {
+  for (const count of [20000, 20001]) {
+    const { adapter, calls } = recordingAdapter();
+    adapter._getAllFollowIdRows = async () => [0, ...Array.from({length: count}, (_, i) => i + 10)]
+      .map(following_id => ({following_id: String(following_id)}));
+    adapter.getUserById = async () => ({block: []});
+    adapter.getMuteIds = async () => [];
+    adapter.getPostFeedbackForUser = async () => ({});
+    const profile = await adapter.getUserRecommendationProfile(1, {extendedCandidateIds: [3]});
+    assert.equal(profile.follows.at(-1), count + 9);
+    const query = calls.find(call => call.sql.includes('f2.following_id'));
+    assert.deepEqual(query.params[1], [3]);
+    if (count === 20000) assert.deepEqual(query.params[0], profile.follows.slice(1));
+    else {
+      assert.equal(query.params[0], 1);
+      assert.match(query.sql, /JOIN follows f1/);
+    }
+  }
+});
 
 test('_getAllFollowIdRows は安全上限付きの1クエリで取得する', async () => {
   const rows = [{ following_id: 1 }, { following_id: 2 }];
@@ -154,6 +248,7 @@ test('low-exposure boost uses actual Neutral profile and persisted views even on
   t.mock.method(db,'getReputationProfiles',async()=>({12:{v2:true,trust:{rank:'Credible',score:220}}}));
   let seen = new Set();
   t.mock.method(db,'getViewedPostIds',async()=>seen);
+  t.mock.method(db,'getViewerPostReactions',async ids=>ids.map(post_id=>({post_id, liked_by_me:false, starred_by_me:false, reposted_by_me:false})));
   let release;
   const hold=new Promise(r=>{release=r;});
   db.pool={async query(sql){

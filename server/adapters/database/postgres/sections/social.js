@@ -54,12 +54,11 @@ const methods = {
 			}
 			return { following: true };
 		});
-		const followCache = this._followCache?.get(u1);
-		if (followCache?.follows instanceof Set) {
-			if (result.following) followCache.follows.add(u2);
-			else followCache.follows.delete(u2);
-			this._followCache.set(u1, followCache);
-		}
+		// The cache is an ordered supplemental window, not a complete follow set.
+		// A mutation can change that window or any of the cached relationship rows.
+		this._followCache?.delete(u1);
+		this._channelRowsCache?.delete(u1);
+		this._extendedFollowCache?.delete(u1);
 		this._invalidateProfileStatsCache(u1);
 		this._invalidateProfileStatsCache(u2);
 		return result;
@@ -96,6 +95,10 @@ const methods = {
 				);
 				this._followCache?.delete(u1);
 				this._followCache?.delete(u2);
+				this._channelRowsCache?.delete(u1);
+				this._channelRowsCache?.delete(u2);
+				this._extendedFollowCache?.delete(u1);
+				this._extendedFollowCache?.delete(u2);
 			}
 
 			this._updateCachedUser(u1, { block: normalized });

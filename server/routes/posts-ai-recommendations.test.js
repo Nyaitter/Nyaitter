@@ -240,3 +240,31 @@ test('公開済み純リポストは元投稿一件として返し、引用は�
   assert.deepEqual((await head([original.id])).map(p=>p.id),[quote.id],
     'メトリクス障害でも表示済みの元投稿を再配信せず、独立した引用は取得できる');
 });
+
+test('HTTP visible offset survives hidden rows and empty windows; the private resume key stays exact and private', async t => {
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({name:'window-author'});
+  const ids = [];
+  for (let n=0;n<9;n++) ids.push((await db.createPost({userId:author.id,content:'window '+n,lock:n===1})).id);
+  const key=n=>({createdAt:`2030-01-01 00:00:00.00000${n}+00`,id:n});
+  const calls=[];
+  db.getRecommendedPostIds = async opts => {
+    calls.push(opts);
+    const page = opts.cursorId || 0;
+    const windows = [[ids[2],ids[1],ids[0]],[],[ids[6],ids[5],ids[4],ids[3]],[ids[8],ids[7]]];
+    if (page>0) assert.equal(opts.cursorCreatedAt,key(page).createdAt);
+    return {ids:windows[page],has_more:page<3,next_offset:999,next_window_key:page<3?key(page+1):null,
+      use_offset_pagination:page===0};
+  };
+  const app=express();app.locals.dbAdapter=db;app.use('/posts',postsRouter);
+  const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+  t.after(()=>server.close());
+  const url=`http://127.0.0.1:${server.address().port}/posts/page?mode=recommended&limit=2&offset=2`;
+  const r=await fetch(url); assert.equal(r.status,200);
+  const page=await r.json();
+  assert.deepEqual(page.posts.map(p=>p.id),[ids[6],ids[5]]);
+  assert.equal(page.has_more,true);assert.equal(page.next_cursor,null);
+  assert.ok(!JSON.stringify(page).includes('next_window_key'));
+  assert.deepEqual(calls.map(c=>c.cursorId),[null,1,2]);
+  assert.deepEqual(calls.map(c=>c.offset),[0,0,0]);
+});

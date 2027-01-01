@@ -123,9 +123,20 @@ async function getDiscoverablePostPage({
 				? reportedNextOffset
 				: candidateOffset + (candidateIds.length > 0 ? candidateIds.length : candidateLimit);
 
+		// PostgreSQL can resume from the exact end of the raw recommendation window.
+		// This is not the last displayed post or its public pagination cursor. Preserve
+		// the visible offset and all visibility/dedup checks; skip only repeated DB scans.
+		// beforeId may not follow timestamp order, so never drop that constraint.
+		const windowKey = groupRecommendations && normalizedBeforeId == null && candidatePage?.next_window_key;
+		const exactWindow = windowKey && Number.isSafeInteger(windowKey.id) && windowKey.id > 0
+			&& typeof windowKey.createdAt === 'string' ? windowKey : null;
 		if (candidateIds.length === 0) {
 			if (allowChunkGrowth) growNextChunk = true;
 			if (!candidatePage?.has_more) break;
+			if (exactWindow) {
+				candidateCursor = exactWindow;
+				continue;
+			}
 			if (keyset) {
 				const adapterCursor = typeof candidatePage?.next_cursor === 'string'
 					? decodePostCursor(candidatePage.next_cursor)
@@ -227,7 +238,9 @@ async function getDiscoverablePostPage({
 			growNextChunk = true;
 		}
 
-		if (keyset) {
+		if (exactWindow) {
+			candidateCursor = exactWindow;
+		} else if (keyset) {
 			const adapterCursor = typeof candidatePage?.next_cursor === 'string'
 				? decodePostCursor(candidatePage.next_cursor)
 				: null;

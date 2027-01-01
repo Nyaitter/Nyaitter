@@ -146,9 +146,13 @@ function normalizePostRow(row) {
 	};
 }
 
-function publishedRepostSql(postId, viewerId) {
-	return `EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = ${postId}
-		AND own_repost.user_id = ${viewerId} AND own_repost.scheduled_at IS NULL)`;
+function publishedRepostScope(viewerId) {
+	return `own_repost.user_id = ${viewerId} AND own_repost.scheduled_at IS NULL`;
 }
 
-module.exports = { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow, publishedRepostSql };
+function publishedRepostSql(postId, viewerId) {
+	return `EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = ${postId}
+		AND ${publishedRepostScope(viewerId)})`;
+}
+
+module.exports = { normalizePostTags, postRowColumns, postImpressionProjection, normalizePostRow, publishedRepostSql, publishedRepostScope };

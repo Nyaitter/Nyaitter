@@ -6,6 +6,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const InMemoryAdapter = require('./InMemoryAdapter');
+const { searchProfileReactionPosts } = require('../../services/OrderedPostSearch');
 
 async function setup() {
   const db = new InMemoryAdapter();
@@ -86,5 +87,37 @@ test('反応のページ取得は必要な候補だけを可視性判定する',
     assert.deepEqual(window.points.map((point) => point.id), expected.slice(0, 3));
     assert.ok(window.more);
     assert.equal(reactions.get.mock.callCount(), ids.length);
+  }
+});
+
+test('深い反応一覧は可視件数で進み、窓をまたいでも並べ直さない', async t => {
+  const db = new InMemoryAdapter();
+  const ids = Array.from({ length: 5200 }, (_, i) => i + 1);
+  for (const id of ids) {
+    db.posts.set(id, { id, userId: 2, content: id > 5100 ? '猫又' : '又猫',
+      visibility: id % 50 === 0 ? 'private' : 'public' });
+  }
+  const sort = t.mock.method(db, '_orderedReactions');
+  for (const [section, index] of [['likes', db.likedPostIdsByUser], ['stars', db.starredPostIdsByUser]]) {
+    index.set(1, new Set(ids.toReversed()));
+    for (const id of ids) db[section].set(`1:${id}`, id <= 5107 ? '2026-01-01' : null);
+    const expected = ids.filter(id => id % 50 !== 0);
+    const read = options => searchProfileReactionPosts(db, {
+      viewerId: null, ownerId: 1, section, limit: 5, query: '', offset: 0, ...options,
+    });
+    sort.mock.resetCalls();
+    const page = await read({ offset: 5000 });
+    assert.deepEqual(page.ids, expected.slice(5000, 5005));
+    assert.ok(page.has_more && page.next_cursor);
+    assert.equal(sort.mock.callCount(), 2); // 件数確認と本取得
+    assert.deepEqual((await read({ cursor: page.next_cursor })).ids, expected.slice(5005, 5010));
+    assert.deepEqual((await read({ offset: 5094 })).ids, expected.slice(5094));
+    const sparse = await read({ query: '猫又' });
+    assert.deepEqual(sparse.ids, []);
+    assert.ok(sparse.has_more && sparse.next_cursor);
+    const resumed = await read({ query: '猫又', cursor: sparse.next_cursor });
+    assert.deepEqual(resumed.ids, []);
+    assert.ok(resumed.has_more && resumed.next_cursor);
+    assert.deepEqual((await read({ query: '猫又', cursor: resumed.next_cursor })).ids, [5101, 5102, 5103, 5104, 5105]);
   }
 });

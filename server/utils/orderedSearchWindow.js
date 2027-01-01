@@ -44,13 +44,21 @@ function orderedSearchSql(options, dialect, profileVisibility = null, { legacyPr
 	const relationTime = profileTable ? 'r.created_at' : 'p.created_at';
 	const rowId = profileTable ? 'r.post_id' : 'p.id';
 	const t = pg ? relationTime : `julianday(${relationTime})`;
+	let datedBoundaries = null;
 	if (after) {
 		if (profileTable && !legacyProfileOrder) {
 			// 日時不明の反応は末尾、同時刻と日時不明同士は投稿IDの昇順。
 			if (after.at == null) clauses.push(`(${t} IS NULL AND ${rowId} > ${bind(after.id)})`);
 			else {
 				const bindTime = () => pg ? bind(after.at) : `julianday(${bind(after.at)})`;
-				clauses.push(`(${t} < ${bindTime()} OR (${t} = ${bindTime()} AND ${rowId} > ${bind(after.id)}) OR ${t} IS NULL)`);
+				if (pg && !options.query && !filters) {
+					// 異なる索引範囲の OR は深いカーソルほど先頭からの走査になる。
+					const cutoff = bindTime();
+					const id = bind(after.id);
+					datedBoundaries = [`${t} = ${cutoff} AND ${rowId} > ${id}`, `${t} < ${cutoff}`, `${t} IS NULL`];
+				} else {
+					clauses.push(`(${t} < ${bindTime()} OR (${t} = ${bindTime()} AND ${rowId} > ${bind(after.id)}) OR ${t} IS NULL)`);
+				}
 			}
 		} else if (profileTable && after.at == null) {
 			clauses.push(`(${t} IS NULL AND ${rowId} < ${bind(after.id)})`);
@@ -93,8 +101,17 @@ function orderedSearchSql(options, dialect, profileVisibility = null, { legacyPr
 		+ (filters?.tokens.some(token => token.type === 'to')
 			? ', (SELECT parent.user_id FROM posts parent WHERE parent.id = p.reply_to) AS reply_author_id' : '');
 	const limit = Math.min(MAX_WINDOW, Math.max(1, Math.trunc(options.limit) || 1));
-	return { sql: `SELECT ${select} FROM ${source} WHERE ${clauses.join(' AND ')}
-		ORDER BY ${order} LIMIT ${bind(limit + 1)}`, values };
+	const bound = bind(limit + 1);
+	const where = clauses.join(' AND ');
+	if (datedBoundaries) {
+		// 同時刻・過去の日時・日時不明は重複しない。各範囲から番兵分だけ取得する。
+		const branches = datedBoundaries.map(boundary => `(SELECT ${select}, ${t} AS profile_order_at FROM ${source}
+			WHERE ${where} AND (${boundary}) ORDER BY ${order} LIMIT ${bound})`);
+		return { sql: `SELECT * FROM (${branches.join(' UNION ALL ')}) AS reaction_window
+			ORDER BY profile_order_at DESC NULLS LAST, id ASC LIMIT ${bound}`, values };
+	}
+	return { sql: `SELECT ${select} FROM ${source} WHERE ${where}
+		ORDER BY ${order} LIMIT ${bound}`, values };
 }
 
 function profileReactionOrderSql(time, id, undatedOnly = false) {

@@ -7,6 +7,11 @@ import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import userGroupSearchQuery from '../../../server/utils/userGroupSearchQuery.js';
 import profileGroupPage from '../../../server/utils/profileGroupPage.js';
+const viewerReactionProjection = postId => `
+	EXISTS (SELECT 1 FROM likes WHERE post_id = ${postId} AND user_id = ?) AS liked_by_me,
+	EXISTS (SELECT 1 FROM stars WHERE post_id = ${postId} AND user_id = ?) AS starred_by_me,
+	EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = ${postId}
+		AND own_repost.user_id = ? AND own_repost.scheduled_at IS NULL) AS reposted_by_me`;
 const {profileGroupPageQuery, profileGroupPageResult} = profileGroupPage;
 import groupMemberPage from '../../../server/utils/groupMemberPage.js';
 const { normalizeGroupMemberPageOptions, buildGroupMemberQuery, fetchGroupMembershipPage } = groupMemberPage;
@@ -5313,9 +5318,7 @@ export default {
 
 				const requestedValues = ids.map(() => '(?)').join(', ');
 				const viewerColumns = currentUserId
-					? `EXISTS (SELECT 1 FROM likes viewer_likes WHERE viewer_likes.post_id = requested.id AND viewer_likes.user_id = ?) AS liked_by_me,
-						EXISTS (SELECT 1 FROM stars viewer_stars WHERE viewer_stars.post_id = requested.id AND viewer_stars.user_id = ?) AS starred_by_me,
-						EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = requested.id AND own_repost.user_id = ? AND own_repost.scheduled_at IS NULL) AS reposted_by_me`
+					? `${viewerReactionProjection('requested.id')}`
 					: '0 AS liked_by_me, 0 AS starred_by_me, 0 AS reposted_by_me';
 				const bindings = currentUserId
 					? [...ids, currentUserId, currentUserId, currentUserId]
@@ -5513,9 +5516,7 @@ export default {
 				const { results } = await db.prepare(
 					`WITH requested(post_id) AS (VALUES ${requestedValues})
 					 SELECT requested.post_id,
-						EXISTS (SELECT 1 FROM likes WHERE post_id = requested.post_id AND user_id = ?) AS liked_by_me,
-						EXISTS (SELECT 1 FROM stars WHERE post_id = requested.post_id AND user_id = ?) AS starred_by_me,
-						EXISTS (SELECT 1 FROM posts own_repost WHERE own_repost.repost_to = requested.post_id AND own_repost.user_id = ? AND own_repost.scheduled_at IS NULL) AS reposted_by_me
+						${viewerReactionProjection('requested.post_id')}
 					 FROM requested`,
 				).bind(...ids, currentUserId, currentUserId, currentUserId).all();
 				return json(results || []);
@@ -5920,7 +5921,14 @@ export default {
 						WHERE ${candidateWhere}
 						ORDER BY p.created_at DESC, p.id DESC
 						LIMIT ?${useOffset ? ' OFFSET ?' : ''}`;
-					const { results } = await db.prepare(query).bind(...bindings).all();
+					// Keep reaction evidence on the same internal candidate response;
+					// a separate 800-ID lookup needs multiple D1 requests.
+					const includeViewerState = scopeViewerId > 0;
+					const scopedQuery = includeViewerState
+						? `SELECT candidate.*, ${viewerReactionProjection('candidate.id')} FROM (${query}) candidate
+						   ORDER BY candidate.created_at DESC,candidate.id DESC` : query;
+					const scopedBindings = includeViewerState ? [scopeViewerId,scopeViewerId,scopeViewerId,...bindings] : bindings;
+					const { results } = await db.prepare(scopedQuery).bind(...scopedBindings).all();
 					const rows = results || [];
 					const hasMore = rows.length > windowSize;
 					const posts = rows.slice(0, windowSize).map((row) => ({
@@ -5934,6 +5942,9 @@ export default {
 						repost_count: Number(row.repost_count) || 0,
 						reply_count: Number(row.reply_count) || 0,
 						recommendation_penalty: Number(row.recommendation_penalty) || 0,
+						...(includeViewerState ? {
+							liked_by_me: Boolean(row.liked_by_me), starred_by_me: Boolean(row.starred_by_me), reposted_by_me: Boolean(row.reposted_by_me)
+						} : {}),
 					}));
 					const last = posts.length > 0 ? posts[posts.length - 1] : null;
 					return json({

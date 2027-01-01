@@ -524,6 +524,20 @@ test('候補確認型プランでは遅れて終わる通常プランを打ち�
   assert.equal(state.cancels.length, 1);
 });
 
+test('疎な部分文字列検索は閲覧者の全投稿を走査せず、候補の返信先の主キーで可視性を確認する', async () => {
+  const db = new PostgresAdapter({});
+  db._getTagRelations = async () => null;
+  let parts;
+  db._runSimpleSearchQuery = async (sql, values, ordered, orderedValues, candidate) => {
+    parts = { sql, ordered, candidate };
+    return [];
+  };
+  await db.searchPostIds('needleexact', 30, 0, null, 1);
+  assert.match(parts.candidate.sql, /EXISTS \(SELECT 1 FROM posts parent_post WHERE parent_post\.id = posts\.reply_to AND parent_post\.user_id/);
+  assert.doesNotMatch(parts.candidate.sql, /reply_to IN \(SELECT id FROM posts/);
+  assert.match(parts.sql, /reply_to IN \(SELECT id FROM posts/);
+  assert.match(parts.ordered, /reply_to IN \(SELECT id FROM posts/);
+});
 test('候補確認型プランでは部分文字列プランが先に終われば採用し次回も使う', async () => {
   const { adapter, state } = adapterWithSimplePlan({
     failMode: 'ok',
@@ -1022,7 +1036,7 @@ test('詳細検索は再実行も制限時間を超えたら順序走査で引�
   assert.equal(state.orderedSelects, 2);
 });
 
-function exactJpAdapter({ estimatedRows = 12, exactRows = [], failExact = false, failOrdered = false } = {}) {
+function exactJpAdapter({ measured, knownPair, knownPairFailure, countFailure, estimatedRows = 12, exactRows = [], failExact = false, failOrdered = false } = {}) {
   const adapter = new PostgresAdapter({});
   adapter._getTagRelations = async () => null;
   const statements = [];
@@ -1033,6 +1047,12 @@ function exactJpAdapter({ estimatedRows = 12, exactRows = [], failExact = false,
       if (sql.startsWith('EXPLAIN')) return { rows: [{ 'QUERY PLAN':
         'Bitmap Heap Scan on post_search_jp_chars  (cost=1..10 rows=2 width=8)\n'
         + `  ->  Bitmap Index Scan on idx_post_search_jp_chars  (cost=0.00..1.00 rows=${estimatedRows} width=0)` }] };
+      if (sql.includes('AS measured')) {
+        if (countFailure) throw Object.assign(new Error('optional probe failed'), { code: countFailure });
+        if (knownPair && sql.includes('pg_catalog.pg_stats')) return { rows: [{ measured: null, known: true }] };
+        if (knownPairFailure && sql.startsWith('SELECT count(*)')) throw Object.assign(new Error('known pair probe failed'), { code: knownPairFailure });
+        return { rows: measured === undefined ? [] : [{ measured }] };
+      }
       if (sql.startsWith('WITH jp_matches')) {
         if (failExact) throw timeout();
         return { rows: exactRows };
@@ -1068,6 +1088,56 @@ test('単字の多数候補は順序走査だけを行い、候補集合を読�
   assert.deepEqual((await adapter.searchPostIds('猫', 30, 0, null, 1)).ids, [7]);
   assert.equal(statements.filter(entry => entry.sql.startsWith('SELECT') && entry.sql.includes('position(lower(')).length, 1);
   assert.ok(!statements.some(entry => entry.sql.startsWith('WITH jp_matches')));
+});
+
+test('大きなコーパスの既定密度: 統計にない単字だけ実数を上限付きで確認し、空集合でも検索自体は省かない', async () => {
+  for (const measured of [0, 511, 512, 513, null, undefined]) {
+    const { adapter, statements } = exactJpAdapter({ estimatedRows: 8100, measured });
+    const useExact = Number.isInteger(measured) && measured <= 512;
+    const found = await adapter.searchPostIds('鰮', 30, 0, null, 1);
+    assert.deepEqual(found.ids, useExact ? [] : [7]);
+    const probes = statements.filter(x => x.sql.includes('AS measured'));
+    assert.equal(probes.length, 1);
+    assert.match(probes[0].sql, /CASE WHEN [^]+most_common_elems[^]+THEN NULL ELSE/);
+    assert.match(probes[0].sql, /LIMIT 513/);
+    assert.equal(statements.filter(x => x.sql.startsWith('WITH jp_matches')).length, useExact ? 1 : 0);
+    adapter._simpleSearchCache.clear();
+    await adapter.searchPostIds('鰮', 30, 0, null, 1);
+    assert.equal(statements.filter(x => x.sql.includes('AS measured')).length, 1);
+  }
+});
+test('密な推定の2字も順序や隣接を変えずに文字共起の実数だけでプランを選ぶ', async () => {
+  const { adapter, statements } = exactJpAdapter({ estimatedRows: 8100, measured: 0 });
+  assert.deepEqual((await adapter.searchPostIds('技鰯', 30, 0, null, 1)).ids, []);
+  const probe = statements.find(x => x.sql.includes('AS measured'));
+  const tokens = [...'技鰯'].map(c => c.codePointAt(0)-12288).sort((a,b)=>a-b);
+  assert.deepEqual(probe.values, [tokens, tokens]);
+  const exact = statements.find(x => x.sql.startsWith('WITH jp_matches'));
+  assert.deepEqual(exact.values.slice(0,2),[tokens, '技鰯']);
+  assert.match(exact.sql,/position\(lower\(\$2\) in view_content_lower\)/);
+});
+test('統計が両字を既知としても共起の偏りを短時間・上限付きで確認する', async () => {
+  for (const measured of [0, 513]) {
+    const { adapter, statements } = exactJpAdapter({ estimatedRows:20000, measured, knownPair:true });
+    const out = await adapter.searchPostIds('技暮', 30, 0, null, 1);
+    assert.deepEqual(out.ids, measured === 0 ? [] : [7]);
+    const count = statements.find(x => x.sql.startsWith('SELECT count(*)::int AS measured'));
+    assert.ok(count);
+    assert.match(count.sql,/LIMIT 513/);
+    assert.ok(statements.some(x => x.sql.includes("statement_timeout = '40ms'")));
+    if (measured === 0) assert.ok(statements.some(x => x.sql.startsWith('WITH jp_matches')));
+  }
+  const { adapter, statements } = exactJpAdapter({ estimatedRows: 20000, knownPair: true, knownPairFailure: '57014' });
+  assert.deepEqual((await adapter.searchPostIds('技暮', 30, 0, null, 1)).ids, [7]);
+  assert.ok(!statements.some(x => x.sql.startsWith('WITH jp_matches')));
+});
+test('任意の索引密度確認ができない場合は元の順序検索を実行する', async () => {
+  for (const countFailure of ['42501', '57014']) {
+    const { adapter, statements } = exactJpAdapter({ estimatedRows: 8100, countFailure });
+    assert.deepEqual((await adapter.searchPostIds('鰮', 30, 0, null, 1)).ids,[7]);
+    assert.ok(statements.some(x => x.sql.includes('AS measured')));
+    assert.ok(!statements.some(x => x.sql.startsWith('WITH jp_matches')));
+  }
 });
 
 test('単字の確定プランが時間切れなら全件再走査なしで既存の混雑エラーを返す', async () => {
