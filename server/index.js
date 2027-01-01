@@ -84,7 +84,7 @@ const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
 const { stopKeywordTokenizer } = require('./services/PostKeywordService');
-const { getPublicUrl, getFrontendUrl, getFrontendRedirectBase, getOembedBaseUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getFrontendRedirectBase, redirectToClient, getOembedBaseUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
 const {
@@ -748,11 +748,6 @@ app.get(apiPath('/ready'), healthLimiter, async (req, res) => {
 });
 
 // ── REST Routes ────────────────────────────────────────────────────────────────
-function redirectToClient(res, target, base) {
-    res.set('Cache-Control', 'private, no-store');
-    return res.redirect(302, `${base}/#${target}`);
-}
-
 function isExplicitSharePath(req) {
     return /^\/share\//i.test(req.path);
 }
@@ -1135,14 +1130,14 @@ if (hasStaticPage) {
                 try {
                     if (kind === 'post') {
                         const post = await db.getPostById(id);
-                        if (post) return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
+                        if (post) return redirectToClient(res, `post/${post.id}`, getFrontendUrl(req));
                         if (postPageHtmlTemplate) return res.type('html').send(postPageHtmlTemplate);
                     } else {
                         const normalizedId = id.toLowerCase();
                         const entity = kind === 'group'
                             ? await db.getGroupById(normalizedId)
                             : await db.getSpaceById(normalizedId);
-                        if (entity) return res.redirect(302, `${getFrontendUrl(req)}/#${kind}/${encodeURIComponent(normalizedId)}`);
+                        if (entity) return redirectToClient(res, `${kind}/${encodeURIComponent(normalizedId)}`, getFrontendUrl(req));
                     }
                     return shareNotFound(res);
                 } catch (err) {

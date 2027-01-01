@@ -16,7 +16,7 @@ const {
 } = require('../utils/serialize');
 const { viewerKeyForRequest } = require('../utils/clientIp');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserReference, resolveUserIdValue } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, redirectToClient, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserReference, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
 	createPostVisibilityContext,
@@ -822,7 +822,7 @@ router.get({
 					return res.send(html);
 				}
 			} else if (req.accepts(['html', 'json']) === 'html') {
-				return res.redirect(302, `${getFrontendUrl(req)}/#profile/${user.id}`);
+				return redirectToClient(res, `profile/${user.id}`, getFrontendUrl(req));
 			}
 		}
 

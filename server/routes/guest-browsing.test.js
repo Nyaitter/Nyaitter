@@ -174,6 +174,7 @@ async function verifyShareLinks(link, userId) {
   const missingBrowser = await read('/posts/999', browser);
   assert.equal(missingBrowser.status, 302);
   assert.equal(missingBrowser.headers.get('location'), 'https://client.example.test/#post/999');
+  assert.equal(missingBrowser.headers.get('cross-origin-opener-policy'), null);
 
   for (const { paths, missing, meta, hash } of routes) {
     for (const path of paths) {
@@ -181,6 +182,7 @@ async function verifyShareLinks(link, userId) {
         const response = await read(path, agent);
         assert.equal(response.status, 200, `${agent} ${path}`);
         assert.equal(response.headers.get('location'), null);
+        assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
         assert.equal(response.headers.get('cache-control'), 'private, no-store');
         assert.match(response.headers.get('content-type'), /^text\/html/);
         assert.match(await response.text(), meta);
@@ -188,6 +190,9 @@ async function verifyShareLinks(link, userId) {
       const response = await read(path, browser);
       assert.equal(response.status, 302, path);
       assert.equal(response.headers.get('location'), 'https://client.example.test/#' + hash);
+      assert.equal(response.headers.get('cross-origin-opener-policy'), null, path);
+      assert.equal(response.headers.get('x-frame-options'), 'SAMEORIGIN');
+      assert.ok(response.headers.get('content-security-policy'));
       assert.equal(response.headers.get('cache-control'), 'private, no-store');
       await response.text();
     }
@@ -196,6 +201,7 @@ async function verifyShareLinks(link, userId) {
         const response = await read(path, agent);
         assert.equal(response.status, 404, `${agent} ${path}`);
         assert.equal(response.headers.get('location'), null);
+        assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
         assert.equal(await response.text(), 'Not Found');
       }
     }
@@ -203,6 +209,11 @@ async function verifyShareLinks(link, userId) {
     assert.equal(head.status, 200);
     assert.match(head.headers.get('content-type'), /^text\/html/);
     assert.equal(await head.text(), '');
+    const browserHead = await read(paths[0], browser, 'HEAD');
+    assert.equal(browserHead.status, 302);
+    assert.equal(browserHead.headers.get('location'), 'https://client.example.test/#' + hash);
+    assert.equal(browserHead.headers.get('cross-origin-opener-policy'), null);
+    assert.equal(await browserHead.text(), '');
   }
 
   for (const agent of [crawlerAgents[0], browser]) {
@@ -338,12 +349,14 @@ async function run(t, enabled, apiPrefix) {
       assert.equal((await listResponse.json()).name, listName);
       const apiResponse = await req(p + '/posts/123', { headers: { 'user-agent': 'Discordbot/2.0' } });
       assert.equal(apiResponse.status, 200);
+      assert.equal(apiResponse.headers.get('cross-origin-opener-policy'), 'same-origin');
       assert.equal((await apiResponse.json()).post.content, seed);
       const shareApiResponse = await fetch(link + p + '/api/posts/123', {
         headers: { 'user-agent': 'Discordbot/2.0' },
         redirect: 'manual',
       });
       assert.equal(shareApiResponse.status, 200);
+      assert.equal(shareApiResponse.headers.get('cross-origin-opener-policy'), 'same-origin');
       assert.equal((await shareApiResponse.json()).post.content, seed);
       // 閲覧制限中もポスト詳細・プロフィールの公開読み取りはゲストに開く。
       const detailPaths = [

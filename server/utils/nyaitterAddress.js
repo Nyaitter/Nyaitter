@@ -122,6 +122,16 @@ function getFrontendRedirectBase() {
   return normalizePublicUrl(config.frontendUrl) || getConfiguredPublicUrl() || '';
 }
 
+// A share redirect is not an active document. COOP on the intermediate 302
+// prevents WebKit from following links opened in sandbox-inheriting popups.
+// Keep COOP on every actual document and API response; only this redirect
+// to the configured client omits it. Other security headers stay intact.
+function redirectToClient(res, target, base) {
+  res.set('Cache-Control', 'private, no-store');
+  res.removeHeader('Cross-Origin-Opener-Policy');
+  return res.redirect(302, `${base}/#${target}`);
+}
+
 function getShareUrl(req = null) {
   const configuredShareUrl =
     config.shareUrl ||
@@ -234,6 +244,7 @@ module.exports = {
   attachmentFileUrl,
   getFrontendUrl,
   getFrontendRedirectBase,
+  redirectToClient,
   getShareUrl,
   getPostShareUrl,
   getShareListenPort,

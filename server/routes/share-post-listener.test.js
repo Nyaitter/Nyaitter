@@ -7,7 +7,9 @@ const config = require('../config');
 const { createRestartGate } = require('../restart-gate');
 const { getShareListenPort, isShareRequest } = require('../utils/nyaitterAddress');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
+const { securityHeaders } = require('../middleware/auth');
 const posts = require('./posts');
+const users = require('./users');
 const oembed = require('./oembed');
 
 async function listen(app, t) {
@@ -36,7 +38,9 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
   const privatePost = await db.createPost({ userId: locked.id, content: 'hidden fixture' });
   const app = express();
   app.locals.dbAdapter = db;
+  app.use(securityHeaders);
   app.use(['/posts', '/api/posts'], posts);
+  app.use(['/users', '/api/users'], users);
   app.use('/api/oembed', oembed);
   const share = await listen(app, t);
   const api = await listen(app, t);
@@ -63,6 +67,7 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
   const bot = 'Discordbot/2.0';
   const preview = await read(ingress, postPath, bot, '*/*');
   assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.match(preview.headers.get('content-type'), /^text\/html/);
   const html = await preview.text();
   assert.match(html, /property="og:description" content="public fixture"/);
@@ -88,10 +93,24 @@ test('共有リンクはゲート転送後でも公開投稿を埋め込み、AP
   const browser = await read(ingress, postPath, 'Mozilla/5.0', 'text/html');
   assert.equal(browser.status, 302);
   assert.equal(browser.headers.get('location'), 'https://client.example/#post/' + post.id);
+  assert.equal(browser.headers.get('cross-origin-opener-policy'), null);
+  assert.equal(browser.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.ok(browser.headers.get('content-security-policy'));
+  assert.equal(browser.headers.get('cache-control'), 'private, no-store');
+
+  const profile = await read(ingress, '/users/' + author.id, 'Mozilla/5.0', 'text/html');
+  assert.equal(profile.status, 302);
+  assert.equal(profile.headers.get('location'), 'https://client.example/#profile/' + author.id);
+  assert.equal(profile.headers.get('cross-origin-opener-policy'), null);
+  assert.equal(profile.headers.get('cache-control'), 'private, no-store');
+  const profileApi = await read(api, '/users/' + author.id, bot, 'application/json');
+  assert.equal(profileApi.status, 200);
+  assert.equal(profileApi.headers.get('cross-origin-opener-policy'), 'same-origin');
 
   for (const [port, path, accept] of [[api, postPath, '*/*'], [ingress, postPath, 'application/json'], [ingress, '/api' + postPath, '*/*']]) {
     const res = await read(port, path, bot, accept);
     assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
     assert.match(res.headers.get('content-type'), /^application\/json/);
     assert.equal((await res.json()).post.id, post.id);
   }

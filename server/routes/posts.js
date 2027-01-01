@@ -27,7 +27,7 @@ const {
 	validateAttachmentReferences,
 } = require('../utils/attachments');
 const { resolveAttachmentOwnerIds } = require('../utils/attachmentOwnership');
-const { getPublicUrl, getFrontendUrl, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, redirectToClient, getOembedBaseUrl, isShareRequest } = require('../utils/nyaitterAddress');
 const { findBlockedTargetIds } = require('../utils/blockRelationship');
 const {
 	canViewPost,
@@ -2129,7 +2129,7 @@ router.get({
 			if (!(await canViewPost(db, post, currentUserId, null, null, knownViewer))) {
 				return res.status(404).json({ error: 'Post not found' });
 			}
-			return res.redirect(302, `${getFrontendUrl(req)}/#post/${post.id}`);
+			return redirectToClient(res, `post/${post.id}`, getFrontendUrl(req));
 		}
 
 		const serializedPost = await serializePost(
