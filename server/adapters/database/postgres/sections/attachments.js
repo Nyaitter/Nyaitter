@@ -11,6 +11,16 @@ const ATTACHMENT_POST_REFERENCE_COLUMNS =
 	'p.id, p.user_id, p.lock, p.age_rating, p.group_id, p.scheduled_at, p.reply_to, p.repost_to, p.post_options';
 
 const methods = {
+	async hasProfileImageReference(key, userIds) {
+		const { rows } = await this.pool.query(
+			`SELECT EXISTS (
+				SELECT FROM users WHERE id = ANY($2::int[]) AND (icon_data = $1 OR header_image = $1)
+			) AS referenced`,
+			[key, userIds],
+		);
+		return rows[0]?.referenced === true;
+	},
+
 	async findDesignatedImageCustody(key) {
 		const { rows } = await this.pool.query(
 			`SELECT 'group' AS kind, id::text, owner_id, visibility, NULL::int[] AS member, NULL::jsonb AS unread

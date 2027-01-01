@@ -76,10 +76,16 @@ async function authorizeAttachmentAccess(db, fileId, principal) {
     if (profile && (profile.icon_data === fileId || profile.header_image === fileId)) return publicAccess;
     if (Number.isSafeInteger(ownerId)) {
       const poolIds = await poolOwnerIdsFor(db, ownerId, profile);
-      for (const poolId of poolIds) {
-        if (poolId === ownerId) continue;
-        const member = await db.getUserById(poolId, { fresh: true });
-        if (member && (member.icon_data === fileId || member.header_image === fileId)) return publicAccess;
+      // 所有者以外が複数いる場合だけ一括照会する。
+      if (poolIds.length > 2 && typeof db.hasProfileImageReference === 'function') {
+        const memberIds = poolIds.filter((id) => id !== ownerId);
+        if (await db.hasProfileImageReference(fileId, memberIds)) return publicAccess;
+      } else {
+        for (const poolId of poolIds) {
+          if (poolId === ownerId) continue;
+          const member = await db.getUserById(poolId, { fresh: true });
+          if (member && (member.icon_data === fileId || member.header_image === fileId)) return publicAccess;
+        }
       }
     }
     const custody = typeof db.findDesignatedImageCustody === 'function'

@@ -171,4 +171,45 @@ test('添付参照の狭い投影は認証済みHTTP利用箇所の表示契約�
     assert.doesNotMatch(projection,/\bpost_impression_metrics\b|p\.content\b|p\.view_content\b|p\.tags\b|p\.attachments\b/);
   }
 
+  await t.test('プール内プロフィール画像の公開判定は最新の参照を一括で確認する', async () => {
+    const parent = await db.createUser({ name: 'parent' });
+    const first = await db.createUser({
+      auth_provider: 'imposter', settings: { imposter: { parent_id: parent.id, members: [] } },
+    });
+    const last = await db.createUser({
+      auth_provider: 'imposter', settings: { imposter: { parent_id: parent.id, members: [] } },
+    });
+    const key = `attachments/${parent.id}/profile.png`;
+    await storage.uploadToId({ key, file: Buffer.from('profile') });
+    await pool.query('INSERT INTO users (id, header_image) VALUES ($1, NULL), ($2, $3), ($4, $3)',
+      [first.id, last.id, key, blocked.id]);
+
+    const lookups = [];
+    const getUserById = db.getUserById.bind(db);
+    db.getUserById = (id, options) => {
+      if (options?.fresh) lookups.push(id);
+      return getUserById(id, options);
+    };
+    db.hasProfileImageReference = async (fileId, ids) => {
+      lookups.push([fileId, ids]);
+      return candidate.hasProfileImageReference(fileId, ids);
+    };
+    async function readProfile(etag) {
+      lookups.length = 0;
+      const res = await fetch(origin + '/uploads/file?file_id=' + encodeURIComponent(key),
+        { headers: etag ? { 'if-none-match': etag } : {} });
+      assert.deepEqual(lookups, [parent.id, [key, [first.id, last.id]]]);
+      return res;
+    }
+
+    const header = await readProfile();
+    assert.equal(header.status, 200);
+    assert.equal(await header.text(), 'profile');
+    const etag = header.headers.get('etag');
+    assert.ok(etag);
+    await pool.query('UPDATE users SET header_image = NULL, icon_data = $2 WHERE id = $1', [last.id, key]);
+    assert.equal((await readProfile(etag)).status, 304);
+    await pool.query('UPDATE users SET icon_data = NULL WHERE id = $1', [last.id]);
+    assert.equal((await readProfile(etag)).status, 403);
+  });
 });
