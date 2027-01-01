@@ -65,9 +65,18 @@ test('each MCP operation matches the registered REST method, path and authentica
     assert.ok(reason, 'Review new route before exposing: ' + key);
     counts[reason] = (counts[reason] || 0) + 1;
   }
-  assert.equal(registered.size, 309);
+  // The cloud draft API uses an interactive authenticated session; it is
+  // intentionally not added to the MCP app-token operation catalog.
+  const draftRoutes = endpoints.filter(ep => ep.fullPath === '/post-drafts' || ep.fullPath.startsWith('/post-drafts/'));
+  assert.deepEqual(draftRoutes.map(ep => [ep.method + ' ' + ep.fullPath, ep.auth]).sort(), [
+    ['GET /post-drafts', 'session'],
+    ['GET /post-drafts/attachment', 'session'],
+    ['PUT /post-drafts', 'session'],
+  ]);
+  for (const ep of draftRoutes) assert.equal(allowed.has(ep.method + ' ' + ep.fullPath), false);
+  assert.equal(registered.size, 312);
   assert.equal(allowed.size, 169);
-  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 16, moderation: 24, media: 7, externalFetch: 1, registry: 2, collections: 19 });
+  assert.deepEqual(counts, { credentials: 58, e2eeKeys: 13, interactive: 19, moderation: 24, media: 7, externalFetch: 1, registry: 2, collections: 19 });
 });
 
 test('unique operations define all placeholders, no unknown types or duplicate fields', () => {
