@@ -210,12 +210,18 @@ function validateHandleId(value) {
 	return null;
 }
 
-async function resolveUserIdValue(db, value) {
+async function resolveUserReference(db, value, { fresh = false } = {}) {
   const raw = String(value ?? '').trim().replace(/^@/, '');
-  if (/^-?\d+$/.test(raw)) return parseUserId(raw) ?? NaN;
-  if (!raw || typeof db?.getUserByHandleId !== 'function') return NaN;
-  const user = await db.getUserByHandleId(raw).catch(() => null);
-  return user ? Number(user.id) : NaN;
+  if (/^-?\d+$/.test(raw)) return { userId: parseUserId(raw) ?? NaN, user: null };
+  const user = raw && typeof db?.getUserByHandleId === 'function'
+    ? await db.getUserByHandleId(raw, { fresh }).catch(() => null)
+    : null;
+  return { userId: user ? Number(user.id) : NaN, user };
+}
+
+async function resolveUserIdValue(db, value) {
+  const { userId } = await resolveUserReference(db, value);
+  return userId;
 }
 
 module.exports = {
@@ -238,5 +244,6 @@ module.exports = {
   toLocalRedirectPath,
   normalizeHandleId,
   validateHandleId,
+  resolveUserReference,
   resolveUserIdValue,
 };

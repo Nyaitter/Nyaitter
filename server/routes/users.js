@@ -16,7 +16,7 @@ const {
 } = require('../utils/serialize');
 const { viewerKeyForRequest } = require('../utils/clientIp');
 const timelineCacheManager = require('../utils/TimelineCacheManager');
-const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserIdValue } = require('../utils/nyaitterAddress');
+const { getPublicUrl, getFrontendUrl, getShareUrl, isShareRequest, getUserNyaitterId, normalizeHandleId, validateHandleId, resolveUserReference, resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { isCrawler, generateUserHtml } = require('../services/OgpService');
 const {
 	createPostVisibilityContext,
@@ -1603,9 +1603,9 @@ for (const [section, method, label] of [
 					return res.status(400).json({ error: 'Invalid profile search page' });
 				}
 			}
-			const userId = await resolveUserIdValue(db, req.params.userId);
+			const { userId, user } = await resolveUserReference(db, req.params.userId, { fresh: true });
 			if (!isUserId(userId)) return res.status(400).json({ error: 'Invalid user id' });
-			const target = await db.getUserById(userId);
+			const target = user || await db.getUserById(userId);
 			if (!target) return res.status(404).json({ error: 'User not found' });
 			const viewerId = req.user?.id ?? null;
 			const viewer = req.user?.visibilityUser || req.user;

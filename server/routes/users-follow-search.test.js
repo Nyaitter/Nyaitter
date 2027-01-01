@@ -91,6 +91,56 @@ test('guest gate, private/locked lists, blocks in both directions; never fetch c
 	assert.equal((await read('following',{q:'猫'})).status,403); assert.equal(spy.mock.callCount(),1);
 });
 
+test('D1 relationship lists use one fresh target lookup by handle', async t => {
+	const user = { id: 42, handle_id: 'owner', settings: { show_follow: true, show_follower: true } };
+	const requests = [];
+	const db = new D1({
+		workerUrl: 'https://d1.example.test',
+		readCacheSeconds: 0,
+		fetch: async (url) => {
+			const { pathname } = new URL(url);
+			requests.push(pathname);
+			if (pathname === '/users/handle/owner' || pathname === '/users/42') return Response.json(user);
+			if (pathname === '/users/43' || pathname === '/users/handle/missing') return Response.json(null);
+			assert.match(pathname, /^\/users\/42\/(followers|following|friends)$/);
+			return Response.json({ users: [], has_more: false, next_cursor: null });
+		},
+	});
+	const app = express();
+	app.locals.dbAdapter = db;
+	app.use('/users', router);
+	const server = await new Promise((resolve) => {
+		const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+	});
+	t.after(() => server.close());
+	async function read(id, section) {
+		const response = await fetch(`http://127.0.0.1:${server.address().port}/users/${id}/${section}`);
+		return { status: response.status, body: await response.json() };
+	}
+
+	for (const section of ['followers', 'following', 'friends']) {
+		requests.length = 0;
+		const byHandle = await read('@owner', section);
+		assert.equal(byHandle.status, 200);
+		assert.deepEqual(requests, ['/users/handle/owner', `/users/42/${section}`]);
+		requests.length = 0;
+		assert.deepEqual(await read('42', section), byHandle);
+		assert.deepEqual(requests, ['/users/42', `/users/42/${section}`]);
+	}
+	assert.equal((await read('missing', 'followers')).status, 400);
+	assert.equal((await read('43', 'followers')).status, 404);
+
+	db.readCacheSeconds = 60;
+	assert.equal((await db.getUserByHandleId('owner')).settings.lock, undefined);
+	user.settings.lock = true;
+	requests.length = 0;
+	assert.deepEqual(await read('@owner', 'followers'), {
+		status: 403,
+		body: { error: 'このプロフィール項目は非公開です', visibility: 'private', section: 'followers' },
+	});
+	assert.deepEqual(requests, ['/users/handle/owner']);
+});
+
 test('a limited app cannot search its owner’s private relationship list', async t => {
 	const { db, owner, read, a, b } = await fixture(t);
 	await db.updateUserProfile(owner.id,{settings:{show_follow:false,show_follower:false}});
