@@ -50,6 +50,7 @@ const {
 const {
 	processCreatePostAction,
 	withRepostActionResult,
+	withPostCreateResult,
 	syncParentPostMetrics,
 	processDeletePostAction,
 	processEditPostAction,
@@ -1014,10 +1015,11 @@ router.post({
 			postAsUserId: post_as_user_id,
 			clientNonce: clientNonce ?? client_nonce,
 		});
-		const actionId = queue.enqueue('create',
-			normalizedRepostTo ? withRepostActionResult(context, run, normalizedRepostTo) : run,
-			req.trustPolicy);
-		return res.status(202).json({ success: true, queued: true, action_id: actionId });
+		const createAction = normalizedRepostTo ? withRepostActionResult(context, run, normalizedRepostTo) : run;
+		const resultAction = withPostCreateResult(context, createAction, scheduled_at);
+		const actionId = queue.enqueue('create', resultAction || createAction, req.trustPolicy);
+		return res.status(202).json({ success: true, queued: true, action_id: actionId,
+			...(resultAction ? { result_event: true } : {}) });
 	} catch (error) {
 		return res.status(error.statusCode || 503).json({ error: error.message });
 	}

@@ -15,6 +15,7 @@ const { formatFollowPage, matchesFollowCard, decodeFollowSearchCursor } = requir
 const config = require('../../config');
 const crypto = require('crypto');
 const MemoryAttachmentCleanup = require('./MemoryAttachmentCleanup');
+const { draftAttachmentKeys } = require('../../utils/postDrafts');
 const {
 	formatNyaitterId,
 	getUserNyaitterId,
@@ -324,6 +325,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.rewardBadgeNotificationEpoch = new Date();
 		this.rewardTenureNotifications = new Map();
 		this.attachmentCleanup = new MemoryAttachmentCleanup(this);
+		this.postDrafts = new Map();
 		this.attachmentSources = new Map(); // storageKey -> { userId, kind, sourceId, sourceName, ... }
 		this.users = new Map(); // id -> user
 		this.retiredUserIds = new Set();
@@ -459,6 +461,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const rows = {
 			...this.collections.exportRows(),
 			users: [...this.users.values()],
+			post_drafts: [...this.postDrafts.values()].map(({ viewerId, postingUserId, record }) => ({
+				viewer_id: viewerId, posting_user_id: postingUserId, revision: record.revision, state: record.state,
+			})),
 			retired_user_ids: [...this.retiredUserIds].map((id) => ({ id })),
 			user_auth_providers: [...this.userAuthProviders.values()],
 			spaces: [...this.spaces.values()],
@@ -616,6 +621,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const preservedAttachmentSources = this.attachmentSources;
 		if (!included.has('post_feedback')) preserved.post_feedback = this.postFeedbackByUser;
 		if (!included.has('retired_user_ids')) preserved.retired_user_ids = this.retiredUserIds;
+		if (!included.has('post_drafts')) preserved.post_drafts = this.postDrafts;
 		if (!included.has('post_age_estimates')) preserved.post_age_estimates = this.postAgeEstimates;
 		const empty = new InMemoryAdapter();
 		Object.assign(this, empty);
@@ -648,6 +654,17 @@ class InMemoryAdapter extends DatabaseAdapter {
 			if (user.auth_provider && user.external_id != null) {
 				this.externalAuthToId.set(`${String(user.auth_provider).toLowerCase()}:${String(user.external_id)}`, user.id);
 			}
+		}
+		if (preserved.post_drafts) {
+			for (const [key, draft] of preserved.post_drafts) {
+				if (this.users.has(draft.viewerId) && this.users.has(draft.postingUserId)) this.postDrafts.set(key, draft);
+			}
+		} else for (const row of data.tables.post_drafts || []) {
+			if (!this.users.has(row.viewer_id) || !this.users.has(row.posting_user_id)) continue;
+			this.postDrafts.set(row.viewer_id + ':' + row.posting_user_id, {
+				viewerId: row.viewer_id, postingUserId: row.posting_user_id,
+				record: { revision: row.revision, state: row.state },
+			});
 		}
 		for (const row of data.tables.retired_user_ids) {
 			if (Number.isSafeInteger(row.id) && row.id > 0) this.retiredUserIds.add(row.id);
@@ -8207,6 +8224,11 @@ class InMemoryAdapter extends DatabaseAdapter {
 		const user = this.users.get(normalizedUserId);
 		if (!user || user.account_operation !== 'deleting') return false;
 		this.collections.deleteUser(normalizedUserId);
+		const draftFiles = [];
+		for (const [key, draft] of this.postDrafts) {
+			if (draft.postingUserId === normalizedUserId) draftFiles.push(...draftAttachmentKeys(draft.record.state));
+			if (draft.viewerId === normalizedUserId || draft.postingUserId === normalizedUserId) this.postDrafts.delete(key);
+		}
 
 		const detachedDmMessages = [];
 		const ownedPostIds = new Set([...this.posts.values()]
@@ -8316,6 +8338,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 		this.users.delete(normalizedUserId);
 		this.retiredUserIds.add(normalizedUserId);
 		await this.attachmentCleanup.release(detachedDmMessages);
+		await this.attachmentCleanup.release([{ userId: normalizedUserId, attachments: [...new Set(draftFiles)].map(key => ({ key })) }]);
 		return true;
 	}
 
@@ -9240,4 +9263,5 @@ class InMemoryAdapter extends DatabaseAdapter {
 require('./reputation').installMemory(InMemoryAdapter);
 require('./trustV2').installMemory(InMemoryAdapter);
 require('./noteRatingRequests').installMemory(InMemoryAdapter);
+require('./MemoryPostDrafts').installMemory(InMemoryAdapter);
 module.exports = InMemoryAdapter;

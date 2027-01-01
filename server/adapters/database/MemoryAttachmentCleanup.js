@@ -2,6 +2,7 @@
 
 const { isOwnedAttachmentKey, normalizeStorageKey } = require('../storage/safeStoragePath');
 const { startFixedSweep } = require('../../services/periodicSweep');
+const { draftAttachmentKeys } = require('../../utils/postDrafts');
 
 function keyOf(value) {
   if (typeof value !== 'string') return null;
@@ -54,7 +55,7 @@ class MemoryAttachmentCleanup {
     storage.setAttachmentWriteGuard?.(async (raw, write) => {
       const key = normalizeStorageKey(raw);
       const previous = this.states.get(key);
-      if (['writing', 'removing', 'retry'].includes(previous)) throw this.unavailable();
+      if (['writing', 'removing', 'retry'].includes(previous) || this.db.hasPostDraftAttachmentKeysSync([key])) throw this.unavailable();
       this.states.set(key, 'writing');
       try {
         const result = await write();
@@ -93,6 +94,7 @@ class MemoryAttachmentCleanup {
 
   referenced(key) {
     const db = this.db;
+    for (const { record } of db.postDrafts.values()) if (draftAttachmentKeys(record.state).includes(key)) return true;
     for (const table of [db.posts, db.users, db.groups, db.spaces, db.groupDms, db.hubEmojiSets || []]) {
       for (const record of table.values()) if (references(record).includes(key)) return true;
     }

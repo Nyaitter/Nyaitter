@@ -402,6 +402,48 @@ function mapModerationReport(row) {
 }
 
 class D1Adapter extends DatabaseAdapter {
+	async getPostDrafts(viewerId, postingUserId) {
+		return this._request('/post-drafts/get', { method: 'POST', body: { viewerId, postingUserId }, retry: false });
+	}
+
+	async compareAndSetPostDrafts(viewerId, postingUserId, baseRevision, state) {
+		const { postAttachmentsPerPost, pollMaxOptions } = require('../../../config').limits;
+		const result = await this._write('/post-drafts/cas', {
+			viewerId, postingUserId, baseRevision, state,
+			limits: { postAttachmentsPerPost, pollMaxOptions },
+		});
+		if (result?.attachment_unavailable) throw Object.assign(new Error('Attachment unavailable'), { statusCode: 409 });
+		return result;
+	}
+
+	async hasPostDraftAttachmentKeys(keys) {
+		return this._request('/post-drafts/has-attachments', { method: 'POST', body: { keys }, retry: false });
+	}
+
+	async claimPostDraftAttachmentDeletion(keys) {
+		return this._write('/post-drafts/claim-attachments', { keys, kind: 'removing' });
+	}
+
+	async finishPostDraftAttachmentDeletion(claim, succeeded) {
+		if (claim.token) await this._write('/post-drafts/finish-attachments', {
+			token: claim.token, kind: claim.kind, succeeded,
+		});
+	}
+
+	async withPostDraftAttachmentWrite(key, write) {
+		const claim = await this._write('/post-drafts/claim-attachments', { keys: [key], kind: 'writing' });
+		if (!claim) throw Object.assign(new Error('使用中のファイルは上書きできません'), { statusCode: 409 });
+		let result;
+		try {
+			result = await write();
+		} catch (error) {
+			await this.finishPostDraftAttachmentDeletion(claim, false);
+			throw error;
+		}
+		await this.finishPostDraftAttachmentDeletion(claim, true);
+		return result;
+	}
+
 	async findOperatorRewardBadges(query) {
 		return this._request('/extension/badges/operator-lookup', { method: 'POST', body: { query } });
 	}

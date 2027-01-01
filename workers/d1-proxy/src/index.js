@@ -27,6 +27,8 @@ import reactionActivity from '../../../server/adapters/database/positiveReaction
 import reportReputation from '../../../server/adapters/database/reportReputation.js';
 import trustV2Storage from '../../../server/adapters/database/trustV2.js';
 import noteRatingRequests from '../../../server/adapters/database/noteRatingRequests.js';
+import postDrafts from '../../../server/adapters/database/postDraftsD1.js';
+import draftUtils from '../../../server/utils/postDrafts.js';
 import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
@@ -1770,6 +1772,14 @@ export default {
 						return json({ deleted: res.meta.changes > 0 });
 					}
 				}
+				if (method === 'POST' && pathname.startsWith('/post-drafts/')) {
+					try {
+						const result = await postDrafts.handleD1(db, pathname.slice('/post-drafts/'.length), await request.json());
+						return json(result.data, result.status);
+					} catch (_) {
+						return json({ error: 'draft_sync_unavailable' }, 503);
+					}
+				}
 				if (method === 'POST' && pathname === '/signup-invites') {
 					const body = await request.json();
 					const codeHash = body?.codeHash;
@@ -3013,6 +3023,12 @@ export default {
 							for (const attachment of parseJsonSafe(row.attachments, [])) {
 								const key = attachment?.id || attachment?.key;
 								if (typeof key === 'string' && key.startsWith(`attachments/${userId}/`)) keys.add(key);
+							}
+						}
+						const { results: drafts } = await db.prepare('SELECT state FROM post_drafts WHERE posting_user_id = ?').bind(userId).all();
+						for (const row of drafts || []) {
+							for (const key of draftUtils.draftAttachmentKeys(parseJsonSafe(row.state, {}))) {
+								if (draftUtils.validAttachmentKey(key, userId)) keys.add(key);
 							}
 						}
 						return json([...keys]);

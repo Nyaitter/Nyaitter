@@ -219,7 +219,7 @@ router.post({
 			}
 			if (isDirectUploadKeyOwnedBy(normalizedReplaceId, [uploadUser.id])) {
 				// 自分のフォルダのファイルは、他のリソースへ渡っていなければ同じキーのまま差し替える。
-				if (await db?.hasDesignatedImageCustody?.([normalizedReplaceId])) {
+				if (await db?.hasPostDraftAttachmentKeys?.([normalizedReplaceId]) || await db?.hasDesignatedImageCustody?.([normalizedReplaceId])) {
 					return res.status(409).json({ error: '使用中のファイルは上書きできません' });
 				}
 				return res.json(secureUploadResult(req, { id: normalizedReplaceId, key: normalizedReplaceId, replaced: true }));
@@ -270,7 +270,7 @@ router.put({
 			return res.status(403).json({ error: 'You can only upload to your own attachments' });
 		}
 		const db = req.app.locals.dbAdapter;
-		if (await db?.hasDesignatedImageCustody?.([uploadId])) {
+		if (await db?.hasPostDraftAttachmentKeys?.([uploadId]) || await db?.hasDesignatedImageCustody?.([uploadId])) {
 			return res.status(409).json({ error: '使用中のファイルは上書きできません' });
 		}
 		if (typeof db?.findAttachmentReferences === 'function') {
@@ -283,7 +283,7 @@ router.put({
 			return res.status(400).json({ error: 'File body is required' });
 		}
 		if (req.body.length > uploadSizeLimitBytes(uploadId)) return res.status(413).json({ error: `File too large (max ${maxFileUploadSizeMB}MB)` });
-		const result = await storage.uploadToId({
+		const write = () => storage.uploadToId({
 			file: req.body,
 			id: uploadId,
 			key: uploadId,
@@ -291,6 +291,8 @@ router.put({
 			contentType: req.headers['content-type'],
 			fileName: uploadId.split('/').pop(),
 		});
+		const result = typeof db?.withPostDraftAttachmentWrite === 'function'
+			? await db.withPostDraftAttachmentWrite(uploadId, write) : await write();
 		await recordAttachmentSourceForUpload(req, uploadId, uploadUser.id);
 		invalidatePreview(uploadId);
 		return res.json(secureUploadResult(req, result));
@@ -432,7 +434,7 @@ async function releaseAttachment(file) {
 	else if (stream && typeof stream.cancel === 'function' && !stream.locked) await stream.cancel();
 }
 
-function serveAttachment({ download = false } = {}) {
+function serveAttachment({ download = false, authorize = (req, key) => authorizeAttachmentAccess(req.app.locals.dbAdapter, key, req.user) } = {}) {
 	return async (req, res) => {
 		filePolicyHeaders(res);
 		const storage = getStorageAdapter(req);
@@ -441,7 +443,7 @@ function serveAttachment({ download = false } = {}) {
 		}
 		const fileId = attachmentKey(req.legacyAttachmentFileId ?? req.query.file_id);
 		if (!fileId) return res.status(400).json({ error: 'Invalid file_id' });
-		const access = await authorizeAttachmentAccess(req.app.locals.dbAdapter, fileId, req.user);
+		const access = await authorize(req, fileId);
 		if (!access.allowed) return res.status(403).json({ error: 'File not found' });
 
 		let file;
@@ -731,7 +733,7 @@ router.delete({
 			}
 		}
 		const db = req.app.locals.dbAdapter;
-		if (await db?.hasDesignatedImageCustody?.(uniqueFileIds)) {
+		if (await db?.hasPostDraftAttachmentKeys?.(uniqueFileIds) || await db?.hasDesignatedImageCustody?.(uniqueFileIds)) {
 			return res.status(409).json({ error: '使用中のファイルは削除できません' });
 		}
 		if (typeof db?.findAttachmentReferences === 'function') {
@@ -742,11 +744,20 @@ router.delete({
 				}
 			}
 		}
-		if (typeof storage.deleteMany === 'function') {
-			await storage.deleteMany(uniqueFileIds);
-		} else {
-			await Promise.all(uniqueFileIds.map((fileId) => storage.delete(fileId)));
+		const claim = typeof db?.claimPostDraftAttachmentDeletion === 'function'
+			? await db.claimPostDraftAttachmentDeletion(uniqueFileIds) : [];
+		if (claim === null) return res.status(409).json({ error: '使用中のファイルは削除できません' });
+		try {
+			if (typeof storage.deleteMany === 'function') {
+				await storage.deleteMany(uniqueFileIds);
+			} else {
+				await Promise.all(uniqueFileIds.map((fileId) => storage.delete(fileId)));
+			}
+		} catch (error) {
+			await db?.finishPostDraftAttachmentDeletion?.(claim, false);
+			throw error;
 		}
+		await db?.finishPostDraftAttachmentDeletion?.(claim, true);
 		for (const fileId of uniqueFileIds) invalidatePreview(fileId);
 		if (typeof db?.deleteAttachmentSources === 'function') {
 			try {
@@ -769,3 +780,4 @@ module.exports.uploadSizeLimitBytes = uploadSizeLimitBytes;
 module.exports.maxFileUploadSizeBytes = maxFileUploadSizeBytes;
 
 module.exports.serveLegacyAttachment = serveLegacyAttachment;
+module.exports.serveAttachment = serveAttachment;

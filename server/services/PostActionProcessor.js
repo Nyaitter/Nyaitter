@@ -174,6 +174,61 @@ function withRepostActionResult(context, run, requestedTargetId = null) {
   };
 }
 
+// Create completion is for the exact authenticated browser session that
+// initiated the accepted queue job, not its timeline/repost subscribers.
+function withPostCreateResult(context, run, requestedSchedule = null) {
+  const principal = context.authRequest?.user;
+  const actorId = Number(principal?.id);
+  const credential = principal?.sessionTokenHash;
+  if (principal?.tokenType !== 'session' || !Number.isSafeInteger(actorId) || actorId <= 0
+      || typeof credential !== 'string' || !credential
+      || typeof context.realtime?.sendToUserSessions !== 'function') return null;
+  const sessions = new Set([credential]);
+  const deliver = (actionId, event) => {
+    try {
+      context.realtime.sendToUserSessions(actorId, sessions, {
+        type: 'post_create_result', action_id: actionId, ...event,
+      });
+    } catch (error) {
+      console.warn('[post-actions] create result delivery failed:', error?.code || error?.name);
+    }
+  };
+  const confirmed = async (post) => {
+    const id = normalizeTargetPostId(post?.id);
+    if (!id) return { success: false, unconfirmed: true };
+    const result = { success: true, scheduled: Boolean(requestedSchedule || post.scheduledAt || post.scheduled_at) };
+    if (result.scheduled) return result;
+    try {
+      // A deduplicated result may have been deleted or changed since its
+      // original commit. The same visibility rule as detail guards the link.
+      const stored = await context.db.getPostById(id);
+      if (stored?.scheduledAt || stored?.scheduled_at) result.scheduled = true;
+      else if (stored && Number(stored.id) === id && await canViewPost(context.db, stored, actorId)) {
+        result.post_id = id;
+      }
+    } catch (error) {
+      // Creation is known, but a failed visibility lookup cannot authorize a link.
+      console.warn('[post-actions] create result visibility lookup failed:', error?.code || error?.name);
+    }
+    return result;
+  };
+  return async (actionId) => {
+    try {
+      const post = await run(actionId);
+      deliver(actionId, await confirmed(post));
+      return post;
+    } catch (error) {
+      // Later notification/cache work can fail after the actual post was saved.
+      // Do not claim it was not created, or invite duplicate submission.
+      const result = context.createdPost
+        ? await confirmed(context.createdPost)
+        : { success: false, ...(context.createStorageAttempted ? { unconfirmed: true } : {}) };
+      deliver(actionId, result);
+      throw error;
+    }
+  };
+}
+
 async function syncParentPostMetrics(context, post) {
   const replyTo = normalizeTargetPostId(post?.replyTo ?? post?.reply_to);
   const repostTo = normalizeTargetPostId(post?.repostTo ?? post?.repost_to);
@@ -580,6 +635,7 @@ async function processCreatePostAction(context, payload) {
     dbAdapter: context.db,
     storageAdapter: context.storage,
   });
+  context.createStorageAttempted = true;
   const post = await postService.createPost({
     postOptions,
     userId,
@@ -610,6 +666,7 @@ async function processCreatePostAction(context, payload) {
     replyTo,
     repostTo,
   });
+  context.createdPost = post;
 
   if (keywordsDeferred) enqueueKeywordBackfill(context, post.id);
 
@@ -1144,6 +1201,7 @@ module.exports = {
   publishNewPostReply,
   syncParentPostMetrics,
   withRepostActionResult,
+  withPostCreateResult,
   notifyPostAction,
   processCreatePostAction,
   processDeletePostAction,

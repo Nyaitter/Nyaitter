@@ -885,6 +885,7 @@ if (config.server.guestBrowsingDisabled && (config.sharePort || config.shareUrl)
 const restRoutes = [
     ['', require('./routes/status')],
     ['posts', require('./routes/posts')],
+    ['post-drafts', require('./routes/postDrafts')],
     ['analytics', require('./routes/analytics')],
     ['polls', require('./routes/polls')],
     ['', require('./routes/notes')],

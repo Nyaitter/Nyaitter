@@ -58,6 +58,13 @@ class AttachmentCleanup {
       if (!rowCount) {
         throw Object.assign(new Error('ファイルを削除中です。もう一度お試しください。'), { statusCode: 409 });
       }
+      const refs = await client.query(
+        'SELECT EXISTS (SELECT FROM post_drafts WHERE ny_draft_attachment_keys(state) @> ARRAY[$1::text]) AS held',
+        [normalizeStorageKey(key)],
+      );
+      if (refs.rows[0]?.held) {
+        throw Object.assign(new Error('使用中のファイルは上書きできません'), { statusCode: 409 });
+      }
       return write();
     });
   }

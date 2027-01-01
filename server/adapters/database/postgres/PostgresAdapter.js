@@ -25,6 +25,7 @@ const sections = [
 	require('./sections/postArchive').methods,
 	require('./sections/postEvents').methods,
 	require('./sections/posts').methods,
+	require('./sections/postDrafts').methods,
 	require('./sections/rankings').methods,
 	require('./sections/reactions').methods,
 	require('./sections/recommendations').methods,

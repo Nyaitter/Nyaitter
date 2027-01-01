@@ -11,6 +11,9 @@ const { forEachWithConcurrency } = require('../../utils/boundedAsync');
 class DatabaseAdapter {
 	// 通知の (created_at, id) カーソルに対応するアダプタだけ true にする。
 	supportsNotificationCursor = false;
+	async getPostDrafts() { throw new Error('getPostDrafts not implemented'); }
+	async compareAndSetPostDrafts() { throw new Error('compareAndSetPostDrafts not implemented'); }
+	async hasPostDraftAttachmentKeys() { throw new Error('hasPostDraftAttachmentKeys not implemented'); }
 	async createModLog() { throw new Error('createModLog not implemented'); }
 	async searchModLogs() { throw new Error('searchModLogs not implemented'); }
 	async getHubEmojiSets(filters = {}) { throw new Error('getHubEmojiSets not implemented'); }
