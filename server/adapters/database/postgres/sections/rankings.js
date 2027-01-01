@@ -28,7 +28,13 @@ const methods = {
 			if (inserted.rowCount) {
 				await client.query("SET LOCAL statement_timeout TO '90s'");
 				await client.query('SET LOCAL enable_nestloop = off');
-				await client.query("SET LOCAL work_mem = '256MB'");
+				// work_mem is per sort/hash operation, not a whole-query limit.
+				// The snapshot now uses one global sort per board and spillable
+				// visibility anti joins. On a small server, prefer the measured
+				// 8MB memory budget over less temporary I/O at 16MB, and avoid
+				// multiplying this allocation across parallel workers.
+				await client.query("SET LOCAL work_mem = '8MB'");
+				await client.query('SET LOCAL max_parallel_workers_per_gather = 0');
 				await client.query(ranking.snapshotSql(true),[day,buildId]);
 				await client.query('DELETE FROM daily_ranking_days WHERE day < $1',[cutoff]);
 			}

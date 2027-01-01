@@ -361,3 +361,100 @@ test('a completed ANEUs snapshot predating rates is not labeled as an empty rate
   assert.equal(await readBoard(db,'posts','aneus_rate',{id:1}),null);
   sql.close();
 });
+
+test('PostgreSQL daily snapshots retain exact global ties, each author best and immediate parent eligibility', {skip:!process.env.DAILY_RANKING_TEST_PG_URL}, async t=>{
+  const {db,pg}=await postgresFixture(t);
+  // A differential oracle of the intended ranking, rather than asserting SQL
+  // implementation details. Include ties, no-reach authors, both references,
+  // missing metrics and parents whose own parent is absent (not recursive).
+  await pg.query(`
+    INSERT INTO users(id,name,shadow,settings,auth_provider,account_operation)
+      SELECT n,'fixture-'||n,n%29=0,CASE WHEN n%17=0 THEN '{"lock":true}'::jsonb ELSE '{}'::jsonb END,
+       CASE WHEN n%31=0 THEN 'imposter' ELSE 'scratch' END,CASE WHEN n%37=0 THEN 'hold' END
+      FROM generate_series(20,70)n;
+    INSERT INTO posts(id,user_id,content,like_count,reply_to,repost_to,group_id,lock,mask,age_rating,scheduled_at)
+      SELECT n,20+(n%51),'fixture',CASE WHEN n%23=0 THEN NULL ELSE n%7-2 END,
+        CASE WHEN n%4=0 THEN n-1 END,
+        CASE WHEN n%9=0 THEN n-2 END,CASE WHEN n%47=0 THEN 'private' END,
+        CASE WHEN n%53=0 THEN NULL ELSE n%59=0 END,n%61=0,
+        CASE WHEN n%67=0 THEN 1 ELSE 0 END,CASE WHEN n%71=0 THEN '2099-01-01' END
+      FROM generate_series(300,1900)n;
+    UPDATE posts SET user_id=20,group_id=NULL,lock=FALSE,mask=FALSE,age_rating=0,scheduled_at=NULL,
+      reply_to=CASE WHEN id=300 THEN 999999 WHEN id=301 THEN 300 WHEN id=302 THEN 302 ELSE NULL END,
+      repost_to=CASE WHEN id=303 THEN 999999 ELSE NULL END
+      WHERE id BETWEEN 300 AND 304;
+    UPDATE post_impression_metrics SET impression_view_count=CASE WHEN post_id%13=0 THEN 0 ELSE post_id%19 END,
+      impression_reaction_count=CASE WHEN post_id=304 THEN 1000000000 ELSE post_id%7 END,
+      impression_detail_count=CASE WHEN post_id=304 THEN 1000000000 ELSE post_id%5 END,
+      impression_raw_count=post_id%29 WHERE post_id>=300;
+    DELETE FROM post_impression_metrics WHERE post_id>=305 AND post_id%113=0;
+    INSERT INTO follows SELECT 1+(n%13),20+(n%51) FROM generate_series(1,400)n;
+  `);
+  const [users,posts,metricsRows,follows]=await Promise.all([
+    pg.query('SELECT * FROM users'), pg.query('SELECT * FROM posts'),
+    pg.query('SELECT * FROM post_impression_metrics'),pg.query('SELECT * FROM follows'),
+  ]).then(results=>results.map(r=>r.rows));
+  const eligible=new Set(users.filter(u=>u.id>0 && !u.shadow && (u.freeze??'')===''
+    && (u.auth_provider??'')!=='imposter' && u.account_operation==null
+    && ['false','0'].includes(String(u.settings?.lock??'false'))).map(u=>Number(u.id)));
+  const impressions=new Map(metricsRows.map(m=>[Number(m.post_id),m]));
+  const candidate=posts.filter(p=>eligible.has(Number(p.user_id)) && p.group_id==null && !p.mask
+    && p.lock===false && (p.age_rating??0)===0 && p.scheduled_at==null && impressions.has(Number(p.id)));
+  const candidateIds=new Set(candidate.map(p=>Number(p.id)));
+  const visible=candidate.filter(p=>['reply_to','repost_to'].every(k=>p[k]==null||candidateIds.has(Number(p[k]))));
+  assert.ok(!visible.some(p=>p.id===300));
+  assert.ok(visible.some(p=>p.id===301),'eligibility follows candidate parents, not recursively visible ancestors');
+  assert.ok(visible.some(p=>p.id===302),'self-reference follows the same immediate candidate rule');
+  assert.ok(!visible.some(p=>p.id===303));
+  const big=x=>BigInt(x??0);
+  const divRound=(n,d)=>d===0n?null:n>=0n?(2n*n+d)/(2n*d):-((2n*(-n)+d)/(2n*d));
+  const replyCounts=new Map(),followCounts=new Map(),totals=new Map();
+  for(const p of visible) if(p.reply_to!=null)replyCounts.set(Number(p.reply_to),(replyCounts.get(Number(p.reply_to))||0n)+1n);
+  for(const f of follows)followCounts.set(Number(f.following_id),(followCounts.get(Number(f.following_id))||0n)+1n);
+  const postScores=visible.map(p=>{
+    const m=impressions.get(Number(p.id)),reach=big(m.impression_view_count),actions=big(m.impression_reaction_count)+big(m.impression_detail_count);
+    const id=Number(p.id),user_id=Number(p.user_id),likes=big(p.like_count),impressionsCount=big(m.impression_raw_count);
+    const u=totals.get(user_id)||{posts:0n,likes:0n,impressions:0n,reach:0n,actions:0n,n:0n};
+    u.posts+=p.reply_to==null?1n:0n;u.likes+=likes;u.impressions+=impressionsCount;u.reach+=reach;u.actions+=actions;u.n+=1n;totals.set(user_id,u);
+    return {id,user_id,likes,replies:replyCounts.get(id)||0n,impressions:impressionsCount,
+      aneus:divRound((reach+actions)*100n,3n),aneus_rate:divRound(actions*5000n,reach)};
+  });
+  const userScores=[...eligible].map(id=>{
+    const u=totals.get(id)||{posts:0n,likes:0n,impressions:0n,reach:0n,actions:0n,n:0n};
+    return {id,user_id:id,followers:followCounts.get(id)||0n,posts:u.posts,likes:u.likes,impressions:u.impressions,
+      aneus:u.n?divRound((u.reach+u.actions)*100n,3n*u.n):0n,aneus_rate:divRound(u.actions*5000n,u.reach)};
+  });
+  const expected=[];
+  for(const [scope,list] of [['posts',postScores],['users',userScores]]) for(const metric of queries.metrics[scope]){
+    const rows=list.filter(p=>p[metric]!=null).sort((a,b)=>a[metric]===b[metric]?a.id-b.id:a[metric]>b[metric]?-1:1);
+    const seen=new Set();
+    for(const [i,p] of rows.entries()){
+      const rank=i+1,keep=scope==='users'||rank<=10||!seen.has(p.user_id);seen.add(p.user_id);
+      if(keep)expected.push({scope,metric,rank,score:String(p[metric]),entity_id:p.id,user_id:p.user_id,post_id:scope==='posts'?p.id:null});
+    }
+  }
+  const byBoard=(a,b)=>a.scope.localeCompare(b.scope)||a.metric.localeCompare(b.metric)||a.rank-b.rank;
+  assert.equal(await db.refreshDailyRanking('2026-05-10',asOf,'2026-05-04'),true);
+  const {rows}=await pg.query("SELECT scope,metric,rank,score,entity_id,user_id,post_id FROM daily_ranking_entries WHERE day='2026-05-10'");
+  assert.deepEqual(rows.sort(byBoard),expected.sort(byBoard));
+});
+
+test('PostgreSQL refresh uses a transaction-local small memory budget without parallel workers',async()=>{
+  const calls=[];let released=false;
+  const adapter=Object.create(Postgres.prototype);
+  const client={async query(sql,params){
+    calls.push({sql,params});
+    if(sql.includes('pg_try_advisory_xact_lock'))return {rows:[{held:true}]};
+    if(sql.startsWith('INSERT INTO daily_ranking_days'))return {rowCount:1};
+    return {rows:[]};
+  },release(){released=true;}};
+  adapter.pool={connect:async()=>client};
+  assert.equal(await adapter.refreshDailyRanking('2026-05-10',asOf,'2026-05-04'),true);
+  const statements=calls.map(c=>c.sql);
+  assert.equal(statements[0],'BEGIN');
+  assert.ok(statements.includes("SET LOCAL work_mem = '8MB'"));
+  assert.ok(statements.includes('SET LOCAL max_parallel_workers_per_gather = 0'));
+  assert.ok(statements.includes(queries.snapshotSql(true)));
+  assert.equal(statements.at(-1),'COMMIT');
+  assert.ok(released);
+});

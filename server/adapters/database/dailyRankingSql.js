@@ -29,13 +29,47 @@ function snapshotSql(pg) {
   const day = parameter(pg,1), token = parameter(pg,2);
   // Eligible metadata only: no body, attachment, or user profile in the materialized set.
   // Rank per metric, keeping only the top 10 and each user's best post.
-  const postRanked = metrics.posts.map(m =>
-    `SELECT 'posts' AS scope,'${m}' AS metric,id AS entity_id,user_id AS user_id,id AS post_id,score,pos
+  // PostgreSQL: an author’s first row in (score DESC,id ASC) is
+  // exactly the lexicographic maximum of [score,-id]. Keep all five maxima
+  // in a single grouped aggregate, rather than sorting the full population
+  // by user_id again for each metric. IDs are cast before negation.
+  // The rate board has no entry for zero reach (NULL rate).
+  const bestIds = pg ? `best_ids AS MATERIALIZED (SELECT user_id,
+      ${metrics.posts.map(m => `(-((MAX(ARRAY[${m}::bigint,-id::bigint])${m==='aneus_rate'?' FILTER (WHERE aneus_rate IS NOT NULL)':''})[2]))::int AS ${m}`).join(',\n')}
+      FROM postscores GROUP BY user_id),` : '';
+  const postRanked = metrics.posts.map(m => pg
+    ? `SELECT 'posts' AS scope,'${m}' AS metric,x.id AS entity_id,
+      COALESCE(b.user_id,(SELECT p.user_id FROM posts p WHERE p.id=x.id)) AS user_id,
+      x.id AS post_id,x.score,x.pos
+      FROM (SELECT id,${m} AS score,ROW_NUMBER() OVER (ORDER BY ${m} DESC,id) AS pos
+        FROM postscores${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}) x
+      LEFT JOIN best_ids b ON b.${m}=x.id WHERE x.pos<=10 OR b.${m} IS NOT NULL`
+    : `SELECT 'posts' AS scope,'${m}' AS metric,id AS entity_id,user_id AS user_id,id AS post_id,score,pos
       FROM (SELECT id,user_id,${m} AS score,
         ROW_NUMBER() OVER (ORDER BY ${m} DESC,id) AS pos,
         RANK() OVER (PARTITION BY user_id ORDER BY ${m} DESC,id) AS urank
         FROM postscores${m==='aneus_rate'?' WHERE aneus_rate IS NOT NULL':''}) x WHERE pos<=10 OR urank=1`
   ).join(' UNION ALL ');
+  // Sort only (score,id). The best row already carries its author; only a
+  // top-ten row that isn't its author's best needs an additional PK lookup.
+  // Global positions still count every eligible post before the output filter.
+  //
+  // Check reply/repost targets against the original candidate set, NOT
+  // recursively against visible descendants. OR-correlated hashed subplans
+  // can exceed work_mem on large/underestimated populations or fall back to
+  // repeated scans. A single stream of non-null references and two anti
+  // joins can batch/spill, and do not keep two full candidate-ID hash maps.
+  const visibility = pg
+    ? `invalid_refs AS MATERIALIZED (
+      SELECT refs.id FROM (SELECT id,unnest(ARRAY[reply_to,repost_to]) AS parent_id
+        FROM candidate WHERE reply_to IS NOT NULL OR repost_to IS NOT NULL) refs
+      WHERE refs.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM candidate parent WHERE parent.id=refs.parent_id)),
+    visible AS MATERIALIZED (SELECT c.id,c.user_id,c.reply_to,c.like_count,c.impression_raw_count,c.reach,c.actions
+      FROM candidate c WHERE NOT EXISTS (SELECT 1 FROM invalid_refs bad WHERE bad.id=c.id)),`
+    : `candidate_ids AS MATERIALIZED (SELECT id FROM candidate),
+    visible AS MATERIALIZED (SELECT c.* FROM candidate c
+      WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.repost_to))
+        AND (c.reply_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.reply_to))),`;
   const userRanked = metrics.users.map(m =>
     `SELECT 'users' AS scope,'${m}' AS metric,id AS entity_id,id AS user_id,
         CAST(NULL AS INTEGER) AS post_id,${m} AS score,
@@ -46,10 +80,7 @@ function snapshotSql(pg) {
       COALESCE(${pg?'m':'p'}.impression_view_count,0) AS reach,
       (CAST(COALESCE(${pg?'m':'p'}.impression_reaction_count,0) AS BIGINT) + COALESCE(${pg?'m':'p'}.impression_detail_count,0)) AS actions
       FROM posts p JOIN eligible e ON e.id=p.user_id ${pg?'JOIN post_impression_metrics m ON m.post_id=p.id':''} WHERE ${publicPost('p')}),
-    candidate_ids AS MATERIALIZED (SELECT id FROM candidate),
-    visible AS MATERIALIZED (SELECT c.* FROM candidate c
-      WHERE (c.repost_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.repost_to))
-        AND (c.reply_to IS NULL OR EXISTS(SELECT 1 FROM candidate_ids r WHERE r.id=c.reply_to))),
+    ${visibility}
     replies AS (SELECT reply_to, count(*) AS n FROM visible WHERE reply_to IS NOT NULL GROUP BY reply_to),
     followers AS (SELECT following_id, count(*) AS n FROM follows GROUP BY following_id),
     totals AS (SELECT user_id, count(CASE WHEN reply_to IS NULL THEN 1 END) AS posts,
@@ -64,6 +95,7 @@ function snapshotSql(pg) {
       ${engagementCents(pg,'v.reach+v.actions','1')} AS aneus,
       ${rateCents(pg,'v.actions','v.reach')} AS aneus_rate
       FROM visible v LEFT JOIN replies r ON r.reply_to=v.id),
+    ${bestIds}
     postranked AS (${postRanked}),
     userranked AS (${userRanked}),
     kept AS (SELECT scope,metric,entity_id,user_id,post_id,score,pos FROM userranked
