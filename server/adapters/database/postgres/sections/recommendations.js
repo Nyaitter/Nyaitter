@@ -1612,6 +1612,45 @@ const methods = {
 			const viewerClause = this._viewerPostExclusionSql('p', values, viewerId, viewerFlags);
 			const hasCursor = keysetMode && cursorId != null;
 			const cursorClause = hasCursor ? `AND (c.related_score, c.created_at, c.id) < (${bind(cursorScore)}, ${bind(new Date(cursorTime).toISOString())}, ${bind(cursorId)})` : '';
+			const needed = normalizedLimit + 1 + (keysetMode ? 0 : normalizedOffset);
+			const order = 'c.related_score DESC, c.created_at DESC, c.id DESC';
+			const quoteAllowed = `(c.repost_to IS NULL OR (
+					c.repost_to <> $1 AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
+					AND NOT EXISTS (
+						WITH RECURSIVE up(id) AS (
+							SELECT p.reply_to FROM posts p WHERE p.id=c.repost_to AND p.reply_to IS NOT NULL
+							UNION
+							SELECT p.reply_to FROM posts p JOIN up ON p.id=up.id WHERE p.reply_to IS NOT NULL
+						) SELECT 1 FROM up WHERE id=$1
+					)
+				))`;
+			const tail = `ORDER BY ${order} LIMIT ${bind(normalizedLimit + 1)} OFFSET ${bind(keysetMode ? 0 : normalizedOffset)}`;
+			let windows = '';
+			let result = `SELECT c.id, c.related_score, c.created_at FROM candidates c
+				WHERE ${quoteAllowed} ${cursorClause}`;
+			// Rank the bounded prefix before costly quote ancestry checks. A full
+			// valid page from this prefix is exact. Otherwise extend through the
+			// remaining candidates using the original ancestry/visibility rule.
+			// Do not allocate a large prefix for legacy deep offset callers.
+			if (Number.isInteger(needed) && needed <= 512) {
+				const required = bind(needed);
+				const headLimit = bind(Math.max(64, needed * 4));
+				windows = `, candidate_head AS MATERIALIZED (
+					SELECT c.* FROM candidates c WHERE TRUE ${cursorClause}
+					ORDER BY ${order} LIMIT ${headLimit}
+				), valid_head AS MATERIALIZED (
+					SELECT c.* FROM candidate_head c WHERE ${quoteAllowed}
+				)`;
+				result = `SELECT c.id, c.related_score, c.created_at FROM (
+					SELECT id, related_score, created_at FROM valid_head
+					UNION ALL
+					SELECT c.id, c.related_score, c.created_at FROM candidates c
+					WHERE (SELECT count(*) FROM valid_head) < ${required}
+					AND (SELECT count(*) FROM candidate_head) = ${headLimit}
+					AND c.id NOT IN (SELECT id FROM candidate_head)
+					AND ${quoteAllowed} ${cursorClause}
+				) c`;
+			}
 			return (await this.pool.query(
 				`WITH RECURSIVE ancestor_ids AS (
 					SELECT reply_to AS id FROM posts WHERE id = $1 AND reply_to IS NOT NULL
@@ -1622,20 +1661,9 @@ const methods = {
 					FROM (SELECT p.* FROM posts p WHERE ${alternatives.join(' OR ')} OFFSET 0) p
 					WHERE p.reply_to IS NULL AND p.id <> $1 AND p.id NOT IN (SELECT id FROM ancestor_ids)
 					${viewerClause ? `AND ${viewerClause}` : ''}
-				)
-				SELECT c.id, c.related_score, c.created_at FROM candidates c
-				WHERE (c.repost_to IS NULL OR (
-					c.repost_to <> $1 AND c.repost_to NOT IN (SELECT id FROM ancestor_ids)
-					AND NOT EXISTS (
-						WITH RECURSIVE up(id) AS (
-							SELECT p.reply_to FROM posts p WHERE p.id=c.repost_to AND p.reply_to IS NOT NULL
-							UNION
-							SELECT p.reply_to FROM posts p JOIN up ON p.id=up.id WHERE p.reply_to IS NOT NULL
-						) SELECT 1 FROM up WHERE id=$1
-					)
-				)) ${cursorClause}
-				ORDER BY c.related_score DESC, c.created_at DESC, c.id DESC
-				LIMIT ${bind(normalizedLimit + 1)} OFFSET ${bind(keysetMode ? 0 : normalizedOffset)}`,
+				)${windows}
+				${result}
+				${tail}`,
 				values,
 			)).rows;
 		};
