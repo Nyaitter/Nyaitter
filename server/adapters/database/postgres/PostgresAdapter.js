@@ -314,10 +314,10 @@ class PostgresAdapter extends DatabaseAdapter {
 				) {
 					throw error;
 				}
-				await this._waitForTransactionRetry(attempt + 1);
 			} finally {
 				client.release();
 			}
+			await this._waitForTransactionRetry(attempt + 1);
 		}
 		throw lastError;
 	}

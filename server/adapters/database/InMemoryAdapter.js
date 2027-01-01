@@ -24,6 +24,7 @@ const { normalizeTarget, normalizeNotificationActors, mergeNotificationActors } 
 const { normalizeBlockList } = require('../../utils/blockList');
 const { dmReactionTarget, sameDmReactionTarget, updateDmReactions } = require('../../utils/dmReactions');
 const { stageSettings } = require('../../services/CallService');
+const { readAuthorExposure, opportunityAuthors, LOOKBACK_DAYS, LOW_EXPOSURE_REFERENCE } = require('../../utils/authorOpportunity');
 const { scoreRecommendedPosts, buildAffinityProfile, recommendationTrustScore } = require('../../utils/recommendation');
 const { normalizePostGenres, genreAffinityKeys } = require('../../services/PostGenreService');
 const { normalizeDmReactions, applyDmReaction } = require('../../utils/dmReactions');
@@ -7629,6 +7630,33 @@ class InMemoryAdapter extends DatabaseAdapter {
 				}
 			}
 
+			const authorExposureCounts = normalizedViewerId != null && (keywordAffinities.size || genreAffinities.size || directFollowIds.size)
+				? readAuthorExposure(this, authorIds, async ids => {
+					const cutoff = Date.now() - LOOKBACK_DAYS * 86400000;
+					const rows = [];
+					let visited = 0;
+					for (const id of ids) {
+						let views = 0;
+						for (const postId of this.postIdsByUser.get(id) || []) {
+							const post = this.posts.get(postId);
+							if (post && new Date(post.createdAt ?? post.created_at).getTime() > cutoff) {
+								views += this.impressionCountsByPost.get(postId)?.view || 0;
+								if (views >= LOW_EXPOSURE_REFERENCE) break;
+							}
+							if (++visited % 512 === 0) await new Promise(resolve => setImmediate(resolve));
+						}
+						rows.push({user_id:id, views});
+					}
+					return rows;
+				}) : new Map();
+			const opportunityAuthorIds = opportunityAuthors(authorIds, authorProfiles, config.reputation, authorExposureCounts);
+			let opportunityViewedPostIds = null;
+			if (opportunityAuthorIds.size) {
+				try {
+					opportunityViewedPostIds = await this.getViewedPostIds(normalizedViewerId, candidates.filter(p => opportunityAuthorIds.has(Number(p.user_id ?? p.userId))).map(p => Number(p.id)));
+				} catch (_) { /* 未確認なら補正しない */ }
+			}
+
 			const scored = scoreRecommendedPosts(candidates, {
 				valueEvidence: await readValueEvidence(this, candidates),
 				recommendationHead,
@@ -7646,6 +7674,9 @@ class InMemoryAdapter extends DatabaseAdapter {
 				viewerAgeEstimate,
 				authorAgeEstimates,
 				authorTrustScores,
+				authorOpportunityExposureCounts: authorExposureCounts,
+				opportunityAuthorIds,
+				opportunityViewedPostIds,
 				limit: normalizedLimit,
 			});
 

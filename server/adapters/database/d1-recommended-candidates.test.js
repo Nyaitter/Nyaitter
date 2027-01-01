@@ -66,10 +66,10 @@ async function setup() {
   const workerUrl = pathToFileURL(path.join(__dirname, '../../../workers/d1-proxy/src/index.js')).href;
   const worker = (await import(workerUrl)).default;
   const env = { DB: d1Binding(sqlite), AUTH_TOKEN: 'test-token' };
-  async function call(method, requestPath, body) {
+  async function call(method, requestPath, body, token = 'test-token') {
     const response = await worker.fetch(new Request(`https://d1-proxy.test${requestPath}`, {
       method,
-      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     }), env, {});
     return { status: response.status, body: await response.json() };
@@ -235,4 +235,21 @@ test('physical source and recent-author caps precede visibility and article filt
   assert.equal(body.find(row=>row.id===2).sourceId,1);
   assert.equal(body.find(row=>row.id===2).sharerRecentCount,0);
   assert.equal(body.find(row=>row.id===3).sourceId,null);
+});
+
+test('author opportunity exposure counts use recent post cohorts, not raw views or account age', async () => {
+  const {sqlite, call} = await setup();
+  sqlite.exec('CREATE INDEX idx_posts_user_created_id_desc ON posts(user_id,created_at DESC,id DESC)');
+  const put = sqlite.prepare('INSERT INTO posts (id,user_id,created_at,impression_view_count,impression_raw_count) VALUES(?,?,?,?,?)');
+  const recently = new Date(Date.now()-86400000).toISOString();
+  const old = new Date(Date.now()-31*86400000).toISOString();
+  put.run(1,1,recently,12,1000);put.run(2,1,recently,9,9999);put.run(3,1,old,777,777);put.run(4,2,recently,111,111);
+  const res = await call('POST','/posts/recommended/author-exposure',{ids:[1,1,2,3]});
+  assert.equal(res.status,200);assert.deepEqual(res.body,[{user_id:1,views:21},{user_id:2,views:111}]);
+  assert.equal((await call('POST','/posts/recommended/author-exposure',{ids:Array.from({length:257},(_,i)=>i+1)})).status,400);
+  assert.equal((await call('POST','/posts/recommended/author-exposure',{ids:[1]},'wrong-token')).status,401);
+  const plan=sqlite.prepare(`EXPLAIN QUERY PLAN SELECT user_id,SUM(impression_view_count) AS views FROM posts
+    WHERE user_id IN (SELECT value FROM json_each(?)) AND created_at >= date('now','-30 days')
+      AND julianday(created_at) > julianday('now','-30 days') GROUP BY user_id`).all('[1,2]');
+  assert.ok(plan.some(row=>/SEARCH posts USING INDEX .*\(user_id=\? AND /.test(row.detail)),JSON.stringify(plan));
 });

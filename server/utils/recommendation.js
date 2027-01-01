@@ -1,3 +1,4 @@
+const { opportunityBonus } = require('./authorOpportunity');
 const { recommendationValue, shareFactor, seenFactor } = require('./recommendationValue');
 
 /**
@@ -188,7 +189,7 @@ function toCountMap(source, { numericKeys = false } = {}) {
 // 挿入して末尾を落とす（件数は維持し、多様性キャップも維持する）。順序の決定性は保つ。
 // 発見枠の候補が複数あるときは、露出の少ない著者を優先する。ただし最良候補の
 // スコアの半分を下回る投稿は対象にしない（質の下限）。露出の記録が無い著者は
-// 露出ゼロとして扱う。露出マップが渡されなければ従来どおりプールの先頭を選ぶ。
+// 低露出として扱わない。露出マップが渡されなければ従来どおりプールの先頭を選ぶ。
 function pickExplorationCandidate(candidates, exposureById) {
 	if (candidates.length === 0) return null;
 	if (!exposureById) return candidates[0];
@@ -198,9 +199,9 @@ function pickExplorationCandidate(candidates, exposureById) {
 	);
 	const pool = qualified.length > 0 ? qualified : candidates;
 	let best = pool[0];
-	let bestExposure = exposureById.get(best.authorId) || 0;
+	let bestExposure = exposureById.get(best.authorId) ?? Infinity;
 	for (let i = 1; i < pool.length; i += 1) {
-		const exposure = exposureById.get(pool[i].authorId) || 0;
+		const exposure = exposureById.get(pool[i].authorId) ?? Infinity;
 		if (exposure < bestExposure) {
 			best = pool[i];
 			bestExposure = exposure;
@@ -362,6 +363,9 @@ function scoreRecommendedPosts(candidatePosts, {
 	authorDecayPerExtra = null,
 	authorDecayFloor = null,
 	authorExposureCounts = null,
+	opportunityAuthorIds = null,
+	authorOpportunityExposureCounts = null,
+	opportunityViewedPostIds = null,
 } = {}) {
 	const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 	const parsedViewerId = Number(viewerId);
@@ -387,6 +391,7 @@ function scoreRecommendedPosts(candidatePosts, {
 	const hasGenreAffinity = genreAffinityProfile.size > 0;
 
 	const scored = [];
+	const opportunities = new Map();
 
 	for (let i = 0; i < posts.length; i += 1) {
 		const post = posts[i];
@@ -490,11 +495,32 @@ function scoreRecommendedPosts(candidatePosts, {
 			directFollowed,
 			post,
 		});
+		const bonus = validViewerId != null && opportunityAuthorIds?.has(authorId) && !directFollowed
+				&& penalty === 0 && viewFactor === 1 && reactionFactor === 1 && recommendationPenalty === 0
+				&& trustDemotion === 0 && !dislikedPostIds?.has(postId) && !post.repost_to && !post.repostTo
+				&& !post.private && !post.lock && !post.group_id && !post.groupId
+				&& opportunityViewedPostIds instanceof Set && !opportunityViewedPostIds.has(postId)
+				? opportunityBonus(authorOpportunityExposureCounts?.get(authorId), affinityScore, genreBonus, followed)
+				: 0;
+		if (bonus > 0) opportunities.set(postId, bonus);
 	}
 
 	// Deterministic ordering: score, then recency, then id. This keeps pagination
 	// stable when two posts have the same score.
-	scored.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt || (b.id || 0) - (a.id || 0));
+	const compare = (a, b) => b.score - a.score || b.createdAt - a.createdAt || (b.id || 0) - (a.id || 0);
+	scored.sort(compare);
+	// One opportunity per author in a candidate window, not a bonus for posting more often.
+	if (opportunities.size) {
+		const boosted = new Set();
+		for (const item of scored) {
+			const bonus = opportunities.get(item.id);
+			if (bonus > 0 && !boosted.has(item.authorId)) {
+				item.score += bonus;
+				boosted.add(item.authorId);
+			}
+		}
+		scored.sort(compare);
+	}
 	// 発見枠の発動条件は直接フォローの数だけで数える（拡張フォローは含めない）。
 	const followCount = validViewerId == null ? 0 : (directFollows?.size || 0);
 

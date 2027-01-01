@@ -1,5 +1,6 @@
 'use strict';
 
+const { readAuthorExposure, opportunityAuthors, LOW_EXPOSURE_REFERENCE } = require('../../../../utils/authorOpportunity');
 const { readValueEvidence } = require('../../../../utils/recommendationValue');
 const appConfig = require('../../../../config');
 const RefreshAheadCache = require('../../../../utils/RefreshAheadCache');
@@ -11,7 +12,6 @@ const { targetFeatures, rankSql, rankTimeSql, relatedWindow } = require('../../.
 const { normalizePostGenres, genreAffinityKeys } = require('../../../../services/PostGenreService');
 const { isAgeFeaturesActive } = require('../../../../services/AgeEstimateService');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
-const { normalizeAffinityTags } = require('../../../../utils/affinityRecompute');
 const { extractPostKeywords } = require('../../../../services/PostKeywordService');
 const { normalizeUserRow } = require('./userRows');
 const { normalizePostTags, normalizePostRow } = require('./postRows');
@@ -111,6 +111,17 @@ function recommendationChannels(cache, viewerId, inputs, now, load) {
 		if (usable) pending.catch(() => {});
 	}
 	return usable ? entry.rows : entry.pending;
+}
+
+// 同じ本文を並行して扱う間だけ抽出を共有する。結果や本文は処理後に保持しない。
+const pendingFeedbackKeywords = new Map();
+function feedbackKeywords(body) {
+	let pending = pendingFeedbackKeywords.get(body);
+	if (!pending) {
+		pending = extractPostKeywords(body).then(normalizePostTags).finally(() => pendingFeedbackKeywords.delete(body));
+		pendingFeedbackKeywords.set(body, pending);
+	}
+	return pending;
 }
 
 const methods = {
@@ -415,31 +426,35 @@ const methods = {
 			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM likes WHERE created_at IS NOT NULL', 'COUNT(*)::numeric');
 			await insertContrib('keyword', 'SELECT post_id, user_id, created_at AS at FROM stars WHERE created_at IS NOT NULL', '(3 * COUNT(*))::numeric');
 			await insertContrib('genre', 'SELECT post_id, user_id, created_at AS at FROM stars WHERE created_at IS NOT NULL', '(3 * COUNT(*))::numeric');
-			await insertContrib('keyword', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
-			await insertContrib('genre', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
-
-			// タグが無い投稿への「興味なし」は通常経路と同じく本文から抽出する（対象は少数）。
-			const { rows: taglessFeedback } = await client.query(
-				`SELECT pf.user_id, pf.created_at, p.view_content, p.content, p.genres
-				 FROM post_feedback pf JOIN posts p ON p.id = pf.post_id
-				 WHERE pf.kind = 'not_interested'
-				   AND jsonb_array_length(COALESCE(p.tags, '[]'::jsonb)) = 0`,
+			// 本文から補うキーは「興味なし」だけで使う。投稿・いいね・スターには加算しない。
+			await client.query(
+				`DECLARE affinity_tagless NO SCROLL CURSOR FOR
+				 SELECT p.id, COALESCE(NULLIF(p.view_content, ''), p.content, '') AS body
+				 FROM posts p WHERE jsonb_array_length(COALESCE(p.tags, '[]'::jsonb)) = 0
+				   AND EXISTS (SELECT 1 FROM post_feedback pf WHERE pf.post_id = p.id AND pf.kind = 'not_interested')`,
 			);
-			for (const row of taglessFeedback) {
-				const extracted = normalizeAffinityTags(await extractPostKeywords(row.view_content || row.content || ''));
-				for (const tag of extracted) {
-					await client.query(
-						"INSERT INTO _affinity_contrib (kind, user_id, key, delta, at) VALUES ('keyword', $1, $2, -15, $3)",
-						[Number(row.user_id), tag, row.created_at],
-					);
+			while (true) {
+				const { rows } = await client.query('FETCH FORWARD 64 FROM affinity_tagless');
+				if (!rows.length) break;
+				const ids = [];
+				const keys = [];
+				for (const post of rows) {
+					for (const key of await feedbackKeywords(post.body)) {
+						ids.push(post.id);
+						keys.push(key);
+					}
 				}
-				for (const key of genreAffinityKeys(row.genres)) {
+				if (keys.length) {
 					await client.query(
-						"INSERT INTO _affinity_contrib (kind, user_id, key, delta, at) VALUES ('genre', $1, $2, -15, $3)",
-						[Number(row.user_id), key, row.created_at],
+						`INSERT INTO _post_keys (post_id, kind, key)
+						 SELECT post_id, 'keyword', key FROM unnest($1::bigint[], $2::text[]) AS t(post_id, key)`,
+						[ids, keys],
 					);
 				}
 			}
+			await client.query('CLOSE affinity_tagless');
+			await insertContrib('keyword', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
+			await insertContrib('genre', "SELECT post_id, user_id, created_at AS at FROM post_feedback WHERE kind = 'not_interested'", '(-15 * COUNT(*))::numeric');
 
 			await client.query(
 				`CREATE TEMP TABLE _affinity_derived (kind text, user_id int, key text, score numeric, updated_at timestamptz) ON COMMIT DROP`,
@@ -1226,15 +1241,30 @@ const methods = {
 			return { viewerAgeEstimate, authorAgeEstimates };
 		})();
 
+		const candidateAuthorIds = [...new Set(candidateRows.map(row => Number(row.user_id)).filter(id => Number.isSafeInteger(id) && id > 0))];
+		const authorExposureCounts = validViewerId != null && (keywordProfile.size || genreProfile.size || directFollows.size)
+			? readAuthorExposure(this, candidateAuthorIds, async ids => {
+				const {rows} = await this.pool.query(
+					`SELECT user_id, SUM(impression_view_count)::float AS views
+					 FROM post_impression_metrics
+					 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
+					 GROUP BY user_id`, [ids]);
+				return rows;
+			}, now) : new Map();
+		const opportunityIds = candidateAuthorIds.filter(id => !directFollows.has(id)
+			&& authorExposureCounts.has(id) && authorExposureCounts.get(id) < LOW_EXPOSURE_REFERENCE);
+		let opportunityAuthorIds = new Set();
+
 		// 信頼スコアが負の投稿者はおすすめで沈めるため、候補の投稿者の信頼スコアをまとめて引く。
 		// 失敗してもおすすめ自体は止めない。
 		const trustTask = (async () => {
 			let authorTrustScores = new Map();
 			if (candidateRows.length > 0) {
 				try {
-					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
+					const authorIds = candidateAuthorIds;
 					if (appConfig.recommendationQualitySignals) {
 						const profiles = await this.getReputationProfiles(authorIds);
+						opportunityAuthorIds = opportunityAuthors(opportunityIds, profiles, appConfig.reputation, authorExposureCounts);
 						return new Map(authorIds.map(id => [id, recommendationTrustScore(profiles[id], true)]));
 					}
 					const { rows: trustRows } = await this.pool.query(
@@ -1245,6 +1275,14 @@ const methods = {
 						['trust', authorIds],
 					);
 					authorTrustScores = new Map((trustRows || []).filter((row) => Number(row.score) < 0).map((row) => [Number(row.user_id), Math.max(-50, Number(row.score))]));
+					if (opportunityIds.length) {
+						try {
+							const profiles = await this.getReputationProfiles(opportunityIds);
+							opportunityAuthorIds = opportunityAuthors(opportunityIds, profiles, appConfig.reputation, authorExposureCounts);
+						} catch (err) {
+							console.warn('[recommendations] Postgres opportunity rank lookup failed:', err?.message || err);
+						}
+					}
 				} catch (err) {
 					console.warn('[recommendations] Postgres trust lookup failed:', err?.message || err);
 					authorTrustScores = new Map();
@@ -1365,85 +1403,20 @@ const methods = {
 
 		// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
 		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
-			const viewedTask = (async () => {
+			let opportunityViewedPostIds = null;
+		const viewedTask = (async () => {
 			let viewedPostIds = new Set();
 			if (!recommendationHead && validViewerId != null && candidateRows.length > 0) {
 				try {
 					const postIds = [...new Set(candidateRows.map((row) => Number(row.id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
 					viewedPostIds = await this.getViewedPostIds(validViewerId, postIds);
+					opportunityViewedPostIds = viewedPostIds;
 				} catch (err) {
 					console.warn('[recommendations] Postgres impression lookup failed:', err?.message || err);
 					viewedPostIds = new Set();
 				}
 			}
 			return viewedPostIds;
-		})();
-
-		// 発見枠で露出の少ない著者を優先するため、候補の投稿者の直近30日の
-		// 表示回数をまとめて引く。発見枠が発動し得る場合だけ引く。
-		// 集計は著者単位で60秒保持し、期限切れ分と未取得分は待たずに
-		// 裏で引き直す。露出数は発見枠の割り引きにだけ使う近似値で、
-		// 引き直しが終わるまでの遅れは並びに影響しない。集計の初回は
-		// 候補著者の投稿をまとめて読むため、応答を待たせない。
-			const exposureTask = (async () => {
-			let authorExposureCounts = new Map();
-			if (validViewerId != null && directFollows.size >= 5 && candidateRows.length > 0) {
-				try {
-					if (!this._authorExposureCache) this._authorExposureCache = new Map();
-					const exposureCache = this._authorExposureCache;
-					if (exposureCache.size > 5000) {
-						for (const [id, entry] of exposureCache) {
-							if (entry.expiresAt + 600000 <= now) exposureCache.delete(id);
-						}
-					}
-					const authorIds = [...new Set(candidateRows.map((row) => Number(row.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0))];
-					const refreshIds = [];
-					for (const id of authorIds) {
-						const entry = exposureCache.get(id);
-						if (entry && entry.expiresAt > now) {
-							authorExposureCounts.set(id, entry.views);
-						} else if (entry) {
-							authorExposureCounts.set(id, entry.views);
-							if (!entry.refreshing) refreshIds.push(id);
-						} else {
-							refreshIds.push(id);
-						}
-					}
-					if (refreshIds.length > 0) {
-						for (const id of refreshIds) {
-							const entry = exposureCache.get(id);
-							if (entry) entry.refreshing = true;
-							else exposureCache.set(id, { views: 0, expiresAt: now + 5000, refreshing: true });
-						}
-						// 著者ごとの集計を一括し、更新済みヒープページの再走査を避ける。
-						void this.pool.query(
-							`SELECT user_id, SUM(impression_view_count)::float AS views
-							 FROM post_impression_metrics
-							 WHERE user_id = ANY($1::int[]) AND created_at > NOW() - INTERVAL '30 days'
-							 GROUP BY user_id`,
-							[refreshIds],
-						).then(({ rows: exposureRows }) => {
-							const fetched = new Map((exposureRows || []).map((row) => [Number(row.user_id), Number(row.views)]));
-							const fetchedAt = Date.now();
-							for (const id of refreshIds) {
-								exposureCache.set(id, { views: fetched.get(id) || 0, expiresAt: fetchedAt + 60000 });
-							}
-						}).catch(() => {
-							for (const id of refreshIds) {
-								const entry = exposureCache.get(id);
-								if (entry) {
-									entry.refreshing = false;
-									entry.expiresAt = Date.now() + 5000;
-								}
-							}
-						});
-					}
-				} catch (err) {
-					console.warn('[recommendations] Postgres author exposure lookup failed:', err?.message || err);
-					authorExposureCounts = new Map();
-				}
-			}
-			return authorExposureCounts;
 		})();
 
 		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
@@ -1524,11 +1497,15 @@ const methods = {
 			authorTrustScores,
 			likeWeights,
 			viewedPostIds,
-			authorExposureCounts,
 			extendedFollowIds,
 			valueEvidence,
-		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, exposureTask, extendedTask, readValueEvidence(this, candidateRows)]);
+		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, extendedTask, readValueEvidence(this, candidateRows)]);
 		extendedFollows = extendedFollowIds;
+		if (recommendationHead && opportunityAuthorIds.size) {
+			try {
+				opportunityViewedPostIds = await this.getViewedPostIds(validViewerId, candidateRows.filter(p => opportunityAuthorIds.has(Number(p.user_id))).map(p => Number(p.id)));
+			} catch (_) { /* 未確認なら補正しない */ }
+		}
 
 		// 共通の採点ユーティリティで Node.js サーバー上で高速にスコアリングする。
 		// 親和性は投稿の経過時間でも割り引く（半減期48時間）。一致だけで古い投稿が
@@ -1561,6 +1538,9 @@ const methods = {
 			authorDecayPerExtra: 0.7,
 			authorDecayFloor: 0.3,
 			authorExposureCounts,
+			authorOpportunityExposureCounts: authorExposureCounts,
+			opportunityAuthorIds,
+			opportunityViewedPostIds,
 		});
 
 		const selectedIds = scored.map((s) => s.id);
@@ -1919,14 +1899,20 @@ const methods = {
 		const pId = Number(postId);
 		this._invalidateAffinityCaches(uId);
 		this._feedbackCache?.delete(uId);
-		const result = await this._withTransaction(async (client) => {
+		const apply = (prepared) => this._withTransaction(async (client) => {
 			const { rows } = await client.query(
-				'SELECT tags, genres, content, view_content FROM posts WHERE id = $1 LIMIT 1',
-				[pId],
+				`SELECT p.tags, p.genres, COALESCE(NULLIF(p.view_content, ''), p.content, '') AS body,
+				        CASE WHEN $3 AND COALESCE(p.tags, '[]'::jsonb) = '[]'::jsonb THEN
+				          EXISTS (SELECT 1 FROM post_feedback f WHERE f.user_id = $2 AND f.post_id = p.id
+				                  AND f.kind = 'not_interested') ELSE FALSE END AS recorded
+				 FROM posts p WHERE p.id = $1`,
+				[pId, uId, !prepared],
 			);
 			const post = rows[0];
 			if (!post) return false;
-			// 低評価の記録自体を一度だけの印にし、繰り返しで親和度を下げ続けない。
+			if (post.recorded) return true;
+			let tags = normalizePostTags(post.tags);
+			if (tags.length === 0 && post.body && !prepared) return { body: post.body };
 			const claimed = await client.query(
 				`INSERT INTO post_feedback (user_id, post_id, kind, created_at)
 				 VALUES ($1, $2, 'not_interested', NOW())
@@ -1935,10 +1921,9 @@ const methods = {
 				[uId, pId],
 			);
 			if (claimed.rows.length === 0) return true;
-			let tags = normalizePostTags(post.tags);
-			if (tags.length === 0) {
-				const keywords = await extractPostKeywords(post.view_content || post.content || '');
-				tags = normalizePostTags(keywords);
+			if (tags.length === 0 && post.body) {
+				// 抽出中に本文が編集された場合だけ、この読み取り結果から取り直す。
+				tags = prepared.body === post.body ? prepared.tags : await feedbackKeywords(post.body);
 			}
 			if (tags.length > 0) {
 				await this._adjustUserKeywordAffinitiesForTags(client, uId, tags, -15);
@@ -1946,6 +1931,11 @@ const methods = {
 			await this._adjustUserGenreAffinitiesForGenres(client, uId, post.genres, -15);
 			return true;
 		});
+		let result = await apply();
+		if (typeof result === 'object') {
+			const body = result.body;
+			result = await apply({ body, tags: await feedbackKeywords(body) });
+		}
 		this._invalidateAffinityCaches(uId);
 		return result;
 	},

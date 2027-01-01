@@ -1,3 +1,4 @@
+const { readAuthorExposure, opportunityAuthors } = require('../../../utils/authorOpportunity');
 const { readValueEvidence } = require('../../../utils/recommendationValue');
 const { normalizeGroupMemberPageOptions } = require('../../../utils/groupMemberPage');
 const { isUserId, assertOrdinaryUserId } = require('../../../utils/userIds');
@@ -2946,11 +2947,19 @@ class D1Adapter extends DatabaseAdapter {
 				authorAgeEstimates = new Map();
 			}
 		})();
+		const authorExposureCounts = viewerId != null && (keywordProfile.size || genreProfile.size || directFollows.size)
+			? readAuthorExposure(this, candidateAuthorIds, async ids => {
+				const rows = await this._read('/posts/recommended/author-exposure', {body:{ids}, cacheSeconds:0});
+				if (!Array.isArray(rows)) throw new Error('Invalid author exposure result');
+				return rows;
+			}) : new Map();
+		let opportunityAuthorIds = new Set();
 		let authorTrustScores = new Map();
 		const trustTask = (async () => {
 			if (candidates.length === 0) return;
 			try {
 				const profiles = await this.getReputationProfiles(candidateAuthorIds);
+				opportunityAuthorIds = opportunityAuthors(candidateAuthorIds, profiles, appConfig.reputation, authorExposureCounts);
 				for (const [id, profile] of Object.entries(profiles || {})) {
 					const score = recommendationTrustScore(profile, appConfig.recommendationQualitySignals);
 					if (Number.isFinite(score) && score < 0) authorTrustScores.set(Number(id), Math.max(-50, score));
@@ -2961,6 +2970,14 @@ class D1Adapter extends DatabaseAdapter {
 			}
 		})();
 		const [, , valueEvidence] = await Promise.all([ageTask, trustTask, readValueEvidence(this, candidates)]);
+		let opportunityViewedPostIds = null;
+		if (opportunityAuthorIds.size) {
+			try {
+				opportunityViewedPostIds = await this.getViewedPostIds(Number(viewerId), candidates.filter(p => opportunityAuthorIds.has(Number(p.user_id ?? p.userId))).map(p => Number(p.id)));
+			} catch (_) {
+				opportunityAuthorIds = new Set();
+			}
+		}
 
 		const scored = scoreRecommendedPosts(candidates, {
 			valueEvidence,
@@ -2978,6 +2995,9 @@ class D1Adapter extends DatabaseAdapter {
 			viewerAgeEstimate,
 			authorAgeEstimates,
 			authorTrustScores,
+			authorOpportunityExposureCounts: authorExposureCounts,
+			opportunityAuthorIds,
+			opportunityViewedPostIds,
 			limit: normalizedLimit,
 		});
 

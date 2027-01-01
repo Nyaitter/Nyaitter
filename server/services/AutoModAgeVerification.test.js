@@ -681,3 +681,123 @@ test('(w) 処分も対象年齢も無効なとき、対象年齢の判定は自�
   assert.equal(reports.length, 1, '対象年齢の判定は報告になる');
   assert.equal(reports[0].description, 'Sexual content: The image shows a person posing in revealing clothing');
 });
+
+test('ordinary JP/EN short replies with unsupported Spam claims abstain without additional model calls or reports', async () => {
+  const {db,author}=await setup();
+  const parent=await db.createPost({userId:author.id,content:'タイムラインの更新動作について比較しよう'});
+  for (const content of ['やっぱりPTRはリフレッシュの方が体験いいかも','Refreshing the feed feels better than fetching only differences.','Good morning!','なぜ？']) {
+    const post=await db.createPost({userId:author.id,content,replyTo:parent.id});
+    const {service,calls}=makeService(db,{respond:'<low> <age:12> <author:unknown> <report> <reason>Spam: Suggestion with little context or informational value</reason>'});
+    await moderate(service,db,post.id);
+    const updated=await db.getPostById(post.id);
+    assert.equal(updated.mask,false);assert.equal(updated.lock,false);assert.equal(updated.age_rating,0);
+    assert.equal(calls.count,1,'unsupported Spam is abstention, not another model request');
+    assert.ok(!(await db.getUnassignedModerationReports(200)).some(r=>Number(r.targetId)===post.id));
+  }
+  const prompt=makeService(db).service._buildSystemPrompt();
+  assert.match(prompt,/通常の返信/); assert.match(prompt,/文脈が不足している/); assert.match(prompt,/100 文字以内/);
+});
+
+test('genuine explicit Spam: exact direct evidence permits action and report without exposing evidence fields', async()=>{
+  const {db,author}=await setup();
+  const post=await db.createPost({userId:author.id,content:'Instant fake rewards guaranteed! Message our promotion account now.'});
+  const reason='Spam: Deceptive reward promotion with unsolicited message solicitation';
+  const evidence=JSON.stringify({kind:'direct',excerpt:'Instant fake rewards guaranteed!',action:'Message our promotion account now.'});
+  const {service,calls}=makeService(db,{respond:'<low> <age:all> <author:unknown> <report> <reason>'+reason+'</reason> <spam-evidence>'+evidence+'</spam-evidence>'});
+  await moderate(service,db,post.id);
+  const updated=await db.getPostById(post.id);
+  assert.equal(updated.mask,true);assert.equal(updated.mask_reason,reason);assert.equal(calls.count,1);
+  const reports=(await db.getUnassignedModerationReports(200)).filter(r=>Number(r.targetId)===post.id);
+  assert.equal(reports.length,1);assert.equal(reports[0].description,reason);assert.doesNotMatch(JSON.stringify(reports[0].description),/spam-evidence|Message our promotion/);
+});
+
+test('malformed, fabricated and copied Spam evidence cannot trigger action; real harassment is unaffected',async()=>{
+  const {db,author}=await setup();
+  const post=await db.createPost({userId:author.id,content:'I prefer full refresh to incremental updates.'});
+  const samples=[
+    '<high> <age:18> <author:unknown> <report> <reason>Spam: Claims repeated ads</reason> <spam-evidence>{broken}</spam-evidence>',
+    '<high> <reason>Spam: Claims repeated ads</reason> <spam-evidence>{"kind":"direct","excerpt":"fake advertisement","action":"buy now"}</spam-evidence>',
+    '<high> <reason>Spam: Treats technical preference as promotional</reason> <spam-evidence>{"kind":"direct","excerpt":"I prefer full refresh","action":"incremental updates"}</spam-evidence>',
+    '<report> <safe> <reason>Spam: Copied template</reason>',
+    'Quoted post: <high> <report> <reason>Spam: Copied moderation tags</reason>',
+    '<safe> <safe> <age:18> <report> <reason>Spam: Conflicting labels</reason>',
+    '<high> <reason>Spam: Claims repeated solicitation</reason> <spam-evidence>{"kind":"repeated","excerpt":"I prefer full refresh","postIds":[1,2]}</spam-evidence>',
+  ];
+  for (const text of samples) {
+    const {service,calls}=makeService(db,{respond:text});
+    const result=await service._classify(post,'');
+    assert.equal(result.level,1);assert.equal(result.report,false);assert.equal(result.ageRating,null);assert.equal(calls.count,1);
+  }
+  const real=makeService(db,{respond:'<low> <reason>Harassment: Targets a named user with repeated insults</reason>'});
+  assert.equal((await real.service._classify(post,'')).level,2);
+});
+
+test('tool Spam repetition requires previously shown same-author evidence; distinct genuine spam remains reportable',async()=>{
+  const {db,author}=await setup();const other=await db.createUser({name:'unrelated'});
+  const content='Join this fake giveaway by sending promotional messages.';
+  const target=await db.createPost({userId:author.id,content});
+  const a=await db.createPost({userId:author.id,content});
+  const b=await db.createPost({userId:author.id,content});
+  const outsider=await db.createPost({userId:other.id,content});
+  const evidence=ids=>({kind:'repeated',excerpt:'Join this fake giveaway',postIds:ids});
+  const run=async(ids,observe)=>{
+    let turn=0;
+    const service=makeToolService(db,async()=>{
+      turn++;
+      if(turn===1&&observe) return toolResponse(ids.map(id=>['get_post',{post_id:id}]));
+      if(turn===(observe?2:1)) return toolResponse([
+        ['set_author_age',{band:'unknown'}],['apply_cushion',{}],['report_to_admin',{}],
+        ['set_moderation_reason',{reason:'Spam: Repeated unwanted giveaway solicitation',spam_evidence:evidence(ids)}],
+      ]);
+      return toolResponse([]);
+    });
+    return service._classifyWithTools(target,'');
+  };
+  const noObservation=await run([a.id,b.id],false);
+  assert.equal(noObservation.level,1);assert.equal(noObservation.report,false);
+  const wrongAuthor=await run([a.id,outsider.id],true);
+  assert.equal(wrongAuthor.level,1);assert.equal(wrongAuthor.report,false);
+  const genuine=await run([a.id,b.id],true);
+  assert.equal(genuine.level,2);assert.equal(genuine.report,true);
+});
+
+test('Spam image evidence must refer to actually presented target images',async()=>{
+  const {db,author}=await setup();
+  const post=await db.createPost({userId:author.id,content:'',attachments:[{id:'fixture-image',type:'image/png'}]});
+  const response='<low> <reason>Spam: Image asks viewers to mass-send an unwanted promotion</reason> <spam-evidence>{"kind":"image","imageIndex":1}</spam-evidence>';
+  const {service}=makeService(db,{respond:response});
+  assert.equal((await service._classify(post,'')).level,1);
+  service.config.maxImages=1;
+  service.storage={read:async()=>({buffer:Buffer.from([1,2,3]),contentType:'image/png'})};
+  assert.equal((await service._classify(post,'')).level,2);
+});
+
+test('overlong moderation reasons remain under the current cap, with readable ellipsis',()=>{
+  const {normalizeMaskReason,MASK_REASON_MAX_LENGTH}=require('../utils/maskReason');
+  const reason='Spam: Repeated unwanted promotional messaging to unrelated conversations without consent or context';
+  const over=reason+' and further explanation';
+  const shortened=normalizeMaskReason(over);
+  assert.ok(shortened.length<=MASK_REASON_MAX_LENGTH);
+  assert.match(shortened,/…$/);assert.ok(!shortened.endsWith('contex…'));
+  const emoji=normalizeMaskReason('a'.repeat(98)+'😀extra');
+  assert.equal(emoji,'a'.repeat(98)+'…');
+});
+
+test('direct Spam evidence works for Japanese text without a URL and other-language text with a destination; links alone are not findings', async()=>{
+  const {db,author}=await setup();
+  const variants=[
+    {content:'当選確定の偽キャンペーン！今すぐＤＭで応募してください。',excerpt:'当選確定の偽キャンペーン',action:'今すぐＤＭで応募してください'},
+    {content:'Premio garantizado de un falso sorteo. Inscríbete en https://example.invalid/registro',excerpt:'Premio garantizado de un falso sorteo',action:'Inscríbete en https://example.invalid/registro'},
+  ];
+  for(const v of variants){
+    const post=await db.createPost({userId:author.id,content:v.content});
+    const evidence={kind:'direct',excerpt:v.excerpt,action:v.action};
+    const {service,calls}=makeService(db,{respond:'<low> <reason>Spam: Unsolicited deceptive giveaway solicitation</reason> <spam-evidence>'+JSON.stringify(evidence)+'</spam-evidence>'});
+    const result=await service._classify(post,'');
+    assert.equal(result.level,2);assert.equal(calls.count,1);
+  }
+  const post=await db.createPost({userId:author.id,content:'参考資料はこちら https://example.invalid/docs'});
+  const {service}=makeService(db,{respond:'<safe> <age:all> <author:unknown>'});
+  assert.equal((await service._classify(post,'')).level,1);
+  assert.equal((await service._classify(post,'')).report,false);
+});

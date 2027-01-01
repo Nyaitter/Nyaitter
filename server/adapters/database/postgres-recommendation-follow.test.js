@@ -131,3 +131,42 @@ test('recommendation exposure uses one nonblocking author aggregate and caches m
     finishExposure({ rows: [] });
   }
 });
+
+test('low-exposure boost uses actual Neutral profile and persisted views even on a head refresh', async t => {
+  const config = require('../../config');
+  const before = config.recommendationQualitySignals;
+  config.recommendationQualitySignals = true;
+  t.after(()=>{config.recommendationQualitySignals=before});
+  const db = new PostgresAdapter({});
+  const now = new Date();
+  const candidates = [101,102,103].map((id,index)=>({
+    id,user_id:11+index,created_at:now,tags:['猫'],genres:[],repost_to:null,
+    like_count:0,star_count:0,repost_count:0,reply_count:0,recommendation_penalty:0
+  }));
+  t.mock.method(db,'_flushPendingAffinityForUser',async()=>{});
+  t.mock.method(db,'_getTopAffinityRows',async(_,kind)=>({rows:kind==='keyword'?[{keyword:'猫',score:20,updated_at:now}]:[]}));
+  t.mock.method(db,'_getAllFollowIdRows',async()=>[]);
+  t.mock.method(db,'getPostFeedbackForUser',async()=>({postIds:[],authorIds:[]}));
+  t.mock.method(db,'getUserById',async()=>({block:[]}));
+  t.mock.method(db,'getMuteIds',async()=>[]);
+  t.mock.method(db,'_likeTotalsReady',async()=>true);
+  t.mock.method(db,'getRecommendationValueEvidence',async()=>new Map());
+  t.mock.method(db,'getReputationProfiles',async()=>({12:{v2:true,trust:{rank:'Credible',score:220}}}));
+  let seen = new Set();
+  t.mock.method(db,'getViewedPostIds',async()=>seen);
+  let release;
+  const hold=new Promise(r=>{release=r;});
+  db.pool={async query(sql){
+    if(sql.includes('SUM(impression_view_count)'))return hold;
+    if(sql.includes('FROM posts p')&&sql.includes('LEFT JOIN users u'))return {rows:candidates};
+    return {rows:[]};
+  }};
+  const params={viewerId:1,limit:15,recommendationHead:{presentIds:new Set(),seenFactors:new Map()}};
+  const cold=await db.getRecommendedPostIds(params);
+  assert.equal(cold.ids[0],103); // no unmeasured author receives the bonus
+  const refreshing=db._authorExposureRefresh;
+  release({rows:[{user_id:13,views:200}]});await refreshing;
+  assert.equal((await db.getRecommendedPostIds(params)).ids[0],101);
+  seen=new Set([101]);
+  assert.equal((await db.getRecommendedPostIds(params)).ids[0],103);
+});

@@ -5862,6 +5862,22 @@ export default {
 					})));
 				}
 
+				if (method === 'POST' && pathname === '/posts/recommended/author-exposure') {
+					const body = await request.json();
+					const ids = body?.ids;
+					if (!Array.isArray(ids) || ids.length > 256 || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+						return json({error:'Invalid author ids'}, 400);
+					}
+					const {results} = await db.prepare(`
+						SELECT user_id, SUM(impression_view_count) AS views
+						FROM posts WHERE user_id IN (SELECT value FROM json_each(?))
+						  AND created_at >= date('now','-30 days')
+						  AND julianday(created_at) > julianday('now','-30 days')
+						GROUP BY user_id
+					`).bind(JSON.stringify([...new Set(ids)])).all();
+					return json(results || []);
+				}
+
 				if ((method === 'GET' || method === 'POST') && pathname === '/posts/recommended/candidates') {
 					// 採点は Node.js サーバー側で行うため、ここでは候補行だけを軽量に返す。
 					const windowSize = Math.min(Math.max(Number(url.searchParams.get('limit') || 240), 1), 800);

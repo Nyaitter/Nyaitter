@@ -4,7 +4,8 @@ const { getAiService, parseToolCalls } = require('./ai/AiService');
 const { createNotificationIfAllowed } = require('./NotificationDeliveryService');
 const { parseAgeRating, parseAuthorAgeBand, aggregateAuthorAge, resolveAutoModMode } = require('./AgeEstimateService');
 const modLog = require('./ModLogService');
-const { normalizeMaskReason } = require('../utils/maskReason');
+const { KIND: SPAM_EVIDENCE_KINDS, supportsSpam } = require('../utils/moderationSpamEvidence');
+const { normalizeMaskReason, MASK_REASON_MAX_LENGTH } = require('../utils/maskReason');
 const { canViewPost, filterViewablePosts } = require('../utils/postVisibility');
 
 const MODERATION_LEVELS = Object.freeze({
@@ -112,7 +113,7 @@ function extractResponseText(response) {
 }
 
 function parseModerationLevel(response) {
-  const match = /<(safe|low|middle|high)>/i.exec(extractResponseText(response));
+  const match = classificationHeader(extractResponseText(response));
   return match ? MODERATION_LEVELS[match[1].toLowerCase()] : MODERATION_LEVELS.safe;
 }
 
@@ -131,29 +132,45 @@ function parseModerationReason(value) {
   return normalizeMaskReason(`${category}: ${basis}`);
 }
 
-function parseClassificationReason(text, levelMatch) {
-  if (!levelMatch) return null;
-  // 理由もラベルの直後にあるものだけを採用する。本文に含まれる写しを拾うと、
-  // 投稿者自身で理由を操作できてしまう。
-  const window = text.slice(levelMatch.index, levelMatch.index + 400);
-  const match = /<reason>([^<>]{1,200})<\/reason>/i.exec(window);
+function classificationHeader(text) {
+  const match = /^\s*<(safe|low|middle|high)>(?:\s*<(?:age:(?:all|12|15|18)|author:(?:under13|13-15|16-17|18-24|25-34|35over|unknown)|report)>){0,3}/i.exec(text);
   if (!match) return null;
-  return parseModerationReason(match[1]);
+  const tags = [...match[0].matchAll(/<(age|author|report)(?::[^>]+)?>/gi)].map(tag => tag[1].toLowerCase());
+  if (new Set(tags).size !== tags.length || /^\s*<(safe|low|middle|high|age:|author:|report)/i.test(text.slice(match[0].length))) return null;
+  return match;
+}
+
+function parseClassificationReason(text, header) {
+  if (!header) return null;
+  const match = /^\s*<reason>([^<>]{1,200})<\/reason>/i.exec(text.slice(header[0].length));
+  return match ? parseModerationReason(match[1]) : null;
+}
+
+function parseSpamEvidence(text) {
+  const header = classificationHeader(text);
+  if (!header) return null;
+  const match = /^\s*<reason>[^<>]{1,200}<\/reason>\s*<spam-evidence>([^<>]{1,600})<\/spam-evidence>/i.exec(text.slice(header[0].length));
+  if (!match) return null;
+  try { return JSON.parse(match[1]); } catch (_) { return null; }
 }
 
 function parseClassification(response) {
   const text = extractResponseText(response);
-  // 年齢ラベルは違反ラベルの直後にあるものだけを採用する。本文に含まれる
-  // ラベル文字列の写しを拾うと、投稿者自身で推定を操作できてしまう。
-  const levelMatch = /<(safe|low|middle|high)>/i.exec(text);
-  const labelWindow = levelMatch ? text.slice(levelMatch.index, levelMatch.index + 160) : '';
+  const header = classificationHeader(text);
+  const labels = header?.[0] || '';
   return {
-    level: parseModerationLevel(response),
-    ageRating: parseAgeRating(labelWindow),
-    authorAgeBand: parseAuthorAgeBand(labelWindow),
-    reason: parseClassificationReason(text, levelMatch),
-    report: /<report>/i.test(labelWindow),
+    level: header ? MODERATION_LEVELS[header[1].toLowerCase()] : MODERATION_LEVELS.safe,
+    ageRating: parseAgeRating(labels),
+    authorAgeBand: parseAuthorAgeBand(labels),
+    reason: parseClassificationReason(text, header),
+    report: /<report>/i.test(labels),
   };
+}
+
+function finalizeSpam(classification, post, evidence, observedPosts, imageCount) {
+  if (!classification.reason?.startsWith('Spam:') || supportsSpam(post, evidence, observedPosts, imageCount)) return classification;
+  // 証拠不足の Spam 判定では処分・年齢変更・報告を行わない。
+  return { ...classification, level: MODERATION_LEVELS.safe, ageRating: null, reason: null, report: false };
 }
 
 function levelName(level) {
@@ -717,7 +734,8 @@ class AutoModerationService {
       error.code = 'AI_INVALID_RESPONSE';
       throw error;
     }
-    return parseClassification(response);
+    const classification = parseClassification(response);
+    return finalizeSpam(classification, post, parseSpamEvidence(extractResponseText(response)), [], images.length);
   }
 
   _moderationTools() {
@@ -736,10 +754,20 @@ class AutoModerationService {
     }
     tools.push({
       name: 'set_moderation_reason',
-      description: `モデレーションの理由を「カテゴリ: 具体的な根拠」の形で設定する。カテゴリは ${MODERATION_REASON_CATEGORIES.join(', ')} のいずれか1つ。根拠は、投稿のどの要素がそのカテゴリの基準にどう抵触するかを英語で具体的に書くこと。投稿内容の描写や要約だけを理由にせず、実施した対応や投稿の現在の状態、年齢推定の話は入れないこと。ワンクッションの付与、限定公開、対象年齢の引き上げを行う場合は必ず呼び出すこと。`,
+      description: `モデレーションの理由を「カテゴリ: 具体的な根拠」の形で設定する。カテゴリは ${MODERATION_REASON_CATEGORIES.join(', ')} のいずれか1つ。根拠は、投稿のどの要素がそのカテゴリの基準にどう抵触するかを英語で具体的に書くこと。投稿内容の描写や要約だけを理由にせず、実施した対応や投稿の現在の状態、年齢推定の話は入れないこと。Spam の場合はシステム指示の spam_evidence を必ず含めること。ワンクッションの付与、限定公開、対象年齢の引き上げを行う場合は必ず呼び出すこと。`,
       parameters: {
         type: 'object',
-        properties: { reason: { type: 'string' } },
+        properties: {
+          reason: { type: 'string' },
+          spam_evidence: {
+            type: 'object', properties: {
+              kind: { type: 'string', enum: [...SPAM_EVIDENCE_KINDS] },
+              excerpt: { type: 'string' }, action: { type: 'string' },
+              postIds: { type: 'array', items: { type: 'integer' } },
+              imageIndex: { type: 'integer' },
+            }, required: ['kind'],
+          },
+        },
         required: ['reason'],
       },
     });
@@ -762,7 +790,7 @@ class AutoModerationService {
       },
       {
         name: 'report_to_admin',
-        description: '自動モデレーションでは対応しきれない場合に、運営へ対応を依頼する。投稿単体では判断がつかない、前後の文脈やアカウント全体の確認が要る、対応の範囲を超えている、といった場合に呼び出すこと。理由の設定が必須。',
+        description: '自動モデレーションでは対応しきれない場合に、運営へ対応を依頼する。具体的な問題の根拠があり、人による対応が必要な場合だけ呼び出すこと。文脈が不足するだけでは報告しない。理由の設定が必須。',
         parameters: { type: 'object', properties: {} },
       },
       {
@@ -884,6 +912,7 @@ class AutoModerationService {
           const reason = parseModerationReason(args.reason);
           if (!reason) return { error: '理由は「カテゴリ: 具体的な根拠」の形で指定してください' };
           state.reason = reason;
+          state.spamEvidence = args.spam_evidence;
           return { ok: true };
         }
         case 'set_age_rating': {
@@ -906,7 +935,9 @@ class AutoModerationService {
           const viewerId = Number(post.userId ?? post.user_id) || null;
           const posts = await this.db.searchPosts(String(args.query || ''), 50);
           const viewable = await filterViewablePosts(this.db, posts || [], viewerId);
-          return { posts: viewable.slice(0, limit).map((entry) => this._postSummary(entry, 200)) };
+          const summaries = viewable.slice(0, limit).map((entry) => this._postSummary(entry, 200));
+          this._rememberSpamObservations(state, summaries);
+          return { posts: summaries };
         }
         case 'search_users': {
           const limit = Math.min(10, Math.max(1, Number(args.limit) || 5));
@@ -925,7 +956,9 @@ class AutoModerationService {
           if (!target || !await canViewPost(this.db, target, viewerId)) {
             return { error: 'ポストが見つかりません' };
           }
-          return { post: this._postSummary(target, 2000) };
+          const summary = this._postSummary(target, 2000);
+          this._rememberSpamObservations(state, [summary]);
+          return { post: summary };
         }
         case 'get_user': {
           const user = await this.db.getUserById(Number(args.user_id));
@@ -956,6 +989,7 @@ class AutoModerationService {
           const foundIds = selected.map((attachment) => attachmentIdOf(attachment));
           const parts = await this._getGeminiImageParts(selected);
           for (const part of parts) pendingImages.push(part.inlineData);
+          if (Number(target.id) === Number(post.id)) state.spamImageCount = (state.spamImageCount || 0) + parts.length;
           return {
             attachments: selected.map((attachment) => ({
               id: attachmentIdOf(attachment) ?? null,
@@ -971,6 +1005,14 @@ class AutoModerationService {
       }
     } catch (error) {
       return { error: error.message || 'ツールの実行に失敗しました' };
+    }
+  }
+
+  _rememberSpamObservations(state, posts) {
+    const rows = state.spamObservedPosts ||= new Map();
+    for (const post of posts) {
+      if (rows.size >= 50 && !rows.has(post.id)) break;
+      rows.set(post.id, post);
     }
   }
 
@@ -1045,7 +1087,7 @@ class AutoModerationService {
       error.code = 'AI_CAPABILITY';
       throw error;
     }
-    return {
+    const classification = {
       level: state.private && state.cushion
         ? MODERATION_LEVELS.high
         : state.private
@@ -1058,6 +1100,7 @@ class AutoModerationService {
       reason: state.reason,
       report: state.report,
     };
+    return finalizeSpam(classification, post, state.spamEvidence, [...(state.spamObservedPosts?.values() || [])], state.spamImageCount || 0);
   }
 
   _loadRulesContent() {
@@ -1145,13 +1188,21 @@ class AutoModerationService {
     }
 
     promptSections.push(
+      `【Spam の判定基準】\n` +
+      `短い投稿、質問、挨拶、感想、提案、技術的な意見、通常の返信、会話の途中、低情報量、話題が分からないことは Spam ではありません。例えば「PTR は差分取得よりリフレッシュの方が体験が良い」は普通の意見です。商用リンクや宣伝だけで Spam と断定しないでください。\n` +
+      `明らかに望まれていない大量・反復勧誘、欺瞞的な誘導、拡散・エンゲージメントの強要など、具体的な行為の証拠がある場合だけ Spam としてください。推測だけでは安全な投稿として扱い、報告もしないでください。\n` +
+      `Spam の判定には通常の理由に加え、非公開の証拠を指定してください。通常の応答では理由の直後に <spam-evidence>JSON</spam-evidence>、ツールでは set_moderation_reason の spam_evidence を使います。kind=direct: excerpt と action に、投稿本文から勧誘内容とその具体的な誘導方法の異なる連続した原文を正確に抜粋する。action はリンク、連絡、登録、購入、拡散等の具体的な勧誘行動を示す原文であり、普通の操作・意見は該当しない。kind=repeated: excerpt に反復される勧誘の原文、postIds に既に提示された同じ投稿者の別投稿2件以上のIDを指定する。単なる同じ挨拶等は対象外。kind=image: 実際に提示された判定対象画像の番号を imageIndex に指定する。いずれも証拠を確認できない場合は Spam としないでください。\n` +
+      `証拠の原文、リンク、個人情報、ID等は公開される理由には含めず、基準に抵触する具体的な行為だけを簡潔に説明してください。他カテゴリの基準は変更しません。`
+    );
+
+    promptSections.push(
       `【ペナルティの理由】\n` +
-      `<safe> 以外の判定${this.mode === 'v2' ? '、または対象年齢 <age:12> 以上の設定' : ''}はペナルティであり、理由が必須です。運営への報告にも理由が必須です。ラベルの直後に <reason>カテゴリ: 具体的な根拠</reason> を必ず出力してください。カテゴリは ${MODERATION_REASON_CATEGORIES.join(', ')} のいずれか1つです。根拠は、投稿のどの要素がそのカテゴリの基準にどう抵触するかを英語で具体的に書いてください。投稿内容の描写や要約だけでは理由になりません。実施した対応や投稿の現在の状態（限定公開済み、ワンクッション済みなど）には触れないでください。年齢の推定にも触れないでください。例: <reason>Sexual content: The image shows a person posing in revealing clothing</reason>、<reason>Threats: The post states an intent to bomb a named school</reason>`
+      `<safe> 以外の判定${this.mode === 'v2' ? '、または対象年齢 <age:12> 以上の設定' : ''}はペナルティであり、理由が必須です。運営への報告にも理由が必須です。ラベルの直後に <reason>カテゴリ: 具体的な根拠</reason> を必ず出力してください。カテゴリは ${MODERATION_REASON_CATEGORIES.join(', ')} のいずれか1つです。根拠は、投稿のどの要素がそのカテゴリの基準にどう抵触するかを英語で具体的に、カテゴリを含めて ${MASK_REASON_MAX_LENGTH} 文字以内の完結した短文で書いてください。投稿内容の描写や要約だけでは理由になりません。実施した対応や投稿の現在の状態（限定公開済み、ワンクッション済みなど）には触れないでください。年齢の推定にも触れないでください。例: <reason>Sexual content: The image shows a person posing in revealing clothing</reason>、<reason>Threats: The post states an intent to bomb a named school</reason>`
     );
 
     promptSections.push(
       `【運営への報告】\n` +
-      `自動モデレーションの対応だけでは完結しない場合は、運営へ報告してください。投稿単体では判断がつかない、前後の文脈やアカウント全体の確認が要る、対応の範囲を超えている、といった場合です。報告する場合はラベルの並びに <report> を加えてください。ワンクッションなどの対応と併用できます。`
+      `具体的な違反・危険の根拠があり、自動モデレーションの対応だけでは完結しない場合は、運営へ報告してください。単に投稿の情報や前後の文脈が不足している、価値が分からないという理由では報告しないでください。報告する場合はラベルの並びに <report> を加えてください。ワンクッションなどの対応と併用できます。`
     );
 
     promptSections.push(
