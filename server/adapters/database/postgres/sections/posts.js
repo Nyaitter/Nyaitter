@@ -583,6 +583,19 @@ const methods = {
 		return rows.map((row) => Number(row.id));
 	},
 
+	// Internal read for extraction writes. Public post normalization synthesizes
+	// viewContent for old rows, so its value cannot distinguish a persisted SQL
+	// NULL from an extracted value. Do not add this revision to public posts.
+	async getPostKeywordBackfillState(postId) {
+		const { rows } = await this.pool.query(
+			`SELECT id, content, view_content, tags, genres, tags_generated_at,
+			        extraction_version, xmin::text AS extraction_revision
+			 FROM posts WHERE id = $1`,
+			[Number(postId)],
+		);
+		return rows[0] || null;
+	},
+
 	_invalidateNewReward(post) {
 		if (!post || post.scheduledAt || post.lock || post.groupId || post.replyTo || post.repostTo) return;
 		const cached = this._userCache?.get(Number(post.userId)) || this._authorCache?.get(Number(post.userId));
@@ -612,7 +625,7 @@ const methods = {
 		return published;
 	},
 
-	async updatePost(postId, fields) {
+	async updatePost(postId, fields, { expectedExtractionRevision } = {}) {
 
 		const sets = [];
 		const values = [];
@@ -691,9 +704,14 @@ const methods = {
 			return this.getPostById(postId);
 		}
 		const result = await this._withTransaction(async (client) => {
+			// Lock and compare the revision in the same query. A concurrent edit
+			// between the backfill's read/extraction and here cannot be overwritten.
+			const guarded = expectedExtractionRevision !== undefined;
 			const existingResult = await client.query(
-				'SELECT user_id, tags, genres FROM posts WHERE id = $1 FOR UPDATE',
-				[Number(postId)],
+				guarded
+					? 'SELECT user_id, tags, genres FROM posts WHERE id = $1 AND xmin::text = $2 FOR UPDATE'
+					: 'SELECT user_id, tags, genres FROM posts WHERE id = $1 FOR UPDATE',
+				guarded ? [Number(postId), String(expectedExtractionRevision)] : [Number(postId)],
 			);
 			const existing = existingResult.rows[0];
 			if (!existing) return null;
@@ -715,11 +733,14 @@ const methods = {
 				await this._adjustUserGenreAffinitiesForGenres(client, existing.user_id, existing.genres, -1);
 				await this._adjustUserGenreAffinitiesForGenres(client, existing.user_id, updated.genres, 1);
 			}
-			if (updated) {
+			if (updated && !guarded) {
 				this._getPostCache()?.set(updated.id, updated);
 			}
 			return updated;
 		});
+		// Backfill rows were read without author projection. Invalidate rather
+		// than caching the partial update result, and only after commit.
+		if (result && expectedExtractionRevision !== undefined) this._getPostCache()?.delete(result.id);
 		if (result && (fields.content !== undefined || fields.attachments !== undefined
 			|| fields.postOptions !== undefined || fields.lock !== undefined)) {
 			this._invalidateRepostEvidence(result.id);

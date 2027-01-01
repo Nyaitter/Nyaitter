@@ -21,6 +21,10 @@ function extractionVersionOf(post) {
 function needsExtraction(post) {
   if (!post) return false;
   if (post.viewContent == null && post.view_content == null) return true;
+  return needsKeywordExtraction(post);
+}
+
+function needsKeywordExtraction(post) {
   if (post.tagsGeneratedAt == null && post.tags_generated_at == null) return true;
   return extractionVersionOf(post) < EXTRACTION_VERSION;
 }
@@ -81,8 +85,46 @@ class PostKeywordBackfillService {
     try {
       this.postActionQueue.enqueue('post-keyword-backfill', async () => {
         try {
-          const currentPost = await db.getPostById(normalizedId);
+          // PostgreSQL exposes the persisted extraction fields separately from
+          // the public/cache-normalized post. Other adapters retain their path.
+          const rawReader = typeof db.getPostKeywordBackfillState === 'function';
+          const readState = () => rawReader
+            ? db.getPostKeywordBackfillState(normalizedId)
+            : db.getPostById(normalizedId);
+          const writeState = (post, fields) => {
+            if (!rawReader) return db.updatePost(normalizedId, fields);
+            if (post.extraction_revision == null) throw new Error('Missing extraction revision');
+            return db.updatePost(normalizedId, fields, { expectedExtractionRevision: post.extraction_revision });
+          };
+          const publishState = (updated, fallback) => {
+            if (rawReader) {
+              if (!updated) return; // revision lost; no write to publish
+              // Guarded updates return a row without joined projections.
+              // Keep all raw backfill branches on the same invalidation path.
+              timelineCacheManager.invalidatePostEntries(normalizedId);
+            } else {
+              timelineCacheManager.updatePost(updated || fallback);
+            }
+            invalidateSerializedPost(normalizedId);
+          };
+          const currentPost = await readState();
           if (!currentPost) {
+            this.failuresByPostId.delete(normalizedId);
+            return;
+          }
+          if (rawReader && currentPost.view_content == null && !needsKeywordExtraction(currentPost)) {
+            // The keywords already use the current definition; fill only the
+            // persisted searchable view. Avoid the tokenizer, tag timestamp
+            // changes, and keyword affinity writes. Preserve existing genres,
+            // and fill missing classifiable genres from the existing tags.
+            const viewContent = extractViewContent(String(currentPost.content || ''));
+            const fields = { viewContent };
+            if (normalizePostGenres(currentPost.genres).length === 0) {
+              const genres = classifyPostGenres(Array.isArray(currentPost.tags) ? currentPost.tags : []);
+              if (genres.length > 0) fields.genres = genres;
+            }
+            const updated = await writeState(currentPost, fields);
+            publishState(updated);
             this.failuresByPostId.delete(normalizedId);
             return;
           }
@@ -94,9 +136,10 @@ class PostKeywordBackfillService {
             }
             const existingTags = Array.isArray(currentPost.tags) ? currentPost.tags : [];
             const genres = classifyPostGenres(existingTags);
-            const updated = await db.updatePost(normalizedId, { genres });
-            timelineCacheManager.updatePost(updated || { ...currentPost, genres });
-            invalidateSerializedPost(normalizedId);
+            if (genres.length > 0) {
+              const updated = await writeState(currentPost, { genres });
+              publishState(updated, { ...currentPost, genres });
+            }
             this.failuresByPostId.delete(normalizedId);
             return;
           }
@@ -105,7 +148,7 @@ class PostKeywordBackfillService {
           const tags = await extractPostKeywords(viewContent);
           // 抽出中に編集されていたら、古い本文から作った主要語は書き込まない。
           // 編集側で主要語も付け直されている。
-          const latestPost = await db.getPostById(normalizedId).catch(() => null);
+          const latestPost = await readState().catch(() => null);
           if (!latestPost
             || String(latestPost.content || '') !== sourceContent
             || !needsExtraction(latestPost)) {
@@ -120,9 +163,8 @@ class PostKeywordBackfillService {
             tagsGeneratedAt: new Date().toISOString(),
             extractionVersion: EXTRACTION_VERSION,
           };
-          const updated = await db.updatePost(normalizedId, updateFields);
-          timelineCacheManager.updatePost(updated || { ...currentPost, ...updateFields });
-          invalidateSerializedPost(normalizedId);
+          const updated = await writeState(latestPost, updateFields);
+          publishState(updated, { ...currentPost, ...updateFields });
           this.failuresByPostId.delete(normalizedId);
         } catch (error) {
           const count = (this.failuresByPostId.get(normalizedId)?.count || 0) + 1;

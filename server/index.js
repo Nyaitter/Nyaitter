@@ -83,6 +83,7 @@ const ReadOnlyRequestQueue = require('./services/ReadOnlyRequestQueue');
 const PostEventOutbox = require('./services/PostEventOutbox');
 const PostKeywordBackfillService = require('./services/PostKeywordBackfillService');
 const { startPostExtractionSweep } = require('./services/PostKeywordBackfillService');
+const { stopKeywordTokenizer } = require('./services/PostKeywordService');
 const { getPublicUrl, getFrontendUrl, getFrontendRedirectBase, getOembedBaseUrl, getShareUrl, getShareListenPort, isShareRequest, toLocalRedirectPath } = require('./utils/nyaitterAddress');
 const { startOperatorControlServer } = require('./utils/operatorControl');
 const { getEmbeddedMailServer } = require('./services/mail/EmbeddedMailServer');
@@ -1491,6 +1492,7 @@ async function shutdown(signal) {
         postActionQueue.stop();
         readOnlyRequestQueue.stop();
         postEventOutbox?.stop();
+        await stopKeywordTokenizer();
         await dbAdapter.flushPendingAffinityWrites?.().catch(() => {});
         try {
             await require('./services/ReputationService').flushPostTrust(dbAdapter);
