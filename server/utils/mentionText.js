@@ -30,6 +30,17 @@ function isMentionedInText(content, userId) {
   return extractNumericHashtagUserIds(text).includes(id);
 }
 
+function extractMentionedUserIds(content) {
+  const text = String(content ?? '');
+  const ids = new Set(extractNumericHashtagUserIds(text));
+  for (const [, digits] of text.matchAll(/@(-?\d+)\b/g)) {
+    const id = Number(digits);
+    // Unlike hashtags, @ mentions must use the canonical spelling of the ID.
+    if (isUserId(id) && String(id) === digits) ids.add(id);
+  }
+  return ids;
+}
+
 // メンションの直前が区切りになるかどうか。メールアドレスや URL の一部は対象にしない。
 function isMentionBoundaryBefore(source, index) {
   if (index <= 0) return true;
@@ -242,6 +253,7 @@ async function normalizeMentions(content, db) {
 module.exports = {
   NUMERIC_HASHTAG_REGEX,
   extractNumericHashtagUserIds,
+  extractMentionedUserIds,
   isMentionedInText,
   normalizeMentions,
 };

@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const DatabaseAdapter = require('../adapters/database/DatabaseAdapter');
 const InMemoryAdapter = require('../adapters/database/InMemoryAdapter');
-const { normalizeMentions } = require('./mentionText');
+const { extractMentionedUserIds, isMentionedInText, normalizeMentions } = require('./mentionText');
 
 async function makeDb() {
   const db = new InMemoryAdapter();
@@ -14,6 +14,16 @@ async function makeDb() {
   await db.updateUserProfile(bob.id, { handle_id: 'bob_1' });
   return { db, alice, bob };
 }
+
+test('返信制限の数値メンションを一括で調べても単件の判定と一致する', () => {
+  const content = 'mail@1! @2a @03 #004 #5, @6_ @7日 https://example.com/@8 @-1 @-9 #10/ @9007199254740992';
+  const candidates = [-9, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 9007199254740992];
+  const ids = extractMentionedUserIds(content);
+  assert.deepEqual([...ids].sort((a, b) => a - b), [-1, 1, 4, 7, 8, 10]);
+  for (const id of candidates) {
+    assert.equal(ids.has(id), isMentionedInText(content, id), String(id));
+  }
+});
 
 test('ハンドルのみのメンションを番号付きへ書き直す', async () => {
   const { db, alice, bob } = await makeDb();

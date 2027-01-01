@@ -54,6 +54,41 @@ test('本文だけの編集でマスク・鍵・添付が消えない', async ()
   assert.ok(!cleared.attachments || cleared.attachments.length === 0);
 });
 
+test('編集後の返信制限は本文のメンションとフォロー関係を保つ', async () => {
+  for (const replyControl of ['mentioned', 'following']) {
+    const db = new InMemoryAdapter();
+    const author = await db.createUser({ name: 'author' });
+    const atMention = await db.createUser({ name: 'at-mention' });
+    const hashtagMention = await db.createUser({ name: 'hashtag-mention' });
+    const followed = await db.createUser({ name: 'followed' });
+    const other = await db.createUser({ name: 'other' });
+    await db.toggleFollow(author.id, followed.id);
+    const checkedFollowIds = [];
+    const isFollowing = db.isFollowing.bind(db);
+    db.isFollowing = async (followerId, followingId) => {
+      checkedFollowIds.push(followingId);
+      return isFollowing(followerId, followingId);
+    };
+    const post = await db.createPost({ userId: author.id, content: 'original' });
+    const createReply = (user) => db.createPost({ userId: user.id, content: 'reply', replyTo: post.id });
+    const replies = await Promise.all([author, atMention, atMention, hashtagMention, followed, other].map(createReply));
+    const content = `@${atMention.id}! #0${hashtagMention.id} @0${other.id} #${other.id},`;
+
+    const edited = await processEditPostAction(editContext(db, author.id), {
+      postId: post.id, userId: author.id, content, replyControl,
+    });
+    assert.equal(edited.content, content);
+    assert.equal(edited.replyControl, replyControl);
+    const retained = await Promise.all(replies.map(({ id }) => db.getPostById(id)));
+    assert.deepEqual(retained.map(reply => reply?.replyControl), [
+      replyControl, replyControl, replyControl, replyControl,
+      replyControl === 'following' ? replyControl : undefined, undefined,
+    ]);
+    assert.deepEqual(checkedFollowIds.sort((a, b) => a - b),
+      replyControl === 'following' ? [followed.id, other.id].sort((a, b) => a - b) : []);
+  }
+});
+
 async function startApp(t, db, mount) {
   const app = express();
   app.use(express.json());

@@ -52,6 +52,7 @@ const {
 } = require('./GroupService');
 const {
   extractNumericHashtagUserIds,
+  extractMentionedUserIds,
   isMentionedInText,
 } = require('../utils/mentionText');
 
@@ -1084,16 +1085,18 @@ async function runEditPostAction(context, { postId, userId, content, attachments
       }
       if (replyIds.length > 0) {
         const existingReplies = await context.db.getPostsByIds(replyIds);
+        let mentionedUserIds;
         for (const reply of existingReplies) {
           if (!reply) continue;
           if (replyControl !== 'everyone' && Number(reply.userId) !== Number(userId)) {
-            const isMentioned = isMentionedInText(normalizedContent, reply.userId);
+            mentionedUserIds ??= extractMentionedUserIds(normalizedContent);
+            const isMentioned = mentionedUserIds.has(Number(reply.userId));
             let permitted = false;
             if (replyControl === 'following') {
-              const isFollowed = typeof context.db.isFollowing === 'function'
-                ? await context.db.isFollowing(Number(userId), Number(reply.userId))
-                : false;
-              permitted = isMentioned || isFollowed;
+              permitted = isMentioned || (
+                typeof context.db.isFollowing === 'function'
+                && await context.db.isFollowing(Number(userId), Number(reply.userId))
+              );
             } else if (replyControl === 'mentioned') {
               permitted = isMentioned;
             }
