@@ -5,6 +5,9 @@
 
 const MAX_REACTION_EMOJI_LENGTH = 16;
 const MAX_REACTION_EMOJI_CODE_POINTS = 8;
+// NyarkDown / Hub の既存トークン形式。クライアントごとの絵文字一覧には依存しない。
+const CUSTOM_REACTION_TOKEN = /^_(?:[A-Za-z0-9_-]{1,80}|[A-Za-z0-9_-]{1,40}:[A-Za-z0-9_-]{1,40})_$/;
+const MAX_REACTION_TOKEN_LENGTH = 83;
 const MAX_REACTIONS_PER_MESSAGE = 20;
 const MAX_REACTIONS_PER_USER = 20;
 const MAX_USERS_PER_REACTION = 500;
@@ -12,6 +15,7 @@ const MAX_USERS_PER_REACTION = 500;
 function normalizeReactionEmoji(value) {
   if (typeof value !== 'string') return '';
   const emoji = value.trim();
+  if (CUSTOM_REACTION_TOKEN.test(emoji)) return emoji;
   if (!emoji || emoji.length > MAX_REACTION_EMOJI_LENGTH) return '';
   if ([...emoji].length > MAX_REACTION_EMOJI_CODE_POINTS) return '';
   // 制御文字と、HTML へ埋め込まれたときの区切りになりうる記号を拒否する。
@@ -108,9 +112,10 @@ module.exports = {
 const MAX_REACTIONS = 20; // Codex Cloud 側の実装で使う上限
 
 function normalizeDmReaction(value) {
-	if (typeof value !== 'string' || value.length > 16) return null;
+	if (typeof value !== 'string' || value.length > MAX_REACTION_TOKEN_LENGTH) return null;
 	const emoji = value.trim();
-	if (!emoji || [...emoji].length > 8 || !/\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(emoji)) return null;
+	if (CUSTOM_REACTION_TOKEN.test(emoji)) return emoji;
+	if (value.length > MAX_REACTION_EMOJI_LENGTH || !emoji || [...emoji].length > MAX_REACTION_EMOJI_CODE_POINTS || !/\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(emoji)) return null;
 	return /^(?:\p{Emoji}|\p{Emoji_Modifier}|\u200d|\ufe0f|\u20e3|[\u{e0020}-\u{e007f}])+$/u.test(emoji) ? emoji : null;
 }
 
