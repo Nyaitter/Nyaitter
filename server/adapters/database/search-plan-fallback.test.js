@@ -1598,3 +1598,91 @@ test('expired race releases a late pool connection without starting its SQL', as
   assert.equal(released,1);
   assert.equal(queried,0);
 });
+
+test('two positive short terms intersect candidate indexes and keep exact body/tag, ACL and cursor boundaries', async () => {
+  const db=new PostgresAdapter({});
+  const { encodePostCursor }=require('../../utils/postCursor');
+  const captured=[];
+  db._runShortConjunctionSearch=async ordered=>{captured.push(ordered);return[]};
+  const filters=parsePostSearchQuery('猫 犬');
+  await db.searchPostIds('猫 犬',30,0,null,1,{searchFilters:filters});
+  const first=captured[0];
+  assert.match(first.sql,/candidate_post/);
+  assert.match(first.sql,/visible_post/);
+  assert.match(first.indexed.jp.sql,/post_search_jp_chars WHERE chars @> \$1::smallint\[\]/);
+  assert.deepEqual(first.indexed.jp.values[0],[...'猫犬'].map(c=>c.codePointAt(0)-12288).sort((a,b)=>a-b));
+  assert.match(first.indexed.spaced.sql,/WITH text_matches AS MATERIALIZED \(SELECT id AS post_id FROM posts WHERE group_id IS NULL AND nyaitter_search_spaced.*LIKE \$1 AND nyaitter_search_spaced.*LIKE \$2\)/s);
+  for(const candidate of [first.indexed.jp,first.indexed.spaced]){
+    assert.match(candidate.sql,/CROSS JOIN LATERAL/);
+    assert.match(candidate.sql,/parent_post.id = posts.reply_to/);
+    assert.equal((candidate.sql.match(/position\(/g)||[]).length,4);
+    assert.match(candidate.sql,/ORDER BY matched.created_at DESC, matched.id DESC LIMIT \$\d+$/);
+  }
+  const cursor=encodePostCursor({id:123,created_at:'2026-01-01T00:00:00Z'});
+  await db.searchPostIds('猫 犬',30,0,null,1,{searchFilters:filters,cursor});
+  assert.match(captured[1].indexed.jp.sql,/\(created_at, id\) < \(\$4, \$5\)/);
+  assert.equal(captured[1].indexed.jp.values[4],123);
+  await db.searchPostIds('猫 犬',30,12,null,1,{searchFilters:filters});
+  assert.match(captured[2].indexed.spaced.sql,/OFFSET \$\d+$/);
+  await db.searchPostIds('猫 犬',30,0,77,1,{searchFilters:filters});
+  assert.match(captured[3].indexed.jp.sql,/id < \$4/);
+});
+test('two-short conjunction only: OR, negation, nonshort terms and operator filters keep the old runner', async () => {
+  const db=new PostgresAdapter({});
+  let path=[];
+  db._runShortConjunctionSearch=async ordered=>{path.push('short');return[]};
+  db._runAdvancedSearchQuery=async()=>{path.push('other');return[]};
+  for(const q of ['猫 犬','!? ??','aa bb','猫 OR 犬','猫 -犬','猫 has:media','猫 技術開発']){
+    await db.searchPostIds(q,30,0,null,1,{searchFilters:parsePostSearchQuery(q)});
+  }
+  assert.deepEqual(path,['short','short','short','other','other','other','other']);
+});
+test('short conjunction plans use maximum two simultaneous variants and alternate after timeout', async () => {
+  const db=new PostgresAdapter({});
+  const seen=[];
+  db._raceSearchPlans=async(specs, delay, deadline)=>{
+    seen.push(specs);
+    assert.ok(deadline>Date.now() && deadline-Date.now()<=750);
+    assert.equal(specs.filter(s=>!s.afterFailure).length,2);
+    const indexed=specs.find(s=>s.mode==='short-jp');
+    const spaced=specs.find(s=>s.mode==='short-spaced');
+    assert.ok(indexed.requireJpBitmap);
+    assert.ok(spaced.requireSpacedBitmap);
+    return {mode:'short-spaced',rows:[{id:7,created_at:'2026-01-01T00:00:00Z'}]};
+  };
+  const words='猫 犬',filters=parsePostSearchQuery(words);
+  assert.deepEqual((await db.searchPostIds(words,30,0,null,1,{searchFilters:filters})).ids,[7]);
+  assert.equal(seen[0][2].afterFailure,'short-jp');
+  assert.deepEqual((await db.searchPostIds(words,30,0,null,1,{searchFilters:filters})).ids,[7]);
+  assert.equal(seen[1][2].afterFailure,'short-spaced','warm successful index is preferred');
+  await db.searchPostIds('あい うえ',30,0,null,1,{searchFilters:parsePostSearchQuery('あい うえ')});
+  assert.equal(seen[2][2].afterFailure,'short-spaced','adjacency-sensitive terms start with spaced index');
+});
+test('short conjunction deadline never restarts the same failed ordered statement', async ()=>{
+  const db=new PostgresAdapter({});
+  let attempts=0;
+  db._raceSearchPlans=async()=>{attempts++;throw Object.assign(new Error('all search plans failed'),{failures:[{mode:'short-ordered',error:{code:'57014'}},{mode:'short-jp',error:{code:'57014'}},{mode:'short-spaced',error:{code:'57014'}}]})};
+  db._runAdvancedSearchQueryFallback=async()=>assert.fail('do not restart an exhausted interactive search');
+  await assert.rejects(db.searchPostIds('猫 犬',30,0,null,1,{searchFilters:parsePostSearchQuery('猫 犬')}),e=>e.statusCode===503);
+  assert.equal(attempts,1);assert.equal(db._searchActiveSlots,0);
+});
+
+test('short conjunction uses the route shared deadline and never resets an expired window', async () => {
+  const db=new PostgresAdapter({});
+  const filters=parsePostSearchQuery('猫 犬');
+  assert.equal(db.supportsShortConjunctionSearch(filters),true);
+  assert.equal(db.supportsShortConjunctionSearch(parsePostSearchQuery('猫 OR 犬')),false);
+  assert.equal(db.supportsShortConjunctionSearch(parsePostSearchQuery('猫 has:media')),false);
+  assert.equal(db.supportsShortConjunctionSearch(null),false);
+  let calls=0;
+  const startedAt=Date.now()-300;
+  db._runShortConjunctionSearch=async (ordered,key,deadline)=>{
+    calls++;
+    assert.equal(deadline,startedAt+750);
+    return [];
+  };
+  await db.searchPostIds('猫 犬',30,0,null,1,{searchFilters:filters,searchStartedAt:startedAt});
+  await assert.rejects(db.searchPostIds('猫 犬',30,0,null,1,{searchFilters:filters,searchStartedAt:Date.now()-1000}), e=>e.statusCode===503);
+  assert.equal(calls,1);
+  assert.equal(db._searchActiveSlots,0);
+});

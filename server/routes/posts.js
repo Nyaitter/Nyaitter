@@ -391,7 +391,8 @@ async function getDiscoverableModePage(
 	// Search's raw result windows are dated, not ID-only. Retain their exact
 	// cursor for additional visibility windows even when the incoming request
 	// starts on the first page. A legacy beforeId bound cannot be discarded.
-	const searchKeyset = mode === 'search' && !searchFilters && beforeId == null
+	const shortConjunction = mode === 'search' && !offset && db.supportsShortConjunctionSearch?.(searchFilters) === true;
+	const searchKeyset = mode === 'search' && (!searchFilters || shortConjunction) && beforeId == null
 		&& db.supportsDatedSearchCursor === true;
 	const searchStartedAt = searchKeyset && !offset ? Date.now() : null;
 	const page = getDiscoverablePostPage({

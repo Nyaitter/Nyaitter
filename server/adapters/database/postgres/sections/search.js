@@ -16,10 +16,11 @@ const SEARCH_PLAN_PROBE_TTL_MS = 600000;
 const SPACED_FIRST_MAX_INDEX_ROWS = 512;
 const SPACED_FIRST_TIMEOUT_MS = 1000;
 const JP_EXACT_SEARCH_TIMEOUT_MS = 3000;
-const INTERACTIVE_TRIGRAM_BUDGET_MS = 750;
+const INTERACTIVE_SEARCH_BUDGET_MS = 750;
 const INTERACTIVE_TRIGRAM_SUFFIX_MS = 120;
 const INTERACTIVE_TRIGRAM_CACHED_ORDERED_HEADSTART_MS = 30;
 const INTERACTIVE_TRIGRAM_SUFFIX_MAX_ESTIMATE = 4096;
+const SHORT_CONJUNCTION_FIRST_INDEX_BUDGET_MS = 120;
 
 function searchDeadlineError() {
 	return Object.assign(new Error('search timed out'), { code: '57014' });
@@ -38,7 +39,7 @@ function hasAsciiTrigram(word) {
 
 function interactiveSearchDeadline(q, { normalizedLimit, normalizedOffset, searchStartedAt = null }) {
 	return normalizedOffset + normalizedLimit <= 100 && hasAsciiTrigram(q) && simpleSubstringCandidate(q) && !leadingSymbolWindow(q)
-		? Math.min(Date.now(), searchStartedAt ?? Infinity) + INTERACTIVE_TRIGRAM_BUDGET_MS : null;
+		? Math.min(Date.now(), searchStartedAt ?? Infinity) + INTERACTIVE_SEARCH_BUDGET_MS : null;
 }
 
 // A coalesced cache read remains shared by the other callers. The timeout
@@ -285,6 +286,12 @@ function simpleCandidateText(words, substrings, patterns, wrap = false, encodeWi
 	return { values, clause: wrap || parts.length > 1 ? `(${parts.join(' OR ')})` : parts[0] };
 }
 
+function shortConjunctionWords(searchFilters) {
+	const tokens = searchFilters?.tokens || [];
+	return tokens.length === 2 && tokens.every(token => token.type === 'text' && !token.negative && spacedSearchPatterns(token.value))
+		? tokens.map(token => token.value) : null;
+}
+
 function sparseTextProbe(clause, values, patternCount) {
 	return { sql: `SELECT id FROM posts WHERE group_id IS NULL AND ${clause}`, values: values.slice(0, patternCount) };
 }
@@ -356,6 +363,12 @@ function sliceSimpleSearchResult(canonical, limit) {
 }
 
 const methods = {
+	// Routing may use our dated raw-window cursor only for exactly the
+	// advanced conjunction shape that the bounded search runner handles.
+	supportsShortConjunctionSearch(searchFilters) {
+		return Boolean(shortConjunctionWords(searchFilters));
+	},
+
 	_searchConcurrencyLimit() {
 		const configured = Math.floor(Number(this.config?.searchMaxConcurrent));
 		return Number.isFinite(configured) && configured > 0 ? configured : SEARCH_MAX_CONCURRENT;
@@ -713,15 +726,17 @@ const methods = {
 			try {
 				if (settings) await client.query(deadlineSettings(settings));
 				checkActive();
-				if (spec.requireBitmap) {
+				if (spec.requireBitmap || spec.requireSpacedBitmap || spec.requireJpBitmap) {
 					// 候補を索引で引く形にならない場合は実行しない。
 					// EXPLAIN の結果は条件ごとにキャッシュして再実行しない。
 					const probeKey = bitmapProbeKey(spec.mode, spec.sql, spec.values);
 					const query = (text, params) => client.query(text, params);
-					const probe = spec.maxTrigramRows
+					const probe = spec.maxTrigramRows || spec.requireSpacedBitmap || spec.requireJpBitmap
 						? await this._probeSearchBitmapPlan(query, probeKey, spec.sql, spec.values)
 						: null;
-					const usesBitmap = probe ? probe.usesBitmap : await this._probePlanUsesBitmap(query, probeKey, spec.sql, spec.values);
+					const usesBitmap = spec.requireSpacedBitmap ? Number.isFinite(probe?.spacedIndexRows)
+						: spec.requireJpBitmap ? Boolean(probe?.usesJpBitmap)
+						: probe ? probe.usesBitmap : await this._probePlanUsesBitmap(query, probeKey, spec.sql, spec.values);
 					checkActive();
 					// A very large suffix candidate is not a useful trial: the full
 					// term is more selective. Skip only the heuristic plan, never
@@ -933,7 +948,7 @@ const methods = {
 		const ordered = {
 			mode: 'ordered', sql: orderedSql, values: orderedValues, early: !exactFirst,
 			startDelayMs: exactFirst || preferred === 'substring' ? 8 : 0,
-			settings: `BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${INTERACTIVE_TRIGRAM_BUDGET_MS}ms'`,
+			settings: `BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${INTERACTIVE_SEARCH_BUDGET_MS}ms'`,
 		};
 		const suffix = {
 			mode: 'substring', sql: candidate.sql, values: candidate.values, early: !exactFirst,
@@ -948,7 +963,7 @@ const methods = {
 		const exact = {
 			mode: 'plain', sql: candidate.exact.sql, values: candidate.exact.values,
 			early: exactFirst, startDelayMs: 0,
-			settings: `BEGIN; SET LOCAL statement_timeout = '${INTERACTIVE_TRIGRAM_BUDGET_MS}ms'`,
+			settings: `BEGIN; SET LOCAL statement_timeout = '${INTERACTIVE_SEARCH_BUDGET_MS}ms'`,
 			...(!exactFirst ? { afterFailure: 'substring' } : {}),
 		};
 		try {
@@ -1280,6 +1295,10 @@ const methods = {
 			}
 		}
 
+		const shortWords = shortConjunctionWords(options.searchFilters);
+		const shortDeadline = shortWords && normalizedOffset + normalizedLimit <= 100
+			? Math.min(Date.now(), Number.isFinite(options.searchStartedAt) ? options.searchStartedAt : Infinity) + INTERACTIVE_SEARCH_BUDGET_MS
+			: null;
 		const buildAdvanced = (textForm) => {
 			const values = [];
 			const clauses = ['group_id IS NULL', ...(textForm === 'pattern'
@@ -1299,6 +1318,14 @@ const methods = {
 				values.push(normalizedOffset);
 				offsetSql = ` OFFSET $${values.length}`;
 			}
+			if (shortDeadline && textForm === 'position') {
+				const tail = `LIMIT $${limitIdx}${offsetSql}`;
+				const indexed = this._buildShortConjunctionCandidates(shortWords, clauses, values, tail, viewerId);
+				// For conjunctions of text tokens the position form uses only the
+				// two generated covering columns, even for escaped ASCII symbols.
+				const sql = this._simpleOrderedSearchSql(clauses, values, tail, viewerId, []);
+				return { sql, values, indexed };
+			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
 				PUBLIC_SEARCH_ACL);
 			if (viewerClause) clauses.push(viewerClause);
@@ -1307,12 +1334,14 @@ const methods = {
 				values,
 			};
 		};
-		const candidate = buildAdvanced('pattern');
+		const candidate = shortDeadline ? null : buildAdvanced('pattern');
 		const ordered = buildAdvanced('position');
 		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
 		let rows;
 		try {
-			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
+			rows = shortDeadline
+				? await this._withSearchSlot(() => this._runShortConjunctionSearch(ordered, planKey, shortDeadline), shortDeadline)
+				: await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, normalizedOffset + normalizedLimit);
 		} catch (error) {
 			throw asSearchBusy(error);
 		}
@@ -1363,6 +1392,83 @@ const methods = {
 				OFFSET 0
 			) visible
 			ORDER BY matched.created_at DESC, matched.id DESC ${tail}`;
+	},
+
+	// For two positive short terms in AND, first intersect the necessary index
+	// conditions. The exact predicate still rechecks each term independently,
+	// including matches across body and tags. Never apply LIMIT before ACL.
+	_buildShortConjunctionCandidates(words, clauses, orderedValues, tail, viewerId) {
+		const build = (lookup, lookupValues, alias) => {
+			const values = [...lookupValues, ...orderedValues];
+			const shift = sql => sql.replace(/\$(\d+)/g, (_, n) => `$${Number(n) + lookupValues.length}`);
+			const exact = [`posts.id = ${alias}.post_id`, ...clauses.map(shift)];
+			const acl = this._viewerPostExclusionSql('', values, viewerId, SUBSTRING_PUBLIC_SEARCH_ACL);
+			if (acl) exact.push(acl);
+			return {
+				sql: `WITH ${alias} AS MATERIALIZED (${lookup})
+					SELECT matched.id, matched.created_at FROM ${alias}
+					CROSS JOIN LATERAL (
+						SELECT id, created_at FROM posts WHERE ${exact.join(' AND ')} OFFSET 0
+					) matched ORDER BY matched.created_at DESC, matched.id DESC ${shift(tail)}`,
+				values,
+			};
+		};
+		const spacedValues = [];
+		const spacedConjunction = words.map(word => spacedLikeClause('', spacedSearchPatterns(word), spacedValues));
+		const spaced = build(`SELECT id AS post_id FROM posts WHERE group_id IS NULL AND ${spacedConjunction.join(' AND ')}`, spacedValues, 'text_matches');
+		const wordsChars = words.map(jpSearchTokens);
+		// Both terms must be present. Union their required characters into one
+		// containment lookup (not two independent OR candidates). Position is
+		// checked again on the post: this is not phrase or fuzzy expansion.
+		const jp = wordsChars.every(Boolean)
+			? build('SELECT post_id FROM post_search_jp_chars WHERE chars @> $1::smallint[]',
+				[[...new Set(wordsChars.flat())].sort((a, b) => a - b)], 'jp_matches')
+			: null;
+		return { spaced, jp, singleCharacters: words.every(word => [...word].length === 1) };
+	},
+
+	async _runShortConjunctionSearch(ordered, planKey, deadline) {
+		remainingSearchMs(deadline);
+		const cache = this._advancedSearchPlanCache || (this._advancedSearchPlanCache = new Map());
+		const key = `short-conjunction\n${planKey}`;
+		const stored = cache.get(key);
+		const preferred = stored?.expiresAt > Date.now() ? stored.mode : null;
+		const indexed = ordered.indexed;
+		// Character-set lookup is highly selective for single-character
+		// conjunctions. Multi-character words also require adjacency; test
+		// the spaced index first unless this exact request already favored JP.
+		const firstMode = indexed.jp && (preferred === 'short-jp'
+			|| (preferred !== 'short-spaced' && indexed.singleCharacters)) ? 'short-jp' : 'short-spaced';
+		const secondMode = indexed.jp ? (firstMode === 'short-jp' ? 'short-spaced' : 'short-jp') : null;
+		const indexSpec = (mode, first) => ({
+			mode, ...(mode === 'short-jp' ? indexed.jp : indexed.spaced),
+			early: first,
+			startDelayMs: first && preferred === 'short-ordered' ? 30 : 0,
+			...(mode === 'short-jp' ? { requireJpBitmap: true } : { requireSpacedBitmap: true }),
+			...(first && secondMode ? { queryBudgetMs: SHORT_CONJUNCTION_FIRST_INDEX_BUDGET_MS } : {}),
+			...(!first ? { afterFailure: firstMode } : {}),
+			// Keep PK index scans enabled for the exact candidate/ACL check.
+			settings: `BEGIN; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '${INTERACTIVE_SEARCH_BUDGET_MS}ms'`,
+		});
+		const specs = [{
+			mode: 'short-ordered', sql: ordered.sql, values: ordered.values,
+			early: preferred !== firstMode, startDelayMs: preferred === firstMode ? 8 : 0,
+			settings: `BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL max_parallel_workers_per_gather = 0; SET LOCAL statement_timeout = '${INTERACTIVE_SEARCH_BUDGET_MS}ms'`,
+		}, indexSpec(firstMode, true)];
+		if (secondMode) specs.push(indexSpec(secondMode, false));
+		try {
+			const winner = await this._raceSearchPlans(specs, 8, deadline);
+			if (cache.size >= 512) cache.clear();
+			cache.set(key, { mode: winner.mode, expiresAt: Date.now() + (winner.inconclusive ? 60000 : 600000) });
+			return winner.rows;
+		} catch (error) {
+			cache.delete(key);
+			const failures = error?.failures || [];
+			const terminal = failures.find(entry => !entry.skipped && !['57014', '42883', '42P01'].includes(entry.error?.code) && !entry.error?.connectFailed);
+			if (terminal) throw terminal.error;
+			if (error?.code === '57014' || failures.length) throw searchDeadlineError();
+			throw error;
+		}
 	},
 
 	// 日本語の短語候補は文字集合で絞り、投稿本体の厳密な一致と閲覧条件で確認する。

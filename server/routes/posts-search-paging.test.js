@@ -36,7 +36,7 @@ async function setup() {
   await db.createGroupMembership({ groupId: group.id, userId: author.id, status: 'active' });
   const session = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
   const server = await startApp(db);
-  return { db, server, token: session.token, author, group };
+  return { db, server, token: session.token, viewer, author, group };
 }
 
 async function addPost(ctx, { t, groupPost }) {
@@ -297,4 +297,80 @@ test('a later simple-search window timing out does not serialize an incomplete s
   });
   const body=await res.json();
   assert.equal(calls,2);assert.equal(res.status,503);assert.equal(body.posts,undefined);
+});
+
+test('PG short conjunction raw windows share one deadline and dated cursor; OR/offset/beforeId retain legacy behavior', async (t) => {
+  const config=require('../config'),old=config.rateLimit.enabled;
+  config.rateLimit.enabled=false;t.after(()=>{config.rateLimit.enabled=old});
+  const ctx=await setup(),db=ctx.db;
+  t.after(()=>ctx.server.close());
+  const native=new (require('../adapters/database/postgres/PostgresAdapter'))({});
+  db.supportsDatedSearchCursor=true;
+  db.supportsShortConjunctionSearch=native.supportsShortConjunctionSearch.bind(native);
+  const locked=await db.createUser({name:'locked',settings:{lock:true}});
+  const muted=await db.createUser({name:'muted'});await db.toggleMute(ctx.viewer.id,muted.id);
+  const add=async (content,seconds,userId=ctx.author.id,extra={})=>(await db.createPost({
+    userId,content,createdAt:new Date(BASE+seconds*1000),...extra
+  })).id;
+  const oldId=await add('猫 犬 old',5);
+  const newestId=await add('猫 犬 newest',100);
+  const tieA=await add('猫 犬 tie-a',10);
+  const tieB=await add('猫 犬 tie-b',10);
+  const cross=await add('猫 body',50,ctx.author.id,{tags:['犬']});
+  const older=await add('猫 犬 older',7);
+  await add('猫 犬 private',500,locked.id);
+  await add('猫 犬 muted',501,muted.id);
+  await add('猫 犬 group',502,ctx.author.id,{groupId:ctx.group.id});
+  // This fixture uses Mem for auth/route checks; emulate PG's promised
+  // dated raw order, not Mem's insertion order.
+  db.postIdsNewest.sort((a,b)=>new Date(db.posts.get(b).createdAt)-new Date(db.posts.get(a).createdAt)||b-a);
+  const expected=[newestId,cross,tieB,tieA,older,oldId];
+  const original=db.searchPostIds.bind(db),calls=[];
+  t.mock.method(db,'searchPostIds',(q,limit,offset,beforeId,viewerId,opts)=>{
+    calls.push({q,offset,beforeId,cursor:opts.cursor,startedAt:opts.searchStartedAt});
+    return original(q,Math.min(limit,2),offset,beforeId,viewerId,opts);
+  });
+  async function page(params={}){
+    const r=await fetch('http://127.0.0.1:'+ctx.server.address().port+'/posts/page?'+new URLSearchParams({mode:'search',q:'猫 犬',limit:'5',...params}),{headers:{authorization:'Bearer '+ctx.token}});
+    const b=await r.json();assert.equal(r.status,200,JSON.stringify(b));return b;
+  }
+  const first=await page();
+  assert.deepEqual(first.posts.map(p=>p.id),expected.slice(0,5));
+  assert.equal(first.has_more,true);
+  assert.equal(calls.length,3);
+  assert.equal(calls[0].cursor,null);
+  assert.ok(calls.slice(1).every(c=>c.cursor&&c.offset===0));
+  assert.ok(Number.isFinite(calls[0].startedAt));assert.equal(new Set(calls.map(c=>c.startedAt)).size,1);
+  calls.length=0;
+  const next=await page({cursor:first.next_cursor});
+  assert.deepEqual(next.posts.map(p=>p.id),expected.slice(5));assert.equal(next.has_more,false);
+  calls.length=0;
+  const explicitOffset=await page({offset:'2',limit:'3'});
+  assert.deepEqual(explicitOffset.posts.map(p=>p.id),expected.slice(2,5));
+  assert.ok(calls.every(c=>!c.cursor&&c.startedAt==null));assert.ok(calls.some(c=>c.offset>0));
+  calls.length=0;
+  await page({q:'猫 OR 犬',limit:'4'});
+  assert.ok(calls.every(c=>!c.cursor&&c.startedAt==null));assert.ok(calls.some(c=>c.offset>0));
+  calls.length=0;
+  const legacy=await page({limit:'1',before_id:String(cross)});
+  assert.deepEqual(legacy.posts.map(p=>p.id),[newestId]);
+  assert.ok(calls.every(c=>!c.cursor&&c.startedAt==null));assert.equal(calls[0].beforeId,cross);
+});
+
+test('PG short conjunction later-window deadline is a 503, never partial page success', async t=>{
+  const config=require('../config'),old=config.rateLimit.enabled;
+  config.rateLimit.enabled=false;t.after(()=>{config.rateLimit.enabled=old});
+  const ctx=await setup(),db=ctx.db;t.after(()=>ctx.server.close());
+  const native=new (require('../adapters/database/postgres/PostgresAdapter'))({});
+  db.supportsDatedSearchCursor=true;db.supportsShortConjunctionSearch=native.supportsShortConjunctionSearch.bind(native);
+  for(let i=1;i<=5;i++)await db.createPost({userId:ctx.author.id,content:'猫 犬 '+i,createdAt:new Date(BASE+i*1000)});
+  const original=db.searchPostIds.bind(db);let calls=0,started;
+  t.mock.method(db,'searchPostIds',(...args)=>{
+    const opts=args[5];
+    if(++calls===1){started=opts.searchStartedAt;args[1]=1;return original(...args)}
+    assert.equal(opts.searchStartedAt,started);assert.ok(opts.cursor);assert.equal(args[2],0);
+    throw Object.assign(new Error('search timed out'),{code:'57014',statusCode:503});
+  });
+  const r=await fetch('http://127.0.0.1:'+ctx.server.address().port+'/posts/page?'+new URLSearchParams({mode:'search',q:'猫 犬',limit:'3'}),{headers:{authorization:'Bearer '+ctx.token}});
+  const b=await r.json();assert.equal(calls,2);assert.equal(r.status,503);assert.equal(b.posts,undefined);
 });
