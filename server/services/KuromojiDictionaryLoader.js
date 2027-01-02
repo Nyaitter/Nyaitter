@@ -5,21 +5,28 @@ const { open } = require('node:fs/promises');
 const { Writable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { createGunzip } = require('node:zlib');
+const { isUtf8 } = require('node:buffer');
 const DictionaryLoader = require('kuromoji/src/loader/DictionaryLoader');
 const Tokenizer = require('kuromoji/src/Tokenizer');
+const ByteBuffer = require('kuromoji/src/util/ByteBuffer');
 
 const DICTIONARY_PATH = path.join(path.dirname(require.resolve('kuromoji/package.json')), 'dict');
 const MAX_DICTIONARY_FILE_BYTES = 128 * 1024 * 1024;
 const MAX_DICTIONARY_BYTES = 256 * 1024 * 1024;
 const READ_CONCURRENCY = 2;
 const GZIP_CHUNK_BYTES = 64 * 1024;
+const POSITION_PAGE_BYTES = 64 * 1024;
+const POSITION_INDEX_ROWS = 8192;
+const POSITION_HEADER_BYTES = 7;
+const RAW_POSITION = 4;
+const SAME_BASE = 1;
+const SAME_READING = 2;
 const PADDED_UNKNOWN_FILES = new Set(['unk.dat.gz', 'unk_pos.dat.gz', 'unk_map.dat.gz', 'unk_invoke.dat.gz']);
 
-// Kuromoji's installed dictionaries are single-member gzip files. ISIZE
-// tells us the final byte length, so inflate into one exact-size buffer;
-// pipeline also verifies gzip integrity. Do not hold whole compressed or
-// decompressed staging buffers, or create an additional typed-array copy.
-async function readDictionaryArrayBuffer(file, reserve = () => {}, recordDeferredPadding = null) {
+// Kuromoji's installed dictionaries are single-member gzip files. Verify
+// the declared final length and gzip integrity before accepting their
+// streamed representation; do not hold a whole compressed staging buffer.
+async function readDictionary(file, reserve, createWriter) {
   const handle = await open(file, 'r');
   try {
     const { size } = await handle.stat();
@@ -30,31 +37,13 @@ async function readDictionaryArrayBuffer(file, reserve = () => {}, recordDeferre
     const length = trailer.readUInt32LE(0);
     if (!length || length > MAX_DICTIONARY_FILE_BYTES) throw new Error('Invalid tokenizer dictionary length');
     reserve(length);
-    // Only the tiny unknown dictionaries may defer materializing a run of
-    // trailing zero padding. If a different dictionary contains more than
-    // one chunk of meaningful bytes, revert to the original direct buffer
-    // (no unbounded collection or second full-size copy).
-    let result = recordDeferredPadding ? null : new Uint8Array(length);
-    const chunks = [];
-    let offset = 0, meaningfulEnd = 0;
+    const writer = createWriter(length);
+    let offset = 0;
     await pipeline(handle.createReadStream({ autoClose: false, start: 0 }), createGunzip({ chunkSize: GZIP_CHUNK_BYTES }), new Writable({
       write(chunk, encoding, callback) {
         if (offset + chunk.length > length) return callback(new Error('Tokenizer dictionary exceeds declared length'));
         try {
-          if (result) result.set(chunk, offset);
-          else {
-            let end = chunk.length;
-            while (end > 0 && chunk[end - 1] === 0) end--;
-            if (end && offset + end > GZIP_CHUNK_BYTES) {
-              result = new Uint8Array(length);
-              for (const [at, bytes] of chunks) result.set(bytes, at);
-              chunks.length = 0;
-              result.set(chunk, offset);
-            } else if (end) {
-              chunks.push([offset, Buffer.from(chunk.subarray(0, end))]);
-              meaningfulEnd = offset + end;
-            }
-          }
+          writer.write(chunk, offset);
           offset += chunk.length;
         } catch (error) {
           return callback(error);
@@ -63,18 +52,213 @@ async function readDictionaryArrayBuffer(file, reserve = () => {}, recordDeferre
       },
     }));
     if (offset !== length) throw new Error('Tokenizer dictionary length mismatch');
-    if (!result) {
-      // Retain room for trailing record fields/NUL delimiters and align the
-      // compact target-map buffer. Full original padding can be recreated
-      // from the declared length if cross-reference validation fails.
-      const retained = Math.min(length, Math.ceil((meaningfulEnd + 16) / 4) * 4);
-      result = new Uint8Array(retained);
-      for (const [at, bytes] of chunks) result.set(bytes, at);
-      recordDeferredPadding(result.buffer, length);
-    }
-    return result.buffer;
+    return writer.finish();
   } finally {
     await handle.close();
+  }
+}
+
+function readDictionaryArrayBuffer(file, reserve = () => {}, recordDeferredPadding = null) {
+  return readDictionary(file, reserve, length => {
+    // Only tiny unknown dictionaries defer materializing trailing zero padding.
+    let result = recordDeferredPadding ? null : new Uint8Array(length);
+    const chunks = [];
+    let meaningfulEnd = 0;
+    return {
+      write(chunk, offset) {
+        if (result) result.set(chunk, offset);
+        else {
+          let end = chunk.length;
+          while (end > 0 && chunk[end - 1] === 0) end--;
+          if (end && offset + end > GZIP_CHUNK_BYTES) {
+            result = new Uint8Array(length);
+            for (const [at, bytes] of chunks) result.set(bytes, at);
+            chunks.length = 0;
+            result.set(chunk, offset);
+          } else if (end) {
+            chunks.push([offset, Buffer.from(chunk.subarray(0, end))]);
+            meaningfulEnd = offset + end;
+          }
+        }
+      },
+      finish() {
+        if (!result) {
+          // Retain trailing record fields/NUL delimiters and align the target map.
+          const retained = Math.min(length, Math.ceil((meaningfulEnd + 16) / 4) * 4);
+          result = new Uint8Array(retained);
+          for (const [at, bytes] of chunks) result.set(bytes, at);
+          recordDeferredPadding(result.buffer, length);
+        }
+        return result.buffer;
+      },
+    };
+  });
+}
+
+// Feature records share six POS/conjugation fields, and often repeat the
+// surface form as the base form and the reading as the pronunciation. Pack
+// these fields once without decompression or a lookup cache on the hot path.
+// Keep the original byte offsets, including lookups inside a record.
+class PackedPositionBuffer {
+  constructor(length) {
+    this.length = length;
+    this.pages = [];
+    this.index = [];
+    this.metadata = [];
+    this.metadataBytes = 0;
+    this.used = POSITION_PAGE_BYTES;
+    this.count = 0;
+    this.position = 0;
+  }
+
+  append(offset, raw, meta, flags, payload) {
+    const size = POSITION_HEADER_BYTES + payload.length;
+    if (raw.length >= POSITION_PAGE_BYTES || size > POSITION_PAGE_BYTES) throw new UnsupportedPositions();
+    const newPage = this.used + size > POSITION_PAGE_BYTES;
+    const slot = this.count % POSITION_INDEX_ROWS;
+    const pages = this.pages.length + Number(newPage);
+    const indexes = this.index.length + Number(slot === 0);
+    if (pages * POSITION_PAGE_BYTES + indexes * POSITION_INDEX_ROWS * 8 + this.metadataBytes > this.length) {
+      throw new UnsupportedPositions();
+    }
+    if (newPage) {
+      this.pages.push(Buffer.allocUnsafeSlow(POSITION_PAGE_BYTES));
+      this.used = 0;
+    }
+    const pageIndex = this.pages.length - 1;
+    const page = this.pages[pageIndex];
+    const at = this.used;
+    page.writeUInt16LE(payload.length, at);
+    page.writeUInt16LE(raw.length, at + 2);
+    page.writeUInt16LE(meta, at + 4);
+    page[at + 6] = flags;
+    payload.copy(page, at + POSITION_HEADER_BYTES);
+    this.used += size;
+    if (slot === 0) this.index.push(new Uint32Array(POSITION_INDEX_ROWS * 2));
+    const entries = this.index[this.index.length - 1];
+    entries[slot * 2] = offset;
+    entries[slot * 2 + 1] = pageIndex * POSITION_PAGE_BYTES + at;
+    this.count++;
+  }
+
+  offset(row, packed = false) {
+    return this.index[Math.floor(row / POSITION_INDEX_ROWS)][(row % POSITION_INDEX_ROWS) * 2 + (packed ? 1 : 0)];
+  }
+
+  getString(index = this.position, rowHint = -1) {
+    if (index < 0 || index >= this.length) {
+      this.position = index;
+      return '';
+    }
+    let row = rowHint;
+    if (!Number.isInteger(row) || row < 0 || row >= this.count || this.offset(row) !== index) {
+      let low = 0, high = this.count;
+      while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (this.offset(middle) <= index) low = middle + 1;
+        else high = middle;
+      }
+      row = low - 1;
+    }
+    if (row < 0) {
+      this.position = index + 1;
+      return '';
+    }
+    const start = this.offset(row);
+    const packed = this.offset(row, true);
+    const page = this.pages[Math.floor(packed / POSITION_PAGE_BYTES)];
+    const at = packed % POSITION_PAGE_BYTES;
+    const rawLength = page.readUInt16LE(at + 2);
+    if (index >= start + rawLength) {
+      this.position = index + 1;
+      return '';
+    }
+    const payload = page.subarray(at + POSITION_HEADER_BYTES, at + POSITION_HEADER_BYTES + page.readUInt16LE(at));
+    const flags = page[at + 6];
+    this.position = Math.min(this.length, start + rawLength + 1);
+    if (flags === RAW_POSITION) return new ByteBuffer(payload).getString(index - start);
+    const fields = payload.toString('utf8').split(',');
+    let field = 0;
+    const surface = fields[field++];
+    const base = flags & SAME_BASE ? surface : fields[field++];
+    const reading = fields[field++];
+    const pronunciation = flags & SAME_READING ? reading : fields[field];
+    const meta = this.metadata[page.readUInt16LE(at + 4)];
+    const result = [surface, meta, base, reading, pronunciation].join(',');
+    return index === start ? result : new ByteBuffer(Buffer.from(result)).getString(index - start);
+  }
+}
+
+class UnsupportedPositions extends Error {}
+
+async function readPackedPositions(file, reserve = () => {}) {
+  try {
+    return await readDictionary(file, reserve, length => {
+      const positions = new PackedPositionBuffer(length);
+      const metadataIds = new Map();
+      let pending = null;
+      const push = (raw, offset) => {
+        if (!raw.length) return;
+        if (raw.length >= POSITION_PAGE_BYTES) throw new UnsupportedPositions();
+        const fields = isUtf8(raw) ? raw.toString('utf8').split(',') : [];
+        if (fields.length !== 10) {
+          positions.append(offset, raw, 0, RAW_POSITION, raw);
+          return;
+        }
+        const metadata = fields.slice(1, 7).join(',');
+        let meta = metadataIds.get(metadata);
+        if (meta === undefined) {
+          meta = positions.metadata.length;
+          if (meta > 65535) throw new UnsupportedPositions();
+          metadataIds.set(metadata, meta);
+          positions.metadata.push(metadata);
+          positions.metadataBytes += metadata.length * 2 + 32;
+        }
+        const baseSame = fields[0] === fields[7];
+        const readingSame = fields[8] === fields[9];
+        const packed = [fields[0]];
+        if (!baseSame) packed.push(fields[7]);
+        packed.push(fields[8]);
+        if (!readingSame) packed.push(fields[9]);
+        const flags = (baseSame ? SAME_BASE : 0) | (readingSame ? SAME_READING : 0);
+        positions.append(offset, raw, meta, flags, Buffer.from(packed.join(',')));
+      };
+      return {
+        write(chunk, offset) {
+          let start = 0;
+          if (pending) {
+            const end = chunk.indexOf(0);
+            const part = end < 0 ? chunk : chunk.subarray(0, end);
+            if (pending.length + part.length >= POSITION_PAGE_BYTES) throw new UnsupportedPositions();
+            const previousLength = pending.length;
+            pending = Buffer.concat([pending, part]);
+            if (end < 0) return;
+            push(pending, offset - previousLength);
+            pending = null;
+            start = end + 1;
+          }
+          while (start < chunk.length) {
+            while (start < chunk.length && chunk[start] === 0) start++;
+            if (start === chunk.length) break;
+            const end = chunk.indexOf(0, start);
+            if (end < 0) {
+              pending = Buffer.from(chunk.subarray(start));
+              break;
+            }
+            push(chunk.subarray(start, end), offset + start);
+            start = end + 1;
+          }
+        },
+        finish() {
+          if (pending) push(pending, length - pending.length);
+          return positions;
+        },
+      };
+    });
+  } catch (error) {
+    if (!(error instanceof UnsupportedPositions)) throw error;
+    // Large or unusual layouts retain the ordinary parser and full bytes.
+    return readDictionaryArrayBuffer(file);
   }
 }
 
@@ -226,7 +410,25 @@ function useCompactUnknownDictionary(dictionary, deferredPadding) {
 function buildTokenizer({ dictionaryPath = DICTIONARY_PATH } = {}) {
   return new Promise((resolve, reject) => {
     const loader = new DictionaryLoader(dictionaryPath);
-    useCompactTargetMap(loader.dic.token_info_dictionary);
+    const tokenInfo = loader.dic.token_info_dictionary;
+    const originalLoadPositions = tokenInfo.loadPosVector;
+    let packedPositions;
+    tokenInfo.loadPosVector = function (buffer) {
+      const positions = packedPositions;
+      packedPositions = null;
+      delete this.loadPosVector;
+      if (!positions) return originalLoadPositions.call(this, buffer);
+      this.pos_buffer = positions;
+      // Known token records usually follow the same order as feature rows.
+      // The original POS offset validates this fast path for other layouts.
+      this.getFeatures = function (id) {
+        const token = parseInt(id);
+        if (isNaN(token)) return '';
+        return this.pos_buffer.getString(this.dictionary.getInt(token + 6), token / 10);
+      };
+      return this;
+    };
+    useCompactTargetMap(tokenInfo);
     useCompactTargetMap(loader.dic.unknown_dictionary);
     const deferredPadding = new WeakMap();
     useCompactUnknownDictionary(loader.dic.unknown_dictionary, deferredPadding);
@@ -252,7 +454,14 @@ function buildTokenizer({ dictionaryPath = DICTIONARY_PATH } = {}) {
         const recordPadding = PADDED_UNKNOWN_FILES.has(path.basename(file))
           ? (buffer, length) => deferredPadding.set(buffer, length)
           : null;
-        readDictionaryArrayBuffer(file, reserve, recordPadding).then((buffer) => {
+        const load = path.basename(file) === 'tid_pos.dat.gz'
+          ? readPackedPositions(file, reserve).then(positions => {
+            if (positions instanceof ArrayBuffer) return positions;
+            packedPositions = positions;
+            return new ArrayBuffer(0);
+          })
+          : readDictionaryArrayBuffer(file, reserve, recordPadding);
+        load.then((buffer) => {
           active--;
           if (settled) return;
           try {
@@ -286,4 +495,4 @@ function buildTokenizer({ dictionaryPath = DICTIONARY_PATH } = {}) {
   });
 }
 
-module.exports = { buildTokenizer, readDictionaryArrayBuffer, compactUnknownDictionary };
+module.exports = { buildTokenizer, readDictionaryArrayBuffer, compactUnknownDictionary, readPackedPositions };
