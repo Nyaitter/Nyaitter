@@ -1034,9 +1034,10 @@ async function serializePostsBatch(
 			knownAuthorsById.set(authorId, authorObj);
 		}
 	}
-	const missingAuthorIds = [...new Set(allPosts
+	const displayAuthorIds = [...new Set(allPosts
 		.map((post) => Number(post?.userId ?? post?.user_id ?? post?.userid ?? post?.author?.id ?? post?.user?.id))
-		.filter((authorId) => isUserId(authorId) && !knownAuthorsById.has(authorId)))];
+		.filter(isUserId))];
+	const missingAuthorIds = displayAuthorIds.filter((id) => !knownAuthorsById.has(id));
 	const briefUsersById = new Map();
 	const visitingPostIds = new Set();
 	const rootPostsById = new Map();
@@ -1090,19 +1091,19 @@ async function serializePostsBatch(
 	const additionalUsers = await fetchUsersByIds(db, missingAuthorIds, { attachBadges: false });
 	const usersById = new Map(knownAuthorsById);
 	for (const user of additionalUsers) usersById.set(Number(user.id), user);
-	// バッジ・ランク付与と可視性コンテキストの拡張は独立しているため重ねる。
-	// バッジとランクは著者全員分を1回に束ねて付与する。
-	const [, visibilityContext] = await Promise.all([
-		attachGroupBadgesToUsers(db, Array.from(usersById.values())),
-		extendPostVisibilityContext(
-			db,
-			knownVisibilityContext,
-			allPosts,
-			currentUserId,
-			usersById,
-			knownViewer,
-		),
-	]);
+	// Discovery may retain authors of other candidate windows. They are still
+	// needed for visibility context reuse, but their display data is not needed
+	// for this response. Badge/rank work is independent of visibility and metrics.
+	const badgesTask = attachGroupBadgesToUsers(db, displayAuthorIds.map(id => usersById.get(id)).filter(Boolean));
+	badgesTask.catch(() => {}); // propagate the original error at composition
+	const visibilityContext = await extendPostVisibilityContext(
+		db,
+		knownVisibilityContext,
+		allPosts,
+		currentUserId,
+		usersById,
+		knownViewer,
+	);
 	// 呼び出し側が窓をまたいで使い回すため、拡張済みのコンテキストを返す。
 	if (options?.visibilityContextOut) options.visibilityContextOut.context = visibilityContext;
 	const visibleByPostId = new Map(allPosts.map((post) => [
@@ -1479,6 +1480,9 @@ async function serializePostsBatch(
 		return serialized;
 	}
 
+	// Display ranks and group badges must be attached before composing authors,
+	// but they do not block any of the visibility-gated post lookups above.
+	await badgesTask;
 	const serializedPosts = initialPosts.map((post) => compose(post)).filter(Boolean);
 	recordSerializedImpressions(db, serializedPosts, currentUserId, options);
 	return serializedPosts;

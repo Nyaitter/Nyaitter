@@ -91,17 +91,24 @@ function queryFor(hours, tags, genres) {
 	const params=[1,tags,genres.map(id=>JSON.stringify([{id}])),200,[5]];
 	// Both parameters are included in the original predicate here, empty arrays
 	// represent absent terms. The adapter's single-kind forms are exercised below.
-	const projected=buildAffinityProjectionQuery({keywordParam:2,genreParam:3,limitParam:4,scope,cutoff,fields});
+	const queryOptions={keywordParam:2,genreParam:3,limitParam:4,scope,cutoff,fields};
+	const projected=buildAffinityProjectionQuery(queryOptions);
+	const compact=buildAffinityProjectionQuery({...queryOptions,compact:true});
 	const legacy=`SELECT ${fields} FROM posts p LEFT JOIN users u ON u.id=p.user_id
 	 WHERE ${scope} AND p.created_at>${cutoff} AND (p.tags ?| $2::text[] OR p.genres @> ANY($3::jsonb[]))
 	 ORDER BY p.created_at DESC,p.id DESC LIMIT $4`;
-	return {projected,legacy,params};
+	return {projected,compact,legacy,params};
 }
 async function parity(db,tags,genres,hours=2160,adapter={pool:db}) {
-	const {projected,legacy,params}=queryFor(hours,tags,genres);
+	const {projected,compact,legacy,params}=queryFor(hours,tags,genres);
 	const expected=(await db.query(legacy,params)).rows;
 	const result=await readAffinityProjection(adapter,projected,params);
 	assert.deepEqual(result,expected);
+	const compactRows=(await db.query(compact,params)).rows;
+	if (!compactRows[0]?.compact_overflow) {
+		assert.equal(compactRows[0]?.projection_ready,true);
+		assert.deepEqual(compactRows.filter(r=>r.id!=null).map(({projection_ready,compact_overflow,...r})=>r),expected);
+	}
 	return result;
 }
 
@@ -315,4 +322,54 @@ test('native PG: actual adapter recommended head and supplemental coverage ident
 		assert.deepEqual(actual.rows,expected[i].rows);
 		assert.deepEqual(actual.result,expected[i].result);
 	}
+});
+
+test('native PG: compact hint chooses deduplicated bounded list union, overflow uses exact ordered query, large projection keeps existing path', {skip:!port}, async t=>{
+ const {db,start}=await setup(t); await start(); await backfill(db);
+ const tags=['rare','猫','old',...Array.from({length:22},(_,i)=>'absent'+i)];
+ const genres=['rare-genre','daily','old-genre',...Array.from({length:37},(_,i)=>'absentg'+i)];
+ const q=queryFor(2160,tags,genres),calls=[];
+ const adapter={pool:{query:async(sql,params)=>{calls.push(sql);return db.query(sql,params);}}};
+ assert.deepEqual(await readAffinityProjection(adapter,q.projected,q.params,q.compact),(await db.query(q.legacy,q.params)).rows);
+ assert.equal(adapter._affinityProjectionProbe.compact,true);
+ assert.equal(calls.filter(sql=>sql.includes('compact_overflow')).length,1);
+ assert.equal(calls.filter(sql=>sql.includes('batches(kind,term')).length,0);
+ // A physically small projection can grow while the cached size hint remains
+ // valid. The old ordered path must receive the full candidate request, without
+ // any partial compact result or a skipped valid post.
+ await db.query(`INSERT INTO posts(id,user_id,created_at,tags,genres)
+ SELECT i,2,NOW()-interval '3 hours'-i*interval '1 second',
+ '["t0","t1","t2","t3","t4","t5","t6","t7"]','[]'
+ FROM generate_series(13000,16000)i;`);
+ const overflow=queryFor(2160,Array.from({length:8},(_,i)=>'t'+i),[]);
+ const raw=(await db.query(overflow.compact,overflow.params)).rows;
+ assert.equal(raw.length,1);
+ assert.equal(raw[0].projection_ready,false);
+ assert.equal(raw[0].compact_overflow,true);
+ assert.equal(raw[0].id,null);
+ const expected=(await db.query(overflow.legacy,overflow.params)).rows;
+ assert.equal(expected.length,200);
+ calls.length=0;
+ assert.deepEqual(await readAffinityProjection(adapter,overflow.projected,overflow.params,overflow.compact),expected);
+ assert.equal(calls.length,2);
+ assert.ok(calls[0].includes('compact_overflow'));
+ assert.ok(calls[1].includes('batches(kind,term'));
+ assert.equal(adapter._affinityProjectionProbe.compact,false);
+ calls.length=0;
+ assert.deepEqual(await readAffinityProjection(adapter,overflow.projected,overflow.params,overflow.compact),expected);
+ assert.equal(calls.length,1);
+ assert.ok(calls[0].includes('batches(kind,term'));
+ const fresh={pool:adapter.pool}; calls.length=0;
+ assert.deepEqual(await readAffinityProjection(fresh,overflow.projected,overflow.params,overflow.compact),expected);
+ assert.equal(fresh._affinityProjectionProbe.compact,false);
+ assert.equal(calls.filter(sql=>sql.includes('compact_overflow')).length,0);
+ assert.equal(calls.filter(sql=>sql.includes('batches(kind,term')).length,1);
+ // Both compact and ordered queries must respect actual readiness in their
+ // own MVCC snapshot, even while the small hint is cached.
+ await db.query("UPDATE post_affinity_projection_state SET enabled=false");
+ adapter._affinityProjectionProbe.compact=true; // simulate a still-current small hint
+ calls.length=0;
+ assert.equal(await readAffinityProjection(adapter,overflow.projected,overflow.params,overflow.compact),null);
+ assert.equal(calls.length,1);
+ assert.ok(calls[0].includes('compact_overflow'));
 });

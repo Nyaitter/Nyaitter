@@ -995,9 +995,11 @@ const methods = {
 					 WHERE ${scope}
 					 AND p.created_at > ${cutoff}`;
 			try {
-				const projectionQuery = buildAffinityProjectionQuery({ keywordParam, genreParam, limitParam, scope,
-					cutoff, fields: candidateFields() });
-				const projectionTask = readAffinityProjection(this, projectionQuery, channelParams);
+				const projectionOptions = { keywordParam, genreParam, limitParam, scope, cutoff, fields: candidateFields() };
+				const projectionQuery = buildAffinityProjectionQuery(projectionOptions);
+				const compactQuery = keywords.length + genreIds.length >= 8
+					? buildAffinityProjectionQuery({ ...projectionOptions, compact: true }) : null;
+				const projectionTask = readAffinityProjection(this, projectionQuery, channelParams, compactQuery);
 				blockingTrace?.observe('affinity_projection', projectionTask);
 				const projected = await projectionTask;
 				if (projected !== null) return projected;

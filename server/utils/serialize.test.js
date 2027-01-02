@@ -453,3 +453,51 @@ test('翻訳不要ヒントは返却本文と表示するマスク理由だけ�
   assert.deepEqual(translationNoopHints('한국어로 작성했습니다',null),{translation_noop_language:'ko',translation_noop_mask_language:null});
   assert.deepEqual(translationNoopHints('こんにちは、世界'.repeat(1000),null),{translation_noop_language:null,translation_noop_mask_language:null});
 });
+
+test('post hydration overlaps independent badge display with metrics, and excludes unused discovery authors', async (t) => {
+  const { createPostVisibilityContext } = require('./postVisibility');
+  const db = new InMemoryAdapter();
+  const viewer = await db.createUser({name:'viewer'});
+  const author = await db.createUser({name:'author'});
+  const quotedAuthor = await db.createUser({name:'quoted'});
+  const spare = await db.createUser({name:'spare'});
+  const quoted = await db.createPost({userId:quotedAuthor.id,content:'quoted'});
+  const root = await db.createPost({userId:author.id,content:'root',repostTo:quoted.id});
+  const unused = await db.createPost({userId:spare.id,content:'not in response'});
+  const context = await createPostVisibilityContext(db,[root,quoted,unused],viewer.id);
+  const expected = await serializePostsBatch(db,[root],viewer.id,null,viewer,context);
+  clearUserBriefCache();
+  const originalRanks = db.getReputationProfiles.bind(db);
+  const originalReactions = db.getViewerPostReactions.bind(db);
+  const originalGroupBadges = db.getUsersGroupBadgesBatch.bind(db);
+  const releaseRanks = Promise.withResolvers(), reachedMetrics = Promise.withResolvers();
+  let rankIds, badgeIds;
+  let finished = false;
+  t.mock.method(db,'getReputationProfiles',async ids=>{
+    rankIds=ids;
+    await releaseRanks.promise;
+    return originalRanks(ids);
+  });
+  t.mock.method(db,'getUsersGroupBadgesBatch',async ids=>{
+    badgeIds=ids;
+    return originalGroupBadges(ids);
+  });
+  t.mock.method(db,'getViewerPostReactions',async (...args)=>{
+    reachedMetrics.resolve();
+    return originalReactions(...args);
+  });
+  const pending=serializePostsBatch(db,[root],viewer.id,null,viewer,context).then(result=>{finished=true;return result;});
+  let timer;
+  try {
+    await Promise.race([reachedMetrics.promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('metrics waited for unrelated display rank operation')),1500)})]);
+    assert.equal(finished,false,'response must wait for ranks');
+    assert.deepEqual([...rankIds].sort(),[author.id,quotedAuthor.id].sort());
+    assert.deepEqual([...badgeIds].sort(),[author.id,quotedAuthor.id].sort());
+    assert.ok(context.authorsById.has(spare.id),'full visibility context retained');
+  } finally {
+    clearTimeout(timer);
+    releaseRanks.resolve();
+    await pending;
+  }
+  assert.deepEqual(await pending,expected);
+});
