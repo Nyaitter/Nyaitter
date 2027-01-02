@@ -64,3 +64,37 @@ PostgreSQL の置換はデータ更新をトランザクション内で実行し
 ## D1 の制約（既定のまま）
 
 D1 の置換は 1 回の原子的バッチで行います。Cloudflare の上限は 1,000 ステートメントです。移行対象は38テーブルなので、実際に入れられるのは**合計約950行まで**です。超えるスナップショットは削除前に拒否されます。行数を減らすか、バックアップからの再投入で対応してください。
+
+## PostgreSQL 親和性チャネルの時系列射影（141）
+
+`141_post_affinity_projection.sql` は元の投稿を変更せず、90日以内の親和性候補を検索するための再生成可能な補助テーブル・トリガー・進捗行だけを作成します。DDLはmigration自身のトランザクション内で `lock_timeout=750ms`、`statement_timeout=5s` に制限します。競合やタイムアウト時はmigrationと適用履歴が一緒にロールバックされます。DDLと既存投稿の全件処理を一度に行わないため、適用直後は既存の候補SQLが使われます。初期投入の完了（`ready`）と読取への適用（`enabled`）は分離しています。アプリケーションとmigrationの反映順が逆でも、古いDBでは従来経路に戻ります。
+
+初期投入は別の短いトランザクションで少しずつ実行します。1回の例（接続先を必ず確認し、DBのバックアップと空き容量を確認してから）:
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '1s';
+SET LOCAL statement_timeout = '15s';
+SELECT * FROM backfill_post_affinity_features(1000);
+COMMIT;
+```
+
+- `scanned` は今回調べた投稿数、`inserted` は追加された射影行数、`last_id` と `scan_until` は既存投稿の走査進捗です。`ready=true` まで繰り返します。一時的なロック競合や中断時はバッチ全体がロールバックされ、同じカーソルから再開します。負荷の高い連続投入や1トランザクション内での繰返しは避け、原因を測定してバッチ数・実行間隔を決めてください。
+- 初期投入中も新規投稿、タグ・ジャンル・時刻・返信先の変更、削除、TRUNCATE は投稿トランザクション内のトリガーが捕捉します。通常のリアクション・インプレッション更新では射影に触れません。日次保持処理は時刻索引から90日以前の射影を少しずつ削除します。元の投稿は削除しません。
+- `ready=true` になったら `ANALYZE post_affinity_features;` を実行し、射影の件数・空き容量を確認します。別途適用を判断し、`UPDATE post_affinity_projection_state SET enabled=true WHERE singleton AND ready;` で読取側を切り替えます。旧経路と同一の候補・並び順、および実際の負荷を確認してください。問題があれば `enabled=false` に戻すだけで直ちに従来経路に戻り、進捗と射影は維持します。射影のハッシュは照合の高速化のためだけに使われます。元のJSONB、投稿・作者の認可、時刻、除外条件は必ず再照合します。
+- 射影の保持下限は読み取りと同じスナップショット内で確認します。現行の90日チャネル・48時間補完窓を完全に満たす場合にのみ射影を利用します。保持対象外の窓（将来90日を超える窓を追加した場合を含む）、未完了の初期投入、古いDBでは従来のSQLを使います。また、非公開・遮断によって順序付きリストが極端に不利な場合は途中結果を全て捨て、完全な従来SQLに切り替えます。候補の上限や採点規則は変わりません。D1/InMemoryは変更していません。
+- 通常のスナップショット移行は元の投稿のトリガーで追従できます。トリガーを意図的に無効化したリストアや射影の破損があった場合は、先に `UPDATE post_affinity_projection_state SET enabled=false WHERE singleton;` で旧経路に戻してください。その上で元の投稿と射影の状態を確認し、以下のトランザクションで **射影だけ** を空にして再構築します。
+
+```sql
+BEGIN;
+LOCK TABLE posts IN SHARE ROW EXCLUSIVE MODE;
+TRUNCATE post_affinity_features;
+UPDATE post_affinity_projection_state
+SET enabled=false, ready=false, retained_after=NOW()-INTERVAL '90 days',
+    last_id=-2147483649,
+    scan_until=(SELECT COALESCE(MAX(id)::bigint,-2147483649) FROM posts)
+WHERE singleton;
+COMMIT;
+```
+
+再構築も上記の短いバッチを使用します。投稿テーブルのTRUNCATEやmigration履歴の書き換えは不要です。

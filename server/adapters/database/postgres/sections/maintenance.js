@@ -6,6 +6,7 @@ const {
 } = require('../../../../services/DataMigrationSql');
 const { normalizeSnapshot } = require('../../../../services/DataMigrationService');
 const { toIsoString } = require('./rowUtils');
+const { pruneAffinityProjection } = require('./affinityProjection');
 
 function retentionDeleteSql(table, keyColumn, condition) {
 	if (!Array.isArray(keyColumn)) {
@@ -165,6 +166,8 @@ const methods = {
 			}
 			counts.reputationNoticeClaims = total;
 		}
+		// 親和性の射影だけを時刻索引から削除。保持下限はDB時刻に合わせる。
+		if (expiredBefore != null) counts.postAffinityFeatures = await pruneAffinityProjection(this, limit);
 		return counts;
 	},
 };

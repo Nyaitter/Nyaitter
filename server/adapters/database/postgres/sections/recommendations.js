@@ -15,6 +15,7 @@ const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCu
 const { extractPostKeywords } = require('../../../../services/PostKeywordService');
 const { normalizeUserRow } = require('./userRows');
 const { normalizePostTags, normalizePostRow } = require('./postRows');
+const { affinityMatchClauses, buildAffinityProjectionQuery, readAffinityProjection } = require('./affinityProjection');
 
 const FORYOU_RELATIONSHIP_BATCH_COOLDOWN_MS = 60 * 1000;
 // フォロー補完・親和性チャネルの結果は30秒を新しさの目安にし、期限切れ直後は
@@ -969,23 +970,28 @@ const methods = {
 		const fetchAffinityRows = async (keywords, genreIds, recentOnly = false) => {
 			if (keywords.length === 0 && genreIds.length === 0) return [];
 			const channelParams = [validViewerId];
-			const matchClauses = [];
+			let keywordParam, genreParam;
 			if (keywords.length > 0) {
-				channelParams.push(keywords);
-				matchClauses.push(`p.tags ?| $${channelParams.length}::text[]`);
+				keywordParam = channelParams.push(keywords);
 			}
 			if (genreIds.length > 0) {
-				channelParams.push(genreIds.map((id) => JSON.stringify([{ id }])));
-				matchClauses.push(`p.genres @> ANY($${channelParams.length}::jsonb[])`);
+				genreParam = channelParams.push(genreIds.map((id) => JSON.stringify([{ id }])));
 			}
+			const matchClauses = affinityMatchClauses(keywordParam, genreParam);
 			channelParams.push(affinityBudget);
 			const limitParam = channelParams.length;
 			const exclusionChannelSql = excludedAuthorIds.length
 				? ` AND p.user_id <> ALL($${channelParams.push(excludedAuthorIds)}::int[])` : '';
+			const scope = candidateScope(validViewerId) + exclusionChannelSql;
+			const cutoff = `NOW() - INTERVAL '${recentOnly ? AFFINITY_HALF_LIFE_HOURS + ' hours' : '90 days'}'`;
 			const channelSelect = `SELECT ${recentOnly ? 'p.id,p.created_at' : candidateFields()} FROM posts p ${seenAuthorJoin}
-					 WHERE ${candidateScope(validViewerId)}${exclusionChannelSql}
-					 AND p.created_at > NOW() - INTERVAL '${recentOnly ? AFFINITY_HALF_LIFE_HOURS + ' hours' : '90 days'}'`;
+					 WHERE ${scope}
+					 AND p.created_at > ${cutoff}`;
 			try {
+				const projectionQuery = buildAffinityProjectionQuery({ keywordParam, genreParam, limitParam, scope,
+					cutoff, fields: candidateFields() });
+				const projected = await readAffinityProjection(this, projectionQuery, channelParams);
+				if (projected !== null) return projected;
 				// タグとジャンルの両方がある場合は分けて引いて合流する。
 				// 1つの取得で両方の判定を全候補に掛けるより軽く、
 				// 片方だけが索引で絞れる場合もそのまま効く。
