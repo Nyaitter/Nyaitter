@@ -6,6 +6,9 @@ const { normalizeMaskReason } = require('../utils/maskReason');
 const { createKeyedLock } = require('../utils/keyedLock');
 const { canViewPost } = require('../utils/postVisibility');
 const { resolveGroupMembership, hasPermission } = require('./GroupService');
+const dmEvidence = require('./DmReportEvidence');
+const { findBlockedTargetIds } = require('../utils/blockRelationship');
+const { findMutedTargetIds } = require('../utils/muteRelationship');
 
 const REPORT_TARGET_KINDS = new Set(['user', 'post', 'dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
 const STRING_TARGET_KINDS = new Set(['dm', 'dm_message', 'hub_emoji_set', 'hub_theme']);
@@ -136,7 +139,7 @@ class ModerationReportService {
     return this._runOpenEntrySerialized(key, fn);
   }
 
-  async createReport({ reporterUserId, reporterId: altReporterId, targetKind, targetId, description = '' }) {
+  async createReport({ reporterUserId, reporterId: altReporterId, targetKind, targetId, description = '', dmMessageEvidence = null }) {
     const reporterId = toSafeInteger(reporterUserId ?? altReporterId, 'reporterUserId');
     const kind = String(targetKind || '');
     if (!REPORT_TARGET_KINDS.has(kind)) throw Object.assign(new Error('targetKind is invalid'), { statusCode: 400 });
@@ -158,11 +161,11 @@ class ModerationReportService {
     // 報告がそれぞれ新規リクエストを作ったり、相乗り同士で理由を
     // 上書きし合って消したりしないようにする。
     return this._withOpenEntryLock(`report:${kind}:${id}`, () => this._createReport({
-      reporterId, kind, id, normalizedDescription,
+      reporterId, kind, id, normalizedDescription, dmMessageEvidence,
     }));
   }
 
-  async _createReport({ reporterId, kind, id, normalizedDescription }) {
+  async _createReport({ reporterId, kind, id, normalizedDescription, dmMessageEvidence }) {
     // 同じ対象への対応中の報告があれば新しいリクエストを作らず、
     // 理由を追加して1件にまとめる。
     const existing = typeof this.db.getOpenModerationReportByTarget === 'function'
@@ -172,6 +175,11 @@ class ModerationReportService {
     const dmTarget = kind === 'dm' || kind === 'dm_message'
       ? await this._loadDmReportTarget({ reporterUserId: reporterId, targetKind: kind, targetId: id })
       : null;
+    let evidenceEntry = null;
+    if (kind === 'dm_message') {
+      const rows = dmEvidence.validateEvidence(dmTarget.recentMessagesSource, String(dmTarget.targetMessage.id), dmMessageEvidence);
+      evidenceEntry = { reporter_id: reporterId, created_at: this.now().toISOString(), messages: rows };
+    }
     if (kind === 'post') {
       // 見られないポストは、存在しないポストと同じ扱いにする。
       // 公開ポストは作者にブロックされていても報告できる。
@@ -192,8 +200,11 @@ class ModerationReportService {
       }
       const preserved = await this._preserveReportAttachments(existing);
       const entries = reportEntriesOf(preserved);
-      if (entries.some((entry) => entry.reporter_id === reporterId)) return preserved;
-      if (entries.length >= MAX_REPORT_ENTRIES) {
+      const duplicate = entries.some((entry) => entry.reporter_id === reporterId);
+      const priorEvidence = Array.isArray(preserved.targetSnapshot?.dmEvidence) ? preserved.targetSnapshot.dmEvidence : [];
+      if (duplicate && (!evidenceEntry || priorEvidence.some(entry => Number(entry.reporter_id) === reporterId))) return preserved;
+      if (!duplicate && entries.length >= MAX_REPORT_ENTRIES) {
+        if (evidenceEntry) throw dmEvidence.error('この報告への追加は上限に達しました', 409);
         // 上限を超えた分は理由を積まない。既存分が上限を超えて
         // 残っている場合は、この機会に上限まで切り詰めて保存し直す。
         if (entries.length > MAX_REPORT_ENTRIES
@@ -206,16 +217,23 @@ class ModerationReportService {
         }
         return preserved;
       }
-      entries.push({
+      if (!duplicate) entries.push({
         reporter_id: reporterId,
         description: normalizedDescription,
         created_at: this.now().toISOString(),
       });
       if (typeof this.db.updateModerationReportSnapshot === 'function') {
-        const updated = await this.db.updateModerationReportSnapshot(preserved.id, {
-          ...(preserved.targetSnapshot || {}),
-          reports: entries,
-        });
+        const targetSnapshot = { ...cloneJson(preserved.targetSnapshot, {}), reports: entries };
+        if (evidenceEntry) {
+          const previous = Array.isArray(targetSnapshot.dmEvidence) ? targetSnapshot.dmEvidence : [];
+          const evidence = [...previous, evidenceEntry];
+          if (Buffer.byteLength(JSON.stringify(evidence), 'utf8') > dmEvidence.MAX_EVIDENCE_BYTES) {
+            throw dmEvidence.error('報告の証拠量が上限に達しました', 409);
+          }
+          targetSnapshot.dmEvidence = evidence;
+          dmEvidence.sanitizeSnapshot(targetSnapshot, kind);
+        }
+        const updated = await this.db.updateModerationReportSnapshot(preserved.id, targetSnapshot);
         if (updated) return updated;
       }
       return preserved;
@@ -228,6 +246,7 @@ class ModerationReportService {
       targetId: id,
       dmTarget,
     });
+    if (evidenceEntry) snapshot.dmEvidence = [evidenceEntry];
     snapshot.reports = [{
       reporter_id: reporterId,
       description: normalizedDescription,
@@ -590,25 +609,58 @@ class ModerationReportService {
       const total = Number(dm.total_count) || 0;
       if (messageId) {
         const targetIndex = await this.db.getGroupDmMessageIndex(dmId, messageId);
-        if (targetIndex >= 0) {
-          [targetMessage] = await this.db.getGroupDmMessageSlice(dmId, targetIndex, targetIndex);
+        if (targetIndex < 0) throw notFound();
+        recentMessagesSource = await this.db.getGroupDmMessageSlice(dmId, Math.max(0, targetIndex - dmEvidence.PREVIOUS_COUNT), targetIndex);
+        targetMessage = recentMessagesSource.at(-1);
+        // A deletion may shift indexes between lookups; never use the wrong row.
+        if (String(targetMessage?.id) !== messageId) throw dmEvidence.error('メッセージが変更されました。もう一度確認してください', 409);
+        const after = await this.db.getGroupDmWindowMeta(dmId);
+        if (!after || (dm.state_version != null && String(after.state_version) !== String(dm.state_version))) {
+          throw dmEvidence.error('メッセージが変更されました。もう一度確認してください', 409);
         }
+      } else {
+        recentMessagesSource = total > 0
+          ? await this.db.getGroupDmMessageSlice(dmId, Math.max(0, total - 10), total - 1)
+          : [];
       }
-      recentMessagesSource = total > 0
-        ? await this.db.getGroupDmMessageSlice(dmId, Math.max(0, total - 10), total - 1)
-        : [];
     } else {
       const messages = Array.isArray(dm.post) ? dm.post : [];
-      targetMessage = messageId
-        ? messages.find((message) => String(message?.id) === String(messageId))
-        : null;
-      recentMessagesSource = messages.slice(-10);
+      if (messageId) {
+        const index = messages.findIndex(message => String(message?.id) === messageId);
+        if (index < 0) throw notFound();
+        targetMessage = messages[index];
+        recentMessagesSource = messages.slice(Math.max(0, index - dmEvidence.PREVIOUS_COUNT), index + 1);
+      } else recentMessagesSource = messages.slice(-10);
     }
     if (messageId && !targetMessage) throw notFound();
-    if (targetMessage && Number(targetMessage.userid) === Number(reporterUserId)) {
-      throw Object.assign(new Error('自分のメッセージは報告できません'), { statusCode: 400 });
+    if (targetMessage) {
+      const authors = [...new Set(recentMessagesSource.map(message => Number(message?.userid)).filter(Number.isInteger))];
+      const [blocked, muted] = await Promise.all([
+        findBlockedTargetIds(this.db, reporterUserId, authors),
+        findMutedTargetIds(this.db, reporterUserId, authors),
+      ]);
+      const visible = message => !blocked.has(Number(message?.userid)) && !muted.has(Number(message?.userid));
+      if (!visible(targetMessage)) throw notFound();
+      if (Number(targetMessage.userid) === Number(reporterUserId)) {
+        throw Object.assign(new Error('自分のメッセージは報告できません'), { statusCode: 400 });
+      }
+      dmEvidence.assertReportableTarget(targetMessage);
+      recentMessagesSource = recentMessagesSource.filter(visible);
     }
     return { dm, memberIds, targetMessage, recentMessagesSource };
+  }
+
+  async getDmMessageReportContext({ reporterUserId, targetId }) {
+    const { targetMessage, recentMessagesSource } = await this._loadDmReportTarget({
+      reporterUserId, targetKind: 'dm_message', targetId,
+    });
+    const ids = [...new Set(recentMessagesSource.map(message => Number(message?.userid)).filter(Number.isInteger))];
+    const authors = await this.db.getUsersByIds(ids);
+    return {
+      target_id: String(targetMessage.id),
+      messages: recentMessagesSource.map(message => dmEvidence.previewRow(message, String(targetMessage.id))),
+      authors: (authors || []).map(user => ({ id: Number(user.id), name: user.name || '' })),
+    };
   }
 
   async _captureTargetSnapshot({ reporterUserId, targetKind, targetId, dmTarget = null }) {
@@ -695,21 +747,22 @@ class ModerationReportService {
       const loaded = dmTarget || await this._loadDmReportTarget({ reporterUserId, targetKind, targetId });
       const { dm, memberIds, targetMessage, recentMessagesSource } = loaded;
       const members = await this.db.getUsersByIds(memberIds);
-      const recentMessages = (recentMessagesSource || []).map((message) => cloneJson(message, {}));
+      const recentMessages = (recentMessagesSource || []).map(dmEvidence.historicalRow);
       const author = targetMessage
         ? await this.db.getUserById(Number(targetMessage.userid))
         : null;
       return {
         ...(targetMessage ? {
           subjectUser: snapshotUser(author),
-          message: cloneJson(targetMessage, {}),
+          message: dmEvidence.historicalRow(targetMessage),
         } : {}),
         dm: {
           id: String(dm.id),
           title: dm.title || '',
           members: (members || []).map(snapshotUser).filter(Boolean),
-          // E2E本文は復号せず、保存済みの暗号文を含む直近10件を証跡として保存する。
-          recentMessages,
+          // Individual-message context is reporter-specific and stored only in
+          // dmEvidence; whole-room reports retain their existing limited scope.
+          ...(targetMessage ? {} : { recentMessages }),
         },
       };
     }

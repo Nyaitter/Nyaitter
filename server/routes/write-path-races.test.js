@@ -184,9 +184,9 @@ test('モデレーション報告のDMスナップショットは窓取得でも
   });
   assert.equal(snap.message.id, 'wp10');
   assert.equal(snap.dm.id, String(dm.id));
-  assert.equal(snap.dm.recentMessages.length, 10);
-  assert.deepEqual(snap.dm.recentMessages.map((m) => m.id),
-    Array.from({ length: 10 }, (_, i) => `wp${40 + i}`));
+  assert.equal(snap.dm.recentMessages, undefined);
+  const preview = await service.getDmMessageReportContext({ reporterUserId: member.id, targetId: `${dm.id}:wp10` });
+  assert.deepEqual(preview.messages.map(m => m.id), Array.from({length:11},(_,i)=>`wp${i}`));
   assert.deepEqual(snap.dm.members.map((m) => m.id).sort(), [host.id, member.id].sort());
 });
 

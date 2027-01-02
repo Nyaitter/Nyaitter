@@ -13,6 +13,7 @@ const config = require('../config');
 const reportsRouter = require('./reports');
 
 config.rateLimit.enabled = false;
+config.dm.e2eEnabled = false;
 
 async function setup(t) {
   const db = new InMemoryAdapter();
@@ -31,7 +32,7 @@ async function setup(t) {
   await db.updateGroupDm(dm.id, {
     post: [
       { id: 'm1', userid: author.id, content: 'first message', type: 'user', created_at: '2026-12-25T00:00:00.000Z' },
-      { id: 'm2', userid: author.id, content: '', e2e: { ciphertext: 'encrypted-body', iv: 'iv1' }, type: 'user', created_at: '2026-12-25T00:01:00.000Z' },
+      { id: 'm2', userid: author.id, content: '', e2e: { v: 2, kv: 1, data: 'encrypted-body', iv: 'iv1' }, type: 'user', created_at: '2026-12-25T00:01:00.000Z' },
       { id: 'm3', userid: reporter.id, content: 'my own message', type: 'user', created_at: '2026-12-25T00:02:00.000Z' },
     ],
   });
@@ -54,7 +55,21 @@ async function setup(t) {
   return { db, service, admin, author, reporter, coReporter, outsider, dm, base, headersFor };
 }
 
+async function preview(data, userId, targetId) {
+  return fetch(`${data.base}/reports/dm-message-context?target_id=${encodeURIComponent(targetId)}`, {
+    headers: await data.headersFor(userId),
+  });
+}
+function evidence(payload, plaintext = {}) {
+  return { confirmed: true, messages: payload.messages.map(row => ({
+    id: row.id, version: row.version, plaintext: Object.hasOwn(plaintext, row.id) ? plaintext[row.id] : null,
+  })) };
+}
 async function postReport(data, userId, body) {
+  if (body.target_kind === 'dm_message' && !Object.hasOwn(body, 'dm_message_evidence')) {
+    const result = await preview(data, userId, body.target_id);
+    if (result.ok) body = { ...body, dm_message_evidence: evidence(await result.json(), { m2: 'decoded target' }) };
+  }
   return fetch(`${data.base}/reports`, {
     method: 'POST',
     headers: await data.headersFor(userId),
@@ -62,7 +77,7 @@ async function postReport(data, userId, body) {
   });
 }
 
-test('DMのメンバーは対象メッセージを報告でき、暗号文は復号せずスナップショットへ残る', async (t) => {
+test('DMのメンバーは対象と直前の本文を報告でき、暗号文・鍵素材をスナップショットへ残さない', async (t) => {
   const data = await setup(t);
   const res = await postReport(data, data.reporter.id, {
     target_kind: 'dm_message',
@@ -78,11 +93,14 @@ test('DMのメンバーは対象メッセージを報告でき、暗号文は復
 
   const stored = await data.service.getReportById(body.report.id);
   assert.equal(stored.targetSnapshot.message.id, 'm2');
-  assert.equal(stored.targetSnapshot.message.content, '');
-  assert.deepEqual(stored.targetSnapshot.message.e2e, { ciphertext: 'encrypted-body', iv: 'iv1' });
+  assert.equal(stored.targetSnapshot.message.content, null);
+  assert.equal(stored.targetSnapshot.message.e2e, undefined);
+  assert.deepEqual(stored.targetSnapshot.dmEvidence[0].messages.map(m => [m.id, m.content, m.source]), [
+    ['m1','first message','server'], ['m2','decoded target','reporter'],
+  ]);
   assert.equal(stored.targetSnapshot.dm.id, String(data.dm.id));
   assert.equal(stored.targetSnapshot.dm.members.length, 3);
-  assert.deepEqual(stored.targetSnapshot.dm.recentMessages.map((m) => m.id), ['m1', 'm2', 'm3']);
+  assert.equal(stored.targetSnapshot.dm.recentMessages, undefined);
 });
 
 test('DMのメンバーでない利用者は通報できず、不在のDM・メッセージと同じ応答になる', async (t) => {
@@ -208,4 +226,120 @@ test('管理者はdm_message通報を一覧・詳細・対応完了まで扱え�
     headers: await data.headersFor(data.reporter.id),
   });
   assert.equal(nonAdmin.status, 403);
+});
+
+
+test('mandatory context is anchored to target, exact 11 rows and no later messages; ciphertext is not evidence plaintext', async t => {
+  const data = await setup(t);
+  const messages = Array.from({length: 25}, (_, i) => ({ id: 'p'+i, userid: data.author.id, type: 'user', content: 'msg'+i }));
+  messages[13] = { ...messages[13], content:'', e2e:{ v:2, kv:1, iv:'iv', data:'cipher-target' }, attachments:[{ key:'secret-key' }] };
+  messages[7] = { ...messages[7], content:'', e2e:{ v:2, kv:0, iv:'iv2', data:'old-cipher' } };
+  await data.db.updateGroupDm(data.dm.id, {post: messages});
+  const target_id = `${data.dm.id}:p13`;
+  const p = await preview(data, data.reporter.id, target_id);
+  assert.equal(p.status, 200);
+  assert.match(p.headers.get('cache-control'), /no-store/);
+  const payload = await p.json();
+  assert.deepEqual(payload.messages.map(m=>m.id), messages.slice(3,14).map(m=>m.id));
+  assert.equal(payload.messages.filter(m=>m.target).length, 1);
+  assert.equal(payload.messages.at(-1).attachment_count, 1);
+  assert.doesNotMatch(JSON.stringify(payload), /secret-key/);
+  const request = {target_kind:'dm_message', target_id, description:'reason'};
+  const missing = await postReport(data,data.reporter.id,{...request,dm_message_evidence:null});
+  assert.equal(missing.status,400);
+  const noTarget = await postReport(data,data.reporter.id,{...request,dm_message_evidence:evidence(payload)});
+  assert.equal(noTarget.status,400);
+  const valid = evidence(payload,{p13:'actual unreadable-to-server target'});
+  const short = structuredClone(valid); short.messages.shift();
+  assert.equal((await postReport(data,data.reporter.id,{...request,dm_message_evidence:short})).status,400);
+  const forged=structuredClone(valid); forged.messages[0].id='p14';
+  assert.equal((await postReport(data,data.reporter.id,{...request,dm_message_evidence:forged})).status,409);
+  const tampered=structuredClone(valid); tampered.messages[0].plaintext='forged nonencrypted';
+  assert.equal((await postReport(data,data.reporter.id,{...request,dm_message_evidence:tampered})).status,400);
+  const unconfirmed=structuredClone(valid); unconfirmed.confirmed=false;
+  assert.equal((await postReport(data,data.reporter.id,{...request,dm_message_evidence:unconfirmed})).status,400);
+  const created=await postReport(data,data.reporter.id,{...request,dm_message_evidence:valid});
+  assert.equal(created.status,201,await created.clone().text());
+  const {report}=await created.json();
+  const listed=await fetch(`${data.base}/reports?target_kind=dm_message`,{headers:await data.headersFor(data.admin.id)});
+  assert.equal(listed.status,200);
+  assert.match(listed.headers.get('cache-control'), /no-store/);
+  assert.equal((await listed.json()).reports[0].target_snapshot.dmEvidence,undefined);
+  const detail=await fetch(`${data.base}/reports/${report.id}`,{headers:await data.headersFor(data.admin.id)});
+  assert.equal(detail.status,200);
+  assert.match(detail.headers.get('cache-control'), /no-store/);
+  const saved=(await detail.json()).report.target_snapshot;
+  assert.deepEqual(saved.dmEvidence[0].messages.map(m=>m.id),messages.slice(3,14).map(m=>m.id));
+  assert.equal(saved.dmEvidence[0].messages.find(m=>m.id==='p7').source,'unavailable');
+  assert.equal(saved.dmEvidence[0].messages.at(-1).source,'reporter');
+  assert.doesNotMatch(JSON.stringify(saved), /cipher-target|old-cipher|secret-key|msg14/);
+  assert.equal((await fetch(`${data.base}/reports/${report.id}`,{headers:await data.headersFor(data.outsider.id)})).status,403);
+});
+
+test('preview permission and revision checks: rejects stale edits, deleted/empty target, outsider, blocked author',async t=>{
+  const data=await setup(t);
+  const target_id=`${data.dm.id}:m2`;
+  assert.equal((await preview(data,data.outsider.id,target_id)).status,404);
+  const p=await (await preview(data,data.reporter.id,target_id)).json();
+  const old=evidence(p,{m2:'decoded'});
+  const dm=await data.db.getGroupDm(data.dm.id);
+  const changed=dm.post.map(m=>m.id==='m2'?{...m,e2e:{...m.e2e,data:'new'}}:m);
+  await data.db.updateGroupDm(data.dm.id,{post:changed});
+  assert.equal((await postReport(data,data.reporter.id,{target_kind:'dm_message',target_id,dm_message_evidence:old})).status,409);
+  await data.db.updateGroupDm(data.dm.id,{post:changed.map(m=>m.id==='m2'?{...m,deleted:true}:m)});
+  assert.equal((await preview(data,data.reporter.id,target_id)).status,409);
+  await data.db.updateGroupDm(data.dm.id,{post:[{id:'empty',userid:data.author.id,type:'user',content:'',attachments:[{key:'private'}]}]});
+  assert.equal((await preview(data,data.reporter.id,`${data.dm.id}:empty`)).status,409);
+});
+
+test('historical report review strips raw ciphertext and unrelated context, no synthetic plaintext',async t=>{
+  const data=await setup(t);
+  const created=await data.db.createModerationReport({reporterUserId:data.reporter.id,targetKind:'dm_message',targetId:`${data.dm.id}:m2`,description:'old',createdAt:new Date().toISOString(),targetSnapshot:{
+    message:{id:'m2',userid:data.author.id,e2e:{data:'historical-cipher'},attachments:[{key:'historical-key'}]},
+    dm:{id:String(data.dm.id),recentMessages:[{id:'m3',content:'unrelated later'}]},
+  }});
+  const res=await fetch(`${data.base}/reports/${created.id}`,{headers:await data.headersFor(data.admin.id)});
+  assert.equal(res.status,200,await res.clone().text());
+  const snap=(await res.json()).report.target_snapshot;
+  assert.equal(snap.message.source,'unavailable');
+  assert.equal(snap.message.content,null);
+  assert.doesNotMatch(JSON.stringify(snap),/historical-cipher|historical-key|unrelated later/);
+});
+
+test('preview and submit follow DM key proof, accepted-member and mute gates',async t=>{
+  const data=await setup(t);
+  const target_id=`${data.dm.id}:m2`;
+  const payload=await(await preview(data,data.reporter.id,target_id)).json();
+  const valid=evidence(payload,{m2:'decoded target'});
+  config.dm.e2eEnabled=true;
+  try {
+    assert.equal((await preview(data,data.reporter.id,target_id)).status,403);
+    assert.equal((await postReport(data,data.reporter.id,{target_kind:'dm_message',target_id,dm_message_evidence:valid})).status,403);
+  } finally { config.dm.e2eEnabled=false; }
+  await data.db.toggleMute(data.reporter.id,data.author.id);
+  assert.equal((await preview(data,data.reporter.id,target_id)).status,404);
+  assert.equal((await postReport(data,data.reporter.id,{target_kind:'dm_message',target_id,dm_message_evidence:valid})).status,404);
+  await data.db.toggleMute(data.reporter.id,data.author.id);
+  await data.db.updateGroupDm(data.dm.id,{accepted:[data.author.id]});
+  assert.equal((await preview(data,data.reporter.id,target_id)).status,404);
+});
+
+test('co-report evidence is kept per reporter, duplicate cannot replace original',async t=>{
+  const data=await setup(t);
+  const target_id=`${data.dm.id}:m2`;
+  const make=async (uid,plaintext)=> ({
+    target_kind:'dm_message',target_id,description:plaintext,
+    dm_message_evidence:evidence(await (await preview(data,uid,target_id)).json(),{m2:plaintext}),
+  });
+  const first=await postReport(data,data.reporter.id,await make(data.reporter.id,'first'));
+  assert.equal(first.status,201,await first.clone().text());
+  const id=(await first.json()).report.id;
+  const second=await postReport(data,data.coReporter.id,await make(data.coReporter.id,'second'));
+  assert.equal(second.status,201,await second.clone().text());
+  assert.equal((await second.json()).report.id,id);
+  const dup=await postReport(data,data.reporter.id,await make(data.reporter.id,'replacement'));
+  assert.equal(dup.status,201);
+  const saved=await data.service.getReportById(id);
+  assert.deepEqual(saved.targetSnapshot.dmEvidence.map(entry=>[entry.reporter_id,entry.messages.at(-1).content]),
+    [[data.reporter.id,'first'],[data.coReporter.id,'second']]);
 });

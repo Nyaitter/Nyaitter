@@ -5,12 +5,18 @@ const config = require('../config');
 const { resolveUserIdValue } = require('../utils/nyaitterAddress');
 const { createPostVisibilityContext, canViewPostWithContext } = require('../utils/postVisibility');
 const { REPORT_TARGET_KINDS } = require('../services/ModerationReportService');
+const { hasDmKeyAccess } = require('../utils/dmKeyProof');
+const { sanitizeSnapshot } = require('../services/DmReportEvidence');
 
 const router = api.createRouter({
   tag: 'reports',
   basePath: '/reports',
   description: '通報およびモデレーション審査 API',
 });
+
+// Review responses can now contain private decrypted message evidence. Neither
+// previews nor moderator responses may be retained in shared/browser caches.
+router.use((req, res, next) => { res.set('Cache-Control', 'no-store, private'); next(); });
 
 const reportRateLimiter = createRateLimiter(config.rateLimit.reportCreate);
 const reportActionLimiter = createRateLimiter(config.rateLimit.reportAction);
@@ -131,8 +137,14 @@ async function loadReportForHandler(req, res) {
   return { service, report };
 }
 
-async function reportSnapshotsForViewer(db, reports, viewer) {
-  const snapshots = reports.map((report) => cloneSnapshot(report?.targetSnapshot || report?.target_snapshot || {}));
+async function reportSnapshotsForViewer(db, reports, viewer, { includeDmEvidence = true } = {}) {
+  const snapshots = reports.map((report) => {
+    const source = report?.targetSnapshot || report?.target_snapshot || {};
+    const { dmEvidence, ...withoutEvidence } = source;
+    const snapshot = cloneSnapshot(includeDmEvidence ? source : withoutEvidence);
+    sanitizeSnapshot(snapshot, report?.targetKind ?? report?.target_kind);
+    return snapshot;
+  });
   const relatedPostIds = new Set();
   for (const snapshot of snapshots) {
     const post = snapshot.post;
@@ -192,8 +204,8 @@ function serializeReport(report, snapshot) {
   };
 }
 
-async function serializeReportsForHandler(req, reports) {
-  const snapshots = await reportSnapshotsForViewer(req.app.locals.dbAdapter, reports, req.user);
+async function serializeReportsForHandler(req, reports, options) {
+  const snapshots = await reportSnapshotsForViewer(req.app.locals.dbAdapter, reports, req.user, options);
   return reports.map((report, index) => serializeReport(report, snapshots[index]));
 }
 
@@ -205,6 +217,44 @@ async function mutationReportForHandler(req, report) {
   return result;
 }
 
+const dmReportPreviewLimiter = createRateLimiter({ category: 'dmReportPreview', max: 30, windowMs: 60000 });
+
+async function requireDmReportKeyAccess(req, res, next) {
+  try {
+    if (await hasDmKeyAccess(req.app.locals.dbAdapter, req.user)) return next();
+    return res.status(403).json({ error: 'キーコードの入力が必要です', code: 'dm-key-proof-required' });
+  } catch (_) {
+    return res.status(500).json({ error: 'キーコードの状態を取得できませんでした' });
+  }
+}
+
+function validDmMessageTargetId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}:[A-Za-z0-9_-]{1,128}$/.test(value)
+    && value.length <= 256;
+}
+
+// Preview uses the same membership, visible-message and key-proof gates as
+// the conversation. No write, no read-mark side effect, and no caching.
+router.get({
+  path: '/dm-message-context',
+  summary: 'DMメッセージの報告対象と直前の最大10件を確認',
+  auth: 'required',
+}, requireAuthAllowFrozen, requireDmReportKeyAccess, dmReportPreviewLimiter, async (req, res) => {
+  res.set('Cache-Control', 'no-store, private');
+  const service = getModerationService(req);
+  if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
+  const targetId = req.query.target_id;
+  if (!validDmMessageTargetId(targetId)) return res.status(400).json({ error: 'Invalid target_id' });
+  try {
+    const preview = await service.getDmMessageReportContext({ reporterUserId: req.user.id, targetId });
+    return res.json(preview);
+  } catch (error) {
+    if (error.statusCode && error.statusCode < 500) return res.status(error.statusCode).json({ error: error.message });
+    // Never print report body or ciphertext into the logs.
+    return res.status(500).json({ error: '報告対象を取得できませんでした' });
+  }
+});
+
 router.post({
   path: '/',
   summary: '不適切な投稿またはユーザーの通報・報告',
@@ -213,7 +263,7 @@ router.post({
   const service = getModerationService(req);
   if (!service) return res.status(503).json({ error: 'Moderation service is unavailable' });
 
-  const { target_kind, target_id, description, post_as_user_id } = req.body || {};
+  const { target_kind, target_id, description, post_as_user_id, dm_message_evidence } = req.body || {};
   if (!REPORT_TARGET_KINDS.has(target_kind)) {
     return res.status(400).json({ error: 'target_kind must be post, user, dm, dm_message, hub_emoji_set or hub_theme' });
   }
@@ -242,12 +292,16 @@ router.post({
   }
 
   try {
+    if (target_kind === 'dm_message' && !await hasDmKeyAccess(req.app.locals.dbAdapter, req.user)) {
+      return res.status(403).json({ error: 'キーコードの入力が必要です', code: 'dm-key-proof-required' });
+    }
     const report = await service.createReport({
       reporterUserId: req.user.id,
       targetKind: target_kind,
       targetId: parsedTargetId,
       description: typeof description === 'string' ? description.trim() : '',
       postAsUserId: post_as_user_id,
+      dmMessageEvidence: target_kind === 'dm_message' ? dm_message_evidence : null,
     });
     return res.status(201).json({
       success: true,
@@ -257,7 +311,8 @@ router.post({
     if (error.statusCode && error.statusCode < 500) {
       return res.status(error.statusCode).json({ error: error.message });
     }
-    console.error('[reports] create error:', error);
+    if (target_kind !== 'dm_message') console.error('[reports] create error:', error);
+    else console.error('[reports] DM message report create failed');
     return res.status(500).json({ error: '通報を送信できませんでした' });
   }
 });
@@ -276,7 +331,7 @@ router.get({
     const targetKind = req.query.target_kind || req.query.targetKind || null;
     const groupId = req.query.group_id ?? req.query.groupId ?? null;
     const reports = await service.listReports({ status, limit, offset, adminId: req.user.id, targetKind, groupId });
-    res.json({ reports: await serializeReportsForHandler(req, reports) });
+    res.json({ reports: await serializeReportsForHandler(req, reports, { includeDmEvidence: false }) });
   } catch (error) {
     console.error('[reports] list error:', error);
     res.status(500).json({ error: '通報一覧の取得に失敗しました' });
@@ -297,7 +352,7 @@ router.get({
     const targetKind = req.query.target_kind || req.query.targetKind || null;
     const groupId = req.query.group_id ?? req.query.groupId ?? null;
     const reports = await service.listReports({ status, limit, offset, adminId: req.user.id, targetKind, groupId });
-    res.json({ reports: await serializeReportsForHandler(req, reports) });
+    res.json({ reports: await serializeReportsForHandler(req, reports, { includeDmEvidence: false }) });
   } catch (error) {
     console.error('[reports] list assigned error:', error);
     res.status(500).json({ error: '割り当てられた通報一覧の取得に失敗しました' });
