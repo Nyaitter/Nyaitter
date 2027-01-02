@@ -290,3 +290,90 @@ test('単字検索の派生表は本文・タグ・グループ・削除・rollb
   await db.exec(`INSERT INTO posts(id,content,view_content,tags) VALUES(4,'空','', '["星"]')`);
   assert.deepEqual((await all()).map(r=>[r.post_id,r.chars]),[[4,tokens('星')]]);
 });
+
+test('非表示の候補をまたぐ検索は段とマイクロ秒を保って次の候補から再開する', { skip: !PGlite }, async t => {
+  const { getDiscoverablePostPage } = require('../../services/PostDiscoveryQueryService');
+  const InMemoryAdapter = require('./InMemoryAdapter');
+  const db = new InMemoryAdapter();
+  const author = await db.createUser({ name: 'author' });
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  await pg.exec(`CREATE TABLE posts(id int, created_at timestamptz, group_id int,
+    view_content_lower text, tags_search_text_lower text DEFAULT '');`);
+  const ids = [];
+  for (let i = 0; i < 12; i++) {
+    const content = i === 0 ? 'direct' : 'related';
+    const { id } = await db.createPost({ userId: author.id, content, lock: i < 5 });
+    ids.push(id);
+    await pg.query(`INSERT INTO posts(id,created_at,view_content_lower)
+      VALUES ($1, '2030-01-01'::timestamptz + $2 * interval '1 microsecond', $3)`, [id, 50-i, content]);
+  }
+  const adapter = new PostgresAdapter({});
+  adapter._searchRelatedWords = async () => ['related'];
+  adapter._viewerPostExclusionSql = () => '';
+  adapter._runSimpleSearchQuery = async (_, __, sql, values) => (await pg.query(sql, values)).rows;
+  const calls = [];
+  const page = await getDiscoverablePostPage({
+    db, limit: 2, candidateSlack: 0, offset: 1,
+    fetchCandidatePage: opts => {
+      calls.push(opts);
+      return adapter.searchPostIds('direct', opts.limit, opts.offset, opts.beforeId, null, opts);
+    },
+  });
+  assert.deepEqual(page.ids, ids.slice(6, 8));
+  assert.equal(page.has_more, true);
+  assert.equal(page.next_window_key, undefined);
+  assert.deepEqual(calls.map(c => c.offset), [0, 0]);
+  assert.equal(calls[1].cursorId, ids[2]);
+  assert.match(calls[1].cursorCreatedAt, /\.000048/);
+  assert.equal(require('../../utils/postCursor').decodePostCursor(calls[1].cursor).position, 1);
+});
+
+test('投稿者と本文をまたぐ条件は候補検索と順序走査で一致する', { skip: !PGlite }, async t => {
+  const { resolvePostSearchQuery } = require('../../utils/postSearchQuery');
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  await pg.exec(`
+    CREATE TABLE users(id int, name text, handle_id text, bio text, shadow boolean, "freeze" text);
+    INSERT INTO users VALUES (1,'ねこ','cat','海 100%',false,NULL),
+      (2,'いぬ','dog','山',false,NULL),(3,'ねこ','cat3','海',true,NULL),(4,'ねこ','cat4','海',false,'frozen');
+    CREATE TABLE posts(id int, user_id int, created_at timestamptz, group_id int, view_content text,
+      tags_search_text text DEFAULT '', view_content_lower text GENERATED ALWAYS AS (lower(view_content)) STORED,
+      tags_search_text_lower text GENERATED ALWAYS AS (lower(tags_search_text)) STORED);
+    INSERT INTO posts(id,user_id,created_at,view_content,tags_search_text) VALUES
+      (1,1,now(),'やりますね',''),(2,2,now(),'ねこ','海'),(3,3,now(),'やりますね',''),
+      (4,4,now(),'やりますね',''),(5,2,now(),'やりますね','ねこ'),(6,1,now(),'関連',''),(7,2,now(),'関連','');
+  `);
+  const migration = name => require('node:fs').readFileSync(require('node:path').join(__dirname, '../../migrations', name), 'utf8');
+  await pg.exec(migration('140_profile_search_chars.sql'));
+  await pg.exec(migration('087_post_search_spaced_private_use_trgm.sql').split('CREATE INDEX')[0]);
+  const db = new PostgresAdapter({});
+  db.pool = pg;
+  db._viewerPostExclusionSql = () => '';
+  db.getUserByScid = async () => null;
+  db.getUserByHandleId = async () => null;
+  db._searchRelatedWords = async () => ['関連'];
+  db._runShortConjunctionSearch = async ordered => {
+    const { spaced } = ordered.indexed;
+    const rows = (await pg.query(ordered.sql, ordered.values)).rows;
+    assert.deepEqual((await pg.query(spaced.sql, spaced.values)).rows, rows);
+    return rows;
+  };
+  db._runAdvancedSearchQuery = db._runSimpleSearchQuery = async (sql, values, ordered, params, candidate) => {
+    const a = (await pg.query(sql, values)).rows;
+    const b = (await pg.query(ordered, params)).rows;
+    assert.deepEqual(a, b);
+    if (candidate?.sql) assert.deepEqual((await pg.query(candidate.sql, candidate.values)).rows, a);
+    return a;
+  };
+  for (const [q, expected] of [
+    ['ねこ', [6, 5, 2, 1, 7]], ['ねこ やりますね', [5, 1]], ['ねこ やり', [5, 1]], ['content:ねこ', [2]],
+    ['me:"海 100%"', [6, 1]], ['me:海 content:やりますね', [1]],
+    ['from:ca -content:関連', [1]], ['me:山 OR content:ねこ', [7, 5, 2]],
+    ['-me:海 content:やりますね', [5, 4, 3]],
+  ]) {
+    const searchFilters = await resolvePostSearchQuery(db, q);
+    const result = await db.searchPostIds(q, 20, 0, null, null, { searchFilters });
+    assert.deepEqual(result.ids, expected, q);
+  }
+});

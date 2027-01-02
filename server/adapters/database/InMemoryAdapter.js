@@ -7,7 +7,7 @@ const { readPostOptions, visibilityDependencies, hasRestrictedVisibility } = req
 const { classifySearchWindow, reactionTable } = require('../../utils/orderedSearchWindow');
 const { NYAX_USER_BADGE } = require('../../utils/nyaxUserBadge');
 const { TENURE_REWARD_ID, isRewardRevoked } = require('../../utils/rewardBadgeState');
-const { matchesPostSearch } = require('../../utils/postSearchQuery');
+const { matchesPostSearch, matchesSearchAuthor } = require('../../utils/postSearchQuery');
 const { FIRST_POST, awardPublishedPost, DEFAULT_REWARD_SUMMARY } = require('../../utils/accountBadges');
 const { rewardBadgeNotification } = require('../../utils/rewardBadgeNotification');
 const DatabaseAdapter = require('./DatabaseAdapter');
@@ -3476,13 +3476,15 @@ class InMemoryAdapter extends DatabaseAdapter {
 	async searchGroupPostIds(userId, query, { limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, searchFilters = null } = {}) {
 		const q = String(query || '').trim().toLowerCase();
 		if (!q && !searchFilters) return { ids: [], has_more: false, next_cursor: null };
+		const filters = searchFilters || { tokens: [{ type: 'text', value: q }] };
 		const activeGroupIds = new Set((this.groupIdsByUser.get(Number(userId)) || new Set()).values());
 		const mutedIds = this.userMutes.get(Number(userId));
 		const posts = [...this.posts.values()].filter((post) => post.groupId && activeGroupIds.has(post.groupId) &&
 			!(mutedIds && mutedIds.has(Number(post.userId ?? post.user_id))) &&
 			this.groupMemberships.get(this._groupMemberKey(post.groupId, userId))?.status === 'active' &&
 			!this._isPostHiddenFromViewerForList(post, userId, { block: true, shadow: true, scheduled: true }) &&
-			(searchFilters ? matchesPostSearch(post, searchFilters, replyId => this.posts.get(Number(replyId))?.userId) : String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase().includes(q)));
+			matchesPostSearch(post, filters, replyId => this.posts.get(Number(replyId))?.userId,
+				this.users.get(Number(post.userId ?? post.user_id))));
 		// 他アダプタと同じく新しい順で窓を切る。
 		posts.sort((a, b) => {
 			const timeDiff = new Date(b.createdAt || b.created_at || 0).getTime() - new Date(a.createdAt || a.created_at || 0).getTime();
@@ -7726,7 +7728,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 						break;
 					}
 				}
-				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId);
+				return classifySearchWindow(rows, options, [], replyId => this.posts.get(Number(replyId))?.userId,
+					userId => this.users.get(Number(userId)));
 			}
 			const rows = [];
 			const time = id => new Date(this.posts.get(id).createdAt ?? this.posts.get(id).created_at).getTime();
@@ -7755,7 +7758,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 			}
 			const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 			const related = needsRelated ? findRelatedWords(await this._getTagRelations(), options.query) : [];
-			return classifySearchWindow(rows, options, related, replyId => this.posts.get(Number(replyId))?.userId);
+			return classifySearchWindow(rows, options, related, replyId => this.posts.get(Number(replyId))?.userId,
+				userId => this.users.get(Number(userId)));
 		}
 
 		async searchPostIds(query, limit = 30, offset = 0, beforeId = null, viewerId = null, options = {}) {
@@ -7782,7 +7786,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 						const postTime = new Date(post.createdAt || post.created_at || 0).getTime();
 						if (postTime > cursorTime || (postTime === cursorTime && Number(id) >= decodedCursor.id)) continue;
 					}
-					if (!matchesPostSearch(post, options.searchFilters, replyId => this.posts.get(Number(replyId))?.userId)) continue;
+					if (!matchesPostSearch(post, options.searchFilters, replyId => this.posts.get(Number(replyId))?.userId,
+						this.users.get(Number(post.userId ?? post.user_id)))) continue;
 					if (isHiddenFromViewer(post)) continue;
 					matched.push(id);
 					if (matched.length >= normalizedOffset + normalizedLimit + 1) break;
@@ -7798,7 +7803,7 @@ class InMemoryAdapter extends DatabaseAdapter {
 				};
 			}
 
-			// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
+			// 関連語の一致は後ろの段に置く。
 			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
 				? decodePostCursor(options.cursor.trim())
 				: null;
@@ -7816,7 +7821,8 @@ class InMemoryAdapter extends DatabaseAdapter {
 				const targetText = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
 				const tags = Array.isArray(post.tags) ? post.tags : [];
 				let tier = -1;
-				if (isFuzzyMatch(targetText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))) {
+				if (isFuzzyMatch(targetText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
+					|| matchesSearchAuthor(this.users.get(Number(post.userId ?? post.user_id)), q)) {
 					tier = 0;
 				} else if (relatedWords.length > 0
 					&& relatedWords.some((word) => targetText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {

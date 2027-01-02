@@ -4,6 +4,7 @@ const { isUserId, isSystemUserId, shouldImportUserRow } = userIdNamespace;
 import collectionQueries from '../../../server/adapters/database/collectionQueries.js';
 import dailyRankingSql from '../../../server/adapters/database/dailyRankingSql.js';
 import orderedWindowUtil from '../../../server/utils/orderedSearchWindow.js';
+import fuzzySearchUtil from '../../../server/utils/fuzzySearch.js';
 import postSearchQuery from '../../../server/utils/postSearchQuery.js';
 import userGroupSearchQuery from '../../../server/utils/userGroupSearchQuery.js';
 import profileGroupPage from '../../../server/utils/profileGroupPage.js';
@@ -37,7 +38,8 @@ import draftUtils from '../../../server/utils/postDrafts.js';
 import { RoaringBitmap } from './sketches.js';
 import dataMigrationSchema from '../../../server/services/DataMigrationSchema.js';
 import dataMigrationOrder from '../../../server/services/DataMigrationOrder.js';
-const { buildPostSearchSql, matchesPostSearch } = postSearchQuery;
+const { buildPostSearchSql, matchesPostSearch, matchesSearchAuthor } = postSearchQuery;
+const { isFuzzyMatch } = fuzzySearchUtil;
 const { parseUserSearchQuery, allowsSystemUserSearch, resolveGroupSearchQuery, buildUserSearchSql, buildGroupSearchSql, groupSortOrder } = userGroupSearchQuery;
 const {
 	TABLE_SPECS,
@@ -313,279 +315,26 @@ function normalizePostEventRow(row) {
 	};
 }
 
-const SPACE_LIKE = new Set(['\t', '\n', '\v', '\f', '\r', ' ', '\u00a0', '\u1680',
-	'\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006', '\u2007',
-	'\u2008', '\u2009', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff']);
-
-function isSpaceLike(char) {
-	return SPACE_LIKE.has(char);
+async function getPostSearchAuthors(db, rows) {
+	const ids = [...new Set(rows.map(row => Number(row.user_id)).filter(id => Number.isSafeInteger(id) && id > 0))];
+	if (!ids.length) return new Map();
+	const { results = [] } = await db.prepare(`
+		SELECT id, name, handle_id, bio FROM users
+		WHERE id IN (SELECT value FROM json_each(?))
+			AND COALESCE(shadow, 0) = 0 AND COALESCE(freeze, '') = ''
+	`).bind(JSON.stringify(ids)).all();
+	return new Map(results.map(author => [Number(author.id), author]));
 }
 
-function bigramCounts(text) {
-	const counts = new Map();
-	for (let i = 0; i + 1 < text.length; i += 1) {
-		const gram = text.slice(i, i + 2);
-		counts.set(gram, (counts.get(gram) || 0) + 1);
-	}
-	return counts;
-}
-
-function bigramIntersection(counts, text) {
-	const remaining = new Map(counts);
-	let intersection = 0;
-	for (let i = 0; i + 1 < text.length; i += 1) {
-		const gram = text.slice(i, i + 2);
-		const left = remaining.get(gram) || 0;
-		if (left > 0) {
-			intersection += 1;
-			remaining.set(gram, left - 1);
-		}
-	}
-	return intersection;
-}
-
-// 距離が limit 以下ならその値を、超えるなら limit + 1 を返す。
-// 帯の外は距離が limit を超えることが確定しているため計算しない。
-function levenshteinWithin(a, b, limit, scratch) {
-	const lenA = a.length;
-	const lenB = b.length;
-	if (Math.abs(lenA - lenB) > limit) return limit + 1;
-	if (limit >= Math.max(lenA, lenB)) {
-		return levenshteinDistance(a, b);
-	}
-	let prev = scratch?.prev;
-	let cur = scratch?.cur;
-	if (!prev || prev.length < lenB + 1) {
-		prev = new Array(lenB + 1);
-		cur = new Array(lenB + 1);
-		if (scratch) {
-			scratch.prev = prev;
-			scratch.cur = cur;
-		}
-	}
-	const INF = limit + 1;
-	for (let j = 0; j <= lenB; j += 1) prev[j] = j <= limit ? j : INF;
-	for (let i = 1; i <= lenA; i += 1) {
-		const lo = Math.max(0, i - limit);
-		const hi = Math.min(lenB, i + limit);
-		for (let j = 0; j < lo; j += 1) cur[j] = INF;
-		if (lo === 0) cur[0] = i;
-		let rowMin = lo === 0 ? cur[0] : INF;
-		const charA = a[i - 1];
-		for (let j = Math.max(1, lo); j <= hi; j += 1) {
-			const cost = charA === b[j - 1] ? 0 : 1;
-			let value = prev[j] + 1;
-			const insert = cur[j - 1] + 1;
-			if (insert < value) value = insert;
-			const replace = prev[j - 1] + cost;
-			if (replace < value) value = replace;
-			cur[j] = value > INF ? INF : value;
-			if (cur[j] < rowMin) rowMin = cur[j];
-		}
-		for (let j = hi + 1; j <= lenB; j += 1) cur[j] = INF;
-		if (rowMin > limit) return limit + 1;
-		const swap = prev;
-		prev = cur;
-		cur = swap;
-		if (scratch) {
-			scratch.prev = prev;
-			scratch.cur = cur;
-		}
-	}
-	return prev[lenB];
-}
-
-// Myers のビット並列法による正確な Levenshtein 距離。
-function levenshteinDistance(a, b) {
-	let pattern = a;
-	let text = b;
-	if (pattern.length > text.length) {
-		pattern = b;
-		text = a;
-	}
-	const m = pattern.length;
-	if (m === 0) return text.length;
-	const masks = new Map();
-	for (let i = 0; i < m; i += 1) {
-		const char = pattern[i];
-		masks.set(char, (masks.get(char) || 0n) | (1n << BigInt(i)));
-	}
-	const all = (1n << BigInt(m)) - 1n;
-	const top = 1n << BigInt(m - 1);
-	let pv = all;
-	let mv = 0n;
-	let score = m;
-	for (let j = 0; j < text.length; j += 1) {
-		const eq = masks.get(text[j]) || 0n;
-		const xv = eq | mv;
-		const xh = (((eq & pv) + pv) ^ pv) | eq;
-		let ph = mv | ~(xh | pv);
-		let mh = pv & xh;
-		if (ph & top) score += 1;
-		if (mh & top) score -= 1;
-		ph = ((ph << 1n) | 1n) & all;
-		mh = (mh << 1n) & all;
-		pv = (mh | ~(xv | ph)) & all;
-		mv = ph & xv;
-	}
-	return score;
-}
-
-// threshold 以上の類似度は正確な値を返し、未満の場合は
-// threshold 未満であることだけが分かる値を返す。
-// 閾値との比較と、閾値以上同士の順位付けは従来と一致する。
-function boundedStringSimilarity(str1, str2, threshold) {
-	const s1 = normalizeForSimilarity(str1);
-	const s2 = normalizeForSimilarity(str2);
-	if (s1 === s2) return 1.0;
-	if (!s1 || !s2) return 0.0;
-
-	const len1 = s1.length;
-	const len2 = s2.length;
-	const maxLen = Math.max(len1, len2);
-	const minLen = Math.min(len1, len2);
-
-	const substringSim = (s1.includes(s2) || s2.includes(s1)) ? minLen / maxLen : 0;
-
-	let diceSim = 0;
-	let intersection = 0;
-	if (len1 >= 2 && len2 >= 2) {
-		intersection = bigramIntersection(bigramCounts(s1), s2);
-		diceSim = (2 * intersection) / ((len1 - 1) + (len2 - 1));
-	}
-
-	const best = Math.max(substringSim, diceSim);
-	const goal = Math.max(best, threshold);
-	if (goal >= 1) return best;
-	const limit = Math.floor((1 - goal) * maxLen + 1e-9);
-	// 共通バイグラムが少なすぎる文字列同士は距離が必ず limit を超える。
-	if (len1 >= 2 && len2 >= 2 && intersection < (maxLen - 1) - 2 * limit - 1) {
-		return best;
-	}
-	const distance = maxLen >= 128
-		? levenshteinDistance(s1, s2)
-		: levenshteinWithin(s1, s2, limit);
-	if (distance > limit) return best;
-	return Math.max(best, 1 - distance / maxLen);
-}
-
-function calculateStringSimilarity(str1, str2) {
-	return boundedStringSimilarity(str1, str2, 0);
-}
-
-/**
- * テキスト中に対象クエリが80%以上の類似度であいまい一致するか判定する
- * @param {string} text - 検索対象テキスト
- * @param {string} query - 検索クエリ
- * @param {number} threshold - 許容閾値
- * @returns {boolean}
- */
-function isFuzzyMatch(text, query, threshold = 0.8) {
-	const target = String(text || '').trim().toLowerCase();
-	const q = String(query || '').trim().toLowerCase().replace(/^[#＃]/, '');
-	if (!target || !q) return false;
-	if (target.includes(q)) return true;
-
-	const qLen = q.length;
-	if (qLen <= 1) return false;
-	if (threshold > 1) return false;
-
-	// 窓ごとの類似度計算では、クエリ側にもう一度先頭の # 除去が掛かる。
-	const qSim = normalizeForSimilarity(q);
-	if (!qSim) {
-		for (const windowLen of [qLen, qLen - 1, qLen + 1]) {
-			if (windowLen <= 0 || windowLen > target.length) continue;
-			for (let i = 0; i <= target.length - windowLen; i += 1) {
-				if (calculateStringSimilarity(target.slice(i, i + windowLen), q) >= threshold) return true;
-			}
-		}
-		return false;
-	}
-	const qBigrams = bigramCounts(qSim);
-	const scratch = {};
-
-	for (const windowLen of [qLen, qLen - 1, qLen + 1]) {
-		if (windowLen <= 0 || windowLen > target.length) continue;
-		// 窓のバイグラム共通数は1文字ずらすごとに差分だけ更新する。
-		const windowCounts = new Map();
-		let windowIntersection = 0;
-		const addGram = (gram) => {
-			const qCount = qBigrams.get(gram) || 0;
-			if (!qCount) return;
-			const count = windowCounts.get(gram) || 0;
-			if (count < qCount) windowIntersection += 1;
-			windowCounts.set(gram, count + 1);
-		};
-		const removeGram = (gram) => {
-			const qCount = qBigrams.get(gram) || 0;
-			if (!qCount) return;
-			const count = windowCounts.get(gram) || 0;
-			if (count <= qCount) windowIntersection -= 1;
-			if (count <= 1) windowCounts.delete(gram);
-			else windowCounts.set(gram, count - 1);
-		};
-		for (let i = 0; i + 1 < windowLen; i += 1) addGram(target.slice(i, i + 2));
-
-		for (let i = 0; i <= target.length - windowLen; i += 1) {
-			if (i > 0) {
-				removeGram(target.slice(i - 1, i + 1));
-				if (windowLen >= 2) addGram(target.slice(i + windowLen - 2, i + windowLen));
-			}
-			// 端に空白や # が無い窓は、切り出さずにそのまま判定できる。
-			const first = target[i];
-			const last = target[i + windowLen - 1];
-			const plain = first !== '#' && first !== '＃'
-				&& !isSpaceLike(first) && !isSpaceLike(last);
-			const sub = plain ? null : target.slice(i, i + windowLen);
-			const s = plain ? null : sub.trim().replace(/^[#＃]/, '');
-			if (!plain && !s) continue;
-			const lenS = plain ? windowLen : s.length;
-			if (lenS === qSim.length
-				&& (plain ? target.startsWith(qSim, i) : s === qSim)) return true;
-			const maxLen = Math.max(lenS, qSim.length);
-			const minLen = Math.min(lenS, qSim.length);
-			if (minLen / maxLen >= threshold && lenS !== qSim.length) {
-				const contained = plain
-					? (lenS > qSim.length
-						? target.startsWith(qSim, i) || target.startsWith(qSim, i + lenS - qSim.length)
-						: qSim.startsWith(target.slice(i, i + lenS))
-							|| qSim.endsWith(target.slice(i, i + lenS)))
-					: (lenS > qSim.length ? s.includes(qSim) : qSim.includes(s));
-				// 長さの差が1を超える窓は上の端判定では足りないため切り出して確かめる。
-				const substring = Math.abs(lenS - qSim.length) <= 1
-					? contained
-					: (lenS > qSim.length
-						? (plain ? target.slice(i, i + lenS) : s).includes(qSim)
-						: qSim.includes(plain ? target.slice(i, i + lenS) : s));
-				if (substring) return true;
-			}
-			let intersection = 0;
-			if (lenS >= 2 && qSim.length >= 2) {
-				intersection = plain || s === sub
-					? windowIntersection
-					: bigramIntersection(qBigrams, s);
-				const diceSim = (2 * intersection) / ((lenS - 1) + (qSim.length - 1));
-				if (diceSim >= threshold) return true;
-			}
-			const limit = Math.floor((1 - threshold) * maxLen + 1e-9);
-			if (Math.abs(lenS - qSim.length) > limit) continue;
-			if (lenS >= 2 && qSim.length >= 2
-				&& intersection < (maxLen - 1) - 2 * limit - 1) continue;
-			const windowText = plain ? target.slice(i, i + windowLen) : s;
-			const distance = maxLen >= 128
-				? levenshteinDistance(windowText, qSim)
-				: levenshteinWithin(windowText, qSim, limit, scratch);
-			if (distance <= limit) return true;
-		}
-	}
-
-	return false;
+function needsPostSearchAuthors(filters) {
+	return filters.tokens.some(token => ['text', 'from', 'me'].includes(token.type));
 }
 
 // 検索の関連語展開に使うタグ共起。直近のポストのタグから作り、短時間は再利用する。
 const tagRelationsCache = new TagRelationsCache();
 async function searchAdvancedPosts(db, { source, conditions, values, filters, cursor, beforeId, offset, limit }) {
-	const hasText = filters.tokens.some(token => token.type === 'text');
+	const needsAuthors = needsPostSearchAuthors(filters);
+	const needsDisplayText = filters.tokens.some(token => token.type === 'content');
 	const clauses = [...conditions];
 	const binds = [...values];
 	if (beforeId && !cursor) {
@@ -594,7 +343,7 @@ async function searchAdvancedPosts(db, { source, conditions, values, filters, cu
 	}
 	const ordering = 'ORDER BY julianday(p.created_at) DESC, p.id DESC';
 	const pageBoundary = '(julianday(p.created_at), p.id) < (julianday(?), ?)';
-	if (!hasText) {
+	if (!needsAuthors && !needsDisplayText) {
 		clauses.push(...buildPostSearchSql(filters, { dialect: 'sqlite', alias: 'p', values: binds }).clauses);
 		if (cursor) {
 			clauses.push(pageBoundary);
@@ -616,8 +365,9 @@ async function searchAdvancedPosts(db, { source, conditions, values, filters, cu
 		const args = boundary ? [...binds, boundary.createdAt, boundary.id] : binds;
 		const { results = [] } = await db.prepare(`SELECT p.*${replyAuthor} FROM ${source} WHERE ${where} ${ordering} LIMIT ?`)
 			.bind(...args, batchSize).all();
+		const authors = needsAuthors ? await getPostSearchAuthors(db, results) : null;
 		for (const row of results) {
-			if (!matchesPostSearch(row, filters)) continue;
+			if (!matchesPostSearch(row, filters, undefined, authors?.get(Number(row.user_id)))) continue;
 			if (skipped < offset) skipped++;
 			else page.push(row);
 			if (page.length > limit) return page;
@@ -5017,19 +4767,22 @@ export default {
 				const searchFilters = url.searchParams.get('searchFilters'); const userId = Number(url.searchParams.get('userId')); const query = String(url.searchParams.get('query') || '').trim().toLowerCase(); if (!Number.isInteger(userId) || (!query && !searchFilters)) return json({ ids: [], has_more: false, next_cursor: null }); const limit = Math.max(1, Math.min(Number(url.searchParams.get('limit') || 30), 100)); const offset = Math.max(0, Number(url.searchParams.get('offset') || 0)); const beforeId = Number(url.searchParams.get('beforeId')) || null;
 				const decodedCursor = decodePostCursor(url.searchParams.get('cursor'));
 				if (!searchFilters) {
-					// 単純検索は表示本文だけを対象にするため、候補を取り出してから絞る。
+					// 表示本文とタグ、投稿者の公開プロフィールを照合する。
 					const simpleOffset = (decodedCursor || beforeId) ? 0 : offset;
 					const fetchLimit = Math.max(200, (simpleOffset + limit) * 3);
-					const { results } = await db.prepare("SELECT p.id, p.content, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id) ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, userId, fetchLimit).all();
+					const { results } = await db.prepare("SELECT p.id, p.user_id, p.content, p.tags, p.created_at FROM posts p JOIN group_memberships gm ON gm.group_id = p.group_id WHERE gm.user_id = ? AND gm.status = 'active' AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.user_id = ? AND m.muted_user_id = p.user_id) ORDER BY p.created_at DESC, p.id DESC LIMIT ?").bind(userId, userId, fetchLimit).all();
 					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 					const matchedRows = [];
+					const authors = await getPostSearchAuthors(db, results || []);
 					for (const row of results || []) {
 						if (beforeId && Number(row.id) >= beforeId) continue;
 						if (decodedCursor) {
 							const rowTime = new Date(row.created_at || 0).getTime();
 							if (rowTime > cursorTime || (rowTime === cursorTime && Number(row.id) >= decodedCursor.id)) continue;
 						}
-						if (!extractViewContent(row.content || '').toLowerCase().includes(query)) continue;
+						if (!(extractViewContent(row.content || '').toLowerCase().includes(query)
+							|| normalizePostTags(row.tags).some(tag => String(tag).toLowerCase().includes(query))
+							|| matchesSearchAuthor(authors.get(Number(row.user_id)), query))) continue;
 						matchedRows.push(row);
 					}
 					const windowRows = matchedRows.slice(simpleOffset, simpleOffset + limit + 1);
@@ -6193,13 +5946,15 @@ export default {
 				const needsRelated = options.query && !options.filters && options.phase !== 'direct';
 				const related = needsRelated ? findRelatedWords(await getWorkerTagRelations(db), options.query) : [];
 				const rows = results || [];
-				const window = orderedWindowUtil.classifySearchWindow(rows, options, related);
+				const needsAuthors = options.filters ? needsPostSearchAuthors(options.filters) : Boolean(options.query);
+				const authors = needsAuthors ? await getPostSearchAuthors(db, rows.slice(0, options.limit)) : null;
+				const window = orderedWindowUtil.classifySearchWindow(rows, options, related, undefined, id => authors?.get(Number(id)));
 				if (includePosts) window.posts = rows.slice(0, options.limit).map(normalizePostRow);
 				return json(profileWindow && !legacyProfileOrder ? { ...window, reaction_order: orderedWindowUtil.PROFILE_REACTION_ORDER_VERSION } : window);
 			}
 
 			if (method === 'GET' && pathname === '/posts/search/ids') {
-				const q = url.searchParams.get('q') || '';
+				const q = (url.searchParams.get('q') || '').trim();
 				const includePosts = url.searchParams.get('includePosts') === 'true';
 				const viewerIdParam = url.searchParams.get('viewerId');
 				const viewerId = viewerIdParam !== null && Number.isSafeInteger(Number(viewerIdParam))
@@ -6225,9 +5980,9 @@ export default {
 						next_cursor: rows.length > limit && selected.length ? encodePostCursor(selected.at(-1)) : null,
 					});
 				}
-				if (!q.trim()) return json({ ids: [], has_more: false, next_cursor: null });
+				if (!q) return json({ ids: [], has_more: false, next_cursor: null });
 
-				// 単純検索。照合対象は表示本文とタグだけ。関連語の一致は後ろの段に置く。
+				// 関連語の一致は直接一致の後ろに置く。
 				const relations = await getWorkerTagRelations(db);
 				const relatedWords = findRelatedWords(relations, q);
 				const cursorTier = decodedCursor && Number.isInteger(decodedCursor.position) ? decodedCursor.position : null;
@@ -6237,18 +5992,20 @@ export default {
 				if (tiered) {
 					const fetchLimit = Math.max(600, (offset + limit) * 5);
 					const { results } = await db.prepare(
-						'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
+						'SELECT id, user_id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
 					).bind(fetchLimit).all();
 					const cursorTime = decodedCursor ? new Date(decodedCursor.createdAt).getTime() : null;
 					const effectiveCursorTier = cursorTier != null ? cursorTier : 0;
 					const tier0 = [];
 					const tier1 = [];
+					const authors = await getPostSearchAuthors(db, results || []);
 					for (const row of results || []) {
 						if (beforeId != null && Number(row.id) >= beforeId) continue;
 						const viewText = extractViewContent(row.content || '').toLowerCase();
 						const tags = normalizePostTags(row.tags);
 						let tier = -1;
-						if (isFuzzyMatch(viewText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))) {
+						if (isFuzzyMatch(viewText, q, 0.8) || tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
+							|| matchesSearchAuthor(authors.get(Number(row.user_id)), q)) {
 							tier = 0;
 						} else if (relatedWords.some((word) => viewText.includes(word) || tags.some((tag) => String(tag).toLowerCase().includes(word)))) {
 							tier = 1;
@@ -6269,21 +6026,23 @@ export default {
 					const fetchLimit = Math.max(200, (offset + limit) * 3);
 					const { results } = decodedCursor
 						? await db.prepare(
-							'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?'
+							'SELECT id, user_id, content, tags, created_at FROM posts WHERE group_id IS NULL AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?'
 						).bind(decodedCursor.createdAt, decodedCursor.createdAt, decodedCursor.id, fetchLimit).all()
 						: (beforeId != null
 							? await db.prepare(
-								'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?'
+								'SELECT id, user_id, content, tags, created_at FROM posts WHERE group_id IS NULL AND id < ? ORDER BY created_at DESC, id DESC LIMIT ?'
 							).bind(beforeId, fetchLimit).all()
 							: await db.prepare(
-								'SELECT id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
+								'SELECT id, user_id, content, tags, created_at FROM posts WHERE group_id IS NULL ORDER BY created_at DESC, id DESC LIMIT ?'
 							).bind(fetchLimit).all());
+					const authors = await getPostSearchAuthors(db, results || []);
 					for (const row of results || []) {
 						const viewText = extractViewContent(row.content || '').toLowerCase();
 						const tags = normalizePostTags(row.tags);
 						if (
 							isFuzzyMatch(viewText, q, 0.8) ||
-							tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8))
+							tags.some((tag) => isFuzzyMatch(String(tag), q, 0.8)) ||
+							matchesSearchAuthor(authors.get(Number(row.user_id)), q)
 						) {
 							matched.push(row);
 							matchedTiers.push(0);

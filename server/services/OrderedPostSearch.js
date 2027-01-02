@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { encodeOpaqueCursor, decodeOpaqueCursor } = require('../utils/signedCursor');
 const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
+const { exactFromAuthorIds, withAuthorTier } = require('../utils/postSearchAuthorTier');
 const { MAX_WINDOW, PROFILE_REACTION_ORDER_VERSION } = require('../utils/orderedSearchWindow');
 const { extendPostVisibilityContext, filterViewablePosts, filterDiscoverablePosts, ngWordsCacheKey } = require('../utils/postVisibility');
 
@@ -22,8 +23,9 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 		return { ids: [], posts: [], has_more: false, next_cursor: null };
 	}
 	const filters = await resolvePostSearchQuery(db, query);
-	const tiered = order === 'recommended' && !filters && Boolean(query);
-	let phase = state?.phase || (tiered || profileReaction ? 'direct' : 'all');
+	const exactAuthors = exactFromAuthorIds(filters);
+	const tiered = order === 'recommended' && (!filters || filters.advanced === false) && Boolean(query);
+	let phase = state?.phase || (exactAuthors.length ? 'exact-author' : tiered || profileReaction ? 'direct' : 'all');
 	let after = state?.after || null;
 	let skip = state?.skip ?? offset;
 	beforeId = state?.beforeId ?? beforeId;
@@ -43,12 +45,15 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 			return { ids: [], posts: [], has_more: false, next_cursor: null };
 		}
 	}
-	const scan = {};
+	let scan = {};
+	const exactFilters = exactAuthors.length ? withAuthorTier(filters, exactAuthors, false) : filters;
+	const partialFilters = exactAuthors.length ? withAuthorTier(filters, exactAuthors, true) : filters;
 	let size = Math.min(MAX_WINDOW, Math.max(limit + 1, 16, Math.min(skip, MAX_WINDOW)));
 	for (let n = 0; (n < MAX_WINDOWS || legacyOffset) && more; n++) {
 		// 全件が見えても返却範囲に届かない窓だけ本文を省ける。
 		const visibilityOnly = legacyOffset && skip >= size;
-		const window = await db.orderedSearchWindow({ viewerId, query: query.toLowerCase(), filters, phase, after,
+		const phaseFilters = phase === 'exact-author' ? exactFilters : phase === 'partial-author' ? partialFilters : filters;
+		const window = await db.orderedSearchWindow({ viewerId, query: query.toLowerCase(), filters: phaseFilters, phase, after,
 			beforeId, sinceId, oldest: order === 'oldest', liked, bookmarked, limit: size, includePosts: true,
 			...(profileReaction && { profileReaction }) }, { scan, visibilityOnly });
 		if (profileReaction && window.more && (window.points.length === 0
@@ -86,7 +91,8 @@ async function orderedPostSearch(db, { viewerId, knownViewer, ngWords, query, or
 		}
 		if (next) break;
 		if (window.more) size = Math.min(MAX_WINDOW, size * 2);
-		else if (tiered && phase === 'direct') { phase = 'related'; after = null; }
+		else if (phase === 'exact-author') { phase = 'partial-author'; after = null; scan = {}; }
+		else if (tiered && phase === 'direct') { phase = 'related'; after = null; scan = {}; }
 		else more = false;
 	}
 	if (more && !next) next = makeCursor();

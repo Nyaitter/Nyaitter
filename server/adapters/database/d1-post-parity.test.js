@@ -549,3 +549,62 @@ test('関連ポストの日時・IDによる順位とページ境界はミリ秒
     }
   });
 });
+
+test('D1 は通常語に投稿者の公開プロフィールを使い、演算子ごとに検索対象を切り替える', async t => {
+  const { sqlite, call } = await setup();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    INSERT INTO users (id, name, handle_id, bio, shadow, freeze) VALUES
+      (11, 'ねこ', 'CatHandle', '宇宙の話', 0, NULL),
+      (12, 'ねこ', 'CatHandle', '宇宙の話', 1, NULL),
+      (13, 'ねこ', 'CatHandle', '宇宙の話', 0, '2030-01-01'),
+      (14, 'いぬ', 'DogHandle', '', 0, NULL);
+    INSERT INTO posts (id, user_id, content, tags, created_at) VALUES
+      (1, 11, 'やりますね', '["日記"]', '2026-01-01T00:00:00.000Z'),
+      (2, 12, 'やりますね', '[]', '2026-01-02T00:00:00.000Z'),
+      (3, 13, 'やりますね', '[]', '2026-01-03T00:00:00.000Z'),
+      (4, 14, '宇宙の話', '["ねこ"]', '2026-01-04T00:00:00.000Z'),
+      (5, 14, 'orangg', '[]', '2026-01-05T00:00:00.000Z');
+  `);
+  const adapter = new D1Adapter({ workerUrl: 'https://d1-proxy.test' });
+  t.mock.method(adapter, '_read', async (pathname, { body } = {}) => {
+    const result = await call(body ? 'POST' : 'GET', pathname, body);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return result.body;
+  });
+  const { resolvePostSearchQuery } = require('../../utils/postSearchQuery');
+  const resolve = query => resolvePostSearchQuery(adapter, query);
+  const ids = async query => (await adapter.searchPostIds(query, 20, 0, null, null, {
+    searchFilters: await resolve(query),
+  })).ids;
+  const window = async (query, phase = 'direct') => {
+    const result = await adapter.orderedSearchWindow({ query, filters: await resolve(query), limit: 20, phase });
+    return result.points.filter(point => point.match).map(point => point.id);
+  };
+
+  assert.deepEqual(await ids('ねこ'), [4, 1]);
+  assert.deepEqual(await ids('orange'), [5]);
+  assert.deepEqual(await ids('ねこ やりますね'), [1]);
+  assert.deepEqual(await ids('cathandle 日記'), [1]);
+  assert.deepEqual(await ids('me:宇宙'), [1]);
+  assert.deepEqual(await ids('content:宇宙'), [4]);
+  assert.deepEqual(await ids('content:ねこ'), []);
+  assert.deepEqual(await ids('やりますね -ねこ'), [3, 2]);
+  assert.deepEqual(await ids('from:CatHand'), [1]);
+  assert.deepEqual(await window('ねこ やりますね'), [1]);
+  assert.deepEqual(await window('ねこ'), [4, 1]);
+  assert.deepEqual(await window('ねこ', 'related'), []);
+
+  sqlite.exec(`
+    CREATE TABLE group_memberships (group_id TEXT, user_id INTEGER, status TEXT);
+    CREATE TABLE user_mutes (user_id INTEGER, muted_user_id INTEGER);
+    INSERT INTO group_memberships VALUES ('member-group', 20, 'active');
+    INSERT INTO posts (id, user_id, content, tags, created_at, group_id) VALUES
+      (6, 11, 'やりますね', '[]', '2026-01-06T00:00:00.000Z', 'member-group'),
+      (7, 11, 'やりますね', '[]', '2026-01-07T00:00:00.000Z', 'unjoined-group');
+  `);
+  assert.deepEqual((await adapter.searchGroupPostIds(20, 'ねこ')).ids, [6]);
+  assert.deepEqual((await adapter.searchGroupPostIds(20, 'ねこ やりますね', {
+    searchFilters: await resolve('ねこ やりますね'),
+  })).ids, [6]);
+});

@@ -8,7 +8,7 @@ const { resolveGroupSearchQuery, buildGroupSearchSql, groupSortOrder } = require
 const { trackRemoval } = require('../AttachmentCleanup');
 const MemoryBoundedCache = require('../../../../utils/MemoryBoundedCache');
 const { encodePostCursor, decodePostCursor } = require('../../../../utils/postCursor');
-const { asSearchBusy, spacedSearchPatterns, spacedLikeClause, buildSearchCandidateClauses, searchDepthBucket } = require('./search');
+const { asSearchBusy, spacedSearchPatterns, spacedLikeClause, buildSearchCandidateClauses, searchDepthBucket, searchPlanTokens } = require('./search');
 const { escapeLikePattern } = require('./queryUtils');
 const { parseJsonSafe, toIsoString } = require('./rowUtils');
 
@@ -952,7 +952,7 @@ const methods = {
 		};
 		const candidate = buildGroup('pattern');
 		const ordered = buildGroup('position');
-		const planKey = `group\n${Number(userId)}\n${searchFilters ? JSON.stringify(searchFilters.tokens) : normalizedQuery}\n${searchDepthBucket(effectiveOffset + safeLimit)}`;
+		const planKey = `group\n${Number(userId)}\n${searchFilters ? searchPlanTokens(searchFilters) : normalizedQuery}\n${searchDepthBucket(effectiveOffset + safeLimit)}`;
 		let rows;
 		try {
 			rows = await this._runAdvancedSearchQuery(candidate.sql, candidate.values, ordered.sql, ordered.values, planKey, effectiveOffset + safeLimit);

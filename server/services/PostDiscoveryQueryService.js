@@ -123,11 +123,11 @@ async function getDiscoverablePostPage({
 				? reportedNextOffset
 				: candidateOffset + (candidateIds.length > 0 ? candidateIds.length : candidateLimit);
 
-		// PostgreSQL can resume from the exact end of the raw recommendation window.
+		// PostgreSQL can resume from the exact end of the raw candidate window.
 		// This is not the last displayed post or its public pagination cursor. Preserve
 		// the visible offset and all visibility/dedup checks; skip only repeated DB scans.
 		// beforeId may not follow timestamp order, so never drop that constraint.
-		const windowKey = groupRecommendations && normalizedBeforeId == null && candidatePage?.next_window_key;
+		const windowKey = normalizedBeforeId == null && candidatePage?.next_window_key;
 		const exactWindow = windowKey && Number.isSafeInteger(windowKey.id) && windowKey.id > 0
 			&& typeof windowKey.createdAt === 'string' ? windowKey : null;
 		if (candidateIds.length === 0) {

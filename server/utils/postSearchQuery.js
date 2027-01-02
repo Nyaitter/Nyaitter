@@ -29,7 +29,7 @@ function parsePostSearchQuery(query) {
     while ((match = pattern.exec(input))) {
         if (tokens.length >= MAX_SEARCH_TOKENS) invalid('検索クエリの語数が多すぎます');
         const raw = match[3] ?? `${match[1] || ''}${match[2].replace(/\\(["\\])/g, '$1')}`;
-        const operator = (match[2] != null && (!match[1] || match[1] === '-')) ? null : /^(-?)(from|to|at|since|until|has|is|lang):([\s\S]*)$/i.exec(raw);
+        const operator = (match[2] != null && (!match[1] || match[1] === '-')) ? null : /^(-?)(from|to|content|me|at|since|until|has|is|lang):([\s\S]*)$/i.exec(raw);
         if (!operator) {
             if (match[2] == null && raw === 'OR') {
                 tokens.push({ type: 'or' });
@@ -73,7 +73,10 @@ function parsePostSearchQuery(query) {
 
 async function resolvePostSearchQuery(db, query) {
     const parsed = parsePostSearchQuery(query);
-    if (!parsed.advanced) return null;
+    if (db?.resolvePostSearchAuthors && parsed.tokens.some(t => ['text', 'me', 'from'].includes(t.type))) {
+        await db.resolvePostSearchAuthors(parsed.tokens);
+    }
+    if (!parsed.advanced && !parsed.tokens[0]?.authorIds?.length) return null;
     const resolvedUsers = new Map();
     for (const token of parsed.tokens) {
         if (!['from', 'to'].includes(token.type)) continue;
@@ -94,7 +97,16 @@ async function resolvePostSearchQuery(db, query) {
     return parsed;
 }
 
-function matchesPostSearch(post, search, getReplyAuthor = () => post.reply_author_id) {
+function matchesSearchAuthor(author, value, type = 'text') {
+    if (!author || author.shadow || author.freeze) return false;
+    const fields = [];
+    if (type !== 'me') fields.push(author.name, author.handle_id ?? author.handleId);
+    if (type !== 'from') fields.push(author.bio ?? author.me);
+    const word = (type === 'from' ? value.replace(/^@/, '') : value).toLowerCase();
+    return !!word && fields.some(field => field && String(field).toLowerCase().includes(word));
+}
+
+function matchesPostSearch(post, search, getReplyAuthor = () => post.reply_author_id, author) {
     const content = String(post.content || '').toLowerCase();
     // 表示本文が無い行は表示側と同じく本体から導く。単純検索と同じ扱い。
     const view = String(post.viewContent || post.view_content || extractViewContent(post.content || '')).toLowerCase();
@@ -105,9 +117,14 @@ function matchesPostSearch(post, search, getReplyAuthor = () => post.reply_autho
     const matchesToken = (token) => {
         let result = true;
         const value = token.value.toLowerCase();
+        const userId = Number(post.userId ?? post.user_id);
+        const profile = () => token.authorIds?.includes(userId) || matchesSearchAuthor(author, value, token.type);
         switch (token.type) {
-            case 'text': result = [view, ...tags].some(text => text.includes(value)); break;
-            case 'from': result = Number(post.userId ?? post.user_id) === token.userId; break;
+            case 'text': result = view.includes(value) || tags.some(tag => tag.includes(value)) || profile(); break;
+            case 'content': result = view.includes(value); break;
+            case 'me': result = profile(); break;
+            case 'authorTier': result = token.ids.includes(userId); break;
+            case 'from': result = userId === token.userId || profile(); break;
             case 'to': {
                 const author = getReplyAuthor(post.replyTo ?? post.reply_to);
                 result = author != null && Number(author) === token.userId;
@@ -159,8 +176,19 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
         const value = token.value.toLowerCase();
         let clause;
         switch (token.type) {
+            case 'me': clause = 'FALSE'; break;
+            case 'authorTier': clause = pg ? `user_id = ANY(${bind(token.ids)}::bigint[])`
+                : `user_id IN (${token.ids.map(bind).join(',')})`; break;
+            case 'content':
             case 'text': {
                 const needle = `%${value.replace(/[\\%_]/g, '\\$&')}%`;
+                if (token.type === 'content') {
+                    clause = pg ? textForm === 'position'
+                        ? `COALESCE(position(${bind(value)} in view_content_lower), 0) > 0`
+                        : `(view_content IS NOT NULL AND view_content ILIKE ${bind(needle)})`
+                        : `${text('view_content')} LIKE ${bind(needle)} ESCAPE '\\'`;
+                    break;
+                }
                 // Postgres では trigram 索引が効く形にする。本文は ILIKE、タグは
                 // 要素を区切り文字で連結した検索用テキストへの ILIKE で、要素単位の
                 // 部分一致と等価になる。区切り文字を含む語と空の語だけは従来形で判定する。
@@ -216,6 +244,10 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
                 ? "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) <> '')"
                 : "(repost_to IS NOT NULL AND TRIM(COALESCE(content, '')) = '')"; break;
         }
+        if (pg && token.authorIds?.length) {
+            const author = `user_id = ANY(${bind(token.authorIds)}::bigint[])`;
+            clause = token.type === 'me' ? author : `(${clause} OR ${author})`;
+        }
         if (clause) groups[groups.length - 1].push(token.negative ? `NOT (${clause})` : clause);
     }
     const effectiveGroups = groups.filter((group) => group.length > 0);
@@ -225,4 +257,4 @@ function buildPostSearchSql(search, { dialect = 'postgres', values = [], alias =
     return { clauses: alias ? clauses.map(clause => clause.replace(/(?<!\.)\b(language|created_at|user_id|content|view_content_lower|view_content|tags_search_text_lower|tags_search_text|tags|attachments|reply_to|repost_to|search_flags)\b/g, column => `${alias}.${column}`)) : clauses, values };
 }
 
-module.exports = { parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql };
+module.exports = { matchesSearchAuthor, parsePostSearchQuery, resolvePostSearchQuery, matchesPostSearch, buildPostSearchSql };

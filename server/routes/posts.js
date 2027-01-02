@@ -1,6 +1,8 @@
 const { ARTICLE_LIMIT, normalizeAlt, validatePostOptions } = require('../utils/postOptions');
 const { orderedPostSearch, SEARCH_PAGE_PREFIX } = require('../services/OrderedPostSearch');
-const { resolvePostSearchQuery } = require('../utils/postSearchQuery');
+const { parsePostSearchQuery, resolvePostSearchQuery } = require('../utils/postSearchQuery');
+const { exactFromAuthorIds, withAuthorTier } = require('../utils/postSearchAuthorTier');
+const { createHash } = require('node:crypto');
 const { postGroupBadges } = require('../utils/groupBadgeDisplay');
 const { isLightPayload } = require('../utils/sdkVersion');
 const express = require('express');
@@ -392,7 +394,7 @@ async function getDiscoverableModePage(
 	// cursor for additional visibility windows even when the incoming request
 	// starts on the first page. A legacy beforeId bound cannot be discarded.
 	const shortConjunction = mode === 'search' && !offset && db.supportsShortConjunctionSearch?.(searchFilters) === true;
-	const searchKeyset = mode === 'search' && (!searchFilters || shortConjunction) && beforeId == null
+	const searchKeyset = mode === 'search' && (!searchFilters || searchFilters.advanced === false || shortConjunction) && beforeId == null
 		&& db.supportsDatedSearchCursor === true;
 	const searchStartedAt = searchKeyset && !offset ? Date.now() : null;
 	const page = getDiscoverablePostPage({
@@ -633,6 +635,7 @@ async function collectVisibleReplyPage({
 }
 
 const SEARCH_MERGE_CURSOR_PREFIX = 'srch1.';
+const SEARCH_AUTHOR_CURSOR_PREFIX = 'sra1.';
 const SEARCH_MERGE_MAX_ROUNDS = 50;
 
 function encodeSearchMergeCursor(state) {
@@ -670,7 +673,7 @@ async function collectMergedSearchPage({
 		p: resumed ? resumed.p : (cursor || null),
 		g: resumed ? resumed.g : (cursor || null),
 	};
-	let remainingSkip = (resumed || cursor) ? 0 : Math.max(0, Number(offset) || 0);
+	let remainingSkip = Math.max(0, Number(offset) || 0);
 	const target = remainingSkip + limit;
 	let taken = 0;
 	const emitted = [];
@@ -859,9 +862,49 @@ async function collectMergedSearchPage({
 
 	return {
 		posts,
+		remainingSkip,
 		has_next: hasNext,
 		next_cursor: hasNext
 			? encodeSearchMergeCursor({ p: sources.p.responseCursor, g: sources.g.responseCursor })
+			: null,
+	};
+}
+
+async function collectAuthorOrderedSearchPage(options, authorCursor) {
+	const authorIds = exactFromAuthorIds(options.searchFilters);
+	if (!authorIds.length && !authorCursor) return collectMergedSearchPage(options);
+	const scope = createHash('sha256').update(JSON.stringify([
+		options.query, options.viewerId, ngWordsCacheKey(options.ngWords), authorIds,
+	])).digest('base64url');
+	const state = authorCursor ? decodeSignedCursor(SEARCH_AUTHOR_CURSOR_PREFIX, authorCursor) : null;
+	if (authorCursor && (!state || state.scope !== scope || (options.beforeId && options.beforeId !== state.beforeId))) {
+		throw Object.assign(new Error('検索条件とカーソルが一致しません'), { statusCode: 400 });
+	}
+	const beforeId = state?.beforeId ?? options.beforeId;
+	const baseCursor = state?.baseCursor ?? options.cursor;
+	const firstPartial = state?.partial === true;
+	const first = await collectMergedSearchPage({
+		...options, beforeId, cursor: state?.cursor ?? baseCursor, offset: state?.skip ?? options.offset,
+		searchFilters: withAuthorTier(options.searchFilters, authorIds, firstPartial),
+	});
+	const next = (partial, cursor, skip) => encodeSignedCursor(SEARCH_AUTHOR_CURSOR_PREFIX, {
+		scope, beforeId, baseCursor, partial, cursor, skip,
+	});
+	if (first.has_next) return { ...first, next_cursor: next(firstPartial, first.next_cursor, first.remainingSkip) };
+	if (firstPartial) return first;
+
+	const remaining = options.limit - first.posts.length;
+	const second = await collectMergedSearchPage({
+		...options, beforeId, cursor: baseCursor, offset: first.remainingSkip, limit: Math.max(1, remaining),
+		searchFilters: withAuthorTier(options.searchFilters, authorIds, true),
+	});
+	const hasNext = second.has_next || (remaining === 0 && second.posts.length > 0);
+	const consumedSecond = remaining > 0 || second.posts.length === 0;
+	return {
+		posts: [...first.posts, ...second.posts.slice(0, remaining)],
+		has_next: hasNext,
+		next_cursor: hasNext
+			? next(true, consumedSecond ? second.next_cursor : baseCursor, consumedSecond ? second.remainingSkip : first.remainingSkip)
 			: null,
 	};
 }
@@ -1213,12 +1256,14 @@ router.get({
 }, optionalAuth, searchLimiter, async (req, res) => {
 	const db = getDbAdapter(req);
 	const q = typeof req.query.q === 'string' ? req.query.q : '';
-	const limit = Math.min(parseInt(req.query.limit, 10) || 30, 100);
+	const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
 	const { cursor: rawCursor, beforeId } = resolvePaginationCursor(req.query);
 	const offset = beforeId == null && !rawCursor ? (parseInt(req.query.offset, 10) || 0) : 0;
 	// マージ検索の再開トークンは投稿カーソルとして解釈できないため、別に拾う。
-	const rawQueryCursor = typeof req.query.cursor === 'string' && req.query.cursor.trim() ? req.query.cursor.trim() : null;
+	const rawQueryCursor = [req.query.cursor, req.query.before_id].find(value => typeof value === 'string'
+		&& (value.trim().startsWith(SEARCH_MERGE_CURSOR_PREFIX) || value.trim().startsWith(SEARCH_AUTHOR_CURSOR_PREFIX)))?.trim();
 	const mergeResumed = rawQueryCursor ? decodeSearchMergeCursor(rawQueryCursor) : null;
+	const authorCursor = rawQueryCursor?.startsWith(SEARCH_AUTHOR_CURSOR_PREFIX) ? rawQueryCursor : null;
 
 	if (!q.trim()) {
 		return res.json({ posts: [], has_next: false });
@@ -1244,7 +1289,7 @@ router.get({
 			const runSearch = async () => {
 				// 解決は1回だけ行い、全体検索とグループ検索で共有する。
 				const searchFilters = await resolvePostSearchQuery(db, q);
-				return collectMergedSearchPage({
+				return collectAuthorOrderedSearchPage({
 					db,
 					query: q,
 					searchFilters,
@@ -1257,7 +1302,7 @@ router.get({
 					cursor: mergeResumed ? rawQueryCursor : rawCursor,
 					ngWords: getViewerNgWords(req),
 					viewerKey: viewerKeyForRequest(req, currentUserId),
-				});
+				}, authorCursor);
 			};
 			let searchResult;
 			if (queue) {
@@ -1387,7 +1432,16 @@ async function servePostPage(req, res, recommendationHead = null) {
 	const liked = query.liked === '1';
 	const bookmarked = query.bookmarked === '1';
 	const searchCursor = query.cursor ?? query.before_id;
-	const scopedSearch = mode === 'search' && (liked || bookmarked || query.order != null
+	let fromSearch = false;
+	if (mode === 'search') {
+		try {
+			fromSearch = parsePostSearchQuery(query.q).tokens.some(token => token.type === 'from' && !token.negative);
+		} catch (error) {
+			if (error.statusCode !== 400) throw error;
+			return res.status(400).json({ error: error.message });
+		}
+	}
+	const scopedSearch = mode === 'search' && (liked || bookmarked || query.order != null || fromSearch
 		|| (typeof searchCursor === 'string' && searchCursor.startsWith(SEARCH_PAGE_PREFIX)));
 	if (scopedSearch) {
 		res.set('Cache-Control', 'private, no-store');

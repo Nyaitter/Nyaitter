@@ -288,8 +288,10 @@ function simpleCandidateText(words, substrings, patterns, wrap = false, encodeWi
 
 function shortConjunctionWords(searchFilters) {
 	const tokens = searchFilters?.tokens || [];
-	return tokens.length === 2 && tokens.every(token => token.type === 'text' && !token.negative && spacedSearchPatterns(token.value))
-		? tokens.map(token => token.value) : null;
+	if (tokens.length !== 2 || !tokens.every(token => token.type === 'text' && !token.negative && spacedSearchPatterns(token.value))) return null;
+	// 投稿者だけでも一致する語は本文・タグの必須条件にできない。
+	const required = tokens.filter(token => !token.authorIds?.length);
+	return required.length ? required.map(token => token.value) : null;
 }
 
 function sparseTextProbe(clause, values, patternCount) {
@@ -314,7 +316,7 @@ function buildSearchCandidateClauses(searchFilters, alias, values) {
 			{ values, alias: alias ? alias.slice(0, -1) : '', textForm: 'pattern' },
 		).clauses;
 		for (const token of group) {
-			if (token.type !== 'text' || token.negative) continue;
+			if (token.type !== 'text' || token.negative || token.authorIds?.length) continue;
 			const patterns = spacedSearchPatterns(token.value);
 			if (!patterns) continue;
 			clauses.push(spacedLikeClause(alias, patterns, values));
@@ -333,7 +335,19 @@ function searchDepthBucket(depth) {
 	return 'l';
 }
 
-// キャッシュ済みの取得範囲から要求件数を切り出し、カーソルを作る。
+// 公開カーソルでは丸められるマイクロ秒を、同じリクエスト内の続きに残す。
+function searchWindowKey(row) {
+	return {
+		createdAt: row.window_at,
+		id: Number(row.id),
+		...(Number.isInteger(row.tier) ? { position: row.tier } : {}),
+	};
+}
+
+function searchPlanTokens(filters) {
+	return JSON.stringify(filters.tokens, (key, value) => key === 'authorIds' ? value.length : value);
+}
+
 function sliceSimpleSearchResult(canonical, limit) {
 	const rows = canonical.rows.slice(0, limit);
 	const ids = rows.map((row) => Number(row.id));
@@ -351,6 +365,7 @@ function sliceSimpleSearchResult(canonical, limit) {
 		ids,
 		has_more: hasMore,
 		// 続きがないときはカーソルを返さない。
+		...(hasMore && lastRow?.window_at ? { next_window_key: searchWindowKey(lastRow) } : {}),
 		next_cursor: hasMore && lastRow
 			? (encodePostCursor({
 				id: Number(lastRow.id),
@@ -1248,6 +1263,41 @@ const methods = {
 		}
 	},
 
+	// 投稿ごとに users を引かず、各語に一致する公開プロフィールを一度に解決する。
+	async resolvePostSearchAuthors(tokens) {
+		const terms = new Map();
+		for (const token of tokens) {
+			if (!['text', 'me', 'from'].includes(token.type)) continue;
+			const word = token.type === 'from' ? token.value.replace(/^@/, '') : token.value;
+			if (!word) continue;
+			const key = token.type + ':' + word;
+			if (!terms.has(key)) terms.set(key, { type: token.type, word, tokens: [] });
+			terms.get(key).tokens.push(token);
+		}
+		if (!terms.size) return;
+		const values = [];
+		const matches = [...terms.values()].map(({ type, word }) => {
+			const fields = type === 'me' ? ['bio'] : type === 'from' ? ['name', 'handle_id'] : ['name', 'handle_id', 'bio'];
+			const index = values.push(`%${escapeLikePattern(word)}%`);
+			const match = fields.map(field => `${field} ILIKE $${index}`).join(' OR ');
+			if (!jpSearchTokens(word)) return match;
+			const chars = values.push([...new Set(word)]);
+			return `(string_to_array(COALESCE(name, '') || COALESCE(handle_id, '') || COALESCE(bio, ''), NULL)
+				@> $${chars}::text[] AND (${match}))`;
+		});
+		const columns = matches.map((match, i) =>
+			`array_agg(id)${matches.length === 1 ? '' : ` FILTER (WHERE ${match})`} AS term${i}`);
+		const { rows } = await this.pool.query(
+			`SELECT ${columns.join(', ')} FROM users
+			 WHERE shadow IS NOT TRUE AND COALESCE("freeze", '') = '' AND (${matches.join(' OR ')})`, values,
+		);
+		let i = 0;
+		for (const term of terms.values()) {
+			const ids = (rows[0][`term${i++}`] || []).map(Number);
+			if (ids.length) for (const token of term.tokens) token.authorIds = ids;
+		}
+	},
+
 	async orderedSearchWindow(options, { visibilityOnly = false } = {}) {
 		const includePosts = options.includePosts && (!options.query || options.filters || options.phase === 'direct');
 		const narrow = visibilityOnly && options.profileReaction && !options.query && !options.filters;
@@ -1255,7 +1305,7 @@ const methods = {
 			'p', params, options.viewerId, { block: true, locked: true, scheduled: true, groupMember: true },
 		), { postColumns: narrow ? PROFILE_VISIBILITY_COLUMNS : includePosts ? postRowColumns('p') : null });
 		const { rows } = await this.pool.query(sql, values).catch(error => { throw asSearchBusy(error); });
-		const needsRelated = options.query && !options.filters && options.phase !== 'direct';
+		const needsRelated = options.query && (!options.filters || options.filters.advanced === false) && options.phase !== 'direct';
 		const related = needsRelated ? await this._searchRelatedWords(options.query) : [];
 		const window = classifySearchWindow(rows, options, related);
 		if (includePosts) {
@@ -1279,13 +1329,21 @@ const methods = {
 			? Number(beforeId)
 			: null;
 
-		if (!options.searchFilters) {
+		const authorIds = options.searchFilters?.advanced === false ? options.searchFilters.tokens[0]?.authorIds : null;
+		if (!options.searchFilters || authorIds?.length) {
 			// カーソル文字列側にだけ残る段（関連語の段）を取り戻す。
 			const rawCursor = typeof options?.cursor === 'string' && options.cursor.trim()
 				? decodePostCursor(options.cursor.trim())
 				: null;
 			const cursorTier = rawCursor && Number.isInteger(rawCursor.position) ? rawCursor.position : null;
 			try {
+				if (authorIds?.length) {
+					const result = await this._searchSimplePostIdsUncached(q, {
+						normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, authorIds,
+						searchStartedAt: Number.isFinite(options.searchStartedAt) ? options.searchStartedAt : null,
+					});
+					return sliceSimpleSearchResult(result, normalizedLimit);
+				}
 				return await this._searchSimplePostIds(q, {
 					normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
 					searchStartedAt: Number.isFinite(options.searchStartedAt) ? options.searchStartedAt : null,
@@ -1330,13 +1388,13 @@ const methods = {
 				PUBLIC_SEARCH_ACL);
 			if (viewerClause) clauses.push(viewerClause);
 			return {
-				sql: `SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				sql: `SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
 			};
 		};
 		const candidate = shortDeadline ? null : buildAdvanced('pattern');
 		const ordered = buildAdvanced('position');
-		const planKey = `advanced\n${JSON.stringify(options.searchFilters.tokens)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
+		const planKey = `advanced\n${searchPlanTokens(options.searchFilters)}\n${searchDepthBucket(normalizedOffset + normalizedLimit)}`;
 		let rows;
 		try {
 			rows = shortDeadline
@@ -1354,6 +1412,7 @@ const methods = {
 		return {
 			ids,
 			has_more: hasMore,
+			...(hasMore && lastRow?.window_at ? { next_window_key: searchWindowKey(lastRow) } : {}),
 			next_cursor: hasMore && lastRow
 				? (encodePostCursor({ id: Number(lastRow.id), created_at: lastRow.created_at }) || ids[ids.length - 1])
 				: null,
@@ -1369,7 +1428,7 @@ const methods = {
 		const acl = this._viewerPostExclusionSql('', exactValues, viewerId, SUBSTRING_PUBLIC_SEARCH_ACL);
 		if (acl) exactClauses.push(acl);
 		return {
-			sql: `SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} ORDER BY created_at DESC, id DESC ${tail}`,
+			sql: `SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${exactClauses.join(' AND ')} ORDER BY created_at DESC, id DESC ${tail}`,
 			values: exactValues,
 		};
 	},
@@ -1380,9 +1439,9 @@ const methods = {
 			covered ? SPLIT_PUBLIC_SEARCH_ACL : PUBLIC_SEARCH_ACL);
 		const filters = clauses.join(' AND ');
 		if (!acl || !covered) {
-			return `SELECT id, created_at FROM posts WHERE ${filters}${acl ? ' AND ' + acl : ''} ORDER BY created_at DESC, id DESC ${tail}`;
+			return `SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${filters}${acl ? ' AND ' + acl : ''} ORDER BY created_at DESC, id DESC ${tail}`;
 		}
-		return `SELECT matched.id, matched.created_at
+		return `SELECT matched.id, matched.created_at, matched.created_at::text AS window_at
 			FROM (
 				SELECT id, created_at FROM posts AS candidate_post WHERE ${filters} AND ${acl.covering}
 				ORDER BY created_at DESC, id DESC OFFSET 0
@@ -1406,7 +1465,7 @@ const methods = {
 			if (acl) exact.push(acl);
 			return {
 				sql: `WITH ${alias} AS MATERIALIZED (${lookup})
-					SELECT matched.id, matched.created_at FROM ${alias}
+					SELECT matched.id, matched.created_at, matched.created_at::text AS window_at FROM ${alias}
 					CROSS JOIN LATERAL (
 						SELECT id, created_at FROM posts WHERE ${exact.join(' AND ')} OFFSET 0
 					) matched ORDER BY matched.created_at DESC, matched.id DESC ${shift(tail)}`,
@@ -1495,7 +1554,7 @@ const methods = {
 			values: lookupValues,
 			exactSearch: {
 				sql: `WITH jp_matches AS MATERIALIZED (${lookup})
-					SELECT matched.id, matched.created_at FROM jp_matches
+					SELECT matched.id, matched.created_at, matched.created_at::text AS window_at FROM jp_matches
 					CROSS JOIN LATERAL (
 						SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} OFFSET 0
 					) matched
@@ -1535,14 +1594,14 @@ const methods = {
 		}
 	},
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, searchStartedAt = null }) {
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, authorIds, searchStartedAt = null }) {
 		const planDepth = normalizedOffset + normalizedLimit;
 		const interactiveDeadline = interactiveSearchDeadline(q, { normalizedLimit, normalizedOffset, searchStartedAt });
 		remainingSearchMs(interactiveDeadline);
 		const relatedWords = await awaitSearchDeadline(this._searchRelatedWords(q), interactiveDeadline);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
 
-		if (!tiered) {
+		if (!tiered && !authorIds) {
 			const values = [`%${escapeLikePattern(q)}%`];
 			const clauses = ['group_id IS NULL', `(view_content ILIKE $1 OR ${simpleTagMatchColumn(q)} ILIKE $1)`];
 			const orderedClauses = ['group_id IS NULL', `(COALESCE(position(lower($1) in view_content_lower), 0) > 0 OR position(lower($1) in ${simpleOrderedTagColumn(q)}) > 0)`];
@@ -1587,7 +1646,7 @@ const methods = {
 				return {
 					mode: patterns ? 'spaced' : 'substring',
 					sparseProbe: sparse ? sparseTextProbe(candidateClause, candidateValues, patternCount) : null,
-					sql: `SELECT id, created_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
+					sql: `SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${candidateClauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}${offsetSql ? ` OFFSET $${candidateOffsetIdx}` : ''}`,
 					values: candidateValues,
 					queryIdx,
 				};
@@ -1618,7 +1677,7 @@ const methods = {
 				orderedClauses, orderedValues, `LIMIT $${limitIdx}${offsetSql}`, viewerId, [q],
 			);
 			const rows = await this._runSimpleSearchQuery(
-				`SELECT id, created_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
+				`SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}${offsetSql}`,
 				values,
 				orderedSql,
 				orderedValues,
@@ -1627,7 +1686,7 @@ const methods = {
 				planDepth,
 				interactiveDeadline,
 			);
-			return { rows: rows.map((r) => ({ id: Number(r.id), created_at: r.created_at })) };
+			return { rows: rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, window_at: r.window_at })) };
 		}
 
 		// 段ごとに分けて引く。並びは段の昇順・段内は新しい順で固定なので、
@@ -1637,9 +1696,10 @@ const methods = {
 		const matchFor = (i) => `(view_content ILIKE $${i} OR ${simpleTagMatchColumn(words[i - 1])} ILIKE $${i})`;
 		const orderedMatchFor = (i, wordIndex = i) => `(COALESCE(position(lower($${i}) in view_content_lower), 0) > 0 OR position(lower($${i}) in ${simpleOrderedTagColumn(words[wordIndex - 1])}) > 0)`;
 		const tierMatch = (tier, match) => {
-			if (tier === 0) return match(1);
+			const direct = authorIds ? `(${match(1)} OR user_id = ANY($${tier === 0 ? 2 : words.length + 1}::bigint[]))` : match(1);
+			if (tier === 0) return direct;
 			return relatedWords.length > 0
-				? `((${relatedWords.map((_, i) => match(i + 2)).join(' OR ')}) AND NOT ${match(1)})`
+				? `((${relatedWords.map((_, i) => match(i + 2)).join(' OR ')}) AND NOT ${direct})`
 				: 'FALSE';
 		};
 		const want = normalizedLimit + 1;
@@ -1648,9 +1708,10 @@ const methods = {
 			? planWant
 			: normalizedOffset + planWant;
 		const fetchTier = async (tier, need, applyCursorDate) => {
-			if (need <= 0) return [];
+			if (need <= 0 || (tier === 1 && !relatedWords.length)) return [];
 			const values = tier === 0 ? [baseValues[0]] : [...baseValues];
 			const wordCount = values.length;
+			if (authorIds) values.push(authorIds);
 			const where = ['group_id IS NULL', tierMatch(tier, matchFor)];
 			const orderedWhere = ['group_id IS NULL', tierMatch(tier, orderedMatchFor)];
 			if (decodedCursor && applyCursorDate) {
@@ -1673,21 +1734,20 @@ const methods = {
 			const buildCandidate = (patterns, sparse = false, encodeWindow = false) => {
 				const { values: candidateValues, clause: candidateClause } = simpleCandidateText(positiveWords, substrings, patterns, true, encodeWindow);
 				const patternCount = candidateValues.length;
-				const exactMatchFor = (i) => orderedMatchFor(i + patternCount, i);
-				const candidateWhere = ['group_id IS NULL', candidateClause, tierMatch(tier, exactMatchFor)];
-				candidateValues.push(...tierWords, ...values.slice(wordCount));
-				if (decodedCursor && applyCursorDate) {
-					candidateWhere.push(`(created_at, id) < ($${patternCount + wordCount + 1}, $${patternCount + wordCount + 2})`);
-				} else if (!decodedCursor && normalizedBeforeId != null) {
-					candidateWhere.push(`id < $${patternCount + wordCount + 1}`);
-				}
+				const required = tier === 0 && authorIds
+					? `(${candidateClause} OR user_id = ANY($${patternCount + wordCount + 1}::bigint[]))`
+					: candidateClause;
+				const shifted = orderedWhere.slice(1).map(clause =>
+					clause.replace(/\$(\d+)/g, (_, n) => `$${Number(n) + patternCount}`));
+				const candidateWhere = ['group_id IS NULL', required, ...shifted];
+				candidateValues.push(...orderedValues);
 				const candidateLimitIdx = candidateValues.length;
 				const candidateViewerClause = this._viewerPostExclusionSql('', candidateValues, viewerId, patterns ? PUBLIC_SEARCH_ACL : SUBSTRING_PUBLIC_SEARCH_ACL);
 				if (candidateViewerClause) candidateWhere.push(candidateViewerClause);
 				return {
 					mode: patterns ? 'spaced' : 'substring',
 					sparseProbe: sparse ? sparseTextProbe(candidateClause, candidateValues, patternCount) : null,
-					sql: `SELECT id, created_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
+					sql: `SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${candidateWhere.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${candidateLimitIdx}`,
 					values: candidateValues,
 				};
 			};
@@ -1695,8 +1755,8 @@ const methods = {
 			if (positiveWords.length > 0 && (substrings.every(Boolean) || spacedPatterns.every(Boolean))) {
 				candidate = buildCandidate(substrings.every(Boolean) ? null : spacedPatterns);
 				const symbolPatterns = positiveWords.map(leadingSymbolWindow);
-				if (symbolPatterns.every(Boolean)) candidate.leadingSymbolProbe = buildCandidate(symbolPatterns, true, true);
-				if (relatedWords.length > 0 && (decodedCursor || (normalizedBeforeId == null && normalizedOffset === 0))) {
+				if (!authorIds && symbolPatterns.every(Boolean)) candidate.leadingSymbolProbe = buildCandidate(symbolPatterns, true, true);
+				if (!authorIds && relatedWords.length > 0 && (decodedCursor || (normalizedBeforeId == null && normalizedOffset === 0))) {
 					const probe = this._buildJpExactSearchProbe(positiveWords, orderedWhere, orderedValues, `LIMIT $${limitIdx}`, viewerId);
 					if (probe) candidate.jpPairProbe = probe;
 				}
@@ -1711,16 +1771,16 @@ const methods = {
 				orderedWhere, orderedValues, `LIMIT $${limitIdx}`, viewerId, tierWords,
 			);
 			const rows = await this._runSimpleSearchQuery(
-				`SELECT id, created_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
+				`SELECT id, created_at, created_at::text AS window_at FROM posts WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC LIMIT $${limitIdx}`,
 				values,
 				orderedSql,
 				orderedValues,
 				candidate,
-				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,
+				`tier${authorIds ? "-author" : ""}\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,
 				planNeed,
 				interactiveDeadline,
 			);
-			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
+			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, window_at: r.window_at, tier }));
 		};
 
 		let combined;
@@ -1766,4 +1826,4 @@ const methods = {
 	},
 };
 
-module.exports = { methods, asSearchBusy, spacedSearchPatterns, spacedLikeClause, buildSearchCandidateClauses, searchDepthBucket };
+module.exports = { methods, asSearchBusy, spacedSearchPatterns, spacedLikeClause, buildSearchCandidateClauses, searchDepthBucket, searchPlanTokens };

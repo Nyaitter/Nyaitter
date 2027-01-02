@@ -1,6 +1,6 @@
 'use strict';
 
-const { matchesPostSearch, buildPostSearchSql } = require('./postSearchQuery');
+const { matchesSearchAuthor, matchesPostSearch, buildPostSearchSql } = require('./postSearchQuery');
 const { extractViewContent } = require('./viewContent');
 const { createFuzzyMatcher } = require('./fuzzySearch');
 const { isUserId } = require('./userIds');
@@ -8,27 +8,29 @@ const { isUserId } = require('./userIds');
 const MAX_WINDOW = 100;
 const PROFILE_REACTION_ORDER_VERSION = 'dated-desc-post-asc-v2';
 
-function matchRow(post, { query, filters, phase }, related, getReplyAuthor, fuzzyMatch) {
-	if (filters) return matchesPostSearch(post, filters, getReplyAuthor);
+function matchRow(post, { query, filters, phase }, related, getReplyAuthor, getAuthor, fuzzyMatch) {
+	const author = getAuthor?.(post.userId ?? post.user_id);
+	if (filters && filters.advanced !== false) return matchesPostSearch(post, filters, getReplyAuthor, author);
 	if (!query) return true;
 	const view = post.viewContent || post.view_content || extractViewContent(post.content || '');
 	let tags = post.tags;
 	if (typeof tags === 'string') { try { tags = JSON.parse(tags); } catch { tags = []; } }
 	const fields = [view, ...(Array.isArray(tags) ? tags : [])].map(v => String(v).toLowerCase());
-	const direct = fields.some(v => v.includes(query));
+	const direct = fields.some(v => v.includes(query)) || matchesSearchAuthor(author, query)
+		|| !!filters?.tokens[0]?.authorIds?.includes(Number(post.userId ?? post.user_id));
 	if (direct || phase === 'direct') return direct && phase !== 'related';
 	return fields.some(v => related.some(word => v.includes(word)) || fuzzyMatch(v));
 }
 
 // Return one key per candidate, including nonmatches, so a sparse window can always advance.
-function classifySearchWindow(rows, options, related = [], getReplyAuthor) {
+function classifySearchWindow(rows, options, related = [], getReplyAuthor, getAuthor) {
 	const selected = rows.slice(0, options.limit);
-	const fuzzyMatch = options.query && !options.filters && options.phase !== 'direct' ? createFuzzyMatcher(options.query, 0.8) : null;
+	const fuzzyMatch = options.query && (!options.filters || options.filters.advanced === false) && options.phase !== 'direct' ? createFuzzyMatcher(options.query, 0.8) : null;
 	return {
 		points: selected.map(row => ({
 			id: Number(row.id),
 			at: options.profileReaction ? row.search_at : (row.search_at ?? row.createdAt ?? row.created_at),
-			match: matchRow(row, options, related, getReplyAuthor, fuzzyMatch),
+			match: matchRow(row, options, related, getReplyAuthor, getAuthor, fuzzyMatch),
 		})),
 		more: rows.length > selected.length,
 	};
@@ -75,7 +77,7 @@ function orderedSearchSql(options, dialect, profileVisibility = null, { legacyPr
 		clauses.push(`EXISTS (SELECT 1 FROM ${table} r WHERE r.user_id = ${bind(viewerId)} AND r.post_id = p.id)`);
 	}
 	// Postgres has indexed display text. D1 may derive display text only when reading the post.
-	if (pg && (filters || (options.phase === 'direct' && options.query))) {
+	if (pg && ((filters && filters.advanced !== false) || (options.phase === 'direct' && options.query))) {
 		const directFilters = filters || { tokens: [{ type: 'text', value: options.query }] };
 		// 直接の語だけを述語にする段は、小文字化済みの列だけで判定する
 		// position 形にする。演算子付きの検索は filters 側の従来形のまま。
@@ -84,7 +86,7 @@ function orderedSearchSql(options, dialect, profileVisibility = null, { legacyPr
 		}).clauses;
 		if (predicates.length) {
 			const combined = predicates.map(x => '(' + x + ')').join(' AND ');
-			clauses.push(directFilters.tokens.some(t => t.type === 'text')
+			clauses.push(directFilters.tokens.some(t => t.type === 'text' || t.type === 'content')
 				? "(NULLIF(p.view_content, '') IS NULL OR (" + combined + '))' : combined);
 		}
 	}
@@ -94,8 +96,8 @@ function orderedSearchSql(options, dialect, profileVisibility = null, { legacyPr
 	}
 	const dir = oldest ? 'ASC' : 'DESC';
 	const order = profileTable && !legacyProfileOrder ? profileReactionOrderSql(t, rowId, after?.at === null) : `${t} ${dir}, ${rowId} ${dir}`;
-	const matchColumns = (options.query || filters ? ', p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
-		+ (filters ? ', p.user_id, p.attachments, p.reply_to, p.repost_to' : '')
+	const matchColumns = (options.query || filters ? ', p.user_id, p.content, p.tags' + (pg ? ', p.view_content' : '') : '')
+		+ (filters ? ', p.attachments, p.reply_to, p.repost_to' : '')
 		+ (filters?.tokens.some(token => token.type === 'lang') ? ', p.language' : '');
 	const select = (postColumns || 'p.id, p.created_at' + matchColumns) + (pg ? `, ${relationTime}::text AS search_at`
 		: profileTable ? ', CASE WHEN julianday(r.created_at) IS NOT NULL THEN r.created_at END AS search_at' : '')
