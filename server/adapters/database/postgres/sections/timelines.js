@@ -464,8 +464,10 @@ const methods = {
 		const orderSql = order === 'oldest' ? 'created_at ASC, id ASC' : order === 'recommended' ? '(COALESCE(like_count,0)*2 + COALESCE(star_count,0)*3 + COALESCE(repost_count,0)*4 + COALESCE(reply_count,0)) DESC, created_at DESC, id DESC' : 'created_at DESC, id DESC';
 		const outerOrderSql = order === 'oldest' ? 'p.created_at ASC, p.id ASC' : order === 'recommended' ? '(COALESCE(p.like_count,0)*2 + COALESCE(p.star_count,0)*3 + COALESCE(p.repost_count,0)*4 + COALESCE(p.reply_count,0)) DESC, p.created_at DESC, p.id DESC' : 'p.created_at DESC, p.id DESC';
 		const clauses = ['user_id = $1', 'group_id IS NULL'];
+		// All candidates belong to $1; block/lock/follow facts are author-wide.
+		// The row-level lock, schedule and reply-target checks remain correlated.
 		const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
-			{ block: true, locked: true, scheduled: true });
+			{ block: true, locked: true, scheduled: true, fixedAuthorParam: 1 });
 		if (viewerClause) clauses.push(viewerClause);
 		if (subType === 'posts_only') clauses.push('reply_to IS NULL');
 		// 反応順の返信だけの取得は、返信だけの部分索引を条件の証明に使って

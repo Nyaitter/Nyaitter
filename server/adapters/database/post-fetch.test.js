@@ -655,3 +655,20 @@ test('関連ポストはミニジャンルだけの上限を、ページ全体�
     assert.equal(queries.length,queriesExpected);
   }
 });
+
+test('profile ACL evaluates fixed-author facts once but retains row-level reply and lock checks', async () => {
+  const adapter = new PostgresAdapter({});
+  let query;
+  adapter.pool = { async query(sql, params) { query = {sql, params}; return {rows: []}; } };
+  adapter._applyPostBodyArchive = async () => {};
+  await adapter.getProfilePostIds({userId: 7, viewerId: 12, order: 'recommended', limit: 30});
+  assert.equal(query.params[0], 7);
+  assert.equal(query.params[1], 12);
+  assert.match(query.sql, /user_id = \$1 AND group_id IS NULL/);
+  assert.match(query.sql, /author_user.id = \$1::int/);
+  assert.match(query.sql, /viewer_user."block" @> jsonb_build_array\(\$1::int\)/);
+  assert.match(query.sql, /f1.following_id = \$1::int/);
+  assert.match(query.sql, /COALESCE\(lock, false\)/);
+  assert.match(query.sql, /parent_post.id = posts.reply_to/);
+  assert.match(query.sql, /scheduled_at IS NULL/);
+});
