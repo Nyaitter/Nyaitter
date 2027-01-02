@@ -388,6 +388,12 @@ async function getDiscoverableModePage(
 		? providedSearchFilters
 		: (mode === 'search' ? await resolvePostSearchQuery(db, query) : null);
 	const sentCandidateIds = recommendationHead ? new Set() : null;
+	// Search's raw result windows are dated, not ID-only. Retain their exact
+	// cursor for additional visibility windows even when the incoming request
+	// starts on the first page. A legacy beforeId bound cannot be discarded.
+	const searchKeyset = mode === 'search' && !searchFilters && beforeId == null
+		&& db.supportsDatedSearchCursor === true;
+	const searchStartedAt = searchKeyset && !offset ? Date.now() : null;
 	const page = getDiscoverablePostPage({
 		db,
 		viewerId,
@@ -399,7 +405,7 @@ async function getDiscoverableModePage(
 		ngWords,
 		order,
 		// 更新は直近の候補を２窓まで。追加分がないときも履歴全体を掘らない。
-		...(recommendationHead ? { maxChunks: 2, keyset: true } : {}),
+		...(recommendationHead ? { maxChunks: 2, keyset: true } : searchKeyset ? { keyset: true } : {}),
 		// おすすめは候補窓の広さ自体が採点に効くため従来の取得量を保つ。
 		candidateSlack: mode === 'recommended' ? null : Math.ceil((Number(limit) || 30) / 4),
 		groupRecommendations: mode === 'recommended',
@@ -437,7 +443,7 @@ async function getDiscoverableModePage(
 				return result;
 			}
 			if (mode === 'search') {
-				return db.searchPostIds(query, candidateLimit, candidateOffset, candidateBeforeId, viewerId, { cursor: candidateCursor, cursorCreatedAt, cursorId, searchFilters });
+				return db.searchPostIds(query, candidateLimit, candidateOffset, candidateBeforeId, viewerId, { cursor: candidateCursor, cursorCreatedAt, cursorId, searchFilters, searchStartedAt });
 			}
 			throw new Error(`Unsupported discoverable mode: ${mode}`);
 		}),

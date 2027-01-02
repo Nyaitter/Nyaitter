@@ -42,6 +42,8 @@ const sections = [
 class PostgresAdapter extends DatabaseAdapter {
 	supportsNotificationCursor = true;
 	supportsPostEventNotify = true;
+	// Raw simple-search windows are ordered by (tier, created_at, id).
+	supportsDatedSearchCursor = true;
 
 	constructor(options = {}) {
 		super();

@@ -16,6 +16,42 @@ const SEARCH_PLAN_PROBE_TTL_MS = 600000;
 const SPACED_FIRST_MAX_INDEX_ROWS = 512;
 const SPACED_FIRST_TIMEOUT_MS = 1000;
 const JP_EXACT_SEARCH_TIMEOUT_MS = 3000;
+const INTERACTIVE_TRIGRAM_BUDGET_MS = 750;
+const INTERACTIVE_TRIGRAM_SUFFIX_MS = 120;
+const INTERACTIVE_TRIGRAM_CACHED_ORDERED_HEADSTART_MS = 30;
+const INTERACTIVE_TRIGRAM_SUFFIX_MAX_ESTIMATE = 4096;
+
+function searchDeadlineError() {
+	return Object.assign(new Error('search timed out'), { code: '57014' });
+}
+
+function remainingSearchMs(deadline) {
+	if (!deadline) return Infinity;
+	const remaining = Math.ceil(deadline - Date.now());
+	if (remaining <= 0) throw searchDeadlineError();
+	return remaining;
+}
+
+function hasAsciiTrigram(word) {
+	return /^[ -~]+$/.test(word) && /[A-Za-z0-9]{3}/.test(word);
+}
+
+function interactiveSearchDeadline(q, { normalizedLimit, normalizedOffset, searchStartedAt = null }) {
+	return normalizedOffset + normalizedLimit <= 100 && hasAsciiTrigram(q) && simpleSubstringCandidate(q) && !leadingSymbolWindow(q)
+		? Math.min(Date.now(), searchStartedAt ?? Infinity) + INTERACTIVE_TRIGRAM_BUDGET_MS : null;
+}
+
+// A coalesced cache read remains shared by the other callers. The timeout
+// belongs only to this waiter, not to the shared operation or cache entry.
+async function awaitSearchDeadline(promise, deadline) {
+	if (!deadline) return promise;
+	let timer;
+	try {
+		return await Promise.race([promise, new Promise((_, reject) => {
+			timer = setTimeout(() => reject(searchDeadlineError()), remainingSearchMs(deadline));
+		})]);
+	} finally { clearTimeout(timer); }
+}
 const PUBLIC_SEARCH_ACL = { block: true, locked: true, scheduled: true, shadow: true, muted: true, publicSearch: true };
 const SUBSTRING_PUBLIC_SEARCH_ACL = { ...PUBLIC_SEARCH_ACL, publicSearchCandidateLookup: true };
 const SPLIT_PUBLIC_SEARCH_ACL = { ...PUBLIC_SEARCH_ACL, publicSearchLateAlias: 'visible_post' };
@@ -325,7 +361,8 @@ const methods = {
 		return Number.isFinite(configured) && configured > 0 ? configured : SEARCH_MAX_CONCURRENT;
 	},
 
-	async _acquireSearchSlot() {
+	async _acquireSearchSlot(deadline = null) {
+		remainingSearchMs(deadline);
 		if (!this._searchSlotWaiters) {
 			this._searchSlotWaiters = [];
 			this._searchActiveSlots = 0;
@@ -334,7 +371,19 @@ const methods = {
 			this._searchActiveSlots = (this._searchActiveSlots || 0) + 1;
 			return;
 		}
-		await new Promise((resolve) => this._searchSlotWaiters.push(resolve));
+		await new Promise((resolve, reject) => {
+			let timer;
+			const waiter = () => { clearTimeout(timer); resolve(); };
+			if (deadline) {
+				timer = setTimeout(() => {
+					const index = this._searchSlotWaiters.indexOf(waiter);
+					if (index < 0) return;
+					this._searchSlotWaiters.splice(index, 1);
+					reject(searchDeadlineError());
+				}, remainingSearchMs(deadline));
+			}
+			this._searchSlotWaiters.push(waiter);
+		});
 	},
 
 	_releaseSearchSlot() {
@@ -346,8 +395,8 @@ const methods = {
 		this._searchActiveSlots = Math.max(0, (this._searchActiveSlots || 0) - 1);
 	},
 
-	async _withSearchSlot(run) {
-		await this._acquireSearchSlot();
+	async _withSearchSlot(run, deadline = null) {
+		await this._acquireSearchSlot(deadline);
 		try {
 			return await run();
 		} finally {
@@ -370,7 +419,9 @@ const methods = {
 		const usesJpBitmap = /Bitmap Heap Scan on (?:public\.)?post_search_jp_chars(?:\s+\(cost=|\s*$)/m.test(plan);
 		const jpEstimates = [...plan.matchAll(/Bitmap Index Scan on (?:public\.)?idx_post_search_jp_chars\s+\(cost=[^\n]*? rows=(\d+) width=/g)];
 		const jpIndexRows = jpEstimates.length ? jpEstimates.reduce((total, match) => total + Number(match[1]), 0) : null;
-		const probe = { usesBitmap, spacedIndexRows, usesJpBitmap, jpIndexRows, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS };
+		const trigramEstimates = [...plan.matchAll(/Bitmap Index Scan on (?:public\.)?idx_posts_(?:view_content|tags_search)_trgm\s+\(cost=[^\n]*? rows=(\d+) width=/g)];
+		const trigramIndexRows = trigramEstimates.length ? trigramEstimates.reduce((sum, m) => sum + Number(m[1]), 0) : null;
+		const probe = { usesBitmap, spacedIndexRows, usesJpBitmap, jpIndexRows, trigramIndexRows, expiresAt: now + SEARCH_PLAN_PROBE_TTL_MS };
 		if (this._searchBitmapProbeCache.size >= 256) this._searchBitmapProbeCache.clear();
 		this._searchBitmapProbeCache.set(key, probe);
 		return probe;
@@ -622,31 +673,72 @@ const methods = {
 	// 始め、残りは startDelayMs だけ遅らせて始める。先に始めたプランが失敗したら
 	// 残りをすぐ始める。負けた方は接続を保持したまま打ち切りを送るため、
 	// 打ち切りが別のクエリに当たることはない。
-	async _raceSearchPlans(specs, earlyDelayMs = 8) {
+	async _raceSearchPlans(specs, earlyDelayMs = 8, deadline = null) {
+		const connect = async () => {
+			if (!deadline) return this.pool.connect();
+			let expired = false;
+			let timer;
+			const wait = remainingSearchMs(deadline);
+			// pg.Pool cannot remove an individual pending connect. Keep late,
+			// cancelled waiters bounded until the pool actually settles them.
+			if ((this._searchPendingConnections || 0) >= this._searchConcurrencyLimit() * 2) {
+				throw searchDeadlineError();
+			}
+			this._searchPendingConnections = (this._searchPendingConnections || 0) + 1;
+			const pending = Promise.resolve().then(() => this.pool.connect()).then(client => {
+				if (expired) { client.release(); throw searchDeadlineError(); }
+				return client;
+			}).finally(() => {
+				this._searchPendingConnections--;
+			});
+			try {
+				return await Promise.race([pending, new Promise((_, reject) => {
+					timer = setTimeout(() => { expired = true; reject(searchDeadlineError()); }, wait);
+				})]);
+			} finally { clearTimeout(timer); }
+		};
+		const deadlineSettings = (settings) => {
+			if (!deadline || !settings) return settings;
+			return settings.replace(/statement_timeout = '(\d+)ms'/g,
+				(_, ms) => `statement_timeout = '${Math.min(Number(ms), remainingSearchMs(deadline))}ms'`);
+		};
 		const run = (spec) => (async () => {
 			const { client, settings } = spec;
 			// 取消が文の間に届いた場合も、次の文を開始しない。
 			const checkActive = () => {
-				if (spec.abandoned || spec.budgetCancelled) {
+				if (spec.abandoned || spec.budgetCancelled || (deadline && deadline <= Date.now())) {
 					throw Object.assign(new Error('search plan cancelled'), { code: '57014' });
 				}
 			};
 			try {
-				if (settings) await client.query(settings);
+				if (settings) await client.query(deadlineSettings(settings));
 				checkActive();
 				if (spec.requireBitmap) {
 					// 候補を索引で引く形にならない場合は実行しない。
 					// EXPLAIN の結果は条件ごとにキャッシュして再実行しない。
 					const probeKey = bitmapProbeKey(spec.mode, spec.sql, spec.values);
-					const usesBitmap = await this._probePlanUsesBitmap(
-						(text, params) => client.query(text, params), probeKey, spec.sql, spec.values,
-					);
+					const query = (text, params) => client.query(text, params);
+					const probe = spec.maxTrigramRows
+						? await this._probeSearchBitmapPlan(query, probeKey, spec.sql, spec.values)
+						: null;
+					const usesBitmap = probe ? probe.usesBitmap : await this._probePlanUsesBitmap(query, probeKey, spec.sql, spec.values);
 					checkActive();
+					// A very large suffix candidate is not a useful trial: the full
+					// term is more selective. Skip only the heuristic plan, never
+					// the exact search. Estimates can be unknown; then race normally.
+					if (probe && probe.trigramIndexRows > spec.maxTrigramRows) {
+						throw Object.assign(new Error('suffix candidate estimated dense'), { planSkipped: true });
+					}
 					if (!usesBitmap) {
 						const skipped = new Error('candidate plan does not use an index');
 						skipped.planSkipped = true;
 						throw skipped;
 					}
+				}
+				if (deadline) {
+					const budget = Math.min(spec.queryBudgetMs || Infinity, remainingSearchMs(deadline));
+					await client.query(`SET LOCAL statement_timeout = '${budget}ms'`);
+					checkActive();
 				}
 				const { rows } = await client.query(spec.sql, spec.values);
 				if (settings) await client.query('COMMIT');
@@ -679,7 +771,7 @@ const methods = {
 			attempt.cancelPromise = (async () => {
 				let connection;
 				try {
-					connection = await this.pool.connect();
+					connection = await connect();
 					// 接続待ちの間に対象が終了していれば、再利用済みのPIDへ取消を送らない。
 					if (attempt.done || attempt.client !== target) return;
 					attempt.cancelSent = true;
@@ -699,13 +791,29 @@ const methods = {
 			attempt.client = null;
 			client?.release(attempt.cancelFailed || attempt.rollbackFailed ? true : undefined);
 		};
+		const abandonAttempt = async (attempt) => {
+			clearTimeout(attempt.timer);
+			clearTimeout(attempt.cancelTimer);
+			if (!attempt.started || attempt.done) {
+				attempt.done = true;
+				await releaseAttempt(attempt);
+				return;
+			}
+			attempt.abandoned = true;
+			(async () => {
+				const cancellation = cancelAttempt(attempt);
+				await attempt.settled;
+				await releaseAttempt(attempt);
+				await cancellation;
+			})().catch(() => {});
+		};
 		const startAttempt = (attempt) => {
 			if (attempt.started || attempt.done) return;
 			attempt.started = true;
 			if (attempt.timer) clearTimeout(attempt.timer);
 			attempt.promise = (async () => {
 				try {
-					attempt.client = await this.pool.connect();
+					attempt.client = await connect();
 				} catch (cause) {
 					throw Object.assign(new Error('search plan could not connect', { cause }), {connectFailed: true});
 				}
@@ -730,8 +838,10 @@ const methods = {
 			}
 			await Promise.all(attempts.map(releaseAttempt));
 		};
+		const ready = attempt => !attempt.afterFailure || attempts.some(prior => prior.mode === attempt.afterFailure && prior.failed);
 		const raceStartedAt = Date.now();
 		for (const attempt of attempts) {
+			if (!ready(attempt)) continue;
 			if (attempt.startDelayMs <= 0) startAttempt(attempt);
 			else attempt.timer = setTimeout(() => startAttempt(attempt), attempt.startDelayMs);
 		}
@@ -739,12 +849,19 @@ const methods = {
 		const failures = [];
 		while (!first) {
 			const pending = attempts.filter((attempt) => attempt.started && !attempt.consumed);
-			const waiting = attempts.filter((attempt) => !attempt.started && !attempt.done);
+			const waiting = attempts.filter((attempt) => !attempt.started && !attempt.done && ready(attempt));
 			if (pending.length === 0 && waiting.length === 0) break;
+			if (deadline && deadline <= Date.now()) {
+				await Promise.all(attempts.map(abandonAttempt));
+				throw searchDeadlineError();
+			}
 			const racers = pending.map((attempt) => attempt.settled);
 			let timer = null;
-			if (waiting.length > 0) {
-				const nextDelay = Math.max(0, Math.min(...waiting.map((attempt) => attempt.startDelayMs)) - (Date.now() - raceStartedAt));
+			if (waiting.length > 0 || deadline) {
+				const nextDelay = Math.max(0, Math.min(
+					waiting.length ? Math.min(...waiting.map((attempt) => attempt.startDelayMs)) - (Date.now() - raceStartedAt) : Infinity,
+					deadline ? deadline - Date.now() : Infinity,
+				));
 				racers.push(new Promise((resolve) => {
 					timer = setTimeout(() => resolve(null), nextDelay);
 				}));
@@ -759,7 +876,10 @@ const methods = {
 			} else {
 				await releaseAttempt(finished);
 				failures.push(settled);
-				for (const attempt of waiting) startAttempt(attempt);
+				finished.failed = true;
+				for (const attempt of attempts) {
+					if (!attempt.started && !attempt.done && ready(attempt)) startAttempt(attempt);
+				}
 			}
 		}
 		if (!first) {
@@ -776,23 +896,7 @@ const methods = {
 		const inconclusive = attempts.some((attempt) => attempt.mode !== first.mode
 			&& (attempt.budgetCancelled || (attempt.started && !attempt.done)));
 		await releaseAttempt(winner);
-		for (const loser of attempts) {
-			if (loser.mode === first.mode) continue;
-			if (loser.timer) clearTimeout(loser.timer);
-			if (loser.cancelTimer) clearTimeout(loser.cancelTimer);
-			if (!loser.started || loser.done) {
-				loser.done = true;
-				await releaseAttempt(loser);
-				continue;
-			}
-			loser.abandoned = true;
-			(async () => {
-				const cancellation = cancelAttempt(loser);
-				await loser.settled;
-				await releaseAttempt(loser);
-				await cancellation;
-			})().catch(() => {});
-		}
+		await Promise.all(attempts.filter(attempt => attempt.mode !== first.mode).map(abandonAttempt));
 		return { ...first, inconclusive };
 	},
 
@@ -808,8 +912,58 @@ const methods = {
 	// 加える。trigram を作れない語は文字間に 0 を挟んだ形の候補確認と競走させる。
 	// 採用結果は語と取得の深さの区分でしばらく再利用し、ページごとに
 	// 競走を繰り返さない。
-	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
-		return this._withSearchSlot(() => this._runSimpleSearchQueryUnlocked(sql, values, orderedSql, orderedValues, candidate, planKey, depth));
+	async _runSimpleSearchQuery(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0, deadline = null) {
+		const interactive = deadline && candidate?.exact && !candidate.leadingSymbolProbe;
+		return this._withSearchSlot(() => interactive
+			? this._runInteractiveTrigramSearch(orderedSql, orderedValues, candidate, planKey, deadline)
+			: this._runSimpleSearchQueryUnlocked(sql, values, orderedSql, orderedValues, candidate, planKey, depth),
+		interactive ? deadline : null);
+	},
+
+	// A suffix candidate can contain many rows even when the complete word is rare.
+	// If its small test budget is exhausted, start the complete indexed condition
+	// in its vacated slot instead of waiting for a long ordered scan to time out.
+	// Cached plans are hints, not permission to run a stale plan for ten seconds.
+	async _runInteractiveTrigramSearch(orderedSql, orderedValues, candidate, key, deadline) {
+		remainingSearchMs(deadline);
+		const cache = this._simpleSearchPlanCache || (this._simpleSearchPlanCache = new Map());
+		const stored = cache.get(key);
+		const preferred = stored?.expiresAt > Date.now() ? stored.mode : null;
+		const exactFirst = preferred === 'plain';
+		const ordered = {
+			mode: 'ordered', sql: orderedSql, values: orderedValues, early: !exactFirst,
+			startDelayMs: exactFirst || preferred === 'substring' ? 8 : 0,
+			settings: `BEGIN; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${INTERACTIVE_TRIGRAM_BUDGET_MS}ms'`,
+		};
+		const suffix = {
+			mode: 'substring', sql: candidate.sql, values: candidate.values, early: !exactFirst,
+			requireBitmap: true, queryBudgetMs: INTERACTIVE_TRIGRAM_SUFFIX_MS,
+			maxTrigramRows: INTERACTIVE_TRIGRAM_SUFFIX_MAX_ESTIMATE,
+			startDelayMs: preferred === 'ordered' ? INTERACTIVE_TRIGRAM_CACHED_ORDERED_HEADSTART_MS : 0,
+			settings: `BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_seqscan = off; SET LOCAL statement_timeout = '${INTERACTIVE_TRIGRAM_SUFFIX_MS}ms'`,
+			...(exactFirst ? { afterFailure: 'plain' } : {}),
+		};
+		// The complete ILIKE predicate is itself exact. Keep the planner free to use
+		// the normal trigram plan (including a plain index scan of necessary rows).
+		const exact = {
+			mode: 'plain', sql: candidate.exact.sql, values: candidate.exact.values,
+			early: exactFirst, startDelayMs: 0,
+			settings: `BEGIN; SET LOCAL statement_timeout = '${INTERACTIVE_TRIGRAM_BUDGET_MS}ms'`,
+			...(!exactFirst ? { afterFailure: 'substring' } : {}),
+		};
+		try {
+			const winner = await this._raceSearchPlans([ordered, suffix, exact], 8, deadline);
+			if (cache.size >= 512) cache.clear();
+			cache.set(key, { mode: winner.mode, expiresAt: Date.now() + (winner.inconclusive ? 60000 : 600000) });
+			return winner.rows;
+		} catch (error) {
+			cache.delete(key);
+			const failures = error?.failures || [];
+			const terminal = failures.find(entry => !entry.skipped && entry.error?.code !== '57014' && !entry.error?.connectFailed);
+			if (terminal) throw terminal.error;
+			if (error?.code === '57014' || failures.length) throw searchDeadlineError();
+			throw error;
+		}
 	},
 
 	async _runSimpleSearchQueryUnlocked(sql, values, orderedSql = sql, orderedValues = values, candidate = null, planKey = null, depth = 0) {
@@ -1119,6 +1273,7 @@ const methods = {
 			try {
 				return await this._searchSimplePostIds(q, {
 					normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId,
+					searchStartedAt: Number.isFinite(options.searchStartedAt) ? options.searchStartedAt : null,
 				});
 			} catch (error) {
 				throw asSearchBusy(error);
@@ -1179,6 +1334,17 @@ const methods = {
 
 	// 既存の順序索引で本文とタグを先に照合し、候補になった行だけ投稿本体で閲覧条件を判定する。
 	// LIMIT/OFFSET は閲覧条件の後に置き、候補と確認は同じ文で処理する。
+	_simpleInteractiveExactCandidate(clauses, values, tail, viewerId) {
+		const exactValues = [...values];
+		const exactClauses = [...clauses];
+		const acl = this._viewerPostExclusionSql('', exactValues, viewerId, SUBSTRING_PUBLIC_SEARCH_ACL);
+		if (acl) exactClauses.push(acl);
+		return {
+			sql: `SELECT id, created_at FROM posts WHERE ${exactClauses.join(' AND ')} ORDER BY created_at DESC, id DESC ${tail}`,
+			values: exactValues,
+		};
+	},
+
 	_simpleOrderedSearchSql(clauses, values, tail, viewerId, words) {
 		const covered = words.every((word) => simpleOrderedTagColumn(word) === 'tags_search_text_lower');
 		const acl = this._viewerPostExclusionSql(covered ? 'candidate_post' : '', values, viewerId,
@@ -1240,10 +1406,11 @@ const methods = {
 		const key = JSON.stringify([q, normalizedOffset, normalizedBeforeId ?? null,
 			decodedCursor ? [decodedCursor.createdAt, decodedCursor.id] : null,
 			cursorTier ?? null, viewerId ?? null]);
+		const waitDeadline = interactiveSearchDeadline(q, options);
 		while (true) {
 			const cached = cache.get(key);
 			if (cached?.promise) {
-				await cached.promise;
+				await awaitSearchDeadline(cached.promise, waitDeadline);
 				continue;
 			}
 			if (cached && (cached.limit >= normalizedLimit || cached.result.rows.length <= cached.limit)) {
@@ -1262,9 +1429,11 @@ const methods = {
 		}
 	},
 
-	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId }) {
+	async _searchSimplePostIdsUncached(q, { normalizedLimit, normalizedOffset, normalizedBeforeId, decodedCursor, cursorTier, viewerId, searchStartedAt = null }) {
 		const planDepth = normalizedOffset + normalizedLimit;
-		const relatedWords = await this._searchRelatedWords(q);
+		const interactiveDeadline = interactiveSearchDeadline(q, { normalizedLimit, normalizedOffset, searchStartedAt });
+		remainingSearchMs(interactiveDeadline);
+		const relatedWords = await awaitSearchDeadline(this._searchRelatedWords(q), interactiveDeadline);
 		const tiered = relatedWords.length > 0 || cursorTier != null;
 
 		if (!tiered) {
@@ -1333,6 +1502,9 @@ const methods = {
 					}
 				}
 			}
+			if (interactiveDeadline && candidate?.mode === 'substring' && !candidate.leadingSymbolProbe) {
+				candidate.exact = this._simpleInteractiveExactCandidate(clauses, values, `LIMIT $${limitIdx}${offsetSql}`, viewerId);
+			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
 				PUBLIC_SEARCH_ACL);
 			if (viewerClause) clauses.push(viewerClause);
@@ -1347,6 +1519,7 @@ const methods = {
 				candidate,
 				`simple\n${q}\n${searchDepthBucket(planDepth)}`,
 				planDepth,
+				interactiveDeadline,
 			);
 			return { rows: rows.map((r) => ({ id: Number(r.id), created_at: r.created_at })) };
 		}
@@ -1422,6 +1595,9 @@ const methods = {
 					if (probe) candidate.jpPairProbe = probe;
 				}
 			}
+			if (interactiveDeadline && candidate?.mode === 'substring' && !candidate.leadingSymbolProbe && positiveWords.every(hasAsciiTrigram)) {
+				candidate.exact = this._simpleInteractiveExactCandidate(where, values, `LIMIT $${limitIdx}`, viewerId);
+			}
 			const viewerClause = this._viewerPostExclusionSql('', values, viewerId,
 				PUBLIC_SEARCH_ACL);
 			if (viewerClause) where.push(viewerClause);
@@ -1436,6 +1612,7 @@ const methods = {
 				candidate,
 				`tier\n${words.join('\n')}\n${tier}\n${searchDepthBucket(planNeed)}`,
 				planNeed,
+				interactiveDeadline,
 			);
 			return rows.map((r) => ({ id: Number(r.id), created_at: r.created_at, tier }));
 		};

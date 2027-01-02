@@ -211,3 +211,90 @@ test('単純検索の時間切れは両方の入口で混雑503となり、0件�
     assert.equal(body.posts, undefined);
   }
 });
+
+test('simple /posts/page continues raw windows by dated tier cursor, preserves visible offset and legacy beforeId', async (t) => {
+  const config = require('../config');
+  const rateLimitEnabled = config.rateLimit.enabled;
+  config.rateLimit.enabled = false;
+  t.after(() => { config.rateLimit.enabled = rateLimitEnabled; });
+  const ctx = await setup();
+  const { db, author, group } = ctx;
+  t.after(() => ctx.server.close());
+  const hidden = await db.createUser({ name: 'locked', settings: { lock: true } });
+  // Related tags co-occur at least twice. Related-only results are newer than
+  // direct results, but must remain in tier 1, not jump into tier 0.
+  const add = async (content, seconds, userId = author.id, extra = {}) => (await db.createPost({
+    userId, content, tags: [...content.matchAll(/#(\w+)/g)].map(m => m[1]), createdAt: new Date(BASE + seconds * 1000), ...extra
+  })).id;
+  const directOld = await add('#apple #pear', 10);
+  const directNew = await add('#apple #pear', 20);
+  const directTie = await add('apple direct', 20);
+  const relatedNew = await add('pear newest', 100);
+  const relatedOld = await add('pear older', 90);
+  const relatedTie = await add('pear tie', 90);
+  await add('apple private', 200, hidden.id);
+  await add('apple joined group', 300, author.id, { groupId: group.id });
+  const expected = [directTie, directNew, directOld, relatedNew, relatedTie, relatedOld];
+  // The in-memory adapter does not promise dated raw windows. Emulate the
+  // PostgreSQL capability and ordering for the route contract test only.
+  db.supportsDatedSearchCursor = true;
+  db.postIdsNewest.sort((a,b) => new Date(db.posts.get(b).createdAt) - new Date(db.posts.get(a).createdAt) || b-a);
+  const original = db.searchPostIds.bind(db);
+  const calls = [];
+  t.mock.method(db, 'searchPostIds', (query, limit, offset, beforeId, viewerId, options) => {
+    calls.push({ offset, beforeId, cursor: options.cursor, startedAt: options.searchStartedAt });
+    return original(query, Math.min(limit, 2), offset, beforeId, viewerId, options);
+  });
+  async function page(params) {
+    const res = await fetch('http://127.0.0.1:' + ctx.server.address().port + '/posts/page?' + new URLSearchParams({ mode: 'search', q: 'apple', ...params }), {
+      headers: { authorization: 'Bearer ' + ctx.token },
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    return body;
+  }
+  const first = await page({limit:'5'});
+  assert.deepEqual(first.posts.map(p => p.id), expected.slice(0,5));
+  assert.equal(first.has_more, true);
+  assert.ok(first.next_cursor);
+  assert.ok(calls.length >= 3);
+  assert.equal(calls[0].cursor, null);
+  for (const call of calls.slice(1)) { assert.ok(call.cursor); assert.equal(call.offset,0); }
+  assert.equal(new Set(calls.map(call => call.startedAt)).size,1);
+  assert.ok(Number.isFinite(calls[0].startedAt));
+  const next = await page({limit:'5', cursor:first.next_cursor});
+  assert.deepEqual(next.posts.map(p => p.id), expected.slice(5));
+  assert.equal(next.has_more,false);
+  const offset = await page({limit:'3',offset:'2'});
+  assert.deepEqual(offset.posts.map(p => p.id), expected.slice(2,5));
+  calls.length = 0;
+  const legacy = await page({limit:'1',before_id:String(relatedNew)});
+  assert.deepEqual(legacy.posts.map(p => p.id), [directTie]);
+  assert.equal(calls[0].beforeId,relatedNew);
+  assert.equal(calls[0].startedAt,null);
+  // The legacy bound is not traded for a dated raw-window cursor.
+  assert.ok(calls.every(call => !call.cursor));
+});
+
+test('a later simple-search window timing out does not serialize an incomplete successful page', async (t) => {
+  const config = require('../config');
+  const rateLimitEnabled = config.rateLimit.enabled;
+  config.rateLimit.enabled = false;
+  t.after(() => { config.rateLimit.enabled = rateLimitEnabled; });
+  const ctx = await setup();
+  t.after(() => ctx.server.close());
+  for (let i = 1; i <= 5; i++) await addPost(ctx,{ t: i, groupPost:false });
+  ctx.db.supportsDatedSearchCursor = true;
+  const original = ctx.db.searchPostIds.bind(ctx.db);
+  let calls = 0;
+  t.mock.method(ctx.db,'searchPostIds', (...args) => {
+    if (++calls > 1) throw Object.assign(new Error('search timed out'), {code:'57014',statusCode:503});
+    args[1] = 1;
+    return original(...args);
+  });
+  const res = await fetch('http://127.0.0.1:' + ctx.server.address().port + '/posts/page?mode=search&q=apple&limit=3', {
+    headers: {authorization:'Bearer '+ctx.token}
+  });
+  const body=await res.json();
+  assert.equal(calls,2);assert.equal(res.status,503);assert.equal(body.posts,undefined);
+});

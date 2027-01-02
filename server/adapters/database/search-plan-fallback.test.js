@@ -558,7 +558,8 @@ test('候補確認型プランでは部分文字列プランが先に終われ�
   adapter._simpleSearchCache.clear();
   const again = await adapter.searchPostIds('tag999', 30, 0);
   assert.deepEqual(again.ids, [7]);
-  assert.equal(state.explains, 1);
+  assert.equal(state.explains, 0);
+  assert.ok(state.candidateExplains >= 1);
   assert.equal(state.substringSelects, 2);
   assert.equal(state.plainSelects, 0);
   assert.equal(state.orderedSelects, 1);
@@ -608,7 +609,8 @@ test('単純検索のプラン選択はオフセットが変わっても同じ�
   adapter._simpleSearchCache.clear();
   const again = await adapter.searchPostIds('tag999', 30, 30);
   assert.deepEqual(again.ids, [7]);
-  assert.equal(state.explains, 1);
+  assert.equal(state.explains, 0);
+  assert.ok(state.candidateExplains >= 1);
   assert.equal(state.substringSelects, 2);
   assert.equal(state.orderedSelects, 1);
   assert.equal(state.plainSelects, 0);
@@ -924,7 +926,7 @@ test('単純検索は競走が全て制限時間で終わったら通常プラ�
     plainFailTimes: 1,
     substringFailMode: 'timeout',
   });
-  const result = await adapter.searchPostIds('tag123', 30, 0);
+  const result = await adapter.searchPostIds('tag123', 30, 3000);
   assert.deepEqual(result.ids, [7]);
   // 競走は2本（順序走査＋部分文字列の候補確認）で、どちらも時間切れのため
   // 通常プランを1回試し、それも時間切れなら順序走査で引き直す。
@@ -945,6 +947,8 @@ test('単純検索は候補確認があっても競走を2本に抑え、通常�
   assert.equal(state.orderedSelects, 1);
   assert.equal(state.substringSelects, 1);
   assert.equal(state.plainSelects, 0, '通常プランは競走に加わらない');
+  // Winner returns without waiting for the loser's cancellation connection.
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.ok(state.cancels.length >= 1, '負けた候補確認は打ち切られる');
 });
 
@@ -1523,4 +1527,74 @@ test('取消送信が失敗した場合は結果側を保ち、対象と取消�
   await new Promise(resolve=>setTimeout(resolve,60));
   assert.equal(winner.mode,'ordered');assert.deepEqual(winner.rows,[{id:2}]);
   assert.deepEqual(releases.sort((a,b)=>a.id-b.id),[{id:1,destroy:true},{id:2,destroy:false},{id:3,destroy:true}]);
+});
+
+test('interactive ASCII suffix failure vacates its slot for the exact full word before the ordered scan completes', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok', plan: 'Bitmap Heap Scan on posts', orderedDelayMs: 600,
+    substringDelayMs: 20, substringFailMode: 'timeout', plainDelayMs: 8,
+  });
+  const before = Date.now();
+  const result = await adapter.searchPostIds('Nyarkdown', 30, 0, null, 1);
+  assert.deepEqual(result.ids, [7]);
+  assert.ok(Date.now() - before < 300);
+  assert.equal(state.substringSelects, 1);
+  assert.equal(state.plainSelects, 1);
+  assert.match(state.plainSql[0], /view_content ILIKE \$1/);
+  assert.match(state.plainSql[0], /parent_post.id = posts.reply_to/);
+  assert.equal(state.orderedSelects, 1);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(state.cancels.length >= 1);
+  adapter._simpleSearchCache.clear();
+  const warm = await adapter.searchPostIds('Nyarkdown', 30, 0, null, 1);
+  assert.deepEqual(warm.ids, [7]);
+  assert.equal(state.substringSelects, 1, 'the previously successful exact plan starts first');
+});
+test('interactive ASCII high suffix index estimate skips the wasteful suffix scan, not the exact search', async () => {
+  const plan = 'Bitmap Heap Scan on posts  (cost=0.00..10.00 rows=4 width=8)\n  -> Bitmap Index Scan on idx_posts_view_content_trgm  (cost=0.00..2.00 rows=50000 width=0)';
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'ok', orderedDelayMs: 600, candidatePlan: plan, plainDelayMs: 5
+  });
+  assert.deepEqual((await adapter.searchPostIds('Nyarkdown', 30, 0)).ids, [7]);
+  assert.equal(state.substringSelects, 0);
+  assert.equal(state.plainSelects, 1);
+});
+test('interactive ASCII has a shared bounded attempt budget and does not restart failed searches', async () => {
+  const { adapter, state } = adapterWithSimplePlan({
+    failMode: 'timeout', substringFailMode: 'timeout', plainFailMode: 'timeout',
+  });
+  const before = Date.now();
+  await assert.rejects(adapter.searchPostIds('Nyarkdown', 30, 0), e => e.statusCode === 503);
+  assert.ok(Date.now() - before < 1000);
+  assert.equal(state.orderedSelects, 1);
+  assert.equal(state.substringSelects, 1);
+  assert.equal(state.plainSelects, 1);
+  assert.ok(!state.settings.some(sql => sql.includes("statement_timeout = '10000ms'")));
+  assert.equal(adapter._searchActiveSlots, 0);
+});
+test('timed search admission removes a queued waiter without leaking a slot', async () => {
+  const { adapter } = adapterWithSimplePlan({ failMode: 'ok' });
+  adapter.config.searchMaxConcurrent = 1;
+  await adapter._acquireSearchSlot();
+  await assert.rejects(adapter._acquireSearchSlot(Date.now() + 20), e => e.code === '57014');
+  assert.equal(adapter._searchSlotWaiters.length,0);
+  adapter._releaseSearchSlot();
+  assert.equal(adapter._searchActiveSlots,0);
+  await adapter._acquireSearchSlot(Date.now() + 100);
+  adapter._releaseSearchSlot();
+  assert.equal(adapter._searchActiveSlots,0);
+});
+test('expired race releases a late pool connection without starting its SQL', async () => {
+  const db = new PostgresAdapter({});
+  let connected = 0, released = 0, queried = 0;
+  db.pool = { connect: async () => {
+    await new Promise(r => setTimeout(r, 45));
+    connected++;
+    return { query: async () => { queried++; return {rows: []}; }, release() { released++; } };
+  }};
+  await assert.rejects(db._raceSearchPlans([{mode:'ordered', sql:'SELECT 1', early:true}],8,Date.now()+15), e => e.code === '57014' || e.failures?.length > 0);
+  await new Promise(r => setTimeout(r, 70));
+  assert.equal(connected,1);
+  assert.equal(released,1);
+  assert.equal(queried,0);
 });
