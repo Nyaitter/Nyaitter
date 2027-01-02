@@ -428,16 +428,23 @@ async function getDiscoverableModePage(
 				});
 			}
 			if (mode === 'recommended') {
-				const result = await db.getRecommendedPostIds({
-					recommendationHead,
-					viewerId,
-					limit: candidateLimit,
-					offset: candidateOffset,
-					beforeId: candidateBeforeId,
-					cursor: candidateCursor,
-					cursorCreatedAt,
-					cursorId,
-				});
+				const candidateTrace = trace?.beginRecommendationCandidate();
+				let result;
+				try {
+					result = await db.getRecommendedPostIds({
+						recommendationHead,
+						viewerId,
+						limit: candidateLimit,
+						offset: candidateOffset,
+						beforeId: candidateBeforeId,
+						cursor: candidateCursor,
+						cursorCreatedAt,
+						cursorId,
+						...(candidateTrace && { candidateTrace }),
+					});
+				} finally {
+					candidateTrace?.finish();
+				}
 				// 補完チャネルの古い投稿が次の主窓に入る場合も一度だけ返す。
 				if (sentCandidateIds) {
 					result.ids = result.ids.filter(id => !sentCandidateIds.has(id));

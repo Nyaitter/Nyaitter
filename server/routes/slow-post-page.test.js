@@ -279,3 +279,179 @@ test('related sample budget reopens after ten seconds and is shared across post 
 	assert.equal(measured(202).route, '/posts/:id/related');
 	assert.equal(startPostPageTrace({method:'GET',path:'/posts/non-numeric/related'},30),null);
 });
+
+test('HTTP recommendation head uses actual Postgres candidate substage instrumentation without changing results or database calls', async t => {
+	const PostgresAdapter = require('../adapters/database/postgres/PostgresAdapter');
+	const db = new InMemoryAdapter();
+	const viewer = await db.createUser({ name: 'Fixture_private_viewer' });
+	const author = await db.createUser({ name: 'Fixture_private_author' });
+	const post = await db.createPost({ userId: author.id, content: 'Fixture_secret_post_content' });
+	const { token } = await new SessionManager({ dbAdapter: db }).createSession(viewer.id, {});
+	const calls = [];
+	let tracePassed = false;
+	let failMain = false;
+	function fixture() {
+		const pg = Object.create(PostgresAdapter.prototype);
+		pg._flushPendingAffinityForUser = async () => { await delay(25); };
+		pg._getTopAffinityRows = async (_, kind) => {
+			await delay(kind === 'keyword' ? 30 : 5);
+			return {rows: kind === 'keyword' ? [{keyword:'Fixture_private_keyword',score:10,updated_at:new Date().toISOString()}] : []};
+		};
+		pg._getAllFollowIdRows = async () => [];
+		pg.getPostFeedbackForUser = async () => ({});
+		pg.getUserById = async () => ({block:[]});
+		pg.getMuteIds = async () => [];
+		pg._likeTotalsReady = async () => true;
+		pg.getRecommendationValueEvidence = async () => new Map();
+		pg.getViewedPostIds = async () => new Set();
+		pg.getReputationProfiles = async () => ({});
+		pg.pool = { query: async (sql, params) => {
+			calls.push([sql, params]);
+			if (sql.includes('p.created_at::text AS created_at')) {
+				await delay(65);
+				if (failMain) throw new Error('fixture query failed');
+				return {rows: [{id:post.id,user_id:author.id,created_at:new Date().toISOString(), tags:[], genres:[]}]};
+			}
+			if (sql.includes('to_regclass(\'post_affinity_features\')')) return {rows:[{available:true}]};
+			if (sql.includes('WITH RECURSIVE state AS MATERIALIZED')) {
+				await delay(20);
+				return {rows:[{projection_ready:false,id:null}]};
+			}
+			if (sql.includes('p.tags ?|')) await delay(20);
+			return {rows:[]};
+		}};
+		return pg;
+	}
+	let pg = fixture();
+	db.getRecommendedPostIds = opts => {
+		tracePassed ||= !!opts.candidateTrace;
+		return pg.getRecommendedPostIds(opts);
+	};
+	const originalThreshold = config.logging.slowPostPageMs;
+	t.after(() => { config.logging.slowPostPageMs = originalThreshold; timelineCache.clear(); });
+	const records = [];
+	t.mock.method(console, 'log', (...args) => {
+		if (typeof args[0] === 'string' && args[0].startsWith('INFO [slow-post-page] ')) records.push(args[0].slice('INFO [slow-post-page] '.length));
+	});
+	const app = express();
+	app.locals.dbAdapter = db;
+	app.use(express.json());
+	app.use('/api', requestId, requestLogger);
+	app.use('/api/posts', require('./posts'));
+	const server = await new Promise(resolve => {
+		const s = app.listen(0, '127.0.0.1', () => resolve(s));
+	});
+	t.after(() => { server.closeAllConnections(); server.close(); });
+	async function request() {
+		const r = await fetch('http://127.0.0.1:' + server.address().port + '/api/posts/recommended/head', {
+			method:'POST', headers:{authorization:'Bearer '+token,'content-type':'application/json','x-request-id':'Fixture_sensitive_request_token'},
+			body:JSON.stringify({limit:1,present_ids:[],seen:[]}),
+		});
+		return {status:r.status,body:await r.json()};
+	}
+	config.logging.slowPostPageMs = 0;
+	const baseline = await request();
+	assert.equal(baseline.status,200,JSON.stringify(baseline.body));
+	assert.deepEqual(baseline.body.posts.map(p=>Number(p.id)),[Number(post.id)]);
+	assert.equal(tracePassed,false);
+	assert.equal(records.length,0);
+	const baseCalls = calls.splice(0).map(([sql])=>sql).sort();
+
+	pg = fixture();
+	config.logging.slowPostPageMs = 10_000;
+	assert.deepEqual(await request(),baseline);
+	assert.equal(records.length,0);
+	assert.deepEqual(calls.splice(0).map(([sql])=>sql).sort(),baseCalls);
+
+	pg = fixture();
+	config.logging.slowPostPageMs = 30;
+	const traced = await request();
+	assert.deepEqual(traced,baseline);
+	assert.equal(tracePassed,true);
+	assert.deepEqual(calls.splice(0).map(([sql])=>sql).sort(),baseCalls);
+	assert.equal(records.length,1);
+	const raw = records.shift(), row = JSON.parse(raw);
+	for (const secret of [token,'Fixture_private_viewer','Fixture_private_author','Fixture_secret_post_content','Fixture_private_keyword','Fixture_sensitive_request_token','to_regclass']) assert.ok(!raw.includes(secret),secret);
+	assert.equal(row.route,'/posts/recommended/head');
+	assert.equal(row.mode,'recommended');
+	assert.equal(row.candidate_retrievals,1);
+	const c = row.recommendation_candidate;
+	assert.equal(c.invocations,1);
+	assert.deepEqual(Object.keys(c),['invocations','phases_ms','parallel_wait_ms','parallel_wait_calls']);
+	assert.deepEqual(Object.keys(c.phases_ms),['initial','affinity_flush','viewer_profile','candidate_windows','relationship_evidence','author_exposure','metadata_wait','head_views','scoring']);
+	assert.ok(Object.values(c.phases_ms).every(n=>Number.isSafeInteger(n)&&n>=0));
+	const lanes = ['viewer_keyword','viewer_genre','viewer_follow','viewer_feedback','viewer_block','viewer_mute',
+		'main_window','supplemental_channels','popularity','follow_channel','affinity_primary','affinity_probe',
+		'affinity_projection','affinity_legacy','value_evidence','reactions','age','trust','like_weights','views','extended_follow'];
+	assert.deepEqual(Object.keys(c.parallel_wait_ms),lanes);
+	assert.deepEqual(Object.keys(c.parallel_wait_calls),lanes);
+	assert.ok(Object.values(c.parallel_wait_ms).every(n=>Number.isSafeInteger(n)&&n>=0));
+	assert.ok(Object.values(c.parallel_wait_calls).every(n=>Number.isSafeInteger(n)&&n>=0));
+	assert.ok(Math.abs(Object.values(c.phases_ms).reduce((a,b)=>a+b,0)-row.stages_ms.candidate_retrieval)<=15);
+	assert.ok(c.phases_ms.affinity_flush>=20,JSON.stringify(c));
+	assert.ok(c.parallel_wait_ms.viewer_keyword>=25,JSON.stringify(c));
+	assert.ok(c.parallel_wait_ms.main_window>=55,JSON.stringify(c));
+	assert.equal(c.parallel_wait_calls.affinity_projection,1);
+	assert.equal(c.parallel_wait_calls.affinity_legacy,1);
+	assert.ok(c.parallel_wait_ms.affinity_projection>=15);
+	assert.ok(c.parallel_wait_ms.affinity_legacy>=15);
+	assert.ok(c.parallel_wait_ms.affinity_primary>=30);
+
+	// Reusable channel cache must not fabricate cold per-channel work.
+	assert.deepEqual(await request(),baseline);
+	const warm = JSON.parse(records.shift()).recommendation_candidate;
+	assert.equal(warm.parallel_wait_calls.affinity_projection,0);
+	assert.equal(warm.parallel_wait_calls.affinity_legacy,0);
+	// Expired-but-usable shared channel refresh runs in the background, even if
+	// it finishes before this main-window wait. Never attribute it to this call.
+	for (const entry of pg._channelRowsCache.values()) entry.expiresAt = Date.now() - 1;
+	assert.deepEqual(await request(),baseline);
+	const stale = JSON.parse(records.shift()).recommendation_candidate;
+	assert.equal(stale.parallel_wait_calls.supplemental_channels,0);
+	assert.equal(stale.parallel_wait_calls.affinity_primary,0);
+	assert.equal(stale.parallel_wait_calls.affinity_projection,0);
+	assert.equal(stale.parallel_wait_calls.affinity_legacy,0);
+	// The adapter's failed main query is still timed and propagates normally.
+	pg = fixture();
+	failMain = true;
+	const failed = await request();
+	assert.equal(failed.status,500);
+	const failedTrace = JSON.parse(records.shift()).recommendation_candidate;
+	assert.equal(failedTrace.invocations,1);
+	assert.ok(failedTrace.parallel_wait_ms.main_window>=55);
+	assert.equal(records.length,0);
+});
+
+test('recommendation invocation traces accumulate separately and ignore late settlement', async t => {
+	const { performance } = require('node:perf_hooks');
+	const { startPostPageTrace } = require('../utils/slowPostPageTrace');
+	let clock = 1;
+	t.mock.method(performance,'now',()=>clock);
+	const a = startPostPageTrace({method:'POST',path:'/posts/recommended/head'},1);
+	const b = startPostPageTrace({method:'POST',path:'/posts/recommended/head'},1);
+	a.begin('recommended'); b.begin('recommended');
+	const x = a.beginRecommendationCandidate(), y = b.beginRecommendationCandidate();
+	x.step('candidate_windows'); y.step('affinity_flush');
+	const delayed = Promise.withResolvers();
+	x.observe('supplemental_channels',delayed.promise);
+	clock += 30;
+	y.finish();
+	x.finish();
+	const again = a.beginRecommendationCandidate();
+	again.step('scoring');
+	clock += 10;
+	again.finish();
+	clock += 100;
+	delayed.resolve();
+	await delayed.promise;
+	const ar = a.finish(200).recommendation_candidate;
+	const br = b.finish(200).recommendation_candidate;
+	assert.equal(ar.invocations,2);
+	assert.equal(ar.phases_ms.candidate_windows,30);
+	assert.equal(ar.phases_ms.scoring,10);
+	assert.equal(ar.parallel_wait_ms.supplemental_channels,0);
+	assert.equal(ar.parallel_wait_calls.supplemental_channels,0);
+	assert.equal(br.invocations,1);
+	assert.equal(br.phases_ms.affinity_flush,30);
+	assert.equal(br.phases_ms.candidate_windows,0);
+});

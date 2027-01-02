@@ -210,7 +210,9 @@ function recommendationChannels(cache, viewerId, inputs, now, load) {
 	if (entry.rows && entry.expiresAt > now) return entry.rows;
 	const usable = entry.rows && entry.expiresAt > now - CHANNEL_ROWS_STALE_MS;
 	if (!entry.pending) {
-		const pending = Promise.resolve().then(load).then(({ rows, cacheable }) => {
+		// Only the caller who starts a blocking miss owns the per-channel waits;
+		// coalesced callers observe the shared wait, stale refreshes are detached.
+		const pending = Promise.resolve().then(() => load(!usable)).then(({ rows, cacheable }) => {
 			if (cacheable && cache.get(viewerId) === entry) {
 				entry.rows = rows;
 				entry.expiresAt = now + CHANNEL_ROWS_FRESH_MS;
@@ -774,7 +776,7 @@ const methods = {
 		}));
 	},
 
-	async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null } = {}) {
+	async getRecommendedPostIds({ recommendationHead = null, viewerId = null, limit = 30, offset = 0, beforeId = null, cursor = null, cursorCreatedAt = null, cursorId = null, candidateTrace = null } = {}) {
 		const normalizedLimit = Math.max(1, Math.min(Number(limit) || 30, 100));
 		const decodedCursor = cursorCreatedAt && cursorId
 			? { createdAt: cursorCreatedAt, id: Number(cursorId) }
@@ -785,7 +787,10 @@ const methods = {
 			: null;
 		const parsedViewerId = Number(viewerId);
 		const validViewerId = Number.isSafeInteger(parsedViewerId) && parsedViewerId > 0 ? parsedViewerId : null;
+		candidateTrace?.step('affinity_flush');
 		if (validViewerId != null) await this._flushPendingAffinityForUser(validViewerId);
+		candidateTrace?.step('viewer_profile');
+		const observe = (name, task) => candidateTrace ? candidateTrace.observe(name, task) : task;
 
 		// Score a wider, bounded recent window. This keeps DB work predictable while
 		// giving personalization enough candidates to make a meaningful difference.
@@ -843,19 +848,19 @@ const methods = {
 				viewer,
 				muteIds,
 			] = await Promise.all([
-				this._getTopAffinityRows(validViewerId, 'keyword'),
-				this._getTopAffinityRows(validViewerId, 'genre').catch(() => ({rows: []})),
+				observe('viewer_keyword', this._getTopAffinityRows(validViewerId, 'keyword')),
+				observe('viewer_genre', this._getTopAffinityRows(validViewerId, 'genre').catch(() => ({rows: []}))),
 				needsFollows
-					? this._getAllFollowIdRows(validViewerId, 0, followWindowSize + 1).then((rows) => ({ rows }))
+					? observe('viewer_follow', this._getAllFollowIdRows(validViewerId, 0, followWindowSize + 1).then((rows) => ({ rows })))
 					: Promise.resolve({ rows: [] }),
 				(needsFeedback && typeof this.getPostFeedbackForUser === 'function')
-					? this.getPostFeedbackForUser(validViewerId).catch(() => ({ postIds: [], authorIds: [] }))
+					? observe('viewer_feedback', this.getPostFeedbackForUser(validViewerId).catch(() => ({ postIds: [], authorIds: [] })))
 					: Promise.resolve(null),
 				needsBlock
-					? this.getUserById(validViewerId).catch(() => null)
+					? observe('viewer_block', this.getUserById(validViewerId).catch(() => null))
 					: Promise.resolve(null),
 				needsMute
-					? this.getMuteIds(validViewerId).catch(() => [])
+					? observe('viewer_mute', this.getMuteIds(validViewerId).catch(() => []))
 					: Promise.resolve([]),
 			]);
 
@@ -897,6 +902,7 @@ const methods = {
 			}
 		}
 
+		candidateTrace?.step('candidate_windows');
 		// ミュート著者もブロック著者と同じく候補から除く。
 		if (mutedAuthors.size > 0) blockedAuthors = new Set([...blockedAuthors, ...mutedAuthors]);
 		// ブロック著者を候補クエリの段階で除外し、候補枠の浪費を防ぐ。
@@ -913,6 +919,7 @@ const methods = {
 		const candidateTask = shareCandidateWindow
 			? guestCandidateRows(this._candidatePostsCache ||= {}, candidateLimit, now, loadCandidates)
 			: loadCandidates();
+		candidateTrace?.observe('main_window', candidateTask);
 
 		// フォロー補完と親和性の2チャネルは閲覧者ごとに30秒保持する。
 		// 入力（フォロー先・キーワード・ジャンル・ブロック）が
@@ -967,7 +974,7 @@ const methods = {
 		// アダプタ側で行い、可視性と除外の条件は主窓と完全に揃える。古い投稿は
 		// 採点側の親和性の鮮度減衰で割り引かれるため、窓は90日まで広く取る。
 		const affinityBudget = 200;
-		const fetchAffinityRows = async (keywords, genreIds, recentOnly = false) => {
+		const fetchAffinityRows = async (keywords, genreIds, recentOnly = false, blockingTrace = null) => {
 			if (keywords.length === 0 && genreIds.length === 0) return [];
 			const channelParams = [validViewerId];
 			let keywordParam, genreParam;
@@ -990,7 +997,9 @@ const methods = {
 			try {
 				const projectionQuery = buildAffinityProjectionQuery({ keywordParam, genreParam, limitParam, scope,
 					cutoff, fields: candidateFields() });
-				const projected = await readAffinityProjection(this, projectionQuery, channelParams);
+				const projectionTask = readAffinityProjection(this, projectionQuery, channelParams);
+				blockingTrace?.observe('affinity_projection', projectionTask);
+				const projected = await projectionTask;
 				if (projected !== null) return projected;
 				// タグとジャンルの両方がある場合は分けて引いて合流する。
 				// 1つの取得で両方の判定を全候補に掛けるより軽く、
@@ -1017,7 +1026,9 @@ const methods = {
 					? `WITH covered AS MATERIALIZED (${query})
 					   SELECT ${candidateFields()} FROM covered JOIN posts p ON p.id=covered.id ORDER BY p.created_at DESC,p.id DESC`
 					: query;
-				const { rows } = await this.pool.query(finalQuery, channelParams);
+				const legacyTask = this.pool.query(finalQuery, channelParams);
+				blockingTrace?.observe('affinity_legacy', legacyTask);
+				const { rows } = await legacyTask;
 				return rows;
 			} catch (_) {
 				channelFetchOk = false;
@@ -1034,8 +1045,10 @@ const methods = {
 		// channel remains intact; measuring every unseen interest there can
 		// turn a reply-only or absent term into a full root-index scan. Reserve
 		// representatives before filling the same 200-row window.
-		const fetchAffinityChannelRows = async () => {
-			const rows = await fetchAffinityRows(channelKeywords, channelGenreIds);
+		const fetchAffinityChannelRows = async (blockingTrace) => {
+			const primary = fetchAffinityRows(channelKeywords, channelGenreIds, false, blockingTrace);
+			blockingTrace?.observe('affinity_primary', primary);
+			const rows = await primary;
 			if (rows.length < affinityBudget) return rows;
 			const keywords = new Set(channelKeywords);
 			const genres = new Set(channelGenreIds);
@@ -1044,7 +1057,9 @@ const methods = {
 				for (const genre of Array.isArray(row.genres) ? row.genres : []) genres.delete(genre?.id);
 			}
 			if (!keywords.size && !genres.size) return rows;
-			const supplemental = await fetchAffinityRows([...keywords], [...genres], true);
+			const probe = fetchAffinityRows([...keywords], [...genres], true, blockingTrace);
+			blockingTrace?.observe('affinity_probe', probe);
+			const supplemental = await probe;
 			if (!supplemental.length) return rows;
 			const representatives = [];
 			for (const row of supplemental) {
@@ -1064,11 +1079,16 @@ const methods = {
 
 		const supplementalTask = channelsApplicable
 			? recommendationChannels(this._channelRowsCache, validViewerId,
-				[channelFollowIds, hasMoreFollows, channelKeywords, channelGenreIds, excludedAuthorIds], now, async () => {
-					const rows = await Promise.all([fetchFollowChannelRows(channelFollowIds), fetchAffinityChannelRows()]);
+				[channelFollowIds, hasMoreFollows, channelKeywords, channelGenreIds, excludedAuthorIds], now, async blocking => {
+					const blockingTrace = blocking ? candidateTrace : null;
+					const followTask = fetchFollowChannelRows(channelFollowIds);
+					blockingTrace?.observe('follow_channel', followTask);
+					const affinityTask = fetchAffinityChannelRows(blockingTrace);
+					const rows = await Promise.all([followTask, affinityTask]);
 					return { rows, cacheable: channelFetchOk };
 				})
 			: [[], []];
+		candidateTrace?.observe('supplemental_channels', supplementalTask);
 
 		const popularityChannelTask = (async () => {
 			// 人気チャネル: 直近7日の高反応投稿の共有リスト（全閲覧者共通）を合流する。
@@ -1121,9 +1141,11 @@ const methods = {
 			return promise;
 		})();
 
+		candidateTrace?.observe('popularity', popularityChannelTask);
 		const [mainRows, [followedRows, affinityRows], popularRows] = await Promise.all([
 			candidateTask, supplementalTask, popularityChannelTask,
 		]);
+		candidateTrace?.step('relationship_evidence');
 		const hasMore = mainRows.length >= candidateLimit;
 		let candidateRows = mainRows.slice(0, candidateLimit - 1);
 		// 窓の境界は必ず主候補クエリの最古行で決める。補完チャネル（30日さかのぼり得る）を
@@ -1160,7 +1182,9 @@ const methods = {
 		// older follows lose their direct-follow weight and can receive a false
 		// low-reach bonus. Keep the shared cached sample immutable.
 		const valueEvidenceTask = readValueEvidence(this, candidateRows);
+		candidateTrace?.observe('value_evidence', valueEvidenceTask);
 		const reactionTask = readCandidateReactionIds(this, validViewerId, candidatePostIds);
+		candidateTrace?.observe('reactions', reactionTask);
 		let relationshipsComplete = true;
 		if (hasMoreFollows) {
 			directFollows = new Set(directFollows);
@@ -1211,6 +1235,8 @@ const methods = {
 			return { viewerAgeEstimate, authorAgeEstimates };
 		})();
 
+		candidateTrace?.observe('age', ageTask);
+		candidateTrace?.step('author_exposure');
 		const authorExposureCounts = validViewerId != null && (keywordProfile.size || genreProfile.size || directFollows.size)
 			? readAuthorExposure(this, candidateAuthorIds.filter(id => !directFollows.has(id)), async ids => {
 				const {rows} = await this.pool.query(
@@ -1220,6 +1246,7 @@ const methods = {
 					 GROUP BY user_id`, [ids]);
 				return rows;
 			}, now) : new Map();
+		candidateTrace?.step('metadata_wait');
 		const opportunityIds = candidateAuthorIds.filter(id => relationshipsComplete && !directFollows.has(id)
 			&& authorExposureCounts.has(id) && authorExposureCounts.get(id) < LOW_EXPOSURE_REFERENCE);
 		let opportunityAuthorIds = new Set();
@@ -1260,6 +1287,7 @@ const methods = {
 			return authorTrustScores;
 		})();
 
+		candidateTrace?.observe('trust', trustTask);
 		// いいねの評価価値: 候補へのいいねを、付けた人の選択性で重み付けして合計する。
 		// 重みは直近90日のいいね数 L に対して 0.1 + 0.9 / (1 + ln(1 + L)) で、配る量が
 		// 増えるほど単調に軽くなり、下限0.1でゼロにはならない。失敗した場合は
@@ -1369,6 +1397,7 @@ const methods = {
 			return likeWeights;
 		})();
 
+		candidateTrace?.observe('like_weights', likeWeightsTask);
 		// 表示済み（見たが反応していない）投稿は採点で割り引くため、閲覧者の
 		// view 記録を候補分だけ引く。失敗してもおすすめ自体は止めない。
 		let opportunityViewedPostIds = null;
@@ -1386,6 +1415,7 @@ const methods = {
 			return viewedPostIds;
 		})();
 
+		candidateTrace?.observe('views', viewedTask);
 		// 拡張フォローは候補の著者についてだけ判定する。全二段先を
 		// 列挙するとフォロー先の数に比例して重くなり、上限で切り捨てると
 		// 候補の著者が偶然外れる。著者単位の判定は候補数で有界である。
@@ -1432,6 +1462,7 @@ const methods = {
 			}
 		})();
 
+		candidateTrace?.observe('extended_follow', extendedTask);
 			// 候補が揃った後の付随取得は互いに独立なので並行に進める。
 		const [
 			{ viewerAgeEstimate, authorAgeEstimates },
@@ -1442,6 +1473,7 @@ const methods = {
 			valueEvidence,
 			reactedPostIds,
 		] = await Promise.all([ageTask, trustTask, likeWeightsTask, viewedTask, extendedTask, valueEvidenceTask, reactionTask]);
+		candidateTrace?.step('head_views');
 		if (!reactedPostIds) opportunityAuthorIds = new Set();
 		extendedFollows = extendedFollowIds;
 		if (recommendationHead && opportunityAuthorIds.size) {
@@ -1455,6 +1487,7 @@ const methods = {
 		// 新しい投稿を押し出さないようにするためで、候補の集め方は変えない。
 		// 反応数の飽和スケールは、重み付きいいねが典型的に生カウントの約3分の1に
 		// 圧縮される分に合わせて 8 から 3 に置く。
+		candidateTrace?.step('scoring');
 		const scored = scoreRecommendedPosts(candidateRows, {
 			valueEvidence,
 			recommendationHead,
