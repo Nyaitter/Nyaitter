@@ -132,3 +132,31 @@ test('投稿検索 API は高度な演算子の組み合わせを適用する', 
 	}
 	assert.equal((await page({ q: 'since:2026-02-29' })).status, 400);
 });
+
+test('scoped latest keeps existing exact, related and fuzzy inclusion, tags, raw fallback and dated ties across cursors', async t => {
+ const {db,add,page,viewer,other}=await setup(t);
+ const at = n=>new Date(Date.UTC(2026,0,1,0,0,n)).toISOString();
+ await add(20,'Nyarkdown direct old',at(2),{tags:['nyarkdown','renderer']});
+ await add(21,'Nyarkdown direct tie',at(2),{tags:['nyarkdown','renderer']});
+ await add(31,'Nyarkdwn near spelling',at(3));
+ await add(30,'ordinary body',at(3),{tags:['nyarkdovn']});
+ await add(50,'renderer release',at(4));
+ await add(10,'Nyarkdown raw fallback',at(1),{viewContent:''});
+ await add(60,'Nyarkdown raw only',at(5),{viewContent:'completely unrelated display text'});
+ await add(61,'Nyarkdown excludehidden',at(6));
+ await db.updateUserProfile(viewer.id,{settings:{ng_words:['excludehidden']}});
+ await db.updateUserProfile(other.id,{settings:{lock:true}});
+ await add(70,'Nyarkdown private',at(7),{userId:other.id});
+ const expected=[50,31,30,21,20,10];
+ const found=[];let cursor=null;
+ do{
+   const result=await page({q:'Nyarkdown',order:'latest',limit:2,...(cursor?{cursor}:{})});
+   assert.equal(result.status,200,JSON.stringify(result.body));
+   found.push(...result.ids);cursor=result.body.next_cursor;
+   if(cursor)assert.match(cursor,/^spage1\./);
+   assert.ok(found.length<=expected.length);
+ }while(cursor);
+ assert.deepEqual(found,expected);
+ assert.deepEqual((await page({q:'Nyarkdown',order:'oldest',limit:20})).ids,[10,20,21,30,31,50]);
+ assert.deepEqual((await page({q:'Nyarkdown',order:'recommended',limit:20})).ids,[21,20,10,50,31,30]);
+});

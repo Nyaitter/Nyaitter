@@ -11,6 +11,7 @@ const {
   calculateStringSimilarity,
   boundedStringSimilarity,
   isFuzzyMatch,
+  createFuzzyMatcher,
 } = require('../utils/fuzzySearch');
 
 // 従来の全行列計算。等価性の物差しとしてテスト内に置く。
@@ -144,4 +145,43 @@ test('検索クエリが文字列でなくても例外にならない', async (t
   const users = await fetch(`${base}/users/search?q[x]=1`);
   assert.equal(users.status, 200);
   assert.deepEqual((await users.json()).users, []);
+});
+
+test('prepared query bigram bound preserves every legacy accepted/rejected window, including normalization and repeated grams', () => {
+  let seed = 0x91a4c67b;
+  const rand = n => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % n; };
+  const alphabet = [...'aAbBcDxyz猫狗はのあい 　#＃!?', '😀', '😺', '\t', '\n', '\u00a0', '\ufeff'];
+  const random = n => Array.from({length:n},()=>alphabet[rand(alphabet.length)]).join('');
+  const queries = ['Nyarkdown','aaaaa','abababa','にゃいたー','##abcde','＃猫のいる日','😀猫😺犬あ','ab cd xy','あいうえおか','ＡＢＣＤＥＦ'];
+  for(let i=0;i<80;i++)queries.push(random(5+rand(9)));
+  for(const query of queries){
+    const match=createFuzzyMatcher(query,0.8);
+    const norm=String(query).trim().toLowerCase().replace(/^[#＃]/,'');
+    const texts=['',norm,query,'#'+norm,'##'+norm,'　'+norm+'　',norm+'#', 'z'.repeat(60)];
+    for(let j=0;j<20;j++){
+      texts.push(random(5+rand(35)));
+      if(norm.length>1){
+        const k=rand(norm.length), replacement=alphabet[rand(alphabet.length)];
+        texts.push(random(rand(5))+norm.slice(0,k)+norm.slice(k+1)+random(rand(5)));
+        texts.push(' '+norm.slice(0,k)+replacement+norm.slice(k+1)+'#');
+        texts.push(norm.slice(0,k)+replacement+norm.slice(k));
+        texts.push(norm.slice(0,k)+norm.slice(k+1,k+2)+norm.slice(k,k+1)+norm.slice(k+2));
+      }
+    }
+    for(const text of texts){
+      const expected=referenceFuzzy(text,query,0.8);
+      assert.equal(match(text),expected,JSON.stringify({query,text}));
+      assert.equal(isFuzzyMatch(text,query,0.8),expected);
+    }
+  }
+  // All binary words of length five and all binary target strings up to
+  // seven code units: repetitive bigrams and 80%-boundary edit distances.
+  const binary=(x,n)=>x.toString(2).padStart(n,'0').replaceAll('0','a').replaceAll('1','b');
+  for(let q=0;q<32;q++){
+    const query=binary(q,5),match=createFuzzyMatcher(query);
+    for(let n=4;n<=7;n++)for(let i=0;i<2**n;i++){
+      const text=binary(i,n);
+      assert.equal(match(text),referenceFuzzy(text,query),JSON.stringify({query,text}));
+    }
+  }
 });

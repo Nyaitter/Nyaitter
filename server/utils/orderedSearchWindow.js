@@ -2,13 +2,13 @@
 
 const { matchesPostSearch, buildPostSearchSql } = require('./postSearchQuery');
 const { extractViewContent } = require('./viewContent');
-const { isFuzzyMatch } = require('./fuzzySearch');
+const { createFuzzyMatcher } = require('./fuzzySearch');
 const { isUserId } = require('./userIds');
 
 const MAX_WINDOW = 100;
 const PROFILE_REACTION_ORDER_VERSION = 'dated-desc-post-asc-v2';
 
-function matchRow(post, { query, filters, phase }, related, getReplyAuthor) {
+function matchRow(post, { query, filters, phase }, related, getReplyAuthor, fuzzyMatch) {
 	if (filters) return matchesPostSearch(post, filters, getReplyAuthor);
 	if (!query) return true;
 	const view = post.viewContent || post.view_content || extractViewContent(post.content || '');
@@ -17,17 +17,18 @@ function matchRow(post, { query, filters, phase }, related, getReplyAuthor) {
 	const fields = [view, ...(Array.isArray(tags) ? tags : [])].map(v => String(v).toLowerCase());
 	const direct = fields.some(v => v.includes(query));
 	if (direct || phase === 'direct') return direct && phase !== 'related';
-	return fields.some(v => related.some(word => v.includes(word)) || isFuzzyMatch(v, query, 0.8));
+	return fields.some(v => related.some(word => v.includes(word)) || fuzzyMatch(v));
 }
 
 // Return one key per candidate, including nonmatches, so a sparse window can always advance.
 function classifySearchWindow(rows, options, related = [], getReplyAuthor) {
 	const selected = rows.slice(0, options.limit);
+	const fuzzyMatch = options.query && !options.filters && options.phase !== 'direct' ? createFuzzyMatcher(options.query, 0.8) : null;
 	return {
 		points: selected.map(row => ({
 			id: Number(row.id),
 			at: options.profileReaction ? row.search_at : (row.search_at ?? row.createdAt ?? row.created_at),
-			match: matchRow(row, options, related, getReplyAuthor),
+			match: matchRow(row, options, related, getReplyAuthor, fuzzyMatch),
 		})),
 		more: rows.length > selected.length,
 	};

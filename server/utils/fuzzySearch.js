@@ -177,6 +177,62 @@ function calculateStringSimilarity(str1, str2) {
 	return boundedStringSimilarity(str1, str2, 0);
 }
 
+// A target window is a contiguous substring even after trim/leading '#' removal.
+// Its multiset of bigrams cannot contain more of any query bigram than the
+// target as a whole. Derive the smallest overlap that could pass ANY of the
+// existing exact-window, substring, Dice or edit-distance branches; using the
+// maximum number of occurrences whenever a gram simply exists is conservative.
+// Keep this optimization to the production 0.8 threshold and nontrivial words.
+function minimumWindowBigrams(qLen, similarityLen, threshold) {
+	if (threshold !== 0.8 || similarityLen < 5) return 0;
+	let minimum = Infinity;
+	for (let lenS = 1; lenS <= qLen + 1; lenS++) {
+		const maxLen = Math.max(lenS, similarityLen);
+		const minLen = Math.min(lenS, similarityLen);
+		if (minLen / maxLen >= threshold) minimum = Math.min(minimum, minLen - 1);
+		if (lenS >= 2) {
+			const diceRequired = Math.ceil(threshold * (lenS + similarityLen - 2) / 2 - 1e-9);
+			if (diceRequired <= minLen - 1) minimum = Math.min(minimum, diceRequired);
+		}
+		const limit = editLimit(maxLen, threshold);
+		if (Math.abs(lenS - similarityLen) <= limit) {
+			// Same conservative overlap bound as below, before Levenshtein.
+			minimum = Math.min(minimum, lenS >= 2 ? Math.max(0, maxLen - 2 - 2 * limit) : 0);
+		}
+	}
+	return Number.isFinite(minimum) ? minimum : 0;
+}
+
+function hasPossibleWindow(target, counts, minimum) {
+	if (minimum <= 0) return true;
+	let possible = 0;
+	for (const [gram, count] of counts) {
+		if (target.includes(gram)) possible += count;
+		if (possible >= minimum) return true;
+	}
+	return false;
+}
+
+function createFuzzyMatcher(query, threshold = 0.8) {
+	const q = String(query || '').trim().toLowerCase().replace(/^[#＃]/, '');
+	let prepared;
+	return text => {
+		const target = String(text || '').trim().toLowerCase();
+		if (!target || !q) return false;
+		if (target.includes(q)) return true;
+		if (q.length <= 1 || threshold > 1 || target.length < q.length - 1) return false;
+		if (!prepared) {
+			const qSim = normalizeForSimilarity(q);
+			prepared = {
+				qSim, qBigrams: bigramCounts(qSim),
+				minimum: minimumWindowBigrams(q.length, qSim.length, threshold),
+			};
+		}
+		if (!hasPossibleWindow(target, prepared.qBigrams, prepared.minimum)) return false;
+		return fuzzyMatchWindows(target, q, threshold, prepared);
+	};
+}
+
 /**
  * テキスト中に対象クエリが80%以上の類似度であいまい一致するか判定する
  * @param {string} text - 検索対象テキスト
@@ -185,17 +241,13 @@ function calculateStringSimilarity(str1, str2) {
  * @returns {boolean}
  */
 function isFuzzyMatch(text, query, threshold = 0.8) {
-	const target = String(text || '').trim().toLowerCase();
-	const q = String(query || '').trim().toLowerCase().replace(/^[#＃]/, '');
-	if (!target || !q) return false;
-	if (target.includes(q)) return true;
+	return createFuzzyMatcher(query, threshold)(text);
+}
 
+function fuzzyMatchWindows(target, q, threshold, prepared) {
 	const qLen = q.length;
-	if (qLen <= 1) return false;
-	if (threshold > 1) return false;
-
 	// 窓ごとの類似度計算では、クエリ側にもう一度先頭の # 除去が掛かる。
-	const qSim = normalizeForSimilarity(q);
+	const { qSim, qBigrams } = prepared;
 	// 2文字の語に対する窓は最長3文字。完全一致以外は各指標とも最大2/3。
 	if (qLen === 2 && qSim === q && editLimit(qLen + 1, threshold) === 0) return false;
 	if (!qSim) {
@@ -207,7 +259,6 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 		}
 		return false;
 	}
-	const qBigrams = bigramCounts(qSim);
 	const scratch = {};
 
 	for (const windowLen of [qLen, qLen - 1, qLen + 1]) {
@@ -237,6 +288,11 @@ function isFuzzyMatch(text, query, threshold = 0.8) {
 				removeGram(target.slice(i - 1, i + 1));
 				if (windowLen >= 2) addGram(target.slice(i + windowLen - 2, i + windowLen));
 			}
+			// The same overlap bound also applies to the raw window itself.
+			// Normalizing the window only removes leading/trailing code units,
+			// so its shared bigram multiset cannot grow. Skip all expensive
+			// similarity work for dispersed query grams which never co-occur.
+			if (windowIntersection < prepared.minimum) continue;
 			// 端に空白や # が無い窓は、切り出さずにそのまま判定できる。
 			const first = target[i];
 			const last = target[i + windowLen - 1];
@@ -292,4 +348,5 @@ module.exports = {
 	calculateStringSimilarity,
 	boundedStringSimilarity,
 	isFuzzyMatch,
+	createFuzzyMatcher,
 };
